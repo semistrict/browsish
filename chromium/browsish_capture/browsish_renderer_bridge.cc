@@ -11,6 +11,7 @@
 #include "base/command_line.h"
 #include "base/containers/span.h"
 #include "base/task/thread_pool.h"
+#include "base/unguessable_token.h"
 #include "cc/browsish/bvs_writer.h"
 #include "cc/trees/layer_tree_host.h"
 #include "content/public/renderer/render_frame.h"
@@ -49,21 +50,28 @@ scoped_refptr<base::SequencedTaskRunner>& MojoTaskRunner() {
 class BrowsishFrameLifetimeObserver final : public content::RenderFrameObserver {
  public:
   BrowsishFrameLifetimeObserver(content::RenderFrame* render_frame,
-                                int layer_tree_id)
+                                const base::UnguessableToken& frame_token,
+                                int owned_layer_tree_id)
       : content::RenderFrameObserver(render_frame),
-        layer_tree_id_(layer_tree_id) {}
+        frame_token_(frame_token),
+        owned_layer_tree_id_(owned_layer_tree_id) {}
 
   void OnDestruct() override {
-    {
-      std::lock_guard<std::mutex> lock(SinkMapMutex());
-      SinkMap().erase(layer_tree_id_);
+    if (owned_layer_tree_id_ > 0) {
+      {
+        std::lock_guard<std::mutex> lock(SinkMapMutex());
+        SinkMap().erase(owned_layer_tree_id_);
+      }
+      browsish::BvsClient::UnregisterTree(owned_layer_tree_id_);
+    } else {
+      browsish::UnregisterFrameOwner(frame_token_);
     }
-    browsish::ResetTreeState(layer_tree_id_);
     delete this;
   }
 
  private:
-  int layer_tree_id_;
+  const base::UnguessableToken frame_token_;
+  const int owned_layer_tree_id_;
 };
 
 }  // namespace
@@ -83,11 +91,12 @@ void BrowsishRendererBridge::AttachToFrame(content::RenderFrame* render_frame) {
   }
 
   blink::WebLocalFrame* web_frame = render_frame->GetWebFrame();
-  if (!web_frame || web_frame->LocalRoot() != web_frame) {
+  if (!web_frame) {
     return;
   }
 
-  blink::WebFrameWidget* widget = web_frame->FrameWidget();
+  blink::WebLocalFrame* local_root = web_frame->LocalRoot();
+  blink::WebFrameWidget* widget = local_root->FrameWidget();
   if (!widget) return;
 
   cc::LayerTreeHost* lth = widget->LayerTreeHost();
@@ -96,19 +105,25 @@ void BrowsishRendererBridge::AttachToFrame(content::RenderFrame* render_frame) {
   const int layer_tree_id = lth->GetId();
   if (layer_tree_id <= 0) return;
 
-  mojo::PendingRemote<mojom::BrowsishBvsSink> pending_remote;
-  render_frame->GetBrowserInterfaceBroker().GetInterface(
-      pending_remote.InitWithNewPipeAndPassReceiver());
+  const bool owns_tree = local_root == web_frame;
+  if (owns_tree) {
+    mojo::PendingRemote<mojom::BrowsishBvsSink> pending_remote;
+    render_frame->GetBrowserInterfaceBroker().GetInterface(
+        pending_remote.InitWithNewPipeAndPassReceiver());
 
-  BvsSinkRemote shared_remote(std::move(pending_remote), MojoTaskRunner());
-  {
-    std::lock_guard<std::mutex> lock(SinkMapMutex());
-    SinkMap()[layer_tree_id] = std::move(shared_remote);
+    BvsSinkRemote shared_remote(std::move(pending_remote), MojoTaskRunner());
+    {
+      std::lock_guard<std::mutex> lock(SinkMapMutex());
+      SinkMap()[layer_tree_id] = std::move(shared_remote);
+    }
+    browsish::BvsClient::RegisterTree(layer_tree_id);
   }
-  browsish::ResetTreeState(layer_tree_id);
 
+  const auto frame_token = web_frame->GetLocalFrameToken().value();
+  browsish::RegisterFrameOwner(frame_token, layer_tree_id);
   // Owned by RenderFrameObserver::OnDestruct().
-  new BrowsishFrameLifetimeObserver(render_frame, layer_tree_id);
+  new BrowsishFrameLifetimeObserver(render_frame, frame_token,
+                                    owns_tree ? layer_tree_id : 0);
 }
 
 void BrowsishRendererBridge::OnBvsEnvelope(int layer_tree_id,
@@ -121,10 +136,6 @@ void BrowsishRendererBridge::OnBvsEnvelope(int layer_tree_id,
     std::lock_guard<std::mutex> lock(SinkMapMutex());
     auto& map = SinkMap();
     auto it = map.find(layer_tree_id);
-    if (it == map.end() && layer_tree_id == 0 && !map.empty()) {
-      // Fallback for layer-tree-agnostic producers (e.g. VideoFrameSubmitter).
-      it = map.begin();
-    }
     if (it == map.end()) {
       return;
     }

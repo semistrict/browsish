@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -15,6 +16,10 @@
 #include <vector>
 
 #include "cc/cc_export.h"
+
+namespace base {
+class UnguessableToken;
+}
 
 namespace browsish {
 
@@ -205,7 +210,31 @@ using EnvelopeCallback = void (*)(int layer_tree_id,
                                   const uint8_t* envelope_data,
                                   size_t envelope_len);
 CC_EXPORT void SetEnvelopeCallback(EnvelopeCallback cb);
-CC_EXPORT void ResetTreeState(int layer_tree_id);
+
+CC_EXPORT void RegisterFrameOwner(const base::UnguessableToken& frame_token,
+                                  int layer_tree_id);
+CC_EXPORT void UnregisterFrameOwner(const base::UnguessableToken& frame_token);
+
+// FrameSinkId::sink_id is allocated per renderer. Preserve all 32 bits.
+inline uint64_t ExternalSurfaceId(uint32_t client_id, uint32_t sink_id) {
+  return 0xD000000000000000ULL |
+         (static_cast<uint64_t>(client_id & 0x0FFFFFFFu) << 32) | sink_id;
+}
+
+CC_EXPORT void RegisterSurfaceOwner(uint64_t surface_id, int layer_tree_id);
+CC_EXPORT void UnregisterTreeSurfaces(int layer_tree_id);
+CC_EXPORT int LookupSurfaceOwner(uint64_t surface_id);
+
+CC_EXPORT void SendExternalVideoI420ForSurface(uint64_t surface_id,
+                                              uint32_t width,
+                                              uint32_t height,
+                                              uint64_t timestamp_us,
+                                              const uint8_t* y_plane,
+                                              size_t y_stride,
+                                              const uint8_t* u_plane,
+                                              size_t u_stride,
+                                              const uint8_t* v_plane,
+                                              size_t v_stride);
 
 // Returns true when BROWSISH_SKIP_RASTER=1 is set, allowing Chromium's compositor
 // to bypass software tile rasterization & CPU image decodes.
@@ -217,10 +246,14 @@ CC_EXPORT bool ShouldSkipSoftwareRaster();
 class CC_EXPORT BvsClient {
  public:
   static BvsClient& Get();
-  static BvsClient& ForTree(int layer_tree_id);
+  // The returned handle can outlive unregistration if capture is in flight.
+  // In-process capture requires a registered tree with a matching Mojo sink.
+  static std::shared_ptr<BvsClient> ForTree(int layer_tree_id);
+  static void RegisterTree(int layer_tree_id);
+  static void UnregisterTree(int layer_tree_id);
 
+  ~BvsClient();
   bool IsEnabled() const;
-  void ResetCache();
 
   bool HasFont(uint64_t font_id);
   void SendDefineFont(uint64_t font_id,
@@ -301,7 +334,8 @@ class CC_EXPORT BvsClient {
 
  private:
   explicit BvsClient(int layer_tree_id);
-  ~BvsClient();
+
+  struct MediaState;
 
   bool EnsureConnectedLocked();
   void SendEnvelopeLocked(uint8_t msg_type, const std::vector<uint8_t>& payload);
@@ -316,6 +350,7 @@ class CC_EXPORT BvsClient {
   std::unordered_map<uint32_t, uint64_t> image_aliases_;
   std::unordered_map<uint64_t, uint64_t> sent_dl_hashes_;
   std::unordered_map<uint64_t, uint64_t> sent_tex_hashes_;
+  std::unique_ptr<MediaState> media_;
 };
 
 }  // namespace browsish
