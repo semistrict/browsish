@@ -1,0 +1,7 @@
+{
+  "name": "browsish",
+  "private": true,
+  "scripts": {
+    "mint": "node ./deploy/cloudflare/mint.mjs"
+  }
+}

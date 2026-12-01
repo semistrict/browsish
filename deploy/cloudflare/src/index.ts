@@ -24,7 +24,6 @@ const TRUSTED_MODE_HEADER = "x-browsish-mode";
 const BVS_HEADER_LEN = 10;
 const BVS_MSG_CLIENT_HELLO = 0x80;
 
-const INSTANCE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const TOKEN_RE = /^(r|rw)\.([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})\.([A-Za-z0-9_-]{22})$/;
 const SIG_BYTES = 16; // 128-bit truncated HMAC-SHA256 (22 base64url chars)
 
@@ -116,12 +115,6 @@ async function verifyToken(
   return ok ? { mode, instanceId } : null;
 }
 
-function generateInstanceId(): string {
-  const bytes = new Uint8Array(6);
-  crypto.getRandomValues(bytes);
-  return `br-${toBase64Url(bytes).toLowerCase()}`;
-}
-
 function sanitizeLabel(input: string): string {
   return input.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 40) || "inst";
 }
@@ -204,129 +197,6 @@ async function streamToR2(
   } finally {
     reader.releaseLock();
   }
-}
-
-function renderLauncherPage(errorMsg?: string): Response {
-  const errHtml = errorMsg
-    ? `<div class="err">${errorMsg.replace(/[<>&"]/g, "")}</div>`
-    : "";
-  const html = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="referrer" content="no-referrer" />
-  <title>browsish — launch browser instance</title>
-  <style>
-    :root { color-scheme: dark; }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      background: #070b14;
-      color: #e2e8f0;
-      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
-      padding: 20px;
-    }
-    .card {
-      width: 100%;
-      max-width: 440px;
-      background: #0d1424;
-      border: 1px solid #1e293b;
-      border-radius: 12px;
-      padding: 28px;
-      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
-    }
-    h1 {
-      margin: 0 0 6px;
-      font-size: 20px;
-      font-weight: 600;
-      letter-spacing: -0.02em;
-    }
-    p {
-      margin: 0 0 20px;
-      font-size: 13px;
-      color: #94a3b8;
-      line-height: 1.5;
-    }
-    label {
-      display: block;
-      font-size: 12px;
-      font-weight: 500;
-      color: #cbd5e1;
-      margin-bottom: 6px;
-    }
-    input {
-      width: 100%;
-      height: 38px;
-      padding: 0 12px;
-      margin-bottom: 16px;
-      border: 1px solid #334155;
-      border-radius: 8px;
-      background: #070b14;
-      color: #f8fafc;
-      font-size: 14px;
-      outline: none;
-    }
-    input:focus { border-color: #38bdf8; }
-    button {
-      width: 100%;
-      height: 40px;
-      border: 0;
-      border-radius: 8px;
-      background: #0284c7;
-      color: #f8fafc;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    button:hover { background: #0369a1; }
-    .hint {
-      margin-top: 14px;
-      font-size: 12px;
-      color: #64748b;
-      line-height: 1.5;
-    }
-    .err {
-      margin-bottom: 16px;
-      padding: 10px 12px;
-      border-radius: 8px;
-      background: rgba(239, 68, 68, 0.14);
-      border: 1px solid rgba(239, 68, 68, 0.4);
-      color: #fca5a5;
-      font-size: 13px;
-    }
-  </style>
-</head>
-<body>
-  <main class="card">
-    <h1>browsish</h1>
-    <p>Create or open a persistent remote browser profile. Once opened, share signed read-only or read/write links directly from the toolbar.</p>
-    ${errHtml}
-    <form method="POST" action="/api/create">
-      <label for="secret">Shared Secret</label>
-      <input id="secret" name="secret" type="password" required autocomplete="current-password" placeholder="Enter worker shared secret" autofocus />
-      <label for="instanceId">Instance ID <span style="color:#64748b">(optional — leave blank for random)</span></label>
-      <input id="instanceId" name="instanceId" type="text" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}" placeholder="e.g. ramon, work, demo" />
-      <button type="submit">Open Browser Instance</button>
-    </form>
-    <div class="hint">
-      Each instance ID gets its own persistent browser profile (snapshotted on Cloudflare Containers), shuts down automatically after 10 minutes of inactivity, and wakes on demand.
-    </div>
-  </main>
-</body>
-</html>`;
-
-  return new Response(html, {
-    status: errorMsg ? 401 : 200,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-      "Referrer-Policy": "no-referrer",
-    },
-  });
 }
 
 function buildInjectedClientSnippet(params: {
@@ -1296,110 +1166,19 @@ export class BrowsishContainer extends DurableObject<Env> {
   }
 }
 
-async function handleCreate(request: Request, env: Env): Promise<Response> {
-  if (!env.SHARED_SECRET) {
-    return new Response("Worker SHARED_SECRET not configured\n", { status: 500 });
-  }
-
-  let providedSecret = "";
-  let rawInstanceId = "";
-  let wantsJson =
-    request.headers.get("accept")?.includes("application/json") ?? false;
-
-  const authHeader = request.headers.get("authorization");
-  if (authHeader?.startsWith("Bearer ")) {
-    providedSecret = authHeader.slice(7).trim();
-  }
-
-  const contentType = request.headers.get("content-type") ?? "";
-  if (contentType.includes("application/json")) {
-    wantsJson = true;
-    try {
-      const body = (await request.json()) as {
-        secret?: string;
-        instanceId?: string;
-      };
-      if (!providedSecret && typeof body.secret === "string") {
-        providedSecret = body.secret;
-      }
-      if (typeof body.instanceId === "string") {
-        rawInstanceId = body.instanceId.trim();
-      }
-    } catch {
-      return Response.json({ error: "Invalid JSON body" }, { status: 400 });
-    }
-  } else if (contentType.includes("application/x-www-form-urlencoded")) {
-    const form = new URLSearchParams(await request.text());
-    if (!providedSecret) {
-      providedSecret = form.get("secret") ?? "";
-    }
-    rawInstanceId = (form.get("instanceId") ?? "").trim();
-  }
-
-  if (!providedSecret || !(await constantTimeEqual(providedSecret, env.SHARED_SECRET))) {
-    if (wantsJson) {
-      return Response.json({ error: "Invalid shared secret" }, { status: 401 });
-    }
-    return renderLauncherPage("Invalid shared secret.");
-  }
-
-  const instanceId = rawInstanceId || generateInstanceId();
-  if (!INSTANCE_ID_RE.test(instanceId)) {
-    const msg = "Instance ID must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}.";
-    if (wantsJson) {
-      return Response.json({ error: msg }, { status: 400 });
-    }
-    return renderLauncherPage(msg);
-  }
-
-  const [rwToken, rToken] = await Promise.all([
-    signToken(env.SHARED_SECRET, "rw", instanceId),
-    signToken(env.SHARED_SECRET, "r", instanceId),
-  ]);
-
-  const origin = new URL(request.url).origin;
-  const readWriteUrl = `${origin}/i/${rwToken}/`;
-  const readUrl = `${origin}/i/${rToken}/`;
-
-  if (wantsJson) {
-    return Response.json(
-      { instanceId, readWriteUrl, readUrl },
-      {
-        headers: {
-          "Cache-Control": "no-store",
-          "Referrer-Policy": "no-referrer",
-        },
-      },
-    );
-  }
-
-  return new Response(null, {
-    status: 303,
-    headers: {
-      Location: readWriteUrl,
-      "Cache-Control": "no-store",
-      "Referrer-Policy": "no-referrer",
-    },
-  });
-}
-
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
-    // 1. Launcher page & instance creation (gated by SHARED_SECRET).
-    if (url.pathname === "/" && request.method === "GET") {
-      return renderLauncherPage();
-    }
-    if (url.pathname === "/api/create" && request.method === "POST") {
-      return handleCreate(request, env);
-    }
-
-    // 2. Signed capability URL routing: /i/<r|rw>.<instanceId>.<sig>/...
+    // Signed capability URL routing: /i/<r|rw>.<instanceId>.<sig>/...
+    // Instances are minted offline with the local CLI using SHARED_SECRET.
     if (!url.pathname.startsWith("/i/")) {
-      return new Response("Not found — open / to create an instance\n", {
+      return new Response("Not found\n", {
         status: 404,
-        headers: { "Referrer-Policy": "no-referrer" },
+        headers: {
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        },
       });
     }
 

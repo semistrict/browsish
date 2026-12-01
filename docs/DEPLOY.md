@@ -53,11 +53,16 @@ sudo systemctl enable --now browsish-server
 
 `deploy/cloudflare/` deploys the standalone `linux/amd64` `browsish` binary on Cloudflare Containers using the `durable_object` scheduling policy, HMAC-signed capability URLs, one SQLite Durable Object (`BrowsishContainer`) per browser profile instance (`standard-4`: 4 vCPU, 12 GiB RAM, 20 GB disk), native Container Snapshots (`ctx.container.snapshotContainer()`), automatic R2 profile migration across container image upgrades, and automatic 10-minute idle shutdown.
 
-- **Create / open an instance (requires `SHARED_SECRET`):** Visit `https://browsish.semistrict.com/` or `POST /api/create` with `{ "secret": "...", "instanceId": "ramon" }` (or `Authorization: Bearer <secret>`).
+- **Mint signed instance URLs offline (requires `SHARED_SECRET` locally — never sent over HTTP):**
+  ```bash
+  ./deploy/cloudflare/mint.mjs          # random instance ID
+  ./deploy/cloudflare/mint.mjs ramon    # named instance ID
+  ./deploy/cloudflare/mint.mjs --open   # mint & open in browser
+  ```
 - **Signed shareable capability URLs:**
   - Read/Write: `/i/rw.<instanceId>.<hmac>/`
   - Read-Only: `/i/r.<instanceId>.<hmac>/` (edge-enforced: blocks mutating HTTP routes and drops all non-`ClientHello` WebSocket frames)
-- **Toolbar share buttons:** The Worker injects **share read** and **share write** copy buttons directly into the `browsish` toolbar (read-only sessions only see a **view only** badge + **share read**).
+- **Toolbar share buttons:** The Worker injects **share read** and **share write** copy buttons directly into the `browsish` toolbar (read-only sessions only see a **view only** badge + **share read**). `/` returns `404`.
 
 ```bash
 # 1. Place the standalone linux/amd64 browsish binary at deploy/cloudflare/bin/browsish

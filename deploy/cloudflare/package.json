@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "mint": "node ./mint.mjs",
     "deploy": "cf deploy"
   },
   "devDependencies": {
