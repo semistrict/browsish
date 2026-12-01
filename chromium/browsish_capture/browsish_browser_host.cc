@@ -11,6 +11,7 @@
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
+#include "content/public/browser/browsish_cursor_hook.h"
 #include "content/public/browser/devtools_agent_host.h"
 #include "content/public/browser/devtools_agent_host_client.h"
 #include "content/public/browser/render_frame_host.h"
@@ -19,10 +20,97 @@
 #include "headless/public/headless_browser.h"
 #include "headless/public/headless_browser_context.h"
 #include "headless/public/headless_web_contents.h"
+#include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
 #include "ui/gfx/geometry/rect.h"
 #include "url/gurl.h"
 
 namespace headless {
+
+namespace {
+
+uint8_t MapChromiumCursorToBvs(int raw_type) {
+  using ui::mojom::CursorType;
+  switch (static_cast<CursorType>(raw_type)) {
+    case CursorType::kHand:
+      return 1;  // pointer
+    case CursorType::kIBeam:
+      return 2;  // text
+    case CursorType::kGrab:
+      return 3;  // grab
+    case CursorType::kGrabbing:
+      return 4;  // grabbing
+    case CursorType::kNotAllowed:
+    case CursorType::kNoDrop:
+    case CursorType::kDndNone:
+      return 5;  // not-allowed
+    case CursorType::kEastResize:
+    case CursorType::kWestResize:
+    case CursorType::kEastWestResize:
+    case CursorType::kColumnResize:
+    case CursorType::kEastWestNoResize:
+      return 6;  // ew-resize
+    case CursorType::kNorthResize:
+    case CursorType::kSouthResize:
+    case CursorType::kNorthSouthResize:
+    case CursorType::kRowResize:
+    case CursorType::kNorthSouthNoResize:
+      return 7;  // ns-resize
+    case CursorType::kNorthEastResize:
+    case CursorType::kSouthWestResize:
+    case CursorType::kNorthEastSouthWestResize:
+    case CursorType::kNorthEastSouthWestNoResize:
+      return 8;  // nesw-resize
+    case CursorType::kNorthWestResize:
+    case CursorType::kSouthEastResize:
+    case CursorType::kNorthWestSouthEastResize:
+    case CursorType::kNorthWestSouthEastNoResize:
+      return 9;  // nwse-resize
+    case CursorType::kMove:
+    case CursorType::kDndMove:
+    case CursorType::kMiddlePanning:
+    case CursorType::kEastPanning:
+    case CursorType::kNorthPanning:
+    case CursorType::kNorthEastPanning:
+    case CursorType::kNorthWestPanning:
+    case CursorType::kSouthPanning:
+    case CursorType::kSouthEastPanning:
+    case CursorType::kSouthWestPanning:
+    case CursorType::kWestPanning:
+    case CursorType::kMiddlePanningVertical:
+    case CursorType::kMiddlePanningHorizontal:
+      return 10;  // move
+    case CursorType::kCross:
+      return 11;  // crosshair
+    case CursorType::kWait:
+      return 12;  // wait
+    case CursorType::kProgress:
+      return 13;  // progress
+    case CursorType::kHelp:
+      return 14;  // help
+    case CursorType::kZoomIn:
+      return 15;  // zoom-in
+    case CursorType::kZoomOut:
+      return 16;  // zoom-out
+    case CursorType::kCopy:
+    case CursorType::kDndCopy:
+      return 17;  // copy
+    case CursorType::kAlias:
+    case CursorType::kDndLink:
+      return 18;  // alias
+    case CursorType::kCell:
+      return 19;  // cell
+    case CursorType::kVerticalText:
+      return 20;  // vertical-text
+    case CursorType::kContextMenu:
+      return 21;  // context-menu
+    case CursorType::kNone:
+      return 22;  // none
+    default:
+      return 0;  // default
+  }
+}
+
+}  // namespace
 
 class BrowsishBrowserHost::TabDevToolsClient final
     : public content::DevToolsAgentHostClient {
@@ -85,6 +173,8 @@ void BrowsishBrowserHost::Initialize(HeadlessBrowser* browser) {
   browser_context_ = browser_->CreateBrowserContext(std::move(ctx_params));
   CHECK(browser_context_);
   browser_->SetDefaultBrowserContext(browser_context_);
+  content::SetBrowsishCursorCallback(
+      &BrowsishBrowserHost::OnCursorChangedStatic);
 }
 
 BrowsishHostCallbacks BrowsishBrowserHost::MakeHostCallbacks() {
@@ -269,6 +359,37 @@ void BrowsishBrowserHost::OnDevToolsClosed(uint64_t tab_id) {
   if (rust_callbacks_.on_tab_closed) {
     rust_callbacks_.on_tab_closed(tab_id);
   }
+}
+
+void BrowsishBrowserHost::OnCursorChangedStatic(content::WebContents* wc,
+                                                int cursor_type) {
+  BrowsishBrowserHost::Get().OnCursorChanged(wc, cursor_type);
+}
+
+void BrowsishBrowserHost::OnCursorChanged(content::WebContents* wc,
+                                          int cursor_type) {
+  if (!wc || !rust_callbacks_.on_bvs_envelope) return;
+  auto it = wc_to_tab_id_.find(wc);
+  if (it == wc_to_tab_id_.end()) return;
+  const uint64_t tab_id = it->second;
+  const uint8_t bvs_cursor = MapChromiumCursorToBvs(cursor_type);
+  auto tab_it = tabs_.find(tab_id);
+  if (tab_it != tabs_.end()) {
+    if (tab_it->second.last_cursor == bvs_cursor) {
+      return;
+    }
+    tab_it->second.last_cursor = bvs_cursor;
+  }
+  // Internal 11-byte BVS envelope (msg_type = 0x7E: native cursor update).
+  const uint8_t env[11] = {
+      0x56, 0x42,        // magic 0x4256 LE
+      1,                 // version 1
+      0x7E,              // internal native cursor update
+      0, 0,              // flags, reserved
+      1, 0, 0, 0,        // payload_len = 1 LE
+      bvs_cursor,        // CursorKind u8
+  };
+  rust_callbacks_.on_bvs_envelope(tab_id, env, sizeof(env));
 }
 
 void BrowsishBrowserHost::SendEnvelope(mojo_base::BigBuffer envelope) {

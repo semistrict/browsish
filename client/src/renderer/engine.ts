@@ -636,6 +636,11 @@ export class BrowsishRenderer {
     canvas.scale(scaleX, scaleY);
 
     for (const layer of scene.layers) {
+      // Defense in depth: never apply destructive Porter-Duff mask blend modes
+      // (Clear=5, DstIn=8, DstOut=10) directly onto the flattened root canvas.
+      if (layer.blendMode === 5 || layer.blendMode === 8 || layer.blendMode === 10) {
+        continue;
+      }
       canvas.save();
 
       if (layer.clipScrollId !== 0) {

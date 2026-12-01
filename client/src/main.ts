@@ -653,6 +653,7 @@ async function boot() {
         connected: isConnected,
         transport: activeTransport,
         url: currentUrl,
+        cursor: canvas.style.cursor || "default",
         isLoading: isPageLoading,
         activeTabId,
         tabs: currentTabs,
@@ -733,30 +734,79 @@ async function boot() {
     canvas.focus();
   });
 
-  // Pointer forwarding
-  const sendPointer = (kind: 0 | 1 | 2, e: PointerEvent) => {
-    const rect = canvas.getBoundingClientRect();
-    backend.pointer(
-      kind,
-      e.button,
-      e.clientX - rect.left,
-      e.clientY - rect.top,
-      modifiersFromEvent(e),
-    );
+  // Pointer forwarding with client-side click-count tracking (immune to network jitter),
+  // live held-button bitmask propagation, and rAF pointermove coalescing.
+  let lastDownTimeMs = 0;
+  let lastDownX = 0;
+  let lastDownY = 0;
+  let lastDownButton = -1;
+  let localClickCount = 0;
+  let pendingMove: { x: number; y: number; buttons: number; modifiers: number } | null = null;
+  let moveRafId = 0;
+
+  const flushPendingMove = () => {
+    if (moveRafId) {
+      cancelAnimationFrame(moveRafId);
+      moveRafId = 0;
+    }
+    if (!pendingMove) return;
+    const m = pendingMove;
+    pendingMove = null;
+    // Bit 7 set on Move carries the exact live e.buttons bitmask (bits 0..2).
+    backend.pointer(0, 0x80 | (m.buttons & 0x07), m.x, m.y, m.modifiers);
   };
-  canvas.addEventListener("pointermove", (e) => sendPointer(0, e));
+
+  canvas.addEventListener("pointermove", (e) => {
+    const rect = canvas.getBoundingClientRect();
+    pendingMove = {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+      buttons: e.buttons,
+      modifiers: modifiersFromEvent(e),
+    };
+    if (!moveRafId) {
+      moveRafId = requestAnimationFrame(() => {
+        moveRafId = 0;
+        flushPendingMove();
+      });
+    }
+  });
   canvas.addEventListener("pointerdown", (e) => {
+    // Prevent outer browser selection/drag heuristics from swallowing pointerup on canvas.
+    e.preventDefault();
+    flushPendingMove();
     closeSelectPopup(true);
     audioPlayer.unlock();
-    canvas.focus();
+    canvas.focus({ preventScroll: true });
     try {
       canvas.setPointerCapture(e.pointerId);
     } catch {
       // ignore synthetic events without active pointer
     }
-    sendPointer(1, e);
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const now = e.timeStamp;
+    if (
+      e.button === lastDownButton &&
+      now - lastDownTimeMs <= 500 &&
+      Math.abs(x - lastDownX) <= 6 &&
+      Math.abs(y - lastDownY) <= 6
+    ) {
+      localClickCount = (localClickCount % 3) + 1;
+    } else {
+      localClickCount = 1;
+    }
+    lastDownTimeMs = now;
+    lastDownX = x;
+    lastDownY = y;
+    lastDownButton = e.button;
+    // Pack client-computed clickCount (1..3) into bits 4..5 of button byte.
+    const wireBtn = (e.button & 0x0f) | ((localClickCount & 0x03) << 4);
+    backend.pointer(1, wireBtn, x, y, modifiersFromEvent(e));
   });
   canvas.addEventListener("pointerup", (e) => {
+    flushPendingMove();
     try {
       if (canvas.hasPointerCapture(e.pointerId)) {
         canvas.releasePointerCapture(e.pointerId);
@@ -764,8 +814,16 @@ async function boot() {
     } catch {
       // ignore
     }
-    sendPointer(2, e);
+    const rect = canvas.getBoundingClientRect();
+    const wireBtn = (e.button & 0x0f) | ((Math.max(1, localClickCount) & 0x03) << 4);
+    backend.pointer(2, wireBtn, e.clientX - rect.left, e.clientY - rect.top, modifiersFromEvent(e));
   });
+  canvas.addEventListener("pointercancel", (e) => {
+    flushPendingMove();
+    const rect = canvas.getBoundingClientRect();
+    backend.pointer(2, 0, e.clientX - rect.left, e.clientY - rect.top, 0);
+  });
+  canvas.addEventListener("dragstart", (e) => e.preventDefault());
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
   // Optimistic 120fps local scroll

@@ -66,10 +66,14 @@ class HEADLESS_EXPORT BrowsishBrowserHost final
     raw_ptr<content::WebContents> web_contents = nullptr;
     scoped_refptr<content::DevToolsAgentHost> agent_host;
     std::unique_ptr<TabDevToolsClient> devtools_client;
+    uint8_t last_cursor = 0;
   };
 
   BrowsishBrowserHost();
   ~BrowsishBrowserHost() override;
+
+  static void OnCursorChangedStatic(content::WebContents* wc, int cursor_type);
+  void OnCursorChanged(content::WebContents* wc, int cursor_type);
 
   void OpenTabOnUIThread(uint64_t tab_id,
                          std::string url,

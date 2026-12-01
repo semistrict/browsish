@@ -169,6 +169,15 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
       if (!eff.is_drawn || eff.screen_space_opacity <= 0.0f) {
         continue;
       }
+      // Skip Chromium's internal RenderPass mask layers (e.g. rounded-corner
+      // overflow:hidden dropdown masks with SkBlendMode::kDstIn). Drawing a
+      // kDstIn mask onto the flattened root canvas multiplies everything
+      // outside the mask rect by alpha=0 (wiping the page black/transparent).
+      if (eff.blend_mode == SkBlendMode::kDstIn ||
+          eff.blend_mode == SkBlendMode::kDstOut ||
+          eff.blend_mode == SkBlendMode::kClear) {
+        continue;
+      }
       opacity = eff.screen_space_opacity;
       blend_mode = BvsSkCanvas::MapBlendMode(eff.blend_mode);
       for (const cc::FilterOperation& fop : eff.filters.operations()) {

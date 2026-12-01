@@ -328,6 +328,63 @@ if "SetBrowsishAudioCaptureCallback" not in text:
     aodtc_cc.write_text(text)
     print("patched media/audio/audio_output_device_thread_callback.cc")
 
+# 6c. Forward native Chromium Blink cursor updates from RenderWidgetHostImpl::SetCursor
+#     Uses a dedicated header so only render_widget_host_impl.cc & browsish_browser_host.cc recompile.
+cursor_hdr = src / "content/public/browser/browsish_cursor_hook.h"
+cursor_hdr_content = (
+    "#ifndef CONTENT_PUBLIC_BROWSER_BROWSISH_CURSOR_HOOK_H_\n"
+    "#define CONTENT_PUBLIC_BROWSER_BROWSISH_CURSOR_HOOK_H_\n\n"
+    '#include "content/common/content_export.h"\n\n'
+    "namespace content {\n"
+    "class WebContents;\n"
+    "using BrowsishCursorCallback = void (*)(WebContents* web_contents,\n"
+    "                                        int cursor_type);\n"
+    "CONTENT_EXPORT void SetBrowsishCursorCallback(\n"
+    "    BrowsishCursorCallback cb);\n"
+    "}  // namespace content\n\n"
+    "#endif  // CONTENT_PUBLIC_BROWSER_BROWSISH_CURSOR_HOOK_H_\n"
+)
+if not cursor_hdr.exists() or cursor_hdr.read_text() != cursor_hdr_content:
+    cursor_hdr.write_text(cursor_hdr_content)
+    print("wrote content/public/browser/browsish_cursor_hook.h")
+
+rwh_cc = src / "content/browser/renderer_host/render_widget_host_impl.cc"
+text = rwh_cc.read_text()
+if "SetBrowsishCursorCallback" not in text:
+    inc_needle = '#include "content/browser/renderer_host/render_widget_host_impl.h"'
+    assert inc_needle in text, "include needle not found in render_widget_host_impl.cc"
+    text = text.replace(
+        inc_needle,
+        inc_needle
+        + '\n#include <atomic>'
+        + '\n#include "content/browser/web_contents/web_contents_impl.h"'
+        + '\n#include "content/public/browser/browsish_cursor_hook.h"',
+        1,
+    )
+    fn_needle = "void RenderWidgetHostImpl::SetCursor(const ui::Cursor& cursor) {\n  if (view_) {\n    view_->UpdateCursor(cursor);\n  }\n}"
+    assert fn_needle in text, "SetCursor needle not found in render_widget_host_impl.cc"
+    replacement = (
+        "namespace {\n"
+        "std::atomic<BrowsishCursorCallback> g_browsish_cursor_cb{nullptr};\n"
+        "}  // namespace\n\n"
+        "void SetBrowsishCursorCallback(BrowsishCursorCallback cb) {\n"
+        "  g_browsish_cursor_cb.store(cb, std::memory_order_release);\n"
+        "}\n\n"
+        "void RenderWidgetHostImpl::SetCursor(const ui::Cursor& cursor) {\n"
+        "  if (auto cb = g_browsish_cursor_cb.load(std::memory_order_acquire)) {\n"
+        "    if (WebContents* wc = WebContentsImpl::FromRenderWidgetHostImpl(this)) {\n"
+        "      cb(wc, static_cast<int>(cursor.type()));\n"
+        "    }\n"
+        "  }\n"
+        "  if (view_) {\n"
+        "    view_->UpdateCursor(cursor);\n"
+        "  }\n"
+        "}"
+    )
+    text = text.replace(fn_needle, replacement, 1)
+    rwh_cc.write_text(text)
+    print("patched content/browser/renderer_host/render_widget_host_impl.cc")
+
 # 7. Allow headless::BrowsishRendererBridge to read WebFrameWidget::LayerTreeHost()->GetId()
 wfw = src / "third_party/blink/public/web/web_frame_widget.h"
 text = wfw.read_text()

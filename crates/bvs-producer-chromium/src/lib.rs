@@ -149,6 +149,7 @@ pub struct ChromiumSession {
     pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>>,
     pending_cdp_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     meta_state: Arc<Mutex<PageMetaState>>,
+    has_native_cursor: bool,
     pointer_state: Mutex<PointerState>,
     cursor_probe_in_flight: Arc<AtomicBool>,
     a11y_trigger_tx: mpsc::UnboundedSender<()>,
@@ -386,6 +387,7 @@ impl ChromiumSession {
             pending_scroll_acks,
             pending_cdp_calls,
             meta_state,
+            has_native_cursor: false,
             pointer_state: Mutex::new(PointerState::default()),
             cursor_probe_in_flight,
             a11y_trigger_tx,
@@ -489,9 +491,18 @@ impl ChromiumSession {
         let bvs_ack = Arc::clone(&acked_input_seq);
         let bvs_fonts = Arc::clone(&font_subsetter);
         let bvs_oopif = Arc::clone(&oopif_composer);
+        let bvs_meta = Arc::clone(&meta_state);
         let bvs_task = tokio::spawn(async move {
             while let Some(envelope) = bvs_rx.recv().await {
-                process_bvs_envelope(&envelope, 0, &bvs_sink, &bvs_ack, &bvs_fonts, &bvs_oopif);
+                process_bvs_envelope(
+                    &envelope,
+                    0,
+                    &bvs_sink,
+                    &bvs_ack,
+                    &bvs_fonts,
+                    &bvs_oopif,
+                    Some(&bvs_meta),
+                );
             }
         });
 
@@ -505,6 +516,7 @@ impl ChromiumSession {
             pending_scroll_acks,
             pending_cdp_calls,
             meta_state,
+            has_native_cursor: true,
             pointer_state: Mutex::new(PointerState::default()),
             cursor_probe_in_flight,
             a11y_trigger_tx,
@@ -678,9 +690,25 @@ impl ChromiumSession {
                 modifiers,
                 ..
             } => {
+                // Unpack client-side metadata from the `button` byte while remaining
+                // 100% compatible with raw protocol clients that send plain 0/1/2:
+                // - On Down/Up: low 4 bits = mouse button (0=left,1=mid,2=right),
+                //   bits 4..5 = client-computed clickCount (1..3, 0 = server fallback).
+                // - On Move: bit 7 set => bits 0..2 carry exact live `e.buttons` bitmask.
+                let raw_button = if kind == PointerKind::Move {
+                    button
+                } else {
+                    button & 0x0f
+                };
+                let client_click_count = if kind == PointerKind::Move {
+                    0u32
+                } else {
+                    ((button >> 4) & 0x03) as u32
+                };
+
                 // Middle-click or Cmd/Ctrl+left-click on an <a href>: open in a new background tab!
                 let is_bg_tab_click = kind == PointerKind::Down
-                    && (button == 1 || (button == 0 && (modifiers & (2 | 8)) != 0));
+                    && (raw_button == 1 || (raw_button == 0 && (modifiers & (2 | 8)) != 0));
                 if is_bg_tab_click && let Some(open_tx) = self.open_tab_tx.clone() {
                     let cdp_tx = self.cdp_tx.clone();
                     let next_id = Arc::clone(&self.next_cdp_id);
@@ -705,7 +733,7 @@ impl ChromiumSession {
                             return;
                         }
                         // Not a link — forward the original click normally.
-                        let btn = if button == 1 { "middle" } else { "left" };
+                        let btn = if raw_button == 1 { "middle" } else { "left" };
                         let id = next_id.fetch_add(1, Ordering::Relaxed);
                         let _ = cdp_tx.send(json!({
                             "id": id,
@@ -715,7 +743,7 @@ impl ChromiumSession {
                                 "x": x,
                                 "y": y,
                                 "button": btn,
-                                "buttons": if button == 1 { 4 } else { 1 },
+                                "buttons": if raw_button == 1 { 4 } else { 1 },
                                 "clickCount": 1,
                                 "modifiers": mods_cdp,
                             }
@@ -724,7 +752,7 @@ impl ChromiumSession {
                     return;
                 }
 
-                let btn_mask = match button {
+                let btn_mask = match raw_button {
                     0 => 1u32,
                     1 => 4u32,
                     2 => 2u32,
@@ -736,17 +764,23 @@ impl ChromiumSession {
                         PointerKind::Down => {
                             ps.pressed_buttons |= btn_mask;
                             let now = Instant::now();
-                            let dx = (x - ps.last_down_pos.0).abs();
-                            let dy = (y - ps.last_down_pos.1).abs();
-                            if ps
-                                .last_down_at
-                                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(450))
-                                && dx < 5.0
-                                && dy < 5.0
-                            {
-                                ps.click_count = (ps.click_count % 3) + 1;
+                            if client_click_count > 0 {
+                                ps.click_count = client_click_count;
                             } else {
-                                ps.click_count = 1;
+                                let dx = (x - ps.last_down_pos.0).abs();
+                                let dy = (y - ps.last_down_pos.1).abs();
+                                if ps
+                                    .last_down_at
+                                    .is_some_and(|t| {
+                                        now.duration_since(t) < Duration::from_millis(500)
+                                    })
+                                    && dx <= 6.0
+                                    && dy <= 6.0
+                                {
+                                    ps.click_count = (ps.click_count % 3) + 1;
+                                } else {
+                                    ps.click_count = 1;
+                                }
                             }
                             ps.last_down_at = Some(now);
                             ps.last_down_pos = (x, y);
@@ -754,11 +788,20 @@ impl ChromiumSession {
                         }
                         PointerKind::Up => {
                             ps.pressed_buttons &= !btn_mask;
-                            (ps.pressed_buttons, ps.click_count, false)
+                            let cc = if client_click_count > 0 {
+                                client_click_count
+                            } else {
+                                ps.click_count.max(1)
+                            };
+                            (ps.pressed_buttons, cc, false)
                         }
                         PointerKind::Move => {
+                            if (button & 0x80) != 0 {
+                                ps.pressed_buttons = (button & 0x07) as u32;
+                            }
                             let now = Instant::now();
-                            let probe = ps.pressed_buttons == 0
+                            let probe = !self.has_native_cursor
+                                && ps.pressed_buttons == 0
                                 && now.duration_since(ps.last_cursor_probe)
                                     >= Duration::from_millis(65)
                                 && !self.cursor_probe_in_flight.load(Ordering::Relaxed);
@@ -776,8 +819,18 @@ impl ChromiumSession {
                     PointerKind::Up => "mouseReleased",
                 };
                 let btn = match kind {
-                    PointerKind::Move => "none",
-                    _ => match button {
+                    PointerKind::Move => {
+                        if (buttons & 1) != 0 {
+                            "left"
+                        } else if (buttons & 2) != 0 {
+                            "right"
+                        } else if (buttons & 4) != 0 {
+                            "middle"
+                        } else {
+                            "none"
+                        }
+                    }
+                    _ => match raw_button {
                         0 => "left",
                         1 => "middle",
                         2 => "right",
@@ -796,7 +849,11 @@ impl ChromiumSession {
                         "modifiers": cdp_modifiers(modifiers),
                     }),
                 );
-                if kind == PointerKind::Down && button == 0 && (modifiers & (2 | 8)) == 0 {
+                if kind == PointerKind::Down
+                    && raw_button == 0
+                    && click_count == 1
+                    && (modifiers & (2 | 8)) == 0
+                {
                     // Probe for a native dropdown <select> at (x, y) since headless Chromium
                     // doesn't paint OS popup menus into cc::LayerTreeImpl.
                     let cdp_tx = self.cdp_tx.clone();
@@ -1859,9 +1916,14 @@ pub async fn pump_bvs_unix_stream(
             &acked_input_seq,
             &font_subsetter,
             &composer,
+            None,
         );
     }
 }
+
+/// Internal BVS envelope emitted by `BrowsishBrowserHost::OnCursorChanged` with
+/// Chromium's exact Blink `ui::mojom::CursorType` mapped to `CursorKind`.
+const MSG_INTERNAL_NATIVE_CURSOR: u8 = 0x7E;
 
 /// Processes a single complete BVS v1 envelope (10-byte header + payload) from either
 /// a Unix-domain socket (external `headless_shell`) or Mojo `BrowsishBvsSink` (in-process).
@@ -1872,6 +1934,7 @@ fn process_bvs_envelope(
     acked_input_seq: &AtomicU64,
     font_subsetter: &Mutex<FontSubsetter>,
     composer: &Mutex<OopifComposer>,
+    meta_state: Option<&Mutex<PageMetaState>>,
 ) {
     if envelope.len() < 10 {
         return;
@@ -1891,6 +1954,26 @@ fn process_bvs_envelope(
     let mut payload = envelope[10..10 + payload_len].to_vec();
 
     match msg_type {
+        MSG_INTERNAL_NATIVE_CURSOR => {
+            if let Some(&raw) = payload.first()
+                && let Some(cursor) = CursorKind::from_u8(raw)
+                && let Some(ms) = meta_state
+            {
+                let changed = {
+                    let mut st = ms.lock().unwrap();
+                    if st.cursor != cursor {
+                        st.cursor = cursor;
+                        Some(st.to_message())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(meta) = changed {
+                    sink.emit_meta(encode_server_message(&meta));
+                }
+            }
+            return;
+        }
         MSG_DEFINE_FONT => {
             match bvs_proto::decode_server_message(raw_envelope) {
                 Ok(ServerMessage::DefineFont {

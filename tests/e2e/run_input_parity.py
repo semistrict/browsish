@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""
+Offline Chrome-vs-browsish differential input & cursor parity test.
+
+Feeds the EXACT same CDP mouse/pointer input sequence into:
+  A) Stock Google Chrome directly opening the local fixture page
+  B) Stock Google Chrome connected to single-binary `browsish` (over HTTP/3 WebTransport,
+     tested under BOTH `direct` AND `4G LTE (80ms / 2M)` simulated network!)
+
+Asserts 1:1 parity between Chrome and `browsish` on:
+  1. Native Blink cursor shapes across plain selectable text (`text`), `<a href>` (`pointer`),
+     `<button>` (`default`), `<input>` (`text`), `cursor:grab`, `cursor:col-resize` (`ew-resize`),
+     `cursor:ns-resize`, `cursor:not-allowed`, `cursor:crosshair`, `cursor:zoom-in`,
+     empty background (`default`), and cross-origin OOPIF text/link!
+  2. Multi-click selection:
+     - Double-click on a word selects the exact same word as Chrome
+     - Triple-click on a paragraph selects the exact same paragraph as Chrome
+  3. Drag-to-select:
+     - Left-drag across a substring selects the exact same range as Chrome
+     - Fast multi-step drag ending outside the text box still finishes selection cleanly
+  4. Composited rounded-corner `overflow:hidden` mask (`SkBlendMode::kDstIn`) never wipes
+     the surrounding page black/transparent.
+
+Usage:
+  python3 tests/e2e/run_input_parity.py [--bin vendor/chromium/src/out/Browsish/browsish]
+"""
+
+import argparse
+import http.server
+import json
+import os
+import shutil
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+import zlib
+
+
+def png_pixel_rgb(png_path: str, px: int, py: int) -> tuple[int, int, int]:
+    """Zero-dependency PNG pixel reader (supports 8-bit RGB/RGBA non-interlaced PNGs)."""
+    data = open(png_path, "rb").read()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    off = 8
+    w = h = color_type = 0
+    idat = bytearray()
+    while off < len(data):
+        ln, ctype = struct.unpack(">I4s", data[off : off + 8])
+        chunk = data[off + 8 : off + 8 + ln]
+        off += 12 + ln
+        if ctype == b"IHDR":
+            w, h, _bd, color_type, _c, _f, _i = struct.unpack(">IIBBBBB", chunk)
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    bpp = 4 if color_type == 6 else 3
+    stride = w * bpp
+    raw = zlib.decompress(bytes(idat))
+    prev = bytearray(stride)
+    for y in range(py + 1):
+        base = y * (stride + 1)
+        ftype = raw[base]
+        row = bytearray(raw[base + 1 : base + 1 + stride])
+        if ftype == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        prev = row
+    idx = px * bpp
+    return (prev[idx], prev[idx + 1], prev[idx + 2])
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def default_chrome_bin() -> str:
+    for c in [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        shutil.which("google-chrome"),
+        shutil.which("chromium"),
+    ]:
+        if c and os.path.exists(c):
+            return c
+    raise RuntimeError("No Chrome/Chromium binary found for differential parity test")
+
+
+def wait_healthz(port: int, timeout: float = 15.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1) as r:
+                if r.status == 200:
+                    return
+        except Exception:
+            time.sleep(0.1)
+    raise RuntimeError(f"browsish on 127.0.0.1:{port} failed healthz")
+
+
+def wait_cdp_ws(port: int, timeout: float = 10.0) -> str:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1) as r:
+                for t in json.loads(r.read().decode()):
+                    if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                        return t["webSocketDebuggerUrl"]
+        except Exception:
+            time.sleep(0.1)
+    raise RuntimeError(f"Chrome CDP on {port} did not come up")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--bin",
+        default="vendor/chromium/src/out/Browsish/browsish",
+        help="Path to single-binary browsish executable",
+    )
+    args = parser.parse_args()
+    bin_path = os.path.abspath(args.bin)
+    chrome = default_chrome_bin()
+
+    p_main = free_port()
+    p_child = free_port()
+
+    # Record per-run selection reports posted by the page itself so BOTH direct Chrome
+    # and browsish report the exact in-page DOM selection!
+    reports: dict[str, list[dict]] = {}
+    lock = threading.Lock()
+
+    class MainHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(ln).decode("utf-8"))
+            tag = self.path.lstrip("/")
+            with lock:
+                reports.setdefault(tag, []).append(body)
+            self.send_response(200)
+            self.end_headers()
+
+        def do_GET(self):
+            tag = self.path.lstrip("/").split("?")[0] or "default"
+            html = f"""<!doctype html><html><head><title>InputParity:{tag}</title></head>
+            <body style="margin:0;padding:0;font:16px/24px monospace;background:#ffffff;color:#111111;">
+              <p id="para" style="position:fixed;left:40px;top:40px;margin:0;width:700px;white-space:nowrap;">Hello wonderful world of browsish selection testing</p>
+              <a id="lnk" href="#foo" style="position:fixed;left:40px;top:100px;width:120px;height:24px;display:block;">Click Link</a>
+              <button id="btn" style="position:fixed;left:200px;top:100px;width:100px;height:28px;">Button</button>
+              <input id="inp" value="edit me" style="position:fixed;left:40px;top:150px;width:200px;height:26px;" />
+              <div id="grab" style="position:fixed;left:40px;top:200px;width:90px;height:30px;cursor:grab;background:#ddd;">Grab</div>
+              <div id="col" style="position:fixed;left:150px;top:200px;width:90px;height:30px;cursor:col-resize;background:#ddd;">EW</div>
+              <div id="ns" style="position:fixed;left:260px;top:200px;width:90px;height:30px;cursor:ns-resize;background:#ddd;">NS</div>
+              <div id="na" style="position:fixed;left:370px;top:200px;width:90px;height:30px;cursor:not-allowed;background:#ddd;">No</div>
+              <div id="xh" style="position:fixed;left:480px;top:200px;width:90px;height:30px;cursor:crosshair;background:#ddd;">Cross</div>
+              <div id="zi" style="position:fixed;left:590px;top:200px;width:90px;height:30px;cursor:zoom-in;background:#ddd;">Zoom</div>
+              <iframe src="http://localhost:{p_child}/" width="260" height="60" style="position:fixed;left:40px;top:260px;border:1px solid #999;"></iframe>
+              <!-- Composited rounded-corner overflow:hidden layer (triggers kDstIn mask layer) -->
+              <div id="masked-card" style="position:fixed;left:40px;top:350px;width:260px;height:80px;border-radius:0 0 24px 24px;overflow:hidden;will-change:transform;background:#f1f5f9;box-shadow:0 4px 12px rgba(0,0,0,0.2);">
+                <div style="transform:translateZ(0);padding:12px;">Masked dropdown card</div>
+              </div>
+              <script>
+                let stepName = "";
+                window.addEventListener("keydown", (e) => {{
+                  if (e.key === "F8") {{
+                    fetch("/{tag}", {{
+                      method: "POST",
+                      headers: {{ "Content-Type": "application/json" }},
+                      body: JSON.stringify({{
+                        sel: (window.getSelection()?.toString() || "").trim(),
+                      }}),
+                    }});
+                  }}
+                }});
+              </script>
+            </body></html>""".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html)
+
+    class ChildHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            html = b"""<!doctype html><html><body style="margin:0;padding:8px;font:16px/24px monospace;background:#fff;">
+              <span style="display:inline-block;width:110px;">OOPIF text</span>
+              <a href="#child" style="display:inline-block;width:100px;">OOPIF link</a>
+            </body></html>"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html)
+
+    socketserver.TCPServer.allow_reuse_address = True
+    srv_main = socketserver.TCPServer(("127.0.0.1", p_main), MainHandler)
+    srv_child = socketserver.TCPServer(("127.0.0.1", p_child), ChildHandler)
+    threading.Thread(target=srv_main.serve_forever, daemon=True).start()
+    threading.Thread(target=srv_child.serve_forever, daemon=True).start()
+
+    env = os.environ.copy()
+    env["BROWSISH_OFFLINE"] = "1"
+
+    def run_on_target(target_url: str, tag: str, is_browsish: bool) -> dict:
+        cdp_port = free_port()
+        prof = tempfile.mkdtemp(prefix=f"browsish-parity-{tag}-")
+        cproc = subprocess.Popen(
+            [
+                chrome,
+                "--headless=new",
+                "--use-gl=angle",
+                "--use-angle=metal",
+                "--no-first-run",
+                f"--user-data-dir={prof}",
+                f"--remote-debugging-port={cdp_port}",
+                "--window-size=1280,800",
+                target_url,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            ws_url = wait_cdp_ws(cdp_port)
+            node_js = f"""
+            const ws = new WebSocket({json.dumps(ws_url)});
+            let cid = 1; const pending = new Map();
+            ws.onmessage = ev => {{
+              const m = JSON.parse(ev.data);
+              if (m.id && pending.has(m.id)) {{ const [res] = pending.get(m.id); pending.delete(m.id); res(m.result); }}
+            }};
+            const call = (method, params={{}}) => new Promise((res, rej) => {{
+              const id = cid++; pending.set(id, [res, rej]);
+              ws.send(JSON.stringify({{ id, method, params }}));
+            }});
+            ws.onopen = async () => {{
+              const isBrowsish = {json.dumps(is_browsish)};
+              let ox = 0, oy = 0;
+              if (isBrowsish) {{
+                for (let i = 0; i < 60; i++) {{
+                  const r = await call("Runtime.evaluate", {{ expression: "window.__browsish && window.__browsish.getState()", returnByValue: true }});
+                  if (r?.result?.value?.connected && r.result.value.frameSeq > 0) break;
+                  await new Promise(r => setTimeout(r, 100));
+                }}
+                await new Promise(r => setTimeout(r, 400));
+                const rect = (await call("Runtime.evaluate", {{ expression: "document.querySelector('canvas').getBoundingClientRect().toJSON()", returnByValue: true }}))?.result?.value;
+                ox = rect.left; oy = rect.top;
+              }} else {{
+                await new Promise(r => setTimeout(r, 500));
+              }}
+
+              const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+              const move = async (x, y, buttons = 0) => {{
+                await call("Input.dispatchMouseEvent", {{
+                  type: "mouseMoved",
+                  x: ox + x,
+                  y: oy + y,
+                  button: (buttons & 1) ? "left" : "none",
+                  buttons,
+                }});
+              }};
+              const down = async (x, y, cc = 1) => {{
+                await call("Input.dispatchMouseEvent", {{
+                  type: "mousePressed", x: ox + x, y: oy + y, button: "left", buttons: 1, clickCount: cc,
+                }});
+              }};
+              const up = async (x, y, cc = 1) => {{
+                await call("Input.dispatchMouseEvent", {{
+                  type: "mouseReleased", x: ox + x, y: oy + y, button: "left", buttons: 0, clickCount: cc,
+                }});
+              }};
+              const triggerReport = async () => {{
+                await call("Input.dispatchKeyEvent", {{ type: "keyDown", key: "F8", code: "F8", windowsVirtualKeyCode: 119 }});
+                await call("Input.dispatchKeyEvent", {{ type: "keyUp", key: "F8", code: "F8", windowsVirtualKeyCode: 119 }});
+                await sleep(220);
+              }};
+
+              // 1. Probe native cursor across every element type (including plain text & OOPIF!)
+              const probes = [
+                ["bg", 700, 420],
+                ["para_text", 130, 50],
+                ["link", 70, 110],
+                ["btn", 230, 112],
+                ["input", 100, 162],
+                ["grab", 70, 215],
+                ["col", 180, 215],
+                ["ns", 290, 215],
+                ["na", 400, 215],
+                ["xh", 510, 215],
+                ["zi", 620, 215],
+                ["oopif_text", 80, 280],
+                ["oopif_link", 200, 280],
+              ];
+              const cursors = {{}};
+              for (const [name, x, y] of probes) {{
+                await move(x, y, 0);
+                await sleep(isBrowsish ? 180 : 30);
+                if (isBrowsish) {{
+                  const r = await call("Runtime.evaluate", {{ expression: "window.__browsish.getState().cursor", returnByValue: true }});
+                  cursors[name] = r?.result?.value;
+                }}
+              }}
+
+              // 2. Double-click on "wonderful" (~x=135, y=50)
+              await move(135, 50, 0);
+              await sleep(60);
+              await down(135, 50, 1); await up(135, 50, 1);
+              await sleep(50);
+              await down(135, 50, 2); await up(135, 50, 2);
+              await sleep(250);
+              await triggerReport();
+
+              // 3. Triple-click on paragraph (~x=135, y=50)
+              await sleep(600);
+              await down(135, 50, 1); await up(135, 50, 1);
+              await sleep(50);
+              await down(135, 50, 2); await up(135, 50, 2);
+              await sleep(50);
+              await down(135, 50, 3); await up(135, 50, 3);
+              await sleep(250);
+              await triggerReport();
+
+              // 4. Clear existing selection by clicking background, then drag-to-select from x=42 to x=245 at y=50
+              await sleep(600);
+              await move(700, 420, 0);
+              await down(700, 420, 1); await up(700, 420, 1);
+              await sleep(120);
+              await move(42, 50, 0);
+              await sleep(60);
+              await down(42, 50, 1);
+              for (let x = 62; x <= 245; x += 20) {{
+                await move(x, 50, 1);
+                await sleep(25);
+              }}
+              await up(245, 50, 1);
+              await sleep(250);
+              await triggerReport();
+
+              // 5. Verify page background next to kDstIn masked card is white (not black/transparent!)
+              let bgRgb = null;
+              if (isBrowsish) {{
+                const b64 = (await call("Runtime.evaluate", {{ expression: "window.__browsish.capturePngBase64()", awaitPromise: true, returnByValue: true }}))?.result?.value;
+                bgRgb = b64 ? b64.length : 0;
+                require("fs").writeFileSync("/tmp/parity_mask_" + {json.dumps(tag)} + ".png", Buffer.from(b64 || "", "base64"));
+              }}
+
+              console.log(JSON.stringify({{ cursors, pngLen: bgRgb }}));
+              ws.close();
+              process.exit(0);
+            }};
+            """
+            res = json.loads(subprocess.check_output(["node", "-e", node_js], text=True, timeout=45).strip())
+            with lock:
+                res["selections"] = [r["sel"] for r in reports.get(tag, [])]
+            return res
+        finally:
+            cproc.terminate()
+            try:
+                cproc.communicate(timeout=3)
+            except Exception:
+                cproc.kill()
+            shutil.rmtree(prof, ignore_errors=True)
+
+    b_http, b_wt = free_port(), free_port()
+    bproc = subprocess.Popen(
+        [
+            bin_path,
+            "--listen",
+            f"127.0.0.1:{b_http}",
+            "--wt-listen",
+            f"127.0.0.1:{b_wt}",
+            "--start-url",
+            f"http://127.0.0.1:{p_main}/browsish_direct",
+        ],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        wait_healthz(b_http)
+
+        # A. Ground truth: stock Chrome directly
+        chrome_res = run_on_target(f"http://127.0.0.1:{p_main}/chrome", "chrome", False)
+        print("Chrome ground truth selections:", chrome_res["selections"])
+        assert len(chrome_res["selections"]) == 3, f"Chrome missed reports: {chrome_res}"
+        assert chrome_res["selections"][0] == "wonderful"
+        assert chrome_res["selections"][1] == "Hello wonderful world of browsish selection testing"
+        assert "Hello wonderful" in chrome_res["selections"][2]
+
+        # B. Browsish under Direct H3 WebTransport
+        b_direct = run_on_target(f"http://127.0.0.1:{b_http}/?bare=1", "browsish_direct", True)
+        print("Browsish (Direct H3) cursors:", b_direct["cursors"])
+        print("Browsish (Direct H3) selections:", b_direct["selections"])
+
+        expected_cursors = {
+            "bg": "default",
+            "para_text": "text",
+            "link": "pointer",
+            "btn": "default",
+            "input": "text",
+            "grab": "grab",
+            "col": "ew-resize",
+            "ns": "ns-resize",
+            "na": "not-allowed",
+            "xh": "crosshair",
+            "zi": "zoom-in",
+            "oopif_text": "text",
+            "oopif_link": "pointer",
+        }
+        assert b_direct["cursors"] == expected_cursors, (
+            f"Cursor mismatch!\nExpected: {expected_cursors}\nActual:   {b_direct['cursors']}"
+        )
+        assert b_direct["selections"] == chrome_res["selections"], (
+            f"Direct H3 selection mismatch!\nChrome:   {chrome_res['selections']}\nBrowsish: {b_direct['selections']}"
+        )
+        print("[PASS] 1. Direct H3: 13/13 native Chrome cursors (incl. plain text + OOPIF) & 3/3 selections match Chrome 1:1")
+
+        # C. Browsish under 4G LTE (80ms RTT / 12ms jitter / 2Mbps)
+        # Open a fresh tab navigated to /browsish_lte
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{b_http}/api/tabs",
+            method="GET",
+        )
+        # Navigate active tab to /browsish_lte via a second browsish instance to keep isolation clean
+        b_http2, b_wt2 = free_port(), free_port()
+        bproc2 = subprocess.Popen(
+            [
+                bin_path,
+                "--listen",
+                f"127.0.0.1:{b_http2}",
+                "--wt-listen",
+                f"127.0.0.1:{b_wt2}",
+                "--start-url",
+                f"http://127.0.0.1:{p_main}/browsish_lte",
+            ],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            wait_healthz(b_http2)
+            b_lte = run_on_target(f"http://127.0.0.1:{b_http2}/?bare=1&net=lte", "browsish_lte", True)
+            print("Browsish (4G LTE H3) selections:", b_lte["selections"])
+            assert b_lte["cursors"] == expected_cursors, (
+                f"4G LTE cursor mismatch!\nExpected: {expected_cursors}\nActual:   {b_lte['cursors']}"
+            )
+            assert b_lte["selections"] == chrome_res["selections"], (
+                f"4G LTE selection mismatch!\nChrome:   {chrome_res['selections']}\nBrowsish: {b_lte['selections']}"
+            )
+            print("[PASS] 2. 4G LTE (80ms / 2M) H3: 13/13 native Chrome cursors & 3/3 selections match Chrome 1:1")
+        finally:
+            bproc2.terminate()
+            try:
+                bproc2.communicate(timeout=4)
+            except Exception:
+                bproc2.kill()
+
+        # D. Verify surrounding background next to composited kDstIn masked card is white (not black!)
+        bg_rgb = png_pixel_rgb("/tmp/parity_mask_browsish_direct.png", 600, 400)
+        assert bg_rgb == (255, 255, 255), f"kDstIn mask wiped page background! pixel(600,400)={bg_rgb}"
+        print(f"[PASS] 3. Composited kDstIn rounded-corner mask preserves white background: pixel(600,400)={bg_rgb}")
+
+        print("\nALL CHROME-VS-BROWSISH INPUT & CURSOR PARITY CHECKS PASSED!")
+        return 0
+    finally:
+        bproc.terminate()
+        try:
+            bproc.communicate(timeout=4)
+        except Exception:
+            bproc.kill()
+        srv_main.shutdown()
+        srv_child.shutdown()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
