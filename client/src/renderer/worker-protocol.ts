@@ -39,6 +39,14 @@ export type MainToWorkerMsg =
   | { type: "selectOption"; index: number }
   | { type: "contextMenuRequest"; x: number; y: number }
   | { type: "resetBench" }
+  | {
+      type: "setViewZoom";
+      scale: number;
+      originX: number;
+      originY: number;
+      panX?: number;
+      panY?: number;
+    }
   | { type: "capturePng"; reqId: number };
 
 export type WorkerToMainMsg =

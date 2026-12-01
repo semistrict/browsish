@@ -28,6 +28,7 @@ import {
   type TabInfo,
 } from "./bvs/types";
 import { BrowsishRenderer, type RenderStats } from "./renderer/engine";
+import { TouchController, ViewZoomController, type ViewZoomState } from "./renderer/touch";
 import type { MainToWorkerMsg, WorkerToMainMsg } from "./renderer/worker-protocol";
 import { NET_PROFILES, type NetSimStats } from "./transport/netsim";
 import { BvsAutoTransport, type TransportKind, type WtInfo } from "./transport/wt";
@@ -83,6 +84,13 @@ interface ClientBackend {
   findInPage(query: string, forward: boolean, next: boolean): void;
   selectOption(index: number): void;
   requestContextMenu(x: number, y: number): void;
+  setViewZoom(
+    scale: number,
+    originX: number,
+    originY: number,
+    panX?: number,
+    panY?: number,
+  ): void;
   resetBench(): void;
   capturePng(): Promise<Uint8Array | null>;
   latestStats(): {
@@ -95,6 +103,7 @@ interface ClientBackend {
 
 async function boot() {
   const canvas = document.getElementById("surface") as HTMLCanvasElement;
+  const mobileKbd = document.getElementById("mobile-kbd") as HTMLInputElement | null;
   const a11yRoot = document.getElementById("a11y-root") as HTMLElement;
   const wrap = document.getElementById("viewport-wrap") as HTMLElement;
   const tabBar = document.getElementById("tab-bar") as HTMLElement;
@@ -158,6 +167,9 @@ async function boot() {
 
   const HUD_STORAGE_KEY = "browsish.hud";
   const hudParam = params.get("hud");
+  const isCompactViewport = () =>
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(max-width: 768px), (pointer: coarse)").matches;
   let hudVisible = !bareMode;
   if (!bareMode) {
     if (hudParam === "0" || hudParam === "false") {
@@ -165,11 +177,18 @@ async function boot() {
     } else if (hudParam === "1" || hudParam === "true") {
       hudVisible = true;
     } else {
+      let saved: string | null = null;
       try {
-        const saved = localStorage.getItem(HUD_STORAGE_KEY);
-        if (saved === "0") hudVisible = false;
+        saved = localStorage.getItem(HUD_STORAGE_KEY);
       } catch {
         // ignore storage restrictions
+      }
+      if (saved === "0") {
+        hudVisible = false;
+      } else if (saved === "1") {
+        hudVisible = true;
+      } else if (isCompactViewport()) {
+        hudVisible = false;
       }
     }
   }
@@ -264,10 +283,12 @@ async function boot() {
     }
   };
 
-  const applyLocalCursor = (x: number, y: number): boolean => {
+  const hitTestLocalCursor = (
+    x: number,
+    y: number,
+  ): { cursor: number; passThrough: boolean } | null => {
     if (!cursorRegions || cursorRegions.regions.length === 0) {
-      lastHitPassThrough = false;
-      return false;
+      return null;
     }
     const dx = localScrollX - cursorRegions.scrollX;
     const dy = localScrollY - cursorRegions.scrollY;
@@ -279,17 +300,22 @@ async function boot() {
       const py = fixed ? y : y + dy;
       if (px >= r.rect[0] && px <= r.rect[2] && py >= r.rect[1] && py <= r.rect[3]) {
         if ((r.flags & CURSOR_REGION_PASS_THROUGH) !== 0) {
-          lastHitPassThrough = true;
-          setCanvasCursor(CURSOR_CSS[lastServerCursor] ?? "default");
-          return true;
+          return { cursor: lastServerCursor, passThrough: true };
         }
-        lastHitPassThrough = false;
-        setCanvasCursor(CURSOR_CSS[r.cursor] ?? "default");
-        return true;
+        return { cursor: r.cursor, passThrough: false };
       }
     }
-    lastHitPassThrough = false;
-    setCanvasCursor("default");
+    return { cursor: 0, passThrough: false };
+  };
+
+  const applyLocalCursor = (x: number, y: number): boolean => {
+    const hit = hitTestLocalCursor(x, y);
+    if (!hit) {
+      lastHitPassThrough = false;
+      return false;
+    }
+    lastHitPassThrough = hit.passThrough;
+    setCanvasCursor(CURSOR_CSS[hit.cursor] ?? "default");
     return true;
   };
 
@@ -480,9 +506,11 @@ async function boot() {
       selectPopup.appendChild(row);
     }
     const vp = currentViewport();
-    const minW = Math.max(160, Math.round(rect[2] - rect[0]));
-    const left = Math.max(4, Math.min(rect[0], vp.w - Math.min(minW, 360) - 4));
-    const top = Math.max(4, Math.min(rect[3] + 2, vp.h - 220));
+    const tl = pageToView(rect[0], rect[1]);
+    const br = pageToView(rect[2], rect[3]);
+    const minW = Math.max(160, Math.round(br.x - tl.x));
+    const left = Math.max(4, Math.min(tl.x, vp.w - Math.min(minW, 360) - 4));
+    const top = Math.max(4, Math.min(br.y + 2, vp.h - 220));
     selectPopup.style.left = `${left}px`;
     selectPopup.style.top = `${top}px`;
     selectPopup.style.minWidth = `${minW}px`;
@@ -590,6 +618,7 @@ async function boot() {
             localScrollX = 0;
             localScrollY = 0;
             resetClickTracking();
+            resetViewZoomState();
             setLoadingUi(true, true);
             backend.tabCreate(href);
           },
@@ -729,11 +758,12 @@ async function boot() {
     contextMenu.style.visibility = "hidden";
     contextMenu.classList.add("open");
     const vp = currentViewport();
+    const anchor = pageToView(data.x, data.y);
     const menuW = contextMenu.offsetWidth || 210;
     const menuH = contextMenu.offsetHeight || 160;
     const margin = 6;
-    const left = Math.max(margin, Math.min(data.x, vp.w - menuW - margin));
-    const top = Math.max(margin, Math.min(data.y, vp.h - menuH - margin));
+    const left = Math.max(margin, Math.min(anchor.x, vp.w - menuW - margin));
+    const top = Math.max(margin, Math.min(anchor.y, vp.h - menuH - margin));
     contextMenu.style.left = `${Math.round(left)}px`;
     contextMenu.style.top = `${Math.round(top)}px`;
     contextMenu.style.visibility = "";
@@ -807,6 +837,22 @@ async function boot() {
   };
 
   let backend: ClientBackend;
+  const initialVp = currentViewport();
+  const viewZoom = new ViewZoomController(initialVp.w, initialVp.h);
+  const viewToPage = (x: number, y: number) => viewZoom.viewToPage(x, y);
+  const pageToView = (x: number, y: number) => viewZoom.pageToView(x, y);
+  const syncViewZoom = (state: ViewZoomState, originX = 0, originY = 0) => {
+    backend?.setViewZoom(state.scale, originX, originY, state.panX, state.panY);
+  };
+  let cancelTouchMomentum = () => {};
+  const resetViewZoomState = () => {
+    cancelTouchMomentum();
+    const vp = currentViewport();
+    viewZoom.setViewport(vp.w, vp.h);
+    const next = viewZoom.reset();
+    syncViewZoom(next, vp.w * 0.5, vp.h * 0.5);
+    return next;
+  };
   const audioPlayer = new BvsAudioPlayer();
   const a11yOverlay = new A11yOverlay(a11yRoot, (backendDomNodeId, action, value) => {
     backend.a11yAction(backendDomNodeId, action, value);
@@ -839,6 +885,7 @@ async function boot() {
     localScrollX = 0;
     localScrollY = 0;
     resetClickTracking();
+    resetViewZoomState();
     for (const [id, entry] of tabElements.entries()) {
       entry.item.classList.toggle("active", id === tabId);
       entry.item.setAttribute("aria-selected", id === tabId ? "true" : "false");
@@ -902,6 +949,8 @@ async function boot() {
     if (displayActiveId !== prevActiveId) {
       resetClickTracking();
       closeContextMenu();
+      viewZoom.reset();
+      cancelTouchMomentum();
     }
 
     const aliveIds = new Set<number>();
@@ -1015,8 +1064,6 @@ async function boot() {
     }
   };
 
-  const initialVp = currentViewport();
-
   if (useWorker) {
     const offscreen = canvas.transferControlToOffscreen();
     const worker = new Worker(new URL("./renderer/worker.ts", import.meta.url), {
@@ -1120,6 +1167,8 @@ async function boot() {
         sendToWorker({ type: "findInPage", query, forward, next }),
       selectOption: (index) => sendToWorker({ type: "selectOption", index }),
       requestContextMenu: (x, y) => sendToWorker({ type: "contextMenuRequest", x, y }),
+      setViewZoom: (scale, originX, originY, panX, panY) =>
+        sendToWorker({ type: "setViewZoom", scale, originX, originY, panX, panY }),
       resetBench: () => sendToWorker({ type: "resetBench" }),
       capturePng: () =>
         new Promise((resolve) => {
@@ -1148,7 +1197,10 @@ async function boot() {
         if (msg.kind === "PageMeta") onPageMeta(msg);
         else if (msg.kind === "ClipboardCopy") onClipboardCopy(msg.text);
         else if (msg.kind === "TabList") {
-          if (msg.activeTabId !== activeTabId) renderer.scroll.reset();
+          if (msg.activeTabId !== activeTabId) {
+            renderer.scroll.reset();
+            renderer.resetViewZoom();
+          }
           renderTabBar(msg.activeTabId, msg.tabs);
         } else if (msg.kind === "AccessibilityTree" && !bareMode) {
           a11yOverlay.update(msg.treeSeq, msg.focusedNodeId, msg.nodes);
@@ -1213,14 +1265,17 @@ async function boot() {
       clipboardPaste: (text) => ws.send(encodeClipboardPaste(text)),
       tabCreate: (url = "") => {
         renderer.scroll.reset();
+        renderer.resetViewZoom();
         ws.send(encodeTabCreate(url));
       },
       tabSelect: (tabId) => {
         renderer.scroll.reset();
+        renderer.resetViewZoom();
         ws.send(encodeTabSelect(tabId));
       },
       tabClose: (tabId) => {
         renderer.scroll.reset();
+        renderer.resetViewZoom();
         ws.send(encodeTabClose(tabId));
       },
       a11yAction: (backendDomNodeId, action, value = "") =>
@@ -1229,6 +1284,13 @@ async function boot() {
         ws.send(encodeFindInPage(query, forward, next)),
       selectOption: (index) => ws.send(encodeSelectOption(index)),
       requestContextMenu: (x, y) => ws.send(encodeContextMenuRequest(x, y)),
+      setViewZoom: (scale, originX, originY, panX, panY) => {
+        if (typeof panX === "number" && typeof panY === "number") {
+          renderer.setViewZoomState(scale, panX, panY);
+        } else {
+          renderer.setViewZoom(scale, originX, originY);
+        }
+      },
       resetBench: () => renderer.resetPeaks(),
       capturePng: async () => renderer.capturePng(),
       latestStats: () => {
@@ -1242,6 +1304,39 @@ async function boot() {
       },
     };
   }
+
+  const setZoom = (scale: number, originX?: number, originY?: number): ViewZoomState => {
+    const vp = currentViewport();
+    viewZoom.setViewport(vp.w, vp.h);
+    const ox = originX ?? vp.w * 0.5;
+    const oy = originY ?? vp.h * 0.5;
+    const next = viewZoom.setZoom(scale, ox, oy);
+    syncViewZoom(next, ox, oy);
+    return next;
+  };
+  const applyZoomFactor = (
+    factor: number,
+    originX: number,
+    originY: number,
+    panDx = 0,
+    panDy = 0,
+  ): ViewZoomState => {
+    closeContextMenu();
+    const vp = currentViewport();
+    viewZoom.setViewport(vp.w, vp.h);
+    const next = viewZoom.zoomByFactor(factor, originX, originY, panDx, panDy);
+    syncViewZoom(next, originX, originY);
+    return next;
+  };
+  const stepZoom = (direction: 1 | -1): ViewZoomState => {
+    const vp = currentViewport();
+    viewZoom.setViewport(vp.w, vp.h);
+    const ox = vp.w * 0.5;
+    const oy = vp.h * 0.5;
+    const next = viewZoom.zoomStep(direction, ox, oy);
+    syncViewZoom(next, ox, oy);
+    return next;
+  };
 
   (window as unknown as Record<string, unknown>).__browsish = {
     navigate: (url: string) => {
@@ -1266,6 +1361,9 @@ async function boot() {
       closeSelectPopup(false);
     },
     requestContextMenu: (x: number, y: number) => backend.requestContextMenu(x, y),
+    setZoom: (scale: number, originX?: number, originY?: number) => setZoom(scale, originX, originY),
+    resetZoom: () => resetViewZoomState(),
+    viewToPage: (x: number, y: number) => viewToPage(x, y),
     uploadFiles: (
       backendDomNodeId: number,
       files: Array<{ name: string; dataBase64: string }>,
@@ -1278,12 +1376,16 @@ async function boot() {
       const latest = backend.latestStats();
       const s = latest?.render;
       const a11y = a11yOverlay.getStats();
+      const z = viewZoom.getState();
       return {
         connected: isConnected,
         transport: activeTransport,
         url: currentUrl,
         cursor: canvas.style.cursor || "default",
         cursorRegionsCount: cursorRegions?.regions.length ?? 0,
+        zoomScale: z.scale,
+        zoomPanX: z.panX,
+        zoomPanY: z.panY,
         isLoading: isPageLoading,
         activeTabId,
         tabs: currentTabs,
@@ -1344,7 +1446,11 @@ async function boot() {
   const ro = new ResizeObserver(() => {
     closeContextMenu();
     const vp = currentViewport();
+    const nextZoom = viewZoom.setViewport(vp.w, vp.h);
     backend.resize(vp.w, vp.h, vp.dpr);
+    if (nextZoom.scale !== 1 || nextZoom.panX !== 0 || nextZoom.panY !== 0) {
+      syncViewZoom(nextZoom, vp.w * 0.5, vp.h * 0.5);
+    }
   });
   ro.observe(wrap);
 
@@ -1357,6 +1463,7 @@ async function boot() {
     localScrollX = 0;
     localScrollY = 0;
     resetClickTracking();
+    resetViewZoomState();
     setLoadingUi(true, true);
     backend.tabCreate("");
     urlInput.focus();
@@ -1430,10 +1537,173 @@ async function boot() {
     dispatchMove(m);
   };
 
+  // Mobile soft-keyboard proxy (focused synchronously on touch taps inside text cursor regions)
+  const focusMobileKeyboard = () => {
+    if (!mobileKbd || bareMode) return;
+    mobileKbd.value = "";
+    mobileKbd.focus({ preventScroll: true });
+  };
+  const blurMobileKeyboard = () => {
+    if (!mobileKbd) return;
+    if (document.activeElement === mobileKbd) {
+      mobileKbd.blur();
+    }
+  };
+  const sendTapKey = (code: string, key: string, text = "") => {
+    backend.key(0, 0, code, key, text);
+    backend.key(1, 0, code, key, "");
+  };
+  const commitMobileText = (text: string) => {
+    if (!text) return;
+    if (text.length === 1) {
+      sendTapKey("", text, text);
+    } else {
+      backend.clipboardPaste(text);
+    }
+  };
+  if (mobileKbd) {
+    let isMobileComposing = false;
+    mobileKbd.addEventListener("compositionstart", () => {
+      isMobileComposing = true;
+    });
+    mobileKbd.addEventListener("compositionend", (e) => {
+      isMobileComposing = false;
+      const committed = e.data || mobileKbd.value;
+      mobileKbd.value = "";
+      if (committed) commitMobileText(committed);
+    });
+    mobileKbd.addEventListener("beforeinput", (e) => {
+      if (isMobileComposing || e.inputType === "insertCompositionText") return;
+      if (e.inputType === "deleteContentBackward") {
+        e.preventDefault();
+        sendTapKey("Backspace", "Backspace");
+        return;
+      }
+      if (e.inputType === "deleteContentForward") {
+        e.preventDefault();
+        sendTapKey("Delete", "Delete");
+        return;
+      }
+      if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") {
+        e.preventDefault();
+        sendTapKey("Enter", "Enter");
+        return;
+      }
+      if (e.inputType === "insertFromPaste" && e.data) {
+        e.preventDefault();
+        backend.clipboardPaste(e.data);
+        return;
+      }
+      if (e.inputType === "insertText" && e.data) {
+        e.preventDefault();
+        commitMobileText(e.data);
+      }
+    });
+    mobileKbd.addEventListener("input", () => {
+      if (isMobileComposing) return;
+      const val = mobileKbd.value;
+      if (!val) return;
+      mobileKbd.value = "";
+      commitMobileText(val);
+    });
+    const MOBILE_SPECIAL_KEYS = new Set([
+      "Backspace",
+      "Delete",
+      "Enter",
+      "Tab",
+      "Escape",
+      "ArrowLeft",
+      "ArrowRight",
+      "ArrowUp",
+      "ArrowDown",
+      "Home",
+      "End",
+    ]);
+    mobileKbd.addEventListener("keydown", (e) => {
+      if (isMobileComposing || e.isComposing) return;
+      if (MOBILE_SPECIAL_KEYS.has(e.key)) {
+        e.preventDefault();
+        sendTapKey(e.code || e.key, e.key);
+        if (e.key === "Escape") {
+          blurMobileKeyboard();
+          canvas.focus({ preventScroll: true });
+        }
+      }
+    });
+  }
+
+  // Unified scroll dispatch: when zoomed in (>1x), pan the crisp vector view first,
+  // then overflow any remaining scroll delta into remote 120fps page scrolling.
+  const handleScrollDelta = (rawX: number, rawY: number, deltaX: number, deltaY: number) => {
+    const vp = currentViewport();
+    viewZoom.setViewport(vp.w, vp.h);
+    const { remDeltaX, remDeltaY, panned } = viewZoom.consumeScrollPan(deltaX, deltaY);
+    if (panned) {
+      syncViewZoom(viewZoom.getState(), rawX, rawY);
+    }
+    const pagePt = viewToPage(rawX, rawY);
+    lastPointerX = pagePt.x;
+    lastPointerY = pagePt.y;
+    if (Math.abs(remDeltaX) > 0.01 || Math.abs(remDeltaY) > 0.01) {
+      backend.wheel(pagePt.x, pagePt.y, remDeltaX, remDeltaY);
+    }
+  };
+
+  // Touch gesture recognizer: 1:1 finger scroll + inertial momentum fling,
+  // two-finger pinch-zoom + pan, tap + soft-keyboard proxy, and 520ms long-press contextmenu.
+  const touchController = new TouchController(canvas, {
+    onTouchStart: () => {
+      flushPendingMove();
+      closeSelectPopup(true);
+      closeContextMenu();
+      audioPlayer.unlock();
+    },
+    onTap: (rawX, rawY, clickCount) => {
+      flushPendingMove();
+      audioPlayer.unlock();
+      const { x, y } = viewToPage(rawX, rawY);
+      lastPointerX = x;
+      lastPointerY = y;
+      const hit = hitTestLocalCursor(x, y);
+      if (hit) {
+        lastHitPassThrough = hit.passThrough;
+        setCanvasCursor(CURSOR_CSS[hit.cursor] ?? "default");
+      }
+      const wireBtn = (0 & 0x0f) | ((Math.max(1, clickCount) & 0x03) << 4);
+      backend.pointer(0, 0x80, x, y, 0);
+      backend.pointer(1, wireBtn, x, y, 0);
+      backend.pointer(2, wireBtn, x, y, 0);
+      const isTextRegion =
+        hit !== null
+          ? hit.cursor === 2 || hit.cursor === 20
+          : lastServerCursor === 2 || lastServerCursor === 20;
+      if (isTextRegion) {
+        focusMobileKeyboard();
+      } else {
+        blurMobileKeyboard();
+        canvas.focus({ preventScroll: true });
+      }
+    },
+    onScroll: (rawX, rawY, deltaX, deltaY) => {
+      handleScrollDelta(rawX, rawY, deltaX, deltaY);
+    },
+    onPinch: (scaleFactor, originX, originY, panDx, panDy) => {
+      applyZoomFactor(scaleFactor, originX, originY, panDx, panDy);
+    },
+    isZoomed: () => viewZoom.isZoomed(),
+    onResetZoom: () => {
+      resetViewZoomState();
+    },
+  });
+  cancelTouchMomentum = () => {
+    touchController.cancelMomentum();
+    touchController.resetTapTracking();
+  };
+
   canvas.addEventListener("pointermove", (e) => {
+    if (e.pointerType === "touch") return;
     const rect = canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+    const { x, y } = viewToPage(e.clientX - rect.left, e.clientY - rect.top);
     const now = performance.now();
     lastPointerX = x;
     lastPointerY = y;
@@ -1462,8 +1732,11 @@ async function boot() {
     }
   });
   canvas.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "touch") return;
     // Prevent outer browser selection/drag heuristics from swallowing pointerup on canvas.
     e.preventDefault();
+    touchController.cancelMomentum();
+    blurMobileKeyboard();
     flushPendingMove();
     closeSelectPopup(true);
     closeContextMenu();
@@ -1475,8 +1748,7 @@ async function boot() {
       // ignore synthetic events without active pointer
     }
     const rect = canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+    const { x, y } = viewToPage(e.clientX - rect.left, e.clientY - rect.top);
     lastPointerX = x;
     lastPointerY = y;
     isPointerDragging = true;
@@ -1500,6 +1772,7 @@ async function boot() {
     backend.pointer(1, wireBtn, x, y, modifiersFromEvent(e));
   });
   canvas.addEventListener("pointerup", (e) => {
+    if (e.pointerType === "touch") return;
     flushPendingMove();
     isPointerDragging = false;
     try {
@@ -1510,8 +1783,7 @@ async function boot() {
       // ignore
     }
     const rect = canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+    const { x, y } = viewToPage(e.clientX - rect.left, e.clientY - rect.top);
     lastPointerX = x;
     lastPointerY = y;
     applyLocalCursor(x, y);
@@ -1519,10 +1791,12 @@ async function boot() {
     backend.pointer(2, wireBtn, x, y, modifiersFromEvent(e));
   });
   canvas.addEventListener("pointercancel", (e) => {
+    if (e.pointerType === "touch") return;
     flushPendingMove();
     isPointerDragging = false;
     const rect = canvas.getBoundingClientRect();
-    backend.pointer(2, 0, e.clientX - rect.left, e.clientY - rect.top, 0);
+    const { x, y } = viewToPage(e.clientX - rect.left, e.clientY - rect.top);
+    backend.pointer(2, 0, x, y, 0);
   });
   canvas.addEventListener("dragstart", (e) => e.preventDefault());
   canvas.addEventListener("contextmenu", (e) => {
@@ -1530,8 +1804,7 @@ async function boot() {
     if (bareMode) return;
     closeSelectPopup(true);
     const rect = canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+    const { x, y } = viewToPage(e.clientX - rect.left, e.clientY - rect.top);
     backend.requestContextMenu(x, y);
   });
   contextMenu.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -1594,18 +1867,58 @@ async function boot() {
     true,
   );
 
-  // Optimistic 120fps local scroll
+  // Optimistic 120fps local scroll + MacBook trackpad pinch-to-zoom (ctrlKey wheel)
   canvas.addEventListener(
     "wheel",
     (e) => {
       e.preventDefault();
       closeContextMenu();
+      touchController.cancelMomentum();
       const rect = canvas.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      lastPointerX = x;
-      lastPointerY = y;
-      backend.wheel(x, y, e.deltaX, e.deltaY);
+      const rawX = e.clientX - rect.left;
+      const rawY = e.clientY - rect.top;
+      if (e.ctrlKey) {
+        const factor = Math.exp(-e.deltaY * 0.01);
+        applyZoomFactor(factor, rawX, rawY);
+        return;
+      }
+      handleScrollDelta(rawX, rawY, e.deltaX, e.deltaY);
+    },
+    { passive: false },
+  );
+
+  // Safari macOS trackpad gesture events fallback (skipped when multi-touch PointerEvents are active)
+  type SafariGestureEvent = Event & { scale?: number; clientX?: number; clientY?: number };
+  let lastSafariGestureScale = 1;
+  canvas.addEventListener(
+    "gesturestart",
+    (ev) => {
+      ev.preventDefault();
+      lastSafariGestureScale = 1;
+    },
+    { passive: false },
+  );
+  canvas.addEventListener(
+    "gesturechange",
+    (ev) => {
+      ev.preventDefault();
+      if (touchController.isActive()) return;
+      const ge = ev as SafariGestureEvent;
+      if (typeof ge.scale !== "number" || ge.scale <= 0) return;
+      const factor = ge.scale / lastSafariGestureScale;
+      lastSafariGestureScale = ge.scale;
+      const rect = canvas.getBoundingClientRect();
+      const rawX = typeof ge.clientX === "number" ? ge.clientX - rect.left : rect.width * 0.5;
+      const rawY = typeof ge.clientY === "number" ? ge.clientY - rect.top : rect.height * 0.5;
+      applyZoomFactor(factor, rawX, rawY);
+    },
+    { passive: false },
+  );
+  canvas.addEventListener(
+    "gestureend",
+    (ev) => {
+      ev.preventDefault();
+      lastSafariGestureScale = 1;
     },
     { passive: false },
   );
@@ -1674,6 +1987,23 @@ async function boot() {
       urlInput.focus();
       urlInput.select();
       return;
+    }
+    if (accel && !e.altKey) {
+      if (e.code === "Equal" || e.code === "NumpadAdd" || e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        stepZoom(1);
+        return;
+      }
+      if (e.code === "Minus" || e.code === "NumpadSubtract" || e.key === "-") {
+        e.preventDefault();
+        stepZoom(-1);
+        return;
+      }
+      if (e.code === "Digit0" || e.code === "Numpad0") {
+        e.preventDefault();
+        resetViewZoomState();
+        return;
+      }
     }
     if (e.altKey && !accel && !e.shiftKey) {
       if (e.code === "KeyT") {
@@ -1775,7 +2105,8 @@ async function boot() {
     const kbps = (s.wireBytesPerSec / 1024).toFixed(1);
     const totalKb = (s.wireBytesTotal / 1024).toFixed(1);
     const rxQKb = (net.rxQueuedBytes / 1024).toFixed(1);
-    hud.innerHTML = [
+    const zoomState = viewZoom.getState();
+    const lines = [
       `<span class="k">renderer</span> <span class="v">${s.mode} (${s.backend})</span>`,
       `<span class="k">mainGap </span> <span class="v">p95 ${percentile(mainRafDeltas, 95).toFixed(1)}ms / max ${mainMaxGapMs.toFixed(1)}ms</span> <span class="k">(jank:${mainJankFrames})</span>`,
       `<span class="k">peaks   </span> <span class="v">dl ${s.peakCompileMs.toFixed(1)}ms / img ${s.peakImageDecodeMs.toFixed(1)}ms / comp ${s.lastCompositeMs.toFixed(1)}ms</span>`,
@@ -1783,7 +2114,13 @@ async function boot() {
       `<span class="k">wire    </span> <span class="v">${kbps} KB/s</span> <span class="k">(${totalKb} KB tot)</span>`,
       `<span class="k">pipe    </span> <span class="v">${net.profile.rttMs}ms / ${net.profile.downlinkKbps ? `${net.profile.downlinkKbps}k` : "∞"}</span> <span class="k">q:${rxQKb}KB</span>`,
       `<span class="k">scroll  </span> <span class="v">local ${localScrollY}px</span> <span class="k">/ srv ${serverScrollY}px</span>`,
-    ].join("<br/>");
+    ];
+    if (Math.abs(zoomState.scale - 1) > 0.005) {
+      lines.push(
+        `<span class="k">zoom    </span> <span class="v">${Math.round(zoomState.scale * 100)}%</span> <span class="k">(${Math.round(zoomState.panX)}, ${Math.round(zoomState.panY)})</span>`,
+      );
+    }
+    hud.innerHTML = lines.join("<br/>");
   }, 150);
 }
 

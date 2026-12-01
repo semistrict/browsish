@@ -92,6 +92,7 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
               if (serverMsg.activeTabId !== lastActiveTabId) {
                 lastActiveTabId = serverMsg.activeTabId;
                 renderer?.scroll.reset();
+                renderer?.resetViewZoom();
               }
               post({
                 type: "tabList",
@@ -240,14 +241,17 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         break;
       case "tabCreate":
         renderer?.scroll.reset();
+        renderer?.resetViewZoom();
         ws?.send(encodeTabCreate(msg.url));
         break;
       case "tabSelect":
         renderer?.scroll.reset();
+        renderer?.resetViewZoom();
         ws?.send(encodeTabSelect(msg.tabId));
         break;
       case "tabClose":
         renderer?.scroll.reset();
+        renderer?.resetViewZoom();
         ws?.send(encodeTabClose(msg.tabId));
         break;
       case "a11yAction":
@@ -265,6 +269,15 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
       case "resetBench":
         renderer?.resetPeaks();
         break;
+      case "setViewZoom": {
+        if (!renderer) break;
+        if (typeof msg.panX === "number" && typeof msg.panY === "number") {
+          renderer.setViewZoomState(msg.scale, msg.panX, msg.panY);
+        } else {
+          renderer.setViewZoom(msg.scale, msg.originX, msg.originY);
+        }
+        break;
+      }
       case "capturePng": {
         const png = renderer?.capturePng() ?? null;
         if (png) {
