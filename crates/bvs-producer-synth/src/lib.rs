@@ -615,8 +615,8 @@ impl SyntheticProducer {
             },
         ];
 
-        // Stable rotating ID for the tiny animated layer
-        let id = 0x3000_0000_0000_0000 | (self.tick & 0xFFFF_FFFF);
+        // Fixed ID for the live pulse layer so the client replaces its SkPicture in-place
+        let id = 0x3000_0000_0000_0001;
         (id, bounds, ops)
     }
 

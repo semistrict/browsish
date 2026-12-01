@@ -10,7 +10,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "canvaskit-wasm": "^0.40.0"
+    "canvaskit-wasm": "^0.40.0",
+    "fzstd": "^0.1.1"
   },
   "devDependencies": {
     "typescript": "^5.8.3",

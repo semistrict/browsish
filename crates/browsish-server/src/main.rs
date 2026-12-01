@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,17 +34,22 @@ struct Args {
 struct ClientCache {
     fonts: HashSet<u64>,
     images: HashSet<u64>,
-    display_lists: HashSet<u64>,
+    /// Maps `display_list_id -> payload_hash` so mutable layers update in-place while identical ones skip.
+    display_lists: HashMap<u64, u64>,
 }
 
 impl ClientCache {
-    fn should_send(&mut self, msg: &ServerMessage) -> bool {
+    fn should_send(&mut self, msg: &ServerMessage, wire_bytes: &[u8]) -> bool {
         match msg {
             ServerMessage::DefineFont { font_id, .. } => self.fonts.insert(*font_id),
             ServerMessage::DefineImage { image_id, .. } => self.images.insert(*image_id),
             ServerMessage::DefineDisplayList {
                 display_list_id, ..
-            } => self.display_lists.insert(*display_list_id),
+            } => {
+                let hash = bvs_proto::content_id(wire_bytes);
+                let prev = self.display_lists.insert(*display_list_id, hash);
+                prev != Some(hash)
+            }
             ServerMessage::EvictResources {
                 fonts,
                 images,
@@ -104,10 +109,10 @@ async fn send_batch(
     msgs: Vec<ServerMessage>,
 ) -> Result<(), axum::Error> {
     for msg in msgs {
-        if !cache.should_send(&msg) {
+        let bytes = encode_server_message(&msg);
+        if !cache.should_send(&msg, &bytes) {
             continue;
         }
-        let bytes = encode_server_message(&msg);
         tx.send(Message::Binary(bytes.into())).await?;
     }
     Ok(())
@@ -143,7 +148,7 @@ async fn handle_socket(socket: WebSocket) {
         return;
     }
 
-    let mut tick_interval = tokio::time::interval(Duration::from_millis(33));
+    let mut tick_interval = tokio::time::interval(Duration::from_millis(100));
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {

@@ -1,3 +1,4 @@
+import { decompress as zstdDecompress } from "fzstd";
 import {
   BVS_MAGIC,
   BVS_VERSION,
@@ -226,10 +227,11 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
   const version = r.u8();
   if (version !== BVS_VERSION) throw new Error(`Unsupported BVS version ${version}`);
   const msgType = r.u8();
-  r.u8(); // flags
+  const flags = r.u8();
   r.u8(); // reserved
   const payloadLen = r.u32();
-  const payload = r.slice(payloadLen);
+  const rawPayload = r.slice(payloadLen);
+  const payload = (flags & 1) !== 0 ? zstdDecompress(rawPayload) : rawPayload;
   const p = new BinReader(payload);
 
   switch (msgType) {

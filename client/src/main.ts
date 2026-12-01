@@ -9,6 +9,7 @@ import {
 } from "./bvs/codec";
 import { CURSOR_CSS } from "./bvs/types";
 import { BrowsishRenderer } from "./renderer/engine";
+import { NET_PROFILES } from "./transport/netsim";
 import { BvsWebSocket } from "./transport/ws";
 
 function modifiersFromEvent(e: MouseEvent | KeyboardEvent): number {
@@ -40,6 +41,16 @@ async function boot() {
   const btnBack = document.getElementById("btn-back") as HTMLButtonElement;
   const btnFwd = document.getElementById("btn-fwd") as HTMLButtonElement;
   const btnReload = document.getElementById("btn-reload") as HTMLButtonElement;
+  const netSelect = document.getElementById("net-select") as HTMLSelectElement;
+
+  const initialNet = new URLSearchParams(location.search).get("net") ?? "direct";
+  for (const p of NET_PROFILES) {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = p.label;
+    if (p.id === initialNet) opt.selected = true;
+    netSelect.appendChild(opt);
+  }
 
   const renderer = await BrowsishRenderer.create(canvas);
   let inputSeq = 0n;
@@ -56,7 +67,7 @@ async function boot() {
   const initialVp = currentViewport();
   renderer.resize(initialVp.w, initialVp.h, initialVp.dpr);
 
-  const ws = new BvsWebSocket(wsEndpoint(), {
+  const ws = new BvsWebSocket(wsEndpoint(), netSelect.value, {
     onOpen: () => {
       statusPill.textContent = "connected";
       statusPill.classList.add("connected");
@@ -99,6 +110,10 @@ async function boot() {
   btnBack.addEventListener("click", () => ws.send(encodeNavAction(0)));
   btnFwd.addEventListener("click", () => ws.send(encodeNavAction(1)));
   btnReload.addEventListener("click", () => ws.send(encodeNavAction(2)));
+  netSelect.addEventListener("change", () => {
+    ws.setNetProfile(netSelect.value);
+    canvas.focus();
+  });
 
   // Pointer forwarding
   const sendPointer = (kind: 0 | 1 | 2, e: PointerEvent) => {
@@ -154,16 +169,23 @@ async function boot() {
   // Perf HUD
   window.setInterval(() => {
     const s = renderer.getStats();
+    const net = ws.getNetStats();
     const kbps = (s.wireBytesPerSec / 1024).toFixed(1);
     const totalKb = (s.wireBytesTotal / 1024).toFixed(1);
+    const rxQKb = (net.rxQueuedBytes / 1024).toFixed(1);
+    const scrollNode = renderer.scroll.getNode(1);
+    const localY = Math.round(renderer.scroll.getOffset(1).y);
+    const srvY = Math.round(scrollNode?.scrollY ?? 0);
     hud.innerHTML = [
       `<span class="k">renderer</span> <span class="v">CanvasKit (${s.backend})</span>`,
       `<span class="k">fps     </span> <span class="v">${s.fps}</span>  <span class="k">comp</span> <span class="v">${s.lastCompositeMs.toFixed(2)}ms</span>`,
       `<span class="k">compile </span> <span class="v">${s.lastCompileMs.toFixed(2)}ms</span>  <span class="k">layers</span> <span class="v">${s.lastSceneLayers}</span>`,
       `<span class="k">cache   </span> <span class="v">${s.fontsCached}f / ${s.imagesCached}i / ${s.picturesCached}dl</span>`,
       `<span class="k">wire    </span> <span class="v">${kbps} KB/s</span> <span class="k">(${totalKb} KB tot)</span>`,
+      `<span class="k">pipe    </span> <span class="v">${net.profile.rttMs}ms / ${net.profile.downlinkKbps ? `${net.profile.downlinkKbps}k` : "∞"}</span> <span class="k">q:${rxQKb}KB</span>`,
+      `<span class="k">scroll  </span> <span class="v">local ${localY}px</span> <span class="k">/ srv ${srvY}px</span>`,
     ].join("<br/>");
-  }, 250);
+  }, 150);
 }
 
 boot().catch((err) => {

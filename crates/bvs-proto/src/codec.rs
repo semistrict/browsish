@@ -40,6 +40,9 @@ const PAINT_FLAG_ANTIALIAS: u8 = 1 << 1;
 const PAINT_FLAG_LINEAR_GRADIENT: u8 = 1 << 2;
 const PAINT_FLAG_BLUR: u8 = 1 << 3;
 
+const FLAG_ZSTD: u8 = 1 << 0;
+const ZSTD_THRESHOLD: usize = 256;
+
 #[derive(Debug, Error)]
 pub enum DecodeError {
     #[error("unexpected end of buffer")]
@@ -58,6 +61,8 @@ pub enum DecodeError {
     InvalidEnum(&'static str, u8),
     #[error("invalid utf-8 string: {0}")]
     InvalidUtf8(#[from] std::str::Utf8Error),
+    #[error("zstd decompression failed: {0}")]
+    DecompressFailed(#[from] std::io::Error),
 }
 
 struct Writer {
@@ -331,14 +336,25 @@ impl Writer {
     }
 
     fn wrap_envelope(msg_type: u8, payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(10 + payload.len());
+        let (flags, body): (u8, std::borrow::Cow<'_, [u8]>) = if payload.len() >= ZSTD_THRESHOLD {
+            match zstd::bulk::compress(payload, 3) {
+                Ok(compressed) if compressed.len() < payload.len() => {
+                    (FLAG_ZSTD, std::borrow::Cow::Owned(compressed))
+                }
+                _ => (0, std::borrow::Cow::Borrowed(payload)),
+            }
+        } else {
+            (0, std::borrow::Cow::Borrowed(payload))
+        };
+
+        let mut out = Vec::with_capacity(10 + body.len());
         out.extend_from_slice(&BVS_MAGIC.to_le_bytes());
         out.push(BVS_VERSION);
         out.push(msg_type);
-        out.push(0); // flags
+        out.push(flags);
         out.push(0); // reserved
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(payload);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
         out
     }
 }
@@ -601,7 +617,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn unwrap_envelope(frame: &[u8]) -> Result<(u8, &[u8]), DecodeError> {
+fn unwrap_envelope(frame: &[u8]) -> Result<(u8, std::borrow::Cow<'_, [u8]>), DecodeError> {
     let mut r = Reader::new(frame);
     let magic = r.u16()?;
     if magic != BVS_MAGIC {
@@ -612,7 +628,7 @@ fn unwrap_envelope(frame: &[u8]) -> Result<(u8, &[u8]), DecodeError> {
         return Err(DecodeError::UnsupportedVersion(version));
     }
     let msg_type = r.u8()?;
-    let _flags = r.u8()?;
+    let flags = r.u8()?;
     let _reserved = r.u8()?;
     let payload_len = r.u32()? as usize;
     let remaining = &frame[r.pos..];
@@ -622,7 +638,12 @@ fn unwrap_envelope(frame: &[u8]) -> Result<(u8, &[u8]), DecodeError> {
             actual: remaining.len(),
         });
     }
-    Ok((msg_type, remaining))
+    if (flags & FLAG_ZSTD) != 0 {
+        let decompressed = zstd::stream::decode_all(remaining)?;
+        Ok((msg_type, std::borrow::Cow::Owned(decompressed)))
+    } else {
+        Ok((msg_type, std::borrow::Cow::Borrowed(remaining)))
+    }
 }
 
 pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
@@ -788,7 +809,7 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
 
 pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError> {
     let (msg_type, payload) = unwrap_envelope(frame)?;
-    let mut r = Reader::new(payload);
+    let mut r = Reader::new(&payload);
     match msg_type {
         MSG_HELLO_ACK => Ok(ServerMessage::HelloAck {
             session_id: r.str()?,
@@ -1051,7 +1072,7 @@ pub fn encode_client_message(msg: &ClientMessage) -> Vec<u8> {
 
 pub fn decode_client_message(frame: &[u8]) -> Result<ClientMessage, DecodeError> {
     let (msg_type, payload) = unwrap_envelope(frame)?;
-    let mut r = Reader::new(payload);
+    let mut r = Reader::new(&payload);
     match msg_type {
         MSG_CLIENT_HELLO => Ok(ClientMessage::ClientHello {
             viewport_w: r.f32()?,

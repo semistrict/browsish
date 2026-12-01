@@ -80,6 +80,21 @@
       #url-input:focus {
         border-color: var(--accent);
       }
+      #net-select {
+        height: 28px;
+        padding: 0 8px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: #060a12;
+        color: #fbbf24;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        outline: none;
+        cursor: pointer;
+      }
+      #net-select:focus {
+        border-color: var(--accent);
+      }
       #status-pill {
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         font-size: 11px;
@@ -137,6 +152,7 @@
         <form id="url-form">
           <input id="url-input" type="text" value="browsish://demo" spellcheck="false" />
         </form>
+        <select id="net-select" title="Simulated network link"></select>
         <span id="status-pill">connecting…</span>
       </header>
       <main id="viewport-wrap">

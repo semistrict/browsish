@@ -1,5 +1,6 @@
 import { decodeServerMessage } from "../bvs/codec";
 import type { ServerMessage } from "../bvs/types";
+import { NetworkSimulator, type NetProfile, type NetSimStats } from "./netsim";
 
 export interface TransportCallbacks {
   onOpen: () => void;
@@ -12,11 +13,36 @@ export class BvsWebSocket {
   private url: string;
   private cb: TransportCallbacks;
   private reconnectTimer: number | null = null;
+  private netSim: NetworkSimulator;
 
-  constructor(url: string, cb: TransportCallbacks) {
+  constructor(url: string, initialNetProfile: string, cb: TransportCallbacks) {
     this.url = url;
     this.cb = cb;
+    this.netSim = new NetworkSimulator(
+      initialNetProfile,
+      (buf, bytes) => {
+        try {
+          const msg = decodeServerMessage(buf);
+          this.cb.onMessage(msg, bytes);
+        } catch (err) {
+          console.error("Failed to decode BVS frame:", err);
+        }
+      },
+      (buf) => {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(buf);
+        }
+      },
+    );
     this.connect();
+  }
+
+  setNetProfile(profileId: string): NetProfile {
+    return this.netSim.setProfile(profileId);
+  }
+
+  getNetStats(): NetSimStats {
+    return this.netSim.getStats();
   }
 
   private connect(): void {
@@ -30,28 +56,23 @@ export class BvsWebSocket {
 
     ws.addEventListener("message", (ev) => {
       if (!(ev.data instanceof ArrayBuffer)) return;
-      try {
-        const msg = decodeServerMessage(ev.data);
-        this.cb.onMessage(msg, ev.data.byteLength);
-      } catch (err) {
-        console.error("Failed to decode BVS frame:", err);
-      }
+      this.netSim.enqueueRx(ev.data);
     });
 
     ws.addEventListener("close", () => {
+      this.netSim.reset();
       this.cb.onClose();
       this.reconnectTimer = window.setTimeout(() => this.connect(), 1000);
     });
   }
 
   send(bytes: Uint8Array): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(bytes);
-    }
+    this.netSim.enqueueTx(bytes);
   }
 
   close(): void {
     if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
+    this.netSim.reset();
     this.ws?.close();
   }
 }
