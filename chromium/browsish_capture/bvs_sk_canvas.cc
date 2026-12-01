@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unistd.h>
 #include <vector>
 
 #include "third_party/skia/include/core/SkColorFilter.h"
@@ -244,8 +245,11 @@ void BvsSkCanvas::WritePaint(const SkPaint& paint) {
         BvsSkCanvas child_canvas(pw, ph, depth_ + 1);
         pic->playback(&child_canvas);
         if (child_canvas.op_count() > 0) {
+          static const uint64_t kPidNs =
+              (static_cast<uint64_t>(::getpid()) & 0x0FFFFFFFULL) << 32;
           const uint64_t child_dl_id =
-              0x5000000000000000ULL | static_cast<uint64_t>(pic->uniqueID());
+              0x5000000000000000ULL | kPidNs |
+              static_cast<uint64_t>(pic->uniqueID());
           BvsClient::Get().SendDefineDisplayList(
               child_dl_id, ToRect(tile), child_canvas.op_count(),
               child_canvas.ops_bytes());

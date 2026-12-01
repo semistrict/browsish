@@ -12,13 +12,13 @@
 - [x] Curated offline HTML/CSS torture fixtures (`tests/fidelity/fixtures/`) + official W3C Web Platform Tests (WPT) reftest manifest (`tests/fidelity/wpt-suite.txt`, including Acid2) with DNS locked to `127.0.0.1`
 - [x] Full Skia shader & compositing parity: all 29 blend modes, `kDifference` clips, `EvenOdd` & `Inverse` path fill types, linear/radial/conical/sweep gradients with `TileMode` + `localMatrix`, `ImageShader` & `PictureShader` tiling, `SkColorFilter`, `SkPathEffect` dashes, inline `SkBlurImageFilter`, `cc::EffectNode` opacity/blend/blur/`backdrop-filter`, and `ExternalTexture` `<canvas>` compositing (`0.9973` mean SSIM across 18 offline targets; Acid2 `0.9997`)
 
-## Milestone 3 — Surgical Chromium Patch (`browsish-chromium`) *(Core Done)*
-- [x] Reproducible Chromium M159 `headless_shell` build + minimal 3-point `//cc` patch (`chromium/apply_patch.sh`)
+## Milestone 3 — Surgical Chromium Patch (`browsish-chromium`) *(Done)*
+- [x] Reproducible Chromium M159 `headless_shell` build + minimal `//cc` & `VideoFrameSubmitter` patch (`chromium/apply_patch.sh`)
 - [x] Hook `cc::DisplayItemList` via `BvsSkCanvas` (`SkNoDrawCanvas`) → BVS `DefineDisplayList`
 - [x] Hook `SkTypeface` + `SkTextBlob` → dynamic font subsetting, content dedup, `.ttc` face extraction, and variable font instancing via `subsetter`
 - [x] Hook `cc::LayerTreeImpl` + `cc::ScrollTree` + `cc::EffectTree` → BVS `SceneFrame` over local Unix socket
 - [x] Skip remote software tile rasterization & always extract pre-decode `cc::PaintImage` bytes
-- [ ] OOPIF iframe compositing support
+- [x] OOPIF iframe compositing support (`embed_token` multi-process vector `OopifComposer`, `0.9952` SSIM cross-origin)
 
 ## Milestone 4 — Daily-Driver Polish, Media & Remote Deployment *(In Progress)*
 - [x] Interaction polish: live hover cursors (`pointer`, `text`), clipboard sync (`Cmd+C`/`Cmd+V`), macOS/Linux shortcuts, accurate back/forward & title state

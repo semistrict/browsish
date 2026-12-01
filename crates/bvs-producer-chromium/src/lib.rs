@@ -1,5 +1,6 @@
 mod a11y;
 mod font_subsetter;
+mod oopif;
 mod session_sink;
 
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ use bvs_proto::{
 };
 use font_subsetter::FontSubsetter;
 use futures_util::{SinkExt, StreamExt};
+use oopif::OopifComposer;
 use serde_json::{Value, json};
 pub use session_sink::{ClientKnownResources, SessionSink};
 use thiserror::Error;
@@ -29,6 +31,7 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 const FLAG_ZSTD: u8 = 1 << 0;
 const ZSTD_THRESHOLD: usize = 256;
+const MSG_RENDERER_SCENE: u8 = 0x0D;
 
 #[derive(Debug, Error)]
 pub enum ChromiumError {
@@ -181,24 +184,48 @@ impl ChromiumSession {
         let pending_cdp_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let font_subsetter = Arc::new(Mutex::new(FontSubsetter::new()));
+        let oopif_composer = Arc::new(Mutex::new(OopifComposer::default()));
         let sink = Arc::new(SessionSink::new(on_meta_change));
 
-        // Spawn Unix socket BVS frame reader (accepts connections from renderer processes)
+        // Spawn Unix socket BVS frame reader (accepts connections from main + OOPIF renderer processes)
         let bvs_sink = Arc::clone(&sink);
         let bvs_ack = Arc::clone(&acked_input_seq);
         let bvs_fonts = Arc::clone(&font_subsetter);
+        let bvs_oopif = Arc::clone(&oopif_composer);
         let unix_task = tokio::spawn(async move {
+            let mut next_conn_id: u64 = 1;
             loop {
                 match unix_listener.accept().await {
                     Ok((stream, _)) => {
+                        let conn_id = next_conn_id;
+                        next_conn_id += 1;
                         let sink_c = Arc::clone(&bvs_sink);
                         let ack = Arc::clone(&bvs_ack);
                         let fonts = Arc::clone(&bvs_fonts);
+                        let composer = Arc::clone(&bvs_oopif);
                         tokio::spawn(async move {
-                            if let Err(err) =
-                                pump_bvs_unix_stream(stream, sink_c, ack, fonts).await
+                            if let Err(err) = pump_bvs_unix_stream(
+                                stream,
+                                conn_id,
+                                Arc::clone(&sink_c),
+                                Arc::clone(&ack),
+                                fonts,
+                                Arc::clone(&composer),
+                            )
+                            .await
                             {
-                                tracing::debug!(%err, "browsish unix renderer stream closed");
+                                tracing::debug!(%err, conn_id, "browsish unix renderer stream closed");
+                            }
+                            let maybe_recomposed = {
+                                let mut c = composer.lock().unwrap();
+                                if c.remove_connection(conn_id) {
+                                    c.compose(ack.load(Ordering::Relaxed))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(scene) = maybe_recomposed {
+                                sink_c.emit_scene(encode_server_message(&scene));
                             }
                         });
                     }
@@ -1115,9 +1142,11 @@ fn cdp_modifiers(m: u8) -> u32 {
 /// applies zstd compression on larger uncompressed payloads, and forwards to any attached client.
 pub async fn pump_bvs_unix_stream(
     mut stream: UnixStream,
+    conn_id: u64,
     sink: Arc<SessionSink>,
     acked_input_seq: Arc<AtomicU64>,
     font_subsetter: Arc<Mutex<FontSubsetter>>,
+    composer: Arc<Mutex<OopifComposer>>,
 ) -> Result<(), std::io::Error> {
     let mut hdr = [0u8; 10];
     loop {
@@ -1250,6 +1279,61 @@ pub async fn pump_bvs_unix_stream(
                         continue;
                     }
                 }
+            }
+            MSG_RENDERER_SCENE => {
+                if payload.len() < 8 {
+                    continue;
+                }
+                let embed_token_id = u64::from_le_bytes([
+                    payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
+                    payload[6], payload[7],
+                ]);
+                let scene_payload = &payload[8..];
+                let mut scene_hdr = [0u8; 10];
+                scene_hdr[0..2].copy_from_slice(&BVS_MAGIC.to_le_bytes());
+                scene_hdr[2] = BVS_VERSION;
+                scene_hdr[3] = MSG_SCENE_FRAME;
+                scene_hdr[4] = flags;
+                scene_hdr[5] = 0;
+                scene_hdr[6..10].copy_from_slice(&(scene_payload.len() as u32).to_le_bytes());
+                let mut tmp = Vec::with_capacity(10 + scene_payload.len());
+                tmp.extend_from_slice(&scene_hdr);
+                tmp.extend_from_slice(scene_payload);
+                match bvs_proto::decode_server_message(&tmp) {
+                    Ok(ServerMessage::SceneFrame {
+                        viewport_w,
+                        viewport_h,
+                        dpr,
+                        clear_color,
+                        scroll_nodes,
+                        layers,
+                        ..
+                    }) => {
+                        let ack = acked_input_seq.load(Ordering::Relaxed);
+                        let composed = {
+                            let mut c = composer.lock().unwrap();
+                            c.update_scene(
+                                embed_token_id,
+                                conn_id,
+                                viewport_w,
+                                viewport_h,
+                                dpr,
+                                clear_color,
+                                scroll_nodes,
+                                layers,
+                            );
+                            c.compose(ack)
+                        };
+                        if let Some(scene_msg) = composed {
+                            sink.emit_scene(encode_server_message(&scene_msg));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to decode RendererScene from Chromium");
+                    }
+                }
+                continue;
             }
             _ => {}
         }

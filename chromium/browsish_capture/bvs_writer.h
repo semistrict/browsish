@@ -27,6 +27,7 @@ inline constexpr uint8_t kMsgDefineImage = 0x03;
 inline constexpr uint8_t kMsgDefineDisplayList = 0x04;
 inline constexpr uint8_t kMsgSceneFrame = 0x06;
 inline constexpr uint8_t kMsgUpdateExternalTexture = 0x0B;
+inline constexpr uint8_t kMsgRendererScene = 0x0D;
 
 // ExternalTexture codecs
 inline constexpr uint8_t kTexRgba8888 = 0;
@@ -253,6 +254,16 @@ class CC_EXPORT BvsClient {
                       uint32_t clear_color,
                       const std::vector<ScrollNodeData>& scroll_nodes,
                       const std::vector<LayerQuadData>& layers);
+
+  void SendRendererScene(uint64_t embed_token_id,
+                         uint64_t frame_seq,
+                         uint64_t ack_input_seq,
+                         float viewport_w,
+                         float viewport_h,
+                         float dpr,
+                         uint32_t clear_color,
+                         const std::vector<ScrollNodeData>& scroll_nodes,
+                         const std::vector<LayerQuadData>& layers);
 
  private:
   BvsClient();

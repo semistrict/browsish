@@ -346,4 +346,65 @@ void BvsClient::SendSceneFrame(uint64_t frame_seq,
   SendEnvelopeLocked(kMsgSceneFrame, w.data());
 }
 
+void BvsClient::SendRendererScene(
+    uint64_t embed_token_id,
+    uint64_t frame_seq,
+    uint64_t ack_input_seq,
+    float viewport_w,
+    float viewport_h,
+    float dpr,
+    uint32_t clear_color,
+    const std::vector<ScrollNodeData>& scroll_nodes,
+    const std::vector<LayerQuadData>& layers) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!EnsureConnectedLocked()) return;
+
+  ByteWriter w(72 + scroll_nodes.size() * 40 + layers.size() * 64);
+  w.U64(embed_token_id);
+  w.U64(frame_seq);
+  w.U64(ack_input_seq);
+  w.F32(viewport_w);
+  w.F32(viewport_h);
+  w.F32(dpr);
+  w.U32(clear_color);
+
+  w.U16(static_cast<uint16_t>(scroll_nodes.size()));
+  for (const auto& s : scroll_nodes) {
+    w.U32(s.scroll_id);
+    w.U32(s.parent_scroll_id);
+    w.WriteRect(s.viewport_rect);
+    w.F32(s.content_w);
+    w.F32(s.content_h);
+    w.F32(s.scroll_x);
+    w.F32(s.scroll_y);
+  }
+
+  w.U16(static_cast<uint16_t>(layers.size()));
+  for (const auto& l : layers) {
+    w.U32(l.layer_id);
+    w.U32(l.scroll_id);
+    w.U32(l.clip_scroll_id);
+    w.U8(l.kind);
+    w.F32(l.opacity);
+    for (int i = 0; i < 6; ++i) {
+      w.F32(l.transform[i]);
+    }
+    w.WriteOptRect(l.has_clip, l.clip_rect);
+    if (l.kind == 0) {
+      w.U64(l.display_list_id);
+    } else if (l.kind == 1) {
+      w.WriteRect(l.solid_rect);
+      w.U32(l.solid_color);
+    } else {
+      w.U64(l.surface_id);
+      w.WriteRect(l.dst_rect);
+    }
+    w.U8(l.blend_mode);
+    w.F32(l.filter_blur_sigma);
+    w.F32(l.backdrop_blur_sigma);
+  }
+
+  SendEnvelopeLocked(kMsgRendererScene, w.data());
+}
+
 }  // namespace browsish

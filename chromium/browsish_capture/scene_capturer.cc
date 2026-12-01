@@ -4,9 +4,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
+#include "base/unguessable_token.h"
 #include "cc/browsish/bvs_sk_canvas.h"
 #include "cc/browsish/bvs_writer.h"
 #include "cc/layers/layer_impl.h"
@@ -35,11 +37,33 @@ namespace {
 
 std::atomic<uint64_t> g_frame_seq{0};
 
+uint64_t EmbedTokenId(const base::UnguessableToken& token) {
+  if (token.is_empty()) {
+    return 0;
+  }
+  uint64_t h = token.GetHighForSerialization() ^
+               (token.GetLowForSerialization() * 0x9E3779B97F4A7C15ULL);
+  h ^= h >> 30;
+  h *= 0xBF58476D1CE4E5B9ULL;
+  h ^= h >> 27;
+  h *= 0x94D049BB133111EBULL;
+  h ^= h >> 31;
+  return 0xC000000000000000ULL | (h & 0x0FFFFFFFFFFFFFFFULL);
+}
+
 }  // namespace
 
 void CaptureActiveTree(const cc::LayerTreeImpl& tree) {
   BvsClient& client = BvsClient::Get();
   if (!client.IsEnabled()) return;
+
+  uint64_t self_token =
+      EmbedTokenId(tree.local_surface_id_from_parent().embed_token());
+  if (self_token == 0) {
+    self_token =
+        0xC000000000000000ULL | (static_cast<uint64_t>(::getpid()) & 0x0FFFFFFFULL);
+  }
+  const uint64_t id_ns = (self_token & 0x0FFFFFFFULL) << 32;
 
   const gfx::Rect device_vp = tree.GetDeviceViewport();
   const float dpr =
@@ -257,8 +281,8 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree) {
 
       if (bvs_canvas.op_count() == 0) continue;
 
-      const uint64_t dl_id =
-          0x4000000000000000ULL | static_cast<uint64_t>(layer->id());
+      const uint64_t dl_id = 0x4000000000000000ULL | id_ns |
+                             static_cast<uint64_t>(layer->id());
       const Rect dl_bounds{0.0f, 0.0f, static_cast<float>(cw),
                            static_cast<float>(ch)};
       client.SendDefineDisplayList(dl_id, dl_bounds, bvs_canvas.op_count(),
@@ -310,8 +334,8 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree) {
         }
       }
 
-      const uint64_t surface_id =
-          0xE000000000000000ULL | static_cast<uint64_t>(layer->id());
+      const uint64_t surface_id = 0xE000000000000000ULL | id_ns |
+                                  static_cast<uint64_t>(layer->id());
       client.SendUpdateExternalTexture(
           surface_id, kTexRgba8888, static_cast<uint32_t>(w),
           static_cast<uint32_t>(h), 0, true, rgba.data(), rgba.size());
@@ -323,12 +347,22 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree) {
       quads.push_back(q);
     } else if (type == cc::mojom::LayerType::kSurface) {
       const auto* surf_layer = static_cast<const cc::SurfaceLayerImpl*>(layer);
-      const auto& fsid = surf_layer->range().end().frame_sink_id();
-      if (fsid.is_valid()) {
+      const viz::SurfaceId& sid = surf_layer->range().end();
+      uint64_t surface_id = 0;
+      if (surf_layer->surface_hit_testable()) {
+        // OOPIF child frame surface keyed by shared UnguessableToken embed_token.
+        surface_id = EmbedTokenId(sid.local_surface_id().embed_token());
+      }
+      if (surface_id == 0 && sid.frame_sink_id().is_valid()) {
+        // Video or non-OOPIF embedded surface keyed by FrameSinkId.
+        const auto& fsid = sid.frame_sink_id();
+        surface_id = 0xD000000000000000ULL |
+                     (static_cast<uint64_t>(fsid.client_id()) << 24) |
+                     static_cast<uint64_t>(fsid.sink_id());
+      }
+      if (surface_id != 0) {
         q.kind = 2;
-        q.surface_id = 0xD000000000000000ULL |
-                       (static_cast<uint64_t>(fsid.client_id()) << 24) |
-                       static_cast<uint64_t>(fsid.sink_id());
+        q.surface_id = surface_id;
         q.dst_rect = Rect{0.0f, 0.0f, static_cast<float>(bounds.width()),
                           static_cast<float>(bounds.height())};
         quads.push_back(q);
@@ -339,8 +373,8 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree) {
   if (quads.empty()) return;
 
   const uint64_t seq = g_frame_seq.fetch_add(1, std::memory_order_relaxed) + 1;
-  client.SendSceneFrame(seq, 0, vp_w, vp_h, dpr, clear_color, scroll_nodes,
-                        quads);
+  client.SendRendererScene(self_token, seq, 0, vp_w, vp_h, dpr, clear_color,
+                           scroll_nodes, quads);
 }
 
 }  // namespace browsish
