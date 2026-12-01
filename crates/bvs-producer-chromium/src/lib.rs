@@ -49,12 +49,14 @@ pub struct TabMetaSnapshot {
     pub url: String,
     pub title: String,
     pub is_loading: bool,
+    pub favicon_url: String,
 }
 
 #[derive(Clone)]
 struct PageMetaState {
     url: String,
     title: String,
+    favicon_url: String,
     cursor: CursorKind,
     can_go_back: bool,
     can_go_forward: bool,
@@ -68,6 +70,7 @@ impl Default for PageMetaState {
         Self {
             url: String::new(),
             title: String::from("browsish"),
+            favicon_url: String::new(),
             cursor: CursorKind::Default,
             can_go_back: false,
             can_go_forward: false,
@@ -146,10 +149,12 @@ pub struct ChromiumSession {
     pointer_state: Mutex<PointerState>,
     cursor_probe_in_flight: Arc<AtomicBool>,
     a11y_trigger_tx: mpsc::UnboundedSender<()>,
+    open_tab_tx: Option<mpsc::UnboundedSender<(String, bool)>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl ChromiumSession {
+    #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         chromium_bin: &Path,
         session_id: &str,
@@ -158,6 +163,7 @@ impl ChromiumSession {
         viewport_h: f32,
         dpr: f32,
         on_meta_change: Option<mpsc::UnboundedSender<()>>,
+        open_tab_tx: Option<mpsc::UnboundedSender<(String, bool)>>,
     ) -> Result<Self, ChromiumError> {
         Self::spawn_with_args(
             chromium_bin,
@@ -168,6 +174,7 @@ impl ChromiumSession {
             viewport_h,
             dpr,
             on_meta_change,
+            open_tab_tx,
         )
         .await
     }
@@ -182,6 +189,7 @@ impl ChromiumSession {
         viewport_h: f32,
         dpr: f32,
         on_meta_change: Option<mpsc::UnboundedSender<()>>,
+        open_tab_tx: Option<mpsc::UnboundedSender<(String, bool)>>,
     ) -> Result<Self, ChromiumError> {
         let socket_path = std::env::temp_dir().join(format!("browsish-{session_id}.sock"));
         let _ = std::fs::remove_file(&socket_path);
@@ -324,6 +332,7 @@ impl ChromiumSession {
 
         let meta_sink = Arc::clone(&sink);
         let reader_a11y_tx = a11y_trigger_tx.clone();
+        let reader_open_tab_tx = open_tab_tx.clone();
         let reader_ack = Arc::clone(&acked_input_seq);
         let reader_pending = Arc::clone(&pending_scroll_acks);
         let reader_cdp_calls = Arc::clone(&pending_cdp_calls);
@@ -343,6 +352,7 @@ impl ChromiumSession {
                     &reader_next_id,
                     &meta_sink,
                     &reader_a11y_tx,
+                    reader_open_tab_tx.as_ref(),
                 );
             }
         });
@@ -360,6 +370,7 @@ impl ChromiumSession {
             pointer_state: Mutex::new(PointerState::default()),
             cursor_probe_in_flight,
             a11y_trigger_tx,
+            open_tab_tx,
             tasks: vec![unix_task, writer_task, reader_task, a11y_task],
         };
 
@@ -376,6 +387,7 @@ impl ChromiumSession {
     pub fn from_in_process<F, C>(
         initial_url: &str,
         on_meta_change: Option<mpsc::UnboundedSender<()>>,
+        open_tab_tx: Option<mpsc::UnboundedSender<(String, bool)>>,
         send_cdp_fn: F,
         on_close: C,
     ) -> (Self, InProcessTabHandle)
@@ -422,6 +434,7 @@ impl ChromiumSession {
         let reader_next_id = Arc::clone(&next_cdp_id);
         let reader_sink = Arc::clone(&sink);
         let reader_a11y_tx = a11y_trigger_tx.clone();
+        let reader_open_tab_tx = open_tab_tx.clone();
         let reader_task = tokio::spawn(async move {
             while let Some(txt) = cdp_in_rx.recv().await {
                 handle_cdp_incoming(
@@ -434,6 +447,7 @@ impl ChromiumSession {
                     &reader_next_id,
                     &reader_sink,
                     &reader_a11y_tx,
+                    reader_open_tab_tx.as_ref(),
                 );
             }
         });
@@ -462,6 +476,7 @@ impl ChromiumSession {
             pointer_state: Mutex::new(PointerState::default()),
             cursor_probe_in_flight,
             a11y_trigger_tx,
+            open_tab_tx,
             tasks: vec![writer_task, reader_task, bvs_task, a11y_task],
         };
 
@@ -512,9 +527,14 @@ impl ChromiumSession {
         self.sink.detach_if(sub_id);
     }
 
-    pub fn tab_summary(&self) -> (String, String, bool) {
+    pub fn tab_summary(&self) -> (String, String, bool, String) {
         let st = self.meta_state.lock().unwrap();
-        (st.title.clone(), st.url.clone(), st.is_loading)
+        (
+            st.title.clone(),
+            st.url.clone(),
+            st.is_loading,
+            st.favicon_url.clone(),
+        )
     }
 
     pub fn meta_snapshot(&self) -> TabMetaSnapshot {
@@ -523,6 +543,7 @@ impl ChromiumSession {
             url: st.url.clone(),
             title: st.title.clone(),
             is_loading: st.is_loading,
+            favicon_url: st.favicon_url.clone(),
         }
     }
 
@@ -605,6 +626,52 @@ impl ChromiumSession {
                 modifiers,
                 ..
             } => {
+                // Middle-click or Cmd/Ctrl+left-click on an <a href>: open in a new background tab!
+                let is_bg_tab_click = kind == PointerKind::Down
+                    && (button == 1 || (button == 0 && (modifiers & (2 | 8)) != 0));
+                if is_bg_tab_click && let Some(open_tx) = self.open_tab_tx.clone() {
+                    let cdp_tx = self.cdp_tx.clone();
+                    let next_id = Arc::clone(&self.next_cdp_id);
+                    let pending = Arc::clone(&self.pending_cdp_calls);
+                    let mods_cdp = cdp_modifiers(modifiers);
+                    tokio::spawn(async move {
+                        let expr = format!(
+                            "(()=>{{const el=document.elementFromPoint({x},{y});const a=el&&el.closest?el.closest('a[href]'):null;return a&&a.href&&!/^javascript:/i.test(a.href)?a.href:'';}})()"
+                        );
+                        if let Ok(res) = cdp_call_raw(
+                            &cdp_tx,
+                            &next_id,
+                            &pending,
+                            "Runtime.evaluate",
+                            json!({ "expression": expr, "returnByValue": true }),
+                        )
+                        .await
+                            && let Some(href) = res.pointer("/result/value").and_then(Value::as_str)
+                            && !href.is_empty()
+                        {
+                            let _ = open_tx.send((href.to_owned(), false));
+                            return;
+                        }
+                        // Not a link — forward the original click normally.
+                        let btn = if button == 1 { "middle" } else { "left" };
+                        let id = next_id.fetch_add(1, Ordering::Relaxed);
+                        let _ = cdp_tx.send(json!({
+                            "id": id,
+                            "method": "Input.dispatchMouseEvent",
+                            "params": {
+                                "type": "mousePressed",
+                                "x": x,
+                                "y": y,
+                                "button": btn,
+                                "buttons": if button == 1 { 4 } else { 1 },
+                                "clickCount": 1,
+                                "modifiers": mods_cdp,
+                            }
+                        }));
+                    });
+                    return;
+                }
+
                 let btn_mask = match button {
                     0 => 1u32,
                     1 => 4u32,
@@ -1089,6 +1156,7 @@ fn handle_cdp_incoming(
     next_cdp_id: &Arc<AtomicU64>,
     sink: &Arc<SessionSink>,
     a11y_trigger_tx: &mpsc::UnboundedSender<()>,
+    open_tab_tx: Option<&mpsc::UnboundedSender<(String, bool)>>,
 ) {
     let Ok(val) = serde_json::from_str::<Value>(txt) else {
         return;
@@ -1165,6 +1233,15 @@ fn handle_cdp_incoming(
                     Arc::clone(meta_state),
                     Arc::clone(sink),
                 );
+            }
+            "Page.windowOpen" => {
+                if let Some(open_tx) = open_tab_tx
+                    && let Some(u) = val.pointer("/params/url").and_then(Value::as_str)
+                    && !u.is_empty()
+                    && u != "about:blank"
+                {
+                    let _ = open_tx.send((u.to_owned(), true));
+                }
             }
             "Accessibility.loadComplete" | "Accessibility.nodesUpdated" => {
                 let _ = a11y_trigger_tx.send(());
@@ -1285,6 +1362,44 @@ fn spawn_refresh_nav_meta(
         {
             meta_state.lock().unwrap().title = t.to_owned();
             updated = true;
+        }
+        // Probe page favicon and inline as a compact data: URI (<= 16 KiB) so even
+        // remote/intranet origins display crisp favicons in the client tab bar.
+        let fav_expr = r#"(async () => {
+            const link = document.querySelector('link[rel~="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"]');
+            const href = (link && link.href) ? link.href : (location.origin && location.origin !== 'null' ? location.origin + '/favicon.ico' : '');
+            if (!href) return '';
+            if (href.startsWith('data:')) return href.length <= 24576 ? href : '';
+            try {
+                const resp = await fetch(href, { credentials: 'include' });
+                if (!resp.ok) return '';
+                const ct = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+                if (!ct.startsWith('image/') && !ct.includes('icon')) return '';
+                const buf = await resp.arrayBuffer();
+                if (buf.byteLength === 0 || buf.byteLength > 16384) return '';
+                const bytes = new Uint8Array(buf);
+                let bin = '';
+                for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+                return 'data:' + (ct || 'image/x-icon') + ';base64,' + btoa(bin);
+            } catch {
+                return '';
+            }
+        })()"#;
+        if let Ok(res) = cdp_call_raw(
+            &cdp_tx,
+            &next_id,
+            &pending,
+            "Runtime.evaluate",
+            json!({ "expression": fav_expr, "returnByValue": true, "awaitPromise": true }),
+        )
+        .await
+            && let Some(fav) = res.pointer("/result/value").and_then(Value::as_str)
+        {
+            let mut st = meta_state.lock().unwrap();
+            if st.favicon_url != fav {
+                st.favicon_url = fav.to_owned();
+                updated = true;
+            }
         }
         if updated {
             let meta = meta_state.lock().unwrap().to_message();

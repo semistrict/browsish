@@ -98,6 +98,10 @@ struct Args {
     /// Initial URL opened when creating a new tab.
     #[arg(long, default_value = "https://news.ycombinator.com")]
     start_url: String,
+
+    /// Optional persistent Chromium profile directory (cookies, logins, localStorage survive restarts).
+    #[arg(long)]
+    user_data_dir: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -122,6 +126,7 @@ struct TabPool {
     tabs: Vec<TabEntry>,
     active_tab_id: u32,
     next_tab_id: u32,
+    last_viewport: (f32, f32, f32),
 }
 
 impl Default for TabPool {
@@ -130,17 +135,18 @@ impl Default for TabPool {
             tabs: Vec::new(),
             active_tab_id: 0,
             next_tab_id: 1,
+            last_viewport: (1280.0, 800.0, 1.0),
         }
     }
 }
 
 impl TabPool {
-    fn active_session(&self) -> Option<Arc<ChromiumSession>> {
+    fn active_session(&self) -> Option<(u32, Arc<ChromiumSession>)> {
         self.tabs
             .iter()
             .find(|t| t.tab_id == self.active_tab_id)
             .or_else(|| self.tabs.first())
-            .map(|t| Arc::clone(&t.session))
+            .map(|t| (t.tab_id, Arc::clone(&t.session)))
     }
 
     fn session_by_id(&self, tab_id: u32) -> Option<Arc<ChromiumSession>> {
@@ -163,12 +169,13 @@ impl TabPool {
                 .tabs
                 .iter()
                 .map(|t| {
-                    let (title, url, is_loading) = t.session.tab_summary();
+                    let (title, url, is_loading, favicon_url) = t.session.tab_summary();
                     TabInfo {
                         tab_id: t.tab_id,
                         title,
                         url,
                         is_loading,
+                        favicon_url,
                     }
                 })
                 .collect(),
@@ -182,6 +189,7 @@ pub struct AppState {
     start_url: String,
     tab_pool: Arc<Mutex<TabPool>>,
     meta_notify_tx: mpsc::UnboundedSender<()>,
+    open_tab_tx: mpsc::UnboundedSender<(String, bool)>,
     tab_list_watch: watch::Sender<u64>,
     wt_info: Option<WtInfo>,
 }
@@ -277,19 +285,28 @@ where
 
     init_tracing();
 
+    let mut ext_extra_args = Vec::new();
+    if let Some(dir) = &args.user_data_dir {
+        ext_extra_args.push(format!("--user-data-dir={}", dir.display()));
+    }
+
     let backend = if args.synthetic {
         ProducerBackend::Synthetic
     } else if let Some(bin) = args.chromium_bin.clone() {
         ProducerBackend::ExternalChromium(ChromiumLaunch {
             bin,
-            extra_args: Vec::new(),
+            extra_args: ext_extra_args,
         })
     } else if default_self_chromium {
         match std::env::current_exe() {
-            Ok(bin) => ProducerBackend::ExternalChromium(ChromiumLaunch {
-                bin,
-                extra_args: vec!["--browsish-chromium".to_owned()],
-            }),
+            Ok(bin) => {
+                let mut extra = vec!["--browsish-chromium".to_owned()];
+                extra.extend(ext_extra_args);
+                ProducerBackend::ExternalChromium(ChromiumLaunch {
+                    bin,
+                    extra_args: extra,
+                })
+            }
             Err(err) => {
                 tracing::error!(%err, "failed to resolve current_exe");
                 return 1;
@@ -429,6 +446,7 @@ fn init_tracing() {
 
 async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
     let (meta_notify_tx, mut meta_notify_rx) = mpsc::unbounded_channel::<()>();
+    let (open_tab_tx, mut open_tab_rx) = mpsc::unbounded_channel::<(String, bool)>();
     let (tab_list_watch, _) = watch::channel(0u64);
 
     let watch_tx = tab_list_watch.clone();
@@ -457,8 +475,34 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         start_url: args.start_url,
         tab_pool: Arc::new(Mutex::new(TabPool::default())),
         meta_notify_tx,
+        open_tab_tx,
         tab_list_watch,
         wt_info: wt_listener.as_ref().map(|l| l.info.clone()),
+    });
+
+    // Handle Cmd+Click / middle-click / target=_blank / window.open() tab requests from Chromium tabs.
+    let open_tab_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        while let Some((raw_url, activate)) = open_tab_rx.recv().await {
+            let target_url = normalize_url(&raw_url);
+            let vp = open_tab_state.tab_pool.lock().unwrap().last_viewport;
+            match open_tab_session(&open_tab_state, &target_url, vp.0, vp.1, vp.2).await {
+                Ok((tab_id, session)) => {
+                    {
+                        let mut pool = open_tab_state.tab_pool.lock().unwrap();
+                        pool.tabs.push(TabEntry { tab_id, session });
+                        if activate || pool.active_tab_id == 0 {
+                            pool.active_tab_id = tab_id;
+                        }
+                    }
+                    tracing::info!(tab_id, %target_url, activate, "opened tab from page link/window.open");
+                    open_tab_state.bump_tab_list();
+                }
+                Err(err) => {
+                    tracing::warn!(%target_url, %err, "failed to open tab from page request");
+                }
+            }
+        }
     });
 
     if let Some(listener) = wt_listener {
@@ -600,6 +644,7 @@ async fn list_tabs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                     "url": meta.url,
                     "title": meta.title,
                     "is_loading": meta.is_loading,
+                    "favicon_url": meta.favicon_url,
                     "persistent": true,
                 })
             })
@@ -712,7 +757,12 @@ async fn tab_reference_png(
 }
 
 async fn latest_reference_png(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let session = state.tab_pool.lock().unwrap().active_session();
+    let session = state
+        .tab_pool
+        .lock()
+        .unwrap()
+        .active_session()
+        .map(|(_, s)| s);
     render_reference_png(session).await
 }
 
@@ -725,7 +775,7 @@ async fn session_reference_png(
         id.strip_prefix("tab-")
             .and_then(|n| n.parse::<u32>().ok())
             .and_then(|tab_id| pool.session_by_id(tab_id))
-            .or_else(|| pool.active_session())
+            .or_else(|| pool.active_session().map(|(_, s)| s))
     };
     render_reference_png(session).await
 }
@@ -778,6 +828,7 @@ async fn open_tab_session(
             let (session, handle) = ChromiumSession::from_in_process(
                 url,
                 Some(state.meta_notify_tx.clone()),
+                Some(state.open_tab_tx.clone()),
                 move |json_str| {
                     send_cdp_cb(tab_id_u64, json_str.as_ptr().cast::<c_char>(), json_str.len());
                 },
@@ -815,6 +866,7 @@ async fn open_tab_session(
                 viewport_h,
                 dpr,
                 Some(state.meta_notify_tx.clone()),
+                Some(state.open_tab_tx.clone()),
             )
             .await?;
             Ok((tab_id, Arc::new(session)))
@@ -931,7 +983,7 @@ async fn drive_chromium_session(
     let known = Arc::new(Mutex::new(ClientKnownResources::default()));
     let mut tab_list_rx = state.tab_list_watch.subscribe();
     let mut last_tab_list_bytes: Vec<u8> = Vec::new();
-    let mut active: Option<(Arc<ChromiumSession>, u64)> = None;
+    let mut active: Option<(u32, Arc<ChromiumSession>, u64)> = None;
     let mut viewport = (1280.0_f32, 800.0_f32, 1.0_f32);
 
     let send_tab_list = |state: &AppState,
@@ -950,6 +1002,29 @@ async fn drive_chromium_session(
         tokio::select! {
             changed = tab_list_rx.changed() => {
                 if changed.is_ok() && active.is_some() {
+                    // If a foreground tab was opened externally (e.g. target=_blank / window.open),
+                    // smoothly switch this client to the newly active tab.
+                    let maybe_switch = {
+                        let pool = state.tab_pool.lock().unwrap();
+                        let cur_id = active.as_ref().map(|(id, _, _)| *id);
+                        if cur_id != Some(pool.active_tab_id) {
+                            pool.active_session()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((next_id, next_s)) = maybe_switch {
+                        if let Some((_, prev, sub_id)) = active.take() {
+                            prev.detach_if(sub_id);
+                        }
+                        next_s.handle_client_message(ClientMessage::ViewportResize {
+                            viewport_w: viewport.0,
+                            viewport_h: viewport.1,
+                            dpr: viewport.2,
+                        });
+                        let sub_id = next_s.attach(out_tx.clone(), Arc::clone(&known));
+                        active = Some((next_id, next_s, sub_id));
+                    }
                     send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, false);
                 }
             }
@@ -963,23 +1038,24 @@ async fn drive_chromium_session(
                             viewport = (viewport_w, viewport_h, dpr);
                             let existing = {
                                 let mut pool = state.tab_pool.lock().unwrap();
+                                pool.last_viewport = viewport;
                                 if let Some(tid) = requested_tab
                                     && let Some(s) = pool.session_by_id(tid)
                                 {
                                     pool.active_tab_id = tid;
-                                    Some(s)
+                                    Some((tid, s))
                                 } else {
                                     pool.active_session()
                                 }
                             };
-                            let session = if let Some(s) = existing {
-                                tracing::info!(%session_id, "reattaching to persistent Chromium tab pool");
+                            let (tab_id, session) = if let Some((tid, s)) = existing {
+                                tracing::info!(%session_id, tab_id = tid, "reattaching to persistent Chromium tab pool");
                                 s.handle_client_message(ClientMessage::ViewportResize {
                                     viewport_w,
                                     viewport_h,
                                     dpr,
                                 });
-                                s
+                                (tid, s)
                             } else {
                                 match open_tab_session(
                                     &state,
@@ -994,7 +1070,7 @@ async fn drive_chromium_session(
                                         pool.active_tab_id = tab_id;
                                         drop(pool);
                                         state.bump_tab_list();
-                                        s
+                                        (tab_id, s)
                                     }
                                     Err(err) => {
                                         tracing::error!(%session_id, %err, "failed to launch initial Chromium tab");
@@ -1002,16 +1078,17 @@ async fn drive_chromium_session(
                                     }
                                 }
                             };
-                            if let Some((prev, sub_id)) = active.take() {
+                            if let Some((_, prev, sub_id)) = active.take() {
                                 prev.detach_if(sub_id);
                             }
                             let sub_id = session.attach(out_tx.clone(), Arc::clone(&known));
-                            active = Some((session, sub_id));
+                            active = Some((tab_id, session, sub_id));
                             send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                         }
                         ClientMessage::ViewportResize { viewport_w, viewport_h, dpr } => {
                             viewport = (viewport_w, viewport_h, dpr);
-                            if let Some((s, _)) = &active {
+                            state.tab_pool.lock().unwrap().last_viewport = viewport;
+                            if let Some((_, s, _)) = &active {
                                 s.handle_client_message(ClientMessage::ViewportResize {
                                     viewport_w,
                                     viewport_h,
@@ -1033,7 +1110,7 @@ async fn drive_chromium_session(
                                 viewport.2,
                             ).await {
                                 Ok((tab_id, s)) => {
-                                    if let Some((prev, sub_id)) = active.take() {
+                                    if let Some((_, prev, sub_id)) = active.take() {
                                         prev.detach_if(sub_id);
                                     }
                                     {
@@ -1042,7 +1119,7 @@ async fn drive_chromium_session(
                                         pool.active_tab_id = tab_id;
                                     }
                                     let sub_id = s.attach(out_tx.clone(), Arc::clone(&known));
-                                    active = Some((s, sub_id));
+                                    active = Some((tab_id, s, sub_id));
                                     state.bump_tab_list();
                                     send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                                 }
@@ -1061,7 +1138,7 @@ async fn drive_chromium_session(
                                 found
                             };
                             if let Some(s) = target {
-                                if let Some((prev, sub_id)) = active.take() {
+                                if let Some((_, prev, sub_id)) = active.take() {
                                     prev.detach_if(sub_id);
                                 }
                                 s.handle_client_message(ClientMessage::ViewportResize {
@@ -1070,7 +1147,7 @@ async fn drive_chromium_session(
                                     dpr: viewport.2,
                                 });
                                 let sub_id = s.attach(out_tx.clone(), Arc::clone(&known));
-                                active = Some((s, sub_id));
+                                active = Some((tab_id, s, sub_id));
                                 state.bump_tab_list();
                                 send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                             }
@@ -1088,7 +1165,7 @@ async fn drive_chromium_session(
                                             .map(|t| (t.tab_id, Arc::clone(&t.session)));
                                         if let Some((next_id, next_session)) = next_choice {
                                             pool.active_tab_id = next_id;
-                                            (Some(removed.session), Some(next_session), true)
+                                            (Some(removed.session), Some((next_id, next_session)), true)
                                         } else {
                                             pool.active_tab_id = 0;
                                             (Some(removed.session), None, true)
@@ -1103,17 +1180,17 @@ async fn drive_chromium_session(
 
                             if let Some(closed_session) = removed {
                                 if was_active {
-                                    if let Some((prev, sub_id)) = active.take() {
+                                    if let Some((_, prev, sub_id)) = active.take() {
                                         prev.detach_if(sub_id);
                                     }
-                                    if let Some(next_s) = next_active {
+                                    if let Some((next_id, next_s)) = next_active {
                                         next_s.handle_client_message(ClientMessage::ViewportResize {
                                             viewport_w: viewport.0,
                                             viewport_h: viewport.1,
                                             dpr: viewport.2,
                                         });
                                         let sub_id = next_s.attach(out_tx.clone(), Arc::clone(&known));
-                                        active = Some((next_s, sub_id));
+                                        active = Some((next_id, next_s, sub_id));
                                     } else if let Ok((new_id, fresh)) = open_tab_session(
                                         &state,
                                         &start_url,
@@ -1127,7 +1204,7 @@ async fn drive_chromium_session(
                                             pool.active_tab_id = new_id;
                                         }
                                         let sub_id = fresh.attach(out_tx.clone(), Arc::clone(&known));
-                                        active = Some((fresh, sub_id));
+                                        active = Some((new_id, fresh, sub_id));
                                     }
                                 }
                                 drop(closed_session);
@@ -1136,7 +1213,7 @@ async fn drive_chromium_session(
                             }
                         }
                         other => {
-                            if let Some((s, _)) = &active {
+                            if let Some((_, s, _)) = &active {
                                 s.handle_client_message(other);
                             }
                         }
@@ -1149,7 +1226,7 @@ async fn drive_chromium_session(
         }
     }
 
-    if let Some((s, sub_id)) = active.take() {
+    if let Some((_, s, sub_id)) = active.take() {
         s.detach_if(sub_id);
     }
 }
@@ -1222,6 +1299,7 @@ async fn drive_synthetic_session(
                                         title: "browsish://demo".to_owned(),
                                         url: "browsish://demo".to_owned(),
                                         is_loading: false,
+                                        favicon_url: String::new(),
                                     }],
                                 });
                                 msgs

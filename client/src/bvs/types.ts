@@ -164,6 +164,7 @@ export interface TabInfo {
   title: string;
   url: string;
   isLoading: boolean;
+  faviconUrl: string;
 }
 
 export const AX_FLAG_FOCUSABLE = 1 << 0;

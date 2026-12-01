@@ -494,6 +494,7 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
           title: p.str(),
           url: p.str(),
           isLoading: p.u8() !== 0,
+          faviconUrl: p.str(),
         };
       }
       return { kind: "TabList", activeTabId, tabs };

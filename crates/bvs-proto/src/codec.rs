@@ -1138,6 +1138,7 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
                 w.str(&t.title);
                 w.str(&t.url);
                 w.u8(u8::from(t.is_loading));
+                w.str(&t.favicon_url);
             }
             MSG_TAB_LIST
         }
@@ -1394,6 +1395,7 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                     title: r.str()?,
                     url: r.str()?,
                     is_loading: r.u8()? != 0,
+                    favicon_url: r.str()?,
                 });
             }
             Ok(ServerMessage::TabList {
@@ -1828,12 +1830,14 @@ mod tests {
                     title: "One".into(),
                     url: "https://one.test".into(),
                     is_loading: false,
+                    favicon_url: "data:image/png;base64,AA==".into(),
                 },
                 TabInfo {
                     tab_id: 2,
                     title: "Two".into(),
                     url: "https://two.test".into(),
                     is_loading: true,
+                    favicon_url: String::new(),
                 },
             ],
         };

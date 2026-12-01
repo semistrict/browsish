@@ -6,7 +6,9 @@
 
 #include <utility>
 
+#include "base/command_line.h"
 #include "base/containers/span.h"
+#include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
 #include "content/public/browser/devtools_agent_host.h"
@@ -68,7 +70,19 @@ void BrowsishBrowserHost::SetRustCallbacks(
 void BrowsishBrowserHost::Initialize(HeadlessBrowser* browser) {
   browser_ = browser;
   main_task_runner_ = browser_->BrowserMainThread();
-  browser_context_ = browser_->CreateBrowserContext();
+
+  HeadlessBrowserContext::CreateParams ctx_params;
+  // Block orphaned popups; Page.windowOpen opens real tabs in TabPool instead.
+  ctx_params.block_new_web_contents = true;
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  if (cmd->HasSwitch("user-data-dir")) {
+    base::FilePath dir = cmd->GetSwitchValuePath("user-data-dir");
+    if (!dir.empty()) {
+      ctx_params.user_data_dir = dir;
+      ctx_params.incognito_mode = false;
+    }
+  }
+  browser_context_ = browser_->CreateBrowserContext(std::move(ctx_params));
   CHECK(browser_context_);
   browser_->SetDefaultBrowserContext(browser_context_);
 }

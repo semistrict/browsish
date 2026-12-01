@@ -139,10 +139,16 @@ int main(int argc, const char** argv) {
   rust_argv.reserve(static_cast<size_t>(argc) + 1);
 
   bool user_no_sandbox = false;
+  std::string user_data_dir;
   for (int i = 0; i < argc; ++i) {
     if (i > 0 && std::strcmp(argv[i], "--no-sandbox") == 0) {
       user_no_sandbox = true;
       continue;  // forward to Chromium, not clap
+    }
+    if (i > 0 && std::strcmp(argv[i], "--user-data-dir") == 0 && i + 1 < argc) {
+      user_data_dir = argv[i + 1];
+    } else if (i > 0 && std::strncmp(argv[i], "--user-data-dir=", 16) == 0) {
+      user_data_dir = argv[i] + 16;
     }
     orig_args.emplace_back(argv[i]);
     rust_argv.push_back(orig_args.back().c_str());
@@ -156,6 +162,9 @@ int main(int argc, const char** argv) {
   chromium_args.emplace_back("--disable-dev-shm-usage");
   if (user_no_sandbox) {
     chromium_args.emplace_back("--no-sandbox");
+  }
+  if (!user_data_dir.empty()) {
+    chromium_args.emplace_back("--user-data-dir=" + user_data_dir);
   }
   const char* offline_env = std::getenv("BROWSISH_OFFLINE");
   if (offline_env && std::strcmp(offline_env, "1") == 0) {

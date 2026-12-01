@@ -230,8 +230,24 @@ async function boot() {
       if (tab.isLoading) item.classList.add("loading");
       item.title = tab.url || tab.title;
 
-      const dot = document.createElement("span");
-      dot.className = "tab-dot";
+      let iconEl: HTMLElement;
+      if (!tab.isLoading && tab.faviconUrl) {
+        const img = document.createElement("img");
+        img.className = "tab-favicon";
+        img.src = tab.faviconUrl;
+        img.alt = "";
+        img.decoding = "async";
+        img.addEventListener("error", () => {
+          const fallback = document.createElement("span");
+          fallback.className = "tab-dot";
+          img.replaceWith(fallback);
+        });
+        iconEl = img;
+      } else {
+        const dot = document.createElement("span");
+        dot.className = "tab-dot";
+        iconEl = dot;
+      }
 
       const titleEl = document.createElement("span");
       titleEl.className = "tab-title";
@@ -253,8 +269,14 @@ async function boot() {
           canvas.focus();
         }
       });
+      item.addEventListener("auxclick", (ev) => {
+        if (ev.button === 1) {
+          ev.preventDefault();
+          backend.tabClose(tab.tabId);
+        }
+      });
 
-      item.append(dot, titleEl, closeBtn);
+      item.append(iconEl, titleEl, closeBtn);
       tabListEl.appendChild(item);
     }
   };

@@ -510,6 +510,7 @@ pub struct TabInfo {
     pub title: String,
     pub url: String,
     pub is_loading: bool,
+    pub favicon_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
