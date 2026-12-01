@@ -14,6 +14,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "cc/cc_export.h"
+
 namespace browsish {
 
 inline constexpr uint16_t kBvsMagic = 0x4256;
@@ -182,13 +184,26 @@ class ByteWriter {
 // Fast 64-bit FNV-1a hash for local dedup keys inside the Chromium process.
 uint64_t HashBytes64(const uint8_t* data, size_t len);
 
-// Singleton Unix-domain socket BVS transport used by Chromium renderer/compositor hooks.
-// Complete no-op when BROWSISH_SOCKET env var is unset.
+// Optional in-process/Mojo envelope sink registered by HeadlessContentRendererClient.
+// When set, BvsClient streams complete BVS v1 envelopes through this callback
+// (sandbox-safe, no filesystem socket required) keyed by `layer_tree_id`.
+using EnvelopeCallback = void (*)(int layer_tree_id,
+                                  const uint8_t* envelope_data,
+                                  size_t envelope_len);
+CC_EXPORT void SetEnvelopeCallback(EnvelopeCallback cb);
+CC_EXPORT void ResetTreeState(int layer_tree_id);
+CC_EXPORT bool ShouldSkipSoftwareRaster();
+
+// Per-LayerTree BVS transport used by Chromium renderer/compositor hooks.
+// Uses the registered Mojo EnvelopeCallback when in-process mode is active,
+// otherwise falls back to BROWSISH_SOCKET Unix-domain socket (or no-op if unset).
 class BvsClient {
  public:
   static BvsClient& Get();
+  static BvsClient& ForTree(int layer_tree_id);
 
-  bool IsEnabled() const { return enabled_; }
+  bool IsEnabled() const;
+  void ResetCache();
 
   bool HasFont(uint64_t font_id);
   void SendDefineFont(uint64_t font_id,
@@ -221,13 +236,14 @@ class BvsClient {
                       const std::vector<LayerQuadData>& layers);
 
  private:
-  BvsClient();
+  explicit BvsClient(int layer_tree_id);
   ~BvsClient();
 
   bool EnsureConnectedLocked();
   void SendEnvelopeLocked(uint8_t msg_type, const std::vector<uint8_t>& payload);
 
-  bool enabled_ = false;
+  int layer_tree_id_ = 0;
+  bool socket_enabled_ = false;
   std::string socket_path_;
   std::mutex mu_;
   int fd_ = -1;

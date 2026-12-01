@@ -5,6 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+name = "browsish_server"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "browsish-server"
+path = "src/main.rs"
+
 [dependencies]
 axum.workspace = true
 bvs-producer-chromium.workspace = true
@@ -12,6 +20,7 @@ bvs-producer-synth.workspace = true
 bvs-proto.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Builds the single-binary `browsish` executable combining:
+#   1. Web client (`client/dist`, embedded directly into `browsish-server`)
+#   2. `browsish-server` Rust staticlib (symbols localized to only `browsish_server_main`)
+#   3. Patched Chromium `headless_shell` (`//headless:browsish`)
+#
+# Modes:
+#   default       Full static zero-sidecar single binary in `out/BrowsishSingle`
+#                 (is_component_build=false, embedded .pak, embedded ICU, embedded V8 snapshot)
+#   --component   Fast incremental link in `out/Browsish` (component build for quick local testing)
+#   --gn-only     Build client + Rust staticlib + run `gn gen`, stop before `autoninja`
+#   --skip-client Reuse existing `client/dist` without running `pnpm build`
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+COMPONENT_MODE=0
+GN_ONLY=0
+SKIP_CLIENT=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --component)   COMPONENT_MODE=1 ;;
+    --gn-only)     GN_ONLY=1 ;;
+    --skip-client) SKIP_CLIENT=1 ;;
+    -h|--help)
+      sed -n '3,16p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "unknown argument: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+JOBS="${BROWSISH_JOBS:-6}"
+
+resolve_chromium_dir() {
+  if [ -n "${BROWSISH_CHROMIUM_DIR:-}" ]; then
+    printf '%s\n' "$BROWSISH_CHROMIUM_DIR"
+    return
+  fi
+  if [ -d "$ROOT/vendor/chromium/src" ]; then
+    printf '%s\n' "$ROOT/vendor/chromium"
+    return
+  fi
+  local common_git
+  if common_git="$(git -C "$ROOT" rev-parse --git-common-dir 2>/dev/null)"; then
+    local main_root
+    main_root="$(cd "$ROOT" && cd "$common_git/.." && pwd)"
+    if [ -d "$main_root/vendor/chromium/src" ]; then
+      printf '%s\n' "$main_root/vendor/chromium"
+      return
+    fi
+  fi
+  printf '%s\n' "$ROOT/vendor/chromium"
+}
+
+resolve_cc_wrapper() {
+  if [ "${BROWSISH_CC_WRAPPER:-}" = "none" ]; then
+    return
+  fi
+  if [ -n "${BROWSISH_CC_WRAPPER:-}" ]; then
+    printf '%s\n' "$BROWSISH_CC_WRAPPER"
+    return
+  fi
+  if command -v ccache >/dev/null 2>&1; then
+    printf 'ccache\n'
+  elif command -v sccache >/dev/null 2>&1; then
+    printf 'sccache\n'
+  fi
+}
+
+CHROOT="$(resolve_chromium_dir)"
+DEPOT="$CHROOT/depot_tools"
+SRC="$CHROOT/src"
+CC_WRAPPER="$(resolve_cc_wrapper || true)"
+
+if [ ! -d "$SRC/headless" ]; then
+  echo "error: Chromium checkout not found at $SRC (run chromium/setup.sh or set BROWSISH_CHROMIUM_DIR)" >&2
+  exit 1
+fi
+
+if [ "$COMPONENT_MODE" = "1" ]; then
+  OUT_DIR="${BROWSISH_OUT_DIR:-out/Browsish}"
+  # If reusing a pre-built component out dir that was compiled without cc_wrapper,
+  # don't flip cc_wrapper unexpectedly and trigger a full rebuild unless explicitly requested.
+  if [ -z "${BROWSISH_CC_WRAPPER:-}" ] \
+    && [ -f "$SRC/$OUT_DIR/args.gn" ] \
+    && ! grep -q '^cc_wrapper\s*=' "$SRC/$OUT_DIR/args.gn"; then
+    CC_WRAPPER=""
+    echo "==> Preserving existing $OUT_DIR build without cc_wrapper (set BROWSISH_CC_WRAPPER=ccache to enable)"
+  fi
+else
+  OUT_DIR="${BROWSISH_OUT_DIR:-out/BrowsishSingle}"
+fi
+
+# 1. Build web client assets so build.rs embeds them into libbrowsish_server.a
+if [ "$SKIP_CLIENT" = "0" ]; then
+  echo "==> Building web client (client/dist)"
+  (cd "$ROOT/client" && pnpm install --frozen-lockfile && pnpm build)
+elif [ ! -d "$ROOT/client/dist" ]; then
+  echo "error: --skip-client passed but $ROOT/client/dist does not exist" >&2
+  exit 1
+fi
+
+# 2. Build Rust browsish-server staticlib (with sccache if installed)
+if [ -z "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
+  export RUSTC_WRAPPER="sccache"
+  echo "==> Rust compiler cache: sccache"
+fi
+
+OS="$(uname -s)"
+if [ "$OS" = "Darwin" ]; then
+  # Match Chromium's macOS minimum deployment target so ld64.lld accepts the localized object.
+  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+fi
+
+echo "==> Building browsish-server release staticlib (-j $JOBS)"
+BROWSISH_CLIENT_DIR="$ROOT/client/dist" \
+  cargo build --manifest-path "$ROOT/Cargo.toml" -j "$JOBS" --release --lib -p browsish-server
+
+STATICLIB="$ROOT/target/release/libbrowsish_server.a"
+if [ ! -f "$STATICLIB" ]; then
+  echo "error: expected staticlib at $STATICLIB" >&2
+  exit 1
+fi
+
+# 3. Localize all symbols except `browsish_server_main` so Rust stdlib & zstd
+#    inside libbrowsish_server.a cannot collide with Chromium's own Rust/zstd symbols.
+#    Place it outside `out/` so GN treats it as a prebuilt input (not a missing action output).
+mkdir -p "$SRC/$OUT_DIR"
+LOCALIZED_OBJ="$SRC/headless/browsish_server_localized.o"
+
+echo "==> Localizing Rust staticlib symbols -> $LOCALIZED_OBJ"
+if [ "$OS" = "Darwin" ]; then
+  clang -r -nostdlib \
+    -mmacos-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
+    -Wl,-exported_symbol,_browsish_server_main \
+    -Wl,-exported_symbol,_browsish_inproc_start \
+    -Wl,-exported_symbol,_browsish_inproc_on_bvs_envelope \
+    -Wl,-exported_symbol,_browsish_inproc_on_cdp_message \
+    -Wl,-exported_symbol,_browsish_inproc_on_tab_closed \
+    -Wl,-force_load,"$STATICLIB" \
+    -o "$LOCALIZED_OBJ"
+elif [ "$OS" = "Linux" ]; then
+  MERGED_OBJ="$SRC/headless/browsish_server_merged.o"
+  OBJCOPY="$SRC/third_party/llvm-build/Release+Asserts/bin/llvm-objcopy"
+  if [ ! -x "$OBJCOPY" ]; then
+    OBJCOPY="$(command -v llvm-objcopy || command -v objcopy)"
+  fi
+  ld -r --whole-archive "$STATICLIB" -o "$MERGED_OBJ"
+  "$OBJCOPY" \
+    --keep-global-symbol=browsish_server_main \
+    --keep-global-symbol=browsish_inproc_start \
+    --keep-global-symbol=browsish_inproc_on_bvs_envelope \
+    --keep-global-symbol=browsish_inproc_on_cdp_message \
+    --keep-global-symbol=browsish_inproc_on_tab_closed \
+    "$MERGED_OBJ" "$LOCALIZED_OBJ"
+  rm -f "$MERGED_OBJ"
+else
+  echo "error: unsupported OS for symbol localization: $OS" >&2
+  exit 1
+fi
+
+# 4. Ensure Chromium patches (cc/browsish + headless:browsish target) are applied
+BROWSISH_CHROMIUM_DIR="$CHROOT" "$ROOT/chromium/apply_patch.sh"
+
+# 5. Configure GN args & build `//headless:browsish`
+export PATH="$DEPOT:$PATH"
+export DEPOT_TOOLS_METRICS=0
+
+cd "$SRC"
+
+GN_OBJ_PATH="//headless/browsish_server_localized.o"
+
+{
+  cat <<GN
+is_debug = false
+dcheck_always_on = false
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0
+enable_widevine = false
+proprietary_codecs = false
+angle_enable_metal = false
+browsish_server_obj = "$GN_OBJ_PATH"
+GN
+  if [ "$COMPONENT_MODE" = "1" ]; then
+    echo "is_component_build = true"
+  else
+    cat <<'GN'
+is_component_build = false
+headless_use_embedded_resources = true
+headless_enable_commands = false
+icu_use_data_file = false
+v8_use_external_startup_data = false
+GN
+  fi
+  if [ -n "$CC_WRAPPER" ]; then
+    echo "cc_wrapper = \"$CC_WRAPPER\""
+  fi
+} > "$OUT_DIR/args.gn"
+
+if [ "$CC_WRAPPER" = "ccache" ]; then
+  export CCACHE_SLOPPINESS="${CCACHE_SLOPPINESS:-time_macros,include_file_mtime,include_file_ctime}"
+  export CCACHE_BASEDIR="${CCACHE_BASEDIR:-$SRC}"
+  echo "==> Chromium compiler cache: ccache (CCACHE_BASEDIR=$CCACHE_BASEDIR)"
+elif [ -n "$CC_WRAPPER" ]; then
+  echo "==> Chromium compiler cache: $CC_WRAPPER"
+fi
+
+echo "==> Running gn gen $OUT_DIR"
+if [ "$COMPONENT_MODE" = "1" ]; then
+  gn gen "$OUT_DIR"
+else
+  # Scope GN to //headless:browsish so unrelated test-only targets (e.g. ui/views/examples)
+  # don't fail when icu_use_data_file = false, and cut gn gen time by ~4x.
+  gn gen "$OUT_DIR" --root-target="//headless:browsish" --root-pattern="//headless:browsish"
+fi
+
+if [ "$GN_ONLY" = "1" ]; then
+  echo "==> --gn-only requested; stopping before autoninja."
+  exit 0
+fi
+
+echo "==> Building //headless:browsish with -j $JOBS"
+nice -n 10 autoninja -j "$JOBS" -C "$OUT_DIR" browsish
+
+BIN_PATH="$SRC/$OUT_DIR/browsish"
+echo "==> Built single-binary browsish at: $BIN_PATH"
+if [ "$COMPONENT_MODE" = "0" ]; then
+  cp "$BIN_PATH" "$ROOT/target/release/browsish"
+  echo "==> Copied standalone binary to: $ROOT/target/release/browsish"
+  ls -lh "$ROOT/target/release/browsish"
+else
+  ls -lh "$BIN_PATH"
+fi

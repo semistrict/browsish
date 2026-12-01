@@ -96,13 +96,72 @@ impl Default for PointerState {
     }
 }
 
-/// Drives a patched `headless_shell` process:
-/// - Control plane: stock CDP WebSocket (navigation, resize, mouse/wheel/key input, page metadata)
-/// - Data plane: Unix domain socket receiving raw BVS v1 frames emitted from Chromium's `cc` compositor
+/// Snapshot of a tab's page metadata (for `/api/tabs` and diagnostics).
+#[derive(Debug, Clone)]
+pub struct TabMetaSnapshot {
+    pub url: String,
+    pub title: String,
+    pub is_loading: bool,
+}
+
+/// Swappable output channel so persistent tabs can keep running while clients attach/detach.
+#[derive(Clone)]
+struct OutSink {
+    inner: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+}
+
+impl OutSink {
+    fn new(tx: Option<mpsc::Sender<Vec<u8>>>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(tx)),
+        }
+    }
+
+    fn attach(&self, tx: mpsc::Sender<Vec<u8>>) {
+        *self.inner.lock().unwrap() = Some(tx);
+    }
+
+    fn detach(&self) {
+        *self.inner.lock().unwrap() = None;
+    }
+
+    /// Sends a frame to the currently attached WebSocket client, if any.
+    /// Returns `false` only if a client was attached and its receiver dropped.
+    async fn send(&self, frame: Vec<u8>) -> bool {
+        let tx = self.inner.lock().unwrap().clone();
+        match tx {
+            Some(tx) => tx.send(frame).await.is_ok(),
+            None => true,
+        }
+    }
+}
+
+/// Non-blocking handle used by Chromium's browser UI thread (in-process mode)
+/// to feed Mojo BVS envelopes and in-process DevTools messages into a `ChromiumSession`.
+#[derive(Clone)]
+pub struct InProcessTabHandle {
+    bvs_tx: mpsc::UnboundedSender<Vec<u8>>,
+    cdp_in_tx: mpsc::UnboundedSender<String>,
+}
+
+impl InProcessTabHandle {
+    pub fn push_bvs_envelope(&self, envelope: &[u8]) {
+        let _ = self.bvs_tx.send(envelope.to_vec());
+    }
+
+    pub fn push_cdp_message(&self, json: &str) {
+        let _ = self.cdp_in_tx.send(json.to_owned());
+    }
+}
+
+/// Drives a patched Chromium tab, either:
+/// - Out-of-process (`spawn` / `spawn_with_args`): child `headless_shell`, localhost CDP WebSocket, `AF_UNIX` BVS socket
+/// - In-process (`from_in_process`): shared `HeadlessBrowser`, in-process `DevToolsAgentHost`, sandbox-safe Mojo `BrowsishBvsSink`
 pub struct ChromiumSession {
-    child: Child,
-    socket_path: PathBuf,
-    out_tx: mpsc::Sender<Vec<u8>>,
+    child: Option<Child>,
+    socket_path: Option<PathBuf>,
+    on_close: Option<Box<dyn FnOnce() + Send + Sync>>,
+    out_sink: OutSink,
     cdp_tx: mpsc::UnboundedSender<Value>,
     next_cdp_id: Arc<AtomicU64>,
     pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>>,
@@ -110,12 +169,36 @@ pub struct ChromiumSession {
     meta_state: Arc<Mutex<PageMetaState>>,
     pointer_state: Mutex<PointerState>,
     cursor_probe_in_flight: Arc<AtomicBool>,
-    _tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl ChromiumSession {
     pub async fn spawn(
         chromium_bin: &Path,
+        session_id: &str,
+        initial_url: &str,
+        viewport_w: f32,
+        viewport_h: f32,
+        dpr: f32,
+        out_tx: mpsc::Sender<Vec<u8>>,
+    ) -> Result<Self, ChromiumError> {
+        Self::spawn_with_args(
+            chromium_bin,
+            &[],
+            session_id,
+            initial_url,
+            viewport_w,
+            viewport_h,
+            dpr,
+            out_tx,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_with_args(
+        chromium_bin: &Path,
+        extra_args: &[String],
         session_id: &str,
         initial_url: &str,
         viewport_w: f32,
@@ -148,6 +231,7 @@ impl ChromiumSession {
 
         let mut cmd = Command::new(chromium_bin);
         cmd.env("BROWSISH_SOCKET", &socket_path)
+            .args(extra_args)
             .arg("--no-sandbox")
             .arg("--disable-gpu")
             .arg("--disable-gpu-sandbox")
@@ -170,20 +254,21 @@ impl ChromiumSession {
         let pending_cdp_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let font_subsetter = Arc::new(Mutex::new(FontSubsetter::new()));
+        let out_sink = OutSink::new(Some(out_tx));
 
         // Spawn Unix socket BVS frame reader (accepts connections from renderer processes)
-        let bvs_tx = out_tx.clone();
+        let bvs_sink = out_sink.clone();
         let bvs_ack = Arc::clone(&acked_input_seq);
         let bvs_fonts = Arc::clone(&font_subsetter);
         let unix_task = tokio::spawn(async move {
             loop {
                 match unix_listener.accept().await {
                     Ok((stream, _)) => {
-                        let tx = bvs_tx.clone();
+                        let sink = bvs_sink.clone();
                         let ack = Arc::clone(&bvs_ack);
                         let fonts = Arc::clone(&bvs_fonts);
                         tokio::spawn(async move {
-                            if let Err(err) = pump_bvs_unix_stream(stream, tx, ack, fonts).await {
+                            if let Err(err) = pump_bvs_unix_stream_sink(stream, sink, ack, fonts).await {
                                 tracing::debug!(%err, "browsish unix renderer stream closed");
                             }
                         });
@@ -219,7 +304,7 @@ impl ChromiumSession {
         let meta_state = Arc::new(Mutex::new(PageMetaState::default()));
         let cursor_probe_in_flight = Arc::new(AtomicBool::new(false));
 
-        let meta_tx = out_tx.clone();
+        let meta_sink = out_sink.clone();
         let reader_ack = Arc::clone(&acked_input_seq);
         let reader_pending = Arc::clone(&pending_scroll_acks);
         let reader_cdp_calls = Arc::clone(&pending_cdp_calls);
@@ -229,107 +314,25 @@ impl ChromiumSession {
         let reader_task = tokio::spawn(async move {
             while let Some(Ok(msg)) = ws_read.next().await {
                 let WsMsg::Text(txt) = msg else { continue };
-                let Ok(val) = serde_json::from_str::<Value>(&txt) else {
-                    continue;
-                };
-                if let Some(cdp_id) = val.get("id").and_then(Value::as_u64) {
-                    if let Some(input_seq) = reader_pending.lock().unwrap().remove(&cdp_id) {
-                        reader_ack.fetch_max(input_seq, Ordering::Relaxed);
-                    }
-                    if let Some(waiter) = reader_cdp_calls.lock().unwrap().remove(&cdp_id) {
-                        let _ = waiter.send(val.clone());
-                    }
-                }
-                if let Some(method) = val.get("method").and_then(Value::as_str) {
-                    match method {
-                        "Page.frameNavigated" => {
-                            let is_top = val
-                                .pointer("/params/frame/parentId")
-                                .is_none();
-                            if is_top
-                                && let Some(u) =
-                                    val.pointer("/params/frame/url").and_then(Value::as_str)
-                            {
-                                let meta = {
-                                    let mut st = reader_meta_state.lock().unwrap();
-                                    st.url = u.to_owned();
-                                    st.is_loading = true;
-                                    st.to_message()
-                                };
-                                let _ = meta_tx.send(encode_server_message(&meta)).await;
-                                spawn_refresh_nav_meta(
-                                    reader_cdp_tx.clone(),
-                                    Arc::clone(&reader_next_id),
-                                    Arc::clone(&reader_cdp_calls),
-                                    Arc::clone(&reader_meta_state),
-                                    meta_tx.clone(),
-                                );
-                            }
-                        }
-                        "Page.navigatedWithinDocument" => {
-                            if let Some(u) = val.pointer("/params/url").and_then(Value::as_str) {
-                                let meta = {
-                                    let mut st = reader_meta_state.lock().unwrap();
-                                    st.url = u.to_owned();
-                                    st.to_message()
-                                };
-                                let _ = meta_tx.send(encode_server_message(&meta)).await;
-                                spawn_refresh_nav_meta(
-                                    reader_cdp_tx.clone(),
-                                    Arc::clone(&reader_next_id),
-                                    Arc::clone(&reader_cdp_calls),
-                                    Arc::clone(&reader_meta_state),
-                                    meta_tx.clone(),
-                                );
-                            }
-                        }
-                        "Page.domContentEventFired" => {
-                            spawn_refresh_nav_meta(
-                                reader_cdp_tx.clone(),
-                                Arc::clone(&reader_next_id),
-                                Arc::clone(&reader_cdp_calls),
-                                Arc::clone(&reader_meta_state),
-                                meta_tx.clone(),
-                            );
-                        }
-                        "Page.loadEventFired" => {
-                            let meta = {
-                                let mut st = reader_meta_state.lock().unwrap();
-                                st.is_loading = false;
-                                st.to_message()
-                            };
-                            let _ = meta_tx.send(encode_server_message(&meta)).await;
-                            spawn_refresh_nav_meta(
-                                reader_cdp_tx.clone(),
-                                Arc::clone(&reader_next_id),
-                                Arc::clone(&reader_cdp_calls),
-                                Arc::clone(&reader_meta_state),
-                                meta_tx.clone(),
-                            );
-                        }
-                        "Target.targetInfoChanged" => {
-                            if let Some(t) = val
-                                .pointer("/params/targetInfo/title")
-                                .and_then(Value::as_str)
-                            {
-                                let meta = {
-                                    let mut st = reader_meta_state.lock().unwrap();
-                                    st.title = t.to_owned();
-                                    st.to_message()
-                                };
-                                let _ = meta_tx.send(encode_server_message(&meta)).await;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                handle_cdp_incoming(
+                    &txt,
+                    &reader_pending,
+                    &reader_ack,
+                    &reader_cdp_calls,
+                    &reader_meta_state,
+                    &reader_cdp_tx,
+                    &reader_next_id,
+                    &meta_sink,
+                )
+                .await;
             }
         });
 
         let session = Self {
-            child,
-            socket_path,
-            out_tx,
+            child: Some(child),
+            socket_path: Some(socket_path),
+            on_close: None,
+            out_sink,
             cdp_tx,
             next_cdp_id,
             pending_scroll_acks,
@@ -337,13 +340,107 @@ impl ChromiumSession {
             meta_state,
             pointer_state: Mutex::new(PointerState::default()),
             cursor_probe_in_flight,
-            _tasks: vec![unix_task, writer_task, reader_task],
+            tasks: vec![unix_task, writer_task, reader_task],
         };
 
-        session.send_cdp("Page.enable", json!({}));
+        session.init_cdp_viewport(w, h);
+        Ok(session)
+    }
+
+    /// Creates a `ChromiumSession` backed by Chromium's in-process `HeadlessBrowser`:
+    /// - Control plane: direct in-process `content::DevToolsAgentHost` (no TCP/WebSocket)
+    /// - Data plane: sandbox-safe Mojo `BrowsishBvsSink` envelopes pushed via `InProcessTabHandle`
+    pub fn from_in_process<F, C>(
+        viewport_w: f32,
+        viewport_h: f32,
+        out_tx: Option<mpsc::Sender<Vec<u8>>>,
+        send_cdp_fn: F,
+        on_close: C,
+    ) -> (Self, InProcessTabHandle)
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+        C: FnOnce() + Send + Sync + 'static,
+    {
+        let w = (viewport_w.round() as u32).max(320);
+        let h = (viewport_h.round() as u32).max(240);
+
+        let acked_input_seq = Arc::new(AtomicU64::new(0));
+        let pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_cdp_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let font_subsetter = Arc::new(Mutex::new(FontSubsetter::new()));
+        let out_sink = OutSink::new(out_tx);
+        let meta_state = Arc::new(Mutex::new(PageMetaState::default()));
+        let cursor_probe_in_flight = Arc::new(AtomicBool::new(false));
+        let next_cdp_id = Arc::new(AtomicU64::new(1));
+
+        let (cdp_tx, mut cdp_rx) = mpsc::unbounded_channel::<Value>();
+        let writer_task = tokio::spawn(async move {
+            while let Some(cmd) = cdp_rx.recv().await {
+                let txt = cmd.to_string();
+                send_cdp_fn(&txt);
+            }
+        });
+
+        let (cdp_in_tx, mut cdp_in_rx) = mpsc::unbounded_channel::<String>();
+        let reader_pending = Arc::clone(&pending_scroll_acks);
+        let reader_ack = Arc::clone(&acked_input_seq);
+        let reader_cdp_calls = Arc::clone(&pending_cdp_calls);
+        let reader_meta_state = Arc::clone(&meta_state);
+        let reader_cdp_tx = cdp_tx.clone();
+        let reader_next_id = Arc::clone(&next_cdp_id);
+        let reader_sink = out_sink.clone();
+        let reader_task = tokio::spawn(async move {
+            while let Some(txt) = cdp_in_rx.recv().await {
+                handle_cdp_incoming(
+                    &txt,
+                    &reader_pending,
+                    &reader_ack,
+                    &reader_cdp_calls,
+                    &reader_meta_state,
+                    &reader_cdp_tx,
+                    &reader_next_id,
+                    &reader_sink,
+                )
+                .await;
+            }
+        });
+
+        let (bvs_tx, mut bvs_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let bvs_sink = out_sink.clone();
+        let bvs_ack = Arc::clone(&acked_input_seq);
+        let bvs_fonts = Arc::clone(&font_subsetter);
+        let bvs_task = tokio::spawn(async move {
+            while let Some(envelope) = bvs_rx.recv().await {
+                let _ = process_bvs_envelope(&envelope, &bvs_sink, &bvs_ack, &bvs_fonts).await;
+            }
+        });
+
+        let session = Self {
+            child: None,
+            socket_path: None,
+            on_close: Some(Box::new(on_close)),
+            out_sink,
+            cdp_tx,
+            next_cdp_id,
+            pending_scroll_acks,
+            pending_cdp_calls,
+            meta_state,
+            pointer_state: Mutex::new(PointerState::default()),
+            cursor_probe_in_flight,
+            tasks: vec![writer_task, reader_task, bvs_task],
+        };
+
+        session.init_cdp_viewport(w, h);
+        (session, InProcessTabHandle { bvs_tx, cdp_in_tx })
+    }
+
+    fn init_cdp_viewport(&self, w: u32, h: u32) {
+        self.send_cdp("Page.enable", json!({}));
         // Render in 1:1 CSS logical pixels remotely; the local CanvasKit GPU scales by client DPR
         // so all vector paths and SFNT glyphs rasterize natively at 2x/3x Retina without double-scaling.
-        session.send_cdp(
+        self.send_cdp(
             "Emulation.setDeviceMetricsOverride",
             json!({
                 "width": w,
@@ -353,14 +450,34 @@ impl ChromiumSession {
             }),
         );
         spawn_refresh_nav_meta(
-            session.cdp_tx.clone(),
-            Arc::clone(&session.next_cdp_id),
-            Arc::clone(&session.pending_cdp_calls),
-            Arc::clone(&session.meta_state),
-            session.out_tx.clone(),
+            self.cdp_tx.clone(),
+            Arc::clone(&self.next_cdp_id),
+            Arc::clone(&self.pending_cdp_calls),
+            Arc::clone(&self.meta_state),
+            self.out_sink.clone(),
         );
+    }
 
-        Ok(session)
+    pub fn attach_output(&self, tx: mpsc::Sender<Vec<u8>>) {
+        self.out_sink.attach(tx);
+        let meta = self.meta_state.lock().unwrap().to_message();
+        let sink = self.out_sink.clone();
+        tokio::spawn(async move {
+            let _ = sink.send(encode_server_message(&meta)).await;
+        });
+    }
+
+    pub fn detach_output(&self) {
+        self.out_sink.detach();
+    }
+
+    pub fn meta_snapshot(&self) -> TabMetaSnapshot {
+        let st = self.meta_state.lock().unwrap();
+        TabMetaSnapshot {
+            url: st.url.clone(),
+            title: st.title.clone(),
+            is_loading: st.is_loading,
+        }
     }
 
     pub fn handle_client_message(&self, msg: ClientMessage) {
@@ -524,7 +641,7 @@ impl ChromiumSession {
                     let next_id = Arc::clone(&self.next_cdp_id);
                     let pending = Arc::clone(&self.pending_cdp_calls);
                     let meta_state = Arc::clone(&self.meta_state);
-                    let out_tx = self.out_tx.clone();
+                    let out_sink = self.out_sink.clone();
                     let in_flight = Arc::clone(&self.cursor_probe_in_flight);
                     tokio::spawn(async move {
                         let expr = format!(
@@ -551,7 +668,7 @@ impl ChromiumSession {
                                 }
                             };
                             if let Some(meta) = changed_msg {
-                                let _ = out_tx.send(encode_server_message(&meta)).await;
+                                let _ = out_sink.send(encode_server_message(&meta)).await;
                             }
                         }
                         in_flight.store(false, Ordering::Release);
@@ -619,7 +736,7 @@ impl ChromiumSession {
                     let cdp_tx = self.cdp_tx.clone();
                     let next_id = Arc::clone(&self.next_cdp_id);
                     let pending = Arc::clone(&self.pending_cdp_calls);
-                    let out_tx = self.out_tx.clone();
+                    let out_sink = self.out_sink.clone();
                     let is_cut = code == "KeyX";
                     tokio::spawn(async move {
                         let expr = "(()=>{const ae=document.activeElement;if(ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA')&&typeof ae.selectionStart==='number'&&typeof ae.selectionEnd==='number'&&ae.selectionEnd>ae.selectionStart){return ae.value.slice(ae.selectionStart,ae.selectionEnd);}return window.getSelection?window.getSelection().toString():'';})()";
@@ -638,7 +755,7 @@ impl ChromiumSession {
                             let msg = ServerMessage::ClipboardCopy {
                                 text: copied.to_owned(),
                             };
-                            let _ = out_tx.send(encode_server_message(&msg)).await;
+                            let _ = out_sink.send(encode_server_message(&msg)).await;
                         }
                         if is_cut {
                             let _ = cdp_call_raw(
@@ -735,8 +852,122 @@ impl ChromiumSession {
 
 impl Drop for ChromiumSession {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
-        let _ = std::fs::remove_file(&self.socket_path);
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+        if let Some(path) = self.socket_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(on_close) = self.on_close.take() {
+            on_close();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_cdp_incoming(
+    txt: &str,
+    pending_scroll_acks: &Mutex<HashMap<u64, u64>>,
+    acked_input_seq: &AtomicU64,
+    pending_cdp_calls: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    meta_state: &Arc<Mutex<PageMetaState>>,
+    cdp_tx: &mpsc::UnboundedSender<Value>,
+    next_cdp_id: &Arc<AtomicU64>,
+    out_sink: &OutSink,
+) {
+    let Ok(val) = serde_json::from_str::<Value>(txt) else {
+        return;
+    };
+    if let Some(cdp_id) = val.get("id").and_then(Value::as_u64) {
+        if let Some(input_seq) = pending_scroll_acks.lock().unwrap().remove(&cdp_id) {
+            acked_input_seq.fetch_max(input_seq, Ordering::Relaxed);
+        }
+        if let Some(waiter) = pending_cdp_calls.lock().unwrap().remove(&cdp_id) {
+            let _ = waiter.send(val.clone());
+        }
+    }
+    if let Some(method) = val.get("method").and_then(Value::as_str) {
+        match method {
+            "Page.frameNavigated" => {
+                let is_top = val.pointer("/params/frame/parentId").is_none();
+                if is_top
+                    && let Some(u) = val.pointer("/params/frame/url").and_then(Value::as_str)
+                {
+                    let meta = {
+                        let mut st = meta_state.lock().unwrap();
+                        st.url = u.to_owned();
+                        st.is_loading = true;
+                        st.to_message()
+                    };
+                    let _ = out_sink.send(encode_server_message(&meta)).await;
+                    spawn_refresh_nav_meta(
+                        cdp_tx.clone(),
+                        Arc::clone(next_cdp_id),
+                        Arc::clone(pending_cdp_calls),
+                        Arc::clone(meta_state),
+                        out_sink.clone(),
+                    );
+                }
+            }
+            "Page.navigatedWithinDocument" => {
+                if let Some(u) = val.pointer("/params/url").and_then(Value::as_str) {
+                    let meta = {
+                        let mut st = meta_state.lock().unwrap();
+                        st.url = u.to_owned();
+                        st.to_message()
+                    };
+                    let _ = out_sink.send(encode_server_message(&meta)).await;
+                    spawn_refresh_nav_meta(
+                        cdp_tx.clone(),
+                        Arc::clone(next_cdp_id),
+                        Arc::clone(pending_cdp_calls),
+                        Arc::clone(meta_state),
+                        out_sink.clone(),
+                    );
+                }
+            }
+            "Page.domContentEventFired" => {
+                spawn_refresh_nav_meta(
+                    cdp_tx.clone(),
+                    Arc::clone(next_cdp_id),
+                    Arc::clone(pending_cdp_calls),
+                    Arc::clone(meta_state),
+                    out_sink.clone(),
+                );
+            }
+            "Page.loadEventFired" => {
+                let meta = {
+                    let mut st = meta_state.lock().unwrap();
+                    st.is_loading = false;
+                    st.to_message()
+                };
+                let _ = out_sink.send(encode_server_message(&meta)).await;
+                spawn_refresh_nav_meta(
+                    cdp_tx.clone(),
+                    Arc::clone(next_cdp_id),
+                    Arc::clone(pending_cdp_calls),
+                    Arc::clone(meta_state),
+                    out_sink.clone(),
+                );
+            }
+            "Target.targetInfoChanged" => {
+                if let Some(t) = val
+                    .pointer("/params/targetInfo/title")
+                    .and_then(Value::as_str)
+                {
+                    let meta = {
+                        let mut st = meta_state.lock().unwrap();
+                        st.title = t.to_owned();
+                        st.to_message()
+                    };
+                    let _ = out_sink.send(encode_server_message(&meta)).await;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -781,7 +1012,7 @@ fn spawn_refresh_nav_meta(
     next_id: Arc<AtomicU64>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     meta_state: Arc<Mutex<PageMetaState>>,
-    out_tx: mpsc::Sender<Vec<u8>>,
+    out_sink: OutSink,
 ) {
     tokio::spawn(async move {
         let mut updated = false;
@@ -840,7 +1071,7 @@ fn spawn_refresh_nav_meta(
         }
         if updated {
             let meta = meta_state.lock().unwrap().to_message();
-            let _ = out_tx.send(encode_server_message(&meta)).await;
+            let _ = out_sink.send(encode_server_message(&meta)).await;
         }
     });
 }
@@ -908,8 +1139,18 @@ fn cdp_modifiers(m: u8) -> u32 {
 /// subsets fonts dynamically based on referenced glyphs, applies zstd compression
 /// on larger uncompressed payloads, and forwards to the WebSocket client.
 pub async fn pump_bvs_unix_stream(
-    mut stream: UnixStream,
+    stream: UnixStream,
     out_tx: mpsc::Sender<Vec<u8>>,
+    acked_input_seq: Arc<AtomicU64>,
+    font_subsetter: Arc<Mutex<FontSubsetter>>,
+) -> Result<(), std::io::Error> {
+    pump_bvs_unix_stream_sink(stream, OutSink::new(Some(out_tx)), acked_input_seq, font_subsetter)
+        .await
+}
+
+async fn pump_bvs_unix_stream_sink(
+    mut stream: UnixStream,
+    out_sink: OutSink,
     acked_input_seq: Arc<AtomicU64>,
     font_subsetter: Arc<Mutex<FontSubsetter>>,
 ) -> Result<(), std::io::Error> {
@@ -923,8 +1164,6 @@ pub async fn pump_bvs_unix_stream(
         }
         let magic = u16::from_le_bytes([hdr[0], hdr[1]]);
         let version = hdr[2];
-        let msg_type = hdr[3];
-        let flags = hdr[4];
         let payload_len = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
         if magic != BVS_MAGIC || version != BVS_VERSION {
             return Err(std::io::Error::new(
@@ -933,157 +1172,171 @@ pub async fn pump_bvs_unix_stream(
             ));
         }
 
-        let mut payload = vec![0u8; payload_len];
-        stream.read_exact(&mut payload).await?;
+        let mut envelope = vec![0u8; 10 + payload_len];
+        envelope[..10].copy_from_slice(&hdr);
+        stream.read_exact(&mut envelope[10..]).await?;
 
-        match msg_type {
-            MSG_DEFINE_FONT => {
-                // DefineFont: cache raw SFNT/TTC and defer sending until glyphs are referenced.
-                let mut tmp = Vec::with_capacity(10 + payload.len());
-                tmp.extend_from_slice(&hdr);
-                tmp.extend_from_slice(&payload);
-                match bvs_proto::decode_server_message(&tmp) {
-                    Ok(ServerMessage::DefineFont {
+        if !process_bvs_envelope(&envelope, &out_sink, &acked_input_seq, &font_subsetter).await {
+            return Ok(());
+        }
+    }
+}
+
+async fn process_bvs_envelope(
+    envelope: &[u8],
+    out_sink: &OutSink,
+    acked_input_seq: &AtomicU64,
+    font_subsetter: &Mutex<FontSubsetter>,
+) -> bool {
+    if envelope.len() < 10 {
+        return true;
+    }
+    let hdr = &envelope[..10];
+    let magic = u16::from_le_bytes([hdr[0], hdr[1]]);
+    let version = hdr[2];
+    let msg_type = hdr[3];
+    let flags = hdr[4];
+    let payload_len = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+    if magic != BVS_MAGIC || version != BVS_VERSION || envelope.len() < 10 + payload_len {
+        tracing::warn!(magic, version, "dropping malformed BVS envelope from Chromium");
+        return true;
+    }
+
+    let mut payload = envelope[10..10 + payload_len].to_vec();
+
+    match msg_type {
+        MSG_DEFINE_FONT => {
+            // DefineFont: cache raw SFNT/TTC and defer sending until glyphs are referenced.
+            match bvs_proto::decode_server_message(&envelope[..10 + payload_len]) {
+                Ok(ServerMessage::DefineFont {
+                    font_id,
+                    ttc_index,
+                    family_hint,
+                    axes,
+                    data,
+                }) => {
+                    font_subsetter.lock().unwrap().register_font(
                         font_id,
                         ttc_index,
                         family_hint,
                         axes,
                         data,
-                    }) => {
-                        font_subsetter.lock().unwrap().register_font(
-                            font_id,
-                            ttc_index,
-                            family_hint,
-                            axes,
-                            data,
-                        );
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(%err, "failed to decode DefineFont from Chromium");
-                    }
+                    );
+                    return true;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(%err, "failed to decode DefineFont from Chromium");
                 }
             }
-            MSG_DEFINE_DISPLAY_LIST => {
-                // DefineDisplayList: subset & remap referenced fonts, emit DefineFont updates first.
-                let mut tmp = Vec::with_capacity(10 + payload.len());
-                tmp.extend_from_slice(&hdr);
-                tmp.extend_from_slice(&payload);
-                match bvs_proto::decode_server_message(&tmp) {
-                    Ok(ServerMessage::DefineDisplayList {
+        }
+        MSG_DEFINE_DISPLAY_LIST => {
+            // DefineDisplayList: subset & remap referenced fonts, emit DefineFont updates first.
+            match bvs_proto::decode_server_message(&envelope[..10 + payload_len]) {
+                Ok(ServerMessage::DefineDisplayList {
+                    display_list_id,
+                    bounds,
+                    mut ops,
+                }) => {
+                    let font_updates = font_subsetter
+                        .lock()
+                        .unwrap()
+                        .process_display_list(&mut ops);
+                    for font_msg in font_updates {
+                        if !out_sink.send(encode_server_message(&font_msg)).await {
+                            return false;
+                        }
+                    }
+                    if std::env::var("BROWSISH_DUMP_OPS").as_deref() == Ok("1") {
+                        eprintln!(
+                            "=== DL 0x{display_list_id:x} bounds={bounds:?} ops={} ===",
+                            ops.len()
+                        );
+                        for (i, op) in ops.iter().enumerate() {
+                            eprintln!("  [{i:03}] {op:?}");
+                        }
+                    }
+                    let dl_frame = encode_server_message(&ServerMessage::DefineDisplayList {
                         display_list_id,
                         bounds,
-                        mut ops,
-                    }) => {
-                        let font_updates = font_subsetter
-                            .lock()
-                            .unwrap()
-                            .process_display_list(&mut ops);
-                        for font_msg in font_updates {
-                            if out_tx.send(encode_server_message(&font_msg)).await.is_err() {
-                                return Ok(());
-                            }
-                        }
-                        if std::env::var("BROWSISH_DUMP_OPS").as_deref() == Ok("1") {
-                            eprintln!(
-                                "=== DL 0x{display_list_id:x} bounds={bounds:?} ops={} ===",
-                                ops.len()
-                            );
-                            for (i, op) in ops.iter().enumerate() {
-                                eprintln!("  [{i:03}] {op:?}");
-                            }
-                        }
-                        let dl_frame = encode_server_message(&ServerMessage::DefineDisplayList {
-                            display_list_id,
-                            bounds,
-                            ops,
-                        });
-                        if out_tx.send(dl_frame).await.is_err() {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(%err, "failed to decode DefineDisplayList from Chromium");
-                    }
+                        ops,
+                    });
+                    return out_sink.send(dl_frame).await;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(%err, "failed to decode DefineDisplayList from Chromium");
                 }
             }
-            MSG_EVICT_RESOURCES => {
-                let mut tmp = Vec::with_capacity(10 + payload.len());
-                tmp.extend_from_slice(&hdr);
-                tmp.extend_from_slice(&payload);
-                if let Ok(ServerMessage::EvictResources { fonts, .. }) =
-                    bvs_proto::decode_server_message(&tmp)
-                    && !fonts.is_empty()
-                {
-                    font_subsetter.lock().unwrap().evict_fonts(&fonts);
-                }
+        }
+        MSG_EVICT_RESOURCES => {
+            if let Ok(ServerMessage::EvictResources { fonts, .. }) =
+                bvs_proto::decode_server_message(&envelope[..10 + payload_len])
+                && !fonts.is_empty()
+            {
+                font_subsetter.lock().unwrap().evict_fonts(&fonts);
             }
-            MSG_SCENE_FRAME => {
-                // Stamp ack_input_seq (bytes 8..16 of uncompressed SceneFrame) for client scroll reconciliation.
-                if (flags & FLAG_ZSTD) == 0 && payload.len() >= 16 {
-                    let ack = acked_input_seq.load(Ordering::Relaxed);
-                    payload[8..16].copy_from_slice(&ack.to_le_bytes());
-                }
-                let mut tmp = Vec::with_capacity(10 + payload.len());
-                tmp.extend_from_slice(&hdr);
-                tmp.extend_from_slice(&payload);
-                if let Ok(ServerMessage::SceneFrame {
-                    layers,
-                    scroll_nodes,
+        }
+        MSG_SCENE_FRAME => {
+            // Stamp ack_input_seq (bytes 8..16 of uncompressed SceneFrame) for client scroll reconciliation.
+            if (flags & FLAG_ZSTD) == 0 && payload.len() >= 16 {
+                let ack = acked_input_seq.load(Ordering::Relaxed);
+                payload[8..16].copy_from_slice(&ack.to_le_bytes());
+            }
+            let mut tmp = Vec::with_capacity(10 + payload.len());
+            tmp.extend_from_slice(hdr);
+            tmp.extend_from_slice(&payload);
+            if let Ok(ServerMessage::SceneFrame {
+                layers,
+                scroll_nodes,
+                viewport_w,
+                viewport_h,
+                ..
+            }) = bvs_proto::decode_server_message(&tmp)
+            {
+                tracing::debug!(
+                    layers = layers.len(),
+                    scroll_nodes = scroll_nodes.len(),
                     viewport_w,
                     viewport_h,
-                    ..
-                }) = bvs_proto::decode_server_message(&tmp)
-                {
-                    tracing::debug!(
-                        layers = layers.len(),
-                        scroll_nodes = scroll_nodes.len(),
-                        viewport_w,
-                        viewport_h,
-                        "SceneFrame from Chromium"
-                    );
-                    if layers.is_empty() {
-                        continue;
-                    }
+                    "SceneFrame from Chromium"
+                );
+                if layers.is_empty() {
+                    return true;
                 }
             }
-            _ => {}
         }
-
-        let frame = if (flags & FLAG_ZSTD) == 0 && payload.len() >= ZSTD_THRESHOLD {
-            match zstd::bulk::compress(&payload, 3) {
-                Ok(comp) if comp.len() < payload.len() => {
-                    let mut out = Vec::with_capacity(10 + comp.len());
-                    out.extend_from_slice(&BVS_MAGIC.to_le_bytes());
-                    out.push(BVS_VERSION);
-                    out.push(msg_type);
-                    out.push(flags | FLAG_ZSTD);
-                    out.push(0);
-                    out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&comp);
-                    out
-                }
-                _ => {
-                    let mut out = Vec::with_capacity(10 + payload.len());
-                    out.extend_from_slice(&hdr);
-                    out.extend_from_slice(&payload);
-                    out
-                }
-            }
-        } else {
-            let mut out = Vec::with_capacity(10 + payload.len());
-            out.extend_from_slice(&hdr);
-            out.extend_from_slice(&payload);
-            out
-        };
-
-        if out_tx.send(frame).await.is_err() {
-            return Ok(());
-        }
+        _ => {}
     }
+
+    let frame = if (flags & FLAG_ZSTD) == 0 && payload.len() >= ZSTD_THRESHOLD {
+        match zstd::bulk::compress(&payload, 3) {
+            Ok(comp) if comp.len() < payload.len() => {
+                let mut out = Vec::with_capacity(10 + comp.len());
+                out.extend_from_slice(&BVS_MAGIC.to_le_bytes());
+                out.push(BVS_VERSION);
+                out.push(msg_type);
+                out.push(flags | FLAG_ZSTD);
+                out.push(0);
+                out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                out.extend_from_slice(&comp);
+                out
+            }
+            _ => {
+                let mut out = Vec::with_capacity(10 + payload.len());
+                out.extend_from_slice(hdr);
+                out.extend_from_slice(&payload);
+                out
+            }
+        }
+    } else {
+        let mut out = Vec::with_capacity(10 + payload.len());
+        out.extend_from_slice(hdr);
+        out.extend_from_slice(&payload);
+        out
+    };
+
+    out_sink.send(frame).await
 }
 
 async fn wait_for_cdp_page_ws(port: u16) -> Result<String, ChromiumError> {
