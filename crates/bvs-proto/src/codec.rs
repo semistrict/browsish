@@ -14,6 +14,10 @@ pub const MSG_TAB_LIST: u8 = 0x09;
 pub const MSG_ACCESSIBILITY_TREE: u8 = 0x0A;
 pub const MSG_UPDATE_EXTERNAL_TEXTURE: u8 = 0x0B;
 pub const MSG_AUDIO_CHUNK: u8 = 0x0C;
+pub const MSG_FIND_RESULT: u8 = 0x0E;
+pub const MSG_SELECT_POPUP: u8 = 0x0F;
+pub const MSG_FILE_CHOOSER_OPENED: u8 = 0x10;
+pub const MSG_DOWNLOAD_READY: u8 = 0x11;
 
 const MSG_CLIENT_HELLO: u8 = 0x80;
 const MSG_VIEWPORT_RESIZE: u8 = 0x81;
@@ -27,6 +31,8 @@ const MSG_TAB_CREATE: u8 = 0x88;
 const MSG_TAB_SELECT: u8 = 0x89;
 const MSG_TAB_CLOSE: u8 = 0x8A;
 const MSG_A11Y_ACTION: u8 = 0x8B;
+const MSG_FIND_IN_PAGE: u8 = 0x8C;
+const MSG_SELECT_OPTION: u8 = 0x8D;
 
 const OP_SAVE: u8 = 0x01;
 const OP_RESTORE: u8 = 0x02;
@@ -1202,6 +1208,48 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             w.bytes(data);
             MSG_AUDIO_CHUNK
         }
+        ServerMessage::FindResult {
+            active_match,
+            total_matches,
+        } => {
+            w.u32(*active_match);
+            w.u32(*total_matches);
+            MSG_FIND_RESULT
+        }
+        ServerMessage::SelectPopup {
+            rect,
+            selected_index,
+            options,
+        } => {
+            w.rect(*rect);
+            w.u32(*selected_index as u32);
+            w.u16(options.len() as u16);
+            for opt in options {
+                w.u32(opt.index);
+                w.str(&opt.label);
+                w.u8(u8::from(opt.disabled));
+                w.str(&opt.group);
+            }
+            MSG_SELECT_POPUP
+        }
+        ServerMessage::FileChooserOpened {
+            backend_dom_node_id,
+            multiple,
+        } => {
+            w.u32(*backend_dom_node_id);
+            w.u8(u8::from(*multiple));
+            MSG_FILE_CHOOSER_OPENED
+        }
+        ServerMessage::DownloadReady {
+            download_id,
+            filename,
+            size_bytes,
+        } => {
+            w.str(download_id);
+            w.str(filename);
+            w.u64(*size_bytes);
+            MSG_DOWNLOAD_READY
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -1470,6 +1518,38 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                 data,
             })
         }
+        MSG_FIND_RESULT => Ok(ServerMessage::FindResult {
+            active_match: r.u32()?,
+            total_matches: r.u32()?,
+        }),
+        MSG_SELECT_POPUP => {
+            let rect = r.rect()?;
+            let selected_index = r.u32()? as i32;
+            let count = r.u16()? as usize;
+            let mut options = Vec::with_capacity(count);
+            for _ in 0..count {
+                options.push(SelectOptionItem {
+                    index: r.u32()?,
+                    label: r.str()?,
+                    disabled: r.u8()? != 0,
+                    group: r.str()?,
+                });
+            }
+            Ok(ServerMessage::SelectPopup {
+                rect,
+                selected_index,
+                options,
+            })
+        }
+        MSG_FILE_CHOOSER_OPENED => Ok(ServerMessage::FileChooserOpened {
+            backend_dom_node_id: r.u32()?,
+            multiple: r.u8()? != 0,
+        }),
+        MSG_DOWNLOAD_READY => Ok(ServerMessage::DownloadReady {
+            download_id: r.str()?,
+            filename: r.str()?,
+            size_bytes: r.u64()?,
+        }),
         other => Err(DecodeError::UnknownMessageType(other)),
     }
 }
@@ -1585,6 +1665,20 @@ pub fn encode_client_message(msg: &ClientMessage) -> Vec<u8> {
             w.str(value);
             MSG_A11Y_ACTION
         }
+        ClientMessage::FindInPage {
+            query,
+            forward,
+            next,
+        } => {
+            w.str(query);
+            w.u8(u8::from(*forward));
+            w.u8(u8::from(*next));
+            MSG_FIND_IN_PAGE
+        }
+        ClientMessage::SelectOption { index } => {
+            w.u32(*index as u32);
+            MSG_SELECT_OPTION
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -1665,6 +1759,14 @@ pub fn decode_client_message(frame: &[u8]) -> Result<ClientMessage, DecodeError>
                 value,
             })
         }
+        MSG_FIND_IN_PAGE => Ok(ClientMessage::FindInPage {
+            query: r.str()?,
+            forward: r.u8()? != 0,
+            next: r.u8()? != 0,
+        }),
+        MSG_SELECT_OPTION => Ok(ClientMessage::SelectOption {
+            index: r.u32()? as i32,
+        }),
         other => Err(DecodeError::UnknownMessageType(other)),
     }
 }
@@ -1907,6 +2009,67 @@ mod tests {
         assert_eq!(
             decode_server_message(&encode_server_message(&audio)).unwrap(),
             audio
+        );
+        let find_res = ServerMessage::FindResult {
+            active_match: 2,
+            total_matches: 7,
+        };
+        assert_eq!(
+            decode_server_message(&encode_server_message(&find_res)).unwrap(),
+            find_res
+        );
+        let sel_popup = ServerMessage::SelectPopup {
+            rect: Rect::xywh(10.0, 20.0, 180.0, 32.0),
+            selected_index: 1,
+            options: vec![
+                SelectOptionItem {
+                    index: 0,
+                    label: "Alpha".into(),
+                    disabled: false,
+                    group: "G1".into(),
+                },
+                SelectOptionItem {
+                    index: 1,
+                    label: "Beta".into(),
+                    disabled: true,
+                    group: "G1".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            decode_server_message(&encode_server_message(&sel_popup)).unwrap(),
+            sel_popup
+        );
+        let fc = ServerMessage::FileChooserOpened {
+            backend_dom_node_id: 99,
+            multiple: true,
+        };
+        assert_eq!(
+            decode_server_message(&encode_server_message(&fc)).unwrap(),
+            fc
+        );
+        let dl_ready = ServerMessage::DownloadReady {
+            download_id: "guid-123".into(),
+            filename: "report.pdf".into(),
+            size_bytes: 4096,
+        };
+        assert_eq!(
+            decode_server_message(&encode_server_message(&dl_ready)).unwrap(),
+            dl_ready
+        );
+        let find_req = ClientMessage::FindInPage {
+            query: "hello".into(),
+            forward: false,
+            next: true,
+        };
+        assert_eq!(
+            decode_client_message(&encode_client_message(&find_req)).unwrap(),
+            find_req
+        );
+        let sel_opt = ClientMessage::SelectOption { index: -1 };
+        assert_eq!(
+            decode_client_message(&encode_client_message(&sel_opt)).unwrap(),
+            sel_opt
         );
     }
 }

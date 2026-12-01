@@ -159,6 +159,13 @@ export interface LayerQuad {
   backdropBlurSigma: number;
 }
 
+export interface SelectOptionItem {
+  index: number;
+  label: string;
+  disabled: boolean;
+  group: string;
+}
+
 export interface TabInfo {
   tabId: number;
   title: string;
@@ -286,6 +293,28 @@ export type ServerMessage =
       channels: number;
       timestampUs: bigint;
       data: Uint8Array;
+    }
+  | {
+      kind: "FindResult";
+      activeMatch: number;
+      totalMatches: number;
+    }
+  | {
+      kind: "SelectPopup";
+      rect: Rect;
+      selectedIndex: number;
+      options: SelectOptionItem[];
+    }
+  | {
+      kind: "FileChooserOpened";
+      backendDomNodeId: number;
+      multiple: boolean;
+    }
+  | {
+      kind: "DownloadReady";
+      downloadId: string;
+      filename: string;
+      sizeBytes: bigint;
     };
 
 export const CURSOR_CSS: Record<number, string> = {

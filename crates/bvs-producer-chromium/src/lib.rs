@@ -14,8 +14,8 @@ use base64::Engine as _;
 use bvs_proto::{
     A11yActionKind, BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, KeyKind,
     MSG_DEFINE_DISPLAY_LIST, MSG_DEFINE_FONT, MSG_DEFINE_IMAGE, MSG_EVICT_RESOURCES,
-    MSG_SCENE_FRAME, MSG_UPDATE_EXTERNAL_TEXTURE, NavActionKind, PointerKind, ServerMessage,
-    content_id, encode_server_message,
+    MSG_SCENE_FRAME, MSG_UPDATE_EXTERNAL_TEXTURE, NavActionKind, PointerKind, Rect,
+    SelectOptionItem, ServerMessage, content_id, encode_server_message,
 };
 use font_subsetter::FontSubsetter;
 use futures_util::{SinkExt, StreamExt};
@@ -42,6 +42,9 @@ pub enum ChromiumError {
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 }
+
+/// Registry of completed Chromium downloads (`download_id -> (disk_path, suggested_filename)`).
+pub type DownloadRegistry = Arc<Mutex<HashMap<String, (PathBuf, String)>>>;
 
 /// Snapshot of a tab's page metadata (for `/api/tabs` and diagnostics).
 #[derive(Debug, Clone)]
@@ -150,6 +153,7 @@ pub struct ChromiumSession {
     cursor_probe_in_flight: Arc<AtomicBool>,
     a11y_trigger_tx: mpsc::UnboundedSender<()>,
     open_tab_tx: Option<mpsc::UnboundedSender<(String, bool)>>,
+    download_dir: PathBuf,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -164,6 +168,7 @@ impl ChromiumSession {
         dpr: f32,
         on_meta_change: Option<mpsc::UnboundedSender<()>>,
         open_tab_tx: Option<mpsc::UnboundedSender<(String, bool)>>,
+        downloads: Option<DownloadRegistry>,
     ) -> Result<Self, ChromiumError> {
         Self::spawn_with_args(
             chromium_bin,
@@ -175,6 +180,7 @@ impl ChromiumSession {
             dpr,
             on_meta_change,
             open_tab_tx,
+            downloads,
         )
         .await
     }
@@ -190,6 +196,7 @@ impl ChromiumSession {
         dpr: f32,
         on_meta_change: Option<mpsc::UnboundedSender<()>>,
         open_tab_tx: Option<mpsc::UnboundedSender<(String, bool)>>,
+        downloads: Option<DownloadRegistry>,
     ) -> Result<Self, ChromiumError> {
         let socket_path = std::env::temp_dir().join(format!("browsish-{session_id}.sock"));
         let _ = std::fs::remove_file(&socket_path);
@@ -330,9 +337,17 @@ impl ChromiumSession {
             Arc::clone(&sink),
         );
 
+        let download_dir = std::env::temp_dir().join("browsish-downloads");
+        let _ = std::fs::create_dir_all(&download_dir);
+        let pending_downloads: Arc<Mutex<HashMap<String, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
         let meta_sink = Arc::clone(&sink);
         let reader_a11y_tx = a11y_trigger_tx.clone();
         let reader_open_tab_tx = open_tab_tx.clone();
+        let reader_download_dir = download_dir.clone();
+        let reader_pending_dl = Arc::clone(&pending_downloads);
+        let reader_downloads = downloads.clone();
         let reader_ack = Arc::clone(&acked_input_seq);
         let reader_pending = Arc::clone(&pending_scroll_acks);
         let reader_cdp_calls = Arc::clone(&pending_cdp_calls);
@@ -353,6 +368,9 @@ impl ChromiumSession {
                     &meta_sink,
                     &reader_a11y_tx,
                     reader_open_tab_tx.as_ref(),
+                    &reader_download_dir,
+                    &reader_pending_dl,
+                    reader_downloads.as_ref(),
                 );
             }
         });
@@ -371,6 +389,7 @@ impl ChromiumSession {
             cursor_probe_in_flight,
             a11y_trigger_tx,
             open_tab_tx,
+            download_dir,
             tasks: vec![unix_task, writer_task, reader_task, a11y_task],
         };
 
@@ -388,6 +407,7 @@ impl ChromiumSession {
         initial_url: &str,
         on_meta_change: Option<mpsc::UnboundedSender<()>>,
         open_tab_tx: Option<mpsc::UnboundedSender<(String, bool)>>,
+        downloads: Option<DownloadRegistry>,
         send_cdp_fn: F,
         on_close: C,
     ) -> (Self, InProcessTabHandle)
@@ -432,9 +452,17 @@ impl ChromiumSession {
         let reader_meta_state = Arc::clone(&meta_state);
         let reader_cdp_tx = cdp_tx.clone();
         let reader_next_id = Arc::clone(&next_cdp_id);
+        let download_dir = std::env::temp_dir().join("browsish-downloads");
+        let _ = std::fs::create_dir_all(&download_dir);
+        let pending_downloads: Arc<Mutex<HashMap<String, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
         let reader_sink = Arc::clone(&sink);
         let reader_a11y_tx = a11y_trigger_tx.clone();
         let reader_open_tab_tx = open_tab_tx.clone();
+        let reader_download_dir = download_dir.clone();
+        let reader_pending_dl = Arc::clone(&pending_downloads);
+        let reader_downloads = downloads;
         let reader_task = tokio::spawn(async move {
             while let Some(txt) = cdp_in_rx.recv().await {
                 handle_cdp_incoming(
@@ -448,6 +476,9 @@ impl ChromiumSession {
                     &reader_sink,
                     &reader_a11y_tx,
                     reader_open_tab_tx.as_ref(),
+                    &reader_download_dir,
+                    &reader_pending_dl,
+                    reader_downloads.as_ref(),
                 );
             }
         });
@@ -477,6 +508,7 @@ impl ChromiumSession {
             cursor_probe_in_flight,
             a11y_trigger_tx,
             open_tab_tx,
+            download_dir,
             tasks: vec![writer_task, reader_task, bvs_task, a11y_task],
         };
 
@@ -494,6 +526,25 @@ impl ChromiumSession {
         self.send_cdp("Page.enable", json!({}));
         self.send_cdp("DOM.enable", json!({}));
         self.send_cdp("Accessibility.enable", json!({}));
+        self.send_cdp(
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": true }),
+        );
+        self.send_cdp(
+            "Browser.setDownloadBehavior",
+            json!({
+                "behavior": "allowAndName",
+                "downloadPath": self.download_dir.to_string_lossy(),
+                "eventsEnabled": true,
+            }),
+        );
+        self.send_cdp(
+            "Page.setDownloadBehavior",
+            json!({
+                "behavior": "allow",
+                "downloadPath": self.download_dir.to_string_lossy(),
+            }),
+        );
         let _ = self.a11y_trigger_tx.send(());
         // Render in 1:1 CSS logical pixels remotely; the local CanvasKit GPU scales by client DPR
         // so all vector paths and SFNT glyphs rasterize natively at 2x/3x Retina without double-scaling.
@@ -744,6 +795,95 @@ impl ChromiumSession {
                         "modifiers": cdp_modifiers(modifiers),
                     }),
                 );
+                if kind == PointerKind::Down && button == 0 && (modifiers & (2 | 8)) == 0 {
+                    // Probe for a native dropdown <select> at (x, y) since headless Chromium
+                    // doesn't paint OS popup menus into cc::LayerTreeImpl.
+                    let cdp_tx = self.cdp_tx.clone();
+                    let next_id = Arc::clone(&self.next_cdp_id);
+                    let pending = Arc::clone(&self.pending_cdp_calls);
+                    let sink = Arc::clone(&self.sink);
+                    tokio::spawn(async move {
+                        let expr = format!(
+                            r#"(() => {{
+                              const el = document.elementFromPoint({x}, {y});
+                              const sel = el && el.closest ? el.closest('select') : null;
+                              if (!sel || sel.disabled || sel.multiple || (sel.size && sel.size > 1)) return null;
+                              window.__browsishActiveSelect = sel;
+                              const r = sel.getBoundingClientRect();
+                              const opts = Array.from(sel.options).map((o, idx) => {{
+                                const p = o.parentElement;
+                                const inGroup = p && p.tagName === 'OPTGROUP';
+                                return {{
+                                  index: idx,
+                                  label: o.textContent || o.label || '',
+                                  disabled: Boolean(o.disabled || (inGroup && p.disabled)),
+                                  group: inGroup ? (p.label || '') : '',
+                                }};
+                              }});
+                              return {{
+                                left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+                                selectedIndex: sel.selectedIndex,
+                                options: opts,
+                              }};
+                            }})()"#
+                        );
+                        if let Ok(res) = cdp_call_raw(
+                            &cdp_tx,
+                            &next_id,
+                            &pending,
+                            "Runtime.evaluate",
+                            json!({ "expression": expr, "returnByValue": true }),
+                        )
+                        .await
+                            && let Some(val) = res.pointer("/result/value")
+                            && val.is_object()
+                        {
+                            let rect = Rect {
+                                left: val.get("left").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                                top: val.get("top").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                                right: val.get("right").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                                bottom: val.get("bottom").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                            };
+                            let selected_index = val
+                                .get("selectedIndex")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(-1) as i32;
+                            let options: Vec<SelectOptionItem> = val
+                                .get("options")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .map(|o| SelectOptionItem {
+                                            index: o.get("index").and_then(Value::as_u64).unwrap_or(0)
+                                                as u32,
+                                            label: o
+                                                .get("label")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("")
+                                                .to_owned(),
+                                            disabled: o
+                                                .get("disabled")
+                                                .and_then(Value::as_bool)
+                                                .unwrap_or(false),
+                                            group: o
+                                                .get("group")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("")
+                                                .to_owned(),
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let popup = ServerMessage::SelectPopup {
+                                rect,
+                                selected_index,
+                                options,
+                            };
+                            sink.emit_transient(encode_server_message(&popup));
+                        }
+                    });
+                }
+
                 if kind == PointerKind::Up {
                     let _ = self.a11y_trigger_tx.send(());
                 }
@@ -1015,6 +1155,135 @@ impl ChromiumSession {
                     let _ = trigger.send(());
                 });
             }
+            ClientMessage::FindInPage {
+                query,
+                forward,
+                next,
+            } => {
+                let cdp_tx = self.cdp_tx.clone();
+                let next_id = Arc::clone(&self.next_cdp_id);
+                let pending = Arc::clone(&self.pending_cdp_calls);
+                let sink = Arc::clone(&self.sink);
+                let q_json = serde_json::to_string(&query).unwrap_or_else(|_| "\"\"".to_owned());
+                tokio::spawn(async move {
+                    let expr = format!(
+                        r#"(() => {{
+                          const q = {q_json};
+                          const forward = {forward};
+                          const stepNext = {next};
+                          if (!document.getElementById('__browsish-find-style')) {{
+                            const st = document.createElement('style');
+                            st.id = '__browsish-find-style';
+                            st.textContent = '::highlight(browsish-find){{background:rgba(250,204,21,0.55);color:#000;}}::highlight(browsish-find-active){{background:rgba(249,115,22,0.88);color:#000;}}';
+                            (document.head || document.documentElement).appendChild(st);
+                          }}
+                          const hl = window.CSS && CSS.highlights;
+                          if (!q) {{
+                            if (hl) {{ hl.delete('browsish-find'); hl.delete('browsish-find-active'); }}
+                            window.__browsishFind = {{ query: '', index: 0 }};
+                            return {{ active: 0, total: 0 }};
+                          }}
+                          const needle = q.toLowerCase();
+                          const ranges = [];
+                          const root = document.body || document.documentElement;
+                          if (root) {{
+                            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                            let node;
+                            while ((node = walker.nextNode())) {{
+                              const p = node.parentElement;
+                              if (!p) continue;
+                              const tag = p.tagName;
+                              if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
+                              const text = node.nodeValue;
+                              if (!text) continue;
+                              const lower = text.toLowerCase();
+                              let pos = 0;
+                              while ((pos = lower.indexOf(needle, pos)) !== -1) {{
+                                const r = document.createRange();
+                                r.setStart(node, pos);
+                                r.setEnd(node, pos + needle.length);
+                                if (r.getClientRects().length > 0) ranges.push(r);
+                                pos += needle.length;
+                                if (ranges.length >= 1000) break;
+                              }}
+                              if (ranges.length >= 1000) break;
+                            }}
+                          }}
+                          const total = ranges.length;
+                          const prev = window.__browsishFind || {{ query: '', index: 0 }};
+                          let idx = 0;
+                          if (total > 0) {{
+                            if (stepNext && prev.query === q) {{
+                              idx = (prev.index + (forward ? 1 : -1) + total) % total;
+                            }} else {{
+                              idx = 0;
+                            }}
+                          }}
+                          window.__browsishFind = {{ query: q, index: idx }};
+                          if (hl) {{
+                            if (total > 0) {{
+                              hl.set('browsish-find', new Highlight(...ranges));
+                              hl.set('browsish-find-active', new Highlight(ranges[idx]));
+                            }} else {{
+                              hl.delete('browsish-find');
+                              hl.delete('browsish-find-active');
+                            }}
+                          }}
+                          if (total > 0) {{
+                            const el = ranges[idx].startContainer.parentElement;
+                            if (el && el.scrollIntoView) {{
+                              el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                            }}
+                          }}
+                          return {{ active: total > 0 ? idx + 1 : 0, total }};
+                        }})()"#
+                    );
+                    if let Ok(res) = cdp_call_raw(
+                        &cdp_tx,
+                        &next_id,
+                        &pending,
+                        "Runtime.evaluate",
+                        json!({ "expression": expr, "returnByValue": true }),
+                    )
+                    .await
+                        && let Some(val) = res.pointer("/result/value")
+                    {
+                        let active_match =
+                            val.get("active").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        let total_matches =
+                            val.get("total").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        let msg = ServerMessage::FindResult {
+                            active_match,
+                            total_matches,
+                        };
+                        sink.emit_transient(encode_server_message(&msg));
+                    }
+                });
+            }
+            ClientMessage::SelectOption { index } => {
+                let cdp_tx = self.cdp_tx.clone();
+                let next_id = Arc::clone(&self.next_cdp_id);
+                let pending = Arc::clone(&self.pending_cdp_calls);
+                let trigger = self.a11y_trigger_tx.clone();
+                tokio::spawn(async move {
+                    let expr = if index >= 0 {
+                        format!(
+                            "(()=>{{const s=window.__browsishActiveSelect;if(s){{s.selectedIndex={index};s.dispatchEvent(new Event('input',{{bubbles:true}}));s.dispatchEvent(new Event('change',{{bubbles:true}}));}}window.__browsishActiveSelect=null;}})()"
+                        )
+                    } else {
+                        "window.__browsishActiveSelect=null;".to_owned()
+                    };
+                    let _ = cdp_call_raw(
+                        &cdp_tx,
+                        &next_id,
+                        &pending,
+                        "Runtime.evaluate",
+                        json!({ "expression": expr, "userGesture": true }),
+                    )
+                    .await;
+                    let _ = trigger.send(());
+                });
+            }
             ClientMessage::TabCreate { .. }
             | ClientMessage::TabSelect { .. }
             | ClientMessage::TabClose { .. } => {}
@@ -1040,6 +1309,25 @@ impl ChromiumSession {
             params,
         )
         .await
+    }
+
+    /// Attaches local server-staged file paths to a Chromium `<input type="file">` element.
+    pub async fn set_file_input_files(
+        &self,
+        backend_dom_node_id: u32,
+        files: Vec<String>,
+    ) -> Result<(), ChromiumError> {
+        let _ = self
+            .cdp_call(
+                "DOM.setFileInputFiles",
+                json!({
+                    "backendNodeId": backend_dom_node_id,
+                    "files": files,
+                }),
+            )
+            .await?;
+        let _ = self.a11y_trigger_tx.send(());
+        Ok(())
     }
 
     /// Captures a ground-truth reference PNG directly from Chromium via CDP
@@ -1157,6 +1445,9 @@ fn handle_cdp_incoming(
     sink: &Arc<SessionSink>,
     a11y_trigger_tx: &mpsc::UnboundedSender<()>,
     open_tab_tx: Option<&mpsc::UnboundedSender<(String, bool)>>,
+    download_dir: &Path,
+    pending_downloads: &Mutex<HashMap<String, String>>,
+    downloads: Option<&DownloadRegistry>,
 ) {
     let Ok(val) = serde_json::from_str::<Value>(txt) else {
         return;
@@ -1241,6 +1532,65 @@ fn handle_cdp_incoming(
                     && u != "about:blank"
                 {
                     let _ = open_tx.send((u.to_owned(), true));
+                }
+            }
+            "Page.fileChooserOpened" => {
+                if let Some(node_id) = val.pointer("/params/backendNodeId").and_then(Value::as_u64)
+                {
+                    let multiple = val.pointer("/params/mode").and_then(Value::as_str)
+                        == Some("selectMultiple");
+                    let msg = ServerMessage::FileChooserOpened {
+                        backend_dom_node_id: node_id as u32,
+                        multiple,
+                    };
+                    sink.emit_transient(encode_server_message(&msg));
+                }
+            }
+            "Browser.downloadWillBegin" | "Page.downloadWillBegin" => {
+                if let Some(guid) = val.pointer("/params/guid").and_then(Value::as_str) {
+                    let fname = val
+                        .pointer("/params/suggestedFilename")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("download.bin");
+                    pending_downloads
+                        .lock()
+                        .unwrap()
+                        .insert(guid.to_owned(), fname.to_owned());
+                }
+            }
+            "Browser.downloadProgress" | "Page.downloadProgress" => {
+                if val.pointer("/params/state").and_then(Value::as_str) == Some("completed")
+                    && let Some(guid) = val.pointer("/params/guid").and_then(Value::as_str)
+                {
+                    let filename = pending_downloads
+                        .lock()
+                        .unwrap()
+                        .remove(guid)
+                        .unwrap_or_else(|| "download.bin".to_owned());
+                    let by_guid = download_dir.join(guid);
+                    let by_name = download_dir.join(&filename);
+                    let file_path = if by_guid.is_file() {
+                        Some(by_guid)
+                    } else if by_name.is_file() {
+                        Some(by_name)
+                    } else {
+                        None
+                    };
+                    if let Some(path) = file_path {
+                        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        if let Some(reg) = downloads {
+                            reg.lock()
+                                .unwrap()
+                                .insert(guid.to_owned(), (path, filename.clone()));
+                        }
+                        let msg = ServerMessage::DownloadReady {
+                            download_id: guid.to_owned(),
+                            filename,
+                            size_bytes,
+                        };
+                        sink.emit_transient(encode_server_message(&msg));
+                    }
                 }
             }
             "Accessibility.loadComplete" | "Accessibility.nodesUpdated" => {

@@ -2,11 +2,13 @@ import {
   encodeA11yAction,
   encodeClientHello,
   encodeClipboardPaste,
+  encodeFindInPage,
   encodeKeyEvent,
   encodeNavAction,
   encodeNavigate,
   encodePointerEvent,
   encodeScrollEvent,
+  encodeSelectOption,
   encodeTabClose,
   encodeTabCreate,
   encodeTabSelect,
@@ -111,6 +113,32 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
                 },
                 [copy.buffer],
               );
+            } else if (serverMsg.kind === "FindResult") {
+              post({
+                type: "findResult",
+                activeMatch: serverMsg.activeMatch,
+                totalMatches: serverMsg.totalMatches,
+              });
+            } else if (serverMsg.kind === "SelectPopup") {
+              post({
+                type: "selectPopup",
+                rect: serverMsg.rect,
+                selectedIndex: serverMsg.selectedIndex,
+                options: serverMsg.options,
+              });
+            } else if (serverMsg.kind === "FileChooserOpened") {
+              post({
+                type: "fileChooserOpened",
+                backendDomNodeId: serverMsg.backendDomNodeId,
+                multiple: serverMsg.multiple,
+              });
+            } else if (serverMsg.kind === "DownloadReady") {
+              post({
+                type: "downloadReady",
+                downloadId: serverMsg.downloadId,
+                filename: serverMsg.filename,
+                sizeBytes: serverMsg.sizeBytes,
+              });
             }
           },
         });
@@ -192,6 +220,12 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         break;
       case "a11yAction":
         ws?.send(encodeA11yAction(msg.backendDomNodeId, msg.action, msg.value));
+        break;
+      case "findInPage":
+        ws?.send(encodeFindInPage(msg.query, msg.forward, msg.next));
+        break;
+      case "selectOption":
+        ws?.send(encodeSelectOption(msg.index));
         break;
       case "resetBench":
         renderer?.resetPeaks();

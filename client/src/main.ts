@@ -4,17 +4,25 @@ import {
   encodeA11yAction,
   encodeClientHello,
   encodeClipboardPaste,
+  encodeFindInPage,
   encodeKeyEvent,
   encodeNavAction,
   encodeNavigate,
   encodePointerEvent,
   encodeScrollEvent,
+  encodeSelectOption,
   encodeTabClose,
   encodeTabCreate,
   encodeTabSelect,
   encodeViewportResize,
 } from "./bvs/codec";
-import { type A11yActionKind, CURSOR_CSS, type TabInfo } from "./bvs/types";
+import {
+  type A11yActionKind,
+  CURSOR_CSS,
+  type Rect,
+  type SelectOptionItem,
+  type TabInfo,
+} from "./bvs/types";
 import { BrowsishRenderer, type RenderStats } from "./renderer/engine";
 import type { MainToWorkerMsg, WorkerToMainMsg } from "./renderer/worker-protocol";
 import { NET_PROFILES, type NetSimStats } from "./transport/netsim";
@@ -68,6 +76,8 @@ interface ClientBackend {
   tabSelect(tabId: number): void;
   tabClose(tabId: number): void;
   a11yAction(backendDomNodeId: number, action: A11yActionKind, value?: string): void;
+  findInPage(query: string, forward: boolean, next: boolean): void;
+  selectOption(index: number): void;
   resetBench(): void;
   capturePng(): Promise<Uint8Array | null>;
   latestStats(): {
@@ -94,6 +104,14 @@ async function boot() {
   const btnFwd = document.getElementById("btn-fwd") as HTMLButtonElement;
   const btnReload = document.getElementById("btn-reload") as HTMLButtonElement;
   const netSelect = document.getElementById("net-select") as HTMLSelectElement;
+  const findBar = document.getElementById("find-bar") as HTMLElement;
+  const findInput = document.getElementById("find-input") as HTMLInputElement;
+  const findCount = document.getElementById("find-count") as HTMLElement;
+  const findPrev = document.getElementById("find-prev") as HTMLButtonElement;
+  const findNext = document.getElementById("find-next") as HTMLButtonElement;
+  const findClose = document.getElementById("find-close") as HTMLButtonElement;
+  const selectPopup = document.getElementById("select-popup") as HTMLElement;
+  const downloadToast = document.getElementById("download-toast") as HTMLElement;
 
   const params = new URLSearchParams(location.search);
   const initialNet = params.get("net") ?? "direct";
@@ -210,6 +228,132 @@ async function boot() {
   const onClipboardCopy = (text: string) => {
     if (!text) return;
     navigator.clipboard?.writeText(text).catch(() => {});
+  };
+
+  let lastFindResult = { activeMatch: 0, totalMatches: 0 };
+  let lastFileChooser: { backendDomNodeId: number; multiple: boolean } | null = null;
+  let lastDownload: { downloadId: string; filename: string; sizeBytes: number } | null = null;
+  let downloadToastTimer: number | null = null;
+
+  const onFindResult = (activeMatch: number, totalMatches: number) => {
+    lastFindResult = { activeMatch, totalMatches };
+    findCount.textContent = findInput.value ? `${activeMatch} / ${totalMatches}` : "";
+  };
+
+  const closeSelectPopup = (notifyRemote: boolean) => {
+    if (!selectPopup.classList.contains("open")) return;
+    selectPopup.classList.remove("open");
+    selectPopup.innerHTML = "";
+    if (notifyRemote) backend.selectOption(-1);
+  };
+
+  const onSelectPopup = (rect: Rect, selectedIndex: number, options: SelectOptionItem[]) => {
+    if (bareMode) return;
+    selectPopup.innerHTML = "";
+    let lastGroup = "";
+    for (const opt of options) {
+      if (opt.group && opt.group !== lastGroup) {
+        const hdr = document.createElement("div");
+        hdr.className = "select-group";
+        hdr.textContent = opt.group;
+        selectPopup.appendChild(hdr);
+        lastGroup = opt.group;
+      }
+      const row = document.createElement("div");
+      row.className = "select-option";
+      row.setAttribute("role", "option");
+      row.dataset.index = String(opt.index);
+      if (opt.index === selectedIndex) {
+        row.classList.add("selected");
+        row.setAttribute("aria-selected", "true");
+      }
+      if (opt.disabled) row.classList.add("disabled");
+      row.textContent = opt.label;
+      row.addEventListener("pointerdown", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (opt.disabled) return;
+        backend.selectOption(opt.index);
+        closeSelectPopup(false);
+        canvas.focus();
+      });
+      selectPopup.appendChild(row);
+    }
+    const vp = currentViewport();
+    const minW = Math.max(160, Math.round(rect[2] - rect[0]));
+    const left = Math.max(4, Math.min(rect[0], vp.w - Math.min(minW, 360) - 4));
+    const top = Math.max(4, Math.min(rect[3] + 2, vp.h - 220));
+    selectPopup.style.left = `${left}px`;
+    selectPopup.style.top = `${top}px`;
+    selectPopup.style.minWidth = `${minW}px`;
+    selectPopup.classList.add("open");
+  };
+
+  const uploadFilesToTab = async (
+    backendDomNodeId: number,
+    files: Array<{ name: string; dataBase64: string }>,
+  ) => {
+    const resp = await fetch("/api/upload", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tab_id: activeTabId,
+        backend_dom_node_id: backendDomNodeId,
+        files: files.map((f) => ({ name: f.name, data_base64: f.dataBase64 })),
+      }),
+    });
+    return resp.ok;
+  };
+
+  const onFileChooserOpened = (backendDomNodeId: number, multiple: boolean) => {
+    lastFileChooser = { backendDomNodeId, multiple };
+    if (bareMode) return;
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = multiple;
+    input.style.display = "none";
+    input.addEventListener("change", async () => {
+      const chosen = Array.from(input.files ?? []);
+      input.remove();
+      if (chosen.length === 0) return;
+      const payload = await Promise.all(
+        chosen.map(async (file) => ({
+          name: file.name,
+          dataBase64: uint8ToBase64(new Uint8Array(await file.arrayBuffer())),
+        })),
+      );
+      await uploadFilesToTab(backendDomNodeId, payload);
+    });
+    document.body.appendChild(input);
+    input.click();
+  };
+
+  const onDownloadReady = (downloadId: string, filename: string, sizeBytes: bigint) => {
+    const sizeNum = Number(sizeBytes);
+    lastDownload = { downloadId, filename, sizeBytes: sizeNum };
+    const url = `/api/downloads/${encodeURIComponent(downloadId)}`;
+    if (!bareMode) {
+      downloadToast.innerHTML = "";
+      const label = document.createElement("span");
+      const kb = (sizeNum / 1024).toFixed(1);
+      label.textContent = `Downloaded ${filename} (${kb} KB)`;
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      link.textContent = "Save again";
+      downloadToast.append(label, link);
+      downloadToast.classList.add("open");
+      if (downloadToastTimer !== null) window.clearTimeout(downloadToastTimer);
+      downloadToastTimer = window.setTimeout(() => downloadToast.classList.remove("open"), 7000);
+
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
   };
 
   let backend: ClientBackend;
@@ -330,6 +474,14 @@ async function boot() {
           msg.timestampUs,
           msg.data,
         );
+      } else if (msg.type === "findResult") {
+        onFindResult(msg.activeMatch, msg.totalMatches);
+      } else if (msg.type === "selectPopup") {
+        onSelectPopup(msg.rect, msg.selectedIndex, msg.options);
+      } else if (msg.type === "fileChooserOpened") {
+        onFileChooserOpened(msg.backendDomNodeId, msg.multiple);
+      } else if (msg.type === "downloadReady") {
+        onDownloadReady(msg.downloadId, msg.filename, msg.sizeBytes);
       } else if (msg.type === "error") {
         hud.textContent = `Worker error: ${msg.message}`;
       }
@@ -368,6 +520,9 @@ async function boot() {
       tabClose: (tabId) => sendToWorker({ type: "tabClose", tabId }),
       a11yAction: (backendDomNodeId, action, value = "") =>
         sendToWorker({ type: "a11yAction", backendDomNodeId, action, value }),
+      findInPage: (query, forward, next) =>
+        sendToWorker({ type: "findInPage", query, forward, next }),
+      selectOption: (index) => sendToWorker({ type: "selectOption", index }),
       resetBench: () => sendToWorker({ type: "resetBench" }),
       capturePng: () =>
         new Promise((resolve) => {
@@ -407,6 +562,14 @@ async function boot() {
             msg.timestampUs,
             msg.data,
           );
+        } else if (msg.kind === "FindResult") {
+          onFindResult(msg.activeMatch, msg.totalMatches);
+        } else if (msg.kind === "SelectPopup") {
+          onSelectPopup(msg.rect, msg.selectedIndex, msg.options);
+        } else if (msg.kind === "FileChooserOpened") {
+          onFileChooserOpened(msg.backendDomNodeId, msg.multiple);
+        } else if (msg.kind === "DownloadReady") {
+          onDownloadReady(msg.downloadId, msg.filename, msg.sizeBytes);
         }
       },
     });
@@ -443,6 +606,9 @@ async function boot() {
       tabClose: (tabId) => ws.send(encodeTabClose(tabId)),
       a11yAction: (backendDomNodeId, action, value = "") =>
         ws.send(encodeA11yAction(backendDomNodeId, action, value)),
+      findInPage: (query, forward, next) =>
+        ws.send(encodeFindInPage(query, forward, next)),
+      selectOption: (index) => ws.send(encodeSelectOption(index)),
       resetBench: () => renderer.resetPeaks(),
       capturePng: async () => renderer.capturePng(),
       latestStats: () => {
@@ -465,6 +631,16 @@ async function boot() {
     tabCreate: (url = "") => backend.tabCreate(url),
     tabSelect: (tabId: number) => backend.tabSelect(tabId),
     tabClose: (tabId: number) => backend.tabClose(tabId),
+    findInPage: (query: string, forward = true, next = false) =>
+      backend.findInPage(query, forward, next),
+    selectOption: (index: number) => {
+      backend.selectOption(index);
+      closeSelectPopup(false);
+    },
+    uploadFiles: (
+      backendDomNodeId: number,
+      files: Array<{ name: string; dataBase64: string }>,
+    ) => uploadFilesToTab(backendDomNodeId, files),
     capturePngBase64: async () => {
       const png = await backend.capturePng();
       return png ? uint8ToBase64(png) : "";
@@ -482,6 +658,11 @@ async function boot() {
         tabs: currentTabs,
         a11yNodeCount: a11y.nodeCount,
         a11yTreeSeq: a11y.treeSeq,
+        findResult: lastFindResult,
+        selectPopupOpen: selectPopup.classList.contains("open"),
+        selectOptionCount: selectPopup.querySelectorAll(".select-option").length,
+        lastFileChooser,
+        lastDownload,
         frameSeq: Number(s?.frameSeq ?? 0n),
         wireBytesTotal: s?.wireBytesTotal ?? 0,
         fontsCached: s?.fontsCached ?? 0,
@@ -560,6 +741,7 @@ async function boot() {
   };
   canvas.addEventListener("pointermove", (e) => sendPointer(0, e));
   canvas.addEventListener("pointerdown", (e) => {
+    closeSelectPopup(true);
     audioPlayer.unlock();
     canvas.focus();
     try {
@@ -592,9 +774,44 @@ async function boot() {
     { passive: false },
   );
 
+  // Find-in-page bar controls
+  const openFindBar = () => {
+    if (bareMode) return;
+    findBar.classList.add("open");
+    findInput.focus();
+    findInput.select();
+    if (findInput.value) backend.findInPage(findInput.value, true, false);
+  };
+  const closeFindBar = () => {
+    findBar.classList.remove("open");
+    findCount.textContent = "";
+    backend.findInPage("", true, false);
+    canvas.focus();
+  };
+  findInput.addEventListener("input", () => {
+    backend.findInPage(findInput.value, true, false);
+  });
+  findInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      backend.findInPage(findInput.value, !e.shiftKey, true);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeFindBar();
+    }
+  });
+  findNext.addEventListener("click", () => backend.findInPage(findInput.value, true, true));
+  findPrev.addEventListener("click", () => backend.findInPage(findInput.value, false, true));
+  findClose.addEventListener("click", () => closeFindBar());
+
   // Native clipboard paste event (works for Cmd+V, Ctrl+V, and Edit -> Paste menu)
   window.addEventListener("paste", (e) => {
-    if (document.activeElement === urlInput || a11yRoot.contains(document.activeElement)) return;
+    if (
+      document.activeElement === urlInput ||
+      document.activeElement === findInput ||
+      a11yRoot.contains(document.activeElement)
+    )
+      return;
     const text = e.clipboardData?.getData("text/plain");
     if (text) {
       e.preventDefault();
@@ -602,9 +819,20 @@ async function boot() {
     }
   });
 
-  // Global browser-chrome shortcuts (Cmd+L, Alt+T new tab, Alt+W close tab, Alt+1..9 switch tab)
+  // Global browser-chrome shortcuts (Cmd+L, Cmd+F, Esc, Alt+T new tab, Alt+W close tab, Alt+1..9 switch tab)
   window.addEventListener("keydown", (e) => {
     const accel = e.metaKey || e.ctrlKey;
+    if (e.key === "Escape" && selectPopup.classList.contains("open")) {
+      e.preventDefault();
+      closeSelectPopup(true);
+      canvas.focus();
+      return;
+    }
+    if (accel && e.code === "KeyF") {
+      e.preventDefault();
+      openFindBar();
+      return;
+    }
     if (accel && e.code === "KeyL") {
       e.preventDefault();
       urlInput.focus();

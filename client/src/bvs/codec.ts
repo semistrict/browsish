@@ -560,6 +560,40 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
         data,
       };
     }
+    case 0x0e:
+      return {
+        kind: "FindResult",
+        activeMatch: p.u32(),
+        totalMatches: p.u32(),
+      };
+    case 0x0f: {
+      const rect = p.rect();
+      const selectedIndex = p.u32() | 0;
+      const count = p.u16();
+      const options = new Array(count);
+      for (let i = 0; i < count; i++) {
+        options[i] = {
+          index: p.u32(),
+          label: p.str(),
+          disabled: p.u8() !== 0,
+          group: p.str(),
+        };
+      }
+      return { kind: "SelectPopup", rect, selectedIndex, options };
+    }
+    case 0x10:
+      return {
+        kind: "FileChooserOpened",
+        backendDomNodeId: p.u32(),
+        multiple: p.u8() !== 0,
+      };
+    case 0x11:
+      return {
+        kind: "DownloadReady",
+        downloadId: p.str(),
+        filename: p.str(),
+        sizeBytes: p.u64(),
+      };
     default:
       throw new Error(`Unknown BVS server message 0x${msgType.toString(16)}`);
   }
@@ -766,4 +800,18 @@ export function encodeA11yAction(
   w.u8(action);
   w.str(value);
   return w.wrap(0x8b);
+}
+
+export function encodeFindInPage(query: string, forward: boolean, next: boolean): Uint8Array {
+  const w = new BinWriter();
+  w.str(query);
+  w.u8(forward ? 1 : 0);
+  w.u8(next ? 1 : 0);
+  return w.wrap(0x8c);
+}
+
+export function encodeSelectOption(index: number): Uint8Array {
+  const w = new BinWriter();
+  w.u32(index >>> 0);
+  return w.wrap(0x8d);
 }

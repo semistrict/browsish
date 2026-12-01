@@ -294,6 +294,115 @@
       #hud .v {
         color: #38bdf8;
       }
+      #find-bar {
+        position: absolute;
+        top: 10px;
+        right: 12px;
+        z-index: 20;
+        display: none;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 8px;
+        background: rgba(13, 20, 36, 0.96);
+        backdrop-filter: blur(8px);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      }
+      #find-bar.open {
+        display: flex;
+      }
+      #find-input {
+        width: 190px;
+        height: 26px;
+        padding: 0 8px;
+        border-radius: 5px;
+        border: 1px solid var(--border);
+        background: #060a12;
+        color: var(--text);
+        font-size: 12px;
+        outline: none;
+      }
+      #find-input:focus {
+        border-color: var(--accent);
+      }
+      #find-count {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        color: var(--muted);
+        min-width: 44px;
+        text-align: right;
+      }
+      #select-popup {
+        position: absolute;
+        z-index: 30;
+        display: none;
+        min-width: 160px;
+        max-width: 360px;
+        max-height: 280px;
+        overflow-y: auto;
+        background: #0f172a;
+        border: 1px solid #334155;
+        border-radius: 7px;
+        padding: 4px;
+        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+        font-size: 13px;
+      }
+      #select-popup.open {
+        display: block;
+      }
+      .select-group {
+        padding: 4px 8px 2px;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--muted);
+        text-transform: uppercase;
+      }
+      .select-option {
+        padding: 5px 10px;
+        border-radius: 4px;
+        cursor: pointer;
+        color: var(--text);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .select-option:hover,
+      .select-option.highlighted {
+        background: #1e293b;
+      }
+      .select-option.selected {
+        background: #0369a1;
+        color: #fff;
+      }
+      .select-option.disabled {
+        opacity: 0.4;
+        pointer-events: none;
+      }
+      #download-toast {
+        position: absolute;
+        left: 12px;
+        bottom: 12px;
+        z-index: 25;
+        display: none;
+        align-items: center;
+        gap: 10px;
+        padding: 8px 12px;
+        background: rgba(13, 20, 36, 0.95);
+        border: 1px solid #14532d;
+        border-radius: 8px;
+        font-size: 12px;
+        color: var(--text);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      }
+      #download-toast.open {
+        display: flex;
+      }
+      #download-toast a {
+        color: var(--accent);
+        text-decoration: none;
+        font-weight: 600;
+      }
     </style>
   </head>
   <body>
@@ -315,6 +424,15 @@
       <main id="viewport-wrap">
         <canvas id="surface" tabindex="0" role="presentation"></canvas>
         <div id="a11y-root" role="region" aria-label="Remote web page"></div>
+        <div id="find-bar" role="search" aria-label="Find in page">
+          <input id="find-input" type="text" placeholder="Find in page…" aria-label="Find query" />
+          <span id="find-count"></span>
+          <button id="find-prev" class="nav-btn" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">&#8593;</button>
+          <button id="find-next" class="nav-btn" type="button" title="Next match (Enter)" aria-label="Next match">&#8595;</button>
+          <button id="find-close" class="nav-btn" type="button" title="Close (Esc)" aria-label="Close find">&#215;</button>
+        </div>
+        <div id="select-popup" role="listbox" aria-label="Select option"></div>
+        <div id="download-toast" role="status" aria-live="polite"></div>
         <div id="hud" aria-hidden="true">booting CanvasKit…</div>
       </main>
     </div>

@@ -8,13 +8,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{StatusCode, Uri, header};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
+use base64::Engine as _;
 use bvs_producer_chromium::{
-    ChromiumError, ChromiumSession, ClientKnownResources, InProcessTabHandle,
+    ChromiumError, ChromiumSession, ClientKnownResources, DownloadRegistry, InProcessTabHandle,
 };
 use bvs_producer_synth::SyntheticProducer;
 use bvs_proto::{
@@ -188,6 +190,7 @@ pub struct AppState {
     backend: ProducerBackend,
     start_url: String,
     tab_pool: Arc<Mutex<TabPool>>,
+    downloads: DownloadRegistry,
     meta_notify_tx: mpsc::UnboundedSender<()>,
     open_tab_tx: mpsc::UnboundedSender<(String, bool)>,
     tab_list_watch: watch::Sender<u64>,
@@ -474,6 +477,7 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         backend,
         start_url: args.start_url,
         tab_pool: Arc::new(Mutex::new(TabPool::default())),
+        downloads: Arc::new(Mutex::new(HashMap::new())),
         meta_notify_tx,
         open_tab_tx,
         tab_list_watch,
@@ -536,12 +540,15 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/ws", get(ws_handler))
         .route("/api/wt-info", get(wt_info_handler))
+        .route("/api/upload", post(upload_files_handler))
+        .route("/api/downloads/{id}", get(download_file_handler))
         .route("/api/tabs", get(list_tabs).post(create_tab))
         .route("/api/tabs/{id}", delete(delete_tab))
         .route("/api/tabs/{id}/reference.png", get(tab_reference_png))
         .route("/api/reference.png", get(latest_reference_png))
         .route("/api/sessions/{id}/reference.png", get(session_reference_png))
         .with_state(state)
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(CorsLayer::permissive());
 
     if let Some(dir) = &args.client_dir {
@@ -589,6 +596,158 @@ async fn wt_info_handler(State(state): State<Arc<AppState>>) -> impl IntoRespons
         [(header::CONTENT_TYPE, "application/json")],
         body.to_string(),
     )
+}
+
+async fn upload_files_handler(
+    State(state): State<Arc<AppState>>,
+    body: String,
+) -> impl IntoResponse {
+    let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({ "error": "invalid JSON body" }).to_string(),
+        );
+    };
+    let Some(backend_dom_node_id) = parsed.get("backend_dom_node_id").and_then(Value::as_u64)
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({ "error": "missing backend_dom_node_id" }).to_string(),
+        );
+    };
+    let tab_id = parsed
+        .get("tab_id")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let session = {
+        let pool = state.tab_pool.lock().unwrap();
+        tab_id
+            .and_then(|id| pool.session_by_id(id))
+            .or_else(|| pool.active_session().map(|(_, s)| s))
+    };
+    let Some(session) = session else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({ "error": "no active Chromium tab" }).to_string(),
+        );
+    };
+
+    let files_arr = parsed
+        .get("files")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let upload_dir = std::env::temp_dir()
+        .join("browsish-uploads")
+        .join(format!("up-{unique:x}"));
+    if let Err(err) = std::fs::create_dir_all(&upload_dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({ "error": format!("mkdir failed: {err}") }).to_string(),
+        );
+    }
+
+    let mut disk_paths = Vec::with_capacity(files_arr.len());
+    for (idx, item) in files_arr.iter().enumerate() {
+        let raw_name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("upload.bin");
+        let safe_name: String = std::path::Path::new(raw_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("upload.bin")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let final_name = if safe_name.is_empty() {
+            format!("file-{idx}.bin")
+        } else {
+            safe_name
+        };
+        let b64 = item
+            .get("data_base64")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(header::CONTENT_TYPE, "application/json")],
+                json!({ "error": format!("invalid base64 for {final_name}") }).to_string(),
+            );
+        };
+        let path = upload_dir.join(&final_name);
+        if let Err(err) = std::fs::write(&path, &bytes) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(header::CONTENT_TYPE, "application/json")],
+                json!({ "error": format!("write failed: {err}") }).to_string(),
+            );
+        }
+        disk_paths.push(path.to_string_lossy().into_owned());
+    }
+
+    match session
+        .set_file_input_files(backend_dom_node_id as u32, disk_paths.clone())
+        .await
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({ "attached": disk_paths.len() }).to_string(),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({ "error": format!("DOM.setFileInputFiles failed: {err}") }).to_string(),
+        ),
+    }
+}
+
+async fn download_file_handler(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let entry = state.downloads.lock().unwrap().get(&id).cloned();
+    let Some((path, filename)) = entry else {
+        return (StatusCode::NOT_FOUND, "download not found").into_response();
+    };
+    let safe_filename: String = filename
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n'))
+        .collect();
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/octet-stream".to_owned(),
+                ),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{safe_filename}\""),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "download file missing").into_response(),
+    }
 }
 
 async fn serve_embedded_client(uri: Uri) -> impl IntoResponse {
@@ -829,6 +988,7 @@ async fn open_tab_session(
                 url,
                 Some(state.meta_notify_tx.clone()),
                 Some(state.open_tab_tx.clone()),
+                Some(Arc::clone(&state.downloads)),
                 move |json_str| {
                     send_cdp_cb(tab_id_u64, json_str.as_ptr().cast::<c_char>(), json_str.len());
                 },
@@ -867,6 +1027,7 @@ async fn open_tab_session(
                 dpr,
                 Some(state.meta_notify_tx.clone()),
                 Some(state.open_tab_tx.clone()),
+                Some(Arc::clone(&state.downloads)),
             )
             .await?;
             Ok((tab_id, Arc::new(session)))
@@ -1324,7 +1485,9 @@ async fn drive_synthetic_session(
                             ClientMessage::TabCreate { .. }
                             | ClientMessage::TabSelect { .. }
                             | ClientMessage::TabClose { .. }
-                            | ClientMessage::A11yAction { .. } => Vec::new(),
+                            | ClientMessage::A11yAction { .. }
+                            | ClientMessage::FindInPage { .. }
+                            | ClientMessage::SelectOption { .. } => Vec::new(),
                         };
                         if !send_batch_to_chan(&out_tx, &mut cache, out) {
                             break;

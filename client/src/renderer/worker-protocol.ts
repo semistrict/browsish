@@ -1,4 +1,4 @@
-import type { A11yActionKind, AxNode, TabInfo } from "../bvs/types";
+import type { A11yActionKind, AxNode, Rect, SelectOptionItem, TabInfo } from "../bvs/types";
 import type { NetSimStats } from "../transport/netsim";
 import type { TransportKind } from "../transport/wt";
 import type { RenderStats } from "./engine";
@@ -28,6 +28,8 @@ export type MainToWorkerMsg =
   | { type: "tabSelect"; tabId: number }
   | { type: "tabClose"; tabId: number }
   | { type: "a11yAction"; backendDomNodeId: number; action: A11yActionKind; value: string }
+  | { type: "findInPage"; query: string; forward: boolean; next: boolean }
+  | { type: "selectOption"; index: number }
   | { type: "resetBench" }
   | { type: "capturePng"; reqId: number };
 
@@ -62,4 +64,13 @@ export type WorkerToMainMsg =
       timestampUs: bigint;
       data: Uint8Array;
     }
+  | { type: "findResult"; activeMatch: number; totalMatches: number }
+  | {
+      type: "selectPopup";
+      rect: Rect;
+      selectedIndex: number;
+      options: SelectOptionItem[];
+    }
+  | { type: "fileChooserOpened"; backendDomNodeId: number; multiple: boolean }
+  | { type: "downloadReady"; downloadId: string; filename: string; sizeBytes: bigint }
   | { type: "error"; message: string };

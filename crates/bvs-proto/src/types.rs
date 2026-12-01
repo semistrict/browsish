@@ -505,6 +505,14 @@ impl CursorKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectOptionItem {
+    pub index: u32,
+    pub label: String,
+    pub disabled: bool,
+    pub group: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabInfo {
     pub tab_id: u32,
     pub title: String,
@@ -590,6 +598,24 @@ pub enum ServerMessage {
         channels: u8,
         timestamp_us: u64,
         data: Vec<u8>,
+    },
+    FindResult {
+        active_match: u32,
+        total_matches: u32,
+    },
+    SelectPopup {
+        rect: Rect,
+        selected_index: i32,
+        options: Vec<SelectOptionItem>,
+    },
+    FileChooserOpened {
+        backend_dom_node_id: u32,
+        multiple: bool,
+    },
+    DownloadReady {
+        download_id: String,
+        filename: String,
+        size_bytes: u64,
     },
 }
 
@@ -803,5 +829,13 @@ pub enum ClientMessage {
         backend_dom_node_id: u32,
         action: A11yActionKind,
         value: String,
+    },
+    FindInPage {
+        query: String,
+        forward: bool,
+        next: bool,
+    },
+    SelectOption {
+        index: i32,
     },
 }
