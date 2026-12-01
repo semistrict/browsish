@@ -47,7 +47,8 @@ GN
 echo "==> Running gn gen $OUT_DIR"
 gn gen "$OUT_DIR"
 
-echo "==> Building stock headless_shell (baseline before browsish patch)"
-autoninja -C "$OUT_DIR" headless_shell
+JOBS="${BROWSISH_JOBS:-6}"
+echo "==> Building headless_shell with -j $JOBS (set BROWSISH_JOBS to override)"
+nice -n 10 autoninja -j "$JOBS" -C "$OUT_DIR" headless_shell
 
 echo "==> Done! Binary at $SRC/$OUT_DIR/headless_shell"
