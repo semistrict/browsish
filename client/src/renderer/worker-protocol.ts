@@ -1,4 +1,4 @@
-import type { TabInfo } from "../bvs/types";
+import type { A11yActionKind, AxNode, TabInfo } from "../bvs/types";
 import type { NetSimStats } from "../transport/netsim";
 import type { RenderStats } from "./engine";
 
@@ -24,6 +24,7 @@ export type MainToWorkerMsg =
   | { type: "tabCreate"; url: string }
   | { type: "tabSelect"; tabId: number }
   | { type: "tabClose"; tabId: number }
+  | { type: "a11yAction"; backendDomNodeId: number; action: A11yActionKind; value: string }
   | { type: "resetBench" }
   | { type: "capturePng"; reqId: number };
 
@@ -48,4 +49,5 @@ export type WorkerToMainMsg =
   | { type: "pngCaptured"; reqId: number; png: Uint8Array | null }
   | { type: "clipboardCopy"; text: string }
   | { type: "tabList"; activeTabId: number; tabs: TabInfo[] }
+  | { type: "a11yTree"; treeSeq: bigint; focusedNodeId: number; nodes: AxNode[] }
   | { type: "error"; message: string };

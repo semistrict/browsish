@@ -1,3 +1,4 @@
+mod a11y;
 mod font_subsetter;
 mod session_sink;
 
@@ -10,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use bvs_proto::{
-    BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, KeyKind, MSG_DEFINE_DISPLAY_LIST,
-    MSG_DEFINE_FONT, MSG_DEFINE_IMAGE, MSG_EVICT_RESOURCES, MSG_SCENE_FRAME, NavActionKind,
-    PointerKind, ServerMessage, encode_server_message,
+    A11yActionKind, BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, KeyKind,
+    MSG_DEFINE_DISPLAY_LIST, MSG_DEFINE_FONT, MSG_DEFINE_IMAGE, MSG_EVICT_RESOURCES,
+    MSG_SCENE_FRAME, NavActionKind, PointerKind, ServerMessage, content_id, encode_server_message,
 };
 use font_subsetter::FontSubsetter;
 use futures_util::{SinkExt, StreamExt};
@@ -112,6 +113,7 @@ pub struct ChromiumSession {
     meta_state: Arc<Mutex<PageMetaState>>,
     pointer_state: Mutex<PointerState>,
     cursor_probe_in_flight: Arc<AtomicBool>,
+    a11y_trigger_tx: mpsc::UnboundedSender<()>,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -232,8 +234,71 @@ impl ChromiumSession {
             ..PageMetaState::default()
         }));
         let cursor_probe_in_flight = Arc::new(AtomicBool::new(false));
+        let (a11y_trigger_tx, mut a11y_trigger_rx) = mpsc::unbounded_channel::<()>();
+
+        // Debounced accessibility tree publisher: coalesces bursts of DOM/AX updates into compact snapshots.
+        let a11y_cdp_tx = cdp_tx.clone();
+        let a11y_next_id = Arc::clone(&next_cdp_id);
+        let a11y_pending = Arc::clone(&pending_cdp_calls);
+        let a11y_sink = Arc::clone(&sink);
+        let a11y_task = tokio::spawn(async move {
+            let mut tree_seq: u64 = 0;
+            let mut last_hash: u64 = 0;
+            while a11y_trigger_rx.recv().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                while a11y_trigger_rx.try_recv().is_ok() {}
+
+                let Ok(ax_val) = cdp_call_raw(
+                    &a11y_cdp_tx,
+                    &a11y_next_id,
+                    &a11y_pending,
+                    "Accessibility.getFullAXTree",
+                    json!({}),
+                )
+                .await
+                else {
+                    continue;
+                };
+                let snap_val = cdp_call_raw(
+                    &a11y_cdp_tx,
+                    &a11y_next_id,
+                    &a11y_pending,
+                    "DOMSnapshot.captureSnapshot",
+                    json!({ "computedStyles": [] }),
+                )
+                .await
+                .ok();
+
+                let next_seq = tree_seq + 1;
+                let Some(msg) = a11y::parse_cdp_ax_tree(&ax_val, snap_val.as_ref(), next_seq)
+                else {
+                    continue;
+                };
+                // Hash without tree_seq so identical snapshots don't re-send over the wire.
+                let dedup_msg = match &msg {
+                    ServerMessage::AccessibilityTree {
+                        focused_node_id,
+                        nodes,
+                        ..
+                    } => ServerMessage::AccessibilityTree {
+                        tree_seq: 0,
+                        focused_node_id: *focused_node_id,
+                        nodes: nodes.clone(),
+                    },
+                    _ => continue,
+                };
+                let h = content_id(&encode_server_message(&dedup_msg));
+                if h == last_hash {
+                    continue;
+                }
+                last_hash = h;
+                tree_seq = next_seq;
+                a11y_sink.emit_a11y(encode_server_message(&msg));
+            }
+        });
 
         let meta_sink = Arc::clone(&sink);
+        let reader_a11y_tx = a11y_trigger_tx.clone();
         let reader_ack = Arc::clone(&acked_input_seq);
         let reader_pending = Arc::clone(&pending_scroll_acks);
         let reader_cdp_calls = Arc::clone(&pending_cdp_calls);
@@ -313,6 +378,7 @@ impl ChromiumSession {
                                 st.to_message()
                             };
                             meta_sink.emit_meta(encode_server_message(&meta));
+                            let _ = reader_a11y_tx.send(());
                             spawn_refresh_nav_meta(
                                 reader_cdp_tx.clone(),
                                 Arc::clone(&reader_next_id),
@@ -320,6 +386,9 @@ impl ChromiumSession {
                                 Arc::clone(&reader_meta_state),
                                 Arc::clone(&meta_sink),
                             );
+                        }
+                        "Accessibility.loadComplete" | "Accessibility.nodesUpdated" => {
+                            let _ = reader_a11y_tx.send(());
                         }
                         "Target.targetInfoChanged" => {
                             if let Some(t) = val
@@ -351,10 +420,14 @@ impl ChromiumSession {
             meta_state,
             pointer_state: Mutex::new(PointerState::default()),
             cursor_probe_in_flight,
-            _tasks: vec![unix_task, writer_task, reader_task],
+            a11y_trigger_tx,
+            _tasks: vec![unix_task, writer_task, reader_task, a11y_task],
         };
 
         session.send_cdp("Page.enable", json!({}));
+        session.send_cdp("DOM.enable", json!({}));
+        session.send_cdp("Accessibility.enable", json!({}));
+        let _ = session.a11y_trigger_tx.send(());
         // Render in 1:1 CSS logical pixels remotely; the local CanvasKit GPU scales by client DPR
         // so all vector paths and SFNT glyphs rasterize natively at 2x/3x Retina without double-scaling.
         session.send_cdp(
@@ -415,6 +488,7 @@ impl ChromiumSession {
                         "mobile": false,
                     }),
                 );
+                let _ = self.a11y_trigger_tx.send(());
             }
             ClientMessage::Navigate { url } => {
                 let normalized = if url.contains("://")
@@ -544,6 +618,9 @@ impl ChromiumSession {
                         "modifiers": cdp_modifiers(modifiers),
                     }),
                 );
+                if kind == PointerKind::Up {
+                    let _ = self.a11y_trigger_tx.send(());
+                }
 
                 if should_probe_cursor
                     && self
@@ -608,6 +685,7 @@ impl ChromiumSession {
                     }),
                 );
                 self.pending_scroll_acks.lock().unwrap().insert(cdp_id, seq);
+                let _ = self.a11y_trigger_tx.send(());
             }
             ClientMessage::KeyEvent {
                 kind,
@@ -712,11 +790,104 @@ impl ChromiumSession {
                     params["commands"] = json!(commands);
                 }
                 self.send_cdp("Input.dispatchKeyEvent", params);
+                if kind == KeyKind::Up {
+                    let _ = self.a11y_trigger_tx.send(());
+                }
             }
             ClientMessage::ClipboardPaste { text } => {
                 if !text.is_empty() {
                     self.send_cdp("Input.insertText", json!({ "text": text }));
+                    let _ = self.a11y_trigger_tx.send(());
                 }
+            }
+            ClientMessage::A11yAction {
+                backend_dom_node_id,
+                action,
+                value,
+            } => {
+                if backend_dom_node_id == 0 {
+                    return;
+                }
+                let cdp_tx = self.cdp_tx.clone();
+                let next_id = Arc::clone(&self.next_cdp_id);
+                let pending = Arc::clone(&self.pending_cdp_calls);
+                let trigger = self.a11y_trigger_tx.clone();
+                tokio::spawn(async move {
+                    match action {
+                        A11yActionKind::Focus => {
+                            let _ = cdp_call_raw(
+                                &cdp_tx,
+                                &next_id,
+                                &pending,
+                                "DOM.scrollIntoViewIfNeeded",
+                                json!({ "backendNodeId": backend_dom_node_id }),
+                            )
+                            .await;
+                            let _ = cdp_call_raw(
+                                &cdp_tx,
+                                &next_id,
+                                &pending,
+                                "DOM.focus",
+                                json!({ "backendNodeId": backend_dom_node_id }),
+                            )
+                            .await;
+                        }
+                        A11yActionKind::Click => {
+                            if let Ok(resolved) = cdp_call_raw(
+                                &cdp_tx,
+                                &next_id,
+                                &pending,
+                                "DOM.resolveNode",
+                                json!({ "backendNodeId": backend_dom_node_id }),
+                            )
+                            .await
+                                && let Some(obj_id) =
+                                    resolved.pointer("/object/objectId").and_then(Value::as_str)
+                            {
+                                let _ = cdp_call_raw(
+                                    &cdp_tx,
+                                    &next_id,
+                                    &pending,
+                                    "Runtime.callFunctionOn",
+                                    json!({
+                                        "objectId": obj_id,
+                                        "functionDeclaration": "function() { if (this.focus) this.focus(); if (this.click) this.click(); }",
+                                        "userGesture": true
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
+                        A11yActionKind::SetValue => {
+                            if let Ok(resolved) = cdp_call_raw(
+                                &cdp_tx,
+                                &next_id,
+                                &pending,
+                                "DOM.resolveNode",
+                                json!({ "backendNodeId": backend_dom_node_id }),
+                            )
+                            .await
+                                && let Some(obj_id) =
+                                    resolved.pointer("/object/objectId").and_then(Value::as_str)
+                            {
+                                let _ = cdp_call_raw(
+                                    &cdp_tx,
+                                    &next_id,
+                                    &pending,
+                                    "Runtime.callFunctionOn",
+                                    json!({
+                                        "objectId": obj_id,
+                                        "functionDeclaration": "function(v) { if (this.focus) this.focus(); if ('value' in this) { this.value = v; this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); } }",
+                                        "arguments": [{ "value": value }],
+                                        "userGesture": true
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    let _ = trigger.send(());
+                });
             }
             ClientMessage::TabCreate { .. }
             | ClientMessage::TabSelect { .. }

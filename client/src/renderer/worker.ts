@@ -1,4 +1,5 @@
 import {
+  encodeA11yAction,
   encodeClientHello,
   encodeClipboardPaste,
   encodeKeyEvent,
@@ -80,6 +81,13 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
                 activeTabId: serverMsg.activeTabId,
                 tabs: serverMsg.tabs,
               });
+            } else if (serverMsg.kind === "AccessibilityTree") {
+              post({
+                type: "a11yTree",
+                treeSeq: serverMsg.treeSeq,
+                focusedNodeId: serverMsg.focusedNodeId,
+                nodes: serverMsg.nodes,
+              });
             }
           },
         });
@@ -158,6 +166,9 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         break;
       case "tabClose":
         ws?.send(encodeTabClose(msg.tabId));
+        break;
+      case "a11yAction":
+        ws?.send(encodeA11yAction(msg.backendDomNodeId, msg.action, msg.value));
         break;
       case "resetBench":
         renderer?.resetPeaks();

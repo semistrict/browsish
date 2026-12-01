@@ -23,7 +23,7 @@
 ## Milestone 4 — Daily-Driver Polish, Media & Remote Deployment *(In Progress)*
 - [x] Interaction polish: live hover cursors (`pointer`, `text`), clipboard sync (`Cmd+C`/`Cmd+V`), macOS/Linux shortcuts, accurate back/forward & title state
 - [x] Multi-tab persistent sessions (seamless cross-device reconnect with delta resource sync)
-- [ ] Accessibility tree (`AXTree`) propagation over BVS to a semantic client DOM overlay (roles, names, bounds, focus, live regions for VoiceOver/NVDA)
+- [x] Accessibility tree (`AXTree`) propagation over BVS to a semantic client DOM overlay (roles, names, bounds, focus, live regions for VoiceOver/NVDA)
 - [ ] `<video>` and `<canvas>` / WebGL `ExternalTexture` pipeline (`cc::TextureLayerImpl` → WebCodecs `VideoDecoder` → CanvasKit WebGL texture) + Opus audio
 - [ ] Linux `browsish-chromium` build + real remote WAN server deployment + WebTransport (HTTP/3 QUIC)
 - [ ] Optional native Rust desktop client (`skia-safe` + `winit` + `wgpu`) sharing `bvs-proto`

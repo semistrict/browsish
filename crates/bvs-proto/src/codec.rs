@@ -11,6 +11,7 @@ pub const MSG_SCENE_FRAME: u8 = 0x06;
 pub const MSG_PAGE_META: u8 = 0x07;
 pub const MSG_CLIPBOARD_COPY: u8 = 0x08;
 pub const MSG_TAB_LIST: u8 = 0x09;
+pub const MSG_ACCESSIBILITY_TREE: u8 = 0x0A;
 
 const MSG_CLIENT_HELLO: u8 = 0x80;
 const MSG_VIEWPORT_RESIZE: u8 = 0x81;
@@ -23,6 +24,7 @@ const MSG_CLIPBOARD_PASTE: u8 = 0x87;
 const MSG_TAB_CREATE: u8 = 0x88;
 const MSG_TAB_SELECT: u8 = 0x89;
 const MSG_TAB_CLOSE: u8 = 0x8A;
+const MSG_A11Y_ACTION: u8 = 0x8B;
 
 const OP_SAVE: u8 = 0x01;
 const OP_RESTORE: u8 = 0x02;
@@ -1137,6 +1139,30 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             }
             MSG_TAB_LIST
         }
+        ServerMessage::AccessibilityTree {
+            tree_seq,
+            focused_node_id,
+            nodes,
+        } => {
+            w.u64(*tree_seq);
+            w.u32(*focused_node_id);
+            w.u32(nodes.len() as u32);
+            for n in nodes {
+                w.u32(n.node_id);
+                w.u32(n.parent_id);
+                w.u32(n.backend_dom_node_id);
+                w.str(&n.role);
+                w.str(&n.name);
+                w.str(&n.description);
+                w.str(&n.value);
+                w.opt_rect(n.bounds);
+                w.u16(n.flags);
+                w.u8(n.heading_level);
+                w.u8(n.live);
+                w.str(&n.href);
+            }
+            MSG_ACCESSIBILITY_TREE
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -1337,6 +1363,33 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                 tabs,
             })
         }
+        MSG_ACCESSIBILITY_TREE => {
+            let tree_seq = r.u64()?;
+            let focused_node_id = r.u32()?;
+            let count = r.u32()? as usize;
+            let mut nodes = Vec::with_capacity(count.min(16_384));
+            for _ in 0..count {
+                nodes.push(AxNode {
+                    node_id: r.u32()?,
+                    parent_id: r.u32()?,
+                    backend_dom_node_id: r.u32()?,
+                    role: r.str()?,
+                    name: r.str()?,
+                    description: r.str()?,
+                    value: r.str()?,
+                    bounds: r.opt_rect()?,
+                    flags: r.u16()?,
+                    heading_level: r.u8()?,
+                    live: r.u8()?,
+                    href: r.str()?,
+                });
+            }
+            Ok(ServerMessage::AccessibilityTree {
+                tree_seq,
+                focused_node_id,
+                nodes,
+            })
+        }
         other => Err(DecodeError::UnknownMessageType(other)),
     }
 }
@@ -1442,6 +1495,16 @@ pub fn encode_client_message(msg: &ClientMessage) -> Vec<u8> {
             w.u32(*tab_id);
             MSG_TAB_CLOSE
         }
+        ClientMessage::A11yAction {
+            backend_dom_node_id,
+            action,
+            value,
+        } => {
+            w.u32(*backend_dom_node_id);
+            w.u8(*action as u8);
+            w.str(value);
+            MSG_A11Y_ACTION
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -1510,6 +1573,18 @@ pub fn decode_client_message(frame: &[u8]) -> Result<ClientMessage, DecodeError>
         MSG_TAB_CREATE => Ok(ClientMessage::TabCreate { url: r.str()? }),
         MSG_TAB_SELECT => Ok(ClientMessage::TabSelect { tab_id: r.u32()? }),
         MSG_TAB_CLOSE => Ok(ClientMessage::TabClose { tab_id: r.u32()? }),
+        MSG_A11Y_ACTION => {
+            let backend_dom_node_id = r.u32()?;
+            let raw = r.u8()?;
+            let action = A11yActionKind::from_u8(raw)
+                .ok_or(DecodeError::InvalidEnum("A11yActionKind", raw))?;
+            let value = r.str()?;
+            Ok(ClientMessage::A11yAction {
+                backend_dom_node_id,
+                action,
+                value,
+            })
+        }
         other => Err(DecodeError::UnknownMessageType(other)),
     }
 }
@@ -1649,6 +1724,11 @@ mod tests {
             },
             ClientMessage::TabSelect { tab_id: 2 },
             ClientMessage::TabClose { tab_id: 2 },
+            ClientMessage::A11yAction {
+                backend_dom_node_id: 42,
+                action: A11yActionKind::SetValue,
+                value: "hello screen reader".into(),
+            },
         ];
         for m in msgs {
             let bytes = encode_client_message(&m);
@@ -1682,6 +1762,44 @@ mod tests {
         assert_eq!(
             decode_server_message(&encode_server_message(&tab_list)).unwrap(),
             tab_list
+        );
+        let ax_tree = ServerMessage::AccessibilityTree {
+            tree_seq: 11,
+            focused_node_id: 2,
+            nodes: vec![
+                AxNode {
+                    node_id: 1,
+                    parent_id: 0,
+                    backend_dom_node_id: 10,
+                    role: "RootWebArea".into(),
+                    name: "Accessible Demo".into(),
+                    description: String::new(),
+                    value: String::new(),
+                    bounds: Some(Rect::xywh(0.0, 0.0, 1280.0, 800.0)),
+                    flags: 0,
+                    heading_level: 0,
+                    live: 0,
+                    href: String::new(),
+                },
+                AxNode {
+                    node_id: 2,
+                    parent_id: 1,
+                    backend_dom_node_id: 15,
+                    role: "button".into(),
+                    name: "Submit Form".into(),
+                    description: "Saves changes".into(),
+                    value: String::new(),
+                    bounds: Some(Rect::xywh(24.0, 120.0, 140.0, 36.0)),
+                    flags: AX_FLAG_FOCUSABLE | AX_FLAG_FOCUSED,
+                    heading_level: 0,
+                    live: 0,
+                    href: String::new(),
+                },
+            ],
+        };
+        assert_eq!(
+            decode_server_message(&encode_server_message(&ax_tree)).unwrap(),
+            ax_tree
         );
     }
 }

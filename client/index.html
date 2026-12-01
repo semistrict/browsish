@@ -232,6 +232,39 @@
         height: 100%;
         outline: none;
       }
+      #a11y-root {
+        position: absolute;
+        inset: 0;
+        overflow: hidden;
+        pointer-events: none;
+        z-index: 2;
+      }
+      #a11y-root .a11y-tree-host,
+      #a11y-root .a11y-live {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+      }
+      #a11y-root .a11y-tree-host * {
+        opacity: 0;
+        color: transparent;
+        background: transparent;
+        border: 0;
+        margin: 0;
+        padding: 0;
+        pointer-events: none;
+      }
+      #a11y-root .a11y-tree-host *:focus-visible {
+        opacity: 1;
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      #a11y-root .a11y-live {
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
       #hud {
         position: absolute;
         right: 12px;
@@ -259,22 +292,23 @@
   <body>
     <div id="app">
       <nav id="tab-bar" aria-label="Browser tabs">
-        <div id="tab-list"></div>
-        <button id="btn-new-tab" title="New tab (Alt+T)">+</button>
+        <div id="tab-list" role="tablist"></div>
+        <button id="btn-new-tab" title="New tab (Alt+T)" aria-label="New tab">+</button>
       </nav>
       <header id="chrome">
-        <button id="btn-back" class="nav-btn" title="Back" disabled>&#8592;</button>
-        <button id="btn-fwd" class="nav-btn" title="Forward" disabled>&#8594;</button>
-        <button id="btn-reload" class="nav-btn" title="Reload">&#8635;</button>
-        <form id="url-form">
-          <input id="url-input" type="text" value="browsish://demo" spellcheck="false" />
+        <button id="btn-back" class="nav-btn" title="Back" aria-label="Back" disabled>&#8592;</button>
+        <button id="btn-fwd" class="nav-btn" title="Forward" aria-label="Forward" disabled>&#8594;</button>
+        <button id="btn-reload" class="nav-btn" title="Reload" aria-label="Reload">&#8635;</button>
+        <form id="url-form" role="search">
+          <input id="url-input" type="text" value="browsish://demo" aria-label="Address bar" spellcheck="false" />
         </form>
-        <select id="net-select" title="Simulated network link"></select>
-        <span id="status-pill">connecting…</span>
+        <select id="net-select" title="Simulated network link" aria-label="Simulated network link"></select>
+        <span id="status-pill" role="status" aria-live="polite">connecting…</span>
       </header>
       <main id="viewport-wrap">
-        <canvas id="surface" tabindex="0"></canvas>
-        <div id="hud">booting CanvasKit…</div>
+        <canvas id="surface" tabindex="0" role="presentation"></canvas>
+        <div id="a11y-root" role="region" aria-label="Remote web page"></div>
+        <div id="hud" aria-hidden="true">booting CanvasKit…</div>
       </main>
     </div>
     <script type="module" src="/src/main.ts"></script>

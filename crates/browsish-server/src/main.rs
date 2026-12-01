@@ -667,7 +667,8 @@ async fn handle_synthetic_socket(socket: WebSocket, session_id: &str) {
                                 }
                                 ClientMessage::TabCreate { .. }
                                 | ClientMessage::TabSelect { .. }
-                                | ClientMessage::TabClose { .. } => Vec::new(),
+                                | ClientMessage::TabClose { .. }
+                                | ClientMessage::A11yAction { .. } => Vec::new(),
                             };
                             if send_batch(&mut tx, &mut cache, out).await.is_err() {
                                 break;

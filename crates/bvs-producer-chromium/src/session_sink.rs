@@ -29,6 +29,7 @@ struct SessionSnapshot {
     display_lists: HashMap<u64, (u64, Vec<u8>)>,
     latest_scene: Option<Vec<u8>>,
     latest_meta: Option<Vec<u8>>,
+    latest_a11y: Option<Vec<u8>>,
 }
 
 /// Retains the latest resource snapshot of a live Chromium tab and forwards
@@ -89,6 +90,9 @@ impl SessionSink {
         }
         if let Some(meta) = &snap.latest_meta {
             let _ = tx.send(meta.clone());
+        }
+        if let Some(a11y) = &snap.latest_a11y {
+            let _ = tx.send(a11y.clone());
         }
 
         *sub = Some(ActiveSubscriber {
@@ -170,6 +174,15 @@ impl SessionSink {
         }
         if let Some(notify) = &self.on_meta_change {
             let _ = notify.send(());
+        }
+    }
+
+    pub fn emit_a11y(&self, frame: Vec<u8>) {
+        let mut guard = self.state.lock().unwrap();
+        let (snap, sub) = &mut *guard;
+        snap.latest_a11y = Some(frame.clone());
+        if let Some(s) = sub {
+            let _ = s.tx.send(frame);
         }
     }
 

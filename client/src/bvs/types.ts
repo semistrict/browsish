@@ -166,6 +166,37 @@ export interface TabInfo {
   isLoading: boolean;
 }
 
+export const AX_FLAG_FOCUSABLE = 1 << 0;
+export const AX_FLAG_FOCUSED = 1 << 1;
+export const AX_FLAG_DISABLED = 1 << 2;
+export const AX_FLAG_CHECKED = 1 << 3;
+export const AX_FLAG_CHECKED_MIXED = 1 << 4;
+export const AX_FLAG_EXPANDED = 1 << 5;
+export const AX_FLAG_HAS_EXPANDED = 1 << 6;
+export const AX_FLAG_SELECTED = 1 << 7;
+export const AX_FLAG_REQUIRED = 1 << 8;
+export const AX_FLAG_READONLY = 1 << 9;
+export const AX_FLAG_MULTILINE = 1 << 10;
+export const AX_FLAG_PRESSED = 1 << 11;
+export const AX_FLAG_MODAL = 1 << 12;
+
+export interface AxNode {
+  nodeId: number;
+  parentId: number;
+  backendDomNodeId: number;
+  role: string;
+  name: string;
+  description: string;
+  value: string;
+  bounds: Rect | null;
+  flags: number;
+  headingLevel: number;
+  live: number;
+  href: string;
+}
+
+export type A11yActionKind = 0 | 1 | 2; // 0=Focus, 1=Click, 2=SetValue
+
 export type ServerMessage =
   | {
       kind: "HelloAck";
@@ -229,6 +260,12 @@ export type ServerMessage =
       kind: "TabList";
       activeTabId: number;
       tabs: TabInfo[];
+    }
+  | {
+      kind: "AccessibilityTree";
+      treeSeq: bigint;
+      focusedNodeId: number;
+      nodes: AxNode[];
     };
 
 export const CURSOR_CSS: Record<number, string> = {

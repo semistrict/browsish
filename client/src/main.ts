@@ -1,4 +1,6 @@
+import { A11yOverlay } from "./a11y/overlay";
 import {
+  encodeA11yAction,
   encodeClientHello,
   encodeClipboardPaste,
   encodeKeyEvent,
@@ -11,7 +13,7 @@ import {
   encodeTabSelect,
   encodeViewportResize,
 } from "./bvs/codec";
-import { CURSOR_CSS, type TabInfo } from "./bvs/types";
+import { type A11yActionKind, CURSOR_CSS, type TabInfo } from "./bvs/types";
 import { BrowsishRenderer, type RenderStats } from "./renderer/engine";
 import type { MainToWorkerMsg, WorkerToMainMsg } from "./renderer/worker-protocol";
 import { NET_PROFILES, type NetSimStats } from "./transport/netsim";
@@ -64,6 +66,7 @@ interface ClientBackend {
   tabCreate(url?: string): void;
   tabSelect(tabId: number): void;
   tabClose(tabId: number): void;
+  a11yAction(backendDomNodeId: number, action: A11yActionKind, value?: string): void;
   resetBench(): void;
   capturePng(): Promise<Uint8Array | null>;
   latestStats(): {
@@ -76,6 +79,7 @@ interface ClientBackend {
 
 async function boot() {
   const canvas = document.getElementById("surface") as HTMLCanvasElement;
+  const a11yRoot = document.getElementById("a11y-root") as HTMLElement;
   const wrap = document.getElementById("viewport-wrap") as HTMLElement;
   const tabBar = document.getElementById("tab-bar") as HTMLElement;
   const tabListEl = document.getElementById("tab-list") as HTMLElement;
@@ -103,6 +107,7 @@ async function boot() {
     tabBar.style.display = "none";
     chrome.style.display = "none";
     hud.style.display = "none";
+    a11yRoot.style.display = "none";
   }
 
   for (const p of NET_PROFILES) {
@@ -186,6 +191,9 @@ async function boot() {
   };
 
   let backend: ClientBackend;
+  const a11yOverlay = new A11yOverlay(a11yRoot, (backendDomNodeId, action, value) => {
+    backend.a11yAction(backendDomNodeId, action, value);
+  });
 
   const renderTabBar = (nextActiveId: number, tabs: TabInfo[]) => {
     activeTabId = nextActiveId;
@@ -264,6 +272,10 @@ async function boot() {
         onClipboardCopy(msg.text);
       } else if (msg.type === "tabList") {
         renderTabBar(msg.activeTabId, msg.tabs);
+      } else if (msg.type === "a11yTree") {
+        if (!bareMode) {
+          a11yOverlay.update(msg.treeSeq, msg.focusedNodeId, msg.nodes);
+        }
       } else if (msg.type === "error") {
         hud.textContent = `Worker error: ${msg.message}`;
       }
@@ -298,6 +310,8 @@ async function boot() {
       tabCreate: (url = "") => sendToWorker({ type: "tabCreate", url }),
       tabSelect: (tabId) => sendToWorker({ type: "tabSelect", tabId }),
       tabClose: (tabId) => sendToWorker({ type: "tabClose", tabId }),
+      a11yAction: (backendDomNodeId, action, value = "") =>
+        sendToWorker({ type: "a11yAction", backendDomNodeId, action, value }),
       resetBench: () => sendToWorker({ type: "resetBench" }),
       capturePng: () =>
         new Promise((resolve) => {
@@ -326,6 +340,9 @@ async function boot() {
         if (msg.kind === "PageMeta") onPageMeta(msg);
         else if (msg.kind === "ClipboardCopy") onClipboardCopy(msg.text);
         else if (msg.kind === "TabList") renderTabBar(msg.activeTabId, msg.tabs);
+        else if (msg.kind === "AccessibilityTree" && !bareMode) {
+          a11yOverlay.update(msg.treeSeq, msg.focusedNodeId, msg.nodes);
+        }
       },
     });
 
@@ -359,6 +376,8 @@ async function boot() {
       tabCreate: (url = "") => ws.send(encodeTabCreate(url)),
       tabSelect: (tabId) => ws.send(encodeTabSelect(tabId)),
       tabClose: (tabId) => ws.send(encodeTabClose(tabId)),
+      a11yAction: (backendDomNodeId, action, value = "") =>
+        ws.send(encodeA11yAction(backendDomNodeId, action, value)),
       resetBench: () => renderer.resetPeaks(),
       capturePng: async () => renderer.capturePng(),
       latestStats: () => {
@@ -388,12 +407,15 @@ async function boot() {
     getState: () => {
       const latest = backend.latestStats();
       const s = latest?.render;
+      const a11y = a11yOverlay.getStats();
       return {
         connected: isConnected,
         url: currentUrl,
         isLoading: isPageLoading,
         activeTabId,
         tabs: currentTabs,
+        a11yNodeCount: a11y.nodeCount,
+        a11yTreeSeq: a11y.treeSeq,
         frameSeq: Number(s?.frameSeq ?? 0n),
         wireBytesTotal: s?.wireBytesTotal ?? 0,
         fontsCached: s?.fontsCached ?? 0,
@@ -505,7 +527,7 @@ async function boot() {
 
   // Native clipboard paste event (works for Cmd+V, Ctrl+V, and Edit -> Paste menu)
   window.addEventListener("paste", (e) => {
-    if (document.activeElement === urlInput) return;
+    if (document.activeElement === urlInput || a11yRoot.contains(document.activeElement)) return;
     const text = e.clipboardData?.getData("text/plain");
     if (text) {
       e.preventDefault();

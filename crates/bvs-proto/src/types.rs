@@ -568,6 +568,61 @@ pub enum ServerMessage {
         active_tab_id: u32,
         tabs: Vec<TabInfo>,
     },
+    AccessibilityTree {
+        tree_seq: u64,
+        focused_node_id: u32,
+        nodes: Vec<AxNode>,
+    },
+}
+
+pub const AX_FLAG_FOCUSABLE: u16 = 1 << 0;
+pub const AX_FLAG_FOCUSED: u16 = 1 << 1;
+pub const AX_FLAG_DISABLED: u16 = 1 << 2;
+pub const AX_FLAG_CHECKED: u16 = 1 << 3;
+pub const AX_FLAG_CHECKED_MIXED: u16 = 1 << 4;
+pub const AX_FLAG_EXPANDED: u16 = 1 << 5;
+pub const AX_FLAG_HAS_EXPANDED: u16 = 1 << 6;
+pub const AX_FLAG_SELECTED: u16 = 1 << 7;
+pub const AX_FLAG_REQUIRED: u16 = 1 << 8;
+pub const AX_FLAG_READONLY: u16 = 1 << 9;
+pub const AX_FLAG_MULTILINE: u16 = 1 << 10;
+pub const AX_FLAG_PRESSED: u16 = 1 << 11;
+pub const AX_FLAG_MODAL: u16 = 1 << 12;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AxNode {
+    pub node_id: u32,
+    pub parent_id: u32,
+    pub backend_dom_node_id: u32,
+    pub role: String,
+    pub name: String,
+    pub description: String,
+    pub value: String,
+    pub bounds: Option<Rect>,
+    pub flags: u16,
+    pub heading_level: u8,
+    /// 0 = none, 1 = polite, 2 = assertive
+    pub live: u8,
+    pub href: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum A11yActionKind {
+    Focus = 0,
+    Click = 1,
+    SetValue = 2,
+}
+
+impl A11yActionKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Focus),
+            1 => Some(Self::Click),
+            2 => Some(Self::SetValue),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -681,5 +736,10 @@ pub enum ClientMessage {
     },
     TabClose {
         tab_id: u32,
+    },
+    A11yAction {
+        backend_dom_node_id: u32,
+        action: A11yActionKind,
+        value: String,
     },
 }

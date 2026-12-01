@@ -1,5 +1,7 @@
 import { decompress as zstdDecompress } from "fzstd";
 import {
+  type A11yActionKind,
+  type AxNode,
   BVS_MAGIC,
   BVS_VERSION,
   type LayerQuad,
@@ -496,6 +498,29 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
       }
       return { kind: "TabList", activeTabId, tabs };
     }
+    case 0x0a: {
+      const treeSeq = p.u64();
+      const focusedNodeId = p.u32();
+      const count = p.u32();
+      const nodes: AxNode[] = new Array(count);
+      for (let i = 0; i < count; i++) {
+        nodes[i] = {
+          nodeId: p.u32(),
+          parentId: p.u32(),
+          backendDomNodeId: p.u32(),
+          role: p.str(),
+          name: p.str(),
+          description: p.str(),
+          value: p.str(),
+          bounds: p.optRect(),
+          flags: p.u16(),
+          headingLevel: p.u8(),
+          live: p.u8(),
+          href: p.str(),
+        };
+      }
+      return { kind: "AccessibilityTree", treeSeq, focusedNodeId, nodes };
+    }
     default:
       throw new Error(`Unknown BVS server message 0x${msgType.toString(16)}`);
   }
@@ -690,4 +715,16 @@ export function encodeTabClose(tabId: number): Uint8Array {
   const w = new BinWriter();
   w.u32(tabId);
   return w.wrap(0x8a);
+}
+
+export function encodeA11yAction(
+  backendDomNodeId: number,
+  action: A11yActionKind,
+  value = "",
+): Uint8Array {
+  const w = new BinWriter();
+  w.u32(backendDomNodeId);
+  w.u8(action);
+  w.str(value);
+  return w.wrap(0x8b);
 }
