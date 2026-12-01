@@ -4,7 +4,9 @@ set -euo pipefail
 # Applies the minimal surgical browsish patches into Chromium:
 #   - cc/browsish/* (per-LayerTree BVS vector capture + Mojo/socket transport)
 #   - cc/raster + cc/tiles BROWSISH_SKIP_RASTER=1 bypass
+#   - cc/layers/surface_layer_impl.cc (register video ownership before submission)
 #   - third_party/blink/renderer/platform/graphics/video_frame_submitter.cc (ExternalTexture I420 video)
+#   - media/audio + Blink's audio device factory (per-frame audio capture)
 #   - headless/lib/common/browsish_bvs.mojom (sandbox-safe Mojo BvsSink)
 #   - headless/lib/renderer/browsish_renderer_bridge.{h,cc} (per-local-root Mojo bind, main + OOPIF)
 #   - headless/lib/browser/browsish_browser_host.{h,cc} (in-proc multi-tab + DevTools)
@@ -212,7 +214,31 @@ if "browsish::ShouldSkipSoftwareRaster()" not in text:
     tm_cc.write_text(text)
     print("patched cc/tiles/tile_manager.cc")
 
-# 6. Capture decoded software VideoFrames in blink::VideoFrameSubmitter::SubmitFrame
+# 6. Register ownership before WillDraw can cause the first video frame to
+# submit. CaptureActiveTree also registers surfaces while emitting scene quads.
+surface_layer = src / "cc/layers/surface_layer_impl.cc"
+text = surface_layer.read_text()
+if "browsish::RegisterSurfaceOwner" not in text:
+    include_needle = '#include "cc/debug/debug_colors.h"'
+    callback_needle = "    if (update_submission_state_callback_) {"
+    assert text.count(include_needle) == 1 and text.count(callback_needle) == 1
+    text = text.replace(include_needle, '#include "cc/browsish/bvs_writer.h"\n' + include_needle, 1)
+    text = text.replace(
+        callback_needle,
+        callback_needle + "\n"
+        "      const auto& frame_sink_id = surface_range_.end().frame_sink_id();\n"
+        "      if (will_draw && !surface_hit_testable_ && frame_sink_id.is_valid()) {\n"
+        "        browsish::RegisterSurfaceOwner(\n"
+        "            browsish::ExternalSurfaceId(frame_sink_id.client_id(),\n"
+        "                                       frame_sink_id.sink_id()),\n"
+        "            layer_tree_impl()->host_impl()->id());\n"
+        "      }",
+        1,
+    )
+    surface_layer.write_text(text)
+    print(f"patched {surface_layer.relative_to(src)}")
+
+# Capture decoded software VideoFrames in blink::VideoFrameSubmitter::SubmitFrame.
 vfs_cc = src / "third_party/blink/renderer/platform/graphics/video_frame_submitter.cc"
 text = vfs_cc.read_text()
 if '#include "cc/browsish/bvs_writer.h"' not in text:
@@ -223,44 +249,141 @@ if '#include "cc/browsish/bvs_writer.h"' not in text:
         inc_needle + '\n#include "cc/browsish/bvs_writer.h"',
         1,
     )
-if "SendExternalVideoI420" not in text:
+if "SendExternalVideoI420ForSurface(" not in text:
     sub_needle = "  auto compositor_frame = CreateCompositorFrame(\n      frame_token, begin_frame_ack, std::move(video_frame), transform);"
     assert sub_needle in text, "CreateCompositorFrame needle not found in video_frame_submitter.cc"
+    if "SendExternalVideoI420(" in text:
+        start = text.index("  if (browsish::BvsClient::Get().IsEnabled()")
+        end = text.index(sub_needle, start)
+        text = text[:start] + text[end:]
     video_hook = (
-        "  if (browsish::BvsClient::Get().IsEnabled() && video_frame && video_frame->HasDirectCpuAccess() && frame_sink_id_.is_valid()) {\n"
-        "    const uint64_t surf_id = 0xD000000000000000ULL | (static_cast<uint64_t>(frame_sink_id_.client_id()) << 24) | static_cast<uint64_t>(frame_sink_id_.sink_id());\n"
+        "  if (video_frame->HasDirectCpuAccess() && frame_sink_id_.is_valid() &&\n"
+        "      (video_frame->format() == media::PIXEL_FORMAT_I420 ||\n"
+        "       video_frame->format() == media::PIXEL_FORMAT_I420A)) {\n"
+        "    const uint64_t surface_id = browsish::ExternalSurfaceId(\n"
+        "        frame_sink_id_.client_id(), frame_sink_id_.sink_id());\n"
         "    const gfx::Rect vis = video_frame->visible_rect();\n"
-        "    const uint64_t ts_us = static_cast<uint64_t>(std::max<int64_t>(0, video_frame->timestamp().InMicroseconds()));\n"
-        "    if (video_frame->format() == media::PIXEL_FORMAT_I420 || video_frame->format() == media::PIXEL_FORMAT_I420A) {\n"
-        "      browsish::BvsClient::Get().SendExternalVideoI420(\n"
-        "          surf_id, static_cast<uint32_t>(vis.width()), static_cast<uint32_t>(vis.height()), ts_us,\n"
-        "          video_frame->visible_data(media::VideoFrame::Plane::kY), video_frame->stride(media::VideoFrame::Plane::kY),\n"
-        "          video_frame->visible_data(media::VideoFrame::Plane::kU), video_frame->stride(media::VideoFrame::Plane::kU),\n"
-        "          video_frame->visible_data(media::VideoFrame::Plane::kV), video_frame->stride(media::VideoFrame::Plane::kV));\n"
-        "    }\n"
+        "    const uint64_t ts_us = static_cast<uint64_t>(\n"
+        "        std::max<int64_t>(0, video_frame->timestamp().InMicroseconds()));\n"
+        "    browsish::SendExternalVideoI420ForSurface(\n"
+        "        surface_id, vis.width(), vis.height(), ts_us,\n"
+        "        video_frame->visible_data(media::VideoFrame::Plane::kY),\n"
+        "        video_frame->stride(media::VideoFrame::Plane::kY),\n"
+        "        video_frame->visible_data(media::VideoFrame::Plane::kU),\n"
+        "        video_frame->stride(media::VideoFrame::Plane::kU),\n"
+        "        video_frame->visible_data(media::VideoFrame::Plane::kV),\n"
+        "        video_frame->stride(media::VideoFrame::Plane::kV));\n"
         "  }\n"
     )
     text = text.replace(sub_needle, video_hook + sub_needle, 1)
     vfs_cc.write_text(text)
     print("patched third_party/blink/renderer/platform/graphics/video_frame_submitter.cc")
 
-# 6b. Capture rendered renderer audio buffers in media::AudioOutputDeviceThreadCallback::Process
+# 6b. Carry the owning frame's token from Blink to the audio capture callback.
+def replace_required(text, old, new, path):
+    assert text.count(old) == 1, f"expected one {old!r} in {path}"
+    return text.replace(old, new, 1)
+
+audio_factory = src / "third_party/blink/renderer/modules/media/audio/audio_device_factory.cc"
+text = audio_factory.read_text()
+if "auth_timeout, frame_token.value()" not in text:
+    text = replace_required(
+        text,
+        "      auth_timeout);",
+        "      auth_timeout, frame_token.value());",
+        audio_factory,
+    )
+    audio_factory.write_text(text)
+    print(f"patched {audio_factory.relative_to(src)}")
+
+aod_h = src / "media/audio/audio_output_device.h"
+text = aod_h.read_text()
+if "browsish_frame_token_" not in text:
+    text = replace_required(
+        text,
+        '#include "base/time/time.h"',
+        '#include "base/time/time.h"\n#include "base/unguessable_token.h"',
+        aod_h,
+    )
+    text = replace_required(
+        text,
+        "      base::TimeDelta authorization_timeout);",
+        "      base::TimeDelta authorization_timeout,\n"
+        "      const base::UnguessableToken& browsish_frame_token = {});",
+        aod_h,
+    )
+    needle = "  // In order to avoid a race between OnStreamCreated and Stop(), we use this"
+    text = replace_required(
+        text, needle, "  const base::UnguessableToken browsish_frame_token_;\n\n" + needle, aod_h
+    )
+    aod_h.write_text(text)
+    print(f"patched {aod_h.relative_to(src)}")
+
+aod_cc = src / "media/audio/audio_output_device.cc"
+text = aod_cc.read_text()
+if "browsish_frame_token_(" not in text:
+    text = replace_required(
+        text,
+        "    base::TimeDelta authorization_timeout)",
+        "    base::TimeDelta authorization_timeout,\n"
+        "    const base::UnguessableToken& browsish_frame_token)",
+        aod_cc,
+    )
+    text = replace_required(
+        text,
+        "      stopping_hack_(false),",
+        "      browsish_frame_token_(browsish_frame_token),\n"
+        "      stopping_hack_(false),",
+        aod_cc,
+    )
+    text = replace_required(
+        text,
+        "        audio_parameters_, std::move(shared_memory_region), callback_);",
+        "        audio_parameters_, std::move(shared_memory_region), callback_,\n"
+        "        browsish_frame_token_);",
+        aod_cc,
+    )
+    aod_cc.write_text(text)
+    print(f"patched {aod_cc.relative_to(src)}")
+
 aodtc_h = src / "media/audio/audio_output_device_thread_callback.h"
 text = aodtc_h.read_text()
-if "SetBrowsishAudioCaptureCallback" not in text:
-    needle = "}  // namespace media"
-    assert needle in text, "namespace needle not found in audio_output_device_thread_callback.h"
+if "browsish_frame_token_" not in text:
+    text = replace_required(
+        text,
+        '#include "base/time/time.h"',
+        '#include "base/time/time.h"\n#include "base/unguessable_token.h"',
+        aodtc_h,
+    )
+    text = replace_required(
+        text,
+        "      media::AudioRendererSink::RenderCallback* render_callback);",
+        "      media::AudioRendererSink::RenderCallback* render_callback,\n"
+        "      const base::UnguessableToken& browsish_frame_token = {});",
+        aodtc_h,
+    )
+    needle = "  uint64_t callback_num_ = 0;"
+    text = replace_required(
+        text, needle, "  const base::UnguessableToken browsish_frame_token_;\n" + needle, aodtc_h
+    )
     decl = (
-        "using BrowsishAudioCaptureCallback = void (*)(uint32_t stream_id,\n"
-        "                                              int sample_rate,\n"
-        "                                              int channels,\n"
-        "                                              int frames,\n"
-        "                                              const float* const* channel_data,\n"
-        "                                              uint64_t timestamp_us);\n"
+        "using BrowsishAudioCaptureCallback =\n"
+        "    void (*)(const base::UnguessableToken& frame_token,\n"
+        "             uint32_t stream_id,\n"
+        "             int sample_rate,\n"
+        "             int channels,\n"
+        "             int frames,\n"
+        "             const float* const* channel_data,\n"
+        "             uint64_t timestamp_us);\n"
         "MEDIA_EXPORT void SetBrowsishAudioCaptureCallback(\n"
         "    BrowsishAudioCaptureCallback cb);\n\n"
     )
-    text = text.replace(needle, decl + needle, 1)
+    if "SetBrowsishAudioCaptureCallback" in text:
+        start = text.index("using BrowsishAudioCaptureCallback =")
+        end = text.index("}  // namespace media", start)
+        text = text[:start] + text[end:]
+    needle = "}  // namespace media"
+    text = replace_required(text, needle, decl + needle, aodtc_h)
     aodtc_h.write_text(text)
     print("patched media/audio/audio_output_device_thread_callback.h")
 
@@ -325,6 +448,27 @@ if "SetBrowsishAudioCaptureCallback" not in text:
         "  }"
     )
     text = text.replace(render_needle, audio_hook, 1)
+
+if "browsish_frame_token_(" not in text:
+    text = replace_required(
+        text,
+        "    media::AudioRendererSink::RenderCallback* render_callback)",
+        "    media::AudioRendererSink::RenderCallback* render_callback,\n"
+        "    const base::UnguessableToken& browsish_frame_token)",
+        aodtc_cc,
+    )
+    needle = "      render_callback_(render_callback),"
+    text = replace_required(
+        text, needle, needle + "\n      browsish_frame_token_(browsish_frame_token),", aodtc_cc
+    )
+    text = replace_required(
+        text,
+        "        cb(sid, audio_parameters_.sample_rate(), ch, frames, ptrs.data(),\n"
+        "           ts_us);",
+        "        cb(browsish_frame_token_, sid, audio_parameters_.sample_rate(), ch,\n"
+        "           frames, ptrs.data(), ts_us);",
+        aodtc_cc,
+    )
     aodtc_cc.write_text(text)
     print("patched media/audio/audio_output_device_thread_callback.cc")
 

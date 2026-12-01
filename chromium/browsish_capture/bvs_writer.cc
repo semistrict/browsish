@@ -13,6 +13,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "base/unguessable_token.h"
 #include "media/audio/audio_output_device_thread_callback.h"
 #include "third_party/libvpx/source/libvpx/vpx/vp8cx.h"
 #include "third_party/libvpx/source/libvpx/vpx/vpx_encoder.h"
@@ -24,14 +25,21 @@ namespace {
 
 std::atomic<EnvelopeCallback> g_envelope_cb{nullptr};
 
-std::mutex& TreeMapMutex() {
-  static auto* mu = new std::mutex();
-  return *mu;
+struct CaptureRoutes {
+  std::mutex mutex;
+  std::unordered_map<int, std::shared_ptr<BvsClient>> trees;
+  std::unordered_map<uint64_t, int> surface_owners;
+  std::unordered_map<base::UnguessableToken, int, base::UnguessableTokenHash>
+      frame_owners;
+};
+
+CaptureRoutes& Routes() {
+  static auto* routes = new CaptureRoutes();
+  return *routes;
 }
 
-std::unordered_map<int, BvsClient*>& TreeMap() {
-  static auto* map = new std::unordered_map<int, BvsClient*>();
-  return *map;
+bool UsesEnvelopeCallback() {
+  return g_envelope_cb.load(std::memory_order_acquire) != nullptr;
 }
 
 bool UseRawRgbaVideo() {
@@ -216,36 +224,32 @@ struct OpusStreamState {
   }
 };
 
-std::mutex& VideoCodecMutex() {
-  static auto* mu = new std::mutex();
-  return *mu;
+int LookupFrameOwner(const base::UnguessableToken& frame_token) {
+  if (frame_token.is_empty()) return 0;
+  auto& routes = Routes();
+  std::lock_guard<std::mutex> lock(routes.mutex);
+  auto it = routes.frame_owners.find(frame_token);
+  return it != routes.frame_owners.end() ? it->second : 0;
 }
 
-std::mutex& AudioCodecMutex() {
-  static auto* mu = new std::mutex();
-  return *mu;
-}
-
-std::unordered_map<uint64_t, std::unique_ptr<VpxEncoderState>>& VideoEncoders() {
-  static auto* map =
-      new std::unordered_map<uint64_t, std::unique_ptr<VpxEncoderState>>();
-  return *map;
-}
-
-std::unordered_map<uint32_t, std::unique_ptr<OpusStreamState>>& AudioEncoders() {
-  static auto* map =
-      new std::unordered_map<uint32_t, std::unique_ptr<OpusStreamState>>();
-  return *map;
-}
-
-void OnBrowsishAudioCapture(uint32_t stream_id,
+void OnBrowsishAudioCapture(const base::UnguessableToken& frame_token,
+                            uint32_t stream_id,
                             int sample_rate,
                             int channels,
                             int frames,
                             const float* const* channel_data,
                             uint64_t timestamp_us) {
-  BvsClient::Get().SendAudioPlanarF32(stream_id, sample_rate, channels, frames,
-                                      channel_data, timestamp_us);
+  if (!UsesEnvelopeCallback()) {
+    BvsClient::Get().SendAudioPlanarF32(stream_id, sample_rate, channels, frames,
+                                       channel_data, timestamp_us);
+    return;
+  }
+  // An owner may be absent while the frame is being created or torn down.
+  const int tree_id = LookupFrameOwner(frame_token);
+  if (auto client = BvsClient::ForTree(tree_id)) {
+    client->SendAudioPlanarF32(stream_id, sample_rate, channels, frames,
+                               channel_data, timestamp_us);
+  }
 }
 
 void EnsureAudioHookRegistered() {
@@ -257,6 +261,13 @@ void EnsureAudioHookRegistered() {
 
 }  // namespace
 
+struct BvsClient::MediaState {
+  std::mutex video_mutex;
+  std::mutex audio_mutex;
+  std::unordered_map<uint64_t, std::unique_ptr<VpxEncoderState>> video_encoders;
+  std::unordered_map<uint32_t, std::unique_ptr<OpusStreamState>> audio_encoders;
+};
+
 void SetEnvelopeCallback(EnvelopeCallback cb) {
   g_envelope_cb.store(cb, std::memory_order_release);
   if (cb != nullptr) {
@@ -264,17 +275,67 @@ void SetEnvelopeCallback(EnvelopeCallback cb) {
   }
 }
 
-void ResetTreeState(int layer_tree_id) {
-  BvsClient* client = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(TreeMapMutex());
-    auto it = TreeMap().find(layer_tree_id);
-    if (it != TreeMap().end()) {
-      client = it->second;
-    }
+void RegisterFrameOwner(const base::UnguessableToken& frame_token,
+                         int layer_tree_id) {
+  if (frame_token.is_empty()) return;
+  auto& routes = Routes();
+  std::lock_guard<std::mutex> lock(routes.mutex);
+  if (routes.trees.contains(layer_tree_id)) {
+    routes.frame_owners.insert_or_assign(frame_token, layer_tree_id);
   }
-  if (client) {
-    client->ResetCache();
+}
+
+void UnregisterFrameOwner(const base::UnguessableToken& frame_token) {
+  if (frame_token.is_empty()) return;
+  auto& routes = Routes();
+  std::lock_guard<std::mutex> lock(routes.mutex);
+  routes.frame_owners.erase(frame_token);
+}
+
+void RegisterSurfaceOwner(uint64_t surface_id, int layer_tree_id) {
+  if (!UsesEnvelopeCallback()) return;
+  auto& routes = Routes();
+  std::lock_guard<std::mutex> lock(routes.mutex);
+  if (routes.trees.contains(layer_tree_id)) {
+    routes.surface_owners.insert_or_assign(surface_id, layer_tree_id);
+  }
+}
+
+void UnregisterTreeSurfaces(int layer_tree_id) {
+  auto& routes = Routes();
+  std::lock_guard<std::mutex> lock(routes.mutex);
+  std::erase_if(routes.surface_owners, [layer_tree_id](const auto& owner) {
+    return owner.second == layer_tree_id;
+  });
+}
+
+int LookupSurfaceOwner(uint64_t surface_id) {
+  auto& routes = Routes();
+  std::lock_guard<std::mutex> lock(routes.mutex);
+  auto it = routes.surface_owners.find(surface_id);
+  return it != routes.surface_owners.end() ? it->second : 0;
+}
+
+void SendExternalVideoI420ForSurface(uint64_t surface_id,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint64_t timestamp_us,
+                                    const uint8_t* y_plane,
+                                    size_t y_stride,
+                                    const uint8_t* u_plane,
+                                    size_t u_stride,
+                                    const uint8_t* v_plane,
+                                    size_t v_stride) {
+  if (!UsesEnvelopeCallback()) {
+    BvsClient::Get().SendExternalVideoI420(
+        surface_id, width, height, timestamp_us, y_plane, y_stride, u_plane,
+        u_stride, v_plane, v_stride);
+    return;
+  }
+  if (auto client = BvsClient::ForTree(LookupSurfaceOwner(surface_id))) {
+    client->SendExternalVideoI420(surface_id, width, height, timestamp_us,
+                                  y_plane, y_stride, u_plane, u_stride, v_plane,
+                                  v_stride);
   }
 }
 
@@ -302,22 +363,51 @@ uint64_t HashBytes64(const uint8_t* data, size_t len) {
 }
 
 BvsClient& BvsClient::Get() {
-  return ForTree(0);
-}
-
-BvsClient& BvsClient::ForTree(int layer_tree_id) {
-  std::lock_guard<std::mutex> lock(TreeMapMutex());
-  auto& map = TreeMap();
-  auto it = map.find(layer_tree_id);
-  if (it != map.end()) {
-    return *it->second;
-  }
-  auto* client = new BvsClient(layer_tree_id);
-  map.emplace(layer_tree_id, client);
+  static auto* client = new BvsClient(0);
   return *client;
 }
 
-BvsClient::BvsClient(int layer_tree_id) : layer_tree_id_(layer_tree_id) {
+std::shared_ptr<BvsClient> BvsClient::ForTree(int layer_tree_id) {
+  auto& routes = Routes();
+  std::lock_guard<std::mutex> lock(routes.mutex);
+  auto it = routes.trees.find(layer_tree_id);
+  if (it != routes.trees.end()) {
+    return it->second;
+  }
+  if (UsesEnvelopeCallback() || !Get().IsEnabled()) {
+    return nullptr;
+  }
+  auto client = std::shared_ptr<BvsClient>(new BvsClient(layer_tree_id));
+  routes.trees.emplace(layer_tree_id, client);
+  return client;
+}
+
+void BvsClient::RegisterTree(int layer_tree_id) {
+  if (layer_tree_id <= 0) return;
+  auto& routes = Routes();
+  std::lock_guard<std::mutex> lock(routes.mutex);
+  if (!routes.trees.contains(layer_tree_id)) {
+    routes.trees.emplace(layer_tree_id,
+                         std::shared_ptr<BvsClient>(new BvsClient(layer_tree_id)));
+  }
+}
+
+void BvsClient::UnregisterTree(int layer_tree_id) {
+  auto& routes = Routes();
+  // Release encoder state after the registry lock is dropped.
+  decltype(routes.trees)::node_type removed;
+  {
+    std::lock_guard<std::mutex> lock(routes.mutex);
+    removed = routes.trees.extract(layer_tree_id);
+    std::erase_if(routes.frame_owners, [layer_tree_id](const auto& owner) {
+      return owner.second == layer_tree_id;
+    });
+  }
+  UnregisterTreeSurfaces(layer_tree_id);
+}
+
+BvsClient::BvsClient(int layer_tree_id)
+    : layer_tree_id_(layer_tree_id), media_(std::make_unique<MediaState>()) {
   const char* env = std::getenv("BROWSISH_SOCKET");
   if (env && env[0] != '\0') {
     socket_path_ = env;
@@ -334,27 +424,7 @@ BvsClient::~BvsClient() {
 }
 
 bool BvsClient::IsEnabled() const {
-  return g_envelope_cb.load(std::memory_order_acquire) != nullptr ||
-         socket_enabled_;
-}
-
-void BvsClient::ResetCache() {
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    sent_fonts_.clear();
-    sent_images_.clear();
-    image_aliases_.clear();
-    sent_dl_hashes_.clear();
-    sent_tex_hashes_.clear();
-  }
-  {
-    std::lock_guard<std::mutex> mlock(VideoCodecMutex());
-    for (auto& kv : VideoEncoders()) {
-      if (kv.second) {
-        kv.second->force_next_keyframe = true;
-      }
-    }
-  }
+  return UsesEnvelopeCallback() || socket_enabled_;
 }
 
 bool BvsClient::EnsureConnectedLocked() {
@@ -597,8 +667,8 @@ void BvsClient::SendExternalVideoI420(uint64_t surface_id,
     bool encoded_ok = false;
 
     {
-      std::lock_guard<std::mutex> mlock(VideoCodecMutex());
-      auto& encs = VideoEncoders();
+      std::lock_guard<std::mutex> mlock(media_->video_mutex);
+      auto& encs = media_->video_encoders;
       if (encs.size() >= 8 && encs.find(surface_id) == encs.end()) {
         // Bound live libvpx encoder contexts (each holds worker threads) when pages
         // repeatedly create and destroy <video> elements.
@@ -753,8 +823,8 @@ void BvsClient::SendAudioPlanarF32(uint32_t stream_id,
     int encoded_sample_rate = sample_rate;
 
     {
-      std::lock_guard<std::mutex> mlock(AudioCodecMutex());
-      auto& st_ptr = AudioEncoders()[stream_id];
+      std::lock_guard<std::mutex> mlock(media_->audio_mutex);
+      auto& st_ptr = media_->audio_encoders[stream_id];
       if (!st_ptr) {
         st_ptr = std::make_unique<OpusStreamState>();
       }

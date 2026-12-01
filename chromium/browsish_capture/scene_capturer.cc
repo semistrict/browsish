@@ -54,8 +54,9 @@ uint64_t EmbedTokenId(const base::UnguessableToken& token) {
 }  // namespace
 
 void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
-  BvsClient& client = BvsClient::ForTree(layer_tree_id);
-  if (!client.IsEnabled()) return;
+  auto client_handle = BvsClient::ForTree(layer_tree_id);
+  if (!client_handle || !client_handle->IsEnabled()) return;
+  BvsClient& client = *client_handle;
 
   uint64_t self_token =
       EmbedTokenId(tree.local_surface_id_from_parent().embed_token());
@@ -365,11 +366,10 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
       if (surface_id == 0 && sid.frame_sink_id().is_valid()) {
         // Video or non-OOPIF embedded surface keyed by FrameSinkId.
         const auto& fsid = sid.frame_sink_id();
-        surface_id = 0xD000000000000000ULL |
-                     (static_cast<uint64_t>(fsid.client_id()) << 24) |
-                     static_cast<uint64_t>(fsid.sink_id());
+        surface_id = ExternalSurfaceId(fsid.client_id(), fsid.sink_id());
       }
       if (surface_id != 0) {
+        RegisterSurfaceOwner(surface_id, layer_tree_id);
         q.kind = 2;
         q.surface_id = surface_id;
         q.dst_rect = Rect{0.0f, 0.0f, static_cast<float>(bounds.width()),
