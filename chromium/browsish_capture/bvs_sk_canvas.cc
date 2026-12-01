@@ -38,6 +38,8 @@ inline uint32_t SkColorToArgb(SkColor c) {
 BvsSkCanvas::BvsSkCanvas(int width, int height)
     : SkNoDrawCanvas(width, height), width_(width), height_(height) {}
 
+BvsSkCanvas::~BvsSkCanvas() = default;
+
 uint8_t BvsSkCanvas::MapBlendMode(SkBlendMode mode) {
   switch (mode) {
     case SkBlendMode::kMultiply:

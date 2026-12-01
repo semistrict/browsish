@@ -98,7 +98,8 @@ struct FontAxisData {
 
 class ByteWriter {
  public:
-  explicit ByteWriter(size_t reserve_bytes = 256) { buf_.reserve(reserve_bytes); }
+  explicit ByteWriter(size_t reserve_bytes = 256);
+  ~ByteWriter();
 
   void U8(uint8_t v) { buf_.push_back(v); }
 

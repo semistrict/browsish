@@ -12,6 +12,12 @@
 
 namespace browsish {
 
+ByteWriter::ByteWriter(size_t reserve_bytes) {
+  buf_.reserve(reserve_bytes);
+}
+
+ByteWriter::~ByteWriter() = default;
+
 uint64_t HashBytes64(const uint8_t* data, size_t len) {
   uint64_t h = 14695981039346656037ULL;
   for (size_t i = 0; i < len; ++i) {

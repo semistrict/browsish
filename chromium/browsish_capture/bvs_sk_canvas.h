@@ -6,6 +6,8 @@
 #include "cc/browsish/bvs_writer.h"
 #include "third_party/skia/include/utils/SkNoDrawCanvas.h"
 
+class SkTypeface;
+
 namespace browsish {
 
 // Zero-raster SkCanvas subclass that records Skia draw calls straight into
@@ -14,7 +16,7 @@ namespace browsish {
 class BvsSkCanvas final : public SkNoDrawCanvas {
  public:
   BvsSkCanvas(int width, int height);
-  ~BvsSkCanvas() override = default;
+  ~BvsSkCanvas() override;
 
   uint32_t op_count() const { return op_count_; }
   const std::vector<uint8_t>& ops_bytes() const { return ops_.data(); }
