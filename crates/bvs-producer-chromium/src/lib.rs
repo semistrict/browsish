@@ -1398,6 +1398,140 @@ impl ChromiumSession {
                     let _ = trigger.send(());
                 });
             }
+            ClientMessage::ContextMenuRequest { x, y } => {
+                let sx = if x.is_finite() {
+                    x.clamp(0.0, 100_000.0)
+                } else {
+                    0.0
+                };
+                let sy = if y.is_finite() {
+                    y.clamp(0.0, 100_000.0)
+                } else {
+                    0.0
+                };
+                let cdp_tx = self.cdp_tx.clone();
+                let next_id = Arc::clone(&self.next_cdp_id);
+                let pending = Arc::clone(&self.pending_cdp_calls);
+                let meta_state = Arc::clone(&self.meta_state);
+                let sink = Arc::clone(&self.sink);
+                tokio::spawn(async move {
+                    let expr = format!(
+                        r#"(() => {{
+                          const x = {sx};
+                          const y = {sy};
+                          let el = document.elementFromPoint(x, y);
+                          let anchor = el && el.closest ? el.closest('a[href]') : null;
+                          while (el && el.shadowRoot) {{
+                            const inner = el.shadowRoot.elementFromPoint(x, y);
+                            if (!inner || inner === el) break;
+                            el = inner;
+                            if (el.closest) {{
+                              const innerAnchor = el.closest('a[href]');
+                              if (innerAnchor) anchor = innerAnchor;
+                            }}
+                          }}
+                          let linkUrl = '';
+                          const rawHref = anchor
+                            ? (typeof anchor.href === 'string'
+                                ? anchor.href
+                                : (anchor.href && anchor.href.baseVal) || '')
+                            : '';
+                          if (rawHref) {{
+                            try {{
+                              const u = new URL(rawHref, document.baseURI);
+                              if (
+                                u.protocol === 'http:' ||
+                                u.protocol === 'https:' ||
+                                u.protocol === 'mailto:' ||
+                                u.protocol === 'data:'
+                              ) {{
+                                linkUrl = u.href;
+                              }}
+                            }} catch {{}}
+                          }}
+                          const nonTextTypes = ['button','submit','reset','checkbox','radio','file','image','range','color','hidden'];
+                          const tag = el && el.tagName ? el.tagName.toUpperCase() : '';
+                          const isEditable = Boolean(
+                            el && (
+                              el.isContentEditable ||
+                              ((tag === 'TEXTAREA' ||
+                                (tag === 'INPUT' && !nonTextTypes.includes((el.type || 'text').toLowerCase()))) &&
+                                !el.disabled && !el.readOnly)
+                            )
+                          );
+                          let selectionText = '';
+                          const ae = document.activeElement;
+                          const selTarget = (el && (tag === 'INPUT' || tag === 'TEXTAREA')) ? el : ae;
+                          if (
+                            selTarget &&
+                            (selTarget.tagName === 'INPUT' || selTarget.tagName === 'TEXTAREA') &&
+                            (selTarget.type || '').toLowerCase() !== 'password' &&
+                            typeof selTarget.selectionStart === 'number' &&
+                            typeof selTarget.selectionEnd === 'number' &&
+                            selTarget.selectionEnd > selTarget.selectionStart
+                          ) {{
+                            selectionText = selTarget.value.slice(selTarget.selectionStart, selTarget.selectionEnd);
+                          }} else if (!(tag === 'INPUT' && (el.type || '').toLowerCase() === 'password')) {{
+                            selectionText = (window.getSelection && window.getSelection().toString()) || '';
+                          }}
+                          if (isEditable && document.activeElement !== el && typeof el.focus === 'function') {{
+                            try {{ el.focus({{ preventScroll: true }}); }} catch {{}}
+                          }}
+                          return {{
+                            linkUrl: linkUrl.slice(0, 65535),
+                            selectionText: selectionText.slice(0, 65535),
+                            isEditable,
+                          }};
+                        }})()"#
+                    );
+
+                    let mut link_url = String::new();
+                    let mut selection_text = String::new();
+                    let mut is_editable = false;
+
+                    if let Ok(res) = cdp_call_raw(
+                        &cdp_tx,
+                        &next_id,
+                        &pending,
+                        "Runtime.evaluate",
+                        json!({ "expression": expr, "returnByValue": true }),
+                    )
+                    .await
+                        && let Some(val) = res.pointer("/result/value")
+                        && val.is_object()
+                    {
+                        if let Some(raw_link) = val.get("linkUrl").and_then(Value::as_str)
+                            && is_safe_context_menu_url(raw_link)
+                            && raw_link.len() <= u16::MAX as usize
+                        {
+                            link_url = raw_link.to_owned();
+                        }
+                        if let Some(raw_sel) = val.get("selectionText").and_then(Value::as_str) {
+                            selection_text = truncate_utf8_bytes(raw_sel, u16::MAX as usize);
+                        }
+                        is_editable = val
+                            .get("isEditable")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                    }
+
+                    let (can_go_back, can_go_forward) = {
+                        let st = meta_state.lock().unwrap();
+                        (st.can_go_back, st.can_go_forward)
+                    };
+
+                    let msg = ServerMessage::ContextMenu {
+                        x: sx,
+                        y: sy,
+                        link_url,
+                        selection_text,
+                        is_editable,
+                        can_go_back,
+                        can_go_forward,
+                    };
+                    sink.emit_transient(encode_server_message(&msg));
+                });
+            }
             ClientMessage::TabCreate { .. }
             | ClientMessage::TabSelect { .. }
             | ClientMessage::TabClose { .. } => {}
@@ -2542,4 +2676,50 @@ async fn wait_for_cdp_page_ws(port: u16) -> Result<String, ChromiumError> {
     Err(ChromiumError::Cdp(format!(
         "timed out waiting for CDP on 127.0.0.1:{port}"
     )))
+}
+
+fn is_safe_context_menu_url(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("data:")
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+#[cfg(test)]
+mod context_menu_tests {
+    use super::*;
+
+    #[test]
+    fn context_menu_url_scheme_filter() {
+        assert!(is_safe_context_menu_url("https://example.com/a?b=1"));
+        assert!(is_safe_context_menu_url("HTTP://EXAMPLE.COM"));
+        assert!(is_safe_context_menu_url("mailto:user@example.com"));
+        assert!(is_safe_context_menu_url("data:text/plain;base64,SGk="));
+        assert!(!is_safe_context_menu_url("javascript:alert(1)"));
+        assert!(!is_safe_context_menu_url("  JaVaScRiPt:void(0)"));
+        assert!(!is_safe_context_menu_url("file:///etc/passwd"));
+        assert!(!is_safe_context_menu_url(""));
+    }
+
+    #[test]
+    fn truncate_utf8_respects_char_boundaries() {
+        assert_eq!(truncate_utf8_bytes("hello", 10), "hello");
+        // "é" is 2 bytes, "🚀" is 4 bytes
+        assert_eq!(truncate_utf8_bytes("aéb", 2), "a");
+        assert_eq!(truncate_utf8_bytes("aéb", 3), "aé");
+        assert_eq!(truncate_utf8_bytes("🚀x", 3), "");
+        assert_eq!(truncate_utf8_bytes("🚀x", 4), "🚀");
+    }
 }

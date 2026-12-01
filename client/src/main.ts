@@ -4,6 +4,7 @@ import {
   encodeA11yAction,
   encodeClientHello,
   encodeClipboardPaste,
+  encodeContextMenuRequest,
   encodeFindInPage,
   encodeKeyEvent,
   encodeNavAction,
@@ -81,6 +82,7 @@ interface ClientBackend {
   a11yAction(backendDomNodeId: number, action: A11yActionKind, value?: string): void;
   findInPage(query: string, forward: boolean, next: boolean): void;
   selectOption(index: number): void;
+  requestContextMenu(x: number, y: number): void;
   resetBench(): void;
   capturePng(): Promise<Uint8Array | null>;
   latestStats(): {
@@ -117,6 +119,7 @@ async function boot() {
   const findNext = document.getElementById("find-next") as HTMLButtonElement;
   const findClose = document.getElementById("find-close") as HTMLButtonElement;
   const selectPopup = document.getElementById("select-popup") as HTMLElement;
+  const contextMenu = document.getElementById("context-menu") as HTMLElement;
   const downloadToast = document.getElementById("download-toast") as HTMLElement;
 
   const params = new URLSearchParams(location.search);
@@ -388,6 +391,9 @@ async function boot() {
     isLoading: boolean;
   }) => {
     const urlChanged = currentUrl !== "" && meta.url !== currentUrl;
+    if (urlChanged) {
+      closeContextMenu();
+    }
     if (urlChanged && meta.isLoading) {
       cursorRegions = null;
       lastHitPassThrough = false;
@@ -442,6 +448,7 @@ async function boot() {
 
   const onSelectPopup = (rect: Rect, selectedIndex: number, options: SelectOptionItem[]) => {
     if (bareMode) return;
+    closeContextMenu();
     selectPopup.innerHTML = "";
     let lastGroup = "";
     for (const opt of options) {
@@ -480,6 +487,256 @@ async function boot() {
     selectPopup.style.top = `${top}px`;
     selectPopup.style.minWidth = `${minW}px`;
     selectPopup.classList.add("open");
+  };
+
+  const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+  const modSymbol = isMac ? "⌘" : "Ctrl+";
+  const modBit = isMac ? 8 : 2;
+
+  const isSafeContextLink = (url: string): boolean => {
+    const trimmed = url.trim().toLowerCase();
+    return (
+      trimmed.startsWith("http://") ||
+      trimmed.startsWith("https://") ||
+      trimmed.startsWith("mailto:") ||
+      trimmed.startsWith("data:")
+    );
+  };
+
+  interface ContextMenuItemDef {
+    label: string;
+    shortcut?: string;
+    disabled?: boolean;
+    action: () => void;
+  }
+
+  let currentContextMenuItems: string[] = [];
+  let contextMenuButtons: HTMLButtonElement[] = [];
+  let contextMenuActiveIndex = -1;
+
+  const setContextMenuHighlight = (index: number) => {
+    if (contextMenuActiveIndex >= 0 && contextMenuActiveIndex < contextMenuButtons.length) {
+      contextMenuButtons[contextMenuActiveIndex].classList.remove("highlighted");
+    }
+    contextMenuActiveIndex = index;
+    if (index >= 0 && index < contextMenuButtons.length) {
+      contextMenuButtons[index].classList.add("highlighted");
+    }
+  };
+
+  const moveContextMenuHighlight = (delta: 1 | -1) => {
+    const n = contextMenuButtons.length;
+    if (n === 0) return;
+    let idx = contextMenuActiveIndex;
+    for (let step = 0; step < n; step++) {
+      if (idx < 0) {
+        idx = delta === 1 ? 0 : n - 1;
+      } else {
+        idx = (idx + delta + n) % n;
+      }
+      if (!contextMenuButtons[idx].disabled) {
+        setContextMenuHighlight(idx);
+        return;
+      }
+    }
+  };
+
+  const selectEdgeContextMenuItem = (fromEnd: boolean) => {
+    const n = contextMenuButtons.length;
+    if (n === 0) return;
+    for (let i = 0; i < n; i++) {
+      const idx = fromEnd ? n - 1 - i : i;
+      if (!contextMenuButtons[idx].disabled) {
+        setContextMenuHighlight(idx);
+        return;
+      }
+    }
+  };
+
+  const closeContextMenu = () => {
+    if (!contextMenu.classList.contains("open") && contextMenuButtons.length === 0) return;
+    contextMenu.classList.remove("open");
+    contextMenu.style.visibility = "";
+    contextMenu.replaceChildren();
+    currentContextMenuItems = [];
+    contextMenuButtons = [];
+    contextMenuActiveIndex = -1;
+  };
+
+  const onContextMenu = (data: {
+    x: number;
+    y: number;
+    linkUrl: string;
+    selectionText: string;
+    isEditable: boolean;
+    canGoBack: boolean;
+    canGoForward: boolean;
+  }) => {
+    if (bareMode) return;
+    closeSelectPopup(true);
+    closeContextMenu();
+
+    const groups: ContextMenuItemDef[][] = [];
+
+    if (data.linkUrl && isSafeContextLink(data.linkUrl)) {
+      const href = data.linkUrl;
+      groups.push([
+        {
+          label: "Open link in new tab",
+          action: () => {
+            pendingTabSelectId = null;
+            cursorRegions = null;
+            lastHitPassThrough = false;
+            localScrollX = 0;
+            localScrollY = 0;
+            resetClickTracking();
+            setLoadingUi(true, true);
+            backend.tabCreate(href);
+          },
+        },
+        {
+          label: "Copy link address",
+          action: () => {
+            onClipboardCopy(href);
+          },
+        },
+      ]);
+    }
+
+    const editGroup: ContextMenuItemDef[] = [];
+    if (data.selectionText) {
+      const sel = data.selectionText;
+      editGroup.push({
+        label: "Copy",
+        shortcut: `${modSymbol}C`,
+        action: () => {
+          onClipboardCopy(sel);
+        },
+      });
+    }
+    if (data.isEditable) {
+      editGroup.push({
+        label: "Paste",
+        shortcut: `${modSymbol}V`,
+        action: () => {
+          if (navigator.clipboard?.readText) {
+            navigator.clipboard
+              .readText()
+              .then((text) => {
+                if (text) backend.clipboardPaste(text);
+              })
+              .catch(() => {});
+          }
+        },
+      });
+    }
+    editGroup.push({
+      label: "Select All",
+      shortcut: `${modSymbol}A`,
+      action: () => {
+        backend.key(0, modBit, "KeyA", "a", "");
+        backend.key(1, modBit, "KeyA", "a", "");
+      },
+    });
+    groups.push(editGroup);
+
+    groups.push([
+      {
+        label: "Back",
+        shortcut: isMac ? "⌘[" : "Alt+←",
+        disabled: !data.canGoBack,
+        action: () => {
+          setLoadingUi(true, true);
+          backend.navAction(0);
+        },
+      },
+      {
+        label: "Forward",
+        shortcut: isMac ? "⌘]" : "Alt+→",
+        disabled: !data.canGoForward,
+        action: () => {
+          setLoadingUi(true, true);
+          backend.navAction(1);
+        },
+      },
+      {
+        label: "Reload",
+        shortcut: `${modSymbol}R`,
+        action: () => {
+          setLoadingUi(true, true);
+          backend.navAction(2);
+        },
+      },
+    ]);
+
+    const labels: string[] = [];
+    const buttons: HTMLButtonElement[] = [];
+    for (let g = 0; g < groups.length; g++) {
+      const group = groups[g];
+      if (group.length === 0) continue;
+      if (buttons.length > 0) {
+        const sep = document.createElement("div");
+        sep.className = "context-menu-sep";
+        sep.setAttribute("role", "separator");
+        contextMenu.appendChild(sep);
+      }
+      for (const item of group) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "context-menu-item";
+        btn.setAttribute("role", "menuitem");
+        btn.tabIndex = -1;
+        if (item.disabled) {
+          btn.disabled = true;
+          btn.classList.add("disabled");
+          btn.setAttribute("aria-disabled", "true");
+        }
+        const labelSpan = document.createElement("span");
+        labelSpan.className = "context-menu-label";
+        labelSpan.textContent = item.label;
+        btn.appendChild(labelSpan);
+        if (item.shortcut) {
+          const shortcutSpan = document.createElement("span");
+          shortcutSpan.className = "context-menu-shortcut";
+          shortcutSpan.textContent = item.shortcut;
+          btn.appendChild(shortcutSpan);
+        }
+        const itemIdx = buttons.length;
+        btn.addEventListener("pointerenter", () => {
+          if (!btn.disabled) setContextMenuHighlight(itemIdx);
+        });
+        btn.addEventListener("pointerdown", (ev) => {
+          ev.preventDefault();
+        });
+        btn.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (item.disabled) return;
+          closeContextMenu();
+          item.action();
+          canvas.focus({ preventScroll: true });
+        });
+        contextMenu.appendChild(btn);
+        labels.push(item.label);
+        buttons.push(btn);
+      }
+    }
+
+    currentContextMenuItems = labels;
+    contextMenuButtons = buttons;
+    contextMenuActiveIndex = -1;
+
+    contextMenu.style.visibility = "hidden";
+    contextMenu.classList.add("open");
+    const vp = currentViewport();
+    const menuW = contextMenu.offsetWidth || 210;
+    const menuH = contextMenu.offsetHeight || 160;
+    const margin = 6;
+    const left = Math.max(margin, Math.min(data.x, vp.w - menuW - margin));
+    const top = Math.max(margin, Math.min(data.y, vp.h - menuH - margin));
+    contextMenu.style.left = `${Math.round(left)}px`;
+    contextMenu.style.top = `${Math.round(top)}px`;
+    contextMenu.style.visibility = "";
   };
 
   const uploadFilesToTab = async (
@@ -569,6 +826,7 @@ async function boot() {
   let resetClickTracking = () => {};
 
   const selectTabOptimistic = (tabId: number) => {
+    closeContextMenu();
     if (tabId === activeTabId && pendingTabSelectId === null) {
       canvas.focus();
       return;
@@ -643,6 +901,7 @@ async function boot() {
     activeTabId = displayActiveId;
     if (displayActiveId !== prevActiveId) {
       resetClickTracking();
+      closeContextMenu();
     }
 
     const aliveIds = new Set<number>();
@@ -815,6 +1074,8 @@ async function boot() {
         onDownloadReady(msg.downloadId, msg.filename, msg.sizeBytes);
       } else if (msg.type === "cursorRegions") {
         onCursorRegions(msg.scrollX, msg.scrollY, msg.regions);
+      } else if (msg.type === "contextMenu") {
+        onContextMenu(msg);
       } else if (msg.type === "scrollSync") {
         onScrollSync(msg.localX, msg.localY);
       } else if (msg.type === "error") {
@@ -858,6 +1119,7 @@ async function boot() {
       findInPage: (query, forward, next) =>
         sendToWorker({ type: "findInPage", query, forward, next }),
       selectOption: (index) => sendToWorker({ type: "selectOption", index }),
+      requestContextMenu: (x, y) => sendToWorker({ type: "contextMenuRequest", x, y }),
       resetBench: () => sendToWorker({ type: "resetBench" }),
       capturePng: () =>
         new Promise((resolve) => {
@@ -909,6 +1171,8 @@ async function boot() {
           onDownloadReady(msg.downloadId, msg.filename, msg.sizeBytes);
         } else if (msg.kind === "CursorRegions") {
           onCursorRegions(msg.scrollX, msg.scrollY, msg.regions);
+        } else if (msg.kind === "ContextMenu") {
+          onContextMenu(msg);
         } else if (msg.kind === "SceneFrame") {
           const sc = renderer.scroll.documentScrollOffsets();
           onScrollSync(sc.localX, sc.localY);
@@ -964,6 +1228,7 @@ async function boot() {
       findInPage: (query, forward, next) =>
         ws.send(encodeFindInPage(query, forward, next)),
       selectOption: (index) => ws.send(encodeSelectOption(index)),
+      requestContextMenu: (x, y) => ws.send(encodeContextMenuRequest(x, y)),
       resetBench: () => renderer.resetPeaks(),
       capturePng: async () => renderer.capturePng(),
       latestStats: () => {
@@ -1000,6 +1265,7 @@ async function boot() {
       backend.selectOption(index);
       closeSelectPopup(false);
     },
+    requestContextMenu: (x: number, y: number) => backend.requestContextMenu(x, y),
     uploadFiles: (
       backendDomNodeId: number,
       files: Array<{ name: string; dataBase64: string }>,
@@ -1026,6 +1292,8 @@ async function boot() {
         findResult: lastFindResult,
         selectPopupOpen: selectPopup.classList.contains("open"),
         selectOptionCount: selectPopup.querySelectorAll(".select-option").length,
+        contextMenuOpen: contextMenu.classList.contains("open"),
+        contextMenuItems: [...currentContextMenuItems],
         lastFileChooser,
         lastDownload,
         frameSeq: Number(s?.frameSeq ?? 0n),
@@ -1074,6 +1342,7 @@ async function boot() {
 
   // Resize observer
   const ro = new ResizeObserver(() => {
+    closeContextMenu();
     const vp = currentViewport();
     backend.resize(vp.w, vp.h, vp.dpr);
   });
@@ -1081,6 +1350,7 @@ async function boot() {
 
   // Browser chrome controls
   const triggerNewTab = () => {
+    closeContextMenu();
     pendingTabSelectId = null;
     cursorRegions = null;
     lastHitPassThrough = false;
@@ -1196,6 +1466,7 @@ async function boot() {
     e.preventDefault();
     flushPendingMove();
     closeSelectPopup(true);
+    closeContextMenu();
     audioPlayer.unlock();
     canvas.focus({ preventScroll: true });
     try {
@@ -1254,13 +1525,81 @@ async function boot() {
     backend.pointer(2, 0, e.clientX - rect.left, e.clientY - rect.top, 0);
   });
   canvas.addEventListener("dragstart", (e) => e.preventDefault());
-  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  canvas.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    if (bareMode) return;
+    closeSelectPopup(true);
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    backend.requestContextMenu(x, y);
+  });
+  contextMenu.addEventListener("contextmenu", (e) => e.preventDefault());
+  window.addEventListener("pointerdown", (e) => {
+    if (contextMenu.classList.contains("open") && !contextMenu.contains(e.target as Node)) {
+      closeContextMenu();
+    }
+  });
+  window.addEventListener(
+    "wheel",
+    () => {
+      closeContextMenu();
+    },
+    { passive: true },
+  );
+  window.addEventListener("blur", () => {
+    closeContextMenu();
+  });
+
+  // Capture-phase keyboard navigation for #context-menu so keys never leak to the remote page.
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (!contextMenu.classList.contains("open")) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeContextMenu();
+        canvas.focus({ preventScroll: true });
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        e.stopPropagation();
+        moveContextMenuHighlight(1);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        e.stopPropagation();
+        moveContextMenuHighlight(-1);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        e.stopPropagation();
+        selectEdgeContextMenuItem(false);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        e.stopPropagation();
+        selectEdgeContextMenuItem(true);
+      } else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (
+          contextMenuActiveIndex >= 0 &&
+          contextMenuActiveIndex < contextMenuButtons.length &&
+          !contextMenuButtons[contextMenuActiveIndex].disabled
+        ) {
+          contextMenuButtons[contextMenuActiveIndex].click();
+        }
+      } else if (e.key === "Tab") {
+        closeContextMenu();
+      }
+    },
+    true,
+  );
 
   // Optimistic 120fps local scroll
   canvas.addEventListener(
     "wheel",
     (e) => {
       e.preventDefault();
+      closeContextMenu();
       const rect = canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;

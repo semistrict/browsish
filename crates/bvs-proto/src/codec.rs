@@ -19,6 +19,7 @@ pub const MSG_SELECT_POPUP: u8 = 0x0F;
 pub const MSG_FILE_CHOOSER_OPENED: u8 = 0x10;
 pub const MSG_DOWNLOAD_READY: u8 = 0x11;
 pub const MSG_CURSOR_REGIONS: u8 = 0x12;
+pub const MSG_CONTEXT_MENU: u8 = 0x13;
 
 const MSG_CLIENT_HELLO: u8 = 0x80;
 const MSG_VIEWPORT_RESIZE: u8 = 0x81;
@@ -34,6 +35,7 @@ const MSG_TAB_CLOSE: u8 = 0x8A;
 const MSG_A11Y_ACTION: u8 = 0x8B;
 const MSG_FIND_IN_PAGE: u8 = 0x8C;
 const MSG_SELECT_OPTION: u8 = 0x8D;
+const MSG_CONTEXT_MENU_REQ: u8 = 0x8E;
 
 const OP_SAVE: u8 = 0x01;
 const OP_RESTORE: u8 = 0x02;
@@ -1267,6 +1269,24 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             }
             MSG_CURSOR_REGIONS
         }
+        ServerMessage::ContextMenu {
+            x,
+            y,
+            link_url,
+            selection_text,
+            is_editable,
+            can_go_back,
+            can_go_forward,
+        } => {
+            w.f32(*x);
+            w.f32(*y);
+            w.str(link_url);
+            w.str(selection_text);
+            w.u8(u8::from(*is_editable));
+            w.u8(u8::from(*can_go_back));
+            w.u8(u8::from(*can_go_forward));
+            MSG_CONTEXT_MENU
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -1590,6 +1610,15 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                 regions,
             })
         }
+        MSG_CONTEXT_MENU => Ok(ServerMessage::ContextMenu {
+            x: r.f32()?,
+            y: r.f32()?,
+            link_url: r.str()?,
+            selection_text: r.str()?,
+            is_editable: r.u8()? != 0,
+            can_go_back: r.u8()? != 0,
+            can_go_forward: r.u8()? != 0,
+        }),
         other => Err(DecodeError::UnknownMessageType(other)),
     }
 }
@@ -1719,6 +1748,11 @@ pub fn encode_client_message(msg: &ClientMessage) -> Vec<u8> {
             w.u32(*index as u32);
             MSG_SELECT_OPTION
         }
+        ClientMessage::ContextMenuRequest { x, y } => {
+            w.f32(*x);
+            w.f32(*y);
+            MSG_CONTEXT_MENU_REQ
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -1806,6 +1840,10 @@ pub fn decode_client_message(frame: &[u8]) -> Result<ClientMessage, DecodeError>
         }),
         MSG_SELECT_OPTION => Ok(ClientMessage::SelectOption {
             index: r.u32()? as i32,
+        }),
+        MSG_CONTEXT_MENU_REQ => Ok(ClientMessage::ContextMenuRequest {
+            x: r.f32()?,
+            y: r.f32()?,
         }),
         other => Err(DecodeError::UnknownMessageType(other)),
     }
@@ -2136,5 +2174,25 @@ mod tests {
             decode_client_message(&encode_client_message(&sel_opt)).unwrap(),
             sel_opt
         );
+        let ctx_req = ClientMessage::ContextMenuRequest {
+            x: 245.5,
+            y: 180.25,
+        };
+        assert_eq!(
+            decode_client_message(&encode_client_message(&ctx_req)).unwrap(),
+            ctx_req
+        );
+        let ctx_menu = ServerMessage::ContextMenu {
+            x: 245.5,
+            y: 180.25,
+            link_url: "https://example.com/docs?q=1".into(),
+            selection_text: "selected text".into(),
+            is_editable: true,
+            can_go_back: true,
+            can_go_forward: false,
+        };
+        let encoded_ctx_menu = encode_server_message(&ctx_menu);
+        assert_eq!(encoded_ctx_menu[3], MSG_CONTEXT_MENU);
+        assert_eq!(decode_server_message(&encoded_ctx_menu).unwrap(), ctx_menu);
     }
 }

@@ -2,6 +2,7 @@ import {
   encodeA11yAction,
   encodeClientHello,
   encodeClipboardPaste,
+  encodeContextMenuRequest,
   encodeFindInPage,
   encodeKeyEvent,
   encodeNavAction,
@@ -151,6 +152,17 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
                 scrollY: serverMsg.scrollY,
                 regions: serverMsg.regions,
               });
+            } else if (serverMsg.kind === "ContextMenu") {
+              post({
+                type: "contextMenu",
+                x: serverMsg.x,
+                y: serverMsg.y,
+                linkUrl: serverMsg.linkUrl,
+                selectionText: serverMsg.selectionText,
+                isEditable: serverMsg.isEditable,
+                canGoBack: serverMsg.canGoBack,
+                canGoForward: serverMsg.canGoForward,
+              });
             } else if (serverMsg.kind === "SceneFrame" && renderer) {
               const sc = renderer.scroll.documentScrollOffsets();
               post({ type: "scrollSync", localX: sc.localX, localY: sc.localY });
@@ -246,6 +258,9 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         break;
       case "selectOption":
         ws?.send(encodeSelectOption(msg.index));
+        break;
+      case "contextMenuRequest":
+        ws?.send(encodeContextMenuRequest(msg.x, msg.y));
         break;
       case "resetBench":
         renderer?.resetPeaks();

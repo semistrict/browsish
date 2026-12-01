@@ -652,6 +652,15 @@ pub enum ServerMessage {
         scroll_y: f32,
         regions: Vec<CursorRegion>,
     },
+    ContextMenu {
+        x: f32,
+        y: f32,
+        link_url: String,
+        selection_text: String,
+        is_editable: bool,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
 }
 
 pub const CURSOR_REGION_FIXED: u8 = 1 << 0;
@@ -882,5 +891,9 @@ pub enum ClientMessage {
     },
     SelectOption {
         index: i32,
+    },
+    ContextMenuRequest {
+        x: f32,
+        y: f32,
     },
 }

@@ -37,6 +37,7 @@ export type MainToWorkerMsg =
   | { type: "a11yAction"; backendDomNodeId: number; action: A11yActionKind; value: string }
   | { type: "findInPage"; query: string; forward: boolean; next: boolean }
   | { type: "selectOption"; index: number }
+  | { type: "contextMenuRequest"; x: number; y: number }
   | { type: "resetBench" }
   | { type: "capturePng"; reqId: number };
 
@@ -81,5 +82,15 @@ export type WorkerToMainMsg =
   | { type: "fileChooserOpened"; backendDomNodeId: number; multiple: boolean }
   | { type: "downloadReady"; downloadId: string; filename: string; sizeBytes: bigint }
   | { type: "cursorRegions"; scrollX: number; scrollY: number; regions: CursorRegion[] }
+  | {
+      type: "contextMenu";
+      x: number;
+      y: number;
+      linkUrl: string;
+      selectionText: string;
+      isEditable: boolean;
+      canGoBack: boolean;
+      canGoForward: boolean;
+    }
   | { type: "scrollSync"; localX: number; localY: number }
   | { type: "error"; message: string };

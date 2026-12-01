@@ -1494,7 +1494,8 @@ async fn drive_synthetic_session(
                             | ClientMessage::TabClose { .. }
                             | ClientMessage::A11yAction { .. }
                             | ClientMessage::FindInPage { .. }
-                            | ClientMessage::SelectOption { .. } => Vec::new(),
+                            | ClientMessage::SelectOption { .. }
+                            | ClientMessage::ContextMenuRequest { .. } => Vec::new(),
                         };
                         if !send_batch_to_chan(&out_tx, &mut cache, out) {
                             break;

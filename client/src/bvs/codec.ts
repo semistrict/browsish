@@ -609,6 +609,17 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
       }
       return { kind: "CursorRegions", scrollX, scrollY, regions };
     }
+    case 0x13:
+      return {
+        kind: "ContextMenu",
+        x: p.f32(),
+        y: p.f32(),
+        linkUrl: p.str(),
+        selectionText: p.str(),
+        isEditable: p.u8() !== 0,
+        canGoBack: p.u8() !== 0,
+        canGoForward: p.u8() !== 0,
+      };
     default:
       throw new Error(`Unknown BVS server message 0x${msgType.toString(16)}`);
   }
@@ -829,4 +840,11 @@ export function encodeSelectOption(index: number): Uint8Array {
   const w = new BinWriter();
   w.u32(index >>> 0);
   return w.wrap(0x8d);
+}
+
+export function encodeContextMenuRequest(x: number, y: number): Uint8Array {
+  const w = new BinWriter();
+  w.f32(x);
+  w.f32(y);
+  return w.wrap(0x8e);
 }

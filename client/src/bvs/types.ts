@@ -321,6 +321,16 @@ export type ServerMessage =
       scrollX: number;
       scrollY: number;
       regions: CursorRegion[];
+    }
+  | {
+      kind: "ContextMenu";
+      x: number;
+      y: number;
+      linkUrl: string;
+      selectionText: string;
+      isEditable: boolean;
+      canGoBack: boolean;
+      canGoForward: boolean;
     };
 
 export const CURSOR_REGION_FIXED = 1 << 0;

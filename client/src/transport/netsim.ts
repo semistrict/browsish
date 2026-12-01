@@ -53,7 +53,7 @@ type LaneIndex = 0 | 1 | 2 | 3;
 
 function rxPriorityForMsgType(msgType: number): LaneIndex {
   switch (msgType) {
-    // Lane 0: high-priority UI/control (TabList, PageMeta, CursorRegions, popups, etc.)
+    // Lane 0: high-priority UI/control (TabList, PageMeta, CursorRegions, ContextMenu, popups, etc.)
     case 0x01:
     case 0x07:
     case 0x08:
@@ -63,6 +63,7 @@ function rxPriorityForMsgType(msgType: number): LaneIndex {
     case 0x10:
     case 0x11:
     case 0x12:
+    case 0x13:
       return 0;
     // Lane 2: bulk raster images (engine progressively populates images into already-live vectors)
     case 0x03:

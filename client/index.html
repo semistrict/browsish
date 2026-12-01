@@ -447,6 +447,71 @@
         opacity: 0.4;
         pointer-events: none;
       }
+      #context-menu {
+        position: absolute;
+        z-index: 40;
+        display: none;
+        min-width: 210px;
+        max-width: 300px;
+        background: rgba(15, 23, 42, 0.96);
+        backdrop-filter: blur(10px);
+        border: 1px solid #334155;
+        border-radius: 8px;
+        padding: 4px;
+        box-shadow: 0 14px 34px rgba(0, 0, 0, 0.6);
+        font-size: 12.5px;
+        user-select: none;
+      }
+      #context-menu.open {
+        display: block;
+      }
+      .context-menu-item {
+        width: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 18px;
+        padding: 6px 10px;
+        border: none;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--text);
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+        outline: none;
+        white-space: nowrap;
+      }
+      .context-menu-item:hover:not(:disabled),
+      .context-menu-item.highlighted:not(:disabled) {
+        background: #1e293b;
+        color: #f8fafc;
+      }
+      .context-menu-item:disabled,
+      .context-menu-item.disabled {
+        color: var(--muted);
+        opacity: 0.45;
+        cursor: default;
+      }
+      .context-menu-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .context-menu-shortcut {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        color: var(--muted);
+        flex-shrink: 0;
+      }
+      .context-menu-item:hover:not(:disabled) .context-menu-shortcut,
+      .context-menu-item.highlighted:not(:disabled) .context-menu-shortcut {
+        color: #94a3b8;
+      }
+      .context-menu-sep {
+        height: 1px;
+        margin: 4px 6px;
+        background: #1e293b;
+      }
       #download-toast {
         position: absolute;
         left: 12px;
@@ -502,6 +567,7 @@
           <button id="find-close" class="nav-btn" type="button" title="Close (Esc)" aria-label="Close find">&#215;</button>
         </div>
         <div id="select-popup" role="listbox" aria-label="Select option"></div>
+        <div id="context-menu" role="menu" aria-label="Page context menu"></div>
         <div id="download-toast" role="status" aria-live="polite"></div>
         <div id="hud" aria-hidden="true">booting CanvasKit…</div>
       </main>

@@ -5,9 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use bvs_proto::{
-    MSG_ACCESSIBILITY_TREE, MSG_AUDIO_CHUNK, MSG_CLIPBOARD_COPY, MSG_CURSOR_REGIONS,
-    MSG_DEFINE_IMAGE, MSG_DOWNLOAD_READY, MSG_FILE_CHOOSER_OPENED, MSG_FIND_RESULT, MSG_PAGE_META,
-    MSG_SELECT_POPUP, MSG_TAB_LIST, MSG_UPDATE_EXTERNAL_TEXTURE,
+    MSG_ACCESSIBILITY_TREE, MSG_AUDIO_CHUNK, MSG_CLIPBOARD_COPY, MSG_CONTEXT_MENU,
+    MSG_CURSOR_REGIONS, MSG_DEFINE_IMAGE, MSG_DOWNLOAD_READY, MSG_FILE_CHOOSER_OPENED,
+    MSG_FIND_RESULT, MSG_PAGE_META, MSG_SELECT_POPUP, MSG_TAB_LIST, MSG_UPDATE_EXTERNAL_TEXTURE,
 };
 use tokio::sync::mpsc;
 use wtransport::{Endpoint, Identity, ServerConfig};
@@ -147,7 +147,7 @@ async fn handle_wt_incoming(
     // Dedicated persistent QUIC stream writer tasks so each traffic class is strictly FIFO
     // within its lane and never head-of-line blocks or stalls another lane on flow-control credit:
     // - `bi_send` (vector): HelloAck, DefineFont, DefineDisplayList, EvictResources, SceneFrame
-    // - `control_uni`: TabList, PageMeta, CursorRegions, ClipboardCopy, FindResult, SelectPopup, FileChooser, DownloadReady
+    // - `control_uni`: TabList, PageMeta, CursorRegions, ContextMenu, ClipboardCopy, FindResult, SelectPopup, FileChooser, DownloadReady
     // - `media_uni`: UpdateExternalTexture (VP8 GOPs stay strictly ordered), AudioChunk
     // - `image_uni`: DefineImage (progressive raster streaming)
     // - `a11y_uni`: AccessibilityTree (strictly ordered across tab switches)
@@ -199,6 +199,7 @@ async fn handle_wt_incoming(
             MSG_TAB_LIST
             | MSG_PAGE_META
             | MSG_CURSOR_REGIONS
+            | MSG_CONTEXT_MENU
             | MSG_CLIPBOARD_COPY
             | MSG_FIND_RESULT
             | MSG_SELECT_POPUP
