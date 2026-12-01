@@ -200,6 +200,9 @@ GN
   fi
   if [ -n "$CC_WRAPPER" ]; then
     echo "cc_wrapper = \"$CC_WRAPPER\""
+    # ccache/sccache cannot cache Chromium's Clang C++ modules (-fmodules) or PCHs.
+    echo "use_clang_modules = false"
+    echo "enable_precompiled_headers = false"
   fi
 } > "$OUT_DIR/args.gn"
 
