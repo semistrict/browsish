@@ -665,6 +665,7 @@ pub enum ServerMessage {
 
 pub const CURSOR_REGION_FIXED: u8 = 1 << 0;
 pub const CURSOR_REGION_PASS_THROUGH: u8 = 1 << 1;
+pub const CURSOR_REGION_EDITABLE: u8 = 1 << 2;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CursorRegion {

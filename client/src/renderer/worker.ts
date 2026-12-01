@@ -250,8 +250,6 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         ws?.send(encodeTabSelect(msg.tabId));
         break;
       case "tabClose":
-        renderer?.scroll.reset();
-        renderer?.resetViewZoom();
         ws?.send(encodeTabClose(msg.tabId));
         break;
       case "a11yAction":

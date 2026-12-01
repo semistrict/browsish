@@ -492,8 +492,11 @@ export class TouchController {
   private startScreenY = 0;
   private lastX = 0;
   private lastY = 0;
+  private scrollAnchorX = 0;
+  private scrollAnchorY = 0;
   private lastPinch: PinchMetrics | null = null;
   private longPressTimer: number | null = null;
+  private pendingTapTimer: number | null = null;
   private suppressedTapByMomentum = false;
 
   // Touch multi-tap tracking
@@ -520,12 +523,14 @@ export class TouchController {
   }
 
   resetTapTracking(): void {
+    this.clearPendingTapTimer();
     this.tapCount = 0;
     this.lastTapTimeMs = 0;
   }
 
   destroy(): void {
     this.clearLongPressTimer();
+    this.clearPendingTapTimer();
     this.kinetic.cancel();
     this.activePointers.clear();
     this.canvas.removeEventListener("pointerdown", this.onPointerDown);
@@ -538,6 +543,13 @@ export class TouchController {
     if (this.longPressTimer !== null) {
       window.clearTimeout(this.longPressTimer);
       this.longPressTimer = null;
+    }
+  }
+
+  private clearPendingTapTimer(): void {
+    if (this.pendingTapTimer !== null) {
+      window.clearTimeout(this.pendingTapTimer);
+      this.pendingTapTimer = null;
     }
   }
 
@@ -614,6 +626,7 @@ export class TouchController {
       }, LONG_PRESS_MS);
     } else if (this.activePointers.size === 2) {
       this.clearLongPressTimer();
+      this.clearPendingTapTimer();
       this.suppressedTapByMomentum = false;
       this.state = "pinch";
       const pair = this.firstTwoPointers();
@@ -655,15 +668,18 @@ export class TouchController {
       const travel = Math.hypot(pt.x - this.startX, pt.y - this.startY);
       if (travel >= TOUCH_SLOP_PX) {
         this.clearLongPressTimer();
+        this.clearPendingTapTimer();
         this.suppressedTapByMomentum = false;
         this.state = "scroll";
+        this.scrollAnchorX = this.startX;
+        this.scrollAnchorY = this.startY;
         const dx = pt.x - this.lastX;
         const dy = pt.y - this.lastY;
         this.lastX = pt.x;
         this.lastY = pt.y;
         this.velocity.addSample(pt.x, pt.y, performance.now());
         if (dx !== 0 || dy !== 0) {
-          this.callbacks.onScroll(pt.x, pt.y, -dx, -dy);
+          this.callbacks.onScroll(this.scrollAnchorX, this.scrollAnchorY, -dx, -dy);
         }
       }
       return;
@@ -676,7 +692,7 @@ export class TouchController {
       this.lastY = pt.y;
       this.velocity.addSample(pt.x, pt.y, performance.now());
       if (dx !== 0 || dy !== 0) {
-        this.callbacks.onScroll(pt.x, pt.y, -dx, -dy);
+        this.callbacks.onScroll(this.scrollAnchorX, this.scrollAnchorY, -dx, -dy);
       }
     }
   };
@@ -739,6 +755,17 @@ export class TouchController {
         this.callbacks.onResetZoom();
         return;
       }
+      this.clearPendingTapTimer();
+      if (this.tapCount === 1 && this.callbacks.isZoomed()) {
+        // Defer first tap while zoomed so a double-tap to reset zoom does not activate a link/button.
+        const tapX = pt.x;
+        const tapY = pt.y;
+        this.pendingTapTimer = window.setTimeout(() => {
+          this.pendingTapTimer = null;
+          this.callbacks.onTap(tapX, tapY, 1);
+        }, TAP_MULTI_WINDOW_MS);
+        return;
+      }
       this.callbacks.onTap(pt.x, pt.y, this.tapCount);
       return;
     }
@@ -747,8 +774,8 @@ export class TouchController {
       this.state = "idle";
       this.primaryPointerId = null;
       const vel = this.velocity.getVelocity(performance.now());
-      const anchorX = pt.x;
-      const anchorY = pt.y;
+      const anchorX = this.scrollAnchorX;
+      const anchorY = this.scrollAnchorY;
       // Scroll direction is opposite to finger movement direction.
       this.kinetic.start(-vel.vx, -vel.vy, (dx, dy) => {
         this.callbacks.onScroll(anchorX, anchorY, dx, dy);

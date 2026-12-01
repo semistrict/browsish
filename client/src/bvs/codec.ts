@@ -679,7 +679,15 @@ class BinWriter {
   }
 
   str(s: string) {
-    const encoded = textEncoder.encode(s);
+    let encoded = textEncoder.encode(s);
+    if (encoded.byteLength > 0xffff) {
+      let end = 0xffff;
+      // Back up past any UTF-8 continuation bytes (10xxxxxx) so we never split a codepoint.
+      while (end > 0 && (encoded[end] & 0xc0) === 0x80) {
+        end -= 1;
+      }
+      encoded = encoded.subarray(0, end);
+    }
     this.u16(encoded.byteLength);
     this.ensure(encoded.byteLength);
     this.bytes.set(encoded, this.pos);

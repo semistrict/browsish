@@ -20,6 +20,7 @@ import {
 import {
   type A11yActionKind,
   CURSOR_CSS,
+  CURSOR_REGION_EDITABLE,
   CURSOR_REGION_FIXED,
   CURSOR_REGION_PASS_THROUGH,
   type CursorRegion,
@@ -286,7 +287,7 @@ async function boot() {
   const hitTestLocalCursor = (
     x: number,
     y: number,
-  ): { cursor: number; passThrough: boolean } | null => {
+  ): { cursor: number; passThrough: boolean; editable: boolean } | null => {
     if (!cursorRegions || cursorRegions.regions.length === 0) {
       return null;
     }
@@ -299,13 +300,14 @@ async function boot() {
       const px = fixed ? x : x + dx;
       const py = fixed ? y : y + dy;
       if (px >= r.rect[0] && px <= r.rect[2] && py >= r.rect[1] && py <= r.rect[3]) {
+        const editable = (r.flags & CURSOR_REGION_EDITABLE) !== 0;
         if ((r.flags & CURSOR_REGION_PASS_THROUGH) !== 0) {
-          return { cursor: lastServerCursor, passThrough: true };
+          return { cursor: lastServerCursor, passThrough: true, editable };
         }
-        return { cursor: r.cursor, passThrough: false };
+        return { cursor: r.cursor, passThrough: false, editable };
       }
     }
-    return { cursor: 0, passThrough: false };
+    return { cursor: 0, passThrough: false, editable: false };
   };
 
   const applyLocalCursor = (x: number, y: number): boolean => {
@@ -581,7 +583,12 @@ async function boot() {
     }
   };
 
+  let contextMenuGen = 0;
+  let pendingContextMenuReq: { gen: number; tabId: number; url: string } | null = null;
+
   const closeContextMenu = () => {
+    contextMenuGen += 1;
+    pendingContextMenuReq = null;
     if (!contextMenu.classList.contains("open") && contextMenuButtons.length === 0) return;
     contextMenu.classList.remove("open");
     contextMenu.style.visibility = "";
@@ -591,18 +598,39 @@ async function boot() {
     contextMenuActiveIndex = -1;
   };
 
-  const onContextMenu = (data: {
-    x: number;
-    y: number;
-    linkUrl: string;
-    selectionText: string;
-    isEditable: boolean;
-    canGoBack: boolean;
-    canGoForward: boolean;
-  }) => {
+  const requestContextMenuAt = (pageX: number, pageY: number) => {
+    const gen = ++contextMenuGen;
+    pendingContextMenuReq = { gen, tabId: activeTabId, url: currentUrl };
+    backend.requestContextMenu(pageX, pageY);
+  };
+
+  const onContextMenu = (
+    data: {
+      x: number;
+      y: number;
+      linkUrl: string;
+      selectionText: string;
+      isEditable: boolean;
+      canGoBack: boolean;
+      canGoForward: boolean;
+    },
+    localViewAnchor?: { x: number; y: number },
+  ) => {
     if (bareMode) return;
+    if (!localViewAnchor) {
+      if (
+        !pendingContextMenuReq ||
+        pendingContextMenuReq.gen !== contextMenuGen ||
+        pendingContextMenuReq.tabId !== activeTabId ||
+        pendingContextMenuReq.url !== currentUrl
+      ) {
+        return;
+      }
+    }
     closeSelectPopup(true);
     closeContextMenu();
+    const originTabId = activeTabId;
+    const originUrl = currentUrl;
 
     const groups: ContextMenuItemDef[][] = [];
 
@@ -652,7 +680,9 @@ async function boot() {
             navigator.clipboard
               .readText()
               .then((text) => {
-                if (text) backend.clipboardPaste(text);
+                if (text && activeTabId === originTabId && currentUrl === originUrl) {
+                  backend.clipboardPaste(text);
+                }
               })
               .catch(() => {});
           }
@@ -758,7 +788,7 @@ async function boot() {
     contextMenu.style.visibility = "hidden";
     contextMenu.classList.add("open");
     const vp = currentViewport();
-    const anchor = pageToView(data.x, data.y);
+    const anchor = localViewAnchor ?? pageToView(data.x, data.y);
     const menuW = contextMenu.offsetWidth || 210;
     const menuH = contextMenu.offsetHeight || 160;
     const margin = 6;
@@ -1274,8 +1304,6 @@ async function boot() {
         ws.send(encodeTabSelect(tabId));
       },
       tabClose: (tabId) => {
-        renderer.scroll.reset();
-        renderer.resetViewZoom();
         ws.send(encodeTabClose(tabId));
       },
       a11yAction: (backendDomNodeId, action, value = "") =>
@@ -1360,7 +1388,7 @@ async function boot() {
       backend.selectOption(index);
       closeSelectPopup(false);
     },
-    requestContextMenu: (x: number, y: number) => backend.requestContextMenu(x, y),
+    requestContextMenu: (x: number, y: number) => requestContextMenuAt(x, y),
     setZoom: (scale: number, originX?: number, originY?: number) => setZoom(scale, originX, originY),
     resetZoom: () => resetViewZoomState(),
     viewToPage: (x: number, y: number) => viewToPage(x, y),
@@ -1673,11 +1701,8 @@ async function boot() {
       backend.pointer(0, 0x80, x, y, 0);
       backend.pointer(1, wireBtn, x, y, 0);
       backend.pointer(2, wireBtn, x, y, 0);
-      const isTextRegion =
-        hit !== null
-          ? hit.cursor === 2 || hit.cursor === 20
-          : lastServerCursor === 2 || lastServerCursor === 20;
-      if (isTextRegion) {
+      const isEditableRegion = hit !== null ? hit.editable : false;
+      if (isEditableRegion) {
         focusMobileKeyboard();
       } else {
         blurMobileKeyboard();
@@ -1804,8 +1829,26 @@ async function boot() {
     if (bareMode) return;
     closeSelectPopup(true);
     const rect = canvas.getBoundingClientRect();
-    const { x, y } = viewToPage(e.clientX - rect.left, e.clientY - rect.top);
-    backend.requestContextMenu(x, y);
+    const rawX = e.clientX - rect.left;
+    const rawY = e.clientY - rect.top;
+    const vp = currentViewport();
+    const { x, y } = viewToPage(rawX, rawY);
+    if (x < 0 || y < 0 || x > vp.w || y > vp.h) {
+      onContextMenu(
+        {
+          x,
+          y,
+          linkUrl: "",
+          selectionText: "",
+          isEditable: false,
+          canGoBack: !btnBack.disabled,
+          canGoForward: !btnFwd.disabled,
+        },
+        { x: rawX, y: rawY },
+      );
+      return;
+    }
+    requestContextMenuAt(x, y);
   });
   contextMenu.addEventListener("contextmenu", (e) => e.preventDefault());
   window.addEventListener("pointerdown", (e) => {

@@ -1478,7 +1478,7 @@ impl ChromiumSession {
                             try {{ el.focus({{ preventScroll: true }}); }} catch {{}}
                           }}
                           return {{
-                            linkUrl: linkUrl.slice(0, 65535),
+                            linkUrl,
                             selectionText: selectionText.slice(0, 65535),
                             isEditable,
                           }};
@@ -1502,7 +1502,7 @@ impl ChromiumSession {
                     {
                         if let Some(raw_link) = val.get("linkUrl").and_then(Value::as_str)
                             && is_safe_context_menu_url(raw_link)
-                            && raw_link.len() <= u16::MAX as usize
+                            && raw_link.len() <= 8192
                         {
                             link_url = raw_link.to_owned();
                         }
@@ -1705,10 +1705,15 @@ const CURSOR_REGIONS_JS: &str = r#"(() => {
       nextClip = [cl, ct, cr, cb];
     }
     let cur = mapCur(st.cursor);
+    const isEditable = Boolean(
+      el.isContentEditable ||
+      ((tag === 'TEXTAREA' || (tag === 'INPUT' && !TEXT_INPUT_SKIP[(el.type || 'text').toLowerCase()])) &&
+        !el.disabled && !el.readOnly)
+    );
     if (cur === -1 && (tag === 'TEXTAREA' || el.isContentEditable || (tag === 'INPUT' && !TEXT_INPUT_SKIP[(el.type || 'text').toLowerCase()]))) {
       cur = 2;
     }
-    const baseFlags = isFixed ? 1 : 0;
+    const baseFlags = (isFixed ? 1 : 0) | (isEditable ? 4 : 0);
     if (!peNone && (tag === 'IFRAME' || tag === 'CANVAS' || cur === -2)) {
       const br = el.getBoundingClientRect();
       pushRect(br, clip, 0, baseFlags | 2, zKey);
@@ -1719,7 +1724,7 @@ const CURSOR_REGIONS_JS: &str = r#"(() => {
       const bg = st.backgroundColor;
       const isOpaqueOverlay = pos !== 'static' && bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent';
       if (cur >= 0) {
-        if (cur !== pCur || becameFixed || (cur > 0 && st.display === 'inline') || (cur === 0 && (pCur > 0 || isOpaqueOverlay))) {
+        if (cur !== pCur || becameFixed || isEditable || (cur > 0 && st.display === 'inline') || (cur === 0 && (pCur > 0 || isOpaqueOverlay))) {
           const rects = el.getClientRects();
           for (let i = 0; i < rects.length && count < MAX_REGIONS; i++) {
             pushRect(rects[i], clip, cur, baseFlags, zKey);

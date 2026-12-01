@@ -25,10 +25,16 @@ namespace {
 
 std::atomic<EnvelopeCallback> g_envelope_cb{nullptr};
 
+struct SurfaceOwnerEntry {
+  int tree_id = 0;
+  uint64_t seq = 0;
+};
+
 struct CaptureRoutes {
   std::mutex mutex;
   std::unordered_map<int, std::shared_ptr<BvsClient>> trees;
-  std::unordered_map<uint64_t, int> surface_owners;
+  std::unordered_map<uint64_t, SurfaceOwnerEntry> surface_owners;
+  uint64_t next_surface_seq = 1;
   std::unordered_map<base::UnguessableToken, int, base::UnguessableTokenHash>
       frame_owners;
 };
@@ -297,7 +303,27 @@ void RegisterSurfaceOwner(uint64_t surface_id, int layer_tree_id) {
   auto& routes = Routes();
   std::lock_guard<std::mutex> lock(routes.mutex);
   if (routes.trees.contains(layer_tree_id)) {
-    routes.surface_owners.insert_or_assign(surface_id, layer_tree_id);
+    constexpr size_t kMaxSurfaceOwnersPerTree = 256;
+    if (!routes.surface_owners.contains(surface_id)) {
+      size_t count = 0;
+      uint64_t oldest_key = 0;
+      uint64_t oldest_seq = UINT64_MAX;
+      for (const auto& [sid, entry] : routes.surface_owners) {
+        if (entry.tree_id == layer_tree_id) {
+          ++count;
+          if (entry.seq < oldest_seq) {
+            oldest_seq = entry.seq;
+            oldest_key = sid;
+          }
+        }
+      }
+      if (count >= kMaxSurfaceOwnersPerTree && oldest_seq != UINT64_MAX) {
+        routes.surface_owners.erase(oldest_key);
+      }
+    }
+    routes.surface_owners.insert_or_assign(
+        surface_id,
+        SurfaceOwnerEntry{layer_tree_id, routes.next_surface_seq++});
   }
 }
 
@@ -305,7 +331,7 @@ void UnregisterTreeSurfaces(int layer_tree_id) {
   auto& routes = Routes();
   std::lock_guard<std::mutex> lock(routes.mutex);
   std::erase_if(routes.surface_owners, [layer_tree_id](const auto& owner) {
-    return owner.second == layer_tree_id;
+    return owner.second.tree_id == layer_tree_id;
   });
 }
 
@@ -313,7 +339,7 @@ int LookupSurfaceOwner(uint64_t surface_id) {
   auto& routes = Routes();
   std::lock_guard<std::mutex> lock(routes.mutex);
   auto it = routes.surface_owners.find(surface_id);
-  return it != routes.surface_owners.end() ? it->second : 0;
+  return it != routes.surface_owners.end() ? it->second.tree_id : 0;
 }
 
 void SendExternalVideoI420ForSurface(uint64_t surface_id,
@@ -824,6 +850,19 @@ void BvsClient::SendAudioPlanarF32(uint32_t stream_id,
 
     {
       std::lock_guard<std::mutex> mlock(media_->audio_mutex);
+      constexpr size_t kMaxOpusEncodersPerTree = 16;
+      if (!media_->audio_encoders.contains(stream_id) &&
+          media_->audio_encoders.size() >= kMaxOpusEncodersPerTree) {
+        auto oldest = media_->audio_encoders.begin();
+        for (auto it = media_->audio_encoders.begin();
+             it != media_->audio_encoders.end(); ++it) {
+          if (it->second && oldest->second &&
+              it->second->last_input_ts_us < oldest->second->last_input_ts_us) {
+            oldest = it;
+          }
+        }
+        media_->audio_encoders.erase(oldest);
+      }
       auto& st_ptr = media_->audio_encoders[stream_id];
       if (!st_ptr) {
         st_ptr = std::make_unique<OpusStreamState>();

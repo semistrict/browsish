@@ -335,6 +335,7 @@ export type ServerMessage =
 
 export const CURSOR_REGION_FIXED = 1 << 0;
 export const CURSOR_REGION_PASS_THROUGH = 1 << 1;
+export const CURSOR_REGION_EDITABLE = 1 << 2;
 
 export interface CursorRegion {
   rect: Rect;

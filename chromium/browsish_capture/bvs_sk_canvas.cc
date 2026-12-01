@@ -625,7 +625,21 @@ uint64_t BvsSkCanvas::EnsureImageSent(const SkImage* image) {
       webp_options.fCompression = SkWebpEncoder::Compression::kLossy;
       webp_options.fQuality = options.webp_quality;
       sk_sp<SkData> webp = SkWebpEncoder::Encode(pixels.pixmap(), webp_options);
-      if (webp && (oversized || !encoded || webp->size() < encoded->size())) {
+      if (oversized && encoded && (!webp || webp->size() >= encoded->size())) {
+        SkWebpEncoder::Options lossless_options;
+        lossless_options.fCompression = SkWebpEncoder::Compression::kLossless;
+        lossless_options.fQuality = 75.0f;
+        sk_sp<SkData> lossless =
+            SkWebpEncoder::Encode(pixels.pixmap(), lossless_options);
+        if (lossless && (!webp || lossless->size() < webp->size())) {
+          webp = std::move(lossless);
+        }
+      }
+      const bool should_replace =
+          webp &&
+          (!encoded || webp->size() < encoded->size() ||
+           (oversized && encoded->size() > options.reencode_min_bytes));
+      if (should_replace) {
         encoded = std::move(webp);
         encoding = kImgWebp;
       }

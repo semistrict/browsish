@@ -609,7 +609,65 @@ def main() -> int:
                   }};
                   const hudAfterHide = await clickHud();
                   const hudAfterShow = await clickHud();
-                  console.log(JSON.stringify({{ switches: [r1, r2, r3, r4, r5], tabCountAfterPlus, hudAfterHide, hudAfterShow }}));
+
+                  // Verify right-click context menu (#15521) on Tab 1 link (x=70, y=110)
+                  await clickTab(1);
+                  await sleep(150);
+                  const canvasRect = (await call("Runtime.evaluate", {{
+                    expression: "document.getElementById('surface').getBoundingClientRect().toJSON()",
+                    returnByValue: true,
+                  }}))?.result?.value;
+                  const rx = canvasRect.left + 70;
+                  const ry = canvasRect.top + 110;
+                  await call("Input.dispatchMouseEvent", {{ type: "mouseMoved", x: rx, y: ry, button: "none", buttons: 0 }});
+                  await call("Input.dispatchMouseEvent", {{ type: "mousePressed", x: rx, y: ry, button: "right", buttons: 2, clickCount: 1 }});
+                  await call("Input.dispatchMouseEvent", {{ type: "mouseReleased", x: rx, y: ry, button: "right", buttons: 0, clickCount: 1 }});
+                  let ctxItems = [];
+                  for (let i = 0; i < 40; i++) {{
+                    const st = (await call("Runtime.evaluate", {{ expression: "window.__browsish.getState()", returnByValue: true }}))?.result?.value;
+                    if (st?.contextMenuOpen && st.contextMenuItems?.length > 0) {{
+                      ctxItems = st.contextMenuItems;
+                      break;
+                    }}
+                    await sleep(60);
+                  }}
+                  // Click "Open link in new tab" inside #context-menu
+                  const openTabBtnRect = (await call("Runtime.evaluate", {{
+                    expression: `(() => {{
+                      const btns = Array.from(document.querySelectorAll('#context-menu .context-menu-item'));
+                      const b = btns.find(el => el.textContent.includes('Open link in new tab'));
+                      return b ? b.getBoundingClientRect().toJSON() : null;
+                    }})()`,
+                    returnByValue: true,
+                  }}))?.result?.value;
+                  let tabCountAfterCtxOpen = 0;
+                  if (openTabBtnRect) {{
+                    const bx = openTabBtnRect.left + openTabBtnRect.width / 2;
+                    const by = openTabBtnRect.top + openTabBtnRect.height / 2;
+                    await call("Input.dispatchMouseEvent", {{ type: "mousePressed", x: bx, y: by, button: "left", buttons: 1, clickCount: 1 }});
+                    await call("Input.dispatchMouseEvent", {{ type: "mouseReleased", x: bx, y: by, button: "left", buttons: 0, clickCount: 1 }});
+                    for (let i = 0; i < 40; i++) {{
+                      const st = (await call("Runtime.evaluate", {{ expression: "window.__browsish.getState()", returnByValue: true }}))?.result?.value;
+                      tabCountAfterCtxOpen = st?.tabs?.length || 0;
+                      if (tabCountAfterCtxOpen === 4) break;
+                      await sleep(100);
+                    }}
+                  }}
+
+                  // Verify vector pinch-zoom (#15523) origin anchor & reset
+                  const zoomCheck = (await call("Runtime.evaluate", {{
+                    expression: `(() => {{
+                      window.__browsish.setZoom(2.0, 200, 150);
+                      const z1 = window.__browsish.getState();
+                      const pt = window.__browsish.viewToPage(200, 150);
+                      window.__browsish.resetZoom();
+                      const z2 = window.__browsish.getState();
+                      return {{ scale: z1.zoomScale, pt, resetScale: z2.zoomScale }};
+                    }})()`,
+                    returnByValue: true,
+                  }}))?.result?.value;
+
+                  console.log(JSON.stringify({{ switches: [r1, r2, r3, r4, r5], tabCountAfterPlus, hudAfterHide, hudAfterShow, ctxItems, tabCountAfterCtxOpen, zoomCheck }}));
                   ws.close();
                   process.exit(0);
                 }};
@@ -627,7 +685,16 @@ def main() -> int:
                     assert got["uiMs"] < 150.0, f"Step {step_i} optimistic UI highlight lagged: {got}"
                 assert tab_payload["tabCountAfterPlus"] == 3, f"+ button did not open tab 3: {tab_payload}"
                 assert tab_payload["hudAfterHide"] is True and tab_payload["hudAfterShow"] is False, f"HUD toggle failed: {tab_payload}"
-                print("[PASS] 2b. 4G LTE (80ms / 2M) H3: 5/5 tab switches + '+' new tab + stats HUD toggle all passed!")
+                assert "Open link in new tab" in tab_payload["ctxItems"] and "Copy link address" in tab_payload["ctxItems"], (
+                    f"Context menu missing link items: {tab_payload['ctxItems']}"
+                )
+                assert tab_payload["tabCountAfterCtxOpen"] == 4, (
+                    f"Context menu 'Open link in new tab' did not open tab 4: {tab_payload}"
+                )
+                zc = tab_payload["zoomCheck"]
+                assert abs(zc["scale"] - 2.0) < 1e-3 and abs(zc["resetScale"] - 1.0) < 1e-3, f"Zoom check failed: {zc}"
+                assert abs(zc["pt"]["x"] - 200.0) < 0.5 and abs(zc["pt"]["y"] - 150.0) < 0.5, f"Zoom origin anchor drifted: {zc}"
+                print("[PASS] 2b. 4G LTE (80ms / 2M) H3: 5/5 tab switches + '+' new tab + HUD toggle + right-click context menu + pinch-zoom all passed!")
             finally:
                 tab_cproc.terminate()
                 try:
