@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "base/memory/raw_ref.h"
 #include "cc/browsish/bvs_writer.h"
 #include "third_party/skia/include/utils/SkNoDrawCanvas.h"
 
@@ -15,7 +16,10 @@ namespace browsish {
 // once per unique ID over BvsClient.
 class BvsSkCanvas final : public SkNoDrawCanvas {
  public:
-  BvsSkCanvas(int width, int height, int depth = 0);
+  BvsSkCanvas(int width,
+              int height,
+              BvsClient& client = BvsClient::Get(),
+              int depth = 0);
   ~BvsSkCanvas() override;
 
   static uint8_t MapBlendMode(SkBlendMode mode);
@@ -94,6 +98,7 @@ class BvsSkCanvas final : public SkNoDrawCanvas {
 
   int width_;
   int height_;
+  raw_ref<BvsClient> client_;
   int depth_;
   uint32_t op_count_ = 0;
   ByteWriter ops_{4096};

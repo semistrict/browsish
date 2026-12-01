@@ -53,8 +53,8 @@ uint64_t EmbedTokenId(const base::UnguessableToken& token) {
 
 }  // namespace
 
-void CaptureActiveTree(const cc::LayerTreeImpl& tree) {
-  BvsClient& client = BvsClient::Get();
+void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
+  BvsClient& client = BvsClient::ForTree(layer_tree_id);
   if (!client.IsEnabled()) return;
 
   uint64_t self_token =
@@ -275,7 +275,7 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree) {
           rec_bounds.width() > 0 ? rec_bounds.right() : bounds.width();
       const int ch =
           rec_bounds.height() > 0 ? rec_bounds.bottom() : bounds.height();
-      BvsSkCanvas bvs_canvas(cw, ch);
+      BvsSkCanvas bvs_canvas(cw, ch, client);
       const auto riv = pic_layer->GetRasterInducingValues();
       dl->Raster(&bvs_canvas, nullptr, &riv);
 

@@ -5,6 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+name = "browsish_server"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "browsish-server"
+path = "src/main.rs"
+
 [dependencies]
 axum.workspace = true
 base64.workspace = true

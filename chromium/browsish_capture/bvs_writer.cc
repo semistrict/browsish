@@ -4,13 +4,57 @@
 
 #include "cc/browsish/bvs_writer.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdlib>
+#include <memory>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 namespace browsish {
+
+namespace {
+
+std::atomic<EnvelopeCallback> g_envelope_cb{nullptr};
+
+std::mutex& TreeMapMutex() {
+  static auto* mu = new std::mutex();
+  return *mu;
+}
+
+std::unordered_map<int, BvsClient*>& TreeMap() {
+  static auto* map = new std::unordered_map<int, BvsClient*>();
+  return *map;
+}
+
+}  // namespace
+
+void SetEnvelopeCallback(EnvelopeCallback cb) {
+  g_envelope_cb.store(cb, std::memory_order_release);
+}
+
+void ResetTreeState(int layer_tree_id) {
+  BvsClient* client = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(TreeMapMutex());
+    auto it = TreeMap().find(layer_tree_id);
+    if (it != TreeMap().end()) {
+      client = it->second;
+    }
+  }
+  if (client) {
+    client->ResetCache();
+  }
+}
+
+bool ShouldSkipSoftwareRaster() {
+  static const bool skip = []() {
+    const char* env = std::getenv("BROWSISH_SKIP_RASTER");
+    return env && std::strcmp(env, "1") == 0;
+  }();
+  return skip;
+}
 
 ByteWriter::ByteWriter(size_t reserve_bytes) {
   buf_.reserve(reserve_bytes);
@@ -27,25 +71,27 @@ uint64_t HashBytes64(const uint8_t* data, size_t len) {
   return h;
 }
 
-bool ShouldSkipSoftwareRaster() {
-  static const bool skip = []() {
-    const char* sock = std::getenv("BROWSISH_SOCKET");
-    const char* flag = std::getenv("BROWSISH_SKIP_RASTER");
-    return sock && sock[0] != '\0' && flag && std::strcmp(flag, "1") == 0;
-  }();
-  return skip;
-}
-
 BvsClient& BvsClient::Get() {
-  static BvsClient* instance = new BvsClient();
-  return *instance;
+  return ForTree(0);
 }
 
-BvsClient::BvsClient() {
+BvsClient& BvsClient::ForTree(int layer_tree_id) {
+  std::lock_guard<std::mutex> lock(TreeMapMutex());
+  auto& map = TreeMap();
+  auto it = map.find(layer_tree_id);
+  if (it != map.end()) {
+    return *it->second;
+  }
+  auto* client = new BvsClient(layer_tree_id);
+  map.emplace(layer_tree_id, client);
+  return *client;
+}
+
+BvsClient::BvsClient(int layer_tree_id) : layer_tree_id_(layer_tree_id) {
   const char* env = std::getenv("BROWSISH_SOCKET");
   if (env && env[0] != '\0') {
     socket_path_ = env;
-    enabled_ = true;
+    socket_enabled_ = true;
   }
 }
 
@@ -56,8 +102,25 @@ BvsClient::~BvsClient() {
   }
 }
 
+bool BvsClient::IsEnabled() const {
+  return g_envelope_cb.load(std::memory_order_acquire) != nullptr ||
+         socket_enabled_;
+}
+
+void BvsClient::ResetCache() {
+  std::lock_guard<std::mutex> lock(mu_);
+  sent_fonts_.clear();
+  sent_images_.clear();
+  image_aliases_.clear();
+  sent_dl_hashes_.clear();
+  sent_tex_hashes_.clear();
+}
+
 bool BvsClient::EnsureConnectedLocked() {
-  if (!enabled_) return false;
+  if (g_envelope_cb.load(std::memory_order_acquire) != nullptr) {
+    return true;
+  }
+  if (!socket_enabled_) return false;
   if (fd_ >= 0) return true;
 
   int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
@@ -94,6 +157,19 @@ bool BvsClient::EnsureConnectedLocked() {
 void BvsClient::SendEnvelopeLocked(uint8_t msg_type,
                                    const std::vector<uint8_t>& payload) {
   if (!EnsureConnectedLocked()) return;
+
+  if (EnvelopeCallback cb = g_envelope_cb.load(std::memory_order_acquire)) {
+    ByteWriter frame(10 + payload.size());
+    frame.U16(kBvsMagic);
+    frame.U8(kBvsVersion);
+    frame.U8(msg_type);
+    frame.U8(0);  // flags (browsish-server handles zstd compression)
+    frame.U8(0);  // reserved
+    frame.U32(static_cast<uint32_t>(payload.size()));
+    frame.Bytes(payload.data(), payload.size());
+    cb(layer_tree_id_, frame.data().data(), frame.data().size());
+    return;
+  }
 
   ByteWriter hdr(10);
   hdr.U16(kBvsMagic);
@@ -260,7 +336,7 @@ void BvsClient::SendExternalVideoI420(uint64_t surface_id,
                                       size_t u_stride,
                                       const uint8_t* v_plane,
                                       size_t v_stride) {
-  if (!enabled_ || width == 0 || height == 0 || !y_plane || !u_plane ||
+  if (!IsEnabled() || width == 0 || height == 0 || !y_plane || !u_plane ||
       !v_plane) {
     return;
   }

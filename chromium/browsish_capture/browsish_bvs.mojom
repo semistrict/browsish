@@ -1,0 +1,11 @@
+module headless.mojom;
+
+import "mojo/public/mojom/base/big_buffer.mojom";
+
+// Sandbox-safe Mojo transport carrying raw BVS v1 envelopes (10-byte header +
+// payload) from a Chromium renderer process's cc::LayerTreeHostImpl to the
+// browser-process BrowsishBrowserHost. Bound per RenderFrameHost so every
+// envelope is authenticated to its owning WebContents / tab_id.
+interface BrowsishBvsSink {
+  SendEnvelope(mojo_base.mojom.BigBuffer envelope);
+};

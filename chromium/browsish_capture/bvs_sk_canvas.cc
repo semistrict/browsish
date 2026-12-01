@@ -72,10 +72,11 @@ inline void WriteMatrix2d(ByteWriter& out, const SkMatrix& m) {
 
 }  // namespace
 
-BvsSkCanvas::BvsSkCanvas(int width, int height, int depth)
+BvsSkCanvas::BvsSkCanvas(int width, int height, BvsClient& client, int depth)
     : SkNoDrawCanvas(width, height),
       width_(width),
       height_(height),
+      client_(client),
       depth_(depth) {}
 
 BvsSkCanvas::~BvsSkCanvas() = default;
@@ -242,7 +243,7 @@ void BvsSkCanvas::WritePaint(const SkPaint& paint) {
         }
         int pw = std::max(1, static_cast<int>(std::ceil(std::max(tile.right(), tile.width()))));
         int ph = std::max(1, static_cast<int>(std::ceil(std::max(tile.bottom(), tile.height()))));
-        BvsSkCanvas child_canvas(pw, ph, depth_ + 1);
+        BvsSkCanvas child_canvas(pw, ph, *client_, depth_ + 1);
         pic->playback(&child_canvas);
         if (child_canvas.op_count() > 0) {
           static const uint64_t kPidNs =
@@ -250,7 +251,7 @@ void BvsSkCanvas::WritePaint(const SkPaint& paint) {
           const uint64_t child_dl_id =
               0x5000000000000000ULL | kPidNs |
               static_cast<uint64_t>(pic->uniqueID());
-          BvsClient::Get().SendDefineDisplayList(
+          client_->SendDefineDisplayList(
               child_dl_id, ToRect(tile), child_canvas.op_count(),
               child_canvas.ops_bytes());
           shader_buf.U8(kShaderPicture);
@@ -474,7 +475,7 @@ uint64_t BvsSkCanvas::EnsureFontSent(SkTypeface* typeface) {
   if (!typeface) return 0;
   uint64_t font_id =
       0xF000000000000000ULL | static_cast<uint64_t>(typeface->uniqueID());
-  if (BvsClient::Get().HasFont(font_id)) {
+  if (client_->HasFont(font_id)) {
     return font_id;
   }
 
@@ -504,7 +505,7 @@ uint64_t BvsSkCanvas::EnsureFontSent(SkTypeface* typeface) {
     }
   }
 
-  BvsClient::Get().SendDefineFont(
+  client_->SendDefineFont(
       font_id, static_cast<uint32_t>(ttc_index),
       std::string_view(family.c_str(), family.size()), axes, data.data(),
       data.size());
@@ -513,7 +514,7 @@ uint64_t BvsSkCanvas::EnsureFontSent(SkTypeface* typeface) {
 
 uint64_t BvsSkCanvas::EnsureImageSent(const SkImage* image) {
   if (!image) return 0;
-  BvsClient& client = BvsClient::Get();
+  BvsClient& client = *client_;
   const uint32_t sk_uid = image->uniqueID();
   if (uint64_t cached = client.LookupImageAlias(sk_uid)) {
     return cached;
