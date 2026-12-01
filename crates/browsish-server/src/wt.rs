@@ -4,7 +4,11 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use bvs_proto::{MSG_AUDIO_CHUNK, MSG_UPDATE_EXTERNAL_TEXTURE};
+use bvs_proto::{
+    MSG_ACCESSIBILITY_TREE, MSG_AUDIO_CHUNK, MSG_CLIPBOARD_COPY, MSG_CURSOR_REGIONS,
+    MSG_DEFINE_IMAGE, MSG_DOWNLOAD_READY, MSG_FILE_CHOOSER_OPENED, MSG_FIND_RESULT, MSG_PAGE_META,
+    MSG_SELECT_POPUP, MSG_TAB_LIST, MSG_UPDATE_EXTERNAL_TEXTURE,
+};
 use tokio::sync::mpsc;
 use wtransport::{Endpoint, Identity, ServerConfig};
 
@@ -140,11 +144,24 @@ async fn handle_wt_incoming(
         }
     });
 
-    // Writer loop: ordered control/vector frames go on `bi_send`; independent media frames
-    // (`UpdateExternalTexture`, `AudioChunk`) go on zero-HoL-blocking `open_uni()` QUIC streams!
+    // Writer loop:
+    // - Ordered vector/resource frames (`Define*`, `SceneFrame`) go on `bi_send`.
+    // - Small UI/control frames (`TabList`, `PageMeta`, `CursorRegions`, etc.) go on a
+    //   dedicated persistent `control_uni` QUIC stream so large images/DLs never HoL-block
+    //   tab switching, new-tab creation, or cursor updates.
+    // - Independent media + large background AXTree frames go on `open_uni()` QUIC streams.
+    let mut control_uni = match conn.open_uni().await {
+        Ok(opening) => opening.await.ok(),
+        Err(_) => None,
+    };
+
     while let Some(frame) = outbound_rx.recv().await {
         let msg_type = frame.get(3).copied().unwrap_or(0);
-        if msg_type == MSG_UPDATE_EXTERNAL_TEXTURE || msg_type == MSG_AUDIO_CHUNK {
+        if msg_type == MSG_UPDATE_EXTERNAL_TEXTURE
+            || msg_type == MSG_AUDIO_CHUNK
+            || msg_type == MSG_DEFINE_IMAGE
+            || msg_type == MSG_ACCESSIBILITY_TREE
+        {
             let conn_c = conn.clone();
             tokio::spawn(async move {
                 if let Ok(opening) = conn_c.open_uni().await
@@ -157,6 +174,22 @@ async fn handle_wt_incoming(
                     }
                 }
             });
+        } else if matches!(
+            msg_type,
+            MSG_TAB_LIST
+                | MSG_PAGE_META
+                | MSG_CURSOR_REGIONS
+                | MSG_CLIPBOARD_COPY
+                | MSG_FIND_RESULT
+                | MSG_SELECT_POPUP
+                | MSG_FILE_CHOOSER_OPENED
+                | MSG_DOWNLOAD_READY
+        ) && let Some(ctrl) = control_uni.as_mut()
+        {
+            let len_hdr = (frame.len() as u32).to_le_bytes();
+            if ctrl.write_all(&len_hdr).await.is_err() || ctrl.write_all(&frame).await.is_err() {
+                control_uni = None;
+            }
         } else {
             let len_hdr = (frame.len() as u32).to_le_bytes();
             if bi_send.write_all(&len_hdr).await.is_err()

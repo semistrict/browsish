@@ -107,6 +107,9 @@ async function boot() {
   const btnFwd = document.getElementById("btn-fwd") as HTMLButtonElement;
   const btnReload = document.getElementById("btn-reload") as HTMLButtonElement;
   const netSelect = document.getElementById("net-select") as HTMLSelectElement;
+  const btnHud = document.getElementById("btn-hud") as HTMLButtonElement;
+  const loadBar = document.getElementById("load-bar") as HTMLElement;
+  const loadBarFill = document.getElementById("load-bar-fill") as HTMLElement;
   const findBar = document.getElementById("find-bar") as HTMLElement;
   const findInput = document.getElementById("find-input") as HTMLInputElement;
   const findCount = document.getElementById("find-count") as HTMLElement;
@@ -149,6 +152,44 @@ async function boot() {
     hud.style.display = "none";
     a11yRoot.style.display = "none";
   }
+
+  const HUD_STORAGE_KEY = "browsish.hud";
+  const hudParam = params.get("hud");
+  let hudVisible = !bareMode;
+  if (!bareMode) {
+    if (hudParam === "0" || hudParam === "false") {
+      hudVisible = false;
+    } else if (hudParam === "1" || hudParam === "true") {
+      hudVisible = true;
+    } else {
+      try {
+        const saved = localStorage.getItem(HUD_STORAGE_KEY);
+        if (saved === "0") hudVisible = false;
+      } catch {
+        // ignore storage restrictions
+      }
+    }
+  }
+  const setHudVisible = (visible: boolean, persist = true) => {
+    hudVisible = !bareMode && visible;
+    hud.classList.toggle("hidden", !hudVisible);
+    btnHud.classList.toggle("active", hudVisible);
+    btnHud.setAttribute("aria-pressed", hudVisible ? "true" : "false");
+    if (persist) {
+      try {
+        localStorage.setItem(HUD_STORAGE_KEY, hudVisible ? "1" : "0");
+      } catch {
+        // ignore storage restrictions
+      }
+    }
+  };
+  setHudVisible(hudVisible, false);
+  btnHud.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    setHudVisible(!hudVisible);
+    canvas.focus();
+  });
 
   for (const p of NET_PROFILES) {
     const opt = document.createElement("option");
@@ -271,6 +312,67 @@ async function boot() {
     }
   };
 
+  let loadBarProgress = 0;
+  let loadBarTickTimer: number | null = null;
+  let loadBarFadeTimer: number | null = null;
+
+  const setLoadingUi = (loading: boolean, resetProgress = false) => {
+    isPageLoading = loading;
+    btnReload.classList.toggle("loading", loading);
+    if (bareMode) return;
+    if (loadBarFadeTimer !== null) {
+      window.clearTimeout(loadBarFadeTimer);
+      loadBarFadeTimer = null;
+    }
+    if (loading) {
+      if (resetProgress || loadBarProgress === 0 || loadBarProgress >= 100) {
+        loadBarProgress = 18;
+        loadBarFill.style.transition = "none";
+        loadBarFill.style.width = "0%";
+        void loadBarFill.offsetWidth;
+        loadBarFill.style.transition = "";
+      }
+      loadBar.classList.add("active");
+      loadBarFill.style.width = `${loadBarProgress}%`;
+      if (loadBarTickTimer === null) {
+        loadBarTickTimer = window.setInterval(() => {
+          if (!isPageLoading) {
+            if (loadBarTickTimer !== null) {
+              window.clearInterval(loadBarTickTimer);
+              loadBarTickTimer = null;
+            }
+            return;
+          }
+          // Asymptotically approach 92% like Chrome/Safari while waiting for loadEventFired
+          loadBarProgress += (92 - loadBarProgress) * 0.14;
+          loadBarFill.style.width = `${loadBarProgress.toFixed(1)}%`;
+        }, 160);
+      }
+    } else {
+      if (loadBarTickTimer !== null) {
+        window.clearInterval(loadBarTickTimer);
+        loadBarTickTimer = null;
+      }
+      if (loadBar.classList.contains("active")) {
+        loadBarProgress = 100;
+        loadBarFill.style.width = "100%";
+        loadBarFadeTimer = window.setTimeout(() => {
+          loadBar.classList.remove("active");
+          loadBarFadeTimer = window.setTimeout(() => {
+            if (!isPageLoading) {
+              loadBarProgress = 0;
+              loadBarFill.style.transition = "none";
+              loadBarFill.style.width = "0%";
+              void loadBarFill.offsetWidth;
+              loadBarFill.style.transition = "";
+            }
+            loadBarFadeTimer = null;
+          }, 240);
+        }, 140);
+      }
+    }
+  };
+
   const onPageMeta = (meta: {
     url: string;
     title: string;
@@ -279,12 +381,13 @@ async function boot() {
     canGoForward: boolean;
     isLoading: boolean;
   }) => {
-    if (currentUrl !== "" && meta.url !== currentUrl && meta.isLoading) {
+    const urlChanged = currentUrl !== "" && meta.url !== currentUrl;
+    if (urlChanged && meta.isLoading) {
       cursorRegions = null;
       lastHitPassThrough = false;
     }
     currentUrl = meta.url;
-    isPageLoading = meta.isLoading;
+    setLoadingUi(meta.isLoading, urlChanged && meta.isLoading);
     if (document.activeElement !== urlInput) {
       urlInput.value = meta.url;
     }
@@ -471,6 +574,7 @@ async function boot() {
     const chosen = currentTabs.find((t) => t.tabId === tabId);
     if (chosen) {
       currentUrl = chosen.url;
+      setLoadingUi(chosen.isLoading, chosen.isLoading);
       if (document.activeElement !== urlInput) {
         urlInput.value = chosen.url;
       }
@@ -907,19 +1011,32 @@ async function boot() {
   ro.observe(wrap);
 
   // Browser chrome controls
-  btnNewTab.addEventListener("click", () => {
+  btnNewTab.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    setLoadingUi(true, true);
     backend.tabCreate("");
     urlInput.focus();
     urlInput.select();
   });
   urlForm.addEventListener("submit", (e) => {
     e.preventDefault();
+    setLoadingUi(true, true);
     backend.navigate(urlInput.value.trim());
     canvas.focus();
   });
-  btnBack.addEventListener("click", () => backend.navAction(0));
-  btnFwd.addEventListener("click", () => backend.navAction(1));
-  btnReload.addEventListener("click", () => backend.navAction(2));
+  btnBack.addEventListener("click", () => {
+    setLoadingUi(true, true);
+    backend.navAction(0);
+  });
+  btnFwd.addEventListener("click", () => {
+    setLoadingUi(true, true);
+    backend.navAction(1);
+  });
+  btnReload.addEventListener("click", () => {
+    setLoadingUi(true, true);
+    backend.navAction(2);
+  });
   netSelect.addEventListener("change", () => {
     backend.setNetProfile(netSelect.value);
     canvas.focus();
@@ -1143,6 +1260,11 @@ async function boot() {
         backend.tabClose(activeTabId);
         return;
       }
+      if (e.code === "KeyH" && !bareMode) {
+        e.preventDefault();
+        setHudVisible(!hudVisible);
+        return;
+      }
       if (e.code.startsWith("Digit")) {
         const idx = Number(e.code.slice(5)) - 1;
         if (idx >= 0 && idx < currentTabs.length) {
@@ -1216,6 +1338,7 @@ async function boot() {
 
   // Perf HUD
   window.setInterval(() => {
+    if (!hudVisible) return;
     const latest = backend.latestStats();
     if (!latest) return;
     const { render: s, net, localScrollY, serverScrollY } = latest;

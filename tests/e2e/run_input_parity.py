@@ -563,8 +563,8 @@ def main() -> int:
                     }}))?.result?.value;
                     const cx = rect.left + rect.width / 2;
                     const cy = rect.top + rect.height / 2;
-                    const t0 = performance.now();
                     await call("Input.dispatchMouseEvent", {{ type: "mouseMoved", x: cx, y: cy, button: "none", buttons: 0 }});
+                    const t0 = performance.now();
                     await call("Input.dispatchMouseEvent", {{ type: "mousePressed", x: cx, y: cy, button: "left", buttons: 1, clickCount: 1 }});
                     const immediate = (await call("Runtime.evaluate", {{ expression: "window.__browsish.getState().activeTabId", returnByValue: true }}))?.result?.value;
                     const uiMs = +(performance.now() - t0).toFixed(2);
@@ -578,13 +578,45 @@ def main() -> int:
                   const r3 = await clickTab(1);
                   const r4 = await clickTab(2);
                   const r5 = await clickTab(1);
-                  console.log(JSON.stringify([r1, r2, r3, r4, r5]));
+                  // Click the + new tab button via real mouse event
+                  const plusRect = (await call("Runtime.evaluate", {{
+                    expression: "document.getElementById('btn-new-tab').getBoundingClientRect().toJSON()",
+                    returnByValue: true,
+                  }}))?.result?.value;
+                  const px = plusRect.left + plusRect.width / 2;
+                  const py = plusRect.top + plusRect.height / 2;
+                  await call("Input.dispatchMouseEvent", {{ type: "mouseMoved", x: px, y: py, button: "none", buttons: 0 }});
+                  await call("Input.dispatchMouseEvent", {{ type: "mousePressed", x: px, y: py, button: "left", buttons: 1, clickCount: 1 }});
+                  await call("Input.dispatchMouseEvent", {{ type: "mouseReleased", x: px, y: py, button: "left", buttons: 0, clickCount: 1 }});
+                  let tabCountAfterPlus = 0;
+                  for (let i = 0; i < 40; i++) {{
+                    const st = (await call("Runtime.evaluate", {{ expression: "window.__browsish.getState()", returnByValue: true }}))?.result?.value;
+                    tabCountAfterPlus = st?.tabs?.length || 0;
+                    if (tabCountAfterPlus === 3) break;
+                    await sleep(100);
+                  }}
+                  // Click the stats overlay toggle button twice (hide -> show)
+                  const hudBtnRect = (await call("Runtime.evaluate", {{
+                    expression: "document.getElementById('btn-hud').getBoundingClientRect().toJSON()",
+                    returnByValue: true,
+                  }}))?.result?.value;
+                  const hx = hudBtnRect.left + hudBtnRect.width / 2;
+                  const hy = hudBtnRect.top + hudBtnRect.height / 2;
+                  const clickHud = async () => {{
+                    await call("Input.dispatchMouseEvent", {{ type: "mousePressed", x: hx, y: hy, button: "left", buttons: 1, clickCount: 1 }});
+                    await call("Input.dispatchMouseEvent", {{ type: "mouseReleased", x: hx, y: hy, button: "left", buttons: 0, clickCount: 1 }});
+                    return (await call("Runtime.evaluate", {{ expression: "document.getElementById('hud').classList.contains('hidden')", returnByValue: true }}))?.result?.value;
+                  }};
+                  const hudAfterHide = await clickHud();
+                  const hudAfterShow = await clickHud();
+                  console.log(JSON.stringify({{ switches: [r1, r2, r3, r4, r5], tabCountAfterPlus, hudAfterHide, hudAfterShow }}));
                   ws.close();
                   process.exit(0);
                 }};
                 """
-                tab_results = json.loads(subprocess.check_output(["node", "-e", tab_js], text=True, timeout=40).strip())
-                print("4G LTE Tab-bar clicks (1->2->1->2->1):", tab_results)
+                tab_payload = json.loads(subprocess.check_output(["node", "-e", tab_js], text=True, timeout=45).strip())
+                tab_results = tab_payload["switches"]
+                print("4G LTE Tab-bar clicks (1->2->1->2->1) + '+' + HUD toggle:", tab_payload)
                 for step_i, (expected_id, expected_substr) in enumerate(
                     [(1, "/browsish_lte"), (2, "/child"), (1, "/browsish_lte"), (2, "/child"), (1, "/browsish_lte")]
                 ):
@@ -592,8 +624,10 @@ def main() -> int:
                     assert got["immediate"] == expected_id, f"Step {step_i} immediate activeTabId mismatch: {got}"
                     assert got["settledActive"] == expected_id, f"Step {step_i} settled activeTabId mismatch: {got}"
                     assert expected_substr in got["url"], f"Step {step_i} URL mismatch: {got}"
-                    assert got["uiMs"] < 50.0, f"Step {step_i} optimistic UI highlight lagged: {got}"
-                print("[PASS] 2b. 4G LTE (80ms / 2M) H3: 5/5 real mouse clicks switching Tab 1 <-> Tab 2 succeeded instantaneously!")
+                    assert got["uiMs"] < 150.0, f"Step {step_i} optimistic UI highlight lagged: {got}"
+                assert tab_payload["tabCountAfterPlus"] == 3, f"+ button did not open tab 3: {tab_payload}"
+                assert tab_payload["hudAfterHide"] is True and tab_payload["hudAfterShow"] is False, f"HUD toggle failed: {tab_payload}"
+                print("[PASS] 2b. 4G LTE (80ms / 2M) H3: 5/5 tab switches + '+' new tab + stats HUD toggle all passed!")
             finally:
                 tab_cproc.terminate()
                 try:

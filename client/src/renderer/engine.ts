@@ -277,8 +277,6 @@ export class BrowsishRenderer {
         this.evictedImages.delete(msg.imageId);
         if (msg.encoding === 4) {
           const t0 = performance.now();
-          const prev = this.images.get(msg.imageId);
-          if (prev) prev.delete();
           const img = this.ck.MakeImage(
             {
               width: msg.width,
@@ -290,7 +288,7 @@ export class BrowsishRenderer {
             msg.data,
             msg.width * 4,
           );
-          if (img) this.images.set(msg.imageId, img);
+          if (img) this.commitDecodedImage(msg.imageId, img);
           this.recordImageDecodeMs(performance.now() - t0);
         } else if (this.useNativeImageDecode && typeof createImageBitmap === "function") {
           // Off-thread native C++ PNG/JPEG/WebP/AVIF decode + zero-readback GPU texture upload
@@ -307,8 +305,6 @@ export class BrowsishRenderer {
                 return;
               }
               const tUpload = performance.now();
-              const prev = this.images.get(imageId);
-              if (prev) prev.delete();
               const img =
                 this.backend === "WebGL2"
                   ? this.ck.MakeLazyImageFromTextureSource(bitmap)
@@ -317,20 +313,7 @@ export class BrowsishRenderer {
                 bitmap.close();
               }
               if (img) {
-                this.images.set(imageId, img);
-                const deps = this.pendingImageDependents.get(imageId);
-                if (deps) {
-                  this.pendingImageDependents.delete(imageId);
-                  for (const dep of deps) {
-                    if (this.pictures.has(dep.id)) {
-                      const oldPic = this.pictures.get(dep.id);
-                      oldPic?.delete();
-                      const nextPic = this.compileDisplayList(dep.id, dep.bounds, dep.ops);
-                      if (nextPic) this.pictures.set(dep.id, nextPic);
-                    }
-                  }
-                }
-                this.dirty = true;
+                this.commitDecodedImage(imageId, img);
               }
               // Report only the synchronous JS/GPU-upload cost (decode ran off-thread!)
               void t0;
@@ -342,10 +325,8 @@ export class BrowsishRenderer {
             });
         } else {
           const t0 = performance.now();
-          const prev = this.images.get(msg.imageId);
-          if (prev) prev.delete();
           const img = this.ck.MakeImageFromEncoded(msg.data);
-          if (img) this.images.set(msg.imageId, img);
+          if (img) this.commitDecodedImage(msg.imageId, img);
           this.recordImageDecodeMs(performance.now() - t0);
         }
         break;
@@ -756,18 +737,39 @@ export class BrowsishRenderer {
     this.lastCompositeMs = performance.now() - t0;
   }
 
+  private commitDecodedImage(imageId: bigint, img: SkImage): void {
+    const prev = this.images.get(imageId);
+    if (prev) prev.delete();
+    this.images.set(imageId, img);
+    const deps = this.pendingImageDependents.get(imageId);
+    if (deps) {
+      this.pendingImageDependents.delete(imageId);
+      for (const dep of deps) {
+        if (this.pictures.has(dep.id)) {
+          const oldPic = this.pictures.get(dep.id);
+          oldPic?.delete();
+          const nextPic = this.compileDisplayList(dep.id, dep.bounds, dep.ops);
+          if (nextPic) this.pictures.set(dep.id, nextPic);
+        }
+      }
+    }
+    this.dirty = true;
+  }
+
   private compileDisplayList(id: bigint, bounds: Rect, ops: PaintOp[]): SkPicture | null {
     const ck = this.ck;
     const recorder = new ck.PictureRecorder();
     const canvas = recorder.beginRecording(bounds);
     const registerPendingImg = (imageId: bigint) => {
-      if (!this.pendingImageDecodes.has(imageId)) return;
+      if (this.images.has(imageId)) return;
       let list = this.pendingImageDependents.get(imageId);
       if (!list) {
         list = [];
         this.pendingImageDependents.set(imageId, list);
       }
-      list.push({ id, bounds, ops });
+      if (!list.some((d) => d.id === id)) {
+        list.push({ id, bounds, ops });
+      }
     };
     for (const op of ops) {
       if (op.kind === "DrawImageRect") {
