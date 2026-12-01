@@ -379,11 +379,12 @@ export class BrowsishRenderer {
     const t0 = performance.now();
     const ck = this.ck;
     const canvas = this.surface.getCanvas();
-    const dpr = this.dpr || scene.dpr || 1;
+    const scaleX = scene.viewportW > 0 ? this.canvasEl.width / scene.viewportW : this.dpr;
+    const scaleY = scene.viewportH > 0 ? this.canvasEl.height / scene.viewportH : this.dpr;
 
     canvas.save();
     canvas.clear(argbToColor4f(ck, scene.clearColor));
-    canvas.scale(dpr, dpr);
+    canvas.scale(scaleX, scaleY);
 
     for (const layer of scene.layers) {
       canvas.save();

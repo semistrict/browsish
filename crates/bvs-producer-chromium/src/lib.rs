@@ -77,6 +77,7 @@ impl ChromiumSession {
         let child = Command::new(chromium_bin)
             .env("BROWSISH_SOCKET", &socket_path)
             .arg("--no-sandbox")
+            .arg("--disable-gpu")
             .arg("--disable-gpu-sandbox")
             .arg("--disable-dev-shm-usage")
             .arg(format!("--remote-debugging-port={cdp_port}"))
@@ -84,7 +85,7 @@ impl ChromiumSession {
             .arg(format!("--force-device-scale-factor={dpr}"))
             .arg(initial_url)
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
 
@@ -401,6 +402,33 @@ pub async fn pump_bvs_unix_stream(
 
         let mut payload = vec![0u8; payload_len];
         stream.read_exact(&mut payload).await?;
+        if msg_type == 0x06 {
+            // Inspect SceneFrame: skip empty frames from the browser UI compositor (0 PictureLayerImpls).
+            let mut tmp = Vec::with_capacity(10 + payload.len());
+            tmp.extend_from_slice(&hdr);
+            tmp.extend_from_slice(&payload);
+            if let Ok(ServerMessage::SceneFrame { layers, viewport_w, viewport_h, dpr, .. }) =
+                bvs_proto::decode_server_message(&tmp)
+            {
+                tracing::info!(
+                    layers = layers.len(),
+                    viewport_w,
+                    viewport_h,
+                    dpr,
+                    first_layer = ?layers.first(),
+                    "SceneFrame from Chromium"
+                );
+                if layers.is_empty() {
+                    continue;
+                }
+            }
+        } else {
+            tracing::info!(
+                msg_type = format!("0x{msg_type:02x}"),
+                raw_bytes = payload.len(),
+                "BVS frame from Chromium"
+            );
+        }
 
         let frame = if (flags & FLAG_ZSTD) == 0 && payload.len() >= ZSTD_THRESHOLD {
             match zstd::bulk::compress(&payload, 3) {
@@ -439,13 +467,41 @@ async fn wait_for_cdp_page_ws(port: u16) -> Result<String, ChromiumError> {
     for _ in 0..100 {
         if let Ok(mut tcp) = TcpStream::connect(("127.0.0.1", port)).await {
             let req = format!(
-                "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
             );
             if tcp.write_all(req.as_bytes()).await.is_ok() {
                 let mut raw = Vec::new();
-                if tcp.read_to_end(&mut raw).await.is_ok()
-                    && let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-                {
+                let mut chunk = [0u8; 4096];
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < deadline {
+                    match tokio::time::timeout(Duration::from_millis(200), tcp.read(&mut chunk))
+                        .await
+                    {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
+                            raw.extend_from_slice(&chunk[..n]);
+                            if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr_str = String::from_utf8_lossy(&raw[..idx]);
+                                let body_len = raw.len() - (idx + 4);
+                                let expected = hdr_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                if expected.is_some_and(|exp| body_len >= exp) {
+                                    break;
+                                }
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                     let body = &raw[idx + 4..];
                     if let Ok(list) = serde_json::from_slice::<Vec<Value>>(body)
                         && let Some(ws) = list.iter().find_map(|item| {

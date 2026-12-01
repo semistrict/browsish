@@ -137,6 +137,8 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree) {
     }
   }
 
+  if (quads.empty()) return;
+
   const uint64_t seq = g_frame_seq.fetch_add(1, std::memory_order_relaxed) + 1;
   client.SendSceneFrame(seq, 0, vp_w, vp_h, dpr, clear_color, scroll_nodes,
                         quads);
