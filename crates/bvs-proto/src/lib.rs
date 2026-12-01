@@ -3,8 +3,8 @@ pub mod types;
 
 pub use codec::{
     DecodeError, MSG_CLIPBOARD_COPY, MSG_DEFINE_DISPLAY_LIST, MSG_DEFINE_FONT, MSG_DEFINE_IMAGE,
-    MSG_EVICT_RESOURCES, MSG_HELLO_ACK, MSG_PAGE_META, MSG_SCENE_FRAME, decode_client_message,
-    decode_server_message, encode_client_message, encode_server_message,
+    MSG_EVICT_RESOURCES, MSG_HELLO_ACK, MSG_PAGE_META, MSG_SCENE_FRAME, MSG_TAB_LIST,
+    decode_client_message, decode_server_message, encode_client_message, encode_server_message,
 };
 pub use types::*;
 

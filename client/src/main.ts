@@ -6,9 +6,12 @@ import {
   encodeNavigate,
   encodePointerEvent,
   encodeScrollEvent,
+  encodeTabClose,
+  encodeTabCreate,
+  encodeTabSelect,
   encodeViewportResize,
 } from "./bvs/codec";
-import { CURSOR_CSS } from "./bvs/types";
+import { CURSOR_CSS, type TabInfo } from "./bvs/types";
 import { BrowsishRenderer, type RenderStats } from "./renderer/engine";
 import type { MainToWorkerMsg, WorkerToMainMsg } from "./renderer/worker-protocol";
 import { NET_PROFILES, type NetSimStats } from "./transport/netsim";
@@ -58,6 +61,9 @@ interface ClientBackend {
   wheel(x: number, y: number, deltaX: number, deltaY: number): void;
   key(kind: 0 | 1, modifiers: number, code: string, key: string, text: string): void;
   clipboardPaste(text: string): void;
+  tabCreate(url?: string): void;
+  tabSelect(tabId: number): void;
+  tabClose(tabId: number): void;
   resetBench(): void;
   capturePng(): Promise<Uint8Array | null>;
   latestStats(): {
@@ -71,6 +77,9 @@ interface ClientBackend {
 async function boot() {
   const canvas = document.getElementById("surface") as HTMLCanvasElement;
   const wrap = document.getElementById("viewport-wrap") as HTMLElement;
+  const tabBar = document.getElementById("tab-bar") as HTMLElement;
+  const tabListEl = document.getElementById("tab-list") as HTMLElement;
+  const btnNewTab = document.getElementById("btn-new-tab") as HTMLButtonElement;
   const chrome = document.getElementById("chrome") as HTMLElement;
   const hud = document.getElementById("hud") as HTMLElement;
   const statusPill = document.getElementById("status-pill") as HTMLElement;
@@ -91,6 +100,7 @@ async function boot() {
     !forceMainThread && typeof canvas.transferControlToOffscreen === "function";
 
   if (bareMode) {
+    tabBar.style.display = "none";
     chrome.style.display = "none";
     hud.style.display = "none";
   }
@@ -137,6 +147,8 @@ async function boot() {
   let isConnected = false;
   let currentUrl = "";
   let isPageLoading = true;
+  let currentTabs: TabInfo[] = [];
+  let activeTabId = 0;
 
   const onStatus = (connected: boolean) => {
     isConnected = connected;
@@ -173,8 +185,50 @@ async function boot() {
     navigator.clipboard?.writeText(text).catch(() => {});
   };
 
-  const initialVp = currentViewport();
   let backend: ClientBackend;
+
+  const renderTabBar = (nextActiveId: number, tabs: TabInfo[]) => {
+    activeTabId = nextActiveId;
+    currentTabs = tabs;
+    tabListEl.innerHTML = "";
+    for (const tab of tabs) {
+      const item = document.createElement("div");
+      item.className = "tab-item";
+      item.dataset.tabId = String(tab.tabId);
+      if (tab.tabId === nextActiveId) item.classList.add("active");
+      if (tab.isLoading) item.classList.add("loading");
+      item.title = tab.url || tab.title;
+
+      const dot = document.createElement("span");
+      dot.className = "tab-dot";
+
+      const titleEl = document.createElement("span");
+      titleEl.className = "tab-title";
+      titleEl.textContent = tab.title || tab.url || "New Tab";
+
+      const closeBtn = document.createElement("button");
+      closeBtn.className = "tab-close";
+      closeBtn.type = "button";
+      closeBtn.title = "Close tab";
+      closeBtn.textContent = "×";
+      closeBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        backend.tabClose(tab.tabId);
+      });
+
+      item.addEventListener("click", () => {
+        if (tab.tabId !== activeTabId) {
+          backend.tabSelect(tab.tabId);
+          canvas.focus();
+        }
+      });
+
+      item.append(dot, titleEl, closeBtn);
+      tabListEl.appendChild(item);
+    }
+  };
+
+  const initialVp = currentViewport();
 
   if (useWorker) {
     const offscreen = canvas.transferControlToOffscreen();
@@ -208,6 +262,8 @@ async function boot() {
         }
       } else if (msg.type === "clipboardCopy") {
         onClipboardCopy(msg.text);
+      } else if (msg.type === "tabList") {
+        renderTabBar(msg.activeTabId, msg.tabs);
       } else if (msg.type === "error") {
         hud.textContent = `Worker error: ${msg.message}`;
       }
@@ -239,6 +295,9 @@ async function boot() {
       key: (kind, modifiers, code, key, text) =>
         sendToWorker({ type: "key", kind, modifiers, code, key, text }),
       clipboardPaste: (text) => sendToWorker({ type: "clipboardPaste", text }),
+      tabCreate: (url = "") => sendToWorker({ type: "tabCreate", url }),
+      tabSelect: (tabId) => sendToWorker({ type: "tabSelect", tabId }),
+      tabClose: (tabId) => sendToWorker({ type: "tabClose", tabId }),
       resetBench: () => sendToWorker({ type: "resetBench" }),
       capturePng: () =>
         new Promise((resolve) => {
@@ -266,6 +325,7 @@ async function boot() {
         renderer.handleMessage(msg);
         if (msg.kind === "PageMeta") onPageMeta(msg);
         else if (msg.kind === "ClipboardCopy") onClipboardCopy(msg.text);
+        else if (msg.kind === "TabList") renderTabBar(msg.activeTabId, msg.tabs);
       },
     });
 
@@ -296,6 +356,9 @@ async function boot() {
         ws.send(encodeKeyEvent(inputSeq, kind, modifiers, code, key, text));
       },
       clipboardPaste: (text) => ws.send(encodeClipboardPaste(text)),
+      tabCreate: (url = "") => ws.send(encodeTabCreate(url)),
+      tabSelect: (tabId) => ws.send(encodeTabSelect(tabId)),
+      tabClose: (tabId) => ws.send(encodeTabClose(tabId)),
       resetBench: () => renderer.resetPeaks(),
       capturePng: async () => renderer.capturePng(),
       latestStats: () => {
@@ -315,6 +378,9 @@ async function boot() {
       isPageLoading = true;
       backend.navigate(url);
     },
+    tabCreate: (url = "") => backend.tabCreate(url),
+    tabSelect: (tabId: number) => backend.tabSelect(tabId),
+    tabClose: (tabId: number) => backend.tabClose(tabId),
     capturePngBase64: async () => {
       const png = await backend.capturePng();
       return png ? uint8ToBase64(png) : "";
@@ -326,6 +392,8 @@ async function boot() {
         connected: isConnected,
         url: currentUrl,
         isLoading: isPageLoading,
+        activeTabId,
+        tabs: currentTabs,
         frameSeq: Number(s?.frameSeq ?? 0n),
         wireBytesTotal: s?.wireBytesTotal ?? 0,
         fontsCached: s?.fontsCached ?? 0,
@@ -373,6 +441,11 @@ async function boot() {
   ro.observe(wrap);
 
   // Browser chrome controls
+  btnNewTab.addEventListener("click", () => {
+    backend.tabCreate("");
+    urlInput.focus();
+    urlInput.select();
+  });
   urlForm.addEventListener("submit", (e) => {
     e.preventDefault();
     backend.navigate(urlInput.value.trim());
@@ -440,13 +513,36 @@ async function boot() {
     }
   });
 
-  // Global browser-chrome shortcuts (Cmd+L focuses URL bar even if focus is elsewhere)
+  // Global browser-chrome shortcuts (Cmd+L, Alt+T new tab, Alt+W close tab, Alt+1..9 switch tab)
   window.addEventListener("keydown", (e) => {
     const accel = e.metaKey || e.ctrlKey;
     if (accel && e.code === "KeyL") {
       e.preventDefault();
       urlInput.focus();
       urlInput.select();
+      return;
+    }
+    if (e.altKey && !accel && !e.shiftKey) {
+      if (e.code === "KeyT") {
+        e.preventDefault();
+        backend.tabCreate("");
+        urlInput.focus();
+        urlInput.select();
+        return;
+      }
+      if (e.code === "KeyW" && activeTabId !== 0) {
+        e.preventDefault();
+        backend.tabClose(activeTabId);
+        return;
+      }
+      if (e.code.startsWith("Digit")) {
+        const idx = Number(e.code.slice(5)) - 1;
+        if (idx >= 0 && idx < currentTabs.length) {
+          e.preventDefault();
+          backend.tabSelect(currentTabs[idx].tabId);
+          canvas.focus();
+        }
+      }
     }
   });
 

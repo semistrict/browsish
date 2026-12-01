@@ -1,3 +1,4 @@
+import type { TabInfo } from "../bvs/types";
 import type { NetSimStats } from "../transport/netsim";
 import type { RenderStats } from "./engine";
 
@@ -20,6 +21,9 @@ export type MainToWorkerMsg =
   | { type: "wheel"; x: number; y: number; deltaX: number; deltaY: number }
   | { type: "key"; kind: 0 | 1; modifiers: number; code: string; key: string; text: string }
   | { type: "clipboardPaste"; text: string }
+  | { type: "tabCreate"; url: string }
+  | { type: "tabSelect"; tabId: number }
+  | { type: "tabClose"; tabId: number }
   | { type: "resetBench" }
   | { type: "capturePng"; reqId: number };
 
@@ -43,4 +47,5 @@ export type WorkerToMainMsg =
     }
   | { type: "pngCaptured"; reqId: number; png: Uint8Array | null }
   | { type: "clipboardCopy"; text: string }
+  | { type: "tabList"; activeTabId: number; tabs: TabInfo[] }
   | { type: "error"; message: string };

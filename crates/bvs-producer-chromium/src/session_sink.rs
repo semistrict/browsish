@@ -1,0 +1,238 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bvs_proto::content_id;
+use tokio::sync::mpsc;
+
+static NEXT_SUBSCRIBER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Tracks which content-addressed resources a connected WebSocket client already holds
+/// across tab switches so switching tabs or re-attaching only sends the delta.
+#[derive(Default)]
+pub struct ClientKnownResources {
+    pub fonts: HashMap<u64, u64>,
+    pub images: HashSet<u64>,
+    pub display_lists: HashMap<u64, u64>,
+}
+
+struct ActiveSubscriber {
+    id: u64,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    known: Arc<Mutex<ClientKnownResources>>,
+}
+
+#[derive(Default)]
+struct SessionSnapshot {
+    fonts: HashMap<u64, (u64, Vec<u8>)>,
+    images: HashMap<u64, Vec<u8>>,
+    display_lists: HashMap<u64, (u64, Vec<u8>)>,
+    latest_scene: Option<Vec<u8>>,
+    latest_meta: Option<Vec<u8>>,
+}
+
+/// Retains the latest resource snapshot of a live Chromium tab and forwards
+/// live + delta-resynced BVS frames to whichever WebSocket client is currently attached.
+pub struct SessionSink {
+    state: Mutex<(SessionSnapshot, Option<ActiveSubscriber>)>,
+    on_meta_change: Option<mpsc::UnboundedSender<()>>,
+}
+
+impl SessionSink {
+    pub fn new(on_meta_change: Option<mpsc::UnboundedSender<()>>) -> Self {
+        Self {
+            state: Mutex::new((SessionSnapshot::default(), None)),
+            on_meta_change,
+        }
+    }
+
+    /// Attaches a WebSocket client to this session and enqueues only the resources
+    /// not already present in `known`, followed by the latest `SceneFrame` and `PageMeta`.
+    /// Enqueuing under the lock guarantees strict FIFO ordering so live frames cannot
+    /// overtake snapshot resource definitions.
+    pub fn attach(
+        &self,
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        known: Arc<Mutex<ClientKnownResources>>,
+    ) -> u64 {
+        let sub_id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.state.lock().unwrap();
+        let (snap, sub) = &mut *guard;
+        let mut k = known.lock().unwrap();
+
+        for (&font_id, (hash, frame)) in &snap.fonts {
+            if k.fonts.get(&font_id) != Some(hash) {
+                k.fonts.insert(font_id, *hash);
+                let _ = tx.send(frame.clone());
+            }
+        }
+        for (&image_id, frame) in &snap.images {
+            if k.images.insert(image_id) {
+                let _ = tx.send(frame.clone());
+            }
+        }
+        // Send PictureShader child display lists (>= 0x5000...) before outer layer DLs (0x4000...).
+        let mut dls: Vec<(u64, u64, &Vec<u8>)> = snap
+            .display_lists
+            .iter()
+            .map(|(&id, (h, f))| (id, *h, f))
+            .collect();
+        dls.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (dl_id, hash, frame) in dls {
+            if k.display_lists.get(&dl_id) != Some(&hash) {
+                k.display_lists.insert(dl_id, hash);
+                let _ = tx.send(frame.clone());
+            }
+        }
+        if let Some(scene) = &snap.latest_scene {
+            let _ = tx.send(scene.clone());
+        }
+        if let Some(meta) = &snap.latest_meta {
+            let _ = tx.send(meta.clone());
+        }
+
+        *sub = Some(ActiveSubscriber {
+            id: sub_id,
+            tx,
+            known: Arc::clone(&known),
+        });
+        sub_id
+    }
+
+    pub fn detach(&self) {
+        self.state.lock().unwrap().1 = None;
+    }
+
+    pub fn detach_if(&self, sub_id: u64) {
+        let mut guard = self.state.lock().unwrap();
+        if guard.1.as_ref().is_some_and(|s| s.id == sub_id) {
+            guard.1 = None;
+        }
+    }
+
+    pub fn emit_font(&self, font_id: u64, frame: Vec<u8>) {
+        let hash = content_id(&frame);
+        let mut guard = self.state.lock().unwrap();
+        let (snap, sub) = &mut *guard;
+        snap.fonts.insert(font_id, (hash, frame.clone()));
+        if let Some(s) = sub {
+            let mut k = s.known.lock().unwrap();
+            if k.fonts.get(&font_id) != Some(&hash) {
+                k.fonts.insert(font_id, hash);
+                let _ = s.tx.send(frame);
+            }
+        }
+    }
+
+    pub fn emit_image(&self, image_id: u64, frame: Vec<u8>) {
+        let mut guard = self.state.lock().unwrap();
+        let (snap, sub) = &mut *guard;
+        snap.images.insert(image_id, frame.clone());
+        if let Some(s) = sub {
+            let mut k = s.known.lock().unwrap();
+            if k.images.insert(image_id) {
+                let _ = s.tx.send(frame);
+            }
+        }
+    }
+
+    pub fn emit_display_list(&self, dl_id: u64, frame: Vec<u8>) {
+        let hash = content_id(&frame);
+        let mut guard = self.state.lock().unwrap();
+        let (snap, sub) = &mut *guard;
+        snap.display_lists.insert(dl_id, (hash, frame.clone()));
+        if let Some(s) = sub {
+            let mut k = s.known.lock().unwrap();
+            if k.display_lists.get(&dl_id) != Some(&hash) {
+                k.display_lists.insert(dl_id, hash);
+                let _ = s.tx.send(frame);
+            }
+        }
+    }
+
+    pub fn emit_scene(&self, frame: Vec<u8>) {
+        let mut guard = self.state.lock().unwrap();
+        let (snap, sub) = &mut *guard;
+        snap.latest_scene = Some(frame.clone());
+        if let Some(s) = sub {
+            let _ = s.tx.send(frame);
+        }
+    }
+
+    pub fn emit_meta(&self, frame: Vec<u8>) {
+        {
+            let mut guard = self.state.lock().unwrap();
+            let (snap, sub) = &mut *guard;
+            snap.latest_meta = Some(frame.clone());
+            if let Some(s) = sub {
+                let _ = s.tx.send(frame);
+            }
+        }
+        if let Some(notify) = &self.on_meta_change {
+            let _ = notify.send(());
+        }
+    }
+
+    pub fn emit_transient(&self, frame: Vec<u8>) {
+        let guard = self.state.lock().unwrap();
+        if let Some(s) = &guard.1 {
+            let _ = s.tx.send(frame);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_skips_known_resources_and_orders_picture_shaders_first() {
+        let sink = SessionSink::new(None);
+        sink.emit_font(1, b"font-1".to_vec());
+        sink.emit_image(2, b"img-2".to_vec());
+        sink.emit_display_list(0x4000_0000_0000_0001, b"layer-dl".to_vec());
+        sink.emit_display_list(0x5000_0000_0000_0001, b"shader-dl".to_vec());
+        sink.emit_scene(b"scene-1".to_vec());
+        sink.emit_meta(b"meta-1".to_vec());
+
+        let known = Arc::new(Mutex::new(ClientKnownResources::default()));
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        sink.attach(tx1, Arc::clone(&known));
+
+        let mut first_batch = Vec::new();
+        while let Ok(f) = rx1.try_recv() {
+            first_batch.push(f);
+        }
+        assert_eq!(first_batch.len(), 6);
+        let shader_pos = first_batch
+            .iter()
+            .position(|b| b == b"shader-dl")
+            .unwrap();
+        let layer_pos = first_batch
+            .iter()
+            .position(|b| b == b"layer-dl")
+            .unwrap();
+        assert!(shader_pos < layer_pos);
+
+        // Detach and reattach with the same ClientKnownResources (tab switch back):
+        // should send ZERO fonts/images/DLs — only SceneFrame + PageMeta!
+        sink.detach();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        sink.attach(tx2, Arc::clone(&known));
+        let mut delta_batch = Vec::new();
+        while let Ok(f) = rx2.try_recv() {
+            delta_batch.push(f);
+        }
+        assert_eq!(delta_batch, vec![b"scene-1".to_vec(), b"meta-1".to_vec()]);
+
+        // Reconnect with a fresh client (empty ClientKnownResources) gets full snapshot!
+        let fresh = Arc::new(Mutex::new(ClientKnownResources::default()));
+        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        sink.attach(tx3, fresh);
+        let mut reconnect_batch = Vec::new();
+        while let Ok(f) = rx3.try_recv() {
+            reconnect_batch.push(f);
+        }
+        assert_eq!(reconnect_batch.len(), 6);
+    }
+}

@@ -1,4 +1,5 @@
 mod font_subsetter;
+mod session_sink;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10,12 +11,13 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use bvs_proto::{
     BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, KeyKind, MSG_DEFINE_DISPLAY_LIST,
-    MSG_DEFINE_FONT, MSG_EVICT_RESOURCES, MSG_SCENE_FRAME, NavActionKind, PointerKind,
-    ServerMessage, encode_server_message,
+    MSG_DEFINE_FONT, MSG_DEFINE_IMAGE, MSG_EVICT_RESOURCES, MSG_SCENE_FRAME, NavActionKind,
+    PointerKind, ServerMessage, encode_server_message,
 };
 use font_subsetter::FontSubsetter;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+pub use session_sink::{ClientKnownResources, SessionSink};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -102,7 +104,7 @@ impl Default for PointerState {
 pub struct ChromiumSession {
     child: Child,
     socket_path: PathBuf,
-    out_tx: mpsc::Sender<Vec<u8>>,
+    sink: Arc<SessionSink>,
     cdp_tx: mpsc::UnboundedSender<Value>,
     next_cdp_id: Arc<AtomicU64>,
     pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>>,
@@ -121,7 +123,7 @@ impl ChromiumSession {
         viewport_w: f32,
         viewport_h: f32,
         dpr: f32,
-        out_tx: mpsc::Sender<Vec<u8>>,
+        on_meta_change: Option<mpsc::UnboundedSender<()>>,
     ) -> Result<Self, ChromiumError> {
         let socket_path = std::env::temp_dir().join(format!("browsish-{session_id}.sock"));
         let _ = std::fs::remove_file(&socket_path);
@@ -170,20 +172,23 @@ impl ChromiumSession {
         let pending_cdp_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let font_subsetter = Arc::new(Mutex::new(FontSubsetter::new()));
+        let sink = Arc::new(SessionSink::new(on_meta_change));
 
         // Spawn Unix socket BVS frame reader (accepts connections from renderer processes)
-        let bvs_tx = out_tx.clone();
+        let bvs_sink = Arc::clone(&sink);
         let bvs_ack = Arc::clone(&acked_input_seq);
         let bvs_fonts = Arc::clone(&font_subsetter);
         let unix_task = tokio::spawn(async move {
             loop {
                 match unix_listener.accept().await {
                     Ok((stream, _)) => {
-                        let tx = bvs_tx.clone();
+                        let sink_c = Arc::clone(&bvs_sink);
                         let ack = Arc::clone(&bvs_ack);
                         let fonts = Arc::clone(&bvs_fonts);
                         tokio::spawn(async move {
-                            if let Err(err) = pump_bvs_unix_stream(stream, tx, ack, fonts).await {
+                            if let Err(err) =
+                                pump_bvs_unix_stream(stream, sink_c, ack, fonts).await
+                            {
                                 tracing::debug!(%err, "browsish unix renderer stream closed");
                             }
                         });
@@ -216,10 +221,13 @@ impl ChromiumSession {
             }
         });
 
-        let meta_state = Arc::new(Mutex::new(PageMetaState::default()));
+        let meta_state = Arc::new(Mutex::new(PageMetaState {
+            url: initial_url.to_owned(),
+            ..PageMetaState::default()
+        }));
         let cursor_probe_in_flight = Arc::new(AtomicBool::new(false));
 
-        let meta_tx = out_tx.clone();
+        let meta_sink = Arc::clone(&sink);
         let reader_ack = Arc::clone(&acked_input_seq);
         let reader_pending = Arc::clone(&pending_scroll_acks);
         let reader_cdp_calls = Arc::clone(&pending_cdp_calls);
@@ -256,13 +264,13 @@ impl ChromiumSession {
                                     st.is_loading = true;
                                     st.to_message()
                                 };
-                                let _ = meta_tx.send(encode_server_message(&meta)).await;
+                                meta_sink.emit_meta(encode_server_message(&meta));
                                 spawn_refresh_nav_meta(
                                     reader_cdp_tx.clone(),
                                     Arc::clone(&reader_next_id),
                                     Arc::clone(&reader_cdp_calls),
                                     Arc::clone(&reader_meta_state),
-                                    meta_tx.clone(),
+                                    Arc::clone(&meta_sink),
                                 );
                             }
                         }
@@ -273,13 +281,13 @@ impl ChromiumSession {
                                     st.url = u.to_owned();
                                     st.to_message()
                                 };
-                                let _ = meta_tx.send(encode_server_message(&meta)).await;
+                                meta_sink.emit_meta(encode_server_message(&meta));
                                 spawn_refresh_nav_meta(
                                     reader_cdp_tx.clone(),
                                     Arc::clone(&reader_next_id),
                                     Arc::clone(&reader_cdp_calls),
                                     Arc::clone(&reader_meta_state),
-                                    meta_tx.clone(),
+                                    Arc::clone(&meta_sink),
                                 );
                             }
                         }
@@ -289,7 +297,7 @@ impl ChromiumSession {
                                 Arc::clone(&reader_next_id),
                                 Arc::clone(&reader_cdp_calls),
                                 Arc::clone(&reader_meta_state),
-                                meta_tx.clone(),
+                                Arc::clone(&meta_sink),
                             );
                         }
                         "Page.loadEventFired" => {
@@ -298,13 +306,13 @@ impl ChromiumSession {
                                 st.is_loading = false;
                                 st.to_message()
                             };
-                            let _ = meta_tx.send(encode_server_message(&meta)).await;
+                            meta_sink.emit_meta(encode_server_message(&meta));
                             spawn_refresh_nav_meta(
                                 reader_cdp_tx.clone(),
                                 Arc::clone(&reader_next_id),
                                 Arc::clone(&reader_cdp_calls),
                                 Arc::clone(&reader_meta_state),
-                                meta_tx.clone(),
+                                Arc::clone(&meta_sink),
                             );
                         }
                         "Target.targetInfoChanged" => {
@@ -317,7 +325,7 @@ impl ChromiumSession {
                                     st.title = t.to_owned();
                                     st.to_message()
                                 };
-                                let _ = meta_tx.send(encode_server_message(&meta)).await;
+                                meta_sink.emit_meta(encode_server_message(&meta));
                             }
                         }
                         _ => {}
@@ -329,7 +337,7 @@ impl ChromiumSession {
         let session = Self {
             child,
             socket_path,
-            out_tx,
+            sink,
             cdp_tx,
             next_cdp_id,
             pending_scroll_acks,
@@ -357,10 +365,27 @@ impl ChromiumSession {
             Arc::clone(&session.next_cdp_id),
             Arc::clone(&session.pending_cdp_calls),
             Arc::clone(&session.meta_state),
-            session.out_tx.clone(),
+            Arc::clone(&session.sink),
         );
 
         Ok(session)
+    }
+
+    pub fn attach(
+        &self,
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        known: Arc<Mutex<ClientKnownResources>>,
+    ) -> u64 {
+        self.sink.attach(tx, known)
+    }
+
+    pub fn detach_if(&self, sub_id: u64) {
+        self.sink.detach_if(sub_id);
+    }
+
+    pub fn tab_summary(&self) -> (String, String, bool) {
+        let st = self.meta_state.lock().unwrap();
+        (st.title.clone(), st.url.clone(), st.is_loading)
     }
 
     pub fn handle_client_message(&self, msg: ClientMessage) {
@@ -524,7 +549,7 @@ impl ChromiumSession {
                     let next_id = Arc::clone(&self.next_cdp_id);
                     let pending = Arc::clone(&self.pending_cdp_calls);
                     let meta_state = Arc::clone(&self.meta_state);
-                    let out_tx = self.out_tx.clone();
+                    let sink = Arc::clone(&self.sink);
                     let in_flight = Arc::clone(&self.cursor_probe_in_flight);
                     tokio::spawn(async move {
                         let expr = format!(
@@ -551,7 +576,7 @@ impl ChromiumSession {
                                 }
                             };
                             if let Some(meta) = changed_msg {
-                                let _ = out_tx.send(encode_server_message(&meta)).await;
+                                sink.emit_meta(encode_server_message(&meta));
                             }
                         }
                         in_flight.store(false, Ordering::Release);
@@ -619,7 +644,7 @@ impl ChromiumSession {
                     let cdp_tx = self.cdp_tx.clone();
                     let next_id = Arc::clone(&self.next_cdp_id);
                     let pending = Arc::clone(&self.pending_cdp_calls);
-                    let out_tx = self.out_tx.clone();
+                    let sink = Arc::clone(&self.sink);
                     let is_cut = code == "KeyX";
                     tokio::spawn(async move {
                         let expr = "(()=>{const ae=document.activeElement;if(ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA')&&typeof ae.selectionStart==='number'&&typeof ae.selectionEnd==='number'&&ae.selectionEnd>ae.selectionStart){return ae.value.slice(ae.selectionStart,ae.selectionEnd);}return window.getSelection?window.getSelection().toString():'';})()";
@@ -638,7 +663,7 @@ impl ChromiumSession {
                             let msg = ServerMessage::ClipboardCopy {
                                 text: copied.to_owned(),
                             };
-                            let _ = out_tx.send(encode_server_message(&msg)).await;
+                            sink.emit_transient(encode_server_message(&msg));
                         }
                         if is_cut {
                             let _ = cdp_call_raw(
@@ -687,6 +712,9 @@ impl ChromiumSession {
                     self.send_cdp("Input.insertText", json!({ "text": text }));
                 }
             }
+            ClientMessage::TabCreate { .. }
+            | ClientMessage::TabSelect { .. }
+            | ClientMessage::TabClose { .. } => {}
         }
     }
 
@@ -781,7 +809,7 @@ fn spawn_refresh_nav_meta(
     next_id: Arc<AtomicU64>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     meta_state: Arc<Mutex<PageMetaState>>,
-    out_tx: mpsc::Sender<Vec<u8>>,
+    sink: Arc<SessionSink>,
 ) {
     tokio::spawn(async move {
         let mut updated = false;
@@ -840,7 +868,7 @@ fn spawn_refresh_nav_meta(
         }
         if updated {
             let meta = meta_state.lock().unwrap().to_message();
-            let _ = out_tx.send(encode_server_message(&meta)).await;
+            sink.emit_meta(encode_server_message(&meta));
         }
     });
 }
@@ -905,11 +933,11 @@ fn cdp_modifiers(m: u8) -> u32 {
 }
 
 /// Reads raw length-prefixed BVS v1 frames emitted by Chromium over a Unix socket,
-/// subsets fonts dynamically based on referenced glyphs, applies zstd compression
-/// on larger uncompressed payloads, and forwards to the WebSocket client.
+/// subsets fonts dynamically based on referenced glyphs, updates the session snapshot,
+/// applies zstd compression on larger uncompressed payloads, and forwards to any attached client.
 pub async fn pump_bvs_unix_stream(
     mut stream: UnixStream,
-    out_tx: mpsc::Sender<Vec<u8>>,
+    sink: Arc<SessionSink>,
     acked_input_seq: Arc<AtomicU64>,
     font_subsetter: Arc<Mutex<FontSubsetter>>,
 ) -> Result<(), std::io::Error> {
@@ -938,7 +966,6 @@ pub async fn pump_bvs_unix_stream(
 
         match msg_type {
             MSG_DEFINE_FONT => {
-                // DefineFont: cache raw SFNT/TTC and defer sending until glyphs are referenced.
                 let mut tmp = Vec::with_capacity(10 + payload.len());
                 tmp.extend_from_slice(&hdr);
                 tmp.extend_from_slice(&payload);
@@ -966,7 +993,6 @@ pub async fn pump_bvs_unix_stream(
                 }
             }
             MSG_DEFINE_DISPLAY_LIST => {
-                // DefineDisplayList: subset & remap referenced fonts, emit DefineFont updates first.
                 let mut tmp = Vec::with_capacity(10 + payload.len());
                 tmp.extend_from_slice(&hdr);
                 tmp.extend_from_slice(&payload);
@@ -981,8 +1007,8 @@ pub async fn pump_bvs_unix_stream(
                             .unwrap()
                             .process_display_list(&mut ops);
                         for font_msg in font_updates {
-                            if out_tx.send(encode_server_message(&font_msg)).await.is_err() {
-                                return Ok(());
+                            if let ServerMessage::DefineFont { font_id, .. } = font_msg {
+                                sink.emit_font(font_id, encode_server_message(&font_msg));
                             }
                         }
                         if std::env::var("BROWSISH_DUMP_OPS").as_deref() == Ok("1") {
@@ -999,9 +1025,7 @@ pub async fn pump_bvs_unix_stream(
                             bounds,
                             ops,
                         });
-                        if out_tx.send(dl_frame).await.is_err() {
-                            return Ok(());
-                        }
+                        sink.emit_display_list(display_list_id, dl_frame);
                         continue;
                     }
                     Ok(_) => {}
@@ -1022,7 +1046,6 @@ pub async fn pump_bvs_unix_stream(
                 }
             }
             MSG_SCENE_FRAME => {
-                // Stamp ack_input_seq (bytes 8..16 of uncompressed SceneFrame) for client scroll reconciliation.
                 if (flags & FLAG_ZSTD) == 0 && payload.len() >= 16 {
                     let ack = acked_input_seq.load(Ordering::Relaxed);
                     payload[8..16].copy_from_slice(&ack.to_le_bytes());
@@ -1053,6 +1076,18 @@ pub async fn pump_bvs_unix_stream(
             _ => {}
         }
 
+        let image_id_opt = if msg_type == MSG_DEFINE_IMAGE
+            && (flags & FLAG_ZSTD) == 0
+            && payload.len() >= 8
+        {
+            Some(u64::from_le_bytes([
+                payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+                payload[7],
+            ]))
+        } else {
+            None
+        };
+
         let frame = if (flags & FLAG_ZSTD) == 0 && payload.len() >= ZSTD_THRESHOLD {
             match zstd::bulk::compress(&payload, 3) {
                 Ok(comp) if comp.len() < payload.len() => {
@@ -1080,8 +1115,12 @@ pub async fn pump_bvs_unix_stream(
             out
         };
 
-        if out_tx.send(frame).await.is_err() {
-            return Ok(());
+        if let Some(image_id) = image_id_opt {
+            sink.emit_image(image_id, frame);
+        } else if msg_type == MSG_SCENE_FRAME {
+            sink.emit_scene(frame);
+        } else {
+            sink.emit_transient(frame);
         }
     }
 }

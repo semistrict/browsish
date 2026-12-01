@@ -504,6 +504,14 @@ impl CursorKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabInfo {
+    pub tab_id: u32,
+    pub title: String,
+    pub url: String,
+    pub is_loading: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerMessage {
     HelloAck {
@@ -555,6 +563,10 @@ pub enum ServerMessage {
     },
     ClipboardCopy {
         text: String,
+    },
+    TabList {
+        active_tab_id: u32,
+        tabs: Vec<TabInfo>,
     },
 }
 
@@ -660,5 +672,14 @@ pub enum ClientMessage {
     },
     ClipboardPaste {
         text: String,
+    },
+    TabCreate {
+        url: String,
+    },
+    TabSelect {
+        tab_id: u32,
+    },
+    TabClose {
+        tab_id: u32,
     },
 }

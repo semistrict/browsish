@@ -9,6 +9,7 @@ import {
   type Rect,
   type ScrollNode,
   type ServerMessage,
+  type TabInfo,
 } from "./types";
 
 const textDecoder = new TextDecoder();
@@ -481,6 +482,20 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
         kind: "ClipboardCopy",
         text: p.str(),
       };
+    case 0x09: {
+      const activeTabId = p.u32();
+      const count = p.u16();
+      const tabs: TabInfo[] = new Array(count);
+      for (let i = 0; i < count; i++) {
+        tabs[i] = {
+          tabId: p.u32(),
+          title: p.str(),
+          url: p.str(),
+          isLoading: p.u8() !== 0,
+        };
+      }
+      return { kind: "TabList", activeTabId, tabs };
+    }
     default:
       throw new Error(`Unknown BVS server message 0x${msgType.toString(16)}`);
   }
@@ -657,4 +672,22 @@ export function encodeClipboardPaste(text: string): Uint8Array {
   const w = new BinWriter();
   w.str(text);
   return w.wrap(0x87);
+}
+
+export function encodeTabCreate(url: string): Uint8Array {
+  const w = new BinWriter();
+  w.str(url);
+  return w.wrap(0x88);
+}
+
+export function encodeTabSelect(tabId: number): Uint8Array {
+  const w = new BinWriter();
+  w.u32(tabId);
+  return w.wrap(0x89);
+}
+
+export function encodeTabClose(tabId: number): Uint8Array {
+  const w = new BinWriter();
+  w.u32(tabId);
+  return w.wrap(0x8a);
 }

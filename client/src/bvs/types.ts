@@ -159,6 +159,13 @@ export interface LayerQuad {
   backdropBlurSigma: number;
 }
 
+export interface TabInfo {
+  tabId: number;
+  title: string;
+  url: string;
+  isLoading: boolean;
+}
+
 export type ServerMessage =
   | {
       kind: "HelloAck";
@@ -217,6 +224,11 @@ export type ServerMessage =
   | {
       kind: "ClipboardCopy";
       text: string;
+    }
+  | {
+      kind: "TabList";
+      activeTabId: number;
+      tabs: TabInfo[];
     };
 
 export const CURSOR_CSS: Record<number, string> = {

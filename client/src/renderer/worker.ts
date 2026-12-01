@@ -6,6 +6,9 @@ import {
   encodeNavigate,
   encodePointerEvent,
   encodeScrollEvent,
+  encodeTabClose,
+  encodeTabCreate,
+  encodeTabSelect,
   encodeViewportResize,
 } from "../bvs/codec";
 import { BvsWebSocket } from "../transport/ws";
@@ -71,6 +74,12 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
               });
             } else if (serverMsg.kind === "ClipboardCopy") {
               post({ type: "clipboardCopy", text: serverMsg.text });
+            } else if (serverMsg.kind === "TabList") {
+              post({
+                type: "tabList",
+                activeTabId: serverMsg.activeTabId,
+                tabs: serverMsg.tabs,
+              });
             }
           },
         });
@@ -140,6 +149,15 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         break;
       case "clipboardPaste":
         ws?.send(encodeClipboardPaste(msg.text));
+        break;
+      case "tabCreate":
+        ws?.send(encodeTabCreate(msg.url));
+        break;
+      case "tabSelect":
+        ws?.send(encodeTabSelect(msg.tabId));
+        break;
+      case "tabClose":
+        ws?.send(encodeTabClose(msg.tabId));
         break;
       case "resetBench":
         renderer?.resetPeaks();

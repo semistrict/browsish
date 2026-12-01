@@ -10,6 +10,7 @@ pub const MSG_EVICT_RESOURCES: u8 = 0x05;
 pub const MSG_SCENE_FRAME: u8 = 0x06;
 pub const MSG_PAGE_META: u8 = 0x07;
 pub const MSG_CLIPBOARD_COPY: u8 = 0x08;
+pub const MSG_TAB_LIST: u8 = 0x09;
 
 const MSG_CLIENT_HELLO: u8 = 0x80;
 const MSG_VIEWPORT_RESIZE: u8 = 0x81;
@@ -19,6 +20,9 @@ const MSG_SCROLL_EVENT: u8 = 0x84;
 const MSG_KEY_EVENT: u8 = 0x85;
 const MSG_NAV_ACTION: u8 = 0x86;
 const MSG_CLIPBOARD_PASTE: u8 = 0x87;
+const MSG_TAB_CREATE: u8 = 0x88;
+const MSG_TAB_SELECT: u8 = 0x89;
+const MSG_TAB_CLOSE: u8 = 0x8A;
 
 const OP_SAVE: u8 = 0x01;
 const OP_RESTORE: u8 = 0x02;
@@ -1119,6 +1123,20 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             w.str(text);
             MSG_CLIPBOARD_COPY
         }
+        ServerMessage::TabList {
+            active_tab_id,
+            tabs,
+        } => {
+            w.u32(*active_tab_id);
+            w.u16(tabs.len() as u16);
+            for t in tabs {
+                w.u32(t.tab_id);
+                w.str(&t.title);
+                w.str(&t.url);
+                w.u8(u8::from(t.is_loading));
+            }
+            MSG_TAB_LIST
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -1302,6 +1320,23 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
             })
         }
         MSG_CLIPBOARD_COPY => Ok(ServerMessage::ClipboardCopy { text: r.str()? }),
+        MSG_TAB_LIST => {
+            let active_tab_id = r.u32()?;
+            let count = r.u16()? as usize;
+            let mut tabs = Vec::with_capacity(count);
+            for _ in 0..count {
+                tabs.push(TabInfo {
+                    tab_id: r.u32()?,
+                    title: r.str()?,
+                    url: r.str()?,
+                    is_loading: r.u8()? != 0,
+                });
+            }
+            Ok(ServerMessage::TabList {
+                active_tab_id,
+                tabs,
+            })
+        }
         other => Err(DecodeError::UnknownMessageType(other)),
     }
 }
@@ -1395,6 +1430,18 @@ pub fn encode_client_message(msg: &ClientMessage) -> Vec<u8> {
             w.str(text);
             MSG_CLIPBOARD_PASTE
         }
+        ClientMessage::TabCreate { url } => {
+            w.str(url);
+            MSG_TAB_CREATE
+        }
+        ClientMessage::TabSelect { tab_id } => {
+            w.u32(*tab_id);
+            MSG_TAB_SELECT
+        }
+        ClientMessage::TabClose { tab_id } => {
+            w.u32(*tab_id);
+            MSG_TAB_CLOSE
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -1460,6 +1507,9 @@ pub fn decode_client_message(frame: &[u8]) -> Result<ClientMessage, DecodeError>
             Ok(ClientMessage::NavAction { action })
         }
         MSG_CLIPBOARD_PASTE => Ok(ClientMessage::ClipboardPaste { text: r.str()? }),
+        MSG_TAB_CREATE => Ok(ClientMessage::TabCreate { url: r.str()? }),
+        MSG_TAB_SELECT => Ok(ClientMessage::TabSelect { tab_id: r.u32()? }),
+        MSG_TAB_CLOSE => Ok(ClientMessage::TabClose { tab_id: r.u32()? }),
         other => Err(DecodeError::UnknownMessageType(other)),
     }
 }
@@ -1594,6 +1644,11 @@ mod tests {
             ClientMessage::ClipboardPaste {
                 text: "hello clipboard".into(),
             },
+            ClientMessage::TabCreate {
+                url: "https://example.com".into(),
+            },
+            ClientMessage::TabSelect { tab_id: 2 },
+            ClientMessage::TabClose { tab_id: 2 },
         ];
         for m in msgs {
             let bytes = encode_client_message(&m);
@@ -1606,6 +1661,27 @@ mod tests {
         assert_eq!(
             decode_server_message(&encode_server_message(&copy)).unwrap(),
             copy
+        );
+        let tab_list = ServerMessage::TabList {
+            active_tab_id: 2,
+            tabs: vec![
+                TabInfo {
+                    tab_id: 1,
+                    title: "One".into(),
+                    url: "https://one.test".into(),
+                    is_loading: false,
+                },
+                TabInfo {
+                    tab_id: 2,
+                    title: "Two".into(),
+                    url: "https://two.test".into(),
+                    is_loading: true,
+                },
+            ],
+        };
+        assert_eq!(
+            decode_server_message(&encode_server_message(&tab_list)).unwrap(),
+            tab_list
         );
     }
 }
