@@ -9,7 +9,7 @@ import CanvasKitInit, {
 } from "canvaskit-wasm";
 import wasmUrl from "canvaskit-wasm/bin/canvaskit.wasm?url";
 
-import type { Paint, PaintOp, Rect, ServerMessage } from "../bvs/types";
+import type { Matrix2d, Paint, PaintOp, Rect, ServerMessage } from "../bvs/types";
 import { ScrollPredictor } from "./scroll";
 
 export type RenderMode = "MainThread" | "OffscreenWorker";
@@ -87,9 +87,52 @@ function toBlendMode(ck: CanvasKit, mode: number) {
       return ck.BlendMode.Darken;
     case 17:
       return ck.BlendMode.Lighten;
+    case 18:
+      return ck.BlendMode.ColorDodge;
+    case 19:
+      return ck.BlendMode.ColorBurn;
+    case 20:
+      return ck.BlendMode.HardLight;
+    case 21:
+      return ck.BlendMode.SoftLight;
+    case 22:
+      return ck.BlendMode.Difference;
+    case 23:
+      return ck.BlendMode.Exclusion;
+    case 24:
+      return ck.BlendMode.Hue;
+    case 25:
+      return ck.BlendMode.Saturation;
+    case 26:
+      return ck.BlendMode.Color;
+    case 27:
+      return ck.BlendMode.Luminosity;
     default:
       return ck.BlendMode.SrcOver;
   }
+}
+
+function toTileMode(ck: CanvasKit, mode: number) {
+  switch (mode) {
+    case 1:
+      return ck.TileMode.Repeat;
+    case 2:
+      return ck.TileMode.Mirror;
+    case 3:
+      return ck.TileMode.Decal;
+    default:
+      return ck.TileMode.Clamp;
+  }
+}
+
+function toMat3(m: Matrix2d): number[] {
+  return [m[0], m[1], m[2], m[3], m[4], m[5], 0, 0, 1];
+}
+
+function isIdentityMat(m: Matrix2d): boolean {
+  return (
+    m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 0 && m[4] === 1 && m[5] === 0
+  );
 }
 
 export class BrowsishRenderer {
@@ -325,13 +368,14 @@ export class BrowsishRenderer {
       case "SceneFrame": {
         this.latestScene = msg;
         this.scroll.syncFromServer(msg.scrollNodes, msg.ackInputSeq);
-        if (this.pictures.size > 128) {
+        if (this.pictures.size > 512) {
           const activeIds = new Set<bigint>();
           for (const l of msg.layers) {
             if (l.payload.kind === "DisplayList") activeIds.add(l.payload.displayListId);
           }
           for (const [id, pic] of this.pictures.entries()) {
-            if (!activeIds.has(id)) {
+            // Retain PictureShader child display lists (>= 0x5000...) alongside active layers.
+            if (!activeIds.has(id) && id < 0x5000000000000000n) {
               pic.delete();
               this.pictures.delete(id);
             }
@@ -369,6 +413,20 @@ export class BrowsishRenderer {
       wireBytesPerSec: this.wireBytesPerSec,
       frameSeq: this.latestScene?.frameSeq ?? 0n,
     };
+  }
+
+  capturePng(): Uint8Array | null {
+    if (this.latestScene) {
+      this.dirty = false;
+      this.composite(this.latestScene);
+    }
+    const snap = this.surface.makeImageSnapshot();
+    try {
+      const encoded = snap.encodeToBytes(this.ck.ImageFormat.PNG, 100);
+      return encoded ? new Uint8Array(encoded) : null;
+    } finally {
+      snap.delete();
+    }
   }
 
   destroy(): void {
@@ -431,10 +489,47 @@ export class BrowsishRenderer {
         canvas.translate(-off.x, -off.y);
       }
 
-      if (layer.opacity < 1.0) {
+      const needsLayer =
+        layer.opacity < 0.999 ||
+        layer.blendMode !== 0 ||
+        layer.filterBlurSigma > 0 ||
+        layer.backdropBlurSigma > 0;
+
+      if (needsLayer) {
         const lp = new ck.Paint();
         lp.setAlphaf(layer.opacity);
-        canvas.saveLayer(lp);
+        if (layer.blendMode !== 0) {
+          lp.setBlendMode(toBlendMode(ck, layer.blendMode));
+        }
+        let imgFilter = null;
+        if (layer.filterBlurSigma > 0) {
+          imgFilter = ck.ImageFilter.MakeBlur(
+            layer.filterBlurSigma,
+            layer.filterBlurSigma,
+            ck.TileMode.Decal,
+            null,
+          );
+          lp.setImageFilter(imgFilter);
+        }
+        let backdropFilter = null;
+        let layerBounds: Float32Array | Rect | undefined = undefined;
+        if (layer.backdropBlurSigma > 0) {
+          backdropFilter = ck.ImageFilter.MakeBlur(
+            layer.backdropBlurSigma,
+            layer.backdropBlurSigma,
+            ck.TileMode.Clamp,
+            null,
+          );
+          if (layer.payload.kind === "DisplayList") {
+            const pic = this.pictures.get(layer.payload.displayListId);
+            if (pic) layerBounds = pic.cullRect();
+          } else if (layer.payload.kind === "SolidColor") {
+            layerBounds = layer.payload.rect;
+          }
+        }
+        canvas.saveLayer(lp, layerBounds ?? null, backdropFilter);
+        backdropFilter?.delete();
+        imgFilter?.delete();
         lp.delete();
       }
 
@@ -450,7 +545,7 @@ export class BrowsishRenderer {
         p.delete();
       }
 
-      if (layer.opacity < 1.0) {
+      if (needsLayer) {
         canvas.restore();
       }
       canvas.restore();
@@ -465,14 +560,20 @@ export class BrowsishRenderer {
     const ck = this.ck;
     const recorder = new ck.PictureRecorder();
     const canvas = recorder.beginRecording(bounds);
+    const registerPendingImg = (imageId: bigint) => {
+      if (!this.pendingImageDecodes.has(imageId)) return;
+      let list = this.pendingImageDependents.get(imageId);
+      if (!list) {
+        list = [];
+        this.pendingImageDependents.set(imageId, list);
+      }
+      list.push({ id, bounds, ops });
+    };
     for (const op of ops) {
-      if (op.kind === "DrawImageRect" && this.pendingImageDecodes.has(op.imageId)) {
-        let list = this.pendingImageDependents.get(op.imageId);
-        if (!list) {
-          list = [];
-          this.pendingImageDependents.set(op.imageId, list);
-        }
-        list.push({ id, bounds, ops });
+      if (op.kind === "DrawImageRect") {
+        registerPendingImg(op.imageId);
+      } else if ("paint" in op && op.paint.shader?.kind === "Image") {
+        registerPendingImg(op.paint.shader.imageId);
       }
       this.replayOp(canvas, op);
     }
@@ -495,35 +596,93 @@ export class BrowsishRenderer {
     if (paint.blendMode !== 0) {
       skPaint.setBlendMode(toBlendMode(ck, paint.blendMode));
     }
-    if (paint.linearGradient) {
-      const g = paint.linearGradient;
-      const colors = Array.from(g.colors, (c) => argbToColor4f(ck, c));
-      const shader = ck.Shader.MakeLinearGradient(
-        [g.x0, g.y0],
-        [g.x1, g.y1],
-        colors,
-        Array.from(g.positions),
-        ck.TileMode.Clamp,
-      );
-      skPaint.setShader(shader);
-      disposables.push(shader);
-    } else if (paint.radialGradient) {
-      const rg = paint.radialGradient;
-      const colors = Array.from(rg.colors, (c) => argbToColor4f(ck, c));
-      const shader = ck.Shader.MakeRadialGradient(
-        [rg.cx, rg.cy],
-        rg.radius,
-        colors,
-        Array.from(rg.positions),
-        ck.TileMode.Clamp,
-      );
-      skPaint.setShader(shader);
-      disposables.push(shader);
+    if (paint.shader) {
+      const s = paint.shader;
+      let shader = null;
+      if (s.kind === "Linear") {
+        const colors = Array.from(s.colors, (c) => argbToColor4f(ck, c));
+        shader = ck.Shader.MakeLinearGradient(
+          [s.x0, s.y0],
+          [s.x1, s.y1],
+          colors,
+          Array.from(s.positions),
+          toTileMode(ck, s.tileMode),
+          isIdentityMat(s.matrix) ? undefined : toMat3(s.matrix),
+        );
+      } else if (s.kind === "Radial") {
+        const colors = Array.from(s.colors, (c) => argbToColor4f(ck, c));
+        shader = ck.Shader.MakeRadialGradient(
+          [s.cx, s.cy],
+          s.radius,
+          colors,
+          Array.from(s.positions),
+          toTileMode(ck, s.tileMode),
+          isIdentityMat(s.matrix) ? undefined : toMat3(s.matrix),
+        );
+      } else if (s.kind === "Conical") {
+        const colors = Array.from(s.colors, (c) => argbToColor4f(ck, c));
+        shader = ck.Shader.MakeTwoPointConicalGradient(
+          [s.startX, s.startY],
+          s.startR,
+          [s.endX, s.endY],
+          s.endR,
+          colors,
+          Array.from(s.positions),
+          toTileMode(ck, s.tileMode),
+          isIdentityMat(s.matrix) ? undefined : toMat3(s.matrix),
+        );
+      } else if (s.kind === "Sweep") {
+        const colors = Array.from(s.colors, (c) => argbToColor4f(ck, c));
+        shader = ck.Shader.MakeSweepGradient(
+          s.cx,
+          s.cy,
+          colors,
+          Array.from(s.positions),
+          toTileMode(ck, s.tileMode),
+          isIdentityMat(s.matrix) ? null : toMat3(s.matrix),
+          0,
+          s.startAngle,
+          s.endAngle,
+        );
+      } else if (s.kind === "Image") {
+        const img = this.images.get(s.imageId);
+        if (img) {
+          shader = img.makeShaderOptions(
+            toTileMode(ck, s.tmx),
+            toTileMode(ck, s.tmy),
+            ck.FilterMode.Linear,
+            ck.MipmapMode.None,
+            isIdentityMat(s.matrix) ? undefined : toMat3(s.matrix),
+          );
+        }
+      } else if (s.kind === "Picture") {
+        const pic = this.pictures.get(s.displayListId);
+        if (pic) {
+          shader = pic.makeShader(
+            toTileMode(ck, s.tmx),
+            toTileMode(ck, s.tmy),
+            ck.FilterMode.Linear,
+            isIdentityMat(s.matrix) ? undefined : toMat3(s.matrix),
+            s.tile,
+          );
+        }
+      }
+      if (shader) {
+        skPaint.setShader(shader);
+        disposables.push(shader);
+      }
     }
     if (paint.blurSigma !== null && paint.blurSigma > 0) {
       const maskFilter = ck.MaskFilter.MakeBlur(ck.BlurStyle.Normal, paint.blurSigma, true);
       skPaint.setMaskFilter(maskFilter);
       disposables.push(maskFilter);
+    }
+    if (paint.dash && paint.dash.intervals.length >= 2) {
+      const pathEffect = ck.PathEffect.MakeDash(Array.from(paint.dash.intervals), paint.dash.phase);
+      if (pathEffect) {
+        skPaint.setPathEffect(pathEffect);
+        disposables.push(pathEffect);
+      }
     }
 
     return {
@@ -536,8 +695,11 @@ export class BrowsishRenderer {
     };
   }
 
-  private buildPath(verbs: Uint8Array, points: Float32Array) {
+  private buildPath(verbs: Uint8Array, points: Float32Array, evenOdd = false) {
     const path = new this.ck.Path();
+    if (evenOdd) {
+      path.setFillType(this.ck.FillType.EvenOdd);
+    }
     let pi = 0;
     for (let vi = 0; vi < verbs.length; vi++) {
       const verb = verbs[vi];
@@ -582,7 +744,7 @@ export class BrowsishRenderer {
         p.setBlendMode(toBlendMode(ck, op.blendMode));
         let filter = null;
         if (op.blurSigma > 0) {
-          filter = ck.ImageFilter.MakeBlur(op.blurSigma, op.blurSigma, ck.TileMode.Clamp, null);
+          filter = ck.ImageFilter.MakeBlur(op.blurSigma, op.blurSigma, ck.TileMode.Decal, null);
           p.setImageFilter(filter);
         }
         canvas.saveLayer(p, op.bounds ?? undefined);
@@ -616,10 +778,11 @@ export class BrowsishRenderer {
         );
         break;
       case "ClipPath": {
-        const path = this.buildPath(op.verbs, op.points);
+        const path = this.buildPath(op.verbs, op.points, op.evenOdd);
+        const isDiff = op.difference !== op.inverse;
         canvas.clipPath(
           path,
-          op.difference ? ck.ClipOp.Difference : ck.ClipOp.Intersect,
+          isDiff ? ck.ClipOp.Difference : ck.ClipOp.Intersect,
           op.antialias,
         );
         path.delete();
@@ -666,9 +829,16 @@ export class BrowsishRenderer {
         break;
       }
       case "DrawPath": {
-        const path = this.buildPath(op.verbs, op.points);
+        const path = this.buildPath(op.verbs, op.points, op.evenOdd);
         const { skPaint, dispose } = this.buildSkPaint(op.paint);
-        canvas.drawPath(path, skPaint);
+        if (op.inverse) {
+          canvas.save();
+          canvas.clipPath(path, ck.ClipOp.Difference, op.paint.antialias);
+          canvas.drawPaint(skPaint);
+          canvas.restore();
+        } else {
+          canvas.drawPath(path, skPaint);
+        }
         dispose();
         path.delete();
         break;

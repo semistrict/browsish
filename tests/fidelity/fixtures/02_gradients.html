@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>02 Gradients</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #0f172a; color: #f8fafc; font-family: Arial, sans-serif; padding: 32px; }
+  h1 { font-size: 24px; margin-bottom: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
+  .box { height: 200px; border-radius: 14px; padding: 16px; display: flex; align-items: flex-end; font-weight: 700; font-size: 14px; text-shadow: 0 1px 2px rgba(0,0,0,0.6); border: 1px solid rgba(255,255,255,0.15); }
+  .g1 { background: linear-gradient(135deg, #3b82f6 0%, #8b5cf6 50%, #ec4899 100%); }
+  .g2 { background: linear-gradient(90deg, rgba(16,185,129,0) 0%, #10b981 50%, #f59e0b 100%); }
+  .g3 { background: radial-gradient(circle at 30% 30%, #fde047 0%, #f97316 45%, #7c2d12 100%); }
+  .g4 { background: radial-gradient(ellipse at center, #38bdf8 0%, #1e3a8a 70%, #020617 100%); }
+  .g5 { background: conic-gradient(from 45deg, #ef4444, #f59e0b, #10b981, #3b82f6, #8b5cf6, #ef4444); }
+  .g6 { background: repeating-linear-gradient(45deg, #1e293b 0px, #1e293b 16px, #334155 16px, #334155 32px); }
+</style>
+</head>
+<body>
+  <h1>CSS Gradients (Linear, Alpha, Radial, Conic, Repeating)</h1>
+  <div class="grid">
+    <div class="box g1">Linear 135deg 3-stop</div>
+    <div class="box g2">Linear with Alpha Stop</div>
+    <div class="box g3">Radial Circle Offset</div>
+    <div class="box g4">Radial Ellipse Center</div>
+    <div class="box g5">Conic / Sweep Gradient</div>
+    <div class="box g6">Repeating Linear Stripes</div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>04 Masks, Clips & Blend Modes</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #ffffff; color: #0f172a; font-family: Arial, sans-serif; padding: 32px; }
+  h1 { font-size: 24px; margin-bottom: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
+  .panel { border: 1px solid #cbd5e1; border-radius: 12px; padding: 16px; background: #f8fafc; }
+  .panel h2 { font-size: 14px; margin-bottom: 12px; color: #334155; }
+  .stage { position: relative; height: 150px; background: #e2e8f0; border-radius: 8px; overflow: hidden; }
+  .c1 { position: absolute; width: 96px; height: 96px; border-radius: 50%; left: 36px; top: 26px; background: #ef4444; }
+  .c2 { position: absolute; width: 96px; height: 96px; border-radius: 50%; left: 92px; top: 26px; background: #3b82f6; }
+  .c3 { position: absolute; width: 96px; height: 96px; border-radius: 50%; left: 64px; top: 52px; background: #22c55e; }
+  .multiply { mix-blend-mode: multiply; }
+  .screen { mix-blend-mode: screen; }
+  .difference { mix-blend-mode: difference; }
+  .svg-mask {
+    width: 120px; height: 120px; margin: 15px auto;
+    background: linear-gradient(135deg, #2563eb, #06b6d4);
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpolygon points='50,5 63,36 96,38 71,60 79,93 50,75 21,93 29,60 4,38 37,36' fill='black'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpolygon points='50,5 63,36 96,38 71,60 79,93 50,75 21,93 29,60 4,38 37,36' fill='black'/%3E%3C/svg%3E");
+    mask-size: contain; mask-repeat: no-repeat;
+  }
+  .grad-mask {
+    height: 110px; margin: 20px; border-radius: 8px;
+    background: repeating-linear-gradient(90deg, #1d4ed8 0 16px, #f97316 16px 32px);
+    -webkit-mask-image: linear-gradient(90deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0) 100%);
+    mask-image: linear-gradient(90deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0) 100%);
+  }
+  .clip-poly {
+    width: 140px; height: 120px; margin: 15px auto;
+    background: linear-gradient(180deg, #10b981, #047857);
+    clip-path: polygon(50% 0%, 100% 38%, 82% 100%, 18% 100%, 0% 38%);
+  }
+</style>
+</head>
+<body>
+  <h1>Blend Modes, Masks &amp; Clip Paths</h1>
+  <div class="grid">
+    <div class="panel"><h2>mix-blend-mode: multiply</h2><div class="stage"><div class="c1 multiply"></div><div class="c2 multiply"></div><div class="c3 multiply"></div></div></div>
+    <div class="panel"><h2>mix-blend-mode: screen (dark bg)</h2><div class="stage" style="background:#0f172a"><div class="c1 screen"></div><div class="c2 screen"></div><div class="c3 screen"></div></div></div>
+    <div class="panel"><h2>mix-blend-mode: difference</h2><div class="stage"><div class="c1 difference"></div><div class="c2 difference"></div><div class="c3 difference"></div></div></div>
+    <div class="panel"><h2>CSS SVG mask-image</h2><div class="stage"><div class="svg-mask"></div></div></div>
+    <div class="panel"><h2>CSS Gradient mask-image</h2><div class="stage"><div class="grad-mask"></div></div></div>
+    <div class="panel"><h2>CSS clip-path: polygon</h2><div class="stage"><div class="clip-poly"></div></div></div>
+  </div>
+</body>
+</html>

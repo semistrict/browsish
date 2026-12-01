@@ -181,6 +181,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "browsish-fidelity"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64",
+ "clap",
+ "futures-util",
+ "png",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tower-http",
+]
+
+[[package]]
 name = "browsish-server"
 version = "0.1.0"
 dependencies = [
@@ -200,6 +215,7 @@ dependencies = [
 name = "bvs-producer-chromium"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bvs-proto",
  "futures-util",
  "serde_json",

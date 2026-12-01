@@ -19,8 +19,15 @@ let viewportH = 800;
 let dpr = 1;
 let initialRoute: string | null = null;
 
-function post(msg: WorkerToMainMsg): void {
-  self.postMessage(msg);
+function post(msg: WorkerToMainMsg, transfer?: Transferable[]): void {
+  const scope = self as unknown as {
+    postMessage(message: unknown, transfer?: Transferable[]): void;
+  };
+  if (transfer) {
+    scope.postMessage(msg, transfer);
+  } else {
+    scope.postMessage(msg);
+  }
 }
 
 self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
@@ -59,6 +66,7 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
                 cursor: serverMsg.cursor,
                 canGoBack: serverMsg.canGoBack,
                 canGoForward: serverMsg.canGoForward,
+                isLoading: serverMsg.isLoading,
               });
             }
           },
@@ -130,6 +138,15 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
       case "resetBench":
         renderer?.resetPeaks();
         break;
+      case "capturePng": {
+        const png = renderer?.capturePng() ?? null;
+        if (png) {
+          post({ type: "pngCaptured", reqId: msg.reqId, png }, [png.buffer]);
+        } else {
+          post({ type: "pngCaptured", reqId: msg.reqId, png: null });
+        }
+        break;
+      }
     }
   } catch (err) {
     post({ type: "error", message: err instanceof Error ? err.message : String(err) });

@@ -15,8 +15,10 @@ namespace browsish {
 // once per unique ID over BvsClient.
 class BvsSkCanvas final : public SkNoDrawCanvas {
  public:
-  BvsSkCanvas(int width, int height);
+  BvsSkCanvas(int width, int height, int depth = 0);
   ~BvsSkCanvas() override;
+
+  static uint8_t MapBlendMode(SkBlendMode mode);
 
   uint32_t op_count() const { return op_count_; }
   const std::vector<uint8_t>& ops_bytes() const { return ops_.data(); }
@@ -86,11 +88,11 @@ class BvsSkCanvas final : public SkNoDrawCanvas {
   void WritePathData(const SkPath& path);
   uint64_t EnsureFontSent(SkTypeface* typeface);
   uint64_t EnsureImageSent(const SkImage* image);
-  static uint8_t MapBlendMode(SkBlendMode mode);
   static uint8_t SniffImageEncoding(const uint8_t* data, size_t len);
 
   int width_;
   int height_;
+  int depth_;
   uint32_t op_count_ = 0;
   ByteWriter ops_{4096};
 };

@@ -1,0 +1,14 @@
+# Official W3C Web Platform Tests (WPT) visual reftests (100% offline)
+# Paths are relative to the WPT root (e.g. vendor/chromium/src/third_party/blink/web_tests/external/wpt).
+acid/acid2/reftest.html
+css/css-backgrounds/box-shadow-005.html
+css/css-backgrounds/background-repeat-round-001.html
+css/css-backgrounds/background-image-with-border-radius-fidelity.html
+css/css-images/gradient/conic-gradient-001.html
+css/css-images/conic-gradient-angle.html
+css/compositing/mix-blend-mode/mix-blend-mode-simple.html
+css/compositing/mix-blend-mode/mix-blend-mode-blended-element-overflow-hidden-and-border-radius.html
+css/filter-effects/backdrop-filter-basic-blur.html
+css/filter-effects/blur-clip-border-radius.html
+css/css-masking/clip-path/clip-path-polygon-001.html
+css/css-transforms/2d-rotate-001.html

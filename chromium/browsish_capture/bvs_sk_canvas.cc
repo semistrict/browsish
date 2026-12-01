@@ -8,14 +8,17 @@
 #include <cmath>
 #include <vector>
 
+#include "third_party/skia/include/core/SkColorFilter.h"
 #include "third_party/skia/include/core/SkData.h"
 #include "third_party/skia/include/core/SkFont.h"
 #include "third_party/skia/include/core/SkFontArguments.h"
 #include "third_party/skia/include/core/SkImage.h"
+#include "third_party/skia/include/core/SkImageFilter.h"
 #include "third_party/skia/include/core/SkMaskFilter.h"
 #include "third_party/skia/include/core/SkPaint.h"
 #include "third_party/skia/include/core/SkPath.h"
 #include "third_party/skia/include/core/SkPathBuilder.h"
+#include "third_party/skia/include/core/SkPathEffect.h"
 #include "third_party/skia/include/core/SkPicture.h"
 #include "third_party/skia/include/core/SkRRect.h"
 #include "third_party/skia/include/core/SkShader.h"
@@ -23,7 +26,12 @@
 #include "third_party/skia/include/core/SkString.h"
 #include "third_party/skia/include/core/SkTypeface.h"
 #include "third_party/skia/src/core/SkMaskFilterBase.h"
+#include "third_party/skia/src/core/SkPathEffectBase.h"
+#include "third_party/skia/src/shaders/SkColorFilterShader.h"
+#include "third_party/skia/src/shaders/SkCoordClampShader.h"
+#include "third_party/skia/src/shaders/SkPictureShader.h"
 #include "third_party/skia/src/shaders/SkShaderBase.h"
+#include "third_party/skia/src/shaders/SkWorkingColorSpaceShader.h"
 #include "third_party/skia/src/text/GlyphRun.h"
 
 namespace browsish {
@@ -38,10 +46,36 @@ inline uint32_t SkColorToArgb(SkColor c) {
   return static_cast<uint32_t>(c);
 }
 
+inline uint8_t MapTileMode(SkTileMode tm) {
+  switch (tm) {
+    case SkTileMode::kRepeat:
+      return 1;
+    case SkTileMode::kMirror:
+      return 2;
+    case SkTileMode::kDecal:
+      return 3;
+    case SkTileMode::kClamp:
+    default:
+      return 0;
+  }
+}
+
+inline void WriteMatrix2d(ByteWriter& out, const SkMatrix& m) {
+  out.F32(m.getScaleX());
+  out.F32(m.getSkewX());
+  out.F32(m.getTranslateX());
+  out.F32(m.getSkewY());
+  out.F32(m.getScaleY());
+  out.F32(m.getTranslateY());
+}
+
 }  // namespace
 
-BvsSkCanvas::BvsSkCanvas(int width, int height)
-    : SkNoDrawCanvas(width, height), width_(width), height_(height) {}
+BvsSkCanvas::BvsSkCanvas(int width, int height, int depth)
+    : SkNoDrawCanvas(width, height),
+      width_(width),
+      height_(height),
+      depth_(depth) {}
 
 BvsSkCanvas::~BvsSkCanvas() = default;
 
@@ -81,6 +115,26 @@ uint8_t BvsSkCanvas::MapBlendMode(SkBlendMode mode) {
       return 16;
     case SkBlendMode::kLighten:
       return 17;
+    case SkBlendMode::kColorDodge:
+      return 18;
+    case SkBlendMode::kColorBurn:
+      return 19;
+    case SkBlendMode::kHardLight:
+      return 20;
+    case SkBlendMode::kSoftLight:
+      return 21;
+    case SkBlendMode::kDifference:
+      return 22;
+    case SkBlendMode::kExclusion:
+      return 23;
+    case SkBlendMode::kHue:
+      return 24;
+    case SkBlendMode::kSaturation:
+      return 25;
+    case SkBlendMode::kColor:
+      return 26;
+    case SkBlendMode::kLuminosity:
+      return 27;
     default:
       return 0;  // SrcOver
   }
@@ -112,66 +166,190 @@ void BvsSkCanvas::WritePaint(const SkPaint& paint) {
   if (is_stroke) flags |= kPaintStroke;
   if (paint.isAntiAlias()) flags |= kPaintAntialias;
 
-  uint32_t color = SkColorToArgb(paint.getColor());
-  bool has_linear = false;
-  bool has_radial = false;
-  float gx0 = 0, gy0 = 0, gx1 = 0, gy1 = 0, gradius = 0;
-  std::vector<uint32_t> gcolors;
-  std::vector<float> gpositions;
+  SkColor4f base_color = paint.getColor4f();
+  if (const SkColorFilter* cf = paint.getColorFilter()) {
+    base_color = cf->filterColor4f(base_color, nullptr, nullptr);
+  }
+  uint32_t color = SkColorToArgb(base_color.toSkColor());
+
+  ByteWriter shader_buf(128);
+  bool has_shader = false;
 
   if (const SkShader* shader = paint.getShader()) {
+    // Unwrap LocalMatrix / WorkingColorSpace / ColorFilter / CoordClamp wrappers.
+    SkMatrix shader_lm = SkMatrix::I();
+    sk_sp<SkShader> owned;
     const SkShaderBase* sb = as_SB(shader);
-    SkColor4f const_color;
-    if (sb->isConstant(&const_color)) {
-      color = SkColorToArgb(const_color.toSkColor());
-    } else {
-      SkShaderBase::GradientInfo info;
-      info.fColorCount = 0;
-      SkMatrix local_matrix = SkMatrix::I();
-      auto gtype = sb->asGradient(&info, &local_matrix);
-      if ((gtype == SkShaderBase::GradientType::kLinear ||
-           gtype == SkShaderBase::GradientType::kRadial) &&
-          info.fColorCount >= 2 && info.fColorCount <= 255) {
-        std::vector<SkColor4f> raw_colors(static_cast<size_t>(info.fColorCount));
-        std::vector<SkScalar> raw_offsets(static_cast<size_t>(info.fColorCount));
-        info.fColors = raw_colors.data();
-        info.fColorOffsets = raw_offsets.data();
-        local_matrix = SkMatrix::I();
-        gtype = sb->asGradient(&info, &local_matrix);
-
-        const float paint_alpha = paint.getAlphaf();
-        const int n =
-            std::min<int>(info.fColorCount, static_cast<int>(raw_colors.size()));
-        gcolors.reserve(static_cast<size_t>(n));
-        gpositions.reserve(static_cast<size_t>(n));
-        for (int i = 0; i < n; ++i) {
-          SkColor4f c = raw_colors[static_cast<size_t>(i)];
-          c.fA *= paint_alpha;
-          gcolors.push_back(SkColorToArgb(c.toSkColor()));
-          gpositions.push_back(raw_offsets[static_cast<size_t>(i)]);
+    float shader_alpha = paint.getAlphaf();
+    for (int step = 0; sb && step < 8; ++step) {
+      switch (sb->type()) {
+        case SkShaderBase::ShaderType::kLocalMatrix: {
+          SkMatrix lm;
+          owned = sb->makeAsALocalMatrixShader(&lm);
+          if (!owned) {
+            sb = nullptr;
+            break;
+          }
+          shader_lm.preConcat(lm);
+          sb = as_SB(owned.get());
+          continue;
         }
+        case SkShaderBase::ShaderType::kWorkingColorSpace: {
+          owned = static_cast<const SkWorkingColorSpaceShader*>(sb)->shader();
+          sb = owned ? as_SB(owned.get()) : nullptr;
+          continue;
+        }
+        case SkShaderBase::ShaderType::kColorFilter: {
+          const auto* cfs = static_cast<const SkColorFilterShader*>(sb);
+          shader_alpha *= cfs->alpha();
+          owned = cfs->shader();
+          sb = owned ? as_SB(owned.get()) : nullptr;
+          continue;
+        }
+        case SkShaderBase::ShaderType::kCoordClamp: {
+          owned = static_cast<const SkCoordClampShader*>(sb)->shader();
+          sb = owned ? as_SB(owned.get()) : nullptr;
+          continue;
+        }
+        default:
+          break;
+      }
+      break;
+    }
 
-        if (gtype == SkShaderBase::GradientType::kLinear) {
-          SkPoint p0 = local_matrix.mapPoint(info.fPoint[0]);
-          SkPoint p1 = local_matrix.mapPoint(info.fPoint[1]);
-          gx0 = p0.x();
-          gy0 = p0.y();
-          gx1 = p1.x();
-          gy1 = p1.y();
-          has_linear = true;
-          flags |= kPaintLinearGradient;
-        } else {
-          SkPoint center = local_matrix.mapPoint(info.fPoint[0]);
-          gx0 = center.x();
-          gy0 = center.y();
-          gradius = local_matrix.mapRadius(info.fRadius[0]);
-          has_radial = true;
-          flags |= kPaintRadialGradient;
+    SkColor4f const_color;
+    if (sb && sb->isConstant(&const_color)) {
+      const_color.fA *= shader_alpha;
+      if (const SkColorFilter* cf = paint.getColorFilter()) {
+        const_color = cf->filterColor4f(const_color, nullptr, nullptr);
+      }
+      color = SkColorToArgb(const_color.toSkColor());
+    } else if (sb && sb->type() == SkShaderBase::ShaderType::kPicture &&
+               depth_ < 3) {
+      const auto* ps = static_cast<const SkPictureShader*>(sb);
+      sk_sp<SkPicture> pic = ps->picture();
+      if (pic) {
+        SkRect tile = ps->tile();
+        if (tile.isEmpty()) {
+          tile = pic->cullRect();
+        }
+        int pw = std::max(1, static_cast<int>(std::ceil(std::max(tile.right(), tile.width()))));
+        int ph = std::max(1, static_cast<int>(std::ceil(std::max(tile.bottom(), tile.height()))));
+        BvsSkCanvas child_canvas(pw, ph, depth_ + 1);
+        pic->playback(&child_canvas);
+        if (child_canvas.op_count() > 0) {
+          const uint64_t child_dl_id =
+              0x5000000000000000ULL | static_cast<uint64_t>(pic->uniqueID());
+          BvsClient::Get().SendDefineDisplayList(
+              child_dl_id, ToRect(tile), child_canvas.op_count(),
+              child_canvas.ops_bytes());
+          shader_buf.U8(kShaderPicture);
+          shader_buf.U64(child_dl_id);
+          shader_buf.WriteRect(ToRect(tile));
+          shader_buf.U8(MapTileMode(ps->tileModeX()));
+          shader_buf.U8(MapTileMode(ps->tileModeY()));
+          WriteMatrix2d(shader_buf, shader_lm);
+          has_shader = true;
+        }
+      }
+    } else if (sb) {
+      SkMatrix img_lm = SkMatrix::I();
+      SkTileMode tile_modes[2] = {SkTileMode::kClamp, SkTileMode::kClamp};
+      if (SkImage* img = sb->isAImage(&img_lm, tile_modes)) {
+        uint64_t image_id = EnsureImageSent(img);
+        if (image_id != 0) {
+          SkMatrix combined = shader_lm;
+          combined.preConcat(img_lm);
+          shader_buf.U8(kShaderImage);
+          shader_buf.U64(image_id);
+          shader_buf.U8(MapTileMode(tile_modes[0]));
+          shader_buf.U8(MapTileMode(tile_modes[1]));
+          WriteMatrix2d(shader_buf, combined);
+          has_shader = true;
         }
       } else {
-        // Unsupported complex shader (e.g. pattern/mask): don't paint opaque black.
-        color = 0x00000000;
+        SkShaderBase::GradientInfo info;
+        info.fColorCount = 0;
+        SkMatrix grad_lm = SkMatrix::I();
+        auto gtype = sb->asGradient(&info, &grad_lm);
+        if (gtype != SkShaderBase::GradientType::kNone &&
+            info.fColorCount >= 2 && info.fColorCount <= 255) {
+          std::vector<SkColor4f> raw_colors(
+              static_cast<size_t>(info.fColorCount));
+          std::vector<SkScalar> raw_offsets(
+              static_cast<size_t>(info.fColorCount));
+          info.fColors = raw_colors.data();
+          info.fColorOffsets = raw_offsets.data();
+          grad_lm = SkMatrix::I();
+          gtype = sb->asGradient(&info, &grad_lm);
+
+          const int n = std::min<int>(info.fColorCount,
+                                      static_cast<int>(raw_colors.size()));
+          SkMatrix combined = shader_lm;
+          combined.preConcat(grad_lm);
+
+          auto write_stops = [&]() {
+            shader_buf.U8(MapTileMode(info.fTileMode));
+            WriteMatrix2d(shader_buf, combined);
+            shader_buf.U8(static_cast<uint8_t>(n));
+            for (int i = 0; i < n; ++i) {
+              SkColor4f c = raw_colors[static_cast<size_t>(i)];
+              c.fA *= shader_alpha;
+              shader_buf.U32(SkColorToArgb(c.toSkColor()));
+            }
+            for (int i = 0; i < n; ++i) {
+              shader_buf.F32(raw_offsets[static_cast<size_t>(i)]);
+            }
+          };
+
+          if (gtype == SkShaderBase::GradientType::kLinear) {
+            shader_buf.U8(kShaderLinear);
+            shader_buf.F32(info.fPoint[0].x());
+            shader_buf.F32(info.fPoint[0].y());
+            shader_buf.F32(info.fPoint[1].x());
+            shader_buf.F32(info.fPoint[1].y());
+            write_stops();
+            has_shader = true;
+          } else if (gtype == SkShaderBase::GradientType::kRadial) {
+            shader_buf.U8(kShaderRadial);
+            shader_buf.F32(info.fPoint[0].x());
+            shader_buf.F32(info.fPoint[0].y());
+            shader_buf.F32(info.fRadius[0]);
+            write_stops();
+            has_shader = true;
+          } else if (gtype == SkShaderBase::GradientType::kConical) {
+            shader_buf.U8(kShaderConical);
+            shader_buf.F32(info.fPoint[0].x());
+            shader_buf.F32(info.fPoint[0].y());
+            shader_buf.F32(info.fRadius[0]);
+            shader_buf.F32(info.fPoint[1].x());
+            shader_buf.F32(info.fPoint[1].y());
+            shader_buf.F32(info.fRadius[1]);
+            write_stops();
+            has_shader = true;
+          } else if (gtype == SkShaderBase::GradientType::kSweep) {
+            const float t_scale = info.fPoint[1].x();
+            const float t_bias = info.fPoint[1].y();
+            const float start_angle = -t_bias * 360.0f;
+            const float end_angle =
+                (t_scale != 0.0f ? (1.0f / t_scale - t_bias) : 1.0f) * 360.0f;
+            shader_buf.U8(kShaderSweep);
+            shader_buf.F32(info.fPoint[0].x());
+            shader_buf.F32(info.fPoint[0].y());
+            shader_buf.F32(start_angle);
+            shader_buf.F32(end_angle);
+            write_stops();
+            has_shader = true;
+          }
+        }
       }
+    }
+
+    if (has_shader) {
+      flags |= kPaintShader;
+    } else if (!sb || !sb->isConstant(nullptr)) {
+      // Unsupported complex shader: avoid painting opaque black fallback.
+      color = 0x00000000;
     }
   }
 
@@ -184,6 +362,17 @@ void BvsSkCanvas::WritePaint(const SkPaint& paint) {
     }
   }
 
+  float dash_phase = 0.0f;
+  std::vector<float> dash_intervals;
+  if (const SkPathEffect* pe = paint.getPathEffect()) {
+    if (auto dash = as_PEB(pe)->asADash();
+        dash && !dash->fIntervals.empty() && dash->fIntervals.size() <= 255) {
+      dash_phase = dash->fPhase;
+      dash_intervals.assign(dash->fIntervals.begin(), dash->fIntervals.end());
+      flags |= kPaintDash;
+    }
+  }
+
   ops_.U8(flags);
   ops_.U32(color);
   if (is_stroke) {
@@ -191,25 +380,18 @@ void BvsSkCanvas::WritePaint(const SkPaint& paint) {
   }
   ops_.U8(MapBlendMode(paint.getBlendMode_or(SkBlendMode::kSrcOver)));
 
-  if (has_linear) {
-    ops_.F32(gx0);
-    ops_.F32(gy0);
-    ops_.F32(gx1);
-    ops_.F32(gy1);
-    ops_.U8(static_cast<uint8_t>(gcolors.size()));
-    for (uint32_t c : gcolors) ops_.U32(c);
-    for (float pos : gpositions) ops_.F32(pos);
+  if (has_shader) {
+    ops_.Bytes(shader_buf.data().data(), shader_buf.data().size());
   }
   if (blur_sigma > 0.0f) {
     ops_.F32(blur_sigma);
   }
-  if (has_radial) {
-    ops_.F32(gx0);
-    ops_.F32(gy0);
-    ops_.F32(gradius);
-    ops_.U8(static_cast<uint8_t>(gcolors.size()));
-    for (uint32_t c : gcolors) ops_.U32(c);
-    for (float pos : gpositions) ops_.F32(pos);
+  if (!dash_intervals.empty()) {
+    ops_.F32(dash_phase);
+    ops_.U8(static_cast<uint8_t>(dash_intervals.size()));
+    for (float v : dash_intervals) {
+      ops_.F32(v);
+    }
   }
 }
 
@@ -375,9 +557,24 @@ SkCanvas::SaveLayerStrategy BvsSkCanvas::getSaveLayerStrategy(
       rec.fPaint
           ? MapBlendMode(rec.fPaint->getBlendMode_or(SkBlendMode::kSrcOver))
           : 0;
+  float blur_sigma = 0.0f;
+  if (rec.fPaint) {
+    const SkImageFilter* f = rec.fPaint->getImageFilter();
+    for (int depth = 0; f && depth < 4; ++depth) {
+      const char* name = f->getTypeName();
+      if (name && std::string_view(name) == "SkBlurImageFilter") {
+        SkRect fast = f->computeFastBounds(SkRect::MakeEmpty());
+        if (fast.right() > 0.0f) {
+          blur_sigma = fast.right() / 3.0f;
+        }
+        break;
+      }
+      f = f->countInputs() > 0 ? f->getInput(0) : nullptr;
+    }
+  }
   ops_.U8(alpha);
   ops_.U8(blend);
-  ops_.F32(0.0f);  // blur_sigma
+  ops_.F32(blur_sigma);
   ++op_count_;
   return SkNoDrawCanvas::getSaveLayerStrategy(rec);
 }
@@ -459,8 +656,14 @@ void BvsSkCanvas::onClipRRect(const SkRRect& rrect,
 void BvsSkCanvas::onClipPath(const SkPath& path,
                              SkClipOp op,
                              ClipEdgeStyle edge_style) {
+  const auto ft = path.getFillType();
+  const bool even_odd = ft == SkPathFillType::kEvenOdd ||
+                        ft == SkPathFillType::kInverseEvenOdd;
+  const bool inverse = ft == SkPathFillType::kInverseWinding ||
+                       ft == SkPathFillType::kInverseEvenOdd;
   const uint8_t flags = (edge_style == kSoft_ClipEdgeStyle ? 1 : 0) |
-                        (op == SkClipOp::kDifference ? 2 : 0);
+                        (op == SkClipOp::kDifference ? 2 : 0) |
+                        (even_odd ? 4 : 0) | (inverse ? 8 : 0);
   ops_.U8(kOpClipPath);
   WritePathData(path);
   ops_.U8(flags);
@@ -477,41 +680,6 @@ void BvsSkCanvas::onDrawPaint(const SkPaint& paint) {
 }
 
 void BvsSkCanvas::onDrawRect(const SkRect& rect, const SkPaint& paint) {
-  if (const SkShader* shader = paint.getShader()) {
-    SkMatrix img_matrix = SkMatrix::I();
-    SkTileMode tile_modes[2] = {SkTileMode::kClamp, SkTileMode::kClamp};
-    if (SkImage* img = shader->isAImage(&img_matrix, tile_modes)) {
-      uint64_t image_id = EnsureImageSent(img);
-      if (image_id != 0) {
-        ops_.U8(kOpSave);
-        ++op_count_;
-        ops_.U8(kOpClipRect);
-        ops_.WriteRect(ToRect(rect));
-        ops_.U8(paint.isAntiAlias() ? 1 : 0);
-        ++op_count_;
-        ops_.U8(kOpConcatMatrix);
-        ops_.F32(img_matrix.getScaleX());
-        ops_.F32(img_matrix.getSkewX());
-        ops_.F32(img_matrix.getTranslateX());
-        ops_.F32(img_matrix.getSkewY());
-        ops_.F32(img_matrix.getScaleY());
-        ops_.F32(img_matrix.getTranslateY());
-        ++op_count_;
-        Rect img_rect{0.0f, 0.0f, static_cast<float>(img->width()),
-                      static_cast<float>(img->height())};
-        ops_.U8(kOpDrawImageRect);
-        ops_.U64(image_id);
-        ops_.WriteRect(img_rect);
-        ops_.WriteRect(img_rect);
-        ops_.U8(1);
-        ops_.U8(paint.getAlpha());
-        ++op_count_;
-        ops_.U8(kOpRestore);
-        ++op_count_;
-        return;
-      }
-    }
-  }
   ops_.U8(kOpDrawRect);
   ops_.WriteRect(ToRect(rect));
   WritePaint(paint);
@@ -584,8 +752,14 @@ void BvsSkCanvas::onDrawArc(const SkRect& oval,
 }
 
 void BvsSkCanvas::onDrawPath(const SkPath& path, const SkPaint& paint) {
+  const auto ft = path.getFillType();
+  const bool even_odd = ft == SkPathFillType::kEvenOdd ||
+                        ft == SkPathFillType::kInverseEvenOdd;
+  const bool inverse = ft == SkPathFillType::kInverseWinding ||
+                       ft == SkPathFillType::kInverseEvenOdd;
   ops_.U8(kOpDrawPath);
   WritePathData(path);
+  ops_.U8((even_odd ? 1 : 0) | (inverse ? 2 : 0));
   WritePaint(paint);
   ++op_count_;
 }

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>05 Patterns & Images</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #f1f5f9; color: #0f172a; font-family: Arial, sans-serif; padding: 32px; }
+  h1 { font-size: 24px; margin-bottom: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
+  .card { background: #fff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 16px; }
+  .card h2 { font-size: 14px; margin-bottom: 10px; color: #334155; }
+  .tile-repeat {
+    height: 150px; border-radius: 8px; border: 1px solid #94a3b8;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32'%3E%3Crect width='16' height='16' fill='%233b82f6'/%3E%3Crect x='16' y='16' width='16' height='16' fill='%233b82f6'/%3E%3Crect x='16' width='16' height='16' fill='%23dbeafe'/%3E%3Crect y='16' width='16' height='16' fill='%23dbeafe'/%3E%3C/svg%3E");
+    background-repeat: repeat;
+  }
+  .tile-x {
+    height: 150px; border-radius: 8px; border: 1px solid #94a3b8; background-color: #fef3c7;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='40'%3E%3Ccircle cx='20' cy='20' r='14' fill='%23f59e0b'/%3E%3C/svg%3E");
+    background-repeat: repeat-x; background-position: 0 55px;
+  }
+  .rounded-img {
+    width: 100%; height: 150px; border-radius: 24px; object-fit: cover; display: block;
+  }
+  .canvas-box { width: 100%; height: 150px; border-radius: 8px; display: block; }
+  .dashed { height: 150px; border-radius: 14px; border: 4px dashed #6366f1; background: #eef2ff; display: flex; align-items: center; justify-content: center; font-weight: 700; color: #4338ca; }
+  .dotted { height: 150px; border-radius: 14px; border: 5px dotted #ec4899; background: #fdf2f8; display: flex; align-items: center; justify-content: center; font-weight: 700; color: #be185d; }
+</style>
+</head>
+<body>
+  <h1>Tiled Patterns, Images, Canvas 2D &amp; Styled Borders</h1>
+  <div class="grid">
+    <div class="card"><h2>background-repeat: repeat</h2><div class="tile-repeat"></div></div>
+    <div class="card"><h2>background-repeat: repeat-x</h2><div class="tile-x"></div></div>
+    <div class="card"><h2>Rounded Data-URI Image</h2><img class="rounded-img" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='150'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%230ea5e9'/%3E%3Cstop offset='1' stop-color='%236366f1'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='300' height='150' fill='url(%23g)'/%3E%3Ccircle cx='80' cy='75' r='45' fill='%23fde047'/%3E%3Cpolygon points='170,120 220,30 270,120' fill='%2310b981'/%3E%3C/svg%3E" /></div>
+    <div class="card"><h2>2D Canvas Bitmap</h2><canvas id="c" class="canvas-box" width="320" height="150"></canvas></div>
+    <div class="card"><h2>Dashed Rounded Border</h2><div class="dashed">4px dashed</div></div>
+    <div class="card"><h2>Dotted Rounded Border</h2><div class="dotted">5px dotted</div></div>
+  </div>
+  <script>
+    const ctx = document.getElementById("c").getContext("2d");
+    const g = ctx.createLinearGradient(0, 0, 320, 150);
+    g.addColorStop(0, "#111827");
+    g.addColorStop(1, "#312e81");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 320, 150);
+    for (let i = 0; i < 8; i++) {
+      ctx.fillStyle = `hsl(${i * 45}, 85%, 60%)`;
+      ctx.beginPath();
+      ctx.arc(32 + i * 36, 75 + Math.sin(i) * 28, 18, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  </script>
+</body>
+</html>

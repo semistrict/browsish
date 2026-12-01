@@ -19,7 +19,8 @@ export type MainToWorkerMsg =
   | { type: "pointer"; kind: 0 | 1 | 2; button: number; x: number; y: number; modifiers: number }
   | { type: "wheel"; x: number; y: number; deltaX: number; deltaY: number }
   | { type: "key"; kind: 0 | 1; modifiers: number; code: string; key: string; text: string }
-  | { type: "resetBench" };
+  | { type: "resetBench" }
+  | { type: "capturePng"; reqId: number };
 
 export type WorkerToMainMsg =
   | { type: "status"; connected: boolean }
@@ -30,6 +31,7 @@ export type WorkerToMainMsg =
       cursor: number;
       canGoBack: boolean;
       canGoForward: boolean;
+      isLoading: boolean;
     }
   | {
       type: "stats";
@@ -38,4 +40,5 @@ export type WorkerToMainMsg =
       localScrollY: number;
       serverScrollY: number;
     }
+  | { type: "pngCaptured"; reqId: number; png: Uint8Array | null }
   | { type: "error"; message: string };

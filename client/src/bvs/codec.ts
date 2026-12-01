@@ -83,6 +83,17 @@ class BinReader {
     return [this.f32(), this.f32(), this.f32(), this.f32(), this.f32(), this.f32()];
   }
 
+  gradientStops() {
+    const tileMode = this.u8();
+    const matrix = this.matrix();
+    const n = this.u8();
+    const colors = new Uint32Array(n);
+    for (let i = 0; i < n; i++) colors[i] = this.u32();
+    const positions = new Float32Array(n);
+    for (let i = 0; i < n; i++) positions[i] = this.f32();
+    return { tileMode, matrix, colors, positions };
+  }
+
   paint(): Paint {
     const flags = this.u8();
     const color = this.u32();
@@ -90,31 +101,68 @@ class BinReader {
     const antialias = (flags & 2) !== 0;
     const strokeWidth = stroke ? this.f32() : 0;
     const blendMode = this.u8();
-    let linearGradient: Paint["linearGradient"] = null;
+    let shader: Paint["shader"] = null;
     if ((flags & 4) !== 0) {
-      const x0 = this.f32();
-      const y0 = this.f32();
-      const x1 = this.f32();
-      const y1 = this.f32();
-      const n = this.u8();
-      const colors = new Uint32Array(n);
-      for (let i = 0; i < n; i++) colors[i] = this.u32();
-      const positions = new Float32Array(n);
-      for (let i = 0; i < n; i++) positions[i] = this.f32();
-      linearGradient = { x0, y0, x1, y1, colors, positions };
+      const kind = this.u8();
+      if (kind === 0) {
+        const x0 = this.f32();
+        const y0 = this.f32();
+        const x1 = this.f32();
+        const y1 = this.f32();
+        shader = { kind: "Linear", x0, y0, x1, y1, ...this.gradientStops() };
+      } else if (kind === 1) {
+        const cx = this.f32();
+        const cy = this.f32();
+        const radius = this.f32();
+        shader = { kind: "Radial", cx, cy, radius, ...this.gradientStops() };
+      } else if (kind === 2) {
+        const startX = this.f32();
+        const startY = this.f32();
+        const startR = this.f32();
+        const endX = this.f32();
+        const endY = this.f32();
+        const endR = this.f32();
+        shader = {
+          kind: "Conical",
+          startX,
+          startY,
+          startR,
+          endX,
+          endY,
+          endR,
+          ...this.gradientStops(),
+        };
+      } else if (kind === 3) {
+        const cx = this.f32();
+        const cy = this.f32();
+        const startAngle = this.f32();
+        const endAngle = this.f32();
+        shader = { kind: "Sweep", cx, cy, startAngle, endAngle, ...this.gradientStops() };
+      } else if (kind === 4) {
+        const imageId = this.u64();
+        const tmx = this.u8();
+        const tmy = this.u8();
+        const matrix = this.matrix();
+        shader = { kind: "Image", imageId, tmx, tmy, matrix };
+      } else if (kind === 5) {
+        const displayListId = this.u64();
+        const tile = this.rect();
+        const tmx = this.u8();
+        const tmy = this.u8();
+        const matrix = this.matrix();
+        shader = { kind: "Picture", displayListId, tile, tmx, tmy, matrix };
+      } else {
+        throw new Error(`Unknown PaintShader kind ${kind}`);
+      }
     }
     const blurSigma = (flags & 8) !== 0 ? this.f32() : null;
-    let radialGradient: Paint["radialGradient"] = null;
+    let dash: Paint["dash"] = null;
     if ((flags & 16) !== 0) {
-      const cx = this.f32();
-      const cy = this.f32();
-      const radius = this.f32();
+      const phase = this.f32();
       const n = this.u8();
-      const colors = new Uint32Array(n);
-      for (let i = 0; i < n; i++) colors[i] = this.u32();
-      const positions = new Float32Array(n);
-      for (let i = 0; i < n; i++) positions[i] = this.f32();
-      radialGradient = { cx, cy, radius, colors, positions };
+      const intervals = new Float32Array(n);
+      for (let i = 0; i < n; i++) intervals[i] = this.f32();
+      dash = { phase, intervals };
     }
     return {
       color,
@@ -122,9 +170,9 @@ class BinReader {
       strokeWidth,
       antialias,
       blendMode,
-      linearGradient,
-      radialGradient,
+      shader,
       blurSigma,
+      dash,
     };
   }
 
@@ -181,6 +229,8 @@ class BinReader {
           points,
           antialias: (flags & 1) !== 0,
           difference: (flags & 2) !== 0,
+          evenOdd: (flags & 4) !== 0,
+          inverse: (flags & 8) !== 0,
         };
       }
       case 0x10:
@@ -233,8 +283,16 @@ class BinReader {
         const pLen = this.u32();
         const points = new Float32Array(pLen);
         for (let i = 0; i < pLen; i++) points[i] = this.f32();
+        const pathFlags = this.u8();
         const paint = this.paint();
-        return { kind: "DrawPath", verbs, points, paint };
+        return {
+          kind: "DrawPath",
+          verbs,
+          points,
+          evenOdd: (pathFlags & 1) !== 0,
+          inverse: (pathFlags & 2) !== 0,
+          paint,
+        };
       }
       case 0x15:
         return {
@@ -380,6 +438,9 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
         } else {
           payloadKind = { kind: "ExternalTexture", surfaceId: p.u64(), dstRect: p.rect() };
         }
+        const blendMode = p.u8();
+        const filterBlurSigma = p.f32();
+        const backdropBlurSigma = p.f32();
         layers[i] = {
           layerId,
           scrollId,
@@ -388,6 +449,9 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
           transform,
           clipRect,
           payload: payloadKind,
+          blendMode,
+          filterBlurSigma,
+          backdropBlurSigma,
         };
       }
       return {

@@ -39,6 +39,15 @@ function percentile(arr: number[], p: number): number {
   return sorted[idx];
 }
 
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
 interface ClientBackend {
   resize(w: number, h: number, dpr: number): void;
   navigate(url: string): void;
@@ -48,6 +57,7 @@ interface ClientBackend {
   wheel(x: number, y: number, deltaX: number, deltaY: number): void;
   key(kind: 0 | 1, modifiers: number, code: string, key: string, text: string): void;
   resetBench(): void;
+  capturePng(): Promise<Uint8Array | null>;
   latestStats(): {
     render: RenderStats;
     net: NetSimStats;
@@ -59,6 +69,7 @@ interface ClientBackend {
 async function boot() {
   const canvas = document.getElementById("surface") as HTMLCanvasElement;
   const wrap = document.getElementById("viewport-wrap") as HTMLElement;
+  const chrome = document.getElementById("chrome") as HTMLElement;
   const hud = document.getElementById("hud") as HTMLElement;
   const statusPill = document.getElementById("status-pill") as HTMLElement;
   const urlForm = document.getElementById("url-form") as HTMLFormElement;
@@ -71,9 +82,16 @@ async function boot() {
   const params = new URLSearchParams(location.search);
   const initialNet = params.get("net") ?? "direct";
   const initialRoute = params.get("url");
+  const bareMode = params.get("bare") === "1";
+  const dprOverride = Number(params.get("dpr"));
   const forceMainThread = params.get("worker") === "0";
   const useWorker =
     !forceMainThread && typeof canvas.transferControlToOffscreen === "function";
+
+  if (bareMode) {
+    chrome.style.display = "none";
+    hud.style.display = "none";
+  }
 
   for (const p of NET_PROFILES) {
     const opt = document.createElement("option");
@@ -85,10 +103,14 @@ async function boot() {
 
   const currentViewport = () => {
     const rect = wrap.getBoundingClientRect();
+    const dpr =
+      Number.isFinite(dprOverride) && dprOverride > 0
+        ? dprOverride
+        : window.devicePixelRatio || 1;
     return {
       w: Math.max(320, Math.round(rect.width)),
       h: Math.max(240, Math.round(rect.height)),
-      dpr: window.devicePixelRatio || 1,
+      dpr,
     };
   };
 
@@ -110,7 +132,12 @@ async function boot() {
   };
   requestAnimationFrame(trackMainRaf);
 
+  let isConnected = false;
+  let currentUrl = "";
+  let isPageLoading = true;
+
   const onStatus = (connected: boolean) => {
+    isConnected = connected;
     if (connected) {
       statusPill.textContent = "connected";
       statusPill.classList.add("connected");
@@ -126,7 +153,10 @@ async function boot() {
     cursor: number;
     canGoBack: boolean;
     canGoForward: boolean;
+    isLoading: boolean;
   }) => {
+    currentUrl = meta.url;
+    isPageLoading = meta.isLoading;
     if (document.activeElement !== urlInput) {
       urlInput.value = meta.url;
     }
@@ -145,6 +175,8 @@ async function boot() {
       type: "module",
     });
     let cachedStats: ReturnType<ClientBackend["latestStats"]> = null;
+    let nextCaptureId = 1;
+    const pendingCaptures = new Map<number, (png: Uint8Array | null) => void>();
     const sendToWorker = (msg: MainToWorkerMsg, transfer?: Transferable[]) => {
       if (transfer) worker.postMessage(msg, transfer);
       else worker.postMessage(msg);
@@ -161,6 +193,12 @@ async function boot() {
           localScrollY: msg.localScrollY,
           serverScrollY: msg.serverScrollY,
         };
+      } else if (msg.type === "pngCaptured") {
+        const resolve = pendingCaptures.get(msg.reqId);
+        if (resolve) {
+          pendingCaptures.delete(msg.reqId);
+          resolve(msg.png);
+        }
       } else if (msg.type === "error") {
         hud.textContent = `Worker error: ${msg.message}`;
       }
@@ -192,6 +230,12 @@ async function boot() {
       key: (kind, modifiers, code, key, text) =>
         sendToWorker({ type: "key", kind, modifiers, code, key, text }),
       resetBench: () => sendToWorker({ type: "resetBench" }),
+      capturePng: () =>
+        new Promise((resolve) => {
+          const reqId = nextCaptureId++;
+          pendingCaptures.set(reqId, resolve);
+          sendToWorker({ type: "capturePng", reqId });
+        }),
       latestStats: () => cachedStats,
     };
   } else {
@@ -241,6 +285,7 @@ async function boot() {
         ws.send(encodeKeyEvent(inputSeq, kind, modifiers, code, key, text));
       },
       resetBench: () => renderer.resetPeaks(),
+      capturePng: async () => renderer.capturePng(),
       latestStats: () => {
         const sc = renderer.scroll.primaryScrollOffsets();
         return {
@@ -252,6 +297,32 @@ async function boot() {
       },
     };
   }
+
+  (window as unknown as Record<string, unknown>).__browsish = {
+    navigate: (url: string) => {
+      isPageLoading = true;
+      backend.navigate(url);
+    },
+    capturePngBase64: async () => {
+      const png = await backend.capturePng();
+      return png ? uint8ToBase64(png) : "";
+    },
+    getState: () => {
+      const latest = backend.latestStats();
+      const s = latest?.render;
+      return {
+        connected: isConnected,
+        url: currentUrl,
+        isLoading: isPageLoading,
+        frameSeq: Number(s?.frameSeq ?? 0n),
+        wireBytesTotal: s?.wireBytesTotal ?? 0,
+        fontsCached: s?.fontsCached ?? 0,
+        imagesCached: s?.imagesCached ?? 0,
+        picturesCached: s?.picturesCached ?? 0,
+        lastSceneLayers: s?.lastSceneLayers ?? 0,
+      };
+    },
+  };
 
   (window as unknown as Record<string, unknown>).__browsishBench = {
     reset: () => {

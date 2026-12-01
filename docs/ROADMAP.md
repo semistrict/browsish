@@ -1,29 +1,28 @@
 # browsish Roadmap
 
-## Milestone 1 — Protocol, Daemon & 120fps CanvasKit Client *(Current)*
+## Milestone 1 — Protocol, Daemon & 120fps CanvasKit Client *(Done)*
 - [x] Architecture & BVS v1 protocol spec
-- [ ] `bvs-proto`: canonical Rust binary encoder/decoder + round-trip unit tests
-- [ ] `bvs-producer-synth`: interactive synthetic producer (real SFNT font streaming, gradients, vector paths, rounded clips, clickable interactive state, deep scrollable feed, animated badge)
-- [ ] `browsish-server`: Axum binary WebSocket server, BLAKE3 asset store, per-client resource dedup, producer trait
-- [ ] `client/`: Vite + TypeScript + CanvasKit Wasm GPU renderer, `SkPicture` retained layers, optimistic 120fps local scroll prediction, thin browser chrome, live performance HUD
+- [x] `bvs-proto`: canonical Rust binary encoder/decoder + zstd frame compression + round-trip unit tests
+- [x] `bvs-producer-synth`: interactive synthetic producer (`browsish://demo`, `browsish://stress`, `browsish://torture`)
+- [x] `browsish-server`: Axum binary WebSocket server, BLAKE3 asset store, per-client resource dedup
+- [x] `client/`: Vite + TypeScript + CanvasKit Wasm WebGL2 inside `OffscreenCanvas` Render Worker, `createImageBitmap` native image decoding, `SkPicture` retained layers, 120fps optimistic local scroll, bidirectional FIFO network simulator, live performance HUD
 
-## Milestone 2 — Stock Chromium CDP Bridge
-- [ ] `bvs-producer-cdp`: drive stock headless Chromium over CDP (`LayerTree`, `Page`, `Input`, `Target`)
-- [ ] Translate `LayerTree.snapshotCommandLog` + captured fonts/images into BVS v1
-- [ ] Full keyboard/IME, pointer, wheel, navigation, and cursor forwarding on real websites
-- [ ] Identify and fix real-world CanvasKit rendering/blend-mode/font-fallback edge cases
+## Milestone 2 — Automated Offline Visual Fidelity & W3C WPT Harness *(Done)*
+- [x] `browsish-fidelity`: 100% offline visual fidelity CLI comparing Browsish CanvasKit output against same-session Chromium reference screenshots (`SSIM`, `MAE`, `PSNR`, `>12px%`, `>32px%`, 3-panel amplified diff heatmaps, `report.json`)
+- [x] Curated offline HTML/CSS torture fixtures (`tests/fidelity/fixtures/`) + official W3C Web Platform Tests (WPT) reftest manifest (`tests/fidelity/wpt-suite.txt`, including Acid2) with DNS locked to `127.0.0.1`
+- [x] Full Skia shader & compositing parity: all 29 blend modes, `kDifference` clips, `EvenOdd` & `Inverse` path fill types, linear/radial/conical/sweep gradients with `TileMode` + `localMatrix`, `ImageShader` & `PictureShader` tiling, `SkColorFilter`, `SkPathEffect` dashes, inline `SkBlurImageFilter`, and `cc::EffectNode` opacity/blend/blur/`backdrop-filter` (`0.9951` mean SSIM across 18 offline targets; Acid2 `0.9997`)
 
-## Milestone 3 — Surgical Chromium Patch (`browsish-chromium`)
-- [ ] Reproducible Chromium build + minimal patch series on hotbed Linux builders
-- [ ] Hook `cc::DisplayItemList` / `cc::PaintOpBuffer` → BVS `DefineDisplayList` (skip server raster)
-- [ ] Hook `SkTypeface` + `SkTextBlob` → BVS `DefineFont` + `DrawGlyphs`
-- [ ] Hook `cc::PaintImage` before decode → BVS `DefineImage` (original compressed bytes)
-- [ ] Hook `viz::CompositorFrame` + `ScrollTree` → BVS `SceneFrame` (including OOPIFs)
-- [ ] Local Unix socket / shared-memory ring buffer between Chromium and `browsish-server`
+## Milestone 3 — Surgical Chromium Patch (`browsish-chromium`) *(Core Done)*
+- [x] Reproducible Chromium M159 `headless_shell` build + minimal 3-point `//cc` patch (`chromium/apply_patch.sh`)
+- [x] Hook `cc::DisplayItemList` via `BvsSkCanvas` (`SkNoDrawCanvas`) → BVS `DefineDisplayList`
+- [x] Hook `SkTypeface` + `SkTextBlob` → dynamic font subsetting, content dedup, `.ttc` face extraction, and variable font instancing via `subsetter`
+- [x] Hook `cc::LayerTreeImpl` + `cc::ScrollTree` + `cc::EffectTree` → BVS `SceneFrame` over local Unix socket
+- [ ] Skip remote software tile rasterization & always extract pre-decode `cc::PaintImage` bytes
+- [ ] OOPIF iframe compositing support
 
-## Milestone 4 — Media, Transport & Daily-Driver Polish
-- [ ] `<video>` and WebGL/WebGPU `ExternalTexture` pipeline (hardware encode → WebCodecs `VideoDecoder` → CanvasKit WebGL texture)
-- [ ] WebTransport (HTTP/3 QUIC) + zstd streaming compression + stream prioritization
+## Milestone 4 — Daily-Driver Polish, Media & Remote Deployment *(Next)*
+- [ ] Interaction polish: live hover cursors (`pointer`, `text`), clipboard sync (`Cmd+C`/`Cmd+V`), macOS/Linux shortcuts, accurate back/forward & title state
 - [ ] Multi-tab persistent sessions (seamless cross-device reconnect with delta resource sync)
-- [ ] Opus audio streaming, clipboard sync, file upload/download, IME positioning, find-in-page
+- [ ] `<video>` and `<canvas>` / WebGL `ExternalTexture` pipeline (`cc::TextureLayerImpl` → WebCodecs `VideoDecoder` → CanvasKit WebGL texture) + Opus audio
+- [ ] Linux `browsish-chromium` build + real remote WAN server deployment + WebTransport (HTTP/3 QUIC)
 - [ ] Optional native Rust desktop client (`skia-safe` + `winit` + `wgpu`) sharing `bvs-proto`

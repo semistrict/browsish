@@ -4,21 +4,45 @@ export const BVS_VERSION = 1;
 export type Rect = [number, number, number, number]; // [left, top, right, bottom]
 export type Matrix2d = [number, number, number, number, number, number];
 
-export interface LinearGradient {
-  x0: number;
-  y0: number;
-  x1: number;
-  y1: number;
+export interface GradientStops {
+  tileMode: number;
+  matrix: Matrix2d;
   colors: Uint32Array;
   positions: Float32Array;
 }
 
-export interface RadialGradient {
-  cx: number;
-  cy: number;
-  radius: number;
-  colors: Uint32Array;
-  positions: Float32Array;
+export type PaintShader =
+  | ({ kind: "Linear"; x0: number; y0: number; x1: number; y1: number } & GradientStops)
+  | ({ kind: "Radial"; cx: number; cy: number; radius: number } & GradientStops)
+  | ({
+      kind: "Conical";
+      startX: number;
+      startY: number;
+      startR: number;
+      endX: number;
+      endY: number;
+      endR: number;
+    } & GradientStops)
+  | ({
+      kind: "Sweep";
+      cx: number;
+      cy: number;
+      startAngle: number;
+      endAngle: number;
+    } & GradientStops)
+  | { kind: "Image"; imageId: bigint; tmx: number; tmy: number; matrix: Matrix2d }
+  | {
+      kind: "Picture";
+      displayListId: bigint;
+      tile: Rect;
+      tmx: number;
+      tmy: number;
+      matrix: Matrix2d;
+    };
+
+export interface DashEffect {
+  phase: number;
+  intervals: Float32Array;
 }
 
 export interface Paint {
@@ -27,9 +51,9 @@ export interface Paint {
   strokeWidth: number;
   antialias: boolean;
   blendMode: number;
-  linearGradient: LinearGradient | null;
-  radialGradient: RadialGradient | null;
+  shader: PaintShader | null;
   blurSigma: number | null;
+  dash: DashEffect | null;
 }
 
 export type PaintOp =
@@ -47,7 +71,15 @@ export type PaintOp =
   | { kind: "ConcatMatrix"; matrix: Matrix2d }
   | { kind: "ClipRect"; rect: Rect; antialias: boolean; difference: boolean }
   | { kind: "ClipRRect"; rect: Rect; rx: number; ry: number; antialias: boolean; difference: boolean }
-  | { kind: "ClipPath"; verbs: Uint8Array; points: Float32Array; antialias: boolean; difference: boolean }
+  | {
+      kind: "ClipPath";
+      verbs: Uint8Array;
+      points: Float32Array;
+      antialias: boolean;
+      difference: boolean;
+      evenOdd: boolean;
+      inverse: boolean;
+    }
   | { kind: "DrawRect"; rect: Rect; paint: Paint }
   | { kind: "DrawRRect"; rect: Rect; rx: number; ry: number; paint: Paint }
   | {
@@ -63,7 +95,14 @@ export type PaintOp =
   | { kind: "DrawOval"; rect: Rect; paint: Paint }
   | { kind: "DrawCircle"; cx: number; cy: number; radius: number; paint: Paint }
   | { kind: "DrawLine"; x0: number; y0: number; x1: number; y1: number; paint: Paint }
-  | { kind: "DrawPath"; verbs: Uint8Array; points: Float32Array; paint: Paint }
+  | {
+      kind: "DrawPath";
+      verbs: Uint8Array;
+      points: Float32Array;
+      evenOdd: boolean;
+      inverse: boolean;
+      paint: Paint;
+    }
   | {
       kind: "DrawImageRect";
       imageId: bigint;
@@ -115,6 +154,9 @@ export interface LayerQuad {
   transform: Matrix2d;
   clipRect: Rect | null;
   payload: LayerQuadKind;
+  blendMode: number;
+  filterBlurSigma: number;
+  backdropBlurSigma: number;
 }
 
 export type ServerMessage =

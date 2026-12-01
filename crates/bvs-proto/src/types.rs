@@ -69,6 +69,16 @@ pub enum BlendMode {
     Modulate = 15,
     Darken = 16,
     Lighten = 17,
+    ColorDodge = 18,
+    ColorBurn = 19,
+    HardLight = 20,
+    SoftLight = 21,
+    Difference = 22,
+    Exclusion = 23,
+    Hue = 24,
+    Saturation = 25,
+    Color = 26,
+    Luminosity = 27,
 }
 
 impl BlendMode {
@@ -92,6 +102,37 @@ impl BlendMode {
             15 => Some(Self::Modulate),
             16 => Some(Self::Darken),
             17 => Some(Self::Lighten),
+            18 => Some(Self::ColorDodge),
+            19 => Some(Self::ColorBurn),
+            20 => Some(Self::HardLight),
+            21 => Some(Self::SoftLight),
+            22 => Some(Self::Difference),
+            23 => Some(Self::Exclusion),
+            24 => Some(Self::Hue),
+            25 => Some(Self::Saturation),
+            26 => Some(Self::Color),
+            27 => Some(Self::Luminosity),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TileMode {
+    Clamp = 0,
+    Repeat = 1,
+    Mirror = 2,
+    Decal = 3,
+}
+
+impl TileMode {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Clamp),
+            1 => Some(Self::Repeat),
+            2 => Some(Self::Mirror),
+            3 => Some(Self::Decal),
             _ => None,
         }
     }
@@ -103,6 +144,8 @@ pub struct LinearGradient {
     pub y0: f32,
     pub x1: f32,
     pub y1: f32,
+    pub tile_mode: TileMode,
+    pub matrix: Matrix2d,
     pub colors: Vec<u32>,
     pub positions: Vec<f32>,
 }
@@ -112,8 +155,63 @@ pub struct RadialGradient {
     pub cx: f32,
     pub cy: f32,
     pub radius: f32,
+    pub tile_mode: TileMode,
+    pub matrix: Matrix2d,
     pub colors: Vec<u32>,
     pub positions: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConicalGradient {
+    pub start_x: f32,
+    pub start_y: f32,
+    pub start_r: f32,
+    pub end_x: f32,
+    pub end_y: f32,
+    pub end_r: f32,
+    pub tile_mode: TileMode,
+    pub matrix: Matrix2d,
+    pub colors: Vec<u32>,
+    pub positions: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SweepGradient {
+    pub cx: f32,
+    pub cy: f32,
+    pub start_angle: f32,
+    pub end_angle: f32,
+    pub tile_mode: TileMode,
+    pub matrix: Matrix2d,
+    pub colors: Vec<u32>,
+    pub positions: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PaintShader {
+    Linear(LinearGradient),
+    Radial(RadialGradient),
+    Conical(ConicalGradient),
+    Sweep(SweepGradient),
+    Image {
+        image_id: u64,
+        tmx: TileMode,
+        tmy: TileMode,
+        matrix: Matrix2d,
+    },
+    Picture {
+        display_list_id: u64,
+        tile: Rect,
+        tmx: TileMode,
+        tmy: TileMode,
+        matrix: Matrix2d,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DashEffect {
+    pub phase: f32,
+    pub intervals: Vec<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,9 +222,9 @@ pub struct Paint {
     pub stroke_width: f32,
     pub antialias: bool,
     pub blend_mode: BlendMode,
-    pub linear_gradient: Option<LinearGradient>,
-    pub radial_gradient: Option<RadialGradient>,
+    pub shader: Option<PaintShader>,
     pub blur_sigma: Option<f32>,
+    pub dash: Option<DashEffect>,
 }
 
 impl Paint {
@@ -137,9 +235,9 @@ impl Paint {
             stroke_width: 0.0,
             antialias: true,
             blend_mode: BlendMode::SrcOver,
-            linear_gradient: None,
-            radial_gradient: None,
+            shader: None,
             blur_sigma: None,
+            dash: None,
         }
     }
 
@@ -150,24 +248,34 @@ impl Paint {
             stroke_width: width,
             antialias: true,
             blend_mode: BlendMode::SrcOver,
-            linear_gradient: None,
-            radial_gradient: None,
+            shader: None,
             blur_sigma: None,
+            dash: None,
         }
     }
 
     pub fn with_linear_gradient(mut self, grad: LinearGradient) -> Self {
-        self.linear_gradient = Some(grad);
+        self.shader = Some(PaintShader::Linear(grad));
         self
     }
 
     pub fn with_radial_gradient(mut self, grad: RadialGradient) -> Self {
-        self.radial_gradient = Some(grad);
+        self.shader = Some(PaintShader::Radial(grad));
+        self
+    }
+
+    pub fn with_shader(mut self, shader: PaintShader) -> Self {
+        self.shader = Some(shader);
         self
     }
 
     pub fn with_blur(mut self, sigma: f32) -> Self {
         self.blur_sigma = Some(sigma);
+        self
+    }
+
+    pub fn with_dash(mut self, dash: DashEffect) -> Self {
+        self.dash = Some(dash);
         self
     }
 }
@@ -233,6 +341,8 @@ pub enum PaintOp {
         points: Vec<f32>,
         antialias: bool,
         difference: bool,
+        even_odd: bool,
+        inverse: bool,
     },
     DrawRect {
         rect: Rect,
@@ -273,6 +383,8 @@ pub enum PaintOp {
     DrawPath {
         verbs: Vec<PathVerb>,
         points: Vec<f32>,
+        even_odd: bool,
+        inverse: bool,
         paint: Paint,
     },
     DrawImageRect {
@@ -358,6 +470,9 @@ pub struct LayerQuad {
     pub transform: Matrix2d,
     pub clip_rect: Option<Rect>,
     pub kind: LayerQuadKind,
+    pub blend_mode: BlendMode,
+    pub filter_blur_sigma: f32,
+    pub backdrop_blur_sigma: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
 use bvs_proto::{
     BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, KeyKind, MSG_DEFINE_DISPLAY_LIST,
     MSG_DEFINE_FONT, MSG_EVICT_RESOURCES, MSG_SCENE_FRAME, NavActionKind, PointerKind,
@@ -19,7 +20,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 const FLAG_ZSTD: u8 = 1 << 0;
@@ -44,6 +45,7 @@ pub struct ChromiumSession {
     cdp_tx: mpsc::UnboundedSender<Value>,
     next_cdp_id: Arc<AtomicU64>,
     pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>>,
+    pending_cdp_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -80,14 +82,18 @@ impl ChromiumSession {
             "spawning browsish-chromium headless_shell"
         );
 
-        let child = Command::new(chromium_bin)
-            .env("BROWSISH_SOCKET", &socket_path)
+        let mut cmd = Command::new(chromium_bin);
+        cmd.env("BROWSISH_SOCKET", &socket_path)
             .arg("--no-sandbox")
             .arg("--disable-gpu")
             .arg("--disable-gpu-sandbox")
             .arg("--disable-dev-shm-usage")
             .arg(format!("--remote-debugging-port={cdp_port}"))
-            .arg(format!("--window-size={w},{h}"))
+            .arg(format!("--window-size={w},{h}"));
+        if std::env::var("BROWSISH_OFFLINE").as_deref() == Ok("1") {
+            cmd.arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost");
+        }
+        let child = cmd
             .arg(initial_url)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -96,6 +102,8 @@ impl ChromiumSession {
 
         let acked_input_seq = Arc::new(AtomicU64::new(0));
         let pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_cdp_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let font_subsetter = Arc::new(Mutex::new(FontSubsetter::new()));
 
@@ -147,6 +155,7 @@ impl ChromiumSession {
         let meta_tx = out_tx.clone();
         let reader_ack = Arc::clone(&acked_input_seq);
         let reader_pending = Arc::clone(&pending_scroll_acks);
+        let reader_cdp_calls = Arc::clone(&pending_cdp_calls);
         let reader_task = tokio::spawn(async move {
             let mut cur_url = String::new();
             let mut cur_title = String::from("browsish");
@@ -155,10 +164,13 @@ impl ChromiumSession {
                 let Ok(val) = serde_json::from_str::<Value>(&txt) else {
                     continue;
                 };
-                if let Some(cdp_id) = val.get("id").and_then(Value::as_u64)
-                    && let Some(input_seq) = reader_pending.lock().unwrap().remove(&cdp_id)
-                {
-                    reader_ack.fetch_max(input_seq, Ordering::Relaxed);
+                if let Some(cdp_id) = val.get("id").and_then(Value::as_u64) {
+                    if let Some(input_seq) = reader_pending.lock().unwrap().remove(&cdp_id) {
+                        reader_ack.fetch_max(input_seq, Ordering::Relaxed);
+                    }
+                    if let Some(waiter) = reader_cdp_calls.lock().unwrap().remove(&cdp_id) {
+                        let _ = waiter.send(val.clone());
+                    }
                 }
                 if let Some(method) = val.get("method").and_then(Value::as_str) {
                     match method {
@@ -213,6 +225,7 @@ impl ChromiumSession {
             cdp_tx,
             next_cdp_id,
             pending_scroll_acks,
+            pending_cdp_calls,
             _tasks: vec![unix_task, writer_task, reader_task],
         };
 
@@ -372,6 +385,58 @@ impl ChromiumSession {
         }));
         id
     }
+
+    pub async fn cdp_call(&self, method: &str, params: Value) -> Result<Value, ChromiumError> {
+        let id = self.next_cdp_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending_cdp_calls.lock().unwrap().insert(id, tx);
+        if self
+            .cdp_tx
+            .send(json!({
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .is_err()
+        {
+            self.pending_cdp_calls.lock().unwrap().remove(&id);
+            return Err(ChromiumError::Cdp("CDP channel closed".into()));
+        }
+        match tokio::time::timeout(Duration::from_secs(15), rx).await {
+            Ok(Ok(val)) => {
+                if let Some(err) = val.get("error") {
+                    return Err(ChromiumError::Cdp(format!("{method} failed: {err}")));
+                }
+                Ok(val.get("result").cloned().unwrap_or(Value::Null))
+            }
+            Ok(Err(_)) => Err(ChromiumError::Cdp(format!("{method} channel dropped"))),
+            Err(_) => {
+                self.pending_cdp_calls.lock().unwrap().remove(&id);
+                Err(ChromiumError::Cdp(format!("{method} timed out")))
+            }
+        }
+    }
+
+    /// Captures a ground-truth reference PNG directly from Chromium via CDP
+    /// `Page.captureScreenshot` for the exact current viewport and DOM state.
+    pub async fn capture_reference_png(&self) -> Result<Vec<u8>, ChromiumError> {
+        let res = self
+            .cdp_call(
+                "Page.captureScreenshot",
+                json!({
+                    "format": "png",
+                    "captureBeyondViewport": false,
+                }),
+            )
+            .await?;
+        let b64 = res
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ChromiumError::Cdp("Page.captureScreenshot missing data".into()))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| ChromiumError::Cdp(format!("invalid screenshot base64: {e}")))
+    }
 }
 
 impl Drop for ChromiumSession {
@@ -479,6 +544,15 @@ pub async fn pump_bvs_unix_stream(
                         for font_msg in font_updates {
                             if out_tx.send(encode_server_message(&font_msg)).await.is_err() {
                                 return Ok(());
+                            }
+                        }
+                        if std::env::var("BROWSISH_DUMP_OPS").as_deref() == Ok("1") {
+                            eprintln!(
+                                "=== DL 0x{display_list_id:x} bounds={bounds:?} ops={} ===",
+                                ops.len()
+                            );
+                            for (i, op) in ops.iter().enumerate() {
+                                eprintln!("  [{i:03}] {op:?}");
                             }
                         }
                         let dl_frame = encode_server_message(&ServerMessage::DefineDisplayList {

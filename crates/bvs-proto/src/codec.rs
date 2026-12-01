@@ -40,9 +40,16 @@ const OP_DRAW_OVAL: u8 = 0x19;
 
 const PAINT_FLAG_STROKE: u8 = 1 << 0;
 const PAINT_FLAG_ANTIALIAS: u8 = 1 << 1;
-const PAINT_FLAG_LINEAR_GRADIENT: u8 = 1 << 2;
+const PAINT_FLAG_SHADER: u8 = 1 << 2;
 const PAINT_FLAG_BLUR: u8 = 1 << 3;
-const PAINT_FLAG_RADIAL_GRADIENT: u8 = 1 << 4;
+const PAINT_FLAG_DASH: u8 = 1 << 4;
+
+const SHADER_LINEAR: u8 = 0;
+const SHADER_RADIAL: u8 = 1;
+const SHADER_CONICAL: u8 = 2;
+const SHADER_SWEEP: u8 = 3;
+const SHADER_IMAGE: u8 = 4;
+const SHADER_PICTURE: u8 = 5;
 
 const FLAG_ZSTD: u8 = 1 << 0;
 const ZSTD_THRESHOLD: usize = 256;
@@ -135,6 +142,20 @@ impl Writer {
         }
     }
 
+    fn gradient_stops(&mut self, tile_mode: TileMode, matrix: Matrix2d, colors: &[u32], positions: &[f32]) {
+        self.u8(tile_mode as u8);
+        self.matrix(matrix);
+        let n = u8::try_from(colors.len()).expect("gradient stops exceed u8::MAX");
+        debug_assert_eq!(colors.len(), positions.len());
+        self.u8(n);
+        for &c in colors {
+            self.u32(c);
+        }
+        for &pos in positions {
+            self.f32(pos);
+        }
+    }
+
     fn paint(&mut self, p: &Paint) {
         let mut flags = 0u8;
         if p.stroke {
@@ -143,14 +164,14 @@ impl Writer {
         if p.antialias {
             flags |= PAINT_FLAG_ANTIALIAS;
         }
-        if p.linear_gradient.is_some() {
-            flags |= PAINT_FLAG_LINEAR_GRADIENT;
+        if p.shader.is_some() {
+            flags |= PAINT_FLAG_SHADER;
         }
         if p.blur_sigma.is_some() {
             flags |= PAINT_FLAG_BLUR;
         }
-        if p.radial_gradient.is_some() {
-            flags |= PAINT_FLAG_RADIAL_GRADIENT;
+        if p.dash.is_some() {
+            flags |= PAINT_FLAG_DASH;
         }
         self.u8(flags);
         self.u32(p.color);
@@ -158,36 +179,78 @@ impl Writer {
             self.f32(p.stroke_width);
         }
         self.u8(p.blend_mode as u8);
-        if let Some(g) = &p.linear_gradient {
-            self.f32(g.x0);
-            self.f32(g.y0);
-            self.f32(g.x1);
-            self.f32(g.y1);
-            let n = u8::try_from(g.colors.len()).expect("gradient stops exceed u8::MAX");
-            debug_assert_eq!(g.colors.len(), g.positions.len());
-            self.u8(n);
-            for &c in &g.colors {
-                self.u32(c);
-            }
-            for &pos in &g.positions {
-                self.f32(pos);
+        if let Some(shader) = &p.shader {
+            match shader {
+                PaintShader::Linear(g) => {
+                    self.u8(SHADER_LINEAR);
+                    self.f32(g.x0);
+                    self.f32(g.y0);
+                    self.f32(g.x1);
+                    self.f32(g.y1);
+                    self.gradient_stops(g.tile_mode, g.matrix, &g.colors, &g.positions);
+                }
+                PaintShader::Radial(g) => {
+                    self.u8(SHADER_RADIAL);
+                    self.f32(g.cx);
+                    self.f32(g.cy);
+                    self.f32(g.radius);
+                    self.gradient_stops(g.tile_mode, g.matrix, &g.colors, &g.positions);
+                }
+                PaintShader::Conical(g) => {
+                    self.u8(SHADER_CONICAL);
+                    self.f32(g.start_x);
+                    self.f32(g.start_y);
+                    self.f32(g.start_r);
+                    self.f32(g.end_x);
+                    self.f32(g.end_y);
+                    self.f32(g.end_r);
+                    self.gradient_stops(g.tile_mode, g.matrix, &g.colors, &g.positions);
+                }
+                PaintShader::Sweep(g) => {
+                    self.u8(SHADER_SWEEP);
+                    self.f32(g.cx);
+                    self.f32(g.cy);
+                    self.f32(g.start_angle);
+                    self.f32(g.end_angle);
+                    self.gradient_stops(g.tile_mode, g.matrix, &g.colors, &g.positions);
+                }
+                PaintShader::Image {
+                    image_id,
+                    tmx,
+                    tmy,
+                    matrix,
+                } => {
+                    self.u8(SHADER_IMAGE);
+                    self.u64(*image_id);
+                    self.u8(*tmx as u8);
+                    self.u8(*tmy as u8);
+                    self.matrix(*matrix);
+                }
+                PaintShader::Picture {
+                    display_list_id,
+                    tile,
+                    tmx,
+                    tmy,
+                    matrix,
+                } => {
+                    self.u8(SHADER_PICTURE);
+                    self.u64(*display_list_id);
+                    self.rect(*tile);
+                    self.u8(*tmx as u8);
+                    self.u8(*tmy as u8);
+                    self.matrix(*matrix);
+                }
             }
         }
         if let Some(sigma) = p.blur_sigma {
             self.f32(sigma);
         }
-        if let Some(rg) = &p.radial_gradient {
-            self.f32(rg.cx);
-            self.f32(rg.cy);
-            self.f32(rg.radius);
-            let n = u8::try_from(rg.colors.len()).expect("gradient stops exceed u8::MAX");
-            debug_assert_eq!(rg.colors.len(), rg.positions.len());
+        if let Some(dash) = &p.dash {
+            self.f32(dash.phase);
+            let n = u8::try_from(dash.intervals.len()).expect("dash intervals exceed u8::MAX");
             self.u8(n);
-            for &c in &rg.colors {
-                self.u32(c);
-            }
-            for &pos in &rg.positions {
-                self.f32(pos);
+            for &v in &dash.intervals {
+                self.f32(v);
             }
         }
     }
@@ -249,6 +312,8 @@ impl Writer {
                 points,
                 antialias,
                 difference,
+                even_odd,
+                inverse,
             } => {
                 self.u8(OP_CLIP_PATH);
                 self.u32(verbs.len() as u32);
@@ -259,7 +324,12 @@ impl Writer {
                 for &pt in points {
                     self.f32(pt);
                 }
-                self.u8(u8::from(*antialias) | (u8::from(*difference) << 1));
+                self.u8(
+                    u8::from(*antialias)
+                        | (u8::from(*difference) << 1)
+                        | (u8::from(*even_odd) << 2)
+                        | (u8::from(*inverse) << 3),
+                );
             }
             PaintOp::DrawRect { rect, paint } => {
                 self.u8(OP_DRAW_RECT);
@@ -330,6 +400,8 @@ impl Writer {
             PaintOp::DrawPath {
                 verbs,
                 points,
+                even_odd,
+                inverse,
                 paint,
             } => {
                 self.u8(OP_DRAW_PATH);
@@ -341,6 +413,7 @@ impl Writer {
                 for &pt in points {
                     self.f32(pt);
                 }
+                self.u8(u8::from(*even_odd) | (u8::from(*inverse) << 1));
                 self.paint(paint);
             }
             PaintOp::DrawImageRect {
@@ -504,6 +577,23 @@ impl<'a> Reader<'a> {
         ])
     }
 
+    fn read_gradient_stops(&mut self) -> Result<(TileMode, Matrix2d, Vec<u32>, Vec<f32>), DecodeError> {
+        let tm_raw = self.u8()?;
+        let tile_mode =
+            TileMode::from_u8(tm_raw).ok_or(DecodeError::InvalidEnum("TileMode", tm_raw))?;
+        let matrix = self.matrix()?;
+        let n = self.u8()? as usize;
+        let mut colors = Vec::with_capacity(n);
+        for _ in 0..n {
+            colors.push(self.u32()?);
+        }
+        let mut positions = Vec::with_capacity(n);
+        for _ in 0..n {
+            positions.push(self.f32()?);
+        }
+        Ok((tile_mode, matrix, colors, positions))
+    }
+
     fn paint(&mut self) -> Result<Paint, DecodeError> {
         let flags = self.u8()?;
         let color = self.u32()?;
@@ -513,28 +603,115 @@ impl<'a> Reader<'a> {
         let bm_raw = self.u8()?;
         let blend_mode =
             BlendMode::from_u8(bm_raw).ok_or(DecodeError::InvalidEnum("BlendMode", bm_raw))?;
-        let linear_gradient = if (flags & PAINT_FLAG_LINEAR_GRADIENT) != 0 {
-            let x0 = self.f32()?;
-            let y0 = self.f32()?;
-            let x1 = self.f32()?;
-            let y1 = self.f32()?;
-            let n = self.u8()? as usize;
-            let mut colors = Vec::with_capacity(n);
-            for _ in 0..n {
-                colors.push(self.u32()?);
+        let shader = if (flags & PAINT_FLAG_SHADER) != 0 {
+            let kind = self.u8()?;
+            match kind {
+                SHADER_LINEAR => {
+                    let x0 = self.f32()?;
+                    let y0 = self.f32()?;
+                    let x1 = self.f32()?;
+                    let y1 = self.f32()?;
+                    let (tile_mode, matrix, colors, positions) = self.read_gradient_stops()?;
+                    Some(PaintShader::Linear(LinearGradient {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        tile_mode,
+                        matrix,
+                        colors,
+                        positions,
+                    }))
+                }
+                SHADER_RADIAL => {
+                    let cx = self.f32()?;
+                    let cy = self.f32()?;
+                    let radius = self.f32()?;
+                    let (tile_mode, matrix, colors, positions) = self.read_gradient_stops()?;
+                    Some(PaintShader::Radial(RadialGradient {
+                        cx,
+                        cy,
+                        radius,
+                        tile_mode,
+                        matrix,
+                        colors,
+                        positions,
+                    }))
+                }
+                SHADER_CONICAL => {
+                    let start_x = self.f32()?;
+                    let start_y = self.f32()?;
+                    let start_r = self.f32()?;
+                    let end_x = self.f32()?;
+                    let end_y = self.f32()?;
+                    let end_r = self.f32()?;
+                    let (tile_mode, matrix, colors, positions) = self.read_gradient_stops()?;
+                    Some(PaintShader::Conical(ConicalGradient {
+                        start_x,
+                        start_y,
+                        start_r,
+                        end_x,
+                        end_y,
+                        end_r,
+                        tile_mode,
+                        matrix,
+                        colors,
+                        positions,
+                    }))
+                }
+                SHADER_SWEEP => {
+                    let cx = self.f32()?;
+                    let cy = self.f32()?;
+                    let start_angle = self.f32()?;
+                    let end_angle = self.f32()?;
+                    let (tile_mode, matrix, colors, positions) = self.read_gradient_stops()?;
+                    Some(PaintShader::Sweep(SweepGradient {
+                        cx,
+                        cy,
+                        start_angle,
+                        end_angle,
+                        tile_mode,
+                        matrix,
+                        colors,
+                        positions,
+                    }))
+                }
+                SHADER_IMAGE => {
+                    let image_id = self.u64()?;
+                    let tmx_raw = self.u8()?;
+                    let tmy_raw = self.u8()?;
+                    let tmx = TileMode::from_u8(tmx_raw)
+                        .ok_or(DecodeError::InvalidEnum("TileMode", tmx_raw))?;
+                    let tmy = TileMode::from_u8(tmy_raw)
+                        .ok_or(DecodeError::InvalidEnum("TileMode", tmy_raw))?;
+                    let matrix = self.matrix()?;
+                    Some(PaintShader::Image {
+                        image_id,
+                        tmx,
+                        tmy,
+                        matrix,
+                    })
+                }
+                SHADER_PICTURE => {
+                    let display_list_id = self.u64()?;
+                    let tile = self.rect()?;
+                    let tmx_raw = self.u8()?;
+                    let tmy_raw = self.u8()?;
+                    let tmx = TileMode::from_u8(tmx_raw)
+                        .ok_or(DecodeError::InvalidEnum("TileMode", tmx_raw))?;
+                    let tmy = TileMode::from_u8(tmy_raw)
+                        .ok_or(DecodeError::InvalidEnum("TileMode", tmy_raw))?;
+                    let matrix = self.matrix()?;
+                    Some(PaintShader::Picture {
+                        display_list_id,
+                        tile,
+                        tmx,
+                        tmy,
+                        matrix,
+                    })
+                }
+                other => return Err(DecodeError::InvalidEnum("PaintShader", other)),
             }
-            let mut positions = Vec::with_capacity(n);
-            for _ in 0..n {
-                positions.push(self.f32()?);
-            }
-            Some(LinearGradient {
-                x0,
-                y0,
-                x1,
-                y1,
-                colors,
-                positions,
-            })
         } else {
             None
         };
@@ -543,26 +720,14 @@ impl<'a> Reader<'a> {
         } else {
             None
         };
-        let radial_gradient = if (flags & PAINT_FLAG_RADIAL_GRADIENT) != 0 {
-            let cx = self.f32()?;
-            let cy = self.f32()?;
-            let radius = self.f32()?;
+        let dash = if (flags & PAINT_FLAG_DASH) != 0 {
+            let phase = self.f32()?;
             let n = self.u8()? as usize;
-            let mut colors = Vec::with_capacity(n);
+            let mut intervals = Vec::with_capacity(n);
             for _ in 0..n {
-                colors.push(self.u32()?);
+                intervals.push(self.f32()?);
             }
-            let mut positions = Vec::with_capacity(n);
-            for _ in 0..n {
-                positions.push(self.f32()?);
-            }
-            Some(RadialGradient {
-                cx,
-                cy,
-                radius,
-                colors,
-                positions,
-            })
+            Some(DashEffect { phase, intervals })
         } else {
             None
         };
@@ -572,9 +737,9 @@ impl<'a> Reader<'a> {
             stroke_width,
             antialias,
             blend_mode,
-            linear_gradient,
-            radial_gradient,
+            shader,
             blur_sigma,
+            dash,
         })
     }
 
@@ -650,6 +815,8 @@ impl<'a> Reader<'a> {
                     points,
                     antialias: (flags & 1) != 0,
                     difference: (flags & 2) != 0,
+                    even_odd: (flags & 4) != 0,
+                    inverse: (flags & 8) != 0,
                 })
             }
             OP_DRAW_RECT => Ok(PaintOp::DrawRect {
@@ -702,10 +869,13 @@ impl<'a> Reader<'a> {
                 for _ in 0..p_len {
                     points.push(self.f32()?);
                 }
+                let path_flags = self.u8()?;
                 let paint = self.paint()?;
                 Ok(PaintOp::DrawPath {
                     verbs,
                     points,
+                    even_odd: (path_flags & 1) != 0,
+                    inverse: (path_flags & 2) != 0,
                     paint,
                 })
             }
@@ -921,6 +1091,9 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
                         w.rect(dst_rect);
                     }
                 }
+                w.u8(l.blend_mode as u8);
+                w.f32(l.filter_blur_sigma);
+                w.f32(l.backdrop_blur_sigma);
             }
             MSG_SCENE_FRAME
         }
@@ -1075,6 +1248,11 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                     },
                     other => return Err(DecodeError::InvalidEnum("LayerQuadKind", other)),
                 };
+                let bm_raw = r.u8()?;
+                let blend_mode = BlendMode::from_u8(bm_raw)
+                    .ok_or(DecodeError::InvalidEnum("BlendMode", bm_raw))?;
+                let filter_blur_sigma = r.f32()?;
+                let backdrop_blur_sigma = r.f32()?;
                 layers.push(LayerQuad {
                     layer_id,
                     scroll_id,
@@ -1083,6 +1261,9 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                     transform,
                     clip_rect,
                     kind,
+                    blend_mode,
+                    filter_blur_sigma,
+                    backdrop_blur_sigma,
                 });
             }
             Ok(ServerMessage::SceneFrame {
@@ -1298,6 +1479,8 @@ mod tests {
                         y0: 16.0,
                         x1: 416.0,
                         y1: 216.0,
+                        tile_mode: TileMode::Clamp,
+                        matrix: IDENTITY_MATRIX,
                         colors: vec![0xFF0F_172A, 0xFF1D_4ED8],
                         positions: vec![0.0, 1.0],
                     }),
@@ -1305,6 +1488,8 @@ mod tests {
                 PaintOp::DrawPath {
                     verbs: vec![PathVerb::Move, PathVerb::Line, PathVerb::Cubic, PathVerb::Close],
                     points: vec![0.0, 0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0],
+                    even_odd: true,
+                    inverse: false,
                     paint: Paint::stroke(0xFF38_BDF8, 2.5),
                 },
                 PaintOp::DrawGlyphs {
@@ -1357,6 +1542,9 @@ mod tests {
                 kind: LayerQuadKind::DisplayList {
                     display_list_id: 0xDEAD_BEEF,
                 },
+                blend_mode: BlendMode::SrcOver,
+                filter_blur_sigma: 0.0,
+                backdrop_blur_sigma: 0.0,
             }],
         };
         let encoded_scene = encode_server_message(&scene);

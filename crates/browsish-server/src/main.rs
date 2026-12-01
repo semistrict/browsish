@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use bvs_producer_chromium::ChromiumSession;
@@ -45,6 +46,8 @@ struct Args {
 struct AppState {
     chromium_bin: Option<PathBuf>,
     start_url: String,
+    sessions: Arc<Mutex<HashMap<String, Arc<ChromiumSession>>>>,
+    latest_session: Arc<Mutex<Option<String>>>,
 }
 
 /// Tracks which content-addressed resources a connected client already holds in cache.
@@ -101,6 +104,8 @@ async fn main() {
     let state = Arc::new(AppState {
         chromium_bin: args.chromium_bin,
         start_url: args.start_url,
+        sessions: Arc::new(Mutex::new(HashMap::new())),
+        latest_session: Arc::new(Mutex::new(None)),
     });
 
     if let Some(bin) = &state.chromium_bin {
@@ -112,6 +117,8 @@ async fn main() {
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/ws", get(ws_handler))
+        .route("/api/reference.png", get(latest_reference_png))
+        .route("/api/sessions/{id}/reference.png", get(session_reference_png))
         .with_state(state)
         .layer(CorsLayer::permissive());
 
@@ -133,6 +140,41 @@ async fn ws_handler(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+async fn latest_reference_png(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let session = {
+        let latest = state.latest_session.lock().unwrap().clone();
+        let sessions = state.sessions.lock().unwrap();
+        latest.and_then(|id| sessions.get(&id).cloned())
+    };
+    render_reference_png(session).await
+}
+
+async fn session_reference_png(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let session = state.sessions.lock().unwrap().get(&id).cloned();
+    render_reference_png(session).await
+}
+
+async fn render_reference_png(session: Option<Arc<ChromiumSession>>) -> impl IntoResponse {
+    let Some(session) = session else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "text/plain")],
+            b"no active Chromium session".to_vec(),
+        );
+    };
+    match session.capture_reference_png().await {
+        Ok(png) => (StatusCode::OK, [(header::CONTENT_TYPE, "image/png")], png),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CONTENT_TYPE, "text/plain")],
+            format!("reference capture failed: {err}").into_bytes(),
+        ),
+    }
 }
 
 async fn send_batch(
@@ -161,7 +203,14 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     tracing::info!(%session_id, "client connected");
 
     if let Some(chromium_bin) = state.chromium_bin.clone() {
-        handle_chromium_socket(socket, &session_id, chromium_bin, state.start_url.clone()).await;
+        handle_chromium_socket(
+            socket,
+            &session_id,
+            chromium_bin,
+            state.start_url.clone(),
+            Arc::clone(&state),
+        )
+        .await;
     } else {
         handle_synthetic_socket(socket, &session_id).await;
     }
@@ -174,6 +223,7 @@ async fn handle_chromium_socket(
     session_id: &str,
     chromium_bin: PathBuf,
     start_url: String,
+    state: Arc<AppState>,
 ) {
     let (mut tx, mut rx) = socket.split();
     let hello_ack = ServerMessage::HelloAck {
@@ -193,7 +243,7 @@ async fn handle_chromium_socket(
     }
 
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
-    let mut session: Option<ChromiumSession> = None;
+    let mut session: Option<Arc<ChromiumSession>> = None;
 
     loop {
         tokio::select! {
@@ -221,7 +271,17 @@ async fn handle_chromium_socket(
                                     *dpr,
                                     out_tx.clone(),
                                 ).await {
-                                    Ok(s) => session = Some(s),
+                                    Ok(s) => {
+                                        let arc = Arc::new(s);
+                                        state
+                                            .sessions
+                                            .lock()
+                                            .unwrap()
+                                            .insert(session_id.to_owned(), Arc::clone(&arc));
+                                        *state.latest_session.lock().unwrap() =
+                                            Some(session_id.to_owned());
+                                        session = Some(arc);
+                                    }
                                     Err(err) => {
                                         tracing::error!(%session_id, %err, "failed to launch Chromium session");
                                         break;
@@ -240,6 +300,12 @@ async fn handle_chromium_socket(
                 }
             }
         }
+    }
+
+    state.sessions.lock().unwrap().remove(session_id);
+    let mut latest = state.latest_session.lock().unwrap();
+    if latest.as_deref() == Some(session_id) {
+        *latest = state.sessions.lock().unwrap().keys().next().cloned();
     }
 }
 

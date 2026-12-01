@@ -49,9 +49,17 @@ inline constexpr uint8_t kOpDrawOval = 0x19;
 // Paint flags
 inline constexpr uint8_t kPaintStroke = 1 << 0;
 inline constexpr uint8_t kPaintAntialias = 1 << 1;
-inline constexpr uint8_t kPaintLinearGradient = 1 << 2;
+inline constexpr uint8_t kPaintShader = 1 << 2;
 inline constexpr uint8_t kPaintBlur = 1 << 3;
-inline constexpr uint8_t kPaintRadialGradient = 1 << 4;
+inline constexpr uint8_t kPaintDash = 1 << 4;
+
+// Shader kinds
+inline constexpr uint8_t kShaderLinear = 0;
+inline constexpr uint8_t kShaderRadial = 1;
+inline constexpr uint8_t kShaderConical = 2;
+inline constexpr uint8_t kShaderSweep = 3;
+inline constexpr uint8_t kShaderImage = 4;
+inline constexpr uint8_t kShaderPicture = 5;
 
 // Image encodings
 inline constexpr uint8_t kImgPng = 0;
@@ -89,6 +97,9 @@ struct LayerQuadData {
   uint64_t display_list_id = 0;
   Rect solid_rect;
   uint32_t solid_color = 0;
+  uint8_t blend_mode = 0;
+  float filter_blur_sigma = 0.0f;
+  float backdrop_blur_sigma = 0.0f;
 };
 
 struct FontAxisData {

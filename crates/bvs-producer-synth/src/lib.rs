@@ -2,9 +2,9 @@ use std::f32::consts::TAU;
 use std::path::Path;
 
 use bvs_proto::{
-    CursorKind, FontAxis, IDENTITY_MATRIX, ImageEncoding, KeyKind, LayerQuad, LayerQuadKind,
-    LinearGradient, NavActionKind, Paint, PaintOp, PathVerb, PointerKind, Rect, ScrollNode,
-    ServerMessage, content_id,
+    BlendMode, CursorKind, FontAxis, IDENTITY_MATRIX, ImageEncoding, KeyKind, LayerQuad,
+    LayerQuadKind, LinearGradient, NavActionKind, Paint, PaintOp, PathVerb, PointerKind, Rect,
+    ScrollNode, ServerMessage, TileMode, content_id,
 };
 
 const HEADER_HEIGHT: f32 = 58.0;
@@ -544,6 +544,9 @@ impl SyntheticProducer {
                     kind: LayerQuadKind::DisplayList {
                         display_list_id: self.feed_dl_id,
                     },
+                    blend_mode: BlendMode::SrcOver,
+                    filter_blur_sigma: 0.0,
+                    backdrop_blur_sigma: 0.0,
                 },
                 LayerQuad {
                     layer_id: LAYER_HEADER,
@@ -555,6 +558,9 @@ impl SyntheticProducer {
                     kind: LayerQuadKind::DisplayList {
                         display_list_id: self.header_dl_id,
                     },
+                    blend_mode: BlendMode::SrcOver,
+                    filter_blur_sigma: 0.0,
+                    backdrop_blur_sigma: 0.0,
                 },
                 LayerQuad {
                     layer_id: LAYER_PULSE,
@@ -566,6 +572,9 @@ impl SyntheticProducer {
                     kind: LayerQuadKind::DisplayList {
                         display_list_id: self.pulse_dl_id,
                     },
+                    blend_mode: BlendMode::SrcOver,
+                    filter_blur_sigma: 0.0,
+                    backdrop_blur_sigma: 0.0,
                 },
             ],
         });
@@ -723,6 +732,8 @@ impl SyntheticProducer {
                     y0: banner.top,
                     x1: banner.right,
                     y1: banner.bottom,
+                    tile_mode: TileMode::Clamp,
+                    matrix: IDENTITY_MATRIX,
                     colors: vec![0xFF45_0A0A, 0xFF7F_1D1D, 0xFF1E_1B4B],
                     positions: vec![0.0, 0.5, 1.0],
                 }),
@@ -783,6 +794,8 @@ impl SyntheticProducer {
                         y0: rect.top,
                         x1: rect.right,
                         y1: rect.bottom,
+                        tile_mode: TileMode::Clamp,
+                        matrix: IDENTITY_MATRIX,
                         colors: vec![0xFF0F_172A, if i % 2 == 0 { 0xFF1E_293B } else { 0xFF17_2554 }],
                         positions: vec![0.0, 1.0],
                     }),
@@ -816,6 +829,8 @@ impl SyntheticProducer {
                 ops.push(PaintOp::DrawPath {
                     verbs,
                     points,
+                    even_odd: false,
+                    inverse: false,
                     paint: Paint::stroke(0xFFF8_7171, 1.5),
                 });
             }
@@ -878,6 +893,8 @@ impl SyntheticProducer {
                 y0: hero.top,
                 x1: hero.right,
                 y1: hero.bottom,
+                tile_mode: TileMode::Clamp,
+                matrix: IDENTITY_MATRIX,
                 colors: vec![0xFF1E_1B4B, 0xFF1D_4ED8, 0xFF0E_7490],
                 positions: vec![0.0, 0.55, 1.0],
             }),
@@ -1048,6 +1065,8 @@ impl SyntheticProducer {
             ops.push(PaintOp::DrawPath {
                 verbs,
                 points,
+                even_odd: false,
+                inverse: false,
                 paint: Paint::stroke(if hovered { 0xFF38_BDF8 } else { 0xFF63_66F1 }, 2.0),
             });
         }

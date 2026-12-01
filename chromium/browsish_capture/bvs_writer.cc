@@ -244,6 +244,9 @@ void BvsClient::SendSceneFrame(uint64_t frame_seq,
       w.WriteRect(l.solid_rect);
       w.U32(l.solid_color);
     }
+    w.U8(l.blend_mode);
+    w.F32(l.filter_blur_sigma);
+    w.F32(l.backdrop_blur_sigma);
   }
 
   SendEnvelopeLocked(kMsgSceneFrame, w.data());

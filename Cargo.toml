@@ -5,6 +5,7 @@ members = [
     "crates/bvs-producer-synth",
     "crates/bvs-producer-chromium",
     "crates/browsish-server",
+    "crates/browsish-fidelity",
 ]
 
 [workspace.package]
@@ -19,6 +20,7 @@ bvs-producer-synth = { path = "crates/bvs-producer-synth" }
 bvs-producer-chromium = { path = "crates/bvs-producer-chromium" }
 
 axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
 blake3 = "1.8"
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"

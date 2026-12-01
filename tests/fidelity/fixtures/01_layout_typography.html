@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>01 Layout & Typography</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #f8fafc; color: #0f172a; font-family: Arial, Helvetica, sans-serif; padding: 32px; }
+  header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 18px; border-bottom: 2px solid #cbd5e1; margin-bottom: 24px; }
+  h1 { font-family: Georgia, serif; font-size: 32px; font-weight: 700; color: #0f172a; }
+  .pill { background: #2563eb; color: #fff; font-size: 13px; font-weight: 700; padding: 6px 14px; border-radius: 999px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-bottom: 28px; }
+  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px; }
+  .card h2 { font-size: 18px; margin-bottom: 8px; color: #1e293b; }
+  .card p { font-size: 14px; line-height: 1.55; color: #475569; }
+  .mono { font-family: "Courier New", Courier, monospace; background: #f1f5f9; padding: 2px 6px; border-radius: 4px; font-size: 13px; color: #0f172a; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e2e8f0; }
+  th, td { text-align: left; padding: 12px 16px; border-bottom: 1px solid #e2e8f0; font-size: 14px; }
+  th { background: #f1f5f9; font-weight: 700; color: #334155; }
+  .accent { color: #0284c7; text-decoration: underline; }
+  .strike { text-decoration: line-through; color: #94a3b8; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Browsish Typography &amp; Layout</h1>
+    <span class="pill">BVS v1 Fidelity</span>
+  </header>
+  <section class="grid">
+    <div class="card">
+      <h2>Regular, <em>Italic</em> &amp; <strong>Bold</strong></h2>
+      <p>The quick brown fox jumps over the lazy dog. <strong>Bold glyphs</strong> and <em>italic faces</em> should match exact metrics, kerning, and <span class="accent">underlined links</span>.</p>
+    </div>
+    <div class="card">
+      <h2>Monospace &amp; Inline Code</h2>
+      <p>Protocol header <span class="mono">0x4256</span> encodes <span class="mono">DefineDisplayList</span> frames cleanly with <span class="strike">raster tiles</span> pure vector ops.</p>
+    </div>
+    <div class="card">
+      <h2>Asymmetric Radii &amp; Borders</h2>
+      <div style="margin-top:10px; padding:12px; background:#eff6ff; border:2px solid #3b82f6; border-radius:20px 4px 20px 4px; color:#1d4ed8; font-size:13px;">
+        Custom per-corner border radius with crisp 2px solid stroke.
+      </div>
+    </div>
+  </section>
+  <table>
+    <thead><tr><th>Component</th><th>Format</th><th>Status</th><th>Target</th></tr></thead>
+    <tbody>
+      <tr><td>Font Subsetter</td><td>SFNT / TTC + Variations</td><td>Active</td><td>&lt; 25 KB / face</td></tr>
+      <tr><td>Display Lists</td><td>Skia BVS v1 + zstd</td><td>Active</td><td>&lt; 2 ms compile</td></tr>
+      <tr><td>Local Scroll</td><td>120 Hz Optimistic</td><td>Active</td><td>0 ms latency</td></tr>
+    </tbody>
+  </table>
+</body>
+</html>

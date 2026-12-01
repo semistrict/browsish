@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>06 SVG Paths & Transforms</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #0b1120; color: #e2e8f0; font-family: Arial, sans-serif; padding: 32px; }
+  h1 { font-size: 24px; margin-bottom: 20px; }
+  .wrap { display: grid; grid-template-columns: 1.4fr 1fr; gap: 24px; }
+  .panel { background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 20px; }
+  .tbox { width: 120px; height: 120px; border-radius: 14px; background: linear-gradient(135deg, #38bdf8, #818cf8); display: flex; align-items: center; justify-content: center; font-weight: 700; color: #0f172a; margin: 40px auto; transform: rotate(-14deg) skewX(8deg); box-shadow: 0 14px 30px rgba(0,0,0,0.4); }
+</style>
+</head>
+<body>
+  <h1>Inline SVG Paths, Gradients, Clips &amp; CSS Transforms</h1>
+  <div class="wrap">
+    <div class="panel">
+      <svg viewBox="0 0 600 320" width="100%" height="320">
+        <defs>
+          <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#38bdf8" />
+            <stop offset="100%" stop-color="#a855f7" />
+          </linearGradient>
+          <radialGradient id="rg" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#fde047" />
+            <stop offset="100%" stop-color="#ef4444" />
+          </radialGradient>
+          <clipPath id="cp"><circle cx="470" cy="160" r="95" /></clipPath>
+        </defs>
+        <path d="M 30 250 C 110 40, 220 40, 300 250 S 490 250, 560 90" fill="none" stroke="url(#lg)" stroke-width="14" stroke-linecap="round" />
+        <path d="M 30 280 Q 170 150 310 280 T 570 280" fill="none" stroke="#10b981" stroke-width="5" stroke-dasharray="12 8" />
+        <circle cx="150" cy="130" r="55" fill="url(#rg)" stroke="#fff" stroke-width="4" />
+        <g clip-path="url(#cp)">
+          <rect x="370" y="60" width="200" height="200" fill="#0f172a" />
+          <polygon points="380,240 470,70 560,240" fill="#f59e0b" />
+          <circle cx="470" cy="180" r="42" fill="#22d3ee" opacity="0.8" />
+        </g>
+      </svg>
+    </div>
+    <div class="panel">
+      <div class="tbox">Rotate + Skew</div>
+      <div style="display:flex; gap:12px; justify-content:center; margin-top:20px;">
+        <div style="width:64px;height:64px;background:#ef4444;opacity:0.9;border-radius:8px;"></div>
+        <div style="width:64px;height:64px;background:#22c55e;opacity:0.6;border-radius:8px;"></div>
+        <div style="width:64px;height:64px;background:#3b82f6;opacity:0.35;border-radius:8px;"></div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
