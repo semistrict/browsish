@@ -43,6 +43,10 @@ export class BvsWebSocket {
     return this.netSim.setProfile(profileId);
   }
 
+  kind(): "WebSocket" {
+    return "WebSocket";
+  }
+
   getNetStats(): NetSimStats {
     return this.netSim.getStats();
   }

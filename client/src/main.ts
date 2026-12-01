@@ -18,7 +18,7 @@ import { type A11yActionKind, CURSOR_CSS, type TabInfo } from "./bvs/types";
 import { BrowsishRenderer, type RenderStats } from "./renderer/engine";
 import type { MainToWorkerMsg, WorkerToMainMsg } from "./renderer/worker-protocol";
 import { NET_PROFILES, type NetSimStats } from "./transport/netsim";
-import { BvsWebSocket } from "./transport/ws";
+import { BvsAutoTransport, type TransportKind, type WtInfo } from "./transport/wt";
 
 function modifiersFromEvent(e: MouseEvent | KeyboardEvent): number {
   let m = 0;
@@ -99,10 +99,28 @@ async function boot() {
   const initialNet = params.get("net") ?? "direct";
   const initialRoute = params.get("url");
   const bareMode = params.get("bare") === "1";
+  const forceWs = params.get("transport") === "ws";
   const dprOverride = Number(params.get("dpr"));
   const forceMainThread = params.get("worker") === "0";
   const useWorker =
     !forceMainThread && typeof canvas.transferControlToOffscreen === "function";
+
+  let wtUrl: string | null = null;
+  let wtCertHashBase64: string | null = null;
+  if (!forceWs && typeof (window as unknown as { WebTransport?: unknown }).WebTransport === "function") {
+    try {
+      const resp = await fetch("/api/wt-info");
+      if (resp.ok) {
+        const info = (await resp.json()) as WtInfo;
+        if (info.enabled && info.port) {
+          wtUrl = `https://${location.hostname}:${info.port}/wt`;
+          wtCertHashBase64 = info.certHashBase64 ?? null;
+        }
+      }
+    } catch {
+      // ignore; fall back to WebSocket
+    }
+  }
 
   if (bareMode) {
     tabBar.style.display = "none";
@@ -151,15 +169,18 @@ async function boot() {
   requestAnimationFrame(trackMainRaf);
 
   let isConnected = false;
+  let activeTransport: TransportKind = "WebSocket";
   let currentUrl = "";
   let isPageLoading = true;
   let currentTabs: TabInfo[] = [];
   let activeTabId = 0;
 
-  const onStatus = (connected: boolean) => {
+  const onStatus = (connected: boolean, transport: TransportKind = activeTransport) => {
     isConnected = connected;
+    activeTransport = transport;
     if (connected) {
-      statusPill.textContent = "connected";
+      statusPill.textContent =
+        transport === "WebTransport" ? "connected · H3" : "connected · WS";
       statusPill.classList.add("connected");
     } else {
       statusPill.textContent = "reconnecting…";
@@ -255,7 +276,7 @@ async function boot() {
 
     worker.addEventListener("message", (ev: MessageEvent<WorkerToMainMsg>) => {
       const msg = ev.data;
-      if (msg.type === "status") onStatus(msg.connected);
+      if (msg.type === "status") onStatus(msg.connected, msg.transport);
       else if (msg.type === "pageMeta") onPageMeta(msg);
       else if (msg.type === "stats") {
         cachedStats = {
@@ -297,6 +318,8 @@ async function boot() {
         type: "init",
         canvas: offscreen,
         wsUrl: wsEndpoint(),
+        wtUrl,
+        wtCertHashBase64,
         initialNetProfile: netSelect.value,
         initialRoute,
         viewportW: initialVp.w,
@@ -337,14 +360,14 @@ async function boot() {
     renderer.resize(initialVp.w, initialVp.h, initialVp.dpr);
     let inputSeq = 0n;
 
-    const ws = new BvsWebSocket(wsEndpoint(), netSelect.value, {
+    const ws = new BvsAutoTransport(wsEndpoint(), wtUrl, wtCertHashBase64, netSelect.value, {
       onOpen: () => {
-        onStatus(true);
+        onStatus(true, ws.kind());
         const vp = currentViewport();
         ws.send(encodeClientHello(vp.w, vp.h, vp.dpr, "browsish-web-canvaskit"));
         if (initialRoute) ws.send(encodeNavigate(initialRoute));
       },
-      onClose: () => onStatus(false),
+      onClose: () => onStatus(false, ws.kind()),
       onMessage: (msg, byteLen, decodeMs) => {
         renderer.recordWireBytes(byteLen, decodeMs);
         renderer.handleMessage(msg);
@@ -430,6 +453,7 @@ async function boot() {
       const a11y = a11yOverlay.getStats();
       return {
         connected: isConnected,
+        transport: activeTransport,
         url: currentUrl,
         isLoading: isPageLoading,
         activeTabId,

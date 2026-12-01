@@ -1,0 +1,24 @@
+[Unit]
+Description=Browsish Vector-Stream Remote Browser Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/browsish
+Environment=RUST_LOG=info
+# Remote software tile rasterization is skipped by default (BROWSISH_SKIP_RASTER=1).
+# Set BROWSISH_ENABLE_RASTER=1 only if you need /api/reference.png screenshots.
+ExecStart=/opt/browsish/target/release/browsish-server \
+  --listen 0.0.0.0:4747 \
+  --wt-listen 0.0.0.0:4748 \
+  --wt-san browsish.local \
+  --client-dir /opt/browsish/client/dist \
+  --chromium-bin /opt/browsish/vendor/chromium/src/out/BrowsishLinux/headless_shell \
+  --start-url https://news.ycombinator.com
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

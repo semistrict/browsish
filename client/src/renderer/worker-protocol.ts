@@ -1,5 +1,6 @@
 import type { A11yActionKind, AxNode, TabInfo } from "../bvs/types";
 import type { NetSimStats } from "../transport/netsim";
+import type { TransportKind } from "../transport/wt";
 import type { RenderStats } from "./engine";
 
 export type MainToWorkerMsg =
@@ -7,6 +8,8 @@ export type MainToWorkerMsg =
       type: "init";
       canvas: OffscreenCanvas;
       wsUrl: string;
+      wtUrl: string | null;
+      wtCertHashBase64: string | null;
       initialNetProfile: string;
       initialRoute: string | null;
       viewportW: number;
@@ -29,7 +32,7 @@ export type MainToWorkerMsg =
   | { type: "capturePng"; reqId: number };
 
 export type WorkerToMainMsg =
-  | { type: "status"; connected: boolean }
+  | { type: "status"; connected: boolean; transport: TransportKind }
   | {
       type: "pageMeta";
       url: string;

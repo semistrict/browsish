@@ -25,5 +25,6 @@
 - [x] Multi-tab persistent sessions (seamless cross-device reconnect with delta resource sync)
 - [x] Accessibility tree (`AXTree`) propagation over BVS to a semantic client DOM overlay (roles, names, bounds, focus, live regions for VoiceOver/NVDA)
 - [x] `<video>` and `<canvas>` / WebGL `ExternalTexture` pipeline (`cc::TextureLayerImpl` & `VideoFrameSubmitter` → `UpdateExternalTexture` / WebCodecs `VideoDecoder` → CanvasKit WebGL texture) + WebCodecs Opus/PCM WebAudio player
-- [ ] Linux `browsish-chromium` build + real remote WAN server deployment + WebTransport (HTTP/3 QUIC)
+- [x] WebTransport (HTTP/3 QUIC) server (`wtransport` + self-signed 14-day ECDSA / CA PEM + zero-HoL-blocking uni media streams) & client (`BvsAutoTransport` with automatic WebSocket fallback), plus Linux build & systemd WAN deployment tooling (`chromium/build_linux.sh`, `deploy/browsish-server.service`, `docs/DEPLOY.md`)
+- [ ] Run one-time Linux `browsish-chromium` build (`./chromium/build_linux.sh`) & deploy live to a remote WAN host
 - [ ] Optional native Rust desktop client (`skia-safe` + `winit` + `wgpu`) sharing `bvs-proto`

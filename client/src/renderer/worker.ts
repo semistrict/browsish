@@ -12,12 +12,13 @@ import {
   encodeTabSelect,
   encodeViewportResize,
 } from "../bvs/codec";
-import { BvsWebSocket } from "../transport/ws";
+import { BvsAutoTransport, type TransportKind } from "../transport/wt";
 import { BrowsishRenderer } from "./engine";
 import type { MainToWorkerMsg, WorkerToMainMsg } from "./worker-protocol";
 
 let renderer: BrowsishRenderer | null = null;
-let ws: BvsWebSocket | null = null;
+let ws: BvsAutoTransport | null = null;
+let transportKind: TransportKind = "WebSocket";
 let inputSeq = 0n;
 let viewportW = 1280;
 let viewportH = 800;
@@ -47,19 +48,27 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         renderer = await BrowsishRenderer.create(msg.canvas, "OffscreenWorker", true);
         renderer.resize(viewportW, viewportH, dpr);
 
-        ws = new BvsWebSocket(msg.wsUrl, msg.initialNetProfile, {
-          onOpen: () => {
-            post({ type: "status", connected: true });
-            ws?.send(
-              encodeClientHello(viewportW, viewportH, dpr, "browsish-web-offscreen-worker"),
-            );
-            if (initialRoute) {
-              ws?.send(encodeNavigate(initialRoute));
-            }
-          },
-          onClose: () => {
-            post({ type: "status", connected: false });
-          },
+        ws = new BvsAutoTransport(
+          msg.wsUrl,
+          msg.wtUrl,
+          msg.wtCertHashBase64,
+          msg.initialNetProfile,
+          {
+            onTransportChange: (kind) => {
+              transportKind = kind;
+            },
+            onOpen: () => {
+              post({ type: "status", connected: true, transport: ws?.kind() ?? transportKind });
+              ws?.send(
+                encodeClientHello(viewportW, viewportH, dpr, "browsish-web-offscreen-worker"),
+              );
+              if (initialRoute) {
+                ws?.send(encodeNavigate(initialRoute));
+              }
+            },
+            onClose: () => {
+              post({ type: "status", connected: false, transport: ws?.kind() ?? transportKind });
+            },
           onMessage: (serverMsg, byteLen, decodeMs) => {
             renderer?.recordWireBytes(byteLen, decodeMs);
             renderer?.handleMessage(serverMsg);

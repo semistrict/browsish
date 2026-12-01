@@ -1,3 +1,5 @@
+mod wt;
+
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -17,17 +19,35 @@ use bvs_proto::{
 };
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use tracing_subscriber::EnvFilter;
+use wt::WtInfo;
 
 #[derive(Debug, Parser)]
 #[command(name = "browsish-server", about = "browsish BVS vector-stream session server")]
 struct Args {
-    /// Address to listen on.
+    /// HTTP/WebSocket address to listen on.
     #[arg(long, default_value = "127.0.0.1:4747")]
     listen: SocketAddr,
+
+    /// Optional WebTransport (HTTP/3 QUIC UDP) address to listen on (e.g. 0.0.0.0:4748).
+    #[arg(long)]
+    wt_listen: Option<SocketAddr>,
+
+    /// Optional PEM certificate path for WebTransport (omit to generate a 14-day self-signed ECDSA cert).
+    #[arg(long)]
+    wt_cert: Option<PathBuf>,
+
+    /// Optional PEM private key path for WebTransport.
+    #[arg(long)]
+    wt_key: Option<PathBuf>,
+
+    /// Extra Subject Alternative Names (hostnames/IPs) for self-signed WebTransport certs.
+    #[arg(long = "wt-san")]
+    wt_sans: Vec<String>,
 
     /// Optional directory containing built web client assets (e.g. client/dist).
     #[arg(long)]
@@ -106,12 +126,13 @@ impl TabPool {
 }
 
 #[derive(Clone)]
-struct AppState {
+pub struct AppState {
     chromium_bin: Option<PathBuf>,
     start_url: String,
     tab_pool: Arc<Mutex<TabPool>>,
     meta_notify_tx: mpsc::UnboundedSender<()>,
     tab_list_watch: watch::Sender<u64>,
+    wt_info: Option<WtInfo>,
 }
 
 impl AppState {
@@ -126,7 +147,6 @@ impl AppState {
 struct ClientCache {
     fonts: HashSet<u64>,
     images: HashSet<u64>,
-    /// Maps `display_list_id -> payload_hash` so mutable layers update in-place while identical ones skip.
     display_lists: HashMap<u64, u64>,
 }
 
@@ -184,13 +204,33 @@ async fn main() {
         }
     });
 
+    let wt_listener = if let Some(wt_addr) = args.wt_listen {
+        match wt::bind_webtransport(wt_addr, args.wt_cert, args.wt_key, &args.wt_sans).await {
+            Ok(listener) => Some(listener),
+            Err(err) => {
+                tracing::error!(%wt_addr, %err, "failed to bind WebTransport endpoint");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
     let state = Arc::new(AppState {
         chromium_bin: args.chromium_bin,
         start_url: args.start_url,
         tab_pool: Arc::new(Mutex::new(TabPool::default())),
         meta_notify_tx,
         tab_list_watch,
+        wt_info: wt_listener.as_ref().map(|l| l.info.clone()),
     });
+
+    if let Some(listener) = wt_listener {
+        let wt_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            wt::serve_webtransport(listener, wt_state).await;
+        });
+    }
 
     if let Some(bin) = &state.chromium_bin {
         tracing::info!(bin = %bin.display(), start_url = %state.start_url, "producer mode: patched Chromium (persistent multi-tab)");
@@ -201,6 +241,7 @@ async fn main() {
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/ws", get(ws_handler))
+        .route("/api/wt-info", get(wt_info_handler))
         .route("/api/reference.png", get(latest_reference_png))
         .route("/api/sessions/{id}/reference.png", get(session_reference_png))
         .with_state(state)
@@ -219,11 +260,27 @@ async fn main() {
     axum::serve(listener, app).await.expect("server error");
 }
 
+async fn wt_info_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let body = match &state.wt_info {
+        Some(info) => json!({
+            "enabled": true,
+            "port": info.port,
+            "certHashBase64": info.cert_hash_base64,
+        }),
+        None => json!({ "enabled": false }),
+    };
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.on_upgrade(move |socket| handle_ws_socket(socket, state))
 }
 
 async fn latest_reference_png(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -263,21 +320,6 @@ async fn render_reference_png(session: Option<Arc<ChromiumSession>>) -> impl Int
     }
 }
 
-async fn send_batch(
-    tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    cache: &mut ClientCache,
-    msgs: Vec<ServerMessage>,
-) -> Result<(), axum::Error> {
-    for msg in msgs {
-        let bytes = encode_server_message(&msg);
-        if !cache.should_send(&msg, &bytes) {
-            continue;
-        }
-        tx.send(Message::Binary(bytes.into())).await?;
-    }
-    Ok(())
-}
-
 fn normalize_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.contains("://") || trimmed.starts_with("data:") || trimmed.starts_with("about:") {
@@ -314,7 +356,7 @@ async fn spawn_tab_session(
     Ok((tab_id, Arc::new(session)))
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
+async fn handle_ws_socket(socket: WebSocket, state: Arc<AppState>) {
     let session_id = format!(
         "sess-{:x}",
         SystemTime::now()
@@ -324,30 +366,74 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     );
     tracing::info!(%session_id, "client connected");
 
-    if let Some(chromium_bin) = state.chromium_bin.clone() {
-        handle_chromium_socket(
-            socket,
-            &session_id,
-            chromium_bin,
-            state.start_url.clone(),
-            Arc::clone(&state),
-        )
-        .await;
-    } else {
-        handle_synthetic_socket(socket, &session_id).await;
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+    let sid_clone = session_id.clone();
+    let driver = tokio::spawn(async move {
+        drive_session(&sid_clone, inbound_rx, outbound_tx, state).await;
+    });
+
+    loop {
+        tokio::select! {
+            Some(frame) = outbound_rx.recv() => {
+                if ws_tx.send(Message::Binary(frame.into())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = ws_rx.next() => {
+                let Some(Ok(frame)) = incoming else {
+                    break;
+                };
+                match frame {
+                    Message::Binary(data) => {
+                        if inbound_tx.send(data.to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        }
     }
 
+    drop(inbound_tx);
+    let _ = driver.await;
     tracing::info!(%session_id, "client disconnected");
 }
 
-async fn handle_chromium_socket(
-    socket: WebSocket,
+/// Transport-agnostic BVS session driver shared by WebSocket (`/ws`) and WebTransport (HTTP/3 QUIC).
+pub async fn drive_session(
+    session_id: &str,
+    inbound_rx: mpsc::Receiver<Vec<u8>>,
+    outbound_tx: mpsc::UnboundedSender<Vec<u8>>,
+    state: Arc<AppState>,
+) {
+    if let Some(chromium_bin) = state.chromium_bin.clone() {
+        drive_chromium_session(
+            session_id,
+            chromium_bin,
+            state.start_url.clone(),
+            inbound_rx,
+            outbound_tx,
+            state,
+        )
+        .await;
+    } else {
+        drive_synthetic_session(session_id, inbound_rx, outbound_tx).await;
+    }
+}
+
+async fn drive_chromium_session(
     session_id: &str,
     chromium_bin: PathBuf,
     start_url: String,
+    mut inbound_rx: mpsc::Receiver<Vec<u8>>,
+    out_tx: mpsc::UnboundedSender<Vec<u8>>,
     state: Arc<AppState>,
 ) {
-    let (mut tx, mut rx) = socket.split();
     let hello_ack = ServerMessage::HelloAck {
         session_id: session_id.to_owned(),
         server_time_us: SystemTime::now()
@@ -356,244 +442,251 @@ async fn handle_chromium_socket(
             .as_micros() as u64,
         capabilities: 0,
     };
-    if tx
-        .send(Message::Binary(encode_server_message(&hello_ack).into()))
-        .await
-        .is_err()
-    {
+    if out_tx.send(encode_server_message(&hello_ack)).is_err() {
         return;
     }
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let known = Arc::new(Mutex::new(ClientKnownResources::default()));
     let mut tab_list_rx = state.tab_list_watch.subscribe();
     let mut last_tab_list_bytes: Vec<u8> = Vec::new();
     let mut active: Option<(Arc<ChromiumSession>, u64)> = None;
     let mut viewport = (1280.0_f32, 800.0_f32, 1.0_f32);
 
-    let send_tab_list =
-        |state: &AppState, out_tx: &mpsc::UnboundedSender<Vec<u8>>, last: &mut Vec<u8>, force: bool| {
-            let msg = state.tab_pool.lock().unwrap().tab_list_message();
-            let bytes = encode_server_message(&msg);
-            if force || bytes != *last {
-                *last = bytes.clone();
-                let _ = out_tx.send(bytes);
-            }
-        };
+    let send_tab_list = |state: &AppState,
+                         out_tx: &mpsc::UnboundedSender<Vec<u8>>,
+                         last: &mut Vec<u8>,
+                         force: bool| {
+        let msg = state.tab_pool.lock().unwrap().tab_list_message();
+        let bytes = encode_server_message(&msg);
+        if force || bytes != *last {
+            *last = bytes.clone();
+            let _ = out_tx.send(bytes);
+        }
+    };
 
     loop {
         tokio::select! {
-            Some(frame) = out_rx.recv() => {
-                if tx.send(Message::Binary(frame.into())).await.is_err() {
-                    break;
-                }
-            }
             changed = tab_list_rx.changed() => {
                 if changed.is_ok() && active.is_some() {
                     send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, false);
                 }
             }
-            incoming = rx.next() => {
-                let Some(Ok(frame)) = incoming else {
+            incoming = inbound_rx.recv() => {
+                let Some(data) = incoming else {
                     break;
                 };
-                match frame {
-                    Message::Binary(data) => match decode_client_message(&data) {
-                        Ok(msg) => match msg {
-                            ClientMessage::ClientHello { viewport_w, viewport_h, dpr, .. } => {
-                                viewport = (viewport_w, viewport_h, dpr);
-                                let existing = state.tab_pool.lock().unwrap().active_session();
-                                let session = if let Some(s) = existing {
-                                    tracing::info!(%session_id, "reattaching to persistent Chromium tab pool");
-                                    s.handle_client_message(ClientMessage::ViewportResize {
-                                        viewport_w,
-                                        viewport_h,
-                                        dpr,
-                                    });
-                                    s
-                                } else {
-                                    match spawn_tab_session(
-                                        &state,
-                                        &chromium_bin,
-                                        &start_url,
-                                        viewport_w,
-                                        viewport_h,
-                                        dpr,
-                                    ).await {
-                                        Ok((tab_id, s)) => {
-                                            let mut pool = state.tab_pool.lock().unwrap();
-                                            pool.tabs.push(TabEntry { tab_id, session: Arc::clone(&s) });
-                                            pool.active_tab_id = tab_id;
-                                            drop(pool);
-                                            state.bump_tab_list();
-                                            s
-                                        }
-                                        Err(err) => {
-                                            tracing::error!(%session_id, %err, "failed to launch initial Chromium tab");
-                                            break;
-                                        }
-                                    }
-                                };
-                                if let Some((prev, sub_id)) = active.take() {
-                                    prev.detach_if(sub_id);
-                                }
-                                let sub_id = session.attach(out_tx.clone(), Arc::clone(&known));
-                                active = Some((session, sub_id));
-                                send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
-                            }
-                            ClientMessage::ViewportResize { viewport_w, viewport_h, dpr } => {
-                                viewport = (viewport_w, viewport_h, dpr);
-                                if let Some((s, _)) = &active {
-                                    s.handle_client_message(ClientMessage::ViewportResize {
-                                        viewport_w,
-                                        viewport_h,
-                                        dpr,
-                                    });
-                                }
-                            }
-                            ClientMessage::TabCreate { url } => {
-                                let target_url = if url.trim().is_empty() {
-                                    start_url.clone()
-                                } else {
-                                    normalize_url(&url)
-                                };
+                match decode_client_message(&data) {
+                    Ok(msg) => match msg {
+                        ClientMessage::ClientHello { viewport_w, viewport_h, dpr, .. } => {
+                            viewport = (viewport_w, viewport_h, dpr);
+                            let existing = state.tab_pool.lock().unwrap().active_session();
+                            let session = if let Some(s) = existing {
+                                tracing::info!(%session_id, "reattaching to persistent Chromium tab pool");
+                                s.handle_client_message(ClientMessage::ViewportResize {
+                                    viewport_w,
+                                    viewport_h,
+                                    dpr,
+                                });
+                                s
+                            } else {
                                 match spawn_tab_session(
                                     &state,
                                     &chromium_bin,
-                                    &target_url,
-                                    viewport.0,
-                                    viewport.1,
-                                    viewport.2,
+                                    &start_url,
+                                    viewport_w,
+                                    viewport_h,
+                                    dpr,
                                 ).await {
                                     Ok((tab_id, s)) => {
-                                        if let Some((prev, sub_id)) = active.take() {
-                                            prev.detach_if(sub_id);
-                                        }
-                                        {
-                                            let mut pool = state.tab_pool.lock().unwrap();
-                                            pool.tabs.push(TabEntry { tab_id, session: Arc::clone(&s) });
-                                            pool.active_tab_id = tab_id;
-                                        }
-                                        let sub_id = s.attach(out_tx.clone(), Arc::clone(&known));
-                                        active = Some((s, sub_id));
+                                        let mut pool = state.tab_pool.lock().unwrap();
+                                        pool.tabs.push(TabEntry { tab_id, session: Arc::clone(&s) });
+                                        pool.active_tab_id = tab_id;
+                                        drop(pool);
                                         state.bump_tab_list();
-                                        send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
+                                        s
                                     }
                                     Err(err) => {
-                                        tracing::error!(%session_id, %err, "failed to create tab");
+                                        tracing::error!(%session_id, %err, "failed to launch initial Chromium tab");
+                                        break;
                                     }
                                 }
+                            };
+                            if let Some((prev, sub_id)) = active.take() {
+                                prev.detach_if(sub_id);
                             }
-                            ClientMessage::TabSelect { tab_id } => {
-                                let target = {
-                                    let mut pool = state.tab_pool.lock().unwrap();
-                                    let found = pool.session_by_id(tab_id);
-                                    if found.is_some() {
-                                        pool.active_tab_id = tab_id;
-                                    }
-                                    found
-                                };
-                                if let Some(s) = target {
+                            let sub_id = session.attach(out_tx.clone(), Arc::clone(&known));
+                            active = Some((session, sub_id));
+                            send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
+                        }
+                        ClientMessage::ViewportResize { viewport_w, viewport_h, dpr } => {
+                            viewport = (viewport_w, viewport_h, dpr);
+                            if let Some((s, _)) = &active {
+                                s.handle_client_message(ClientMessage::ViewportResize {
+                                    viewport_w,
+                                    viewport_h,
+                                    dpr,
+                                });
+                            }
+                        }
+                        ClientMessage::TabCreate { url } => {
+                            let target_url = if url.trim().is_empty() {
+                                start_url.clone()
+                            } else {
+                                normalize_url(&url)
+                            };
+                            match spawn_tab_session(
+                                &state,
+                                &chromium_bin,
+                                &target_url,
+                                viewport.0,
+                                viewport.1,
+                                viewport.2,
+                            ).await {
+                                Ok((tab_id, s)) => {
                                     if let Some((prev, sub_id)) = active.take() {
                                         prev.detach_if(sub_id);
                                     }
-                                    s.handle_client_message(ClientMessage::ViewportResize {
-                                        viewport_w: viewport.0,
-                                        viewport_h: viewport.1,
-                                        dpr: viewport.2,
-                                    });
+                                    {
+                                        let mut pool = state.tab_pool.lock().unwrap();
+                                        pool.tabs.push(TabEntry { tab_id, session: Arc::clone(&s) });
+                                        pool.active_tab_id = tab_id;
+                                    }
                                     let sub_id = s.attach(out_tx.clone(), Arc::clone(&known));
                                     active = Some((s, sub_id));
                                     state.bump_tab_list();
                                     send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                                 }
+                                Err(err) => {
+                                    tracing::error!(%session_id, %err, "failed to create tab");
+                                }
                             }
-                            ClientMessage::TabClose { tab_id } => {
-                                let (removed, next_active, was_active) = {
-                                    let mut pool = state.tab_pool.lock().unwrap();
-                                    let was_active = pool.active_tab_id == tab_id;
-                                    if let Some(pos) = pool.tabs.iter().position(|t| t.tab_id == tab_id) {
-                                        let removed = pool.tabs.remove(pos);
-                                        if was_active {
-                                            let next_choice = pool
-                                                .tabs
-                                                .get(pos.min(pool.tabs.len().saturating_sub(1)))
-                                                .map(|t| (t.tab_id, Arc::clone(&t.session)));
-                                            if let Some((next_id, next_session)) = next_choice {
-                                                pool.active_tab_id = next_id;
-                                                (Some(removed.session), Some(next_session), true)
-                                            } else {
-                                                pool.active_tab_id = 0;
-                                                (Some(removed.session), None, true)
-                                            }
+                        }
+                        ClientMessage::TabSelect { tab_id } => {
+                            let target = {
+                                let mut pool = state.tab_pool.lock().unwrap();
+                                let found = pool.session_by_id(tab_id);
+                                if found.is_some() {
+                                    pool.active_tab_id = tab_id;
+                                }
+                                found
+                            };
+                            if let Some(s) = target {
+                                if let Some((prev, sub_id)) = active.take() {
+                                    prev.detach_if(sub_id);
+                                }
+                                s.handle_client_message(ClientMessage::ViewportResize {
+                                    viewport_w: viewport.0,
+                                    viewport_h: viewport.1,
+                                    dpr: viewport.2,
+                                });
+                                let sub_id = s.attach(out_tx.clone(), Arc::clone(&known));
+                                active = Some((s, sub_id));
+                                state.bump_tab_list();
+                                send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
+                            }
+                        }
+                        ClientMessage::TabClose { tab_id } => {
+                            let (removed, next_active, was_active) = {
+                                let mut pool = state.tab_pool.lock().unwrap();
+                                let was_active = pool.active_tab_id == tab_id;
+                                if let Some(pos) = pool.tabs.iter().position(|t| t.tab_id == tab_id) {
+                                    let removed = pool.tabs.remove(pos);
+                                    if was_active {
+                                        let next_choice = pool
+                                            .tabs
+                                            .get(pos.min(pool.tabs.len().saturating_sub(1)))
+                                            .map(|t| (t.tab_id, Arc::clone(&t.session)));
+                                        if let Some((next_id, next_session)) = next_choice {
+                                            pool.active_tab_id = next_id;
+                                            (Some(removed.session), Some(next_session), true)
                                         } else {
-                                            (Some(removed.session), None, false)
+                                            pool.active_tab_id = 0;
+                                            (Some(removed.session), None, true)
                                         }
                                     } else {
-                                        (None, None, false)
+                                        (Some(removed.session), None, false)
                                     }
-                                };
+                                } else {
+                                    (None, None, false)
+                                }
+                            };
 
-                                if let Some(closed_session) = removed {
-                                    if was_active {
-                                        if let Some((prev, sub_id)) = active.take() {
-                                            prev.detach_if(sub_id);
-                                        }
-                                        if let Some(next_s) = next_active {
-                                            next_s.handle_client_message(ClientMessage::ViewportResize {
-                                                viewport_w: viewport.0,
-                                                viewport_h: viewport.1,
-                                                dpr: viewport.2,
-                                            });
-                                            let sub_id = next_s.attach(out_tx.clone(), Arc::clone(&known));
-                                            active = Some((next_s, sub_id));
-                                        } else if let Ok((new_id, fresh)) = spawn_tab_session(
-                                            &state,
-                                            &chromium_bin,
-                                            &start_url,
-                                            viewport.0,
-                                            viewport.1,
-                                            viewport.2,
-                                        ).await {
-                                            {
-                                                let mut pool = state.tab_pool.lock().unwrap();
-                                                pool.tabs.push(TabEntry { tab_id: new_id, session: Arc::clone(&fresh) });
-                                                pool.active_tab_id = new_id;
-                                            }
-                                            let sub_id = fresh.attach(out_tx.clone(), Arc::clone(&known));
-                                            active = Some((fresh, sub_id));
-                                        }
+                            if let Some(closed_session) = removed {
+                                if was_active {
+                                    if let Some((prev, sub_id)) = active.take() {
+                                        prev.detach_if(sub_id);
                                     }
-                                    drop(closed_session);
-                                    state.bump_tab_list();
-                                    send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
+                                    if let Some(next_s) = next_active {
+                                        next_s.handle_client_message(ClientMessage::ViewportResize {
+                                            viewport_w: viewport.0,
+                                            viewport_h: viewport.1,
+                                            dpr: viewport.2,
+                                        });
+                                        let sub_id = next_s.attach(out_tx.clone(), Arc::clone(&known));
+                                        active = Some((next_s, sub_id));
+                                    } else if let Ok((new_id, fresh)) = spawn_tab_session(
+                                        &state,
+                                        &chromium_bin,
+                                        &start_url,
+                                        viewport.0,
+                                        viewport.1,
+                                        viewport.2,
+                                    ).await {
+                                        {
+                                            let mut pool = state.tab_pool.lock().unwrap();
+                                            pool.tabs.push(TabEntry { tab_id: new_id, session: Arc::clone(&fresh) });
+                                            pool.active_tab_id = new_id;
+                                        }
+                                        let sub_id = fresh.attach(out_tx.clone(), Arc::clone(&known));
+                                        active = Some((fresh, sub_id));
+                                    }
                                 }
+                                drop(closed_session);
+                                state.bump_tab_list();
+                                send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                             }
-                            other => {
-                                if let Some((s, _)) = &active {
-                                    s.handle_client_message(other);
-                                }
+                        }
+                        other => {
+                            if let Some((s, _)) = &active {
+                                s.handle_client_message(other);
                             }
-                        },
-                        Err(err) => {
-                            tracing::warn!(%session_id, %err, "invalid BVS client message");
                         }
                     },
-                    Message::Close(_) => break,
-                    _ => {}
+                    Err(err) => {
+                        tracing::warn!(%session_id, %err, "invalid BVS client message");
+                    }
                 }
             }
         }
     }
 
-    // Detach only this socket's subscription; keep Chromium tabs alive in `state.tab_pool`!
     if let Some((s, sub_id)) = active.take() {
         s.detach_if(sub_id);
     }
 }
 
-async fn handle_synthetic_socket(socket: WebSocket, session_id: &str) {
-    let (mut tx, mut rx) = socket.split();
+fn send_batch_to_chan(
+    out_tx: &mpsc::UnboundedSender<Vec<u8>>,
+    cache: &mut ClientCache,
+    msgs: Vec<ServerMessage>,
+) -> bool {
+    for msg in msgs {
+        let bytes = encode_server_message(&msg);
+        if !cache.should_send(&msg, &bytes) {
+            continue;
+        }
+        if out_tx.send(bytes).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+async fn drive_synthetic_session(
+    session_id: &str,
+    mut inbound_rx: mpsc::Receiver<Vec<u8>>,
+    out_tx: mpsc::UnboundedSender<Vec<u8>>,
+) {
     let mut cache = ClientCache::default();
     let mut producer = SyntheticProducer::new(1280.0, 800.0, 2.0);
     let mut initialized = false;
@@ -606,10 +699,7 @@ async fn handle_synthetic_socket(socket: WebSocket, session_id: &str) {
             .as_micros() as u64,
         capabilities: 0,
     };
-    if send_batch(&mut tx, &mut cache, vec![hello_ack])
-        .await
-        .is_err()
-    {
+    if !send_batch_to_chan(&out_tx, &mut cache, vec![hello_ack]) {
         return;
     }
 
@@ -620,66 +710,62 @@ async fn handle_synthetic_socket(socket: WebSocket, session_id: &str) {
         tokio::select! {
             _ = tick_interval.tick(), if initialized => {
                 let batch = producer.tick();
-                if send_batch(&mut tx, &mut cache, batch).await.is_err() {
+                if !send_batch_to_chan(&out_tx, &mut cache, batch) {
                     break;
                 }
             }
-            incoming = rx.next() => {
-                let Some(Ok(frame)) = incoming else {
+            incoming = inbound_rx.recv() => {
+                let Some(data) = incoming else {
                     break;
                 };
-                match frame {
-                    Message::Binary(data) => match decode_client_message(&data) {
-                        Ok(msg) => {
-                            let out = match msg {
-                                ClientMessage::ClientHello { viewport_w, viewport_h, dpr, client_name } => {
-                                    tracing::info!(%session_id, %client_name, viewport_w, viewport_h, dpr, "client hello");
-                                    producer = SyntheticProducer::new(viewport_w, viewport_h, dpr);
-                                    initialized = true;
-                                    let mut msgs = producer.initial_sync();
-                                    msgs.push(ServerMessage::TabList {
-                                        active_tab_id: 1,
-                                        tabs: vec![TabInfo {
-                                            tab_id: 1,
-                                            title: "browsish://demo".to_owned(),
-                                            url: "browsish://demo".to_owned(),
-                                            is_loading: false,
-                                        }],
-                                    });
-                                    msgs
-                                }
-                                ClientMessage::ViewportResize { viewport_w, viewport_h, dpr } => {
-                                    producer.resize(viewport_w, viewport_h, dpr)
-                                }
-                                ClientMessage::Navigate { url } => producer.navigate(&url),
-                                ClientMessage::PointerEvent { seq, kind, button, x, y, .. } => {
-                                    producer.handle_pointer(seq, kind, button, x, y)
-                                }
-                                ClientMessage::ScrollEvent { seq, scroll_id, delta_y, predicted_y, .. } => {
-                                    producer.handle_scroll(seq, scroll_id, delta_y, predicted_y)
-                                }
-                                ClientMessage::KeyEvent { seq, kind, key, text, .. } => {
-                                    producer.handle_key(seq, kind, &key, &text)
-                                }
-                                ClientMessage::NavAction { action } => producer.nav_action(action),
-                                ClientMessage::ClipboardPaste { text } => {
-                                    producer.handle_key(0, bvs_proto::KeyKind::Down, "", &text)
-                                }
-                                ClientMessage::TabCreate { .. }
-                                | ClientMessage::TabSelect { .. }
-                                | ClientMessage::TabClose { .. }
-                                | ClientMessage::A11yAction { .. } => Vec::new(),
-                            };
-                            if send_batch(&mut tx, &mut cache, out).await.is_err() {
-                                break;
+                match decode_client_message(&data) {
+                    Ok(msg) => {
+                        let out = match msg {
+                            ClientMessage::ClientHello { viewport_w, viewport_h, dpr, client_name } => {
+                                tracing::info!(%session_id, %client_name, viewport_w, viewport_h, dpr, "client hello");
+                                producer = SyntheticProducer::new(viewport_w, viewport_h, dpr);
+                                initialized = true;
+                                let mut msgs = producer.initial_sync();
+                                msgs.push(ServerMessage::TabList {
+                                    active_tab_id: 1,
+                                    tabs: vec![TabInfo {
+                                        tab_id: 1,
+                                        title: "browsish://demo".to_owned(),
+                                        url: "browsish://demo".to_owned(),
+                                        is_loading: false,
+                                    }],
+                                });
+                                msgs
                             }
+                            ClientMessage::ViewportResize { viewport_w, viewport_h, dpr } => {
+                                producer.resize(viewport_w, viewport_h, dpr)
+                            }
+                            ClientMessage::Navigate { url } => producer.navigate(&url),
+                            ClientMessage::PointerEvent { seq, kind, button, x, y, .. } => {
+                                producer.handle_pointer(seq, kind, button, x, y)
+                            }
+                            ClientMessage::ScrollEvent { seq, scroll_id, delta_y, predicted_y, .. } => {
+                                producer.handle_scroll(seq, scroll_id, delta_y, predicted_y)
+                            }
+                            ClientMessage::KeyEvent { seq, kind, key, text, .. } => {
+                                producer.handle_key(seq, kind, &key, &text)
+                            }
+                            ClientMessage::NavAction { action } => producer.nav_action(action),
+                            ClientMessage::ClipboardPaste { text } => {
+                                producer.handle_key(0, bvs_proto::KeyKind::Down, "", &text)
+                            }
+                            ClientMessage::TabCreate { .. }
+                            | ClientMessage::TabSelect { .. }
+                            | ClientMessage::TabClose { .. }
+                            | ClientMessage::A11yAction { .. } => Vec::new(),
+                        };
+                        if !send_batch_to_chan(&out_tx, &mut cache, out) {
+                            break;
                         }
-                        Err(err) => {
-                            tracing::warn!(%session_id, %err, "invalid BVS client message");
-                        }
-                    },
-                    Message::Close(_) => break,
-                    _ => {}
+                    }
+                    Err(err) => {
+                        tracing::warn!(%session_id, %err, "invalid BVS client message");
+                    }
                 }
             }
         }
