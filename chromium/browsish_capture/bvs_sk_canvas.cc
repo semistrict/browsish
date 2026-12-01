@@ -4,17 +4,24 @@
 
 #include "cc/browsish/bvs_sk_canvas.h"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <cmath>
-#include <unistd.h>
+#include <cstdlib>
+#include <utility>
 #include <vector>
 
+#include "base/strings/string_number_conversions.h"
+#include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkColorFilter.h"
+#include "third_party/skia/include/core/SkColorSpace.h"
 #include "third_party/skia/include/core/SkData.h"
 #include "third_party/skia/include/core/SkFont.h"
 #include "third_party/skia/include/core/SkFontArguments.h"
 #include "third_party/skia/include/core/SkImage.h"
 #include "third_party/skia/include/core/SkImageFilter.h"
+#include "third_party/skia/include/core/SkImageInfo.h"
 #include "third_party/skia/include/core/SkMaskFilter.h"
 #include "third_party/skia/include/core/SkPaint.h"
 #include "third_party/skia/include/core/SkPath.h"
@@ -22,10 +29,12 @@
 #include "third_party/skia/include/core/SkPathEffect.h"
 #include "third_party/skia/include/core/SkPicture.h"
 #include "third_party/skia/include/core/SkRRect.h"
+#include "third_party/skia/include/core/SkSamplingOptions.h"
 #include "third_party/skia/include/core/SkShader.h"
 #include "third_party/skia/include/core/SkStream.h"
 #include "third_party/skia/include/core/SkString.h"
 #include "third_party/skia/include/core/SkTypeface.h"
+#include "third_party/skia/include/encode/SkWebpEncoder.h"
 #include "third_party/skia/src/core/SkMaskFilterBase.h"
 #include "third_party/skia/src/core/SkPathEffectBase.h"
 #include "third_party/skia/src/shaders/SkColorFilterShader.h"
@@ -38,6 +47,57 @@
 namespace browsish {
 
 namespace {
+
+struct ImageEncodingOptions {
+  int max_dim = 1440;
+  float webp_quality = 78.0f;
+  size_t reencode_min_bytes = 32768;
+};
+
+ImageEncodingOptions ReadImageEncodingOptions() {
+  ImageEncodingOptions options;
+  int max_dim;
+  if (const char* value = std::getenv("BROWSISH_IMAGE_MAX_DIM");
+      value && base::StringToInt(value, &max_dim) && max_dim > 0) {
+    options.max_dim = max_dim;
+  }
+  double quality;
+  if (const char* value = std::getenv("BROWSISH_WEBP_QUALITY");
+      value && base::StringToDouble(value, &quality) && quality >= 0.0 &&
+      quality <= 100.0) {
+    options.webp_quality = static_cast<float>(quality);
+  }
+  size_t min_bytes;
+  if (const char* value = std::getenv("BROWSISH_IMAGE_REENCODE_MIN_BYTES");
+      value && base::StringToSizeT(value, &min_bytes)) {
+    options.reencode_min_bytes = min_bytes;
+  }
+  return options;
+}
+
+bool ReadImagePixels(const SkImage& image, int w, int h, SkBitmap* pixels) {
+  const bool downscaled = w != image.width() || h != image.height();
+  const SkImageInfo info = SkImageInfo::Make(
+      w, h, kRGBA_8888_SkColorType,
+      downscaled ? kPremul_SkAlphaType : kUnpremul_SkAlphaType,
+      image.refColorSpace());
+  if (!pixels->tryAllocPixels(info)) {
+    return false;
+  }
+  if (downscaled) {
+    return image.scalePixels(
+        pixels->pixmap(),
+        SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear));
+  }
+  return image.readPixels(nullptr, pixels->pixmap(), 0, 0);
+}
+
+uint64_t ImageId(const uint8_t* data, size_t size, uint32_t w, uint32_t h) {
+  // The same raster bytes can represent different logical coordinate spaces.
+  const uint64_t dims = (static_cast<uint64_t>(w) << 32) | h;
+  return 0xA000000000000000ULL |
+         ((HashBytes64(data, size) ^ dims) & 0x0FFFFFFFFFFFFFFFULL);
+}
 
 inline Rect ToRect(const SkRect& r) {
   return Rect{r.left(), r.top(), r.right(), r.bottom()};
@@ -520,48 +580,70 @@ uint64_t BvsSkCanvas::EnsureImageSent(const SkImage* image) {
     return cached;
   }
 
-  // Prefer original pre-decode compressed bytes directly from Blink's
-  // DecodingImageGenerator (via SkImage_Lazy::onRefEncoded) with zero CPU decode.
-  if (sk_sp<const SkData> encoded = image->refEncodedData()) {
-    const uint8_t* ptr = static_cast<const uint8_t*>(encoded->data());
-    uint8_t enc = 0;
-    if (encoded->size() > 0 &&
-        TrySniffCompressedEncoding(ptr, encoded->size(), &enc)) {
-      const uint64_t image_id =
-          0xA000000000000000ULL |
-          (HashBytes64(ptr, encoded->size()) & 0x0FFFFFFFFFFFFFFFULL);
+  // Keep the logical size on the wire for source rectangles and image shaders.
+  const int declared_w = image->width();
+  const int declared_h = image->height();
+  if (declared_w <= 0 || declared_h <= 0) {
+    return 0;
+  }
+
+  uint8_t encoding = kImgRgba8888;
+  sk_sp<const SkData> encoded = image->refEncodedData();
+  if (encoded &&
+      !TrySniffCompressedEncoding(encoded->bytes(), encoded->size(),
+                                  &encoding)) {
+    encoded.reset();
+  }
+  uint64_t image_id = 0;
+  if (encoded) {
+    // Deduplicate by original content before paying for another transcode.
+    image_id = ImageId(encoded->bytes(), encoded->size(), declared_w, declared_h);
+    if (client.HasImage(image_id)) {
       client.RecordImageAlias(sk_uid, image_id);
-      if (!client.HasImage(image_id)) {
-        client.SendDefineImage(
-            image_id, enc, static_cast<uint32_t>(image->width()),
-            static_cast<uint32_t>(image->height()), ptr, encoded->size());
-      }
       return image_id;
     }
   }
 
-  // Fallback for decoded/procedural/canvas/non-standard images: RGBA8888 (zstd-compressed by server).
-  const int w = image->width();
-  const int h = image->height();
-  if (w <= 0 || h <= 0) return 0;
-  SkImageInfo info = SkImageInfo::Make(w, h, kRGBA_8888_SkColorType,
-                                       kUnpremul_SkAlphaType);
-  std::vector<uint8_t> pixels(static_cast<size_t>(w) * static_cast<size_t>(h) *
-                              4);
-  if (!image->readPixels(nullptr, info, pixels.data(),
-                         static_cast<size_t>(w) * 4, 0, 0)) {
+  static const ImageEncodingOptions options = ReadImageEncodingOptions();
+  const int long_edge = std::max(declared_w, declared_h);
+  const bool oversized = long_edge > options.max_dim;
+  const int64_t pixel_count = static_cast<int64_t>(declared_w) * declared_h;
+  const bool large = encoded ? encoded->size() > options.reencode_min_bytes
+                             : pixel_count >= 64 * 64;
+  SkBitmap pixels;
+  bool have_full_pixels = false;
+  if (options.webp_quality > 0.0f && (oversized || large)) {
+    const double scale =
+        oversized ? static_cast<double>(options.max_dim) / long_edge : 1.0;
+    const int target_w =
+        std::max(1, static_cast<int>(std::lround(declared_w * scale)));
+    const int target_h =
+        std::max(1, static_cast<int>(std::lround(declared_h * scale)));
+    if (ReadImagePixels(*image, target_w, target_h, &pixels)) {
+      have_full_pixels = !oversized;
+      SkWebpEncoder::Options webp_options;
+      webp_options.fCompression = SkWebpEncoder::Compression::kLossy;
+      webp_options.fQuality = options.webp_quality;
+      sk_sp<SkData> webp = SkWebpEncoder::Encode(pixels.pixmap(), webp_options);
+      if (webp && (oversized || !encoded || webp->size() < encoded->size())) {
+        encoded = std::move(webp);
+        encoding = kImgWebp;
+      }
+    }
+  }
+
+  if (!encoded && !have_full_pixels &&
+      !ReadImagePixels(*image, declared_w, declared_h, &pixels)) {
     return 0;
   }
-  uint64_t h64 = HashBytes64(pixels.data(), pixels.size());
-  h64 ^= (static_cast<uint64_t>(w) << 32) | static_cast<uint64_t>(h);
-  const uint64_t image_id =
-      0xA000000000000000ULL | (h64 & 0x0FFFFFFFFFFFFFFFULL);
-  client.RecordImageAlias(sk_uid, image_id);
-  if (!client.HasImage(image_id)) {
-    client.SendDefineImage(image_id, kImgRgba8888, static_cast<uint32_t>(w),
-                           static_cast<uint32_t>(h), pixels.data(),
-                           pixels.size());
+  const uint8_t* data =
+      encoded ? encoded->bytes() : static_cast<const uint8_t*>(pixels.getPixels());
+  const size_t size = encoded ? encoded->size() : pixels.computeByteSize();
+  if (!image_id) {
+    image_id = ImageId(data, size, declared_w, declared_h);
   }
+  client.RecordImageAlias(sk_uid, image_id);
+  client.SendDefineImage(image_id, encoding, declared_w, declared_h, data, size);
   return image_id;
 }
 

@@ -10,6 +10,7 @@ import CanvasKitInit, {
 import wasmUrl from "canvaskit-wasm/bin/canvaskit.wasm?url";
 
 import type { Matrix2d, Paint, PaintOp, Rect, ServerMessage } from "../bvs/types";
+import { imageShaderMatrix, imageSourceRect, type ImageDimensions } from "./image_geometry";
 import { ScrollPredictor } from "./scroll";
 import { ViewZoomController, type ViewZoomState } from "./touch";
 
@@ -152,6 +153,7 @@ export class BrowsishRenderer {
   private typefaces = new Map<bigint, Typeface>();
   private fallbackTypeface: Typeface | null = null;
   private images = new Map<bigint, SkImage>();
+  private imageDeclaredDims = new Map<bigint, ImageDimensions>();
   private externalTextures = new Map<bigint, SkImage>();
   private externalVideoFrames = new Map<bigint, VideoFrame>();
   private externalSurfaceLastSeenFrame = new Map<bigint, { frameNo: number; atMs: number }>();
@@ -173,7 +175,6 @@ export class BrowsishRenderer {
     bigint,
     Array<{ id: bigint; gen: number; bounds: Rect; ops: PaintOp[] }>
   >();
-  private evictedImages = new Set<bigint>();
   private pendingEvictedImages = new Set<bigint>();
   private pictures = new Map<bigint, SkPicture>();
   private latestScene: SceneFrameMsg | null = null;
@@ -318,7 +319,8 @@ export class BrowsishRenderer {
         if (this.pendingEvictedImages.delete(msg.imageId)) {
           break;
         }
-        this.evictedImages.delete(msg.imageId);
+        const declaredDims: ImageDimensions = [msg.width, msg.height];
+        this.imageDeclaredDims.set(msg.imageId, declaredDims);
         if (msg.encoding === 4) {
           const t0 = performance.now();
           const img = this.ck.MakeImage(
@@ -342,7 +344,8 @@ export class BrowsishRenderer {
           const copy = new Uint8Array(msg.data);
           createImageBitmap(new Blob([copy], { type: mime }))
             .then((bitmap) => {
-              if (this.evictedImages.has(imageId)) {
+              // The tuple also identifies the definition that started this decode.
+              if (this.imageDeclaredDims.get(imageId) !== declaredDims) {
                 bitmap.close();
                 return;
               }
@@ -362,7 +365,9 @@ export class BrowsishRenderer {
               this.recordImageDecodeMs(performance.now() - tUpload);
             })
             .catch(() => {
-              this.pendingImageDependents.delete(imageId);
+              if (this.imageDeclaredDims.get(imageId) === declaredDims) {
+                this.pendingImageDependents.delete(imageId);
+              }
             });
         } else {
           const t0 = performance.now();
@@ -392,8 +397,7 @@ export class BrowsishRenderer {
           this.typefaces.delete(id);
         }
         for (const id of msg.images) {
-          this.evictedImages.add(id);
-          if (!this.images.has(id)) {
+          if (!this.imageDeclaredDims.delete(id)) {
             this.pendingEvictedImages.add(id);
           }
           this.images.get(id)?.delete();
@@ -673,6 +677,7 @@ export class BrowsishRenderer {
     globalThis.cancelAnimationFrame(this.rafId);
     for (const p of this.pictures.values()) p.delete();
     for (const i of this.images.values()) i.delete();
+    this.imageDeclaredDims.clear();
     for (const tex of this.externalTextures.values()) tex.delete();
     for (const vf of this.externalVideoFrames.values()) vf.close();
     this.externalVideoFrames.clear();
@@ -1010,12 +1015,18 @@ export class BrowsishRenderer {
       } else if (s.kind === "Image") {
         const img = this.images.get(s.imageId);
         if (img) {
+          const matrix = imageShaderMatrix(
+            s.matrix,
+            this.imageDeclaredDims.get(s.imageId),
+            img.width(),
+            img.height(),
+          );
           shader = img.makeShaderOptions(
             toTileMode(ck, s.tmx),
             toTileMode(ck, s.tmy),
             ck.FilterMode.Linear,
             ck.MipmapMode.None,
-            isIdentityMat(s.matrix) ? undefined : toMat3(s.matrix),
+            isIdentityMat(matrix) ? undefined : toMat3(matrix),
           );
         }
       } else if (s.kind === "Picture") {
@@ -1209,9 +1220,15 @@ export class BrowsishRenderer {
       case "DrawImageRect": {
         const img = this.images.get(op.imageId);
         if (!img) break;
+        const src = imageSourceRect(
+          op.src,
+          this.imageDeclaredDims.get(op.imageId),
+          img.width(),
+          img.height(),
+        );
         const p = new ck.Paint();
         p.setAlphaf(op.alpha / 255);
-        canvas.drawImageRect(img, op.src, op.dst, p);
+        canvas.drawImageRect(img, src, op.dst, p);
         p.delete();
         break;
       }
