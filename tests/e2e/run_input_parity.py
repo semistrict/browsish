@@ -302,6 +302,34 @@ def main() -> int:
               }};
 
               // 1. Probe native cursor across every element type (including plain text & OOPIF!)
+              let cursorRegionsCount = 0;
+              const instantLatencyMs = {{}};
+              if (isBrowsish) {{
+                for (let i = 0; i < 30; i++) {{
+                  const st = (await call("Runtime.evaluate", {{ expression: "window.__browsish.getState()", returnByValue: true }}))?.result?.value;
+                  cursorRegionsCount = st?.cursorRegionsCount || 0;
+                  if (cursorRegionsCount > 0) break;
+                  await sleep(50);
+                }}
+                // Verify 0ms client-side CursorRegions transitions BEFORE any 4G LTE RTT can return!
+                await move(700, 420, 0);
+                await sleep(10);
+                const tLink0 = performance.now();
+                await move(70, 110, 0);
+                const cLink = (await call("Runtime.evaluate", {{ expression: "window.__browsish.getState().cursor", returnByValue: true }}))?.result?.value;
+                instantLatencyMs.link = {{ cursor: cLink, ms: +(performance.now() - tLink0).toFixed(2) }};
+
+                const tBg0 = performance.now();
+                await move(700, 420, 0);
+                const cBg = (await call("Runtime.evaluate", {{ expression: "window.__browsish.getState().cursor", returnByValue: true }}))?.result?.value;
+                instantLatencyMs.bg = {{ cursor: cBg, ms: +(performance.now() - tBg0).toFixed(2) }};
+
+                const tTxt0 = performance.now();
+                await move(130, 50, 0);
+                const cTxt = (await call("Runtime.evaluate", {{ expression: "window.__browsish.getState().cursor", returnByValue: true }}))?.result?.value;
+                instantLatencyMs.para_text = {{ cursor: cTxt, ms: +(performance.now() - tTxt0).toFixed(2) }};
+              }}
+
               const probes = [
                 ["bg", 700, 420],
                 ["para_text", 130, 50],
@@ -320,7 +348,8 @@ def main() -> int:
               const cursors = {{}};
               for (const [name, x, y] of probes) {{
                 await move(x, y, 0);
-                await sleep(isBrowsish ? 180 : 30);
+                const isOopif = name.startsWith("oopif_");
+                await sleep(isBrowsish ? (isOopif ? 220 : 15) : 30);
                 if (isBrowsish) {{
                   const r = await call("Runtime.evaluate", {{ expression: "window.__browsish.getState().cursor", returnByValue: true }});
                   cursors[name] = r?.result?.value;
@@ -370,7 +399,7 @@ def main() -> int:
                 require("fs").writeFileSync("/tmp/parity_mask_" + {json.dumps(tag)} + ".png", Buffer.from(b64 || "", "base64"));
               }}
 
-              console.log(JSON.stringify({{ cursors, pngLen: bgRgb }}));
+              console.log(JSON.stringify({{ cursors, cursorRegionsCount, instantLatencyMs, pngLen: bgRgb }}));
               ws.close();
               process.exit(0);
             }};
@@ -467,13 +496,111 @@ def main() -> int:
             wait_healthz(b_http2)
             b_lte = run_on_target(f"http://127.0.0.1:{b_http2}/?bare=1&net=lte", "browsish_lte", True)
             print("Browsish (4G LTE H3) selections:", b_lte["selections"])
+            print("Browsish (4G LTE H3) instant CursorRegions:", b_lte["cursorRegionsCount"], b_lte["instantLatencyMs"])
+            assert b_lte["cursorRegionsCount"] > 0, "Expected non-empty CursorRegions on 4G LTE"
+            assert b_lte["instantLatencyMs"]["link"]["cursor"] == "pointer", f"Instant link cursor failed: {b_lte['instantLatencyMs']}"
+            assert b_lte["instantLatencyMs"]["link"]["ms"] < 40.0, f"Link cursor waited for 4G LTE RTT: {b_lte['instantLatencyMs']}"
+            assert b_lte["instantLatencyMs"]["bg"]["cursor"] == "default", f"Instant bg cursor failed: {b_lte['instantLatencyMs']}"
+            assert b_lte["instantLatencyMs"]["para_text"]["cursor"] == "text", f"Instant text cursor failed: {b_lte['instantLatencyMs']}"
+            assert b_lte["instantLatencyMs"]["para_text"]["ms"] < 40.0, f"Text cursor waited for 4G LTE RTT: {b_lte['instantLatencyMs']}"
             assert b_lte["cursors"] == expected_cursors, (
                 f"4G LTE cursor mismatch!\nExpected: {expected_cursors}\nActual:   {b_lte['cursors']}"
             )
             assert b_lte["selections"] == chrome_res["selections"], (
                 f"4G LTE selection mismatch!\nChrome:   {chrome_res['selections']}\nBrowsish: {b_lte['selections']}"
             )
-            print("[PASS] 2. 4G LTE (80ms / 2M) H3: 13/13 native Chrome cursors & 3/3 selections match Chrome 1:1")
+            print("[PASS] 2. 4G LTE (80ms / 2M) H3: 0ms local CursorRegions (<40ms) + 13/13 native cursors & 3/3 selections match Chrome 1:1")
+
+            # C2. Verify clicking Tab 1 & switching tabs rapidly under 4G LTE works every single time!
+            tab_cdp = free_port()
+            tab_prof = tempfile.mkdtemp(prefix="browsish_tabs_test_")
+            tab_cproc = subprocess.Popen(
+                [
+                    chrome,
+                    "--headless=new",
+                    f"--remote-debugging-port={tab_cdp}",
+                    f"--user-data-dir={tab_prof}",
+                    "--window-size=1100,720",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    f"http://127.0.0.1:{b_http2}/?net=lte",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                tab_ws = wait_cdp_ws(tab_cdp)
+                tab_js = f"""
+                const ws = new WebSocket({json.dumps(tab_ws)});
+                let cid = 1; const pending = new Map();
+                ws.onmessage = ev => {{
+                  const m = JSON.parse(ev.data);
+                  if (m.id && pending.has(m.id)) {{ const [res] = pending.get(m.id); pending.delete(m.id); res(m.result); }}
+                }};
+                const call = (method, params={{}}) => new Promise((res, rej) => {{
+                  const id = cid++; pending.set(id, [res, rej]);
+                  ws.send(JSON.stringify({{ id, method, params }}));
+                }});
+                const sleep = ms => new Promise(r => setTimeout(r, ms));
+                ws.onopen = async () => {{
+                  for (let i = 0; i < 60; i++) {{
+                    const st = (await call("Runtime.evaluate", {{ expression: "window.__browsish && window.__browsish.getState()", returnByValue: true }}))?.result?.value;
+                    if (st?.connected && st.frameSeq > 0 && st.tabs?.length >= 1) break;
+                    await sleep(100);
+                  }}
+                  // Open Tab 2 to a distinct URL
+                  await call("Runtime.evaluate", {{ expression: 'window.__browsish.tabCreate({json.dumps(f"http://127.0.0.1:{p_child}/child")})' }});
+                  for (let i = 0; i < 60; i++) {{
+                    const st = (await call("Runtime.evaluate", {{ expression: "window.__browsish.getState()", returnByValue: true }}))?.result?.value;
+                    if (st?.tabs?.length === 2 && st.activeTabId === 2 && st.url.includes('/child')) break;
+                    await sleep(100);
+                  }}
+                  await sleep(250);
+                  const clickTab = async (tabId) => {{
+                    const rect = (await call("Runtime.evaluate", {{
+                      expression: `document.querySelector('.tab-item[data-tab-id="${{tabId}}"]').getBoundingClientRect().toJSON()`,
+                      returnByValue: true,
+                    }}))?.result?.value;
+                    const cx = rect.left + rect.width / 2;
+                    const cy = rect.top + rect.height / 2;
+                    const t0 = performance.now();
+                    await call("Input.dispatchMouseEvent", {{ type: "mouseMoved", x: cx, y: cy, button: "none", buttons: 0 }});
+                    await call("Input.dispatchMouseEvent", {{ type: "mousePressed", x: cx, y: cy, button: "left", buttons: 1, clickCount: 1 }});
+                    const immediate = (await call("Runtime.evaluate", {{ expression: "window.__browsish.getState().activeTabId", returnByValue: true }}))?.result?.value;
+                    const uiMs = +(performance.now() - t0).toFixed(2);
+                    await call("Input.dispatchMouseEvent", {{ type: "mouseReleased", x: cx, y: cy, button: "left", buttons: 0, clickCount: 1 }});
+                    await sleep(320);
+                    const settled = (await call("Runtime.evaluate", {{ expression: "window.__browsish.getState()", returnByValue: true }}))?.result?.value;
+                    return {{ immediate, uiMs, settledActive: settled.activeTabId, url: settled.url }};
+                  }};
+                  const r1 = await clickTab(1);
+                  const r2 = await clickTab(2);
+                  const r3 = await clickTab(1);
+                  const r4 = await clickTab(2);
+                  const r5 = await clickTab(1);
+                  console.log(JSON.stringify([r1, r2, r3, r4, r5]));
+                  ws.close();
+                  process.exit(0);
+                }};
+                """
+                tab_results = json.loads(subprocess.check_output(["node", "-e", tab_js], text=True, timeout=40).strip())
+                print("4G LTE Tab-bar clicks (1->2->1->2->1):", tab_results)
+                for step_i, (expected_id, expected_substr) in enumerate(
+                    [(1, "/browsish_lte"), (2, "/child"), (1, "/browsish_lte"), (2, "/child"), (1, "/browsish_lte")]
+                ):
+                    got = tab_results[step_i]
+                    assert got["immediate"] == expected_id, f"Step {step_i} immediate activeTabId mismatch: {got}"
+                    assert got["settledActive"] == expected_id, f"Step {step_i} settled activeTabId mismatch: {got}"
+                    assert expected_substr in got["url"], f"Step {step_i} URL mismatch: {got}"
+                    assert got["uiMs"] < 50.0, f"Step {step_i} optimistic UI highlight lagged: {got}"
+                print("[PASS] 2b. 4G LTE (80ms / 2M) H3: 5/5 real mouse clicks switching Tab 1 <-> Tab 2 succeeded instantaneously!")
+            finally:
+                tab_cproc.terminate()
+                try:
+                    tab_cproc.communicate(timeout=3)
+                except Exception:
+                    tab_cproc.kill()
+                shutil.rmtree(tab_prof, ignore_errors=True)
         finally:
             bproc2.terminate()
             try:

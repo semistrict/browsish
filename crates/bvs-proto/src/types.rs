@@ -647,6 +647,21 @@ pub enum ServerMessage {
         filename: String,
         size_bytes: u64,
     },
+    CursorRegions {
+        scroll_x: f32,
+        scroll_y: f32,
+        regions: Vec<CursorRegion>,
+    },
+}
+
+pub const CURSOR_REGION_FIXED: u8 = 1 << 0;
+pub const CURSOR_REGION_PASS_THROUGH: u8 = 1 << 1;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorRegion {
+    pub rect: Rect,
+    pub cursor: CursorKind,
+    pub flags: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

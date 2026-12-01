@@ -1178,6 +1178,7 @@ async fn drive_chromium_session(
                         if let Some((_, prev, sub_id)) = active.take() {
                             prev.detach_if(sub_id);
                         }
+                        send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, false);
                         next_s.handle_client_message(ClientMessage::ViewportResize {
                             viewport_w: viewport.0,
                             viewport_h: viewport.1,
@@ -1185,8 +1186,9 @@ async fn drive_chromium_session(
                         });
                         let sub_id = next_s.attach(out_tx.clone(), Arc::clone(&known));
                         active = Some((next_id, next_s, sub_id));
+                    } else {
+                        send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, false);
                     }
-                    send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, false);
                 }
             }
             incoming = inbound_rx.recv() => {
@@ -1242,9 +1244,9 @@ async fn drive_chromium_session(
                             if let Some((_, prev, sub_id)) = active.take() {
                                 prev.detach_if(sub_id);
                             }
+                            send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                             let sub_id = session.attach(out_tx.clone(), Arc::clone(&known));
                             active = Some((tab_id, session, sub_id));
-                            send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                         }
                         ClientMessage::ViewportResize { viewport_w, viewport_h, dpr } => {
                             viewport = (viewport_w, viewport_h, dpr);
@@ -1279,10 +1281,10 @@ async fn drive_chromium_session(
                                         pool.tabs.push(TabEntry { tab_id, session: Arc::clone(&s) });
                                         pool.active_tab_id = tab_id;
                                     }
-                                    let sub_id = s.attach(out_tx.clone(), Arc::clone(&known));
-                                    active = Some((tab_id, s, sub_id));
                                     state.bump_tab_list();
                                     send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
+                                    let sub_id = s.attach(out_tx.clone(), Arc::clone(&known));
+                                    active = Some((tab_id, s, sub_id));
                                 }
                                 Err(err) => {
                                     tracing::error!(%session_id, %err, "failed to create tab");
@@ -1302,6 +1304,8 @@ async fn drive_chromium_session(
                                 if let Some((_, prev, sub_id)) = active.take() {
                                     prev.detach_if(sub_id);
                                 }
+                                state.bump_tab_list();
+                                send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                                 s.handle_client_message(ClientMessage::ViewportResize {
                                     viewport_w: viewport.0,
                                     viewport_h: viewport.1,
@@ -1309,8 +1313,6 @@ async fn drive_chromium_session(
                                 });
                                 let sub_id = s.attach(out_tx.clone(), Arc::clone(&known));
                                 active = Some((tab_id, s, sub_id));
-                                state.bump_tab_list();
-                                send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                             }
                         }
                         ClientMessage::TabClose { tab_id } => {
@@ -1345,6 +1347,8 @@ async fn drive_chromium_session(
                                         prev.detach_if(sub_id);
                                     }
                                     if let Some((next_id, next_s)) = next_active {
+                                        state.bump_tab_list();
+                                        send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                                         next_s.handle_client_message(ClientMessage::ViewportResize {
                                             viewport_w: viewport.0,
                                             viewport_h: viewport.1,
@@ -1364,13 +1368,16 @@ async fn drive_chromium_session(
                                             pool.tabs.push(TabEntry { tab_id: new_id, session: Arc::clone(&fresh) });
                                             pool.active_tab_id = new_id;
                                         }
+                                        state.bump_tab_list();
+                                        send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                                         let sub_id = fresh.attach(out_tx.clone(), Arc::clone(&known));
                                         active = Some((new_id, fresh, sub_id));
                                     }
+                                } else {
+                                    state.bump_tab_list();
+                                    send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                                 }
                                 drop(closed_session);
-                                state.bump_tab_list();
-                                send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                             }
                         }
                         other => {

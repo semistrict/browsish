@@ -385,12 +385,25 @@ export class BrowsishRenderer {
       case "SceneFrame": {
         this.latestScene = msg;
         this.scroll.syncFromServer(msg.scrollNodes, msg.ackInputSeq);
-        if (this.pictures.size > 512) {
+        // Touch active display lists in Map insertion order (LRU) so background tabs'
+        // SkPictures are retained across tab switches without desyncing ClientKnownResources.
+        for (const l of msg.layers) {
+          if (l.payload.kind === "DisplayList") {
+            const id = l.payload.displayListId;
+            const pic = this.pictures.get(id);
+            if (pic) {
+              this.pictures.delete(id);
+              this.pictures.set(id, pic);
+            }
+          }
+        }
+        if (this.pictures.size > 4096) {
           const activeIds = new Set<bigint>();
           for (const l of msg.layers) {
             if (l.payload.kind === "DisplayList") activeIds.add(l.payload.displayListId);
           }
           for (const [id, pic] of this.pictures.entries()) {
+            if (this.pictures.size <= 3072) break;
             // Retain PictureShader child display lists (>= 0x5000...) alongside active layers.
             if (!activeIds.has(id) && id < 0x5000000000000000n) {
               pic.delete();

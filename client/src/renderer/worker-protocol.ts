@@ -1,4 +1,11 @@
-import type { A11yActionKind, AxNode, Rect, SelectOptionItem, TabInfo } from "../bvs/types";
+import type {
+  A11yActionKind,
+  AxNode,
+  CursorRegion,
+  Rect,
+  SelectOptionItem,
+  TabInfo,
+} from "../bvs/types";
 import type { NetSimStats } from "../transport/netsim";
 import type { TransportKind } from "../transport/wt";
 import type { RenderStats } from "./engine";
@@ -73,4 +80,6 @@ export type WorkerToMainMsg =
     }
   | { type: "fileChooserOpened"; backendDomNodeId: number; multiple: boolean }
   | { type: "downloadReady"; downloadId: string; filename: string; sizeBytes: bigint }
+  | { type: "cursorRegions"; scrollX: number; scrollY: number; regions: CursorRegion[] }
+  | { type: "scrollSync"; localX: number; localY: number }
   | { type: "error"; message: string };

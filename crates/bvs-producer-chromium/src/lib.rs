@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use bvs_proto::{
-    A11yActionKind, BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, KeyKind, MSG_AUDIO_CHUNK,
-    MSG_DEFINE_DISPLAY_LIST, MSG_DEFINE_FONT, MSG_DEFINE_IMAGE, MSG_EVICT_RESOURCES,
-    MSG_SCENE_FRAME, MSG_UPDATE_EXTERNAL_TEXTURE, NavActionKind, PointerKind, Rect,
-    SelectOptionItem, ServerMessage, content_id, encode_server_message,
+    A11yActionKind, BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, CursorRegion, KeyKind,
+    MSG_AUDIO_CHUNK, MSG_DEFINE_DISPLAY_LIST, MSG_DEFINE_FONT, MSG_DEFINE_IMAGE,
+    MSG_EVICT_RESOURCES, MSG_SCENE_FRAME, MSG_UPDATE_EXTERNAL_TEXTURE, NavActionKind, PointerKind,
+    Rect, SelectOptionItem, ServerMessage, content_id, encode_server_message,
 };
 use font_subsetter::FontSubsetter;
 use futures_util::{SinkExt, StreamExt};
@@ -149,6 +149,7 @@ pub struct ChromiumSession {
     pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>>,
     pending_cdp_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     meta_state: Arc<Mutex<PageMetaState>>,
+    last_viewport: Mutex<(u32, u32)>,
     has_native_cursor: bool,
     pointer_state: Mutex<PointerState>,
     cursor_probe_in_flight: Arc<AtomicBool>,
@@ -332,11 +333,18 @@ impl ChromiumSession {
             ..PageMetaState::default()
         }));
         let cursor_probe_in_flight = Arc::new(AtomicBool::new(false));
+        let (cursor_regions_tx, cursor_regions_task) = spawn_cursor_regions_publisher(
+            cdp_tx.clone(),
+            Arc::clone(&next_cdp_id),
+            Arc::clone(&pending_cdp_calls),
+            Arc::clone(&sink),
+        );
         let (a11y_trigger_tx, a11y_task) = spawn_a11y_publisher(
             cdp_tx.clone(),
             Arc::clone(&next_cdp_id),
             Arc::clone(&pending_cdp_calls),
             Arc::clone(&sink),
+            cursor_regions_tx,
         );
 
         let download_dir = std::env::temp_dir().join("browsish-downloads");
@@ -387,13 +395,20 @@ impl ChromiumSession {
             pending_scroll_acks,
             pending_cdp_calls,
             meta_state,
+            last_viewport: Mutex::new((0, 0)),
             has_native_cursor: false,
             pointer_state: Mutex::new(PointerState::default()),
             cursor_probe_in_flight,
             a11y_trigger_tx,
             open_tab_tx,
             download_dir,
-            tasks: vec![unix_task, writer_task, reader_task, a11y_task],
+            tasks: vec![
+                unix_task,
+                writer_task,
+                reader_task,
+                a11y_task,
+                cursor_regions_task,
+            ],
         };
 
         session.init_cdp_session(w, h);
@@ -441,11 +456,18 @@ impl ChromiumSession {
             }
         });
 
+        let (cursor_regions_tx, cursor_regions_task) = spawn_cursor_regions_publisher(
+            cdp_tx.clone(),
+            Arc::clone(&next_cdp_id),
+            Arc::clone(&pending_cdp_calls),
+            Arc::clone(&sink),
+        );
         let (a11y_trigger_tx, a11y_task) = spawn_a11y_publisher(
             cdp_tx.clone(),
             Arc::clone(&next_cdp_id),
             Arc::clone(&pending_cdp_calls),
             Arc::clone(&sink),
+            cursor_regions_tx.clone(),
         );
 
         let (cdp_in_tx, mut cdp_in_rx) = mpsc::unbounded_channel::<String>();
@@ -492,8 +514,11 @@ impl ChromiumSession {
         let bvs_fonts = Arc::clone(&font_subsetter);
         let bvs_oopif = Arc::clone(&oopif_composer);
         let bvs_meta = Arc::clone(&meta_state);
+        let bvs_cursor_regions_tx = cursor_regions_tx;
         let bvs_task = tokio::spawn(async move {
+            let mut last_scene_regions_trigger = Instant::now() - Duration::from_secs(1);
             while let Some(envelope) = bvs_rx.recv().await {
+                let msg_type = envelope.get(3).copied().unwrap_or(0);
                 process_bvs_envelope(
                     &envelope,
                     0,
@@ -503,6 +528,12 @@ impl ChromiumSession {
                     &bvs_oopif,
                     Some(&bvs_meta),
                 );
+                if (msg_type == MSG_SCENE_FRAME || msg_type == MSG_RENDERER_SCENE)
+                    && last_scene_regions_trigger.elapsed() >= Duration::from_millis(200)
+                {
+                    last_scene_regions_trigger = Instant::now();
+                    let _ = bvs_cursor_regions_tx.send(());
+                }
             }
         });
 
@@ -516,13 +547,20 @@ impl ChromiumSession {
             pending_scroll_acks,
             pending_cdp_calls,
             meta_state,
+            last_viewport: Mutex::new((0, 0)),
             has_native_cursor: true,
             pointer_state: Mutex::new(PointerState::default()),
             cursor_probe_in_flight,
             a11y_trigger_tx,
             open_tab_tx,
             download_dir,
-            tasks: vec![writer_task, reader_task, bvs_task, a11y_task],
+            tasks: vec![
+                writer_task,
+                reader_task,
+                bvs_task,
+                a11y_task,
+                cursor_regions_task,
+            ],
         };
 
         (session, InProcessTabHandle { bvs_tx, cdp_in_tx })
@@ -559,6 +597,7 @@ impl ChromiumSession {
             }),
         );
         let _ = self.a11y_trigger_tx.send(());
+        *self.last_viewport.lock().unwrap() = (w, h);
         // Render in 1:1 CSS logical pixels remotely; the local CanvasKit GPU scales by client DPR
         // so all vector paths and SFNT glyphs rasterize natively at 2x/3x Retina without double-scaling.
         self.send_cdp(
@@ -623,16 +662,29 @@ impl ChromiumSession {
                 viewport_h,
                 ..
             } => {
-                self.send_cdp(
-                    "Emulation.setDeviceMetricsOverride",
-                    json!({
-                        "width": (viewport_w.round() as u32).max(320),
-                        "height": (viewport_h.round() as u32).max(240),
-                        "deviceScaleFactor": 1,
-                        "mobile": false,
-                    }),
-                );
-                let _ = self.a11y_trigger_tx.send(());
+                let w = (viewport_w.round() as u32).max(320);
+                let h = (viewport_h.round() as u32).max(240);
+                let changed = {
+                    let mut last = self.last_viewport.lock().unwrap();
+                    if *last != (w, h) {
+                        *last = (w, h);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    self.send_cdp(
+                        "Emulation.setDeviceMetricsOverride",
+                        json!({
+                            "width": w,
+                            "height": h,
+                            "deviceScaleFactor": 1,
+                            "mobile": false,
+                        }),
+                    );
+                    let _ = self.a11y_trigger_tx.send(());
+                }
             }
             ClientMessage::Navigate { url } => {
                 let normalized = if url.contains("://")
@@ -983,7 +1035,7 @@ impl ChromiumSession {
                                 }
                             };
                             if let Some(meta) = changed_msg {
-                                sink.emit_meta(encode_server_message(&meta));
+                                sink.emit_meta_silent(encode_server_message(&meta));
                             }
                         }
                         in_flight.store(false, Ordering::Release);
@@ -1427,7 +1479,138 @@ impl Drop for ChromiumSession {
     }
 }
 
-fn spawn_a11y_publisher(
+const CURSOR_REGIONS_JS: &str = r#"(() => {
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 800;
+  const minX = -100, minY = -400, maxX = vw + 100, maxY = vh + 400;
+  const sx = window.scrollX || document.documentElement.scrollLeft || 0;
+  const sy = window.scrollY || document.documentElement.scrollTop || 0;
+  const CMAP = {
+    default: 0, pointer: 1, text: 2, grab: 3, grabbing: 4,
+    'not-allowed': 5, 'no-drop': 5,
+    'ew-resize': 6, 'col-resize': 6, 'e-resize': 6, 'w-resize': 6,
+    'ns-resize': 7, 'row-resize': 7, 'n-resize': 7, 's-resize': 7,
+    'nesw-resize': 8, 'ne-resize': 8, 'sw-resize': 8,
+    'nwse-resize': 9, 'nw-resize': 9, 'se-resize': 9,
+    move: 10, 'all-scroll': 10, crosshair: 11, wait: 12, progress: 13,
+    help: 14, 'zoom-in': 15, 'zoom-out': 16, copy: 17, alias: 18,
+    cell: 19, 'vertical-text': 20, 'context-menu': 21, none: 22
+  };
+  const mapCur = (c) => {
+    if (!c || c === 'auto') return -1;
+    if (c.indexOf('url(') !== -1) return -2;
+    const v = CMAP[c];
+    return v === undefined ? -1 : v;
+  };
+  const normal = [];
+  const fixed = [];
+  const MAX_REGIONS = 900;
+  const MAX_NODES = 6000;
+  let count = 0;
+  let visited = 0;
+  const pushRect = (r, clip, cur, flags) => {
+    if (count >= MAX_REGIONS) return;
+    let l = r.left, t = r.top, ri = r.right, b = r.bottom;
+    if (clip) {
+      if (l < clip[0]) l = clip[0];
+      if (t < clip[1]) t = clip[1];
+      if (ri > clip[2]) ri = clip[2];
+      if (b > clip[3]) b = clip[3];
+    }
+    if (ri - l < 1 || b - t < 1) return;
+    if (ri < minX || l > maxX || b < minY || t > maxY) return;
+    const dst = (flags & 1) ? fixed : normal;
+    dst.push(
+      Math.round(l * 2) / 2,
+      Math.round(t * 2) / 2,
+      Math.round(ri * 2) / 2,
+      Math.round(b * 2) / 2,
+      cur,
+      flags
+    );
+    count++;
+  };
+  const range = document.createRange();
+  const TEXT_INPUT_SKIP = { button: 1, submit: 1, reset: 1, checkbox: 1, radio: 1, range: 1, color: 1, file: 1, image: 1, hidden: 1 };
+  const walk = (el, pCur, pFixed, clip, pPeNone, pUsNone) => {
+    if (count >= MAX_REGIONS || ++visited > MAX_NODES) return;
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'HEAD' || tag === 'META' || tag === 'LINK') return;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return;
+    const pe = st.pointerEvents;
+    const peNone = pe === 'none' ? true : (pe ? false : pPeNone);
+    const pos = st.position;
+    let isFixed = pFixed || pos === 'fixed';
+    if (!isFixed && pos === 'sticky') {
+      const br = el.getBoundingClientRect();
+      const topOff = parseFloat(st.top);
+      if (Number.isFinite(topOff) && br.top <= topOff + 1) isFixed = true;
+    }
+    let nextClip = clip;
+    const ovx = st.overflowX, ovy = st.overflowY;
+    const clipX = ovx === 'hidden' || ovx === 'clip' || ovx === 'scroll' || ovx === 'auto';
+    const clipY = ovy === 'hidden' || ovy === 'clip' || ovy === 'scroll' || ovy === 'auto';
+    if (clipX || clipY) {
+      const br = el.getBoundingClientRect();
+      if ((clipX && br.width < 1) || (clipY && br.height < 1)) return;
+      let cl = clip ? clip[0] : -1e9, ct = clip ? clip[1] : -1e9, cr = clip ? clip[2] : 1e9, cb = clip ? clip[3] : 1e9;
+      if (clipX) { if (br.left > cl) cl = br.left; if (br.right < cr) cr = br.right; }
+      if (clipY) { if (br.top > ct) ct = br.top; if (br.bottom < cb) cb = br.bottom; }
+      if (cr <= cl || cb <= ct || cr < minX || cl > maxX || cb < minY || ct > maxY) return;
+      nextClip = [cl, ct, cr, cb];
+    }
+    let cur = mapCur(st.cursor);
+    if (cur === -1 && (tag === 'TEXTAREA' || el.isContentEditable || (tag === 'INPUT' && !TEXT_INPUT_SKIP[(el.type || 'text').toLowerCase()]))) {
+      cur = 2;
+    }
+    const baseFlags = isFixed ? 1 : 0;
+    if (!peNone && (tag === 'IFRAME' || tag === 'CANVAS' || cur === -2)) {
+      const br = el.getBoundingClientRect();
+      pushRect(br, clip, 0, baseFlags | 2);
+      return;
+    }
+    if (!peNone) {
+      const becameFixed = isFixed && !pFixed;
+      const bg = st.backgroundColor;
+      const isOpaqueOverlay = pos !== 'static' && bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent';
+      if (cur >= 0) {
+        if (cur !== pCur || becameFixed || (cur > 0 && st.display === 'inline') || (cur === 0 && (pCur > 0 || isOpaqueOverlay))) {
+          const rects = el.getClientRects();
+          for (let i = 0; i < rects.length && count < MAX_REGIONS; i++) {
+            pushRect(rects[i], clip, cur, baseFlags);
+          }
+        }
+      } else if (pCur > 0 || becameFixed || isOpaqueOverlay) {
+        const br = el.getBoundingClientRect();
+        pushRect(br, clip, 0, baseFlags);
+      }
+    }
+    const us = st.userSelect || st.webkitUserSelect;
+    const usNone = us === 'none' ? true : (us && us !== 'auto' ? false : pUsNone);
+    for (let child = el.firstChild; child && count < MAX_REGIONS; child = child.nextSibling) {
+      if (child.nodeType === 1) {
+        walk(child, cur, isFixed, nextClip, peNone, usNone);
+      } else if (child.nodeType === 3 && !peNone && cur === -1 && !usNone) {
+        const txt = child.nodeValue;
+        if (txt && txt.trim().length > 0) {
+          range.selectNodeContents(child);
+          const rects = range.getClientRects();
+          for (let i = 0; i < rects.length && count < MAX_REGIONS; i++) {
+            pushRect(rects[i], nextClip, 2, baseFlags);
+          }
+        }
+      }
+    }
+  };
+  if (document.body) walk(document.body, -1, false, null, false, false);
+  const out = [sx, sy];
+  for (let i = 0; i < normal.length; i++) out.push(normal[i]);
+  for (let i = 0; i < fixed.length; i++) out.push(fixed[i]);
+  return out;
+})()"#;
+
+fn spawn_cursor_regions_publisher(
     cdp_tx: mpsc::UnboundedSender<Value>,
     next_id: Arc<AtomicU64>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
@@ -1435,11 +1618,84 @@ fn spawn_a11y_publisher(
 ) -> (mpsc::UnboundedSender<()>, tokio::task::JoinHandle<()>) {
     let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel::<()>();
     let task = tokio::spawn(async move {
+        let mut last_hash: u64 = 0;
+        while trigger_rx.recv().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            while trigger_rx.try_recv().is_ok() {}
+
+            let Ok(resp) = cdp_call_raw(
+                &cdp_tx,
+                &next_id,
+                &pending,
+                "Runtime.evaluate",
+                json!({
+                    "expression": CURSOR_REGIONS_JS,
+                    "returnByValue": true,
+                }),
+            )
+            .await
+            else {
+                continue;
+            };
+            let Some(arr) = resp.pointer("/result/value").and_then(Value::as_array) else {
+                continue;
+            };
+            if arr.len() < 2 {
+                continue;
+            }
+            let scroll_x = arr[0].as_f64().unwrap_or(0.0) as f32;
+            let scroll_y = arr[1].as_f64().unwrap_or(0.0) as f32;
+            let mut regions = Vec::with_capacity((arr.len() - 2) / 6);
+            let mut i = 2;
+            while i + 5 < arr.len() {
+                let left = arr[i].as_f64().unwrap_or(0.0) as f32;
+                let top = arr[i + 1].as_f64().unwrap_or(0.0) as f32;
+                let right = arr[i + 2].as_f64().unwrap_or(0.0) as f32;
+                let bottom = arr[i + 3].as_f64().unwrap_or(0.0) as f32;
+                let cursor_raw = arr[i + 4].as_u64().unwrap_or(0) as u8;
+                let flags = arr[i + 5].as_u64().unwrap_or(0) as u8;
+                if let Some(cursor) = CursorKind::from_u8(cursor_raw) {
+                    regions.push(CursorRegion {
+                        rect: Rect::new(left, top, right, bottom),
+                        cursor,
+                        flags,
+                    });
+                }
+                i += 6;
+            }
+            let msg = ServerMessage::CursorRegions {
+                scroll_x,
+                scroll_y,
+                regions,
+            };
+            let frame = encode_server_message(&msg);
+            let h = content_id(&frame);
+            if h == last_hash {
+                continue;
+            }
+            last_hash = h;
+            sink.emit_cursor_regions(frame);
+        }
+    });
+    (trigger_tx, task)
+}
+
+fn spawn_a11y_publisher(
+    cdp_tx: mpsc::UnboundedSender<Value>,
+    next_id: Arc<AtomicU64>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    sink: Arc<SessionSink>,
+    cursor_regions_tx: mpsc::UnboundedSender<()>,
+) -> (mpsc::UnboundedSender<()>, tokio::task::JoinHandle<()>) {
+    let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel::<()>();
+    let task = tokio::spawn(async move {
         let mut tree_seq: u64 = 0;
         let mut last_hash: u64 = 0;
         while trigger_rx.recv().await.is_some() {
+            let _ = cursor_regions_tx.send(());
             tokio::time::sleep(Duration::from_millis(60)).await;
             while trigger_rx.try_recv().is_ok() {}
+            let _ = cursor_regions_tx.send(());
 
             let Ok(ax_val) = cdp_call_raw(
                 &cdp_tx,
@@ -1969,7 +2225,7 @@ fn process_bvs_envelope(
                     }
                 };
                 if let Some(meta) = changed {
-                    sink.emit_meta(encode_server_message(&meta));
+                    sink.emit_meta_silent(encode_server_message(&meta));
                 }
             }
             return;

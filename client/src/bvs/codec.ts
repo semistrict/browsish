@@ -4,6 +4,7 @@ import {
   type AxNode,
   BVS_MAGIC,
   BVS_VERSION,
+  type CursorRegion,
   type LayerQuad,
   type Matrix2d,
   type Paint,
@@ -594,6 +595,20 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
         filename: p.str(),
         sizeBytes: p.u64(),
       };
+    case 0x12: {
+      const scrollX = p.f32();
+      const scrollY = p.f32();
+      const count = p.u16();
+      const regions: CursorRegion[] = new Array(count);
+      for (let i = 0; i < count; i++) {
+        regions[i] = {
+          rect: p.rect(),
+          cursor: p.u8(),
+          flags: p.u8(),
+        };
+      }
+      return { kind: "CursorRegions", scrollX, scrollY, regions };
+    }
     default:
       throw new Error(`Unknown BVS server message 0x${msgType.toString(16)}`);
   }

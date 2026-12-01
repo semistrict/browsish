@@ -18,6 +18,7 @@ pub const MSG_FIND_RESULT: u8 = 0x0E;
 pub const MSG_SELECT_POPUP: u8 = 0x0F;
 pub const MSG_FILE_CHOOSER_OPENED: u8 = 0x10;
 pub const MSG_DOWNLOAD_READY: u8 = 0x11;
+pub const MSG_CURSOR_REGIONS: u8 = 0x12;
 
 const MSG_CLIENT_HELLO: u8 = 0x80;
 const MSG_VIEWPORT_RESIZE: u8 = 0x81;
@@ -1250,6 +1251,22 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             w.u64(*size_bytes);
             MSG_DOWNLOAD_READY
         }
+        ServerMessage::CursorRegions {
+            scroll_x,
+            scroll_y,
+            regions,
+        } => {
+            w.f32(*scroll_x);
+            w.f32(*scroll_y);
+            let n = u16::try_from(regions.len()).unwrap_or(u16::MAX);
+            w.u16(n);
+            for reg in regions.iter().take(n as usize) {
+                w.rect(reg.rect);
+                w.u8(reg.cursor as u8);
+                w.u8(reg.flags);
+            }
+            MSG_CURSOR_REGIONS
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -1550,6 +1567,29 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
             filename: r.str()?,
             size_bytes: r.u64()?,
         }),
+        MSG_CURSOR_REGIONS => {
+            let scroll_x = r.f32()?;
+            let scroll_y = r.f32()?;
+            let count = r.u16()? as usize;
+            let mut regions = Vec::with_capacity(count.min(4096));
+            for _ in 0..count {
+                let rect = r.rect()?;
+                let cursor_raw = r.u8()?;
+                let cursor = CursorKind::from_u8(cursor_raw)
+                    .ok_or(DecodeError::InvalidEnum("CursorKind", cursor_raw))?;
+                let flags = r.u8()?;
+                regions.push(CursorRegion {
+                    rect,
+                    cursor,
+                    flags,
+                });
+            }
+            Ok(ServerMessage::CursorRegions {
+                scroll_x,
+                scroll_y,
+                regions,
+            })
+        }
         other => Err(DecodeError::UnknownMessageType(other)),
     }
 }
@@ -2056,6 +2096,31 @@ mod tests {
         assert_eq!(
             decode_server_message(&encode_server_message(&dl_ready)).unwrap(),
             dl_ready
+        );
+        let cursor_regions = ServerMessage::CursorRegions {
+            scroll_x: 12.5,
+            scroll_y: 340.0,
+            regions: vec![
+                CursorRegion {
+                    rect: Rect::new(10.0, 20.0, 120.0, 44.0),
+                    cursor: CursorKind::Pointer,
+                    flags: 0,
+                },
+                CursorRegion {
+                    rect: Rect::new(0.0, 0.0, 1280.0, 48.0),
+                    cursor: CursorKind::Default,
+                    flags: CURSOR_REGION_FIXED,
+                },
+                CursorRegion {
+                    rect: Rect::new(50.0, 200.0, 450.0, 500.0),
+                    cursor: CursorKind::Default,
+                    flags: CURSOR_REGION_PASS_THROUGH,
+                },
+            ],
+        };
+        assert_eq!(
+            decode_server_message(&encode_server_message(&cursor_regions)).unwrap(),
+            cursor_regions
         );
         let find_req = ClientMessage::FindInPage {
             query: "hello".into(),

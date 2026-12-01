@@ -139,6 +139,16 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
                 filename: serverMsg.filename,
                 sizeBytes: serverMsg.sizeBytes,
               });
+            } else if (serverMsg.kind === "CursorRegions") {
+              post({
+                type: "cursorRegions",
+                scrollX: serverMsg.scrollX,
+                scrollY: serverMsg.scrollY,
+                regions: serverMsg.regions,
+              });
+            } else if (serverMsg.kind === "SceneFrame" && renderer) {
+              const sc = renderer.scroll.primaryScrollOffsets();
+              post({ type: "scrollSync", localX: sc.localX, localY: sc.localY });
             }
           },
         });
@@ -150,8 +160,8 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
             type: "stats",
             render: renderer.getStats(),
             net: ws.getNetStats(),
-            localScrollY: sc.localY,
-            serverScrollY: sc.serverY,
+            localScrollY: Math.round(sc.localY),
+            serverScrollY: Math.round(sc.serverY),
           });
         }, 150);
         break;
@@ -187,6 +197,8 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         const pred = renderer.scroll.applyLocalDelta(scrollId, msg.deltaX, msg.deltaY, inputSeq);
         if (pred.changed) {
           renderer.markDirty();
+          const sc = renderer.scroll.primaryScrollOffsets();
+          post({ type: "scrollSync", localX: sc.localX, localY: sc.localY });
         }
         ws?.send(
           encodeScrollEvent(

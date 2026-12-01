@@ -19,6 +19,9 @@ import {
 import {
   type A11yActionKind,
   CURSOR_CSS,
+  CURSOR_REGION_FIXED,
+  CURSOR_REGION_PASS_THROUGH,
+  type CursorRegion,
   type Rect,
   type SelectOptionItem,
   type TabInfo,
@@ -192,6 +195,68 @@ async function boot() {
   let isPageLoading = true;
   let currentTabs: TabInfo[] = [];
   let activeTabId = 0;
+  let pendingTabSelectId: number | null = null;
+  let pendingTabSelectAt = 0;
+
+  let cursorRegions: { scrollX: number; scrollY: number; regions: CursorRegion[] } | null = null;
+  let localScrollX = 0;
+  let localScrollY = 0;
+  let lastServerCursor = 0;
+  let lastPointerX = -1;
+  let lastPointerY = -1;
+  let lastPointerMoveAt = 0;
+  let lastHitPassThrough = false;
+  let isPointerDragging = false;
+
+  const setCanvasCursor = (css: string) => {
+    if (canvas.style.cursor !== css) {
+      canvas.style.cursor = css;
+    }
+  };
+
+  const applyLocalCursor = (x: number, y: number): boolean => {
+    if (!cursorRegions || cursorRegions.regions.length === 0) {
+      lastHitPassThrough = false;
+      return false;
+    }
+    const dx = localScrollX - cursorRegions.scrollX;
+    const dy = localScrollY - cursorRegions.scrollY;
+    const regs = cursorRegions.regions;
+    for (let i = regs.length - 1; i >= 0; i--) {
+      const r = regs[i];
+      const fixed = (r.flags & CURSOR_REGION_FIXED) !== 0;
+      const px = fixed ? x : x + dx;
+      const py = fixed ? y : y + dy;
+      if (px >= r.rect[0] && px <= r.rect[2] && py >= r.rect[1] && py <= r.rect[3]) {
+        if ((r.flags & CURSOR_REGION_PASS_THROUGH) !== 0) {
+          lastHitPassThrough = true;
+          setCanvasCursor(CURSOR_CSS[lastServerCursor] ?? "default");
+          return true;
+        }
+        lastHitPassThrough = false;
+        setCanvasCursor(CURSOR_CSS[r.cursor] ?? "default");
+        return true;
+      }
+    }
+    lastHitPassThrough = false;
+    setCanvasCursor("default");
+    return true;
+  };
+
+  const onCursorRegions = (scrollX: number, scrollY: number, regions: CursorRegion[]) => {
+    cursorRegions = { scrollX, scrollY, regions };
+    if (lastPointerX >= 0 && lastPointerY >= 0 && !isPointerDragging) {
+      applyLocalCursor(lastPointerX, lastPointerY);
+    }
+  };
+
+  const onScrollSync = (sx: number, sy: number) => {
+    localScrollX = sx;
+    localScrollY = sy;
+    if (lastPointerX >= 0 && lastPointerY >= 0 && !isPointerDragging) {
+      applyLocalCursor(lastPointerX, lastPointerY);
+    }
+  };
 
   const onStatus = (connected: boolean, transport: TransportKind = activeTransport) => {
     isConnected = connected;
@@ -214,13 +279,30 @@ async function boot() {
     canGoForward: boolean;
     isLoading: boolean;
   }) => {
+    if (currentUrl !== "" && meta.url !== currentUrl && meta.isLoading) {
+      cursorRegions = null;
+      lastHitPassThrough = false;
+    }
     currentUrl = meta.url;
     isPageLoading = meta.isLoading;
     if (document.activeElement !== urlInput) {
       urlInput.value = meta.url;
     }
     document.title = meta.title;
-    canvas.style.cursor = CURSOR_CSS[meta.cursor] ?? "default";
+    const prevServerCursor = lastServerCursor;
+    lastServerCursor = meta.cursor;
+    const hasLocalRegions = cursorRegions !== null && cursorRegions.regions.length > 0;
+    const stationaryServerOverride =
+      meta.cursor !== prevServerCursor && performance.now() - lastPointerMoveAt >= 50;
+    if (
+      !hasLocalRegions ||
+      lastHitPassThrough ||
+      lastPointerX < 0 ||
+      isPointerDragging ||
+      stationaryServerOverride
+    ) {
+      setCanvasCursor(CURSOR_CSS[meta.cursor] ?? "default");
+    }
     btnBack.disabled = !meta.canGoBack;
     btnFwd.disabled = !meta.canGoForward;
   };
@@ -362,66 +444,161 @@ async function boot() {
     backend.a11yAction(backendDomNodeId, action, value);
   });
 
-  const renderTabBar = (nextActiveId: number, tabs: TabInfo[]) => {
-    activeTabId = nextActiveId;
-    currentTabs = tabs;
-    tabListEl.innerHTML = "";
-    for (const tab of tabs) {
-      const item = document.createElement("div");
-      item.className = "tab-item";
-      item.dataset.tabId = String(tab.tabId);
-      if (tab.tabId === nextActiveId) item.classList.add("active");
-      if (tab.isLoading) item.classList.add("loading");
-      item.title = tab.url || tab.title;
+  const tabElements = new Map<
+    number,
+    {
+      item: HTMLDivElement;
+      iconSlot: HTMLElement;
+      titleEl: HTMLSpanElement;
+      faviconUrl: string;
+      isLoading: boolean;
+    }
+  >();
 
-      let iconEl: HTMLElement;
-      if (!tab.isLoading && tab.faviconUrl) {
-        const img = document.createElement("img");
-        img.className = "tab-favicon";
-        img.src = tab.faviconUrl;
-        img.alt = "";
-        img.decoding = "async";
-        img.addEventListener("error", () => {
-          const fallback = document.createElement("span");
-          fallback.className = "tab-dot";
-          img.replaceWith(fallback);
-        });
-        iconEl = img;
-      } else {
-        const dot = document.createElement("span");
-        dot.className = "tab-dot";
-        iconEl = dot;
+  const selectTabOptimistic = (tabId: number) => {
+    if (tabId === activeTabId && pendingTabSelectId === null) {
+      canvas.focus();
+      return;
+    }
+    pendingTabSelectId = tabId;
+    pendingTabSelectAt = performance.now();
+    activeTabId = tabId;
+    cursorRegions = null;
+    lastHitPassThrough = false;
+    for (const [id, entry] of tabElements.entries()) {
+      entry.item.classList.toggle("active", id === tabId);
+    }
+    const chosen = currentTabs.find((t) => t.tabId === tabId);
+    if (chosen) {
+      currentUrl = chosen.url;
+      if (document.activeElement !== urlInput) {
+        urlInput.value = chosen.url;
       }
+      if (chosen.title) {
+        document.title = chosen.title;
+      }
+    }
+    backend.tabSelect(tabId);
+    canvas.focus();
+  };
 
-      const titleEl = document.createElement("span");
-      titleEl.className = "tab-title";
-      titleEl.textContent = tab.title || tab.url || "New Tab";
-
-      const closeBtn = document.createElement("button");
-      closeBtn.className = "tab-close";
-      closeBtn.type = "button";
-      closeBtn.title = "Close tab";
-      closeBtn.textContent = "×";
-      closeBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        backend.tabClose(tab.tabId);
+  const createTabIcon = (isLoading: boolean, faviconUrl: string): HTMLElement => {
+    if (!isLoading && faviconUrl) {
+      const img = document.createElement("img");
+      img.className = "tab-favicon";
+      img.src = faviconUrl;
+      img.alt = "";
+      img.decoding = "async";
+      img.addEventListener("error", () => {
+        const fallback = document.createElement("span");
+        fallback.className = "tab-dot";
+        img.replaceWith(fallback);
       });
+      return img;
+    }
+    const dot = document.createElement("span");
+    dot.className = "tab-dot";
+    return dot;
+  };
 
-      item.addEventListener("click", () => {
-        if (tab.tabId !== activeTabId) {
-          backend.tabSelect(tab.tabId);
-          canvas.focus();
-        }
-      });
-      item.addEventListener("auxclick", (ev) => {
-        if (ev.button === 1) {
+  const renderTabBar = (nextActiveId: number, tabs: TabInfo[]) => {
+    currentTabs = tabs;
+    const stillExists =
+      pendingTabSelectId !== null && tabs.some((t) => t.tabId === pendingTabSelectId);
+    if (
+      pendingTabSelectId !== null &&
+      (nextActiveId === pendingTabSelectId ||
+        !stillExists ||
+        performance.now() - pendingTabSelectAt > 1500)
+    ) {
+      pendingTabSelectId = null;
+    }
+    const displayActiveId = pendingTabSelectId ?? nextActiveId;
+    activeTabId = displayActiveId;
+
+    const aliveIds = new Set<number>();
+    for (const tab of tabs) {
+      aliveIds.add(tab.tabId);
+      let entry = tabElements.get(tab.tabId);
+      if (!entry) {
+        const item = document.createElement("div");
+        item.className = "tab-item";
+        item.dataset.tabId = String(tab.tabId);
+
+        const iconSlot = createTabIcon(tab.isLoading, tab.faviconUrl);
+
+        const titleEl = document.createElement("span");
+        titleEl.className = "tab-title";
+        titleEl.textContent = tab.title || tab.url || "New Tab";
+
+        const closeBtn = document.createElement("button");
+        closeBtn.className = "tab-close";
+        closeBtn.type = "button";
+        closeBtn.title = "Close tab";
+        closeBtn.textContent = "×";
+        closeBtn.addEventListener("pointerdown", (ev) => {
+          if (ev.button !== 0) return;
+          ev.stopPropagation();
           ev.preventDefault();
           backend.tabClose(tab.tabId);
-        }
-      });
+        });
 
-      item.append(iconEl, titleEl, closeBtn);
-      tabListEl.appendChild(item);
+        item.addEventListener("pointerdown", (ev) => {
+          if (ev.button === 1) {
+            ev.preventDefault();
+            backend.tabClose(tab.tabId);
+            return;
+          }
+          if (ev.button !== 0) return;
+          if ((ev.target as HTMLElement | null)?.closest(".tab-close")) return;
+          ev.preventDefault();
+          selectTabOptimistic(tab.tabId);
+        });
+
+        item.append(iconSlot, titleEl, closeBtn);
+        entry = {
+          item,
+          iconSlot,
+          titleEl,
+          faviconUrl: tab.faviconUrl,
+          isLoading: tab.isLoading,
+        };
+        tabElements.set(tab.tabId, entry);
+      } else {
+        const nextTitle = tab.title || tab.url || "New Tab";
+        if (entry.titleEl.textContent !== nextTitle) {
+          entry.titleEl.textContent = nextTitle;
+        }
+        if (entry.isLoading !== tab.isLoading || entry.faviconUrl !== tab.faviconUrl) {
+          const nextIcon = createTabIcon(tab.isLoading, tab.faviconUrl);
+          entry.iconSlot.replaceWith(nextIcon);
+          entry.iconSlot = nextIcon;
+          entry.faviconUrl = tab.faviconUrl;
+          entry.isLoading = tab.isLoading;
+        }
+      }
+      entry.item.classList.toggle("active", tab.tabId === displayActiveId);
+      entry.item.classList.toggle("loading", tab.isLoading);
+      const tooltip = tab.url || tab.title;
+      if (entry.item.title !== tooltip) entry.item.title = tooltip;
+    }
+
+    for (const [id, entry] of tabElements.entries()) {
+      if (!aliveIds.has(id)) {
+        entry.item.remove();
+        tabElements.delete(id);
+      }
+    }
+
+    // Reorder/append only if DOM child sequence actually differs (preserves pointer capture & hover!).
+    let cursorNode: ChildNode | null = tabListEl.firstChild;
+    for (const tab of tabs) {
+      const el = tabElements.get(tab.tabId)!.item;
+      if (cursorNode === el) {
+        cursorNode = cursorNode.nextSibling;
+      } else {
+        tabListEl.insertBefore(el, cursorNode);
+      }
     }
   };
 
@@ -482,6 +659,10 @@ async function boot() {
         onFileChooserOpened(msg.backendDomNodeId, msg.multiple);
       } else if (msg.type === "downloadReady") {
         onDownloadReady(msg.downloadId, msg.filename, msg.sizeBytes);
+      } else if (msg.type === "cursorRegions") {
+        onCursorRegions(msg.scrollX, msg.scrollY, msg.regions);
+      } else if (msg.type === "scrollSync") {
+        onScrollSync(msg.localX, msg.localY);
       } else if (msg.type === "error") {
         hud.textContent = `Worker error: ${msg.message}`;
       }
@@ -570,6 +751,11 @@ async function boot() {
           onFileChooserOpened(msg.backendDomNodeId, msg.multiple);
         } else if (msg.kind === "DownloadReady") {
           onDownloadReady(msg.downloadId, msg.filename, msg.sizeBytes);
+        } else if (msg.kind === "CursorRegions") {
+          onCursorRegions(msg.scrollX, msg.scrollY, msg.regions);
+        } else if (msg.kind === "SceneFrame") {
+          const sc = renderer.scroll.primaryScrollOffsets();
+          onScrollSync(sc.localX, sc.localY);
         }
       },
     });
@@ -593,7 +779,11 @@ async function boot() {
         if (scrollId === null) return;
         inputSeq += 1n;
         const pred = renderer.scroll.applyLocalDelta(scrollId, deltaX, deltaY, inputSeq);
-        if (pred.changed) renderer.markDirty();
+        if (pred.changed) {
+          renderer.markDirty();
+          const sc = renderer.scroll.primaryScrollOffsets();
+          onScrollSync(sc.localX, sc.localY);
+        }
         ws.send(encodeScrollEvent(inputSeq, scrollId, x, y, deltaX, deltaY, pred.x, pred.y));
       },
       key: (kind, modifiers, code, key, text) => {
@@ -616,8 +806,8 @@ async function boot() {
         return {
           render: renderer.getStats(),
           net: ws.getNetStats(),
-          localScrollY: sc.localY,
-          serverScrollY: sc.serverY,
+          localScrollY: Math.round(sc.localY),
+          serverScrollY: Math.round(sc.serverY),
         };
       },
     };
@@ -629,7 +819,7 @@ async function boot() {
       backend.navigate(url);
     },
     tabCreate: (url = "") => backend.tabCreate(url),
-    tabSelect: (tabId: number) => backend.tabSelect(tabId),
+    tabSelect: (tabId: number) => selectTabOptimistic(tabId),
     tabClose: (tabId: number) => backend.tabClose(tabId),
     findInPage: (query: string, forward = true, next = false) =>
       backend.findInPage(query, forward, next),
@@ -654,6 +844,7 @@ async function boot() {
         transport: activeTransport,
         url: currentUrl,
         cursor: canvas.style.cursor || "default",
+        cursorRegionsCount: cursorRegions?.regions.length ?? 0,
         isLoading: isPageLoading,
         activeTabId,
         tabs: currentTabs,
@@ -735,7 +926,8 @@ async function boot() {
   });
 
   // Pointer forwarding with client-side click-count tracking (immune to network jitter),
-  // live held-button bitmask propagation, and rAF pointermove coalescing.
+  // live held-button bitmask propagation, 0ms local CursorRegions hit-testing, and
+  // leading-edge pointermove coalescing.
   let lastDownTimeMs = 0;
   let lastDownX = 0;
   let lastDownY = 0;
@@ -743,6 +935,13 @@ async function boot() {
   let localClickCount = 0;
   let pendingMove: { x: number; y: number; buttons: number; modifiers: number } | null = null;
   let moveRafId = 0;
+  let lastMoveSentAt = 0;
+
+  const dispatchMove = (m: { x: number; y: number; buttons: number; modifiers: number }) => {
+    lastMoveSentAt = performance.now();
+    // Bit 7 set on Move carries the exact live e.buttons bitmask (bits 0..2).
+    backend.pointer(0, 0x80 | (m.buttons & 0x07), m.x, m.y, m.modifiers);
+  };
 
   const flushPendingMove = () => {
     if (moveRafId) {
@@ -752,18 +951,33 @@ async function boot() {
     if (!pendingMove) return;
     const m = pendingMove;
     pendingMove = null;
-    // Bit 7 set on Move carries the exact live e.buttons bitmask (bits 0..2).
-    backend.pointer(0, 0x80 | (m.buttons & 0x07), m.x, m.y, m.modifiers);
+    dispatchMove(m);
   };
 
   canvas.addEventListener("pointermove", (e) => {
     const rect = canvas.getBoundingClientRect();
-    pendingMove = {
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const now = performance.now();
+    lastPointerX = x;
+    lastPointerY = y;
+    lastPointerMoveAt = now;
+    isPointerDragging = e.buttons !== 0;
+    if (!isPointerDragging) {
+      applyLocalCursor(x, y);
+    }
+    const move = {
+      x,
+      y,
       buttons: e.buttons,
       modifiers: modifiersFromEvent(e),
     };
+    if (!moveRafId && now - lastMoveSentAt >= 8) {
+      pendingMove = null;
+      dispatchMove(move);
+      return;
+    }
+    pendingMove = move;
     if (!moveRafId) {
       moveRafId = requestAnimationFrame(() => {
         moveRafId = 0;
@@ -786,6 +1000,9 @@ async function boot() {
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
+    lastPointerX = x;
+    lastPointerY = y;
+    isPointerDragging = true;
     const now = e.timeStamp;
     if (
       e.button === lastDownButton &&
@@ -807,6 +1024,7 @@ async function boot() {
   });
   canvas.addEventListener("pointerup", (e) => {
     flushPendingMove();
+    isPointerDragging = false;
     try {
       if (canvas.hasPointerCapture(e.pointerId)) {
         canvas.releasePointerCapture(e.pointerId);
@@ -815,11 +1033,17 @@ async function boot() {
       // ignore
     }
     const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    lastPointerX = x;
+    lastPointerY = y;
+    applyLocalCursor(x, y);
     const wireBtn = (e.button & 0x0f) | ((Math.max(1, localClickCount) & 0x03) << 4);
-    backend.pointer(2, wireBtn, e.clientX - rect.left, e.clientY - rect.top, modifiersFromEvent(e));
+    backend.pointer(2, wireBtn, x, y, modifiersFromEvent(e));
   });
   canvas.addEventListener("pointercancel", (e) => {
     flushPendingMove();
+    isPointerDragging = false;
     const rect = canvas.getBoundingClientRect();
     backend.pointer(2, 0, e.clientX - rect.left, e.clientY - rect.top, 0);
   });
@@ -832,7 +1056,11 @@ async function boot() {
     (e) => {
       e.preventDefault();
       const rect = canvas.getBoundingClientRect();
-      backend.wheel(e.clientX - rect.left, e.clientY - rect.top, e.deltaX, e.deltaY);
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      lastPointerX = x;
+      lastPointerY = y;
+      backend.wheel(x, y, e.deltaX, e.deltaY);
     },
     { passive: false },
   );
@@ -919,8 +1147,7 @@ async function boot() {
         const idx = Number(e.code.slice(5)) - 1;
         if (idx >= 0 && idx < currentTabs.length) {
           e.preventDefault();
-          backend.tabSelect(currentTabs[idx].tabId);
-          canvas.focus();
+          selectTabOptimistic(currentTabs[idx].tabId);
         }
       }
     }

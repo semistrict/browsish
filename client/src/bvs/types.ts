@@ -315,7 +315,22 @@ export type ServerMessage =
       downloadId: string;
       filename: string;
       sizeBytes: bigint;
+    }
+  | {
+      kind: "CursorRegions";
+      scrollX: number;
+      scrollY: number;
+      regions: CursorRegion[];
     };
+
+export const CURSOR_REGION_FIXED = 1 << 0;
+export const CURSOR_REGION_PASS_THROUGH = 1 << 1;
+
+export interface CursorRegion {
+  rect: Rect;
+  cursor: number;
+  flags: number;
+}
 
 export const CURSOR_CSS: Record<number, string> = {
   0: "default",

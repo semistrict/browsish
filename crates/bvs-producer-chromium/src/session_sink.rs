@@ -34,6 +34,7 @@ struct SessionSnapshot {
     external_texture_gops: HashMap<u64, Vec<Vec<u8>>>,
     latest_scene: Option<Vec<u8>>,
     latest_meta: Option<Vec<u8>>,
+    latest_cursor_regions: Option<Vec<u8>>,
     latest_a11y: Option<Vec<u8>>,
 }
 
@@ -106,6 +107,9 @@ impl SessionSink {
         }
         if let Some(meta) = &snap.latest_meta {
             let _ = tx.send(meta.clone());
+        }
+        if let Some(regions) = &snap.latest_cursor_regions {
+            let _ = tx.send(regions.clone());
         }
         if let Some(a11y) = &snap.latest_a11y {
             let _ = tx.send(a11y.clone());
@@ -223,16 +227,29 @@ impl SessionSink {
     }
 
     pub fn emit_meta(&self, frame: Vec<u8>) {
-        {
-            let mut guard = self.state.lock().unwrap();
-            let (snap, sub) = &mut *guard;
-            snap.latest_meta = Some(frame.clone());
-            if let Some(s) = sub {
-                let _ = s.tx.send(frame);
-            }
-        }
+        self.emit_meta_silent(frame);
         if let Some(notify) = &self.on_meta_change {
             let _ = notify.send(());
+        }
+    }
+
+    /// Updates `latest_meta` and forwards to the active subscriber without triggering
+    /// `on_meta_change` (used for cursor-only changes that do not affect `TabList`).
+    pub fn emit_meta_silent(&self, frame: Vec<u8>) {
+        let mut guard = self.state.lock().unwrap();
+        let (snap, sub) = &mut *guard;
+        snap.latest_meta = Some(frame.clone());
+        if let Some(s) = sub {
+            let _ = s.tx.send(frame);
+        }
+    }
+
+    pub fn emit_cursor_regions(&self, frame: Vec<u8>) {
+        let mut guard = self.state.lock().unwrap();
+        let (snap, sub) = &mut *guard;
+        snap.latest_cursor_regions = Some(frame.clone());
+        if let Some(s) = sub {
+            let _ = s.tx.send(frame);
         }
     }
 
