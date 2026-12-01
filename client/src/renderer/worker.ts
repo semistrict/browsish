@@ -1,0 +1,137 @@
+import {
+  encodeClientHello,
+  encodeKeyEvent,
+  encodeNavAction,
+  encodeNavigate,
+  encodePointerEvent,
+  encodeScrollEvent,
+  encodeViewportResize,
+} from "../bvs/codec";
+import { BvsWebSocket } from "../transport/ws";
+import { BrowsishRenderer } from "./engine";
+import type { MainToWorkerMsg, WorkerToMainMsg } from "./worker-protocol";
+
+let renderer: BrowsishRenderer | null = null;
+let ws: BvsWebSocket | null = null;
+let inputSeq = 0n;
+let viewportW = 1280;
+let viewportH = 800;
+let dpr = 1;
+let initialRoute: string | null = null;
+
+function post(msg: WorkerToMainMsg): void {
+  self.postMessage(msg);
+}
+
+self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
+  const msg = ev.data;
+  try {
+    switch (msg.type) {
+      case "init": {
+        viewportW = msg.viewportW;
+        viewportH = msg.viewportH;
+        dpr = msg.dpr;
+        initialRoute = msg.initialRoute;
+        renderer = await BrowsishRenderer.create(msg.canvas, "OffscreenWorker", true);
+        renderer.resize(viewportW, viewportH, dpr);
+
+        ws = new BvsWebSocket(msg.wsUrl, msg.initialNetProfile, {
+          onOpen: () => {
+            post({ type: "status", connected: true });
+            ws?.send(
+              encodeClientHello(viewportW, viewportH, dpr, "browsish-web-offscreen-worker"),
+            );
+            if (initialRoute) {
+              ws?.send(encodeNavigate(initialRoute));
+            }
+          },
+          onClose: () => {
+            post({ type: "status", connected: false });
+          },
+          onMessage: (serverMsg, byteLen, decodeMs) => {
+            renderer?.recordWireBytes(byteLen, decodeMs);
+            renderer?.handleMessage(serverMsg);
+            if (serverMsg.kind === "PageMeta") {
+              post({
+                type: "pageMeta",
+                url: serverMsg.url,
+                title: serverMsg.title,
+                cursor: serverMsg.cursor,
+                canGoBack: serverMsg.canGoBack,
+                canGoForward: serverMsg.canGoForward,
+              });
+            }
+          },
+        });
+
+        globalThis.setInterval(() => {
+          if (!renderer || !ws) return;
+          const scrollNode = renderer.scroll.getNode(1);
+          post({
+            type: "stats",
+            render: renderer.getStats(),
+            net: ws.getNetStats(),
+            localScrollY: Math.round(renderer.scroll.getOffset(1).y),
+            serverScrollY: Math.round(scrollNode?.scrollY ?? 0),
+          });
+        }, 150);
+        break;
+      }
+      case "resize": {
+        viewportW = msg.viewportW;
+        viewportH = msg.viewportH;
+        dpr = msg.dpr;
+        renderer?.resize(viewportW, viewportH, dpr);
+        ws?.send(encodeViewportResize(viewportW, viewportH, dpr));
+        break;
+      }
+      case "navigate":
+        ws?.send(encodeNavigate(msg.url));
+        break;
+      case "navAction":
+        ws?.send(encodeNavAction(msg.action));
+        break;
+      case "setNetProfile":
+        ws?.setNetProfile(msg.profileId);
+        break;
+      case "pointer":
+        inputSeq += 1n;
+        ws?.send(
+          encodePointerEvent(inputSeq, msg.kind, msg.button, msg.x, msg.y, msg.modifiers),
+        );
+        break;
+      case "wheel": {
+        if (!renderer) break;
+        const scrollId = renderer.scroll.hitTest(msg.x, msg.y);
+        if (scrollId === null) break;
+        inputSeq += 1n;
+        const pred = renderer.scroll.applyLocalDelta(scrollId, msg.deltaX, msg.deltaY, inputSeq);
+        if (pred.changed) {
+          renderer.markDirty();
+        }
+        ws?.send(
+          encodeScrollEvent(
+            inputSeq,
+            scrollId,
+            msg.x,
+            msg.y,
+            msg.deltaX,
+            msg.deltaY,
+            pred.x,
+            pred.y,
+          ),
+        );
+        break;
+      }
+      case "key":
+        inputSeq += 1n;
+        ws?.send(encodeKeyEvent(inputSeq, msg.kind, msg.modifiers, msg.code, msg.key, msg.text));
+        break;
+      case "resetBench":
+        renderer?.resetPeaks();
+        break;
+    }
+  } catch (err) {
+    post({ type: "error", message: err instanceof Error ? err.message : String(err) });
+  }
+});

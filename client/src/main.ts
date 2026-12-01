@@ -8,8 +8,9 @@ import {
   encodeViewportResize,
 } from "./bvs/codec";
 import { CURSOR_CSS } from "./bvs/types";
-import { BrowsishRenderer } from "./renderer/engine";
-import { NET_PROFILES } from "./transport/netsim";
+import { BrowsishRenderer, type RenderStats } from "./renderer/engine";
+import type { MainToWorkerMsg, WorkerToMainMsg } from "./renderer/worker-protocol";
+import { NET_PROFILES, type NetSimStats } from "./transport/netsim";
 import { BvsWebSocket } from "./transport/ws";
 
 function modifiersFromEvent(e: MouseEvent | KeyboardEvent): number {
@@ -31,6 +32,30 @@ function wsEndpoint(): string {
   return `${proto}//${location.host}${basePath}ws`;
 }
 
+function percentile(arr: number[], p: number): number {
+  if (arr.length === 0) return 0;
+  const sorted = [...arr].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
+  return sorted[idx];
+}
+
+interface ClientBackend {
+  resize(w: number, h: number, dpr: number): void;
+  navigate(url: string): void;
+  navAction(action: 0 | 1 | 2): void;
+  setNetProfile(profileId: string): void;
+  pointer(kind: 0 | 1 | 2, button: number, x: number, y: number, modifiers: number): void;
+  wheel(x: number, y: number, deltaX: number, deltaY: number): void;
+  key(kind: 0 | 1, modifiers: number, code: string, key: string, text: string): void;
+  resetBench(): void;
+  latestStats(): {
+    render: RenderStats;
+    net: NetSimStats;
+    localScrollY: number;
+    serverScrollY: number;
+  } | null;
+}
+
 async function boot() {
   const canvas = document.getElementById("surface") as HTMLCanvasElement;
   const wrap = document.getElementById("viewport-wrap") as HTMLElement;
@@ -43,7 +68,13 @@ async function boot() {
   const btnReload = document.getElementById("btn-reload") as HTMLButtonElement;
   const netSelect = document.getElementById("net-select") as HTMLSelectElement;
 
-  const initialNet = new URLSearchParams(location.search).get("net") ?? "direct";
+  const params = new URLSearchParams(location.search);
+  const initialNet = params.get("net") ?? "direct";
+  const initialRoute = params.get("url");
+  const forceMainThread = params.get("worker") === "0";
+  const useWorker =
+    !forceMainThread && typeof canvas.transferControlToOffscreen === "function";
+
   for (const p of NET_PROFILES) {
     const opt = document.createElement("option");
     opt.value = p.id;
@@ -51,9 +82,6 @@ async function boot() {
     if (p.id === initialNet) opt.selected = true;
     netSelect.appendChild(opt);
   }
-
-  const renderer = await BrowsishRenderer.create(canvas);
-  let inputSeq = 0n;
 
   const currentViewport = () => {
     const rect = wrap.getBoundingClientRect();
@@ -64,64 +92,227 @@ async function boot() {
     };
   };
 
-  const initialVp = currentViewport();
-  renderer.resize(initialVp.w, initialVp.h, initialVp.dpr);
+  // Main-thread event-loop stall monitor (identical in both modes for apples-to-apples comparison)
+  const mainRafDeltas: number[] = [];
+  let lastMainRaf = performance.now();
+  let mainJankFrames = 0;
+  let mainMaxGapMs = 0;
+  const trackMainRaf = (now: number) => {
+    const dt = now - lastMainRaf;
+    lastMainRaf = now;
+    if (dt < 5000) {
+      mainRafDeltas.push(dt);
+      if (mainRafDeltas.length > 600) mainRafDeltas.shift();
+      if (dt > mainMaxGapMs) mainMaxGapMs = dt;
+      if (dt > 33.4) mainJankFrames += 1;
+    }
+    requestAnimationFrame(trackMainRaf);
+  };
+  requestAnimationFrame(trackMainRaf);
 
-  const ws = new BvsWebSocket(wsEndpoint(), netSelect.value, {
-    onOpen: () => {
+  const onStatus = (connected: boolean) => {
+    if (connected) {
       statusPill.textContent = "connected";
       statusPill.classList.add("connected");
-      const vp = currentViewport();
-      ws.send(encodeClientHello(vp.w, vp.h, vp.dpr, "browsish-web-canvaskit"));
-    },
-    onClose: () => {
+    } else {
       statusPill.textContent = "reconnecting…";
       statusPill.classList.remove("connected");
-    },
-    onMessage: (msg, byteLen) => {
-      renderer.recordWireBytes(byteLen);
-      renderer.handleMessage(msg);
-      if (msg.kind === "PageMeta") {
-        if (document.activeElement !== urlInput) {
-          urlInput.value = msg.url;
-        }
-        document.title = msg.title;
-        canvas.style.cursor = CURSOR_CSS[msg.cursor] ?? "default";
-        btnBack.disabled = !msg.canGoBack;
-        btnFwd.disabled = !msg.canGoForward;
+    }
+  };
+
+  const onPageMeta = (meta: {
+    url: string;
+    title: string;
+    cursor: number;
+    canGoBack: boolean;
+    canGoForward: boolean;
+  }) => {
+    if (document.activeElement !== urlInput) {
+      urlInput.value = meta.url;
+    }
+    document.title = meta.title;
+    canvas.style.cursor = CURSOR_CSS[meta.cursor] ?? "default";
+    btnBack.disabled = !meta.canGoBack;
+    btnFwd.disabled = !meta.canGoForward;
+  };
+
+  const initialVp = currentViewport();
+  let backend: ClientBackend;
+
+  if (useWorker) {
+    const offscreen = canvas.transferControlToOffscreen();
+    const worker = new Worker(new URL("./renderer/worker.ts", import.meta.url), {
+      type: "module",
+    });
+    let cachedStats: ReturnType<ClientBackend["latestStats"]> = null;
+    const sendToWorker = (msg: MainToWorkerMsg, transfer?: Transferable[]) => {
+      if (transfer) worker.postMessage(msg, transfer);
+      else worker.postMessage(msg);
+    };
+
+    worker.addEventListener("message", (ev: MessageEvent<WorkerToMainMsg>) => {
+      const msg = ev.data;
+      if (msg.type === "status") onStatus(msg.connected);
+      else if (msg.type === "pageMeta") onPageMeta(msg);
+      else if (msg.type === "stats") {
+        cachedStats = {
+          render: msg.render,
+          net: msg.net,
+          localScrollY: msg.localScrollY,
+          serverScrollY: msg.serverScrollY,
+        };
+      } else if (msg.type === "error") {
+        hud.textContent = `Worker error: ${msg.message}`;
       }
+    });
+
+    sendToWorker(
+      {
+        type: "init",
+        canvas: offscreen,
+        wsUrl: wsEndpoint(),
+        initialNetProfile: netSelect.value,
+        initialRoute,
+        viewportW: initialVp.w,
+        viewportH: initialVp.h,
+        dpr: initialVp.dpr,
+      },
+      [offscreen],
+    );
+
+    backend = {
+      resize: (viewportW, viewportH, dpr) =>
+        sendToWorker({ type: "resize", viewportW, viewportH, dpr }),
+      navigate: (url) => sendToWorker({ type: "navigate", url }),
+      navAction: (action) => sendToWorker({ type: "navAction", action }),
+      setNetProfile: (profileId) => sendToWorker({ type: "setNetProfile", profileId }),
+      pointer: (kind, button, x, y, modifiers) =>
+        sendToWorker({ type: "pointer", kind, button, x, y, modifiers }),
+      wheel: (x, y, deltaX, deltaY) => sendToWorker({ type: "wheel", x, y, deltaX, deltaY }),
+      key: (kind, modifiers, code, key, text) =>
+        sendToWorker({ type: "key", kind, modifiers, code, key, text }),
+      resetBench: () => sendToWorker({ type: "resetBench" }),
+      latestStats: () => cachedStats,
+    };
+  } else {
+    const renderer = await BrowsishRenderer.create(canvas, "MainThread", false);
+    renderer.resize(initialVp.w, initialVp.h, initialVp.dpr);
+    let inputSeq = 0n;
+
+    const ws = new BvsWebSocket(wsEndpoint(), netSelect.value, {
+      onOpen: () => {
+        onStatus(true);
+        const vp = currentViewport();
+        ws.send(encodeClientHello(vp.w, vp.h, vp.dpr, "browsish-web-canvaskit"));
+        if (initialRoute) ws.send(encodeNavigate(initialRoute));
+      },
+      onClose: () => onStatus(false),
+      onMessage: (msg, byteLen, decodeMs) => {
+        renderer.recordWireBytes(byteLen, decodeMs);
+        renderer.handleMessage(msg);
+        if (msg.kind === "PageMeta") onPageMeta(msg);
+      },
+    });
+
+    backend = {
+      resize: (w, h, dpr) => {
+        renderer.resize(w, h, dpr);
+        ws.send(encodeViewportResize(w, h, dpr));
+      },
+      navigate: (url) => ws.send(encodeNavigate(url)),
+      navAction: (action) => ws.send(encodeNavAction(action)),
+      setNetProfile: (profileId) => {
+        ws.setNetProfile(profileId);
+      },
+      pointer: (kind, button, x, y, modifiers) => {
+        inputSeq += 1n;
+        ws.send(encodePointerEvent(inputSeq, kind, button, x, y, modifiers));
+      },
+      wheel: (x, y, deltaX, deltaY) => {
+        const scrollId = renderer.scroll.hitTest(x, y);
+        if (scrollId === null) return;
+        inputSeq += 1n;
+        const pred = renderer.scroll.applyLocalDelta(scrollId, deltaX, deltaY, inputSeq);
+        if (pred.changed) renderer.markDirty();
+        ws.send(encodeScrollEvent(inputSeq, scrollId, x, y, deltaX, deltaY, pred.x, pred.y));
+      },
+      key: (kind, modifiers, code, key, text) => {
+        inputSeq += 1n;
+        ws.send(encodeKeyEvent(inputSeq, kind, modifiers, code, key, text));
+      },
+      resetBench: () => renderer.resetPeaks(),
+      latestStats: () => {
+        const scrollNode = renderer.scroll.getNode(1);
+        return {
+          render: renderer.getStats(),
+          net: ws.getNetStats(),
+          localScrollY: Math.round(renderer.scroll.getOffset(1).y),
+          serverScrollY: Math.round(scrollNode?.scrollY ?? 0),
+        };
+      },
+    };
+  }
+
+  (window as unknown as Record<string, unknown>).__browsishBench = {
+    reset: () => {
+      mainRafDeltas.length = 0;
+      mainJankFrames = 0;
+      mainMaxGapMs = 0;
+      lastMainRaf = performance.now();
+      backend.resetBench();
     },
-  });
+    snapshot: () => {
+      const latest = backend.latestStats();
+      const s = latest?.render;
+      return {
+        mode: s?.mode ?? (useWorker ? "OffscreenWorker" : "MainThread"),
+        backend: s?.backend ?? "unknown",
+        samples: mainRafDeltas.length,
+        mainP50Ms: Number(percentile(mainRafDeltas, 50).toFixed(2)),
+        mainP95Ms: Number(percentile(mainRafDeltas, 95).toFixed(2)),
+        mainMaxMs: Number(mainMaxGapMs.toFixed(2)),
+        mainJankFrames,
+        peakCompileMs: Number((s?.peakCompileMs ?? 0).toFixed(2)),
+        peakImageDecodeMs: Number((s?.peakImageDecodeMs ?? 0).toFixed(2)),
+        wireDecodeMs: Number((s?.lastWireDecodeMs ?? 0).toFixed(2)),
+        compositeMs: Number((s?.lastCompositeMs ?? 0).toFixed(2)),
+        fps: s?.fps ?? 0,
+        wireKBps: Number(((s?.wireBytesPerSec ?? 0) / 1024).toFixed(1)),
+      };
+    },
+  };
 
   // Resize observer
   const ro = new ResizeObserver(() => {
     const vp = currentViewport();
-    renderer.resize(vp.w, vp.h, vp.dpr);
-    ws.send(encodeViewportResize(vp.w, vp.h, vp.dpr));
+    backend.resize(vp.w, vp.h, vp.dpr);
   });
   ro.observe(wrap);
 
   // Browser chrome controls
   urlForm.addEventListener("submit", (e) => {
     e.preventDefault();
-    ws.send(encodeNavigate(urlInput.value.trim()));
+    backend.navigate(urlInput.value.trim());
     canvas.focus();
   });
-  btnBack.addEventListener("click", () => ws.send(encodeNavAction(0)));
-  btnFwd.addEventListener("click", () => ws.send(encodeNavAction(1)));
-  btnReload.addEventListener("click", () => ws.send(encodeNavAction(2)));
+  btnBack.addEventListener("click", () => backend.navAction(0));
+  btnFwd.addEventListener("click", () => backend.navAction(1));
+  btnReload.addEventListener("click", () => backend.navAction(2));
   netSelect.addEventListener("change", () => {
-    ws.setNetProfile(netSelect.value);
+    backend.setNetProfile(netSelect.value);
     canvas.focus();
   });
 
   // Pointer forwarding
   const sendPointer = (kind: 0 | 1 | 2, e: PointerEvent) => {
     const rect = canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    inputSeq += 1n;
-    ws.send(encodePointerEvent(inputSeq, kind, e.button, x, y, modifiersFromEvent(e)));
+    backend.pointer(
+      kind,
+      e.button,
+      e.clientX - rect.left,
+      e.clientY - rect.top,
+      modifiersFromEvent(e),
+    );
   };
   canvas.addEventListener("pointermove", (e) => sendPointer(0, e));
   canvas.addEventListener("pointerdown", (e) => {
@@ -130,60 +321,46 @@ async function boot() {
   });
   canvas.addEventListener("pointerup", (e) => sendPointer(2, e));
 
-  // Optimistic 120fps local scroll + async server sync
+  // Optimistic 120fps local scroll
   canvas.addEventListener(
     "wheel",
     (e) => {
       e.preventDefault();
       const rect = canvas.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      const scrollId = renderer.scroll.hitTest(x, y);
-      if (scrollId === null) return;
-      inputSeq += 1n;
-      const pred = renderer.scroll.applyLocalDelta(scrollId, e.deltaX, e.deltaY, inputSeq);
-      if (pred.changed) {
-        renderer.markDirty();
-      }
-      ws.send(
-        encodeScrollEvent(inputSeq, scrollId, x, y, e.deltaX, e.deltaY, pred.x, pred.y),
-      );
+      backend.wheel(e.clientX - rect.left, e.clientY - rect.top, e.deltaX, e.deltaY);
     },
     { passive: false },
   );
 
-  // Keyboard forwarding (when canvas is focused)
+  // Keyboard forwarding
   canvas.addEventListener("keydown", (e) => {
     if (e.metaKey || e.ctrlKey) return;
     e.preventDefault();
-    inputSeq += 1n;
     const text = e.key.length === 1 ? e.key : "";
-    ws.send(encodeKeyEvent(inputSeq, 0, modifiersFromEvent(e), e.code, e.key, text));
+    backend.key(0, modifiersFromEvent(e), e.code, e.key, text);
   });
   canvas.addEventListener("keyup", (e) => {
     if (e.metaKey || e.ctrlKey) return;
-    inputSeq += 1n;
-    ws.send(encodeKeyEvent(inputSeq, 1, modifiersFromEvent(e), e.code, e.key, ""));
+    e.preventDefault();
+    backend.key(1, modifiersFromEvent(e), e.code, e.key, "");
   });
 
   // Perf HUD
   window.setInterval(() => {
-    const s = renderer.getStats();
-    const net = ws.getNetStats();
+    const latest = backend.latestStats();
+    if (!latest) return;
+    const { render: s, net, localScrollY, serverScrollY } = latest;
     const kbps = (s.wireBytesPerSec / 1024).toFixed(1);
     const totalKb = (s.wireBytesTotal / 1024).toFixed(1);
     const rxQKb = (net.rxQueuedBytes / 1024).toFixed(1);
-    const scrollNode = renderer.scroll.getNode(1);
-    const localY = Math.round(renderer.scroll.getOffset(1).y);
-    const srvY = Math.round(scrollNode?.scrollY ?? 0);
     hud.innerHTML = [
-      `<span class="k">renderer</span> <span class="v">CanvasKit (${s.backend})</span>`,
-      `<span class="k">fps     </span> <span class="v">${s.fps}</span>  <span class="k">comp</span> <span class="v">${s.lastCompositeMs.toFixed(2)}ms</span>`,
-      `<span class="k">compile </span> <span class="v">${s.lastCompileMs.toFixed(2)}ms</span>  <span class="k">layers</span> <span class="v">${s.lastSceneLayers}</span>`,
+      `<span class="k">renderer</span> <span class="v">${s.mode} (${s.backend})</span>`,
+      `<span class="k">mainGap </span> <span class="v">p95 ${percentile(mainRafDeltas, 95).toFixed(1)}ms / max ${mainMaxGapMs.toFixed(1)}ms</span> <span class="k">(jank:${mainJankFrames})</span>`,
+      `<span class="k">peaks   </span> <span class="v">dl ${s.peakCompileMs.toFixed(1)}ms / img ${s.peakImageDecodeMs.toFixed(1)}ms / comp ${s.lastCompositeMs.toFixed(1)}ms</span>`,
       `<span class="k">cache   </span> <span class="v">${s.fontsCached}f / ${s.imagesCached}i / ${s.picturesCached}dl</span>`,
       `<span class="k">wire    </span> <span class="v">${kbps} KB/s</span> <span class="k">(${totalKb} KB tot)</span>`,
       `<span class="k">pipe    </span> <span class="v">${net.profile.rttMs}ms / ${net.profile.downlinkKbps ? `${net.profile.downlinkKbps}k` : "∞"}</span> <span class="k">q:${rxQKb}KB</span>`,
-      `<span class="k">scroll  </span> <span class="v">local ${localY}px</span> <span class="k">/ srv ${srvY}px</span>`,
+      `<span class="k">scroll  </span> <span class="v">local ${localScrollY}px</span> <span class="k">/ srv ${serverScrollY}px</span>`,
     ].join("<br/>");
   }, 150);
 }

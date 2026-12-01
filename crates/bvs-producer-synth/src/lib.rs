@@ -18,11 +18,14 @@ const LAYER_PULSE: u32 = 30;
 enum Route {
     Demo,
     Stress,
+    Torture,
 }
 
 impl Route {
     fn from_url(url: &str) -> Self {
-        if url.contains("stress") {
+        if url.contains("torture") {
+            Self::Torture
+        } else if url.contains("stress") {
             Self::Stress
         } else {
             Self::Demo
@@ -33,6 +36,7 @@ impl Route {
         match self {
             Self::Demo => "browsish://demo",
             Self::Stress => "browsish://stress",
+            Self::Torture => "browsish://torture",
         }
     }
 
@@ -40,6 +44,7 @@ impl Route {
         match self {
             Self::Demo => "browsish — Vector Stream Demo",
             Self::Stress => "browsish — 2,000 Vector Cards Stress Test",
+            Self::Torture => "browsish — Main-Thread Torture Test",
         }
     }
 }
@@ -70,6 +75,11 @@ pub struct SyntheticProducer {
     font_mono_bytes: Option<(String, Vec<u8>)>,
     badge_image_id: u64,
     badge_image_rgba: (u32, u32, Vec<u8>),
+    torture_pngs: Vec<Vec<u8>>,
+    torture_burst: u64,
+    torture_active_image_id: Option<u64>,
+    torture_prev_image_id: Option<u64>,
+    torture_pending_image: Option<(u64, Vec<u8>)>,
 
     // Cached display list IDs so unchanged layers are never re-sent
     feed_dl_id: u64,
@@ -135,6 +145,11 @@ impl SyntheticProducer {
             font_mono_bytes: font_mono,
             badge_image_id,
             badge_image_rgba: badge,
+            torture_pngs: Vec::new(),
+            torture_burst: 0,
+            torture_active_image_id: None,
+            torture_prev_image_id: None,
+            torture_pending_image: None,
             feed_dl_id: 0,
             header_dl_id: 0,
             pulse_dl_id: 0,
@@ -228,10 +243,13 @@ impl SyntheticProducer {
         self.last_ack_seq = self.last_ack_seq.max(seq);
 
         // Header route pills
-        let pill_demo = Rect::xywh(self.viewport_w - 230.0, 13.0, 96.0, 32.0);
-        let pill_stress = Rect::xywh(self.viewport_w - 124.0, 13.0, 108.0, 32.0);
+        let pill_demo = Rect::xywh(self.viewport_w - 336.0, 13.0, 92.0, 32.0);
+        let pill_stress = Rect::xywh(self.viewport_w - 234.0, 13.0, 108.0, 32.0);
+        let pill_torture = Rect::xywh(self.viewport_w - 116.0, 13.0, 100.0, 32.0);
         if y <= HEADER_HEIGHT {
-            let over_pill = pill_demo.contains(x, y) || pill_stress.contains(x, y);
+            let over_pill = pill_demo.contains(x, y)
+                || pill_stress.contains(x, y)
+                || pill_torture.contains(x, y);
             let next_cursor = if over_pill {
                 CursorKind::Pointer
             } else {
@@ -247,6 +265,9 @@ impl SyntheticProducer {
                 }
                 if pill_stress.contains(x, y) {
                     return self.navigate("browsish://stress");
+                }
+                if pill_torture.contains(x, y) {
+                    return self.navigate("browsish://torture");
                 }
             }
             return if self.meta_dirty {
@@ -324,10 +345,35 @@ impl SyntheticProducer {
         self.produce_frame()
     }
 
-    /// Periodic animation tick (updates only the tiny pulse badge display list!).
+    /// Periodic animation tick (updates only the tiny pulse badge display list on Demo/Stress,
+    /// or triggers heavy PNG decode + 10k-op vector recompile bursts every 300ms on Torture).
     pub fn tick(&mut self) -> Vec<ServerMessage> {
         self.tick += 1;
+        if self.route == Route::Torture && self.tick.is_multiple_of(3) {
+            self.prepare_torture_burst();
+        }
         self.produce_frame()
+    }
+
+    fn ensure_torture_pngs(&mut self) {
+        if !self.torture_pngs.is_empty() {
+            return;
+        }
+        // Pre-encode 4 complex 1024x1024 PNGs once so the server streams real encoded PNGs effortlessly.
+        for seed in 0..4u32 {
+            self.torture_pngs.push(make_torture_png(1024, 1024, seed));
+        }
+    }
+
+    fn prepare_torture_burst(&mut self) {
+        self.ensure_torture_pngs();
+        self.torture_burst += 1;
+        let idx = (self.torture_burst as usize) % self.torture_pngs.len();
+        let new_id = 0x5000_0000_0000_0000 | self.torture_burst;
+        self.torture_prev_image_id = self.torture_active_image_id;
+        self.torture_active_image_id = Some(new_id);
+        self.torture_pending_image = Some((new_id, self.torture_pngs[idx].clone()));
+        self.feed_dirty = true;
     }
 
     pub fn initial_sync(&mut self) -> Vec<ServerMessage> {
@@ -342,6 +388,7 @@ impl SyntheticProducer {
         match self.route {
             Route::Demo => 3200.0,
             Route::Stress => 2000.0 * 74.0 + 120.0,
+            Route::Torture => 1200.0 * 96.0 + 360.0,
         }
     }
 
@@ -363,13 +410,17 @@ impl SyntheticProducer {
                 let top = 80.0 + (idx as f32) * 74.0;
                 Rect::xywh(pad_x, top, col_w, 60.0)
             }
+            Route::Torture => {
+                let top = 320.0 + (idx as f32) * 96.0;
+                Rect::xywh(pad_x, top, col_w, 82.0)
+            }
         }
     }
 
     fn hit_test_card(&self, x: f32, content_y: f32) -> Option<usize> {
         let count = match self.route {
             Route::Demo => 16,
-            Route::Stress => 64,
+            Route::Stress | Route::Torture => 64,
         };
         (0..count).find(|&i| self.card_rect(i).contains(x, content_y))
     }
@@ -405,6 +456,27 @@ impl SyntheticProducer {
                 width: self.badge_image_rgba.0,
                 height: self.badge_image_rgba.1,
                 data: self.badge_image_rgba.2.clone(),
+            });
+        }
+
+        if self.route == Route::Torture && self.torture_active_image_id.is_none() {
+            self.prepare_torture_burst();
+        }
+
+        if let Some(evict_id) = self.torture_prev_image_id.take() {
+            out.push(ServerMessage::EvictResources {
+                fonts: Vec::new(),
+                images: vec![evict_id],
+                display_lists: Vec::new(),
+            });
+        }
+        if let Some((img_id, png_bytes)) = self.torture_pending_image.take() {
+            out.push(ServerMessage::DefineImage {
+                image_id: img_id,
+                encoding: ImageEncoding::Png,
+                width: 1024,
+                height: 1024,
+                data: png_bytes,
             });
         }
 
@@ -560,22 +632,32 @@ impl SyntheticProducer {
         let pills = [
             (
                 Route::Demo,
-                Rect::xywh(w - 230.0, 13.0, 96.0, 32.0),
+                Rect::xywh(w - 336.0, 13.0, 92.0, 32.0),
                 "Demo",
             ),
             (
                 Route::Stress,
-                Rect::xywh(w - 124.0, 13.0, 108.0, 32.0),
+                Rect::xywh(w - 234.0, 13.0, 108.0, 32.0),
                 "Stress 2k",
+            ),
+            (
+                Route::Torture,
+                Rect::xywh(w - 116.0, 13.0, 100.0, 32.0),
+                "Torture",
             ),
         ];
         for (route, rect, label) in pills {
             let active = self.route == route;
+            let active_bg = if route == Route::Torture {
+                0xFFDC_2626
+            } else {
+                0xFF25_63EB
+            };
             ops.push(PaintOp::DrawRRect {
                 rect,
                 rx: 8.0,
                 ry: 8.0,
-                paint: Paint::fill(if active { 0xFF25_63EB } else { 0xFF1E_293B }),
+                paint: Paint::fill(if active { active_bg } else { 0xFF1E_293B }),
             });
             ops.push(PaintOp::DrawText {
                 font_id: self.font_sans_id,
@@ -628,6 +710,118 @@ impl SyntheticProducer {
         let col_w = (w - pad_x * 2.0).min(860.0);
 
         let mut ops = Vec::with_capacity(512);
+
+        if self.route == Route::Torture {
+            let burst = self.torture_burst;
+            let banner = Rect::xywh(pad_x, 24.0, col_w, 264.0);
+            ops.push(PaintOp::DrawRRect {
+                rect: banner,
+                rx: 14.0,
+                ry: 14.0,
+                paint: Paint::fill(0xFF45_0A0A).with_linear_gradient(LinearGradient {
+                    x0: banner.left,
+                    y0: banner.top,
+                    x1: banner.right,
+                    y1: banner.bottom,
+                    colors: vec![0xFF45_0A0A, 0xFF7F_1D1D, 0xFF1E_1B4B],
+                    positions: vec![0.0, 0.5, 1.0],
+                }),
+            });
+            if let Some(img_id) = self.torture_active_image_id {
+                ops.push(PaintOp::Save);
+                ops.push(PaintOp::ClipRRect {
+                    rect: Rect::xywh(banner.right - 252.0, banner.top + 16.0, 232.0, 232.0),
+                    rx: 10.0,
+                    ry: 10.0,
+                    antialias: true,
+                });
+                ops.push(PaintOp::DrawImageRect {
+                    image_id: img_id,
+                    src: Rect::xywh(0.0, 0.0, 1024.0, 1024.0),
+                    dst: Rect::xywh(banner.right - 252.0, banner.top + 16.0, 232.0, 232.0),
+                    sampling: 1,
+                    alpha: 255,
+                });
+                ops.push(PaintOp::Restore);
+            }
+            ops.push(PaintOp::DrawText {
+                font_id: self.font_sans_id,
+                size: 26.0,
+                x: banner.left + 24.0,
+                y: banner.top + 56.0,
+                paint: Paint::fill(0xFFFF_FFFF),
+                text: format!("Torture Mode  •  Burst #{burst}"),
+            });
+            ops.push(PaintOp::DrawText {
+                font_id: self.font_mono_id,
+                size: 13.0,
+                x: banner.left + 24.0,
+                y: banner.top + 92.0,
+                paint: Paint::fill(0xFFFC_A5A5),
+                text: "Every 300ms: 1024x1024 PNG decode + 1,200 gradient/path cards (~7,200 ops)".into(),
+            });
+            ops.push(PaintOp::DrawText {
+                font_id: self.font_mono_id,
+                size: 12.5,
+                x: banner.left + 24.0,
+                y: banner.top + 124.0,
+                paint: Paint::fill(0xFFE2_E8F0),
+                text: "Watch main-thread max stall (ms) while scrolling during bursts!".into(),
+            });
+
+            // 1,200 rich vector cards (gradient fill + stroke + Bezier path + 2 text ops = ~7,200 ops)
+            for i in 0..1200usize {
+                let rect = self.card_rect(i);
+                let phase = (burst as f32 * 0.35 + i as f32 * 0.17).sin();
+                ops.push(PaintOp::DrawRRect {
+                    rect,
+                    rx: 10.0,
+                    ry: 10.0,
+                    paint: Paint::fill(0xFF11_1827).with_linear_gradient(LinearGradient {
+                        x0: rect.left,
+                        y0: rect.top,
+                        x1: rect.right,
+                        y1: rect.bottom,
+                        colors: vec![0xFF0F_172A, if i % 2 == 0 { 0xFF1E_293B } else { 0xFF17_2554 }],
+                        positions: vec![0.0, 1.0],
+                    }),
+                });
+                ops.push(PaintOp::DrawRRect {
+                    rect,
+                    rx: 10.0,
+                    ry: 10.0,
+                    paint: Paint::stroke(0xFF33_4155, 1.0),
+                });
+                ops.push(PaintOp::DrawText {
+                    font_id: self.font_mono_id,
+                    size: 12.5,
+                    x: rect.left + 14.0,
+                    y: rect.top + 26.0,
+                    paint: Paint::fill(0xFFF1_F5F9),
+                    text: format!("TORTURE #{:04}  burst={}  phase={:+.2}", i + 1, burst, phase),
+                });
+                // 16-segment vector path per card
+                let mut verbs = Vec::with_capacity(16);
+                let mut points = Vec::with_capacity(32);
+                let sx = rect.left + 14.0;
+                let sw = rect.width() - 28.0;
+                let sy = rect.top + 56.0;
+                for s in 0..16usize {
+                    let t = s as f32 / 15.0;
+                    verbs.push(if s == 0 { PathVerb::Move } else { PathVerb::Line });
+                    points.push(sx + t * sw);
+                    points.push(sy + (t * 6.0 + phase + i as f32 * 0.2).sin() * 14.0);
+                }
+                ops.push(PaintOp::DrawPath {
+                    verbs,
+                    points,
+                    paint: Paint::stroke(0xFFF8_7171, 1.5),
+                });
+            }
+
+            let id = 0x2000_0000_0000_0001;
+            return (id, bounds, ops);
+        }
 
         if self.route == Route::Stress {
             ops.push(PaintOp::DrawText {
@@ -905,6 +1099,37 @@ fn make_procedural_rgba_badge(w: u32, h: u32) -> (u32, u32, Vec<u8>) {
         }
     }
     (w, h, data)
+}
+
+fn make_torture_png(w: u32, h: u32, seed: u32) -> Vec<u8> {
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    let mut state: u32 = seed.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_1235;
+    for y in 0..h {
+        let fy = y as f32 / h as f32;
+        for x in 0..w {
+            let fx = x as f32 / w as f32;
+            // Mix smooth waves + fine hash noise so PNG zlib has realistic photographic entropy (~300KB+)
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = ((state >> 24) & 0x3F) as u8;
+            let wave = (((fx * 18.0 + seed as f32).sin() * (fy * 18.0 - seed as f32).cos()) * 0.5
+                + 0.5)
+                * 190.0;
+            let idx = ((y * w + x) * 4) as usize;
+            rgba[idx] = (wave as u8).saturating_add(noise);
+            rgba[idx + 1] = ((fx * 180.0) as u8).saturating_add(noise / 2);
+            rgba[idx + 2] = ((fy * 190.0) as u8).saturating_add(noise);
+            rgba[idx + 3] = 255;
+        }
+    }
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header().expect("png header");
+    writer.write_image_data(&rgba).expect("png data");
+    drop(writer);
+    out
 }
 
 #[cfg(test)]

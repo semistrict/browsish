@@ -72,10 +72,10 @@ class FifoPipe<T> {
   private scheduleNext(): void {
     if (this.timer !== null || this.queue.length === 0) return;
     const delay = Math.max(0, this.queue[0].deliverAt - performance.now());
-    this.timer = window.setTimeout(() => {
+    this.timer = globalThis.setTimeout(() => {
       this.timer = null;
       this.flushReady();
-    }, delay);
+    }, delay) as unknown as number;
   }
 
   private flushReady(): void {

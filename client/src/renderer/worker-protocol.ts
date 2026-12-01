@@ -1,0 +1,41 @@
+import type { NetSimStats } from "../transport/netsim";
+import type { RenderStats } from "./engine";
+
+export type MainToWorkerMsg =
+  | {
+      type: "init";
+      canvas: OffscreenCanvas;
+      wsUrl: string;
+      initialNetProfile: string;
+      initialRoute: string | null;
+      viewportW: number;
+      viewportH: number;
+      dpr: number;
+    }
+  | { type: "resize"; viewportW: number; viewportH: number; dpr: number }
+  | { type: "navigate"; url: string }
+  | { type: "navAction"; action: 0 | 1 | 2 }
+  | { type: "setNetProfile"; profileId: string }
+  | { type: "pointer"; kind: 0 | 1 | 2; button: number; x: number; y: number; modifiers: number }
+  | { type: "wheel"; x: number; y: number; deltaX: number; deltaY: number }
+  | { type: "key"; kind: 0 | 1; modifiers: number; code: string; key: string; text: string }
+  | { type: "resetBench" };
+
+export type WorkerToMainMsg =
+  | { type: "status"; connected: boolean }
+  | {
+      type: "pageMeta";
+      url: string;
+      title: string;
+      cursor: number;
+      canGoBack: boolean;
+      canGoForward: boolean;
+    }
+  | {
+      type: "stats";
+      render: RenderStats;
+      net: NetSimStats;
+      localScrollY: number;
+      serverScrollY: number;
+    }
+  | { type: "error"; message: string };

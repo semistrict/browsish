@@ -7,4 +7,5 @@ license.workspace = true
 
 [dependencies]
 bvs-proto.workspace = true
+png.workspace = true
 tracing.workspace = true

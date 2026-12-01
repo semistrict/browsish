@@ -12,11 +12,19 @@ import wasmUrl from "canvaskit-wasm/bin/canvaskit.wasm?url";
 import type { Paint, PaintOp, Rect, ServerMessage } from "../bvs/types";
 import { ScrollPredictor } from "./scroll";
 
+export type RenderMode = "MainThread" | "OffscreenWorker";
+export type RenderCanvas = HTMLCanvasElement | OffscreenCanvas;
+
 export interface RenderStats {
+  mode: RenderMode;
   backend: "WebGL2" | "Software";
   fps: number;
   lastCompositeMs: number;
   lastCompileMs: number;
+  peakCompileMs: number;
+  lastImageDecodeMs: number;
+  peakImageDecodeMs: number;
+  lastWireDecodeMs: number;
   fontsCached: number;
   imagesCached: number;
   picturesCached: number;
@@ -27,6 +35,13 @@ export interface RenderStats {
 }
 
 type SceneFrameMsg = Extract<ServerMessage, { kind: "SceneFrame" }>;
+
+const IMAGE_MIME: Record<number, string> = {
+  0: "image/png",
+  1: "image/jpeg",
+  2: "image/webp",
+  3: "image/avif",
+};
 
 function argbToColor4f(ck: CanvasKit, argb: number): Float32Array {
   const a = ((argb >>> 24) & 0xff) / 255;
@@ -55,13 +70,22 @@ function toBlendMode(ck: CanvasKit, mode: number) {
 
 export class BrowsishRenderer {
   private ck: CanvasKit;
-  private canvasEl: HTMLCanvasElement;
+  private canvasEl: RenderCanvas;
   private surface: Surface;
+  private mode: RenderMode;
   private backend: "WebGL2" | "Software";
+  private useNativeImageDecode: boolean;
+  private dpr = 1;
 
   private typefaces = new Map<bigint, Typeface>();
   private fallbackTypeface: Typeface | null = null;
   private images = new Map<bigint, SkImage>();
+  private pendingImageDecodes = new Set<bigint>();
+  private pendingImageDependents = new Map<
+    bigint,
+    Array<{ id: bigint; bounds: Rect; ops: PaintOp[] }>
+  >();
+  private evictedImages = new Set<bigint>();
   private pictures = new Map<bigint, SkPicture>();
   private latestScene: SceneFrameMsg | null = null;
   private dirty = false;
@@ -77,32 +101,44 @@ export class BrowsishRenderer {
   private lastWindowTime = performance.now();
   private lastCompositeMs = 0;
   private lastCompileMs = 0;
+  private peakCompileMs = 0;
+  private lastImageDecodeMs = 0;
+  private peakImageDecodeMs = 0;
+  private lastWireDecodeMs = 0;
   private rafId = 0;
 
   private constructor(
     ck: CanvasKit,
-    canvasEl: HTMLCanvasElement,
+    canvasEl: RenderCanvas,
     surface: Surface,
+    mode: RenderMode,
     backend: "WebGL2" | "Software",
+    useNativeImageDecode: boolean,
   ) {
     this.ck = ck;
     this.canvasEl = canvasEl;
     this.surface = surface;
+    this.mode = mode;
     this.backend = backend;
+    this.useNativeImageDecode = useNativeImageDecode;
     this.startLoop();
   }
 
-  static async create(canvasEl: HTMLCanvasElement): Promise<BrowsishRenderer> {
+  static async create(
+    canvasEl: RenderCanvas,
+    mode: RenderMode = "MainThread",
+    useNativeImageDecode = false,
+  ): Promise<BrowsishRenderer> {
     const ck = await CanvasKitInit({
       locateFile: () => wasmUrl,
     });
     const { surface, backend } = BrowsishRenderer.makeSurface(ck, canvasEl);
-    return new BrowsishRenderer(ck, canvasEl, surface, backend);
+    return new BrowsishRenderer(ck, canvasEl, surface, mode, backend, useNativeImageDecode);
   }
 
   private static makeSurface(
     ck: CanvasKit,
-    canvasEl: HTMLCanvasElement,
+    canvasEl: RenderCanvas,
   ): { surface: Surface; backend: "WebGL2" | "Software" } {
     const glSurface = ck.MakeWebGLCanvasSurface(canvasEl);
     if (glSurface) {
@@ -116,8 +152,9 @@ export class BrowsishRenderer {
   }
 
   resize(cssWidth: number, cssHeight: number, dpr: number): void {
-    const pxW = Math.max(1, Math.round(cssWidth * dpr));
-    const pxH = Math.max(1, Math.round(cssHeight * dpr));
+    this.dpr = dpr || 1;
+    const pxW = Math.max(1, Math.round(cssWidth * this.dpr));
+    const pxH = Math.max(1, Math.round(cssHeight * this.dpr));
     if (this.canvasEl.width === pxW && this.canvasEl.height === pxH) return;
     this.canvasEl.width = pxW;
     this.canvasEl.height = pxH;
@@ -128,9 +165,15 @@ export class BrowsishRenderer {
     this.dirty = true;
   }
 
-  recordWireBytes(bytes: number): void {
+  resetPeaks(): void {
+    this.peakCompileMs = 0;
+    this.peakImageDecodeMs = 0;
+  }
+
+  recordWireBytes(bytes: number, decodeMs = 0): void {
     this.wireBytesTotal += bytes;
     this.wireBytesWindow += bytes;
+    if (decodeMs > 0) this.lastWireDecodeMs = decodeMs;
   }
 
   markDirty(): void {
@@ -142,7 +185,6 @@ export class BrowsishRenderer {
       case "DefineFont": {
         const prev = this.typefaces.get(msg.fontId);
         if (prev) prev.delete();
-        // Copy out of incoming subarray so CanvasKit owns a standalone ArrayBuffer
         const copy = new Uint8Array(msg.data).buffer;
         const tf = this.ck.Typeface.MakeTypefaceFromData(copy);
         if (tf) {
@@ -152,11 +194,12 @@ export class BrowsishRenderer {
         break;
       }
       case "DefineImage": {
-        const prev = this.images.get(msg.imageId);
-        if (prev) prev.delete();
-        let img: SkImage | null = null;
+        this.evictedImages.delete(msg.imageId);
         if (msg.encoding === 4) {
-          img = this.ck.MakeImage(
+          const t0 = performance.now();
+          const prev = this.images.get(msg.imageId);
+          if (prev) prev.delete();
+          const img = this.ck.MakeImage(
             {
               width: msg.width,
               height: msg.height,
@@ -167,19 +210,75 @@ export class BrowsishRenderer {
             msg.data,
             msg.width * 4,
           );
+          if (img) this.images.set(msg.imageId, img);
+          this.recordImageDecodeMs(performance.now() - t0);
+        } else if (this.useNativeImageDecode && typeof createImageBitmap === "function") {
+          // Off-thread native C++ PNG/JPEG/WebP/AVIF decode + zero-readback GPU texture upload
+          const t0 = performance.now();
+          const imageId = msg.imageId;
+          const mime = IMAGE_MIME[msg.encoding] ?? "image/png";
+          const copy = new Uint8Array(msg.data);
+          this.pendingImageDecodes.add(imageId);
+          createImageBitmap(new Blob([copy], { type: mime }))
+            .then((bitmap) => {
+              this.pendingImageDecodes.delete(imageId);
+              if (this.evictedImages.has(imageId)) {
+                bitmap.close();
+                return;
+              }
+              const tUpload = performance.now();
+              const prev = this.images.get(imageId);
+              if (prev) prev.delete();
+              const img =
+                this.backend === "WebGL2"
+                  ? this.ck.MakeLazyImageFromTextureSource(bitmap)
+                  : this.ck.MakeImageFromCanvasImageSource(bitmap);
+              if (this.backend !== "WebGL2") {
+                bitmap.close();
+              }
+              if (img) {
+                this.images.set(imageId, img);
+                const deps = this.pendingImageDependents.get(imageId);
+                if (deps) {
+                  this.pendingImageDependents.delete(imageId);
+                  for (const dep of deps) {
+                    if (this.pictures.has(dep.id)) {
+                      const oldPic = this.pictures.get(dep.id);
+                      oldPic?.delete();
+                      const nextPic = this.compileDisplayList(dep.id, dep.bounds, dep.ops);
+                      if (nextPic) this.pictures.set(dep.id, nextPic);
+                    }
+                  }
+                }
+                this.dirty = true;
+              }
+              // Report only the synchronous JS/GPU-upload cost (decode ran off-thread!)
+              void t0;
+              this.recordImageDecodeMs(performance.now() - tUpload);
+            })
+            .catch(() => {
+              this.pendingImageDecodes.delete(imageId);
+              this.pendingImageDependents.delete(imageId);
+            });
         } else {
-          img = this.ck.MakeImageFromEncoded(msg.data);
+          const t0 = performance.now();
+          const prev = this.images.get(msg.imageId);
+          if (prev) prev.delete();
+          const img = this.ck.MakeImageFromEncoded(msg.data);
+          if (img) this.images.set(msg.imageId, img);
+          this.recordImageDecodeMs(performance.now() - t0);
         }
-        if (img) this.images.set(msg.imageId, img);
         break;
       }
       case "DefineDisplayList": {
         const t0 = performance.now();
         const prev = this.pictures.get(msg.displayListId);
         if (prev) prev.delete();
-        const pic = this.compileDisplayList(msg.bounds, msg.ops);
+        const pic = this.compileDisplayList(msg.displayListId, msg.bounds, msg.ops);
         if (pic) this.pictures.set(msg.displayListId, pic);
-        this.lastCompileMs = performance.now() - t0;
+        const dt = performance.now() - t0;
+        this.lastCompileMs = dt;
+        if (dt > this.peakCompileMs) this.peakCompileMs = dt;
         this.dirty = true;
         break;
       }
@@ -189,6 +288,7 @@ export class BrowsishRenderer {
           this.typefaces.delete(id);
         }
         for (const id of msg.images) {
+          this.evictedImages.add(id);
           this.images.get(id)?.delete();
           this.images.delete(id);
         }
@@ -201,7 +301,6 @@ export class BrowsishRenderer {
       case "SceneFrame": {
         this.latestScene = msg;
         this.scroll.syncFromServer(msg.scrollNodes, msg.ackInputSeq);
-        // Evict stale rotating pulse pictures so Wasm heap stays bounded
         if (this.pictures.size > 128) {
           const activeIds = new Set<bigint>();
           for (const l of msg.layers) {
@@ -222,12 +321,22 @@ export class BrowsishRenderer {
     }
   }
 
+  private recordImageDecodeMs(ms: number): void {
+    this.lastImageDecodeMs = ms;
+    if (ms > this.peakImageDecodeMs) this.peakImageDecodeMs = ms;
+  }
+
   getStats(): RenderStats {
     return {
+      mode: this.mode,
       backend: this.backend,
       fps: this.fps,
       lastCompositeMs: this.lastCompositeMs,
       lastCompileMs: this.lastCompileMs,
+      peakCompileMs: this.peakCompileMs,
+      lastImageDecodeMs: this.lastImageDecodeMs,
+      peakImageDecodeMs: this.peakImageDecodeMs,
+      lastWireDecodeMs: this.lastWireDecodeMs,
       fontsCached: this.typefaces.size,
       imagesCached: this.images.size,
       picturesCached: this.pictures.size,
@@ -239,7 +348,7 @@ export class BrowsishRenderer {
   }
 
   destroy(): void {
-    cancelAnimationFrame(this.rafId);
+    globalThis.cancelAnimationFrame(this.rafId);
     for (const p of this.pictures.values()) p.delete();
     for (const i of this.images.values()) i.delete();
     for (const t of this.typefaces.values()) t.delete();
@@ -261,16 +370,16 @@ export class BrowsishRenderer {
         this.composite(this.latestScene);
         this.framesInWindow += 1;
       }
-      this.rafId = requestAnimationFrame(step);
+      this.rafId = globalThis.requestAnimationFrame(step);
     };
-    this.rafId = requestAnimationFrame(step);
+    this.rafId = globalThis.requestAnimationFrame(step);
   }
 
   private composite(scene: SceneFrameMsg): void {
     const t0 = performance.now();
     const ck = this.ck;
     const canvas = this.surface.getCanvas();
-    const dpr = window.devicePixelRatio || scene.dpr || 1;
+    const dpr = this.dpr || scene.dpr || 1;
 
     canvas.save();
     canvas.clear(argbToColor4f(ck, scene.clearColor));
@@ -289,7 +398,6 @@ export class BrowsishRenderer {
         canvas.clipRect(layer.clipRect, ck.ClipOp.Intersect, true);
       }
 
-      // 2D affine matrix [sx, kx, tx, ky, sy, ty] -> Skia 3x3
       const [sx, kx, tx, ky, sy, ty] = layer.transform;
       canvas.concat([sx, kx, tx, ky, sy, ty, 0, 0, 1]);
 
@@ -328,11 +436,19 @@ export class BrowsishRenderer {
     this.lastCompositeMs = performance.now() - t0;
   }
 
-  private compileDisplayList(bounds: Rect, ops: PaintOp[]): SkPicture | null {
+  private compileDisplayList(id: bigint, bounds: Rect, ops: PaintOp[]): SkPicture | null {
     const ck = this.ck;
     const recorder = new ck.PictureRecorder();
     const canvas = recorder.beginRecording(bounds);
     for (const op of ops) {
+      if (op.kind === "DrawImageRect" && this.pendingImageDecodes.has(op.imageId)) {
+        let list = this.pendingImageDependents.get(op.imageId);
+        if (!list) {
+          list = [];
+          this.pendingImageDependents.set(op.imageId, list);
+        }
+        list.push({ id, bounds, ops });
+      }
       this.replayOp(canvas, op);
     }
     const pic = recorder.finishRecordingAsPicture();

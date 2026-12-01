@@ -5,7 +5,7 @@ import { NetworkSimulator, type NetProfile, type NetSimStats } from "./netsim";
 export interface TransportCallbacks {
   onOpen: () => void;
   onClose: () => void;
-  onMessage: (msg: ServerMessage, byteLength: number) => void;
+  onMessage: (msg: ServerMessage, byteLength: number, decodeMs: number) => void;
 }
 
 export class BvsWebSocket {
@@ -22,8 +22,10 @@ export class BvsWebSocket {
       initialNetProfile,
       (buf, bytes) => {
         try {
+          const t0 = performance.now();
           const msg = decodeServerMessage(buf);
-          this.cb.onMessage(msg, bytes);
+          const decodeMs = performance.now() - t0;
+          this.cb.onMessage(msg, bytes, decodeMs);
         } catch (err) {
           console.error("Failed to decode BVS frame:", err);
         }
@@ -62,7 +64,7 @@ export class BvsWebSocket {
     ws.addEventListener("close", () => {
       this.netSim.reset();
       this.cb.onClose();
-      this.reconnectTimer = window.setTimeout(() => this.connect(), 1000);
+      this.reconnectTimer = globalThis.setTimeout(() => this.connect(), 1000) as unknown as number;
     });
   }
 
