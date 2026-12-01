@@ -87,6 +87,7 @@ bool BvsClient::EnsureConnectedLocked() {
   sent_images_.clear();
   image_aliases_.clear();
   sent_dl_hashes_.clear();
+  sent_tex_hashes_.clear();
   return true;
 }
 
@@ -218,6 +219,75 @@ void BvsClient::SendDefineDisplayList(uint64_t display_list_id,
   SendEnvelopeLocked(kMsgDefineDisplayList, w.data());
 }
 
+void BvsClient::SendUpdateExternalTexture(uint64_t surface_id,
+                                          uint8_t codec,
+                                          uint32_t width,
+                                          uint32_t height,
+                                          uint64_t timestamp_us,
+                                          bool is_keyframe,
+                                          const uint8_t* data,
+                                          size_t len) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!EnsureConnectedLocked()) return;
+
+  uint64_t hash = HashBytes64(data, len);
+  hash ^= (static_cast<uint64_t>(width) << 32) | static_cast<uint64_t>(height);
+  auto it = sent_tex_hashes_.find(surface_id);
+  if (it != sent_tex_hashes_.end() && it->second == hash) {
+    return;
+  }
+  sent_tex_hashes_[surface_id] = hash;
+
+  ByteWriter w(32 + len);
+  w.U64(surface_id);
+  w.U8(codec);
+  w.U32(width);
+  w.U32(height);
+  w.U64(timestamp_us);
+  w.U8(is_keyframe ? 1 : 0);
+  w.U32(static_cast<uint32_t>(len));
+  w.Bytes(data, len);
+  SendEnvelopeLocked(kMsgUpdateExternalTexture, w.data());
+}
+
+void BvsClient::SendExternalVideoI420(uint64_t surface_id,
+                                      uint32_t width,
+                                      uint32_t height,
+                                      uint64_t timestamp_us,
+                                      const uint8_t* y_plane,
+                                      size_t y_stride,
+                                      const uint8_t* u_plane,
+                                      size_t u_stride,
+                                      const uint8_t* v_plane,
+                                      size_t v_stride) {
+  if (!enabled_ || width == 0 || height == 0 || !y_plane || !u_plane ||
+      !v_plane) {
+    return;
+  }
+  auto clamp_u8 = [](int v) -> uint8_t {
+    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+  };
+  std::vector<uint8_t> rgba(static_cast<size_t>(width) *
+                            static_cast<size_t>(height) * 4);
+  for (uint32_t row = 0; row < height; ++row) {
+    const uint8_t* y_row = y_plane + static_cast<size_t>(row) * y_stride;
+    const uint8_t* u_row = u_plane + static_cast<size_t>(row >> 1) * u_stride;
+    const uint8_t* v_row = v_plane + static_cast<size_t>(row >> 1) * v_stride;
+    uint8_t* dst = rgba.data() + static_cast<size_t>(row) * width * 4;
+    for (uint32_t col = 0; col < width; ++col) {
+      const int c = static_cast<int>(y_row[col]) - 16;
+      const int d = static_cast<int>(u_row[col >> 1]) - 128;
+      const int e = static_cast<int>(v_row[col >> 1]) - 128;
+      dst[col * 4 + 0] = clamp_u8((298 * c + 409 * e + 128) >> 8);
+      dst[col * 4 + 1] = clamp_u8((298 * c - 100 * d - 208 * e + 128) >> 8);
+      dst[col * 4 + 2] = clamp_u8((298 * c + 516 * d + 128) >> 8);
+      dst[col * 4 + 3] = 255;
+    }
+  }
+  SendUpdateExternalTexture(surface_id, kTexRgba8888, width, height,
+                            timestamp_us, true, rgba.data(), rgba.size());
+}
+
 void BvsClient::SendSceneFrame(uint64_t frame_seq,
                                uint64_t ack_input_seq,
                                float viewport_w,
@@ -264,6 +334,9 @@ void BvsClient::SendSceneFrame(uint64_t frame_seq,
     } else if (l.kind == 1) {
       w.WriteRect(l.solid_rect);
       w.U32(l.solid_color);
+    } else {
+      w.U64(l.surface_id);
+      w.WriteRect(l.dst_rect);
     }
     w.U8(l.blend_mode);
     w.F32(l.filter_blur_sigma);

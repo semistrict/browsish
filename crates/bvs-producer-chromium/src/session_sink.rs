@@ -14,6 +14,7 @@ pub struct ClientKnownResources {
     pub fonts: HashMap<u64, u64>,
     pub images: HashSet<u64>,
     pub display_lists: HashMap<u64, u64>,
+    pub external_textures: HashMap<u64, u64>,
 }
 
 struct ActiveSubscriber {
@@ -27,6 +28,7 @@ struct SessionSnapshot {
     fonts: HashMap<u64, (u64, Vec<u8>)>,
     images: HashMap<u64, Vec<u8>>,
     display_lists: HashMap<u64, (u64, Vec<u8>)>,
+    external_textures: HashMap<u64, (u64, Vec<u8>)>,
     latest_scene: Option<Vec<u8>>,
     latest_meta: Option<Vec<u8>>,
     latest_a11y: Option<Vec<u8>>,
@@ -82,6 +84,12 @@ impl SessionSink {
         for (dl_id, hash, frame) in dls {
             if k.display_lists.get(&dl_id) != Some(&hash) {
                 k.display_lists.insert(dl_id, hash);
+                let _ = tx.send(frame.clone());
+            }
+        }
+        for (&surface_id, (hash, frame)) in &snap.external_textures {
+            if k.external_textures.get(&surface_id) != Some(hash) {
+                k.external_textures.insert(surface_id, *hash);
                 let _ = tx.send(frame.clone());
             }
         }
@@ -149,6 +157,21 @@ impl SessionSink {
             let mut k = s.known.lock().unwrap();
             if k.display_lists.get(&dl_id) != Some(&hash) {
                 k.display_lists.insert(dl_id, hash);
+                let _ = s.tx.send(frame);
+            }
+        }
+    }
+
+    pub fn emit_external_texture(&self, surface_id: u64, frame: Vec<u8>) {
+        let hash = content_id(&frame);
+        let mut guard = self.state.lock().unwrap();
+        let (snap, sub) = &mut *guard;
+        snap.external_textures
+            .insert(surface_id, (hash, frame.clone()));
+        if let Some(s) = sub {
+            let mut k = s.known.lock().unwrap();
+            if k.external_textures.get(&surface_id) != Some(&hash) {
+                k.external_textures.insert(surface_id, hash);
                 let _ = s.tx.send(frame);
             }
         }

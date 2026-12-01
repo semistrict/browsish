@@ -521,6 +521,44 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
       }
       return { kind: "AccessibilityTree", treeSeq, focusedNodeId, nodes };
     }
+    case 0x0b: {
+      const surfaceId = p.u64();
+      const codec = p.u8();
+      const width = p.u32();
+      const height = p.u32();
+      const timestampUs = p.u64();
+      const isKeyframe = p.u8() !== 0;
+      const len = p.u32();
+      const data = new Uint8Array(p.slice(len));
+      return {
+        kind: "UpdateExternalTexture",
+        surfaceId,
+        codec,
+        width,
+        height,
+        timestampUs,
+        isKeyframe,
+        data,
+      };
+    }
+    case 0x0c: {
+      const streamId = p.u32();
+      const codec = p.u8();
+      const sampleRate = p.u32();
+      const channels = p.u8();
+      const timestampUs = p.u64();
+      const len = p.u32();
+      const data = new Uint8Array(p.slice(len));
+      return {
+        kind: "AudioChunk",
+        streamId,
+        codec,
+        sampleRate,
+        channels,
+        timestampUs,
+        data,
+      };
+    }
     default:
       throw new Error(`Unknown BVS server message 0x${msgType.toString(16)}`);
   }

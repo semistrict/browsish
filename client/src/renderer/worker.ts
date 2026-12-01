@@ -88,6 +88,20 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
                 focusedNodeId: serverMsg.focusedNodeId,
                 nodes: serverMsg.nodes,
               });
+            } else if (serverMsg.kind === "AudioChunk") {
+              const copy = new Uint8Array(serverMsg.data);
+              post(
+                {
+                  type: "audioChunk",
+                  streamId: serverMsg.streamId,
+                  codec: serverMsg.codec,
+                  sampleRate: serverMsg.sampleRate,
+                  channels: serverMsg.channels,
+                  timestampUs: serverMsg.timestampUs,
+                  data: copy,
+                },
+                [copy.buffer],
+              );
             }
           },
         });

@@ -266,6 +266,25 @@ export type ServerMessage =
       treeSeq: bigint;
       focusedNodeId: number;
       nodes: AxNode[];
+    }
+  | {
+      kind: "UpdateExternalTexture";
+      surfaceId: bigint;
+      codec: number;
+      width: number;
+      height: number;
+      timestampUs: bigint;
+      isKeyframe: boolean;
+      data: Uint8Array;
+    }
+  | {
+      kind: "AudioChunk";
+      streamId: number;
+      codec: number;
+      sampleRate: number;
+      channels: number;
+      timestampUs: bigint;
+      data: Uint8Array;
     };
 
 export const CURSOR_CSS: Record<number, string> = {

@@ -13,7 +13,8 @@ use base64::Engine as _;
 use bvs_proto::{
     A11yActionKind, BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, KeyKind,
     MSG_DEFINE_DISPLAY_LIST, MSG_DEFINE_FONT, MSG_DEFINE_IMAGE, MSG_EVICT_RESOURCES,
-    MSG_SCENE_FRAME, NavActionKind, PointerKind, ServerMessage, content_id, encode_server_message,
+    MSG_SCENE_FRAME, MSG_UPDATE_EXTERNAL_TEXTURE, NavActionKind, PointerKind, ServerMessage,
+    content_id, encode_server_message,
 };
 use font_subsetter::FontSubsetter;
 use futures_util::{SinkExt, StreamExt};
@@ -1265,6 +1266,18 @@ pub async fn pump_bvs_unix_stream(
             None
         };
 
+        let surface_id_opt = if msg_type == MSG_UPDATE_EXTERNAL_TEXTURE
+            && (flags & FLAG_ZSTD) == 0
+            && payload.len() >= 8
+        {
+            Some(u64::from_le_bytes([
+                payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+                payload[7],
+            ]))
+        } else {
+            None
+        };
+
         let frame = if (flags & FLAG_ZSTD) == 0 && payload.len() >= ZSTD_THRESHOLD {
             match zstd::bulk::compress(&payload, 3) {
                 Ok(comp) if comp.len() < payload.len() => {
@@ -1294,6 +1307,8 @@ pub async fn pump_bvs_unix_stream(
 
         if let Some(image_id) = image_id_opt {
             sink.emit_image(image_id, frame);
+        } else if let Some(surface_id) = surface_id_opt {
+            sink.emit_external_texture(surface_id, frame);
         } else if msg_type == MSG_SCENE_FRAME {
             sink.emit_scene(frame);
         } else {

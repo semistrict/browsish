@@ -14,6 +14,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "cc/cc_export.h"
+
 namespace browsish {
 
 inline constexpr uint16_t kBvsMagic = 0x4256;
@@ -24,6 +26,10 @@ inline constexpr uint8_t kMsgDefineFont = 0x02;
 inline constexpr uint8_t kMsgDefineImage = 0x03;
 inline constexpr uint8_t kMsgDefineDisplayList = 0x04;
 inline constexpr uint8_t kMsgSceneFrame = 0x06;
+inline constexpr uint8_t kMsgUpdateExternalTexture = 0x0B;
+
+// ExternalTexture codecs
+inline constexpr uint8_t kTexRgba8888 = 0;
 
 // PaintOp opcodes (matches crates/bvs-proto)
 inline constexpr uint8_t kOpSave = 0x01;
@@ -97,6 +103,8 @@ struct LayerQuadData {
   uint64_t display_list_id = 0;
   Rect solid_rect;
   uint32_t solid_color = 0;
+  uint64_t surface_id = 0;
+  Rect dst_rect;
   uint8_t blend_mode = 0;
   float filter_blur_sigma = 0.0f;
   float backdrop_blur_sigma = 0.0f;
@@ -180,15 +188,15 @@ class ByteWriter {
 };
 
 // Fast 64-bit FNV-1a hash for content-addressed resource IDs and local dedup keys.
-uint64_t HashBytes64(const uint8_t* data, size_t len);
+CC_EXPORT uint64_t HashBytes64(const uint8_t* data, size_t len);
 
 // Returns true when BROWSISH_SOCKET is active and BROWSISH_SKIP_RASTER=1 is set,
 // allowing Chromium's compositor to bypass software tile rasterization & CPU image decodes.
-bool ShouldSkipSoftwareRaster();
+CC_EXPORT bool ShouldSkipSoftwareRaster();
 
 // Singleton Unix-domain socket BVS transport used by Chromium renderer/compositor hooks.
 // Complete no-op when BROWSISH_SOCKET env var is unset.
-class BvsClient {
+class CC_EXPORT BvsClient {
  public:
   static BvsClient& Get();
 
@@ -217,6 +225,26 @@ class BvsClient {
                              uint32_t op_count,
                              const std::vector<uint8_t>& ops_bytes);
 
+  void SendUpdateExternalTexture(uint64_t surface_id,
+                                 uint8_t codec,
+                                 uint32_t width,
+                                 uint32_t height,
+                                 uint64_t timestamp_us,
+                                 bool is_keyframe,
+                                 const uint8_t* data,
+                                 size_t len);
+
+  void SendExternalVideoI420(uint64_t surface_id,
+                             uint32_t width,
+                             uint32_t height,
+                             uint64_t timestamp_us,
+                             const uint8_t* y_plane,
+                             size_t y_stride,
+                             const uint8_t* u_plane,
+                             size_t u_stride,
+                             const uint8_t* v_plane,
+                             size_t v_stride);
+
   void SendSceneFrame(uint64_t frame_seq,
                       uint64_t ack_input_seq,
                       float viewport_w,
@@ -241,6 +269,7 @@ class BvsClient {
   std::unordered_set<uint64_t> sent_images_;
   std::unordered_map<uint32_t, uint64_t> image_aliases_;
   std::unordered_map<uint64_t, uint64_t> sent_dl_hashes_;
+  std::unordered_map<uint64_t, uint64_t> sent_tex_hashes_;
 };
 
 }  // namespace browsish

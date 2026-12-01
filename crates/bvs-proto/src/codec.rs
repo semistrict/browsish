@@ -12,6 +12,8 @@ pub const MSG_PAGE_META: u8 = 0x07;
 pub const MSG_CLIPBOARD_COPY: u8 = 0x08;
 pub const MSG_TAB_LIST: u8 = 0x09;
 pub const MSG_ACCESSIBILITY_TREE: u8 = 0x0A;
+pub const MSG_UPDATE_EXTERNAL_TEXTURE: u8 = 0x0B;
+pub const MSG_AUDIO_CHUNK: u8 = 0x0C;
 
 const MSG_CLIENT_HELLO: u8 = 0x80;
 const MSG_VIEWPORT_RESIZE: u8 = 0x81;
@@ -1163,6 +1165,42 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             }
             MSG_ACCESSIBILITY_TREE
         }
+        ServerMessage::UpdateExternalTexture {
+            surface_id,
+            codec,
+            width,
+            height,
+            timestamp_us,
+            is_keyframe,
+            data,
+        } => {
+            w.u64(*surface_id);
+            w.u8(*codec as u8);
+            w.u32(*width);
+            w.u32(*height);
+            w.u64(*timestamp_us);
+            w.u8(u8::from(*is_keyframe));
+            w.u32(data.len() as u32);
+            w.bytes(data);
+            MSG_UPDATE_EXTERNAL_TEXTURE
+        }
+        ServerMessage::AudioChunk {
+            stream_id,
+            codec,
+            sample_rate,
+            channels,
+            timestamp_us,
+            data,
+        } => {
+            w.u32(*stream_id);
+            w.u8(*codec as u8);
+            w.u32(*sample_rate);
+            w.u8(*channels);
+            w.u64(*timestamp_us);
+            w.u32(data.len() as u32);
+            w.bytes(data);
+            MSG_AUDIO_CHUNK
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -1388,6 +1426,46 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                 tree_seq,
                 focused_node_id,
                 nodes,
+            })
+        }
+        MSG_UPDATE_EXTERNAL_TEXTURE => {
+            let surface_id = r.u64()?;
+            let codec_raw = r.u8()?;
+            let codec = TextureCodec::from_u8(codec_raw)
+                .ok_or(DecodeError::InvalidEnum("TextureCodec", codec_raw))?;
+            let width = r.u32()?;
+            let height = r.u32()?;
+            let timestamp_us = r.u64()?;
+            let is_keyframe = r.u8()? != 0;
+            let len = r.u32()? as usize;
+            let data = r.take(len)?.to_vec();
+            Ok(ServerMessage::UpdateExternalTexture {
+                surface_id,
+                codec,
+                width,
+                height,
+                timestamp_us,
+                is_keyframe,
+                data,
+            })
+        }
+        MSG_AUDIO_CHUNK => {
+            let stream_id = r.u32()?;
+            let codec_raw = r.u8()?;
+            let codec = AudioCodec::from_u8(codec_raw)
+                .ok_or(DecodeError::InvalidEnum("AudioCodec", codec_raw))?;
+            let sample_rate = r.u32()?;
+            let channels = r.u8()?;
+            let timestamp_us = r.u64()?;
+            let len = r.u32()? as usize;
+            let data = r.take(len)?.to_vec();
+            Ok(ServerMessage::AudioChunk {
+                stream_id,
+                codec,
+                sample_rate,
+                channels,
+                timestamp_us,
+                data,
             })
         }
         other => Err(DecodeError::UnknownMessageType(other)),
@@ -1800,6 +1878,31 @@ mod tests {
         assert_eq!(
             decode_server_message(&encode_server_message(&ax_tree)).unwrap(),
             ax_tree
+        );
+        let tex = ServerMessage::UpdateExternalTexture {
+            surface_id: 0xE000_0000_0000_0005,
+            codec: TextureCodec::H264,
+            width: 320,
+            height: 180,
+            timestamp_us: 33_333,
+            is_keyframe: true,
+            data: vec![0, 0, 0, 1, 0x67, 0x42],
+        };
+        assert_eq!(
+            decode_server_message(&encode_server_message(&tex)).unwrap(),
+            tex
+        );
+        let audio = ServerMessage::AudioChunk {
+            stream_id: 1,
+            codec: AudioCodec::Opus,
+            sample_rate: 48_000,
+            channels: 2,
+            timestamp_us: 20_000,
+            data: vec![0xFC, 0x01, 0x02, 0x03],
+        };
+        assert_eq!(
+            decode_server_message(&encode_server_message(&audio)).unwrap(),
+            audio
         );
     }
 }

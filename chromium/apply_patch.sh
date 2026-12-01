@@ -152,6 +152,38 @@ if "browsish::ShouldSkipSoftwareRaster()" not in text:
     text = text.replace(decode_block, guarded, 1)
     tm_cc.write_text(text)
     print("patched cc/tiles/tile_manager.cc")
+
+# 6. Capture decoded software VideoFrames in blink::VideoFrameSubmitter::SubmitFrame
+vfs_cc = src / "third_party/blink/renderer/platform/graphics/video_frame_submitter.cc"
+text = vfs_cc.read_text()
+if '#include "cc/browsish/bvs_writer.h"' not in text:
+    inc_needle = '#include "cc/metrics/video_playback_roughness_reporter.h"'
+    assert inc_needle in text, "include needle not found in video_frame_submitter.cc"
+    text = text.replace(
+        inc_needle,
+        inc_needle + '\n#include "cc/browsish/bvs_writer.h"',
+        1,
+    )
+if "SendExternalVideoI420" not in text:
+    sub_needle = "  auto compositor_frame = CreateCompositorFrame(\n      frame_token, begin_frame_ack, std::move(video_frame), transform);"
+    assert sub_needle in text, "CreateCompositorFrame needle not found in video_frame_submitter.cc"
+    video_hook = (
+        "  if (browsish::BvsClient::Get().IsEnabled() && video_frame && video_frame->HasDirectCpuAccess() && frame_sink_id_.is_valid()) {\n"
+        "    const uint64_t surf_id = 0xD000000000000000ULL | (static_cast<uint64_t>(frame_sink_id_.client_id()) << 24) | static_cast<uint64_t>(frame_sink_id_.sink_id());\n"
+        "    const gfx::Rect vis = video_frame->visible_rect();\n"
+        "    const uint64_t ts_us = static_cast<uint64_t>(std::max<int64_t>(0, video_frame->timestamp().InMicroseconds()));\n"
+        "    if (video_frame->format() == media::PIXEL_FORMAT_I420 || video_frame->format() == media::PIXEL_FORMAT_I420A) {\n"
+        "      browsish::BvsClient::Get().SendExternalVideoI420(\n"
+        "          surf_id, static_cast<uint32_t>(vis.width()), static_cast<uint32_t>(vis.height()), ts_us,\n"
+        "          video_frame->visible_data(media::VideoFrame::Plane::kY), video_frame->stride(media::VideoFrame::Plane::kY),\n"
+        "          video_frame->visible_data(media::VideoFrame::Plane::kU), video_frame->stride(media::VideoFrame::Plane::kU),\n"
+        "          video_frame->visible_data(media::VideoFrame::Plane::kV), video_frame->stride(media::VideoFrame::Plane::kV));\n"
+        "    }\n"
+        "  }\n"
+    )
+    text = text.replace(sub_needle, video_hook + sub_needle, 1)
+    vfs_cc.write_text(text)
+    print("patched third_party/blink/renderer/platform/graphics/video_frame_submitter.cc")
 PY
 
 echo "==> browsish Chromium hook applied cleanly."

@@ -147,6 +147,8 @@ export class BrowsishRenderer {
   private typefaces = new Map<bigint, Typeface>();
   private fallbackTypeface: Typeface | null = null;
   private images = new Map<bigint, SkImage>();
+  private externalTextures = new Map<bigint, SkImage>();
+  private videoDecoders = new Map<bigint, { codec: string; decoder: VideoDecoder }>();
   private pendingImageDecodes = new Set<bigint>();
   private pendingImageDependents = new Map<
     bigint,
@@ -365,6 +367,10 @@ export class BrowsishRenderer {
         }
         break;
       }
+      case "UpdateExternalTexture": {
+        this.handleExternalTexture(msg);
+        break;
+      }
       case "SceneFrame": {
         this.latestScene = msg;
         this.scroll.syncFromServer(msg.scrollNodes, msg.ackInputSeq);
@@ -386,6 +392,103 @@ export class BrowsishRenderer {
       }
       default:
         break;
+    }
+  }
+
+  private handleExternalTexture(
+    msg: Extract<ServerMessage, { kind: "UpdateExternalTexture" }>,
+  ): void {
+    const surfaceId = msg.surfaceId;
+    const setTexture = (img: SkImage | null) => {
+      if (!img) return;
+      const prev = this.externalTextures.get(surfaceId);
+      if (prev) prev.delete();
+      this.externalTextures.set(surfaceId, img);
+      this.dirty = true;
+    };
+
+    if (msg.codec === 0) {
+      // Raw RGBA8888 (zstd-compressed on wire)
+      const t0 = performance.now();
+      const img = this.ck.MakeImage(
+        {
+          width: msg.width,
+          height: msg.height,
+          alphaType: this.ck.AlphaType.Unpremul,
+          colorType: this.ck.ColorType.RGBA_8888,
+          colorSpace: this.ck.ColorSpace.SRGB,
+        },
+        msg.data,
+        msg.width * 4,
+      );
+      setTexture(img);
+      this.recordImageDecodeMs(performance.now() - t0);
+      return;
+    }
+
+    if (msg.codec >= 1 && msg.codec <= 3) {
+      // Compressed frame (1=JPEG, 2=WebP, 3=PNG)
+      const mime =
+        msg.codec === 1 ? "image/jpeg" : msg.codec === 2 ? "image/webp" : "image/png";
+      if (typeof createImageBitmap === "function") {
+        const copy = new Uint8Array(msg.data);
+        createImageBitmap(new Blob([copy], { type: mime }))
+          .then((bitmap) => {
+            const img =
+              this.backend === "WebGL2"
+                ? this.ck.MakeLazyImageFromTextureSource(bitmap)
+                : this.ck.MakeImageFromCanvasImageSource(bitmap);
+            if (this.backend !== "WebGL2") bitmap.close();
+            setTexture(img);
+          })
+          .catch(() => {});
+      } else {
+        setTexture(this.ck.MakeImageFromEncoded(msg.data));
+      }
+      return;
+    }
+
+    if (msg.codec >= 4 && msg.codec <= 6 && typeof VideoDecoder === "function") {
+      // WebCodecs hardware/software video stream (4=H264, 5=VP8, 6=VP9)
+      const codecStr =
+        msg.codec === 4 ? "avc1.42001f" : msg.codec === 5 ? "vp8" : "vp09.00.10.08";
+      let entry = this.videoDecoders.get(surfaceId);
+      if (!entry || entry.codec !== codecStr || entry.decoder.state === "closed") {
+        if (entry && entry.decoder.state !== "closed") {
+          entry.decoder.close();
+        }
+        const decoder = new VideoDecoder({
+          output: (frame) => {
+            try {
+              const img =
+                this.backend === "WebGL2"
+                  ? this.ck.MakeLazyImageFromTextureSource(frame as unknown as ImageBitmap)
+                  : this.ck.MakeImageFromCanvasImageSource(frame as unknown as ImageBitmap);
+              setTexture(img);
+            } finally {
+              frame.close();
+            }
+          },
+          error: () => {},
+        });
+        decoder.configure({
+          codec: codecStr,
+          codedWidth: msg.width,
+          codedHeight: msg.height,
+          optimizeForLatency: true,
+        });
+        entry = { codec: codecStr, decoder };
+        this.videoDecoders.set(surfaceId, entry);
+      }
+      if (entry.decoder.state === "configured") {
+        entry.decoder.decode(
+          new EncodedVideoChunk({
+            type: msg.isKeyframe ? "key" : "delta",
+            timestamp: Number(msg.timestampUs),
+            data: msg.data,
+          }),
+        );
+      }
     }
   }
 
@@ -433,6 +536,10 @@ export class BrowsishRenderer {
     globalThis.cancelAnimationFrame(this.rafId);
     for (const p of this.pictures.values()) p.delete();
     for (const i of this.images.values()) i.delete();
+    for (const tex of this.externalTextures.values()) tex.delete();
+    for (const d of this.videoDecoders.values()) {
+      if (d.decoder.state !== "closed") d.decoder.close();
+    }
     for (const t of this.typefaces.values()) t.delete();
     this.surface.delete();
   }
@@ -525,6 +632,8 @@ export class BrowsishRenderer {
             if (pic) layerBounds = pic.cullRect();
           } else if (layer.payload.kind === "SolidColor") {
             layerBounds = layer.payload.rect;
+          } else if (layer.payload.kind === "ExternalTexture") {
+            layerBounds = layer.payload.dstRect;
           }
         }
         canvas.saveLayer(lp, layerBounds ?? null, backdropFilter);
@@ -543,6 +652,19 @@ export class BrowsishRenderer {
         p.setColor(argbToColor4f(ck, layer.payload.color));
         canvas.drawRect(layer.payload.rect, p);
         p.delete();
+      } else if (layer.payload.kind === "ExternalTexture") {
+        const tex = this.externalTextures.get(layer.payload.surfaceId);
+        if (tex) {
+          const p = new ck.Paint();
+          p.setAntiAlias(true);
+          canvas.drawImageRect(
+            tex,
+            [0, 0, tex.width(), tex.height()],
+            layer.payload.dstRect,
+            p,
+          );
+          p.delete();
+        }
       }
 
       if (needsLayer) {

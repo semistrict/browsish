@@ -1,0 +1,96 @@
+/// Low-latency WebAudio + WebCodecs Opus/PCM player for BVS AudioChunk streams.
+export class BvsAudioPlayer {
+  private ctx: AudioContext | null = null;
+  private decoders = new Map<number, AudioDecoder>();
+  private nextPlayTime = new Map<number, number>();
+
+  unlock(): void {
+    if (!this.ctx && typeof AudioContext === "function") {
+      this.ctx = new AudioContext({ latencyHint: "interactive" });
+    }
+    if (this.ctx && this.ctx.state === "suspended") {
+      this.ctx.resume().catch(() => {});
+    }
+  }
+
+  enqueue(
+    streamId: number,
+    codec: number,
+    sampleRate: number,
+    channels: number,
+    timestampUs: bigint,
+    data: Uint8Array,
+  ): void {
+    if (!this.ctx || this.ctx.state !== "running" || data.byteLength === 0) return;
+
+    if (codec === 0) {
+      // Interleaved Float32 PCM
+      const ch = Math.max(1, channels);
+      const floats = new Float32Array(data.buffer, data.byteOffset, Math.floor(data.byteLength / 4));
+      const frameCount = Math.floor(floats.length / ch);
+      if (frameCount <= 0) return;
+      const buf = this.ctx.createBuffer(ch, frameCount, sampleRate || this.ctx.sampleRate);
+      for (let c = 0; c < ch; c++) {
+        const out = buf.getChannelData(c);
+        for (let i = 0; i < frameCount; i++) {
+          out[i] = floats[i * ch + c];
+        }
+      }
+      this.scheduleBuffer(streamId, buf);
+      return;
+    }
+
+    if (codec === 1 && typeof AudioDecoder === "function") {
+      // Opus packet decoded via WebCodecs AudioDecoder
+      let dec = this.decoders.get(streamId);
+      if (!dec || dec.state === "closed") {
+        dec = new AudioDecoder({
+          output: (audioData) => {
+            try {
+              this.scheduleAudioData(streamId, audioData);
+            } finally {
+              audioData.close();
+            }
+          },
+          error: () => {},
+        });
+        dec.configure({
+          codec: "opus",
+          sampleRate: sampleRate || 48000,
+          numberOfChannels: Math.max(1, channels || 2),
+        });
+        this.decoders.set(streamId, dec);
+      }
+      if (dec.state === "configured") {
+        dec.decode(
+          new EncodedAudioChunk({
+            type: "key",
+            timestamp: Number(timestampUs),
+            data,
+          }),
+        );
+      }
+    }
+  }
+
+  private scheduleAudioData(streamId: number, ad: AudioData): void {
+    if (!this.ctx || ad.numberOfFrames <= 0) return;
+    const ch = ad.numberOfChannels;
+    const buf = this.ctx.createBuffer(ch, ad.numberOfFrames, ad.sampleRate);
+    for (let c = 0; c < ch; c++) {
+      ad.copyTo(buf.getChannelData(c), { planeIndex: c, format: "f32-planar" });
+    }
+    this.scheduleBuffer(streamId, buf);
+  }
+
+  private scheduleBuffer(streamId: number, buf: AudioBuffer): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const scheduled = Math.max(now + 0.015, this.nextPlayTime.get(streamId) ?? now + 0.015);
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(this.ctx.destination);
+    src.start(scheduled);
+    this.nextPlayTime.set(streamId, scheduled + buf.duration);
+  }
+}

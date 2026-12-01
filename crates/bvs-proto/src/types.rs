@@ -573,6 +573,67 @@ pub enum ServerMessage {
         focused_node_id: u32,
         nodes: Vec<AxNode>,
     },
+    UpdateExternalTexture {
+        surface_id: u64,
+        codec: TextureCodec,
+        width: u32,
+        height: u32,
+        timestamp_us: u64,
+        is_keyframe: bool,
+        data: Vec<u8>,
+    },
+    AudioChunk {
+        stream_id: u32,
+        codec: AudioCodec,
+        sample_rate: u32,
+        channels: u8,
+        timestamp_us: u64,
+        data: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TextureCodec {
+    Rgba8888 = 0,
+    Jpeg = 1,
+    Webp = 2,
+    Png = 3,
+    H264 = 4,
+    Vp8 = 5,
+    Vp9 = 6,
+}
+
+impl TextureCodec {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Rgba8888),
+            1 => Some(Self::Jpeg),
+            2 => Some(Self::Webp),
+            3 => Some(Self::Png),
+            4 => Some(Self::H264),
+            5 => Some(Self::Vp8),
+            6 => Some(Self::Vp9),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AudioCodec {
+    PcmF32 = 0,
+    Opus = 1,
+}
+
+impl AudioCodec {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::PcmF32),
+            1 => Some(Self::Opus),
+            _ => None,
+        }
+    }
 }
 
 pub const AX_FLAG_FOCUSABLE: u16 = 1 << 0;

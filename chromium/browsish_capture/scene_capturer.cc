@@ -1,6 +1,8 @@
 #include "cc/browsish/scene_capturer.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -9,6 +11,8 @@
 #include "cc/browsish/bvs_writer.h"
 #include "cc/layers/layer_impl.h"
 #include "cc/layers/picture_layer_impl.h"
+#include "cc/layers/surface_layer_impl.h"
+#include "cc/layers/texture_layer_impl.h"
 #include "cc/mojom/layer_type.mojom.h"
 #include "cc/paint/display_item_list.h"
 #include "cc/paint/filter_operation.h"
@@ -17,6 +21,9 @@
 #include "cc/trees/layer_tree_impl.h"
 #include "cc/trees/property_tree.h"
 #include "cc/trees/scroll_node.h"
+#include "gpu/command_buffer/client/client_shared_image.h"
+#include "third_party/skia/include/core/SkImageInfo.h"
+#include "third_party/skia/include/core/SkPixmap.h"
 #include "ui/gfx/geometry/point_f.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/rect_f.h"
@@ -267,6 +274,65 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree) {
       q.solid_color =
           static_cast<uint32_t>(layer->background_color().toSkColor());
       quads.push_back(q);
+    } else if (type == cc::mojom::LayerType::kTexture) {
+      const auto* tex_layer = static_cast<const cc::TextureLayerImpl*>(layer);
+      const auto& tr = tex_layer->transferable_resource();
+      auto si = tr.shared_image();
+      if (!si || !si->is_software()) continue;
+
+      auto mapping = si->Map();
+      if (!mapping) continue;
+
+      SkPixmap src_pm = mapping->GetSkPixmapForPlane(0);
+      const int w = src_pm.width();
+      const int h = src_pm.height();
+      if (w <= 0 || h <= 0 || !src_pm.addr()) continue;
+
+      const size_t row_bytes = static_cast<size_t>(w) * 4;
+      std::vector<uint8_t> rgba(row_bytes * static_cast<size_t>(h));
+      SkImageInfo dst_info = SkImageInfo::Make(w, h, kRGBA_8888_SkColorType,
+                                               kUnpremul_SkAlphaType);
+      if (!src_pm.readPixels(dst_info, rgba.data(), row_bytes, 0, 0)) {
+        continue;
+      }
+
+      const bool flip_y =
+          (si->surface_origin() == kBottomLeft_GrSurfaceOrigin) ||
+          (tex_layer->uv_top_left().y() > tex_layer->uv_bottom_right().y());
+      if (flip_y && h > 1) {
+        for (int y = 0; y < h / 2; ++y) {
+          auto top_it = rgba.begin() + static_cast<std::ptrdiff_t>(y) *
+                                           static_cast<std::ptrdiff_t>(row_bytes);
+          auto bot_it = rgba.begin() + static_cast<std::ptrdiff_t>(h - 1 - y) *
+                                           static_cast<std::ptrdiff_t>(row_bytes);
+          std::swap_ranges(top_it, top_it + static_cast<std::ptrdiff_t>(row_bytes),
+                           bot_it);
+        }
+      }
+
+      const uint64_t surface_id =
+          0xE000000000000000ULL | static_cast<uint64_t>(layer->id());
+      client.SendUpdateExternalTexture(
+          surface_id, kTexRgba8888, static_cast<uint32_t>(w),
+          static_cast<uint32_t>(h), 0, true, rgba.data(), rgba.size());
+
+      q.kind = 2;
+      q.surface_id = surface_id;
+      q.dst_rect = Rect{0.0f, 0.0f, static_cast<float>(bounds.width()),
+                        static_cast<float>(bounds.height())};
+      quads.push_back(q);
+    } else if (type == cc::mojom::LayerType::kSurface) {
+      const auto* surf_layer = static_cast<const cc::SurfaceLayerImpl*>(layer);
+      const auto& fsid = surf_layer->range().end().frame_sink_id();
+      if (fsid.is_valid()) {
+        q.kind = 2;
+        q.surface_id = 0xD000000000000000ULL |
+                       (static_cast<uint64_t>(fsid.client_id()) << 24) |
+                       static_cast<uint64_t>(fsid.sink_id());
+        q.dst_rect = Rect{0.0f, 0.0f, static_cast<float>(bounds.width()),
+                          static_cast<float>(bounds.height())};
+        quads.push_back(q);
+      }
     }
   }
 

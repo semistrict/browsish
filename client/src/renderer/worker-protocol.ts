@@ -50,4 +50,13 @@ export type WorkerToMainMsg =
   | { type: "clipboardCopy"; text: string }
   | { type: "tabList"; activeTabId: number; tabs: TabInfo[] }
   | { type: "a11yTree"; treeSeq: bigint; focusedNodeId: number; nodes: AxNode[] }
+  | {
+      type: "audioChunk";
+      streamId: number;
+      codec: number;
+      sampleRate: number;
+      channels: number;
+      timestampUs: bigint;
+      data: Uint8Array;
+    }
   | { type: "error"; message: string };

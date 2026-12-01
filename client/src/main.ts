@@ -1,4 +1,5 @@
 import { A11yOverlay } from "./a11y/overlay";
+import { BvsAudioPlayer } from "./audio/player";
 import {
   encodeA11yAction,
   encodeClientHello,
@@ -191,6 +192,7 @@ async function boot() {
   };
 
   let backend: ClientBackend;
+  const audioPlayer = new BvsAudioPlayer();
   const a11yOverlay = new A11yOverlay(a11yRoot, (backendDomNodeId, action, value) => {
     backend.a11yAction(backendDomNodeId, action, value);
   });
@@ -276,6 +278,15 @@ async function boot() {
         if (!bareMode) {
           a11yOverlay.update(msg.treeSeq, msg.focusedNodeId, msg.nodes);
         }
+      } else if (msg.type === "audioChunk") {
+        audioPlayer.enqueue(
+          msg.streamId,
+          msg.codec,
+          msg.sampleRate,
+          msg.channels,
+          msg.timestampUs,
+          msg.data,
+        );
       } else if (msg.type === "error") {
         hud.textContent = `Worker error: ${msg.message}`;
       }
@@ -342,6 +353,15 @@ async function boot() {
         else if (msg.kind === "TabList") renderTabBar(msg.activeTabId, msg.tabs);
         else if (msg.kind === "AccessibilityTree" && !bareMode) {
           a11yOverlay.update(msg.treeSeq, msg.focusedNodeId, msg.nodes);
+        } else if (msg.kind === "AudioChunk") {
+          audioPlayer.enqueue(
+            msg.streamId,
+            msg.codec,
+            msg.sampleRate,
+            msg.channels,
+            msg.timestampUs,
+            msg.data,
+          );
         }
       },
     });
@@ -494,6 +514,7 @@ async function boot() {
   };
   canvas.addEventListener("pointermove", (e) => sendPointer(0, e));
   canvas.addEventListener("pointerdown", (e) => {
+    audioPlayer.unlock();
     canvas.focus();
     try {
       canvas.setPointerCapture(e.pointerId);
