@@ -15,6 +15,11 @@ interface ScrollState {
 export class ScrollPredictor {
   private states = new Map<number, ScrollState>();
 
+  /** Clears local predicted scroll offsets on tab switch so Tab 1's offsets never apply to Tab 2. */
+  reset(): void {
+    this.states.clear();
+  }
+
   syncFromServer(nodes: ScrollNode[], ackInputSeq: bigint): void {
     const active = new Set<number>();
     for (const node of nodes) {
@@ -80,6 +85,29 @@ export class ScrollPredictor {
 
   getNode(scrollId: number): ScrollNode | undefined {
     return this.states.get(scrollId)?.node;
+  }
+
+  /** Returns the root document viewport scroll offsets (ignores inner nested scrollers). */
+  documentScrollOffsets(): { localX: number; localY: number; serverX: number; serverY: number } {
+    let best: ScrollState | null = null;
+    let bestArea = -1;
+    for (const st of this.states.values()) {
+      const [l, t, r, b] = st.node.viewportRect;
+      const area = Math.max(0, r - l) * Math.max(0, b - t);
+      const isRoot = st.node.parentScrollId === 0;
+      const bestIsRoot = best ? best.node.parentScrollId === 0 : false;
+      if (!best || (isRoot && !bestIsRoot) || (isRoot === bestIsRoot && area > bestArea)) {
+        best = st;
+        bestArea = area;
+      }
+    }
+    if (!best) return { localX: 0, localY: 0, serverX: 0, serverY: 0 };
+    return {
+      localX: best.predictedX,
+      localY: best.predictedY,
+      serverX: best.node.scrollX,
+      serverY: best.node.scrollY,
+    };
   }
 
   primaryScrollOffsets(): { localX: number; localY: number; serverX: number; serverY: number } {

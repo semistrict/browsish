@@ -687,13 +687,17 @@ impl ChromiumSession {
                 }
             }
             ClientMessage::Navigate { url } => {
-                let normalized = if url.contains("://")
-                    || url.starts_with("data:")
-                    || url.starts_with("about:")
+                let trimmed = url.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let normalized = if trimmed.contains("://")
+                    || trimmed.starts_with("data:")
+                    || trimmed.starts_with("about:")
                 {
-                    url
+                    trimmed.to_owned()
                 } else {
-                    format!("https://{url}")
+                    format!("https://{trimmed}")
                 };
                 self.send_cdp("Page.navigate", json!({ "url": normalized }));
             }
@@ -1502,13 +1506,12 @@ const CURSOR_REGIONS_JS: &str = r#"(() => {
     const v = CMAP[c];
     return v === undefined ? -1 : v;
   };
-  const normal = [];
-  const fixed = [];
+  const entries = [];
   const MAX_REGIONS = 900;
   const MAX_NODES = 6000;
   let count = 0;
   let visited = 0;
-  const pushRect = (r, clip, cur, flags) => {
+  const pushRect = (r, clip, cur, flags, zKey) => {
     if (count >= MAX_REGIONS) return;
     let l = r.left, t = r.top, ri = r.right, b = r.bottom;
     if (clip) {
@@ -1519,20 +1522,21 @@ const CURSOR_REGIONS_JS: &str = r#"(() => {
     }
     if (ri - l < 1 || b - t < 1) return;
     if (ri < minX || l > maxX || b < minY || t > maxY) return;
-    const dst = (flags & 1) ? fixed : normal;
-    dst.push(
+    entries.push([
+      zKey,
+      count,
       Math.round(l * 2) / 2,
       Math.round(t * 2) / 2,
       Math.round(ri * 2) / 2,
       Math.round(b * 2) / 2,
       cur,
       flags
-    );
+    ]);
     count++;
   };
   const range = document.createRange();
   const TEXT_INPUT_SKIP = { button: 1, submit: 1, reset: 1, checkbox: 1, radio: 1, range: 1, color: 1, file: 1, image: 1, hidden: 1 };
-  const walk = (el, pCur, pFixed, clip, pPeNone, pUsNone) => {
+  const walk = (el, pCur, pFixed, clip, pPeNone, pUsNone, pZ) => {
     if (count >= MAX_REGIONS || ++visited > MAX_NODES) return;
     const tag = (el.tagName || '').toUpperCase();
     if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'HEAD' || tag === 'META' || tag === 'LINK') return;
@@ -1547,6 +1551,12 @@ const CURSOR_REGIONS_JS: &str = r#"(() => {
       const topOff = parseFloat(st.top);
       if (Number.isFinite(topOff) && br.top <= topOff + 1) isFixed = true;
     }
+    let z = pZ;
+    if (pos !== 'static') {
+      const parsedZ = parseInt(st.zIndex, 10);
+      if (Number.isFinite(parsedZ)) z = Math.max(-500000, Math.min(500000, parsedZ));
+    }
+    const zKey = (isFixed ? 1000000 : 0) + z;
     let nextClip = clip;
     const ovx = st.overflowX, ovy = st.overflowY;
     const clipX = ovx === 'hidden' || ovx === 'clip' || ovx === 'scroll' || ovx === 'auto';
@@ -1567,7 +1577,7 @@ const CURSOR_REGIONS_JS: &str = r#"(() => {
     const baseFlags = isFixed ? 1 : 0;
     if (!peNone && (tag === 'IFRAME' || tag === 'CANVAS' || cur === -2)) {
       const br = el.getBoundingClientRect();
-      pushRect(br, clip, 0, baseFlags | 2);
+      pushRect(br, clip, 0, baseFlags | 2, zKey);
       return;
     }
     if (!peNone) {
@@ -1578,35 +1588,38 @@ const CURSOR_REGIONS_JS: &str = r#"(() => {
         if (cur !== pCur || becameFixed || (cur > 0 && st.display === 'inline') || (cur === 0 && (pCur > 0 || isOpaqueOverlay))) {
           const rects = el.getClientRects();
           for (let i = 0; i < rects.length && count < MAX_REGIONS; i++) {
-            pushRect(rects[i], clip, cur, baseFlags);
+            pushRect(rects[i], clip, cur, baseFlags, zKey);
           }
         }
       } else if (pCur > 0 || becameFixed || isOpaqueOverlay) {
         const br = el.getBoundingClientRect();
-        pushRect(br, clip, 0, baseFlags);
+        pushRect(br, clip, 0, baseFlags, zKey);
       }
     }
     const us = st.userSelect || st.webkitUserSelect;
     const usNone = us === 'none' ? true : (us && us !== 'auto' ? false : pUsNone);
     for (let child = el.firstChild; child && count < MAX_REGIONS; child = child.nextSibling) {
       if (child.nodeType === 1) {
-        walk(child, cur, isFixed, nextClip, peNone, usNone);
+        walk(child, cur, isFixed, nextClip, peNone, usNone, z);
       } else if (child.nodeType === 3 && !peNone && cur === -1 && !usNone) {
         const txt = child.nodeValue;
         if (txt && txt.trim().length > 0) {
           range.selectNodeContents(child);
           const rects = range.getClientRects();
           for (let i = 0; i < rects.length && count < MAX_REGIONS; i++) {
-            pushRect(rects[i], nextClip, 2, baseFlags);
+            pushRect(rects[i], nextClip, 2, baseFlags, zKey);
           }
         }
       }
     }
   };
-  if (document.body) walk(document.body, -1, false, null, false, false);
+  if (document.body) walk(document.body, -1, false, null, false, false, 0);
+  entries.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
   const out = [sx, sy];
-  for (let i = 0; i < normal.length; i++) out.push(normal[i]);
-  for (let i = 0; i < fixed.length; i++) out.push(fixed[i]);
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    out.push(e[2], e[3], e[4], e[5], e[6], e[7]);
+  }
   return out;
 })()"#;
 
@@ -1823,21 +1836,27 @@ fn handle_cdp_incoming(
                     Arc::clone(sink),
                 );
             }
-            "Page.loadEventFired" => {
-                let meta = {
+            "Page.loadEventFired" | "Page.frameStoppedLoading" => {
+                let maybe_meta = {
                     let mut st = meta_state.lock().unwrap();
-                    st.is_loading = false;
-                    st.to_message()
+                    if method == "Page.loadEventFired" || st.is_loading {
+                        st.is_loading = false;
+                        Some(st.to_message())
+                    } else {
+                        None
+                    }
                 };
-                sink.emit_meta(encode_server_message(&meta));
-                let _ = a11y_trigger_tx.send(());
-                spawn_refresh_nav_meta(
-                    cdp_tx.clone(),
-                    Arc::clone(next_cdp_id),
-                    Arc::clone(pending_cdp_calls),
-                    Arc::clone(meta_state),
-                    Arc::clone(sink),
-                );
+                if let Some(meta) = maybe_meta {
+                    sink.emit_meta(encode_server_message(&meta));
+                    let _ = a11y_trigger_tx.send(());
+                    spawn_refresh_nav_meta(
+                        cdp_tx.clone(),
+                        Arc::clone(next_cdp_id),
+                        Arc::clone(pending_cdp_calls),
+                        Arc::clone(meta_state),
+                        Arc::clone(sink),
+                    );
+                }
             }
             "Page.windowOpen" => {
                 if let Some(open_tx) = open_tab_tx

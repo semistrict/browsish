@@ -31,7 +31,8 @@ struct SessionSnapshot {
     external_textures: HashMap<u64, (u64, Vec<u8>)>,
     /// Keyframe-rooted GOPs for inter-frame video codecs (H.264/VP8/VP9) so
     /// reconnecting or tab-switching clients immediately decode a clean frame.
-    external_texture_gops: HashMap<u64, Vec<Vec<u8>>>,
+    external_texture_gops: HashMap<u64, (u64, Vec<Vec<u8>>)>,
+    gop_clock: u64,
     latest_scene: Option<Vec<u8>>,
     latest_meta: Option<Vec<u8>>,
     latest_cursor_regions: Option<Vec<u8>>,
@@ -97,7 +98,7 @@ impl SessionSink {
                 let _ = tx.send(frame.clone());
             }
         }
-        for gop in snap.external_texture_gops.values() {
+        for (_, gop) in snap.external_texture_gops.values() {
             for frame in gop {
                 let _ = tx.send(frame.clone());
             }
@@ -185,16 +186,30 @@ impl SessionSink {
             // Inter-frame video bitstream (H.264/VP8/VP9): keep current keyframe-rooted
             // GOP for fast tab-switch/reconnect resync and always forward live frames.
             const MAX_GOP_FRAMES: usize = 90;
+            const MAX_TRACKED_GOPS: usize = 8;
             let mut guard = self.state.lock().unwrap();
             let (snap, sub) = &mut *guard;
             snap.external_textures.remove(&surface_id);
+            snap.gop_clock = snap.gop_clock.wrapping_add(1);
+            let tick = snap.gop_clock;
             if is_keyframe {
                 snap.external_texture_gops
-                    .insert(surface_id, vec![frame.clone()]);
-            } else if let Some(gop) = snap.external_texture_gops.get_mut(&surface_id)
-                && gop.len() < MAX_GOP_FRAMES
+                    .insert(surface_id, (tick, vec![frame.clone()]));
+                if snap.external_texture_gops.len() > MAX_TRACKED_GOPS
+                    && let Some(&oldest_id) = snap
+                        .external_texture_gops
+                        .iter()
+                        .min_by_key(|(_, (t, _))| *t)
+                        .map(|(id, _)| id)
+                {
+                    snap.external_texture_gops.remove(&oldest_id);
+                }
+            } else if let Some((last_tick, gop)) = snap.external_texture_gops.get_mut(&surface_id)
             {
-                gop.push(frame.clone());
+                *last_tick = tick;
+                if gop.len() < MAX_GOP_FRAMES {
+                    gop.push(frame.clone());
+                }
             }
             if let Some(s) = sub {
                 let _ = s.tx.send(frame);

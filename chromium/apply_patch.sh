@@ -633,21 +633,40 @@ if (browsish_server_obj != "") {
 if hgn_changed:
     hgn.write_text(text)
     print("patched headless/BUILD.gn")
-elif '"Security.framework"' not in text:
-    old_mac = '    if (is_mac) {\n      deps += [ "//sandbox/mac:seatbelt" ]\n    }'
-    new_mac = (
-        '    if (is_mac) {\n'
-        '      deps += [ "//sandbox/mac:seatbelt" ]\n'
-        '      frameworks = [\n'
-        '        "CoreFoundation.framework",\n'
-        '        "Security.framework",\n'
-        '      ]\n'
-        '    }'
-    )
-    if old_mac in text:
-        text = text.replace(old_mac, new_mac, 1)
+else:
+    updated = False
+    if '"Security.framework"' not in text:
+        old_mac = '    if (is_mac) {\n      deps += [ "//sandbox/mac:seatbelt" ]\n    }'
+        new_mac = (
+            '    if (is_mac) {\n'
+            '      deps += [ "//sandbox/mac:seatbelt" ]\n'
+            '      frameworks = [\n'
+            '        "CoreFoundation.framework",\n'
+            '        "Security.framework",\n'
+            '      ]\n'
+            '    }'
+        )
+        if old_mac in text:
+            text = text.replace(old_mac, new_mac, 1)
+            updated = True
+    if 'if (is_linux)' not in text and 'executable("browsish")' in text:
+        anchor = '    configs += [ ":headless_defines_config" ]\n  }\n}'
+        linux_block = (
+            '    if (is_linux) {\n'
+            '      libs = [\n'
+            '        "dl",\n'
+            '        "pthread",\n'
+            '        "m",\n'
+            '      ]\n'
+            '    }\n\n'
+            '    configs += [ ":headless_defines_config" ]\n  }\n}'
+        )
+        if anchor in text:
+            text = text.replace(anchor, linux_block, 1)
+            updated = True
+    if updated:
         hgn.write_text(text)
-        print("updated headless/BUILD.gn macOS frameworks")
+        print("updated headless/BUILD.gn platform link flags")
 PY
 
 echo "==> browsish Chromium hook applied cleanly."

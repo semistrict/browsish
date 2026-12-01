@@ -190,6 +190,12 @@ async function boot() {
     setHudVisible(!hudVisible);
     canvas.focus();
   });
+  btnHud.addEventListener("click", (e) => {
+    // Support keyboard (Enter/Space) and assistive activation without double-firing on mouse
+    if (e.detail !== 0) return;
+    setHudVisible(!hudVisible);
+    canvas.focus();
+  });
 
   for (const p of NET_PROFILES) {
     const opt = document.createElement("option");
@@ -395,8 +401,10 @@ async function boot() {
     const prevServerCursor = lastServerCursor;
     lastServerCursor = meta.cursor;
     const hasLocalRegions = cursorRegions !== null && cursorRegions.regions.length > 0;
+    const activeRttMs = backend?.latestStats()?.net.profile.rttMs ?? 0;
+    const stationaryThresholdMs = Math.max(150, activeRttMs * 1.5 + 60);
     const stationaryServerOverride =
-      meta.cursor !== prevServerCursor && performance.now() - lastPointerMoveAt >= 50;
+      meta.cursor !== prevServerCursor && performance.now() - lastPointerMoveAt >= stationaryThresholdMs;
     if (
       !hasLocalRegions ||
       lastHitPassThrough ||
@@ -558,6 +566,8 @@ async function boot() {
     }
   >();
 
+  let resetClickTracking = () => {};
+
   const selectTabOptimistic = (tabId: number) => {
     if (tabId === activeTabId && pendingTabSelectId === null) {
       canvas.focus();
@@ -568,8 +578,12 @@ async function boot() {
     activeTabId = tabId;
     cursorRegions = null;
     lastHitPassThrough = false;
+    localScrollX = 0;
+    localScrollY = 0;
+    resetClickTracking();
     for (const [id, entry] of tabElements.entries()) {
       entry.item.classList.toggle("active", id === tabId);
+      entry.item.setAttribute("aria-selected", id === tabId ? "true" : "false");
     }
     const chosen = currentTabs.find((t) => t.tabId === tabId);
     if (chosen) {
@@ -586,7 +600,11 @@ async function boot() {
     canvas.focus();
   };
 
-  const createTabIcon = (isLoading: boolean, faviconUrl: string): HTMLElement => {
+  const createTabIcon = (
+    isLoading: boolean,
+    faviconUrl: string,
+    onFallback?: (el: HTMLElement) => void,
+  ): HTMLElement => {
     if (!isLoading && faviconUrl) {
       const img = document.createElement("img");
       img.className = "tab-favicon";
@@ -597,6 +615,7 @@ async function boot() {
         const fallback = document.createElement("span");
         fallback.className = "tab-dot";
         img.replaceWith(fallback);
+        onFallback?.(fallback);
       });
       return img;
     }
@@ -606,12 +625,15 @@ async function boot() {
   };
 
   const renderTabBar = (nextActiveId: number, tabs: TabInfo[]) => {
+    const prevActiveId = activeTabId;
     currentTabs = tabs;
     const stillExists =
       pendingTabSelectId !== null && tabs.some((t) => t.tabId === pendingTabSelectId);
+    const isBrandNewActiveTab = nextActiveId !== 0 && !tabElements.has(nextActiveId);
     if (
       pendingTabSelectId !== null &&
       (nextActiveId === pendingTabSelectId ||
+        isBrandNewActiveTab ||
         !stillExists ||
         performance.now() - pendingTabSelectAt > 1500)
     ) {
@@ -619,6 +641,9 @@ async function boot() {
     }
     const displayActiveId = pendingTabSelectId ?? nextActiveId;
     activeTabId = displayActiveId;
+    if (displayActiveId !== prevActiveId) {
+      resetClickTracking();
+    }
 
     const aliveIds = new Set<number>();
     for (const tab of tabs) {
@@ -628,8 +653,8 @@ async function boot() {
         const item = document.createElement("div");
         item.className = "tab-item";
         item.dataset.tabId = String(tab.tabId);
-
-        const iconSlot = createTabIcon(tab.isLoading, tab.faviconUrl);
+        item.setAttribute("role", "tab");
+        item.tabIndex = 0;
 
         const titleEl = document.createElement("span");
         titleEl.className = "tab-title";
@@ -640,17 +665,26 @@ async function boot() {
         closeBtn.type = "button";
         closeBtn.title = "Close tab";
         closeBtn.textContent = "×";
+        const triggerClose = () => {
+          pendingTabSelectId = null;
+          backend.tabClose(tab.tabId);
+        };
         closeBtn.addEventListener("pointerdown", (ev) => {
           if (ev.button !== 0) return;
           ev.stopPropagation();
           ev.preventDefault();
-          backend.tabClose(tab.tabId);
+          triggerClose();
+        });
+        closeBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (ev.detail !== 0) return;
+          triggerClose();
         });
 
         item.addEventListener("pointerdown", (ev) => {
           if (ev.button === 1) {
             ev.preventDefault();
-            backend.tabClose(tab.tabId);
+            triggerClose();
             return;
           }
           if (ev.button !== 0) return;
@@ -658,30 +692,46 @@ async function boot() {
           ev.preventDefault();
           selectTabOptimistic(tab.tabId);
         });
+        item.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            selectTabOptimistic(tab.tabId);
+          }
+        });
 
-        item.append(iconSlot, titleEl, closeBtn);
         entry = {
           item,
-          iconSlot,
+          iconSlot: document.createElement("span"),
           titleEl,
           faviconUrl: tab.faviconUrl,
           isLoading: tab.isLoading,
         };
-        tabElements.set(tab.tabId, entry);
+        const createdEntry = entry;
+        createdEntry.iconSlot = createTabIcon(tab.isLoading, tab.faviconUrl, (fb) => {
+          createdEntry.iconSlot = fb;
+        });
+
+        item.append(createdEntry.iconSlot, titleEl, closeBtn);
+        tabElements.set(tab.tabId, createdEntry);
       } else {
         const nextTitle = tab.title || tab.url || "New Tab";
         if (entry.titleEl.textContent !== nextTitle) {
           entry.titleEl.textContent = nextTitle;
         }
         if (entry.isLoading !== tab.isLoading || entry.faviconUrl !== tab.faviconUrl) {
-          const nextIcon = createTabIcon(tab.isLoading, tab.faviconUrl);
+          const existingEntry = entry;
+          const nextIcon = createTabIcon(tab.isLoading, tab.faviconUrl, (fb) => {
+            existingEntry.iconSlot = fb;
+          });
           entry.iconSlot.replaceWith(nextIcon);
           entry.iconSlot = nextIcon;
           entry.faviconUrl = tab.faviconUrl;
           entry.isLoading = tab.isLoading;
         }
       }
-      entry.item.classList.toggle("active", tab.tabId === displayActiveId);
+      const isAct = tab.tabId === displayActiveId;
+      entry.item.classList.toggle("active", isAct);
+      entry.item.setAttribute("aria-selected", isAct ? "true" : "false");
       entry.item.classList.toggle("loading", tab.isLoading);
       const tooltip = tab.url || tab.title;
       if (entry.item.title !== tooltip) entry.item.title = tooltip;
@@ -835,8 +885,10 @@ async function boot() {
         renderer.handleMessage(msg);
         if (msg.kind === "PageMeta") onPageMeta(msg);
         else if (msg.kind === "ClipboardCopy") onClipboardCopy(msg.text);
-        else if (msg.kind === "TabList") renderTabBar(msg.activeTabId, msg.tabs);
-        else if (msg.kind === "AccessibilityTree" && !bareMode) {
+        else if (msg.kind === "TabList") {
+          if (msg.activeTabId !== activeTabId) renderer.scroll.reset();
+          renderTabBar(msg.activeTabId, msg.tabs);
+        } else if (msg.kind === "AccessibilityTree" && !bareMode) {
           a11yOverlay.update(msg.treeSeq, msg.focusedNodeId, msg.nodes);
         } else if (msg.kind === "AudioChunk") {
           audioPlayer.enqueue(
@@ -858,7 +910,7 @@ async function boot() {
         } else if (msg.kind === "CursorRegions") {
           onCursorRegions(msg.scrollX, msg.scrollY, msg.regions);
         } else if (msg.kind === "SceneFrame") {
-          const sc = renderer.scroll.primaryScrollOffsets();
+          const sc = renderer.scroll.documentScrollOffsets();
           onScrollSync(sc.localX, sc.localY);
         }
       },
@@ -885,7 +937,7 @@ async function boot() {
         const pred = renderer.scroll.applyLocalDelta(scrollId, deltaX, deltaY, inputSeq);
         if (pred.changed) {
           renderer.markDirty();
-          const sc = renderer.scroll.primaryScrollOffsets();
+          const sc = renderer.scroll.documentScrollOffsets();
           onScrollSync(sc.localX, sc.localY);
         }
         ws.send(encodeScrollEvent(inputSeq, scrollId, x, y, deltaX, deltaY, pred.x, pred.y));
@@ -895,9 +947,18 @@ async function boot() {
         ws.send(encodeKeyEvent(inputSeq, kind, modifiers, code, key, text));
       },
       clipboardPaste: (text) => ws.send(encodeClipboardPaste(text)),
-      tabCreate: (url = "") => ws.send(encodeTabCreate(url)),
-      tabSelect: (tabId) => ws.send(encodeTabSelect(tabId)),
-      tabClose: (tabId) => ws.send(encodeTabClose(tabId)),
+      tabCreate: (url = "") => {
+        renderer.scroll.reset();
+        ws.send(encodeTabCreate(url));
+      },
+      tabSelect: (tabId) => {
+        renderer.scroll.reset();
+        ws.send(encodeTabSelect(tabId));
+      },
+      tabClose: (tabId) => {
+        renderer.scroll.reset();
+        ws.send(encodeTabClose(tabId));
+      },
       a11yAction: (backendDomNodeId, action, value = "") =>
         ws.send(encodeA11yAction(backendDomNodeId, action, value)),
       findInPage: (query, forward, next) =>
@@ -919,12 +980,20 @@ async function boot() {
 
   (window as unknown as Record<string, unknown>).__browsish = {
     navigate: (url: string) => {
-      isPageLoading = true;
+      if (!url.trim()) return;
+      setLoadingUi(true, true);
       backend.navigate(url);
     },
-    tabCreate: (url = "") => backend.tabCreate(url),
+    tabCreate: (url = "") => {
+      pendingTabSelectId = null;
+      setLoadingUi(true, true);
+      backend.tabCreate(url);
+    },
     tabSelect: (tabId: number) => selectTabOptimistic(tabId),
-    tabClose: (tabId: number) => backend.tabClose(tabId),
+    tabClose: (tabId: number) => {
+      pendingTabSelectId = null;
+      backend.tabClose(tabId);
+    },
     findInPage: (query: string, forward = true, next = false) =>
       backend.findInPage(query, forward, next),
     selectOption: (index: number) => {
@@ -1011,18 +1080,33 @@ async function boot() {
   ro.observe(wrap);
 
   // Browser chrome controls
-  btnNewTab.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0) return;
-    e.preventDefault();
+  const triggerNewTab = () => {
+    pendingTabSelectId = null;
+    cursorRegions = null;
+    lastHitPassThrough = false;
+    localScrollX = 0;
+    localScrollY = 0;
+    resetClickTracking();
     setLoadingUi(true, true);
     backend.tabCreate("");
     urlInput.focus();
     urlInput.select();
+  };
+  btnNewTab.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    triggerNewTab();
+  });
+  btnNewTab.addEventListener("click", (e) => {
+    if (e.detail !== 0) return;
+    triggerNewTab();
   });
   urlForm.addEventListener("submit", (e) => {
     e.preventDefault();
+    const target = urlInput.value.trim();
+    if (!target) return;
     setLoadingUi(true, true);
-    backend.navigate(urlInput.value.trim());
+    backend.navigate(target);
     canvas.focus();
   });
   btnBack.addEventListener("click", () => {
@@ -1050,6 +1134,11 @@ async function boot() {
   let lastDownY = 0;
   let lastDownButton = -1;
   let localClickCount = 0;
+  resetClickTracking = () => {
+    localClickCount = 0;
+    lastDownTimeMs = 0;
+    lastDownButton = -1;
+  };
   let pendingMove: { x: number; y: number; buttons: number; modifiers: number } | null = null;
   let moveRafId = 0;
   let lastMoveSentAt = 0;
@@ -1250,13 +1339,12 @@ async function boot() {
     if (e.altKey && !accel && !e.shiftKey) {
       if (e.code === "KeyT") {
         e.preventDefault();
-        backend.tabCreate("");
-        urlInput.focus();
-        urlInput.select();
+        triggerNewTab();
         return;
       }
       if (e.code === "KeyW" && activeTabId !== 0) {
         e.preventDefault();
+        pendingTabSelectId = null;
         backend.tabClose(activeTabId);
         return;
       }
@@ -1282,16 +1370,19 @@ async function boot() {
     if (accel) {
       if (e.code === "KeyR" && !e.shiftKey) {
         e.preventDefault();
+        setLoadingUi(true, true);
         backend.navAction(2);
         return;
       }
       if (e.code === "BracketLeft") {
         e.preventDefault();
+        setLoadingUi(true, true);
         backend.navAction(0);
         return;
       }
       if (e.code === "BracketRight") {
         e.preventDefault();
+        setLoadingUi(true, true);
         backend.navAction(1);
         return;
       }

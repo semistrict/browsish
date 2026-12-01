@@ -144,53 +144,39 @@ async fn handle_wt_incoming(
         }
     });
 
-    // Writer loop:
-    // - Ordered vector/resource frames (`Define*`, `SceneFrame`) go on `bi_send`.
-    // - Small UI/control frames (`TabList`, `PageMeta`, `CursorRegions`, etc.) go on a
-    //   dedicated persistent `control_uni` QUIC stream so large images/DLs never HoL-block
-    //   tab switching, new-tab creation, or cursor updates.
-    // - Independent media + large background AXTree frames go on `open_uni()` QUIC streams.
-    let mut control_uni = match conn.open_uni().await {
-        Ok(opening) => opening.await.ok(),
-        Err(_) => None,
+    // Dedicated persistent QUIC stream writer tasks so each traffic class is strictly FIFO
+    // within its lane and never head-of-line blocks or stalls another lane on flow-control credit:
+    // - `bi_send` (vector): HelloAck, DefineFont, DefineDisplayList, EvictResources, SceneFrame
+    // - `control_uni`: TabList, PageMeta, CursorRegions, ClipboardCopy, FindResult, SelectPopup, FileChooser, DownloadReady
+    // - `media_uni`: UpdateExternalTexture (VP8 GOPs stay strictly ordered), AudioChunk
+    // - `image_uni`: DefineImage (progressive raster streaming)
+    // - `a11y_uni`: AccessibilityTree (strictly ordered across tab switches)
+    let spawn_uni_lane = |conn_c: wtransport::Connection| -> (
+        mpsc::UnboundedSender<Vec<u8>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let handle = tokio::spawn(async move {
+            let Ok(opening) = conn_c.open_uni().await else {
+                return;
+            };
+            let Ok(mut uni) = opening.await else {
+                return;
+            };
+            while let Some(frame) = rx.recv().await {
+                let len_hdr = (frame.len() as u32).to_le_bytes();
+                if uni.write_all(&len_hdr).await.is_err() || uni.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+            let _ = uni.finish().await;
+        });
+        (tx, handle)
     };
 
-    while let Some(frame) = outbound_rx.recv().await {
-        let msg_type = frame.get(3).copied().unwrap_or(0);
-        if msg_type == MSG_UPDATE_EXTERNAL_TEXTURE
-            || msg_type == MSG_AUDIO_CHUNK
-            || msg_type == MSG_DEFINE_IMAGE
-            || msg_type == MSG_ACCESSIBILITY_TREE
-        {
-            let conn_c = conn.clone();
-            tokio::spawn(async move {
-                if let Ok(opening) = conn_c.open_uni().await
-                    && let Ok(mut uni) = opening.await
-                {
-                    let len_hdr = (frame.len() as u32).to_le_bytes();
-                    if uni.write_all(&len_hdr).await.is_ok() && uni.write_all(&frame).await.is_ok()
-                    {
-                        let _ = uni.finish().await;
-                    }
-                }
-            });
-        } else if matches!(
-            msg_type,
-            MSG_TAB_LIST
-                | MSG_PAGE_META
-                | MSG_CURSOR_REGIONS
-                | MSG_CLIPBOARD_COPY
-                | MSG_FIND_RESULT
-                | MSG_SELECT_POPUP
-                | MSG_FILE_CHOOSER_OPENED
-                | MSG_DOWNLOAD_READY
-        ) && let Some(ctrl) = control_uni.as_mut()
-        {
-            let len_hdr = (frame.len() as u32).to_le_bytes();
-            if ctrl.write_all(&len_hdr).await.is_err() || ctrl.write_all(&frame).await.is_err() {
-                control_uni = None;
-            }
-        } else {
+    let (bi_tx, mut bi_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let bi_writer = tokio::spawn(async move {
+        while let Some(frame) = bi_rx.recv().await {
             let len_hdr = (frame.len() as u32).to_le_bytes();
             if bi_send.write_all(&len_hdr).await.is_err()
                 || bi_send.write_all(&frame).await.is_err()
@@ -198,10 +184,50 @@ async fn handle_wt_incoming(
                 break;
             }
         }
+    });
+
+    let (ctrl_tx, ctrl_writer) = spawn_uni_lane(conn.clone());
+    let (media_tx, media_writer) = spawn_uni_lane(conn.clone());
+    let (image_tx, image_writer) = spawn_uni_lane(conn.clone());
+    let (a11y_tx, a11y_writer) = spawn_uni_lane(conn.clone());
+
+    // Non-blocking router loop: immediately dispatches every frame to its lane channel
+    // so flow-control backpressure on `bi_send` can never stall `control_uni` or `media_uni`.
+    while let Some(frame) = outbound_rx.recv().await {
+        let msg_type = frame.get(3).copied().unwrap_or(0);
+        let routed = match msg_type {
+            MSG_TAB_LIST
+            | MSG_PAGE_META
+            | MSG_CURSOR_REGIONS
+            | MSG_CLIPBOARD_COPY
+            | MSG_FIND_RESULT
+            | MSG_SELECT_POPUP
+            | MSG_FILE_CHOOSER_OPENED
+            | MSG_DOWNLOAD_READY => {
+                if ctrl_tx.send(frame.clone()).is_ok() {
+                    true
+                } else {
+                    bi_tx.send(frame).is_ok()
+                }
+            }
+            MSG_UPDATE_EXTERNAL_TEXTURE | MSG_AUDIO_CHUNK => media_tx.send(frame).is_ok(),
+            MSG_DEFINE_IMAGE => image_tx.send(frame).is_ok(),
+            MSG_ACCESSIBILITY_TREE => a11y_tx.send(frame).is_ok(),
+            _ => bi_tx.send(frame).is_ok(),
+        };
+        if !routed && bi_tx.is_closed() {
+            break;
+        }
     }
 
+    drop((bi_tx, ctrl_tx, media_tx, image_tx, a11y_tx));
     reader.abort();
     driver.abort();
+    bi_writer.abort();
+    ctrl_writer.abort();
+    media_writer.abort();
+    image_writer.abort();
+    a11y_writer.abort();
     tracing::info!(%session_id, "WebTransport client disconnected");
     Ok(())
 }

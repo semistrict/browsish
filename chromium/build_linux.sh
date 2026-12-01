@@ -60,14 +60,21 @@ if [[ ! -f "$CHROOT/.deps_done" && -f "$SRC/build/install-build-deps.sh" ]]; the
   if command -v apt-get >/dev/null 2>&1; then
     echo "==> Installing Linux Chromium build dependencies"
     if [[ "$(id -u)" -eq 0 ]]; then
-      "$SRC/build/install-build-deps.sh" --no-prompt --no-chromeos-fonts --no-arm --no-nacl || true
+      if "$SRC/build/install-build-deps.sh" --no-prompt --no-chromeos-fonts --no-arm --no-nacl; then
+        touch "$CHROOT/.deps_done"
+      else
+        echo "warning: install-build-deps.sh exited non-zero; continuing without stamping .deps_done" >&2
+      fi
     elif sudo -n true 2>/dev/null; then
-      sudo "$SRC/build/install-build-deps.sh" --no-prompt --no-chromeos-fonts --no-arm --no-nacl || true
+      if sudo "$SRC/build/install-build-deps.sh" --no-prompt --no-chromeos-fonts --no-arm --no-nacl; then
+        touch "$CHROOT/.deps_done"
+      else
+        echo "warning: install-build-deps.sh exited non-zero; continuing without stamping .deps_done" >&2
+      fi
     else
       echo "warning: cannot run install-build-deps.sh without passwordless sudo; assuming packages installed" >&2
     fi
   fi
-  touch "$CHROOT/.deps_done"
 fi
 
 if [[ ! -f "$CHROOT/.hooks_done" ]]; then

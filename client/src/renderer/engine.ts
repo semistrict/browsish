@@ -153,6 +153,8 @@ export class BrowsishRenderer {
   private images = new Map<bigint, SkImage>();
   private externalTextures = new Map<bigint, SkImage>();
   private externalVideoFrames = new Map<bigint, VideoFrame>();
+  private externalSurfaceLastSeenFrame = new Map<bigint, { frameNo: number; atMs: number }>();
+  private sceneFrameCounter = 0;
   private videoDecoders = new Map<
     bigint,
     { codec: string; width: number; height: number; gotKeyframe: boolean; decoder: VideoDecoder }
@@ -160,12 +162,18 @@ export class BrowsishRenderer {
   private externalVideoFramesReceived = 0;
   private externalVideoFramesDecoded = 0;
   private lastExternalVideoCodec = -1;
-  private pendingImageDecodes = new Set<bigint>();
+  private dlGeneration = new Map<bigint, number>();
+  private nextDlGen = 1;
   private pendingImageDependents = new Map<
     bigint,
-    Array<{ id: bigint; bounds: Rect; ops: PaintOp[] }>
+    Array<{ id: bigint; gen: number; bounds: Rect; ops: PaintOp[] }>
+  >();
+  private pictureDependents = new Map<
+    bigint,
+    Array<{ id: bigint; gen: number; bounds: Rect; ops: PaintOp[] }>
   >();
   private evictedImages = new Set<bigint>();
+  private pendingEvictedImages = new Set<bigint>();
   private pictures = new Map<bigint, SkPicture>();
   private latestScene: SceneFrameMsg | null = null;
   private dirty = false;
@@ -274,6 +282,11 @@ export class BrowsishRenderer {
         break;
       }
       case "DefineImage": {
+        // If EvictResources arrived ahead of a delayed DefineImage on the separate image stream,
+        // consume the one-shot tombstone and drop the stale image instead of leaking it.
+        if (this.pendingEvictedImages.delete(msg.imageId)) {
+          break;
+        }
         this.evictedImages.delete(msg.imageId);
         if (msg.encoding === 4) {
           const t0 = performance.now();
@@ -296,10 +309,8 @@ export class BrowsishRenderer {
           const imageId = msg.imageId;
           const mime = IMAGE_MIME[msg.encoding] ?? "image/png";
           const copy = new Uint8Array(msg.data);
-          this.pendingImageDecodes.add(imageId);
           createImageBitmap(new Blob([copy], { type: mime }))
             .then((bitmap) => {
-              this.pendingImageDecodes.delete(imageId);
               if (this.evictedImages.has(imageId)) {
                 bitmap.close();
                 return;
@@ -320,7 +331,6 @@ export class BrowsishRenderer {
               this.recordImageDecodeMs(performance.now() - tUpload);
             })
             .catch(() => {
-              this.pendingImageDecodes.delete(imageId);
               this.pendingImageDependents.delete(imageId);
             });
         } else {
@@ -333,9 +343,11 @@ export class BrowsishRenderer {
       }
       case "DefineDisplayList": {
         const t0 = performance.now();
+        const gen = this.nextDlGen++;
+        this.dlGeneration.set(msg.displayListId, gen);
         const prev = this.pictures.get(msg.displayListId);
         if (prev) prev.delete();
-        const pic = this.compileDisplayList(msg.displayListId, msg.bounds, msg.ops);
+        const pic = this.compileDisplayList(msg.displayListId, gen, msg.bounds, msg.ops);
         if (pic) this.pictures.set(msg.displayListId, pic);
         const dt = performance.now() - t0;
         this.lastCompileMs = dt;
@@ -350,12 +362,18 @@ export class BrowsishRenderer {
         }
         for (const id of msg.images) {
           this.evictedImages.add(id);
+          if (!this.images.has(id)) {
+            this.pendingEvictedImages.add(id);
+          }
           this.images.get(id)?.delete();
           this.images.delete(id);
+          this.pendingImageDependents.delete(id);
         }
         for (const id of msg.displayLists) {
+          this.dlGeneration.delete(id);
           this.pictures.get(id)?.delete();
           this.pictures.delete(id);
+          this.pictureDependents.delete(id);
         }
         break;
       }
@@ -365,7 +383,9 @@ export class BrowsishRenderer {
       }
       case "SceneFrame": {
         this.latestScene = msg;
+        this.sceneFrameCounter += 1;
         this.scroll.syncFromServer(msg.scrollNodes, msg.ackInputSeq);
+        const nowMs = performance.now();
         // Touch active display lists in Map insertion order (LRU) so background tabs'
         // SkPictures are retained across tab switches without desyncing ClientKnownResources.
         for (const l of msg.layers) {
@@ -375,6 +395,35 @@ export class BrowsishRenderer {
             if (pic) {
               this.pictures.delete(id);
               this.pictures.set(id, pic);
+            }
+          } else if (l.payload.kind === "ExternalTexture") {
+            this.externalSurfaceLastSeenFrame.set(l.payload.surfaceId, {
+              frameNo: this.sceneFrameCounter,
+              atMs: nowMs,
+            });
+          }
+        }
+        // Release removed external video surfaces/decoders once absent for >60 frames and >10s
+        if (this.externalTextures.size > 0 || this.videoDecoders.size > 0) {
+          const allSurfaces = new Set<bigint>([
+            ...this.externalTextures.keys(),
+            ...this.videoDecoders.keys(),
+          ]);
+          for (const sid of allSurfaces) {
+            const seen = this.externalSurfaceLastSeenFrame.get(sid);
+            if (
+              seen &&
+              this.sceneFrameCounter - seen.frameNo > 60 &&
+              nowMs - seen.atMs > 10_000
+            ) {
+              this.externalTextures.get(sid)?.delete();
+              this.externalTextures.delete(sid);
+              this.externalVideoFrames.get(sid)?.close();
+              this.externalVideoFrames.delete(sid);
+              const dec = this.videoDecoders.get(sid);
+              if (dec && dec.decoder.state !== "closed") dec.decoder.close();
+              this.videoDecoders.delete(sid);
+              this.externalSurfaceLastSeenFrame.delete(sid);
             }
           }
         }
@@ -389,6 +438,7 @@ export class BrowsishRenderer {
             if (!activeIds.has(id) && id < 0x5000000000000000n) {
               pic.delete();
               this.pictures.delete(id);
+              this.dlGeneration.delete(id);
             }
           }
         }
@@ -404,6 +454,10 @@ export class BrowsishRenderer {
     msg: Extract<ServerMessage, { kind: "UpdateExternalTexture" }>,
   ): void {
     const surfaceId = msg.surfaceId;
+    this.externalSurfaceLastSeenFrame.set(surfaceId, {
+      frameNo: this.sceneFrameCounter,
+      atMs: performance.now(),
+    });
     this.externalVideoFramesReceived += 1;
     this.lastExternalVideoCodec = msg.codec;
 
@@ -594,6 +648,11 @@ export class BrowsishRenderer {
     for (const d of this.videoDecoders.values()) {
       if (d.decoder.state !== "closed") d.decoder.close();
     }
+    this.videoDecoders.clear();
+    this.pendingImageDependents.clear();
+    this.pictureDependents.clear();
+    this.dlGeneration.clear();
+    this.externalSurfaceLastSeenFrame.clear();
     for (const t of this.typefaces.values()) t.delete();
     this.surface.delete();
   }
@@ -737,6 +796,22 @@ export class BrowsishRenderer {
     this.lastCompositeMs = performance.now() - t0;
   }
 
+  private rebuildDisplayListIfCurrent(dep: {
+    id: bigint;
+    gen: number;
+    bounds: Rect;
+    ops: PaintOp[];
+  }): boolean {
+    if (this.dlGeneration.get(dep.id) !== dep.gen || !this.pictures.has(dep.id)) {
+      return false;
+    }
+    const oldPic = this.pictures.get(dep.id);
+    oldPic?.delete();
+    const nextPic = this.compileDisplayList(dep.id, dep.gen, dep.bounds, dep.ops);
+    if (nextPic) this.pictures.set(dep.id, nextPic);
+    return true;
+  }
+
   private commitDecodedImage(imageId: bigint, img: SkImage): void {
     const prev = this.images.get(imageId);
     if (prev) prev.delete();
@@ -744,19 +819,40 @@ export class BrowsishRenderer {
     const deps = this.pendingImageDependents.get(imageId);
     if (deps) {
       this.pendingImageDependents.delete(imageId);
+      const rebuiltIds: bigint[] = [];
       for (const dep of deps) {
-        if (this.pictures.has(dep.id)) {
-          const oldPic = this.pictures.get(dep.id);
-          oldPic?.delete();
-          const nextPic = this.compileDisplayList(dep.id, dep.bounds, dep.ops);
-          if (nextPic) this.pictures.set(dep.id, nextPic);
+        if (this.rebuildDisplayListIfCurrent(dep)) {
+          rebuiltIds.push(dep.id);
         }
+      }
+      // If a PictureShader child DL was rebuilt, also rebuild any current-generation parent DLs.
+      const visited = new Set<bigint>(rebuiltIds);
+      for (let i = 0; i < rebuiltIds.length; i++) {
+        const childId = rebuiltIds[i];
+        const parents = this.pictureDependents.get(childId);
+        if (!parents) continue;
+        const stillLive: typeof parents = [];
+        for (const p of parents) {
+          if (this.dlGeneration.get(p.id) !== p.gen) continue;
+          stillLive.push(p);
+          if (!visited.has(p.id) && this.rebuildDisplayListIfCurrent(p)) {
+            visited.add(p.id);
+            rebuiltIds.push(p.id);
+          }
+        }
+        if (stillLive.length > 0) this.pictureDependents.set(childId, stillLive);
+        else this.pictureDependents.delete(childId);
       }
     }
     this.dirty = true;
   }
 
-  private compileDisplayList(id: bigint, bounds: Rect, ops: PaintOp[]): SkPicture | null {
+  private compileDisplayList(
+    id: bigint,
+    gen: number,
+    bounds: Rect,
+    ops: PaintOp[],
+  ): SkPicture | null {
     const ck = this.ck;
     const recorder = new ck.PictureRecorder();
     const canvas = recorder.beginRecording(bounds);
@@ -767,8 +863,24 @@ export class BrowsishRenderer {
         list = [];
         this.pendingImageDependents.set(imageId, list);
       }
-      if (!list.some((d) => d.id === id)) {
-        list.push({ id, bounds, ops });
+      const existingIdx = list.findIndex((d) => d.id === id);
+      if (existingIdx >= 0) {
+        list[existingIdx] = { id, gen, bounds, ops };
+      } else {
+        list.push({ id, gen, bounds, ops });
+      }
+    };
+    const registerPictureDep = (childId: bigint) => {
+      let list = this.pictureDependents.get(childId);
+      if (!list) {
+        list = [];
+        this.pictureDependents.set(childId, list);
+      }
+      const existingIdx = list.findIndex((d) => d.id === id);
+      if (existingIdx >= 0) {
+        list[existingIdx] = { id, gen, bounds, ops };
+      } else {
+        list.push({ id, gen, bounds, ops });
       }
     };
     for (const op of ops) {
@@ -776,6 +888,8 @@ export class BrowsishRenderer {
         registerPendingImg(op.imageId);
       } else if ("paint" in op && op.paint.shader?.kind === "Image") {
         registerPendingImg(op.paint.shader.imageId);
+      } else if ("paint" in op && op.paint.shader?.kind === "Picture") {
+        registerPictureDep(op.paint.shader.displayListId);
       }
       this.replayOp(canvas, op);
     }

@@ -216,7 +216,12 @@ struct OpusStreamState {
   }
 };
 
-std::mutex& MediaCodecMutex() {
+std::mutex& VideoCodecMutex() {
+  static auto* mu = new std::mutex();
+  return *mu;
+}
+
+std::mutex& AudioCodecMutex() {
   static auto* mu = new std::mutex();
   return *mu;
 }
@@ -343,7 +348,7 @@ void BvsClient::ResetCache() {
     sent_tex_hashes_.clear();
   }
   {
-    std::lock_guard<std::mutex> mlock(MediaCodecMutex());
+    std::lock_guard<std::mutex> mlock(VideoCodecMutex());
     for (auto& kv : VideoEncoders()) {
       if (kv.second) {
         kv.second->force_next_keyframe = true;
@@ -592,8 +597,14 @@ void BvsClient::SendExternalVideoI420(uint64_t surface_id,
     bool encoded_ok = false;
 
     {
-      std::lock_guard<std::mutex> mlock(MediaCodecMutex());
-      auto& enc_ptr = VideoEncoders()[surface_id];
+      std::lock_guard<std::mutex> mlock(VideoCodecMutex());
+      auto& encs = VideoEncoders();
+      if (encs.size() >= 8 && encs.find(surface_id) == encs.end()) {
+        // Bound live libvpx encoder contexts (each holds worker threads) when pages
+        // repeatedly create and destroy <video> elements.
+        encs.erase(encs.begin());
+      }
+      auto& enc_ptr = encs[surface_id];
       if (!enc_ptr) {
         enc_ptr = std::make_unique<VpxEncoderState>();
       }
@@ -742,7 +753,7 @@ void BvsClient::SendAudioPlanarF32(uint32_t stream_id,
     int encoded_sample_rate = sample_rate;
 
     {
-      std::lock_guard<std::mutex> mlock(MediaCodecMutex());
+      std::lock_guard<std::mutex> mlock(AudioCodecMutex());
       auto& st_ptr = AudioEncoders()[stream_id];
       if (!st_ptr) {
         st_ptr = std::make_unique<OpusStreamState>();

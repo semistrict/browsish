@@ -26,6 +26,7 @@ let viewportW = 1280;
 let viewportH = 800;
 let dpr = 1;
 let initialRoute: string | null = null;
+let lastActiveTabId = 0;
 
 function post(msg: WorkerToMainMsg, transfer?: Transferable[]): void {
   const scope = self as unknown as {
@@ -87,6 +88,10 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
             } else if (serverMsg.kind === "ClipboardCopy") {
               post({ type: "clipboardCopy", text: serverMsg.text });
             } else if (serverMsg.kind === "TabList") {
+              if (serverMsg.activeTabId !== lastActiveTabId) {
+                lastActiveTabId = serverMsg.activeTabId;
+                renderer?.scroll.reset();
+              }
               post({
                 type: "tabList",
                 activeTabId: serverMsg.activeTabId,
@@ -147,7 +152,7 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
                 regions: serverMsg.regions,
               });
             } else if (serverMsg.kind === "SceneFrame" && renderer) {
-              const sc = renderer.scroll.primaryScrollOffsets();
+              const sc = renderer.scroll.documentScrollOffsets();
               post({ type: "scrollSync", localX: sc.localX, localY: sc.localY });
             }
           },
@@ -197,7 +202,7 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         const pred = renderer.scroll.applyLocalDelta(scrollId, msg.deltaX, msg.deltaY, inputSeq);
         if (pred.changed) {
           renderer.markDirty();
-          const sc = renderer.scroll.primaryScrollOffsets();
+          const sc = renderer.scroll.documentScrollOffsets();
           post({ type: "scrollSync", localX: sc.localX, localY: sc.localY });
         }
         ws?.send(
@@ -222,12 +227,15 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         ws?.send(encodeClipboardPaste(msg.text));
         break;
       case "tabCreate":
+        renderer?.scroll.reset();
         ws?.send(encodeTabCreate(msg.url));
         break;
       case "tabSelect":
+        renderer?.scroll.reset();
         ws?.send(encodeTabSelect(msg.tabId));
         break;
       case "tabClose":
+        renderer?.scroll.reset();
         ws?.send(encodeTabClose(msg.tabId));
         break;
       case "a11yAction":
