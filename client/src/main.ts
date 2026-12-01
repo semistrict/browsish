@@ -21,8 +21,13 @@ function modifiersFromEvent(e: MouseEvent | KeyboardEvent): number {
 }
 
 function wsEndpoint(): string {
+  const basePath = location.pathname.endsWith(".html")
+    ? location.pathname.slice(0, location.pathname.lastIndexOf("/") + 1)
+    : location.pathname.endsWith("/")
+      ? location.pathname
+      : `${location.pathname}/`;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${location.host}/ws`;
+  return `${proto}//${location.host}${basePath}ws`;
 }
 
 async function boot() {
