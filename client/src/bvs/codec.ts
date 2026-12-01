@@ -1,0 +1,529 @@
+import {
+  BVS_MAGIC,
+  BVS_VERSION,
+  type LayerQuad,
+  type Matrix2d,
+  type Paint,
+  type PaintOp,
+  type Rect,
+  type ScrollNode,
+  type ServerMessage,
+} from "./types";
+
+const textDecoder = new TextDecoder();
+const textEncoder = new TextEncoder();
+
+class BinReader {
+  private view: DataView;
+  private bytes: Uint8Array;
+  private pos = 0;
+
+  constructor(buf: ArrayBuffer | Uint8Array) {
+    if (buf instanceof Uint8Array) {
+      this.bytes = buf;
+      this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    } else {
+      this.bytes = new Uint8Array(buf);
+      this.view = new DataView(buf);
+    }
+  }
+
+  u8(): number {
+    const v = this.view.getUint8(this.pos);
+    this.pos += 1;
+    return v;
+  }
+
+  u16(): number {
+    const v = this.view.getUint16(this.pos, true);
+    this.pos += 2;
+    return v;
+  }
+
+  u32(): number {
+    const v = this.view.getUint32(this.pos, true);
+    this.pos += 4;
+    return v;
+  }
+
+  u64(): bigint {
+    const v = this.view.getBigUint64(this.pos, true);
+    this.pos += 8;
+    return v;
+  }
+
+  f32(): number {
+    const v = this.view.getFloat32(this.pos, true);
+    this.pos += 4;
+    return v;
+  }
+
+  slice(len: number): Uint8Array {
+    const out = this.bytes.subarray(this.pos, this.pos + len);
+    this.pos += len;
+    return out;
+  }
+
+  str(): string {
+    const len = this.u16();
+    return textDecoder.decode(this.slice(len));
+  }
+
+  rect(): Rect {
+    return [this.f32(), this.f32(), this.f32(), this.f32()];
+  }
+
+  optRect(): Rect | null {
+    const r = this.rect();
+    return Number.isNaN(r[0]) ? null : r;
+  }
+
+  matrix(): Matrix2d {
+    return [this.f32(), this.f32(), this.f32(), this.f32(), this.f32(), this.f32()];
+  }
+
+  paint(): Paint {
+    const flags = this.u8();
+    const color = this.u32();
+    const stroke = (flags & 1) !== 0;
+    const antialias = (flags & 2) !== 0;
+    const strokeWidth = stroke ? this.f32() : 0;
+    const blendMode = this.u8();
+    let linearGradient: Paint["linearGradient"] = null;
+    if ((flags & 4) !== 0) {
+      const x0 = this.f32();
+      const y0 = this.f32();
+      const x1 = this.f32();
+      const y1 = this.f32();
+      const n = this.u8();
+      const colors = new Uint32Array(n);
+      for (let i = 0; i < n; i++) colors[i] = this.u32();
+      const positions = new Float32Array(n);
+      for (let i = 0; i < n; i++) positions[i] = this.f32();
+      linearGradient = { x0, y0, x1, y1, colors, positions };
+    }
+    const blurSigma = (flags & 8) !== 0 ? this.f32() : null;
+    return {
+      color,
+      stroke,
+      strokeWidth,
+      antialias,
+      blendMode,
+      linearGradient,
+      blurSigma,
+    };
+  }
+
+  paintOp(): PaintOp {
+    const op = this.u8();
+    switch (op) {
+      case 0x01:
+        return { kind: "Save" };
+      case 0x02:
+        return { kind: "Restore" };
+      case 0x03:
+        return {
+          kind: "SaveLayer",
+          bounds: this.optRect(),
+          alpha: this.u8(),
+          blendMode: this.u8(),
+          blurSigma: this.f32(),
+        };
+      case 0x04:
+        return { kind: "Translate", dx: this.f32(), dy: this.f32() };
+      case 0x05:
+        return { kind: "Scale", sx: this.f32(), sy: this.f32() };
+      case 0x06:
+        return { kind: "ConcatMatrix", matrix: this.matrix() };
+      case 0x07:
+        return { kind: "ClipRect", rect: this.rect(), antialias: this.u8() !== 0 };
+      case 0x08:
+        return {
+          kind: "ClipRRect",
+          rect: this.rect(),
+          rx: this.f32(),
+          ry: this.f32(),
+          antialias: this.u8() !== 0,
+        };
+      case 0x10:
+        return { kind: "DrawRect", rect: this.rect(), paint: this.paint() };
+      case 0x11:
+        return {
+          kind: "DrawRRect",
+          rect: this.rect(),
+          rx: this.f32(),
+          ry: this.f32(),
+          paint: this.paint(),
+        };
+      case 0x12:
+        return {
+          kind: "DrawCircle",
+          cx: this.f32(),
+          cy: this.f32(),
+          radius: this.f32(),
+          paint: this.paint(),
+        };
+      case 0x13:
+        return {
+          kind: "DrawLine",
+          x0: this.f32(),
+          y0: this.f32(),
+          x1: this.f32(),
+          y1: this.f32(),
+          paint: this.paint(),
+        };
+      case 0x14: {
+        const vLen = this.u32();
+        const verbs = new Uint8Array(this.slice(vLen));
+        const pLen = this.u32();
+        const points = new Float32Array(pLen);
+        for (let i = 0; i < pLen; i++) points[i] = this.f32();
+        const paint = this.paint();
+        return { kind: "DrawPath", verbs, points, paint };
+      }
+      case 0x15:
+        return {
+          kind: "DrawImageRect",
+          imageId: this.u64(),
+          src: this.rect(),
+          dst: this.rect(),
+          sampling: this.u8(),
+          alpha: this.u8(),
+        };
+      case 0x16: {
+        const fontId = this.u64();
+        const size = this.f32();
+        const originX = this.f32();
+        const originY = this.f32();
+        const paint = this.paint();
+        const count = this.u16();
+        const glyphs = new Uint16Array(count);
+        for (let i = 0; i < count; i++) glyphs[i] = this.u16();
+        const positions = new Float32Array(count * 2);
+        for (let i = 0; i < count * 2; i++) positions[i] = this.f32();
+        return { kind: "DrawGlyphs", fontId, size, originX, originY, paint, glyphs, positions };
+      }
+      case 0x17:
+        return {
+          kind: "DrawText",
+          fontId: this.u64(),
+          size: this.f32(),
+          x: this.f32(),
+          y: this.f32(),
+          paint: this.paint(),
+          text: this.str(),
+        };
+      default:
+        throw new Error(`Unknown PaintOp opcode 0x${op.toString(16)}`);
+    }
+  }
+}
+
+export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
+  const r = new BinReader(buf);
+  const magic = r.u16();
+  if (magic !== BVS_MAGIC) throw new Error(`Bad BVS magic 0x${magic.toString(16)}`);
+  const version = r.u8();
+  if (version !== BVS_VERSION) throw new Error(`Unsupported BVS version ${version}`);
+  const msgType = r.u8();
+  r.u8(); // flags
+  r.u8(); // reserved
+  const payloadLen = r.u32();
+  const payload = r.slice(payloadLen);
+  const p = new BinReader(payload);
+
+  switch (msgType) {
+    case 0x01:
+      return {
+        kind: "HelloAck",
+        sessionId: p.str(),
+        serverTimeUs: p.u64(),
+        capabilities: p.u32(),
+      };
+    case 0x02: {
+      const fontId = p.u64();
+      const ttcIndex = p.u32();
+      const familyHint = p.str();
+      const axisCount = p.u16();
+      const axes: Array<{ tag: number; value: number }> = [];
+      for (let i = 0; i < axisCount; i++) {
+        axes.push({ tag: p.u32(), value: p.f32() });
+      }
+      const dataLen = p.u32();
+      const data = new Uint8Array(p.slice(dataLen));
+      return { kind: "DefineFont", fontId, ttcIndex, familyHint, axes, data };
+    }
+    case 0x03: {
+      const imageId = p.u64();
+      const encoding = p.u8();
+      const width = p.u32();
+      const height = p.u32();
+      const dataLen = p.u32();
+      const data = new Uint8Array(p.slice(dataLen));
+      return { kind: "DefineImage", imageId, encoding, width, height, data };
+    }
+    case 0x04: {
+      const displayListId = p.u64();
+      const bounds = p.rect();
+      const opCount = p.u32();
+      const opsLen = p.u32();
+      const opsReader = new BinReader(p.slice(opsLen));
+      const ops: PaintOp[] = new Array(opCount);
+      for (let i = 0; i < opCount; i++) {
+        ops[i] = opsReader.paintOp();
+      }
+      return { kind: "DefineDisplayList", displayListId, bounds, ops };
+    }
+    case 0x05: {
+      const fc = p.u16();
+      const fonts: bigint[] = [];
+      for (let i = 0; i < fc; i++) fonts.push(p.u64());
+      const ic = p.u16();
+      const images: bigint[] = [];
+      for (let i = 0; i < ic; i++) images.push(p.u64());
+      const dc = p.u16();
+      const displayLists: bigint[] = [];
+      for (let i = 0; i < dc; i++) displayLists.push(p.u64());
+      return { kind: "EvictResources", fonts, images, displayLists };
+    }
+    case 0x06: {
+      const frameSeq = p.u64();
+      const ackInputSeq = p.u64();
+      const viewportW = p.f32();
+      const viewportH = p.f32();
+      const dpr = p.f32();
+      const clearColor = p.u32();
+      const snCount = p.u16();
+      const scrollNodes: ScrollNode[] = new Array(snCount);
+      for (let i = 0; i < snCount; i++) {
+        scrollNodes[i] = {
+          scrollId: p.u32(),
+          parentScrollId: p.u32(),
+          viewportRect: p.rect(),
+          contentW: p.f32(),
+          contentH: p.f32(),
+          scrollX: p.f32(),
+          scrollY: p.f32(),
+        };
+      }
+      const lCount = p.u16();
+      const layers: LayerQuad[] = new Array(lCount);
+      for (let i = 0; i < lCount; i++) {
+        const layerId = p.u32();
+        const scrollId = p.u32();
+        const clipScrollId = p.u32();
+        const kindTag = p.u8();
+        const opacity = p.f32();
+        const transform = p.matrix();
+        const clipRect = p.optRect();
+        let payloadKind: LayerQuad["payload"];
+        if (kindTag === 0) {
+          payloadKind = { kind: "DisplayList", displayListId: p.u64() };
+        } else if (kindTag === 1) {
+          payloadKind = { kind: "SolidColor", rect: p.rect(), color: p.u32() };
+        } else {
+          payloadKind = { kind: "ExternalTexture", surfaceId: p.u64(), dstRect: p.rect() };
+        }
+        layers[i] = {
+          layerId,
+          scrollId,
+          clipScrollId,
+          opacity,
+          transform,
+          clipRect,
+          payload: payloadKind,
+        };
+      }
+      return {
+        kind: "SceneFrame",
+        frameSeq,
+        ackInputSeq,
+        viewportW,
+        viewportH,
+        dpr,
+        clearColor,
+        scrollNodes,
+        layers,
+      };
+    }
+    case 0x07:
+      return {
+        kind: "PageMeta",
+        url: p.str(),
+        title: p.str(),
+        cursor: p.u8(),
+        canGoBack: p.u8() !== 0,
+        canGoForward: p.u8() !== 0,
+        isLoading: p.u8() !== 0,
+      };
+    default:
+      throw new Error(`Unknown BVS server message 0x${msgType.toString(16)}`);
+  }
+}
+
+class BinWriter {
+  private buf: ArrayBuffer;
+  private view: DataView;
+  private bytes: Uint8Array;
+  private pos = 0;
+
+  constructor(cap = 128) {
+    this.buf = new ArrayBuffer(cap);
+    this.view = new DataView(this.buf);
+    this.bytes = new Uint8Array(this.buf);
+  }
+
+  private ensure(extra: number) {
+    if (this.pos + extra <= this.buf.byteLength) return;
+    let next = this.buf.byteLength * 2;
+    while (next < this.pos + extra) next *= 2;
+    const grown = new ArrayBuffer(next);
+    new Uint8Array(grown).set(this.bytes.subarray(0, this.pos));
+    this.buf = grown;
+    this.view = new DataView(this.buf);
+    this.bytes = new Uint8Array(this.buf);
+  }
+
+  u8(v: number) {
+    this.ensure(1);
+    this.view.setUint8(this.pos, v);
+    this.pos += 1;
+  }
+
+  u16(v: number) {
+    this.ensure(2);
+    this.view.setUint16(this.pos, v, true);
+    this.pos += 2;
+  }
+
+  u32(v: number) {
+    this.ensure(4);
+    this.view.setUint32(this.pos, v, true);
+    this.pos += 4;
+  }
+
+  u64(v: bigint) {
+    this.ensure(8);
+    this.view.setBigUint64(this.pos, v, true);
+    this.pos += 8;
+  }
+
+  f32(v: number) {
+    this.ensure(4);
+    this.view.setFloat32(this.pos, v, true);
+    this.pos += 4;
+  }
+
+  str(s: string) {
+    const encoded = textEncoder.encode(s);
+    this.u16(encoded.byteLength);
+    this.ensure(encoded.byteLength);
+    this.bytes.set(encoded, this.pos);
+    this.pos += encoded.byteLength;
+  }
+
+  wrap(msgType: number): Uint8Array {
+    const out = new Uint8Array(10 + this.pos);
+    const dv = new DataView(out.buffer);
+    dv.setUint16(0, BVS_MAGIC, true);
+    dv.setUint8(2, BVS_VERSION);
+    dv.setUint8(3, msgType);
+    dv.setUint8(4, 0);
+    dv.setUint8(5, 0);
+    dv.setUint32(6, this.pos, true);
+    out.set(this.bytes.subarray(0, this.pos), 10);
+    return out;
+  }
+}
+
+export function encodeClientHello(
+  viewportW: number,
+  viewportH: number,
+  dpr: number,
+  clientName: string,
+): Uint8Array {
+  const w = new BinWriter();
+  w.f32(viewportW);
+  w.f32(viewportH);
+  w.f32(dpr);
+  w.str(clientName);
+  return w.wrap(0x80);
+}
+
+export function encodeViewportResize(viewportW: number, viewportH: number, dpr: number): Uint8Array {
+  const w = new BinWriter();
+  w.f32(viewportW);
+  w.f32(viewportH);
+  w.f32(dpr);
+  return w.wrap(0x81);
+}
+
+export function encodeNavigate(url: string): Uint8Array {
+  const w = new BinWriter();
+  w.str(url);
+  return w.wrap(0x82);
+}
+
+export function encodePointerEvent(
+  seq: bigint,
+  kind: 0 | 1 | 2,
+  button: number,
+  x: number,
+  y: number,
+  modifiers: number,
+): Uint8Array {
+  const w = new BinWriter();
+  w.u64(seq);
+  w.u8(kind);
+  w.u8(button);
+  w.f32(x);
+  w.f32(y);
+  w.u8(modifiers);
+  return w.wrap(0x83);
+}
+
+export function encodeScrollEvent(
+  seq: bigint,
+  scrollId: number,
+  x: number,
+  y: number,
+  deltaX: number,
+  deltaY: number,
+  predictedX: number,
+  predictedY: number,
+): Uint8Array {
+  const w = new BinWriter();
+  w.u64(seq);
+  w.u32(scrollId);
+  w.f32(x);
+  w.f32(y);
+  w.f32(deltaX);
+  w.f32(deltaY);
+  w.f32(predictedX);
+  w.f32(predictedY);
+  return w.wrap(0x84);
+}
+
+export function encodeKeyEvent(
+  seq: bigint,
+  kind: 0 | 1,
+  modifiers: number,
+  code: string,
+  key: string,
+  text: string,
+): Uint8Array {
+  const w = new BinWriter();
+  w.u64(seq);
+  w.u8(kind);
+  w.u8(modifiers);
+  w.str(code);
+  w.str(key);
+  w.str(text);
+  return w.wrap(0x85);
+}
+
+export function encodeNavAction(action: 0 | 1 | 2): Uint8Array {
+  const w = new BinWriter();
+  w.u8(action);
+  return w.wrap(0x86);
+}

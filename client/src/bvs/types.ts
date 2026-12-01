@@ -1,0 +1,164 @@
+export const BVS_MAGIC = 0x4256;
+export const BVS_VERSION = 1;
+
+export type Rect = [number, number, number, number]; // [left, top, right, bottom]
+export type Matrix2d = [number, number, number, number, number, number];
+
+export interface LinearGradient {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  colors: Uint32Array;
+  positions: Float32Array;
+}
+
+export interface Paint {
+  color: number;
+  stroke: boolean;
+  strokeWidth: number;
+  antialias: boolean;
+  blendMode: number;
+  linearGradient: LinearGradient | null;
+  blurSigma: number | null;
+}
+
+export type PaintOp =
+  | { kind: "Save" }
+  | { kind: "Restore" }
+  | {
+      kind: "SaveLayer";
+      bounds: Rect | null;
+      alpha: number;
+      blendMode: number;
+      blurSigma: number;
+    }
+  | { kind: "Translate"; dx: number; dy: number }
+  | { kind: "Scale"; sx: number; sy: number }
+  | { kind: "ConcatMatrix"; matrix: Matrix2d }
+  | { kind: "ClipRect"; rect: Rect; antialias: boolean }
+  | { kind: "ClipRRect"; rect: Rect; rx: number; ry: number; antialias: boolean }
+  | { kind: "DrawRect"; rect: Rect; paint: Paint }
+  | { kind: "DrawRRect"; rect: Rect; rx: number; ry: number; paint: Paint }
+  | { kind: "DrawCircle"; cx: number; cy: number; radius: number; paint: Paint }
+  | { kind: "DrawLine"; x0: number; y0: number; x1: number; y1: number; paint: Paint }
+  | { kind: "DrawPath"; verbs: Uint8Array; points: Float32Array; paint: Paint }
+  | {
+      kind: "DrawImageRect";
+      imageId: bigint;
+      src: Rect;
+      dst: Rect;
+      sampling: number;
+      alpha: number;
+    }
+  | {
+      kind: "DrawGlyphs";
+      fontId: bigint;
+      size: number;
+      originX: number;
+      originY: number;
+      paint: Paint;
+      glyphs: Uint16Array;
+      positions: Float32Array;
+    }
+  | {
+      kind: "DrawText";
+      fontId: bigint;
+      size: number;
+      x: number;
+      y: number;
+      paint: Paint;
+      text: string;
+    };
+
+export interface ScrollNode {
+  scrollId: number;
+  parentScrollId: number;
+  viewportRect: Rect;
+  contentW: number;
+  contentH: number;
+  scrollX: number;
+  scrollY: number;
+}
+
+export type LayerQuadKind =
+  | { kind: "DisplayList"; displayListId: bigint }
+  | { kind: "SolidColor"; rect: Rect; color: number }
+  | { kind: "ExternalTexture"; surfaceId: bigint; dstRect: Rect };
+
+export interface LayerQuad {
+  layerId: number;
+  scrollId: number;
+  clipScrollId: number;
+  opacity: number;
+  transform: Matrix2d;
+  clipRect: Rect | null;
+  payload: LayerQuadKind;
+}
+
+export type ServerMessage =
+  | {
+      kind: "HelloAck";
+      sessionId: string;
+      serverTimeUs: bigint;
+      capabilities: number;
+    }
+  | {
+      kind: "DefineFont";
+      fontId: bigint;
+      ttcIndex: number;
+      familyHint: string;
+      axes: Array<{ tag: number; value: number }>;
+      data: Uint8Array;
+    }
+  | {
+      kind: "DefineImage";
+      imageId: bigint;
+      encoding: number;
+      width: number;
+      height: number;
+      data: Uint8Array;
+    }
+  | {
+      kind: "DefineDisplayList";
+      displayListId: bigint;
+      bounds: Rect;
+      ops: PaintOp[];
+    }
+  | {
+      kind: "EvictResources";
+      fonts: bigint[];
+      images: bigint[];
+      displayLists: bigint[];
+    }
+  | {
+      kind: "SceneFrame";
+      frameSeq: bigint;
+      ackInputSeq: bigint;
+      viewportW: number;
+      viewportH: number;
+      dpr: number;
+      clearColor: number;
+      scrollNodes: ScrollNode[];
+      layers: LayerQuad[];
+    }
+  | {
+      kind: "PageMeta";
+      url: string;
+      title: string;
+      cursor: number;
+      canGoBack: boolean;
+      canGoForward: boolean;
+      isLoading: boolean;
+    };
+
+export const CURSOR_CSS: Record<number, string> = {
+  0: "default",
+  1: "pointer",
+  2: "text",
+  3: "grab",
+  4: "grabbing",
+  5: "not-allowed",
+  6: "ew-resize",
+  7: "ns-resize",
+};

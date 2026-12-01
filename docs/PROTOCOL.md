@@ -1,0 +1,69 @@
+# BVS v1 — Browsish Vector Stream Protocol
+
+All multi-byte integers and IEEE-754 floats are **little-endian**.
+All strings are UTF-8 encoded as `u16 byte_len` followed by `byte_len` bytes.
+
+## Envelope Frame
+
+| Offset | Type | Field | Description |
+|---:|---|---|---|
+| 0 | `u16` | `magic` | `0x4256` (`"BV"`) |
+| 2 | `u8` | `version` | `1` |
+| 3 | `u8` | `msg_type` | Message type discriminant |
+| 4 | `u8` | `flags` | Bit 0: zstd compressed payload (reserved) |
+| 5 | `u8` | `reserved` | `0` |
+| 6 | `u32` | `payload_len` | Payload size in bytes |
+| 10 | `[u8]` | `payload` | Message body |
+
+## Server → Client Messages
+
+| Type | Name | Purpose |
+|---|---|---|
+| `0x01` | `HelloAck` | Session ID, server timestamp, capability bits |
+| `0x02` | `DefineFont` | Raw SFNT font bytes (`font_id`, `ttc_index`, variation axes, data) |
+| `0x03` | `DefineImage` | Encoded image (`image_id`, PNG/JPEG/WebP/AVIF/RGBA8, width, height, data) |
+| `0x04` | `DefineDisplayList` | Retained vector draw ops (`display_list_id`, bounds, `PaintOp` stream) |
+| `0x05` | `EvictResources` | Drop unused font/image/display-list IDs from client cache |
+| `0x06` | `SceneFrame` | Lightweight compositor tree (`frame_seq`, `ack_input_seq`, `ScrollNode[]`, `LayerQuad[]`) |
+| `0x07` | `PageMeta` | URL, title, cursor shape, navigation state |
+
+## PaintOp Opcodes (inside `DefineDisplayList`)
+
+| Op | Name | Summary |
+|---|---|---|
+| `0x01` | `Save` | Push canvas state |
+| `0x02` | `Restore` | Pop canvas state |
+| `0x03` | `SaveLayer` | Offscreen layer with optional bounds, alpha, blend mode, blur sigma |
+| `0x04` | `Translate` | `dx, dy` |
+| `0x05` | `Scale` | `sx, sy` |
+| `0x06` | `ConcatMatrix` | 2D affine 6-element matrix |
+| `0x07` | `ClipRect` | Clip to axis-aligned rect |
+| `0x08` | `ClipRRect` | Clip to rounded rect |
+| `0x10` | `DrawRect` | Fill/stroke rect with `Paint` |
+| `0x11` | `DrawRRect` | Fill/stroke rounded rect with `Paint` |
+| `0x12` | `DrawCircle` | Fill/stroke circle with `Paint` |
+| `0x13` | `DrawLine` | Stroke line with `Paint` |
+| `0x14` | `DrawPath` | Move/Line/Quad/Cubic/Close path with `Paint` |
+| `0x15` | `DrawImageRect` | Blit cached `image_id` from `src` to `dst` |
+| `0x16` | `DrawGlyphs` | Draw HarfBuzz-shaped glyph IDs + exact `(x, y)` positions with cached `font_id` |
+| `0x17` | `DrawText` | Draw UTF-8 string with cached `font_id` (convenience op for synth/CDP producers) |
+
+## Client → Server Messages
+
+| Type | Name | Purpose |
+|---|---|---|
+| `0x80` | `ClientHello` | Initial viewport size, DPR, client name |
+| `0x81` | `ViewportResize` | Updated logical viewport size and DPR |
+| `0x82` | `Navigate` | Navigate active tab to URL |
+| `0x83` | `PointerEvent` | Mouse move/down/up (`seq`, button, x, y, modifiers) |
+| `0x84` | `ScrollEvent` | Scroll delta + client's predicted scroll offset (`seq`, `scroll_id`, deltas, predicted) |
+| `0x85` | `KeyEvent` | Key down/up (`seq`, modifiers, code, key, text) |
+| `0x86` | `NavAction` | Back / Forward / Reload |
+
+## Optimistic Local Scroll & Reconciliation
+
+Each `ScrollEvent` carries a monotonically increasing `seq` and the client's `predicted_x / predicted_y`.
+The client immediately updates its local predicted scroll offset for `scroll_id` and re-composites cached `SkPicture` layers at 120fps.
+Every `SceneFrame` carries `ack_input_seq` plus the server's authoritative `scroll_x / scroll_y`.
+- While `frame.ack_input_seq < latest_local_scroll_seq`, the client keeps its local predicted scroll offset (preventing snap-back jitter on high-RTT links).
+- Once `frame.ack_input_seq >= latest_local_scroll_seq`, the client reconciles directly to the server's authoritative offset.

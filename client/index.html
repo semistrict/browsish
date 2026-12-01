@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>browsish</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #070b14;
+        --chrome: #0d1424;
+        --border: #1e293b;
+        --text: #e2e8f0;
+        --muted: #64748b;
+        --accent: #38bdf8;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      }
+      #app {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+      }
+      #chrome {
+        height: 44px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 0 12px;
+        background: var(--chrome);
+        border-bottom: 1px solid var(--border);
+        user-select: none;
+        flex-shrink: 0;
+      }
+      .nav-btn {
+        width: 28px;
+        height: 28px;
+        border: 1px solid var(--border);
+        background: #111827;
+        color: var(--text);
+        border-radius: 6px;
+        cursor: pointer;
+        font-size: 13px;
+        display: grid;
+        place-items: center;
+      }
+      .nav-btn:disabled {
+        opacity: 0.35;
+        cursor: default;
+      }
+      .nav-btn:hover:not(:disabled) {
+        border-color: var(--accent);
+      }
+      #url-form {
+        flex: 1;
+        display: flex;
+      }
+      #url-input {
+        width: 100%;
+        height: 28px;
+        padding: 0 10px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: #060a12;
+        color: var(--text);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        outline: none;
+      }
+      #url-input:focus {
+        border-color: var(--accent);
+      }
+      #status-pill {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        padding: 4px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        color: var(--muted);
+        white-space: nowrap;
+      }
+      #status-pill.connected {
+        color: #4ade80;
+        border-color: #14532d;
+      }
+      #viewport-wrap {
+        position: relative;
+        flex: 1;
+        overflow: hidden;
+      }
+      #surface {
+        display: block;
+        width: 100%;
+        height: 100%;
+        outline: none;
+      }
+      #hud {
+        position: absolute;
+        right: 12px;
+        bottom: 12px;
+        background: rgba(7, 11, 20, 0.86);
+        backdrop-filter: blur(8px);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        line-height: 1.5;
+        color: #cbd5e1;
+        pointer-events: none;
+        min-width: 220px;
+      }
+      #hud .k {
+        color: #64748b;
+      }
+      #hud .v {
+        color: #38bdf8;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <header id="chrome">
+        <button id="btn-back" class="nav-btn" title="Back" disabled>&#8592;</button>
+        <button id="btn-fwd" class="nav-btn" title="Forward" disabled>&#8594;</button>
+        <button id="btn-reload" class="nav-btn" title="Reload">&#8635;</button>
+        <form id="url-form">
+          <input id="url-input" type="text" value="browsish://demo" spellcheck="false" />
+        </form>
+        <span id="status-pill">connecting…</span>
+      </header>
+      <main id="viewport-wrap">
+        <canvas id="surface" tabindex="0"></canvas>
+        <div id="hud">booting CanvasKit…</div>
+      </main>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,481 @@
+/// Wire frame magic bytes (`"BV"` in little-endian).
+pub const BVS_MAGIC: u16 = 0x4256;
+pub const BVS_VERSION: u8 = 1;
+
+/// Axis-aligned rectangle `[left, top, right, bottom]` in logical CSS pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl Rect {
+    pub const fn new(left: f32, top: f32, right: f32, bottom: f32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub const fn xywh(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }
+    }
+
+    pub fn width(self) -> f32 {
+        self.right - self.left
+    }
+
+    pub fn height(self) -> f32 {
+        self.bottom - self.top
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+}
+
+/// 2D affine transform `[scale_x, skew_x, trans_x, skew_y, scale_y, trans_y]`.
+pub type Matrix2d = [f32; 6];
+
+pub const IDENTITY_MATRIX: Matrix2d = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BlendMode {
+    SrcOver = 0,
+    Multiply = 1,
+    Screen = 2,
+    Overlay = 3,
+    Src = 4,
+    Clear = 5,
+}
+
+impl BlendMode {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::SrcOver),
+            1 => Some(Self::Multiply),
+            2 => Some(Self::Screen),
+            3 => Some(Self::Overlay),
+            4 => Some(Self::Src),
+            5 => Some(Self::Clear),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinearGradient {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub colors: Vec<u32>,
+    pub positions: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Paint {
+    /// ARGB8888 color.
+    pub color: u32,
+    pub stroke: bool,
+    pub stroke_width: f32,
+    pub antialias: bool,
+    pub blend_mode: BlendMode,
+    pub linear_gradient: Option<LinearGradient>,
+    pub blur_sigma: Option<f32>,
+}
+
+impl Paint {
+    pub fn fill(color: u32) -> Self {
+        Self {
+            color,
+            stroke: false,
+            stroke_width: 0.0,
+            antialias: true,
+            blend_mode: BlendMode::SrcOver,
+            linear_gradient: None,
+            blur_sigma: None,
+        }
+    }
+
+    pub fn stroke(color: u32, width: f32) -> Self {
+        Self {
+            color,
+            stroke: true,
+            stroke_width: width,
+            antialias: true,
+            blend_mode: BlendMode::SrcOver,
+            linear_gradient: None,
+            blur_sigma: None,
+        }
+    }
+
+    pub fn with_linear_gradient(mut self, grad: LinearGradient) -> Self {
+        self.linear_gradient = Some(grad);
+        self
+    }
+
+    pub fn with_blur(mut self, sigma: f32) -> Self {
+        self.blur_sigma = Some(sigma);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PathVerb {
+    Move = 0,
+    Line = 1,
+    Quad = 2,
+    Cubic = 3,
+    Close = 4,
+}
+
+impl PathVerb {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Move),
+            1 => Some(Self::Line),
+            2 => Some(Self::Quad),
+            3 => Some(Self::Cubic),
+            4 => Some(Self::Close),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PaintOp {
+    Save,
+    Restore,
+    SaveLayer {
+        bounds: Option<Rect>,
+        alpha: u8,
+        blend_mode: BlendMode,
+        blur_sigma: f32,
+    },
+    Translate {
+        dx: f32,
+        dy: f32,
+    },
+    Scale {
+        sx: f32,
+        sy: f32,
+    },
+    ConcatMatrix {
+        matrix: Matrix2d,
+    },
+    ClipRect {
+        rect: Rect,
+        antialias: bool,
+    },
+    ClipRRect {
+        rect: Rect,
+        rx: f32,
+        ry: f32,
+        antialias: bool,
+    },
+    DrawRect {
+        rect: Rect,
+        paint: Paint,
+    },
+    DrawRRect {
+        rect: Rect,
+        rx: f32,
+        ry: f32,
+        paint: Paint,
+    },
+    DrawCircle {
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        paint: Paint,
+    },
+    DrawLine {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        paint: Paint,
+    },
+    DrawPath {
+        verbs: Vec<PathVerb>,
+        points: Vec<f32>,
+        paint: Paint,
+    },
+    DrawImageRect {
+        image_id: u64,
+        src: Rect,
+        dst: Rect,
+        sampling: u8,
+        alpha: u8,
+    },
+    DrawGlyphs {
+        font_id: u64,
+        size: f32,
+        origin_x: f32,
+        origin_y: f32,
+        paint: Paint,
+        glyphs: Vec<u16>,
+        /// Interleaved `[x0, y0, x1, y1, ...]` relative to `(origin_x, origin_y)`.
+        positions: Vec<f32>,
+    },
+    DrawText {
+        font_id: u64,
+        size: f32,
+        x: f32,
+        y: f32,
+        paint: Paint,
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FontAxis {
+    pub tag: u32,
+    pub value: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ImageEncoding {
+    Png = 0,
+    Jpeg = 1,
+    Webp = 2,
+    Avif = 3,
+    Rgba8888 = 4,
+}
+
+impl ImageEncoding {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Png),
+            1 => Some(Self::Jpeg),
+            2 => Some(Self::Webp),
+            3 => Some(Self::Avif),
+            4 => Some(Self::Rgba8888),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollNode {
+    pub scroll_id: u32,
+    pub parent_scroll_id: u32,
+    pub viewport_rect: Rect,
+    pub content_w: f32,
+    pub content_h: f32,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LayerQuadKind {
+    DisplayList { display_list_id: u64 },
+    SolidColor { rect: Rect, color: u32 },
+    ExternalTexture { surface_id: u64, dst_rect: Rect },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerQuad {
+    pub layer_id: u32,
+    pub scroll_id: u32,
+    pub clip_scroll_id: u32,
+    pub opacity: f32,
+    pub transform: Matrix2d,
+    pub clip_rect: Option<Rect>,
+    pub kind: LayerQuadKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CursorKind {
+    Default = 0,
+    Pointer = 1,
+    Text = 2,
+    Grab = 3,
+    Grabbing = 4,
+    NotAllowed = 5,
+    EwResize = 6,
+    NsResize = 7,
+}
+
+impl CursorKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Default),
+            1 => Some(Self::Pointer),
+            2 => Some(Self::Text),
+            3 => Some(Self::Grab),
+            4 => Some(Self::Grabbing),
+            5 => Some(Self::NotAllowed),
+            6 => Some(Self::EwResize),
+            7 => Some(Self::NsResize),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerMessage {
+    HelloAck {
+        session_id: String,
+        server_time_us: u64,
+        capabilities: u32,
+    },
+    DefineFont {
+        font_id: u64,
+        ttc_index: u32,
+        family_hint: String,
+        axes: Vec<FontAxis>,
+        data: Vec<u8>,
+    },
+    DefineImage {
+        image_id: u64,
+        encoding: ImageEncoding,
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    },
+    DefineDisplayList {
+        display_list_id: u64,
+        bounds: Rect,
+        ops: Vec<PaintOp>,
+    },
+    EvictResources {
+        fonts: Vec<u64>,
+        images: Vec<u64>,
+        display_lists: Vec<u64>,
+    },
+    SceneFrame {
+        frame_seq: u64,
+        ack_input_seq: u64,
+        viewport_w: f32,
+        viewport_h: f32,
+        dpr: f32,
+        clear_color: u32,
+        scroll_nodes: Vec<ScrollNode>,
+        layers: Vec<LayerQuad>,
+    },
+    PageMeta {
+        url: String,
+        title: String,
+        cursor: CursorKind,
+        can_go_back: bool,
+        can_go_forward: bool,
+        is_loading: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PointerKind {
+    Move = 0,
+    Down = 1,
+    Up = 2,
+}
+
+impl PointerKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Move),
+            1 => Some(Self::Down),
+            2 => Some(Self::Up),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KeyKind {
+    Down = 0,
+    Up = 1,
+}
+
+impl KeyKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Down),
+            1 => Some(Self::Up),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NavActionKind {
+    Back = 0,
+    Forward = 1,
+    Reload = 2,
+}
+
+impl NavActionKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Back),
+            1 => Some(Self::Forward),
+            2 => Some(Self::Reload),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientMessage {
+    ClientHello {
+        viewport_w: f32,
+        viewport_h: f32,
+        dpr: f32,
+        client_name: String,
+    },
+    ViewportResize {
+        viewport_w: f32,
+        viewport_h: f32,
+        dpr: f32,
+    },
+    Navigate {
+        url: String,
+    },
+    PointerEvent {
+        seq: u64,
+        kind: PointerKind,
+        button: u8,
+        x: f32,
+        y: f32,
+        modifiers: u8,
+    },
+    ScrollEvent {
+        seq: u64,
+        scroll_id: u32,
+        x: f32,
+        y: f32,
+        delta_x: f32,
+        delta_y: f32,
+        predicted_x: f32,
+        predicted_y: f32,
+    },
+    KeyEvent {
+        seq: u64,
+        kind: KeyKind,
+        modifiers: u8,
+        code: String,
+        key: String,
+        text: String,
+    },
+    NavAction {
+        action: NavActionKind,
+    },
+}

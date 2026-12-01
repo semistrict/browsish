@@ -1,0 +1,1242 @@
+use thiserror::Error;
+
+use crate::types::*;
+
+const MSG_HELLO_ACK: u8 = 0x01;
+const MSG_DEFINE_FONT: u8 = 0x02;
+const MSG_DEFINE_IMAGE: u8 = 0x03;
+const MSG_DEFINE_DISPLAY_LIST: u8 = 0x04;
+const MSG_EVICT_RESOURCES: u8 = 0x05;
+const MSG_SCENE_FRAME: u8 = 0x06;
+const MSG_PAGE_META: u8 = 0x07;
+
+const MSG_CLIENT_HELLO: u8 = 0x80;
+const MSG_VIEWPORT_RESIZE: u8 = 0x81;
+const MSG_NAVIGATE: u8 = 0x82;
+const MSG_POINTER_EVENT: u8 = 0x83;
+const MSG_SCROLL_EVENT: u8 = 0x84;
+const MSG_KEY_EVENT: u8 = 0x85;
+const MSG_NAV_ACTION: u8 = 0x86;
+
+const OP_SAVE: u8 = 0x01;
+const OP_RESTORE: u8 = 0x02;
+const OP_SAVE_LAYER: u8 = 0x03;
+const OP_TRANSLATE: u8 = 0x04;
+const OP_SCALE: u8 = 0x05;
+const OP_CONCAT_MATRIX: u8 = 0x06;
+const OP_CLIP_RECT: u8 = 0x07;
+const OP_CLIP_RRECT: u8 = 0x08;
+const OP_DRAW_RECT: u8 = 0x10;
+const OP_DRAW_RRECT: u8 = 0x11;
+const OP_DRAW_CIRCLE: u8 = 0x12;
+const OP_DRAW_LINE: u8 = 0x13;
+const OP_DRAW_PATH: u8 = 0x14;
+const OP_DRAW_IMAGE_RECT: u8 = 0x15;
+const OP_DRAW_GLYPHS: u8 = 0x16;
+const OP_DRAW_TEXT: u8 = 0x17;
+
+const PAINT_FLAG_STROKE: u8 = 1 << 0;
+const PAINT_FLAG_ANTIALIAS: u8 = 1 << 1;
+const PAINT_FLAG_LINEAR_GRADIENT: u8 = 1 << 2;
+const PAINT_FLAG_BLUR: u8 = 1 << 3;
+
+#[derive(Debug, Error)]
+pub enum DecodeError {
+    #[error("unexpected end of buffer")]
+    UnexpectedEof,
+    #[error("invalid magic: 0x{0:04x}")]
+    InvalidMagic(u16),
+    #[error("unsupported version: {0}")]
+    UnsupportedVersion(u8),
+    #[error("payload length mismatch: header={expected}, actual={actual}")]
+    LengthMismatch { expected: usize, actual: usize },
+    #[error("unknown message type: 0x{0:02x}")]
+    UnknownMessageType(u8),
+    #[error("unknown opcode: 0x{0:02x}")]
+    UnknownOpcode(u8),
+    #[error("invalid enum discriminant for {0}: {1}")]
+    InvalidEnum(&'static str, u8),
+    #[error("invalid utf-8 string: {0}")]
+    InvalidUtf8(#[from] std::str::Utf8Error),
+}
+
+struct Writer {
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn f32(&mut self, v: f32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn bytes(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    fn str(&mut self, s: &str) {
+        let len = u16::try_from(s.len()).expect("string exceeds u16::MAX bytes");
+        self.u16(len);
+        self.bytes(s.as_bytes());
+    }
+
+    fn rect(&mut self, r: Rect) {
+        self.f32(r.left);
+        self.f32(r.top);
+        self.f32(r.right);
+        self.f32(r.bottom);
+    }
+
+    fn opt_rect(&mut self, r: Option<Rect>) {
+        match r {
+            Some(r) => self.rect(r),
+            None => {
+                self.f32(f32::NAN);
+                self.f32(0.0);
+                self.f32(0.0);
+                self.f32(0.0);
+            }
+        }
+    }
+
+    fn matrix(&mut self, m: Matrix2d) {
+        for v in m {
+            self.f32(v);
+        }
+    }
+
+    fn paint(&mut self, p: &Paint) {
+        let mut flags = 0u8;
+        if p.stroke {
+            flags |= PAINT_FLAG_STROKE;
+        }
+        if p.antialias {
+            flags |= PAINT_FLAG_ANTIALIAS;
+        }
+        if p.linear_gradient.is_some() {
+            flags |= PAINT_FLAG_LINEAR_GRADIENT;
+        }
+        if p.blur_sigma.is_some() {
+            flags |= PAINT_FLAG_BLUR;
+        }
+        self.u8(flags);
+        self.u32(p.color);
+        if p.stroke {
+            self.f32(p.stroke_width);
+        }
+        self.u8(p.blend_mode as u8);
+        if let Some(g) = &p.linear_gradient {
+            self.f32(g.x0);
+            self.f32(g.y0);
+            self.f32(g.x1);
+            self.f32(g.y1);
+            let n = u8::try_from(g.colors.len()).expect("gradient stops exceed u8::MAX");
+            debug_assert_eq!(g.colors.len(), g.positions.len());
+            self.u8(n);
+            for &c in &g.colors {
+                self.u32(c);
+            }
+            for &pos in &g.positions {
+                self.f32(pos);
+            }
+        }
+        if let Some(sigma) = p.blur_sigma {
+            self.f32(sigma);
+        }
+    }
+
+    fn paint_op(&mut self, op: &PaintOp) {
+        match op {
+            PaintOp::Save => self.u8(OP_SAVE),
+            PaintOp::Restore => self.u8(OP_RESTORE),
+            PaintOp::SaveLayer {
+                bounds,
+                alpha,
+                blend_mode,
+                blur_sigma,
+            } => {
+                self.u8(OP_SAVE_LAYER);
+                self.opt_rect(*bounds);
+                self.u8(*alpha);
+                self.u8(*blend_mode as u8);
+                self.f32(*blur_sigma);
+            }
+            PaintOp::Translate { dx, dy } => {
+                self.u8(OP_TRANSLATE);
+                self.f32(*dx);
+                self.f32(*dy);
+            }
+            PaintOp::Scale { sx, sy } => {
+                self.u8(OP_SCALE);
+                self.f32(*sx);
+                self.f32(*sy);
+            }
+            PaintOp::ConcatMatrix { matrix } => {
+                self.u8(OP_CONCAT_MATRIX);
+                self.matrix(*matrix);
+            }
+            PaintOp::ClipRect { rect, antialias } => {
+                self.u8(OP_CLIP_RECT);
+                self.rect(*rect);
+                self.u8(u8::from(*antialias));
+            }
+            PaintOp::ClipRRect {
+                rect,
+                rx,
+                ry,
+                antialias,
+            } => {
+                self.u8(OP_CLIP_RRECT);
+                self.rect(*rect);
+                self.f32(*rx);
+                self.f32(*ry);
+                self.u8(u8::from(*antialias));
+            }
+            PaintOp::DrawRect { rect, paint } => {
+                self.u8(OP_DRAW_RECT);
+                self.rect(*rect);
+                self.paint(paint);
+            }
+            PaintOp::DrawRRect {
+                rect,
+                rx,
+                ry,
+                paint,
+            } => {
+                self.u8(OP_DRAW_RRECT);
+                self.rect(*rect);
+                self.f32(*rx);
+                self.f32(*ry);
+                self.paint(paint);
+            }
+            PaintOp::DrawCircle {
+                cx,
+                cy,
+                radius,
+                paint,
+            } => {
+                self.u8(OP_DRAW_CIRCLE);
+                self.f32(*cx);
+                self.f32(*cy);
+                self.f32(*radius);
+                self.paint(paint);
+            }
+            PaintOp::DrawLine {
+                x0,
+                y0,
+                x1,
+                y1,
+                paint,
+            } => {
+                self.u8(OP_DRAW_LINE);
+                self.f32(*x0);
+                self.f32(*y0);
+                self.f32(*x1);
+                self.f32(*y1);
+                self.paint(paint);
+            }
+            PaintOp::DrawPath {
+                verbs,
+                points,
+                paint,
+            } => {
+                self.u8(OP_DRAW_PATH);
+                self.u32(verbs.len() as u32);
+                for &v in verbs {
+                    self.u8(v as u8);
+                }
+                self.u32(points.len() as u32);
+                for &pt in points {
+                    self.f32(pt);
+                }
+                self.paint(paint);
+            }
+            PaintOp::DrawImageRect {
+                image_id,
+                src,
+                dst,
+                sampling,
+                alpha,
+            } => {
+                self.u8(OP_DRAW_IMAGE_RECT);
+                self.u64(*image_id);
+                self.rect(*src);
+                self.rect(*dst);
+                self.u8(*sampling);
+                self.u8(*alpha);
+            }
+            PaintOp::DrawGlyphs {
+                font_id,
+                size,
+                origin_x,
+                origin_y,
+                paint,
+                glyphs,
+                positions,
+            } => {
+                self.u8(OP_DRAW_GLYPHS);
+                self.u64(*font_id);
+                self.f32(*size);
+                self.f32(*origin_x);
+                self.f32(*origin_y);
+                self.paint(paint);
+                let count = u16::try_from(glyphs.len()).expect("glyph run exceeds u16::MAX");
+                debug_assert_eq!(positions.len(), glyphs.len() * 2);
+                self.u16(count);
+                for &g in glyphs {
+                    self.u16(g);
+                }
+                for &p in positions {
+                    self.f32(p);
+                }
+            }
+            PaintOp::DrawText {
+                font_id,
+                size,
+                x,
+                y,
+                paint,
+                text,
+            } => {
+                self.u8(OP_DRAW_TEXT);
+                self.u64(*font_id);
+                self.f32(*size);
+                self.f32(*x);
+                self.f32(*y);
+                self.paint(paint);
+                self.str(text);
+            }
+        }
+    }
+
+    fn wrap_envelope(msg_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(10 + payload.len());
+        out.extend_from_slice(&BVS_MAGIC.to_le_bytes());
+        out.push(BVS_VERSION);
+        out.push(msg_type);
+        out.push(0); // flags
+        out.push(0); // reserved
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        if self.pos + n > self.buf.len() {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+
+    fn u8(&mut self) -> Result<u8, DecodeError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, DecodeError> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn u32(&mut self) -> Result<u32, DecodeError> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, DecodeError> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn f32(&mut self) -> Result<f32, DecodeError> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+
+    fn str(&mut self) -> Result<String, DecodeError> {
+        let len = self.u16()? as usize;
+        let b = self.take(len)?;
+        Ok(std::str::from_utf8(b)?.to_owned())
+    }
+
+    fn rect(&mut self) -> Result<Rect, DecodeError> {
+        Ok(Rect {
+            left: self.f32()?,
+            top: self.f32()?,
+            right: self.f32()?,
+            bottom: self.f32()?,
+        })
+    }
+
+    fn opt_rect(&mut self) -> Result<Option<Rect>, DecodeError> {
+        let r = self.rect()?;
+        if r.left.is_nan() {
+            Ok(None)
+        } else {
+            Ok(Some(r))
+        }
+    }
+
+    fn matrix(&mut self) -> Result<Matrix2d, DecodeError> {
+        Ok([
+            self.f32()?,
+            self.f32()?,
+            self.f32()?,
+            self.f32()?,
+            self.f32()?,
+            self.f32()?,
+        ])
+    }
+
+    fn paint(&mut self) -> Result<Paint, DecodeError> {
+        let flags = self.u8()?;
+        let color = self.u32()?;
+        let stroke = (flags & PAINT_FLAG_STROKE) != 0;
+        let antialias = (flags & PAINT_FLAG_ANTIALIAS) != 0;
+        let stroke_width = if stroke { self.f32()? } else { 0.0 };
+        let bm_raw = self.u8()?;
+        let blend_mode =
+            BlendMode::from_u8(bm_raw).ok_or(DecodeError::InvalidEnum("BlendMode", bm_raw))?;
+        let linear_gradient = if (flags & PAINT_FLAG_LINEAR_GRADIENT) != 0 {
+            let x0 = self.f32()?;
+            let y0 = self.f32()?;
+            let x1 = self.f32()?;
+            let y1 = self.f32()?;
+            let n = self.u8()? as usize;
+            let mut colors = Vec::with_capacity(n);
+            for _ in 0..n {
+                colors.push(self.u32()?);
+            }
+            let mut positions = Vec::with_capacity(n);
+            for _ in 0..n {
+                positions.push(self.f32()?);
+            }
+            Some(LinearGradient {
+                x0,
+                y0,
+                x1,
+                y1,
+                colors,
+                positions,
+            })
+        } else {
+            None
+        };
+        let blur_sigma = if (flags & PAINT_FLAG_BLUR) != 0 {
+            Some(self.f32()?)
+        } else {
+            None
+        };
+        Ok(Paint {
+            color,
+            stroke,
+            stroke_width,
+            antialias,
+            blend_mode,
+            linear_gradient,
+            blur_sigma,
+        })
+    }
+
+    fn paint_op(&mut self) -> Result<PaintOp, DecodeError> {
+        let op = self.u8()?;
+        match op {
+            OP_SAVE => Ok(PaintOp::Save),
+            OP_RESTORE => Ok(PaintOp::Restore),
+            OP_SAVE_LAYER => {
+                let bounds = self.opt_rect()?;
+                let alpha = self.u8()?;
+                let bm_raw = self.u8()?;
+                let blend_mode = BlendMode::from_u8(bm_raw)
+                    .ok_or(DecodeError::InvalidEnum("BlendMode", bm_raw))?;
+                let blur_sigma = self.f32()?;
+                Ok(PaintOp::SaveLayer {
+                    bounds,
+                    alpha,
+                    blend_mode,
+                    blur_sigma,
+                })
+            }
+            OP_TRANSLATE => Ok(PaintOp::Translate {
+                dx: self.f32()?,
+                dy: self.f32()?,
+            }),
+            OP_SCALE => Ok(PaintOp::Scale {
+                sx: self.f32()?,
+                sy: self.f32()?,
+            }),
+            OP_CONCAT_MATRIX => Ok(PaintOp::ConcatMatrix {
+                matrix: self.matrix()?,
+            }),
+            OP_CLIP_RECT => Ok(PaintOp::ClipRect {
+                rect: self.rect()?,
+                antialias: self.u8()? != 0,
+            }),
+            OP_CLIP_RRECT => Ok(PaintOp::ClipRRect {
+                rect: self.rect()?,
+                rx: self.f32()?,
+                ry: self.f32()?,
+                antialias: self.u8()? != 0,
+            }),
+            OP_DRAW_RECT => Ok(PaintOp::DrawRect {
+                rect: self.rect()?,
+                paint: self.paint()?,
+            }),
+            OP_DRAW_RRECT => Ok(PaintOp::DrawRRect {
+                rect: self.rect()?,
+                rx: self.f32()?,
+                ry: self.f32()?,
+                paint: self.paint()?,
+            }),
+            OP_DRAW_CIRCLE => Ok(PaintOp::DrawCircle {
+                cx: self.f32()?,
+                cy: self.f32()?,
+                radius: self.f32()?,
+                paint: self.paint()?,
+            }),
+            OP_DRAW_LINE => Ok(PaintOp::DrawLine {
+                x0: self.f32()?,
+                y0: self.f32()?,
+                x1: self.f32()?,
+                y1: self.f32()?,
+                paint: self.paint()?,
+            }),
+            OP_DRAW_PATH => {
+                let v_len = self.u32()? as usize;
+                let mut verbs = Vec::with_capacity(v_len);
+                for _ in 0..v_len {
+                    let raw = self.u8()?;
+                    verbs.push(
+                        PathVerb::from_u8(raw).ok_or(DecodeError::InvalidEnum("PathVerb", raw))?,
+                    );
+                }
+                let p_len = self.u32()? as usize;
+                let mut points = Vec::with_capacity(p_len);
+                for _ in 0..p_len {
+                    points.push(self.f32()?);
+                }
+                let paint = self.paint()?;
+                Ok(PaintOp::DrawPath {
+                    verbs,
+                    points,
+                    paint,
+                })
+            }
+            OP_DRAW_IMAGE_RECT => Ok(PaintOp::DrawImageRect {
+                image_id: self.u64()?,
+                src: self.rect()?,
+                dst: self.rect()?,
+                sampling: self.u8()?,
+                alpha: self.u8()?,
+            }),
+            OP_DRAW_GLYPHS => {
+                let font_id = self.u64()?;
+                let size = self.f32()?;
+                let origin_x = self.f32()?;
+                let origin_y = self.f32()?;
+                let paint = self.paint()?;
+                let count = self.u16()? as usize;
+                let mut glyphs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    glyphs.push(self.u16()?);
+                }
+                let mut positions = Vec::with_capacity(count * 2);
+                for _ in 0..count * 2 {
+                    positions.push(self.f32()?);
+                }
+                Ok(PaintOp::DrawGlyphs {
+                    font_id,
+                    size,
+                    origin_x,
+                    origin_y,
+                    paint,
+                    glyphs,
+                    positions,
+                })
+            }
+            OP_DRAW_TEXT => Ok(PaintOp::DrawText {
+                font_id: self.u64()?,
+                size: self.f32()?,
+                x: self.f32()?,
+                y: self.f32()?,
+                paint: self.paint()?,
+                text: self.str()?,
+            }),
+            other => Err(DecodeError::UnknownOpcode(other)),
+        }
+    }
+}
+
+fn unwrap_envelope(frame: &[u8]) -> Result<(u8, &[u8]), DecodeError> {
+    let mut r = Reader::new(frame);
+    let magic = r.u16()?;
+    if magic != BVS_MAGIC {
+        return Err(DecodeError::InvalidMagic(magic));
+    }
+    let version = r.u8()?;
+    if version != BVS_VERSION {
+        return Err(DecodeError::UnsupportedVersion(version));
+    }
+    let msg_type = r.u8()?;
+    let _flags = r.u8()?;
+    let _reserved = r.u8()?;
+    let payload_len = r.u32()? as usize;
+    let remaining = &frame[r.pos..];
+    if remaining.len() != payload_len {
+        return Err(DecodeError::LengthMismatch {
+            expected: payload_len,
+            actual: remaining.len(),
+        });
+    }
+    Ok((msg_type, remaining))
+}
+
+pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
+    let mut w = Writer::new(256);
+    let msg_type = match msg {
+        ServerMessage::HelloAck {
+            session_id,
+            server_time_us,
+            capabilities,
+        } => {
+            w.str(session_id);
+            w.u64(*server_time_us);
+            w.u32(*capabilities);
+            MSG_HELLO_ACK
+        }
+        ServerMessage::DefineFont {
+            font_id,
+            ttc_index,
+            family_hint,
+            axes,
+            data,
+        } => {
+            w.u64(*font_id);
+            w.u32(*ttc_index);
+            w.str(family_hint);
+            w.u16(axes.len() as u16);
+            for a in axes {
+                w.u32(a.tag);
+                w.f32(a.value);
+            }
+            w.u32(data.len() as u32);
+            w.bytes(data);
+            MSG_DEFINE_FONT
+        }
+        ServerMessage::DefineImage {
+            image_id,
+            encoding,
+            width,
+            height,
+            data,
+        } => {
+            w.u64(*image_id);
+            w.u8(*encoding as u8);
+            w.u32(*width);
+            w.u32(*height);
+            w.u32(data.len() as u32);
+            w.bytes(data);
+            MSG_DEFINE_IMAGE
+        }
+        ServerMessage::DefineDisplayList {
+            display_list_id,
+            bounds,
+            ops,
+        } => {
+            w.u64(*display_list_id);
+            w.rect(*bounds);
+            w.u32(ops.len() as u32);
+            let mut ops_w = Writer::new(ops.len() * 24);
+            for op in ops {
+                ops_w.paint_op(op);
+            }
+            w.u32(ops_w.buf.len() as u32);
+            w.bytes(&ops_w.buf);
+            MSG_DEFINE_DISPLAY_LIST
+        }
+        ServerMessage::EvictResources {
+            fonts,
+            images,
+            display_lists,
+        } => {
+            w.u16(fonts.len() as u16);
+            for &id in fonts {
+                w.u64(id);
+            }
+            w.u16(images.len() as u16);
+            for &id in images {
+                w.u64(id);
+            }
+            w.u16(display_lists.len() as u16);
+            for &id in display_lists {
+                w.u64(id);
+            }
+            MSG_EVICT_RESOURCES
+        }
+        ServerMessage::SceneFrame {
+            frame_seq,
+            ack_input_seq,
+            viewport_w,
+            viewport_h,
+            dpr,
+            clear_color,
+            scroll_nodes,
+            layers,
+        } => {
+            w.u64(*frame_seq);
+            w.u64(*ack_input_seq);
+            w.f32(*viewport_w);
+            w.f32(*viewport_h);
+            w.f32(*dpr);
+            w.u32(*clear_color);
+            w.u16(scroll_nodes.len() as u16);
+            for s in scroll_nodes {
+                w.u32(s.scroll_id);
+                w.u32(s.parent_scroll_id);
+                w.rect(s.viewport_rect);
+                w.f32(s.content_w);
+                w.f32(s.content_h);
+                w.f32(s.scroll_x);
+                w.f32(s.scroll_y);
+            }
+            w.u16(layers.len() as u16);
+            for l in layers {
+                w.u32(l.layer_id);
+                w.u32(l.scroll_id);
+                w.u32(l.clip_scroll_id);
+                let kind_tag = match l.kind {
+                    LayerQuadKind::DisplayList { .. } => 0u8,
+                    LayerQuadKind::SolidColor { .. } => 1u8,
+                    LayerQuadKind::ExternalTexture { .. } => 2u8,
+                };
+                w.u8(kind_tag);
+                w.f32(l.opacity);
+                w.matrix(l.transform);
+                w.opt_rect(l.clip_rect);
+                match l.kind {
+                    LayerQuadKind::DisplayList { display_list_id } => {
+                        w.u64(display_list_id);
+                    }
+                    LayerQuadKind::SolidColor { rect, color } => {
+                        w.rect(rect);
+                        w.u32(color);
+                    }
+                    LayerQuadKind::ExternalTexture {
+                        surface_id,
+                        dst_rect,
+                    } => {
+                        w.u64(surface_id);
+                        w.rect(dst_rect);
+                    }
+                }
+            }
+            MSG_SCENE_FRAME
+        }
+        ServerMessage::PageMeta {
+            url,
+            title,
+            cursor,
+            can_go_back,
+            can_go_forward,
+            is_loading,
+        } => {
+            w.str(url);
+            w.str(title);
+            w.u8(*cursor as u8);
+            w.u8(u8::from(*can_go_back));
+            w.u8(u8::from(*can_go_forward));
+            w.u8(u8::from(*is_loading));
+            MSG_PAGE_META
+        }
+    };
+    Writer::wrap_envelope(msg_type, &w.buf)
+}
+
+pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError> {
+    let (msg_type, payload) = unwrap_envelope(frame)?;
+    let mut r = Reader::new(payload);
+    match msg_type {
+        MSG_HELLO_ACK => Ok(ServerMessage::HelloAck {
+            session_id: r.str()?,
+            server_time_us: r.u64()?,
+            capabilities: r.u32()?,
+        }),
+        MSG_DEFINE_FONT => {
+            let font_id = r.u64()?;
+            let ttc_index = r.u32()?;
+            let family_hint = r.str()?;
+            let axis_count = r.u16()? as usize;
+            let mut axes = Vec::with_capacity(axis_count);
+            for _ in 0..axis_count {
+                axes.push(FontAxis {
+                    tag: r.u32()?,
+                    value: r.f32()?,
+                });
+            }
+            let data_len = r.u32()? as usize;
+            let data = r.take(data_len)?.to_vec();
+            Ok(ServerMessage::DefineFont {
+                font_id,
+                ttc_index,
+                family_hint,
+                axes,
+                data,
+            })
+        }
+        MSG_DEFINE_IMAGE => {
+            let image_id = r.u64()?;
+            let enc_raw = r.u8()?;
+            let encoding = ImageEncoding::from_u8(enc_raw)
+                .ok_or(DecodeError::InvalidEnum("ImageEncoding", enc_raw))?;
+            let width = r.u32()?;
+            let height = r.u32()?;
+            let data_len = r.u32()? as usize;
+            let data = r.take(data_len)?.to_vec();
+            Ok(ServerMessage::DefineImage {
+                image_id,
+                encoding,
+                width,
+                height,
+                data,
+            })
+        }
+        MSG_DEFINE_DISPLAY_LIST => {
+            let display_list_id = r.u64()?;
+            let bounds = r.rect()?;
+            let op_count = r.u32()? as usize;
+            let ops_len = r.u32()? as usize;
+            let ops_slice = r.take(ops_len)?;
+            let mut ops_r = Reader::new(ops_slice);
+            let mut ops = Vec::with_capacity(op_count);
+            for _ in 0..op_count {
+                ops.push(ops_r.paint_op()?);
+            }
+            Ok(ServerMessage::DefineDisplayList {
+                display_list_id,
+                bounds,
+                ops,
+            })
+        }
+        MSG_EVICT_RESOURCES => {
+            let fc = r.u16()? as usize;
+            let mut fonts = Vec::with_capacity(fc);
+            for _ in 0..fc {
+                fonts.push(r.u64()?);
+            }
+            let ic = r.u16()? as usize;
+            let mut images = Vec::with_capacity(ic);
+            for _ in 0..ic {
+                images.push(r.u64()?);
+            }
+            let dc = r.u16()? as usize;
+            let mut display_lists = Vec::with_capacity(dc);
+            for _ in 0..dc {
+                display_lists.push(r.u64()?);
+            }
+            Ok(ServerMessage::EvictResources {
+                fonts,
+                images,
+                display_lists,
+            })
+        }
+        MSG_SCENE_FRAME => {
+            let frame_seq = r.u64()?;
+            let ack_input_seq = r.u64()?;
+            let viewport_w = r.f32()?;
+            let viewport_h = r.f32()?;
+            let dpr = r.f32()?;
+            let clear_color = r.u32()?;
+            let sn_count = r.u16()? as usize;
+            let mut scroll_nodes = Vec::with_capacity(sn_count);
+            for _ in 0..sn_count {
+                scroll_nodes.push(ScrollNode {
+                    scroll_id: r.u32()?,
+                    parent_scroll_id: r.u32()?,
+                    viewport_rect: r.rect()?,
+                    content_w: r.f32()?,
+                    content_h: r.f32()?,
+                    scroll_x: r.f32()?,
+                    scroll_y: r.f32()?,
+                });
+            }
+            let l_count = r.u16()? as usize;
+            let mut layers = Vec::with_capacity(l_count);
+            for _ in 0..l_count {
+                let layer_id = r.u32()?;
+                let scroll_id = r.u32()?;
+                let clip_scroll_id = r.u32()?;
+                let kind_tag = r.u8()?;
+                let opacity = r.f32()?;
+                let transform = r.matrix()?;
+                let clip_rect = r.opt_rect()?;
+                let kind = match kind_tag {
+                    0 => LayerQuadKind::DisplayList {
+                        display_list_id: r.u64()?,
+                    },
+                    1 => LayerQuadKind::SolidColor {
+                        rect: r.rect()?,
+                        color: r.u32()?,
+                    },
+                    2 => LayerQuadKind::ExternalTexture {
+                        surface_id: r.u64()?,
+                        dst_rect: r.rect()?,
+                    },
+                    other => return Err(DecodeError::InvalidEnum("LayerQuadKind", other)),
+                };
+                layers.push(LayerQuad {
+                    layer_id,
+                    scroll_id,
+                    clip_scroll_id,
+                    opacity,
+                    transform,
+                    clip_rect,
+                    kind,
+                });
+            }
+            Ok(ServerMessage::SceneFrame {
+                frame_seq,
+                ack_input_seq,
+                viewport_w,
+                viewport_h,
+                dpr,
+                clear_color,
+                scroll_nodes,
+                layers,
+            })
+        }
+        MSG_PAGE_META => {
+            let url = r.str()?;
+            let title = r.str()?;
+            let cursor_raw = r.u8()?;
+            let cursor = CursorKind::from_u8(cursor_raw)
+                .ok_or(DecodeError::InvalidEnum("CursorKind", cursor_raw))?;
+            let can_go_back = r.u8()? != 0;
+            let can_go_forward = r.u8()? != 0;
+            let is_loading = r.u8()? != 0;
+            Ok(ServerMessage::PageMeta {
+                url,
+                title,
+                cursor,
+                can_go_back,
+                can_go_forward,
+                is_loading,
+            })
+        }
+        other => Err(DecodeError::UnknownMessageType(other)),
+    }
+}
+
+pub fn encode_client_message(msg: &ClientMessage) -> Vec<u8> {
+    let mut w = Writer::new(64);
+    let msg_type = match msg {
+        ClientMessage::ClientHello {
+            viewport_w,
+            viewport_h,
+            dpr,
+            client_name,
+        } => {
+            w.f32(*viewport_w);
+            w.f32(*viewport_h);
+            w.f32(*dpr);
+            w.str(client_name);
+            MSG_CLIENT_HELLO
+        }
+        ClientMessage::ViewportResize {
+            viewport_w,
+            viewport_h,
+            dpr,
+        } => {
+            w.f32(*viewport_w);
+            w.f32(*viewport_h);
+            w.f32(*dpr);
+            MSG_VIEWPORT_RESIZE
+        }
+        ClientMessage::Navigate { url } => {
+            w.str(url);
+            MSG_NAVIGATE
+        }
+        ClientMessage::PointerEvent {
+            seq,
+            kind,
+            button,
+            x,
+            y,
+            modifiers,
+        } => {
+            w.u64(*seq);
+            w.u8(*kind as u8);
+            w.u8(*button);
+            w.f32(*x);
+            w.f32(*y);
+            w.u8(*modifiers);
+            MSG_POINTER_EVENT
+        }
+        ClientMessage::ScrollEvent {
+            seq,
+            scroll_id,
+            x,
+            y,
+            delta_x,
+            delta_y,
+            predicted_x,
+            predicted_y,
+        } => {
+            w.u64(*seq);
+            w.u32(*scroll_id);
+            w.f32(*x);
+            w.f32(*y);
+            w.f32(*delta_x);
+            w.f32(*delta_y);
+            w.f32(*predicted_x);
+            w.f32(*predicted_y);
+            MSG_SCROLL_EVENT
+        }
+        ClientMessage::KeyEvent {
+            seq,
+            kind,
+            modifiers,
+            code,
+            key,
+            text,
+        } => {
+            w.u64(*seq);
+            w.u8(*kind as u8);
+            w.u8(*modifiers);
+            w.str(code);
+            w.str(key);
+            w.str(text);
+            MSG_KEY_EVENT
+        }
+        ClientMessage::NavAction { action } => {
+            w.u8(*action as u8);
+            MSG_NAV_ACTION
+        }
+    };
+    Writer::wrap_envelope(msg_type, &w.buf)
+}
+
+pub fn decode_client_message(frame: &[u8]) -> Result<ClientMessage, DecodeError> {
+    let (msg_type, payload) = unwrap_envelope(frame)?;
+    let mut r = Reader::new(payload);
+    match msg_type {
+        MSG_CLIENT_HELLO => Ok(ClientMessage::ClientHello {
+            viewport_w: r.f32()?,
+            viewport_h: r.f32()?,
+            dpr: r.f32()?,
+            client_name: r.str()?,
+        }),
+        MSG_VIEWPORT_RESIZE => Ok(ClientMessage::ViewportResize {
+            viewport_w: r.f32()?,
+            viewport_h: r.f32()?,
+            dpr: r.f32()?,
+        }),
+        MSG_NAVIGATE => Ok(ClientMessage::Navigate { url: r.str()? }),
+        MSG_POINTER_EVENT => {
+            let seq = r.u64()?;
+            let kind_raw = r.u8()?;
+            let kind = PointerKind::from_u8(kind_raw)
+                .ok_or(DecodeError::InvalidEnum("PointerKind", kind_raw))?;
+            Ok(ClientMessage::PointerEvent {
+                seq,
+                kind,
+                button: r.u8()?,
+                x: r.f32()?,
+                y: r.f32()?,
+                modifiers: r.u8()?,
+            })
+        }
+        MSG_SCROLL_EVENT => Ok(ClientMessage::ScrollEvent {
+            seq: r.u64()?,
+            scroll_id: r.u32()?,
+            x: r.f32()?,
+            y: r.f32()?,
+            delta_x: r.f32()?,
+            delta_y: r.f32()?,
+            predicted_x: r.f32()?,
+            predicted_y: r.f32()?,
+        }),
+        MSG_KEY_EVENT => {
+            let seq = r.u64()?;
+            let kind_raw = r.u8()?;
+            let kind =
+                KeyKind::from_u8(kind_raw).ok_or(DecodeError::InvalidEnum("KeyKind", kind_raw))?;
+            Ok(ClientMessage::KeyEvent {
+                seq,
+                kind,
+                modifiers: r.u8()?,
+                code: r.str()?,
+                key: r.str()?,
+                text: r.str()?,
+            })
+        }
+        MSG_NAV_ACTION => {
+            let raw = r.u8()?;
+            let action = NavActionKind::from_u8(raw)
+                .ok_or(DecodeError::InvalidEnum("NavActionKind", raw))?;
+            Ok(ClientMessage::NavAction { action })
+        }
+        other => Err(DecodeError::UnknownMessageType(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_display_list_and_scene() {
+        let dl = ServerMessage::DefineDisplayList {
+            display_list_id: 0xDEAD_BEEF,
+            bounds: Rect::xywh(0.0, 0.0, 1280.0, 2400.0),
+            ops: vec![
+                PaintOp::Save,
+                PaintOp::ClipRRect {
+                    rect: Rect::xywh(16.0, 16.0, 400.0, 200.0),
+                    rx: 12.0,
+                    ry: 12.0,
+                    antialias: true,
+                },
+                PaintOp::DrawRRect {
+                    rect: Rect::xywh(16.0, 16.0, 400.0, 200.0),
+                    rx: 12.0,
+                    ry: 12.0,
+                    paint: Paint::fill(0xFF1E_293B).with_linear_gradient(LinearGradient {
+                        x0: 16.0,
+                        y0: 16.0,
+                        x1: 416.0,
+                        y1: 216.0,
+                        colors: vec![0xFF0F_172A, 0xFF1D_4ED8],
+                        positions: vec![0.0, 1.0],
+                    }),
+                },
+                PaintOp::DrawPath {
+                    verbs: vec![PathVerb::Move, PathVerb::Line, PathVerb::Cubic, PathVerb::Close],
+                    points: vec![0.0, 0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0],
+                    paint: Paint::stroke(0xFF38_BDF8, 2.5),
+                },
+                PaintOp::DrawGlyphs {
+                    font_id: 42,
+                    size: 16.0,
+                    origin_x: 32.0,
+                    origin_y: 64.0,
+                    paint: Paint::fill(0xFFFF_FFFF),
+                    glyphs: vec![36, 72, 79],
+                    positions: vec![0.0, 0.0, 10.5, 0.0, 21.0, 0.0],
+                },
+                PaintOp::DrawText {
+                    font_id: 42,
+                    size: 18.0,
+                    x: 32.0,
+                    y: 100.0,
+                    paint: Paint::fill(0xFFE2_E8F0),
+                    text: "hello browsish".into(),
+                },
+                PaintOp::Restore,
+            ],
+        };
+        let encoded = encode_server_message(&dl);
+        let decoded = decode_server_message(&encoded).unwrap();
+        assert_eq!(dl, decoded);
+
+        let scene = ServerMessage::SceneFrame {
+            frame_seq: 7,
+            ack_input_seq: 3,
+            viewport_w: 1440.0,
+            viewport_h: 900.0,
+            dpr: 2.0,
+            clear_color: 0xFF0B_1020,
+            scroll_nodes: vec![ScrollNode {
+                scroll_id: 1,
+                parent_scroll_id: 0,
+                viewport_rect: Rect::xywh(0.0, 64.0, 1440.0, 836.0),
+                content_w: 1440.0,
+                content_h: 4800.0,
+                scroll_x: 0.0,
+                scroll_y: 320.5,
+            }],
+            layers: vec![LayerQuad {
+                layer_id: 10,
+                scroll_id: 1,
+                clip_scroll_id: 1,
+                opacity: 1.0,
+                transform: IDENTITY_MATRIX,
+                clip_rect: None,
+                kind: LayerQuadKind::DisplayList {
+                    display_list_id: 0xDEAD_BEEF,
+                },
+            }],
+        };
+        let encoded_scene = encode_server_message(&scene);
+        let decoded_scene = decode_server_message(&encoded_scene).unwrap();
+        assert_eq!(scene, decoded_scene);
+    }
+
+    #[test]
+    fn roundtrip_client_messages() {
+        let msgs = vec![
+            ClientMessage::ClientHello {
+                viewport_w: 1280.0,
+                viewport_h: 800.0,
+                dpr: 2.0,
+                client_name: "browsish-web".into(),
+            },
+            ClientMessage::ScrollEvent {
+                seq: 99,
+                scroll_id: 1,
+                x: 400.0,
+                y: 300.0,
+                delta_x: 0.0,
+                delta_y: 42.5,
+                predicted_x: 0.0,
+                predicted_y: 142.5,
+            },
+            ClientMessage::KeyEvent {
+                seq: 100,
+                kind: KeyKind::Down,
+                modifiers: 0b0100,
+                code: "KeyK".into(),
+                key: "k".into(),
+                text: "k".into(),
+            },
+        ];
+        for m in msgs {
+            let bytes = encode_client_message(&m);
+            let out = decode_client_message(&bytes).unwrap();
+            assert_eq!(m, out);
+        }
+    }
+}
