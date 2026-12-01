@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use bvs_proto::{
-    A11yActionKind, BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, KeyKind,
+    A11yActionKind, BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, KeyKind, MSG_AUDIO_CHUNK,
     MSG_DEFINE_DISPLAY_LIST, MSG_DEFINE_FONT, MSG_DEFINE_IMAGE, MSG_EVICT_RESOURCES,
     MSG_SCENE_FRAME, MSG_UPDATE_EXTERNAL_TEXTURE, NavActionKind, PointerKind, Rect,
     SelectOptionItem, ServerMessage, content_id, encode_server_message,
@@ -231,6 +231,7 @@ impl ChromiumSession {
             .arg("--disable-gpu")
             .arg("--disable-gpu-sandbox")
             .arg("--disable-dev-shm-usage")
+            .arg("--disable-audio-output")
             .arg(format!("--remote-debugging-port={cdp_port}"))
             .arg(format!("--window-size={w},{h}"));
         if skip_raster {
@@ -2059,19 +2060,32 @@ fn process_bvs_envelope(
         None
     };
 
-    let surface_id_opt = if msg_type == MSG_UPDATE_EXTERNAL_TEXTURE
+    let ext_tex_meta = if msg_type == MSG_UPDATE_EXTERNAL_TEXTURE
         && (flags & FLAG_ZSTD) == 0
-        && payload.len() >= 8
+        && payload.len() >= 26
     {
-        Some(u64::from_le_bytes([
+        let surface_id = u64::from_le_bytes([
             payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
             payload[7],
-        ]))
+        ]);
+        let codec = payload[8];
+        let is_keyframe = payload[25] != 0;
+        Some((surface_id, codec, is_keyframe))
     } else {
         None
     };
 
-    let frame = if (flags & FLAG_ZSTD) == 0 && payload.len() >= ZSTD_THRESHOLD {
+    // Skip redundant zstd pass on already-compressed video bitstreams (JPEG/WebP/PNG/H264/VP8/VP9)
+    // and Opus audio packets.
+    let already_compressed = ext_tex_meta.is_some_and(|(_, codec, _)| codec >= 1)
+        || (msg_type == MSG_AUDIO_CHUNK
+            && (flags & FLAG_ZSTD) == 0
+            && payload.get(4) == Some(&1));
+
+    let frame = if !already_compressed
+        && (flags & FLAG_ZSTD) == 0
+        && payload.len() >= ZSTD_THRESHOLD
+    {
         match zstd::bulk::compress(&payload, 3) {
             Ok(comp) if comp.len() < payload.len() => {
                 let mut out = Vec::with_capacity(10 + comp.len());
@@ -2100,8 +2114,8 @@ fn process_bvs_envelope(
 
     if let Some(image_id) = image_id_opt {
         sink.emit_image(image_id, frame);
-    } else if let Some(surface_id) = surface_id_opt {
-        sink.emit_external_texture(surface_id, frame);
+    } else if let Some((surface_id, codec, is_keyframe)) = ext_tex_meta {
+        sink.emit_external_texture(surface_id, codec, is_keyframe, frame);
     } else if msg_type == MSG_SCENE_FRAME {
         sink.emit_scene(frame);
     } else {

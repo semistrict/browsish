@@ -27,10 +27,17 @@ inline constexpr uint8_t kMsgDefineImage = 0x03;
 inline constexpr uint8_t kMsgDefineDisplayList = 0x04;
 inline constexpr uint8_t kMsgSceneFrame = 0x06;
 inline constexpr uint8_t kMsgUpdateExternalTexture = 0x0B;
+inline constexpr uint8_t kMsgAudioChunk = 0x0C;
 inline constexpr uint8_t kMsgRendererScene = 0x0D;
 
-// ExternalTexture codecs
+// ExternalTexture codecs (matches bvs_proto::TextureCodec)
 inline constexpr uint8_t kTexRgba8888 = 0;
+inline constexpr uint8_t kTexVp8 = 5;
+inline constexpr uint8_t kTexVp9 = 6;
+
+// AudioChunk codecs (matches bvs_proto::AudioCodec)
+inline constexpr uint8_t kAudioPcmF32 = 0;
+inline constexpr uint8_t kAudioOpus = 1;
 
 // PaintOp opcodes (matches crates/bvs-proto)
 inline constexpr uint8_t kOpSave = 0x01;
@@ -257,6 +264,21 @@ class CC_EXPORT BvsClient {
                              size_t u_stride,
                              const uint8_t* v_plane,
                              size_t v_stride);
+
+  void SendAudioChunk(uint32_t stream_id,
+                      uint8_t codec,
+                      uint32_t sample_rate,
+                      uint8_t channels,
+                      uint64_t timestamp_us,
+                      const uint8_t* data,
+                      size_t len);
+
+  void SendAudioPlanarF32(uint32_t stream_id,
+                          int sample_rate,
+                          int channels,
+                          int frames,
+                          const float* const* channel_data,
+                          uint64_t timestamp_us);
 
   void SendSceneFrame(uint64_t frame_seq,
                       uint64_t ack_input_seq,

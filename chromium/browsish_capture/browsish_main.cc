@@ -160,6 +160,7 @@ int main(int argc, const char** argv) {
   chromium_args.emplace_back("--browsish-inproc");
   chromium_args.emplace_back("--disable-gpu");
   chromium_args.emplace_back("--disable-dev-shm-usage");
+  chromium_args.emplace_back("--disable-audio-output");
   if (user_no_sandbox) {
     chromium_args.emplace_back("--no-sandbox");
   }

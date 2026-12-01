@@ -80,9 +80,10 @@ if "browsish_display_list()" not in text:
     rs.write_text(text)
     print("patched cc/raster/raster_source.h")
 
-# 2. Add cc/browsish/* sources to //cc:cc in cc/BUILD.gn
+# 2. Add cc/browsish/* sources and libvpx/opus deps to //cc:cc in cc/BUILD.gn
 gn = src / "cc/BUILD.gn"
 text = gn.read_text()
+gn_changed = False
 if '"browsish/bvs_writer.cc"' not in text:
     needle = '    "trees/layer_tree_host_impl.cc",'
     assert needle in text, "needle not found in cc/BUILD.gn"
@@ -96,6 +97,17 @@ if '"browsish/bvs_writer.cc"' not in text:
         '    "browsish/scene_capturer.h",'
     )
     text = text.replace(needle, addition, 1)
+    gn_changed = True
+if '"//third_party/libvpx"' not in text:
+    dep_needle = '    "//media",  # For VideoLayerImpl.'
+    assert dep_needle in text, "media dep needle not found in cc/BUILD.gn"
+    text = text.replace(
+        dep_needle,
+        dep_needle + '\n    "//third_party/libvpx",\n    "//third_party/opus",',
+        1,
+    )
+    gn_changed = True
+if gn_changed:
     gn.write_text(text)
     print("patched cc/BUILD.gn")
 
@@ -231,6 +243,90 @@ if "SendExternalVideoI420" not in text:
     text = text.replace(sub_needle, video_hook + sub_needle, 1)
     vfs_cc.write_text(text)
     print("patched third_party/blink/renderer/platform/graphics/video_frame_submitter.cc")
+
+# 6b. Capture rendered renderer audio buffers in media::AudioOutputDeviceThreadCallback::Process
+aodtc_h = src / "media/audio/audio_output_device_thread_callback.h"
+text = aodtc_h.read_text()
+if "SetBrowsishAudioCaptureCallback" not in text:
+    needle = "}  // namespace media"
+    assert needle in text, "namespace needle not found in audio_output_device_thread_callback.h"
+    decl = (
+        "using BrowsishAudioCaptureCallback = void (*)(uint32_t stream_id,\n"
+        "                                              int sample_rate,\n"
+        "                                              int channels,\n"
+        "                                              int frames,\n"
+        "                                              const float* const* channel_data,\n"
+        "                                              uint64_t timestamp_us);\n"
+        "MEDIA_EXPORT void SetBrowsishAudioCaptureCallback(\n"
+        "    BrowsishAudioCaptureCallback cb);\n\n"
+    )
+    text = text.replace(needle, decl + needle, 1)
+    aodtc_h.write_text(text)
+    print("patched media/audio/audio_output_device_thread_callback.h")
+
+aodtc_cc = src / "media/audio/audio_output_device_thread_callback.cc"
+text = aodtc_cc.read_text()
+if "SetBrowsishAudioCaptureCallback" not in text:
+    inc_needle = "#include <atomic>"
+    assert inc_needle in text, "atomic needle not found in audio_output_device_thread_callback.cc"
+    text = text.replace(
+        inc_needle,
+        "#include <algorithm>\n#include <array>\n#include <atomic>\n#include <cmath>",
+        1,
+    )
+    ns_needle = "namespace media {"
+    assert ns_needle in text, "namespace needle not found in audio_output_device_thread_callback.cc"
+    cb_def = (
+        "namespace media {\n\n"
+        "namespace {\n"
+        "std::atomic<BrowsishAudioCaptureCallback> g_browsish_audio_cb{nullptr};\n"
+        "}  // namespace\n\n"
+        "void SetBrowsishAudioCaptureCallback(BrowsishAudioCaptureCallback cb) {\n"
+        "  g_browsish_audio_cb.store(cb, std::memory_order_release);\n"
+        "}"
+    )
+    text = text.replace(ns_needle, cb_def, 1)
+    render_needle = (
+        "  render_callback_->Render(delay, delay_timestamp, glitch_info,\n"
+        "                           output_bus_.get());"
+    )
+    assert render_needle in text, "Render needle not found in audio_output_device_thread_callback.cc"
+    audio_hook = (
+        render_needle + "\n"
+        "  if (auto cb = g_browsish_audio_cb.load(std::memory_order_acquire);\n"
+        "      cb && output_bus_ && !audio_parameters_.IsBitstreamFormat()) {\n"
+        "    const int ch = output_bus_->channels();\n"
+        "    const int frames = output_bus_->frames();\n"
+        "    if (ch > 0 && ch <= 8 && frames > 0) {\n"
+        "      std::array<const float*, 8> ptrs{};\n"
+        "      float peak = 0.0f;\n"
+        "      for (int c = 0; c < ch; ++c) {\n"
+        "        auto chan = output_bus_->channel(c);\n"
+        "        ptrs[static_cast<size_t>(c)] = chan.data();\n"
+        "        for (float s : chan) {\n"
+        "          float a = std::fabs(s);\n"
+        "          if (a > peak) peak = a;\n"
+        "        }\n"
+        "      }\n"
+        "      if (peak >= 1e-5f) {\n"
+        "        const uint32_t sid =\n"
+        "            static_cast<uint32_t>((trace_flow_base_id_ ^\n"
+        "                                   (trace_flow_base_id_ >> 32)) &\n"
+        "                                  0x7FFFFFFFu) |\n"
+        "            1u;\n"
+        "        const uint64_t ts_us = static_cast<uint64_t>(\n"
+        "            std::max<int64_t>(0, (base::TimeTicks::Now() - create_time_)\n"
+        "                                     .InMicroseconds()));\n"
+        "        cb(sid, audio_parameters_.sample_rate(), ch, frames, ptrs.data(),\n"
+        "           ts_us);\n"
+        "      }\n"
+        "      output_bus_->Zero();\n"
+        "    }\n"
+        "  }"
+    )
+    text = text.replace(render_needle, audio_hook, 1)
+    aodtc_cc.write_text(text)
+    print("patched media/audio/audio_output_device_thread_callback.cc")
 
 # 7. Allow headless::BrowsishRendererBridge to read WebFrameWidget::LayerTreeHost()->GetId()
 wfw = src / "third_party/blink/public/web/web_frame_widget.h"

@@ -29,6 +29,9 @@ struct SessionSnapshot {
     images: HashMap<u64, Vec<u8>>,
     display_lists: HashMap<u64, (u64, Vec<u8>)>,
     external_textures: HashMap<u64, (u64, Vec<u8>)>,
+    /// Keyframe-rooted GOPs for inter-frame video codecs (H.264/VP8/VP9) so
+    /// reconnecting or tab-switching clients immediately decode a clean frame.
+    external_texture_gops: HashMap<u64, Vec<Vec<u8>>>,
     latest_scene: Option<Vec<u8>>,
     latest_meta: Option<Vec<u8>>,
     latest_a11y: Option<Vec<u8>>,
@@ -90,6 +93,11 @@ impl SessionSink {
         for (&surface_id, (hash, frame)) in &snap.external_textures {
             if k.external_textures.get(&surface_id) != Some(hash) {
                 k.external_textures.insert(surface_id, *hash);
+                let _ = tx.send(frame.clone());
+            }
+        }
+        for gop in snap.external_texture_gops.values() {
+            for frame in gop {
                 let _ = tx.send(frame.clone());
             }
         }
@@ -162,10 +170,38 @@ impl SessionSink {
         }
     }
 
-    pub fn emit_external_texture(&self, surface_id: u64, frame: Vec<u8>) {
+    pub fn emit_external_texture(
+        &self,
+        surface_id: u64,
+        codec: u8,
+        is_keyframe: bool,
+        frame: Vec<u8>,
+    ) {
+        if codec >= 4 {
+            // Inter-frame video bitstream (H.264/VP8/VP9): keep current keyframe-rooted
+            // GOP for fast tab-switch/reconnect resync and always forward live frames.
+            const MAX_GOP_FRAMES: usize = 90;
+            let mut guard = self.state.lock().unwrap();
+            let (snap, sub) = &mut *guard;
+            snap.external_textures.remove(&surface_id);
+            if is_keyframe {
+                snap.external_texture_gops
+                    .insert(surface_id, vec![frame.clone()]);
+            } else if let Some(gop) = snap.external_texture_gops.get_mut(&surface_id)
+                && gop.len() < MAX_GOP_FRAMES
+            {
+                gop.push(frame.clone());
+            }
+            if let Some(s) = sub {
+                let _ = s.tx.send(frame);
+            }
+            return;
+        }
+
         let hash = content_id(&frame);
         let mut guard = self.state.lock().unwrap();
         let (snap, sub) = &mut *guard;
+        snap.external_texture_gops.remove(&surface_id);
         snap.external_textures
             .insert(surface_id, (hash, frame.clone()));
         if let Some(s) = sub {
@@ -270,5 +306,32 @@ mod tests {
             reconnect_batch.push(f);
         }
         assert_eq!(reconnect_batch.len(), 6);
+    }
+
+    #[test]
+    fn external_video_gop_replays_from_latest_keyframe_on_attach() {
+        let sink = SessionSink::new(None);
+        // Delta before any keyframe is ignored in snapshot.
+        sink.emit_external_texture(42, 5, false, b"orphan-delta".to_vec());
+        // First GOP
+        sink.emit_external_texture(42, 5, true, b"kf-1".to_vec());
+        sink.emit_external_texture(42, 5, false, b"d-1a".to_vec());
+        // Second GOP replaces first
+        sink.emit_external_texture(42, 5, true, b"kf-2".to_vec());
+        sink.emit_external_texture(42, 5, false, b"d-2a".to_vec());
+        sink.emit_external_texture(42, 5, false, b"d-2b".to_vec());
+
+        let known = Arc::new(Mutex::new(ClientKnownResources::default()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        sink.attach(tx, known);
+
+        let mut out = Vec::new();
+        while let Ok(f) = rx.try_recv() {
+            out.push(f);
+        }
+        assert_eq!(
+            out,
+            vec![b"kf-2".to_vec(), b"d-2a".to_vec(), b"d-2b".to_vec()]
+        );
     }
 }

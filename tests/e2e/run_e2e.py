@@ -15,6 +15,9 @@ Verifies (with zero external network access and OS sandbox ENABLED):
   8. Cmd+F CSS.highlights find-in-page
   9. Native <select> popup, file upload chooser (/api/upload), and downloads (/api/downloads/{id})
  10. --user-data-dir profile persistence (localStorage + cookies across server restarts)
+ 11. Real Chromium VP8 compressed <video> streaming (ExternalTexture codec=5) +
+     real Opus audio loopback (AudioChunk codec=1, 48kHz, silence-gated) decoded
+     by WebCodecs VideoDecoder & AudioDecoder over HTTP/3 WebTransport
 
 Usage:
   python3 tests/e2e/run_e2e.py [--bin vendor/chromium/src/out/Browsish/browsish]
@@ -83,6 +86,8 @@ def main() -> int:
     p_main = free_port()
     p_child = free_port()
     callbacks: dict[str, str] = {}
+    webm_fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "test-vp8.webm")
+    webm_bytes = open(webm_fixture, "rb").read() if os.path.exists(webm_fixture) else b""
 
     class MainHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -95,6 +100,13 @@ def main() -> int:
             self.end_headers()
 
         def do_GET(self):
+            if self.path == "/test.webm":
+                self.send_response(200)
+                self.send_header("Content-Type", "video/webm")
+                self.send_header("Content-Length", str(len(webm_bytes)))
+                self.end_headers()
+                self.wfile.write(webm_bytes)
+                return
             if self.path == "/favicon.svg":
                 svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="#38bdf8"/></svg>'
                 self.send_response(200)
@@ -110,6 +122,32 @@ def main() -> int:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if self.path == "/media":
+                html = b"""<!doctype html><html><head><title>MediaReady</title></head><body style="margin:0;background:#111;">
+                <video id="vid" src="/test.webm" width="160" height="120" loop playsinline style="position:fixed;left:20px;top:20px;width:160px;height:120px;"></video>
+                <button id="play-media" style="position:fixed;left:20px;top:160px;width:200px;height:60px;">Play Media</button>
+                <script>
+                  document.getElementById('play-media').addEventListener('click', async () => {
+                    const vid = document.getElementById('vid');
+                    vid.muted = false;
+                    await vid.play().catch(() => {});
+                    const ac = new AudioContext();
+                    const osc = ac.createOscillator();
+                    const gain = ac.createGain();
+                    gain.gain.value = 0.25;
+                    osc.frequency.value = 440;
+                    osc.connect(gain);
+                    gain.connect(ac.destination);
+                    osc.start();
+                    await ac.resume().catch(() => {});
+                    document.title = 'MediaPlaying:' + vid.videoWidth + 'x' + vid.videoHeight;
+                  });
+                </script></body></html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(html)
                 return
             if self.path == "/bg":
                 html = b"<!doctype html><html><head><title>BG Tab</title></head><body><h1>Background</h1></body></html>"
@@ -325,11 +363,12 @@ def main() -> int:
             raw = subprocess.check_output(["node", "-e", node_e2e], text=True, timeout=30).strip()
             st = json.loads(raw)
 
-            # Check OOPIF (>=2 display lists), ExternalTexture (<canvas>), AXTree
+            # Check OOPIF (>=2 display lists), ExternalTexture (<canvas>), AXTree, silence gating
             assert st["seen"].get("4", 0) >= 2, f"expected OOPIF >=2 display lists: {st['seen']}"
             assert st["seen"].get("11", 0) >= 1, f"missing ExternalTexture: {st['seen']}"
             assert st["seen"].get("10", 0) >= 1, f"missing AccessibilityTree: {st['seen']}"
-            print("[PASS] 2. OOPIF vector compositing + <canvas> ExternalTexture + AXTree")
+            assert st["seen"].get("12", 0) == 0, f"silent page must emit 0 AudioChunks: {st['seen']}"
+            print("[PASS] 2. OOPIF vector compositing + <canvas> ExternalTexture + AXTree + silent audio=0")
 
             assert st["find"] == [[1, 3], [2, 3], [0, 0]], f"bad find: {st['find']}"
             assert st["selectPopup"] == [0, 3] and callbacks.get("/sel") == "gamma"
@@ -440,6 +479,171 @@ def main() -> int:
                         cproc.kill()
                         cproc.communicate()
                     shutil.rmtree(cprof, ignore_errors=True)
+
+            # 7. Real Chromium VP8 compressed <video> + Opus 48kHz audio loopback (wire + WebCodecs)
+            assert webm_bytes, f"missing offline webm fixture at {webm_fixture}"
+            node_media = f"""
+            const ws = new WebSocket("ws://127.0.0.1:{http1}/ws");
+            ws.binaryType = "arraybuffer";
+            const enc = new TextEncoder();
+            function sendMsg(type, payload) {{
+              const f = new Uint8Array(10 + payload.length);
+              const h = new DataView(f.buffer);
+              h.setUint16(0, 0x4256, true); h.setUint8(2, 1); h.setUint8(3, type);
+              h.setUint32(6, payload.length, true); f.set(payload, 10);
+              ws.send(f);
+            }}
+            function strB(s) {{
+              const b = enc.encode(s); const o = new Uint8Array(2 + b.length);
+              new DataView(o.buffer).setUint16(0, b.length, true); o.set(b, 2); return o;
+            }}
+            function sendHello() {{
+              const nb = strB("media-e2e"); const p = new Uint8Array(12 + nb.length);
+              const dv = new DataView(p.buffer);
+              dv.setFloat32(0, 1280, true); dv.setFloat32(4, 800, true); dv.setFloat32(8, 1, true);
+              p.set(nb, 12); sendMsg(0x80, p);
+            }}
+            function sendPtr(seq, kind, btn, x, y) {{
+              const p = new Uint8Array(19); const dv = new DataView(p.buffer);
+              dv.setBigUint64(0, BigInt(seq), true); dv.setUint8(8, kind); dv.setUint8(9, btn);
+              dv.setFloat32(10, x, true); dv.setFloat32(14, y, true); dv.setUint8(18, 0);
+              sendMsg(0x83, p);
+            }}
+            const vp8 = [];
+            const opus = [];
+            ws.onmessage = (ev) => {{
+              const buf = new Uint8Array(ev.data);
+              const t = buf[3], flags = buf[4];
+              const dv = new DataView(buf.buffer, buf.byteOffset + 10);
+              if (t === 0x0b && flags === 0) {{
+                const codec = dv.getUint8(8);
+                if (codec === 5) {{
+                  vp8.push({{
+                    w: dv.getUint32(9, true),
+                    h: dv.getUint32(13, true),
+                    kf: dv.getUint8(25) !== 0,
+                    len: dv.getUint32(26, true),
+                  }});
+                }}
+              }} else if (t === 0x0c && flags === 0) {{
+                opus.push({{
+                  codec: dv.getUint8(4),
+                  sr: dv.getUint32(5, true),
+                  ch: dv.getUint8(9),
+                  len: dv.getUint32(18, true),
+                }});
+              }}
+            }};
+            ws.onopen = async () => {{
+              sendHello();
+              // Navigate active tab to /media
+              sendMsg(0x82, strB("http://127.0.0.1:{p_main}/media"));
+              for (let i = 0; i < 60; i++) {{
+                const tabs = await (await fetch("http://127.0.0.1:{http1}/api/tabs")).json();
+                const active = tabs.tabs.find(t => t.tab_id === tabs.active_tab_id);
+                if (active && active.title === "MediaReady") break;
+                await new Promise(r => setTimeout(r, 100));
+              }}
+              await new Promise(r => setTimeout(r, 250));
+              // Click Play Media button at (100, 190)
+              sendPtr(1, 1, 0, 100, 190); sendPtr(2, 2, 0, 100, 190);
+              for (let i = 0; i < 40 && !(vp8.length >= 4 && opus.length >= 8); i++) {{
+                await new Promise(r => setTimeout(r, 100));
+              }}
+              console.log(JSON.stringify({{ vp8, opus }}));
+              ws.close();
+              process.exit(0);
+            }};
+            """
+            mres = json.loads(subprocess.check_output(["node", "-e", node_media], text=True, timeout=25).strip())
+            assert len(mres["vp8"]) >= 4, f"expected >=4 VP8 video frames: {mres}"
+            assert mres["vp8"][0]["kf"] is True, f"first VP8 frame must be keyframe: {mres['vp8'][0]}"
+            assert mres["vp8"][0]["w"] == 160 and mres["vp8"][0]["h"] == 120
+            assert mres["vp8"][0]["len"] < 20000, f"VP8 frame unexpectedly large: {mres['vp8'][0]}"
+            assert len(mres["opus"]) >= 8, f"expected >=8 Opus audio packets: {mres}"
+            assert all(p["codec"] == 1 and p["sr"] == 48000 and 1 <= p["len"] <= 600 for p in mres["opus"])
+
+            # Verify live Chrome HTTP/3 WebTransport client decodes both VP8 (VideoDecoder) and Opus (AudioDecoder)
+            if chrome:
+                cdp_port2 = free_port()
+                cprof2 = tempfile.mkdtemp(prefix="browsish-e2e-media-chrome-")
+                cproc2 = subprocess.Popen(
+                    [
+                        chrome,
+                        "--headless=new",
+                        "--disable-gpu-sandbox",
+                        "--autoplay-policy=no-user-gesture-required",
+                        "--no-first-run",
+                        f"--user-data-dir={cprof2}",
+                        f"--remote-debugging-port={cdp_port2}",
+                        f"http://127.0.0.1:{http1}/",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                try:
+                    ws_url2 = None
+                    for _ in range(50):
+                        try:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port2}/json/list", timeout=1) as r:
+                                for t in json.loads(r.read().decode()):
+                                    if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                                        ws_url2 = t["webSocketDebuggerUrl"]
+                                        break
+                                if ws_url2:
+                                    break
+                        except Exception:
+                            time.sleep(0.1)
+                    assert ws_url2, "headless Chrome media client CDP did not come up"
+                    cdp_media = f"""
+                    const ws = new WebSocket({json.dumps(ws_url2)});
+                    let cid = 1;
+                    const pending = new Map();
+                    const call = (method, params={{}}) => new Promise((res, rej) => {{
+                      const id = cid++; pending.set(id, [res, rej]);
+                      ws.send(JSON.stringify({{ id, method, params }}));
+                    }});
+                    ws.onmessage = (ev) => {{
+                      const m = JSON.parse(ev.data);
+                      if (m.id && pending.has(m.id)) {{
+                        const [res] = pending.get(m.id); pending.delete(m.id); res(m.result);
+                      }}
+                    }};
+                    ws.onopen = async () => {{
+                      for (let i = 0; i < 40; i++) {{
+                        const r = await call("Runtime.evaluate", {{ expression: "window.__browsish && window.__browsish.getState()", returnByValue: true }});
+                        const v = r?.result?.value;
+                        if (v && v.connected && v.frameSeq > 0) break;
+                        await new Promise(r => setTimeout(r, 100));
+                      }}
+                      // Click empty canvas area below chrome/tab bar to unlock client WebAudio AudioContext
+                      await call("Input.dispatchMouseEvent", {{ type: "mousePressed", x: 500, y: 400, button: "left", clickCount: 1 }});
+                      await call("Input.dispatchMouseEvent", {{ type: "mouseReleased", x: 500, y: 400, button: "left", clickCount: 1 }});
+                      let st = null;
+                      for (let i = 0; i < 40; i++) {{
+                        const r = await call("Runtime.evaluate", {{ expression: "window.__browsish.getState()", returnByValue: true }});
+                        st = r?.result?.value;
+                        if (st && st.externalVideoFramesDecoded >= 3 && st.audio && st.audio.opusDecodedFrames >= 3) break;
+                        await new Promise(r => setTimeout(r, 100));
+                      }}
+                      console.log(JSON.stringify(st));
+                      ws.close();
+                      process.exit(0);
+                    }};
+                    """
+                    mst = json.loads(subprocess.check_output(["node", "-e", cdp_media], text=True, timeout=25).strip())
+                    assert mst["transport"] == "WebTransport", f"expected WebTransport for media: {mst}"
+                    assert mst["lastExternalVideoCodec"] == 5 and mst["externalVideoFramesDecoded"] >= 3, f"VP8 WebCodecs decode failed: {mst}"
+                    assert mst["audio"]["lastCodec"] == 1 and mst["audio"]["lastSampleRate"] == 48000 and mst["audio"]["opusDecodedFrames"] >= 3, f"Opus WebCodecs decode failed: {mst}"
+                finally:
+                    cproc2.terminate()
+                    try:
+                        cproc2.communicate(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        cproc2.kill()
+                        cproc2.communicate()
+                    shutil.rmtree(cprof2, ignore_errors=True)
+            print(f"[PASS] 7. Real VP8 video ({len(mres['vp8'])} frames, kf={mres['vp8'][0]['len']}B) + Opus 48kHz audio ({len(mres['opus'])} pkts) decoded via WebCodecs over H3")
         finally:
             p1.terminate()
             try:
@@ -479,7 +683,7 @@ def main() -> int:
                 tabs2 = json.loads(r.read().decode())
             title2 = tabs2["tabs"][0]["title"]
             assert "Persist:persisted-ok|CK:yes" in title2, f"profile did not persist: {title2!r}"
-            print("[PASS] 7. --user-data-dir persistence verified across full process restart")
+            print("[PASS] 8. --user-data-dir persistence verified across full process restart")
         finally:
             p2.terminate()
             try:

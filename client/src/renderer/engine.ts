@@ -32,6 +32,10 @@ export interface RenderStats {
   wireBytesTotal: number;
   wireBytesPerSec: number;
   frameSeq: bigint;
+  externalTexturesCached: number;
+  externalVideoFramesReceived: number;
+  externalVideoFramesDecoded: number;
+  lastExternalVideoCodec: number;
 }
 
 type SceneFrameMsg = Extract<ServerMessage, { kind: "SceneFrame" }>;
@@ -148,7 +152,14 @@ export class BrowsishRenderer {
   private fallbackTypeface: Typeface | null = null;
   private images = new Map<bigint, SkImage>();
   private externalTextures = new Map<bigint, SkImage>();
-  private videoDecoders = new Map<bigint, { codec: string; decoder: VideoDecoder }>();
+  private externalVideoFrames = new Map<bigint, VideoFrame>();
+  private videoDecoders = new Map<
+    bigint,
+    { codec: string; width: number; height: number; gotKeyframe: boolean; decoder: VideoDecoder }
+  >();
+  private externalVideoFramesReceived = 0;
+  private externalVideoFramesDecoded = 0;
+  private lastExternalVideoCodec = -1;
   private pendingImageDecodes = new Set<bigint>();
   private pendingImageDependents = new Map<
     bigint,
@@ -399,10 +410,25 @@ export class BrowsishRenderer {
     msg: Extract<ServerMessage, { kind: "UpdateExternalTexture" }>,
   ): void {
     const surfaceId = msg.surfaceId;
-    const setTexture = (img: SkImage | null) => {
-      if (!img) return;
+    this.externalVideoFramesReceived += 1;
+    this.lastExternalVideoCodec = msg.codec;
+
+    const setTexture = (img: SkImage | null, backingFrame?: VideoFrame) => {
+      if (!img) {
+        backingFrame?.close();
+        return;
+      }
       const prev = this.externalTextures.get(surfaceId);
       if (prev) prev.delete();
+      const prevFrame = this.externalVideoFrames.get(surfaceId);
+      if (prevFrame && prevFrame !== backingFrame) {
+        prevFrame.close();
+      }
+      if (backingFrame) {
+        this.externalVideoFrames.set(surfaceId, backingFrame);
+      } else {
+        this.externalVideoFrames.delete(surfaceId);
+      }
       this.externalTextures.set(surfaceId, img);
       this.dirty = true;
     };
@@ -422,6 +448,7 @@ export class BrowsishRenderer {
         msg.width * 4,
       );
       setTexture(img);
+      this.externalVideoFramesDecoded += 1;
       this.recordImageDecodeMs(performance.now() - t0);
       return;
     }
@@ -440,10 +467,12 @@ export class BrowsishRenderer {
                 : this.ck.MakeImageFromCanvasImageSource(bitmap);
             if (this.backend !== "WebGL2") bitmap.close();
             setTexture(img);
+            this.externalVideoFramesDecoded += 1;
           })
           .catch(() => {});
       } else {
         setTexture(this.ck.MakeImageFromEncoded(msg.data));
+        this.externalVideoFramesDecoded += 1;
       }
       return;
     }
@@ -453,21 +482,36 @@ export class BrowsishRenderer {
       const codecStr =
         msg.codec === 4 ? "avc1.42001f" : msg.codec === 5 ? "vp8" : "vp09.00.10.08";
       let entry = this.videoDecoders.get(surfaceId);
-      if (!entry || entry.codec !== codecStr || entry.decoder.state === "closed") {
+      if (
+        !entry ||
+        entry.codec !== codecStr ||
+        entry.width !== msg.width ||
+        entry.height !== msg.height ||
+        entry.decoder.state === "closed"
+      ) {
         if (entry && entry.decoder.state !== "closed") {
           entry.decoder.close();
         }
         const decoder = new VideoDecoder({
           output: (frame) => {
-            try {
-              const img =
-                this.backend === "WebGL2"
-                  ? this.ck.MakeLazyImageFromTextureSource(frame as unknown as ImageBitmap)
-                  : this.ck.MakeImageFromCanvasImageSource(frame as unknown as ImageBitmap);
-              setTexture(img);
-            } finally {
-              frame.close();
+            if (this.backend === "WebGL2") {
+              // Keep VideoFrame open until replaced so MakeLazyImageFromTextureSource
+              // uploads live GPU texture data during composite().
+              const img = this.ck.MakeLazyImageFromTextureSource(
+                frame as unknown as ImageBitmap,
+              );
+              setTexture(img, frame);
+            } else {
+              try {
+                const img = this.ck.MakeImageFromCanvasImageSource(
+                  frame as unknown as ImageBitmap,
+                );
+                setTexture(img);
+              } finally {
+                frame.close();
+              }
             }
+            this.externalVideoFramesDecoded += 1;
           },
           error: () => {},
         });
@@ -477,8 +521,18 @@ export class BrowsishRenderer {
           codedHeight: msg.height,
           optimizeForLatency: true,
         });
-        entry = { codec: codecStr, decoder };
+        entry = {
+          codec: codecStr,
+          width: msg.width,
+          height: msg.height,
+          gotKeyframe: false,
+          decoder,
+        };
         this.videoDecoders.set(surfaceId, entry);
+      }
+      if (!entry.gotKeyframe) {
+        if (!msg.isKeyframe) return;
+        entry.gotKeyframe = true;
       }
       if (entry.decoder.state === "configured") {
         entry.decoder.decode(
@@ -515,6 +569,10 @@ export class BrowsishRenderer {
       wireBytesTotal: this.wireBytesTotal,
       wireBytesPerSec: this.wireBytesPerSec,
       frameSeq: this.latestScene?.frameSeq ?? 0n,
+      externalTexturesCached: this.externalTextures.size,
+      externalVideoFramesReceived: this.externalVideoFramesReceived,
+      externalVideoFramesDecoded: this.externalVideoFramesDecoded,
+      lastExternalVideoCodec: this.lastExternalVideoCodec,
     };
   }
 
@@ -537,6 +595,8 @@ export class BrowsishRenderer {
     for (const p of this.pictures.values()) p.delete();
     for (const i of this.images.values()) i.delete();
     for (const tex of this.externalTextures.values()) tex.delete();
+    for (const vf of this.externalVideoFrames.values()) vf.close();
+    this.externalVideoFrames.clear();
     for (const d of this.videoDecoders.values()) {
       if (d.decoder.state !== "closed") d.decoder.close();
     }

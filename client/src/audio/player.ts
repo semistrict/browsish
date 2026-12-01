@@ -1,8 +1,39 @@
 /// Low-latency WebAudio + WebCodecs Opus/PCM player for BVS AudioChunk streams.
+export interface AudioStats {
+  chunksReceived: number;
+  chunksPlayed: number;
+  opusDecodedFrames: number;
+  totalBytes: number;
+  lastCodec: number;
+  lastSampleRate: number;
+  lastChannels: number;
+  contextState: string;
+}
+
 export class BvsAudioPlayer {
   private ctx: AudioContext | null = null;
   private decoders = new Map<number, AudioDecoder>();
   private nextPlayTime = new Map<number, number>();
+  private chunksReceived = 0;
+  private chunksPlayed = 0;
+  private opusDecodedFrames = 0;
+  private totalBytes = 0;
+  private lastCodec = -1;
+  private lastSampleRate = 0;
+  private lastChannels = 0;
+
+  getStats(): AudioStats {
+    return {
+      chunksReceived: this.chunksReceived,
+      chunksPlayed: this.chunksPlayed,
+      opusDecodedFrames: this.opusDecodedFrames,
+      totalBytes: this.totalBytes,
+      lastCodec: this.lastCodec,
+      lastSampleRate: this.lastSampleRate,
+      lastChannels: this.lastChannels,
+      contextState: this.ctx?.state ?? "uninitialized",
+    };
+  }
 
   unlock(): void {
     if (!this.ctx && typeof AudioContext === "function") {
@@ -21,7 +52,14 @@ export class BvsAudioPlayer {
     timestampUs: bigint,
     data: Uint8Array,
   ): void {
-    if (!this.ctx || this.ctx.state !== "running" || data.byteLength === 0) return;
+    if (data.byteLength === 0) return;
+    this.chunksReceived += 1;
+    this.totalBytes += data.byteLength;
+    this.lastCodec = codec;
+    this.lastSampleRate = sampleRate;
+    this.lastChannels = channels;
+
+    if (!this.ctx || this.ctx.state !== "running") return;
 
     if (codec === 0) {
       // Interleaved Float32 PCM
@@ -47,6 +85,7 @@ export class BvsAudioPlayer {
         dec = new AudioDecoder({
           output: (audioData) => {
             try {
+              this.opusDecodedFrames += 1;
               this.scheduleAudioData(streamId, audioData);
             } finally {
               audioData.close();
@@ -86,11 +125,15 @@ export class BvsAudioPlayer {
   private scheduleBuffer(streamId: number, buf: AudioBuffer): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
-    const scheduled = Math.max(now + 0.015, this.nextPlayTime.get(streamId) ?? now + 0.015);
+    let scheduled = Math.max(now + 0.015, this.nextPlayTime.get(streamId) ?? now + 0.015);
+    if (scheduled - now > 0.25) {
+      scheduled = now + 0.02;
+    }
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
     src.connect(this.ctx.destination);
     src.start(scheduled);
     this.nextPlayTime.set(streamId, scheduled + buf.duration);
+    this.chunksPlayed += 1;
   }
 }

@@ -4,6 +4,7 @@
 
 #include "cc/browsish/bvs_writer.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
@@ -11,6 +12,11 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#include "media/audio/audio_output_device_thread_callback.h"
+#include "third_party/libvpx/source/libvpx/vpx/vp8cx.h"
+#include "third_party/libvpx/source/libvpx/vpx/vpx_encoder.h"
+#include "third_party/opus/src/include/opus.h"
 
 namespace browsish {
 
@@ -28,10 +34,229 @@ std::unordered_map<int, BvsClient*>& TreeMap() {
   return *map;
 }
 
+bool UseRawRgbaVideo() {
+  static const bool raw = []() {
+    const char* env = std::getenv("BROWSISH_VIDEO_CODEC");
+    return env && std::strcmp(env, "rgba") == 0;
+  }();
+  return raw;
+}
+
+struct VpxEncoderState {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  bool initialized = false;
+  bool force_next_keyframe = true;
+  uint64_t frame_count = 0;
+  int64_t last_pts_us = -1;
+  vpx_codec_ctx_t ctx{};
+
+  ~VpxEncoderState() { Destroy(); }
+
+  void Destroy() {
+    if (initialized) {
+      vpx_codec_destroy(&ctx);
+      initialized = false;
+    }
+    width = 0;
+    height = 0;
+    frame_count = 0;
+    last_pts_us = -1;
+    force_next_keyframe = true;
+  }
+
+  bool EnsureInitialized(uint32_t w, uint32_t h) {
+    if (initialized && width == w && height == h) {
+      return true;
+    }
+    Destroy();
+    vpx_codec_iface_t* iface = vpx_codec_vp8_cx();
+    if (!iface) return false;
+    vpx_codec_enc_cfg_t cfg{};
+    if (vpx_codec_enc_config_default(iface, &cfg, 0) != VPX_CODEC_OK) {
+      return false;
+    }
+    cfg.g_w = w;
+    cfg.g_h = h;
+    cfg.g_timebase.num = 1;
+    cfg.g_timebase.den = 1000000;
+    cfg.g_threads = 2;
+    cfg.g_lag_in_frames = 0;
+    cfg.g_error_resilient = VPX_ERROR_RESILIENT_DEFAULT;
+    cfg.rc_end_usage = VPX_CBR;
+    const uint64_t pixels = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    const unsigned int kbps = static_cast<unsigned int>(
+        std::clamp<uint64_t>(pixels / 250ULL, 400ULL, 4000ULL));
+    cfg.rc_target_bitrate = kbps;
+    cfg.rc_min_quantizer = 4;
+    cfg.rc_max_quantizer = 56;
+    cfg.kf_mode = VPX_KF_AUTO;
+    cfg.kf_min_dist = 0;
+    cfg.kf_max_dist = 60;
+
+    if (vpx_codec_enc_init(&ctx, iface, &cfg, 0) != VPX_CODEC_OK) {
+      return false;
+    }
+    // Realtime fast encode (speed 6 balances low CPU with crisp video).
+    vpx_codec_control(&ctx, VP8E_SET_CPUUSED, 6);
+    vpx_codec_control(&ctx, VP8E_SET_STATIC_THRESHOLD, 1);
+    vpx_codec_control(&ctx, VP8E_SET_NOISE_SENSITIVITY, 0);
+
+    width = w;
+    height = h;
+    initialized = true;
+    force_next_keyframe = true;
+    frame_count = 0;
+    last_pts_us = -1;
+    return true;
+  }
+};
+
+struct OpusEncoderDeleter {
+  void operator()(OpusEncoder* enc) const {
+    if (enc) opus_encoder_destroy(enc);
+  }
+};
+
+struct OpusStreamState {
+  int sample_rate = 0;
+  int input_sample_rate = 0;
+  int channels = 0;
+  int frame_size = 0;  // 20ms in samples per channel
+  uint64_t pending_ts_us = 0;
+  uint64_t last_input_ts_us = 0;
+  double resample_phase = 0.0;
+  bool has_prev_sample = false;
+  float prev_sample[2] = {0.0f, 0.0f};
+  std::vector<float> pending_interleaved;
+  std::unique_ptr<OpusEncoder, OpusEncoderDeleter> encoder;
+
+  static bool IsOpusSampleRate(int sr) {
+    return sr == 8000 || sr == 12000 || sr == 16000 || sr == 24000 ||
+           sr == 48000;
+  }
+
+  static int TargetOpusRate(int sr) {
+    return IsOpusSampleRate(sr) ? sr : 48000;
+  }
+
+  bool EnsureInitialized(int in_sr, int ch) {
+    const int target_sr = TargetOpusRate(in_sr);
+    if (in_sr <= 0 || (ch != 1 && ch != 2)) {
+      return false;
+    }
+    if (encoder && sample_rate == target_sr && input_sample_rate == in_sr &&
+        channels == ch) {
+      return true;
+    }
+    int err = OPUS_OK;
+    OpusEncoder* raw =
+        opus_encoder_create(target_sr, ch, OPUS_APPLICATION_AUDIO, &err);
+    if (err != OPUS_OK || !raw) {
+      return false;
+    }
+    opus_encoder_ctl(raw, OPUS_SET_BITRATE(ch == 2 ? 96000 : 64000));
+    opus_encoder_ctl(raw, OPUS_SET_COMPLEXITY(5));
+    opus_encoder_ctl(raw, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
+    encoder.reset(raw);
+    sample_rate = target_sr;
+    input_sample_rate = in_sr;
+    channels = ch;
+    frame_size = target_sr / 50;  // 20ms frame (960 @ 48kHz)
+    pending_interleaved.clear();
+    pending_ts_us = 0;
+    last_input_ts_us = 0;
+    resample_phase = 0.0;
+    has_prev_sample = false;
+    prev_sample[0] = 0.0f;
+    prev_sample[1] = 0.0f;
+    return true;
+  }
+
+  void AppendSamples(const std::vector<float>& interleaved, int frames) {
+    if (input_sample_rate == sample_rate) {
+      pending_interleaved.insert(pending_interleaved.end(), interleaved.begin(),
+                                 interleaved.end());
+      return;
+    }
+    // Linear interpolation resampler (e.g. 44.1 kHz -> 48 kHz) preserving phase
+    // continuously across audio callback boundaries.
+    const double step =
+        static_cast<double>(input_sample_rate) / static_cast<double>(sample_rate);
+    if (!has_prev_sample) {
+      for (int c = 0; c < channels; ++c) {
+        prev_sample[c] = interleaved[static_cast<size_t>(c)];
+      }
+      has_prev_sample = true;
+    }
+    auto sample_at = [&](int idx, int c) -> float {
+      if (idx <= 0) return prev_sample[c];
+      const int clamped = std::min(idx - 1, frames - 1);
+      return interleaved[static_cast<size_t>(clamped) *
+                             static_cast<size_t>(channels) +
+                         static_cast<size_t>(c)];
+    };
+    while (resample_phase < static_cast<double>(frames)) {
+      const int idx = static_cast<int>(resample_phase);
+      const float frac =
+          static_cast<float>(resample_phase - static_cast<double>(idx));
+      for (int c = 0; c < channels; ++c) {
+        const float s0 = sample_at(idx, c);
+        const float s1 = sample_at(idx + 1, c);
+        pending_interleaved.push_back(s0 + (s1 - s0) * frac);
+      }
+      resample_phase += step;
+    }
+    resample_phase -= static_cast<double>(frames);
+    for (int c = 0; c < channels; ++c) {
+      prev_sample[c] = interleaved[static_cast<size_t>(frames - 1) *
+                                       static_cast<size_t>(channels) +
+                                   static_cast<size_t>(c)];
+    }
+  }
+};
+
+std::mutex& MediaCodecMutex() {
+  static auto* mu = new std::mutex();
+  return *mu;
+}
+
+std::unordered_map<uint64_t, std::unique_ptr<VpxEncoderState>>& VideoEncoders() {
+  static auto* map =
+      new std::unordered_map<uint64_t, std::unique_ptr<VpxEncoderState>>();
+  return *map;
+}
+
+std::unordered_map<uint32_t, std::unique_ptr<OpusStreamState>>& AudioEncoders() {
+  static auto* map =
+      new std::unordered_map<uint32_t, std::unique_ptr<OpusStreamState>>();
+  return *map;
+}
+
+void OnBrowsishAudioCapture(uint32_t stream_id,
+                            int sample_rate,
+                            int channels,
+                            int frames,
+                            const float* const* channel_data,
+                            uint64_t timestamp_us) {
+  BvsClient::Get().SendAudioPlanarF32(stream_id, sample_rate, channels, frames,
+                                      channel_data, timestamp_us);
+}
+
+void EnsureAudioHookRegistered() {
+  static std::once_flag flag;
+  std::call_once(flag, []() {
+    media::SetBrowsishAudioCaptureCallback(&OnBrowsishAudioCapture);
+  });
+}
+
 }  // namespace
 
 void SetEnvelopeCallback(EnvelopeCallback cb) {
   g_envelope_cb.store(cb, std::memory_order_release);
+  if (cb != nullptr) {
+    EnsureAudioHookRegistered();
+  }
 }
 
 void ResetTreeState(int layer_tree_id) {
@@ -92,6 +317,7 @@ BvsClient::BvsClient(int layer_tree_id) : layer_tree_id_(layer_tree_id) {
   if (env && env[0] != '\0') {
     socket_path_ = env;
     socket_enabled_ = true;
+    EnsureAudioHookRegistered();
   }
 }
 
@@ -108,12 +334,22 @@ bool BvsClient::IsEnabled() const {
 }
 
 void BvsClient::ResetCache() {
-  std::lock_guard<std::mutex> lock(mu_);
-  sent_fonts_.clear();
-  sent_images_.clear();
-  image_aliases_.clear();
-  sent_dl_hashes_.clear();
-  sent_tex_hashes_.clear();
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    sent_fonts_.clear();
+    sent_images_.clear();
+    image_aliases_.clear();
+    sent_dl_hashes_.clear();
+    sent_tex_hashes_.clear();
+  }
+  {
+    std::lock_guard<std::mutex> mlock(MediaCodecMutex());
+    for (auto& kv : VideoEncoders()) {
+      if (kv.second) {
+        kv.second->force_next_keyframe = true;
+      }
+    }
+  }
 }
 
 bool BvsClient::EnsureConnectedLocked() {
@@ -306,13 +542,18 @@ void BvsClient::SendUpdateExternalTexture(uint64_t surface_id,
   std::lock_guard<std::mutex> lock(mu_);
   if (!EnsureConnectedLocked()) return;
 
-  uint64_t hash = HashBytes64(data, len);
-  hash ^= (static_cast<uint64_t>(width) << 32) | static_cast<uint64_t>(height);
-  auto it = sent_tex_hashes_.find(surface_id);
-  if (it != sent_tex_hashes_.end() && it->second == hash) {
-    return;
+  // Deduplicate intra-only frames (RGBA/JPEG/WebP/PNG), but never drop
+  // inter-frame video bitstream packets (H.264/VP8/VP9).
+  if (codec < 4) {
+    uint64_t hash = HashBytes64(data, len);
+    hash ^=
+        (static_cast<uint64_t>(width) << 32) | static_cast<uint64_t>(height);
+    auto it = sent_tex_hashes_.find(surface_id);
+    if (it != sent_tex_hashes_.end() && it->second == hash) {
+      return;
+    }
+    sent_tex_hashes_[surface_id] = hash;
   }
-  sent_tex_hashes_[surface_id] = hash;
 
   ByteWriter w(32 + len);
   w.U64(surface_id);
@@ -340,6 +581,85 @@ void BvsClient::SendExternalVideoI420(uint64_t surface_id,
       !v_plane) {
     return;
   }
+
+  // Primary path: zero-copy I420 -> realtime VP8 (libvpx) bitstream.
+  if (!UseRawRgbaVideo() && width >= 16 && height >= 16) {
+    struct EncodedPacket {
+      std::vector<uint8_t> data;
+      bool is_keyframe = false;
+    };
+    std::vector<EncodedPacket> packets;
+    bool encoded_ok = false;
+
+    {
+      std::lock_guard<std::mutex> mlock(MediaCodecMutex());
+      auto& enc_ptr = VideoEncoders()[surface_id];
+      if (!enc_ptr) {
+        enc_ptr = std::make_unique<VpxEncoderState>();
+      }
+      if (enc_ptr->EnsureInitialized(width, height)) {
+        vpx_image_t img{};
+        if (vpx_img_wrap(&img, VPX_IMG_FMT_I420, width, height, 1,
+                         const_cast<uint8_t*>(y_plane)) != nullptr) {
+          img.planes[VPX_PLANE_Y] = const_cast<uint8_t*>(y_plane);
+          img.planes[VPX_PLANE_U] = const_cast<uint8_t*>(u_plane);
+          img.planes[VPX_PLANE_V] = const_cast<uint8_t*>(v_plane);
+          img.stride[VPX_PLANE_Y] = static_cast<int>(y_stride);
+          img.stride[VPX_PLANE_U] = static_cast<int>(u_stride);
+          img.stride[VPX_PLANE_V] = static_cast<int>(v_stride);
+
+          int64_t pts = static_cast<int64_t>(timestamp_us);
+          unsigned long duration = 33333;
+          if (enc_ptr->frame_count > 0) {
+            if (pts <= enc_ptr->last_pts_us) {
+              pts = enc_ptr->last_pts_us + 33333;
+            }
+            int64_t delta = pts - enc_ptr->last_pts_us;
+            if (delta > 0 && delta <= 200000) {
+              duration = static_cast<unsigned long>(delta);
+            }
+          }
+          vpx_enc_frame_flags_t flags =
+              enc_ptr->force_next_keyframe ? VPX_EFLAG_FORCE_KF : 0;
+
+          if (vpx_codec_encode(&enc_ptr->ctx, &img, pts, duration, flags,
+                               VPX_DL_REALTIME) == VPX_CODEC_OK) {
+            enc_ptr->last_pts_us = pts;
+            enc_ptr->frame_count += 1;
+            enc_ptr->force_next_keyframe = false;
+            encoded_ok = true;
+
+            vpx_codec_iter_t iter = nullptr;
+            const vpx_codec_cx_pkt_t* pkt = nullptr;
+            while ((pkt = vpx_codec_get_cx_data(&enc_ptr->ctx, &iter)) !=
+                   nullptr) {
+              if (pkt->kind == VPX_CODEC_CX_FRAME_PKT &&
+                  pkt->data.frame.buf && pkt->data.frame.sz > 0) {
+                const auto* bytes =
+                    static_cast<const uint8_t*>(pkt->data.frame.buf);
+                EncodedPacket ep;
+                ep.data.assign(bytes, bytes + pkt->data.frame.sz);
+                ep.is_keyframe =
+                    (pkt->data.frame.flags & VPX_FRAME_IS_KEY) != 0;
+                packets.push_back(std::move(ep));
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (encoded_ok) {
+      for (const auto& ep : packets) {
+        SendUpdateExternalTexture(surface_id, kTexVp8, width, height,
+                                  timestamp_us, ep.is_keyframe, ep.data.data(),
+                                  ep.data.size());
+      }
+      return;
+    }
+  }
+
+  // Fallback: raw RGBA8888 (used when BROWSISH_VIDEO_CODEC=rgba or tiny dims).
   auto clamp_u8 = [](int v) -> uint8_t {
     return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
   };
@@ -362,6 +682,132 @@ void BvsClient::SendExternalVideoI420(uint64_t surface_id,
   }
   SendUpdateExternalTexture(surface_id, kTexRgba8888, width, height,
                             timestamp_us, true, rgba.data(), rgba.size());
+}
+
+void BvsClient::SendAudioChunk(uint32_t stream_id,
+                               uint8_t codec,
+                               uint32_t sample_rate,
+                               uint8_t channels,
+                               uint64_t timestamp_us,
+                               const uint8_t* data,
+                               size_t len) {
+  if (!data || len == 0) return;
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!EnsureConnectedLocked()) return;
+
+  ByteWriter w(24 + len);
+  w.U32(stream_id);
+  w.U8(codec);
+  w.U32(sample_rate);
+  w.U8(channels);
+  w.U64(timestamp_us);
+  w.U32(static_cast<uint32_t>(len));
+  w.Bytes(data, len);
+  SendEnvelopeLocked(kMsgAudioChunk, w.data());
+}
+
+void BvsClient::SendAudioPlanarF32(uint32_t stream_id,
+                                   int sample_rate,
+                                   int channels,
+                                   int frames,
+                                   const float* const* channel_data,
+                                   uint64_t timestamp_us) {
+  if (!IsEnabled() || sample_rate <= 0 || channels <= 0 || frames <= 0 ||
+      !channel_data) {
+    return;
+  }
+
+  const int out_ch = channels >= 2 ? 2 : 1;
+  std::vector<float> interleaved(static_cast<size_t>(frames) *
+                                 static_cast<size_t>(out_ch));
+  for (int i = 0; i < frames; ++i) {
+    if (out_ch == 1) {
+      interleaved[static_cast<size_t>(i)] =
+          std::clamp(channel_data[0][i], -1.0f, 1.0f);
+    } else {
+      interleaved[static_cast<size_t>(i) * 2 + 0] =
+          std::clamp(channel_data[0][i], -1.0f, 1.0f);
+      interleaved[static_cast<size_t>(i) * 2 + 1] =
+          std::clamp(channel_data[1][i], -1.0f, 1.0f);
+    }
+  }
+
+  {
+    struct EncodedAudioPacket {
+      uint64_t ts_us = 0;
+      std::vector<uint8_t> data;
+    };
+    std::vector<EncodedAudioPacket> packets;
+    bool opus_ready = false;
+    int encoded_sample_rate = sample_rate;
+
+    {
+      std::lock_guard<std::mutex> mlock(MediaCodecMutex());
+      auto& st_ptr = AudioEncoders()[stream_id];
+      if (!st_ptr) {
+        st_ptr = std::make_unique<OpusStreamState>();
+      }
+      if (st_ptr->EnsureInitialized(sample_rate, out_ch)) {
+        opus_ready = true;
+        encoded_sample_rate = st_ptr->sample_rate;
+        // Reset stale residual samples if playback paused/jumped > 200ms.
+        if (st_ptr->last_input_ts_us != 0 &&
+            (timestamp_us < st_ptr->last_input_ts_us ||
+             timestamp_us - st_ptr->last_input_ts_us > 200000ULL)) {
+          st_ptr->pending_interleaved.clear();
+          st_ptr->pending_ts_us = timestamp_us;
+          st_ptr->resample_phase = 0.0;
+          st_ptr->has_prev_sample = false;
+        }
+        if (st_ptr->pending_interleaved.empty()) {
+          st_ptr->pending_ts_us = timestamp_us;
+        }
+        st_ptr->last_input_ts_us = timestamp_us;
+        st_ptr->AppendSamples(interleaved, frames);
+
+        const size_t needed = static_cast<size_t>(st_ptr->frame_size) *
+                              static_cast<size_t>(out_ch);
+        uint8_t opus_buf[1500];
+        size_t offset = 0;
+        while (st_ptr->pending_interleaved.size() - offset >= needed) {
+          opus_int32 n = opus_encode_float(
+              st_ptr->encoder.get(),
+              st_ptr->pending_interleaved.data() + offset, st_ptr->frame_size,
+              opus_buf, sizeof(opus_buf));
+          if (n > 0) {
+            EncodedAudioPacket pkt;
+            pkt.ts_us = st_ptr->pending_ts_us;
+            pkt.data.assign(opus_buf, opus_buf + n);
+            packets.push_back(std::move(pkt));
+          }
+          offset += needed;
+          st_ptr->pending_ts_us += 20000ULL;
+        }
+        if (offset > 0) {
+          st_ptr->pending_interleaved.erase(
+              st_ptr->pending_interleaved.begin(),
+              st_ptr->pending_interleaved.begin() +
+                  static_cast<ptrdiff_t>(offset));
+        }
+      }
+    }
+
+    if (opus_ready) {
+      for (const auto& pkt : packets) {
+        SendAudioChunk(stream_id, kAudioOpus,
+                       static_cast<uint32_t>(encoded_sample_rate),
+                       static_cast<uint8_t>(out_ch), pkt.ts_us, pkt.data.data(),
+                       pkt.data.size());
+      }
+      return;
+    }
+  }
+
+  // Fallback for non-Opus sample rates (e.g., 44100 Hz): interleaved Float32 PCM.
+  SendAudioChunk(stream_id, kAudioPcmF32, static_cast<uint32_t>(sample_rate),
+                 static_cast<uint8_t>(out_ch), timestamp_us,
+                 reinterpret_cast<const uint8_t*>(interleaved.data()),
+                 interleaved.size() * sizeof(float));
 }
 
 void BvsClient::SendSceneFrame(uint64_t frame_seq,

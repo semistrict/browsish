@@ -669,6 +669,11 @@ async function boot() {
         imagesCached: s?.imagesCached ?? 0,
         picturesCached: s?.picturesCached ?? 0,
         lastSceneLayers: s?.lastSceneLayers ?? 0,
+        externalTexturesCached: s?.externalTexturesCached ?? 0,
+        externalVideoFramesReceived: s?.externalVideoFramesReceived ?? 0,
+        externalVideoFramesDecoded: s?.externalVideoFramesDecoded ?? 0,
+        lastExternalVideoCodec: s?.lastExternalVideoCodec ?? -1,
+        audio: audioPlayer.getStats(),
       };
     },
   };
