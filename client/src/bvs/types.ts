@@ -45,9 +45,9 @@ export type PaintOp =
   | { kind: "Translate"; dx: number; dy: number }
   | { kind: "Scale"; sx: number; sy: number }
   | { kind: "ConcatMatrix"; matrix: Matrix2d }
-  | { kind: "ClipRect"; rect: Rect; antialias: boolean }
-  | { kind: "ClipRRect"; rect: Rect; rx: number; ry: number; antialias: boolean }
-  | { kind: "ClipPath"; verbs: Uint8Array; points: Float32Array; antialias: boolean }
+  | { kind: "ClipRect"; rect: Rect; antialias: boolean; difference: boolean }
+  | { kind: "ClipRRect"; rect: Rect; rx: number; ry: number; antialias: boolean; difference: boolean }
+  | { kind: "ClipPath"; verbs: Uint8Array; points: Float32Array; antialias: boolean; difference: boolean }
   | { kind: "DrawRect"; rect: Rect; paint: Paint }
   | { kind: "DrawRRect"; rect: Rect; rx: number; ry: number; paint: Paint }
   | {

@@ -1,12 +1,31 @@
 pub mod codec;
 pub mod types;
 
-pub use codec::{DecodeError, decode_client_message, decode_server_message, encode_client_message, encode_server_message};
+pub use codec::{
+    DecodeError, MSG_DEFINE_DISPLAY_LIST, MSG_DEFINE_FONT, MSG_DEFINE_IMAGE, MSG_EVICT_RESOURCES,
+    MSG_HELLO_ACK, MSG_PAGE_META, MSG_SCENE_FRAME, decode_client_message, decode_server_message,
+    encode_client_message, encode_server_message,
+};
 pub use types::*;
 
 /// Compute a stable 64-bit content-addressed resource ID from raw bytes using BLAKE3.
 pub fn content_id(bytes: &[u8]) -> u64 {
     let hash = blake3::hash(bytes);
+    let b = hash.as_bytes();
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+/// Compute a stable 64-bit canonical font ID from `(ttc_index, axes, sfnt_bytes)`.
+pub fn font_content_id(ttc_index: u32, axes: &[FontAxis], data: &[u8]) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&ttc_index.to_le_bytes());
+    hasher.update(&(axes.len() as u32).to_le_bytes());
+    for a in axes {
+        hasher.update(&a.tag.to_le_bytes());
+        hasher.update(&a.value.to_bits().to_le_bytes());
+    }
+    hasher.update(data);
+    let hash = hasher.finalize();
     let b = hash.as_bytes();
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }

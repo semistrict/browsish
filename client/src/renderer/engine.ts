@@ -63,6 +63,30 @@ function toBlendMode(ck: CanvasKit, mode: number) {
       return ck.BlendMode.Src;
     case 5:
       return ck.BlendMode.Clear;
+    case 6:
+      return ck.BlendMode.Dst;
+    case 7:
+      return ck.BlendMode.SrcIn;
+    case 8:
+      return ck.BlendMode.DstIn;
+    case 9:
+      return ck.BlendMode.SrcOut;
+    case 10:
+      return ck.BlendMode.DstOut;
+    case 11:
+      return ck.BlendMode.SrcATop;
+    case 12:
+      return ck.BlendMode.DstATop;
+    case 13:
+      return ck.BlendMode.Xor;
+    case 14:
+      return ck.BlendMode.Plus;
+    case 15:
+      return ck.BlendMode.Modulate;
+    case 16:
+      return ck.BlendMode.Darken;
+    case 17:
+      return ck.BlendMode.Lighten;
     default:
       return ck.BlendMode.SrcOver;
   }
@@ -497,14 +521,9 @@ export class BrowsishRenderer {
       disposables.push(shader);
     }
     if (paint.blurSigma !== null && paint.blurSigma > 0) {
-      const filter = ck.ImageFilter.MakeBlur(
-        paint.blurSigma,
-        paint.blurSigma,
-        ck.TileMode.Clamp,
-        null,
-      );
-      skPaint.setImageFilter(filter);
-      disposables.push(filter);
+      const maskFilter = ck.MaskFilter.MakeBlur(ck.BlurStyle.Normal, paint.blurSigma, true);
+      skPaint.setMaskFilter(maskFilter);
+      disposables.push(maskFilter);
     }
 
     return {
@@ -583,14 +602,26 @@ export class BrowsishRenderer {
         break;
       }
       case "ClipRect":
-        canvas.clipRect(op.rect, ck.ClipOp.Intersect, op.antialias);
+        canvas.clipRect(
+          op.rect,
+          op.difference ? ck.ClipOp.Difference : ck.ClipOp.Intersect,
+          op.antialias,
+        );
         break;
       case "ClipRRect":
-        canvas.clipRRect(ck.RRectXY(op.rect, op.rx, op.ry), ck.ClipOp.Intersect, op.antialias);
+        canvas.clipRRect(
+          ck.RRectXY(op.rect, op.rx, op.ry),
+          op.difference ? ck.ClipOp.Difference : ck.ClipOp.Intersect,
+          op.antialias,
+        );
         break;
       case "ClipPath": {
         const path = this.buildPath(op.verbs, op.points);
-        canvas.clipPath(path, ck.ClipOp.Intersect, op.antialias);
+        canvas.clipPath(
+          path,
+          op.difference ? ck.ClipOp.Difference : ck.ClipOp.Intersect,
+          op.antialias,
+        );
         path.delete();
         break;
       }

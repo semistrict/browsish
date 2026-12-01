@@ -734,6 +734,7 @@ impl SyntheticProducer {
                     rx: 10.0,
                     ry: 10.0,
                     antialias: true,
+                    difference: false,
                 });
                 ops.push(PaintOp::DrawImageRect {
                     image_id: img_id,

@@ -1,0 +1,368 @@
+use std::collections::HashMap;
+
+use bvs_proto::{FontAxis, PaintOp, ServerMessage, font_content_id};
+use subsetter::{GlyphRemapper, Tag, subset_with_variations};
+
+/// Per-session dynamic font subsetter, content deduplicator, and `.ttc` face extractor.
+///
+/// Chromium emits full SFNT/TTC streams per `SkTypeface::uniqueID()` (Blink often
+/// creates many `SkTypeface` handles pointing to the exact same font file).
+/// We deduplicate faces by content hash `(ttc_index, axes, raw_bytes)` into a
+/// canonical `font_id`, retain the raw bytes, and lazily emit minimal single-face,
+/// variation-instantiated subsets containing only the glyphs actually referenced
+/// by `DefineDisplayList` ops. Because `GlyphRemapper` assigns IDs monotonically
+/// (never renumbering previously emitted glyphs), earlier cached display lists on
+/// the client remain valid whenever new glyphs are added later.
+#[derive(Default)]
+pub struct FontSubsetter {
+    alias_to_canonical: HashMap<u64, u64>,
+    fonts: HashMap<u64, FontEntry>,
+}
+
+struct FontEntry {
+    ttc_index: u32,
+    family_hint: String,
+    axes: Vec<FontAxis>,
+    raw_data: Vec<u8>,
+    remapper: GlyphRemapper,
+    sent_glyph_count: u16,
+    fallback_raw: bool,
+    raw_sent: bool,
+}
+
+impl FontSubsetter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_font(
+        &mut self,
+        raw_font_id: u64,
+        ttc_index: u32,
+        family_hint: String,
+        axes: Vec<FontAxis>,
+        raw_data: Vec<u8>,
+    ) {
+        let canonical_id = font_content_id(ttc_index, &axes, &raw_data);
+        self.alias_to_canonical.insert(raw_font_id, canonical_id);
+        self.fonts.entry(canonical_id).or_insert_with(|| FontEntry {
+            ttc_index,
+            family_hint,
+            axes,
+            raw_data,
+            remapper: GlyphRemapper::new(),
+            sent_glyph_count: 0,
+            fallback_raw: false,
+            raw_sent: false,
+        });
+    }
+
+    pub fn evict_fonts(&mut self, font_ids: &[u64]) {
+        for raw_id in font_ids {
+            let canonical_id = self
+                .alias_to_canonical
+                .get(raw_id)
+                .copied()
+                .unwrap_or(*raw_id);
+            if let Some(entry) = self.fonts.get_mut(&canonical_id) {
+                entry.sent_glyph_count = 0;
+                entry.raw_sent = false;
+            }
+        }
+    }
+
+    /// Rewrites `PaintOp::DrawGlyphs` `font_id`s to canonical content IDs and glyph IDs
+    /// to compact subsetted GIDs, returning any `DefineFont` updates that must be sent
+    /// to the client before the display list.
+    pub fn process_display_list(&mut self, ops: &mut [PaintOp]) -> Vec<ServerMessage> {
+        let mut referenced_order: Vec<u64> = Vec::new();
+        let mut referenced_glyphs: HashMap<u64, Vec<u16>> = HashMap::new();
+
+        for op in ops.iter_mut() {
+            if let PaintOp::DrawGlyphs {
+                font_id, glyphs, ..
+            } = op
+            {
+                let canonical = self
+                    .alias_to_canonical
+                    .get(font_id)
+                    .copied()
+                    .unwrap_or(*font_id);
+                *font_id = canonical;
+                if !referenced_glyphs.contains_key(&canonical) {
+                    referenced_order.push(canonical);
+                }
+                referenced_glyphs
+                    .entry(canonical)
+                    .or_default()
+                    .extend_from_slice(glyphs);
+            }
+        }
+
+        let mut font_updates = Vec::new();
+
+        for font_id in referenced_order {
+            let Some(entry) = self.fonts.get_mut(&font_id) else {
+                continue;
+            };
+            let used_glyphs = &referenced_glyphs[&font_id];
+
+            if entry.fallback_raw {
+                if !entry.raw_sent {
+                    entry.raw_sent = true;
+                    font_updates.push(ServerMessage::DefineFont {
+                        font_id,
+                        ttc_index: entry.ttc_index,
+                        family_hint: entry.family_hint.clone(),
+                        axes: entry.axes.clone(),
+                        data: entry.raw_data.clone(),
+                    });
+                }
+                continue;
+            }
+
+            let needs_new_glyphs = entry.sent_glyph_count == 0
+                || used_glyphs
+                    .iter()
+                    .any(|&gid| entry.remapper.get(gid).is_none());
+
+            if !needs_new_glyphs {
+                continue;
+            }
+
+            let mut candidate = entry.remapper.clone();
+            for &gid in used_glyphs {
+                candidate.remap(gid);
+            }
+
+            let coords: Vec<(Tag, f32)> = entry
+                .axes
+                .iter()
+                .map(|a| (Tag::new(&a.tag.to_be_bytes()), a.value))
+                .collect();
+
+            match subset_with_variations(&entry.raw_data, entry.ttc_index, &coords, &candidate) {
+                Ok(subset_bytes) => {
+                    let raw_len = entry.raw_data.len();
+                    let sub_len = subset_bytes.len();
+                    entry.remapper = candidate;
+                    entry.sent_glyph_count = entry.remapper.num_gids();
+                    tracing::info!(
+                        font_id,
+                        family = %entry.family_hint,
+                        ttc = entry.ttc_index,
+                        glyphs = entry.sent_glyph_count,
+                        raw_bytes = raw_len,
+                        subset_bytes = sub_len,
+                        "subsetted font"
+                    );
+                    font_updates.push(ServerMessage::DefineFont {
+                        font_id,
+                        ttc_index: 0,
+                        family_hint: entry.family_hint.clone(),
+                        axes: Vec::new(),
+                        data: subset_bytes,
+                    });
+                }
+                Err(err) => {
+                    if entry.sent_glyph_count == 0 {
+                        tracing::warn!(
+                            font_id,
+                            family = %entry.family_hint,
+                            ttc = entry.ttc_index,
+                            ?err,
+                            "font subsetting failed; falling back to raw SFNT"
+                        );
+                        entry.fallback_raw = true;
+                        entry.raw_sent = true;
+                        font_updates.push(ServerMessage::DefineFont {
+                            font_id,
+                            ttc_index: entry.ttc_index,
+                            family_hint: entry.family_hint.clone(),
+                            axes: entry.axes.clone(),
+                            data: entry.raw_data.clone(),
+                        });
+                    } else {
+                        tracing::warn!(
+                            font_id,
+                            family = %entry.family_hint,
+                            ttc = entry.ttc_index,
+                            ?err,
+                            "incremental font subsetting failed; retaining prior subset"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Rewrite DrawGlyphs GIDs in-place using the committed remappers.
+        for op in ops.iter_mut() {
+            if let PaintOp::DrawGlyphs {
+                font_id, glyphs, ..
+            } = op
+                && let Some(entry) = self.fonts.get(font_id)
+                && !entry.fallback_raw
+            {
+                for gid in glyphs.iter_mut() {
+                    if let Some(remapped) = entry.remapper.get(*gid) {
+                        *gid = remapped;
+                    }
+                }
+            }
+        }
+
+        font_updates
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bvs_proto::Paint;
+
+    fn load_test_font() -> Option<Vec<u8>> {
+        const CANDIDATES: &[&str] = &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ];
+        for path in CANDIDATES {
+            if let Ok(bytes) = std::fs::read(path) {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn subsets_monotonically_and_shrinks_font() {
+        let Some(raw) = load_test_font() else {
+            return;
+        };
+        let mut sub = FontSubsetter::new();
+        sub.register_font(42, 0, "TestSans".into(), vec![], raw.clone());
+        sub.register_font(43, 0, "TestSans".into(), vec![], raw.clone());
+        let expected_canonical = font_content_id(0, &[], &raw);
+
+        let mut ops1 = vec![PaintOp::DrawGlyphs {
+            font_id: 42,
+            size: 16.0,
+            origin_x: 0.0,
+            origin_y: 16.0,
+            glyphs: vec![36, 37, 38, 36],
+            positions: vec![0.0, 0.0, 10.0, 0.0, 20.0, 0.0, 30.0, 0.0],
+            paint: Paint::fill(0xFF00_0000),
+        }];
+
+        let updates1 = sub.process_display_list(&mut ops1);
+        assert_eq!(updates1.len(), 1);
+        let ServerMessage::DefineFont {
+            font_id,
+            ttc_index,
+            data: subset1,
+            ..
+        } = &updates1[0]
+        else {
+            panic!("expected DefineFont");
+        };
+        assert_eq!(*font_id, expected_canonical);
+        assert_eq!(*ttc_index, 0);
+        assert!(
+            subset1.len() * 10 < raw.len(),
+            "expected >10x reduction: raw={} subset={}",
+            raw.len(),
+            subset1.len()
+        );
+
+        let PaintOp::DrawGlyphs {
+            font_id: op1_fid,
+            glyphs: g1,
+            ..
+        } = &ops1[0]
+        else {
+            unreachable!()
+        };
+        assert_eq!(*op1_fid, expected_canonical);
+        assert_eq!(g1, &[1, 2, 3, 1]);
+
+        // A second raw font_id with identical bytes deduplicates into the same canonical font
+        // and emits zero font updates when reusing glyphs.
+        let mut ops2 = vec![PaintOp::DrawGlyphs {
+            font_id: 43,
+            size: 12.0,
+            origin_x: 0.0,
+            origin_y: 16.0,
+            glyphs: vec![38, 36],
+            positions: vec![0.0, 0.0, 10.0, 0.0],
+            paint: Paint::fill(0xFF00_0000),
+        }];
+        let updates2 = sub.process_display_list(&mut ops2);
+        assert!(updates2.is_empty());
+        let PaintOp::DrawGlyphs {
+            font_id: op2_fid,
+            glyphs: g2,
+            ..
+        } = &ops2[0]
+        else {
+            unreachable!()
+        };
+        assert_eq!(*op2_fid, expected_canonical);
+        assert_eq!(g2, &[3, 1]);
+
+        // Adding a new glyph emits an expanded subset while preserving previous GIDs.
+        let mut ops3 = vec![PaintOp::DrawGlyphs {
+            font_id: 42,
+            size: 16.0,
+            origin_x: 0.0,
+            origin_y: 16.0,
+            glyphs: vec![36, 39],
+            positions: vec![0.0, 0.0, 10.0, 0.0],
+            paint: Paint::fill(0xFF00_0000),
+        }];
+        let updates3 = sub.process_display_list(&mut ops3);
+        assert_eq!(updates3.len(), 1);
+        let PaintOp::DrawGlyphs { glyphs: g3, .. } = &ops3[0] else {
+            unreachable!()
+        };
+        assert_eq!(g3, &[1, 4]);
+    }
+
+    #[test]
+    fn falls_back_to_raw_on_invalid_font() {
+        let mut sub = FontSubsetter::new();
+        let bogus = b"not-a-valid-sfnt".to_vec();
+        sub.register_font(99, 1, "Bogus".into(), vec![], bogus.clone());
+
+        let mut ops = vec![PaintOp::DrawGlyphs {
+            font_id: 99,
+            size: 14.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            glyphs: vec![50, 60],
+            positions: vec![0.0, 0.0, 8.0, 0.0],
+            paint: Paint::fill(0xFF00_0000),
+        }];
+
+        let updates = sub.process_display_list(&mut ops);
+        assert_eq!(updates.len(), 1);
+        let ServerMessage::DefineFont {
+            ttc_index, data, ..
+        } = &updates[0]
+        else {
+            panic!("expected raw fallback DefineFont");
+        };
+        assert_eq!(*ttc_index, 1);
+        assert_eq!(data, &bogus);
+
+        // Original glyph IDs must be preserved untouched on fallback.
+        let PaintOp::DrawGlyphs { glyphs, .. } = &ops[0] else {
+            unreachable!()
+        };
+        assert_eq!(glyphs, &[50, 60]);
+
+        // Second display list does not re-send the raw font.
+        let updates2 = sub.process_display_list(&mut ops);
+        assert!(updates2.is_empty());
+    }
+}

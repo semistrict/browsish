@@ -77,6 +77,9 @@ class BvsSkCanvas final : public SkNoDrawCanvas {
                       const SkPaint& paint) override;
   void onDrawGlyphRunList(const sktext::GlyphRunList& glyph_run_list,
                           const SkPaint& paint) override;
+  void onDrawPicture(const SkPicture* picture,
+                     const SkMatrix* matrix,
+                     const SkPaint* paint) override;
 
  private:
   void WritePaint(const SkPaint& paint);

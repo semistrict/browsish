@@ -1,3 +1,5 @@
+mod font_subsetter;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -6,9 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bvs_proto::{
-    BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, KeyKind, NavActionKind, PointerKind,
+    BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, KeyKind, MSG_DEFINE_DISPLAY_LIST,
+    MSG_DEFINE_FONT, MSG_EVICT_RESOURCES, MSG_SCENE_FRAME, NavActionKind, PointerKind,
     ServerMessage, encode_server_message,
 };
+use font_subsetter::FontSubsetter;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -93,18 +97,21 @@ impl ChromiumSession {
         let acked_input_seq = Arc::new(AtomicU64::new(0));
         let pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let font_subsetter = Arc::new(Mutex::new(FontSubsetter::new()));
 
         // Spawn Unix socket BVS frame reader (accepts connections from renderer processes)
         let bvs_tx = out_tx.clone();
         let bvs_ack = Arc::clone(&acked_input_seq);
+        let bvs_fonts = Arc::clone(&font_subsetter);
         let unix_task = tokio::spawn(async move {
             loop {
                 match unix_listener.accept().await {
                     Ok((stream, _)) => {
                         let tx = bvs_tx.clone();
                         let ack = Arc::clone(&bvs_ack);
+                        let fonts = Arc::clone(&bvs_fonts);
                         tokio::spawn(async move {
-                            if let Err(err) = pump_bvs_unix_stream(stream, tx, ack).await {
+                            if let Err(err) = pump_bvs_unix_stream(stream, tx, ack, fonts).await {
                                 tracing::debug!(%err, "browsish unix renderer stream closed");
                             }
                         });
@@ -394,11 +401,13 @@ fn cdp_modifiers(m: u8) -> u32 {
 }
 
 /// Reads raw length-prefixed BVS v1 frames emitted by Chromium over a Unix socket,
-/// applies zstd compression on larger uncompressed payloads, and forwards to the WebSocket client.
+/// subsets fonts dynamically based on referenced glyphs, applies zstd compression
+/// on larger uncompressed payloads, and forwards to the WebSocket client.
 pub async fn pump_bvs_unix_stream(
     mut stream: UnixStream,
     out_tx: mpsc::Sender<Vec<u8>>,
     acked_input_seq: Arc<AtomicU64>,
+    font_subsetter: Arc<Mutex<FontSubsetter>>,
 ) -> Result<(), std::io::Error> {
     let mut hdr = [0u8; 10];
     loop {
@@ -422,34 +431,113 @@ pub async fn pump_bvs_unix_stream(
 
         let mut payload = vec![0u8; payload_len];
         stream.read_exact(&mut payload).await?;
-        if msg_type == 0x06 {
-            // Stamp ack_input_seq (bytes 8..16 of uncompressed SceneFrame) for client scroll reconciliation.
-            if (flags & FLAG_ZSTD) == 0 && payload.len() >= 16 {
-                let ack = acked_input_seq.load(Ordering::Relaxed);
-                payload[8..16].copy_from_slice(&ack.to_le_bytes());
-            }
-            let mut tmp = Vec::with_capacity(10 + payload.len());
-            tmp.extend_from_slice(&hdr);
-            tmp.extend_from_slice(&payload);
-            if let Ok(ServerMessage::SceneFrame {
-                layers,
-                scroll_nodes,
-                viewport_w,
-                viewport_h,
-                ..
-            }) = bvs_proto::decode_server_message(&tmp)
-            {
-                tracing::debug!(
-                    layers = layers.len(),
-                    scroll_nodes = scroll_nodes.len(),
-                    viewport_w,
-                    viewport_h,
-                    "SceneFrame from Chromium"
-                );
-                if layers.is_empty() {
-                    continue;
+
+        match msg_type {
+            MSG_DEFINE_FONT => {
+                // DefineFont: cache raw SFNT/TTC and defer sending until glyphs are referenced.
+                let mut tmp = Vec::with_capacity(10 + payload.len());
+                tmp.extend_from_slice(&hdr);
+                tmp.extend_from_slice(&payload);
+                match bvs_proto::decode_server_message(&tmp) {
+                    Ok(ServerMessage::DefineFont {
+                        font_id,
+                        ttc_index,
+                        family_hint,
+                        axes,
+                        data,
+                    }) => {
+                        font_subsetter.lock().unwrap().register_font(
+                            font_id,
+                            ttc_index,
+                            family_hint,
+                            axes,
+                            data,
+                        );
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to decode DefineFont from Chromium");
+                    }
                 }
             }
+            MSG_DEFINE_DISPLAY_LIST => {
+                // DefineDisplayList: subset & remap referenced fonts, emit DefineFont updates first.
+                let mut tmp = Vec::with_capacity(10 + payload.len());
+                tmp.extend_from_slice(&hdr);
+                tmp.extend_from_slice(&payload);
+                match bvs_proto::decode_server_message(&tmp) {
+                    Ok(ServerMessage::DefineDisplayList {
+                        display_list_id,
+                        bounds,
+                        mut ops,
+                    }) => {
+                        let font_updates = font_subsetter
+                            .lock()
+                            .unwrap()
+                            .process_display_list(&mut ops);
+                        for font_msg in font_updates {
+                            if out_tx.send(encode_server_message(&font_msg)).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                        let dl_frame = encode_server_message(&ServerMessage::DefineDisplayList {
+                            display_list_id,
+                            bounds,
+                            ops,
+                        });
+                        if out_tx.send(dl_frame).await.is_err() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to decode DefineDisplayList from Chromium");
+                    }
+                }
+            }
+            MSG_EVICT_RESOURCES => {
+                let mut tmp = Vec::with_capacity(10 + payload.len());
+                tmp.extend_from_slice(&hdr);
+                tmp.extend_from_slice(&payload);
+                if let Ok(ServerMessage::EvictResources { fonts, .. }) =
+                    bvs_proto::decode_server_message(&tmp)
+                    && !fonts.is_empty()
+                {
+                    font_subsetter.lock().unwrap().evict_fonts(&fonts);
+                }
+            }
+            MSG_SCENE_FRAME => {
+                // Stamp ack_input_seq (bytes 8..16 of uncompressed SceneFrame) for client scroll reconciliation.
+                if (flags & FLAG_ZSTD) == 0 && payload.len() >= 16 {
+                    let ack = acked_input_seq.load(Ordering::Relaxed);
+                    payload[8..16].copy_from_slice(&ack.to_le_bytes());
+                }
+                let mut tmp = Vec::with_capacity(10 + payload.len());
+                tmp.extend_from_slice(&hdr);
+                tmp.extend_from_slice(&payload);
+                if let Ok(ServerMessage::SceneFrame {
+                    layers,
+                    scroll_nodes,
+                    viewport_w,
+                    viewport_h,
+                    ..
+                }) = bvs_proto::decode_server_message(&tmp)
+                {
+                    tracing::debug!(
+                        layers = layers.len(),
+                        scroll_nodes = scroll_nodes.len(),
+                        viewport_w,
+                        viewport_h,
+                        "SceneFrame from Chromium"
+                    );
+                    if layers.is_empty() {
+                        continue;
+                    }
+                }
+            }
+            _ => {}
         }
 
         let frame = if (flags & FLAG_ZSTD) == 0 && payload.len() >= ZSTD_THRESHOLD {

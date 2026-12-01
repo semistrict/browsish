@@ -57,6 +57,18 @@ pub enum BlendMode {
     Overlay = 3,
     Src = 4,
     Clear = 5,
+    Dst = 6,
+    SrcIn = 7,
+    DstIn = 8,
+    SrcOut = 9,
+    DstOut = 10,
+    SrcATop = 11,
+    DstATop = 12,
+    Xor = 13,
+    Plus = 14,
+    Modulate = 15,
+    Darken = 16,
+    Lighten = 17,
 }
 
 impl BlendMode {
@@ -68,6 +80,18 @@ impl BlendMode {
             3 => Some(Self::Overlay),
             4 => Some(Self::Src),
             5 => Some(Self::Clear),
+            6 => Some(Self::Dst),
+            7 => Some(Self::SrcIn),
+            8 => Some(Self::DstIn),
+            9 => Some(Self::SrcOut),
+            10 => Some(Self::DstOut),
+            11 => Some(Self::SrcATop),
+            12 => Some(Self::DstATop),
+            13 => Some(Self::Xor),
+            14 => Some(Self::Plus),
+            15 => Some(Self::Modulate),
+            16 => Some(Self::Darken),
+            17 => Some(Self::Lighten),
             _ => None,
         }
     }
@@ -195,17 +219,20 @@ pub enum PaintOp {
     ClipRect {
         rect: Rect,
         antialias: bool,
+        difference: bool,
     },
     ClipRRect {
         rect: Rect,
         rx: f32,
         ry: f32,
         antialias: bool,
+        difference: bool,
     },
     ClipPath {
         verbs: Vec<PathVerb>,
         points: Vec<f32>,
         antialias: bool,
+        difference: bool,
     },
     DrawRect {
         rect: Rect,

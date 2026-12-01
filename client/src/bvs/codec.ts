@@ -149,24 +149,39 @@ class BinReader {
         return { kind: "Scale", sx: this.f32(), sy: this.f32() };
       case 0x06:
         return { kind: "ConcatMatrix", matrix: this.matrix() };
-      case 0x07:
-        return { kind: "ClipRect", rect: this.rect(), antialias: this.u8() !== 0 };
-      case 0x08:
+      case 0x07: {
+        const rect = this.rect();
+        const flags = this.u8();
+        return { kind: "ClipRect", rect, antialias: (flags & 1) !== 0, difference: (flags & 2) !== 0 };
+      }
+      case 0x08: {
+        const rect = this.rect();
+        const rx = this.f32();
+        const ry = this.f32();
+        const flags = this.u8();
         return {
           kind: "ClipRRect",
-          rect: this.rect(),
-          rx: this.f32(),
-          ry: this.f32(),
-          antialias: this.u8() !== 0,
+          rect,
+          rx,
+          ry,
+          antialias: (flags & 1) !== 0,
+          difference: (flags & 2) !== 0,
         };
+      }
       case 0x09: {
         const vLen = this.u32();
         const verbs = new Uint8Array(this.slice(vLen));
         const pLen = this.u32();
         const points = new Float32Array(pLen);
         for (let i = 0; i < pLen; i++) points[i] = this.f32();
-        const antialias = this.u8() !== 0;
-        return { kind: "ClipPath", verbs, points, antialias };
+        const flags = this.u8();
+        return {
+          kind: "ClipPath",
+          verbs,
+          points,
+          antialias: (flags & 1) !== 0,
+          difference: (flags & 2) !== 0,
+        };
       }
       case 0x10:
         return { kind: "DrawRect", rect: this.rect(), paint: this.paint() };

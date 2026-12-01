@@ -12,14 +12,17 @@
 #include "third_party/skia/include/core/SkFont.h"
 #include "third_party/skia/include/core/SkFontArguments.h"
 #include "third_party/skia/include/core/SkImage.h"
+#include "third_party/skia/include/core/SkMaskFilter.h"
 #include "third_party/skia/include/core/SkPaint.h"
 #include "third_party/skia/include/core/SkPath.h"
 #include "third_party/skia/include/core/SkPathBuilder.h"
+#include "third_party/skia/include/core/SkPicture.h"
 #include "third_party/skia/include/core/SkRRect.h"
 #include "third_party/skia/include/core/SkShader.h"
 #include "third_party/skia/include/core/SkStream.h"
 #include "third_party/skia/include/core/SkString.h"
 #include "third_party/skia/include/core/SkTypeface.h"
+#include "third_party/skia/src/core/SkMaskFilterBase.h"
 #include "third_party/skia/src/shaders/SkShaderBase.h"
 #include "third_party/skia/src/text/GlyphRun.h"
 
@@ -54,6 +57,30 @@ uint8_t BvsSkCanvas::MapBlendMode(SkBlendMode mode) {
       return 4;
     case SkBlendMode::kClear:
       return 5;
+    case SkBlendMode::kDst:
+      return 6;
+    case SkBlendMode::kSrcIn:
+      return 7;
+    case SkBlendMode::kDstIn:
+      return 8;
+    case SkBlendMode::kSrcOut:
+      return 9;
+    case SkBlendMode::kDstOut:
+      return 10;
+    case SkBlendMode::kSrcATop:
+      return 11;
+    case SkBlendMode::kDstATop:
+      return 12;
+    case SkBlendMode::kXor:
+      return 13;
+    case SkBlendMode::kPlus:
+      return 14;
+    case SkBlendMode::kModulate:
+      return 15;
+    case SkBlendMode::kDarken:
+      return 16;
+    case SkBlendMode::kLighten:
+      return 17;
     default:
       return 0;  // SrcOver
   }
@@ -148,6 +175,15 @@ void BvsSkCanvas::WritePaint(const SkPaint& paint) {
     }
   }
 
+  float blur_sigma = 0.0f;
+  if (const SkMaskFilter* mf = paint.getMaskFilter()) {
+    SkMaskFilterBase::BlurRec rec;
+    if (as_MFB(mf)->asABlur(&rec) && rec.fSigma > 0.0f) {
+      blur_sigma = rec.fSigma;
+      flags |= kPaintBlur;
+    }
+  }
+
   ops_.U8(flags);
   ops_.U32(color);
   if (is_stroke) {
@@ -163,6 +199,9 @@ void BvsSkCanvas::WritePaint(const SkPaint& paint) {
     ops_.U8(static_cast<uint8_t>(gcolors.size()));
     for (uint32_t c : gcolors) ops_.U32(c);
     for (float pos : gpositions) ops_.F32(pos);
+  }
+  if (blur_sigma > 0.0f) {
+    ops_.F32(blur_sigma);
   }
   if (has_radial) {
     ops_.F32(gx0);
@@ -385,34 +424,34 @@ void BvsSkCanvas::didSetM44(const SkM44& m) {
 void BvsSkCanvas::onClipRect(const SkRect& rect,
                              SkClipOp op,
                              ClipEdgeStyle edge_style) {
-  if (op == SkClipOp::kIntersect) {
-    ops_.U8(kOpClipRect);
-    ops_.WriteRect(ToRect(rect));
-    ops_.U8(edge_style == kSoft_ClipEdgeStyle ? 1 : 0);
-    ++op_count_;
-  }
+  const uint8_t flags = (edge_style == kSoft_ClipEdgeStyle ? 1 : 0) |
+                        (op == SkClipOp::kDifference ? 2 : 0);
+  ops_.U8(kOpClipRect);
+  ops_.WriteRect(ToRect(rect));
+  ops_.U8(flags);
+  ++op_count_;
   SkNoDrawCanvas::onClipRect(rect, op, edge_style);
 }
 
 void BvsSkCanvas::onClipRRect(const SkRRect& rrect,
                               SkClipOp op,
                               ClipEdgeStyle edge_style) {
-  if (op == SkClipOp::kIntersect) {
-    if (rrect.isSimple() || rrect.isRect()) {
-      SkVector rad = rrect.getSimpleRadii();
-      ops_.U8(kOpClipRRect);
-      ops_.WriteRect(ToRect(rrect.rect()));
-      ops_.F32(rad.x());
-      ops_.F32(rad.y());
-      ops_.U8(edge_style == kSoft_ClipEdgeStyle ? 1 : 0);
-      ++op_count_;
-    } else {
-      SkPath path = SkPathBuilder().addRRect(rrect).detach();
-      ops_.U8(kOpClipPath);
-      WritePathData(path);
-      ops_.U8(edge_style == kSoft_ClipEdgeStyle ? 1 : 0);
-      ++op_count_;
-    }
+  const uint8_t flags = (edge_style == kSoft_ClipEdgeStyle ? 1 : 0) |
+                        (op == SkClipOp::kDifference ? 2 : 0);
+  if (rrect.isSimple() || rrect.isRect()) {
+    SkVector rad = rrect.getSimpleRadii();
+    ops_.U8(kOpClipRRect);
+    ops_.WriteRect(ToRect(rrect.rect()));
+    ops_.F32(rad.x());
+    ops_.F32(rad.y());
+    ops_.U8(flags);
+    ++op_count_;
+  } else {
+    SkPath path = SkPathBuilder().addRRect(rrect).detach();
+    ops_.U8(kOpClipPath);
+    WritePathData(path);
+    ops_.U8(flags);
+    ++op_count_;
   }
   SkNoDrawCanvas::onClipRRect(rrect, op, edge_style);
 }
@@ -420,12 +459,12 @@ void BvsSkCanvas::onClipRRect(const SkRRect& rrect,
 void BvsSkCanvas::onClipPath(const SkPath& path,
                              SkClipOp op,
                              ClipEdgeStyle edge_style) {
-  if (op == SkClipOp::kIntersect) {
-    ops_.U8(kOpClipPath);
-    WritePathData(path);
-    ops_.U8(edge_style == kSoft_ClipEdgeStyle ? 1 : 0);
-    ++op_count_;
-  }
+  const uint8_t flags = (edge_style == kSoft_ClipEdgeStyle ? 1 : 0) |
+                        (op == SkClipOp::kDifference ? 2 : 0);
+  ops_.U8(kOpClipPath);
+  WritePathData(path);
+  ops_.U8(flags);
+  ++op_count_;
   SkNoDrawCanvas::onClipPath(path, op, edge_style);
 }
 
@@ -616,6 +655,14 @@ void BvsSkCanvas::onDrawTextBlob(const SkTextBlob* blob,
   // Delegate to SkCanvas so Skia's GlyphRunBuilder normalizes all text-blob
   // positioning modes into exact (glyphId, x, y) runs in onDrawGlyphRunList.
   SkCanvas::onDrawTextBlob(blob, x, y, paint);
+}
+
+void BvsSkCanvas::onDrawPicture(const SkPicture* picture,
+                                const SkMatrix* matrix,
+                                const SkPaint* paint) {
+  // Replay nested SkPictures (e.g. inline SVG icons / CSS mask-image) into our
+  // virtual draw callbacks rather than swallowing them in SkNoDrawCanvas.
+  SkCanvas::onDrawPicture(picture, matrix, paint);
 }
 
 void BvsSkCanvas::onDrawGlyphRunList(const sktext::GlyphRunList& glyph_run_list,

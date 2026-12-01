@@ -2,13 +2,13 @@ use thiserror::Error;
 
 use crate::types::*;
 
-const MSG_HELLO_ACK: u8 = 0x01;
-const MSG_DEFINE_FONT: u8 = 0x02;
-const MSG_DEFINE_IMAGE: u8 = 0x03;
-const MSG_DEFINE_DISPLAY_LIST: u8 = 0x04;
-const MSG_EVICT_RESOURCES: u8 = 0x05;
-const MSG_SCENE_FRAME: u8 = 0x06;
-const MSG_PAGE_META: u8 = 0x07;
+pub const MSG_HELLO_ACK: u8 = 0x01;
+pub const MSG_DEFINE_FONT: u8 = 0x02;
+pub const MSG_DEFINE_IMAGE: u8 = 0x03;
+pub const MSG_DEFINE_DISPLAY_LIST: u8 = 0x04;
+pub const MSG_EVICT_RESOURCES: u8 = 0x05;
+pub const MSG_SCENE_FRAME: u8 = 0x06;
+pub const MSG_PAGE_META: u8 = 0x07;
 
 const MSG_CLIENT_HELLO: u8 = 0x80;
 const MSG_VIEWPORT_RESIZE: u8 = 0x81;
@@ -222,27 +222,33 @@ impl Writer {
                 self.u8(OP_CONCAT_MATRIX);
                 self.matrix(*matrix);
             }
-            PaintOp::ClipRect { rect, antialias } => {
+            PaintOp::ClipRect {
+                rect,
+                antialias,
+                difference,
+            } => {
                 self.u8(OP_CLIP_RECT);
                 self.rect(*rect);
-                self.u8(u8::from(*antialias));
+                self.u8(u8::from(*antialias) | (u8::from(*difference) << 1));
             }
             PaintOp::ClipRRect {
                 rect,
                 rx,
                 ry,
                 antialias,
+                difference,
             } => {
                 self.u8(OP_CLIP_RRECT);
                 self.rect(*rect);
                 self.f32(*rx);
                 self.f32(*ry);
-                self.u8(u8::from(*antialias));
+                self.u8(u8::from(*antialias) | (u8::from(*difference) << 1));
             }
             PaintOp::ClipPath {
                 verbs,
                 points,
                 antialias,
+                difference,
             } => {
                 self.u8(OP_CLIP_PATH);
                 self.u32(verbs.len() as u32);
@@ -253,7 +259,7 @@ impl Writer {
                 for &pt in points {
                     self.f32(pt);
                 }
-                self.u8(u8::from(*antialias));
+                self.u8(u8::from(*antialias) | (u8::from(*difference) << 1));
             }
             PaintOp::DrawRect { rect, paint } => {
                 self.u8(OP_DRAW_RECT);
@@ -602,16 +608,28 @@ impl<'a> Reader<'a> {
             OP_CONCAT_MATRIX => Ok(PaintOp::ConcatMatrix {
                 matrix: self.matrix()?,
             }),
-            OP_CLIP_RECT => Ok(PaintOp::ClipRect {
-                rect: self.rect()?,
-                antialias: self.u8()? != 0,
-            }),
-            OP_CLIP_RRECT => Ok(PaintOp::ClipRRect {
-                rect: self.rect()?,
-                rx: self.f32()?,
-                ry: self.f32()?,
-                antialias: self.u8()? != 0,
-            }),
+            OP_CLIP_RECT => {
+                let rect = self.rect()?;
+                let flags = self.u8()?;
+                Ok(PaintOp::ClipRect {
+                    rect,
+                    antialias: (flags & 1) != 0,
+                    difference: (flags & 2) != 0,
+                })
+            }
+            OP_CLIP_RRECT => {
+                let rect = self.rect()?;
+                let rx = self.f32()?;
+                let ry = self.f32()?;
+                let flags = self.u8()?;
+                Ok(PaintOp::ClipRRect {
+                    rect,
+                    rx,
+                    ry,
+                    antialias: (flags & 1) != 0,
+                    difference: (flags & 2) != 0,
+                })
+            }
             OP_CLIP_PATH => {
                 let v_len = self.u32()? as usize;
                 let mut verbs = Vec::with_capacity(v_len);
@@ -626,11 +644,12 @@ impl<'a> Reader<'a> {
                 for _ in 0..p_len {
                     points.push(self.f32()?);
                 }
-                let antialias = self.u8()? != 0;
+                let flags = self.u8()?;
                 Ok(PaintOp::ClipPath {
                     verbs,
                     points,
-                    antialias,
+                    antialias: (flags & 1) != 0,
+                    difference: (flags & 2) != 0,
                 })
             }
             OP_DRAW_RECT => Ok(PaintOp::DrawRect {
@@ -1268,6 +1287,7 @@ mod tests {
                     rx: 12.0,
                     ry: 12.0,
                     antialias: true,
+                    difference: false,
                 },
                 PaintOp::DrawRRect {
                     rect: Rect::xywh(16.0, 16.0, 400.0, 200.0),
