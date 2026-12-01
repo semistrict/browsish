@@ -179,8 +179,12 @@ class ByteWriter {
   std::vector<uint8_t> buf_;
 };
 
-// Fast 64-bit FNV-1a hash for local dedup keys inside the Chromium process.
+// Fast 64-bit FNV-1a hash for content-addressed resource IDs and local dedup keys.
 uint64_t HashBytes64(const uint8_t* data, size_t len);
+
+// Returns true when BROWSISH_SOCKET is active and BROWSISH_SKIP_RASTER=1 is set,
+// allowing Chromium's compositor to bypass software tile rasterization & CPU image decodes.
+bool ShouldSkipSoftwareRaster();
 
 // Singleton Unix-domain socket BVS transport used by Chromium renderer/compositor hooks.
 // Complete no-op when BROWSISH_SOCKET env var is unset.
@@ -199,6 +203,8 @@ class BvsClient {
                       size_t len);
 
   bool HasImage(uint64_t image_id);
+  uint64_t LookupImageAlias(uint32_t sk_unique_id);
+  void RecordImageAlias(uint32_t sk_unique_id, uint64_t image_id);
   void SendDefineImage(uint64_t image_id,
                        uint8_t encoding,
                        uint32_t width,
@@ -233,6 +239,7 @@ class BvsClient {
   int fd_ = -1;
   std::unordered_set<uint64_t> sent_fonts_;
   std::unordered_set<uint64_t> sent_images_;
+  std::unordered_map<uint32_t, uint64_t> image_aliases_;
   std::unordered_map<uint64_t, uint64_t> sent_dl_hashes_;
 };
 

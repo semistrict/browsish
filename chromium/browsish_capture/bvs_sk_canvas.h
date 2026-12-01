@@ -88,7 +88,9 @@ class BvsSkCanvas final : public SkNoDrawCanvas {
   void WritePathData(const SkPath& path);
   uint64_t EnsureFontSent(SkTypeface* typeface);
   uint64_t EnsureImageSent(const SkImage* image);
-  static uint8_t SniffImageEncoding(const uint8_t* data, size_t len);
+  static bool TrySniffCompressedEncoding(const uint8_t* data,
+                                         size_t len,
+                                         uint8_t* out_enc);
 
   int width_;
   int height_;

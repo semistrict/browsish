@@ -140,24 +140,30 @@ uint8_t BvsSkCanvas::MapBlendMode(SkBlendMode mode) {
   }
 }
 
-uint8_t BvsSkCanvas::SniffImageEncoding(const uint8_t* data, size_t len) {
+bool BvsSkCanvas::TrySniffCompressedEncoding(const uint8_t* data,
+                                             size_t len,
+                                             uint8_t* out_enc) {
   if (len >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' &&
       data[3] == 'G') {
-    return kImgPng;
+    *out_enc = kImgPng;
+    return true;
   }
   if (len >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
-    return kImgJpeg;
+    *out_enc = kImgJpeg;
+    return true;
   }
   if (len >= 12 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' &&
       data[3] == 'F' && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' &&
       data[11] == 'P') {
-    return kImgWebp;
+    *out_enc = kImgWebp;
+    return true;
   }
   if (len >= 12 && data[4] == 'f' && data[5] == 't' && data[6] == 'y' &&
       data[7] == 'p') {
-    return kImgAvif;
+    *out_enc = kImgAvif;
+    return true;
   }
-  return kImgPng;
+  return false;
 }
 
 void BvsSkCanvas::WritePaint(const SkPaint& paint) {
@@ -503,23 +509,33 @@ uint64_t BvsSkCanvas::EnsureFontSent(SkTypeface* typeface) {
 
 uint64_t BvsSkCanvas::EnsureImageSent(const SkImage* image) {
   if (!image) return 0;
-  uint64_t image_id =
-      0xA000000000000000ULL | static_cast<uint64_t>(image->uniqueID());
-  if (BvsClient::Get().HasImage(image_id)) {
-    return image_id;
+  BvsClient& client = BvsClient::Get();
+  const uint32_t sk_uid = image->uniqueID();
+  if (uint64_t cached = client.LookupImageAlias(sk_uid)) {
+    return cached;
   }
 
-  // Prefer original compressed bytes before decode whenever available.
+  // Prefer original pre-decode compressed bytes directly from Blink's
+  // DecodingImageGenerator (via SkImage_Lazy::onRefEncoded) with zero CPU decode.
   if (sk_sp<const SkData> encoded = image->refEncodedData()) {
     const uint8_t* ptr = static_cast<const uint8_t*>(encoded->data());
-    uint8_t enc = SniffImageEncoding(ptr, encoded->size());
-    BvsClient::Get().SendDefineImage(
-        image_id, enc, static_cast<uint32_t>(image->width()),
-        static_cast<uint32_t>(image->height()), ptr, encoded->size());
-    return image_id;
+    uint8_t enc = 0;
+    if (encoded->size() > 0 &&
+        TrySniffCompressedEncoding(ptr, encoded->size(), &enc)) {
+      const uint64_t image_id =
+          0xA000000000000000ULL |
+          (HashBytes64(ptr, encoded->size()) & 0x0FFFFFFFFFFFFFFFULL);
+      client.RecordImageAlias(sk_uid, image_id);
+      if (!client.HasImage(image_id)) {
+        client.SendDefineImage(
+            image_id, enc, static_cast<uint32_t>(image->width()),
+            static_cast<uint32_t>(image->height()), ptr, encoded->size());
+      }
+      return image_id;
+    }
   }
 
-  // Fallback for decoded/procedural/canvas images: read RGBA8888 (zstd-compressed by server).
+  // Fallback for decoded/procedural/canvas/non-standard images: RGBA8888 (zstd-compressed by server).
   const int w = image->width();
   const int h = image->height();
   if (w <= 0 || h <= 0) return 0;
@@ -531,10 +547,16 @@ uint64_t BvsSkCanvas::EnsureImageSent(const SkImage* image) {
                          static_cast<size_t>(w) * 4, 0, 0)) {
     return 0;
   }
-  BvsClient::Get().SendDefineImage(image_id, kImgRgba8888,
-                                   static_cast<uint32_t>(w),
-                                   static_cast<uint32_t>(h), pixels.data(),
-                                   pixels.size());
+  uint64_t h64 = HashBytes64(pixels.data(), pixels.size());
+  h64 ^= (static_cast<uint64_t>(w) << 32) | static_cast<uint64_t>(h);
+  const uint64_t image_id =
+      0xA000000000000000ULL | (h64 & 0x0FFFFFFFFFFFFFFFULL);
+  client.RecordImageAlias(sk_uid, image_id);
+  if (!client.HasImage(image_id)) {
+    client.SendDefineImage(image_id, kImgRgba8888, static_cast<uint32_t>(w),
+                           static_cast<uint32_t>(h), pixels.data(),
+                           pixels.size());
+  }
   return image_id;
 }
 

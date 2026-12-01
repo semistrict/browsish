@@ -138,6 +138,8 @@ impl ChromiumSession {
         let w = (viewport_w.round() as u32).max(320);
         let h = (viewport_h.round() as u32).max(240);
 
+        let skip_raster = std::env::var("BROWSISH_ENABLE_RASTER").as_deref() != Ok("1");
+
         tracing::info!(
             bin = %chromium_bin.display(),
             socket = %socket_path.display(),
@@ -145,6 +147,7 @@ impl ChromiumSession {
             w,
             h,
             dpr,
+            skip_raster,
             "spawning browsish-chromium headless_shell"
         );
 
@@ -156,6 +159,9 @@ impl ChromiumSession {
             .arg("--disable-dev-shm-usage")
             .arg(format!("--remote-debugging-port={cdp_port}"))
             .arg(format!("--window-size={w},{h}"));
+        if skip_raster {
+            cmd.env("BROWSISH_SKIP_RASTER", "1");
+        }
         if std::env::var("BROWSISH_OFFLINE").as_deref() == Ok("1") {
             cmd.arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost");
         }

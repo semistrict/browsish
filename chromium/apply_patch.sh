@@ -74,6 +74,84 @@ if "browsish::CaptureActiveTree(*active_tree_);" not in text:
     )
     lthi.write_text(text)
     print("patched cc/trees/layer_tree_host_impl.cc")
+
+# 4. Skip software tile rasterization in RasterSource::PlaybackToCanvas when BROWSISH_SKIP_RASTER=1
+rs_cc = src / "cc/raster/raster_source.cc"
+text = rs_cc.read_text()
+if '#include "cc/browsish/bvs_writer.h"' not in text:
+    inc_needle = '#include "cc/raster/raster_source.h"'
+    assert inc_needle in text, "include needle not found in raster_source.cc"
+    text = text.replace(
+        inc_needle,
+        inc_needle + '\n#include "cc/browsish/bvs_writer.h"',
+        1,
+    )
+if "browsish::ShouldSkipSoftwareRaster()" not in text:
+    fn_needle = (
+        "void RasterSource::PlaybackToCanvas(\n"
+        "    SkCanvas* raster_canvas,\n"
+        "    const gfx::Size& content_size,\n"
+        "    const gfx::Rect& canvas_bitmap_rect,\n"
+        "    const gfx::Rect& canvas_playback_rect,\n"
+        "    const gfx::AxisTransform2d& raster_transform,\n"
+        "    const PlaybackSettings& settings) const {"
+    )
+    assert fn_needle in text, "PlaybackToCanvas needle not found in raster_source.cc"
+    text = text.replace(
+        fn_needle,
+        fn_needle + "\n  if (browsish::ShouldSkipSoftwareRaster()) {\n    return;\n  }",
+        1,
+    )
+    rs_cc.write_text(text)
+    print("patched cc/raster/raster_source.cc")
+
+# 5. Skip CPU SoftwareImageDecodeCache tasks in TileManager::CreateRasterTask when BROWSISH_SKIP_RASTER=1
+tm_cc = src / "cc/tiles/tile_manager.cc"
+text = tm_cc.read_text()
+if '#include "cc/browsish/bvs_writer.h"' not in text:
+    inc_needle = '#include "cc/tiles/tile_manager.h"'
+    assert inc_needle in text, "include needle not found in tile_manager.cc"
+    text = text.replace(
+        inc_needle,
+        inc_needle + '\n#include "cc/browsish/bvs_writer.h"',
+        1,
+    )
+if "browsish::ShouldSkipSoftwareRaster()" not in text:
+    decode_block = (
+        "  PartitionImagesForCheckering(\n"
+        "      prioritized_tile, target_color_params, &sync_decoded_images,\n"
+        "      &checkered_images, partial_tile_decode ? &invalidated_rect : nullptr,\n"
+        "      image_id_to_current_frame_index);\n"
+        "\n"
+        "  // Get the tasks for the required images.\n"
+        "  ImageDecodeCache::TracingInfo tracing_info(\n"
+        "      prepare_tiles_count_, prioritized_tile.priority().priority_bin);\n"
+        "  bool has_at_raster_images = false;\n"
+        "  image_controller_.ConvertImagesToTasks(&sync_decoded_images, &decode_tasks,\n"
+        "                                         &has_at_raster_images, tracing_info);\n"
+        "  // Notify |decoded_image_tracker_| after |image_controller_| to ensure we've\n"
+        "  // taken new refs on the images before releasing the predecode API refs.\n"
+        "  decoded_image_tracker_.OnImagesUsedInDraw(sync_decoded_images);"
+    )
+    assert decode_block in text, "CreateRasterTask decode block not found in tile_manager.cc"
+    guarded = (
+        "  bool has_at_raster_images = false;\n"
+        "  if (!browsish::ShouldSkipSoftwareRaster()) {\n"
+        "    PartitionImagesForCheckering(\n"
+        "        prioritized_tile, target_color_params, &sync_decoded_images,\n"
+        "        &checkered_images, partial_tile_decode ? &invalidated_rect : nullptr,\n"
+        "        image_id_to_current_frame_index);\n"
+        "\n"
+        "    ImageDecodeCache::TracingInfo tracing_info(\n"
+        "        prepare_tiles_count_, prioritized_tile.priority().priority_bin);\n"
+        "    image_controller_.ConvertImagesToTasks(&sync_decoded_images, &decode_tasks,\n"
+        "                                           &has_at_raster_images, tracing_info);\n"
+        "    decoded_image_tracker_.OnImagesUsedInDraw(sync_decoded_images);\n"
+        "  }"
+    )
+    text = text.replace(decode_block, guarded, 1)
+    tm_cc.write_text(text)
+    print("patched cc/tiles/tile_manager.cc")
 PY
 
 echo "==> browsish Chromium hook applied cleanly."

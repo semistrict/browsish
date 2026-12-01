@@ -527,6 +527,9 @@ async fn run(args: Args) -> Result<(), String> {
     // Enforce offline DNS resolution unless explicit `--url` live targets were requested.
     let server_port = free_port().await;
     let mut server_cmd = Command::new(&server_bin);
+    // Keep software tile rasterization enabled in fidelity runs so CDP Page.captureScreenshot
+    // produces ground-truth Chromium reference PNGs for comparison.
+    server_cmd.env("BROWSISH_ENABLE_RASTER", "1");
     if args.urls.is_empty() {
         server_cmd.env("BROWSISH_OFFLINE", "1");
     }

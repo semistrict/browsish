@@ -27,6 +27,15 @@ uint64_t HashBytes64(const uint8_t* data, size_t len) {
   return h;
 }
 
+bool ShouldSkipSoftwareRaster() {
+  static const bool skip = []() {
+    const char* sock = std::getenv("BROWSISH_SOCKET");
+    const char* flag = std::getenv("BROWSISH_SKIP_RASTER");
+    return sock && sock[0] != '\0' && flag && std::strcmp(flag, "1") == 0;
+  }();
+  return skip;
+}
+
 BvsClient& BvsClient::Get() {
   static BvsClient* instance = new BvsClient();
   return *instance;
@@ -76,6 +85,7 @@ bool BvsClient::EnsureConnectedLocked() {
   // Fresh connection means the peer has no cache entries from this process yet.
   sent_fonts_.clear();
   sent_images_.clear();
+  image_aliases_.clear();
   sent_dl_hashes_.clear();
   return true;
 }
@@ -152,6 +162,17 @@ void BvsClient::SendDefineFont(uint64_t font_id,
 bool BvsClient::HasImage(uint64_t image_id) {
   std::lock_guard<std::mutex> lock(mu_);
   return sent_images_.count(image_id) > 0;
+}
+
+uint64_t BvsClient::LookupImageAlias(uint32_t sk_unique_id) {
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = image_aliases_.find(sk_unique_id);
+  return it != image_aliases_.end() ? it->second : 0;
+}
+
+void BvsClient::RecordImageAlias(uint32_t sk_unique_id, uint64_t image_id) {
+  std::lock_guard<std::mutex> lock(mu_);
+  image_aliases_[sk_unique_id] = image_id;
 }
 
 void BvsClient::SendDefineImage(uint64_t image_id,
