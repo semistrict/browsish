@@ -476,6 +476,11 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
         canGoForward: p.u8() !== 0,
         isLoading: p.u8() !== 0,
       };
+    case 0x08:
+      return {
+        kind: "ClipboardCopy",
+        text: p.str(),
+      };
     default:
       throw new Error(`Unknown BVS server message 0x${msgType.toString(16)}`);
   }
@@ -646,4 +651,10 @@ export function encodeNavAction(action: 0 | 1 | 2): Uint8Array {
   const w = new BinWriter();
   w.u8(action);
   return w.wrap(0x86);
+}
+
+export function encodeClipboardPaste(text: string): Uint8Array {
+  const w = new BinWriter();
+  w.str(text);
+  return w.wrap(0x87);
 }

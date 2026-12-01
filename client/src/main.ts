@@ -1,5 +1,6 @@
 import {
   encodeClientHello,
+  encodeClipboardPaste,
   encodeKeyEvent,
   encodeNavAction,
   encodeNavigate,
@@ -56,6 +57,7 @@ interface ClientBackend {
   pointer(kind: 0 | 1 | 2, button: number, x: number, y: number, modifiers: number): void;
   wheel(x: number, y: number, deltaX: number, deltaY: number): void;
   key(kind: 0 | 1, modifiers: number, code: string, key: string, text: string): void;
+  clipboardPaste(text: string): void;
   resetBench(): void;
   capturePng(): Promise<Uint8Array | null>;
   latestStats(): {
@@ -166,6 +168,11 @@ async function boot() {
     btnFwd.disabled = !meta.canGoForward;
   };
 
+  const onClipboardCopy = (text: string) => {
+    if (!text) return;
+    navigator.clipboard?.writeText(text).catch(() => {});
+  };
+
   const initialVp = currentViewport();
   let backend: ClientBackend;
 
@@ -199,6 +206,8 @@ async function boot() {
           pendingCaptures.delete(msg.reqId);
           resolve(msg.png);
         }
+      } else if (msg.type === "clipboardCopy") {
+        onClipboardCopy(msg.text);
       } else if (msg.type === "error") {
         hud.textContent = `Worker error: ${msg.message}`;
       }
@@ -229,6 +238,7 @@ async function boot() {
       wheel: (x, y, deltaX, deltaY) => sendToWorker({ type: "wheel", x, y, deltaX, deltaY }),
       key: (kind, modifiers, code, key, text) =>
         sendToWorker({ type: "key", kind, modifiers, code, key, text }),
+      clipboardPaste: (text) => sendToWorker({ type: "clipboardPaste", text }),
       resetBench: () => sendToWorker({ type: "resetBench" }),
       capturePng: () =>
         new Promise((resolve) => {
@@ -255,6 +265,7 @@ async function boot() {
         renderer.recordWireBytes(byteLen, decodeMs);
         renderer.handleMessage(msg);
         if (msg.kind === "PageMeta") onPageMeta(msg);
+        else if (msg.kind === "ClipboardCopy") onClipboardCopy(msg.text);
       },
     });
 
@@ -284,6 +295,7 @@ async function boot() {
         inputSeq += 1n;
         ws.send(encodeKeyEvent(inputSeq, kind, modifiers, code, key, text));
       },
+      clipboardPaste: (text) => ws.send(encodeClipboardPaste(text)),
       resetBench: () => renderer.resetPeaks(),
       capturePng: async () => renderer.capturePng(),
       latestStats: () => {
@@ -388,9 +400,24 @@ async function boot() {
   canvas.addEventListener("pointermove", (e) => sendPointer(0, e));
   canvas.addEventListener("pointerdown", (e) => {
     canvas.focus();
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic events without active pointer
+    }
     sendPointer(1, e);
   });
-  canvas.addEventListener("pointerup", (e) => sendPointer(2, e));
+  canvas.addEventListener("pointerup", (e) => {
+    try {
+      if (canvas.hasPointerCapture(e.pointerId)) {
+        canvas.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    sendPointer(2, e);
+  });
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
   // Optimistic 120fps local scroll
   canvas.addEventListener(
@@ -403,15 +430,83 @@ async function boot() {
     { passive: false },
   );
 
-  // Keyboard forwarding
+  // Native clipboard paste event (works for Cmd+V, Ctrl+V, and Edit -> Paste menu)
+  window.addEventListener("paste", (e) => {
+    if (document.activeElement === urlInput) return;
+    const text = e.clipboardData?.getData("text/plain");
+    if (text) {
+      e.preventDefault();
+      backend.clipboardPaste(text);
+    }
+  });
+
+  // Global browser-chrome shortcuts (Cmd+L focuses URL bar even if focus is elsewhere)
+  window.addEventListener("keydown", (e) => {
+    const accel = e.metaKey || e.ctrlKey;
+    if (accel && e.code === "KeyL") {
+      e.preventDefault();
+      urlInput.focus();
+      urlInput.select();
+    }
+  });
+
+  // Keyboard forwarding + remote editing shortcuts
+  const REMOTE_EDIT_CODES = new Set(["KeyA", "KeyC", "KeyX", "KeyZ", "KeyY"]);
   canvas.addEventListener("keydown", (e) => {
-    if (e.metaKey || e.ctrlKey) return;
+    const accel = e.metaKey || e.ctrlKey;
+    if (accel) {
+      if (e.code === "KeyR" && !e.shiftKey) {
+        e.preventDefault();
+        backend.navAction(2);
+        return;
+      }
+      if (e.code === "BracketLeft") {
+        e.preventDefault();
+        backend.navAction(0);
+        return;
+      }
+      if (e.code === "BracketRight") {
+        e.preventDefault();
+        backend.navAction(1);
+        return;
+      }
+      if (e.code === "KeyV") {
+        // Let the browser fire the native `paste` event when possible; fallback to Clipboard API.
+        if (navigator.clipboard?.readText) {
+          e.preventDefault();
+          navigator.clipboard
+            .readText()
+            .then((text) => {
+              if (text) backend.clipboardPaste(text);
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+      if (REMOTE_EDIT_CODES.has(e.code)) {
+        e.preventDefault();
+        backend.key(0, modifiersFromEvent(e), e.code, e.key, "");
+        return;
+      }
+      return;
+    }
+    if (e.altKey && e.code === "ArrowLeft") {
+      e.preventDefault();
+      backend.navAction(0);
+      return;
+    }
+    if (e.altKey && e.code === "ArrowRight") {
+      e.preventDefault();
+      backend.navAction(1);
+      return;
+    }
     e.preventDefault();
     const text = e.key.length === 1 ? e.key : "";
     backend.key(0, modifiersFromEvent(e), e.code, e.key, text);
   });
   canvas.addEventListener("keyup", (e) => {
-    if (e.metaKey || e.ctrlKey) return;
+    const accel = e.metaKey || e.ctrlKey;
+    if (accel && !REMOTE_EDIT_CODES.has(e.code)) return;
     e.preventDefault();
     backend.key(1, modifiersFromEvent(e), e.code, e.key, "");
   });

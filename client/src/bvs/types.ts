@@ -213,6 +213,10 @@ export type ServerMessage =
       canGoBack: boolean;
       canGoForward: boolean;
       isLoading: boolean;
+    }
+  | {
+      kind: "ClipboardCopy";
+      text: string;
     };
 
 export const CURSOR_CSS: Record<number, string> = {

@@ -3,9 +3,9 @@ mod font_subsetter;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use bvs_proto::{
@@ -36,16 +36,80 @@ pub enum ChromiumError {
     Json(#[from] serde_json::Error),
 }
 
+#[derive(Clone)]
+struct PageMetaState {
+    url: String,
+    title: String,
+    cursor: CursorKind,
+    can_go_back: bool,
+    can_go_forward: bool,
+    is_loading: bool,
+    history_entries: Vec<i64>,
+    history_index: usize,
+}
+
+impl Default for PageMetaState {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            title: String::from("browsish"),
+            cursor: CursorKind::Default,
+            can_go_back: false,
+            can_go_forward: false,
+            is_loading: true,
+            history_entries: Vec::new(),
+            history_index: 0,
+        }
+    }
+}
+
+impl PageMetaState {
+    fn to_message(&self) -> ServerMessage {
+        ServerMessage::PageMeta {
+            url: self.url.clone(),
+            title: self.title.clone(),
+            cursor: self.cursor,
+            can_go_back: self.can_go_back,
+            can_go_forward: self.can_go_forward,
+            is_loading: self.is_loading,
+        }
+    }
+}
+
+struct PointerState {
+    pressed_buttons: u32,
+    last_down_at: Option<Instant>,
+    last_down_pos: (f32, f32),
+    click_count: u32,
+    last_cursor_probe: Instant,
+}
+
+impl Default for PointerState {
+    fn default() -> Self {
+        Self {
+            pressed_buttons: 0,
+            last_down_at: None,
+            last_down_pos: (0.0, 0.0),
+            click_count: 1,
+            last_cursor_probe: Instant::now() - Duration::from_secs(1),
+        }
+    }
+}
+
 /// Drives a patched `headless_shell` process:
 /// - Control plane: stock CDP WebSocket (navigation, resize, mouse/wheel/key input, page metadata)
 /// - Data plane: Unix domain socket receiving raw BVS v1 frames emitted from Chromium's `cc` compositor
 pub struct ChromiumSession {
     child: Child,
     socket_path: PathBuf,
+    out_tx: mpsc::Sender<Vec<u8>>,
     cdp_tx: mpsc::UnboundedSender<Value>,
     next_cdp_id: Arc<AtomicU64>,
     pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>>,
     pending_cdp_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    meta_state: Arc<Mutex<PageMetaState>>,
+    pointer_state: Mutex<PointerState>,
+    cursor_probe_in_flight: Arc<AtomicBool>,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -152,13 +216,17 @@ impl ChromiumSession {
             }
         });
 
+        let meta_state = Arc::new(Mutex::new(PageMetaState::default()));
+        let cursor_probe_in_flight = Arc::new(AtomicBool::new(false));
+
         let meta_tx = out_tx.clone();
         let reader_ack = Arc::clone(&acked_input_seq);
         let reader_pending = Arc::clone(&pending_scroll_acks);
         let reader_cdp_calls = Arc::clone(&pending_cdp_calls);
+        let reader_meta_state = Arc::clone(&meta_state);
+        let reader_cdp_tx = cdp_tx.clone();
+        let reader_next_id = Arc::clone(&next_cdp_id);
         let reader_task = tokio::spawn(async move {
-            let mut cur_url = String::new();
-            let mut cur_title = String::from("browsish");
             while let Some(Ok(msg)) = ws_read.next().await {
                 let WsMsg::Text(txt) = msg else { continue };
                 let Ok(val) = serde_json::from_str::<Value>(&txt) else {
@@ -182,35 +250,74 @@ impl ChromiumSession {
                                 && let Some(u) =
                                     val.pointer("/params/frame/url").and_then(Value::as_str)
                             {
-                                cur_url = u.to_owned();
-                                let meta = ServerMessage::PageMeta {
-                                    url: cur_url.clone(),
-                                    title: cur_title.clone(),
-                                    cursor: CursorKind::Default,
-                                    can_go_back: true,
-                                    can_go_forward: true,
-                                    is_loading: true,
+                                let meta = {
+                                    let mut st = reader_meta_state.lock().unwrap();
+                                    st.url = u.to_owned();
+                                    st.is_loading = true;
+                                    st.to_message()
                                 };
                                 let _ = meta_tx.send(encode_server_message(&meta)).await;
+                                spawn_refresh_nav_meta(
+                                    reader_cdp_tx.clone(),
+                                    Arc::clone(&reader_next_id),
+                                    Arc::clone(&reader_cdp_calls),
+                                    Arc::clone(&reader_meta_state),
+                                    meta_tx.clone(),
+                                );
                             }
                         }
+                        "Page.navigatedWithinDocument" => {
+                            if let Some(u) = val.pointer("/params/url").and_then(Value::as_str) {
+                                let meta = {
+                                    let mut st = reader_meta_state.lock().unwrap();
+                                    st.url = u.to_owned();
+                                    st.to_message()
+                                };
+                                let _ = meta_tx.send(encode_server_message(&meta)).await;
+                                spawn_refresh_nav_meta(
+                                    reader_cdp_tx.clone(),
+                                    Arc::clone(&reader_next_id),
+                                    Arc::clone(&reader_cdp_calls),
+                                    Arc::clone(&reader_meta_state),
+                                    meta_tx.clone(),
+                                );
+                            }
+                        }
+                        "Page.domContentEventFired" => {
+                            spawn_refresh_nav_meta(
+                                reader_cdp_tx.clone(),
+                                Arc::clone(&reader_next_id),
+                                Arc::clone(&reader_cdp_calls),
+                                Arc::clone(&reader_meta_state),
+                                meta_tx.clone(),
+                            );
+                        }
                         "Page.loadEventFired" => {
-                            let meta = ServerMessage::PageMeta {
-                                url: cur_url.clone(),
-                                title: cur_title.clone(),
-                                cursor: CursorKind::Default,
-                                can_go_back: true,
-                                can_go_forward: true,
-                                is_loading: false,
+                            let meta = {
+                                let mut st = reader_meta_state.lock().unwrap();
+                                st.is_loading = false;
+                                st.to_message()
                             };
                             let _ = meta_tx.send(encode_server_message(&meta)).await;
+                            spawn_refresh_nav_meta(
+                                reader_cdp_tx.clone(),
+                                Arc::clone(&reader_next_id),
+                                Arc::clone(&reader_cdp_calls),
+                                Arc::clone(&reader_meta_state),
+                                meta_tx.clone(),
+                            );
                         }
                         "Target.targetInfoChanged" => {
                             if let Some(t) = val
                                 .pointer("/params/targetInfo/title")
                                 .and_then(Value::as_str)
                             {
-                                cur_title = t.to_owned();
+                                let meta = {
+                                    let mut st = reader_meta_state.lock().unwrap();
+                                    st.title = t.to_owned();
+                                    st.to_message()
+                                };
+                                let _ = meta_tx.send(encode_server_message(&meta)).await;
                             }
                         }
                         _ => {}
@@ -222,10 +329,14 @@ impl ChromiumSession {
         let session = Self {
             child,
             socket_path,
+            out_tx,
             cdp_tx,
             next_cdp_id,
             pending_scroll_acks,
             pending_cdp_calls,
+            meta_state,
+            pointer_state: Mutex::new(PointerState::default()),
+            cursor_probe_in_flight,
             _tasks: vec![unix_task, writer_task, reader_task],
         };
 
@@ -240,6 +351,13 @@ impl ChromiumSession {
                 "deviceScaleFactor": 1,
                 "mobile": false,
             }),
+        );
+        spawn_refresh_nav_meta(
+            session.cdp_tx.clone(),
+            Arc::clone(&session.next_cdp_id),
+            Arc::clone(&session.pending_cdp_calls),
+            Arc::clone(&session.meta_state),
+            session.out_tx.clone(),
         );
 
         Ok(session)
@@ -268,7 +386,10 @@ impl ChromiumSession {
                 );
             }
             ClientMessage::Navigate { url } => {
-                let normalized = if url.contains("://") {
+                let normalized = if url.contains("://")
+                    || url.starts_with("data:")
+                    || url.starts_with("about:")
+                {
                     url
                 } else {
                     format!("https://{url}")
@@ -277,16 +398,36 @@ impl ChromiumSession {
             }
             ClientMessage::NavAction { action } => match action {
                 NavActionKind::Back => {
-                    self.send_cdp(
-                        "Runtime.evaluate",
-                        json!({ "expression": "history.back()" }),
-                    );
+                    let entry_id = {
+                        let st = self.meta_state.lock().unwrap();
+                        if st.history_index > 0 {
+                            st.history_entries.get(st.history_index - 1).copied()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(id) = entry_id {
+                        self.send_cdp("Page.navigateToHistoryEntry", json!({ "entryId": id }));
+                    } else {
+                        self.send_cdp(
+                            "Runtime.evaluate",
+                            json!({ "expression": "history.back()" }),
+                        );
+                    }
                 }
                 NavActionKind::Forward => {
-                    self.send_cdp(
-                        "Runtime.evaluate",
-                        json!({ "expression": "history.forward()" }),
-                    );
+                    let entry_id = {
+                        let st = self.meta_state.lock().unwrap();
+                        st.history_entries.get(st.history_index + 1).copied()
+                    };
+                    if let Some(id) = entry_id {
+                        self.send_cdp("Page.navigateToHistoryEntry", json!({ "entryId": id }));
+                    } else {
+                        self.send_cdp(
+                            "Runtime.evaluate",
+                            json!({ "expression": "history.forward()" }),
+                        );
+                    }
                 }
                 NavActionKind::Reload => {
                     self.send_cdp("Page.reload", json!({}));
@@ -300,18 +441,66 @@ impl ChromiumSession {
                 modifiers,
                 ..
             } => {
+                let btn_mask = match button {
+                    0 => 1u32,
+                    1 => 4u32,
+                    2 => 2u32,
+                    _ => 0u32,
+                };
+                let (buttons, click_count, should_probe_cursor) = {
+                    let mut ps = self.pointer_state.lock().unwrap();
+                    match kind {
+                        PointerKind::Down => {
+                            ps.pressed_buttons |= btn_mask;
+                            let now = Instant::now();
+                            let dx = (x - ps.last_down_pos.0).abs();
+                            let dy = (y - ps.last_down_pos.1).abs();
+                            if ps
+                                .last_down_at
+                                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(450))
+                                && dx < 5.0
+                                && dy < 5.0
+                            {
+                                ps.click_count = (ps.click_count % 3) + 1;
+                            } else {
+                                ps.click_count = 1;
+                            }
+                            ps.last_down_at = Some(now);
+                            ps.last_down_pos = (x, y);
+                            (ps.pressed_buttons, ps.click_count, false)
+                        }
+                        PointerKind::Up => {
+                            ps.pressed_buttons &= !btn_mask;
+                            (ps.pressed_buttons, ps.click_count, false)
+                        }
+                        PointerKind::Move => {
+                            let now = Instant::now();
+                            let probe = ps.pressed_buttons == 0
+                                && now.duration_since(ps.last_cursor_probe)
+                                    >= Duration::from_millis(65)
+                                && !self.cursor_probe_in_flight.load(Ordering::Relaxed);
+                            if probe {
+                                ps.last_cursor_probe = now;
+                            }
+                            (ps.pressed_buttons, 0, probe)
+                        }
+                    }
+                };
+
                 let event_type = match kind {
                     PointerKind::Move => "mouseMoved",
                     PointerKind::Down => "mousePressed",
                     PointerKind::Up => "mouseReleased",
                 };
-                let btn = match button {
-                    0 => "left",
-                    1 => "middle",
-                    2 => "right",
-                    _ => "none",
+                let btn = match kind {
+                    PointerKind::Move => "none",
+                    _ => match button {
+                        0 => "left",
+                        1 => "middle",
+                        2 => "right",
+                        _ => "none",
+                    },
                 };
-                let click_count = if kind == PointerKind::Move { 0 } else { 1 };
                 self.send_cdp(
                     "Input.dispatchMouseEvent",
                     json!({
@@ -319,10 +508,55 @@ impl ChromiumSession {
                         "x": x,
                         "y": y,
                         "button": btn,
+                        "buttons": buttons,
                         "clickCount": click_count,
                         "modifiers": cdp_modifiers(modifiers),
                     }),
                 );
+
+                if should_probe_cursor
+                    && self
+                        .cursor_probe_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let cdp_tx = self.cdp_tx.clone();
+                    let next_id = Arc::clone(&self.next_cdp_id);
+                    let pending = Arc::clone(&self.pending_cdp_calls);
+                    let meta_state = Arc::clone(&self.meta_state);
+                    let out_tx = self.out_tx.clone();
+                    let in_flight = Arc::clone(&self.cursor_probe_in_flight);
+                    tokio::spawn(async move {
+                        let expr = format!(
+                            "(()=>{{const el=document.elementFromPoint({x},{y});if(!el)return 0;const c=getComputedStyle(el).cursor;if(c==='pointer')return 1;if(c==='text'||c==='vertical-text')return 2;if(c==='grab')return 3;if(c==='grabbing')return 4;if(c==='not-allowed'||c==='no-drop')return 5;if(c==='ew-resize'||c==='col-resize'||c==='e-resize'||c==='w-resize')return 6;if(c==='ns-resize'||c==='row-resize'||c==='n-resize'||c==='s-resize')return 7;if(el.closest('a[href],button,[role=\"button\"],select,summary'))return 1;if(el.matches('input:not([type=button]):not([type=submit]):not([type=checkbox]):not([type=radio]),textarea,[contenteditable]'))return 2;return 0;}})()"
+                        );
+                        if let Ok(res) = cdp_call_raw(
+                            &cdp_tx,
+                            &next_id,
+                            &pending,
+                            "Runtime.evaluate",
+                            json!({ "expression": expr, "returnByValue": true }),
+                        )
+                        .await
+                            && let Some(raw) = res.pointer("/result/value").and_then(Value::as_u64)
+                            && let Some(cursor) = CursorKind::from_u8(raw as u8)
+                        {
+                            let changed_msg = {
+                                let mut st = meta_state.lock().unwrap();
+                                if st.cursor != cursor {
+                                    st.cursor = cursor;
+                                    Some(st.to_message())
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(meta) = changed_msg {
+                                let _ = out_tx.send(encode_server_message(&meta)).await;
+                            }
+                        }
+                        in_flight.store(false, Ordering::Release);
+                    });
+                }
             }
             ClientMessage::ScrollEvent {
                 seq,
@@ -352,9 +586,78 @@ impl ChromiumSession {
                 text,
                 ..
             } => {
+                let has_cmd_or_ctrl = (modifiers & (2 | 8)) != 0;
+                let has_shift = (modifiers & 1) != 0;
+                let mut commands: Vec<&'static str> = Vec::new();
+                let mut want_clipboard_copy = false;
+
+                if kind == KeyKind::Down && has_cmd_or_ctrl {
+                    match code.as_str() {
+                        "KeyA" => commands.push("selectAll"),
+                        "KeyC" => {
+                            commands.push("copy");
+                            want_clipboard_copy = true;
+                        }
+                        "KeyX" => {
+                            commands.push("cut");
+                            want_clipboard_copy = true;
+                        }
+                        "KeyZ" => {
+                            if has_shift {
+                                commands.push("redo");
+                            } else {
+                                commands.push("undo");
+                            }
+                        }
+                        "KeyY" => commands.push("redo"),
+                        _ => {}
+                    }
+                }
+
+                // For Copy/Cut, extract the selected text BEFORE Cut mutates the DOM.
+                if want_clipboard_copy {
+                    let cdp_tx = self.cdp_tx.clone();
+                    let next_id = Arc::clone(&self.next_cdp_id);
+                    let pending = Arc::clone(&self.pending_cdp_calls);
+                    let out_tx = self.out_tx.clone();
+                    let is_cut = code == "KeyX";
+                    tokio::spawn(async move {
+                        let expr = "(()=>{const ae=document.activeElement;if(ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA')&&typeof ae.selectionStart==='number'&&typeof ae.selectionEnd==='number'&&ae.selectionEnd>ae.selectionStart){return ae.value.slice(ae.selectionStart,ae.selectionEnd);}return window.getSelection?window.getSelection().toString():'';})()";
+                        if let Ok(res) = cdp_call_raw(
+                            &cdp_tx,
+                            &next_id,
+                            &pending,
+                            "Runtime.evaluate",
+                            json!({ "expression": expr, "returnByValue": true }),
+                        )
+                        .await
+                            && let Some(copied) =
+                                res.pointer("/result/value").and_then(Value::as_str)
+                            && !copied.is_empty()
+                        {
+                            let msg = ServerMessage::ClipboardCopy {
+                                text: copied.to_owned(),
+                            };
+                            let _ = out_tx.send(encode_server_message(&msg)).await;
+                        }
+                        if is_cut {
+                            let _ = cdp_call_raw(
+                                &cdp_tx,
+                                &next_id,
+                                &pending,
+                                "Runtime.evaluate",
+                                json!({ "expression": "document.execCommand('cut')" }),
+                            )
+                            .await;
+                        }
+                    });
+                    return;
+                }
+
+                let vk = virtual_key_code(&code, &key);
                 let event_type = match kind {
                     KeyKind::Down => {
-                        if text.is_empty() {
+                        if text.is_empty() || has_cmd_or_ctrl {
                             "rawKeyDown"
                         } else {
                             "keyDown"
@@ -362,16 +665,27 @@ impl ChromiumSession {
                     }
                     KeyKind::Up => "keyUp",
                 };
-                self.send_cdp(
-                    "Input.dispatchKeyEvent",
-                    json!({
-                        "type": event_type,
-                        "modifiers": cdp_modifiers(modifiers),
-                        "code": code,
-                        "key": key,
-                        "text": text,
-                    }),
-                );
+                let mut params = json!({
+                    "type": event_type,
+                    "modifiers": cdp_modifiers(modifiers),
+                    "code": code,
+                    "key": key,
+                    "windowsVirtualKeyCode": vk,
+                    "nativeVirtualKeyCode": vk,
+                });
+                if !text.is_empty() && !has_cmd_or_ctrl && kind == KeyKind::Down {
+                    params["text"] = json!(text);
+                    params["unmodifiedText"] = json!(text);
+                }
+                if !commands.is_empty() {
+                    params["commands"] = json!(commands);
+                }
+                self.send_cdp("Input.dispatchKeyEvent", params);
+            }
+            ClientMessage::ClipboardPaste { text } => {
+                if !text.is_empty() {
+                    self.send_cdp("Input.insertText", json!({ "text": text }));
+                }
             }
         }
     }
@@ -387,34 +701,14 @@ impl ChromiumSession {
     }
 
     pub async fn cdp_call(&self, method: &str, params: Value) -> Result<Value, ChromiumError> {
-        let id = self.next_cdp_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending_cdp_calls.lock().unwrap().insert(id, tx);
-        if self
-            .cdp_tx
-            .send(json!({
-                "id": id,
-                "method": method,
-                "params": params,
-            }))
-            .is_err()
-        {
-            self.pending_cdp_calls.lock().unwrap().remove(&id);
-            return Err(ChromiumError::Cdp("CDP channel closed".into()));
-        }
-        match tokio::time::timeout(Duration::from_secs(15), rx).await {
-            Ok(Ok(val)) => {
-                if let Some(err) = val.get("error") {
-                    return Err(ChromiumError::Cdp(format!("{method} failed: {err}")));
-                }
-                Ok(val.get("result").cloned().unwrap_or(Value::Null))
-            }
-            Ok(Err(_)) => Err(ChromiumError::Cdp(format!("{method} channel dropped"))),
-            Err(_) => {
-                self.pending_cdp_calls.lock().unwrap().remove(&id);
-                Err(ChromiumError::Cdp(format!("{method} timed out")))
-            }
-        }
+        cdp_call_raw(
+            &self.cdp_tx,
+            &self.next_cdp_id,
+            &self.pending_cdp_calls,
+            method,
+            params,
+        )
+        .await
     }
 
     /// Captures a ground-truth reference PNG directly from Chromium via CDP
@@ -443,6 +737,151 @@ impl Drop for ChromiumSession {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
         let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+async fn cdp_call_raw(
+    cdp_tx: &mpsc::UnboundedSender<Value>,
+    next_cdp_id: &AtomicU64,
+    pending_cdp_calls: &Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    method: &str,
+    params: Value,
+) -> Result<Value, ChromiumError> {
+    let id = next_cdp_id.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = oneshot::channel();
+    pending_cdp_calls.lock().unwrap().insert(id, tx);
+    if cdp_tx
+        .send(json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .is_err()
+    {
+        pending_cdp_calls.lock().unwrap().remove(&id);
+        return Err(ChromiumError::Cdp("CDP channel closed".into()));
+    }
+    match tokio::time::timeout(Duration::from_secs(15), rx).await {
+        Ok(Ok(val)) => {
+            if let Some(err) = val.get("error") {
+                return Err(ChromiumError::Cdp(format!("{method} failed: {err}")));
+            }
+            Ok(val.get("result").cloned().unwrap_or(Value::Null))
+        }
+        Ok(Err(_)) => Err(ChromiumError::Cdp(format!("{method} channel dropped"))),
+        Err(_) => {
+            pending_cdp_calls.lock().unwrap().remove(&id);
+            Err(ChromiumError::Cdp(format!("{method} timed out")))
+        }
+    }
+}
+
+fn spawn_refresh_nav_meta(
+    cdp_tx: mpsc::UnboundedSender<Value>,
+    next_id: Arc<AtomicU64>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    meta_state: Arc<Mutex<PageMetaState>>,
+    out_tx: mpsc::Sender<Vec<u8>>,
+) {
+    tokio::spawn(async move {
+        let mut updated = false;
+        if let Ok(hist) = cdp_call_raw(
+            &cdp_tx,
+            &next_id,
+            &pending,
+            "Page.getNavigationHistory",
+            json!({}),
+        )
+        .await
+            && let Some(idx) = hist.get("currentIndex").and_then(Value::as_u64)
+            && let Some(entries) = hist.get("entries").and_then(Value::as_array)
+        {
+            let idx = idx as usize;
+            let ids: Vec<i64> = entries
+                .iter()
+                .filter_map(|e| e.get("id").and_then(Value::as_i64))
+                .collect();
+            let cur = entries.get(idx);
+            let url = cur
+                .and_then(|e| e.get("url"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let title = cur
+                .and_then(|e| e.get("title"))
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let mut st = meta_state.lock().unwrap();
+            st.history_index = idx;
+            st.history_entries = ids;
+            st.can_go_back = idx > 0;
+            st.can_go_forward = idx + 1 < entries.len();
+            if let Some(u) = url {
+                st.url = u;
+            }
+            if let Some(t) = title {
+                st.title = t;
+            }
+            updated = true;
+        }
+        if let Ok(res) = cdp_call_raw(
+            &cdp_tx,
+            &next_id,
+            &pending,
+            "Runtime.evaluate",
+            json!({ "expression": "document.title", "returnByValue": true }),
+        )
+        .await
+            && let Some(t) = res.pointer("/result/value").and_then(Value::as_str)
+            && !t.is_empty()
+        {
+            meta_state.lock().unwrap().title = t.to_owned();
+            updated = true;
+        }
+        if updated {
+            let meta = meta_state.lock().unwrap().to_message();
+            let _ = out_tx.send(encode_server_message(&meta)).await;
+        }
+    });
+}
+
+fn virtual_key_code(code: &str, key: &str) -> u32 {
+    match code {
+        "Backspace" => 8,
+        "Tab" => 9,
+        "Enter" | "NumpadEnter" => 13,
+        "ShiftLeft" | "ShiftRight" => 16,
+        "ControlLeft" | "ControlRight" => 17,
+        "AltLeft" | "AltRight" => 18,
+        "Escape" => 27,
+        "Space" => 32,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "End" => 35,
+        "Home" => 36,
+        "ArrowLeft" => 37,
+        "ArrowUp" => 38,
+        "ArrowRight" => 39,
+        "ArrowDown" => 40,
+        "Delete" => 46,
+        _ => {
+            if let Some(ch) = code.strip_prefix("Key")
+                && let Some(b) = ch.as_bytes().first()
+                && b.is_ascii_uppercase()
+            {
+                return u32::from(*b);
+            }
+            if let Some(ch) = code.strip_prefix("Digit")
+                && let Some(b) = ch.as_bytes().first()
+                && b.is_ascii_digit()
+            {
+                return u32::from(*b);
+            }
+            key.bytes()
+                .next()
+                .map(|b| u32::from(b.to_ascii_uppercase()))
+                .unwrap_or(0)
+        }
     }
 }
 

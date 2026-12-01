@@ -19,6 +19,7 @@ export type MainToWorkerMsg =
   | { type: "pointer"; kind: 0 | 1 | 2; button: number; x: number; y: number; modifiers: number }
   | { type: "wheel"; x: number; y: number; deltaX: number; deltaY: number }
   | { type: "key"; kind: 0 | 1; modifiers: number; code: string; key: string; text: string }
+  | { type: "clipboardPaste"; text: string }
   | { type: "resetBench" }
   | { type: "capturePng"; reqId: number };
 
@@ -41,4 +42,5 @@ export type WorkerToMainMsg =
       serverScrollY: number;
     }
   | { type: "pngCaptured"; reqId: number; png: Uint8Array | null }
+  | { type: "clipboardCopy"; text: string }
   | { type: "error"; message: string };

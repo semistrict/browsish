@@ -369,6 +369,9 @@ async fn handle_synthetic_socket(socket: WebSocket, session_id: &str) {
                                     producer.handle_key(seq, kind, &key, &text)
                                 }
                                 ClientMessage::NavAction { action } => producer.nav_action(action),
+                                ClientMessage::ClipboardPaste { text } => {
+                                    producer.handle_key(0, bvs_proto::KeyKind::Down, "", &text)
+                                }
                             };
                             if send_batch(&mut tx, &mut cache, out).await.is_err() {
                                 break;

@@ -1,5 +1,6 @@
 import {
   encodeClientHello,
+  encodeClipboardPaste,
   encodeKeyEvent,
   encodeNavAction,
   encodeNavigate,
@@ -68,6 +69,8 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
                 canGoForward: serverMsg.canGoForward,
                 isLoading: serverMsg.isLoading,
               });
+            } else if (serverMsg.kind === "ClipboardCopy") {
+              post({ type: "clipboardCopy", text: serverMsg.text });
             }
           },
         });
@@ -134,6 +137,9 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
       case "key":
         inputSeq += 1n;
         ws?.send(encodeKeyEvent(inputSeq, msg.kind, msg.modifiers, msg.code, msg.key, msg.text));
+        break;
+      case "clipboardPaste":
+        ws?.send(encodeClipboardPaste(msg.text));
         break;
       case "resetBench":
         renderer?.resetPeaks();

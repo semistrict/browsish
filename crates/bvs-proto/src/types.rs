@@ -553,6 +553,9 @@ pub enum ServerMessage {
         can_go_forward: bool,
         is_loading: bool,
     },
+    ClipboardCopy {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -654,5 +657,8 @@ pub enum ClientMessage {
     },
     NavAction {
         action: NavActionKind,
+    },
+    ClipboardPaste {
+        text: String,
     },
 }

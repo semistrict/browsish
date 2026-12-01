@@ -9,6 +9,7 @@ pub const MSG_DEFINE_DISPLAY_LIST: u8 = 0x04;
 pub const MSG_EVICT_RESOURCES: u8 = 0x05;
 pub const MSG_SCENE_FRAME: u8 = 0x06;
 pub const MSG_PAGE_META: u8 = 0x07;
+pub const MSG_CLIPBOARD_COPY: u8 = 0x08;
 
 const MSG_CLIENT_HELLO: u8 = 0x80;
 const MSG_VIEWPORT_RESIZE: u8 = 0x81;
@@ -17,6 +18,7 @@ const MSG_POINTER_EVENT: u8 = 0x83;
 const MSG_SCROLL_EVENT: u8 = 0x84;
 const MSG_KEY_EVENT: u8 = 0x85;
 const MSG_NAV_ACTION: u8 = 0x86;
+const MSG_CLIPBOARD_PASTE: u8 = 0x87;
 
 const OP_SAVE: u8 = 0x01;
 const OP_RESTORE: u8 = 0x02;
@@ -1113,6 +1115,10 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             w.u8(u8::from(*is_loading));
             MSG_PAGE_META
         }
+        ServerMessage::ClipboardCopy { text } => {
+            w.str(text);
+            MSG_CLIPBOARD_COPY
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -1295,6 +1301,7 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                 is_loading,
             })
         }
+        MSG_CLIPBOARD_COPY => Ok(ServerMessage::ClipboardCopy { text: r.str()? }),
         other => Err(DecodeError::UnknownMessageType(other)),
     }
 }
@@ -1384,6 +1391,10 @@ pub fn encode_client_message(msg: &ClientMessage) -> Vec<u8> {
             w.u8(*action as u8);
             MSG_NAV_ACTION
         }
+        ClientMessage::ClipboardPaste { text } => {
+            w.str(text);
+            MSG_CLIPBOARD_PASTE
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -1448,6 +1459,7 @@ pub fn decode_client_message(frame: &[u8]) -> Result<ClientMessage, DecodeError>
                 .ok_or(DecodeError::InvalidEnum("NavActionKind", raw))?;
             Ok(ClientMessage::NavAction { action })
         }
+        MSG_CLIPBOARD_PASTE => Ok(ClientMessage::ClipboardPaste { text: r.str()? }),
         other => Err(DecodeError::UnknownMessageType(other)),
     }
 }
@@ -1579,11 +1591,21 @@ mod tests {
                 key: "k".into(),
                 text: "k".into(),
             },
+            ClientMessage::ClipboardPaste {
+                text: "hello clipboard".into(),
+            },
         ];
         for m in msgs {
             let bytes = encode_client_message(&m);
             let out = decode_client_message(&bytes).unwrap();
             assert_eq!(m, out);
         }
+        let copy = ServerMessage::ClipboardCopy {
+            text: "copied text".into(),
+        };
+        assert_eq!(
+            decode_server_message(&encode_server_message(&copy)).unwrap(),
+            copy
+        );
     }
 }
