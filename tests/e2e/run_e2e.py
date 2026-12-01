@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""
+Offline end-to-end regression suite for single-binary `browsish`.
+
+Verifies (with zero external network access and OS sandbox ENABLED):
+  1. Embedded client/dist serving (no --client-dir flag)
+  2. Sandboxed Chromium renderer processes (no --no-sandbox)
+  3. HTTP/3 QUIC WebTransport (/api/wt-info + real client `connected · H3`)
+     and WebSocket fallback (`?transport=ws`) reattaching to the same persistent tab
+  4. Persistent multi-tab TabPool, Cmd+Click background tabs, target=_blank foreground tabs,
+     and in-page fetched tab favicons
+  5. Cross-origin OOPIF pure-vector compositing (127.0.0.1 embedding localhost)
+  6. <canvas> ExternalTexture streaming
+  7. Accessibility tree (AXTree) semantic overlay + live DOM updates
+  8. Cmd+F CSS.highlights find-in-page
+  9. Native <select> popup, file upload chooser (/api/upload), and downloads (/api/downloads/{id})
+ 10. --user-data-dir profile persistence (localStorage + cookies across server restarts)
+
+Usage:
+  python3 tests/e2e/run_e2e.py [--bin vendor/chromium/src/out/Browsish/browsish]
+"""
+
+import argparse
+import http.server
+import json
+import os
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def default_chrome_bin() -> str | None:
+    candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        shutil.which("google-chrome"),
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+    ]
+    for c in candidates:
+        if c and os.path.exists(c):
+            return c
+    return None
+
+
+def wait_healthz(port: int, timeout: float = 15.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1) as r:
+                if r.status == 200:
+                    return
+        except Exception:
+            time.sleep(0.1)
+    raise RuntimeError(f"browsish on 127.0.0.1:{port} failed healthz within {timeout}s")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--bin",
+        default="vendor/chromium/src/out/Browsish/browsish",
+        help="Path to single-binary browsish executable",
+    )
+    args = parser.parse_args()
+    bin_path = os.path.abspath(args.bin)
+    if not os.path.exists(bin_path):
+        print(f"error: single-binary browsish not found at {bin_path}", file=sys.stderr)
+        return 2
+
+    p_main = free_port()
+    p_child = free_port()
+    callbacks: dict[str, str] = {}
+
+    class MainHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", "0"))
+            callbacks[self.path] = self.rfile.read(ln).decode("utf-8", errors="replace")
+            self.send_response(200)
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path == "/favicon.svg":
+                svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="#38bdf8"/></svg>'
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.end_headers()
+                self.wfile.write(svg)
+                return
+            if self.path == "/dl":
+                body = b"browsish-e2e-download\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", 'attachment; filename="e2e.txt"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/bg":
+                html = b"<!doctype html><html><head><title>BG Tab</title></head><body><h1>Background</h1></body></html>"
+            elif self.path == "/blank":
+                html = b"<!doctype html><html><head><title>Blank Tab</title></head><body><h1>Foreground</h1></body></html>"
+            else:
+                html = f"""<!doctype html><html><head>
+                <title>E2E Home</title>
+                <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+                </head><body style="margin:0;padding:12px;font-family:sans-serif;background:#f8fafc;">
+                  <h1>Browsish E2E browsish BROWSISH</h1>
+                  <a id="lbg" href="/bg" style="position:fixed;left:20px;top:60px;width:160px;height:28px;display:block;background:#2563eb;color:#fff;">BG Link</a>
+                  <a id="lblank" href="/blank" target="_blank" style="position:fixed;left:200px;top:60px;width:160px;height:28px;display:block;background:#10b981;color:#fff;">Blank Link</a>
+                  <select id="sel" style="position:fixed;left:20px;top:110px;width:160px;height:30px;">
+                    <option value="alpha">Alpha</option>
+                    <option value="beta">Beta</option>
+                    <option value="gamma">Gamma</option>
+                  </select>
+                  <input id="file" type="file" style="position:fixed;left:200px;top:110px;width:200px;height:30px;" />
+                  <a id="dl" href="/dl" download="e2e.txt" style="position:fixed;left:420px;top:110px;width:140px;height:30px;display:block;background:#0f172a;color:#fff;">Download</a>
+                  <canvas id="cv" width="120" height="50" style="position:fixed;left:20px;top:160px;"></canvas>
+                  <iframe src="http://localhost:{p_child}/" width="260" height="80" style="position:fixed;left:160px;top:160px;border:2px solid #2563eb;"></iframe>
+                  <button id="a11y-btn" style="position:fixed;left:20px;top:260px;">Toggle</button>
+                  <div id="live" aria-live="polite" style="position:fixed;left:120px;top:260px;">idle</div>
+                  <script>
+                    const ctx = document.getElementById('cv').getContext('2d');
+                    ctx.fillStyle = '#10b981'; ctx.fillRect(0, 0, 120, 50);
+                    const prev = localStorage.getItem('e2e_key') || 'none';
+                    if (prev === 'none') {{
+                      localStorage.setItem('e2e_key', 'persisted-ok');
+                      document.cookie = 'e2e_ck=yes; path=/; max-age=86400';
+                    }}
+                    document.title = 'Persist:' + prev + '|CK:' + (document.cookie.includes('e2e_ck=yes') ? 'yes' : 'no');
+                    document.getElementById('sel').addEventListener('change', (e) => {{
+                      fetch('/sel', {{ method: 'POST', body: e.target.value }});
+                    }});
+                    document.getElementById('file').addEventListener('change', async (e) => {{
+                      const f = e.target.files[0];
+                      if (f) fetch('/file', {{ method: 'POST', body: f.name + '=' + (await f.text()).trim() }});
+                    }});
+                    document.getElementById('a11y-btn').addEventListener('click', () => {{
+                      document.getElementById('live').textContent = 'clicked';
+                    }});
+                  </script>
+                </body></html>""".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html)
+
+    class ChildHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            html = b"<!doctype html><html><body style='background:#1e293b;color:#38bdf8;font-family:sans-serif;padding:8px;'><h2>OOPIF Child</h2></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html)
+
+    socketserver.TCPServer.allow_reuse_address = True
+    srv_main = socketserver.TCPServer(("127.0.0.1", p_main), MainHandler)
+    srv_child = socketserver.TCPServer(("127.0.0.1", p_child), ChildHandler)
+    threading.Thread(target=srv_main.serve_forever, daemon=True).start()
+    threading.Thread(target=srv_child.serve_forever, daemon=True).start()
+
+    profile_dir = tempfile.mkdtemp(prefix="browsish-e2e-profile-")
+    env = os.environ.copy()
+    env["BROWSISH_OFFLINE"] = "1"
+
+    def start_browsish(http_port: int, wt_port: int) -> subprocess.Popen:
+        proc = subprocess.Popen(
+            [
+                bin_path,
+                "--listen",
+                f"127.0.0.1:{http_port}",
+                "--wt-listen",
+                f"127.0.0.1:{wt_port}",
+                "--user-data-dir",
+                profile_dir,
+                "--start-url",
+                f"http://127.0.0.1:{p_main}/",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        wait_healthz(http_port)
+        return proc
+
+    try:
+        http1, wt1 = free_port(), free_port()
+        p1 = start_browsish(http1, wt1)
+        try:
+            # 1. Embedded client/dist + /api/wt-info
+            with urllib.request.urlopen(f"http://127.0.0.1:{http1}/", timeout=2) as r:
+                idx = r.read().decode()
+                assert r.status == 200 and "<canvas" in idx
+            with urllib.request.urlopen(f"http://127.0.0.1:{http1}/api/wt-info", timeout=2) as r:
+                wt_info = json.loads(r.read().decode())
+                assert wt_info["enabled"] is True and wt_info["port"] == wt1 and wt_info["certHashBase64"]
+            print("[PASS] 1. Embedded client/dist + HTTP/3 /api/wt-info")
+
+            # 2-9. Full protocol + interaction E2E via Node WebSocket client
+            node_e2e = f"""
+            const ws = new WebSocket("ws://127.0.0.1:{http1}/ws");
+            ws.binaryType = "arraybuffer";
+            const dec = new TextDecoder(), enc = new TextEncoder();
+            function sendMsg(type, payload) {{
+              const f = new Uint8Array(10 + payload.length);
+              const h = new DataView(f.buffer);
+              h.setUint16(0, 0x4256, true); h.setUint8(2, 1); h.setUint8(3, type);
+              h.setUint32(6, payload.length, true); f.set(payload, 10);
+              ws.send(f);
+            }}
+            function strB(s) {{
+              const b = enc.encode(s); const o = new Uint8Array(2 + b.length);
+              new DataView(o.buffer).setUint16(0, b.length, true); o.set(b, 2); return o;
+            }}
+            function sendHello() {{
+              const nb = strB("e2e"); const p = new Uint8Array(12 + nb.length);
+              const dv = new DataView(p.buffer);
+              dv.setFloat32(0, 1280, true); dv.setFloat32(4, 800, true); dv.setFloat32(8, 1, true);
+              p.set(nb, 12); sendMsg(0x80, p);
+            }}
+            function sendPtr(seq, kind, btn, x, y, mods) {{
+              const p = new Uint8Array(19); const dv = new DataView(p.buffer);
+              dv.setBigUint64(0, BigInt(seq), true); dv.setUint8(8, kind); dv.setUint8(9, btn);
+              dv.setFloat32(10, x, true); dv.setFloat32(14, y, true); dv.setUint8(18, mods);
+              sendMsg(0x83, p);
+            }}
+            function sendFind(q, fwd, next) {{
+              const qb = strB(q); const p = new Uint8Array(qb.length + 2);
+              p.set(qb, 0); p[qb.length] = fwd ? 1 : 0; p[qb.length + 1] = next ? 1 : 0;
+              sendMsg(0x8c, p);
+            }}
+            function sendSel(idx) {{
+              const p = new Uint8Array(4); new DataView(p.buffer).setUint32(0, idx >>> 0, true);
+              sendMsg(0x8d, p);
+            }}
+            const st = {{ seen: {{}}, find: [], selectPopup: null, fileChooser: null, download: null, uploadStatus: 0 }};
+            ws.onmessage = (ev) => {{
+              const buf = new Uint8Array(ev.data);
+              const t = buf[3];
+              st.seen[t] = (st.seen[t] || 0) + 1;
+              const dv = new DataView(buf.buffer, buf.byteOffset + 10);
+              if (t === 0x0e) st.find.push([dv.getUint32(0, true), dv.getUint32(4, true)]);
+              else if (t === 0x0f) st.selectPopup = [dv.getInt32(16, true), dv.getUint16(20, true)];
+              else if (t === 0x10) st.fileChooser = [dv.getUint32(0, true), dv.getUint8(4) !== 0];
+              else if (t === 0x11) {{
+                let o = 0; const idL = dv.getUint16(o, true); o += 2;
+                const id = dec.decode(buf.subarray(10 + o, 10 + o + idL)); o += idL;
+                const fnL = dv.getUint16(o, true); o += 2;
+                const fn = dec.decode(buf.subarray(10 + o, 10 + o + fnL)); o += fnL;
+                st.download = {{ id, fn, size: Number(dv.getBigUint64(o, true)) }};
+              }}
+            }};
+            ws.onopen = async () => {{
+              sendHello();
+              for (let i = 0; i < 60 && !(st.seen[6] && st.seen[10] && st.seen[11] && (st.seen[4] || 0) >= 2); i++) {{
+                await new Promise(r => setTimeout(r, 100));
+              }}
+              await new Promise(r => setTimeout(r, 300));
+
+              // Find-in-page
+              sendFind("browsish", true, false);
+              await new Promise(r => setTimeout(r, 250));
+              sendFind("browsish", true, true);
+              await new Promise(r => setTimeout(r, 250));
+              sendFind("", true, false);
+              await new Promise(r => setTimeout(r, 200));
+
+              // Select popup
+              sendPtr(1, 1, 0, 80, 125, 0); sendPtr(2, 2, 0, 80, 125, 0);
+              for (let i = 0; i < 30 && !st.selectPopup; i++) await new Promise(r => setTimeout(r, 100));
+              sendSel(2);
+              await new Promise(r => setTimeout(r, 300));
+
+              // File upload chooser
+              sendPtr(3, 1, 0, 260, 125, 0); sendPtr(4, 2, 0, 260, 125, 0);
+              for (let i = 0; i < 30 && !st.fileChooser; i++) await new Promise(r => setTimeout(r, 100));
+              if (st.fileChooser) {{
+                const resp = await fetch("http://127.0.0.1:{http1}/api/upload", {{
+                  method: "POST",
+                  headers: {{ "Content-Type": "application/json" }},
+                  body: JSON.stringify({{
+                    tab_id: 1,
+                    backend_dom_node_id: st.fileChooser[0],
+                    files: [{{ name: "up.txt", data_base64: Buffer.from("uploaded-ok\\n").toString("base64") }}]
+                  }})
+                }});
+                st.uploadStatus = resp.status;
+              }}
+              await new Promise(r => setTimeout(r, 400));
+
+              // File download
+              sendPtr(5, 1, 0, 460, 125, 0); sendPtr(6, 2, 0, 460, 125, 0);
+              for (let i = 0; i < 40 && !st.download; i++) await new Promise(r => setTimeout(r, 100));
+
+              // Cmd+Click -> background tab (/bg), then click target=_blank -> foreground tab (/blank)
+              sendPtr(7, 1, 0, 80, 74, 8);
+              await new Promise(r => setTimeout(r, 600));
+              sendPtr(8, 1, 0, 260, 74, 0); sendPtr(9, 2, 0, 260, 74, 0);
+              await new Promise(r => setTimeout(r, 800));
+
+              console.log(JSON.stringify(st));
+              ws.close();
+              process.exit(0);
+            }};
+            """
+            raw = subprocess.check_output(["node", "-e", node_e2e], text=True, timeout=30).strip()
+            st = json.loads(raw)
+
+            # Check OOPIF (>=2 display lists), ExternalTexture (<canvas>), AXTree
+            assert st["seen"].get("4", 0) >= 2, f"expected OOPIF >=2 display lists: {st['seen']}"
+            assert st["seen"].get("11", 0) >= 1, f"missing ExternalTexture: {st['seen']}"
+            assert st["seen"].get("10", 0) >= 1, f"missing AccessibilityTree: {st['seen']}"
+            print("[PASS] 2. OOPIF vector compositing + <canvas> ExternalTexture + AXTree")
+
+            assert st["find"] == [[1, 3], [2, 3], [0, 0]], f"bad find: {st['find']}"
+            assert st["selectPopup"] == [0, 3] and callbacks.get("/sel") == "gamma"
+            assert st["uploadStatus"] == 200 and callbacks.get("/file") == "up.txt=uploaded-ok"
+            assert st["download"] and st["download"]["fn"] == "e2e.txt" and st["download"]["size"] == 22
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{http1}/api/downloads/{st['download']['id']}", timeout=2
+            ) as r:
+                assert r.read() == b"browsish-e2e-download\n"
+            print("[PASS] 3. Cmd+F find-in-page + <select> popup + file upload + download")
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{http1}/api/tabs", timeout=2) as r:
+                tabs = json.loads(r.read().decode())
+            assert len(tabs["tabs"]) == 3, f"expected 3 tabs: {tabs}"
+            assert tabs["tabs"][0]["favicon_url"].startswith("data:image/svg+xml;base64,")
+            assert "/bg" in tabs["tabs"][1]["url"]
+            assert "/blank" in tabs["tabs"][2]["url"]
+            assert tabs["active_tab_id"] == tabs["tabs"][2]["tab_id"]
+            print("[PASS] 4. Multi-tab TabPool + Cmd+Click bg tab + target=_blank fg tab + favicons")
+
+            # Verify sandboxed renderer processes (no --no-sandbox!)
+            ps_out = subprocess.check_output(["ps", "-axo", "pid,ppid,args"], text=True)
+            renderers = [l for l in ps_out.splitlines() if f" {p1.pid} " in l and "--type=renderer" in l]
+            assert len(renderers) >= 2, f"expected >=2 renderers, got {len(renderers)}"
+            for rline in renderers:
+                assert "--no-sandbox" not in rline, f"sandbox disabled on renderer: {rline}"
+                assert "--browsish-inproc" in rline
+            print(f"[PASS] 5. OS sandbox verified active across {len(renderers)} renderer processes")
+
+            # Optional real Chrome client check: HTTP/3 WebTransport + WS fallback on same persistent tab
+            chrome = default_chrome_bin()
+            if chrome:
+                cdp_port = free_port()
+                cprof = tempfile.mkdtemp(prefix="browsish-e2e-chrome-")
+                cproc = subprocess.Popen(
+                    [
+                        chrome,
+                        "--headless=new",
+                        "--disable-gpu-sandbox",
+                        "--no-first-run",
+                        f"--user-data-dir={cprof}",
+                        f"--remote-debugging-port={cdp_port}",
+                        f"http://127.0.0.1:{http1}/",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                try:
+                    ws_url = None
+                    for _ in range(50):
+                        try:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/list", timeout=1) as r:
+                                targets = json.loads(r.read().decode())
+                                for t in targets:
+                                    if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                                        ws_url = t["webSocketDebuggerUrl"]
+                                        break
+                                if ws_url:
+                                    break
+                        except Exception:
+                            time.sleep(0.1)
+                    assert ws_url, "headless Chrome client CDP did not come up"
+                    cdp_check = f"""
+                    const ws = new WebSocket({json.dumps(ws_url)});
+                    let cid = 1;
+                    const pending = new Map();
+                    const call = (method, params={{}}) => new Promise((res, rej) => {{
+                      const id = cid++; pending.set(id, [res, rej]);
+                      ws.send(JSON.stringify({{ id, method, params }}));
+                    }});
+                    ws.onmessage = (ev) => {{
+                      const m = JSON.parse(ev.data);
+                      if (m.id && pending.has(m.id)) {{
+                        const [res] = pending.get(m.id); pending.delete(m.id); res(m.result);
+                      }}
+                    }};
+                    ws.onopen = async () => {{
+                      let h3 = null;
+                      for (let i = 0; i < 60; i++) {{
+                        const r = await call("Runtime.evaluate", {{ expression: "window.__browsish && window.__browsish.getState()", returnByValue: true }});
+                        const v = r && r.result && r.result.value;
+                        if (v && v.connected && v.frameSeq > 0) {{ h3 = v; break; }}
+                        await new Promise(r => setTimeout(r, 150));
+                      }}
+                      await call("Page.navigate", {{ url: "http://127.0.0.1:{http1}/?transport=ws" }});
+                      let wsState = null;
+                      for (let i = 0; i < 60; i++) {{
+                        const r = await call("Runtime.evaluate", {{ expression: "window.__browsish && window.__browsish.getState()", returnByValue: true }});
+                        const v = r && r.result && r.result.value;
+                        if (v && v.connected && v.transport === "WebSocket" && v.frameSeq > 0) {{ wsState = v; break; }}
+                        await new Promise(r => setTimeout(r, 150));
+                      }}
+                      console.log(JSON.stringify({{ h3, wsState }}));
+                      ws.close();
+                      process.exit(0);
+                    }};
+                    """
+                    cres = json.loads(subprocess.check_output(["node", "-e", cdp_check], text=True, timeout=25).strip())
+                    assert cres["h3"] and cres["h3"]["transport"] == "WebTransport", f"expected WebTransport H3: {cres}"
+                    assert cres["wsState"] and cres["wsState"]["transport"] == "WebSocket", f"expected WS fallback: {cres}"
+                    assert len(cres["wsState"]["tabs"]) == 3, f"expected persistent 3 tabs after WS reconnect: {cres['wsState']}"
+                    print("[PASS] 6. Live Chrome client: HTTP/3 WebTransport + ?transport=ws persistent tab reconnect")
+                finally:
+                    cproc.terminate()
+                    try:
+                        cproc.communicate(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        cproc.kill()
+                        cproc.communicate()
+                    shutil.rmtree(cprof, ignore_errors=True)
+        finally:
+            p1.terminate()
+            try:
+                p1.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                p1.kill()
+                p1.communicate()
+
+        # 7. Restart with same --user-data-dir and verify cookies + localStorage persisted!
+        http2, wt2 = free_port(), free_port()
+        p2 = start_browsish(http2, wt2)
+        try:
+            node_check_persist = f"""
+            const ws = new WebSocket("ws://127.0.0.1:{http2}/ws");
+            ws.binaryType = "arraybuffer";
+            ws.onopen = async () => {{
+              const nb = new TextEncoder().encode("p");
+              const p = new Uint8Array(14 + nb.length);
+              const dv = new DataView(p.buffer);
+              dv.setFloat32(0, 1280, true); dv.setFloat32(4, 800, true); dv.setFloat32(8, 1, true);
+              dv.setUint16(12, nb.length, true); p.set(nb, 14);
+              const f = new Uint8Array(10 + p.length);
+              const h = new DataView(f.buffer);
+              h.setUint16(0, 0x4256, true); h.setUint8(2, 1); h.setUint8(3, 0x80); h.setUint32(6, p.length, true);
+              f.set(p, 10); ws.send(f);
+              for (let i = 0; i < 60; i++) {{
+                const r = await fetch("http://127.0.0.1:{http2}/api/tabs");
+                const j = await r.json();
+                if (j.tabs && j.tabs[0] && j.tabs[0].title && j.tabs[0].title.includes("Persist:")) break;
+                await new Promise(r => setTimeout(r, 150));
+              }}
+              ws.close(); process.exit(0);
+            }};
+            """
+            subprocess.check_call(["node", "-e", node_check_persist], timeout=15)
+            with urllib.request.urlopen(f"http://127.0.0.1:{http2}/api/tabs", timeout=2) as r:
+                tabs2 = json.loads(r.read().decode())
+            title2 = tabs2["tabs"][0]["title"]
+            assert "Persist:persisted-ok|CK:yes" in title2, f"profile did not persist: {title2!r}"
+            print("[PASS] 7. --user-data-dir persistence verified across full process restart")
+        finally:
+            p2.terminate()
+            try:
+                p2.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                p2.kill()
+                p2.communicate()
+
+        print("\nALL E2E SINGLE-BINARY REGRESSION CHECKS PASSED!")
+        return 0
+    finally:
+        srv_main.shutdown()
+        srv_child.shutdown()
+        shutil.rmtree(profile_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -27,6 +27,11 @@ use crate::metrics::{RgbaImage, compare, write_triptych_png};
     about = "Automated visual fidelity harness comparing browsish CanvasKit output against Chromium reference screenshots"
 )]
 struct Args {
+    /// Path to unified single-binary `browsish` executable (runs in-process sandboxed Mojo + DevTools mode).
+    /// When set, `--chromium-bin` and `--server-bin` are ignored.
+    #[arg(long)]
+    single_binary: Option<PathBuf>,
+
     /// Path to patched Chromium `headless_shell` binary.
     #[arg(long, default_value = "vendor/chromium/src/out/Browsish/headless_shell")]
     chromium_bin: PathBuf,
@@ -468,27 +473,35 @@ async fn main() {
 }
 
 async fn run(args: Args) -> Result<(), String> {
-    let server_bin = resolve_server_bin(args.server_bin.clone());
     let chrome_bin = args.chrome_bin.clone().unwrap_or_else(default_chrome_bin);
-
-    if !args.chromium_bin.exists() {
-        return Err(format!(
-            "patched headless_shell not found at {}",
-            args.chromium_bin.display()
-        ));
-    }
-    if !server_bin.exists() {
-        return Err(format!(
-            "browsish-server not found at {} (run `cargo build -p browsish-server`)",
-            server_bin.display()
-        ));
-    }
-    if !args.client_dir.exists() {
-        return Err(format!(
-            "client dist dir not found at {}",
-            args.client_dir.display()
-        ));
-    }
+    let single_bin = args.single_binary.clone();
+    let server_bin = if let Some(ref sb) = single_bin {
+        if !sb.exists() {
+            return Err(format!("single-binary browsish not found at {}", sb.display()));
+        }
+        sb.clone()
+    } else {
+        let sb = resolve_server_bin(args.server_bin.clone());
+        if !args.chromium_bin.exists() {
+            return Err(format!(
+                "patched headless_shell not found at {}",
+                args.chromium_bin.display()
+            ));
+        }
+        if !sb.exists() {
+            return Err(format!(
+                "browsish-server not found at {} (run `cargo build -p browsish-server`)",
+                sb.display()
+            ));
+        }
+        if !args.client_dir.exists() {
+            return Err(format!(
+                "client dist dir not found at {}",
+                args.client_dir.display()
+            ));
+        }
+        sb
+    };
 
     std::fs::create_dir_all(&args.out_dir)
         .map_err(|e| format!("create out dir failed: {e}"))?;
@@ -538,20 +551,27 @@ async fn run(args: Args) -> Result<(), String> {
     } else {
         Stdio::null()
     };
-    let mut server_child = server_cmd
+    server_cmd
         .arg("--listen")
         .arg(format!("127.0.0.1:{server_port}"))
-        .arg("--client-dir")
-        .arg(&args.client_dir)
-        .arg("--chromium-bin")
-        .arg(&args.chromium_bin)
         .arg("--start-url")
-        .arg("about:blank")
+        .arg("about:blank");
+    if single_bin.is_none() {
+        server_cmd
+            .arg("--client-dir")
+            .arg(&args.client_dir)
+            .arg("--chromium-bin")
+            .arg(&args.chromium_bin);
+    } else if args.client_dir.exists() {
+        // Optional disk override in single-binary dev runs; embedded client/dist is used otherwise.
+        server_cmd.arg("--client-dir").arg(&args.client_dir);
+    }
+    let mut server_child = server_cmd
         .stdout(Stdio::null())
         .stderr(server_stderr)
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("failed to launch browsish-server: {e}"))?;
+        .map_err(|e| format!("failed to launch browsish server: {e}"))?;
 
     // Wait for /healthz
     let mut ready = false;
