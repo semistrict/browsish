@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Applies the minimal surgical browsish capture hook into vendor/chromium/src/cc.
+# Idempotent: safe to re-run whenever chromium/browsish_capture/* changes.
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SRC="$ROOT/vendor/chromium/src"
+CAP_SRC="$ROOT/chromium/browsish_capture"
+CAP_DST="$SRC/cc/browsish"
+
+mkdir -p "$CAP_DST"
+cp "$CAP_SRC"/bvs_writer.h "$CAP_SRC"/bvs_writer.cc \
+   "$CAP_SRC"/bvs_sk_canvas.h "$CAP_SRC"/bvs_sk_canvas.cc \
+   "$CAP_SRC"/scene_capturer.h "$CAP_SRC"/scene_capturer.cc \
+   "$CAP_DST/"
+
+python3 - "$SRC" <<'PY'
+import pathlib, sys
+
+src = pathlib.Path(sys.argv[1])
+
+# 1. Expose read-only browsish_display_list() accessor on cc::RasterSource
+rs = src / "cc/raster/raster_source.h"
+text = rs.read_text()
+if "browsish_display_list()" not in text:
+    needle = "  const std::string& debug_name() const { return debug_name_; }"
+    assert needle in text, "needle not found in raster_source.h"
+    text = text.replace(
+        needle,
+        needle + "\n  const DisplayItemList* browsish_display_list() const { return display_list_.get(); }",
+        1,
+    )
+    rs.write_text(text)
+    print("patched cc/raster/raster_source.h")
+
+# 2. Add cc/browsish/* sources to //cc:cc in cc/BUILD.gn
+gn = src / "cc/BUILD.gn"
+text = gn.read_text()
+if '"browsish/bvs_writer.cc"' not in text:
+    needle = '    "trees/layer_tree_host_impl.cc",'
+    assert needle in text, "needle not found in cc/BUILD.gn"
+    addition = (
+        needle + '\n'
+        '    "browsish/bvs_sk_canvas.cc",\n'
+        '    "browsish/bvs_sk_canvas.h",\n'
+        '    "browsish/bvs_writer.cc",\n'
+        '    "browsish/bvs_writer.h",\n'
+        '    "browsish/scene_capturer.cc",\n'
+        '    "browsish/scene_capturer.h",'
+    )
+    text = text.replace(needle, addition, 1)
+    gn.write_text(text)
+    print("patched cc/BUILD.gn")
+
+# 3. Call browsish::CaptureActiveTree(*active_tree_) inside LayerTreeHostImpl::GenerateCompositorFrame
+lthi = src / "cc/trees/layer_tree_host_impl.cc"
+text = lthi.read_text()
+if '#include "cc/browsish/scene_capturer.h"' not in text:
+    inc_needle = '#include "cc/trees/layer_tree_host_impl.h"'
+    assert inc_needle in text, "include needle not found in layer_tree_host_impl.cc"
+    text = text.replace(
+        inc_needle,
+        inc_needle + '\n#include "cc/browsish/scene_capturer.h"',
+        1,
+    )
+if "browsish::CaptureActiveTree(*active_tree_);" not in text:
+    fn_needle = "viz::CompositorFrame LayerTreeHostImpl::GenerateCompositorFrame(\n    FrameData* frame) {\n  CHECK(frame);"
+    assert fn_needle in text, "GenerateCompositorFrame needle not found"
+    text = text.replace(
+        fn_needle,
+        fn_needle + "\n  if (active_tree_) {\n    browsish::CaptureActiveTree(*active_tree_);\n  }",
+        1,
+    )
+    lthi.write_text(text)
+    print("patched cc/trees/layer_tree_host_impl.cc")
+PY
+
+echo "==> browsish Chromium hook applied cleanly."

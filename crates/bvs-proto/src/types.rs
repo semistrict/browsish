@@ -84,6 +84,15 @@ pub struct LinearGradient {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct RadialGradient {
+    pub cx: f32,
+    pub cy: f32,
+    pub radius: f32,
+    pub colors: Vec<u32>,
+    pub positions: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Paint {
     /// ARGB8888 color.
     pub color: u32,
@@ -92,6 +101,7 @@ pub struct Paint {
     pub antialias: bool,
     pub blend_mode: BlendMode,
     pub linear_gradient: Option<LinearGradient>,
+    pub radial_gradient: Option<RadialGradient>,
     pub blur_sigma: Option<f32>,
 }
 
@@ -104,6 +114,7 @@ impl Paint {
             antialias: true,
             blend_mode: BlendMode::SrcOver,
             linear_gradient: None,
+            radial_gradient: None,
             blur_sigma: None,
         }
     }
@@ -116,12 +127,18 @@ impl Paint {
             antialias: true,
             blend_mode: BlendMode::SrcOver,
             linear_gradient: None,
+            radial_gradient: None,
             blur_sigma: None,
         }
     }
 
     pub fn with_linear_gradient(mut self, grad: LinearGradient) -> Self {
         self.linear_gradient = Some(grad);
+        self
+    }
+
+    pub fn with_radial_gradient(mut self, grad: RadialGradient) -> Self {
+        self.radial_gradient = Some(grad);
         self
     }
 
@@ -185,6 +202,11 @@ pub enum PaintOp {
         ry: f32,
         antialias: bool,
     },
+    ClipPath {
+        verbs: Vec<PathVerb>,
+        points: Vec<f32>,
+        antialias: bool,
+    },
     DrawRect {
         rect: Rect,
         paint: Paint,
@@ -193,6 +215,19 @@ pub enum PaintOp {
         rect: Rect,
         rx: f32,
         ry: f32,
+        paint: Paint,
+    },
+    DrawDRRect {
+        outer: Rect,
+        outer_rx: f32,
+        outer_ry: f32,
+        inner: Rect,
+        inner_rx: f32,
+        inner_ry: f32,
+        paint: Paint,
+    },
+    DrawOval {
+        rect: Rect,
         paint: Paint,
     },
     DrawCircle {

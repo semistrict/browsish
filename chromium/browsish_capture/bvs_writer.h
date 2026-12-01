@@ -1,0 +1,230 @@
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
+#endif
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace browsish {
+
+inline constexpr uint16_t kBvsMagic = 0x4256;
+inline constexpr uint8_t kBvsVersion = 1;
+
+// Server -> Client message types (matches crates/bvs-proto)
+inline constexpr uint8_t kMsgDefineFont = 0x02;
+inline constexpr uint8_t kMsgDefineImage = 0x03;
+inline constexpr uint8_t kMsgDefineDisplayList = 0x04;
+inline constexpr uint8_t kMsgSceneFrame = 0x06;
+
+// PaintOp opcodes (matches crates/bvs-proto)
+inline constexpr uint8_t kOpSave = 0x01;
+inline constexpr uint8_t kOpRestore = 0x02;
+inline constexpr uint8_t kOpSaveLayer = 0x03;
+inline constexpr uint8_t kOpTranslate = 0x04;
+inline constexpr uint8_t kOpScale = 0x05;
+inline constexpr uint8_t kOpConcatMatrix = 0x06;
+inline constexpr uint8_t kOpClipRect = 0x07;
+inline constexpr uint8_t kOpClipRRect = 0x08;
+inline constexpr uint8_t kOpClipPath = 0x09;
+inline constexpr uint8_t kOpDrawRect = 0x10;
+inline constexpr uint8_t kOpDrawRRect = 0x11;
+inline constexpr uint8_t kOpDrawCircle = 0x12;
+inline constexpr uint8_t kOpDrawLine = 0x13;
+inline constexpr uint8_t kOpDrawPath = 0x14;
+inline constexpr uint8_t kOpDrawImageRect = 0x15;
+inline constexpr uint8_t kOpDrawGlyphs = 0x16;
+inline constexpr uint8_t kOpDrawText = 0x17;
+inline constexpr uint8_t kOpDrawDRRect = 0x18;
+inline constexpr uint8_t kOpDrawOval = 0x19;
+
+// Paint flags
+inline constexpr uint8_t kPaintStroke = 1 << 0;
+inline constexpr uint8_t kPaintAntialias = 1 << 1;
+inline constexpr uint8_t kPaintLinearGradient = 1 << 2;
+inline constexpr uint8_t kPaintBlur = 1 << 3;
+inline constexpr uint8_t kPaintRadialGradient = 1 << 4;
+
+// Image encodings
+inline constexpr uint8_t kImgPng = 0;
+inline constexpr uint8_t kImgJpeg = 1;
+inline constexpr uint8_t kImgWebp = 2;
+inline constexpr uint8_t kImgAvif = 3;
+inline constexpr uint8_t kImgRgba8888 = 4;
+
+struct Rect {
+  float left = 0.0f;
+  float top = 0.0f;
+  float right = 0.0f;
+  float bottom = 0.0f;
+};
+
+struct ScrollNodeData {
+  uint32_t scroll_id = 0;
+  uint32_t parent_scroll_id = 0;
+  Rect viewport_rect;
+  float content_w = 0.0f;
+  float content_h = 0.0f;
+  float scroll_x = 0.0f;
+  float scroll_y = 0.0f;
+};
+
+struct LayerQuadData {
+  uint32_t layer_id = 0;
+  uint32_t scroll_id = 0;
+  uint32_t clip_scroll_id = 0;
+  uint8_t kind = 0;  // 0=DisplayList, 1=SolidColor, 2=ExternalTexture
+  float opacity = 1.0f;
+  float transform[6] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+  bool has_clip = false;
+  Rect clip_rect;
+  uint64_t display_list_id = 0;
+  Rect solid_rect;
+  uint32_t solid_color = 0;
+};
+
+struct FontAxisData {
+  uint32_t tag = 0;
+  float value = 0.0f;
+};
+
+class ByteWriter {
+ public:
+  explicit ByteWriter(size_t reserve_bytes = 256) { buf_.reserve(reserve_bytes); }
+
+  void U8(uint8_t v) { buf_.push_back(v); }
+
+  void U16(uint16_t v) {
+    uint8_t b[2] = {static_cast<uint8_t>(v & 0xFF),
+                    static_cast<uint8_t>((v >> 8) & 0xFF)};
+    buf_.insert(buf_.end(), b, b + 2);
+  }
+
+  void U32(uint32_t v) {
+    uint8_t b[4] = {static_cast<uint8_t>(v & 0xFF),
+                    static_cast<uint8_t>((v >> 8) & 0xFF),
+                    static_cast<uint8_t>((v >> 16) & 0xFF),
+                    static_cast<uint8_t>((v >> 24) & 0xFF)};
+    buf_.insert(buf_.end(), b, b + 4);
+  }
+
+  void U64(uint64_t v) {
+    uint8_t b[8];
+    for (int i = 0; i < 8; ++i) {
+      b[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFF);
+    }
+    buf_.insert(buf_.end(), b, b + 8);
+  }
+
+  void F32(float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    U32(bits);
+  }
+
+  void Bytes(const uint8_t* data, size_t len) {
+    if (len > 0) {
+      buf_.insert(buf_.end(), data, data + len);
+    }
+  }
+
+  void Str(std::string_view s) {
+    uint16_t len = static_cast<uint16_t>(s.size() > 65535 ? 65535 : s.size());
+    U16(len);
+    Bytes(reinterpret_cast<const uint8_t*>(s.data()), len);
+  }
+
+  void WriteRect(const Rect& r) {
+    F32(r.left);
+    F32(r.top);
+    F32(r.right);
+    F32(r.bottom);
+  }
+
+  void WriteOptRect(bool present, const Rect& r) {
+    if (present) {
+      WriteRect(r);
+    } else {
+      F32(std::nanf(""));
+      F32(0.0f);
+      F32(0.0f);
+      F32(0.0f);
+    }
+  }
+
+  const std::vector<uint8_t>& data() const { return buf_; }
+  void Clear() { buf_.clear(); }
+
+ private:
+  std::vector<uint8_t> buf_;
+};
+
+// Fast 64-bit FNV-1a hash for local dedup keys inside the Chromium process.
+uint64_t HashBytes64(const uint8_t* data, size_t len);
+
+// Singleton Unix-domain socket BVS transport used by Chromium renderer/compositor hooks.
+// Complete no-op when BROWSISH_SOCKET env var is unset.
+class BvsClient {
+ public:
+  static BvsClient& Get();
+
+  bool IsEnabled() const { return enabled_; }
+
+  bool HasFont(uint64_t font_id);
+  void SendDefineFont(uint64_t font_id,
+                      uint32_t ttc_index,
+                      std::string_view family_hint,
+                      const std::vector<FontAxisData>& axes,
+                      const uint8_t* data,
+                      size_t len);
+
+  bool HasImage(uint64_t image_id);
+  void SendDefineImage(uint64_t image_id,
+                       uint8_t encoding,
+                       uint32_t width,
+                       uint32_t height,
+                       const uint8_t* data,
+                       size_t len);
+
+  void SendDefineDisplayList(uint64_t display_list_id,
+                             const Rect& bounds,
+                             uint32_t op_count,
+                             const std::vector<uint8_t>& ops_bytes);
+
+  void SendSceneFrame(uint64_t frame_seq,
+                      uint64_t ack_input_seq,
+                      float viewport_w,
+                      float viewport_h,
+                      float dpr,
+                      uint32_t clear_color,
+                      const std::vector<ScrollNodeData>& scroll_nodes,
+                      const std::vector<LayerQuadData>& layers);
+
+ private:
+  BvsClient();
+  ~BvsClient();
+
+  bool EnsureConnectedLocked();
+  void SendEnvelopeLocked(uint8_t msg_type, const std::vector<uint8_t>& payload);
+
+  bool enabled_ = false;
+  std::string socket_path_;
+  std::mutex mu_;
+  int fd_ = -1;
+  std::unordered_set<uint64_t> sent_fonts_;
+  std::unordered_set<uint64_t> sent_images_;
+  std::unordered_map<uint64_t, uint64_t> sent_dl_hashes_;
+};
+
+}  // namespace browsish
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif

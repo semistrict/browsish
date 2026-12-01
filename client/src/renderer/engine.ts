@@ -482,6 +482,18 @@ export class BrowsishRenderer {
       );
       skPaint.setShader(shader);
       disposables.push(shader);
+    } else if (paint.radialGradient) {
+      const rg = paint.radialGradient;
+      const colors = Array.from(rg.colors, (c) => argbToColor4f(ck, c));
+      const shader = ck.Shader.MakeRadialGradient(
+        [rg.cx, rg.cy],
+        rg.radius,
+        colors,
+        Array.from(rg.positions),
+        ck.TileMode.Clamp,
+      );
+      skPaint.setShader(shader);
+      disposables.push(shader);
     }
     if (paint.blurSigma !== null && paint.blurSigma > 0) {
       const filter = ck.ImageFilter.MakeBlur(
@@ -502,6 +514,37 @@ export class BrowsishRenderer {
         }
       },
     };
+  }
+
+  private buildPath(verbs: Uint8Array, points: Float32Array) {
+    const path = new this.ck.Path();
+    let pi = 0;
+    for (let vi = 0; vi < verbs.length; vi++) {
+      const verb = verbs[vi];
+      if (verb === 0) {
+        path.moveTo(points[pi], points[pi + 1]);
+        pi += 2;
+      } else if (verb === 1) {
+        path.lineTo(points[pi], points[pi + 1]);
+        pi += 2;
+      } else if (verb === 2) {
+        path.quadTo(points[pi], points[pi + 1], points[pi + 2], points[pi + 3]);
+        pi += 4;
+      } else if (verb === 3) {
+        path.cubicTo(
+          points[pi],
+          points[pi + 1],
+          points[pi + 2],
+          points[pi + 3],
+          points[pi + 4],
+          points[pi + 5],
+        );
+        pi += 6;
+      } else if (verb === 4) {
+        path.close();
+      }
+    }
+    return path;
   }
 
   private replayOp(canvas: Canvas, op: PaintOp): void {
@@ -544,6 +587,12 @@ export class BrowsishRenderer {
       case "ClipRRect":
         canvas.clipRRect(ck.RRectXY(op.rect, op.rx, op.ry), ck.ClipOp.Intersect, op.antialias);
         break;
+      case "ClipPath": {
+        const path = this.buildPath(op.verbs, op.points);
+        canvas.clipPath(path, ck.ClipOp.Intersect, op.antialias);
+        path.delete();
+        break;
+      }
       case "DrawRect": {
         const { skPaint, dispose } = this.buildSkPaint(op.paint);
         canvas.drawRect(op.rect, skPaint);
@@ -553,6 +602,22 @@ export class BrowsishRenderer {
       case "DrawRRect": {
         const { skPaint, dispose } = this.buildSkPaint(op.paint);
         canvas.drawRRect(ck.RRectXY(op.rect, op.rx, op.ry), skPaint);
+        dispose();
+        break;
+      }
+      case "DrawDRRect": {
+        const { skPaint, dispose } = this.buildSkPaint(op.paint);
+        canvas.drawDRRect(
+          ck.RRectXY(op.outer, op.outerRx, op.outerRy),
+          ck.RRectXY(op.inner, op.innerRx, op.innerRy),
+          skPaint,
+        );
+        dispose();
+        break;
+      }
+      case "DrawOval": {
+        const { skPaint, dispose } = this.buildSkPaint(op.paint);
+        canvas.drawOval(op.rect, skPaint);
         dispose();
         break;
       }
@@ -569,38 +634,7 @@ export class BrowsishRenderer {
         break;
       }
       case "DrawPath": {
-        const path = new ck.Path();
-        let pi = 0;
-        for (let vi = 0; vi < op.verbs.length; vi++) {
-          const verb = op.verbs[vi];
-          if (verb === 0) {
-            path.moveTo(op.points[pi], op.points[pi + 1]);
-            pi += 2;
-          } else if (verb === 1) {
-            path.lineTo(op.points[pi], op.points[pi + 1]);
-            pi += 2;
-          } else if (verb === 2) {
-            path.quadTo(
-              op.points[pi],
-              op.points[pi + 1],
-              op.points[pi + 2],
-              op.points[pi + 3],
-            );
-            pi += 4;
-          } else if (verb === 3) {
-            path.cubicTo(
-              op.points[pi],
-              op.points[pi + 1],
-              op.points[pi + 2],
-              op.points[pi + 3],
-              op.points[pi + 4],
-              op.points[pi + 5],
-            );
-            pi += 6;
-          } else if (verb === 4) {
-            path.close();
-          }
-        }
+        const path = this.buildPath(op.verbs, op.points);
         const { skPaint, dispose } = this.buildSkPaint(op.paint);
         canvas.drawPath(path, skPaint);
         dispose();
@@ -621,14 +655,7 @@ export class BrowsishRenderer {
         const font = new ck.Font(tf, op.size);
         font.setSubpixel(true);
         const { skPaint, dispose } = this.buildSkPaint(op.paint);
-        canvas.drawGlyphs(
-          Array.from(op.glyphs),
-          Array.from(op.positions),
-          op.originX,
-          op.originY,
-          font,
-          skPaint,
-        );
+        canvas.drawGlyphs(op.glyphs, op.positions, op.originX, op.originY, font, skPaint);
         dispose();
         font.delete();
         break;

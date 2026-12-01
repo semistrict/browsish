@@ -104,6 +104,18 @@ class BinReader {
       linearGradient = { x0, y0, x1, y1, colors, positions };
     }
     const blurSigma = (flags & 8) !== 0 ? this.f32() : null;
+    let radialGradient: Paint["radialGradient"] = null;
+    if ((flags & 16) !== 0) {
+      const cx = this.f32();
+      const cy = this.f32();
+      const radius = this.f32();
+      const n = this.u8();
+      const colors = new Uint32Array(n);
+      for (let i = 0; i < n; i++) colors[i] = this.u32();
+      const positions = new Float32Array(n);
+      for (let i = 0; i < n; i++) positions[i] = this.f32();
+      radialGradient = { cx, cy, radius, colors, positions };
+    }
     return {
       color,
       stroke,
@@ -111,6 +123,7 @@ class BinReader {
       antialias,
       blendMode,
       linearGradient,
+      radialGradient,
       blurSigma,
     };
   }
@@ -146,6 +159,15 @@ class BinReader {
           ry: this.f32(),
           antialias: this.u8() !== 0,
         };
+      case 0x09: {
+        const vLen = this.u32();
+        const verbs = new Uint8Array(this.slice(vLen));
+        const pLen = this.u32();
+        const points = new Float32Array(pLen);
+        for (let i = 0; i < pLen; i++) points[i] = this.f32();
+        const antialias = this.u8() !== 0;
+        return { kind: "ClipPath", verbs, points, antialias };
+      }
       case 0x10:
         return { kind: "DrawRect", rect: this.rect(), paint: this.paint() };
       case 0x11:
@@ -154,6 +176,23 @@ class BinReader {
           rect: this.rect(),
           rx: this.f32(),
           ry: this.f32(),
+          paint: this.paint(),
+        };
+      case 0x18:
+        return {
+          kind: "DrawDRRect",
+          outer: this.rect(),
+          outerRx: this.f32(),
+          outerRy: this.f32(),
+          inner: this.rect(),
+          innerRx: this.f32(),
+          innerRy: this.f32(),
+          paint: this.paint(),
+        };
+      case 0x19:
+        return {
+          kind: "DrawOval",
+          rect: this.rect(),
           paint: this.paint(),
         };
       case 0x12:

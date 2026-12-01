@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CHROOT="$ROOT/.chromium"
+CHROOT="$ROOT/vendor/chromium"
 DEPOT="$CHROOT/depot_tools"
 SRC="$CHROOT/src"
 OUT_DIR="out/Browsish"
@@ -21,6 +21,12 @@ if [ ! -d "$SRC/.git" ]; then
   echo "==> Fetching shallow Chromium source into $CHROOT (this downloads ~20-25 GB)"
   cd "$CHROOT"
   fetch --no-history chromium
+  touch "$CHROOT/.hooks_done"
+elif [ ! -f "$CHROOT/.hooks_done" ]; then
+  echo "==> Running gclient runhooks in $CHROOT"
+  cd "$CHROOT"
+  gclient runhooks
+  touch "$CHROOT/.hooks_done"
 fi
 
 cd "$SRC"
@@ -35,6 +41,7 @@ blink_symbol_level = 0
 v8_symbol_level = 0
 enable_widevine = false
 proprietary_codecs = false
+angle_enable_metal = false
 GN
 
 echo "==> Running gn gen $OUT_DIR"

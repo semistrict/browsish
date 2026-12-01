@@ -1,0 +1,471 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use bvs_proto::{
+    BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, KeyKind, NavActionKind, PointerKind,
+    ServerMessage, encode_server_message,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+const FLAG_ZSTD: u8 = 1 << 0;
+const ZSTD_THRESHOLD: usize = 256;
+
+#[derive(Debug, Error)]
+pub enum ChromiumError {
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("cdp connection failed: {0}")]
+    Cdp(String),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Drives a patched `headless_shell` process:
+/// - Control plane: stock CDP WebSocket (navigation, resize, mouse/wheel/key input, page metadata)
+/// - Data plane: Unix domain socket receiving raw BVS v1 frames emitted from Chromium's `cc` compositor
+pub struct ChromiumSession {
+    child: Child,
+    socket_path: PathBuf,
+    cdp_tx: mpsc::UnboundedSender<Value>,
+    next_cdp_id: Arc<AtomicU64>,
+    _tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl ChromiumSession {
+    pub async fn spawn(
+        chromium_bin: &Path,
+        session_id: &str,
+        initial_url: &str,
+        viewport_w: f32,
+        viewport_h: f32,
+        dpr: f32,
+        out_tx: mpsc::Sender<Vec<u8>>,
+    ) -> Result<Self, ChromiumError> {
+        let socket_path = std::env::temp_dir().join(format!("browsish-{session_id}.sock"));
+        let _ = std::fs::remove_file(&socket_path);
+        let unix_listener = UnixListener::bind(&socket_path)?;
+
+        // Pick a free ephemeral localhost port for CDP
+        let cdp_port = {
+            let probe = TcpListener::bind("127.0.0.1:0").await?;
+            probe.local_addr()?.port()
+        };
+
+        let w = (viewport_w.round() as u32).max(320);
+        let h = (viewport_h.round() as u32).max(240);
+
+        tracing::info!(
+            bin = %chromium_bin.display(),
+            socket = %socket_path.display(),
+            cdp_port,
+            w,
+            h,
+            dpr,
+            "spawning browsish-chromium headless_shell"
+        );
+
+        let child = Command::new(chromium_bin)
+            .env("BROWSISH_SOCKET", &socket_path)
+            .arg("--no-sandbox")
+            .arg("--disable-gpu-sandbox")
+            .arg("--disable-dev-shm-usage")
+            .arg(format!("--remote-debugging-port={cdp_port}"))
+            .arg(format!("--window-size={w},{h}"))
+            .arg(format!("--force-device-scale-factor={dpr}"))
+            .arg(initial_url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+
+        // Spawn Unix socket BVS frame reader (accepts connections from renderer processes)
+        let bvs_tx = out_tx.clone();
+        let unix_task = tokio::spawn(async move {
+            loop {
+                match unix_listener.accept().await {
+                    Ok((stream, _)) => {
+                        let tx = bvs_tx.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = pump_bvs_unix_stream(stream, tx).await {
+                                tracing::debug!(%err, "browsish unix renderer stream closed");
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "browsish unix listener error");
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Wait for CDP HTTP endpoint and connect WebSocket to first page target
+        let ws_url = wait_for_cdp_page_ws(cdp_port).await?;
+        tracing::info!(%ws_url, "connected to Chromium CDP target");
+
+        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .map_err(|e| ChromiumError::Cdp(e.to_string()))?;
+        let (mut ws_write, mut ws_read) = ws_stream.split();
+
+        let (cdp_tx, mut cdp_rx) = mpsc::unbounded_channel::<Value>();
+        let next_cdp_id = Arc::new(AtomicU64::new(1));
+
+        let writer_task = tokio::spawn(async move {
+            while let Some(cmd) = cdp_rx.recv().await {
+                if ws_write.send(WsMsg::Text(cmd.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let meta_tx = out_tx.clone();
+        let reader_task = tokio::spawn(async move {
+            let mut cur_url = String::new();
+            let mut cur_title = String::from("browsish");
+            while let Some(Ok(msg)) = ws_read.next().await {
+                let WsMsg::Text(txt) = msg else { continue };
+                let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                if let Some(method) = val.get("method").and_then(Value::as_str) {
+                    match method {
+                        "Page.frameNavigated" => {
+                            let is_top = val
+                                .pointer("/params/frame/parentId")
+                                .is_none();
+                            if is_top
+                                && let Some(u) =
+                                    val.pointer("/params/frame/url").and_then(Value::as_str)
+                            {
+                                cur_url = u.to_owned();
+                                let meta = ServerMessage::PageMeta {
+                                    url: cur_url.clone(),
+                                    title: cur_title.clone(),
+                                    cursor: CursorKind::Default,
+                                    can_go_back: true,
+                                    can_go_forward: true,
+                                    is_loading: true,
+                                };
+                                let _ = meta_tx.send(encode_server_message(&meta)).await;
+                            }
+                        }
+                        "Page.loadEventFired" => {
+                            let meta = ServerMessage::PageMeta {
+                                url: cur_url.clone(),
+                                title: cur_title.clone(),
+                                cursor: CursorKind::Default,
+                                can_go_back: true,
+                                can_go_forward: true,
+                                is_loading: false,
+                            };
+                            let _ = meta_tx.send(encode_server_message(&meta)).await;
+                        }
+                        "Target.targetInfoChanged" => {
+                            if let Some(t) = val
+                                .pointer("/params/targetInfo/title")
+                                .and_then(Value::as_str)
+                            {
+                                cur_title = t.to_owned();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let session = Self {
+            child,
+            socket_path,
+            cdp_tx,
+            next_cdp_id,
+            _tasks: vec![unix_task, writer_task, reader_task],
+        };
+
+        session.send_cdp("Page.enable", json!({}));
+        session.send_cdp(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": w,
+                "height": h,
+                "deviceScaleFactor": dpr,
+                "mobile": false,
+            }),
+        );
+
+        Ok(session)
+    }
+
+    pub fn handle_client_message(&self, msg: ClientMessage) {
+        match msg {
+            ClientMessage::ClientHello {
+                viewport_w,
+                viewport_h,
+                dpr,
+                ..
+            }
+            | ClientMessage::ViewportResize {
+                viewport_w,
+                viewport_h,
+                dpr,
+            } => {
+                self.send_cdp(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": (viewport_w.round() as u32).max(320),
+                        "height": (viewport_h.round() as u32).max(240),
+                        "deviceScaleFactor": dpr.clamp(1.0, 4.0),
+                        "mobile": false,
+                    }),
+                );
+            }
+            ClientMessage::Navigate { url } => {
+                let normalized = if url.contains("://") {
+                    url
+                } else {
+                    format!("https://{url}")
+                };
+                self.send_cdp("Page.navigate", json!({ "url": normalized }));
+            }
+            ClientMessage::NavAction { action } => match action {
+                NavActionKind::Back => {
+                    self.send_cdp(
+                        "Runtime.evaluate",
+                        json!({ "expression": "history.back()" }),
+                    );
+                }
+                NavActionKind::Forward => {
+                    self.send_cdp(
+                        "Runtime.evaluate",
+                        json!({ "expression": "history.forward()" }),
+                    );
+                }
+                NavActionKind::Reload => {
+                    self.send_cdp("Page.reload", json!({}));
+                }
+            },
+            ClientMessage::PointerEvent {
+                kind,
+                button,
+                x,
+                y,
+                modifiers,
+                ..
+            } => {
+                let event_type = match kind {
+                    PointerKind::Move => "mouseMoved",
+                    PointerKind::Down => "mousePressed",
+                    PointerKind::Up => "mouseReleased",
+                };
+                let btn = match button {
+                    0 => "left",
+                    1 => "middle",
+                    2 => "right",
+                    _ => "none",
+                };
+                let click_count = if kind == PointerKind::Move { 0 } else { 1 };
+                self.send_cdp(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": event_type,
+                        "x": x,
+                        "y": y,
+                        "button": btn,
+                        "clickCount": click_count,
+                        "modifiers": cdp_modifiers(modifiers),
+                    }),
+                );
+            }
+            ClientMessage::ScrollEvent {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                ..
+            } => {
+                self.send_cdp(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mouseWheel",
+                        "x": x,
+                        "y": y,
+                        "deltaX": delta_x,
+                        "deltaY": delta_y,
+                    }),
+                );
+            }
+            ClientMessage::KeyEvent {
+                kind,
+                modifiers,
+                code,
+                key,
+                text,
+                ..
+            } => {
+                let event_type = match kind {
+                    KeyKind::Down => {
+                        if text.is_empty() {
+                            "rawKeyDown"
+                        } else {
+                            "keyDown"
+                        }
+                    }
+                    KeyKind::Up => "keyUp",
+                };
+                self.send_cdp(
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": event_type,
+                        "modifiers": cdp_modifiers(modifiers),
+                        "code": code,
+                        "key": key,
+                        "text": text,
+                    }),
+                );
+            }
+        }
+    }
+
+    fn send_cdp(&self, method: &str, params: Value) {
+        let id = self.next_cdp_id.fetch_add(1, Ordering::Relaxed);
+        let _ = self.cdp_tx.send(json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+    }
+}
+
+impl Drop for ChromiumSession {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+fn cdp_modifiers(m: u8) -> u32 {
+    // BVS: bit 0=Shift, 1=Ctrl, 2=Alt, 3=Meta
+    // CDP: 1=Alt, 2=Ctrl, 4=Meta, 8=Shift
+    let mut out = 0u32;
+    if (m & 1) != 0 {
+        out |= 8;
+    }
+    if (m & 2) != 0 {
+        out |= 2;
+    }
+    if (m & 4) != 0 {
+        out |= 1;
+    }
+    if (m & 8) != 0 {
+        out |= 4;
+    }
+    out
+}
+
+/// Reads raw length-prefixed BVS v1 frames emitted by Chromium over a Unix socket,
+/// applies zstd compression on larger uncompressed payloads, and forwards to the WebSocket client.
+pub async fn pump_bvs_unix_stream(
+    mut stream: UnixStream,
+    out_tx: mpsc::Sender<Vec<u8>>,
+) -> Result<(), std::io::Error> {
+    let mut hdr = [0u8; 10];
+    loop {
+        if let Err(e) = stream.read_exact(&mut hdr).await {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        let magic = u16::from_le_bytes([hdr[0], hdr[1]]);
+        let version = hdr[2];
+        let msg_type = hdr[3];
+        let flags = hdr[4];
+        let payload_len = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+        if magic != BVS_MAGIC || version != BVS_VERSION {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("bad BVS header from Chromium: magic=0x{magic:04x} ver={version}"),
+            ));
+        }
+
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).await?;
+
+        let frame = if (flags & FLAG_ZSTD) == 0 && payload.len() >= ZSTD_THRESHOLD {
+            match zstd::bulk::compress(&payload, 3) {
+                Ok(comp) if comp.len() < payload.len() => {
+                    let mut out = Vec::with_capacity(10 + comp.len());
+                    out.extend_from_slice(&BVS_MAGIC.to_le_bytes());
+                    out.push(BVS_VERSION);
+                    out.push(msg_type);
+                    out.push(flags | FLAG_ZSTD);
+                    out.push(0);
+                    out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&comp);
+                    out
+                }
+                _ => {
+                    let mut out = Vec::with_capacity(10 + payload.len());
+                    out.extend_from_slice(&hdr);
+                    out.extend_from_slice(&payload);
+                    out
+                }
+            }
+        } else {
+            let mut out = Vec::with_capacity(10 + payload.len());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(&payload);
+            out
+        };
+
+        if out_tx.send(frame).await.is_err() {
+            return Ok(());
+        }
+    }
+}
+
+async fn wait_for_cdp_page_ws(port: u16) -> Result<String, ChromiumError> {
+    for _ in 0..100 {
+        if let Ok(mut tcp) = TcpStream::connect(("127.0.0.1", port)).await {
+            let req = format!(
+                "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            if tcp.write_all(req.as_bytes()).await.is_ok() {
+                let mut raw = Vec::new();
+                if tcp.read_to_end(&mut raw).await.is_ok()
+                    && let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let body = &raw[idx + 4..];
+                    if let Ok(list) = serde_json::from_slice::<Vec<Value>>(body)
+                        && let Some(ws) = list.iter().find_map(|item| {
+                            if item.get("type").and_then(Value::as_str) == Some("page") {
+                                item.get("webSocketDebuggerUrl")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            } else {
+                                None
+                            }
+                        })
+                    {
+                        return Ok(ws);
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(ChromiumError::Cdp(format!(
+        "timed out waiting for CDP on 127.0.0.1:{port}"
+    )))
+}

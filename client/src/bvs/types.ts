@@ -13,6 +13,14 @@ export interface LinearGradient {
   positions: Float32Array;
 }
 
+export interface RadialGradient {
+  cx: number;
+  cy: number;
+  radius: number;
+  colors: Uint32Array;
+  positions: Float32Array;
+}
+
 export interface Paint {
   color: number;
   stroke: boolean;
@@ -20,6 +28,7 @@ export interface Paint {
   antialias: boolean;
   blendMode: number;
   linearGradient: LinearGradient | null;
+  radialGradient: RadialGradient | null;
   blurSigma: number | null;
 }
 
@@ -38,8 +47,20 @@ export type PaintOp =
   | { kind: "ConcatMatrix"; matrix: Matrix2d }
   | { kind: "ClipRect"; rect: Rect; antialias: boolean }
   | { kind: "ClipRRect"; rect: Rect; rx: number; ry: number; antialias: boolean }
+  | { kind: "ClipPath"; verbs: Uint8Array; points: Float32Array; antialias: boolean }
   | { kind: "DrawRect"; rect: Rect; paint: Paint }
   | { kind: "DrawRRect"; rect: Rect; rx: number; ry: number; paint: Paint }
+  | {
+      kind: "DrawDRRect";
+      outer: Rect;
+      outerRx: number;
+      outerRy: number;
+      inner: Rect;
+      innerRx: number;
+      innerRy: number;
+      paint: Paint;
+    }
+  | { kind: "DrawOval"; rect: Rect; paint: Paint }
   | { kind: "DrawCircle"; cx: number; cy: number; radius: number; paint: Paint }
   | { kind: "DrawLine"; x0: number; y0: number; x1: number; y1: number; paint: Paint }
   | { kind: "DrawPath"; verbs: Uint8Array; points: Float32Array; paint: Paint }

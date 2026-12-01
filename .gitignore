@@ -1,6 +1,6 @@
 /target
 /client/node_modules
 /client/dist
-/.chromium
+/vendor/chromium
 .DS_Store
 *.log

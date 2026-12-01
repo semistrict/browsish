@@ -26,6 +26,7 @@ const OP_SCALE: u8 = 0x05;
 const OP_CONCAT_MATRIX: u8 = 0x06;
 const OP_CLIP_RECT: u8 = 0x07;
 const OP_CLIP_RRECT: u8 = 0x08;
+const OP_CLIP_PATH: u8 = 0x09;
 const OP_DRAW_RECT: u8 = 0x10;
 const OP_DRAW_RRECT: u8 = 0x11;
 const OP_DRAW_CIRCLE: u8 = 0x12;
@@ -34,11 +35,14 @@ const OP_DRAW_PATH: u8 = 0x14;
 const OP_DRAW_IMAGE_RECT: u8 = 0x15;
 const OP_DRAW_GLYPHS: u8 = 0x16;
 const OP_DRAW_TEXT: u8 = 0x17;
+const OP_DRAW_DRRECT: u8 = 0x18;
+const OP_DRAW_OVAL: u8 = 0x19;
 
 const PAINT_FLAG_STROKE: u8 = 1 << 0;
 const PAINT_FLAG_ANTIALIAS: u8 = 1 << 1;
 const PAINT_FLAG_LINEAR_GRADIENT: u8 = 1 << 2;
 const PAINT_FLAG_BLUR: u8 = 1 << 3;
+const PAINT_FLAG_RADIAL_GRADIENT: u8 = 1 << 4;
 
 const FLAG_ZSTD: u8 = 1 << 0;
 const ZSTD_THRESHOLD: usize = 256;
@@ -145,6 +149,9 @@ impl Writer {
         if p.blur_sigma.is_some() {
             flags |= PAINT_FLAG_BLUR;
         }
+        if p.radial_gradient.is_some() {
+            flags |= PAINT_FLAG_RADIAL_GRADIENT;
+        }
         self.u8(flags);
         self.u32(p.color);
         if p.stroke {
@@ -168,6 +175,20 @@ impl Writer {
         }
         if let Some(sigma) = p.blur_sigma {
             self.f32(sigma);
+        }
+        if let Some(rg) = &p.radial_gradient {
+            self.f32(rg.cx);
+            self.f32(rg.cy);
+            self.f32(rg.radius);
+            let n = u8::try_from(rg.colors.len()).expect("gradient stops exceed u8::MAX");
+            debug_assert_eq!(rg.colors.len(), rg.positions.len());
+            self.u8(n);
+            for &c in &rg.colors {
+                self.u32(c);
+            }
+            for &pos in &rg.positions {
+                self.f32(pos);
+            }
         }
     }
 
@@ -218,6 +239,22 @@ impl Writer {
                 self.f32(*ry);
                 self.u8(u8::from(*antialias));
             }
+            PaintOp::ClipPath {
+                verbs,
+                points,
+                antialias,
+            } => {
+                self.u8(OP_CLIP_PATH);
+                self.u32(verbs.len() as u32);
+                for &v in verbs {
+                    self.u8(v as u8);
+                }
+                self.u32(points.len() as u32);
+                for &pt in points {
+                    self.f32(pt);
+                }
+                self.u8(u8::from(*antialias));
+            }
             PaintOp::DrawRect { rect, paint } => {
                 self.u8(OP_DRAW_RECT);
                 self.rect(*rect);
@@ -233,6 +270,29 @@ impl Writer {
                 self.rect(*rect);
                 self.f32(*rx);
                 self.f32(*ry);
+                self.paint(paint);
+            }
+            PaintOp::DrawDRRect {
+                outer,
+                outer_rx,
+                outer_ry,
+                inner,
+                inner_rx,
+                inner_ry,
+                paint,
+            } => {
+                self.u8(OP_DRAW_DRRECT);
+                self.rect(*outer);
+                self.f32(*outer_rx);
+                self.f32(*outer_ry);
+                self.rect(*inner);
+                self.f32(*inner_rx);
+                self.f32(*inner_ry);
+                self.paint(paint);
+            }
+            PaintOp::DrawOval { rect, paint } => {
+                self.u8(OP_DRAW_OVAL);
+                self.rect(*rect);
                 self.paint(paint);
             }
             PaintOp::DrawCircle {
@@ -477,6 +537,29 @@ impl<'a> Reader<'a> {
         } else {
             None
         };
+        let radial_gradient = if (flags & PAINT_FLAG_RADIAL_GRADIENT) != 0 {
+            let cx = self.f32()?;
+            let cy = self.f32()?;
+            let radius = self.f32()?;
+            let n = self.u8()? as usize;
+            let mut colors = Vec::with_capacity(n);
+            for _ in 0..n {
+                colors.push(self.u32()?);
+            }
+            let mut positions = Vec::with_capacity(n);
+            for _ in 0..n {
+                positions.push(self.f32()?);
+            }
+            Some(RadialGradient {
+                cx,
+                cy,
+                radius,
+                colors,
+                positions,
+            })
+        } else {
+            None
+        };
         Ok(Paint {
             color,
             stroke,
@@ -484,6 +567,7 @@ impl<'a> Reader<'a> {
             antialias,
             blend_mode,
             linear_gradient,
+            radial_gradient,
             blur_sigma,
         })
     }
@@ -528,6 +612,27 @@ impl<'a> Reader<'a> {
                 ry: self.f32()?,
                 antialias: self.u8()? != 0,
             }),
+            OP_CLIP_PATH => {
+                let v_len = self.u32()? as usize;
+                let mut verbs = Vec::with_capacity(v_len);
+                for _ in 0..v_len {
+                    let raw = self.u8()?;
+                    verbs.push(
+                        PathVerb::from_u8(raw).ok_or(DecodeError::InvalidEnum("PathVerb", raw))?,
+                    );
+                }
+                let p_len = self.u32()? as usize;
+                let mut points = Vec::with_capacity(p_len);
+                for _ in 0..p_len {
+                    points.push(self.f32()?);
+                }
+                let antialias = self.u8()? != 0;
+                Ok(PaintOp::ClipPath {
+                    verbs,
+                    points,
+                    antialias,
+                })
+            }
             OP_DRAW_RECT => Ok(PaintOp::DrawRect {
                 rect: self.rect()?,
                 paint: self.paint()?,
@@ -536,6 +641,19 @@ impl<'a> Reader<'a> {
                 rect: self.rect()?,
                 rx: self.f32()?,
                 ry: self.f32()?,
+                paint: self.paint()?,
+            }),
+            OP_DRAW_DRRECT => Ok(PaintOp::DrawDRRect {
+                outer: self.rect()?,
+                outer_rx: self.f32()?,
+                outer_ry: self.f32()?,
+                inner: self.rect()?,
+                inner_rx: self.f32()?,
+                inner_ry: self.f32()?,
+                paint: self.paint()?,
+            }),
+            OP_DRAW_OVAL => Ok(PaintOp::DrawOval {
+                rect: self.rect()?,
                 paint: self.paint()?,
             }),
             OP_DRAW_CIRCLE => Ok(PaintOp::DrawCircle {

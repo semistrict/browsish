@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/bvs-proto",
     "crates/bvs-producer-synth",
+    "crates/bvs-producer-chromium",
     "crates/browsish-server",
 ]
 
@@ -15,14 +16,17 @@ license = "MIT"
 [workspace.dependencies]
 bvs-proto = { path = "crates/bvs-proto" }
 bvs-producer-synth = { path = "crates/bvs-producer-synth" }
+bvs-producer-chromium = { path = "crates/bvs-producer-chromium" }
 
 axum = { version = "0.8", features = ["ws"] }
 blake3 = "1.8"
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
 png = "0.17"
+serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.45", features = ["full"] }
+tokio-tungstenite = "0.29"
 tower-http = { version = "0.6", features = ["fs", "cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
