@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, OsString, c_char, c_int};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -195,12 +196,44 @@ pub struct AppState {
     open_tab_tx: mpsc::UnboundedSender<(String, bool)>,
     tab_list_watch: watch::Sender<u64>,
     wt_info: Option<WtInfo>,
+    active_clients: Arc<AtomicUsize>,
+    last_activity_ms: Arc<AtomicU64>,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+struct ActiveClientGuard {
+    state: Arc<AppState>,
+}
+
+impl ActiveClientGuard {
+    fn enter(state: Arc<AppState>) -> Self {
+        state.active_clients.fetch_add(1, Ordering::AcqRel);
+        state.touch_activity();
+        Self { state }
+    }
+}
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.state.active_clients.fetch_sub(1, Ordering::AcqRel);
+        self.state.touch_activity();
+    }
 }
 
 impl AppState {
     fn bump_tab_list(&self) {
         let next = self.tab_list_watch.borrow().wrapping_add(1);
         let _ = self.tab_list_watch.send(next);
+    }
+
+    fn touch_activity(&self) {
+        self.last_activity_ms.store(now_epoch_ms(), Ordering::Relaxed);
     }
 }
 
@@ -482,6 +515,8 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         open_tab_tx,
         tab_list_watch,
         wt_info: wt_listener.as_ref().map(|l| l.info.clone()),
+        active_clients: Arc::new(AtomicUsize::new(0)),
+        last_activity_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
     });
 
     // Handle Cmd+Click / middle-click / target=_blank / window.open() tab requests from Chromium tabs.
@@ -538,6 +573,7 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
 
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
+        .route("/api/activity", get(activity_handler))
         .route("/ws", get(ws_handler))
         .route("/api/wt-info", get(wt_info_handler))
         .route("/api/upload", post(upload_files_handler))
@@ -580,6 +616,23 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         return 1;
     }
     0
+}
+
+async fn activity_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let active_clients = state.active_clients.load(Ordering::Acquire);
+    let last_activity_ms = state.last_activity_ms.load(Ordering::Relaxed);
+    let now = now_epoch_ms();
+    let idle_ms = now.saturating_sub(last_activity_ms);
+    let body = json!({
+        "active_clients": active_clients,
+        "last_activity_ms": last_activity_ms,
+        "idle_ms": idle_ms,
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
 }
 
 async fn wt_info_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1053,8 +1106,16 @@ async fn handle_ws_socket(socket: WebSocket, state: Arc<AppState>, requested_tab
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
     let sid_clone = session_id.clone();
+    let driver_state = Arc::clone(&state);
     let driver = tokio::spawn(async move {
-        drive_session_with_tab(&sid_clone, inbound_rx, outbound_tx, state, requested_tab).await;
+        drive_session_with_tab(
+            &sid_clone,
+            inbound_rx,
+            outbound_tx,
+            driver_state,
+            requested_tab,
+        )
+        .await;
     });
 
     loop {
@@ -1070,6 +1131,7 @@ async fn handle_ws_socket(socket: WebSocket, state: Arc<AppState>, requested_tab
                 };
                 match frame {
                     Message::Binary(data) => {
+                        state.touch_activity();
                         if inbound_tx.send(data.to_vec()).await.is_err() {
                             break;
                         }
@@ -1103,6 +1165,7 @@ async fn drive_session_with_tab(
     state: Arc<AppState>,
     requested_tab: Option<u32>,
 ) {
+    let _active_guard = ActiveClientGuard::enter(Arc::clone(&state));
     match &state.backend {
         ProducerBackend::InProcess(_) | ProducerBackend::ExternalChromium(_) => {
             drive_chromium_session(

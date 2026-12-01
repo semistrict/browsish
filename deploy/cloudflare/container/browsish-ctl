@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RUN_DIR="/run/browsish"
+PID_FILE="$RUN_DIR/browsish.pid"
+QUIESCE_FILE="$RUN_DIR/quiesced"
+PROFILE_DIR="${BROWSISH_PROFILE_DIR:-/data/profile}"
+
+case "${1:-}" in
+  quiesce)
+    mkdir -p "$RUN_DIR"
+    touch "$QUIESCE_FILE"
+    if [ -f "$PID_FILE" ]; then
+      PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+      if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+        kill -TERM "$PID" 2>/dev/null || true
+        for _ in $(seq 1 80); do
+          if ! kill -0 "$PID" 2>/dev/null; then
+            break
+          fi
+          sleep 0.1
+        done
+        if kill -0 "$PID" 2>/dev/null; then
+          kill -KILL "$PID" 2>/dev/null || true
+        fi
+      fi
+    fi
+    # Ensure no stray browsish renderer/helper processes still hold SQLite files open.
+    pkill -TERM -x browsish 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      if ! pgrep -x browsish >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.1
+    done
+    pkill -KILL -x browsish 2>/dev/null || true
+    rm -f \
+      "$PROFILE_DIR/SingletonLock" \
+      "$PROFILE_DIR/SingletonSocket" \
+      "$PROFILE_DIR/SingletonCookie"
+    sync
+    ;;
+  resume)
+    rm -f "$QUIESCE_FILE"
+    ;;
+  *)
+    echo "usage: browsish-ctl {quiesce|resume}" >&2
+    exit 2
+    ;;
+esac

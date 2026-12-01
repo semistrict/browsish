@@ -1,0 +1,9 @@
+node_modules
+.cloudflare
+secrets.json
+.dev.vars
+src
+cloudflare.config.ts
+package.json
+package-lock.json
+tsconfig.json

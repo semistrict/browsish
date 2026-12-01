@@ -1,0 +1,5 @@
+node_modules/
+.cloudflare/
+bin/browsish
+.dev.vars
+secrets.json

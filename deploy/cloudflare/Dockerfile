@@ -1,0 +1,51 @@
+FROM --platform=linux/amd64 ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Minimal runtime shared libraries + fonts for static Linux browsish (Chromium headless_shell).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    fonts-dejavu-core \
+    fonts-liberation \
+    fonts-noto-color-emoji \
+    libasound2t64 \
+    libatk-bridge2.0-0t64 \
+    libatk1.0-0t64 \
+    libatspi2.0-0t64 \
+    libcairo2 \
+    libcups2t64 \
+    libdbus-1-3 \
+    libdrm2 \
+    libexpat1 \
+    libfontconfig1 \
+    libgbm1 \
+    libglib2.0-0t64 \
+    libnspr4 \
+    libnss3 \
+    libpango-1.0-0 \
+    libudev1 \
+    libx11-6 \
+    libxcb1 \
+    libxcomposite1 \
+    libxdamage1 \
+    libxext6 \
+    libxfixes3 \
+    libxi6 \
+    libxkbcommon0 \
+    libxrandr2 \
+    libxrender1 \
+    procps \
+    tar \
+    gzip \
+  && rm -rf /var/lib/apt/lists/* \
+  && mkdir -p /data/profile /run/browsish
+
+COPY bin/browsish /usr/local/bin/browsish
+COPY container/entrypoint.sh /usr/local/bin/browsish-entrypoint
+COPY container/browsish-ctl /usr/local/bin/browsish-ctl
+
+RUN chmod +x /usr/local/bin/browsish /usr/local/bin/browsish-entrypoint /usr/local/bin/browsish-ctl
+
+EXPOSE 4747
+
+ENTRYPOINT ["/usr/local/bin/browsish-entrypoint"]

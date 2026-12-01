@@ -48,3 +48,28 @@ sudo cp deploy/browsish-server.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now browsish-server
 ```
+
+## 4. Cloudflare Containers (`deploy/cloudflare/`)
+
+`deploy/cloudflare/` deploys the standalone `linux/amd64` `browsish` binary on Cloudflare Containers using the `durable_object` scheduling policy, HMAC-signed capability URLs, one SQLite Durable Object (`BrowsishContainer`) per browser profile instance (`standard-4`: 4 vCPU, 12 GiB RAM, 20 GB disk), native Container Snapshots (`ctx.container.snapshotContainer()`), automatic R2 profile migration across container image upgrades, and automatic 10-minute idle shutdown.
+
+- **Create / open an instance (requires `SHARED_SECRET`):** Visit `https://browsish.semistrict.com/` or `POST /api/create` with `{ "secret": "...", "instanceId": "ramon" }` (or `Authorization: Bearer <secret>`).
+- **Signed shareable capability URLs:**
+  - Read/Write: `/i/rw.<instanceId>.<hmac>/`
+  - Read-Only: `/i/r.<instanceId>.<hmac>/` (edge-enforced: blocks mutating HTTP routes and drops all non-`ClientHello` WebSocket frames)
+- **Toolbar share buttons:** The Worker injects **share read** and **share write** copy buttons directly into the `browsish` toolbar (read-only sessions only see a **view only** badge + **share read**).
+
+```bash
+# 1. Place the standalone linux/amd64 browsish binary at deploy/cloudflare/bin/browsish
+# 2. Provide SHARED_SECRET in deploy/cloudflare/secrets.json (gitignored):
+#    { "SHARED_SECRET": "<generated-secret>" }
+# 3. Deploy with the Cloudflare CLI:
+cd deploy/cloudflare
+npm install
+npx cf deploy --secrets-file secrets.json
+```
+
+Per-instance control endpoints (under `/i/<token>/`):
+- `GET /_browsish/status` — active container state, connected clients, idle timer, stored snapshot
+- `POST /_browsish/snapshot` (`rw` only) — capture an immediate live checkpoint snapshot
+- `POST /_browsish/sleep` (`rw` only) — cleanly quiesce Chromium, snapshot, and stop the container immediately
