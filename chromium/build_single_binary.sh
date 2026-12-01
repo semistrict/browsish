@@ -34,7 +34,14 @@ for arg in "$@"; do
   esac
 done
 
-JOBS="${BROWSISH_JOBS:-6}"
+OS="$(uname -s)"
+if [ -n "${BROWSISH_JOBS:-}" ]; then
+  JOBS="$BROWSISH_JOBS"
+elif [ "$OS" = "Linux" ] && command -v nproc >/dev/null 2>&1; then
+  JOBS="$(nproc)"
+else
+  JOBS="6"
+fi
 
 resolve_chromium_dir() {
   if [ -n "${BROWSISH_CHROMIUM_DIR:-}" ]; then
@@ -99,7 +106,7 @@ fi
 # 1. Build web client assets so build.rs embeds them into libbrowsish_server.a
 if [ "$SKIP_CLIENT" = "0" ]; then
   echo "==> Building web client (client/dist)"
-  (cd "$ROOT/client" && pnpm install --frozen-lockfile && pnpm build)
+  (cd "$ROOT/client" && pnpm_config_pm_on_fail=ignore pnpm install --frozen-lockfile && pnpm_config_pm_on_fail=ignore pnpm build)
 elif [ ! -d "$ROOT/client/dist" ]; then
   echo "error: --skip-client passed but $ROOT/client/dist does not exist" >&2
   exit 1
@@ -111,7 +118,6 @@ if [ -z "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
   echo "==> Rust compiler cache: sccache"
 fi
 
-OS="$(uname -s)"
 if [ "$OS" = "Darwin" ]; then
   # Match Chromium's macOS minimum deployment target so ld64.lld accepts the localized object.
   export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
@@ -146,11 +152,15 @@ if [ "$OS" = "Darwin" ]; then
     -o "$LOCALIZED_OBJ"
 elif [ "$OS" = "Linux" ]; then
   MERGED_OBJ="$SRC/headless/browsish_server_merged.o"
+  LD_BIN="$SRC/third_party/llvm-build/Release+Asserts/bin/ld.lld"
+  if [ ! -x "$LD_BIN" ]; then
+    LD_BIN="$(command -v ld.lld || command -v ld)"
+  fi
   OBJCOPY="$SRC/third_party/llvm-build/Release+Asserts/bin/llvm-objcopy"
   if [ ! -x "$OBJCOPY" ]; then
     OBJCOPY="$(command -v llvm-objcopy || command -v objcopy)"
   fi
-  ld -r --whole-archive "$STATICLIB" -o "$MERGED_OBJ"
+  "$LD_BIN" -r --whole-archive "$STATICLIB" -o "$MERGED_OBJ"
   "$OBJCOPY" \
     --keep-global-symbol=browsish_server_main \
     --keep-global-symbol=browsish_inproc_start \
@@ -184,9 +194,11 @@ blink_symbol_level = 0
 v8_symbol_level = 0
 enable_widevine = false
 proprietary_codecs = false
-angle_enable_metal = false
 browsish_server_obj = "$GN_OBJ_PATH"
 GN
+  if [ "$OS" = "Darwin" ]; then
+    echo "angle_enable_metal = false"
+  fi
   if [ "$COMPONENT_MODE" = "1" ]; then
     echo "is_component_build = true"
   else

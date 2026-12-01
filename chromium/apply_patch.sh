@@ -540,6 +540,14 @@ if (browsish_server_obj != "") {
       ]
     }
 
+    if (is_linux) {
+      libs = [
+        "dl",
+        "pthread",
+        "m",
+      ]
+    }
+
     if (bundle_hyphen_data) {
       deps += [ "//third_party/hyphenation-patterns:bundle_hyphen_data" ]
     }

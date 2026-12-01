@@ -1,27 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproducible Linux (x86_64 / arm64) build script for patched browsish-chromium `headless_shell`.
+# Reproducible Linux (x86_64) bootstrap + single-binary `browsish` build script.
+#
+# Fetches shallow Chromium into `vendor/chromium` (if absent), installs Debian/Ubuntu
+# build prerequisites, runs `gclient runhooks`, and delegates to
+# `chromium/build_single_binary.sh` to produce a standalone zero-sidecar `browsish`
+# binary at `target/release/browsish`.
 #
 # Usage:
-#   ./chromium/build_linux.sh [--jobs N]
-#
-# Prerequisites on Debian/Ubuntu:
-#   - git, python3, curl, lsb-release, sudo (for install-build-deps.sh on first run)
-#   - ~60 GB free disk space under vendor/chromium
+#   ./chromium/build_linux.sh [--jobs N] [--component] [--gn-only] [--skip-client]
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DEPOT_TOOLS="${DEPOT_TOOLS:-$HOME/src/depot_tools}"
-CHROMIUM_DIR="$ROOT/vendor/chromium"
-SRC="$CHROMIUM_DIR/src"
-OUT_DIR="out/BrowsishLinux"
-JOBS=""
+CHROOT="${BROWSISH_CHROMIUM_DIR:-$ROOT/vendor/chromium}"
+DEPOT="$CHROOT/depot_tools"
+SRC="$CHROOT/src"
+FORWARD_ARGS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --jobs|-j)
-      JOBS="-j $2"
+      export BROWSISH_JOBS="$2"
       shift 2
+      ;;
+    --component|--gn-only|--skip-client)
+      FORWARD_ARGS+=("$1")
+      shift
+      ;;
+    -h|--help)
+      sed -n '3,13p' "$0"
+      exit 0
       ;;
     *)
       echo "Unknown arg: $1" >&2
@@ -30,54 +38,46 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ ! -d "$DEPOT_TOOLS" ]]; then
-  echo "==> Cloning depot_tools into $DEPOT_TOOLS"
-  mkdir -p "$(dirname "$DEPOT_TOOLS")"
-  git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$DEPOT_TOOLS"
-fi
-export PATH="$DEPOT_TOOLS:$PATH"
+mkdir -p "$CHROOT"
 
-if [[ ! -d "$SRC" ]]; then
-  echo "==> Fetching shallow Linux Chromium checkout into $CHROMIUM_DIR"
-  mkdir -p "$CHROMIUM_DIR"
+if [[ ! -d "$DEPOT/.git" ]]; then
+  echo "==> Cloning depot_tools into $DEPOT"
+  git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$DEPOT"
+fi
+
+export PATH="$DEPOT:$PATH"
+export DEPOT_TOOLS_METRICS=0
+
+if [[ ! -d "$SRC/.git" ]]; then
+  echo "==> Fetching shallow Linux Chromium checkout into $CHROOT (~20-25 GB)"
   (
-    cd "$CHROMIUM_DIR"
+    cd "$CHROOT"
     fetch --nohooks --no-history chromium
   )
-  if [[ -f "$SRC/build/install-build-deps.sh" ]]; then
+fi
+
+if [[ ! -f "$CHROOT/.deps_done" && -f "$SRC/build/install-build-deps.sh" ]]; then
+  if command -v apt-get >/dev/null 2>&1; then
     echo "==> Installing Linux Chromium build dependencies"
-    "$SRC/build/install-build-deps.sh" --no-prompt --no-chromeos-fonts --no-arm
+    if [[ "$(id -u)" -eq 0 ]]; then
+      "$SRC/build/install-build-deps.sh" --no-prompt --no-chromeos-fonts --no-arm --no-nacl || true
+    elif sudo -n true 2>/dev/null; then
+      sudo "$SRC/build/install-build-deps.sh" --no-prompt --no-chromeos-fonts --no-arm --no-nacl || true
+    else
+      echo "warning: cannot run install-build-deps.sh without passwordless sudo; assuming packages installed" >&2
+    fi
   fi
+  touch "$CHROOT/.deps_done"
+fi
+
+if [[ ! -f "$CHROOT/.hooks_done" ]]; then
+  echo "==> Running gclient runhooks in $SRC"
   (
     cd "$SRC"
     gclient runhooks
   )
+  touch "$CHROOT/.hooks_done"
 fi
 
-echo "==> Applying surgical browsish capture hooks"
-"$ROOT/chromium/apply_patch.sh"
-
-echo "==> Generating GN build config ($OUT_DIR)"
-mkdir -p "$SRC/$OUT_DIR"
-cat > "$SRC/$OUT_DIR/args.gn" <<'GN'
-import("//build/args/headless.gn")
-is_debug = false
-symbol_level = 0
-blink_symbol_level = 0
-v8_symbol_level = 0
-is_component_build = false
-use_siso = true
-enable_nacl = false
-proprietary_codecs = true
-ffmpeg_branding = "Chrome"
-GN
-
-(
-  cd "$SRC"
-  gn gen "$OUT_DIR"
-  echo "==> Building headless_shell"
-  # shellcheck disable=SC2086
-  autoninja $JOBS -C "$OUT_DIR" headless_shell
-)
-
-echo "==> Built Linux browsish-chromium: $SRC/$OUT_DIR/headless_shell"
+echo "==> Building Linux single-binary browsish"
+BROWSISH_CHROMIUM_DIR="$CHROOT" exec "$ROOT/chromium/build_single_binary.sh" "${FORWARD_ARGS[@]}"
