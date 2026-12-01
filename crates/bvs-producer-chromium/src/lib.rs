@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bvs_proto::{
@@ -38,6 +39,7 @@ pub struct ChromiumSession {
     socket_path: PathBuf,
     cdp_tx: mpsc::UnboundedSender<Value>,
     next_cdp_id: Arc<AtomicU64>,
+    pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>>,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -82,22 +84,27 @@ impl ChromiumSession {
             .arg("--disable-dev-shm-usage")
             .arg(format!("--remote-debugging-port={cdp_port}"))
             .arg(format!("--window-size={w},{h}"))
-            .arg(format!("--force-device-scale-factor={dpr}"))
             .arg(initial_url)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
 
+        let acked_input_seq = Arc::new(AtomicU64::new(0));
+        let pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
         // Spawn Unix socket BVS frame reader (accepts connections from renderer processes)
         let bvs_tx = out_tx.clone();
+        let bvs_ack = Arc::clone(&acked_input_seq);
         let unix_task = tokio::spawn(async move {
             loop {
                 match unix_listener.accept().await {
                     Ok((stream, _)) => {
                         let tx = bvs_tx.clone();
+                        let ack = Arc::clone(&bvs_ack);
                         tokio::spawn(async move {
-                            if let Err(err) = pump_bvs_unix_stream(stream, tx).await {
+                            if let Err(err) = pump_bvs_unix_stream(stream, tx, ack).await {
                                 tracing::debug!(%err, "browsish unix renderer stream closed");
                             }
                         });
@@ -131,6 +138,8 @@ impl ChromiumSession {
         });
 
         let meta_tx = out_tx.clone();
+        let reader_ack = Arc::clone(&acked_input_seq);
+        let reader_pending = Arc::clone(&pending_scroll_acks);
         let reader_task = tokio::spawn(async move {
             let mut cur_url = String::new();
             let mut cur_title = String::from("browsish");
@@ -139,6 +148,11 @@ impl ChromiumSession {
                 let Ok(val) = serde_json::from_str::<Value>(&txt) else {
                     continue;
                 };
+                if let Some(cdp_id) = val.get("id").and_then(Value::as_u64)
+                    && let Some(input_seq) = reader_pending.lock().unwrap().remove(&cdp_id)
+                {
+                    reader_ack.fetch_max(input_seq, Ordering::Relaxed);
+                }
                 if let Some(method) = val.get("method").and_then(Value::as_str) {
                     match method {
                         "Page.frameNavigated" => {
@@ -191,16 +205,19 @@ impl ChromiumSession {
             socket_path,
             cdp_tx,
             next_cdp_id,
+            pending_scroll_acks,
             _tasks: vec![unix_task, writer_task, reader_task],
         };
 
         session.send_cdp("Page.enable", json!({}));
+        // Render in 1:1 CSS logical pixels remotely; the local CanvasKit GPU scales by client DPR
+        // so all vector paths and SFNT glyphs rasterize natively at 2x/3x Retina without double-scaling.
         session.send_cdp(
             "Emulation.setDeviceMetricsOverride",
             json!({
                 "width": w,
                 "height": h,
-                "deviceScaleFactor": dpr,
+                "deviceScaleFactor": 1,
                 "mobile": false,
             }),
         );
@@ -213,20 +230,19 @@ impl ChromiumSession {
             ClientMessage::ClientHello {
                 viewport_w,
                 viewport_h,
-                dpr,
                 ..
             }
             | ClientMessage::ViewportResize {
                 viewport_w,
                 viewport_h,
-                dpr,
+                ..
             } => {
                 self.send_cdp(
                     "Emulation.setDeviceMetricsOverride",
                     json!({
                         "width": (viewport_w.round() as u32).max(320),
                         "height": (viewport_h.round() as u32).max(240),
-                        "deviceScaleFactor": dpr.clamp(1.0, 4.0),
+                        "deviceScaleFactor": 1,
                         "mobile": false,
                     }),
                 );
@@ -289,13 +305,14 @@ impl ChromiumSession {
                 );
             }
             ClientMessage::ScrollEvent {
+                seq,
                 x,
                 y,
                 delta_x,
                 delta_y,
                 ..
             } => {
-                self.send_cdp(
+                let cdp_id = self.send_cdp(
                     "Input.dispatchMouseEvent",
                     json!({
                         "type": "mouseWheel",
@@ -305,6 +322,7 @@ impl ChromiumSession {
                         "deltaY": delta_y,
                     }),
                 );
+                self.pending_scroll_acks.lock().unwrap().insert(cdp_id, seq);
             }
             ClientMessage::KeyEvent {
                 kind,
@@ -338,13 +356,14 @@ impl ChromiumSession {
         }
     }
 
-    fn send_cdp(&self, method: &str, params: Value) {
+    fn send_cdp(&self, method: &str, params: Value) -> u64 {
         let id = self.next_cdp_id.fetch_add(1, Ordering::Relaxed);
         let _ = self.cdp_tx.send(json!({
             "id": id,
             "method": method,
             "params": params,
         }));
+        id
     }
 }
 
@@ -379,6 +398,7 @@ fn cdp_modifiers(m: u8) -> u32 {
 pub async fn pump_bvs_unix_stream(
     mut stream: UnixStream,
     out_tx: mpsc::Sender<Vec<u8>>,
+    acked_input_seq: Arc<AtomicU64>,
 ) -> Result<(), std::io::Error> {
     let mut hdr = [0u8; 10];
     loop {
@@ -403,31 +423,33 @@ pub async fn pump_bvs_unix_stream(
         let mut payload = vec![0u8; payload_len];
         stream.read_exact(&mut payload).await?;
         if msg_type == 0x06 {
-            // Inspect SceneFrame: skip empty frames from the browser UI compositor (0 PictureLayerImpls).
+            // Stamp ack_input_seq (bytes 8..16 of uncompressed SceneFrame) for client scroll reconciliation.
+            if (flags & FLAG_ZSTD) == 0 && payload.len() >= 16 {
+                let ack = acked_input_seq.load(Ordering::Relaxed);
+                payload[8..16].copy_from_slice(&ack.to_le_bytes());
+            }
             let mut tmp = Vec::with_capacity(10 + payload.len());
             tmp.extend_from_slice(&hdr);
             tmp.extend_from_slice(&payload);
-            if let Ok(ServerMessage::SceneFrame { layers, viewport_w, viewport_h, dpr, .. }) =
-                bvs_proto::decode_server_message(&tmp)
+            if let Ok(ServerMessage::SceneFrame {
+                layers,
+                scroll_nodes,
+                viewport_w,
+                viewport_h,
+                ..
+            }) = bvs_proto::decode_server_message(&tmp)
             {
-                tracing::info!(
+                tracing::debug!(
                     layers = layers.len(),
+                    scroll_nodes = scroll_nodes.len(),
                     viewport_w,
                     viewport_h,
-                    dpr,
-                    first_layer = ?layers.first(),
                     "SceneFrame from Chromium"
                 );
                 if layers.is_empty() {
                     continue;
                 }
             }
-        } else {
-            tracing::info!(
-                msg_type = format!("0x{msg_type:02x}"),
-                raw_bytes = payload.len(),
-                "BVS frame from Chromium"
-            );
         }
 
         let frame = if (flags & FLAG_ZSTD) == 0 && payload.len() >= ZSTD_THRESHOLD {

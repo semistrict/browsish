@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 #include "cc/browsish/bvs_sk_canvas.h"
@@ -13,7 +14,10 @@
 #include "cc/raster/raster_source.h"
 #include "cc/trees/layer_tree_impl.h"
 #include "cc/trees/property_tree.h"
+#include "cc/trees/scroll_node.h"
+#include "ui/gfx/geometry/point_f.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/rect_f.h"
 #include "ui/gfx/geometry/transform.h"
 
 namespace browsish {
@@ -39,20 +43,79 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree) {
   const uint32_t clear_color =
       static_cast<uint32_t>(tree.background_color().toSkColor());
 
-  // Emit a root ScrollNode so wheel events on the client hit-test cleanly and
-  // forward to Chromium CDP; layer transforms currently include scroll offset.
+  // Extract real scrollable nodes from cc::ScrollTree so the client can run
+  // 120fps optimistic local scroll (APZ) on cached SkPicture layers.
+  const cc::ScrollTree& scroll_tree = tree.property_trees()->scroll_tree();
   std::vector<ScrollNodeData> scroll_nodes;
-  {
+  std::unordered_map<int, ScrollNodeData> scroll_by_id;
+
+  for (const cc::ScrollNode& snode : scroll_tree.nodes()) {
+    if (snode.id <= 0) continue;
+    if (!snode.user_scrollable_horizontal && !snode.user_scrollable_vertical) {
+      continue;
+    }
+    const gfx::Size container = scroll_tree.container_bounds(snode.id);
+    const gfx::Size content = snode.bounds;
+    if (container.IsEmpty()) continue;
+    if (content.width() <= container.width() &&
+        content.height() <= container.height()) {
+      continue;
+    }
+
+    const gfx::PointF offset =
+        scroll_tree.current_scroll_offset(snode.element_id);
+    const gfx::Transform s_xform = scroll_tree.ScreenSpaceTransform(snode.id);
+    // Undo the node's own scroll translation when computing its fixed viewport_rect
+    gfx::RectF vp_rect(
+        static_cast<float>(snode.container_origin.x()),
+        static_cast<float>(snode.container_origin.y()),
+        static_cast<float>(container.width()),
+        static_cast<float>(container.height()));
+    if (!snode.scrolls_inner_viewport && !snode.scrolls_outer_viewport) {
+      vp_rect = s_xform.MapRect(vp_rect);
+      vp_rect.Scale(inv_dpr);
+      vp_rect.Offset(offset.x(), offset.y());
+    } else {
+      vp_rect = gfx::RectF(0.0f, 0.0f, vp_w, vp_h);
+    }
+
+    ScrollNodeData data;
+    data.scroll_id = static_cast<uint32_t>(snode.id);
+    data.parent_scroll_id = 0;
+    data.viewport_rect =
+        Rect{vp_rect.x(), vp_rect.y(), vp_rect.right(), vp_rect.bottom()};
+    data.content_w = static_cast<float>(content.width());
+    data.content_h = static_cast<float>(content.height());
+    data.scroll_x = offset.x();
+    data.scroll_y = offset.y();
+    scroll_nodes.push_back(data);
+    scroll_by_id[snode.id] = data;
+  }
+
+  // Fallback root scroll node if page isn't scrollable yet so hit-tests stay valid.
+  if (scroll_nodes.empty()) {
     ScrollNodeData root;
     root.scroll_id = 1;
     root.parent_scroll_id = 0;
     root.viewport_rect = Rect{0.0f, 0.0f, vp_w, vp_h};
     root.content_w = vp_w;
-    root.content_h = vp_h * 4.0f;
+    root.content_h = vp_h;
     root.scroll_x = 0.0f;
     root.scroll_y = 0.0f;
     scroll_nodes.push_back(root);
   }
+
+  auto find_scroll_ancestor = [&](int scroll_idx) -> const ScrollNodeData* {
+    int cur = scroll_idx;
+    while (cur > 0 && cur < static_cast<int>(scroll_tree.size())) {
+      auto it = scroll_by_id.find(cur);
+      if (it != scroll_by_id.end()) {
+        return &it->second;
+      }
+      cur = scroll_tree.Node(cur).parent_id;
+    }
+    return nullptr;
+  };
 
   std::vector<LayerQuadData> quads;
   for (const cc::LayerImpl* layer : tree) {
@@ -69,14 +132,22 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree) {
     q.scroll_id = 0;
     q.clip_scroll_id = 0;
     q.opacity = opacity;
-    // ScreenSpaceTransform maps layer CSS pixels -> physical device pixels.
-    // Multiply on the left by 1/dpr so output is in logical CSS pixels.
     q.transform[0] = static_cast<float>(s_xform.rc(0, 0)) * inv_dpr;
     q.transform[1] = static_cast<float>(s_xform.rc(0, 1)) * inv_dpr;
     q.transform[2] = static_cast<float>(s_xform.rc(0, 3)) * inv_dpr;
     q.transform[3] = static_cast<float>(s_xform.rc(1, 0)) * inv_dpr;
     q.transform[4] = static_cast<float>(s_xform.rc(1, 1)) * inv_dpr;
     q.transform[5] = static_cast<float>(s_xform.rc(1, 3)) * inv_dpr;
+
+    // Decompose the scroll offset out of ScreenSpaceTransform so the client can
+    // translate this cached SkPicture locally at 120fps on wheel input!
+    if (const ScrollNodeData* sdata =
+            find_scroll_ancestor(layer->scroll_tree_index())) {
+      q.scroll_id = sdata->scroll_id;
+      q.clip_scroll_id = sdata->scroll_id;
+      q.transform[2] += sdata->scroll_x;
+      q.transform[5] += sdata->scroll_y;
+    }
 
     if (layer->is_clipped()) {
       const gfx::Rect cr = layer->clip_rect();
@@ -109,8 +180,10 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree) {
       if (!dl || dl->TotalOpCount() == 0) continue;
 
       const gfx::Rect rec_bounds = raster_src->recorded_bounds();
-      const int cw = rec_bounds.width() > 0 ? rec_bounds.right() : bounds.width();
-      const int ch = rec_bounds.height() > 0 ? rec_bounds.bottom() : bounds.height();
+      const int cw =
+          rec_bounds.width() > 0 ? rec_bounds.right() : bounds.width();
+      const int ch =
+          rec_bounds.height() > 0 ? rec_bounds.bottom() : bounds.height();
       BvsSkCanvas bvs_canvas(cw, ch);
       const auto riv = pic_layer->GetRasterInducingValues();
       dl->Raster(&bvs_canvas, nullptr, &riv);

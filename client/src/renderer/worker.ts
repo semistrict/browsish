@@ -66,13 +66,13 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
 
         globalThis.setInterval(() => {
           if (!renderer || !ws) return;
-          const scrollNode = renderer.scroll.getNode(1);
+          const sc = renderer.scroll.primaryScrollOffsets();
           post({
             type: "stats",
             render: renderer.getStats(),
             net: ws.getNetStats(),
-            localScrollY: Math.round(renderer.scroll.getOffset(1).y),
-            serverScrollY: Math.round(scrollNode?.scrollY ?? 0),
+            localScrollY: sc.localY,
+            serverScrollY: sc.serverY,
           });
         }, 150);
         break;

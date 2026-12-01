@@ -81,4 +81,18 @@ export class ScrollPredictor {
   getNode(scrollId: number): ScrollNode | undefined {
     return this.states.get(scrollId)?.node;
   }
+
+  primaryScrollOffsets(): { localY: number; serverY: number } {
+    let best: ScrollState | null = null;
+    for (const st of this.states.values()) {
+      if (!best || st.node.contentH > best.node.contentH) {
+        best = st;
+      }
+    }
+    if (!best) return { localY: 0, serverY: 0 };
+    return {
+      localY: Math.round(best.predictedY),
+      serverY: Math.round(best.node.scrollY),
+    };
+  }
 }

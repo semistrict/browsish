@@ -242,12 +242,12 @@ async function boot() {
       },
       resetBench: () => renderer.resetPeaks(),
       latestStats: () => {
-        const scrollNode = renderer.scroll.getNode(1);
+        const sc = renderer.scroll.primaryScrollOffsets();
         return {
           render: renderer.getStats(),
           net: ws.getNetStats(),
-          localScrollY: Math.round(renderer.scroll.getOffset(1).y),
-          serverScrollY: Math.round(scrollNode?.scrollY ?? 0),
+          localScrollY: sc.localY,
+          serverScrollY: sc.serverY,
         };
       },
     };
