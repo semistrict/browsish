@@ -38,6 +38,14 @@ export type MainToWorkerMsg =
   | { type: "findInPage"; query: string; forward: boolean; next: boolean }
   | { type: "selectOption"; index: number }
   | { type: "resetBench" }
+  | {
+      type: "setViewZoom";
+      scale: number;
+      originX: number;
+      originY: number;
+      panX?: number;
+      panY?: number;
+    }
   | { type: "capturePng"; reqId: number };
 
 export type WorkerToMainMsg =

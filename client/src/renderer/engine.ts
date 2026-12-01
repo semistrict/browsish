@@ -11,6 +11,7 @@ import wasmUrl from "canvaskit-wasm/bin/canvaskit.wasm?url";
 
 import type { Matrix2d, Paint, PaintOp, Rect, ServerMessage } from "../bvs/types";
 import { ScrollPredictor } from "./scroll";
+import { ViewZoomController, type ViewZoomState } from "./touch";
 
 export type RenderMode = "MainThread" | "OffscreenWorker";
 export type RenderCanvas = HTMLCanvasElement | OffscreenCanvas;
@@ -179,6 +180,7 @@ export class BrowsishRenderer {
   private dirty = false;
 
   readonly scroll = new ScrollPredictor();
+  private readonly viewZoom = new ViewZoomController();
 
   // Perf counters
   private wireBytesTotal = 0;
@@ -241,6 +243,7 @@ export class BrowsishRenderer {
 
   resize(cssWidth: number, cssHeight: number, dpr: number): void {
     this.dpr = dpr || 1;
+    this.viewZoom.setViewport(cssWidth, cssHeight);
     const pxW = Math.max(1, Math.round(cssWidth * this.dpr));
     const pxH = Math.max(1, Math.round(cssHeight * this.dpr));
     if (this.canvasEl.width === pxW && this.canvasEl.height === pxH) return;
@@ -251,6 +254,34 @@ export class BrowsishRenderer {
     this.surface = next.surface;
     this.backend = next.backend;
     this.dirty = true;
+  }
+
+  setViewZoom(
+    scale: number,
+    originX?: number,
+    originY?: number,
+    panDx = 0,
+    panDy = 0,
+  ): ViewZoomState {
+    const next = this.viewZoom.setZoom(scale, originX, originY, panDx, panDy);
+    this.dirty = true;
+    return next;
+  }
+
+  setViewZoomState(scale: number, panX: number, panY: number): ViewZoomState {
+    const next = this.viewZoom.setState(scale, panX, panY);
+    this.dirty = true;
+    return next;
+  }
+
+  getViewZoom(): ViewZoomState {
+    return this.viewZoom.getState();
+  }
+
+  resetViewZoom(): ViewZoomState {
+    const next = this.viewZoom.reset();
+    this.dirty = true;
+    return next;
   }
 
   resetPeaks(): void {
@@ -683,10 +714,26 @@ export class BrowsishRenderer {
     const canvas = this.surface.getCanvas();
     const scaleX = scene.viewportW > 0 ? this.canvasEl.width / scene.viewportW : this.dpr;
     const scaleY = scene.viewportH > 0 ? this.canvasEl.height / scene.viewportH : this.dpr;
+    const zoom = this.viewZoom.getState();
 
     canvas.save();
-    canvas.clear(argbToColor4f(ck, scene.clearColor));
+    if (zoom.scale < 1) {
+      canvas.clear(argbToColor4f(ck, 0xff070b14));
+    } else {
+      canvas.clear(argbToColor4f(ck, scene.clearColor));
+    }
     canvas.scale(scaleX, scaleY);
+    if (zoom.scale !== 1 || zoom.panX !== 0 || zoom.panY !== 0) {
+      canvas.translate(zoom.panX, zoom.panY);
+      canvas.scale(zoom.scale, zoom.scale);
+      if (zoom.scale < 1 && scene.viewportW > 0 && scene.viewportH > 0) {
+        canvas.clipRect([0, 0, scene.viewportW, scene.viewportH], ck.ClipOp.Intersect, false);
+        const bg = new ck.Paint();
+        bg.setColor(argbToColor4f(ck, scene.clearColor));
+        canvas.drawRect([0, 0, scene.viewportW, scene.viewportH], bg);
+        bg.delete();
+      }
+    }
 
     for (const layer of scene.layers) {
       // Defense in depth: never apply destructive Porter-Duff mask blend modes
