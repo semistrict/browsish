@@ -113,9 +113,11 @@ void BvsSkCanvas::WritePaint(const SkPaint& paint) {
         gtype = sb->asGradient(&info, &local_matrix);
 
         const float paint_alpha = paint.getAlphaf();
-        gcolors.reserve(static_cast<size_t>(info.fColorCount));
-        gpositions.reserve(static_cast<size_t>(info.fColorCount));
-        for (int i = 0; i < info.fColorCount; ++i) {
+        const int n =
+            std::min<int>(info.fColorCount, static_cast<int>(raw_colors.size()));
+        gcolors.reserve(static_cast<size_t>(n));
+        gpositions.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
           SkColor4f c = raw_colors[static_cast<size_t>(i)];
           c.fA *= paint_alpha;
           gcolors.push_back(SkColorToArgb(c.toSkColor()));

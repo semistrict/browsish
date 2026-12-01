@@ -51,6 +51,9 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree) {
 
   for (const cc::ScrollNode& snode : scroll_tree.nodes()) {
     if (snode.id <= 0) continue;
+    if (!snode.is_composited || snode.transform_id == cc::kInvalidPropertyNodeId) {
+      continue;
+    }
     if (!snode.user_scrollable_horizontal && !snode.user_scrollable_vertical) {
       continue;
     }
@@ -64,19 +67,19 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree) {
 
     const gfx::PointF offset =
         scroll_tree.current_scroll_offset(snode.element_id);
-    const gfx::Transform s_xform = scroll_tree.ScreenSpaceTransform(snode.id);
-    // Undo the node's own scroll translation when computing its fixed viewport_rect
-    gfx::RectF vp_rect(
-        static_cast<float>(snode.container_origin.x()),
-        static_cast<float>(snode.container_origin.y()),
-        static_cast<float>(container.width()),
-        static_cast<float>(container.height()));
-    if (!snode.scrolls_inner_viewport && !snode.scrolls_outer_viewport) {
+    gfx::RectF vp_rect;
+    if (snode.scrolls_inner_viewport || snode.scrolls_outer_viewport) {
+      vp_rect = gfx::RectF(0.0f, 0.0f, vp_w, vp_h);
+    } else {
+      const gfx::Transform s_xform = scroll_tree.ScreenSpaceTransform(snode.id);
+      vp_rect = gfx::RectF(
+          static_cast<float>(snode.container_origin.x()),
+          static_cast<float>(snode.container_origin.y()),
+          static_cast<float>(container.width()),
+          static_cast<float>(container.height()));
       vp_rect = s_xform.MapRect(vp_rect);
       vp_rect.Scale(inv_dpr);
       vp_rect.Offset(offset.x(), offset.y());
-    } else {
-      vp_rect = gfx::RectF(0.0f, 0.0f, vp_w, vp_h);
     }
 
     ScrollNodeData data;
