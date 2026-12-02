@@ -1,4 +1,15 @@
 import { DurableObject } from "cloudflare:workers";
+import {
+  renderAppIconPng,
+  renderManifest,
+  renderServiceWorker,
+} from "./pwa";
+import {
+  generateVapidKeyPair,
+  sendWebPush,
+  type StoredPushSubscription,
+  type VapidKeys,
+} from "./webpush";
 
 export interface Env {
   BROWSISH: DurableObjectNamespace<BrowsishContainer>;
@@ -20,6 +31,8 @@ const R2_MULTIPART_CHUNK_BYTES = 6 * 1024 * 1024; // >= 5 MiB R2 minimum part si
 const TRUSTED_INSTANCE_HEADER = "x-browsish-instance";
 const TRUSTED_MODE_HEADER = "x-browsish-mode";
 const TRUSTED_START_URL_HEADER = "x-browsish-start-url";
+const TRUSTED_ORIGIN_HEADER = "x-browsish-origin";
+const TRUSTED_BASE_PATH_HEADER = "x-browsish-base-path";
 
 // BVS binary wire envelope: [magic:u16][version:u8][msg_type:u8][flags:u8][reserved:u8][len:u32]
 const BVS_HEADER_LEN = 10;
@@ -233,14 +246,39 @@ function isWriteOnlyDebugPath(pathname: string): boolean {
     pathname.startsWith("/api/cdp/") ||
     pathname === "/api/archive.mhtml" ||
     pathname === "/api/fonts" ||
-    pathname === "/api/reference.png"
+    pathname === "/api/reference.png" ||
+    pathname === "/api/prompts" ||
+    pathname.startsWith("/api/prompts/") ||
+    pathname === "/api/notifications" ||
+    pathname.startsWith("/api/notifications/") ||
+    pathname === "/api/permissions" ||
+    pathname.startsWith("/api/permissions/") ||
+    pathname === "/api/extensions" ||
+    pathname.startsWith("/api/extensions/") ||
+    pathname === "/api/events" ||
+    pathname.startsWith("/_browsish/push/")
   ) {
     return true;
   }
   return (
-    /^\/api\/tabs\/[^/]+\/(cdp|archive\.mhtml|fonts|reference\.png)$/.test(pathname) ||
+    /^\/api\/tabs\/[^/]+\/(cdp|archive\.mhtml|fonts|reference\.png|emulation)$/.test(pathname) ||
     /^\/api\/sessions\/[^/]+\/reference\.png$/.test(pathname)
   );
+}
+
+async function computeNotifySecret(
+  sharedSecret: string,
+  instanceId: string,
+): Promise<string> {
+  const key = await importHmacKey(sharedSecret);
+  const full = new Uint8Array(
+    await crypto.subtle.sign(
+      "HMAC",
+      key,
+      new TextEncoder().encode(`browsish:notify:v1:${instanceId}`),
+    ),
+  );
+  return toBase64Url(full);
 }
 
 function sanitizeLabel(input: string): string {
@@ -547,7 +585,57 @@ export class BrowsishContainer extends DurableObject<Env> {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS push_subscriptions (
+        endpoint TEXT PRIMARY KEY,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
     `);
+  }
+
+  private async getOrCreateVapidKeys(): Promise<VapidKeys> {
+    const existing = this.getState("vapid_keys_json");
+    if (existing) {
+      try {
+        return JSON.parse(existing) as VapidKeys;
+      } catch {
+        // regenerate below
+      }
+    }
+    const keys = await generateVapidKeyPair();
+    this.setState("vapid_keys_json", JSON.stringify(keys));
+    return keys;
+  }
+
+  private listPushSubscriptions(): StoredPushSubscription[] {
+    return this.ctx.storage.sql
+      .exec<StoredPushSubscription>(
+        "SELECT endpoint, p256dh, auth FROM push_subscriptions",
+      )
+      .toArray();
+  }
+
+  private savePushSubscription(sub: StoredPushSubscription): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO push_subscriptions (endpoint, p256dh, auth, created_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(endpoint) DO UPDATE SET
+         p256dh = excluded.p256dh,
+         auth = excluded.auth,
+         created_at = excluded.created_at`,
+      sub.endpoint,
+      sub.p256dh,
+      sub.auth,
+      Date.now(),
+    );
+  }
+
+  private deletePushSubscription(endpoint: string): void {
+    this.ctx.storage.sql.exec(
+      "DELETE FROM push_subscriptions WHERE endpoint = ?",
+      endpoint,
+    );
   }
 
   private exclusive<T>(operation: () => Promise<T>): Promise<T> {
@@ -935,6 +1023,7 @@ export class BrowsishContainer extends DurableObject<Env> {
   private async ensureRunning(
     instanceId: string,
     startUrl: string | null = null,
+    publicOrigin: string | null = null,
   ): Promise<void> {
     const container = this.requireContainer();
     const currentImage = this.getCurrentImageRef();
@@ -961,9 +1050,22 @@ export class BrowsishContainer extends DurableObject<Env> {
       if (startUrl && !this.getState("start_url")) {
         this.setState("start_url", startUrl);
       }
-      const containerEnv = effectiveStartUrl
-        ? { BROWSISH_START_URL: effectiveStartUrl }
-        : undefined;
+      if (publicOrigin) {
+        this.setState("public_origin", publicOrigin);
+      }
+      const effectiveOrigin = publicOrigin ?? this.getState("public_origin");
+      const envMap: Record<string, string> = {};
+      if (effectiveStartUrl) {
+        envMap.BROWSISH_START_URL = effectiveStartUrl;
+      }
+      if (effectiveOrigin && this.env.SHARED_SECRET) {
+        envMap.BROWSISH_NOTIFY_WEBHOOK = `${effectiveOrigin}/_browsish/internal/notify/${encodeURIComponent(instanceId)}`;
+        envMap.BROWSISH_NOTIFY_SECRET = await computeNotifySecret(
+          this.env.SHARED_SECRET,
+          instanceId,
+        );
+      }
+      const containerEnv = Object.keys(envMap).length > 0 ? envMap : undefined;
 
       if (container.running && activeImage === targetImage) {
         await this.waitForHealthz();
@@ -1217,11 +1319,117 @@ export class BrowsishContainer extends DurableObject<Env> {
     const instanceId = request.headers.get(TRUSTED_INSTANCE_HEADER);
     const mode = request.headers.get(TRUSTED_MODE_HEADER) as AccessMode | null;
     const startUrl = sanitizeStartUrl(request.headers.get(TRUSTED_START_URL_HEADER));
+    const publicOrigin = request.headers.get(TRUSTED_ORIGIN_HEADER);
+    const basePath = request.headers.get(TRUSTED_BASE_PATH_HEADER);
     if (!instanceId || (mode !== "r" && mode !== "rw")) {
       return new Response("Forbidden\n", { status: 403 });
     }
+    if (basePath && mode === "rw") {
+      this.setState("rw_base_path", basePath);
+    }
 
     const url = new URL(request.url);
+
+    // Internal notification webhook from the container -> fan out Web Push to subscribed iOS/browsers
+    if (url.pathname === "/_browsish/internal/notify" && request.method === "POST") {
+      if (mode !== "rw") {
+        return new Response("Forbidden\n", { status: 403 });
+      }
+      let payload: { id?: string; title?: string; body?: string; origin?: string };
+      try {
+        payload = (await request.json()) as {
+          id?: string;
+          title?: string;
+          body?: string;
+          origin?: string;
+        };
+      } catch {
+        return Response.json({ error: "invalid JSON" }, { status: 400 });
+      }
+      const subs = this.listPushSubscriptions();
+      if (subs.length === 0) {
+        return Response.json({ ok: true, sent: 0 });
+      }
+      const vapid = await this.getOrCreateVapidKeys();
+      const targetUrl = this.getState("rw_base_path") ?? "/";
+      let sent = 0;
+      let removed = 0;
+      for (const sub of subs) {
+        try {
+          const result = await sendWebPush(
+            sub,
+            {
+              id: payload.id,
+              title: payload.title || "Browsish Notification",
+              body: payload.body || "",
+              origin: payload.origin,
+              url: targetUrl,
+            },
+            vapid,
+          );
+          if (result.ok) sent++;
+          else if (result.gone) {
+            this.deletePushSubscription(sub.endpoint);
+            removed++;
+          }
+        } catch (err) {
+          console.warn("Web Push delivery error:", err);
+        }
+      }
+      return Response.json({ ok: true, sent, removed });
+    }
+
+    // Web Push management endpoints (read-write links only; no container boot needed!)
+    if (url.pathname === "/_browsish/push/vapid-public-key" && request.method === "GET") {
+      if (mode !== "rw") {
+        return new Response("Push notifications require a read-write link\n", { status: 403 });
+      }
+      const keys = await this.getOrCreateVapidKeys();
+      return Response.json({ publicKey: keys.publicKeyB64 });
+    }
+
+    if (url.pathname === "/_browsish/push/subscribe" && request.method === "POST") {
+      if (mode !== "rw") {
+        return new Response("Push notifications require a read-write link\n", { status: 403 });
+      }
+      let body: { endpoint?: string; keys?: { p256dh?: string; auth?: string } };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return Response.json({ error: "invalid JSON" }, { status: 400 });
+      }
+      if (!body.endpoint || !body.keys?.p256dh || !body.keys?.auth) {
+        return Response.json({ error: "invalid PushSubscription" }, { status: 400 });
+      }
+      this.savePushSubscription({
+        endpoint: body.endpoint,
+        p256dh: body.keys.p256dh,
+        auth: body.keys.auth,
+      });
+      return Response.json({
+        ok: true,
+        subscriptions: this.listPushSubscriptions().length,
+      });
+    }
+
+    if (url.pathname === "/_browsish/push/subscribe" && request.method === "DELETE") {
+      if (mode !== "rw") {
+        return new Response("Push notifications require a read-write link\n", { status: 403 });
+      }
+      let body: { endpoint?: string };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return Response.json({ error: "invalid JSON" }, { status: 400 });
+      }
+      if (body.endpoint) {
+        this.deletePushSubscription(body.endpoint);
+      }
+      return Response.json({
+        ok: true,
+        subscriptions: this.listPushSubscriptions().length,
+      });
+    }
 
     // Control endpoints (read-only allowed for GET /_browsish/status only).
     if (url.pathname === "/_browsish/status" && request.method === "GET") {
@@ -1296,7 +1504,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     }
 
     // Automatically start (or restore / migrate) the container for this instance.
-    await this.ensureRunning(instanceId, startUrl);
+    await this.ensureRunning(instanceId, startUrl, publicOrigin);
     this.setState("last_activity_ms", String(Date.now()));
     await this.ensureAlarmScheduled();
 
@@ -1310,6 +1518,8 @@ export class BrowsishContainer extends DurableObject<Env> {
     forwarded.headers.delete(TRUSTED_INSTANCE_HEADER);
     forwarded.headers.delete(TRUSTED_MODE_HEADER);
     forwarded.headers.delete(TRUSTED_START_URL_HEADER);
+    forwarded.headers.delete(TRUSTED_ORIGIN_HEADER);
+    forwarded.headers.delete(TRUSTED_BASE_PATH_HEADER);
 
     if (isWsUpgrade && mode === "r") {
       return this.proxyReadOnlyWebSocket(forwarded);
@@ -1322,6 +1532,31 @@ export class BrowsishContainer extends DurableObject<Env> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+
+    // Internal container -> Durable Object notification webhook for Web Push delivery
+    if (
+      request.method === "POST" &&
+      url.pathname.startsWith("/_browsish/internal/notify/")
+    ) {
+      const rawInst = decodeURIComponent(
+        url.pathname.slice("/_browsish/internal/notify/".length),
+      );
+      if (!INSTANCE_ID_RE.test(rawInst)) {
+        return new Response("Invalid instance\n", { status: 400 });
+      }
+      const suppliedSecret = request.headers.get("x-browsish-notify-secret") ?? "";
+      const expectedSecret = await computeNotifySecret(env.SHARED_SECRET, rawInst);
+      if (!suppliedSecret || !(await constantTimeEqual(suppliedSecret, expectedSecret))) {
+        return new Response("Forbidden\n", { status: 403 });
+      }
+      const innerUrl = new URL(request.url);
+      innerUrl.pathname = "/_browsish/internal/notify";
+      const doReq = new Request(innerUrl, request);
+      doReq.headers.set(TRUSTED_INSTANCE_HEADER, rawInst);
+      doReq.headers.set(TRUSTED_MODE_HEADER, "rw");
+      const stub = env.BROWSISH.getByName(rawInst);
+      return stub.fetch(doReq);
+    }
 
     // Signed capability URL routing: /i/<r|rw>.<instanceId>.<sig>/...
     // Instances are minted offline with the local CLI using SHARED_SECRET.
@@ -1363,12 +1598,61 @@ export default {
     const innerPath = rest.slice(slash) || "/";
     const basePath = `/i/${token}/`;
 
+    // Edge-served PWA assets (instant response without waking the container!)
+    if (innerPath === "/manifest.webmanifest") {
+      if (mode !== "rw") {
+        return new Response("Home Screen install requires a read-write link\n", {
+          status: 403,
+          headers: { "Referrer-Policy": "no-referrer" },
+        });
+      }
+      return new Response(renderManifest(basePath, instanceId), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/manifest+json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        },
+      });
+    }
+    if (innerPath === "/sw.js") {
+      if (mode !== "rw") {
+        return new Response("Service worker requires a read-write link\n", {
+          status: 403,
+          headers: { "Referrer-Policy": "no-referrer" },
+        });
+      }
+      return new Response(renderServiceWorker(basePath), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Cache-Control": "no-cache",
+          "Service-Worker-Allowed": basePath,
+          "Referrer-Policy": "no-referrer",
+        },
+      });
+    }
+    const iconMatch = /^\/icon-(180|192|512)\.png$/.exec(innerPath);
+    if (iconMatch) {
+      const png = await renderAppIconPng(Number(iconMatch[1]));
+      return new Response(png, {
+        status: 200,
+        headers: {
+          "Content-Type": "image/png",
+          "Cache-Control": "public, max-age=604800, immutable",
+          "Referrer-Policy": "no-referrer",
+        },
+      });
+    }
+
     // Forward stripped path to the instance's own Durable Object.
     const innerUrl = new URL(request.url);
     innerUrl.pathname = innerPath;
     const doRequest = new Request(innerUrl, request);
     doRequest.headers.set(TRUSTED_INSTANCE_HEADER, instanceId);
     doRequest.headers.set(TRUSTED_MODE_HEADER, mode);
+    doRequest.headers.set(TRUSTED_ORIGIN_HEADER, url.origin);
+    doRequest.headers.set(TRUSTED_BASE_PATH_HEADER, basePath);
     if (startUrl) {
       doRequest.headers.set(TRUSTED_START_URL_HEADER, startUrl);
     } else {
@@ -1396,6 +1680,11 @@ export default {
         mode === "rw" ? `${origin}/i/${token}/` : null;
 
       const html = await res.text();
+      const pwaHeadTags =
+        mode === "rw"
+          ? `<link rel="manifest" href="${basePath}manifest.webmanifest" />\n` +
+            `<link rel="apple-touch-icon" sizes="180x180" href="${basePath}icon-180.png" />\n`
+          : "";
       const snippet = buildInjectedClientSnippet({
         basePath,
         mode,
@@ -1404,8 +1693,8 @@ export default {
         readWriteUrl,
       });
       const injected = html.includes("</head>")
-        ? html.replace("</head>", `${snippet}\n</head>`)
-        : `${snippet}\n${html}`;
+        ? html.replace("</head>", `${pwaHeadTags}${snippet}\n</head>`)
+        : `${pwaHeadTags}${snippet}\n${html}`;
 
       const headers = new Headers(res.headers);
       headers.delete("content-length");

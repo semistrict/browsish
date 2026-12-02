@@ -7,6 +7,8 @@
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
     <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Browsish" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="theme-color" content="#080d18" />
     <title>browsish</title>
@@ -569,6 +571,669 @@
         text-decoration: none;
         font-weight: 600;
       }
+
+      /* Toolbar extension strip + inbox/menu icons */
+      #ext-strip {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+      .ext-toolbar-btn {
+        position: relative;
+        width: 28px;
+        height: 28px;
+        border: 1px solid var(--border);
+        background: #111827;
+        color: var(--text);
+        border-radius: 6px;
+        cursor: pointer;
+        display: grid;
+        place-items: center;
+        padding: 0;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .ext-toolbar-btn:hover {
+        border-color: var(--accent);
+      }
+      .ext-toolbar-btn img {
+        width: 16px;
+        height: 16px;
+        object-fit: contain;
+        border-radius: 2px;
+      }
+      .ext-badge {
+        position: absolute;
+        right: -3px;
+        bottom: -3px;
+        min-width: 14px;
+        height: 14px;
+        padding: 0 3px;
+        border-radius: 7px;
+        background: #0284c7;
+        color: #fff;
+        font-size: 9px;
+        font-weight: 700;
+        display: grid;
+        place-items: center;
+      }
+      .toolbar-icon-btn {
+        position: relative;
+        width: 28px;
+        height: 28px;
+        border: 1px solid var(--border);
+        background: #111827;
+        color: var(--text);
+        border-radius: 6px;
+        cursor: pointer;
+        font-size: 13px;
+        display: grid;
+        place-items: center;
+        flex-shrink: 0;
+      }
+      .toolbar-icon-btn:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      #inbox-badge {
+        position: absolute;
+        top: -4px;
+        right: -4px;
+        min-width: 15px;
+        height: 15px;
+        padding: 0 4px;
+        border-radius: 999px;
+        background: #ef4444;
+        color: #fff;
+        font-size: 10px;
+        font-weight: 700;
+        display: none;
+        place-items: center;
+      }
+      #inbox-badge.visible {
+        display: grid;
+      }
+
+      /* Inline permission prompt bar */
+      #prompt-bar {
+        position: absolute;
+        top: 8px;
+        left: 12px;
+        right: 12px;
+        z-index: 35;
+        display: none;
+        align-items: center;
+        gap: 10px;
+        padding: 10px 14px;
+        background: rgba(15, 23, 42, 0.96);
+        backdrop-filter: blur(12px);
+        border: 1px solid #0284c7;
+        border-radius: 10px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+        font-size: 13px;
+      }
+      #prompt-bar.open {
+        display: flex;
+        flex-wrap: wrap;
+      }
+      .prompt-text {
+        flex: 1;
+        min-width: 180px;
+        line-height: 1.35;
+      }
+      .prompt-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .prompt-btn {
+        height: 30px;
+        padding: 0 12px;
+        border-radius: 6px;
+        border: 1px solid #334155;
+        background: #1e293b;
+        color: var(--text);
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .prompt-btn.allow {
+        background: #0284c7;
+        border-color: #38bdf8;
+        color: #fff;
+      }
+      .prompt-btn.once {
+        background: rgba(56, 189, 248, 0.14);
+        border-color: #0369a1;
+        color: #7dd3fc;
+      }
+      .prompt-btn.deny {
+        background: rgba(239, 68, 68, 0.14);
+        border-color: #991b1b;
+        color: #fca5a5;
+      }
+
+      /* JS alert/confirm/prompt modal */
+      #js-dialog-backdrop {
+        position: absolute;
+        inset: 0;
+        z-index: 45;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        background: rgba(2, 6, 23, 0.65);
+        backdrop-filter: blur(4px);
+        padding: 16px;
+      }
+      #js-dialog-backdrop.open {
+        display: flex;
+      }
+      .js-dialog-card {
+        width: 100%;
+        max-width: 400px;
+        background: #0f172a;
+        border: 1px solid #334155;
+        border-radius: 12px;
+        padding: 16px;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .js-dialog-title {
+        font-size: 13px;
+        font-weight: 700;
+        color: var(--accent);
+        overflow-wrap: anywhere;
+        max-width: 100%;
+      }
+      .js-dialog-msg {
+        font-size: 14px;
+        line-height: 1.45;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .js-dialog-input {
+        height: 36px;
+        padding: 0 10px;
+        border-radius: 6px;
+        border: 1px solid #334155;
+        background: #020617;
+        color: var(--text);
+        font-size: 14px;
+        outline: none;
+      }
+      .js-dialog-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+
+      /* Inline Web Notification Toast */
+      #notif-toast {
+        position: absolute;
+        top: 12px;
+        right: 12px;
+        z-index: 62;
+        display: none;
+        align-items: flex-start;
+        gap: 10px;
+        max-width: 340px;
+        padding: 10px 12px;
+        background: rgba(15, 23, 42, 0.96);
+        backdrop-filter: blur(12px);
+        border: 1px solid #334155;
+        border-left: 3px solid var(--accent);
+        border-radius: 10px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+      }
+      #notif-toast.open {
+        display: flex;
+      }
+      .notif-toast-body {
+        flex: 1;
+        cursor: pointer;
+        min-width: 0;
+      }
+      .notif-toast-origin {
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--accent);
+      }
+      .notif-toast-title {
+        font-size: 13px;
+        font-weight: 600;
+        margin-top: 2px;
+      }
+      .notif-toast-msg {
+        font-size: 12px;
+        color: #cbd5e1;
+        margin-top: 2px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+      }
+      .notif-toast-close {
+        background: transparent;
+        border: none;
+        color: var(--muted);
+        font-size: 16px;
+        cursor: pointer;
+        padding: 0 4px;
+      }
+
+      /* Extension popup active banner */
+      #ext-popup-banner {
+        position: absolute;
+        top: 8px;
+        right: 12px;
+        z-index: 36;
+        display: none;
+        align-items: center;
+        gap: 10px;
+        padding: 6px 10px;
+        border-radius: 8px;
+        background: rgba(15, 23, 42, 0.96);
+        border: 1px solid #0284c7;
+        font-size: 12px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+      }
+      #ext-popup-banner.open {
+        display: flex;
+      }
+
+      /* Slide-over drawer (Inbox / Extensions / Permissions / Browser) */
+      #browsish-drawer-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 60;
+        display: none;
+        justify-content: flex-end;
+        background: rgba(2, 6, 23, 0.6);
+        backdrop-filter: blur(4px);
+      }
+      #browsish-drawer-backdrop.open {
+        display: flex;
+      }
+      #browsish-drawer {
+        width: min(420px, 100vw);
+        height: 100%;
+        background: #0b1220;
+        border-left: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        padding-top: env(safe-area-inset-top, 0px);
+        padding-bottom: env(safe-area-inset-bottom, 0px);
+      }
+      .drawer-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 12px 14px 8px;
+        border-bottom: 1px solid var(--border);
+      }
+      .drawer-tabs {
+        display: flex;
+        gap: 4px;
+        flex: 1;
+        overflow-x: auto;
+      }
+      .drawer-tab-btn {
+        height: 30px;
+        padding: 0 10px;
+        border-radius: 6px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: #94a3b8;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .drawer-tab-btn.active {
+        background: rgba(56, 189, 248, 0.14);
+        border-color: #0369a1;
+        color: var(--accent);
+      }
+      #browsish-drawer-body {
+        flex: 1;
+        overflow-y: auto;
+        padding: 12px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .drawer-card {
+        background: #0f172a;
+        border: 1px solid #1e293b;
+        border-radius: 10px;
+        padding: 12px;
+      }
+      .drawer-card.unread {
+        border-left: 3px solid var(--accent);
+      }
+      .drawer-card-title {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text);
+        word-break: break-word;
+      }
+      .drawer-card-sub {
+        font-size: 12px;
+        color: #94a3b8;
+        margin-top: 4px;
+        line-height: 1.4;
+        word-break: break-word;
+      }
+      .drawer-row-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .drawer-btn {
+        height: 32px;
+        padding: 0 11px;
+        border-radius: 7px;
+        border: 1px solid #334155;
+        background: #111827;
+        color: var(--text);
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .drawer-btn:hover {
+        border-color: var(--accent);
+      }
+      .drawer-btn.primary {
+        background: #0284c7;
+        border-color: #38bdf8;
+        color: #fff;
+      }
+      .drawer-btn.danger {
+        border-color: #7f1d1d;
+        color: #fca5a5;
+      }
+      .drawer-input,
+      .drawer-select {
+        height: 34px;
+        padding: 0 10px;
+        border-radius: 7px;
+        border: 1px solid #334155;
+        background: #020617;
+        color: var(--text);
+        font-size: 13px;
+        outline: none;
+      }
+      .drawer-install-form {
+        display: flex;
+        gap: 6px;
+        margin-top: 8px;
+      }
+      .drawer-install-form .drawer-input {
+        flex: 1;
+        min-width: 0;
+      }
+      .drawer-perm-form {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+        margin-top: 8px;
+      }
+      .drawer-perm-form .drawer-input {
+        grid-column: 1 / -1;
+      }
+      .drawer-quick-grid {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 6px;
+        margin-top: 8px;
+      }
+      .drawer-status {
+        margin-top: 6px;
+        font-size: 11px;
+        color: var(--accent);
+      }
+      .drawer-empty {
+        text-align: center;
+        color: var(--muted);
+        font-size: 13px;
+        padding: 28px 12px;
+      }
+      .notif-item-top {
+        display: flex;
+        justify-content: space-between;
+        font-size: 11px;
+        color: var(--muted);
+        margin-bottom: 4px;
+      }
+      .notif-origin {
+        color: var(--accent);
+      }
+      .ext-card-hdr {
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+      }
+      .ext-card-icon {
+        width: 28px;
+        height: 28px;
+        border-radius: 6px;
+        object-fit: contain;
+        flex-shrink: 0;
+      }
+      .ext-card-meta {
+        flex: 1;
+        min-width: 0;
+      }
+      .perm-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      /* Mobile bottom browser bar & Tab Switcher Sheet (Milestone 4 iOS PWA) */
+      #mobile-bar {
+        display: none;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 10px calc(6px + env(safe-area-inset-bottom, 0px));
+        background: rgba(8, 13, 24, 0.96);
+        backdrop-filter: blur(14px);
+        border-top: 1px solid var(--border);
+        flex-shrink: 0;
+        user-select: none;
+      }
+      .m-btn {
+        position: relative;
+        min-width: 40px;
+        height: 40px;
+        border-radius: 10px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--text);
+        font-size: 18px;
+        display: grid;
+        place-items: center;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .m-btn:disabled {
+        opacity: 0.3;
+      }
+      #m-btn-url {
+        flex: 1;
+        min-width: 0;
+        height: 38px;
+        padding: 0 12px;
+        border-radius: 12px;
+        border: 1px solid #1e293b;
+        background: #0f172a;
+        color: var(--text);
+        font-size: 14px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        cursor: pointer;
+        overflow: hidden;
+      }
+      #mobile-url-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #mobile-tab-count {
+        min-width: 24px;
+        height: 24px;
+        padding: 0 5px;
+        border-radius: 6px;
+        border: 1.5px solid var(--text);
+        font-size: 12px;
+        font-weight: 700;
+        display: grid;
+        place-items: center;
+      }
+      #mobile-inbox-dot {
+        position: absolute;
+        top: 6px;
+        right: 6px;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #ef4444;
+        display: none;
+      }
+      #mobile-inbox-dot.visible {
+        display: block;
+      }
+
+      /* Mobile Tab Switcher Sheet */
+      #tab-sheet-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 65;
+        display: none;
+        flex-direction: column;
+        justify-content: flex-end;
+        background: rgba(2, 6, 23, 0.72);
+        backdrop-filter: blur(6px);
+      }
+      #tab-sheet-backdrop.open {
+        display: flex;
+      }
+      #tab-sheet {
+        max-height: 82dvh;
+        background: #0b1220;
+        border-top: 1px solid #334155;
+        border-radius: 18px 18px 0 0;
+        padding: 14px 14px calc(14px + env(safe-area-inset-bottom, 0px));
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .tab-sheet-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      #tab-sheet-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+        gap: 10px;
+        overflow-y: auto;
+      }
+      .tab-sheet-card {
+        background: #0f172a;
+        border: 1px solid #1e293b;
+        border-radius: 12px;
+        padding: 10px;
+        cursor: pointer;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .tab-sheet-card.active {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 1px var(--accent);
+      }
+      .tab-sheet-card-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+      .tab-sheet-card-title {
+        font-size: 13px;
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .tab-sheet-card-close {
+        width: 24px;
+        height: 24px;
+        border-radius: 6px;
+        border: none;
+        background: #1e293b;
+        color: #cbd5e1;
+        font-size: 15px;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .tab-sheet-card-url {
+        font-size: 11px;
+        color: var(--muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      /* Wake-from-sleep frosted overlay */
+      #wake-overlay {
+        position: absolute;
+        inset: 0;
+        z-index: 50;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        background: rgba(7, 11, 20, 0.72);
+        backdrop-filter: blur(8px);
+      }
+      #wake-overlay.open {
+        display: flex;
+      }
+      .wake-card {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 14px 18px;
+        border-radius: 12px;
+        background: rgba(15, 23, 42, 0.95);
+        border: 1px solid #334155;
+        font-size: 13px;
+        font-weight: 500;
+      }
+      .wake-spinner {
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        border: 2px solid rgba(56, 189, 248, 0.25);
+        border-top-color: var(--accent);
+        animation: tabSpin 0.8s linear infinite;
+      }
+
+      body.browsish-readonly #btn-inbox,
+      body.browsish-readonly #btn-extensions,
+      body.browsish-readonly #btn-menu,
+      body.browsish-readonly #ext-strip {
+        display: none;
+      }
       @media (max-width: 768px), (pointer: coarse) {
         #tab-bar {
           min-height: calc(44px + env(safe-area-inset-top, 0px));
@@ -654,27 +1319,16 @@
         }
       }
       @media (max-width: 600px) {
-        #net-select {
+        #app {
+          padding-bottom: 0;
+          padding-top: env(safe-area-inset-top, 0px);
+        }
+        #tab-bar,
+        #chrome {
           display: none;
         }
-        #status-pill {
-          width: 10px;
-          height: 10px;
-          padding: 0;
-          font-size: 0;
-          line-height: 0;
-          overflow: hidden;
-          background: #64748b;
-          border-color: transparent;
-          flex-shrink: 0;
-        }
-        #status-pill.connected {
-          background: #4ade80;
-          box-shadow: 0 0 6px rgba(74, 222, 128, 0.6);
-        }
-        #btn-hud {
-          padding: 0 8px;
-          font-size: 11px;
+        #mobile-bar {
+          display: flex;
         }
       }
     </style>
@@ -692,6 +1346,10 @@
         <form id="url-form" role="search">
           <input id="url-input" type="text" value="browsish://demo" aria-label="Address bar" spellcheck="false" />
         </form>
+        <div id="ext-strip" aria-label="Installed Chrome extensions"></div>
+        <button id="btn-extensions" class="toolbar-icon-btn" type="button" title="Chrome Extensions" aria-label="Chrome Extensions">🧩</button>
+        <button id="btn-inbox" class="toolbar-icon-btn" type="button" title="Notifications & Permissions" aria-label="Notifications">🔔<span id="inbox-badge">0</span></button>
+        <button id="btn-menu" class="toolbar-icon-btn" type="button" title="Chrome Settings & Controls" aria-label="Browser menu">⋯</button>
         <select id="net-select" title="Simulated network link" aria-label="Simulated network link"></select>
         <button id="btn-hud" type="button" title="Toggle stats overlay (Alt+H)" aria-label="Toggle stats overlay" aria-pressed="true">stats</button>
         <span id="status-pill" role="status" aria-live="polite">connecting…</span>
@@ -702,15 +1360,22 @@
         <input
           id="mobile-kbd"
           type="text"
-          autocomplete="off"
-          autocorrect="off"
-          autocapitalize="off"
-          spellcheck="false"
+          autocomplete="on"
+          autocorrect="on"
+          autocapitalize="sentences"
+          spellcheck="true"
           enterkeyhint="go"
           aria-hidden="true"
           tabindex="-1"
         />
         <div id="a11y-root" role="region" aria-label="Remote web page"></div>
+        <div id="prompt-bar" role="alertdialog" aria-label="Browser permission prompt"></div>
+        <div id="js-dialog-backdrop" role="dialog" aria-modal="true" aria-label="Page dialog"></div>
+        <div id="notif-toast" role="status" aria-live="polite"></div>
+        <div id="ext-popup-banner">
+          <span id="ext-popup-name">Extension popup</span>
+          <button id="ext-popup-close" class="prompt-btn dismiss" type="button">Close Popup</button>
+        </div>
         <div id="find-bar" role="search" aria-label="Find in page">
           <input id="find-input" type="text" placeholder="Find in page…" aria-label="Find query" />
           <span id="find-count"></span>
@@ -721,8 +1386,49 @@
         <div id="select-popup" role="listbox" aria-label="Select option"></div>
         <div id="context-menu" role="menu" aria-label="Page context menu"></div>
         <div id="download-toast" role="status" aria-live="polite"></div>
+        <div id="wake-overlay" role="status" aria-live="polite">
+          <div class="wake-card">
+            <span class="wake-spinner"></span>
+            <span class="wake-msg">Waking your cloud browser…</span>
+          </div>
+        </div>
         <div id="hud" aria-hidden="true">booting CanvasKit…</div>
       </main>
+      <nav id="mobile-bar" aria-label="Mobile browser controls">
+        <button id="m-btn-back" class="m-btn" type="button" aria-label="Back" disabled>&#8592;</button>
+        <button id="m-btn-fwd" class="m-btn" type="button" aria-label="Forward" disabled>&#8594;</button>
+        <button id="m-btn-url" type="button" aria-label="Address bar"><span id="mobile-url-label">browsish</span></button>
+        <button id="m-btn-tabs" class="m-btn" type="button" aria-label="Tabs"><span id="mobile-tab-count">1</span></button>
+        <button id="m-btn-menu" class="m-btn" type="button" aria-label="Menu">⋯<span id="mobile-inbox-dot"></span></button>
+      </nav>
+    </div>
+
+    <div id="browsish-drawer-backdrop" role="dialog" aria-modal="true" aria-label="Browser drawer">
+      <div id="browsish-drawer">
+        <div class="drawer-header">
+          <div class="drawer-tabs">
+            <button class="drawer-tab-btn active" type="button" data-tab="inbox">Inbox</button>
+            <button class="drawer-tab-btn" type="button" data-tab="extensions">Extensions</button>
+            <button class="drawer-tab-btn" type="button" data-tab="permissions">Permissions</button>
+            <button class="drawer-tab-btn" type="button" data-tab="browser">Chrome</button>
+          </div>
+          <button id="browsish-drawer-close" class="nav-btn" type="button" aria-label="Close">&#215;</button>
+        </div>
+        <div id="browsish-drawer-body"></div>
+      </div>
+    </div>
+
+    <div id="tab-sheet-backdrop" role="dialog" aria-modal="true" aria-label="Tab switcher">
+      <div id="tab-sheet">
+        <div class="tab-sheet-hdr">
+          <strong>Tabs</strong>
+          <div class="drawer-row-actions">
+            <button id="tab-sheet-new" class="drawer-btn primary" type="button">+ New Tab</button>
+            <button id="tab-sheet-close" class="drawer-btn" type="button">Done</button>
+          </div>
+        </div>
+        <div id="tab-sheet-grid"></div>
+      </div>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

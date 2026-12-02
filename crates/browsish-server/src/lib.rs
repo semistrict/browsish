@@ -1,3 +1,4 @@
+mod chrome_api;
 mod wt;
 
 use std::collections::{HashMap, HashSet};
@@ -23,6 +24,7 @@ use bvs_producer_synth::SyntheticProducer;
 use bvs_proto::{
     ClientMessage, ServerMessage, TabInfo, decode_client_message, encode_server_message,
 };
+use chrome_api::ChromeBridge;
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -36,7 +38,7 @@ mod embedded_client {
     include!(concat!(env!("OUT_DIR"), "/embedded_client.rs"));
 }
 
-/// C-ABI host callbacks provided by Chromium's in-process `BrowsishBrowserHost`.
+/// C-ABI host callbacks provided by Chromium's in-process `BrowsishBrowserHost` / `BrowsishChromeHost`.
 /// Must match `chromium/browsish_capture/browsish_ffi.h`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -51,6 +53,7 @@ pub struct BrowsishHostCallbacks {
     pub close_tab: extern "C" fn(tab_id: u64),
     pub send_cdp: extern "C" fn(tab_id: u64, json: *const c_char, json_len: usize),
     pub shutdown_browser: extern "C" fn(),
+    pub send_host_cmd: Option<extern "C" fn(json: *const c_char, json_len: usize)>,
 }
 
 // SAFETY: Every function pointer in BrowsishHostCallbacks posts to Chromium's
@@ -61,6 +64,11 @@ unsafe impl Sync for BrowsishHostCallbacks {}
 fn inproc_tab_handles() -> &'static Mutex<HashMap<u64, InProcessTabHandle>> {
     static HANDLES: OnceLock<Mutex<HashMap<u64, InProcessTabHandle>>> = OnceLock::new();
     HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn inproc_host_event_sink() -> &'static Mutex<Option<mpsc::UnboundedSender<String>>> {
+    static SINK: OnceLock<Mutex<Option<mpsc::UnboundedSender<String>>>> = OnceLock::new();
+    SINK.get_or_init(|| Mutex::new(None))
 }
 
 #[derive(Debug, Parser)]
@@ -194,6 +202,8 @@ pub struct AppState {
     downloads: DownloadRegistry,
     meta_notify_tx: mpsc::UnboundedSender<()>,
     open_tab_tx: mpsc::UnboundedSender<(String, bool)>,
+    ui_event_tx: mpsc::UnboundedSender<Value>,
+    chrome_bridge: Arc<ChromeBridge>,
     tab_list_watch: watch::Sender<u64>,
     wt_info: Option<WtInfo>,
     active_clients: Arc<AtomicUsize>,
@@ -230,6 +240,15 @@ impl AppState {
     fn bump_tab_list(&self) {
         let next = self.tab_list_watch.borrow().wrapping_add(1);
         let _ = self.tab_list_watch.send(next);
+    }
+
+    fn activate_chrome_tab(&self, tab_id: u32) {
+        if tab_id != 0 && self.chrome_bridge.has_chrome_host() {
+            self.chrome_bridge.send_fire_and_forget(json!({
+                "cmd": "activate_tab",
+                "tab_id": tab_id,
+            }));
+        }
     }
 
     fn touch_activity(&self) {
@@ -462,6 +481,25 @@ pub extern "C" fn browsish_inproc_on_tab_closed(tab_id: u64) {
     inproc_tab_handles().lock().unwrap().remove(&tab_id);
 }
 
+/// Called by Chromium's `BrowsishChromeHost` with a JSON event or command reply
+/// (prompts, notifications, permissions, extensions).
+///
+/// # Safety
+/// `json` must point to `len` valid bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browsish_inproc_on_host_event(json: *const c_char, len: usize) {
+    if json.is_null() || len == 0 {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(json as *const u8, len) };
+    let Ok(txt) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    if let Some(tx) = inproc_host_event_sink().lock().unwrap().as_ref() {
+        let _ = tx.send(txt.to_owned());
+    }
+}
+
 /// Standalone busybox C-ABI entrypoint (used for `--help`, `--synthetic`, `--chromium-bin`).
 ///
 /// # Safety
@@ -506,6 +544,29 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         None
     };
 
+    let send_host_cmd = match &backend {
+        ProducerBackend::InProcess(host) => host.send_host_cmd,
+        _ => None,
+    };
+    let chrome_bridge = ChromeBridge::new(send_host_cmd, args.user_data_dir.clone());
+
+    let (host_ev_tx, mut host_ev_rx) = mpsc::unbounded_channel::<String>();
+    *inproc_host_event_sink().lock().unwrap() = Some(host_ev_tx);
+    let host_ev_bridge = Arc::clone(&chrome_bridge);
+    tokio::spawn(async move {
+        while let Some(raw) = host_ev_rx.recv().await {
+            host_ev_bridge.ingest_host_json(&raw);
+        }
+    });
+
+    let (ui_event_tx, mut ui_event_rx) = mpsc::unbounded_channel::<Value>();
+    let ui_ev_bridge = Arc::clone(&chrome_bridge);
+    tokio::spawn(async move {
+        while let Some(ev) = ui_event_rx.recv().await {
+            ui_ev_bridge.ingest_ui_event(ev);
+        }
+    });
+
     let state = Arc::new(AppState {
         backend,
         start_url: args.start_url,
@@ -513,6 +574,8 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         downloads: Arc::new(Mutex::new(HashMap::new())),
         meta_notify_tx,
         open_tab_tx,
+        ui_event_tx,
+        chrome_bridge,
         tab_list_watch,
         wt_info: wt_listener.as_ref().map(|l| l.info.clone()),
         active_clients: Arc::new(AtomicUsize::new(0)),
@@ -574,12 +637,15 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/api/activity", get(activity_handler))
+        .route("/api/capabilities", get(capabilities_handler))
         .route("/ws", get(ws_handler))
+        .route("/api/events", get(events_ws_handler))
         .route("/api/wt-info", get(wt_info_handler))
         .route("/api/upload", post(upload_files_handler))
         .route("/api/downloads/{id}", get(download_file_handler))
         .route("/api/tabs", get(list_tabs).post(create_tab))
         .route("/api/tabs/{id}", delete(delete_tab))
+        .route("/api/tabs/{id}/emulation", post(tab_emulation_handler))
         .route("/api/tabs/{id}/reference.png", get(tab_reference_png))
         .route("/api/reference.png", get(latest_reference_png))
         .route("/api/sessions/{id}/reference.png", get(session_reference_png))
@@ -592,6 +658,26 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         .route("/api/tabs/{id}/archive.mhtml", get(tab_archive_mhtml))
         .route("/api/fonts", get(active_tab_fonts))
         .route("/api/tabs/{id}/fonts", get(tab_fonts))
+        .route("/api/prompts", get(list_prompts_handler))
+        .route("/api/prompts/{id}/resolve", post(resolve_prompt_handler))
+        .route(
+            "/api/notifications",
+            get(list_notifications_handler).delete(clear_notifications_handler),
+        )
+        .route("/api/notifications/read-all", post(read_all_notifications_handler))
+        .route("/api/notifications/test", post(test_notification_handler))
+        .route("/api/notifications/{id}/click", post(click_notification_handler))
+        .route("/api/notifications/{id}/dismiss", post(dismiss_notification_handler))
+        .route(
+            "/api/permissions",
+            get(list_permissions_handler).put(set_permission_handler),
+        )
+        .route("/api/extensions", get(list_extensions_handler))
+        .route("/api/extensions/install", post(install_extension_handler))
+        .route("/api/extensions/{id}/enable", post(enable_extension_handler))
+        .route("/api/extensions/{id}/disable", post(disable_extension_handler))
+        .route("/api/extensions/{id}", delete(uninstall_extension_handler))
+        .route("/api/extensions/{id}/action", post(trigger_extension_action_handler))
         .with_state(state)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(CorsLayer::permissive());
@@ -642,6 +728,618 @@ async fn activity_handler(State(state): State<Arc<AppState>>) -> impl IntoRespon
         [(header::CONTENT_TYPE, "application/json")],
         body.to_string(),
     )
+}
+
+fn json_resp(status: StatusCode, body: Value) -> axum::response::Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let full_chrome = state.chrome_bridge.has_chrome_host();
+    let pending_prompts = state.chrome_bridge.prompts.lock().unwrap().pending_count();
+    let unread_notifications = state.chrome_bridge.notifications.lock().unwrap().unread_count();
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "full_chrome": full_chrome,
+            "extensions": full_chrome,
+            "permissions": full_chrome,
+            "notifications": true,
+            "prompts": true,
+            "chrome_urls": full_chrome,
+            "pending_prompts": pending_prompts,
+            "unread_notifications": unread_notifications,
+        }),
+    )
+}
+
+async fn events_ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_events_ws_socket(socket, state))
+}
+
+async fn handle_events_ws_socket(socket: WebSocket, state: Arc<AppState>) {
+    let mut rx = state.chrome_bridge.subscribe();
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    // Send initial snapshot of pending prompts + unread notifications on connect.
+    let snapshot = {
+        let prompts: Vec<Value> = state
+            .chrome_bridge
+            .prompts
+            .lock()
+            .unwrap()
+            .list(Some("pending"), None)
+            .into_iter()
+            .map(|p| p.to_json())
+            .collect();
+        let notif_store = state.chrome_bridge.notifications.lock().unwrap();
+        let notifications: Vec<Value> = notif_store
+            .list()
+            .into_iter()
+            .take(50)
+            .map(|n| n.to_json())
+            .collect();
+        let unread_count = notif_store.unread_count();
+        json!({
+            "type": "events.snapshot",
+            "full_chrome": state.chrome_bridge.has_chrome_host(),
+            "prompts": prompts,
+            "notifications": notifications,
+            "unread_count": unread_count,
+        })
+    };
+    if ws_tx
+        .send(Message::Text(snapshot.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            ev = rx.recv() => {
+                match ev {
+                    Ok(val) => {
+                        if ws_tx.send(Message::Text(val.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = ws_rx.next() => {
+                match incoming {
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = ws_tx.send(Message::Pong(p)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn tab_emulation_handler(
+    AxumPath(id): AxumPath<u32>,
+    State(state): State<Arc<AppState>>,
+    body: String,
+) -> impl IntoResponse {
+    state.touch_activity();
+    let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+    let mobile = parsed
+        .get("mobile")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let user_agent = parsed.get("user_agent").and_then(Value::as_str);
+    let session = {
+        let pool = state.tab_pool.lock().unwrap();
+        if id == 0 {
+            pool.active_session().map(|(_, s)| s)
+        } else {
+            pool.session_by_id(id)
+        }
+    };
+    let Some(session) = session else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "tab not found" }));
+    };
+    match session.set_emulation_mode(mobile, user_agent).await {
+        Ok(()) => json_resp(
+            StatusCode::OK,
+            json!({ "ok": true, "mobile": session.is_mobile_emulation() }),
+        ),
+        Err(err) => json_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": err.to_string() }),
+        ),
+    }
+}
+
+async fn list_prompts_handler(
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let state_filter = params.get("state").map(String::as_str);
+    let kind_filter = params.get("kind").map(String::as_str);
+    let store = state.chrome_bridge.prompts.lock().unwrap();
+    let prompts: Vec<Value> = store
+        .list(state_filter, kind_filter)
+        .into_iter()
+        .map(|p| p.to_json())
+        .collect();
+    let pending_count = store.pending_count();
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "prompts": prompts,
+            "pending_count": pending_count,
+        }),
+    )
+}
+
+async fn resolve_prompt_handler(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<Arc<AppState>>,
+    body: String,
+) -> impl IntoResponse {
+    state.touch_activity();
+    let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
+        return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" }));
+    };
+    let action = parsed
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("dismiss");
+    let decided_by = parsed
+        .get("decided_by")
+        .and_then(Value::as_str)
+        .unwrap_or("api");
+    let prompt_text = parsed.get("prompt_text").and_then(Value::as_str);
+
+    let Some(existing) = state.chrome_bridge.prompts.lock().unwrap().get(&id) else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "prompt not found" }));
+    };
+    if existing.state != "pending" {
+        return json_resp(
+            StatusCode::CONFLICT,
+            json!({ "error": "prompt already resolved", "prompt": existing.to_json() }),
+        );
+    }
+
+    let resolved_state = match action {
+        "accept" | "accept_once" => "accepted",
+        "deny" => "denied",
+        _ => "dismissed",
+    };
+
+    match existing.kind.as_str() {
+        "permission" => {
+            if let Err(err) = state
+                .chrome_bridge
+                .call_host(json!({
+                    "cmd": "resolve_prompt",
+                    "prompt_id": id,
+                    "action": action,
+                    "decided_by": decided_by,
+                }))
+                .await
+            {
+                return json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err }));
+            }
+        }
+        "javascript_dialog" => {
+            let accept = matches!(action, "accept" | "accept_once");
+            let session = {
+                let pool = state.tab_pool.lock().unwrap();
+                existing
+                    .tab_id
+                    .and_then(|tid| pool.session_by_id(tid))
+                    .or_else(|| pool.active_session().map(|(_, s)| s))
+            };
+            let Some(session) = session else {
+                return json_resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({ "error": "tab session not available" }),
+                );
+            };
+            if let Err(err) = session.handle_javascript_dialog(accept, prompt_text).await {
+                return json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err.to_string() }));
+            }
+        }
+        _ => {}
+    }
+
+    let updated = state.chrome_bridge.prompts.lock().unwrap().resolve(
+        &id,
+        resolved_state,
+        decided_by,
+        Some(json!({
+            "action": action,
+            "prompt_text": prompt_text,
+        })),
+    );
+    if let Some(rec) = updated {
+        state.chrome_bridge.emit_event(json!({
+            "type": "prompt.resolved",
+            "prompt": rec.to_json(),
+        }));
+        json_resp(StatusCode::OK, json!({ "ok": true, "prompt": rec.to_json() }))
+    } else {
+        json_resp(StatusCode::NOT_FOUND, json!({ "error": "prompt disappeared" }))
+    }
+}
+
+async fn list_notifications_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let store = state.chrome_bridge.notifications.lock().unwrap();
+    let notifications: Vec<Value> = store.list().into_iter().map(|n| n.to_json()).collect();
+    let unread_count = store.unread_count();
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "notifications": notifications,
+            "unread_count": unread_count,
+        }),
+    )
+}
+
+async fn clear_notifications_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let removed = state.chrome_bridge.notifications.lock().unwrap().clear_closed();
+    let unread_count = state.chrome_bridge.notifications.lock().unwrap().unread_count();
+    state.chrome_bridge.emit_event(json!({
+        "type": "notifications.cleared",
+        "removed": removed,
+        "unread_count": unread_count,
+    }));
+    json_resp(StatusCode::OK, json!({ "ok": true, "removed": removed }))
+}
+
+async fn read_all_notifications_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let marked = state.chrome_bridge.notifications.lock().unwrap().mark_all_read();
+    state.chrome_bridge.emit_event(json!({
+        "type": "notifications.read_all",
+        "unread_count": 0,
+    }));
+    json_resp(StatusCode::OK, json!({ "ok": true, "marked": marked }))
+}
+
+async fn test_notification_handler(
+    State(state): State<Arc<AppState>>,
+    body: String,
+) -> impl IntoResponse {
+    state.touch_activity();
+    let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+    let title = parsed
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Browsish Notification")
+        .to_owned();
+    let msg_body = parsed
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("Notifications and push alerts are working.")
+        .to_owned();
+    let origin = parsed
+        .get("origin")
+        .and_then(Value::as_str)
+        .unwrap_or("browsish://system")
+        .to_owned();
+    let rec = state
+        .chrome_bridge
+        .record_synthetic_notification(title, msg_body, origin);
+    json_resp(StatusCode::OK, json!({ "ok": true, "notification": rec.to_json() }))
+}
+
+async fn click_notification_handler(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    state.touch_activity();
+    if state.chrome_bridge.has_chrome_host() {
+        let _ = state
+            .chrome_bridge
+            .call_host(json!({
+                "cmd": "notification_action",
+                "id": id,
+                "action": "click",
+            }))
+            .await;
+    }
+    let updated = state
+        .chrome_bridge
+        .notifications
+        .lock()
+        .unwrap()
+        .mark_state(&id, "clicked", true);
+    let unread = state.chrome_bridge.notifications.lock().unwrap().unread_count();
+    if let Some(rec) = updated {
+        state.chrome_bridge.emit_event(json!({
+            "type": "notification.updated",
+            "notification": rec.to_json(),
+            "unread_count": unread,
+        }));
+        json_resp(StatusCode::OK, json!({ "ok": true, "notification": rec.to_json() }))
+    } else {
+        json_resp(StatusCode::NOT_FOUND, json!({ "error": "notification not found" }))
+    }
+}
+
+async fn dismiss_notification_handler(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    state.touch_activity();
+    if state.chrome_bridge.has_chrome_host() {
+        let _ = state
+            .chrome_bridge
+            .call_host(json!({
+                "cmd": "notification_action",
+                "id": id,
+                "action": "dismiss",
+            }))
+            .await;
+    }
+    let updated = state
+        .chrome_bridge
+        .notifications
+        .lock()
+        .unwrap()
+        .mark_state(&id, "dismissed", true);
+    let unread = state.chrome_bridge.notifications.lock().unwrap().unread_count();
+    if let Some(rec) = updated {
+        state.chrome_bridge.emit_event(json!({
+            "type": "notification.updated",
+            "notification": rec.to_json(),
+            "unread_count": unread,
+        }));
+        json_resp(StatusCode::OK, json!({ "ok": true, "notification": rec.to_json() }))
+    } else {
+        json_resp(StatusCode::NOT_FOUND, json!({ "error": "notification not found" }))
+    }
+}
+
+async fn list_permissions_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if !state.chrome_bridge.has_chrome_host() {
+        return json_resp(
+            StatusCode::OK,
+            json!({ "permissions": [], "full_chrome": false }),
+        );
+    }
+    match state
+        .chrome_bridge
+        .call_host(json!({ "cmd": "list_permissions" }))
+        .await
+    {
+        Ok(reply) => json_resp(StatusCode::OK, reply),
+        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
+    }
+}
+
+async fn set_permission_handler(
+    State(state): State<Arc<AppState>>,
+    body: String,
+) -> impl IntoResponse {
+    state.touch_activity();
+    let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
+        return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" }));
+    };
+    let origin = parsed.get("origin").and_then(Value::as_str).unwrap_or("");
+    let permission = parsed
+        .get("permission")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let setting = parsed
+        .get("setting")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    if origin.is_empty() || permission.is_empty() {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "origin and permission are required" }),
+        );
+    }
+    match state
+        .chrome_bridge
+        .call_host(json!({
+            "cmd": "set_permission",
+            "origin": origin,
+            "permission": permission,
+            "setting": setting,
+        }))
+        .await
+    {
+        Ok(reply) => {
+            state.chrome_bridge.emit_event(json!({
+                "type": "permission.updated",
+                "origin": origin,
+                "permission": permission,
+                "setting": setting,
+            }));
+            json_resp(StatusCode::OK, reply)
+        }
+        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
+    }
+}
+
+async fn list_extensions_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if !state.chrome_bridge.has_chrome_host() {
+        return json_resp(
+            StatusCode::OK,
+            json!({ "extensions": [], "full_chrome": false }),
+        );
+    }
+    match state
+        .chrome_bridge
+        .call_host(json!({ "cmd": "list_extensions" }))
+        .await
+    {
+        Ok(reply) => json_resp(StatusCode::OK, reply),
+        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
+    }
+}
+
+async fn install_extension_handler(
+    State(state): State<Arc<AppState>>,
+    body: String,
+) -> impl IntoResponse {
+    state.touch_activity();
+    if !state.chrome_bridge.has_chrome_host() {
+        return json_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "error": "Chrome extensions require full Chrome mode" }),
+        );
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
+        return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" }));
+    };
+    let stage_dir = state.chrome_bridge.extension_stage_dir();
+
+    let host_cmd = if let Some(unpacked) = parsed.get("unpacked_path").and_then(Value::as_str) {
+        json!({ "cmd": "install_unpacked", "path": unpacked })
+    } else if let Some(crx_path) = parsed.get("crx_path").and_then(Value::as_str) {
+        json!({ "cmd": "install_crx", "path": crx_path })
+    } else if let Some(crx_b64) = parsed.get("crx_base64").and_then(Value::as_str) {
+        let filename = parsed.get("filename").and_then(Value::as_str);
+        match chrome_api::write_crx_base64(crx_b64, filename, &stage_dir).await {
+            Ok(path) => json!({ "cmd": "install_crx", "path": path.to_string_lossy() }),
+            Err(err) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": err })),
+        }
+    } else if let Some(store_input) = parsed
+        .get("store_id_or_url")
+        .or_else(|| parsed.get("id"))
+        .or_else(|| parsed.get("url"))
+        .and_then(Value::as_str)
+    {
+        let Some(ext_id) = chrome_api::extract_extension_id(store_input) else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid Chrome Web Store extension ID or URL (expected 32-char a-p ID)" }),
+            );
+        };
+        match chrome_api::download_cws_crx(&ext_id, &stage_dir).await {
+            Ok(path) => json!({ "cmd": "install_crx", "path": path.to_string_lossy() }),
+            Err(err) => return json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
+        }
+    } else {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "provide store_id_or_url, crx_base64, crx_path, or unpacked_path" }),
+        );
+    };
+
+    match state.chrome_bridge.call_host(host_cmd).await {
+        Ok(reply) => {
+            state.chrome_bridge.emit_event(json!({
+                "type": "extensions.changed",
+                "action": "installed",
+                "extension": reply.get("extension").cloned().unwrap_or(Value::Null),
+            }));
+            json_resp(StatusCode::OK, reply)
+        }
+        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
+    }
+}
+
+async fn enable_extension_handler(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    state.touch_activity();
+    match state
+        .chrome_bridge
+        .call_host(json!({ "cmd": "set_extension_enabled", "id": id, "enabled": true }))
+        .await
+    {
+        Ok(reply) => {
+            state.chrome_bridge.emit_event(json!({
+                "type": "extensions.changed",
+                "action": "enabled",
+                "extension_id": id,
+            }));
+            json_resp(StatusCode::OK, reply)
+        }
+        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
+    }
+}
+
+async fn disable_extension_handler(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    state.touch_activity();
+    match state
+        .chrome_bridge
+        .call_host(json!({ "cmd": "set_extension_enabled", "id": id, "enabled": false }))
+        .await
+    {
+        Ok(reply) => {
+            state.chrome_bridge.emit_event(json!({
+                "type": "extensions.changed",
+                "action": "disabled",
+                "extension_id": id,
+            }));
+            json_resp(StatusCode::OK, reply)
+        }
+        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
+    }
+}
+
+async fn uninstall_extension_handler(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    state.touch_activity();
+    match state
+        .chrome_bridge
+        .call_host(json!({ "cmd": "uninstall_extension", "id": id }))
+        .await
+    {
+        Ok(reply) => {
+            state.chrome_bridge.emit_event(json!({
+                "type": "extensions.changed",
+                "action": "uninstalled",
+                "extension_id": id,
+            }));
+            json_resp(StatusCode::OK, reply)
+        }
+        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
+    }
+}
+
+async fn trigger_extension_action_handler(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<Arc<AppState>>,
+    body: String,
+) -> impl IntoResponse {
+    state.touch_activity();
+    let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+    let tab_id = parsed
+        .get("tab_id")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32)
+        .or_else(|| state.tab_pool.lock().unwrap().active_session().map(|(id, _)| id))
+        .unwrap_or(0);
+    match state
+        .chrome_bridge
+        .call_host(json!({
+            "cmd": "trigger_extension_action",
+            "id": id,
+            "tab_id": tab_id,
+        }))
+        .await
+    {
+        Ok(reply) => json_resp(StatusCode::OK, reply),
+        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
+    }
 }
 
 async fn wt_info_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -910,13 +1608,15 @@ async fn create_tab(
 
     match open_tab_session(&state, &target_url, width, height, 1.0).await {
         Ok((tab_id, session)) => {
-            {
+            let active_id = {
                 let mut pool = state.tab_pool.lock().unwrap();
                 pool.tabs.push(TabEntry { tab_id, session });
                 if pool.active_tab_id == 0 {
                     pool.active_tab_id = tab_id;
                 }
-            }
+                pool.active_tab_id
+            };
+            state.activate_chrome_tab(active_id);
             state.bump_tab_list();
             (
                 StatusCode::CREATED,
@@ -936,7 +1636,7 @@ async fn delete_tab(
     AxumPath(id): AxumPath<u32>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let removed = {
+    let (removed, next_active_id) = {
         let mut pool = state.tab_pool.lock().unwrap();
         if let Some(pos) = pool.tabs.iter().position(|t| t.tab_id == id) {
             let entry = pool.tabs.remove(pos);
@@ -947,13 +1647,14 @@ async fn delete_tab(
                     .map(|t| t.tab_id)
                     .unwrap_or(0);
             }
-            Some(entry.session)
+            (Some(entry.session), pool.active_tab_id)
         } else {
-            None
+            (None, 0)
         }
     };
     if let Some(session) = removed {
         drop(session);
+        state.activate_chrome_tab(next_active_id);
         state.bump_tab_list();
         (
             StatusCode::OK,
@@ -1332,6 +2033,7 @@ async fn open_tab_session(
                 .unwrap()
                 .insert(tab_id_u64, handle);
             (host.open_tab)(tab_id_u64, url.as_ptr().cast::<c_char>(), url.len(), w, h);
+            session.set_ui_event_tx(tab_id, state.ui_event_tx.clone());
             session.initialize_in_process(viewport_w, viewport_h);
 
             Ok((tab_id, Arc::new(session)))
@@ -1355,6 +2057,7 @@ async fn open_tab_session(
                 Some(Arc::clone(&state.downloads)),
             )
             .await?;
+            session.set_ui_event_tx(tab_id, state.ui_event_tx.clone());
             Ok((tab_id, Arc::new(session)))
         }
         ProducerBackend::Synthetic => Err(ChromiumError::Cdp(
@@ -1636,6 +2339,7 @@ async fn drive_chromium_session(
                                 found
                             };
                             if let Some(s) = target {
+                                state.activate_chrome_tab(tab_id);
                                 if let Some((_, prev, sub_id)) = active.take() {
                                     prev.detach_if(sub_id);
                                 }
@@ -1682,6 +2386,7 @@ async fn drive_chromium_session(
                                         prev.detach_if(sub_id);
                                     }
                                     if let Some((next_id, next_s)) = next_active {
+                                        state.activate_chrome_tab(next_id);
                                         state.bump_tab_list();
                                         send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                                         next_s.handle_client_message(ClientMessage::ViewportResize {

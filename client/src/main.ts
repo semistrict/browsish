@@ -1,5 +1,6 @@
 import { A11yOverlay } from "./a11y/overlay";
 import { BvsAudioPlayer } from "./audio/player";
+import { ChromeUiController } from "./chrome_ui";
 import {
   encodeA11yAction,
   encodeClientHello,
@@ -336,6 +337,9 @@ async function boot() {
     }
   };
 
+  let chromeUi: ChromeUiController | null = null;
+  let currentTitle = "";
+
   const onStatus = (connected: boolean, transport: TransportKind = activeTransport) => {
     isConnected = connected;
     activeTransport = transport;
@@ -343,9 +347,11 @@ async function boot() {
       statusPill.textContent =
         transport === "WebTransport" ? "connected · H3" : "connected · WS";
       statusPill.classList.add("connected");
+      chromeUi?.setConnectionState(true, statusPill.textContent);
     } else {
       statusPill.textContent = "reconnecting…";
       statusPill.classList.remove("connected");
+      chromeUi?.setConnectionState(false, statusPill.textContent);
     }
   };
 
@@ -427,11 +433,13 @@ async function boot() {
       lastHitPassThrough = false;
     }
     currentUrl = meta.url;
+    currentTitle = meta.title;
     setLoadingUi(meta.isLoading, urlChanged && meta.isLoading);
     if (document.activeElement !== urlInput) {
       urlInput.value = meta.url;
     }
     document.title = meta.title;
+    chromeUi?.onMetaUpdate(meta.url, meta.title, meta.canGoBack, meta.canGoForward);
     const prevServerCursor = lastServerCursor;
     lastServerCursor = meta.cursor;
     const hasLocalRegions = cursorRegions !== null && cursorRegions.regions.length > 0;
@@ -1092,7 +1100,28 @@ async function boot() {
         tabListEl.insertBefore(el, cursorNode);
       }
     }
+    chromeUi?.onTabsUpdate(tabs, displayActiveId);
   };
+
+  chromeUi = new ChromeUiController(
+    {
+      getActiveTabId: () => activeTabId,
+      getTabs: () => currentTabs,
+      getCurrentUrl: () => currentUrl,
+      getCurrentTitle: () => currentTitle,
+      navigate: (url) => backend?.navigate(url),
+      navAction: (action) => backend?.navAction(action),
+      tabCreate: (url) => backend?.tabCreate(url),
+      tabSelect: (tabId) => selectTabOptimistic(tabId),
+      tabClose: (tabId) => backend?.tabClose(tabId),
+      focusUrlBar: () => {
+        urlInput.focus();
+        urlInput.select();
+      },
+      toggleHud: () => btnHud.click(),
+    },
+    bareMode,
+  );
 
   if (useWorker) {
     const offscreen = canvas.transferControlToOffscreen();
@@ -1724,6 +1753,54 @@ async function boot() {
     touchController.cancelMomentum();
     touchController.resetTapTracking();
   };
+
+  // Mobile edge-swipe back/forward & pull-to-refresh at scroll top
+  {
+    let swipeStart: { x: number; y: number; edge: "left" | "right" | "top" | null } | null = null;
+    canvas.addEventListener(
+      "touchstart",
+      (ev) => {
+        if (ev.touches.length !== 1 || viewZoom.isZoomed()) {
+          swipeStart = null;
+          return;
+        }
+        const t = ev.touches[0];
+        const rect = canvas.getBoundingClientRect();
+        const x = t.clientX - rect.left;
+        const y = t.clientY - rect.top;
+        const edge =
+          x <= 24
+            ? "left"
+            : x >= rect.width - 24
+              ? "right"
+              : localScrollY <= 2 && y <= 140
+                ? "top"
+                : null;
+        swipeStart = edge ? { x, y, edge } : null;
+      },
+      { passive: true },
+    );
+    canvas.addEventListener(
+      "touchend",
+      (ev) => {
+        if (!swipeStart || ev.changedTouches.length !== 1) return;
+        const t = ev.changedTouches[0];
+        const rect = canvas.getBoundingClientRect();
+        const dx = t.clientX - rect.left - swipeStart.x;
+        const dy = t.clientY - rect.top - swipeStart.y;
+        const edge = swipeStart.edge;
+        swipeStart = null;
+        if (edge === "left" && dx > 75 && Math.abs(dy) < 60 && !btnBack.disabled) {
+          backend.navAction(0);
+        } else if (edge === "right" && dx < -75 && Math.abs(dy) < 60 && !btnFwd.disabled) {
+          backend.navAction(1);
+        } else if (edge === "top" && dy > 110 && Math.abs(dx) < 55 && localScrollY <= 2) {
+          backend.navAction(2);
+        }
+      },
+      { passive: true },
+    );
+  }
 
   canvas.addEventListener("pointermove", (e) => {
     if (e.pointerType === "touch") return;

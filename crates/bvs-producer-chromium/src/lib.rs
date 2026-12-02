@@ -206,11 +206,13 @@ pub struct ChromiumSession {
     cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>>,
     meta_state: Arc<Mutex<PageMetaState>>,
     last_viewport: Mutex<(u32, u32)>,
+    mobile_emulation: Arc<AtomicBool>,
     has_native_cursor: bool,
     pointer_state: Mutex<PointerState>,
     cursor_probe_in_flight: Arc<AtomicBool>,
     a11y_trigger_tx: mpsc::UnboundedSender<()>,
     open_tab_tx: Option<mpsc::UnboundedSender<(String, bool)>>,
+    ui_event_tx: Arc<Mutex<Option<(u32, mpsc::UnboundedSender<Value>)>>>,
     download_dir: PathBuf,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -419,6 +421,9 @@ impl ChromiumSession {
         let reader_cdp_calls = Arc::clone(&pending_cdp_calls);
         let cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>> = Arc::new(Mutex::new(Vec::new()));
         let reader_cdp_proxies = Arc::clone(&cdp_proxies);
+        let ui_event_tx: Arc<Mutex<Option<(u32, mpsc::UnboundedSender<Value>)>>> =
+            Arc::new(Mutex::new(None));
+        let reader_ui_event_tx = Arc::clone(&ui_event_tx);
         let reader_meta_state = Arc::clone(&meta_state);
         let reader_cdp_tx = cdp_tx.clone();
         let reader_next_id = Arc::clone(&next_cdp_id);
@@ -440,6 +445,7 @@ impl ChromiumSession {
                     &reader_download_dir,
                     &reader_pending_dl,
                     reader_downloads.as_ref(),
+                    &reader_ui_event_tx,
                 );
             }
         });
@@ -457,11 +463,13 @@ impl ChromiumSession {
             cdp_proxies,
             meta_state,
             last_viewport: Mutex::new((0, 0)),
+            mobile_emulation: Arc::new(AtomicBool::new(false)),
             has_native_cursor: false,
             pointer_state: Mutex::new(PointerState::default()),
             cursor_probe_in_flight,
             a11y_trigger_tx,
             open_tab_tx,
+            ui_event_tx,
             download_dir,
             tasks: vec![
                 unix_task,
@@ -537,6 +545,9 @@ impl ChromiumSession {
         let reader_cdp_calls = Arc::clone(&pending_cdp_calls);
         let cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>> = Arc::new(Mutex::new(Vec::new()));
         let reader_cdp_proxies = Arc::clone(&cdp_proxies);
+        let ui_event_tx: Arc<Mutex<Option<(u32, mpsc::UnboundedSender<Value>)>>> =
+            Arc::new(Mutex::new(None));
+        let reader_ui_event_tx = Arc::clone(&ui_event_tx);
         let reader_meta_state = Arc::clone(&meta_state);
         let reader_cdp_tx = cdp_tx.clone();
         let reader_next_id = Arc::clone(&next_cdp_id);
@@ -568,6 +579,7 @@ impl ChromiumSession {
                     &reader_download_dir,
                     &reader_pending_dl,
                     reader_downloads.as_ref(),
+                    &reader_ui_event_tx,
                 );
             }
         });
@@ -614,11 +626,13 @@ impl ChromiumSession {
             cdp_proxies,
             meta_state,
             last_viewport: Mutex::new((0, 0)),
+            mobile_emulation: Arc::new(AtomicBool::new(false)),
             has_native_cursor: true,
             pointer_state: Mutex::new(PointerState::default()),
             cursor_probe_in_flight,
             a11y_trigger_tx,
             open_tab_tx,
+            ui_event_tx,
             download_dir,
             tasks: vec![
                 writer_task,
@@ -716,6 +730,82 @@ impl ChromiumSession {
         }
     }
 
+    pub fn set_ui_event_tx(&self, tab_id: u32, tx: mpsc::UnboundedSender<Value>) {
+        *self.ui_event_tx.lock().unwrap() = Some((tab_id, tx));
+    }
+
+    pub fn is_mobile_emulation(&self) -> bool {
+        self.mobile_emulation.load(Ordering::Relaxed)
+    }
+
+    pub async fn handle_javascript_dialog(
+        &self,
+        accept: bool,
+        prompt_text: Option<&str>,
+    ) -> Result<(), ChromiumError> {
+        let mut params = json!({ "accept": accept });
+        if let Some(txt) = prompt_text {
+            params["promptText"] = json!(txt);
+        }
+        cdp_call_raw(
+            &self.cdp_tx,
+            &self.next_cdp_id,
+            &self.pending_cdp_calls,
+            "Page.handleJavaScriptDialog",
+            params,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_emulation_mode(
+        &self,
+        mobile: bool,
+        user_agent: Option<&str>,
+    ) -> Result<(), ChromiumError> {
+        self.mobile_emulation.store(mobile, Ordering::Relaxed);
+        let (w, h) = {
+            let vp = *self.last_viewport.lock().unwrap();
+            (vp.0.max(320), vp.1.max(240))
+        };
+        let default_ua = if mobile {
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+        } else {
+            ""
+        };
+        let ua = user_agent.unwrap_or(default_ua);
+        let _ = cdp_call_raw(
+            &self.cdp_tx,
+            &self.next_cdp_id,
+            &self.pending_cdp_calls,
+            "Emulation.setUserAgentOverride",
+            json!({ "userAgent": ua }),
+        )
+        .await;
+        let _ = cdp_call_raw(
+            &self.cdp_tx,
+            &self.next_cdp_id,
+            &self.pending_cdp_calls,
+            "Emulation.setTouchEmulationEnabled",
+            json!({ "enabled": mobile, "maxTouchPoints": if mobile { 5 } else { 0 } }),
+        )
+        .await;
+        cdp_call_raw(
+            &self.cdp_tx,
+            &self.next_cdp_id,
+            &self.pending_cdp_calls,
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": w,
+                "height": h,
+                "deviceScaleFactor": 1,
+                "mobile": mobile,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub fn handle_client_message(&self, msg: ClientMessage) {
         match msg {
             ClientMessage::ClientHello {
@@ -740,13 +830,14 @@ impl ChromiumSession {
                     }
                 };
                 if changed {
+                    let mobile = self.mobile_emulation.load(Ordering::Relaxed);
                     self.send_cdp(
                         "Emulation.setDeviceMetricsOverride",
                         json!({
                             "width": w,
                             "height": h,
                             "deviceScaleFactor": 1,
-                            "mobile": false,
+                            "mobile": mobile,
                         }),
                     );
                     let _ = self.a11y_trigger_tx.send(());
@@ -982,6 +1073,7 @@ impl ChromiumSession {
                     let next_id = Arc::clone(&self.next_cdp_id);
                     let pending = Arc::clone(&self.pending_cdp_calls);
                     let sink = Arc::clone(&self.sink);
+                    let ui_event_tx = Arc::clone(&self.ui_event_tx);
                     tokio::spawn(async move {
                         let expr = format!(
                             r#"(() => {{
@@ -1054,12 +1146,31 @@ impl ChromiumSession {
                                         .collect()
                                 })
                                 .unwrap_or_default();
+                            let options_json: Vec<Value> = options
+                                .iter()
+                                .map(|o| {
+                                    json!({
+                                        "index": o.index,
+                                        "label": o.label,
+                                        "disabled": o.disabled,
+                                        "group": o.group,
+                                    })
+                                })
+                                .collect();
                             let popup = ServerMessage::SelectPopup {
                                 rect,
                                 selected_index,
                                 options,
                             };
                             sink.emit_transient(encode_server_message(&popup));
+                            if let Some((tab_id, tx)) = ui_event_tx.lock().unwrap().as_ref() {
+                                let _ = tx.send(json!({
+                                    "type": "bvs.selectPopup",
+                                    "tab_id": tab_id,
+                                    "selected_index": selected_index,
+                                    "options": options_json,
+                                }));
+                            }
                         }
                     });
                 }
@@ -1480,6 +1591,7 @@ impl ChromiumSession {
                 let pending = Arc::clone(&self.pending_cdp_calls);
                 let meta_state = Arc::clone(&self.meta_state);
                 let sink = Arc::clone(&self.sink);
+                let ui_event_tx = Arc::clone(&self.ui_event_tx);
                 tokio::spawn(async move {
                     let expr = format!(
                         r#"(() => {{
@@ -1586,6 +1698,17 @@ impl ChromiumSession {
                         (st.can_go_back, st.can_go_forward)
                     };
 
+                    if let Some((tab_id, tx)) = ui_event_tx.lock().unwrap().as_ref() {
+                        let _ = tx.send(json!({
+                            "type": "bvs.contextMenu",
+                            "tab_id": tab_id,
+                            "x": sx,
+                            "y": sy,
+                            "link_url": link_url,
+                            "selection_text": selection_text,
+                            "is_editable": is_editable,
+                        }));
+                    }
                     let msg = ServerMessage::ContextMenu {
                         x: sx,
                         y: sy,
@@ -2022,6 +2145,7 @@ fn handle_cdp_incoming(
     download_dir: &Path,
     pending_downloads: &Mutex<HashMap<String, String>>,
     downloads: Option<&DownloadRegistry>,
+    ui_event_tx: &Mutex<Option<(u32, mpsc::UnboundedSender<Value>)>>,
 ) {
     let Ok(val) = serde_json::from_str::<Value>(txt) else {
         return;
@@ -2130,6 +2254,28 @@ fn handle_cdp_incoming(
                     let _ = open_tx.send((u.to_owned(), true));
                 }
             }
+            "Page.javascriptDialogOpening" => {
+                if let Some((tab_id, tx)) = ui_event_tx.lock().unwrap().as_ref() {
+                    let _ = tx.send(json!({
+                        "type": "cdp.javascriptDialogOpening",
+                        "tab_id": tab_id,
+                        "url": val.pointer("/params/url").and_then(Value::as_str).unwrap_or(""),
+                        "message": val.pointer("/params/message").and_then(Value::as_str).unwrap_or(""),
+                        "dialog_type": val.pointer("/params/type").and_then(Value::as_str).unwrap_or("alert"),
+                        "default_prompt": val.pointer("/params/defaultPrompt").and_then(Value::as_str).unwrap_or(""),
+                    }));
+                }
+            }
+            "Page.javascriptDialogClosed" => {
+                if let Some((tab_id, tx)) = ui_event_tx.lock().unwrap().as_ref() {
+                    let _ = tx.send(json!({
+                        "type": "cdp.javascriptDialogClosed",
+                        "tab_id": tab_id,
+                        "result": val.pointer("/params/result").and_then(Value::as_bool).unwrap_or(false),
+                        "user_input": val.pointer("/params/userInput").and_then(Value::as_str).unwrap_or(""),
+                    }));
+                }
+            }
             "Page.fileChooserOpened" => {
                 if let Some(node_id) = val.pointer("/params/backendNodeId").and_then(Value::as_u64)
                 {
@@ -2140,6 +2286,14 @@ fn handle_cdp_incoming(
                         multiple,
                     };
                     sink.emit_transient(encode_server_message(&msg));
+                    if let Some((tab_id, tx)) = ui_event_tx.lock().unwrap().as_ref() {
+                        let _ = tx.send(json!({
+                            "type": "cdp.fileChooserOpened",
+                            "tab_id": tab_id,
+                            "backend_dom_node_id": node_id,
+                            "multiple": multiple,
+                        }));
+                    }
                 }
             }
             "Browser.downloadWillBegin" | "Page.downloadWillBegin" => {

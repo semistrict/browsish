@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "test": "node ./test-pwa.mjs",
     "mint": "node ./mint.mjs",
     "deploy": "cf deploy"
   },

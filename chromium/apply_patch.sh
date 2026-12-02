@@ -63,6 +63,12 @@ cp "$CAP_SRC"/browsish_browser_host.h "$SRC/headless/lib/browser/browsish_browse
 cp "$CAP_SRC"/browsish_browser_host.cc "$SRC/headless/lib/browser/browsish_browser_host.cc"
 cp "$CAP_SRC"/browsish_main.cc "$SRC/headless/app/browsish_main.cc"
 
+mkdir -p "$SRC/chrome/browser/browsish"
+cp "$CAP_SRC"/browsish_chrome_host.h "$SRC/chrome/browser/browsish/browsish_chrome_host.h"
+cp "$CAP_SRC"/browsish_chrome_host.cc "$SRC/chrome/browser/browsish/browsish_chrome_host.cc"
+cp "$CAP_SRC"/chrome_browser_main_extra_parts_browsish.h "$SRC/chrome/browser/browsish/chrome_browser_main_extra_parts_browsish.h"
+cp "$CAP_SRC"/chrome_browser_main_extra_parts_browsish.cc "$SRC/chrome/browser/browsish/chrome_browser_main_extra_parts_browsish.cc"
+
 python3 - "$SRC" <<'PY'
 import pathlib, sys
 
@@ -811,6 +817,544 @@ else:
     if updated:
         hgn.write_text(text)
         print("updated headless/BUILD.gn platform link flags")
+
+# 12. Expose standalone source_set("browsish_renderer_bridge") in headless/BUILD.gn
+#     so both //headless and //chrome/renderer can share it cleanly.
+text = hgn.read_text()
+# Self-heal earlier bug where sources were stripped from browsish_renderer_bridge instead of headless_renderer
+broken_bridge = '''source_set("browsish_renderer_bridge") {
+  sources = [
+  ]'''
+fixed_bridge = '''source_set("browsish_renderer_bridge") {
+  sources = [
+    "lib/renderer/browsish_renderer_bridge.cc",
+    "lib/renderer/browsish_renderer_bridge.h",
+  ]'''
+if broken_bridge in text:
+    text = text.replace(
+        '    "lib/renderer/browsish_renderer_bridge.cc",\n'
+        '    "lib/renderer/browsish_renderer_bridge.h",\n',
+        '',
+        1,
+    )
+    text = text.replace(broken_bridge, fixed_bridge, 1)
+    hgn.write_text(text)
+    print("repaired source_set(\"browsish_renderer_bridge\") in headless/BUILD.gn")
+elif 'source_set("browsish_renderer_bridge")' not in text:
+    anchor = 'source_set("headless_renderer") {'
+    assert anchor in text, "headless_renderer anchor not found in headless/BUILD.gn"
+    text = text.replace(
+        '    "lib/renderer/browsish_renderer_bridge.cc",\n'
+        '    "lib/renderer/browsish_renderer_bridge.h",\n',
+        '',
+        1,
+    )
+    bridge_block = '''source_set("browsish_renderer_bridge") {
+  sources = [
+    "lib/renderer/browsish_renderer_bridge.cc",
+    "lib/renderer/browsish_renderer_bridge.h",
+  ]
+  deps = [
+    ":browsish_mojom",
+    "//base",
+    "//cc",
+    "//content/public/common",
+    "//content/public/renderer",
+    "//media",
+    "//third_party/blink/public:blink",
+  ]
+}
+
+'''
+    text = text.replace(anchor, bridge_block + anchor, 1)
+    text = text.replace(
+        '    ":browsish_mojom",\n    "//cc",\n    "//content/public/common",\n    "//gin",',
+        '    ":browsish_renderer_bridge",\n    "//content/public/common",\n    "//gin",',
+        1,
+    )
+    hgn.write_text(text)
+    print("added source_set(\"browsish_renderer_bridge\") in headless/BUILD.gn")
+
+# 13. Wire //chrome renderer hook -> headless::BrowsishRendererBridge::AttachToFrame
+ccrc = src / "chrome/renderer/chrome_content_renderer_client.cc"
+text = ccrc.read_text()
+if "BrowsishRendererBridge::AttachToFrame" not in text:
+    inc_needle = '#include "chrome/renderer/chrome_content_renderer_client.h"'
+    assert inc_needle in text, "include needle not found in chrome_content_renderer_client.cc"
+    text = text.replace(
+        inc_needle,
+        inc_needle + '\n#include "headless/lib/renderer/browsish_renderer_bridge.h"',
+        1,
+    )
+    fn_needle = "void ChromeContentRendererClient::RenderFrameCreated(\n    content::RenderFrame* render_frame) {"
+    assert fn_needle in text, "RenderFrameCreated needle not found in chrome_content_renderer_client.cc"
+    text = text.replace(
+        fn_needle,
+        fn_needle + "\n  headless::BrowsishRendererBridge::AttachToFrame(render_frame);",
+        1,
+    )
+    ccrc.write_text(text)
+    print("patched chrome/renderer/chrome_content_renderer_client.cc")
+
+cr_gn = src / "chrome/renderer/BUILD.gn"
+text = cr_gn.read_text()
+if '"//headless:browsish_renderer_bridge"' not in text:
+    needle = '    "//content/public/common",\n    "//content/public/common:buildflags",'
+    assert needle in text, "deps needle not found in chrome/renderer/BUILD.gn"
+    text = text.replace(
+        needle,
+        '    "//headless:browsish_renderer_bridge",\n' + needle,
+        1,
+    )
+    cr_gn.write_text(text)
+    print("patched chrome/renderer/BUILD.gn")
+
+# 14. Wire //chrome browser frame Mojo binder -> BrowsishChromeHost::BindBvsSink
+cbib = src / "chrome/browser/chrome_browser_interface_binders.cc"
+text = cbib.read_text()
+# Fix earlier misplaced #if !BUILDFLAG(IS_ANDROID) before build_config.h if present
+bad_inc = (
+    '#include "chrome/browser/chrome_browser_interface_binders.h"\n'
+    '#if !BUILDFLAG(IS_ANDROID)\n'
+    '#include "chrome/browser/browsish/browsish_chrome_host.h"\n'
+    '#include "headless/lib/common/browsish_bvs.mojom.h"\n'
+    '#endif'
+)
+cbib_changed = False
+if bad_inc in text:
+    text = text.replace(bad_inc, '#include "chrome/browser/chrome_browser_interface_binders.h"', 1)
+    cbib_changed = True
+if '#include "chrome/browser/browsish/browsish_chrome_host.h"' not in text:
+    inc_needle = '#include "build/build_config.h"'
+    assert inc_needle in text, "build_config.h needle not found in chrome_browser_interface_binders.cc"
+    text = text.replace(
+        inc_needle,
+        inc_needle
+        + '\n#if !BUILDFLAG(IS_ANDROID)'
+        + '\n#include "chrome/browser/browsish/browsish_chrome_host.h"'
+        + '\n#include "headless/lib/common/browsish_bvs.mojom.h"'
+        + '\n#endif',
+        1,
+    )
+    cbib_changed = True
+if "headless::mojom::BrowsishBvsSink" not in text:
+    fn_needle = (
+        "void PopulateChromeFrameBinders(\n"
+        "    mojo::BinderMapWithContext<content::RenderFrameHost*>* map,\n"
+        "    content::RenderFrameHost* render_frame_host) {"
+    )
+    assert fn_needle in text, "PopulateChromeFrameBinders needle not found"
+    text = text.replace(
+        fn_needle,
+        fn_needle
+        + "\n#if !BUILDFLAG(IS_ANDROID)"
+        + "\n  map->Add<headless::mojom::BrowsishBvsSink>(base::BindRepeating("
+        + "\n      [](content::RenderFrameHost* rfh,"
+        + "\n         mojo::PendingReceiver<headless::mojom::BrowsishBvsSink> receiver) {"
+        + "\n        browsish::BrowsishChromeHost::Get().BindBvsSink(rfh, std::move(receiver));"
+        + "\n      }));"
+        + "\n#endif",
+        1,
+    )
+    cbib_changed = True
+if cbib_changed:
+    cbib.write_text(text)
+    print("patched chrome/browser/chrome_browser_interface_binders.cc")
+
+# 15. Propagate --browsish-inproc to sandboxed Chrome renderers
+ccbc = src / "chrome/browser/chrome_content_browser_client.cc"
+text = ccbc.read_text()
+if '"browsish-inproc"' not in text:
+    sw_needle = "  if (process_type == switches::kRendererProcess) {"
+    assert sw_needle in text, "renderer switch needle not found in chrome_content_browser_client.cc"
+    text = text.replace(
+        sw_needle,
+        sw_needle
+        + '\n    if (browser_command_line.HasSwitch("browsish-inproc")) {\n'
+        + '      command_line->AppendSwitch("browsish-inproc");\n'
+        + "    }",
+        1,
+    )
+    ccbc.write_text(text)
+    print("patched chrome/browser/chrome_content_browser_client.cc")
+
+# 16. Register ChromeBrowserMainExtraPartsBrowsish in chrome_browser_main.cc
+cbm = src / "chrome/browser/chrome_browser_main.cc"
+text = cbm.read_text()
+if "ChromeBrowserMainExtraPartsBrowsish" not in text:
+    inc_needle = '#include "chrome/browser/headless/chrome_browser_main_extra_parts_headless.h"'
+    assert inc_needle in text, "headless extra parts include not found in chrome_browser_main.cc"
+    text = text.replace(
+        inc_needle,
+        inc_needle + '\n#include "chrome/browser/browsish/chrome_browser_main_extra_parts_browsish.h"',
+        1,
+    )
+    part_needle = (
+        "#if !BUILDFLAG(IS_ANDROID)\n"
+        "  main_parts->AddParts(\n"
+        "      std::make_unique<headless::ChromeBrowserMainExtraPartsHeadless>());\n"
+        "#endif"
+    )
+    assert part_needle in text, "headless extra parts registration not found in chrome_browser_main.cc"
+    text = text.replace(
+        part_needle,
+        "#if !BUILDFLAG(IS_ANDROID)\n"
+        "  main_parts->AddParts(\n"
+        "      std::make_unique<headless::ChromeBrowserMainExtraPartsHeadless>());\n"
+        "  main_parts->AddParts(\n"
+        "      std::make_unique<browsish::ChromeBrowserMainExtraPartsBrowsish>());\n"
+        "#endif",
+        1,
+    )
+    cbm.write_text(text)
+    print("patched chrome/browser/chrome_browser_main.cc")
+
+# 17. Add chrome/browser/browsish/* sources & //headless:browsish_mojom dep to chrome/browser/BUILD.gn
+cb_gn = src / "chrome/browser/BUILD.gn"
+text = cb_gn.read_text()
+if '"browsish/browsish_chrome_host.cc"' not in text:
+    src_needle = '    "chrome_browser_main.cc",'
+    assert src_needle in text, "chrome_browser_main.cc needle not found in chrome/browser/BUILD.gn"
+    text = text.replace(
+        src_needle,
+        src_needle
+        + '\n    "browsish/browsish_chrome_host.cc",'
+        + '\n    "browsish/browsish_chrome_host.h",'
+        + '\n    "browsish/chrome_browser_main_extra_parts_browsish.cc",'
+        + '\n    "browsish/chrome_browser_main_extra_parts_browsish.h",',
+        1,
+    )
+    dep_needle = '    "//chrome/browser/headless",'
+    assert dep_needle in text, "//chrome/browser/headless dep needle not found in chrome/browser/BUILD.gn"
+    text = text.replace(
+        dep_needle,
+        dep_needle + '\n    "//headless:browsish_mojom",',
+        1,
+    )
+    cb_gn.write_text(text)
+    print("patched chrome/browser/BUILD.gn")
+
+# 18. Hook ChromeMain in chrome/app/chrome_main.cc for Browsish in-process Chrome mode
+cmain = src / "chrome/app/chrome_main.cc"
+text = cmain.read_text()
+if "BrowsishChromeHost" not in text:
+    inc_needle = '#include "chrome/browser/headless/headless_mode_init.h"'
+    assert inc_needle in text, "headless_mode_init.h needle not found in chrome_main.cc"
+    browsish_includes = '''#include "chrome/browser/headless/headless_mode_init.h"
+#if !defined(BUILDING_CHROME_RENDERER) && BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
+#include <cstdlib>
+#include <string>
+#include <string_view>
+#include <vector>
+#include "base/compiler_specific.h"
+#include "base/containers/span.h"
+#include "base/files/scoped_temp_dir.h"
+#include "chrome/browser/browsish/browsish_chrome_host.h"
+#include "headless/lib/common/browsish_ffi.h"
+#endif'''
+    text = text.replace(inc_needle, browsish_includes, 1)
+
+    argv_needle = '''#else
+  params.argc = argc;
+  params.argv = argv;
+  base::CommandLine::Init(params.argc, params.argv);
+#endif  // BUILDFLAG(IS_WIN)'''
+    assert argv_needle in text, "params.argc needle not found in chrome_main.cc"
+    browsish_argv_hook = '''#else
+#if !defined(BUILDING_CHROME_RENDERER) && BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
+  std::vector<std::string> browsish_ch_args;
+  std::vector<const char*> browsish_ch_argv;
+  base::ScopedTempDir browsish_temp_profile;
+  std::vector<std::string_view> raw_args;
+  if (argc > 0 && argv) {
+    auto argv_span = UNSAFE_TODO(base::span<const char* const>(
+        argv, static_cast<size_t>(argc)));
+    raw_args.reserve(argv_span.size());
+    for (const char* arg : argv_span) {
+      raw_args.emplace_back(arg ? std::string_view(arg) : std::string_view());
+    }
+  }
+  auto is_browsish_child = [&]() {
+    for (size_t i = 1; i < raw_args.size(); ++i) {
+      if (raw_args[i].starts_with("--type=") ||
+          raw_args[i] == "--type" ||
+          raw_args[i] == "--browsish-chromium") {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto is_browsish_mode = [&]() {
+    if (is_browsish_child()) return false;
+    if (const char* env = std::getenv("BROWSISH_MODE");
+        env && std::string_view(env) == "1") {
+      return true;
+    }
+    if (!raw_args.empty()) {
+      std::string_view prog = raw_args[0];
+      size_t slash = prog.rfind('/');
+      std::string_view base =
+          slash != std::string_view::npos ? prog.substr(slash + 1) : prog;
+      if (base.starts_with("browsish")) return true;
+    }
+    for (size_t i = 1; i < raw_args.size(); ++i) {
+      std::string_view a = raw_args[i];
+      if (a == "--browsish-inproc" ||
+          a == "--listen" || a.starts_with("--listen=") ||
+          a == "--start-url" || a.starts_with("--start-url=") ||
+          a == "--synthetic" ||
+          a == "--chromium-bin" || a.starts_with("--chromium-bin=") ||
+          a == "--wt-listen" || a.starts_with("--wt-listen=") ||
+          a == "--client-dir" || a.starts_with("--client-dir=")) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (is_browsish_mode()) {
+    for (size_t i = 1; i < raw_args.size(); ++i) {
+      std::string_view a = raw_args[i];
+      if (a == "--help" || a == "-h" ||
+          a == "--version" || a == "-V" ||
+          a == "--synthetic" ||
+          a == "--chromium-bin" || a.starts_with("--chromium-bin=")) {
+        return browsish_server_main(argc, argv);
+      }
+    }
+    const char* enable_raster = std::getenv("BROWSISH_ENABLE_RASTER");
+    if (!enable_raster || std::string_view(enable_raster) != "1") {
+      ::setenv("BROWSISH_SKIP_RASTER", "1", 0);
+    }
+    std::vector<std::string> rust_args;
+    rust_args.reserve(raw_args.size());
+    rust_args.emplace_back(raw_args.empty() ? std::string("browsish")
+                                            : std::string(raw_args[0]));
+
+    bool user_no_sandbox = false;
+    std::string user_data_dir;
+    std::vector<std::string> extra_chrome_flags;
+    auto is_rust_val_flag = [](std::string_view a) {
+      return a == "--listen" || a == "--wt-listen" || a == "--wt-cert" ||
+             a == "--wt-key" || a == "--wt-san" || a == "--client-dir" ||
+             a == "--start-url";
+    };
+    auto is_rust_eq_flag = [](std::string_view a) {
+      return a.starts_with("--listen=") || a.starts_with("--wt-listen=") ||
+             a.starts_with("--wt-cert=") || a.starts_with("--wt-key=") ||
+             a.starts_with("--wt-san=") || a.starts_with("--client-dir=") ||
+             a.starts_with("--start-url=");
+    };
+    for (size_t i = 1; i < raw_args.size(); ++i) {
+      std::string_view a = raw_args[i];
+      if (a == "--no-sandbox") {
+        user_no_sandbox = true;
+        continue;
+      }
+      if (a == "--browsish-inproc" || a == "--headless" ||
+          a.starts_with("--headless=")) {
+        continue;
+      }
+      if (a == "--user-data-dir" && i + 1 < raw_args.size()) {
+        user_data_dir = std::string(raw_args[i + 1]);
+        rust_args.emplace_back(a);
+        rust_args.emplace_back(raw_args[i + 1]);
+        ++i;
+        continue;
+      }
+      if (a.starts_with("--user-data-dir=")) {
+        user_data_dir = std::string(a.substr(16));
+        rust_args.emplace_back(a);
+        continue;
+      }
+      if (is_rust_val_flag(a) && i + 1 < raw_args.size()) {
+        rust_args.emplace_back(a);
+        rust_args.emplace_back(raw_args[i + 1]);
+        ++i;
+        continue;
+      }
+      if (is_rust_eq_flag(a)) {
+        rust_args.emplace_back(a);
+        continue;
+      }
+      // Forward any other Chromium switches (e.g. --disable-*, --enable-*, --load-extension=*)
+      if (a.starts_with("--")) {
+        extra_chrome_flags.emplace_back(a);
+      } else {
+        rust_args.emplace_back(a);
+      }
+    }
+    browsish::BrowsishChromeHost::Get().SetRustArgs(std::move(rust_args));
+
+    browsish_ch_args.emplace_back(raw_args.empty() ? std::string("browsish")
+                                                   : std::string(raw_args[0]));
+    browsish_ch_args.emplace_back("--browsish-inproc");
+    browsish_ch_args.emplace_back("--headless=new");
+    browsish_ch_args.emplace_back("--no-first-run");
+    browsish_ch_args.emplace_back("--no-default-browser-check");
+    browsish_ch_args.emplace_back("--no-startup-window");
+    browsish_ch_args.emplace_back("--disable-gpu");
+    browsish_ch_args.emplace_back("--disable-dev-shm-usage");
+    browsish_ch_args.emplace_back("--disable-audio-output");
+    browsish_ch_args.emplace_back("--disable-background-timer-throttling");
+    browsish_ch_args.emplace_back("--disable-renderer-backgrounding");
+    browsish_ch_args.emplace_back("--disable-backgrounding-occluded-windows");
+    browsish_ch_args.emplace_back("--autoplay-policy=no-user-gesture-required");
+    browsish_ch_args.emplace_back("--disable-features=BackForwardCache,PaintHolding,ChromeWhatsNewUI,NativeNotifications,SystemNotifications");
+#if BUILDFLAG(IS_LINUX)
+    browsish_ch_args.emplace_back("--ozone-override-screen-size=1920,1080");
+#elif BUILDFLAG(IS_MAC)
+    browsish_ch_args.emplace_back("--use-mock-keychain");
+#endif
+    if (user_no_sandbox) {
+      browsish_ch_args.emplace_back("--no-sandbox");
+    }
+    if (!user_data_dir.empty()) {
+      browsish_ch_args.emplace_back("--user-data-dir=" + user_data_dir);
+    } else if (browsish_temp_profile.CreateUniqueTempDir()) {
+      // Always provide a real user-data-dir so headless_mode_init does not
+      // force --incognito (which disables Chrome Extensions).
+      browsish_ch_args.emplace_back(
+          "--user-data-dir=" + browsish_temp_profile.GetPath().value());
+    }
+    const char* offline_env = std::getenv("BROWSISH_OFFLINE");
+    if (offline_env && std::string_view(offline_env) == "1") {
+      browsish_ch_args.emplace_back(
+          "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost");
+    }
+    for (auto& flag : extra_chrome_flags) {
+      browsish_ch_args.push_back(std::move(flag));
+    }
+    browsish_ch_argv.reserve(browsish_ch_args.size() + 1);
+    for (const auto& s : browsish_ch_args) {
+      browsish_ch_argv.push_back(s.c_str());
+    }
+    browsish_ch_argv.push_back(nullptr);
+    params.argc = static_cast<int>(browsish_ch_args.size());
+    params.argv = browsish_ch_argv.data();
+  } else {
+    params.argc = argc;
+    params.argv = argv;
+  }
+#else
+  params.argc = argc;
+  params.argv = argv;
+#endif
+  base::CommandLine::Init(params.argc, params.argv);
+#endif  // BUILDFLAG(IS_WIN)'''
+    text = text.replace(argv_needle, browsish_argv_hook, 1)
+    cmain.write_text(text)
+    print("patched chrome/app/chrome_main.cc")
+elif 'NativeNotifications,SystemNotifications' not in text:
+    old_df = '"--disable-features=BackForwardCache,PaintHolding,ChromeWhatsNewUI"'
+    new_df = '"--disable-features=BackForwardCache,PaintHolding,ChromeWhatsNewUI,NativeNotifications,SystemNotifications"'
+    if old_df in text:
+        text = text.replace(old_df, new_df, 1)
+        cmain.write_text(text)
+        print("updated --disable-features in chrome/app/chrome_main.cc")
+
+# 19. Link browsish_server_obj into //chrome (chrome_initial on Linux, chrome_dll/chrome_framework on macOS)
+c_gn = src / "chrome/BUILD.gn"
+text = c_gn.read_text()
+c_gn_changed = False
+if 'import("//headless/headless.gni")' not in text:
+    imp_needle = 'import("//build/config/chrome_build.gni")'
+    assert imp_needle in text, "import needle not found in chrome/BUILD.gn"
+    text = text.replace(
+        imp_needle,
+        imp_needle + '\nimport("//headless/headless.gni")',
+        1,
+    )
+    c_gn_changed = True
+
+if "browsish_server_obj" not in text:
+    linux_needle = '''      if (is_linux && !is_component_build && !using_sanitizer) {
+        version_script = "//build/linux/chrome.map"
+        inputs = [ version_script ]
+        ldflags += [ "-Wl,--version-script=" +
+                     rebase_path(version_script, root_build_dir) ]
+      }'''
+    assert linux_needle in text, "linux version_script needle not found in chrome/BUILD.gn"
+    linux_addition = linux_needle + '''
+
+      if (browsish_server_obj != "") {
+        if (!defined(inputs)) {
+          inputs = []
+        }
+        inputs += [ browsish_server_obj ]
+        ldflags += [ rebase_path(browsish_server_obj, root_build_dir) ]
+        if (!defined(libs)) {
+          libs = []
+        }
+        libs += [
+          "dl",
+          "pthread",
+          "m",
+        ]
+      }'''
+    text = text.replace(linux_needle, linux_addition, 1)
+
+    mac_dll_needle = '''    if (is_component_build) {
+      frameworks = [ "Carbon.framework" ]
+    }
+
+    ldflags = [ "-ObjC" ]'''
+    assert mac_dll_needle in text, "mac chrome_dll needle not found in chrome/BUILD.gn"
+    mac_dll_addition = mac_dll_needle + '''
+
+    if (is_component_build && browsish_server_obj != "") {
+      inputs = [ browsish_server_obj ]
+      ldflags += [ rebase_path(browsish_server_obj, root_build_dir) ]
+      frameworks += [
+        "CoreFoundation.framework",
+        "Security.framework",
+      ]
+    }'''
+    text = text.replace(mac_dll_needle, mac_dll_addition, 1)
+
+    mac_fw_needle = '''    if (!is_component_build) {
+      # Specify a sensible install_name for static builds. The library is
+      # dlopen()ed so this is not used to resolve the module.
+      ldflags += [ "-Wl,-install_name,@executable_path/../Frameworks/$chrome_framework_name.framework/Versions/$chrome_framework_version/$chrome_framework_name" ]
+    }'''
+    assert mac_fw_needle in text, "mac chrome_framework needle not found in chrome/BUILD.gn"
+    mac_fw_addition = mac_fw_needle.replace(
+        "\n    }",
+        '''
+      if (browsish_server_obj != "") {
+        inputs = [ browsish_server_obj ]
+        ldflags += [ rebase_path(browsish_server_obj, root_build_dir) ]
+        frameworks = [
+          "CoreFoundation.framework",
+          "Security.framework",
+        ]
+      }
+    }''',
+        1,
+    )
+    text = text.replace(mac_fw_needle, mac_fw_addition, 1)
+    c_gn_changed = True
+
+if c_gn_changed:
+    c_gn.write_text(text)
+    print("patched chrome/BUILD.gn")
+
+# Allow live permission prompts in --headless=new when running under Browsish
+# (BrowsishChromeHost attaches a TabPermissionObserver + BrowsishPermissionPrompt
+# so users and /api/prompts can explicitly Allow/Deny every prompt).
+prm_cc = src / "components/permissions/permission_request_manager.cc"
+if prm_cc.exists():
+    prm_text = prm_cc.read_text()
+    if '"browsish-port"' not in prm_text:
+        prm_needle = "  if (display::Screen::Get()->IsHeadless()) {"
+        if prm_needle in prm_text:
+            prm_text = prm_text.replace(
+                prm_needle,
+                "  if (display::Screen::Get()->IsHeadless() &&\n"
+                '      !base::CommandLine::ForCurrentProcess()->HasSwitch("browsish-port")) {',
+                1,
+            )
+            prm_cc.write_text(prm_text)
+            print("patched components/permissions/permission_request_manager.cc")
 PY
 
 echo "==> browsish Chromium hook applied cleanly."

@@ -2,9 +2,10 @@ FROM --platform=linux/amd64 debian:trixie-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Minimal runtime shared libraries + fonts for static Linux browsish (Chromium headless_shell).
+# Minimal runtime shared libraries + fonts + curl for full Linux Chrome browsish (`//chrome --headless=new`).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    curl \
     fonts-dejavu-core \
     fonts-liberation \
     fonts-noto-color-emoji \
@@ -38,13 +39,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tar \
     gzip \
   && rm -rf /var/lib/apt/lists/* \
-  && mkdir -p /data/profile /run/browsish
+  && mkdir -p /data/profile /run/browsish /opt/browsish
 
-COPY bin/browsish /usr/local/bin/browsish
+COPY bin/browsish-chrome/ /opt/browsish/
 COPY container/entrypoint.sh /usr/local/bin/browsish-entrypoint
 COPY container/browsish-ctl /usr/local/bin/browsish-ctl
 
-RUN chmod +x /usr/local/bin/browsish /usr/local/bin/browsish-entrypoint /usr/local/bin/browsish-ctl
+RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-entrypoint /usr/local/bin/browsish-ctl \
+  && ln -sf /opt/browsish/chrome /usr/local/bin/browsish
 
 EXPOSE 4747
 

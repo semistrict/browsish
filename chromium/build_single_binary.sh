@@ -9,22 +9,26 @@ set -euo pipefail
 # Modes:
 #   default       Full static zero-sidecar single binary in `out/BrowsishSingle`
 #                 (is_component_build=false, embedded .pak, embedded ICU, embedded V8 snapshot)
+#   --chrome      Full Chrome (`//chrome`, `--headless=new`) bundle in `out/BrowsishChrome`
+#                 with real Profile, Extensions, chrome://settings, Permissions & Notifications
 #   --component   Fast incremental link in `out/Browsish` (component build for quick local testing)
 #   --gn-only     Build client + Rust staticlib + run `gn gen`, stop before `autoninja`
 #   --skip-client Reuse existing `client/dist` without running `pnpm build`
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CHROME_MODE=0
 COMPONENT_MODE=0
 GN_ONLY=0
 SKIP_CLIENT=0
 
 for arg in "$@"; do
   case "$arg" in
+    --chrome)      CHROME_MODE=1 ;;
     --component)   COMPONENT_MODE=1 ;;
     --gn-only)     GN_ONLY=1 ;;
     --skip-client) SKIP_CLIENT=1 ;;
     -h|--help)
-      sed -n '3,16p' "$0"
+      sed -n '3,18p' "$0"
       exit 0
       ;;
     *)
@@ -89,7 +93,13 @@ if [ ! -d "$SRC/headless" ]; then
   exit 1
 fi
 
-if [ "$COMPONENT_MODE" = "1" ]; then
+if [ "$CHROME_MODE" = "1" ]; then
+  if [ "$COMPONENT_MODE" = "1" ]; then
+    OUT_DIR="${BROWSISH_OUT_DIR:-out/BrowsishChromeComponent}"
+  else
+    OUT_DIR="${BROWSISH_OUT_DIR:-out/BrowsishChrome}"
+  fi
+elif [ "$COMPONENT_MODE" = "1" ]; then
   OUT_DIR="${BROWSISH_OUT_DIR:-out/Browsish}"
   # If reusing a pre-built component out dir that was compiled without cc_wrapper,
   # don't flip cc_wrapper unexpectedly and trigger a full rebuild unless explicitly requested.
@@ -148,6 +158,7 @@ if [ "$OS" = "Darwin" ]; then
     -Wl,-exported_symbol,_browsish_inproc_on_bvs_envelope \
     -Wl,-exported_symbol,_browsish_inproc_on_cdp_message \
     -Wl,-exported_symbol,_browsish_inproc_on_tab_closed \
+    -Wl,-exported_symbol,_browsish_inproc_on_host_event \
     -Wl,-force_load,"$STATICLIB" \
     -o "$LOCALIZED_OBJ"
 elif [ "$OS" = "Linux" ]; then
@@ -167,6 +178,7 @@ elif [ "$OS" = "Linux" ]; then
     --keep-global-symbol=browsish_inproc_on_bvs_envelope \
     --keep-global-symbol=browsish_inproc_on_cdp_message \
     --keep-global-symbol=browsish_inproc_on_tab_closed \
+    --keep-global-symbol=browsish_inproc_on_host_event \
     "$MERGED_OBJ" "$LOCALIZED_OBJ"
   rm -f "$MERGED_OBJ"
 else
@@ -199,7 +211,13 @@ GN
   if [ "$OS" = "Darwin" ]; then
     echo "angle_enable_metal = false"
   fi
-  if [ "$COMPONENT_MODE" = "1" ]; then
+  if [ "$CHROME_MODE" = "1" ]; then
+    if [ "$COMPONENT_MODE" = "1" ]; then
+      echo "is_component_build = true"
+    else
+      echo "is_component_build = false"
+    fi
+  elif [ "$COMPONENT_MODE" = "1" ]; then
     echo "is_component_build = true"
   else
     cat <<'GN'
@@ -227,7 +245,9 @@ elif [ -n "$CC_WRAPPER" ]; then
 fi
 
 echo "==> Running gn gen $OUT_DIR"
-if [ "$COMPONENT_MODE" = "1" ]; then
+if [ "$CHROME_MODE" = "1" ]; then
+  gn gen "$OUT_DIR" --root-target="//chrome" --root-pattern="//chrome"
+elif [ "$COMPONENT_MODE" = "1" ]; then
   gn gen "$OUT_DIR"
 else
   # Scope GN to //headless:browsish so unrelated test-only targets (e.g. ui/views/examples)
@@ -237,6 +257,47 @@ fi
 
 if [ "$GN_ONLY" = "1" ]; then
   echo "==> --gn-only requested; stopping before autoninja."
+  exit 0
+fi
+
+if [ "$CHROME_MODE" = "1" ]; then
+  echo "==> Building //chrome with -j $JOBS"
+  nice -n 10 autoninja -j "$JOBS" -C "$OUT_DIR" chrome
+
+  if [ "$OS" = "Linux" ]; then
+    BUNDLE_DIR="$ROOT/target/release/browsish-chrome"
+    rm -rf "$BUNDLE_DIR"
+    mkdir -p "$BUNDLE_DIR/locales"
+    cp "$SRC/$OUT_DIR/chrome" "$BUNDLE_DIR/chrome"
+    ln -sf chrome "$BUNDLE_DIR/browsish"
+    for f in \
+      chrome_crashpad_handler \
+      resources.pak \
+      chrome_100_percent.pak \
+      chrome_200_percent.pak \
+      icudtl.dat \
+      v8_context_snapshot.bin \
+      snapshot_blob.bin \
+      vk_swiftshader_icd.json \
+      libEGL.so \
+      libGLESv2.so \
+      libvk_swiftshader.so \
+      libvulkan.so.1; do
+      if [ -f "$SRC/$OUT_DIR/$f" ]; then
+        cp "$SRC/$OUT_DIR/$f" "$BUNDLE_DIR/$f"
+      fi
+    done
+    if [ -f "$SRC/$OUT_DIR/locales/en-US.pak" ]; then
+      cp "$SRC/$OUT_DIR/locales/en-US.pak" "$BUNDLE_DIR/locales/en-US.pak"
+    fi
+    echo "==> Staged Linux Chrome runtime bundle at: $BUNDLE_DIR"
+    ls -lh "$BUNDLE_DIR"
+  elif [ "$OS" = "Darwin" ]; then
+    APP_BIN="$SRC/$OUT_DIR/Chromium.app/Contents/MacOS/Chromium"
+    echo "==> Built macOS Chrome bundle at: $APP_BIN"
+    ln -sf "$APP_BIN" "$ROOT/target/release/browsish-chrome"
+    ls -lh "$APP_BIN"
+  fi
   exit 0
 fi
 
