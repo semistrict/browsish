@@ -755,6 +755,23 @@ impl ChromiumSession {
         );
     }
 
+    pub fn set_viewport(&self, viewport_w: f32, viewport_h: f32) {
+        let w = (viewport_w.round() as u32).max(320);
+        let h = (viewport_h.round() as u32).max(240);
+        *self.last_viewport.lock().unwrap() = (w, h);
+        let mobile = self.mobile_emulation.load(Ordering::Relaxed);
+        self.send_cdp(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": w,
+                "height": h,
+                "deviceScaleFactor": 1,
+                "mobile": mobile,
+            }),
+        );
+        let _ = self.a11y_trigger_tx.send(());
+    }
+
     pub async fn handle_javascript_dialog(
         &self,
         accept: bool,

@@ -641,6 +641,7 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         .route("/api/activity", get(activity_handler))
         .route("/api/capabilities", get(capabilities_handler))
         .route("/api/theme", get(get_theme_handler).post(set_theme_handler))
+        .route("/api/viewport", post(set_viewport_handler))
         .route("/ws", get(ws_handler))
         .route("/api/events", get(events_ws_handler))
         .route("/api/wt-info", get(wt_info_handler))
@@ -826,6 +827,79 @@ async fn set_theme_handler(
             "ok": true,
             "applied": applied,
             "color_scheme": active_scheme,
+        }),
+    )
+}
+
+async fn set_viewport_handler(
+    State(state): State<Arc<AppState>>,
+    body: String,
+) -> impl IntoResponse {
+    let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+    let Some(width) = parsed.get("width").and_then(Value::as_f64) else {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "missing numeric width" }),
+        );
+    };
+    let Some(height) = parsed.get("height").and_then(Value::as_f64) else {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "missing numeric height" }),
+        );
+    };
+    let dpr = parsed
+        .get("dpr")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0)
+        .clamp(0.5, 4.0) as f32;
+    let w = (width as f32).clamp(320.0, 7680.0);
+    let h = (height as f32).clamp(240.0, 4320.0);
+
+    let scheme: Option<String> = parsed
+        .get("color_scheme")
+        .and_then(Value::as_str)
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "dark" => Some("dark".to_owned()),
+            "light" => Some("light".to_owned()),
+            _ => None,
+        });
+
+    if let Some(ref s) = scheme {
+        *state.color_scheme.lock().unwrap() = Some(s.clone());
+    }
+
+    let sessions: Vec<Arc<ChromiumSession>> = {
+        let mut pool = state.tab_pool.lock().unwrap();
+        pool.last_viewport = (w, h, dpr);
+        pool.tabs.iter().map(|t| Arc::clone(&t.session)).collect()
+    };
+
+    for s in &sessions {
+        s.set_viewport(w, h);
+        if let Some(ref cs) = scheme {
+            s.set_color_scheme(cs);
+        }
+    }
+
+    tracing::info!(
+        width = w,
+        height = h,
+        dpr,
+        color_scheme = ?scheme,
+        tabs = sessions.len(),
+        "resized remote Chrome window & theme to current device"
+    );
+
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "width": w.round() as u32,
+            "height": h.round() as u32,
+            "dpr": dpr,
+            "color_scheme": state.color_scheme.lock().unwrap().clone(),
+            "tabs_updated": sessions.len(),
         }),
     )
 }

@@ -1120,6 +1120,15 @@ async function boot() {
         urlInput.select();
       },
       toggleHud: () => btnHud.click(),
+      getViewport: () => currentViewport(),
+      applyLocalResize: () => {
+        const vp = currentViewport();
+        viewZoom.reset();
+        viewZoom.setViewport(vp.w, vp.h);
+        backend?.resize(vp.w, vp.h, vp.dpr);
+        backend?.setViewZoom(1, vp.w * 0.5, vp.h * 0.5, 0, 0);
+        return vp;
+      },
     },
     bareMode,
   );

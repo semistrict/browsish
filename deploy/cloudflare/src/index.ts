@@ -257,6 +257,7 @@ function isWriteOnlyDebugPath(pathname: string): boolean {
     pathname.startsWith("/api/extensions/") ||
     pathname === "/api/events" ||
     pathname === "/api/theme" ||
+    pathname === "/api/viewport" ||
     pathname.startsWith("/_browsish/push/")
   ) {
     return true;

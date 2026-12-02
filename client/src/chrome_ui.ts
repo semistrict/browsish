@@ -62,6 +62,8 @@ export interface ChromeUiCallbacks {
   tabClose: (tabId: number) => void;
   focusUrlBar: () => void;
   toggleHud: () => void;
+  getViewport: () => { w: number; h: number; dpr: number };
+  applyLocalResize: () => { w: number; h: number; dpr: number };
 }
 
 function getBasePath(): string {
@@ -202,6 +204,16 @@ export class ChromeUiController {
   }
 
   private bindUiHandlers(): void {
+    const btnFit = document.getElementById("btn-fit-device");
+    btnFit?.addEventListener("click", async () => {
+      await this.fitToCurrentDevice();
+      btnFit.style.borderColor = "#38bdf8";
+      btnFit.style.color = "#38bdf8";
+      window.setTimeout(() => {
+        btnFit.style.borderColor = "";
+        btnFit.style.color = "";
+      }, 650);
+    });
     this.btnInbox?.addEventListener("click", () => this.openDrawer("inbox"));
     this.btnExtensions?.addEventListener("click", () => this.openDrawer("extensions"));
     this.btnMenu?.addEventListener("click", () => this.openDrawer("browser"));
@@ -386,6 +398,31 @@ export class ChromeUiController {
       }
     } catch {
       // ignore if server is still waking up
+    }
+  }
+
+  public async fitToCurrentDevice(): Promise<void> {
+    if (this.isReadOnly) return;
+    const vp = this.cb.applyLocalResize();
+    const scheme =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches
+        ? "dark"
+        : "light";
+    this.ownsColorScheme = true;
+    try {
+      await fetch(apiPath("/api/viewport"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          width: vp.w,
+          height: vp.h,
+          dpr: vp.dpr,
+          color_scheme: scheme,
+        }),
+      });
+    } catch {
+      // ignore transient network failure; WS ViewportResize already sent
     }
   }
 
@@ -1419,14 +1456,35 @@ export class ChromeUiController {
     const grid = document.createElement("div");
     grid.className = "drawer-quick-grid";
 
-    const addAction = (label: string, onClick: () => void, active = false) => {
+    const addAction = (
+      label: string,
+      onClick: () => void,
+      active = false,
+      fullWidth = false,
+    ) => {
       const b = document.createElement("button");
       b.type = "button";
       b.className = `drawer-btn ${active ? "primary" : ""}`;
+      if (fullWidth) {
+        b.style.gridColumn = "1 / -1";
+      }
       b.textContent = label;
       b.addEventListener("click", onClick);
       grid.append(b);
     };
+
+    if (!this.isReadOnly) {
+      const vp = this.cb.getViewport();
+      addAction(
+        `Resize to This Device (${Math.round(vp.w)}×${Math.round(vp.h)})`,
+        async () => {
+          await this.fitToCurrentDevice();
+          this.closeDrawer();
+        },
+        true,
+        true,
+      );
+    }
 
     addAction(
       this.mobileMode ? "Mobile Site (On)" : "Request Mobile Site",

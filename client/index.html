@@ -1301,6 +1301,7 @@
 
       body.browsish-readonly #btn-inbox,
       body.browsish-readonly #btn-extensions,
+      body.browsish-readonly #btn-fit-device,
       body.browsish-readonly #btn-menu,
       body.browsish-readonly #ext-strip {
         display: none;
@@ -1421,6 +1422,11 @@
           <input id="url-input" type="text" value="browsish://demo" aria-label="Address bar" spellcheck="false" />
         </form>
         <div id="ext-strip" aria-label="Installed Chrome extensions"></div>
+        <button id="btn-fit-device" class="toolbar-icon-btn" type="button" title="Resize window & theme to this device" aria-label="Resize window to this device">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4" />
+          </svg>
+        </button>
         <button id="btn-extensions" class="toolbar-icon-btn" type="button" title="Chrome Extensions" aria-label="Chrome Extensions">🧩</button>
         <button id="btn-inbox" class="toolbar-icon-btn" type="button" title="Notifications & Permissions" aria-label="Notifications">🔔<span id="inbox-badge">0</span></button>
         <button id="btn-menu" class="toolbar-icon-btn" type="button" title="Chrome Settings & Controls" aria-label="Browser menu">⋯</button>
