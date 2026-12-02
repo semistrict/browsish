@@ -39,17 +39,17 @@ struct SessionSnapshot {
     latest_a11y: Option<Vec<u8>>,
 }
 
-/// Retains the latest resource snapshot of a live Chromium tab and forwards
-/// live + delta-resynced BVS frames to whichever WebSocket client is currently attached.
+/// Retains the latest resource snapshot of a live Chromium tab and fans out
+/// live + delta-resynced BVS frames to all concurrently attached WebSocket clients.
 pub struct SessionSink {
-    state: Mutex<(SessionSnapshot, Option<ActiveSubscriber>)>,
+    state: Mutex<(SessionSnapshot, Vec<ActiveSubscriber>)>,
     on_meta_change: Option<mpsc::UnboundedSender<()>>,
 }
 
 impl SessionSink {
     pub fn new(on_meta_change: Option<mpsc::UnboundedSender<()>>) -> Self {
         Self {
-            state: Mutex::new((SessionSnapshot::default(), None)),
+            state: Mutex::new((SessionSnapshot::default(), Vec::new())),
             on_meta_change,
         }
     }
@@ -57,7 +57,7 @@ impl SessionSink {
     /// Attaches a WebSocket client to this session and enqueues only the resources
     /// not already present in `known`, followed by the latest `SceneFrame` and `PageMeta`.
     /// Enqueuing under the lock guarantees strict FIFO ordering so live frames cannot
-    /// overtake snapshot resource definitions.
+    /// overtake snapshot resource definitions. Existing subscribers remain attached.
     pub fn attach(
         &self,
         tx: mpsc::UnboundedSender<Vec<u8>>,
@@ -65,7 +65,9 @@ impl SessionSink {
     ) -> u64 {
         let sub_id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.state.lock().unwrap();
-        let (snap, sub) = &mut *guard;
+        let (snap, subs) = &mut *guard;
+        subs.retain(|s| !s.tx.is_closed());
+
         let mut k = known.lock().unwrap();
 
         for (&font_id, (hash, frame)) in &snap.fonts {
@@ -115,8 +117,9 @@ impl SessionSink {
         if let Some(a11y) = &snap.latest_a11y {
             let _ = tx.send(a11y.clone());
         }
+        drop(k);
 
-        *sub = Some(ActiveSubscriber {
+        subs.push(ActiveSubscriber {
             id: sub_id,
             tx,
             known: Arc::clone(&known),
@@ -125,54 +128,58 @@ impl SessionSink {
     }
 
     pub fn detach(&self) {
-        self.state.lock().unwrap().1 = None;
+        self.state.lock().unwrap().1.clear();
     }
 
     pub fn detach_if(&self, sub_id: u64) {
         let mut guard = self.state.lock().unwrap();
-        if guard.1.as_ref().is_some_and(|s| s.id == sub_id) {
-            guard.1 = None;
-        }
+        guard.1.retain(|s| s.id != sub_id);
     }
 
     pub fn emit_font(&self, font_id: u64, frame: Vec<u8>) {
         let hash = content_id(&frame);
         let mut guard = self.state.lock().unwrap();
-        let (snap, sub) = &mut *guard;
+        let (snap, subs) = &mut *guard;
         snap.fonts.insert(font_id, (hash, frame.clone()));
-        if let Some(s) = sub {
+        subs.retain(|s| {
             let mut k = s.known.lock().unwrap();
             if k.fonts.get(&font_id) != Some(&hash) {
                 k.fonts.insert(font_id, hash);
-                let _ = s.tx.send(frame);
+                s.tx.send(frame.clone()).is_ok()
+            } else {
+                !s.tx.is_closed()
             }
-        }
+        });
     }
 
     pub fn emit_image(&self, image_id: u64, frame: Vec<u8>) {
         let mut guard = self.state.lock().unwrap();
-        let (snap, sub) = &mut *guard;
+        let (snap, subs) = &mut *guard;
         snap.images.insert(image_id, frame.clone());
-        if let Some(s) = sub {
+        subs.retain(|s| {
             let mut k = s.known.lock().unwrap();
             if k.images.insert(image_id) {
-                let _ = s.tx.send(frame);
+                s.tx.send(frame.clone()).is_ok()
+            } else {
+                !s.tx.is_closed()
             }
-        }
+        });
     }
 
     pub fn emit_display_list(&self, dl_id: u64, frame: Vec<u8>) {
         let hash = content_id(&frame);
         let mut guard = self.state.lock().unwrap();
-        let (snap, sub) = &mut *guard;
+        let (snap, subs) = &mut *guard;
         snap.display_lists.insert(dl_id, (hash, frame.clone()));
-        if let Some(s) = sub {
+        subs.retain(|s| {
             let mut k = s.known.lock().unwrap();
             if k.display_lists.get(&dl_id) != Some(&hash) {
                 k.display_lists.insert(dl_id, hash);
-                let _ = s.tx.send(frame);
+                s.tx.send(frame.clone()).is_ok()
+            } else {
+                !s.tx.is_closed()
             }
-        }
+        });
     }
 
     pub fn emit_external_texture(
@@ -188,7 +195,7 @@ impl SessionSink {
             const MAX_GOP_FRAMES: usize = 90;
             const MAX_TRACKED_GOPS: usize = 8;
             let mut guard = self.state.lock().unwrap();
-            let (snap, sub) = &mut *guard;
+            let (snap, subs) = &mut *guard;
             snap.external_textures.remove(&surface_id);
             snap.gop_clock = snap.gop_clock.wrapping_add(1);
             let tick = snap.gop_clock;
@@ -211,34 +218,32 @@ impl SessionSink {
                     gop.push(frame.clone());
                 }
             }
-            if let Some(s) = sub {
-                let _ = s.tx.send(frame);
-            }
+            subs.retain(|s| s.tx.send(frame.clone()).is_ok());
             return;
         }
 
         let hash = content_id(&frame);
         let mut guard = self.state.lock().unwrap();
-        let (snap, sub) = &mut *guard;
+        let (snap, subs) = &mut *guard;
         snap.external_texture_gops.remove(&surface_id);
         snap.external_textures
             .insert(surface_id, (hash, frame.clone()));
-        if let Some(s) = sub {
+        subs.retain(|s| {
             let mut k = s.known.lock().unwrap();
             if k.external_textures.get(&surface_id) != Some(&hash) {
                 k.external_textures.insert(surface_id, hash);
-                let _ = s.tx.send(frame);
+                s.tx.send(frame.clone()).is_ok()
+            } else {
+                !s.tx.is_closed()
             }
-        }
+        });
     }
 
     pub fn emit_scene(&self, frame: Vec<u8>) {
         let mut guard = self.state.lock().unwrap();
-        let (snap, sub) = &mut *guard;
+        let (snap, subs) = &mut *guard;
         snap.latest_scene = Some(frame.clone());
-        if let Some(s) = sub {
-            let _ = s.tx.send(frame);
-        }
+        subs.retain(|s| s.tx.send(frame.clone()).is_ok());
     }
 
     pub fn emit_meta(&self, frame: Vec<u8>) {
@@ -248,40 +253,32 @@ impl SessionSink {
         }
     }
 
-    /// Updates `latest_meta` and forwards to the active subscriber without triggering
+    /// Updates `latest_meta` and forwards to all active subscribers without triggering
     /// `on_meta_change` (used for cursor-only changes that do not affect `TabList`).
     pub fn emit_meta_silent(&self, frame: Vec<u8>) {
         let mut guard = self.state.lock().unwrap();
-        let (snap, sub) = &mut *guard;
+        let (snap, subs) = &mut *guard;
         snap.latest_meta = Some(frame.clone());
-        if let Some(s) = sub {
-            let _ = s.tx.send(frame);
-        }
+        subs.retain(|s| s.tx.send(frame.clone()).is_ok());
     }
 
     pub fn emit_cursor_regions(&self, frame: Vec<u8>) {
         let mut guard = self.state.lock().unwrap();
-        let (snap, sub) = &mut *guard;
+        let (snap, subs) = &mut *guard;
         snap.latest_cursor_regions = Some(frame.clone());
-        if let Some(s) = sub {
-            let _ = s.tx.send(frame);
-        }
+        subs.retain(|s| s.tx.send(frame.clone()).is_ok());
     }
 
     pub fn emit_a11y(&self, frame: Vec<u8>) {
         let mut guard = self.state.lock().unwrap();
-        let (snap, sub) = &mut *guard;
+        let (snap, subs) = &mut *guard;
         snap.latest_a11y = Some(frame.clone());
-        if let Some(s) = sub {
-            let _ = s.tx.send(frame);
-        }
+        subs.retain(|s| s.tx.send(frame.clone()).is_ok());
     }
 
     pub fn emit_transient(&self, frame: Vec<u8>) {
-        let guard = self.state.lock().unwrap();
-        if let Some(s) = &guard.1 {
-            let _ = s.tx.send(frame);
-        }
+        let mut guard = self.state.lock().unwrap();
+        guard.1.retain(|s| s.tx.send(frame.clone()).is_ok());
     }
 }
 
@@ -338,6 +335,41 @@ mod tests {
             reconnect_batch.push(f);
         }
         assert_eq!(reconnect_batch.len(), 6);
+    }
+
+    #[test]
+    fn multiple_concurrent_subscribers_all_receive_live_frames() {
+        let sink = SessionSink::new(None);
+        sink.emit_font(1, b"font-1".to_vec());
+        sink.emit_scene(b"scene-0".to_vec());
+
+        let known1 = Arc::new(Mutex::new(ClientKnownResources::default()));
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let sub1 = sink.attach(tx1, known1);
+
+        let known2 = Arc::new(Mutex::new(ClientKnownResources::default()));
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let sub2 = sink.attach(tx2, known2);
+
+        // Drain initial attach snapshots.
+        while rx1.try_recv().is_ok() {}
+        while rx2.try_recv().is_ok() {}
+
+        // Emit live updates: BOTH subscribers must receive them.
+        sink.emit_font(2, b"font-2".to_vec());
+        sink.emit_scene(b"scene-1".to_vec());
+        assert_eq!(rx1.try_recv().unwrap(), b"font-2");
+        assert_eq!(rx1.try_recv().unwrap(), b"scene-1");
+        assert_eq!(rx2.try_recv().unwrap(), b"font-2");
+        assert_eq!(rx2.try_recv().unwrap(), b"scene-1");
+
+        // Detaching sub2 must leave sub1 still receiving live frames.
+        sink.detach_if(sub2);
+        sink.emit_scene(b"scene-2".to_vec());
+        assert_eq!(rx1.try_recv().unwrap(), b"scene-2");
+        assert!(rx2.try_recv().is_err());
+
+        sink.detach_if(sub1);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{StatusCode, Uri, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use base64::Engine as _;
@@ -583,6 +583,15 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         .route("/api/tabs/{id}/reference.png", get(tab_reference_png))
         .route("/api/reference.png", get(latest_reference_png))
         .route("/api/sessions/{id}/reference.png", get(session_reference_png))
+        .route("/api/cdp/json", get(cdp_json_list))
+        .route("/api/cdp/json/list", get(cdp_json_list))
+        .route("/api/cdp/json/version", get(cdp_json_version))
+        .route("/api/cdp", get(active_tab_cdp_ws))
+        .route("/api/tabs/{id}/cdp", get(tab_cdp_ws))
+        .route("/api/archive.mhtml", get(active_tab_archive_mhtml))
+        .route("/api/tabs/{id}/archive.mhtml", get(tab_archive_mhtml))
+        .route("/api/fonts", get(active_tab_fonts))
+        .route("/api/tabs/{id}/fonts", get(tab_fonts))
         .with_state(state)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(CorsLayer::permissive());
@@ -1008,6 +1017,269 @@ async fn render_reference_png(session: Option<Arc<ChromiumSession>>) -> impl Int
             format!("reference capture failed: {err}").into_bytes(),
         ),
     }
+}
+
+fn cdp_ws_origin(headers: &HeaderMap) -> (String, String, String) {
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or(s).trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "http".to_owned());
+    let ws_scheme = if proto == "https" || proto == "wss" {
+        "wss".to_owned()
+    } else {
+        "ws".to_owned()
+    };
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or(s).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
+    let prefix = headers
+        .get("x-forwarded-prefix")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .unwrap_or_default();
+    (ws_scheme, host, prefix)
+}
+
+async fn cdp_json_list(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let (ws_scheme, host, prefix) = cdp_ws_origin(&headers);
+    let items: Vec<Value> = {
+        let pool = state.tab_pool.lock().unwrap();
+        pool.tabs
+            .iter()
+            .map(|t| {
+                let meta = t.session.meta_snapshot();
+                let ws_path = format!("{host}{prefix}/api/tabs/{}/cdp", t.tab_id);
+                let ws_url = format!("{ws_scheme}://{ws_path}");
+                let devtools_param = if ws_scheme == "wss" { "wss" } else { "ws" };
+                json!({
+                    "description": "",
+                    "devtoolsFrontendUrl": format!(
+                        "devtools://devtools/bundled/inspector.html?{devtools_param}={ws_path}"
+                    ),
+                    "id": format!("tab-{}", t.tab_id),
+                    "tab_id": t.tab_id,
+                    "title": meta.title,
+                    "type": "page",
+                    "url": meta.url,
+                    "webSocketDebuggerUrl": ws_url,
+                })
+            })
+            .collect()
+    };
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        Value::Array(items).to_string(),
+    )
+}
+
+async fn cdp_json_version(headers: HeaderMap) -> impl IntoResponse {
+    let (ws_scheme, host, prefix) = cdp_ws_origin(&headers);
+    let ws_url = format!("{ws_scheme}://{host}{prefix}/api/cdp");
+    let body = json!({
+        "Browser": "Browsish/1.0",
+        "Protocol-Version": "1.3",
+        "webSocketDebuggerUrl": ws_url,
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+}
+
+async fn active_tab_cdp_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let session = state
+        .tab_pool
+        .lock()
+        .unwrap()
+        .active_session()
+        .map(|(_, s)| s);
+    upgrade_cdp_ws(ws, state, session)
+}
+
+async fn tab_cdp_ws(
+    AxumPath(id): AxumPath<u32>,
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let session = state.tab_pool.lock().unwrap().session_by_id(id);
+    upgrade_cdp_ws(ws, state, session)
+}
+
+fn upgrade_cdp_ws(
+    ws: WebSocketUpgrade,
+    state: Arc<AppState>,
+    session: Option<Arc<ChromiumSession>>,
+) -> axum::response::Response {
+    let Some(session) = session else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({ "error": "no active Chromium session" }).to_string(),
+        )
+            .into_response();
+    };
+    ws.on_upgrade(move |socket| handle_cdp_ws_socket(socket, state, session))
+        .into_response()
+}
+
+async fn handle_cdp_ws_socket(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    session: Arc<ChromiumSession>,
+) {
+    let _active_guard = ActiveClientGuard::enter(Arc::clone(&state));
+    let mut proxy = session.open_cdp_proxy();
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    loop {
+        tokio::select! {
+            incoming = ws_rx.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(txt))) => {
+                        state.touch_activity();
+                        if let Err(err) = proxy.send_raw(&txt) {
+                            let err_payload = json!({
+                                "error": { "code": -32600, "message": err.to_string() }
+                            }).to_string();
+                            if ws_tx.send(Message::Text(err_payload.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(data))) => {
+                        if ws_tx.send(Message::Pong(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Binary(_))) => {
+                        // CDP is JSON-over-text.
+                    }
+                    Some(Err(_)) => break,
+                }
+            }
+            outgoing = proxy.recv() => {
+                match outgoing {
+                    Some(raw) => {
+                        if ws_tx.send(Message::Text(raw.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+}
+
+async fn active_tab_archive_mhtml(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let entry = state.tab_pool.lock().unwrap().active_session();
+    render_archive_mhtml(entry).await
+}
+
+async fn tab_archive_mhtml(
+    AxumPath(id): AxumPath<u32>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let entry = state
+        .tab_pool
+        .lock()
+        .unwrap()
+        .session_by_id(id)
+        .map(|s| (id, s));
+    render_archive_mhtml(entry).await
+}
+
+async fn render_archive_mhtml(
+    entry: Option<(u32, Arc<ChromiumSession>)>,
+) -> axum::response::Response {
+    let Some((tab_id, session)) = entry else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "text/plain")],
+            b"no active Chromium session".to_vec(),
+        )
+            .into_response();
+    };
+    match session.capture_mhtml().await {
+        Ok(mhtml) => (
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "multipart/related; type=\"text/html\"; charset=utf-8".to_owned(),
+                ),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"tab-{tab_id}.mhtml\""),
+                ),
+            ],
+            mhtml.into_bytes(),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CONTENT_TYPE, "text/plain")],
+            format!("MHTML capture failed: {err}").into_bytes(),
+        )
+            .into_response(),
+    }
+}
+
+async fn active_tab_fonts(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let entry = state.tab_pool.lock().unwrap().active_session();
+    render_tab_fonts(entry)
+}
+
+async fn tab_fonts(
+    AxumPath(id): AxumPath<u32>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let entry = state
+        .tab_pool
+        .lock()
+        .unwrap()
+        .session_by_id(id)
+        .map(|s| (id, s));
+    render_tab_fonts(entry)
+}
+
+fn render_tab_fonts(entry: Option<(u32, Arc<ChromiumSession>)>) -> axum::response::Response {
+    let Some((tab_id, session)) = entry else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({ "error": "no active Chromium session" }).to_string(),
+        )
+            .into_response();
+    };
+    let meta = session.meta_snapshot();
+    let body = json!({
+        "tab_id": tab_id,
+        "url": meta.url,
+        "title": meta.title,
+        "fonts": session.font_diagnostics(),
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
 }
 
 fn normalize_url(raw: &str) -> String {

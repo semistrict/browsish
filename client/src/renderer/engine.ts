@@ -303,13 +303,15 @@ export class BrowsishRenderer {
   handleMessage(msg: ServerMessage): void {
     switch (msg.kind) {
       case "DefineFont": {
-        const prev = this.typefaces.get(msg.fontId);
-        if (prev) prev.delete();
         const copy = new Uint8Array(msg.data).buffer;
         const tf = this.ck.Typeface.MakeTypefaceFromData(copy);
         if (tf) {
+          const prev = this.typefaces.get(msg.fontId);
           this.typefaces.set(msg.fontId, tf);
-          if (!this.fallbackTypeface) this.fallbackTypeface = tf;
+          if (!this.fallbackTypeface || this.fallbackTypeface === prev) {
+            this.fallbackTypeface = tf;
+          }
+          if (prev) prev.delete();
         }
         break;
       }
@@ -393,8 +395,14 @@ export class BrowsishRenderer {
       }
       case "EvictResources": {
         for (const id of msg.fonts) {
-          this.typefaces.get(id)?.delete();
+          const prev = this.typefaces.get(id);
           this.typefaces.delete(id);
+          if (prev) {
+            if (this.fallbackTypeface === prev) {
+              this.fallbackTypeface = this.typefaces.values().next().value ?? null;
+            }
+            prev.delete();
+          }
         }
         for (const id of msg.images) {
           if (!this.imageDeclaredDims.delete(id)) {

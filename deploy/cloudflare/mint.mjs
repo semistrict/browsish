@@ -6,22 +6,32 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 
 const INSTANCE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
-const SIG_BYTES = 16; // 128-bit truncated HMAC-SHA256 (22 base64url chars)
+const JWT_HEADER_B64 = toBase64Url(
+  Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })),
+);
 
 function usage() {
-  console.error(`Usage: mint.mjs [instance-id] [options]
+  console.error(`Usage: pnpm run mint [start-url | instance-id] [start-url] [options]
 
-Offline capability URL generator for browsish Cloudflare Containers.
-Signs a Durable Object instance ID locally using SHARED_SECRET — the secret is never sent over the network.
+Offline HS256 JWT capability URL generator for browsish Cloudflare Containers.
+Signs a Durable Object instance ID (and optional start URL) locally using SHARED_SECRET —
+the secret is never sent over the network.
+
+Examples:
+  pnpm run mint
+  pnpm run mint https://news.ycombinator.com
+  pnpm run mint demo https://news.ycombinator.com
+  pnpm run mint --start-url https://deadline.com --open
 
 Options:
-  --url <base-url>     Base URL (default: $BROWSISH_URL or https://browsish.semistrict.com)
-  --secret <secret>    Shared secret (default: $BROWSISH_SHARED_SECRET or ./secrets.json)
-  --write              Print only the read/write URL
-  --read               Print only the read-only URL
-  --json               Print JSON { instanceId, readWriteUrl, readUrl }
-  --open               Open the read/write URL in the default browser
-  -h, --help           Show this help
+  -s, --start-url <url>  Initial URL to open when the instance boots
+  --origin <base-url>    Browsish deployment origin (default: $BROWSISH_URL or https://browsish.semistrict.com)
+  --secret <secret>      Shared secret (default: $BROWSISH_SHARED_SECRET or ./secrets.json)
+  --write                Print only the read/write URL
+  --read                 Print only the read-only URL
+  --json                 Print JSON { instanceId, startUrl, readWriteId, readId, readWriteUrl, readUrl }
+  --open                 Open the read/write URL in the default browser
+  -h, --help             Show this help
 `);
 }
 
@@ -33,12 +43,40 @@ function toBase64Url(buf) {
     .replace(/=+$/g, "");
 }
 
-function signToken(secret, mode, instanceId) {
-  const sig = createHmac("sha256", secret)
-    .update(`browsish:v1:${mode}:${instanceId}`)
-    .digest()
-    .subarray(0, SIG_BYTES);
-  return `${mode}.${instanceId}.${toBase64Url(sig)}`;
+function isUrlLike(value) {
+  return /^https?:\/\//i.test(value);
+}
+
+function normalizeStartUrl(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    console.error(`error: invalid start URL "${raw}" (must be http:// or https://)`);
+    process.exit(2);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    console.error(`error: invalid start URL protocol "${parsed.protocol}" (must be http: or https:)`);
+    process.exit(2);
+  }
+  const normalized = parsed.toString();
+  if (normalized.length > 2048) {
+    console.error("error: start URL exceeds 2048 character limit");
+    process.exit(2);
+  }
+  return normalized;
+}
+
+function signJwt(secret, mode, instanceId, startUrl) {
+  const payload = startUrl
+    ? { m: mode, i: instanceId, u: startUrl }
+    : { m: mode, i: instanceId };
+  const payloadB64 = toBase64Url(Buffer.from(JSON.stringify(payload)));
+  const signingInput = `${JWT_HEADER_B64}.${payloadB64}`;
+  const sig = createHmac("sha256", secret).update(signingInput).digest();
+  return `${signingInput}.${toBase64Url(sig)}`;
 }
 
 function loadSecret(explicitSecret) {
@@ -60,6 +98,7 @@ function loadSecret(explicitSecret) {
 
 const args = process.argv.slice(2);
 let instanceId = "";
+let startUrl = "";
 let baseUrl = process.env.BROWSISH_URL || "https://browsish.semistrict.com";
 let explicitSecret = "";
 let onlyWrite = false;
@@ -72,7 +111,9 @@ for (let i = 0; i < args.length; i++) {
   if (arg === "-h" || arg === "--help") {
     usage();
     process.exit(0);
-  } else if (arg === "--url") {
+  } else if (arg === "-s" || arg === "--start-url" || arg === "--url") {
+    startUrl = args[++i] || "";
+  } else if (arg === "--origin" || arg === "--base-url") {
     baseUrl = args[++i] || "";
   } else if (arg === "--secret") {
     explicitSecret = args[++i] || "";
@@ -88,8 +129,12 @@ for (let i = 0; i < args.length; i++) {
     console.error(`error: unknown flag ${arg}`);
     usage();
     process.exit(2);
+  } else if (isUrlLike(arg) && !startUrl) {
+    startUrl = arg;
   } else if (!instanceId) {
     instanceId = arg;
+  } else if (!startUrl) {
+    startUrl = arg;
   } else {
     console.error(`error: unexpected argument ${arg}`);
     usage();
@@ -108,17 +153,25 @@ if (!INSTANCE_ID_RE.test(instanceId)) {
   process.exit(2);
 }
 
+const normalizedStartUrl = startUrl ? normalizeStartUrl(startUrl) : null;
 const secret = loadSecret(explicitSecret);
 const origin = baseUrl.replace(/\/+$/, "");
-const rwToken = signToken(secret, "rw", instanceId);
-const rToken = signToken(secret, "r", instanceId);
+const rwToken = signJwt(secret, "rw", instanceId, normalizedStartUrl);
+const rToken = signJwt(secret, "r", instanceId, normalizedStartUrl);
 const readWriteUrl = `${origin}/i/${rwToken}/`;
 const readUrl = `${origin}/i/${rToken}/`;
 
 if (asJson) {
   console.log(
     JSON.stringify(
-      { instanceId, readWriteId: rwToken, readId: rToken, readWriteUrl, readUrl },
+      {
+        instanceId,
+        startUrl: normalizedStartUrl,
+        readWriteId: rwToken,
+        readId: rToken,
+        readWriteUrl,
+        readUrl,
+      },
       null,
       2,
     ),
@@ -129,6 +182,9 @@ if (asJson) {
   console.log(readUrl);
 } else {
   console.log(`instance:      ${instanceId}`);
+  if (normalizedStartUrl) {
+    console.log(`start url:     ${normalizedStartUrl}`);
+  }
   console.log(`read/write id: ${rwToken}`);
   console.log(`read-only id:  ${rToken}`);
   console.log(`read/write:    ${readWriteUrl}`);

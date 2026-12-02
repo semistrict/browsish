@@ -366,21 +366,47 @@ fn collect_targets(
 ) -> Result<Vec<(String, String)>, String> {
     let mut targets = Vec::new();
     if !args.no_fixtures && args.fixtures_dir.exists() {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&args.fixtures_dir)
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&args.fixtures_dir)
             .map_err(|e| format!("read fixtures dir failed: {e}"))?
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("html"))
             .collect();
-        files.sort();
-        for f in files {
-            let name = f
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("fixture")
-                .to_string();
-            let file_name = f.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let url = format!("http://127.0.0.1:{fixture_port}/{file_name}");
-            targets.push((name, url));
+        entries.sort();
+        for p in entries {
+            if p.is_file() {
+                match p.extension().and_then(|s| s.to_str()) {
+                    Some("html") => {
+                        let name = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("fixture")
+                            .to_string();
+                        let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        let url = format!("http://127.0.0.1:{fixture_port}/{file_name}");
+                        targets.push((name, url));
+                    }
+                    Some("mhtml") | Some("mht") => {
+                        let name = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("fixture")
+                            .to_string();
+                        let abs = std::fs::canonicalize(&p).unwrap_or(p);
+                        targets.push((name, format!("file://{}", abs.display())));
+                    }
+                    _ => {}
+                }
+            } else if p.is_dir() {
+                let page_mhtml = p.join("page.mhtml");
+                if page_mhtml.is_file() {
+                    let name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("fixture")
+                        .to_string();
+                    let abs = std::fs::canonicalize(&page_mhtml).unwrap_or(page_mhtml);
+                    targets.push((name, format!("file://{}", abs.display())));
+                }
+            }
         }
     }
     if !args.no_wpt

@@ -533,8 +533,11 @@ void BvsSkCanvas::WritePathData(const SkPath& path) {
 
 uint64_t BvsSkCanvas::EnsureFontSent(SkTypeface* typeface) {
   if (!typeface) return 0;
+  static const uint64_t kPidNs =
+      (static_cast<uint64_t>(::getpid()) & 0x0FFFFFFFULL) << 32;
   uint64_t font_id =
-      0xF000000000000000ULL | static_cast<uint64_t>(typeface->uniqueID());
+      0xF000000000000000ULL | kPidNs |
+      static_cast<uint64_t>(typeface->uniqueID());
   if (client_->HasFont(font_id)) {
     return font_id;
   }

@@ -19,13 +19,17 @@ const R2_MULTIPART_CHUNK_BYTES = 6 * 1024 * 1024; // >= 5 MiB R2 minimum part si
 
 const TRUSTED_INSTANCE_HEADER = "x-browsish-instance";
 const TRUSTED_MODE_HEADER = "x-browsish-mode";
+const TRUSTED_START_URL_HEADER = "x-browsish-start-url";
 
 // BVS binary wire envelope: [magic:u16][version:u8][msg_type:u8][flags:u8][reserved:u8][len:u32]
 const BVS_HEADER_LEN = 10;
 const BVS_MSG_CLIENT_HELLO = 0x80;
 
-const TOKEN_RE = /^(r|rw)\.([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})\.([A-Za-z0-9_-]{22})$/;
-const SIG_BYTES = 16; // 128-bit truncated HMAC-SHA256 (22 base64url chars)
+const INSTANCE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const LEGACY_TOKEN_RE = /^(r|rw)\.([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})\.([A-Za-z0-9_-]{22})$/;
+const JWT_TOKEN_RE = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/;
+const SIG_BYTES = 16; // 128-bit truncated HMAC-SHA256 (legacy v1 tokens)
+const JWT_HEADER_B64 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"; // {"alg":"HS256","typ":"JWT"}
 
 type SnapshotRecord = {
   snapshot_id: string;
@@ -48,6 +52,37 @@ function toBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
+function fromBase64UrlText(b64url: string): string | null {
+  try {
+    const padded =
+      b64url.replace(/-/g, "+").replace(/_/g, "/") +
+      "=".repeat((4 - (b64url.length % 4)) % 4);
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeStartUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 async function importHmacKey(secret: string): Promise<CryptoKey> {
   return crypto.subtle.importKey(
     "raw",
@@ -58,7 +93,7 @@ async function importHmacKey(secret: string): Promise<CryptoKey> {
   );
 }
 
-async function computeSignature(
+async function computeLegacySignature(
   secret: string,
   mode: AccessMode,
   instanceId: string,
@@ -74,13 +109,36 @@ async function computeSignature(
   return toBase64Url(full.subarray(0, SIG_BYTES));
 }
 
+async function computeJwtSignature(
+  secret: string,
+  signingInput: string,
+): Promise<string> {
+  const key = await importHmacKey(secret);
+  const full = new Uint8Array(
+    await crypto.subtle.sign(
+      "HMAC",
+      key,
+      new TextEncoder().encode(signingInput),
+    ),
+  );
+  return toBase64Url(full);
+}
+
 async function signToken(
   secret: string,
   mode: AccessMode,
   instanceId: string,
+  startUrl?: string | null,
 ): Promise<string> {
-  const sig = await computeSignature(secret, mode, instanceId);
-  return `${mode}.${instanceId}.${sig}`;
+  const payload = startUrl
+    ? { m: mode, i: instanceId, u: startUrl }
+    : { m: mode, i: instanceId };
+  const payloadB64 = toBase64Url(
+    new TextEncoder().encode(JSON.stringify(payload)),
+  );
+  const signingInput = `${JWT_HEADER_B64}.${payloadB64}`;
+  const sig = await computeJwtSignature(secret, signingInput);
+  return `${signingInput}.${sig}`;
 }
 
 async function sha256Bytes(value: string): Promise<Uint8Array> {
@@ -99,20 +157,90 @@ async function constantTimeEqual(a: string, b: string): Promise<boolean> {
 async function verifyToken(
   secret: string,
   token: string,
-): Promise<{ mode: AccessMode; instanceId: string } | null> {
+): Promise<{ mode: AccessMode; instanceId: string; startUrl: string | null } | null> {
   if (!secret) {
     return null;
   }
-  const match = TOKEN_RE.exec(token);
-  if (!match) {
+
+  // 1. Backward-compatible legacy v1 capability token: <r|rw>.<instanceId>.<22-char-sig>
+  const legacyMatch = LEGACY_TOKEN_RE.exec(token);
+  if (legacyMatch) {
+    const mode = legacyMatch[1] as AccessMode;
+    const instanceId = legacyMatch[2];
+    const suppliedSig = legacyMatch[3];
+    const expectedSig = await computeLegacySignature(secret, mode, instanceId);
+    const ok = await constantTimeEqual(suppliedSig, expectedSig);
+    return ok ? { mode, instanceId, startUrl: null } : null;
+  }
+
+  // 2. Standard HS256 JWT capability token: <header>.<payload>.<sig>
+  const jwtMatch = JWT_TOKEN_RE.exec(token);
+  if (!jwtMatch) {
     return null;
   }
-  const mode = match[1] as AccessMode;
-  const instanceId = match[2];
-  const suppliedSig = match[3];
-  const expectedSig = await computeSignature(secret, mode, instanceId);
-  const ok = await constantTimeEqual(suppliedSig, expectedSig);
-  return ok ? { mode, instanceId } : null;
+  const [, headerB64, payloadB64, suppliedSig] = jwtMatch;
+  const expectedSig = await computeJwtSignature(secret, `${headerB64}.${payloadB64}`);
+  if (!(await constantTimeEqual(suppliedSig, expectedSig))) {
+    return null;
+  }
+
+  const headerText = fromBase64UrlText(headerB64);
+  const payloadText = fromBase64UrlText(payloadB64);
+  if (!headerText || !payloadText) {
+    return null;
+  }
+
+  let headerObj: { alg?: unknown };
+  let payloadObj: { m?: unknown; i?: unknown; u?: unknown; exp?: unknown };
+  try {
+    headerObj = JSON.parse(headerText);
+    payloadObj = JSON.parse(payloadText);
+  } catch {
+    return null;
+  }
+
+  if (headerObj.alg !== "HS256") {
+    return null;
+  }
+  if (payloadObj.m !== "r" && payloadObj.m !== "rw") {
+    return null;
+  }
+  if (typeof payloadObj.i !== "string" || !INSTANCE_ID_RE.test(payloadObj.i)) {
+    return null;
+  }
+  if (typeof payloadObj.exp === "number" && Date.now() / 1000 > payloadObj.exp) {
+    return null;
+  }
+
+  let startUrl: string | null = null;
+  if (payloadObj.u !== undefined && payloadObj.u !== null) {
+    startUrl = sanitizeStartUrl(payloadObj.u);
+    if (!startUrl) {
+      return null;
+    }
+  }
+
+  return {
+    mode: payloadObj.m,
+    instanceId: payloadObj.i,
+    startUrl,
+  };
+}
+
+function isWriteOnlyDebugPath(pathname: string): boolean {
+  if (
+    pathname === "/api/cdp" ||
+    pathname.startsWith("/api/cdp/") ||
+    pathname === "/api/archive.mhtml" ||
+    pathname === "/api/fonts" ||
+    pathname === "/api/reference.png"
+  ) {
+    return true;
+  }
+  return (
+    /^\/api\/tabs\/[^/]+\/(cdp|archive\.mhtml|fonts|reference\.png)$/.test(pathname) ||
+    /^\/api\/sessions\/[^/]+\/reference\.png$/.test(pathname)
+  );
 }
 
 function sanitizeLabel(input: string): string {
@@ -804,7 +932,10 @@ export class BrowsishContainer extends DurableObject<Env> {
     }
   }
 
-  private async ensureRunning(instanceId: string): Promise<void> {
+  private async ensureRunning(
+    instanceId: string,
+    startUrl: string | null = null,
+  ): Promise<void> {
     const container = this.requireContainer();
     const currentImage = this.getCurrentImageRef();
 
@@ -826,6 +957,13 @@ export class BrowsishContainer extends DurableObject<Env> {
       const targetImage = this.getCurrentImageRef();
       const activeImage = this.getState("active_image_ref");
       this.setState("instance_id", instanceId);
+      const effectiveStartUrl = startUrl ?? this.getState("start_url");
+      if (startUrl && !this.getState("start_url")) {
+        this.setState("start_url", startUrl);
+      }
+      const containerEnv = effectiveStartUrl
+        ? { BROWSISH_START_URL: effectiveStartUrl }
+        : undefined;
 
       if (container.running && activeImage === targetImage) {
         await this.waitForHealthz();
@@ -896,6 +1034,7 @@ export class BrowsishContainer extends DurableObject<Env> {
               image: targetImage,
               instance: INSTANCE_TYPE,
               enableInternet: true,
+              env: containerEnv,
             });
           }
         } else {
@@ -903,6 +1042,7 @@ export class BrowsishContainer extends DurableObject<Env> {
             image: targetImage,
             instance: INSTANCE_TYPE,
             enableInternet: true,
+            env: containerEnv,
           });
         }
 
@@ -1076,6 +1216,7 @@ export class BrowsishContainer extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const instanceId = request.headers.get(TRUSTED_INSTANCE_HEADER);
     const mode = request.headers.get(TRUSTED_MODE_HEADER) as AccessMode | null;
+    const startUrl = sanitizeStartUrl(request.headers.get(TRUSTED_START_URL_HEADER));
     if (!instanceId || (mode !== "r" && mode !== "rw")) {
       return new Response("Forbidden\n", { status: 403 });
     }
@@ -1136,13 +1277,26 @@ export class BrowsishContainer extends DurableObject<Env> {
       });
     }
 
-    // Enforce read-only on HTTP mutating routes.
-    if (mode === "r" && request.method !== "GET" && request.method !== "HEAD") {
+    // Enforce read-only on HTTP mutating routes and write-only debug/CDP/archive endpoints.
+    if (mode === "r" && (request.method !== "GET" && request.method !== "HEAD")) {
       return new Response("Read-only link\n", { status: 403 });
+    }
+    if (mode === "r" && isWriteOnlyDebugPath(url.pathname)) {
+      return new Response("CDP and debug endpoints require a read-write link\n", {
+        status: 403,
+      });
+    }
+
+    const isWsUpgrade =
+      request.headers.get("upgrade")?.toLowerCase() === "websocket";
+    if (isWsUpgrade && mode === "r" && url.pathname !== "/ws") {
+      return new Response("WebSocket endpoint requires a read-write link\n", {
+        status: 403,
+      });
     }
 
     // Automatically start (or restore / migrate) the container for this instance.
-    await this.ensureRunning(instanceId);
+    await this.ensureRunning(instanceId, startUrl);
     this.setState("last_activity_ms", String(Date.now()));
     await this.ensureAlarmScheduled();
 
@@ -1155,9 +1309,8 @@ export class BrowsishContainer extends DurableObject<Env> {
     forwarded.headers.delete("authorization");
     forwarded.headers.delete(TRUSTED_INSTANCE_HEADER);
     forwarded.headers.delete(TRUSTED_MODE_HEADER);
+    forwarded.headers.delete(TRUSTED_START_URL_HEADER);
 
-    const isWsUpgrade =
-      request.headers.get("upgrade")?.toLowerCase() === "websocket";
     if (isWsUpgrade && mode === "r") {
       return this.proxyReadOnlyWebSocket(forwarded);
     }
@@ -1206,7 +1359,7 @@ export default {
       });
     }
 
-    const { mode, instanceId } = verified;
+    const { mode, instanceId, startUrl } = verified;
     const innerPath = rest.slice(slash) || "/";
     const basePath = `/i/${token}/`;
 
@@ -1216,6 +1369,14 @@ export default {
     const doRequest = new Request(innerUrl, request);
     doRequest.headers.set(TRUSTED_INSTANCE_HEADER, instanceId);
     doRequest.headers.set(TRUSTED_MODE_HEADER, mode);
+    if (startUrl) {
+      doRequest.headers.set(TRUSTED_START_URL_HEADER, startUrl);
+    } else {
+      doRequest.headers.delete(TRUSTED_START_URL_HEADER);
+    }
+    doRequest.headers.set("x-forwarded-proto", url.protocol.replace(/:$/, ""));
+    doRequest.headers.set("x-forwarded-host", url.host);
+    doRequest.headers.set("x-forwarded-prefix", `/i/${token}`);
 
     const stub = env.BROWSISH.getByName(instanceId);
     const res = await stub.fetch(doRequest);
@@ -1229,7 +1390,7 @@ export default {
     const contentType = res.headers.get("content-type") ?? "";
     if (innerPath === "/" && contentType.includes("text/html")) {
       const origin = url.origin;
-      const rToken = await signToken(env.SHARED_SECRET, "r", instanceId);
+      const rToken = await signToken(env.SHARED_SECRET, "r", instanceId, startUrl);
       const readUrl = `${origin}/i/${rToken}/`;
       const readWriteUrl =
         mode === "rw" ? `${origin}/i/${token}/` : null;

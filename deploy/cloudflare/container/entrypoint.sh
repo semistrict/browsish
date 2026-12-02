@@ -53,9 +53,15 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
     "$PROFILE_DIR/SingletonSocket" \
     "$PROFILE_DIR/SingletonCookie"
 
+  START_ARGS=()
+  if [ -n "${BROWSISH_START_URL:-}" ]; then
+    START_ARGS=(--start-url "$BROWSISH_START_URL")
+  fi
+
   /usr/local/bin/browsish \
     --listen "0.0.0.0:${PORT}" \
     --user-data-dir "$PROFILE_DIR" \
+    "${START_ARGS[@]}" \
     --no-sandbox &
   CHILD_PID=$!
   printf '%s\n' "$CHILD_PID" > "$PID_FILE"

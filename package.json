@@ -2,6 +2,7 @@
   "name": "browsish",
   "private": true,
   "scripts": {
-    "mint": "node ./deploy/cloudflare/mint.mjs"
+    "mint": "node ./deploy/cloudflare/mint.mjs",
+    "capture-fixture": "node ./scripts/capture-fixture.mjs"
   }
 }

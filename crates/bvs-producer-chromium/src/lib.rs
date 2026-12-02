@@ -136,6 +136,60 @@ impl InProcessTabHandle {
     }
 }
 
+static NEXT_CDP_PROXY_ID: AtomicU64 = AtomicU64::new(1);
+
+struct CdpProxySubscriber {
+    id: u64,
+    id_map: Arc<Mutex<HashMap<u64, Value>>>,
+    tx: mpsc::UnboundedSender<String>,
+}
+
+/// Live bidirectional CDP proxy handle multiplexed onto a tab's existing `DevToolsAgentHost`.
+/// External CDP request IDs are remapped into `next_cdp_id` so they never collide with
+/// internal `browsish` CDP calls, and restored on the way back.
+pub struct CdpProxyHandle {
+    id: u64,
+    cdp_tx: mpsc::UnboundedSender<Value>,
+    next_cdp_id: Arc<AtomicU64>,
+    id_map: Arc<Mutex<HashMap<u64, Value>>>,
+    proxies: Arc<Mutex<Vec<CdpProxySubscriber>>>,
+    rx: mpsc::UnboundedReceiver<String>,
+}
+
+impl CdpProxyHandle {
+    pub fn send_raw(&self, txt: &str) -> Result<(), ChromiumError> {
+        let mut val: Value = serde_json::from_str(txt)
+            .map_err(|e| ChromiumError::Cdp(format!("invalid CDP JSON: {e}")))?;
+        let Some(obj) = val.as_object_mut() else {
+            return Err(ChromiumError::Cdp("CDP message must be a JSON object".into()));
+        };
+        let mut remapped_id: Option<u64> = None;
+        if let Some(orig_id) = obj.get("id").cloned() {
+            let internal_id = self.next_cdp_id.fetch_add(1, Ordering::Relaxed);
+            self.id_map.lock().unwrap().insert(internal_id, orig_id);
+            obj.insert("id".to_owned(), json!(internal_id));
+            remapped_id = Some(internal_id);
+        }
+        if self.cdp_tx.send(val).is_err() {
+            if let Some(internal_id) = remapped_id {
+                self.id_map.lock().unwrap().remove(&internal_id);
+            }
+            return Err(ChromiumError::Cdp("CDP channel closed".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn recv(&mut self) -> Option<String> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for CdpProxyHandle {
+    fn drop(&mut self) {
+        self.proxies.lock().unwrap().retain(|p| p.id != self.id);
+    }
+}
+
 /// Drives a patched Chromium tab, either:
 /// - Out-of-process (`spawn` / `spawn_with_args`): child `headless_shell`, localhost CDP WebSocket, `AF_UNIX` BVS socket
 /// - In-process (`from_in_process`): shared `HeadlessBrowser`, in-process `DevToolsAgentHost`, sandbox-safe Mojo `BrowsishBvsSink`
@@ -144,10 +198,12 @@ pub struct ChromiumSession {
     socket_path: Option<PathBuf>,
     on_close: Option<Box<dyn FnOnce() + Send + Sync>>,
     sink: Arc<SessionSink>,
+    font_subsetter: Arc<Mutex<FontSubsetter>>,
     cdp_tx: mpsc::UnboundedSender<Value>,
     next_cdp_id: Arc<AtomicU64>,
     pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>>,
     pending_cdp_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>>,
     meta_state: Arc<Mutex<PageMetaState>>,
     last_viewport: Mutex<(u32, u32)>,
     has_native_cursor: bool,
@@ -361,6 +417,8 @@ impl ChromiumSession {
         let reader_ack = Arc::clone(&acked_input_seq);
         let reader_pending = Arc::clone(&pending_scroll_acks);
         let reader_cdp_calls = Arc::clone(&pending_cdp_calls);
+        let cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>> = Arc::new(Mutex::new(Vec::new()));
+        let reader_cdp_proxies = Arc::clone(&cdp_proxies);
         let reader_meta_state = Arc::clone(&meta_state);
         let reader_cdp_tx = cdp_tx.clone();
         let reader_next_id = Arc::clone(&next_cdp_id);
@@ -372,6 +430,7 @@ impl ChromiumSession {
                     &reader_pending,
                     &reader_ack,
                     &reader_cdp_calls,
+                    &reader_cdp_proxies,
                     &reader_meta_state,
                     &reader_cdp_tx,
                     &reader_next_id,
@@ -390,10 +449,12 @@ impl ChromiumSession {
             socket_path: Some(socket_path),
             on_close: None,
             sink,
+            font_subsetter,
             cdp_tx,
             next_cdp_id,
             pending_scroll_acks,
             pending_cdp_calls,
+            cdp_proxies,
             meta_state,
             last_viewport: Mutex::new((0, 0)),
             has_native_cursor: false,
@@ -474,6 +535,8 @@ impl ChromiumSession {
         let reader_pending = Arc::clone(&pending_scroll_acks);
         let reader_ack = Arc::clone(&acked_input_seq);
         let reader_cdp_calls = Arc::clone(&pending_cdp_calls);
+        let cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>> = Arc::new(Mutex::new(Vec::new()));
+        let reader_cdp_proxies = Arc::clone(&cdp_proxies);
         let reader_meta_state = Arc::clone(&meta_state);
         let reader_cdp_tx = cdp_tx.clone();
         let reader_next_id = Arc::clone(&next_cdp_id);
@@ -495,6 +558,7 @@ impl ChromiumSession {
                     &reader_pending,
                     &reader_ack,
                     &reader_cdp_calls,
+                    &reader_cdp_proxies,
                     &reader_meta_state,
                     &reader_cdp_tx,
                     &reader_next_id,
@@ -542,10 +606,12 @@ impl ChromiumSession {
             socket_path: None,
             on_close: Some(Box::new(on_close)),
             sink,
+            font_subsetter,
             cdp_tx,
             next_cdp_id,
             pending_scroll_acks,
             pending_cdp_calls,
+            cdp_proxies,
             meta_state,
             last_viewport: Mutex::new((0, 0)),
             has_native_cursor: true,
@@ -1598,6 +1664,47 @@ impl ChromiumSession {
             .decode(b64)
             .map_err(|e| ChromiumError::Cdp(format!("invalid screenshot base64: {e}")))
     }
+
+    /// Captures a self-contained MHTML archive of the current page via CDP
+    /// `Page.captureSnapshot({ format: "mhtml" })` for offline regression fixtures.
+    pub async fn capture_mhtml(&self) -> Result<String, ChromiumError> {
+        let res = self
+            .cdp_call("Page.captureSnapshot", json!({ "format": "mhtml" }))
+            .await?;
+        res.get("data")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| ChromiumError::Cdp("Page.captureSnapshot missing data".into()))
+    }
+
+    /// Opens a multiplexed CDP proxy handle connected to this tab's live DevTools session.
+    pub fn open_cdp_proxy(&self) -> CdpProxyHandle {
+        let id = NEXT_CDP_PROXY_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let id_map = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut proxies = self.cdp_proxies.lock().unwrap();
+            proxies.retain(|p| !p.tx.is_closed());
+            proxies.push(CdpProxySubscriber {
+                id,
+                id_map: Arc::clone(&id_map),
+                tx,
+            });
+        }
+        CdpProxyHandle {
+            id,
+            cdp_tx: self.cdp_tx.clone(),
+            next_cdp_id: Arc::clone(&self.next_cdp_id),
+            id_map,
+            proxies: Arc::clone(&self.cdp_proxies),
+            rx,
+        }
+    }
+
+    /// Returns diagnostic metadata for all fonts registered in this tab's `FontSubsetter`.
+    pub fn font_diagnostics(&self) -> Vec<Value> {
+        self.font_subsetter.lock().unwrap().diagnostics()
+    }
 }
 
 impl Drop for ChromiumSession {
@@ -1905,6 +2012,7 @@ fn handle_cdp_incoming(
     pending_scroll_acks: &Mutex<HashMap<u64, u64>>,
     acked_input_seq: &AtomicU64,
     pending_cdp_calls: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    cdp_proxies: &Arc<Mutex<Vec<CdpProxySubscriber>>>,
     meta_state: &Arc<Mutex<PageMetaState>>,
     cdp_tx: &mpsc::UnboundedSender<Value>,
     next_cdp_id: &Arc<AtomicU64>,
@@ -1925,8 +2033,24 @@ fn handle_cdp_incoming(
         if let Some(waiter) = pending_cdp_calls.lock().unwrap().remove(&cdp_id) {
             let _ = waiter.send(val.clone());
         }
+        let mut proxies = cdp_proxies.lock().unwrap();
+        proxies.retain(|p| !p.tx.is_closed());
+        for proxy in proxies.iter() {
+            if let Some(orig_id) = proxy.id_map.lock().unwrap().remove(&cdp_id) {
+                let mut out = val.clone();
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("id".to_owned(), orig_id);
+                }
+                let _ = proxy.tx.send(out.to_string());
+                break;
+            }
+        }
     }
     if let Some(method) = val.get("method").and_then(Value::as_str) {
+        {
+            let mut proxies = cdp_proxies.lock().unwrap();
+            proxies.retain(|p| p.tx.send(txt.to_owned()).is_ok());
+        }
         match method {
             "Page.frameNavigated" => {
                 let is_top = val.pointer("/params/frame/parentId").is_none();
@@ -2398,6 +2522,7 @@ fn process_bvs_envelope(
                     data,
                 }) => {
                     font_subsetter.lock().unwrap().register_font(
+                        conn_id,
                         font_id,
                         ttc_index,
                         family_hint,
@@ -2422,7 +2547,7 @@ fn process_bvs_envelope(
                     let font_updates = font_subsetter
                         .lock()
                         .unwrap()
-                        .process_display_list(&mut ops);
+                        .process_display_list(conn_id, &mut ops);
                     for font_msg in font_updates {
                         if let ServerMessage::DefineFont { font_id, .. } = font_msg {
                             sink.emit_font(font_id, encode_server_message(&font_msg));
@@ -2456,7 +2581,7 @@ fn process_bvs_envelope(
                 bvs_proto::decode_server_message(raw_envelope)
                 && !fonts.is_empty()
             {
-                font_subsetter.lock().unwrap().evict_fonts(&fonts);
+                font_subsetter.lock().unwrap().evict_fonts(conn_id, &fonts);
             }
         }
         MSG_SCENE_FRAME => {
