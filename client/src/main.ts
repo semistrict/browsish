@@ -30,6 +30,7 @@ import {
   type TabInfo,
 } from "./bvs/types";
 import { BrowsishRenderer, type RenderStats } from "./renderer/engine";
+import { ScrollWireCoalescer } from "./renderer/scroll";
 import { TouchController, ViewZoomController, type ViewZoomState } from "./renderer/touch";
 import type { MainToWorkerMsg, WorkerToMainMsg } from "./renderer/worker-protocol";
 import { NET_PROFILES, type NetSimStats } from "./transport/netsim";
@@ -1291,6 +1292,21 @@ async function boot() {
       },
     });
 
+    const scrollCoalescer = new ScrollWireCoalescer((ev) => {
+      ws.send(
+        encodeScrollEvent(
+          ev.seq,
+          ev.scrollId,
+          ev.x,
+          ev.y,
+          ev.deltaX,
+          ev.deltaY,
+          ev.predX,
+          ev.predY,
+        ),
+      );
+    });
+
     backend = {
       resize: (w, h, dpr) => {
         renderer.resize(w, h, dpr);
@@ -1315,7 +1331,16 @@ async function boot() {
           const sc = renderer.scroll.documentScrollOffsets();
           onScrollSync(sc.localX, sc.localY);
         }
-        ws.send(encodeScrollEvent(inputSeq, scrollId, x, y, deltaX, deltaY, pred.x, pred.y));
+        scrollCoalescer.enqueue({
+          seq: inputSeq,
+          scrollId,
+          x,
+          y,
+          deltaX,
+          deltaY,
+          predX: pred.x,
+          predY: pred.y,
+        });
       },
       key: (kind, modifiers, code, key, text) => {
         inputSeq += 1n;
@@ -1323,11 +1348,13 @@ async function boot() {
       },
       clipboardPaste: (text) => ws.send(encodeClipboardPaste(text)),
       tabCreate: (url = "") => {
+        scrollCoalescer.reset();
         renderer.scroll.reset();
         renderer.resetViewZoom();
         ws.send(encodeTabCreate(url));
       },
       tabSelect: (tabId) => {
+        scrollCoalescer.reset();
         renderer.scroll.reset();
         renderer.resetViewZoom();
         ws.send(encodeTabSelect(tabId));

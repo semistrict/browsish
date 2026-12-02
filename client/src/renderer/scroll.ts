@@ -5,6 +5,7 @@ interface ScrollState {
   predictedX: number;
   predictedY: number;
   lastLocalSeq: bigint;
+  lastLocalTimeMs: number;
 }
 
 /**
@@ -21,6 +22,7 @@ export class ScrollPredictor {
   }
 
   syncFromServer(nodes: ScrollNode[], ackInputSeq: bigint): void {
+    const now = performance.now();
     const active = new Set<number>();
     for (const node of nodes) {
       active.add(node.scrollId);
@@ -31,10 +33,15 @@ export class ScrollPredictor {
           predictedX: node.scrollX,
           predictedY: node.scrollY,
           lastLocalSeq: 0n,
+          lastLocalTimeMs: 0,
         });
       } else {
         existing.node = node;
-        if (ackInputSeq >= existing.lastLocalSeq) {
+        // Wait for both server ack AND brief local-scroll quiescence (120ms) so an
+        // in-flight SceneFrame stamped with a freshly-acked inputSeq never snaps the
+        // viewport backwards mid-drag or mid-fling. Programmatic scrollTo when idle
+        // reconciles immediately.
+        if (ackInputSeq >= existing.lastLocalSeq && now - existing.lastLocalTimeMs >= 120) {
           existing.predictedX = node.scrollX;
           existing.predictedY = node.scrollY;
         }
@@ -74,6 +81,7 @@ export class ScrollPredictor {
     st.predictedX = nextX;
     st.predictedY = nextY;
     st.lastLocalSeq = seq;
+    st.lastLocalTimeMs = performance.now();
     return { x: nextX, y: nextY, changed };
   }
 
@@ -124,5 +132,83 @@ export class ScrollPredictor {
       serverX: best.node.scrollX,
       serverY: best.node.scrollY,
     };
+  }
+}
+
+export interface CoalescedScroll {
+  seq: bigint;
+  scrollId: number;
+  x: number;
+  y: number;
+  deltaX: number;
+  deltaY: number;
+  predX: number;
+  predY: number;
+}
+
+/**
+ * Coalesces high-frequency (60-120Hz) touch/wheel scroll deltas into ~30Hz network
+ * packets while local ScrollPredictor continues rendering every frame at 120fps.
+ * Prevents flooding remote Chromium with 120 mouseWheel + BeginMainFrame cycles/sec
+ * on pages with scroll-linked headers/progress bars.
+ */
+export class ScrollWireCoalescer {
+  private pending: CoalescedScroll | null = null;
+  private timerId: ReturnType<typeof setTimeout> | null = null;
+  private lastFlushMs = 0;
+  private readonly intervalMs: number;
+  private readonly onFlush: (ev: CoalescedScroll) => void;
+
+  constructor(onFlush: (ev: CoalescedScroll) => void, intervalMs = 33) {
+    this.onFlush = onFlush;
+    this.intervalMs = intervalMs;
+  }
+
+  enqueue(ev: CoalescedScroll): void {
+    if (this.pending && this.pending.scrollId !== ev.scrollId) {
+      this.flush();
+    }
+    if (this.pending) {
+      this.pending.seq = ev.seq;
+      this.pending.x = ev.x;
+      this.pending.y = ev.y;
+      this.pending.deltaX += ev.deltaX;
+      this.pending.deltaY += ev.deltaY;
+      this.pending.predX = ev.predX;
+      this.pending.predY = ev.predY;
+    } else {
+      this.pending = { ...ev };
+    }
+
+    const now = performance.now();
+    const elapsed = now - this.lastFlushMs;
+    if (elapsed >= this.intervalMs) {
+      this.flush();
+    } else if (this.timerId === null) {
+      this.timerId = setTimeout(() => {
+        this.timerId = null;
+        this.flush();
+      }, Math.max(1, Math.ceil(this.intervalMs - elapsed)));
+    }
+  }
+
+  flush(): void {
+    if (this.timerId !== null) {
+      clearTimeout(this.timerId);
+      this.timerId = null;
+    }
+    const ev = this.pending;
+    if (!ev) return;
+    this.pending = null;
+    this.lastFlushMs = performance.now();
+    this.onFlush(ev);
+  }
+
+  reset(): void {
+    if (this.timerId !== null) {
+      clearTimeout(this.timerId);
+      this.timerId = null;
+    }
+    this.pending = null;
   }
 }

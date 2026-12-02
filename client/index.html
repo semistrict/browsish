@@ -1088,6 +1088,77 @@
         text-overflow: ellipsis;
         white-space: nowrap;
       }
+      #m-url-form {
+        display: none;
+        flex: 1;
+        min-width: 0;
+        align-items: center;
+        gap: 8px;
+      }
+      #mobile-bar.editing .m-btn,
+      #mobile-bar.editing #m-btn-url {
+        display: none;
+      }
+      #mobile-bar.editing #m-url-form {
+        display: flex;
+      }
+      .m-url-input-wrap {
+        flex: 1;
+        min-width: 0;
+        height: 40px;
+        display: flex;
+        align-items: center;
+        border-radius: 12px;
+        border: 1px solid var(--accent);
+        background: #0f172a;
+        padding: 0 4px 0 12px;
+        box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18);
+      }
+      #m-url-input {
+        flex: 1;
+        min-width: 0;
+        height: 100%;
+        border: none;
+        background: transparent;
+        color: var(--text);
+        font-size: 16px;
+        outline: none;
+        user-select: text;
+        -webkit-user-select: text;
+        -webkit-appearance: none;
+        appearance: none;
+      }
+      #m-url-input::-webkit-search-cancel-button {
+        -webkit-appearance: none;
+      }
+      #m-url-clear {
+        width: 28px;
+        height: 28px;
+        border-radius: 50%;
+        border: none;
+        background: #1e293b;
+        color: #cbd5e1;
+        font-size: 16px;
+        line-height: 1;
+        display: grid;
+        place-items: center;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      #m-url-clear.hidden {
+        display: none;
+      }
+      #m-url-cancel {
+        height: 40px;
+        padding: 0 8px;
+        border: none;
+        background: transparent;
+        color: var(--accent);
+        font-size: 15px;
+        font-weight: 600;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
       #mobile-tab-count {
         min-width: 24px;
         height: 24px;
@@ -1403,6 +1474,24 @@
         <button id="m-btn-url" type="button" aria-label="Address bar"><span id="mobile-url-label">browsish</span></button>
         <button id="m-btn-tabs" class="m-btn" type="button" aria-label="Tabs"><span id="mobile-tab-count">1</span></button>
         <button id="m-btn-menu" class="m-btn" type="button" aria-label="Menu">⋯<span id="mobile-inbox-dot"></span></button>
+        <form id="m-url-form" role="search" novalidate>
+          <div class="m-url-input-wrap">
+            <input
+              id="m-url-input"
+              type="search"
+              inputmode="url"
+              enterkeyhint="go"
+              autocomplete="off"
+              autocapitalize="none"
+              autocorrect="off"
+              spellcheck="false"
+              placeholder="Search or enter website"
+              aria-label="Address or search"
+            />
+            <button id="m-url-clear" type="button" aria-label="Clear address">&#215;</button>
+          </div>
+          <button id="m-url-cancel" type="button">Cancel</button>
+        </form>
       </nav>
     </div>
 

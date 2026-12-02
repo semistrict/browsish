@@ -63,6 +63,7 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
     --user-data-dir "$PROFILE_DIR" \
     "${START_ARGS[@]}" \
     --hide-scrollbars \
+    --disable-smooth-scrolling \
     --no-sandbox &
   CHILD_PID=$!
   printf '%s\n' "$CHILD_PID" > "$PID_FILE"

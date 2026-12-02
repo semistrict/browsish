@@ -153,7 +153,11 @@ export class ChromeUiController {
   private drawerBody: HTMLElement | null;
   private tabSheetBackdrop: HTMLElement | null;
   private tabSheetGrid: HTMLElement | null;
+  private mobileBar: HTMLElement | null;
   private mobileUrlLabel: HTMLElement | null;
+  private mobileUrlForm: HTMLFormElement | null;
+  private mobileUrlInput: HTMLInputElement | null;
+  private mobileUrlClear: HTMLButtonElement | null;
   private mobileTabCount: HTMLElement | null;
   private mobileInboxDot: HTMLElement | null;
   private mobileBackBtn: HTMLButtonElement | null;
@@ -177,7 +181,11 @@ export class ChromeUiController {
     this.drawerBody = document.getElementById("browsish-drawer-body");
     this.tabSheetBackdrop = document.getElementById("tab-sheet-backdrop");
     this.tabSheetGrid = document.getElementById("tab-sheet-grid");
+    this.mobileBar = document.getElementById("mobile-bar");
     this.mobileUrlLabel = document.getElementById("mobile-url-label");
+    this.mobileUrlForm = document.getElementById("m-url-form") as HTMLFormElement | null;
+    this.mobileUrlInput = document.getElementById("m-url-input") as HTMLInputElement | null;
+    this.mobileUrlClear = document.getElementById("m-url-clear") as HTMLButtonElement | null;
     this.mobileTabCount = document.getElementById("mobile-tab-count");
     this.mobileInboxDot = document.getElementById("mobile-inbox-dot");
     this.mobileBackBtn = document.getElementById("m-btn-back") as HTMLButtonElement | null;
@@ -216,7 +224,42 @@ export class ChromeUiController {
     this.mobileBackBtn?.addEventListener("click", () => this.cb.navAction(0));
     this.mobileFwdBtn?.addEventListener("click", () => this.cb.navAction(1));
     document.getElementById("m-btn-url")?.addEventListener("click", () => {
-      this.promptMobileUrl();
+      this.openMobileUrlEditor();
+    });
+    this.mobileUrlForm?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      this.submitMobileUrl();
+    });
+    this.mobileUrlInput?.addEventListener("input", () => {
+      this.syncMobileUrlClearButton();
+    });
+    this.mobileUrlInput?.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        this.closeMobileUrlEditor();
+      }
+    });
+    this.mobileUrlInput?.addEventListener("blur", () => {
+      // Defer close slightly so tapping Clear/Cancel completes before collapsing.
+      window.setTimeout(() => {
+        if (document.activeElement !== this.mobileUrlInput) {
+          this.closeMobileUrlEditor(false);
+        }
+      }, 120);
+    });
+    const keepInputFocus = (e: Event) => {
+      e.preventDefault();
+    };
+    this.mobileUrlClear?.addEventListener("pointerdown", keepInputFocus);
+    this.mobileUrlClear?.addEventListener("mousedown", keepInputFocus);
+    this.mobileUrlClear?.addEventListener("click", () => {
+      if (!this.mobileUrlInput) return;
+      this.mobileUrlInput.value = "";
+      this.syncMobileUrlClearButton();
+      this.mobileUrlInput.focus();
+    });
+    document.getElementById("m-url-cancel")?.addEventListener("click", () => {
+      this.closeMobileUrlEditor();
     });
     document.getElementById("m-btn-tabs")?.addEventListener("click", () => {
       this.openTabSheet();
@@ -1476,21 +1519,46 @@ export class ChromeUiController {
     }
   }
 
-  private promptMobileUrl(): void {
+  private syncMobileUrlClearButton(): void {
+    if (!this.mobileUrlClear || !this.mobileUrlInput) return;
+    this.mobileUrlClear.classList.toggle("hidden", this.mobileUrlInput.value.length === 0);
+  }
+
+  private openMobileUrlEditor(): void {
+    if (this.isReadOnly || !this.mobileBar || !this.mobileUrlInput) return;
     const cur = this.cb.getCurrentUrl();
-    const entered = window.prompt("Go to URL or search:", cur);
-    if (entered && entered.trim()) {
-      const trimmed = entered.trim();
-      const target =
-        trimmed.includes("://") ||
-        trimmed.startsWith("about:") ||
-        trimmed.startsWith("chrome:")
-          ? trimmed
-          : /^[^\s]+\.[^\s]+$/.test(trimmed)
-            ? `https://${trimmed}`
-            : `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
-      this.cb.navigate(target);
+    this.mobileUrlInput.value = cur && cur !== "about:blank" ? cur : "";
+    this.syncMobileUrlClearButton();
+    this.mobileBar.classList.add("editing");
+    // Focus + select synchronously inside the tap gesture so iOS raises the keyboard immediately.
+    this.mobileUrlInput.focus();
+    try {
+      this.mobileUrlInput.setSelectionRange(0, this.mobileUrlInput.value.length);
+    } catch {
+      this.mobileUrlInput.select();
     }
+  }
+
+  private closeMobileUrlEditor(shouldBlur = true): void {
+    this.mobileBar?.classList.remove("editing");
+    if (shouldBlur) {
+      this.mobileUrlInput?.blur();
+    }
+  }
+
+  private submitMobileUrl(): void {
+    const entered = this.mobileUrlInput?.value.trim() ?? "";
+    this.closeMobileUrlEditor();
+    if (!entered) return;
+    const target =
+      entered.includes("://") ||
+      entered.startsWith("about:") ||
+      entered.startsWith("chrome:")
+        ? entered
+        : /^[^\s]+\.[^\s]+$/.test(entered)
+          ? `https://${entered}`
+          : `https://www.google.com/search?q=${encodeURIComponent(entered)}`;
+    this.cb.navigate(target);
   }
 
   private openTabSheet(): void {

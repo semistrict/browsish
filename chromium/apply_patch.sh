@@ -1190,6 +1190,7 @@ if "BrowsishChromeHost" not in text:
     browsish_ch_args.emplace_back("--browsish-inproc");
     browsish_ch_args.emplace_back("--headless=new");
     browsish_ch_args.emplace_back("--hide-scrollbars");
+    browsish_ch_args.emplace_back("--disable-smooth-scrolling");
     browsish_ch_args.emplace_back("--no-first-run");
     browsish_ch_args.emplace_back("--no-default-browser-check");
     browsish_ch_args.emplace_back("--no-startup-window");

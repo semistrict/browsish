@@ -2019,8 +2019,22 @@ fn spawn_cursor_regions_publisher(
     let task = tokio::spawn(async move {
         let mut last_hash: u64 = 0;
         while trigger_rx.recv().await.is_some() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            while trigger_rx.try_recv().is_ok() {}
+            // Trailing-edge debounce: wait until input/scroll settles for 160ms
+            // so we don't run Runtime.evaluate(CURSOR_REGIONS_JS) during active scrolling.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    while trigger_rx.try_recv().is_ok() {}
+                    break;
+                }
+                let wait = remaining.min(Duration::from_millis(160));
+                match tokio::time::timeout(wait, trigger_rx.recv()).await {
+                    Ok(Some(())) => continue,
+                    Ok(None) => return,
+                    Err(_) => break,
+                }
+            }
 
             let Ok(resp) = cdp_call_raw(
                 &cdp_tx,
@@ -2091,9 +2105,23 @@ fn spawn_a11y_publisher(
         let mut tree_seq: u64 = 0;
         let mut last_hash: u64 = 0;
         while trigger_rx.recv().await.is_some() {
-            let _ = cursor_regions_tx.send(());
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            while trigger_rx.try_recv().is_ok() {}
+            // Trailing-edge debounce: wait for 300ms of quiescence before running
+            // expensive Accessibility.getFullAXTree + DOMSnapshot.captureSnapshot
+            // so active mobile/desktop scrolling stays jank-free.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    while trigger_rx.try_recv().is_ok() {}
+                    break;
+                }
+                let wait = remaining.min(Duration::from_millis(300));
+                match tokio::time::timeout(wait, trigger_rx.recv()).await {
+                    Ok(Some(())) => continue,
+                    Ok(None) => return,
+                    Err(_) => break,
+                }
+            }
             let _ = cursor_regions_tx.send(());
 
             let Ok(ax_val) = cdp_call_raw(

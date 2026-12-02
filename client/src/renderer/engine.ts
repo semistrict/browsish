@@ -176,6 +176,7 @@ export class BrowsishRenderer {
     Array<{ id: bigint; gen: number; bounds: Rect; ops: PaintOp[] }>
   >();
   private pendingEvictedImages = new Set<bigint>();
+  private pendingDisplayLists = new Map<bigint, { bounds: Rect; ops: PaintOp[] }>();
   private pictures = new Map<bigint, SkPicture>();
   private latestScene: SceneFrameMsg | null = null;
   private dirty = false;
@@ -380,16 +381,12 @@ export class BrowsishRenderer {
         break;
       }
       case "DefineDisplayList": {
-        const t0 = performance.now();
-        const gen = this.nextDlGen++;
-        this.dlGeneration.set(msg.displayListId, gen);
-        const prev = this.pictures.get(msg.displayListId);
-        if (prev) prev.delete();
-        const pic = this.compileDisplayList(msg.displayListId, gen, msg.bounds, msg.ops);
-        if (pic) this.pictures.set(msg.displayListId, pic);
-        const dt = performance.now() - t0;
-        this.lastCompileMs = dt;
-        if (dt > this.peakCompileMs) this.peakCompileMs = dt;
+        // Coalesce burst updates for the same displayListId and compile inside
+        // the rAF render loop with a per-frame time budget so scrolling stays smooth.
+        this.pendingDisplayLists.set(msg.displayListId, {
+          bounds: msg.bounds,
+          ops: msg.ops,
+        });
         this.dirty = true;
         break;
       }
@@ -413,6 +410,7 @@ export class BrowsishRenderer {
           this.pendingImageDependents.delete(id);
         }
         for (const id of msg.displayLists) {
+          this.pendingDisplayLists.delete(id);
           this.dlGeneration.delete(id);
           this.pictures.get(id)?.delete();
           this.pictures.delete(id);
@@ -668,6 +666,7 @@ export class BrowsishRenderer {
   }
 
   capturePng(): Uint8Array | null {
+    this.flushPendingDisplayLists(Infinity);
     if (this.latestScene) {
       this.dirty = false;
       this.composite(this.latestScene);
@@ -694,11 +693,50 @@ export class BrowsishRenderer {
     }
     this.videoDecoders.clear();
     this.pendingImageDependents.clear();
+    this.pendingDisplayLists.clear();
     this.pictureDependents.clear();
     this.dlGeneration.clear();
     this.externalSurfaceLastSeenFrame.clear();
     for (const t of this.typefaces.values()) t.delete();
     this.surface.delete();
+  }
+
+  private flushPendingDisplayLists(budgetMs: number): void {
+    if (this.pendingDisplayLists.size === 0) return;
+    const start = performance.now();
+    // Prioritize brand-new layers (not yet cached in `pictures`) before updating
+    // already-cached layers (such as scroll-linked progress bars), and honor the
+    // per-frame budget so scrolling never misses vsync.
+    const ordered: bigint[] = [];
+    for (const id of this.pendingDisplayLists.keys()) {
+      if (!this.pictures.has(id)) ordered.push(id);
+    }
+    for (const id of this.pendingDisplayLists.keys()) {
+      if (this.pictures.has(id)) ordered.push(id);
+    }
+
+    let compiled = 0;
+    for (const id of ordered) {
+      if (compiled > 0 && performance.now() - start >= budgetMs) {
+        this.dirty = true;
+        break;
+      }
+      const item = this.pendingDisplayLists.get(id);
+      if (!item) continue;
+      this.pendingDisplayLists.delete(id);
+
+      const t0 = performance.now();
+      const gen = this.nextDlGen++;
+      this.dlGeneration.set(id, gen);
+      const prev = this.pictures.get(id);
+      if (prev) prev.delete();
+      const pic = this.compileDisplayList(id, gen, item.bounds, item.ops);
+      if (pic) this.pictures.set(id, pic);
+      const dt = performance.now() - t0;
+      this.lastCompileMs = dt;
+      if (dt > this.peakCompileMs) this.peakCompileMs = dt;
+      compiled += 1;
+    }
   }
 
   private startLoop(): void {
@@ -710,6 +748,9 @@ export class BrowsishRenderer {
         this.framesInWindow = 0;
         this.wireBytesWindow = 0;
         this.lastWindowTime = now;
+      }
+      if (this.pendingDisplayLists.size > 0) {
+        this.flushPendingDisplayLists(6);
       }
       if (this.dirty && this.latestScene) {
         this.dirty = false;

@@ -498,6 +498,7 @@ export class TouchController {
   private longPressTimer: number | null = null;
   private pendingTapTimer: number | null = null;
   private suppressedTapByMomentum = false;
+  private cachedRect: DOMRect | null = null;
 
   // Touch multi-tap tracking
   private lastTapTimeMs = 0;
@@ -554,7 +555,7 @@ export class TouchController {
   }
 
   private canvasPoint(e: PointerEvent): Point2D {
-    const rect = this.canvas.getBoundingClientRect();
+    const rect = this.cachedRect ?? this.canvas.getBoundingClientRect();
     return {
       x: e.clientX - rect.left,
       y: e.clientY - rect.top,
@@ -582,6 +583,9 @@ export class TouchController {
       // ignore synthetic events
     }
 
+    if (this.activePointers.size === 0) {
+      this.cachedRect = this.canvas.getBoundingClientRect();
+    }
     const pt = this.canvasPoint(e);
     this.activePointers.set(e.pointerId, { id: e.pointerId, x: pt.x, y: pt.y });
 
@@ -712,6 +716,9 @@ export class TouchController {
 
     const pt = this.canvasPoint(e);
     this.activePointers.delete(e.pointerId);
+    if (this.activePointers.size === 0) {
+      this.cachedRect = null;
+    }
 
     if (this.state === "pinch") {
       this.lastPinch = null;
@@ -798,6 +805,7 @@ export class TouchController {
     this.kinetic.cancel();
     this.lastPinch = null;
     if (this.activePointers.size === 0) {
+      this.cachedRect = null;
       this.state = "idle";
       this.primaryPointerId = null;
     }

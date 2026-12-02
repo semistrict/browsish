@@ -17,12 +17,27 @@ import {
 } from "../bvs/codec";
 import { BvsAutoTransport, type TransportKind } from "../transport/wt";
 import { BrowsishRenderer } from "./engine";
+import { ScrollWireCoalescer } from "./scroll";
 import type { MainToWorkerMsg, WorkerToMainMsg } from "./worker-protocol";
 
 let renderer: BrowsishRenderer | null = null;
 let ws: BvsAutoTransport | null = null;
 let transportKind: TransportKind = "WebSocket";
 let inputSeq = 0n;
+const scrollCoalescer = new ScrollWireCoalescer((ev) => {
+  ws?.send(
+    encodeScrollEvent(
+      ev.seq,
+      ev.scrollId,
+      ev.x,
+      ev.y,
+      ev.deltaX,
+      ev.deltaY,
+      ev.predX,
+      ev.predY,
+    ),
+  );
+});
 let viewportW = 1280;
 let viewportH = 800;
 let dpr = 1;
@@ -218,18 +233,16 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
           const sc = renderer.scroll.documentScrollOffsets();
           post({ type: "scrollSync", localX: sc.localX, localY: sc.localY });
         }
-        ws?.send(
-          encodeScrollEvent(
-            inputSeq,
-            scrollId,
-            msg.x,
-            msg.y,
-            msg.deltaX,
-            msg.deltaY,
-            pred.x,
-            pred.y,
-          ),
-        );
+        scrollCoalescer.enqueue({
+          seq: inputSeq,
+          scrollId,
+          x: msg.x,
+          y: msg.y,
+          deltaX: msg.deltaX,
+          deltaY: msg.deltaY,
+          predX: pred.x,
+          predY: pred.y,
+        });
         break;
       }
       case "key":
@@ -240,11 +253,13 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         ws?.send(encodeClipboardPaste(msg.text));
         break;
       case "tabCreate":
+        scrollCoalescer.reset();
         renderer?.scroll.reset();
         renderer?.resetViewZoom();
         ws?.send(encodeTabCreate(msg.url));
         break;
       case "tabSelect":
+        scrollCoalescer.reset();
         renderer?.scroll.reset();
         renderer?.resetViewZoom();
         ws?.send(encodeTabSelect(msg.tabId));
