@@ -7,6 +7,7 @@ import {
 import {
   generateVapidKeyPair,
   sendWebPush,
+  validatePushSubscription,
   type StoredPushSubscription,
   type VapidKeys,
 } from "./webpush";
@@ -563,10 +564,24 @@ function buildInjectedClientSnippet(params: {
 </script>`;
 }
 
+const MAX_PUSH_SUBSCRIPTIONS = 16;
+
+function isPermanentSnapshotMissingError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes("not found") ||
+    msg.includes("no such snapshot") ||
+    msg.includes("does not exist") ||
+    msg.includes("expired") ||
+    msg.includes("404")
+  );
+}
+
 export class BrowsishContainer extends DurableObject<Env> {
   private queue: Promise<unknown> = Promise.resolve();
   private exclusiveDepth = 0;
   private startingPromise: Promise<void> | null = null;
+  private vapidInitPromise: Promise<VapidKeys> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -615,15 +630,30 @@ export class BrowsishContainer extends DurableObject<Env> {
         // regenerate below
       }
     }
-    const keys = await generateVapidKeyPair();
-    this.setState("vapid_keys_json", JSON.stringify(keys));
-    return keys;
+    if (!this.vapidInitPromise) {
+      this.vapidInitPromise = (async () => {
+        const recheck = this.getState("vapid_keys_json");
+        if (recheck) {
+          try {
+            return JSON.parse(recheck) as VapidKeys;
+          } catch {
+            // regenerate below
+          }
+        }
+        const keys = await generateVapidKeyPair();
+        this.setState("vapid_keys_json", JSON.stringify(keys));
+        return keys;
+      })().finally(() => {
+        this.vapidInitPromise = null;
+      });
+    }
+    return this.vapidInitPromise;
   }
 
   private listPushSubscriptions(): StoredPushSubscription[] {
     return this.ctx.storage.sql
       .exec<StoredPushSubscription>(
-        "SELECT endpoint, p256dh, auth FROM push_subscriptions",
+        "SELECT endpoint, p256dh, auth FROM push_subscriptions ORDER BY created_at DESC",
       )
       .toArray();
   }
@@ -640,6 +670,16 @@ export class BrowsishContainer extends DurableObject<Env> {
       sub.p256dh,
       sub.auth,
       Date.now(),
+    );
+    // Cap stored push subscriptions per instance, evicting oldest entries first.
+    this.ctx.storage.sql.exec(
+      `DELETE FROM push_subscriptions
+       WHERE endpoint NOT IN (
+         SELECT endpoint FROM push_subscriptions
+         ORDER BY created_at DESC
+         LIMIT ?
+       )`,
+      MAX_PUSH_SUBSCRIPTIONS,
     );
   }
 
@@ -846,19 +886,27 @@ export class BrowsishContainer extends DurableObject<Env> {
       const proc = await container.exec(["/usr/local/bin/browsish-ctl", "quiesce"]);
       const out = await proc.output();
       if (out.exitCode !== 0) {
-        console.warn(
-          "browsish-ctl quiesce exited non-zero:",
-          out.exitCode,
-          new TextDecoder().decode(out.stderr),
-        );
+        const stderr = new TextDecoder().decode(out.stderr);
+        throw new Error(`browsish-ctl quiesce exited ${out.exitCode}: ${stderr}`);
       }
     } catch (err) {
-      console.warn("browsish-ctl quiesce failed; proceeding with snapshot:", err);
+      await container.exec(["/usr/local/bin/browsish-ctl", "resume"]).catch(() => {});
+      throw new Error("Refusing to snapshot/destroy container after quiesce failure", {
+        cause: err,
+      });
     }
 
-    const snap = await container.snapshotContainer({
-      name: `${reason}-${sanitizeLabel(instanceId)}-${Date.now()}`,
-    });
+    let snap: { id: string; size: number };
+    try {
+      snap = await container.snapshotContainer({
+        name: `${reason}-${sanitizeLabel(instanceId)}-${Date.now()}`,
+      });
+    } catch (err) {
+      // Quiesce succeeded, so resume Chromium before propagating the error so the
+      // container doesn't remain stuck paused while still running.
+      await container.exec(["/usr/local/bin/browsish-ctl", "resume"]).catch(() => {});
+      throw err;
+    }
 
     const row: SnapshotRecord = {
       snapshot_id: snap.id,
@@ -923,15 +971,20 @@ export class BrowsishContainer extends DurableObject<Env> {
         });
         await this.waitForContainerShell();
       } catch (err) {
-        console.warn(
-          `Old snapshot ${stored.snapshot_id} could not be booted (likely expired); starting fresh on new image:`,
-          err,
-        );
         if (container.running) {
           await this.destroyAndWait("Failed migration source start").catch(() => {});
         }
-        this.clearSnapshot();
-        return null;
+        if (isPermanentSnapshotMissingError(err)) {
+          console.warn(
+            `Old snapshot ${stored.snapshot_id} is permanently unavailable; starting fresh on new image:`,
+            err,
+          );
+          this.clearSnapshot();
+          return null;
+        }
+        // Preserve stored snapshot metadata on transient startup/shell failures so
+        // the user's profile is never silently wiped.
+        throw err;
       }
 
       const exportProc = await container.exec(
@@ -1135,21 +1188,25 @@ export class BrowsishContainer extends DurableObject<Env> {
             });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            console.warn(
-              `Snapshot ${snapshot.snapshot_id} failed to restore (${msg}); falling back to fresh image`,
-            );
             if (container.running) {
               await this.destroyAndWait("Failed snapshot boot").catch(() => {});
             }
-            if (msg.toLowerCase().includes("not found")) {
+            if (isPermanentSnapshotMissingError(err)) {
+              console.warn(
+                `Snapshot ${snapshot.snapshot_id} permanently missing (${msg}); falling back to fresh image`,
+              );
               this.clearSnapshot();
+              await startAndWait({
+                image: targetImage,
+                instance: INSTANCE_TYPE,
+                enableInternet: true,
+                env: containerEnv,
+              });
+            } else {
+              // Do not boot an empty profile over a transient restore failure (whose next
+              // checkpoint would overwrite the user's persisted profile).
+              throw err;
             }
-            await startAndWait({
-              image: targetImage,
-              instance: INSTANCE_TYPE,
-              enableInternet: true,
-              env: containerEnv,
-            });
           }
         } else {
           await startAndWait({
@@ -1366,8 +1423,8 @@ export class BrowsishContainer extends DurableObject<Env> {
       const targetUrl = this.getState("rw_base_path") ?? "/";
       let sent = 0;
       let removed = 0;
-      for (const sub of subs) {
-        try {
+      const results = await Promise.allSettled(
+        subs.map(async (sub) => {
           const result = await sendWebPush(
             sub,
             {
@@ -1379,13 +1436,18 @@ export class BrowsishContainer extends DurableObject<Env> {
             },
             vapid,
           );
-          if (result.ok) sent++;
-          else if (result.gone) {
-            this.deletePushSubscription(sub.endpoint);
+          return { sub, result };
+        }),
+      );
+      for (const entry of results) {
+        if (entry.status === "fulfilled") {
+          if (entry.value.result.ok) sent++;
+          else if (entry.value.result.gone) {
+            this.deletePushSubscription(entry.value.sub.endpoint);
             removed++;
           }
-        } catch (err) {
-          console.warn("Web Push delivery error:", err);
+        } else {
+          console.warn("Web Push delivery error:", entry.reason);
         }
       }
       return Response.json({ ok: true, sent, removed });
@@ -1410,14 +1472,11 @@ export class BrowsishContainer extends DurableObject<Env> {
       } catch {
         return Response.json({ error: "invalid JSON" }, { status: 400 });
       }
-      if (!body.endpoint || !body.keys?.p256dh || !body.keys?.auth) {
-        return Response.json({ error: "invalid PushSubscription" }, { status: 400 });
+      const validated = validatePushSubscription(body);
+      if (!validated.ok) {
+        return Response.json({ error: validated.error }, { status: 400 });
       }
-      this.savePushSubscription({
-        endpoint: body.endpoint,
-        p256dh: body.keys.p256dh,
-        auth: body.keys.auth,
-      });
+      this.savePushSubscription(validated.subscription);
       return Response.json({
         ok: true,
         subscriptions: this.listPushSubscriptions().length,
@@ -1527,11 +1586,15 @@ export class BrowsishContainer extends DurableObject<Env> {
     const forwarded = new Request(forwardUrl, request);
     forwarded.headers.delete("host");
     forwarded.headers.delete("authorization");
+    forwarded.headers.delete("x-browsish-readonly");
     forwarded.headers.delete(TRUSTED_INSTANCE_HEADER);
     forwarded.headers.delete(TRUSTED_MODE_HEADER);
     forwarded.headers.delete(TRUSTED_START_URL_HEADER);
     forwarded.headers.delete(TRUSTED_ORIGIN_HEADER);
     forwarded.headers.delete(TRUSTED_BASE_PATH_HEADER);
+    if (mode === "r") {
+      forwarded.headers.set("x-browsish-readonly", "1");
+    }
 
     if (isWsUpgrade && mode === "r") {
       return this.proxyReadOnlyWebSocket(forwarded);

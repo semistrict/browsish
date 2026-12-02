@@ -755,7 +755,7 @@ async fn run(args: Args) -> Result<(), String> {
 
         let ref_img = RgbaImage::decode_png(&ref_png_bytes)?;
         let cand_img = RgbaImage::decode_png(&cand_png_bytes)?;
-        let m = compare(&ref_img, &cand_img);
+        let m = compare(&ref_img, &cand_img)?;
 
         let triptych_path = args.out_dir.join(format!("{name}.png"));
         write_triptych_png(&triptych_path, &ref_img, &cand_img)?;

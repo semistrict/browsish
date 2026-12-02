@@ -190,6 +190,88 @@ async function encryptRfc8291(
   return concat(salt, rsAndLen, asPublicBytes, ciphertext);
 }
 
+function isDisallowedPushHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    return true;
+  }
+  // Reject IPv4 literals in private, loopback, link-local, unspecified, or CGNAT ranges
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+  }
+  // Reject IPv6 literals (loopback, ULA, link-local, or any raw IPv6 endpoint)
+  if (host.includes(":")) {
+    return true;
+  }
+  return false;
+}
+
+export function validatePushSubscription(raw: {
+  endpoint?: unknown;
+  keys?: { p256dh?: unknown; auth?: unknown };
+}): { ok: true; subscription: StoredPushSubscription } | { ok: false; error: string } {
+  if (
+    typeof raw.endpoint !== "string" ||
+    typeof raw.keys?.p256dh !== "string" ||
+    typeof raw.keys?.auth !== "string"
+  ) {
+    return { ok: false, error: "invalid PushSubscription" };
+  }
+  if (raw.endpoint.length === 0 || raw.endpoint.length > 2048) {
+    return { ok: false, error: "invalid push endpoint length" };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.endpoint);
+  } catch {
+    return { ok: false, error: "invalid push endpoint URL" };
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    return { ok: false, error: "push endpoint must be a plain https:// URL" };
+  }
+  if (isDisallowedPushHost(parsed.hostname)) {
+    return { ok: false, error: "disallowed push endpoint host" };
+  }
+  try {
+    const pub = fromBase64Url(raw.keys.p256dh);
+    if (pub.byteLength !== 65 || pub[0] !== 0x04) {
+      return { ok: false, error: "invalid p256dh key" };
+    }
+    const auth = fromBase64Url(raw.keys.auth);
+    if (auth.byteLength !== 16) {
+      return { ok: false, error: "invalid auth secret" };
+    }
+  } catch {
+    return { ok: false, error: "invalid base64url push keys" };
+  }
+  return {
+    ok: true,
+    subscription: {
+      endpoint: parsed.toString(),
+      p256dh: raw.keys.p256dh,
+      auth: raw.keys.auth,
+    },
+  };
+}
+
 export async function sendWebPush(
   sub: StoredPushSubscription,
   payload: PushPayload,
@@ -213,6 +295,8 @@ export async function sendWebPush(
       Urgency: "high",
     },
     body,
+    redirect: "error",
+    signal: AbortSignal.timeout(8_000),
   });
   await res.body?.cancel();
   return {

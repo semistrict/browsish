@@ -64,9 +64,18 @@ class BinReader {
   }
 
   slice(len: number): Uint8Array {
+    if (len < 0 || this.pos + len > this.bytes.byteLength) {
+      throw new RangeError(
+        `Unexpected EOF: requested ${len} bytes at offset ${this.pos} (len=${this.bytes.byteLength})`,
+      );
+    }
     const out = this.bytes.subarray(this.pos, this.pos + len);
     this.pos += len;
     return out;
+  }
+
+  remaining(): number {
+    return Math.max(0, this.bytes.byteLength - this.pos);
   }
 
   str(): string {
@@ -346,6 +355,9 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
   const flags = r.u8();
   r.u8(); // reserved
   const payloadLen = r.u32();
+  if (payloadLen !== r.remaining()) {
+    throw new RangeError(`BVS payload length mismatch: header=${payloadLen}, actual=${r.remaining()}`);
+  }
   const rawPayload = r.slice(payloadLen);
   const payload = (flags & 1) !== 0 ? zstdDecompress(rawPayload) : rawPayload;
   const p = new BinReader(payload);

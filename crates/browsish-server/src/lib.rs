@@ -12,8 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, Query, Request as AxumRequest, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use base64::Engine as _;
@@ -29,7 +30,6 @@ use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
-use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use tracing_subscriber::EnvFilter;
 use wt::WtInfo;
@@ -68,6 +68,11 @@ fn inproc_tab_handles() -> &'static Mutex<HashMap<u64, InProcessTabHandle>> {
 
 fn inproc_host_event_sink() -> &'static Mutex<Option<mpsc::UnboundedSender<String>>> {
     static SINK: OnceLock<Mutex<Option<mpsc::UnboundedSender<String>>>> = OnceLock::new();
+    SINK.get_or_init(|| Mutex::new(None))
+}
+
+fn inproc_tab_closed_sink() -> &'static Mutex<Option<mpsc::UnboundedSender<u64>>> {
+    static SINK: OnceLock<Mutex<Option<mpsc::UnboundedSender<u64>>>> = OnceLock::new();
     SINK.get_or_init(|| Mutex::new(None))
 }
 
@@ -113,6 +118,11 @@ struct Args {
     /// Optional persistent Chromium profile directory (cookies, logins, localStorage survive restarts).
     #[arg(long)]
     user_data_dir: Option<PathBuf>,
+
+    /// Optional shared bearer token required on API, WebSocket, and WebTransport requests
+    /// (also read from `BROWSISH_AUTH_TOKEN`).
+    #[arg(long)]
+    auth_token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -209,6 +219,7 @@ pub struct AppState {
     active_clients: Arc<AtomicUsize>,
     last_activity_ms: Arc<AtomicU64>,
     color_scheme: Arc<Mutex<Option<String>>>,
+    auth_token: Option<String>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -480,6 +491,9 @@ pub unsafe extern "C" fn browsish_inproc_on_cdp_message(
 #[unsafe(no_mangle)]
 pub extern "C" fn browsish_inproc_on_tab_closed(tab_id: u64) {
     inproc_tab_handles().lock().unwrap().remove(&tab_id);
+    if let Some(tx) = inproc_tab_closed_sink().lock().unwrap().as_ref() {
+        let _ = tx.send(tab_id);
+    }
 }
 
 /// Called by Chromium's `BrowsishChromeHost` with a JSON event or command reply
@@ -582,6 +596,42 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         active_clients: Arc::new(AtomicUsize::new(0)),
         last_activity_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
         color_scheme: Arc::new(Mutex::new(None)),
+        auth_token: args
+            .auth_token
+            .or_else(|| std::env::var("BROWSISH_AUTH_TOKEN").ok())
+            .filter(|t| !t.is_empty()),
+    });
+
+    // Clean up tabs closed externally by Chromium (e.g. window.close() or renderer crash).
+    let (tab_closed_tx, mut tab_closed_rx) = mpsc::unbounded_channel::<u64>();
+    *inproc_tab_closed_sink().lock().unwrap() = Some(tab_closed_tx);
+    let tab_closed_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        while let Some(raw_id) = tab_closed_rx.recv().await {
+            let id = raw_id as u32;
+            let (removed, next_active_id) = {
+                let mut pool = tab_closed_state.tab_pool.lock().unwrap();
+                if let Some(pos) = pool.tabs.iter().position(|t| t.tab_id == id) {
+                    let entry = pool.tabs.remove(pos);
+                    if pool.active_tab_id == id {
+                        pool.active_tab_id = pool
+                            .tabs
+                            .get(pos.min(pool.tabs.len().saturating_sub(1)))
+                            .map(|t| t.tab_id)
+                            .unwrap_or(0);
+                    }
+                    (Some(entry.session), pool.active_tab_id)
+                } else {
+                    (None, 0)
+                }
+            };
+            if let Some(session) = removed {
+                tracing::info!(tab_id = id, next_active_id, "removed externally closed tab from pool");
+                tab_closed_state.activate_chrome_tab(next_active_id);
+                tab_closed_state.bump_tab_list();
+                drop(session);
+            }
+        }
     });
 
     // Handle Cmd+Click / middle-click / target=_blank / window.open() tab requests from Chromium tabs.
@@ -682,9 +732,12 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         .route("/api/extensions/{id}/disable", post(disable_extension_handler))
         .route("/api/extensions/{id}", delete(uninstall_extension_handler))
         .route("/api/extensions/{id}/action", post(trigger_extension_action_handler))
-        .with_state(state)
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
-        .layer(CorsLayer::permissive());
+        .with_state(Arc::clone(&state))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            origin_and_auth_middleware,
+        ))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024));
 
     if let Some(dir) = &args.client_dir {
         tracing::info!(path = %dir.display(), "serving web client assets from disk");
@@ -715,6 +768,167 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         return 1;
     }
     0
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn normalize_authority(raw: &str, default_port: Option<&str>) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if let Some(port) = default_port
+        && let Some(stripped) = trimmed.strip_suffix(&format!(":{port}"))
+        && !stripped.contains(']')
+        && !stripped.contains(':')
+    {
+        return stripped.to_owned();
+    }
+    trimmed
+}
+
+fn extract_origin_authority(origin: &str) -> Option<(String, Option<&'static str>)> {
+    let trimmed = origin.trim();
+    let (rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (r, Some("443"))
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (r, Some("80"))
+    } else {
+        return None;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    Some((normalize_authority(authority, default_port), default_port))
+}
+
+fn authority_hostname(authority: &str) -> &str {
+    let trimmed = authority.trim();
+    if let Some(bracketed) = trimmed.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or(trimmed)
+    } else {
+        trimmed.split(':').next().unwrap_or(trimmed)
+    }
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn check_bearer_or_query_token(
+    expected: &str,
+    auth_header: Option<&str>,
+    query: Option<&str>,
+) -> bool {
+    if let Some(auth) = auth_header
+        && let Some(token) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer "))
+        && constant_time_eq(token.trim().as_bytes(), expected.as_bytes())
+    {
+        return true;
+    }
+    if let Some(q) = query
+        && let Some(token) = query_param(q, "token")
+        && constant_time_eq(token.as_bytes(), expected.as_bytes())
+    {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn check_wt_origin_and_auth(
+    state: &AppState,
+    origin: Option<&str>,
+    authority: &str,
+    path: &str,
+    auth_header: Option<&str>,
+) -> Result<(), &'static str> {
+    if let Some(expected) = state.auth_token.as_deref() {
+        let query = path.split_once('?').map(|(_, q)| q);
+        if !check_bearer_or_query_token(expected, auth_header, query) {
+            return Err("unauthorized WebTransport session");
+        }
+    }
+    if let Some(orig) = origin {
+        let Some((orig_auth, _)) = extract_origin_authority(orig) else {
+            return Err("invalid WebTransport origin");
+        };
+        let orig_host = authority_hostname(&orig_auth);
+        let lower_authority = authority.to_ascii_lowercase();
+        let target_host = authority_hostname(&lower_authority);
+        if orig_host != target_host {
+            return Err("cross-origin WebTransport session rejected");
+        }
+    }
+    Ok(())
+}
+
+async fn origin_and_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    req: AxumRequest,
+    next: Next,
+) -> axum::response::Response {
+    let path = req.uri().path();
+    if path == "/healthz" {
+        return next.run(req).await;
+    }
+
+    let headers = req.headers();
+
+    if let Some(expected) = state.auth_token.as_deref() {
+        let auth_hdr = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if !check_bearer_or_query_token(expected, auth_hdr, req.uri().query()) {
+            return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        }
+    }
+
+    if let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let Some((origin_auth, default_port)) = extract_origin_authority(origin_raw) else {
+            return (StatusCode::FORBIDDEN, "invalid origin\n").into_response();
+        };
+        let host_raw = headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()));
+        let Some(host_raw) = host_raw else {
+            return (StatusCode::FORBIDDEN, "missing host\n").into_response();
+        };
+        let expected_auth = normalize_authority(host_raw, default_port);
+        if origin_auth != expected_auth {
+            tracing::warn!(%origin_raw, %host_raw, %path, "rejected cross-origin request");
+            return (StatusCode::FORBIDDEN, "cross-origin request rejected\n").into_response();
+        }
+    }
+
+    if (path.starts_with("/api/") || path == "/ws")
+        && headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
+    {
+        tracing::warn!(%path, "rejected cross-site fetch to API/WS");
+        return (StatusCode::FORBIDDEN, "cross-site request rejected\n").into_response();
+    }
+
+    next.run(req).await
 }
 
 async fn activity_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1529,9 +1743,20 @@ async fn upload_files_handler(
         .map(|v| v as u32);
     let session = {
         let pool = state.tab_pool.lock().unwrap();
-        tab_id
-            .and_then(|id| pool.session_by_id(id))
-            .or_else(|| pool.active_session().map(|(_, s)| s))
+        if let Some(id) = tab_id {
+            match pool.session_by_id(id) {
+                Some(s) => Some(s),
+                None => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({ "error": format!("tab {id} not found") }).to_string(),
+                    );
+                }
+            }
+        } else {
+            pool.active_session().map(|(_, s)| s)
+        }
     };
     let Some(session) = session else {
         return (
@@ -1689,11 +1914,16 @@ async fn serve_embedded_client(uri: Uri) -> impl IntoResponse {
 
 async fn ws_handler(
     ws: WebSocketUpgrade,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let requested_tab = params.get("tab").and_then(|v| v.parse::<u32>().ok());
-    ws.on_upgrade(move |socket| handle_ws_socket(socket, state, requested_tab))
+    let read_only = headers
+        .get("x-browsish-readonly")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    ws.on_upgrade(move |socket| handle_ws_socket(socket, state, requested_tab, read_only))
 }
 
 async fn list_tabs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -2218,7 +2448,12 @@ async fn open_tab_session(
     }
 }
 
-async fn handle_ws_socket(socket: WebSocket, state: Arc<AppState>, requested_tab: Option<u32>) {
+async fn handle_ws_socket(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    requested_tab: Option<u32>,
+    read_only: bool,
+) {
     let session_id = format!(
         "sess-{:x}",
         SystemTime::now()
@@ -2226,11 +2461,11 @@ async fn handle_ws_socket(socket: WebSocket, state: Arc<AppState>, requested_tab
             .unwrap_or_default()
             .as_micros()
     );
-    tracing::info!(%session_id, ?requested_tab, "client connected");
+    tracing::info!(%session_id, ?requested_tab, read_only, "client connected");
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(256);
-    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(512);
 
     let sid_clone = session_id.clone();
     let driver_state = Arc::clone(&state);
@@ -2241,6 +2476,7 @@ async fn handle_ws_socket(socket: WebSocket, state: Arc<AppState>, requested_tab
             outbound_tx,
             driver_state,
             requested_tab,
+            read_only,
         )
         .await;
     });
@@ -2279,18 +2515,19 @@ async fn handle_ws_socket(socket: WebSocket, state: Arc<AppState>, requested_tab
 pub async fn drive_session(
     session_id: &str,
     inbound_rx: mpsc::Receiver<Vec<u8>>,
-    outbound_tx: mpsc::UnboundedSender<Vec<u8>>,
+    outbound_tx: mpsc::Sender<Vec<u8>>,
     state: Arc<AppState>,
 ) {
-    drive_session_with_tab(session_id, inbound_rx, outbound_tx, state, None).await;
+    drive_session_with_tab(session_id, inbound_rx, outbound_tx, state, None, false).await;
 }
 
 async fn drive_session_with_tab(
     session_id: &str,
     inbound_rx: mpsc::Receiver<Vec<u8>>,
-    outbound_tx: mpsc::UnboundedSender<Vec<u8>>,
+    outbound_tx: mpsc::Sender<Vec<u8>>,
     state: Arc<AppState>,
     requested_tab: Option<u32>,
+    read_only: bool,
 ) {
     let _active_guard = ActiveClientGuard::enter(Arc::clone(&state));
     match &state.backend {
@@ -2302,11 +2539,12 @@ async fn drive_session_with_tab(
                 outbound_tx,
                 state,
                 requested_tab,
+                read_only,
             )
             .await;
         }
         ProducerBackend::Synthetic => {
-            drive_synthetic_session(session_id, inbound_rx, outbound_tx).await;
+            drive_synthetic_session(session_id, inbound_rx, outbound_tx, read_only).await;
         }
     }
 }
@@ -2315,9 +2553,10 @@ async fn drive_chromium_session(
     session_id: &str,
     start_url: String,
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
-    out_tx: mpsc::UnboundedSender<Vec<u8>>,
+    out_tx: mpsc::Sender<Vec<u8>>,
     state: Arc<AppState>,
     requested_tab: Option<u32>,
+    read_only: bool,
 ) {
     let hello_ack = ServerMessage::HelloAck {
         session_id: session_id.to_owned(),
@@ -2327,7 +2566,7 @@ async fn drive_chromium_session(
             .as_micros() as u64,
         capabilities: 0,
     };
-    if out_tx.send(encode_server_message(&hello_ack)).is_err() {
+    if out_tx.send(encode_server_message(&hello_ack)).await.is_err() {
         return;
     }
 
@@ -2335,26 +2574,27 @@ async fn drive_chromium_session(
     let mut tab_list_rx = state.tab_list_watch.subscribe();
     let mut last_tab_list_bytes: Vec<u8> = Vec::new();
     let mut active: Option<(u32, Arc<ChromiumSession>, u64)> = None;
+    let mut hello_received = false;
     let mut viewport = (1280.0_f32, 800.0_f32, 1.0_f32);
 
     let send_tab_list = |state: &AppState,
-                         out_tx: &mpsc::UnboundedSender<Vec<u8>>,
+                         out_tx: &mpsc::Sender<Vec<u8>>,
                          last: &mut Vec<u8>,
                          force: bool| {
         let msg = state.tab_pool.lock().unwrap().tab_list_message();
         let bytes = encode_server_message(&msg);
         if force || bytes != *last {
             *last = bytes.clone();
-            let _ = out_tx.send(bytes);
+            let _ = out_tx.try_send(bytes);
         }
     };
 
     loop {
         tokio::select! {
             changed = tab_list_rx.changed() => {
-                if changed.is_ok() && active.is_some() {
+                if changed.is_ok() && (active.is_some() || (read_only && hello_received)) {
                     // If a foreground tab was opened externally (e.g. target=_blank / window.open),
-                    // smoothly switch this client to the newly active tab.
+                    // or a read-only viewer was waiting for the first tab, smoothly attach to the active tab.
                     let maybe_switch = {
                         let pool = state.tab_pool.lock().unwrap();
                         let cur_id = active.as_ref().map(|(id, _, _)| *id);
@@ -2369,11 +2609,13 @@ async fn drive_chromium_session(
                             prev.detach_if(sub_id);
                         }
                         send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, false);
-                        next_s.handle_client_message(ClientMessage::ViewportResize {
-                            viewport_w: viewport.0,
-                            viewport_h: viewport.1,
-                            dpr: viewport.2,
-                        });
+                        if !read_only {
+                            next_s.handle_client_message(ClientMessage::ViewportResize {
+                                viewport_w: viewport.0,
+                                viewport_h: viewport.1,
+                                dpr: viewport.2,
+                            });
+                        }
                         let sub_id = next_s.attach(out_tx.clone(), Arc::clone(&known));
                         active = Some((next_id, next_s, sub_id));
                     } else {
@@ -2386,8 +2628,31 @@ async fn drive_chromium_session(
                     break;
                 };
                 match decode_client_message(&data) {
-                    Ok(msg) => match msg {
+                    Ok(msg) => {
+                        if read_only && !matches!(msg, ClientMessage::ClientHello { .. }) {
+                            continue;
+                        }
+                        match msg {
                         ClientMessage::ClientHello { viewport_w, viewport_h, dpr, .. } => {
+                            hello_received = true;
+                            if read_only {
+                                let existing = {
+                                    let pool = state.tab_pool.lock().unwrap();
+                                    requested_tab
+                                        .and_then(|tid| pool.session_by_id(tid).map(|s| (tid, s)))
+                                        .or_else(|| pool.active_session())
+                                };
+                                if let Some((_, prev, sub_id)) = active.take() {
+                                    prev.detach_if(sub_id);
+                                }
+                                send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
+                                if let Some((tid, s)) = existing {
+                                    tracing::info!(%session_id, tab_id = tid, "attaching read-only viewer without mutating viewport");
+                                    let sub_id = s.attach(out_tx.clone(), Arc::clone(&known));
+                                    active = Some((tid, s, sub_id));
+                                }
+                                continue;
+                            }
                             viewport = (viewport_w, viewport_h, dpr);
                             let existing = {
                                 let mut pool = state.tab_pool.lock().unwrap();
@@ -2577,7 +2842,8 @@ async fn drive_chromium_session(
                                 s.handle_client_message(other);
                             }
                         }
-                    },
+                    }
+                    }
                     Err(err) => {
                         tracing::warn!(%session_id, %err, "invalid BVS client message");
                     }
@@ -2591,8 +2857,8 @@ async fn drive_chromium_session(
     }
 }
 
-fn send_batch_to_chan(
-    out_tx: &mpsc::UnboundedSender<Vec<u8>>,
+async fn send_batch_to_chan(
+    out_tx: &mpsc::Sender<Vec<u8>>,
     cache: &mut ClientCache,
     msgs: Vec<ServerMessage>,
 ) -> bool {
@@ -2601,7 +2867,7 @@ fn send_batch_to_chan(
         if !cache.should_send(&msg, &bytes) {
             continue;
         }
-        if out_tx.send(bytes).is_err() {
+        if out_tx.send(bytes).await.is_err() {
             return false;
         }
     }
@@ -2611,7 +2877,8 @@ fn send_batch_to_chan(
 async fn drive_synthetic_session(
     session_id: &str,
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
-    out_tx: mpsc::UnboundedSender<Vec<u8>>,
+    out_tx: mpsc::Sender<Vec<u8>>,
+    read_only: bool,
 ) {
     let mut cache = ClientCache::default();
     let mut producer = SyntheticProducer::new(1280.0, 800.0, 2.0);
@@ -2625,7 +2892,7 @@ async fn drive_synthetic_session(
             .as_micros() as u64,
         capabilities: 0,
     };
-    if !send_batch_to_chan(&out_tx, &mut cache, vec![hello_ack]) {
+    if !send_batch_to_chan(&out_tx, &mut cache, vec![hello_ack]).await {
         return;
     }
 
@@ -2636,7 +2903,7 @@ async fn drive_synthetic_session(
         tokio::select! {
             _ = tick_interval.tick(), if initialized => {
                 let batch = producer.tick();
-                if !send_batch_to_chan(&out_tx, &mut cache, batch) {
+                if !send_batch_to_chan(&out_tx, &mut cache, batch).await {
                     break;
                 }
             }
@@ -2646,10 +2913,15 @@ async fn drive_synthetic_session(
                 };
                 match decode_client_message(&data) {
                     Ok(msg) => {
+                        if read_only && !matches!(msg, ClientMessage::ClientHello { .. }) {
+                            continue;
+                        }
                         let out = match msg {
                             ClientMessage::ClientHello { viewport_w, viewport_h, dpr, client_name } => {
-                                tracing::info!(%session_id, %client_name, viewport_w, viewport_h, dpr, "client hello");
-                                producer = SyntheticProducer::new(viewport_w, viewport_h, dpr);
+                                tracing::info!(%session_id, %client_name, viewport_w, viewport_h, dpr, read_only, "client hello");
+                                if !read_only {
+                                    producer = SyntheticProducer::new(viewport_w, viewport_h, dpr);
+                                }
                                 initialized = true;
                                 let mut msgs = producer.initial_sync();
                                 msgs.push(ServerMessage::TabList {
@@ -2689,7 +2961,7 @@ async fn drive_synthetic_session(
                             | ClientMessage::SelectOption { .. }
                             | ClientMessage::ContextMenuRequest { .. } => Vec::new(),
                         };
-                        if !send_batch_to_chan(&out_tx, &mut cache, out) {
+                        if !send_batch_to_chan(&out_tx, &mut cache, out).await {
                             break;
                         }
                     }
@@ -2699,5 +2971,33 @@ async fn drive_synthetic_session(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_authority_normalization_matches_same_origin() {
+        let (auth, port) = extract_origin_authority("https://Browsish.Example.com:443").unwrap();
+        assert_eq!(auth, "browsish.example.com");
+        assert_eq!(normalize_authority("browsish.example.com", port), auth);
+        assert_eq!(normalize_authority("browsish.example.com:443", port), auth);
+        assert_ne!(normalize_authority("evil.example.com", port), auth);
+
+        let (local, lport) = extract_origin_authority("http://127.0.0.1:4747").unwrap();
+        assert_eq!(local, "127.0.0.1:4747");
+        assert_eq!(normalize_authority("127.0.0.1:4747", lport), local);
+        assert_ne!(normalize_authority("127.0.0.1:4748", lport), local);
+        assert!(extract_origin_authority("null").is_none());
+    }
+
+    #[test]
+    fn bearer_and_query_token_validation() {
+        assert!(check_bearer_or_query_token("s3cr3t", Some("Bearer s3cr3t"), None));
+        assert!(check_bearer_or_query_token("s3cr3t", None, Some("tab=1&token=s3cr3t")));
+        assert!(!check_bearer_or_query_token("s3cr3t", Some("Bearer wrong"), None));
+        assert!(!check_bearer_or_query_token("s3cr3t", None, Some("tab=1")));
     }
 }

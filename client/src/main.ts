@@ -827,12 +827,13 @@ async function boot() {
   const uploadFilesToTab = async (
     backendDomNodeId: number,
     files: Array<{ name: string; dataBase64: string }>,
+    targetTabId = activeTabId,
   ) => {
     const resp = await fetch("/api/upload", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        tab_id: activeTabId,
+        tab_id: targetTabId,
         backend_dom_node_id: backendDomNodeId,
         files: files.map((f) => ({ name: f.name, data_base64: f.dataBase64 })),
       }),
@@ -841,6 +842,7 @@ async function boot() {
   };
 
   const onFileChooserOpened = (backendDomNodeId: number, multiple: boolean) => {
+    const targetTabId = activeTabId;
     lastFileChooser = { backendDomNodeId, multiple };
     if (bareMode) return;
     const input = document.createElement("input");
@@ -857,7 +859,7 @@ async function boot() {
           dataBase64: uint8ToBase64(new Uint8Array(await file.arrayBuffer())),
         })),
       );
-      await uploadFilesToTab(backendDomNodeId, payload);
+      await uploadFilesToTab(backendDomNodeId, payload, targetTabId);
     });
     document.body.appendChild(input);
     input.click();

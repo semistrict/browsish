@@ -14,6 +14,7 @@ export class BvsAudioPlayer {
   private ctx: AudioContext | null = null;
   private decoders = new Map<number, AudioDecoder>();
   private nextPlayTime = new Map<number, number>();
+  private activeSources = new Map<number, Set<AudioBufferSourceNode>>();
   private chunksReceived = 0;
   private chunksPlayed = 0;
   private opusDecodedFrames = 0;
@@ -127,11 +128,43 @@ export class BvsAudioPlayer {
     const now = this.ctx.currentTime;
     let scheduled = Math.max(now + 0.015, this.nextPlayTime.get(streamId) ?? now + 0.015);
     if (scheduled - now > 0.25) {
+      // Stop any already-queued buffers for this stream before jumping the playhead
+      // so old buffered audio never overlaps the freshly resynced stream.
+      const queued = this.activeSources.get(streamId);
+      if (queued) {
+        for (const oldSrc of queued) {
+          try {
+            oldSrc.stop();
+          } catch {
+            // already stopped
+          }
+          try {
+            oldSrc.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+        queued.clear();
+      }
       scheduled = now + 0.02;
     }
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
     src.connect(this.ctx.destination);
+    let set = this.activeSources.get(streamId);
+    if (!set) {
+      set = new Set();
+      this.activeSources.set(streamId, set);
+    }
+    set.add(src);
+    src.onended = () => {
+      set?.delete(src);
+      try {
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+    };
     src.start(scheduled);
     this.nextPlayTime.set(streamId, scheduled + buf.duration);
     this.chunksPlayed += 1;

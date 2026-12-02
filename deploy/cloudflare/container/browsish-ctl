@@ -25,15 +25,17 @@ case "${1:-}" in
         fi
       fi
     fi
-    # Ensure no stray browsish renderer/helper processes still hold SQLite files open.
+    # Ensure no stray browsish/chrome renderer/helper processes still hold SQLite files open.
     pkill -TERM -x browsish 2>/dev/null || true
+    pkill -TERM -x chrome 2>/dev/null || true
     for _ in $(seq 1 20); do
-      if ! pgrep -x browsish >/dev/null 2>&1; then
+      if ! pgrep -x browsish >/dev/null 2>&1 && ! pgrep -x chrome >/dev/null 2>&1; then
         break
       fi
       sleep 0.1
     done
     pkill -KILL -x browsish 2>/dev/null || true
+    pkill -KILL -x chrome 2>/dev/null || true
     rm -f \
       "$PROFILE_DIR/SingletonLock" \
       "$PROFILE_DIR/SingletonSocket" \

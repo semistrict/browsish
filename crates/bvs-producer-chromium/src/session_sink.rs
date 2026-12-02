@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bvs_proto::content_id;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
 static NEXT_SUBSCRIBER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -12,6 +13,17 @@ const SCROLL_ACTIVE_WINDOW_MS: u64 = 350;
 const LARGE_DL_THRESHOLD_BYTES: usize = 10_000;
 const LARGE_DL_PACE_MS: u64 = 180;
 const SMALL_DL_PACE_MS: u64 = 65;
+
+fn send_required(tx: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>) -> bool {
+    tx.try_send(frame).is_ok()
+}
+
+fn send_droppable(tx: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>) -> bool {
+    match tx.try_send(frame) {
+        Ok(()) | Err(TrySendError::Full(_)) => true,
+        Err(TrySendError::Closed(_)) => false,
+    }
+}
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -32,7 +44,7 @@ pub struct ClientKnownResources {
 
 struct ActiveSubscriber {
     id: u64,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: mpsc::Sender<Vec<u8>>,
     known: Arc<Mutex<ClientKnownResources>>,
 }
 
@@ -83,7 +95,7 @@ impl SessionSink {
     /// overtake snapshot resource definitions. Existing subscribers remain attached.
     pub fn attach(
         &self,
-        tx: mpsc::UnboundedSender<Vec<u8>>,
+        tx: mpsc::Sender<Vec<u8>>,
         known: Arc<Mutex<ClientKnownResources>>,
     ) -> u64 {
         let sub_id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed);
@@ -95,13 +107,16 @@ impl SessionSink {
 
         for (&font_id, (hash, frame)) in &snap.fonts {
             if k.fonts.get(&font_id) != Some(hash) {
-                k.fonts.insert(font_id, *hash);
-                let _ = tx.send(frame.clone());
+                if send_required(&tx, frame.clone()) {
+                    k.fonts.insert(font_id, *hash);
+                }
             }
         }
         for (&image_id, frame) in &snap.images {
-            if k.images.insert(image_id) {
-                let _ = tx.send(frame.clone());
+            if !k.images.contains(&image_id) {
+                if send_required(&tx, frame.clone()) {
+                    k.images.insert(image_id);
+                }
             }
         }
         // Send PictureShader child display lists (>= 0x5000...) before outer layer DLs (0x4000...).
@@ -113,32 +128,34 @@ impl SessionSink {
         dls.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (dl_id, hash, frame) in dls {
             if k.display_lists.get(&dl_id) != Some(&hash) {
-                k.display_lists.insert(dl_id, hash);
-                let _ = tx.send(frame.clone());
+                if send_required(&tx, frame.clone()) {
+                    k.display_lists.insert(dl_id, hash);
+                }
             }
         }
         for (&surface_id, (hash, frame)) in &snap.external_textures {
             if k.external_textures.get(&surface_id) != Some(hash) {
-                k.external_textures.insert(surface_id, *hash);
-                let _ = tx.send(frame.clone());
+                if send_required(&tx, frame.clone()) {
+                    k.external_textures.insert(surface_id, *hash);
+                }
             }
         }
         for (_, gop) in snap.external_texture_gops.values() {
             for frame in gop {
-                let _ = tx.send(frame.clone());
+                let _ = send_droppable(&tx, frame.clone());
             }
         }
         if let Some(scene) = &snap.latest_scene {
-            let _ = tx.send(scene.clone());
+            let _ = send_droppable(&tx, scene.clone());
         }
         if let Some(meta) = &snap.latest_meta {
-            let _ = tx.send(meta.clone());
+            let _ = send_droppable(&tx, meta.clone());
         }
         if let Some(regions) = &snap.latest_cursor_regions {
-            let _ = tx.send(regions.clone());
+            let _ = send_droppable(&tx, regions.clone());
         }
         if let Some(a11y) = &snap.latest_a11y {
-            let _ = tx.send(a11y.clone());
+            let _ = send_droppable(&tx, a11y.clone());
         }
         drop(k);
 
@@ -167,8 +184,12 @@ impl SessionSink {
         subs.retain(|s| {
             let mut k = s.known.lock().unwrap();
             if k.fonts.get(&font_id) != Some(&hash) {
-                k.fonts.insert(font_id, hash);
-                s.tx.send(frame.clone()).is_ok()
+                if send_required(&s.tx, frame.clone()) {
+                    k.fonts.insert(font_id, hash);
+                    true
+                } else {
+                    false
+                }
             } else {
                 !s.tx.is_closed()
             }
@@ -181,11 +202,51 @@ impl SessionSink {
         snap.images.insert(image_id, frame.clone());
         subs.retain(|s| {
             let mut k = s.known.lock().unwrap();
-            if k.images.insert(image_id) {
-                s.tx.send(frame.clone()).is_ok()
+            if !k.images.contains(&image_id) {
+                if send_required(&s.tx, frame.clone()) {
+                    k.images.insert(image_id);
+                    true
+                } else {
+                    false
+                }
             } else {
                 !s.tx.is_closed()
             }
+        });
+    }
+
+    pub fn evict_resources(
+        &self,
+        fonts: &[u64],
+        images: &[u64],
+        display_lists: &[u64],
+        frame: Vec<u8>,
+    ) {
+        let mut guard = self.state.lock().unwrap();
+        let (snap, subs) = &mut *guard;
+        for id in fonts {
+            snap.fonts.remove(id);
+        }
+        for id in images {
+            snap.images.remove(id);
+        }
+        for id in display_lists {
+            snap.display_lists.remove(id);
+            snap.dl_last_sent_ms.remove(id);
+            snap.deferred_dls.remove(id);
+        }
+        subs.retain(|s| {
+            let mut k = s.known.lock().unwrap();
+            for id in fonts {
+                k.fonts.remove(id);
+            }
+            for id in images {
+                k.images.remove(id);
+            }
+            for id in display_lists {
+                k.display_lists.remove(id);
+            }
+            send_required(&s.tx, frame.clone())
         });
     }
 
@@ -320,8 +381,12 @@ impl SessionSink {
         subs.retain(|s| {
             let mut k = s.known.lock().unwrap();
             if k.display_lists.get(&dl_id) != Some(&hash) {
-                k.display_lists.insert(dl_id, hash);
-                s.tx.send(frame.to_vec()).is_ok()
+                if send_required(&s.tx, frame.to_vec()) {
+                    k.display_lists.insert(dl_id, hash);
+                    true
+                } else {
+                    false
+                }
             } else {
                 !s.tx.is_closed()
             }
@@ -364,7 +429,7 @@ impl SessionSink {
                     gop.push(frame.clone());
                 }
             }
-            subs.retain(|s| s.tx.send(frame.clone()).is_ok());
+            subs.retain(|s| send_droppable(&s.tx, frame.clone()));
             return;
         }
 
@@ -377,8 +442,12 @@ impl SessionSink {
         subs.retain(|s| {
             let mut k = s.known.lock().unwrap();
             if k.external_textures.get(&surface_id) != Some(&hash) {
-                k.external_textures.insert(surface_id, hash);
-                s.tx.send(frame.clone()).is_ok()
+                if send_droppable(&s.tx, frame.clone()) {
+                    k.external_textures.insert(surface_id, hash);
+                    true
+                } else {
+                    false
+                }
             } else {
                 !s.tx.is_closed()
             }
@@ -389,7 +458,7 @@ impl SessionSink {
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
         snap.latest_scene = Some(frame.clone());
-        subs.retain(|s| s.tx.send(frame.clone()).is_ok());
+        subs.retain(|s| send_droppable(&s.tx, frame.clone()));
     }
 
     pub fn emit_meta(&self, frame: Vec<u8>) {
@@ -405,26 +474,26 @@ impl SessionSink {
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
         snap.latest_meta = Some(frame.clone());
-        subs.retain(|s| s.tx.send(frame.clone()).is_ok());
+        subs.retain(|s| send_droppable(&s.tx, frame.clone()));
     }
 
     pub fn emit_cursor_regions(&self, frame: Vec<u8>) {
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
         snap.latest_cursor_regions = Some(frame.clone());
-        subs.retain(|s| s.tx.send(frame.clone()).is_ok());
+        subs.retain(|s| send_droppable(&s.tx, frame.clone()));
     }
 
     pub fn emit_a11y(&self, frame: Vec<u8>) {
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
         snap.latest_a11y = Some(frame.clone());
-        subs.retain(|s| s.tx.send(frame.clone()).is_ok());
+        subs.retain(|s| send_droppable(&s.tx, frame.clone()));
     }
 
     pub fn emit_transient(&self, frame: Vec<u8>) {
         let mut guard = self.state.lock().unwrap();
-        guard.1.retain(|s| s.tx.send(frame.clone()).is_ok());
+        guard.1.retain(|s| send_droppable(&s.tx, frame.clone()));
     }
 }
 
@@ -443,7 +512,7 @@ mod tests {
         sink.emit_meta(b"meta-1".to_vec());
 
         let known = Arc::new(Mutex::new(ClientKnownResources::default()));
-        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx1, mut rx1) = mpsc::channel(64);
         sink.attach(tx1, Arc::clone(&known));
 
         let mut first_batch = Vec::new();
@@ -464,7 +533,7 @@ mod tests {
         // Detach and reattach with the same ClientKnownResources (tab switch back):
         // should send ZERO fonts/images/DLs — only SceneFrame + PageMeta!
         sink.detach();
-        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = mpsc::channel(64);
         sink.attach(tx2, Arc::clone(&known));
         let mut delta_batch = Vec::new();
         while let Ok(f) = rx2.try_recv() {
@@ -474,7 +543,7 @@ mod tests {
 
         // Reconnect with a fresh client (empty ClientKnownResources) gets full snapshot!
         let fresh = Arc::new(Mutex::new(ClientKnownResources::default()));
-        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        let (tx3, mut rx3) = mpsc::channel(64);
         sink.attach(tx3, fresh);
         let mut reconnect_batch = Vec::new();
         while let Ok(f) = rx3.try_recv() {
@@ -490,11 +559,11 @@ mod tests {
         sink.emit_scene(b"scene-0".to_vec());
 
         let known1 = Arc::new(Mutex::new(ClientKnownResources::default()));
-        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx1, mut rx1) = mpsc::channel(64);
         let sub1 = sink.attach(tx1, known1);
 
         let known2 = Arc::new(Mutex::new(ClientKnownResources::default()));
-        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = mpsc::channel(64);
         let sub2 = sink.attach(tx2, known2);
 
         // Drain initial attach snapshots.
@@ -532,7 +601,7 @@ mod tests {
         sink.emit_external_texture(42, 5, false, b"d-2b".to_vec());
 
         let known = Arc::new(Mutex::new(ClientKnownResources::default()));
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(64);
         sink.attach(tx, known);
 
         let mut out = Vec::new();
@@ -549,7 +618,7 @@ mod tests {
     async fn display_list_pacing_coalesces_updates_during_scroll_and_flushes_latest() {
         let sink = Arc::new(SessionSink::new(None));
         let known = Arc::new(Mutex::new(ClientKnownResources::default()));
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(64);
         sink.attach(tx, known);
 
         sink.note_scroll_activity();

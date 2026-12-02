@@ -287,13 +287,14 @@ impl ChromiumSession {
         let mut cmd = Command::new(chromium_bin);
         cmd.env("BROWSISH_SOCKET", &socket_path)
             .args(extra_args)
-            .arg("--no-sandbox")
             .arg("--disable-gpu")
-            .arg("--disable-gpu-sandbox")
             .arg("--disable-dev-shm-usage")
             .arg("--disable-audio-output")
             .arg(format!("--remote-debugging-port={cdp_port}"))
             .arg(format!("--window-size={w},{h}"));
+        if std::env::var("BROWSISH_NO_SANDBOX").as_deref() == Ok("1") {
+            cmd.arg("--no-sandbox").arg("--disable-gpu-sandbox");
+        }
         if skip_raster {
             cmd.env("BROWSISH_SKIP_RASTER", "1");
         }
@@ -700,7 +701,7 @@ impl ChromiumSession {
 
     pub fn attach(
         &self,
-        tx: mpsc::UnboundedSender<Vec<u8>>,
+        tx: mpsc::Sender<Vec<u8>>,
         known: Arc<Mutex<ClientKnownResources>>,
     ) -> u64 {
         self.sink.attach(tx, known)
@@ -2659,6 +2660,13 @@ pub async fn pump_bvs_unix_stream(
                 format!("bad BVS header from Chromium: magic=0x{magic:04x} ver={version}"),
             ));
         }
+        const MAX_UNIX_ENVELOPE_PAYLOAD: usize = 64 * 1024 * 1024;
+        if payload_len > MAX_UNIX_ENVELOPE_PAYLOAD {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("oversized BVS payload from Chromium: {payload_len} bytes"),
+            ));
+        }
 
         let mut envelope = vec![0u8; 10 + payload_len];
         envelope[..10].copy_from_slice(&hdr);
@@ -2794,11 +2802,17 @@ fn process_bvs_envelope(
             }
         }
         MSG_EVICT_RESOURCES => {
-            if let Ok(ServerMessage::EvictResources { fonts, .. }) =
-                bvs_proto::decode_server_message(raw_envelope)
-                && !fonts.is_empty()
+            if let Ok(ServerMessage::EvictResources {
+                fonts,
+                images,
+                display_lists,
+            }) = bvs_proto::decode_server_message(raw_envelope)
             {
-                font_subsetter.lock().unwrap().evict_fonts(conn_id, &fonts);
+                if !fonts.is_empty() {
+                    font_subsetter.lock().unwrap().evict_fonts(conn_id, &fonts);
+                }
+                sink.evict_resources(&fonts, &images, &display_lists, raw_envelope.to_vec());
+                return;
             }
         }
         MSG_SCENE_FRAME => {

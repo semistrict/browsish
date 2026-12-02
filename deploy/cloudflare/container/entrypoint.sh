@@ -7,7 +7,8 @@ PID_FILE="$RUN_DIR/browsish.pid"
 QUIESCE_FILE="$RUN_DIR/quiesced"
 PORT="${BROWSISH_PORT:-4747}"
 
-mkdir -p "$PROFILE_DIR" "$RUN_DIR"
+mkdir -p "$PROFILE_DIR" "$RUN_DIR" /home/browsish/.config /home/browsish/.cache
+chown -R browsish:browsish "$PROFILE_DIR" /home/browsish
 # Always clear quiesce marker on container boot (e.g. when restored from an idle snapshot).
 rm -f "$QUIESCE_FILE" "$PID_FILE"
 
@@ -58,13 +59,24 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
     START_ARGS=(--start-url "$BROWSISH_START_URL")
   fi
 
-  /usr/local/bin/browsish \
-    --listen "0.0.0.0:${PORT}" \
-    --user-data-dir "$PROFILE_DIR" \
-    "${START_ARGS[@]}" \
-    --hide-scrollbars \
-    --disable-smooth-scrolling \
-    --no-sandbox &
+  SANDBOX_ARGS=()
+  if [ "${BROWSISH_NO_SANDBOX:-0}" = "1" ]; then
+    SANDBOX_ARGS=(--no-sandbox)
+  fi
+
+  chown -R browsish:browsish "$PROFILE_DIR" /home/browsish
+
+  setpriv --reuid=browsish --regid=browsish --init-groups -- \
+    env HOME=/home/browsish \
+        XDG_CONFIG_HOME=/home/browsish/.config \
+        XDG_CACHE_HOME=/home/browsish/.cache \
+    /usr/local/bin/browsish \
+      --listen "0.0.0.0:${PORT}" \
+      --user-data-dir "$PROFILE_DIR" \
+      "${START_ARGS[@]}" \
+      --hide-scrollbars \
+      --disable-smooth-scrolling \
+      "${SANDBOX_ARGS[@]}" &
   CHILD_PID=$!
   printf '%s\n' "$CHILD_PID" > "$PID_FILE"
 

@@ -895,6 +895,9 @@ export class BrowsishRenderer {
       }
 
       const scrolling = this.kinetic.isActive() || now - this.lastLocalScrollMs < 100;
+      if (!scrolling && this.scroll.reconcileIfQuiet(now)) {
+        this.dirty = true;
+      }
 
       if (this.pendingDisplayLists.size > 0) {
         // While actively scrolling, compile only brand-new layers before composite()
@@ -979,10 +982,10 @@ export class BrowsishRenderer {
       ) {
         const cr = this.pictureCullRects.get(layer.payload.displayListId);
         if (cr) {
-          const l = (cr[0] - offX) * sx + tx;
-          const t = (cr[1] - offY) * sy + ty;
-          const r = (cr[2] - offX) * sx + tx;
-          const b = (cr[3] - offY) * sy + ty;
+          const l = cr[0] * sx + tx - offX;
+          const t = cr[1] * sy + ty - offY;
+          const r = cr[2] * sx + tx - offX;
+          const b = cr[3] * sy + ty - offY;
           if (r < 0 || b < 0 || l > scene.viewportW || t > scene.viewportH) {
             continue;
           }
@@ -1001,11 +1004,10 @@ export class BrowsishRenderer {
         canvas.clipRect(layer.clipRect, ck.ClipOp.Intersect, true);
       }
 
-      canvas.concat([sx, kx, tx, ky, sy, ty, 0, 0, 1]);
-
       if (layer.scrollId !== 0) {
         canvas.translate(-offX, -offY);
       }
+      canvas.concat([sx, kx, tx, ky, sy, ty, 0, 0, 1]);
 
       const needsLayer =
         layer.opacity < 0.999 ||

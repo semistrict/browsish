@@ -5,6 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=browsish
+Group=browsish
 WorkingDirectory=/opt/browsish
 Environment=RUST_LOG=info
 # Remote software tile rasterization is skipped by default (BROWSISH_SKIP_RASTER=1).

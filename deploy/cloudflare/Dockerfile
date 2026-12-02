@@ -39,7 +39,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tar \
     gzip \
   && rm -rf /var/lib/apt/lists/* \
-  && mkdir -p /data/profile /run/browsish /opt/browsish
+  && groupadd -r -g 1000 browsish \
+  && useradd -r -u 1000 -g browsish -m -d /home/browsish -s /usr/sbin/nologin browsish \
+  && mkdir -p /data/profile /run/browsish /opt/browsish /home/browsish/.config /home/browsish/.cache \
+  && chown -R browsish:browsish /data/profile /home/browsish
 
 COPY bin/browsish-chrome/ /opt/browsish/
 COPY container/entrypoint.sh /usr/local/bin/browsish-entrypoint

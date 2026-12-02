@@ -68,12 +68,25 @@ impl RgbaImage {
     }
 }
 
-/// Computes perceptual and pixel-level fidelity metrics over the overlapping region
-/// (cropped to `min(w1, w2) x min(h1, h2)` if dimensions differ slightly).
-pub fn compare(reference: &RgbaImage, candidate: &RgbaImage) -> DiffMetrics {
-    let w = reference.width.min(candidate.width) as usize;
-    let h = reference.height.min(candidate.height) as usize;
-    let total_px = (w * h).max(1);
+/// Computes perceptual and pixel-level fidelity metrics.
+/// Fails if `reference` and `candidate` have unequal or zero dimensions so
+/// broken/cropped captures can never falsely score high SSIM.
+pub fn compare(reference: &RgbaImage, candidate: &RgbaImage) -> Result<DiffMetrics, String> {
+    if reference.width != candidate.width || reference.height != candidate.height {
+        return Err(format!(
+            "image dimension mismatch: reference is {}x{}, candidate is {}x{}",
+            reference.width, reference.height, candidate.width, candidate.height
+        ));
+    }
+    if reference.width == 0 || reference.height == 0 {
+        return Err(format!(
+            "empty image dimensions: {}x{}",
+            reference.width, reference.height
+        ));
+    }
+    let w = reference.width as usize;
+    let h = reference.height as usize;
+    let total_px = w * h;
 
     let mut abs_err_sum: u64 = 0;
     let mut sq_err_sum: f64 = 0.0;
@@ -128,7 +141,7 @@ pub fn compare(reference: &RgbaImage, candidate: &RgbaImage) -> DiffMetrics {
     };
     let ssim = compute_ssim(&luma_ref, &luma_cand, w, h);
 
-    DiffMetrics {
+    Ok(DiffMetrics {
         width: w as u32,
         height: h as u32,
         ssim,
@@ -136,7 +149,7 @@ pub fn compare(reference: &RgbaImage, candidate: &RgbaImage) -> DiffMetrics {
         psnr_db,
         diff12_pct: (diff12 as f64) * 100.0 / (total_px as f64),
         diff32_pct: (diff32 as f64) * 100.0 / (total_px as f64),
-    }
+    })
 }
 
 /// 8x8 sliding-window luminance SSIM (step 4).
@@ -300,7 +313,7 @@ mod tests {
     #[test]
     fn identical_images_score_perfect_ssim() {
         let a = solid_img(64, 64, [40, 120, 220, 255]);
-        let m = compare(&a, &a);
+        let m = compare(&a, &a).unwrap();
         assert!((m.ssim - 1.0).abs() < 1e-6);
         assert_eq!(m.mae, 0.0);
         assert_eq!(m.diff12_pct, 0.0);
@@ -318,9 +331,16 @@ mod tests {
                 b.rgba[i..i + 4].copy_from_slice(&[20, 40, 180, 255]);
             }
         }
-        let m = compare(&a, &b);
+        let m = compare(&a, &b).unwrap();
         assert!(m.ssim < 0.7, "expected low ssim, got {}", m.ssim);
         assert!((m.diff32_pct - 50.0).abs() < 0.01);
         assert!(m.mae > 60.0);
+    }
+
+    #[test]
+    fn dimension_mismatch_returns_error() {
+        let a = solid_img(64, 64, [240, 240, 240, 255]);
+        let b = solid_img(32, 64, [240, 240, 240, 255]);
+        assert!(compare(&a, &b).is_err());
     }
 }

@@ -12,7 +12,7 @@ use bvs_proto::{
 use tokio::sync::mpsc;
 use wtransport::{Endpoint, Identity, ServerConfig};
 
-use crate::{AppState, drive_session};
+use crate::{AppState, check_wt_origin_and_auth, drive_session};
 
 #[derive(Clone, Debug)]
 pub struct WtInfo {
@@ -101,6 +101,22 @@ async fn handle_wt_incoming(
     let session_req = incoming.await?;
     let authority = session_req.authority().to_owned();
     let path = session_req.path().to_owned();
+    let origin = session_req.origin().map(str::to_owned);
+    let auth_header = session_req
+        .headers()
+        .get("authorization")
+        .cloned();
+    if let Err(reason) = check_wt_origin_and_auth(
+        &state,
+        origin.as_deref(),
+        &authority,
+        &path,
+        auth_header.as_deref(),
+    ) {
+        tracing::warn!(%authority, %path, ?origin, %reason, "rejected WebTransport session");
+        session_req.forbidden().await;
+        return Ok(());
+    }
     let conn = session_req.accept().await?;
 
     let session_id = format!(
@@ -116,7 +132,7 @@ async fn handle_wt_incoming(
     let (mut bi_send, mut bi_recv) = conn.accept_bi().await?;
 
     let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(256);
-    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(512);
 
     let sid_clone = session_id.clone();
     let driver = tokio::spawn(async move {
@@ -152,10 +168,10 @@ async fn handle_wt_incoming(
     // - `image_uni`: DefineImage (progressive raster streaming)
     // - `a11y_uni`: AccessibilityTree (strictly ordered across tab switches)
     let spawn_uni_lane = |conn_c: wtransport::Connection| -> (
-        mpsc::UnboundedSender<Vec<u8>>,
+        mpsc::Sender<Vec<u8>>,
         tokio::task::JoinHandle<()>,
     ) {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
         let handle = tokio::spawn(async move {
             let Ok(opening) = conn_c.open_uni().await else {
                 return;
@@ -174,7 +190,7 @@ async fn handle_wt_incoming(
         (tx, handle)
     };
 
-    let (bi_tx, mut bi_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (bi_tx, mut bi_rx) = mpsc::channel::<Vec<u8>>(256);
     let bi_writer = tokio::spawn(async move {
         while let Some(frame) = bi_rx.recv().await {
             let len_hdr = (frame.len() as u32).to_le_bytes();
@@ -191,8 +207,8 @@ async fn handle_wt_incoming(
     let (image_tx, image_writer) = spawn_uni_lane(conn.clone());
     let (a11y_tx, a11y_writer) = spawn_uni_lane(conn.clone());
 
-    // Non-blocking router loop: immediately dispatches every frame to its lane channel
-    // so flow-control backpressure on `bi_send` can never stall `control_uni` or `media_uni`.
+    // Bounded router loop: routes every frame to its lane channel with backpressure
+    // on critical lanes and drop-on-full on ephemeral media/a11y lanes.
     while let Some(frame) = outbound_rx.recv().await {
         let msg_type = frame.get(3).copied().unwrap_or(0);
         let routed = match msg_type {
@@ -204,17 +220,21 @@ async fn handle_wt_incoming(
             | MSG_FIND_RESULT
             | MSG_SELECT_POPUP
             | MSG_FILE_CHOOSER_OPENED
-            | MSG_DOWNLOAD_READY => {
-                if ctrl_tx.send(frame.clone()).is_ok() {
-                    true
-                } else {
-                    bi_tx.send(frame).is_ok()
-                }
+            | MSG_DOWNLOAD_READY => match ctrl_tx.try_send(frame) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(f)) => bi_tx.send(f).await.is_ok(),
+                Err(mpsc::error::TrySendError::Closed(f)) => bi_tx.send(f).await.is_ok(),
+            },
+            MSG_UPDATE_EXTERNAL_TEXTURE | MSG_AUDIO_CHUNK => {
+                let _ = media_tx.try_send(frame);
+                !media_tx.is_closed()
             }
-            MSG_UPDATE_EXTERNAL_TEXTURE | MSG_AUDIO_CHUNK => media_tx.send(frame).is_ok(),
-            MSG_DEFINE_IMAGE => image_tx.send(frame).is_ok(),
-            MSG_ACCESSIBILITY_TREE => a11y_tx.send(frame).is_ok(),
-            _ => bi_tx.send(frame).is_ok(),
+            MSG_DEFINE_IMAGE => image_tx.send(frame).await.is_ok(),
+            MSG_ACCESSIBILITY_TREE => {
+                let _ = a11y_tx.try_send(frame);
+                !a11y_tx.is_closed()
+            }
+            _ => bi_tx.send(frame).await.is_ok(),
         };
         if !routed && bi_tx.is_closed() {
             break;

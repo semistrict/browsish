@@ -5,6 +5,7 @@ interface ScrollState {
   predictedX: number;
   predictedY: number;
   lastLocalSeq: bigint;
+  lastAckSeq: bigint;
   lastLocalTimeMs: number;
 }
 
@@ -33,10 +34,14 @@ export class ScrollPredictor {
           predictedX: node.scrollX,
           predictedY: node.scrollY,
           lastLocalSeq: 0n,
+          lastAckSeq: ackInputSeq,
           lastLocalTimeMs: 0,
         });
       } else {
         existing.node = node;
+        if (ackInputSeq > existing.lastAckSeq) {
+          existing.lastAckSeq = ackInputSeq;
+        }
         // Wait for both server ack AND brief local-scroll quiescence (120ms) so an
         // in-flight SceneFrame stamped with a freshly-acked inputSeq never snaps the
         // viewport backwards mid-drag or mid-fling. Programmatic scrollTo when idle
@@ -50,6 +55,26 @@ export class ScrollPredictor {
     for (const id of this.states.keys()) {
       if (!active.has(id)) this.states.delete(id);
     }
+  }
+
+  /**
+   * Applies any already-acknowledged server scroll offset once the 120ms local
+   * quiescence window expires, even if no further SceneFrame arrives.
+   */
+  reconcileIfQuiet(now = performance.now()): boolean {
+    let adjusted = false;
+    for (const st of this.states.values()) {
+      if (
+        st.lastAckSeq >= st.lastLocalSeq &&
+        now - st.lastLocalTimeMs >= 120 &&
+        (st.predictedX !== st.node.scrollX || st.predictedY !== st.node.scrollY)
+      ) {
+        st.predictedX = st.node.scrollX;
+        st.predictedY = st.node.scrollY;
+        adjusted = true;
+      }
+    }
+    return adjusted;
   }
 
   hitTest(x: number, y: number): number | null {

@@ -72,6 +72,8 @@ const SHADER_PICTURE: u8 = 5;
 
 const FLAG_ZSTD: u8 = 1 << 0;
 const ZSTD_THRESHOLD: usize = 256;
+const MAX_SERVER_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CLIENT_DECOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum DecodeError {
@@ -83,6 +85,8 @@ pub enum DecodeError {
     UnsupportedVersion(u8),
     #[error("payload length mismatch: header={expected}, actual={actual}")]
     LengthMismatch { expected: usize, actual: usize },
+    #[error("payload exceeds maximum allowed size ({max} bytes)")]
+    PayloadTooLarge { max: usize },
     #[error("unknown message type: 0x{0:02x}")]
     UnknownMessageType(u8),
     #[error("unknown opcode: 0x{0:02x}")]
@@ -536,6 +540,22 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    /// Validates that `count` elements of at least `min_elem_bytes` each can fit in
+    /// the remaining buffer before pre-allocating a `Vec` with `Vec::with_capacity`.
+    fn checked_cap(&self, count: usize, min_elem_bytes: usize) -> Result<usize, DecodeError> {
+        let min_bytes = count
+            .checked_mul(min_elem_bytes)
+            .ok_or(DecodeError::UnexpectedEof)?;
+        if min_bytes > self.remaining() {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        Ok(count)
+    }
+
     fn u8(&mut self) -> Result<u8, DecodeError> {
         Ok(self.take(1)?[0])
     }
@@ -816,7 +836,7 @@ impl<'a> Reader<'a> {
             }
             OP_CLIP_PATH => {
                 let v_len = self.u32()? as usize;
-                let mut verbs = Vec::with_capacity(v_len);
+                let mut verbs = Vec::with_capacity(self.checked_cap(v_len, 1)?);
                 for _ in 0..v_len {
                     let raw = self.u8()?;
                     verbs.push(
@@ -824,7 +844,7 @@ impl<'a> Reader<'a> {
                     );
                 }
                 let p_len = self.u32()? as usize;
-                let mut points = Vec::with_capacity(p_len);
+                let mut points = Vec::with_capacity(self.checked_cap(p_len, 4)?);
                 for _ in 0..p_len {
                     points.push(self.f32()?);
                 }
@@ -876,7 +896,7 @@ impl<'a> Reader<'a> {
             }),
             OP_DRAW_PATH => {
                 let v_len = self.u32()? as usize;
-                let mut verbs = Vec::with_capacity(v_len);
+                let mut verbs = Vec::with_capacity(self.checked_cap(v_len, 1)?);
                 for _ in 0..v_len {
                     let raw = self.u8()?;
                     verbs.push(
@@ -884,7 +904,7 @@ impl<'a> Reader<'a> {
                     );
                 }
                 let p_len = self.u32()? as usize;
-                let mut points = Vec::with_capacity(p_len);
+                let mut points = Vec::with_capacity(self.checked_cap(p_len, 4)?);
                 for _ in 0..p_len {
                     points.push(self.f32()?);
                 }
@@ -912,11 +932,11 @@ impl<'a> Reader<'a> {
                 let origin_y = self.f32()?;
                 let paint = self.paint()?;
                 let count = self.u16()? as usize;
-                let mut glyphs = Vec::with_capacity(count);
+                let mut glyphs = Vec::with_capacity(self.checked_cap(count, 10)?);
                 for _ in 0..count {
                     glyphs.push(self.u16()?);
                 }
-                let mut positions = Vec::with_capacity(count * 2);
+                let mut positions = Vec::with_capacity(self.checked_cap(count * 2, 4)?);
                 for _ in 0..count * 2 {
                     positions.push(self.f32()?);
                 }
@@ -943,7 +963,10 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn unwrap_envelope(frame: &[u8]) -> Result<(u8, std::borrow::Cow<'_, [u8]>), DecodeError> {
+fn unwrap_envelope(
+    frame: &[u8],
+    max_decompressed_bytes: usize,
+) -> Result<(u8, std::borrow::Cow<'_, [u8]>), DecodeError> {
     let mut r = Reader::new(frame);
     let magic = r.u16()?;
     if magic != BVS_MAGIC {
@@ -965,9 +988,23 @@ fn unwrap_envelope(frame: &[u8]) -> Result<(u8, std::borrow::Cow<'_, [u8]>), Dec
         });
     }
     if (flags & FLAG_ZSTD) != 0 {
-        let decompressed = zstd::stream::decode_all(remaining)?;
+        use std::io::Read;
+        let decoder = zstd::stream::read::Decoder::new(remaining)?;
+        let mut limited = decoder.take((max_decompressed_bytes as u64).saturating_add(1));
+        let mut decompressed = Vec::new();
+        limited.read_to_end(&mut decompressed)?;
+        if decompressed.len() > max_decompressed_bytes {
+            return Err(DecodeError::PayloadTooLarge {
+                max: max_decompressed_bytes,
+            });
+        }
         Ok((msg_type, std::borrow::Cow::Owned(decompressed)))
     } else {
+        if remaining.len() > max_decompressed_bytes {
+            return Err(DecodeError::PayloadTooLarge {
+                max: max_decompressed_bytes,
+            });
+        }
         Ok((msg_type, std::borrow::Cow::Borrowed(remaining)))
     }
 }
@@ -1292,7 +1329,7 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
 }
 
 pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError> {
-    let (msg_type, payload) = unwrap_envelope(frame)?;
+    let (msg_type, payload) = unwrap_envelope(frame, MAX_SERVER_DECOMPRESSED_BYTES)?;
     let mut r = Reader::new(&payload);
     match msg_type {
         MSG_HELLO_ACK => Ok(ServerMessage::HelloAck {
@@ -1346,7 +1383,7 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
             let ops_len = r.u32()? as usize;
             let ops_slice = r.take(ops_len)?;
             let mut ops_r = Reader::new(ops_slice);
-            let mut ops = Vec::with_capacity(op_count);
+            let mut ops = Vec::with_capacity(ops_r.checked_cap(op_count, 1)?);
             for _ in 0..op_count {
                 ops.push(ops_r.paint_op()?);
             }
@@ -1358,17 +1395,17 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
         }
         MSG_EVICT_RESOURCES => {
             let fc = r.u16()? as usize;
-            let mut fonts = Vec::with_capacity(fc);
+            let mut fonts = Vec::with_capacity(r.checked_cap(fc, 8)?);
             for _ in 0..fc {
                 fonts.push(r.u64()?);
             }
             let ic = r.u16()? as usize;
-            let mut images = Vec::with_capacity(ic);
+            let mut images = Vec::with_capacity(r.checked_cap(ic, 8)?);
             for _ in 0..ic {
                 images.push(r.u64()?);
             }
             let dc = r.u16()? as usize;
-            let mut display_lists = Vec::with_capacity(dc);
+            let mut display_lists = Vec::with_capacity(r.checked_cap(dc, 8)?);
             for _ in 0..dc {
                 display_lists.push(r.u64()?);
             }
@@ -1386,7 +1423,7 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
             let dpr = r.f32()?;
             let clear_color = r.u32()?;
             let sn_count = r.u16()? as usize;
-            let mut scroll_nodes = Vec::with_capacity(sn_count);
+            let mut scroll_nodes = Vec::with_capacity(r.checked_cap(sn_count, 40)?);
             for _ in 0..sn_count {
                 scroll_nodes.push(ScrollNode {
                     scroll_id: r.u32()?,
@@ -1399,7 +1436,7 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                 });
             }
             let l_count = r.u16()? as usize;
-            let mut layers = Vec::with_capacity(l_count);
+            let mut layers = Vec::with_capacity(r.checked_cap(l_count, 60)?);
             for _ in 0..l_count {
                 let layer_id = r.u32()?;
                 let scroll_id = r.u32()?;
@@ -1758,7 +1795,7 @@ pub fn encode_client_message(msg: &ClientMessage) -> Vec<u8> {
 }
 
 pub fn decode_client_message(frame: &[u8]) -> Result<ClientMessage, DecodeError> {
-    let (msg_type, payload) = unwrap_envelope(frame)?;
+    let (msg_type, payload) = unwrap_envelope(frame, MAX_CLIENT_DECOMPRESSED_BYTES)?;
     let mut r = Reader::new(&payload);
     match msg_type {
         MSG_CLIENT_HELLO => Ok(ClientMessage::ClientHello {
@@ -2194,5 +2231,52 @@ mod tests {
         let encoded_ctx_menu = encode_server_message(&ctx_menu);
         assert_eq!(encoded_ctx_menu[3], MSG_CONTEXT_MENU);
         assert_eq!(decode_server_message(&encoded_ctx_menu).unwrap(), ctx_menu);
+    }
+
+    #[test]
+    fn rejects_zstd_decompression_bomb() {
+        // Compress 3 MiB of zeros (compresses to ~200 bytes) into a ClientMessage envelope;
+        // must fail cleanly with PayloadTooLarge rather than allocating past the 2 MiB cap.
+        let zeros = vec![0u8; 3 * 1024 * 1024];
+        let compressed = zstd::bulk::compress(&zeros, 3).unwrap();
+        let mut frame = Vec::with_capacity(10 + compressed.len());
+        frame.extend_from_slice(&BVS_MAGIC.to_le_bytes());
+        frame.push(BVS_VERSION);
+        frame.push(MSG_NAVIGATE);
+        frame.push(FLAG_ZSTD);
+        frame.push(0); // reserved
+        frame.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&compressed);
+
+        let err = decode_client_message(&frame).unwrap_err();
+        assert!(
+            matches!(err, DecodeError::PayloadTooLarge { max } if max == MAX_CLIENT_DECOMPRESSED_BYTES),
+            "expected PayloadTooLarge, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_crafted_oom_count_header() {
+        // Claim 0x7fff_ffff ops in a tiny DefineDisplayList frame; must return UnexpectedEof without OOM.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u64.to_le_bytes()); // display_list_id
+        for _ in 0..4 {
+            payload.extend_from_slice(&0.0f32.to_le_bytes()); // bounds
+        }
+        payload.extend_from_slice(&0x7fff_ffffu32.to_le_bytes()); // huge op count
+        let mut frame = Vec::with_capacity(10 + payload.len());
+        frame.extend_from_slice(&BVS_MAGIC.to_le_bytes());
+        frame.push(BVS_VERSION);
+        frame.push(MSG_DEFINE_DISPLAY_LIST);
+        frame.push(0);
+        frame.push(0); // reserved
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&payload);
+
+        let err = decode_server_message(&frame).unwrap_err();
+        assert!(
+            matches!(err, DecodeError::UnexpectedEof),
+            "expected UnexpectedEof, got {err:?}"
+        );
     }
 }

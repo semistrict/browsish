@@ -253,11 +253,20 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
                 (std::abs(sp->total_sticky_box_sticky_offset.y()) > 0.5f ||
                  c.scroll_container_relative_sticky_box_rect.y() <=
                      c.top_offset + 1.0f);
-            const bool other_stuck =
+            const bool scrolls_y =
+                sdata->content_h >
+                (sdata->viewport_rect.bottom - sdata->viewport_rect.top) + 1.0f;
+            const bool scrolls_x =
+                sdata->content_w >
+                (sdata->viewport_rect.right - sdata->viewport_rect.left) + 1.0f;
+            const bool y_stuck =
+                top_stuck ||
                 (!c.is_anchored_top &&
-                 std::abs(sp->total_sticky_box_sticky_offset.y()) > 0.5f) ||
+                 std::abs(sp->total_sticky_box_sticky_offset.y()) > 0.5f);
+            const bool x_stuck =
                 std::abs(sp->total_sticky_box_sticky_offset.x()) > 0.5f;
-            if (top_stuck || other_stuck) {
+            if ((!scrolls_y || y_stuck) && (!scrolls_x || x_stuck) &&
+                (y_stuck || x_stuck)) {
               sticky_pinned = true;
               break;
             }
