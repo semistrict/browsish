@@ -62,6 +62,7 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
     --listen "0.0.0.0:${PORT}" \
     --user-data-dir "$PROFILE_DIR" \
     "${START_ARGS[@]}" \
+    --hide-scrollbars \
     --no-sandbox &
   CHILD_PID=$!
   printf '%s\n' "$CHILD_PID" > "$PID_FILE"

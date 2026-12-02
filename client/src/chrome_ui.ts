@@ -121,6 +121,9 @@ export class ChromeUiController {
   private isReadOnly = false;
   private fullChrome = false;
   private mobileMode = false;
+  private ownsColorScheme = false;
+  private colorSchemeListenerBound = false;
+  private wasConnected = false;
   private eventsWs: WebSocket | null = null;
   private eventsReconnectTimer: number | null = null;
   private pendingPrompts: PromptRecord[] = [];
@@ -300,6 +303,46 @@ export class ChromeUiController {
     if (!this.isReadOnly) {
       this.connectEventsWs();
       void this.refreshExtensions();
+      this.setupColorSchemePropagation();
+    }
+  }
+
+  private setupColorSchemePropagation(): void {
+    if (this.isReadOnly || typeof window.matchMedia !== "function") return;
+    void this.syncColorScheme(true);
+    if (!this.colorSchemeListenerBound) {
+      this.colorSchemeListenerBound = true;
+      const mql = window.matchMedia("(prefers-color-scheme: dark)");
+      const onChange = () => {
+        if (!this.isReadOnly && this.ownsColorScheme) {
+          void this.syncColorScheme(false);
+        }
+      };
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", onChange);
+      }
+    }
+  }
+
+  private async syncColorScheme(initial: boolean): Promise<void> {
+    if (this.isReadOnly || typeof window.matchMedia !== "function") return;
+    const scheme = window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light";
+    try {
+      const res = await fetch(apiPath("/api/theme"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ color_scheme: scheme, initial }),
+      });
+      if (res.ok && initial) {
+        const data = (await res.json()) as { applied?: boolean };
+        if (data.applied) {
+          this.ownsColorScheme = true;
+        }
+      }
+    } catch {
+      // ignore if server is still waking up
     }
   }
 
@@ -423,6 +466,11 @@ export class ChromeUiController {
   }
 
   public setConnectionState(connected: boolean, label: string): void {
+    const justConnected = connected && !this.wasConnected;
+    this.wasConnected = connected;
+    if (justConnected && !this.isReadOnly) {
+      this.setupColorSchemePropagation();
+    }
     if (!this.wakeOverlay) return;
     if (connected) {
       this.wakeOverlay.classList.remove("open");

@@ -738,6 +738,23 @@ impl ChromiumSession {
         self.mobile_emulation.load(Ordering::Relaxed)
     }
 
+    pub fn set_color_scheme(&self, scheme: &str) {
+        let value = match scheme {
+            "dark" => "dark",
+            "light" => "light",
+            _ => "",
+        };
+        self.send_cdp(
+            "Emulation.setEmulatedMedia",
+            json!({
+                "features": [{
+                    "name": "prefers-color-scheme",
+                    "value": value,
+                }]
+            }),
+        );
+    }
+
     pub async fn handle_javascript_dialog(
         &self,
         accept: bool,

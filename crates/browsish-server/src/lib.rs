@@ -208,6 +208,7 @@ pub struct AppState {
     wt_info: Option<WtInfo>,
     active_clients: Arc<AtomicUsize>,
     last_activity_ms: Arc<AtomicU64>,
+    color_scheme: Arc<Mutex<Option<String>>>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -580,6 +581,7 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         wt_info: wt_listener.as_ref().map(|l| l.info.clone()),
         active_clients: Arc::new(AtomicUsize::new(0)),
         last_activity_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
+        color_scheme: Arc::new(Mutex::new(None)),
     });
 
     // Handle Cmd+Click / middle-click / target=_blank / window.open() tab requests from Chromium tabs.
@@ -638,6 +640,7 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/api/activity", get(activity_handler))
         .route("/api/capabilities", get(capabilities_handler))
+        .route("/api/theme", get(get_theme_handler).post(set_theme_handler))
         .route("/ws", get(ws_handler))
         .route("/api/events", get(events_ws_handler))
         .route("/api/wt-info", get(wt_info_handler))
@@ -743,6 +746,7 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
     let full_chrome = state.chrome_bridge.has_chrome_host();
     let pending_prompts = state.chrome_bridge.prompts.lock().unwrap().pending_count();
     let unread_notifications = state.chrome_bridge.notifications.lock().unwrap().unread_count();
+    let color_scheme = state.color_scheme.lock().unwrap().clone();
     json_resp(
         StatusCode::OK,
         json!({
@@ -754,6 +758,74 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
             "chrome_urls": full_chrome,
             "pending_prompts": pending_prompts,
             "unread_notifications": unread_notifications,
+            "color_scheme": color_scheme,
+        }),
+    )
+}
+
+async fn get_theme_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let color_scheme = state.color_scheme.lock().unwrap().clone();
+    json_resp(StatusCode::OK, json!({ "color_scheme": color_scheme }))
+}
+
+async fn set_theme_handler(
+    State(state): State<Arc<AppState>>,
+    body: String,
+) -> impl IntoResponse {
+    let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+    let Some(raw) = parsed.get("color_scheme").and_then(Value::as_str) else {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "missing color_scheme (expected 'dark' or 'light')" }),
+        );
+    };
+    let scheme = match raw.trim().to_ascii_lowercase().as_str() {
+        "dark" => "dark".to_owned(),
+        "light" => "light".to_owned(),
+        _ => {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid color_scheme (expected 'dark' or 'light')" }),
+            );
+        }
+    };
+    let initial = parsed
+        .get("initial")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let applied = {
+        let mut guard = state.color_scheme.lock().unwrap();
+        if initial && guard.is_some() {
+            false
+        } else {
+            *guard = Some(scheme.clone());
+            true
+        }
+    };
+
+    let active_scheme = state.color_scheme.lock().unwrap().clone();
+    if applied {
+        let sessions: Vec<Arc<ChromiumSession>> = state
+            .tab_pool
+            .lock()
+            .unwrap()
+            .tabs
+            .iter()
+            .map(|t| Arc::clone(&t.session))
+            .collect();
+        for s in sessions {
+            s.set_color_scheme(&scheme);
+        }
+        tracing::info!(%scheme, "propagated prefers-color-scheme to remote Chrome tabs");
+    }
+
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "applied": applied,
+            "color_scheme": active_scheme,
         }),
     )
 }
@@ -2035,6 +2107,9 @@ async fn open_tab_session(
             (host.open_tab)(tab_id_u64, url.as_ptr().cast::<c_char>(), url.len(), w, h);
             session.set_ui_event_tx(tab_id, state.ui_event_tx.clone());
             session.initialize_in_process(viewport_w, viewport_h);
+            if let Some(scheme) = state.color_scheme.lock().unwrap().clone() {
+                session.set_color_scheme(&scheme);
+            }
 
             Ok((tab_id, Arc::new(session)))
         }
@@ -2058,6 +2133,9 @@ async fn open_tab_session(
             )
             .await?;
             session.set_ui_event_tx(tab_id, state.ui_event_tx.clone());
+            if let Some(scheme) = state.color_scheme.lock().unwrap().clone() {
+                session.set_color_scheme(&scheme);
+            }
             Ok((tab_id, Arc::new(session)))
         }
         ProducerBackend::Synthetic => Err(ChromiumError::Cdp(

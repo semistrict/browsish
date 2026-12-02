@@ -256,6 +256,7 @@ function isWriteOnlyDebugPath(pathname: string): boolean {
     pathname === "/api/extensions" ||
     pathname.startsWith("/api/extensions/") ||
     pathname === "/api/events" ||
+    pathname === "/api/theme" ||
     pathname.startsWith("/_browsish/push/")
   ) {
     return true;
@@ -1681,10 +1682,11 @@ export default {
 
       const html = await res.text();
       const pwaHeadTags =
-        mode === "rw"
+        (mode === "rw"
           ? `<link rel="manifest" href="${basePath}manifest.webmanifest" />\n` +
             `<link rel="apple-touch-icon" sizes="180x180" href="${basePath}icon-180.png" />\n`
-          : "";
+          : "") +
+        `<style>@media (max-width: 768px), (pointer: coarse) { #app { padding-top: env(safe-area-inset-top, 0px); } }</style>\n`;
       const snippet = buildInjectedClientSnippet({
         basePath,
         mode,
