@@ -7,7 +7,7 @@
  *   pnpm run capture-fixture <rw-url> [fixture-name] [--tab <id>] [--out <dir>] [--skip-cdp]
  *
  * Examples:
- *   pnpm run capture-fixture https://browsish.semistrict.com/i/rw.br-xxxx.sig/ deadline-article
+ *   pnpm run capture-fixture https://browsish.example.com/i/<token>/ deadline-article
  *   pnpm run capture-fixture http://127.0.0.1:4747/ my-bug --tab 1
  */
 
@@ -77,13 +77,17 @@ function parseArgs(argv) {
   };
 }
 
+function redactUrl(url) {
+  return String(url).replace(/\/i\/[^/]+/g, "/i/<redacted>");
+}
+
 async function fetchChecked(url) {
   const res = await fetch(url, {
     headers: { "User-Agent": USER_AGENT },
   });
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    throw new Error(`GET ${url} -> ${res.status} ${res.statusText}: ${body.slice(0, 200)}`);
+    throw new Error(`GET ${redactUrl(url)} -> ${res.status} ${res.statusText}: ${body.slice(0, 200)}`);
   }
   return res;
 }
@@ -102,7 +106,7 @@ async function inspectViaCdp(wsUrl) {
         try {
           ws.close();
         } catch {}
-        reject(new Error(`CDP WebSocket timed out after 15s (${wsUrl})`));
+        reject(new Error(`CDP WebSocket timed out after 15s (${redactUrl(wsUrl)})`));
       }
     }, 15_000);
 
@@ -206,7 +210,7 @@ async function inspectViaCdp(wsUrl) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
 
-  console.log(`Connecting to ${args.baseUrl} ...`);
+  console.log(`Connecting to ${redactUrl(args.baseUrl)} ...`);
   const tabsRes = await fetchChecked(`${args.baseUrl}/api/tabs`);
   const tabsData = await tabsRes.json();
   const targetTabId =

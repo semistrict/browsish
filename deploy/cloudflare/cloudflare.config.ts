@@ -22,11 +22,14 @@ const browsishContainer = defineContainer({
   },
 });
 
+const customDomain = process.env.BROWSISH_DOMAIN?.trim();
+const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+
 const worker = defineWorker({
   name: "browsish",
   entrypoint,
   compatibilityDate: "2026-12-01",
-  domains: ["browsish.semistrict.com"],
+  ...(customDomain ? { domains: [customDomain] } : {}),
   observability: {
     enabled: true,
     logs: { enabled: true },
@@ -50,7 +53,7 @@ const worker = defineWorker({
 });
 
 export default defineConfig({
-  accountId: "dd9cf48ce5d9bc2fcb6b14c4c4db16c7",
+  ...(accountId ? { accountId } : {}),
   worker,
   containers: [browsishContainer],
 });

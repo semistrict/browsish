@@ -194,7 +194,7 @@ export async function sendWebPush(
   sub: StoredPushSubscription,
   payload: PushPayload,
   vapid: VapidKeys,
-  subject = "mailto:browsish@semistrict.com",
+  subject = "mailto:noreply@example.com",
 ): Promise<{ ok: boolean; status: number; gone: boolean }> {
   const endpointUrl = new URL(sub.endpoint);
   const jwt = await signVapidJwt(endpointUrl.origin, subject, vapid);

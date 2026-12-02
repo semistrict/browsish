@@ -142,10 +142,14 @@ async function signToken(
   mode: AccessMode,
   instanceId: string,
   startUrl?: string | null,
+  exp?: number | null,
 ): Promise<string> {
-  const payload = startUrl
-    ? { m: mode, i: instanceId, u: startUrl }
-    : { m: mode, i: instanceId };
+  const payload: { m: AccessMode; i: string; u?: string; exp?: number } = {
+    m: mode,
+    i: instanceId,
+  };
+  if (startUrl) payload.u = startUrl;
+  if (typeof exp === "number" && Number.isFinite(exp)) payload.exp = exp;
   const payloadB64 = toBase64Url(
     new TextEncoder().encode(JSON.stringify(payload)),
   );
@@ -170,7 +174,12 @@ async function constantTimeEqual(a: string, b: string): Promise<boolean> {
 async function verifyToken(
   secret: string,
   token: string,
-): Promise<{ mode: AccessMode; instanceId: string; startUrl: string | null } | null> {
+): Promise<{
+  mode: AccessMode;
+  instanceId: string;
+  startUrl: string | null;
+  exp: number | null;
+} | null> {
   if (!secret) {
     return null;
   }
@@ -183,7 +192,7 @@ async function verifyToken(
     const suppliedSig = legacyMatch[3];
     const expectedSig = await computeLegacySignature(secret, mode, instanceId);
     const ok = await constantTimeEqual(suppliedSig, expectedSig);
-    return ok ? { mode, instanceId, startUrl: null } : null;
+    return ok ? { mode, instanceId, startUrl: null, exp: null } : null;
   }
 
   // 2. Standard HS256 JWT capability token: <header>.<payload>.<sig>
@@ -237,6 +246,7 @@ async function verifyToken(
     mode: payloadObj.m,
     instanceId: payloadObj.i,
     startUrl,
+    exp: typeof payloadObj.exp === "number" && Number.isFinite(payloadObj.exp) ? payloadObj.exp : null,
   };
 }
 
@@ -1676,7 +1686,10 @@ export default {
     const contentType = res.headers.get("content-type") ?? "";
     if (innerPath === "/" && contentType.includes("text/html")) {
       const origin = url.origin;
-      const rToken = await signToken(env.SHARED_SECRET, "r", instanceId, startUrl);
+      const rToken =
+        mode === "r"
+          ? token
+          : await signToken(env.SHARED_SECRET, "r", instanceId, startUrl, verified.exp);
       const readUrl = `${origin}/i/${rToken}/`;
       const readWriteUrl =
         mode === "rw" ? `${origin}/i/${token}/` : null;

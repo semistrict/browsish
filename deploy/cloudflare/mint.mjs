@@ -25,7 +25,7 @@ Examples:
 
 Options:
   -s, --start-url <url>  Initial URL to open when the instance boots
-  --origin <base-url>    Browsish deployment origin (default: $BROWSISH_URL or https://browsish.semistrict.com)
+  --origin <base-url>    Browsish deployment origin (required unless $BROWSISH_URL is set)
   --secret <secret>      Shared secret (default: $BROWSISH_SHARED_SECRET or ./secrets.json)
   --write                Print only the read/write URL
   --read                 Print only the read-only URL
@@ -99,7 +99,7 @@ function loadSecret(explicitSecret) {
 const args = process.argv.slice(2);
 let instanceId = "";
 let startUrl = "";
-let baseUrl = process.env.BROWSISH_URL || "https://browsish.semistrict.com";
+let baseUrl = process.env.BROWSISH_URL || "";
 let explicitSecret = "";
 let onlyWrite = false;
 let onlyRead = false;
@@ -155,7 +155,13 @@ if (!INSTANCE_ID_RE.test(instanceId)) {
 
 const normalizedStartUrl = startUrl ? normalizeStartUrl(startUrl) : null;
 const secret = loadSecret(explicitSecret);
-const origin = baseUrl.replace(/\/+$/, "");
+const origin = baseUrl.trim().replace(/\/+$/, "");
+if (!origin || !/^https?:\/\//i.test(origin)) {
+  console.error(
+    "error: deployment origin required. Pass --origin https://browsish.example.com or set BROWSISH_URL",
+  );
+  process.exit(2);
+}
 const rwToken = signJwt(secret, "rw", instanceId, normalizedStartUrl);
 const rToken = signJwt(secret, "r", instanceId, normalizedStartUrl);
 const readWriteUrl = `${origin}/i/${rwToken}/`;

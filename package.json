@@ -1,5 +1,6 @@
 {
   "name": "browsish",
+  "license": "BSD-3-Clause",
   "private": true,
   "scripts": {
     "mint": "node ./deploy/cloudflare/mint.mjs",
