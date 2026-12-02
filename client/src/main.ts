@@ -78,6 +78,8 @@ interface ClientBackend {
   setNetProfile(profileId: string): void;
   pointer(kind: 0 | 1 | 2, button: number, x: number, y: number, modifiers: number): void;
   wheel(x: number, y: number, deltaX: number, deltaY: number): void;
+  fling(x: number, y: number, vx: number, vy: number): boolean;
+  cancelFling(): void;
   key(kind: 0 | 1, modifiers: number, code: string, key: string, text: string): void;
   clipboardPaste(text: string): void;
   tabCreate(url?: string): void;
@@ -230,7 +232,7 @@ async function boot() {
     netSelect.appendChild(opt);
   }
 
-  const currentViewport = () => {
+  const measureViewport = () => {
     const rect = wrap.getBoundingClientRect();
     const dpr =
       Number.isFinite(dprOverride) && dprOverride > 0
@@ -242,6 +244,17 @@ async function boot() {
       dpr,
     };
   };
+  let cachedViewport = measureViewport();
+  let cachedCanvasRect: DOMRect | null = null;
+  const refreshViewportMetrics = () => {
+    cachedViewport = measureViewport();
+    cachedCanvasRect = canvas.getBoundingClientRect();
+    return cachedViewport;
+  };
+  const currentViewport = () => cachedViewport;
+  const getCanvasRect = () => cachedCanvasRect ?? (cachedCanvasRect = canvas.getBoundingClientRect());
+  window.addEventListener("resize", refreshViewportMetrics, { passive: true });
+  window.visualViewport?.addEventListener("resize", refreshViewportMetrics, { passive: true });
 
   // Main-thread event-loop stall monitor (identical in both modes for apples-to-apples comparison)
   const mainRafDeltas: number[] = [];
@@ -330,10 +343,13 @@ async function boot() {
     }
   };
 
+  const isCoarsePointer =
+    typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
+
   const onScrollSync = (sx: number, sy: number) => {
     localScrollX = sx;
     localScrollY = sy;
-    if (lastPointerX >= 0 && lastPointerY >= 0 && !isPointerDragging) {
+    if (!isCoarsePointer && lastPointerX >= 0 && lastPointerY >= 0 && !isPointerDragging) {
       applyLocalCursor(lastPointerX, lastPointerY);
     }
   };
@@ -1120,9 +1136,9 @@ async function boot() {
         urlInput.select();
       },
       toggleHud: () => btnHud.click(),
-      getViewport: () => currentViewport(),
+      getViewport: () => refreshViewportMetrics(),
       applyLocalResize: () => {
-        const vp = currentViewport();
+        const vp = refreshViewportMetrics();
         viewZoom.reset();
         viewZoom.setViewport(vp.w, vp.h);
         backend?.resize(vp.w, vp.h, vp.dpr);
@@ -1224,6 +1240,11 @@ async function boot() {
       pointer: (kind, button, x, y, modifiers) =>
         sendToWorker({ type: "pointer", kind, button, x, y, modifiers }),
       wheel: (x, y, deltaX, deltaY) => sendToWorker({ type: "wheel", x, y, deltaX, deltaY }),
+      fling: (x, y, vx, vy) => {
+        sendToWorker({ type: "fling", x, y, vx, vy });
+        return true;
+      },
+      cancelFling: () => sendToWorker({ type: "cancelFling" }),
       key: (kind, modifiers, code, key, text) =>
         sendToWorker({ type: "key", kind, modifiers, code, key, text }),
       clipboardPaste: (text) => sendToWorker({ type: "clipboardPaste", text }),
@@ -1316,6 +1337,30 @@ async function boot() {
       );
     });
 
+    const applyMainWheelDelta = (x: number, y: number, deltaX: number, deltaY: number) => {
+      const scrollId = renderer.scroll.hitTest(x, y);
+      if (scrollId === null) return;
+      inputSeq += 1n;
+      const pred = renderer.scroll.applyLocalDelta(scrollId, deltaX, deltaY, inputSeq);
+      if (pred.changed) {
+        renderer.noteLocalScroll();
+        renderer.markDirty();
+        const sc = renderer.scroll.documentScrollOffsets();
+        onScrollSync(sc.localX, sc.localY);
+      }
+      scrollCoalescer.enqueue({
+        seq: inputSeq,
+        scrollId,
+        x,
+        y,
+        deltaX,
+        deltaY,
+        predX: pred.x,
+        predY: pred.y,
+      });
+    };
+    renderer.setKineticStepHandler(applyMainWheelDelta);
+
     backend = {
       resize: (w, h, dpr) => {
         renderer.resize(w, h, dpr);
@@ -1330,27 +1375,9 @@ async function boot() {
         inputSeq += 1n;
         ws.send(encodePointerEvent(inputSeq, kind, button, x, y, modifiers));
       },
-      wheel: (x, y, deltaX, deltaY) => {
-        const scrollId = renderer.scroll.hitTest(x, y);
-        if (scrollId === null) return;
-        inputSeq += 1n;
-        const pred = renderer.scroll.applyLocalDelta(scrollId, deltaX, deltaY, inputSeq);
-        if (pred.changed) {
-          renderer.markDirty();
-          const sc = renderer.scroll.documentScrollOffsets();
-          onScrollSync(sc.localX, sc.localY);
-        }
-        scrollCoalescer.enqueue({
-          seq: inputSeq,
-          scrollId,
-          x,
-          y,
-          deltaX,
-          deltaY,
-          predX: pred.x,
-          predY: pred.y,
-        });
-      },
+      wheel: applyMainWheelDelta,
+      fling: (x, y, vx, vy) => renderer.startFling(x, y, vx, vy),
+      cancelFling: () => renderer.cancelFling(),
       key: (kind, modifiers, code, key, text) => {
         inputSeq += 1n;
         ws.send(encodeKeyEvent(inputSeq, kind, modifiers, code, key, text));
@@ -1358,12 +1385,14 @@ async function boot() {
       clipboardPaste: (text) => ws.send(encodeClipboardPaste(text)),
       tabCreate: (url = "") => {
         scrollCoalescer.reset();
+        renderer.cancelFling();
         renderer.scroll.reset();
         renderer.resetViewZoom();
         ws.send(encodeTabCreate(url));
       },
       tabSelect: (tabId) => {
         scrollCoalescer.reset();
+        renderer.cancelFling();
         renderer.scroll.reset();
         renderer.resetViewZoom();
         ws.send(encodeTabSelect(tabId));
@@ -1525,8 +1554,13 @@ async function boot() {
         mainP95Ms: Number(percentile(mainRafDeltas, 95).toFixed(2)),
         mainMaxMs: Number(mainMaxGapMs.toFixed(2)),
         mainJankFrames,
+        renderP95Ms: Number((s?.renderP95Ms ?? 0).toFixed(2)),
+        renderMaxMs: Number((s?.renderMaxMs ?? 0).toFixed(2)),
+        renderJankFrames: s?.renderJankFrames ?? 0,
         peakCompileMs: Number((s?.peakCompileMs ?? 0).toFixed(2)),
         peakImageDecodeMs: Number((s?.peakImageDecodeMs ?? 0).toFixed(2)),
+        peakWireDecodeMs: Number((s?.peakWireDecodeMs ?? 0).toFixed(2)),
+        peakCompositeMs: Number((s?.peakCompositeMs ?? 0).toFixed(2)),
         wireDecodeMs: Number((s?.lastWireDecodeMs ?? 0).toFixed(2)),
         compositeMs: Number((s?.lastCompositeMs ?? 0).toFixed(2)),
         fps: s?.fps ?? 0,
@@ -1538,7 +1572,7 @@ async function boot() {
   // Resize observer
   const ro = new ResizeObserver(() => {
     closeContextMenu();
-    const vp = currentViewport();
+    const vp = refreshViewportMetrics();
     const nextZoom = viewZoom.setViewport(vp.w, vp.h);
     backend.resize(vp.w, vp.h, vp.dpr);
     if (nextZoom.scale !== 1 || nextZoom.panX !== 0 || nextZoom.panY !== 0) {
@@ -1728,6 +1762,14 @@ async function boot() {
   // Unified scroll dispatch: when zoomed in (>1x), pan the crisp vector view first,
   // then overflow any remaining scroll delta into remote 120fps page scrolling.
   const handleScrollDelta = (rawX: number, rawY: number, deltaX: number, deltaY: number) => {
+    if (!viewZoom.isZoomed()) {
+      lastPointerX = rawX;
+      lastPointerY = rawY;
+      if (Math.abs(deltaX) > 0.01 || Math.abs(deltaY) > 0.01) {
+        backend.wheel(rawX, rawY, deltaX, deltaY);
+      }
+      return;
+    }
     const vp = currentViewport();
     viewZoom.setViewport(vp.w, vp.h);
     const { remDeltaX, remDeltaY, panned } = viewZoom.consumeScrollPan(deltaX, deltaY);
@@ -1777,6 +1819,13 @@ async function boot() {
     onScroll: (rawX, rawY, deltaX, deltaY) => {
       handleScrollDelta(rawX, rawY, deltaX, deltaY);
     },
+    onFling: (rawX, rawY, vx, vy) => {
+      if (viewZoom.isZoomed()) return false;
+      return backend.fling(rawX, rawY, vx, vy);
+    },
+    onCancelFling: () => {
+      backend.cancelFling();
+    },
     onPinch: (scaleFactor, originX, originY, panDx, panDy) => {
       applyZoomFactor(scaleFactor, originX, originY, panDx, panDy);
     },
@@ -1801,7 +1850,7 @@ async function boot() {
           return;
         }
         const t = ev.touches[0];
-        const rect = canvas.getBoundingClientRect();
+        const rect = getCanvasRect();
         const x = t.clientX - rect.left;
         const y = t.clientY - rect.top;
         const edge =
@@ -1821,7 +1870,7 @@ async function boot() {
       (ev) => {
         if (!swipeStart || ev.changedTouches.length !== 1) return;
         const t = ev.changedTouches[0];
-        const rect = canvas.getBoundingClientRect();
+        const rect = getCanvasRect();
         const dx = t.clientX - rect.left - swipeStart.x;
         const dy = t.clientY - rect.top - swipeStart.y;
         const edge = swipeStart.edge;
@@ -1840,7 +1889,7 @@ async function boot() {
 
   canvas.addEventListener("pointermove", (e) => {
     if (e.pointerType === "touch") return;
-    const rect = canvas.getBoundingClientRect();
+    const rect = getCanvasRect();
     const { x, y } = viewToPage(e.clientX - rect.left, e.clientY - rect.top);
     const now = performance.now();
     lastPointerX = x;
@@ -2030,7 +2079,7 @@ async function boot() {
       e.preventDefault();
       closeContextMenu();
       touchController.cancelMomentum();
-      const rect = canvas.getBoundingClientRect();
+      const rect = getCanvasRect();
       const rawX = e.clientX - rect.left;
       const rawY = e.clientY - rect.top;
       if (e.ctrlKey) {

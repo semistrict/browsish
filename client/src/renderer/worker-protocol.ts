@@ -29,6 +29,8 @@ export type MainToWorkerMsg =
   | { type: "setNetProfile"; profileId: string }
   | { type: "pointer"; kind: 0 | 1 | 2; button: number; x: number; y: number; modifiers: number }
   | { type: "wheel"; x: number; y: number; deltaX: number; deltaY: number }
+  | { type: "fling"; x: number; y: number; vx: number; vy: number }
+  | { type: "cancelFling" }
   | { type: "key"; kind: 0 | 1; modifiers: number; code: string; key: string; text: string }
   | { type: "clipboardPaste"; text: string }
   | { type: "tabCreate"; url: string }

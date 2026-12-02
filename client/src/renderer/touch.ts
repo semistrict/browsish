@@ -454,6 +454,8 @@ export interface TouchControllerCallbacks {
   onTouchStart?: () => void;
   onTap: (x: number, y: number, clickCount: number) => void;
   onScroll: (x: number, y: number, deltaX: number, deltaY: number) => void;
+  onFling?: (x: number, y: number, vxPxPerMs: number, vyPxPerMs: number) => boolean;
+  onCancelFling?: () => void;
   onPinch: (
     scaleFactor: number,
     originX: number,
@@ -499,6 +501,9 @@ export class TouchController {
   private pendingTapTimer: number | null = null;
   private suppressedTapByMomentum = false;
   private cachedRect: DOMRect | null = null;
+  private lastSampleTimeMs = 0;
+  private delegatedFlingStartedMs = 0;
+  private delegatedFlingSpeedPerFrame = 0;
 
   // Touch multi-tap tracking
   private lastTapTimeMs = 0;
@@ -521,6 +526,11 @@ export class TouchController {
 
   cancelMomentum(): void {
     this.kinetic.cancel();
+    if (this.delegatedFlingSpeedPerFrame > 0) {
+      this.delegatedFlingSpeedPerFrame = 0;
+      this.delegatedFlingStartedMs = 0;
+      this.callbacks.onCancelFling?.();
+    }
   }
 
   resetTapTracking(): void {
@@ -532,12 +542,29 @@ export class TouchController {
   destroy(): void {
     this.clearLongPressTimer();
     this.clearPendingTapTimer();
-    this.kinetic.cancel();
+    this.cancelMomentum();
     this.activePointers.clear();
     this.canvas.removeEventListener("pointerdown", this.onPointerDown);
     this.canvas.removeEventListener("pointermove", this.onPointerMove);
     this.canvas.removeEventListener("pointerup", this.onPointerUp);
     this.canvas.removeEventListener("pointercancel", this.onPointerCancel);
+  }
+
+  private sampleTime(e: PointerEvent): number {
+    const raw = Number.isFinite(e.timeStamp) && e.timeStamp > 0 ? e.timeStamp : performance.now();
+    if (raw < this.lastSampleTimeMs) {
+      return this.lastSampleTimeMs;
+    }
+    this.lastSampleTimeMs = raw;
+    return raw;
+  }
+
+  private isDelegatedFlingFast(nowMs: number): boolean {
+    if (this.delegatedFlingSpeedPerFrame <= 0) return false;
+    const elapsed = Math.max(0, nowMs - this.delegatedFlingStartedMs);
+    const estSpeed =
+      this.delegatedFlingSpeedPerFrame * Math.pow(KINETIC_FRICTION_PER_FRAME, elapsed / 16);
+    return estSpeed > 1.5;
   }
 
   private clearLongPressTimer(): void {
@@ -574,8 +601,11 @@ export class TouchController {
     if (e.pointerType !== "touch") return;
     e.preventDefault();
 
-    const wasFastFling = this.kinetic.isActive() && this.kinetic.speedPxPerFrame() > 1.5;
-    this.kinetic.cancel();
+    const nowMs = performance.now();
+    const wasFastFling =
+      (this.kinetic.isActive() && this.kinetic.speedPxPerFrame() > 1.5) ||
+      this.isDelegatedFlingFast(nowMs);
+    this.cancelMomentum();
 
     try {
       this.canvas.setPointerCapture(e.pointerId);
@@ -603,7 +633,8 @@ export class TouchController {
       this.lastY = pt.y;
       this.suppressedTapByMomentum = wasFastFling;
       this.velocity.reset();
-      this.velocity.addSample(pt.x, pt.y, performance.now());
+      this.lastSampleTimeMs = 0;
+      this.velocity.addSample(pt.x, pt.y, this.sampleTime(e));
 
       this.clearLongPressTimer();
       this.longPressTimer = window.setTimeout(() => {
@@ -681,7 +712,7 @@ export class TouchController {
         const dy = pt.y - this.lastY;
         this.lastX = pt.x;
         this.lastY = pt.y;
-        this.velocity.addSample(pt.x, pt.y, performance.now());
+        this.velocity.addSample(pt.x, pt.y, this.sampleTime(e));
         if (dx !== 0 || dy !== 0) {
           this.callbacks.onScroll(this.scrollAnchorX, this.scrollAnchorY, -dx, -dy);
         }
@@ -694,7 +725,7 @@ export class TouchController {
       const dy = pt.y - this.lastY;
       this.lastX = pt.x;
       this.lastY = pt.y;
-      this.velocity.addSample(pt.x, pt.y, performance.now());
+      this.velocity.addSample(pt.x, pt.y, this.sampleTime(e));
       if (dx !== 0 || dy !== 0) {
         this.callbacks.onScroll(this.scrollAnchorX, this.scrollAnchorY, -dx, -dy);
       }
@@ -780,13 +811,24 @@ export class TouchController {
     if (this.state === "scroll" && e.pointerId === this.primaryPointerId) {
       this.state = "idle";
       this.primaryPointerId = null;
-      const vel = this.velocity.getVelocity(performance.now());
+      const vel = this.velocity.getVelocity(this.sampleTime(e));
       const anchorX = this.scrollAnchorX;
       const anchorY = this.scrollAnchorY;
+      const vx = -vel.vx;
+      const vy = -vel.vy;
       // Scroll direction is opposite to finger movement direction.
-      this.kinetic.start(-vel.vx, -vel.vy, (dx, dy) => {
-        this.callbacks.onScroll(anchorX, anchorY, dx, dy);
-      });
+      // When unzoomed, delegate kinetic fling directly into the renderer/Worker's own
+      // rAF loop so physics and compositing are 100% phase-locked with zero postMessage hops.
+      if (!this.callbacks.isZoomed() && this.callbacks.onFling?.(anchorX, anchorY, vx, vy)) {
+        this.delegatedFlingStartedMs = performance.now();
+        this.delegatedFlingSpeedPerFrame = Math.hypot(vx, vy) * 16;
+      } else {
+        this.delegatedFlingStartedMs = 0;
+        this.delegatedFlingSpeedPerFrame = 0;
+        this.kinetic.start(vx, vy, (dx, dy) => {
+          this.callbacks.onScroll(anchorX, anchorY, dx, dy);
+        });
+      }
       return;
     }
 
@@ -802,7 +844,7 @@ export class TouchController {
     if (!this.activePointers.has(e.pointerId)) return;
     this.activePointers.delete(e.pointerId);
     this.clearLongPressTimer();
-    this.kinetic.cancel();
+    this.cancelMomentum();
     this.lastPinch = null;
     if (this.activePointers.size === 0) {
       this.cachedRect = null;

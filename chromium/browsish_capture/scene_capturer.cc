@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <unistd.h>
@@ -23,6 +24,8 @@
 #include "cc/trees/layer_tree_impl.h"
 #include "cc/trees/property_tree.h"
 #include "cc/trees/scroll_node.h"
+#include "cc/trees/sticky_position_constraint.h"
+#include "cc/trees/transform_node.h"
 #include "gpu/command_buffer/client/client_shared_image.h"
 #include "third_party/skia/include/core/SkImageInfo.h"
 #include "third_party/skia/include/core/SkPixmap.h"
@@ -155,6 +158,9 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
   };
 
   const cc::EffectTree& effect_tree = tree.property_trees()->effect_tree();
+  const cc::TransformTree& transform_tree =
+      tree.property_trees()->transform_tree();
+  const gfx::RectF dl_prebuffer(-vp_w, -vp_h * 1.5f, vp_w * 3.0f, vp_h * 4.0f);
   std::vector<LayerQuadData> quads;
   for (const cc::LayerImpl* layer : tree) {
     if (!layer || !layer->draws_content()) continue;
@@ -214,13 +220,57 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
     q.transform[5] = static_cast<float>(s_xform.rc(1, 3)) * inv_dpr;
 
     // Decompose the scroll offset out of ScreenSpaceTransform so the client can
-    // translate this cached SkPicture locally at 120fps on wheel input!
+    // translate this cached SkPicture locally at 120fps on wheel/touch input.
+    // Verify that this layer's transform node actually descends from the scroll
+    // node's transform_id (excluding `position: fixed` layers, which share the
+    // viewport's scroll_tree_index for wheel routing but stay fixed visually)
+    // and is not currently pinned by a CSS `position: sticky` ancestor.
     if (const ScrollNodeData* sdata =
             find_scroll_ancestor(layer->scroll_tree_index())) {
-      q.scroll_id = sdata->scroll_id;
-      q.clip_scroll_id = sdata->scroll_id;
-      q.transform[2] += sdata->scroll_x;
-      q.transform[5] += sdata->scroll_y;
+      const int scroll_xform_id =
+          scroll_tree.Node(static_cast<int>(sdata->scroll_id)).transform_id;
+      bool scrolls_visually = false;
+      bool sticky_pinned = false;
+      int tid = layer->transform_tree_index();
+      while (tid > 0 &&
+             tid < static_cast<int>(transform_tree.size())) {
+        if (tid == scroll_xform_id) {
+          scrolls_visually = true;
+          break;
+        }
+        const cc::TransformNode& tnode = transform_tree.Node(tid);
+        if (tnode.sticky_position_constraint_id !=
+            cc::kInvalidPropertyNodeId) {
+          if (const cc::StickyPositionNodeData* sp =
+                  transform_tree.GetStickyPositionData(tid)) {
+            const auto& c = sp->constraints;
+            const bool has_room_below =
+                c.scroll_container_relative_containing_block_rect.bottom() >
+                sdata->scroll_y + c.top_offset +
+                    c.scroll_container_relative_sticky_box_rect.height() + 1.0f;
+            const bool top_stuck =
+                c.is_anchored_top && has_room_below &&
+                (std::abs(sp->total_sticky_box_sticky_offset.y()) > 0.5f ||
+                 c.scroll_container_relative_sticky_box_rect.y() <=
+                     c.top_offset + 1.0f);
+            const bool other_stuck =
+                (!c.is_anchored_top &&
+                 std::abs(sp->total_sticky_box_sticky_offset.y()) > 0.5f) ||
+                std::abs(sp->total_sticky_box_sticky_offset.x()) > 0.5f;
+            if (top_stuck || other_stuck) {
+              sticky_pinned = true;
+              break;
+            }
+          }
+        }
+        tid = tnode.parent_id;
+      }
+      if (scrolls_visually && !sticky_pinned) {
+        q.scroll_id = sdata->scroll_id;
+        q.clip_scroll_id = sdata->scroll_id;
+        q.transform[2] += sdata->scroll_x;
+        q.transform[5] += sdata->scroll_y;
+      }
     }
 
     if (layer->is_clipped()) {
@@ -280,6 +330,25 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
       const cc::DisplayItemList* dl = raster_src->browsish_display_list();
       if (!dl || dl->TotalOpCount() == 0) continue;
 
+      const uint64_t dl_id = 0x4000000000000000ULL | id_ns |
+                             static_cast<uint64_t>(layer->id());
+
+      // Avoid 60Hz re-rasterization and wire churn for animated layers (e.g.
+      // off-screen loading spinners) that lie more than 1.5 viewports away from
+      // the visible viewport. Layers are still captured well before entering view.
+      gfx::RectF screen_bounds = s_xform.MapRect(gfx::RectF(
+          0.0f, 0.0f, static_cast<float>(bounds.width()),
+          static_cast<float>(bounds.height())));
+      screen_bounds.Scale(inv_dpr);
+      if (!screen_bounds.Intersects(dl_prebuffer)) {
+        if (client.HasDisplayList(dl_id)) {
+          q.kind = 0;
+          q.display_list_id = dl_id;
+          quads.push_back(q);
+        }
+        continue;
+      }
+
       const gfx::Rect rec_bounds = raster_src->recorded_bounds();
       const int cw =
           rec_bounds.width() > 0 ? rec_bounds.right() : bounds.width();
@@ -291,8 +360,6 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
 
       if (bvs_canvas.op_count() == 0) continue;
 
-      const uint64_t dl_id = 0x4000000000000000ULL | id_ns |
-                             static_cast<uint64_t>(layer->id());
       const Rect dl_bounds{0.0f, 0.0f, static_cast<float>(cw),
                            static_cast<float>(ch)};
       client.SendDefineDisplayList(dl_id, dl_bounds, bvs_canvas.op_count(),

@@ -273,6 +273,7 @@ class CC_EXPORT BvsClient {
                        const uint8_t* data,
                        size_t len);
 
+  bool HasDisplayList(uint64_t display_list_id);
   void SendDefineDisplayList(uint64_t display_list_id,
                              const Rect& bounds,
                              uint32_t op_count,
@@ -350,6 +351,10 @@ class CC_EXPORT BvsClient {
   std::unordered_map<uint32_t, uint64_t> image_aliases_;
   std::unordered_map<uint64_t, uint64_t> sent_dl_hashes_;
   std::unordered_map<uint64_t, uint64_t> sent_tex_hashes_;
+  uint64_t resource_gen_ = 0;
+  uint64_t last_scene_hash_ = 0;
+  uint64_t last_scene_resource_gen_ = 0;
+  bool has_last_scene_hash_ = false;
   std::unique_ptr<MediaState> media_;
 };
 

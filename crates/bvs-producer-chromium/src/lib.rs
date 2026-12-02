@@ -1265,6 +1265,7 @@ impl ChromiumSession {
                 delta_y,
                 ..
             } => {
+                self.sink.note_scroll_activity();
                 let cdp_id = self.send_cdp(
                     "Input.dispatchMouseEvent",
                     json!({
@@ -2684,7 +2685,7 @@ const MSG_INTERNAL_NATIVE_CURSOR: u8 = 0x7E;
 fn process_bvs_envelope(
     envelope: &[u8],
     conn_id: u64,
-    sink: &SessionSink,
+    sink: &Arc<SessionSink>,
     acked_input_seq: &AtomicU64,
     font_subsetter: &Mutex<FontSubsetter>,
     composer: &Mutex<OopifComposer>,
@@ -2783,7 +2784,7 @@ fn process_bvs_envelope(
                         bounds,
                         ops,
                     });
-                    sink.emit_display_list(display_list_id, dl_frame);
+                    sink.emit_display_list_paced(display_list_id, dl_frame);
                     return;
                 }
                 Ok(_) => {}

@@ -1,11 +1,24 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bvs_proto::content_id;
 use tokio::sync::mpsc;
 
 static NEXT_SUBSCRIBER_ID: AtomicU64 = AtomicU64::new(1);
+
+const SCROLL_ACTIVE_WINDOW_MS: u64 = 350;
+const LARGE_DL_THRESHOLD_BYTES: usize = 10_000;
+const LARGE_DL_PACE_MS: u64 = 180;
+const SMALL_DL_PACE_MS: u64 = 65;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 /// Tracks which content-addressed resources a connected WebSocket client already holds
 /// across tab switches so switching tabs or re-attaching only sends the delta.
@@ -28,6 +41,9 @@ struct SessionSnapshot {
     fonts: HashMap<u64, (u64, Vec<u8>)>,
     images: HashMap<u64, Vec<u8>>,
     display_lists: HashMap<u64, (u64, Vec<u8>)>,
+    dl_last_sent_ms: HashMap<u64, u64>,
+    deferred_dls: HashMap<u64, u64>,
+    dl_flush_scheduled: bool,
     external_textures: HashMap<u64, (u64, Vec<u8>)>,
     /// Keyframe-rooted GOPs for inter-frame video codecs (H.264/VP8/VP9) so
     /// reconnecting or tab-switching clients immediately decode a clean frame.
@@ -44,6 +60,7 @@ struct SessionSnapshot {
 pub struct SessionSink {
     state: Mutex<(SessionSnapshot, Vec<ActiveSubscriber>)>,
     on_meta_change: Option<mpsc::UnboundedSender<()>>,
+    last_scroll_ms: AtomicU64,
 }
 
 impl SessionSink {
@@ -51,7 +68,13 @@ impl SessionSink {
         Self {
             state: Mutex::new((SessionSnapshot::default(), Vec::new())),
             on_meta_change,
+            last_scroll_ms: AtomicU64::new(0),
         }
+    }
+
+    pub fn note_scroll_activity(&self) {
+        self.last_scroll_ms
+            .store(now_epoch_ms(), Ordering::Relaxed);
     }
 
     /// Attaches a WebSocket client to this session and enqueues only the resources
@@ -170,12 +193,135 @@ impl SessionSink {
         let hash = content_id(&frame);
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
+        if snap.display_lists.get(&dl_id).map(|(h, _)| *h) == Some(hash) {
+            return;
+        }
         snap.display_lists.insert(dl_id, (hash, frame.clone()));
+        snap.dl_last_sent_ms.insert(dl_id, now_epoch_ms());
+        snap.deferred_dls.remove(&dl_id);
+        Self::fanout_display_list(subs, dl_id, hash, &frame);
+    }
+
+    /// Emits a `DefineDisplayList`, applying trailing-edge coalescing for *updates* to
+    /// already-cached display lists while the user is actively scrolling. Brand-new
+    /// display lists (not yet cached) and idle updates are always sent immediately.
+    pub fn emit_display_list_paced(self: &Arc<Self>, dl_id: u64, frame: Vec<u8>) {
+        let hash = content_id(&frame);
+        let now = now_epoch_ms();
+        let last_scroll = self.last_scroll_ms.load(Ordering::Relaxed);
+        let scroll_active = last_scroll > 0 && now.saturating_sub(last_scroll) < SCROLL_ACTIVE_WINDOW_MS;
+
+        let schedule_delay_ms: Option<u64> = {
+            let mut guard = self.state.lock().unwrap();
+            let (snap, subs) = &mut *guard;
+            if snap.display_lists.get(&dl_id).map(|(h, _)| *h) == Some(hash) {
+                return;
+            }
+            let is_update = snap.display_lists.contains_key(&dl_id);
+            let frame_len = frame.len();
+            snap.display_lists.insert(dl_id, (hash, frame.clone()));
+
+            if is_update && scroll_active && tokio::runtime::Handle::try_current().is_ok() {
+                let pace_ms = if frame_len > LARGE_DL_THRESHOLD_BYTES {
+                    LARGE_DL_PACE_MS
+                } else {
+                    SMALL_DL_PACE_MS
+                };
+                let last_sent = snap.dl_last_sent_ms.get(&dl_id).copied().unwrap_or(0);
+                let elapsed = now.saturating_sub(last_sent);
+                if elapsed < pace_ms {
+                    let flush_at = last_sent.saturating_add(pace_ms);
+                    snap.deferred_dls
+                        .entry(dl_id)
+                        .and_modify(|t| {
+                            if flush_at < *t {
+                                *t = flush_at;
+                            }
+                        })
+                        .or_insert(flush_at);
+                    if !snap.dl_flush_scheduled {
+                        snap.dl_flush_scheduled = true;
+                        let next_at = snap
+                            .deferred_dls
+                            .values()
+                            .copied()
+                            .min()
+                            .unwrap_or(flush_at);
+                        Some(next_at.saturating_sub(now).max(1))
+                    } else {
+                        None
+                    }
+                } else {
+                    snap.dl_last_sent_ms.insert(dl_id, now);
+                    snap.deferred_dls.remove(&dl_id);
+                    Self::fanout_display_list(subs, dl_id, hash, &frame);
+                    None
+                }
+            } else {
+                snap.dl_last_sent_ms.insert(dl_id, now);
+                snap.deferred_dls.remove(&dl_id);
+                Self::fanout_display_list(subs, dl_id, hash, &frame);
+                None
+            }
+        };
+
+        if let Some(delay_ms) = schedule_delay_ms {
+            Self::spawn_deferred_dl_flush(Arc::clone(self), delay_ms);
+        }
+    }
+
+    fn spawn_deferred_dl_flush(sink: Arc<Self>, initial_delay_ms: u64) {
+        tokio::spawn(async move {
+            let mut delay_ms = initial_delay_ms;
+            loop {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let next_delay = sink.flush_due_display_lists();
+                match next_delay {
+                    Some(ms) => delay_ms = ms,
+                    None => break,
+                }
+            }
+        });
+    }
+
+    fn flush_due_display_lists(&self) -> Option<u64> {
+        let now = now_epoch_ms();
+        let mut guard = self.state.lock().unwrap();
+        let (snap, subs) = &mut *guard;
+
+        let due_ids: Vec<u64> = snap
+            .deferred_dls
+            .iter()
+            .filter_map(|(&dl_id, &flush_at)| (flush_at <= now).then_some(dl_id))
+            .collect();
+
+        for dl_id in due_ids {
+            snap.deferred_dls.remove(&dl_id);
+            if let Some((hash, frame)) = snap.display_lists.get(&dl_id).cloned() {
+                snap.dl_last_sent_ms.insert(dl_id, now);
+                Self::fanout_display_list(subs, dl_id, hash, &frame);
+            }
+        }
+
+        if let Some(next_at) = snap.deferred_dls.values().copied().min() {
+            Some(next_at.saturating_sub(now).max(1))
+        } else {
+            snap.dl_flush_scheduled = false;
+            None
+        }
+    }
+
+    fn fanout_display_list(
+        subs: &mut Vec<ActiveSubscriber>,
+        dl_id: u64,
+        hash: u64,
+        frame: &[u8],
+    ) {
         subs.retain(|s| {
             let mut k = s.known.lock().unwrap();
             if k.display_lists.get(&dl_id) != Some(&hash) {
                 k.display_lists.insert(dl_id, hash);
-                s.tx.send(frame.clone()).is_ok()
+                s.tx.send(frame.to_vec()).is_ok()
             } else {
                 !s.tx.is_closed()
             }
@@ -397,5 +543,33 @@ mod tests {
             out,
             vec![b"kf-2".to_vec(), b"d-2a".to_vec(), b"d-2b".to_vec()]
         );
+    }
+
+    #[tokio::test]
+    async fn display_list_pacing_coalesces_updates_during_scroll_and_flushes_latest() {
+        let sink = Arc::new(SessionSink::new(None));
+        let known = Arc::new(Mutex::new(ClientKnownResources::default()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        sink.attach(tx, known);
+
+        sink.note_scroll_activity();
+
+        // Brand-new DL always emits immediately even during active scroll.
+        sink.emit_display_list_paced(0x4000_0000_0000_0005, b"v1".to_vec());
+        assert_eq!(rx.try_recv().unwrap(), b"v1");
+
+        // Rapid burst of updates to the same DL during active scroll should be coalesced.
+        sink.emit_display_list_paced(0x4000_0000_0000_0005, b"v2".to_vec());
+        sink.emit_display_list_paced(0x4000_0000_0000_0005, b"v3".to_vec());
+        sink.emit_display_list_paced(0x4000_0000_0000_0005, b"v4".to_vec());
+        assert!(rx.try_recv().is_err());
+
+        // Trailing-edge flush delivers only the latest version ("v4").
+        let flushed = tokio::time::timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .expect("trailing-edge flush timed out")
+            .unwrap();
+        assert_eq!(flushed, b"v4");
+        assert!(rx.try_recv().is_err());
     }
 }

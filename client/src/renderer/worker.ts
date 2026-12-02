@@ -43,6 +43,9 @@ let viewportH = 800;
 let dpr = 1;
 let initialRoute: string | null = null;
 let lastActiveTabId = 0;
+let lastScrollSyncX = Number.NaN;
+let lastScrollSyncY = Number.NaN;
+let lastScrollSyncSentMs = 0;
 
 function post(msg: WorkerToMainMsg, transfer?: Transferable[]): void {
   const scope = self as unknown as {
@@ -53,6 +56,43 @@ function post(msg: WorkerToMainMsg, transfer?: Transferable[]): void {
   } else {
     scope.postMessage(msg);
   }
+}
+
+function maybePostScrollSync(force = false): void {
+  if (!renderer) return;
+  const sc = renderer.scroll.documentScrollOffsets();
+  const rx = Math.round(sc.localX);
+  const ry = Math.round(sc.localY);
+  if (rx === lastScrollSyncX && ry === lastScrollSyncY) return;
+  const now = performance.now();
+  if (!force && now - lastScrollSyncSentMs < 66) return;
+  lastScrollSyncX = rx;
+  lastScrollSyncY = ry;
+  lastScrollSyncSentMs = now;
+  post({ type: "scrollSync", localX: sc.localX, localY: sc.localY });
+}
+
+function applyWheelDelta(x: number, y: number, deltaX: number, deltaY: number): void {
+  if (!renderer) return;
+  const scrollId = renderer.scroll.hitTest(x, y);
+  if (scrollId === null) return;
+  inputSeq += 1n;
+  const pred = renderer.scroll.applyLocalDelta(scrollId, deltaX, deltaY, inputSeq);
+  if (pred.changed) {
+    renderer.noteLocalScroll();
+    renderer.markDirty();
+    maybePostScrollSync(false);
+  }
+  scrollCoalescer.enqueue({
+    seq: inputSeq,
+    scrollId,
+    x,
+    y,
+    deltaX,
+    deltaY,
+    predX: pred.x,
+    predY: pred.y,
+  });
 }
 
 self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
@@ -66,6 +106,9 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         initialRoute = msg.initialRoute;
         renderer = await BrowsishRenderer.create(msg.canvas, "OffscreenWorker", true);
         renderer.resize(viewportW, viewportH, dpr);
+        renderer.setKineticStepHandler((x, y, dx, dy) => {
+          applyWheelDelta(x, y, dx, dy);
+        });
 
         ws = new BvsAutoTransport(
           msg.wsUrl,
@@ -106,6 +149,7 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
             } else if (serverMsg.kind === "TabList") {
               if (serverMsg.activeTabId !== lastActiveTabId) {
                 lastActiveTabId = serverMsg.activeTabId;
+                renderer?.cancelFling();
                 renderer?.scroll.reset();
                 renderer?.resetViewZoom();
               }
@@ -180,8 +224,7 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
                 canGoForward: serverMsg.canGoForward,
               });
             } else if (serverMsg.kind === "SceneFrame" && renderer) {
-              const sc = renderer.scroll.documentScrollOffsets();
-              post({ type: "scrollSync", localX: sc.localX, localY: sc.localY });
+              maybePostScrollSync(false);
             }
           },
         });
@@ -223,26 +266,16 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         );
         break;
       case "wheel": {
-        if (!renderer) break;
-        const scrollId = renderer.scroll.hitTest(msg.x, msg.y);
-        if (scrollId === null) break;
-        inputSeq += 1n;
-        const pred = renderer.scroll.applyLocalDelta(scrollId, msg.deltaX, msg.deltaY, inputSeq);
-        if (pred.changed) {
-          renderer.markDirty();
-          const sc = renderer.scroll.documentScrollOffsets();
-          post({ type: "scrollSync", localX: sc.localX, localY: sc.localY });
-        }
-        scrollCoalescer.enqueue({
-          seq: inputSeq,
-          scrollId,
-          x: msg.x,
-          y: msg.y,
-          deltaX: msg.deltaX,
-          deltaY: msg.deltaY,
-          predX: pred.x,
-          predY: pred.y,
-        });
+        applyWheelDelta(msg.x, msg.y, msg.deltaX, msg.deltaY);
+        break;
+      }
+      case "fling": {
+        renderer?.startFling(msg.x, msg.y, msg.vx, msg.vy);
+        break;
+      }
+      case "cancelFling": {
+        renderer?.cancelFling();
+        maybePostScrollSync(true);
         break;
       }
       case "key":
@@ -254,12 +287,14 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         break;
       case "tabCreate":
         scrollCoalescer.reset();
+        renderer?.cancelFling();
         renderer?.scroll.reset();
         renderer?.resetViewZoom();
         ws?.send(encodeTabCreate(msg.url));
         break;
       case "tabSelect":
         scrollCoalescer.reset();
+        renderer?.cancelFling();
         renderer?.scroll.reset();
         renderer?.resetViewZoom();
         ws?.send(encodeTabSelect(msg.tabId));

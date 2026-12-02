@@ -488,6 +488,7 @@ bool BvsClient::EnsureConnectedLocked() {
   image_aliases_.clear();
   sent_dl_hashes_.clear();
   sent_tex_hashes_.clear();
+  has_last_scene_hash_ = false;
   return true;
 }
 
@@ -598,6 +599,7 @@ void BvsClient::SendDefineImage(uint64_t image_id,
   std::lock_guard<std::mutex> lock(mu_);
   if (!EnsureConnectedLocked()) return;
   if (!sent_images_.insert(image_id).second) return;
+  ++resource_gen_;
 
   ByteWriter w(32 + len);
   w.U64(image_id);
@@ -607,6 +609,11 @@ void BvsClient::SendDefineImage(uint64_t image_id,
   w.U32(static_cast<uint32_t>(len));
   w.Bytes(data, len);
   SendEnvelopeLocked(kMsgDefineImage, w.data());
+}
+
+bool BvsClient::HasDisplayList(uint64_t display_list_id) {
+  std::lock_guard<std::mutex> lock(mu_);
+  return sent_dl_hashes_.count(display_list_id) > 0;
 }
 
 void BvsClient::SendDefineDisplayList(uint64_t display_list_id,
@@ -622,6 +629,7 @@ void BvsClient::SendDefineDisplayList(uint64_t display_list_id,
     return;
   }
   sent_dl_hashes_[display_list_id] = hash;
+  ++resource_gen_;
 
   ByteWriter w(32 + ops_bytes.size());
   w.U64(display_list_id);
@@ -655,6 +663,7 @@ void BvsClient::SendUpdateExternalTexture(uint64_t surface_id,
     }
     sent_tex_hashes_[surface_id] = hash;
   }
+  ++resource_gen_;
 
   ByteWriter w(32 + len);
   w.U64(surface_id);
@@ -1046,7 +1055,24 @@ void BvsClient::SendRendererScene(
     w.F32(l.backdrop_blur_sigma);
   }
 
-  SendEnvelopeLocked(kMsgRendererScene, w.data());
+  // Deduplicate identical RendererScene frames (skipping frame_seq at bytes 8..16)
+  // when no visible resource changed, eliminating 60Hz idle churn from culled
+  // off-screen animations.
+  const auto& bytes = w.data();
+  uint64_t scene_hash = HashBytes64(bytes.data(), 8);
+  if (bytes.size() > 16) {
+    scene_hash ^= HashBytes64(bytes.data() + 16, bytes.size() - 16) *
+                  0x9E3779B97F4A7C15ULL;
+  }
+  if (has_last_scene_hash_ && last_scene_hash_ == scene_hash &&
+      last_scene_resource_gen_ == resource_gen_) {
+    return;
+  }
+  has_last_scene_hash_ = true;
+  last_scene_hash_ = scene_hash;
+  last_scene_resource_gen_ = resource_gen_;
+
+  SendEnvelopeLocked(kMsgRendererScene, bytes);
 }
 
 }  // namespace browsish
