@@ -32,6 +32,12 @@ import {
 import { BrowsishRenderer, type RenderStats } from "./renderer/engine";
 import { ScrollWireCoalescer } from "./renderer/scroll";
 import { TouchController, ViewZoomController, type ViewZoomState } from "./renderer/touch";
+import {
+  computeSceneFit,
+  scenePointToView,
+  viewPointToScene,
+  type SceneFit,
+} from "./renderer/viewport";
 import type { MainToWorkerMsg, WorkerToMainMsg } from "./renderer/worker-protocol";
 import { NET_PROFILES, type NetSimStats } from "./transport/netsim";
 import { BvsAutoTransport, type TransportKind, type WtInfo } from "./transport/wt";
@@ -239,8 +245,8 @@ async function boot() {
         ? dprOverride
         : window.devicePixelRatio || 1;
     return {
-      w: Math.max(320, Math.round(rect.width)),
-      h: Math.max(240, Math.round(rect.height)),
+      w: Math.max(1, Math.round(rect.width)),
+      h: Math.max(1, Math.round(rect.height)),
       dpr,
     };
   };
@@ -253,8 +259,6 @@ async function boot() {
   };
   const currentViewport = () => cachedViewport;
   const getCanvasRect = () => cachedCanvasRect ?? (cachedCanvasRect = canvas.getBoundingClientRect());
-  window.addEventListener("resize", refreshViewportMetrics, { passive: true });
-  window.visualViewport?.addEventListener("resize", refreshViewportMetrics, { passive: true });
 
   // Main-thread event-loop stall monitor (identical in both modes for apples-to-apples comparison)
   const mainRafDeltas: number[] = [];
@@ -895,9 +899,23 @@ async function boot() {
 
   let backend: ClientBackend;
   const initialVp = currentViewport();
+  let sceneViewportW = initialVp.w;
+  let sceneViewportH = initialVp.h;
   const viewZoom = new ViewZoomController(initialVp.w, initialVp.h);
-  const viewToPage = (x: number, y: number) => viewZoom.viewToPage(x, y);
-  const pageToView = (x: number, y: number) => viewZoom.pageToView(x, y);
+  const currentSceneFit = (): SceneFit => {
+    const vp = currentViewport();
+    return computeSceneFit(vp.w, vp.h, sceneViewportW, sceneViewportH);
+  };
+  const viewToPage = (x: number, y: number) =>
+    viewPointToScene(viewZoom.getState(), currentSceneFit(), x, y);
+  const pageToView = (x: number, y: number) =>
+    scenePointToView(viewZoom.getState(), currentSceneFit(), x, y);
+  const onSceneViewport = (w: number, h: number) => {
+    if (w > 0 && h > 0) {
+      sceneViewportW = w;
+      sceneViewportH = h;
+    }
+  };
   const syncViewZoom = (state: ViewZoomState, originX = 0, originY = 0) => {
     backend?.setViewZoom(state.scale, originX, originY, state.panX, state.panY);
   };
@@ -1212,6 +1230,8 @@ async function boot() {
         onContextMenu(msg);
       } else if (msg.type === "scrollSync") {
         onScrollSync(msg.localX, msg.localY);
+      } else if (msg.type === "sceneViewport") {
+        onSceneViewport(msg.viewportW, msg.viewportH);
       } else if (msg.type === "error") {
         hud.textContent = `Worker error: ${msg.message}`;
       }
@@ -1318,6 +1338,7 @@ async function boot() {
         } else if (msg.kind === "ContextMenu") {
           onContextMenu(msg);
         } else if (msg.kind === "SceneFrame") {
+          onSceneViewport(msg.viewportW, msg.viewportH);
           const sc = renderer.scroll.documentScrollOffsets();
           onScrollSync(sc.localX, sc.localY);
         }
@@ -1571,17 +1592,74 @@ async function boot() {
     },
   };
 
-  // Resize observer
-  const ro = new ResizeObserver(() => {
-    closeContextMenu();
+  // Viewport resize & mobile rotation sync (handles iOS Safari/PWA delayed safe-area & 100dvh settle)
+  let lastAppliedW = initialVp.w;
+  let lastAppliedH = initialVp.h;
+  let lastAppliedDpr = initialVp.dpr;
+  let lastOrientationLandscape = initialVp.w >= initialVp.h;
+  let rotationSettleTimers: number[] = [];
+
+  const syncViewportResize = (force = false) => {
     const vp = refreshViewportMetrics();
+    if (vp.w <= 0 || vp.h <= 0) return;
+    const isLandscape = vp.w >= vp.h;
+    const orientationChanged = isLandscape !== lastOrientationLandscape;
+    const dimsChanged =
+      vp.w !== lastAppliedW ||
+      vp.h !== lastAppliedH ||
+      Math.abs(vp.dpr - lastAppliedDpr) > 0.001;
+
+    if (!force && !dimsChanged && !orientationChanged) return;
+
+    lastAppliedW = vp.w;
+    lastAppliedH = vp.h;
+    lastAppliedDpr = vp.dpr;
+    lastOrientationLandscape = isLandscape;
+
+    closeContextMenu();
+    if (orientationChanged) {
+      cancelTouchMomentum();
+      closeSelectPopup(true);
+      viewZoom.setViewport(vp.w, vp.h);
+      const reset = viewZoom.reset();
+      backend.resize(vp.w, vp.h, vp.dpr);
+      syncViewZoom(reset, vp.w * 0.5, vp.h * 0.5);
+      return;
+    }
+
     const nextZoom = viewZoom.setViewport(vp.w, vp.h);
     backend.resize(vp.w, vp.h, vp.dpr);
     if (nextZoom.scale !== 1 || nextZoom.panX !== 0 || nextZoom.panY !== 0) {
       syncViewZoom(nextZoom, vp.w * 0.5, vp.h * 0.5);
     }
+  };
+
+  const scheduleSettledRotationResize = () => {
+    for (const id of rotationSettleTimers) {
+      window.clearTimeout(id);
+    }
+    rotationSettleTimers = [];
+    syncViewportResize(false);
+    window.requestAnimationFrame(() => syncViewportResize(false));
+    for (const delayMs of [120, 350]) {
+      rotationSettleTimers.push(
+        window.setTimeout(() => syncViewportResize(false), delayMs),
+      );
+    }
+  };
+
+  const ro = new ResizeObserver(() => {
+    syncViewportResize(false);
   });
   ro.observe(wrap);
+  window.addEventListener("resize", () => syncViewportResize(false), { passive: true });
+  window.visualViewport?.addEventListener("resize", () => syncViewportResize(false), {
+    passive: true,
+  });
+  window.addEventListener("orientationchange", scheduleSettledRotationResize, {
+    passive: true,
+  });
+  window.screen?.orientation?.addEventListener?.("change", scheduleSettledRotationResize);
 
   // Browser chrome controls
   const triggerNewTab = () => {
@@ -1764,11 +1842,16 @@ async function boot() {
   // Unified scroll dispatch: when zoomed in (>1x), pan the crisp vector view first,
   // then overflow any remaining scroll delta into remote 120fps page scrolling.
   const handleScrollDelta = (rawX: number, rawY: number, deltaX: number, deltaY: number) => {
+    const fit = currentSceneFit();
+    const fitScale = fit.scale > 0 ? fit.scale : 1;
     if (!viewZoom.isZoomed()) {
-      lastPointerX = rawX;
-      lastPointerY = rawY;
-      if (Math.abs(deltaX) > 0.01 || Math.abs(deltaY) > 0.01) {
-        backend.wheel(rawX, rawY, deltaX, deltaY);
+      const pagePt = viewToPage(rawX, rawY);
+      lastPointerX = pagePt.x;
+      lastPointerY = pagePt.y;
+      const sx = deltaX / fitScale;
+      const sy = deltaY / fitScale;
+      if (Math.abs(sx) > 0.01 || Math.abs(sy) > 0.01) {
+        backend.wheel(pagePt.x, pagePt.y, sx, sy);
       }
       return;
     }
@@ -1781,8 +1864,10 @@ async function boot() {
     const pagePt = viewToPage(rawX, rawY);
     lastPointerX = pagePt.x;
     lastPointerY = pagePt.y;
-    if (Math.abs(remDeltaX) > 0.01 || Math.abs(remDeltaY) > 0.01) {
-      backend.wheel(pagePt.x, pagePt.y, remDeltaX, remDeltaY);
+    const sx = remDeltaX / fitScale;
+    const sy = remDeltaY / fitScale;
+    if (Math.abs(sx) > 0.01 || Math.abs(sy) > 0.01) {
+      backend.wheel(pagePt.x, pagePt.y, sx, sy);
     }
   };
 

@@ -4,6 +4,7 @@
   "private": true,
   "scripts": {
     "mint": "node ./deploy/cloudflare/mint.mjs",
-    "capture-fixture": "node ./scripts/capture-fixture.mjs"
+    "capture-fixture": "node ./scripts/capture-fixture.mjs",
+    "record-frames": "node ./scripts/record-frames.mjs"
   }
 }

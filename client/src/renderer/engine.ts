@@ -14,6 +14,7 @@ import type { Matrix2d, Paint, PaintOp, Rect, ServerMessage } from "../bvs/types
 import { imageShaderMatrix, imageSourceRect, type ImageDimensions } from "./image_geometry";
 import { ScrollPredictor } from "./scroll";
 import { KineticScroller, ViewZoomController, type ViewZoomState } from "./touch";
+import { computeSceneFit } from "./viewport";
 
 export type RenderMode = "MainThread" | "OffscreenWorker";
 export type RenderCanvas = HTMLCanvasElement | OffscreenCanvas;
@@ -194,6 +195,8 @@ export class BrowsishRenderer {
 
   readonly scroll = new ScrollPredictor();
   private readonly viewZoom = new ViewZoomController();
+  private cssWidth = 0;
+  private cssHeight = 0;
   private readonly kinetic = new KineticScroller();
   private kineticAnchorX = 0;
   private kineticAnchorY = 0;
@@ -272,10 +275,15 @@ export class BrowsishRenderer {
 
   resize(cssWidth: number, cssHeight: number, dpr: number): void {
     this.dpr = dpr || 1;
-    this.viewZoom.setViewport(cssWidth, cssHeight);
-    const pxW = Math.max(1, Math.round(cssWidth * this.dpr));
-    const pxH = Math.max(1, Math.round(cssHeight * this.dpr));
-    if (this.canvasEl.width === pxW && this.canvasEl.height === pxH) return;
+    this.cssWidth = Math.max(1, cssWidth);
+    this.cssHeight = Math.max(1, cssHeight);
+    this.viewZoom.setViewport(this.cssWidth, this.cssHeight);
+    const pxW = Math.max(1, Math.round(this.cssWidth * this.dpr));
+    const pxH = Math.max(1, Math.round(this.cssHeight * this.dpr));
+    if (this.canvasEl.width === pxW && this.canvasEl.height === pxH) {
+      this.dirty = true;
+      return;
+    }
     this.canvasEl.width = pxW;
     this.canvasEl.height = pxH;
     this.surface.delete();
@@ -927,27 +935,36 @@ export class BrowsishRenderer {
     const t0 = performance.now();
     const ck = this.ck;
     const canvas = this.surface.getCanvas();
-    const scaleX = scene.viewportW > 0 ? this.canvasEl.width / scene.viewportW : this.dpr;
-    const scaleY = scene.viewportH > 0 ? this.canvasEl.height / scene.viewportH : this.dpr;
+    const cssW = this.cssWidth > 0 ? this.cssWidth : this.canvasEl.width / (this.dpr || 1);
+    const cssH = this.cssHeight > 0 ? this.cssHeight : this.canvasEl.height / (this.dpr || 1);
+    const pxPerCssX = cssW > 0 ? this.canvasEl.width / cssW : this.dpr;
+    const pxPerCssY = cssH > 0 ? this.canvasEl.height / cssH : this.dpr;
     const zoom = this.viewZoom.getState();
+    const fit = computeSceneFit(cssW, cssH, scene.viewportW, scene.viewportH);
 
     canvas.save();
-    if (zoom.scale < 1) {
+    if (zoom.scale < 1 || fit.letterboxed) {
       canvas.clear(argbToColor4f(ck, 0xff070b14));
     } else {
       canvas.clear(argbToColor4f(ck, scene.clearColor));
     }
-    canvas.scale(scaleX, scaleY);
+    canvas.scale(pxPerCssX, pxPerCssY);
     if (zoom.scale !== 1 || zoom.panX !== 0 || zoom.panY !== 0) {
       canvas.translate(zoom.panX, zoom.panY);
       canvas.scale(zoom.scale, zoom.scale);
-      if (zoom.scale < 1 && scene.viewportW > 0 && scene.viewportH > 0) {
-        canvas.clipRect([0, 0, scene.viewportW, scene.viewportH], ck.ClipOp.Intersect, false);
-        const bg = new ck.Paint();
-        bg.setColor(argbToColor4f(ck, scene.clearColor));
-        canvas.drawRect([0, 0, scene.viewportW, scene.viewportH], bg);
-        bg.delete();
-      }
+    }
+    if (fit.offsetX !== 0 || fit.offsetY !== 0) {
+      canvas.translate(fit.offsetX, fit.offsetY);
+    }
+    if (fit.scale !== 1) {
+      canvas.scale(fit.scale, fit.scale);
+    }
+    if ((zoom.scale < 1 || fit.letterboxed) && scene.viewportW > 0 && scene.viewportH > 0) {
+      canvas.clipRect([0, 0, scene.viewportW, scene.viewportH], ck.ClipOp.Intersect, false);
+      const bg = new ck.Paint();
+      bg.setColor(argbToColor4f(ck, scene.clearColor));
+      canvas.drawRect([0, 0, scene.viewportW, scene.viewportH], bg);
+      bg.delete();
     }
 
     for (const layer of scene.layers) {

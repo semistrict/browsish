@@ -64,6 +64,11 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
     SANDBOX_ARGS=(--no-sandbox)
   fi
 
+  CLIENT_ARGS=()
+  if [ -f /opt/browsish/client-dist/index.html ]; then
+    CLIENT_ARGS=(--client-dir /opt/browsish/client-dist)
+  fi
+
   chown -R browsish:browsish "$PROFILE_DIR" /home/browsish
 
   setpriv --reuid=browsish --regid=browsish --init-groups -- \
@@ -73,6 +78,7 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
     /usr/local/bin/browsish \
       --listen "0.0.0.0:${PORT}" \
       --user-data-dir "$PROFILE_DIR" \
+      "${CLIENT_ARGS[@]}" \
       "${START_ARGS[@]}" \
       --hide-scrollbars \
       --disable-smooth-scrolling \

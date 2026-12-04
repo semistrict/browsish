@@ -1357,6 +1357,36 @@ if prm_cc.exists():
             )
             prm_cc.write_text(prm_text)
             print("patched components/permissions/permission_request_manager.cc")
+
+# Prevent Blink `content-visibility: auto` from stripping off-screen images/cards
+# inside `overflow: hidden` wrappers during 120fps client-side optimistic scroll.
+# With Blink's default kApplyMarginToTarget, a non-scrolling overflow:hidden
+# wrapper clips the expanded target rect back to a 0px margin against the viewport,
+# locking elements the instant they leave view and overwriting cached BVS
+# DisplayLists with empty boxes. Using scroll_margin=200% with kApplyMarginToRoot
+# expands the viewport and scroll containers beyond scene_capturer's 150%
+# dl_prebuffer without breaking `content-visibility: hidden`.
+dl_doc_cc = src / "third_party/blink/renderer/core/display_lock/display_lock_document_state.cc"
+if dl_doc_cc.exists():
+    dl_text = dl_doc_cc.read_text()
+    if "Browsish: apply a 200% scroll_margin" not in dl_text:
+        dl_needle = (
+            "            .margin = {Length::Percent(kViewportMarginPercentage)},\n"
+            "            .margin_target = IntersectionObserver::kApplyMarginToTarget,"
+        )
+        assert dl_needle in dl_text, (
+            "DisplayLockDocumentState::EnsureIntersectionObserver margin needle not found"
+        )
+        dl_replacement = (
+            "            // Browsish: apply a 200% scroll_margin to the viewport and\n"
+            "            // scroll containers so overflow:hidden wrappers do not clip\n"
+            "            // the proximity margin to 0px and strip cached DisplayLists.\n"
+            "            .margin = {},\n"
+            "            .margin_target = IntersectionObserver::kApplyMarginToRoot,\n"
+            "            .scroll_margin = {Length::Percent(200.f)},"
+        )
+        dl_doc_cc.write_text(dl_text.replace(dl_needle, dl_replacement, 1))
+        print("patched third_party/blink/renderer/core/display_lock/display_lock_document_state.cc")
 PY
 
 echo "==> browsish Chromium hook applied cleanly."

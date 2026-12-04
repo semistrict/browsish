@@ -53,8 +53,17 @@ sudo systemctl enable --now browsish-server
 
 ## 4. Cloudflare Containers (`deploy/cloudflare/`)
 
-`deploy/cloudflare/` deploys the Linux `browsish-chrome` runtime bundle on Cloudflare Containers using the `durable_object` scheduling policy, HS256 JWT capability URLs, one SQLite Durable Object (`BrowsishContainer`) per browser profile instance, native Container Snapshots (`ctx.container.snapshotContainer()`), automatic R2 profile migration across container image upgrades, iOS Home Screen PWA & Web Push, and automatic idle shutdown.
+`deploy/cloudflare/` deploys the Linux `browsish-chrome` runtime bundle on Cloudflare Containers using the `durable_object` scheduling policy, OpenID Connect login via [bouncer.semistrict.com](https://bouncer.semistrict.com), HS256 JWT capability URLs, one SQLite Durable Object (`BrowsishContainer`) per browser profile instance, one SQLite Durable Object (`BrowsishUser`) per authenticated user, native Container Snapshots (`ctx.container.snapshotContainer()`), automatic R2 profile migration across container image upgrades, iOS Home Screen PWA & Web Push, and automatic idle shutdown.
 
+- **Bouncer Login & Instance Dashboard (`/`):**
+  - Visiting `/` signs users in with passwordless email magic-link OIDC + PKCE S256 via `https://bouncer.semistrict.com` (zero app registration, ES256 JWKS verification, rotating `refresh_token` stored server-side per user).
+  - Signed-in users get an isolated per-user browser dashboard at `/` to create, open, share (read-only), sleep, and remove their own browser instances.
+  - Access policy is configured via deploy-time environment variables (waitlist-gated by default):
+    - `BOUNCER_WAITLIST` — `"true"` (default) or `"false"` for open login
+    - `BOUNCER_ADMINS` — comma-separated admin email addresses (admins bypass the waitlist and manage approvals in Bouncer)
+    - `BOUNCER_ALLOWED_DOMAINS` — comma-separated email domains that automatically skip the waitlist as members
+    - `BOUNCER_WAITLIST_MODE` — `"bouncer"` (default, hosted Bouncer waitlist screen) or `"app"` (renders browsish's built-in waitlist status page)
+    - `BOUNCER_ISSUER` — defaults to `https://bouncer.semistrict.com`
 - **Mint signed instance URLs offline (requires `SHARED_SECRET` locally — never sent over HTTP):**
   ```bash
   export BROWSISH_URL=https://browsish.example.com
@@ -64,7 +73,7 @@ sudo systemctl enable --now browsish-server
   ```
 - **Signed shareable capability URLs:**
   - Read/Write and Read-Only HS256 JWT links under `/i/<jwt>/` (edge-enforced: read-only sessions block mutating HTTP routes and drop non-`ClientHello` WebSocket frames).
-- **Toolbar share buttons:** The Worker injects **share read** and **share write** copy buttons directly into the `browsish` toolbar (read-only sessions only see a **view only** badge + **share read**). `/` returns `404`.
+- **Toolbar share & switcher controls:** The Worker injects **share read** and **share write** copy buttons directly into the `browsish` toolbar (read-only sessions only see a **view only** badge + **share read**), plus a one-click **browsers** switcher popover (desktop toolbar & mobile bottom bar) to start a new browser or jump into any tracked browser when signed in.
 
 ```bash
 # 1. Build the Linux Chrome bundle and stage it at deploy/cloudflare/bin/browsish-chrome/
@@ -76,9 +85,20 @@ cp -a target/release/browsish-chrome deploy/cloudflare/bin/browsish-chrome
 # 3. Deploy with the Cloudflare CLI:
 cd deploy/cloudflare
 pnpm install
-CLOUDFLARE_ACCOUNT_ID=<your-account-id> BROWSISH_DOMAIN=browsish.example.com \
+CLOUDFLARE_ACCOUNT_ID=<your-account-id> \
+  BROWSISH_DOMAIN=browsish.example.com \
+  BOUNCER_WAITLIST=true \
+  BOUNCER_ADMINS=you@example.com \
   pnpm exec cf deploy --secrets-file secrets.json
 ```
+
+Authentication & dashboard endpoints:
+- `GET /` — Bouncer sign-in screen, waitlist status screen, or per-user instance dashboard
+- `GET /auth/login` — starts PKCE S256 OIDC authorization against Bouncer
+- `GET /auth/callback` — verifies state + ES256 `id_token` + `config_id`, establishes signed `HttpOnly` session cookie
+- `POST /auth/logout` — revokes Bouncer refresh token and clears session cookie
+- `GET /auth/me` — returns current authenticated Bouncer user claims
+- `GET /api/instances`, `POST /api/instances`, `PATCH /api/instances/:slug`, `POST /api/instances/:slug/open`, `POST /api/instances/:slug/sleep`, `DELETE /api/instances/:slug` — per-user browser management
 
 Per-instance control endpoints (under `/i/<token>/`):
 - `GET /_browsish/status` — active container state, connected clients, idle timer, stored snapshot

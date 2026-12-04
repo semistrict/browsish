@@ -46,6 +46,8 @@ let lastActiveTabId = 0;
 let lastScrollSyncX = Number.NaN;
 let lastScrollSyncY = Number.NaN;
 let lastScrollSyncSentMs = 0;
+let lastSceneViewportW = 0;
+let lastSceneViewportH = 0;
 
 function post(msg: WorkerToMainMsg, transfer?: Transferable[]): void {
   const scope = self as unknown as {
@@ -224,6 +226,20 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
                 canGoForward: serverMsg.canGoForward,
               });
             } else if (serverMsg.kind === "SceneFrame" && renderer) {
+              if (
+                serverMsg.viewportW > 0 &&
+                serverMsg.viewportH > 0 &&
+                (serverMsg.viewportW !== lastSceneViewportW ||
+                  serverMsg.viewportH !== lastSceneViewportH)
+              ) {
+                lastSceneViewportW = serverMsg.viewportW;
+                lastSceneViewportH = serverMsg.viewportH;
+                post({
+                  type: "sceneViewport",
+                  viewportW: serverMsg.viewportW,
+                  viewportH: serverMsg.viewportH,
+                });
+              }
               maybePostScrollSync(false);
             }
           },

@@ -217,6 +217,39 @@ pub struct ChromiumSession {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+const MIN_VIEWPORT_W: u32 = 200;
+const MIN_VIEWPORT_H: u32 = 120;
+
+fn clamp_viewport(viewport_w: f32, viewport_h: f32) -> (u32, u32) {
+    let w = if viewport_w.is_finite() {
+        (viewport_w.round() as u32).clamp(MIN_VIEWPORT_W, 7680)
+    } else {
+        1280
+    };
+    let h = if viewport_h.is_finite() {
+        (viewport_h.round() as u32).clamp(MIN_VIEWPORT_H, 4320)
+    } else {
+        800
+    };
+    (w, h)
+}
+
+fn device_metrics_override_params(w: u32, h: u32, mobile: bool) -> Value {
+    let landscape = w > h;
+    json!({
+        "width": w,
+        "height": h,
+        "deviceScaleFactor": 1,
+        "mobile": mobile,
+        "screenWidth": w,
+        "screenHeight": h,
+        "screenOrientation": {
+            "type": if landscape { "landscapePrimary" } else { "portraitPrimary" },
+            "angle": if landscape { 90 } else { 0 },
+        },
+    })
+}
+
 impl ChromiumSession {
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
@@ -268,8 +301,7 @@ impl ChromiumSession {
             probe.local_addr()?.port()
         };
 
-        let w = (viewport_w.round() as u32).max(320);
-        let h = (viewport_h.round() as u32).max(240);
+        let (w, h) = clamp_viewport(viewport_w, viewport_h);
 
         let skip_raster = std::env::var("BROWSISH_ENABLE_RASTER").as_deref() != Ok("1");
 
@@ -649,8 +681,7 @@ impl ChromiumSession {
 
     /// Sends initial CDP domain enables + viewport metrics after `host.open_tab` has been posted.
     pub fn initialize_in_process(&self, viewport_w: f32, viewport_h: f32) {
-        let w = (viewport_w.round() as u32).max(320);
-        let h = (viewport_h.round() as u32).max(240);
+        let (w, h) = clamp_viewport(viewport_w, viewport_h);
         self.init_cdp_session(w, h);
     }
 
@@ -683,12 +714,7 @@ impl ChromiumSession {
         // so all vector paths and SFNT glyphs rasterize natively at 2x/3x Retina without double-scaling.
         self.send_cdp(
             "Emulation.setDeviceMetricsOverride",
-            json!({
-                "width": w,
-                "height": h,
-                "deviceScaleFactor": 1,
-                "mobile": false,
-            }),
+            device_metrics_override_params(w, h, false),
         );
         spawn_refresh_nav_meta(
             self.cdp_tx.clone(),
@@ -757,18 +783,12 @@ impl ChromiumSession {
     }
 
     pub fn set_viewport(&self, viewport_w: f32, viewport_h: f32) {
-        let w = (viewport_w.round() as u32).max(320);
-        let h = (viewport_h.round() as u32).max(240);
+        let (w, h) = clamp_viewport(viewport_w, viewport_h);
         *self.last_viewport.lock().unwrap() = (w, h);
         let mobile = self.mobile_emulation.load(Ordering::Relaxed);
         self.send_cdp(
             "Emulation.setDeviceMetricsOverride",
-            json!({
-                "width": w,
-                "height": h,
-                "deviceScaleFactor": 1,
-                "mobile": mobile,
-            }),
+            device_metrics_override_params(w, h, mobile),
         );
         let _ = self.a11y_trigger_tx.send(());
     }
@@ -801,7 +821,7 @@ impl ChromiumSession {
         self.mobile_emulation.store(mobile, Ordering::Relaxed);
         let (w, h) = {
             let vp = *self.last_viewport.lock().unwrap();
-            (vp.0.max(320), vp.1.max(240))
+            (vp.0.max(MIN_VIEWPORT_W), vp.1.max(MIN_VIEWPORT_H))
         };
         let default_ua = if mobile {
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
@@ -830,12 +850,7 @@ impl ChromiumSession {
             &self.next_cdp_id,
             &self.pending_cdp_calls,
             "Emulation.setDeviceMetricsOverride",
-            json!({
-                "width": w,
-                "height": h,
-                "deviceScaleFactor": 1,
-                "mobile": mobile,
-            }),
+            device_metrics_override_params(w, h, mobile),
         )
         .await?;
         Ok(())
@@ -853,8 +868,7 @@ impl ChromiumSession {
                 viewport_h,
                 ..
             } => {
-                let w = (viewport_w.round() as u32).max(320);
-                let h = (viewport_h.round() as u32).max(240);
+                let (w, h) = clamp_viewport(viewport_w, viewport_h);
                 let changed = {
                     let mut last = self.last_viewport.lock().unwrap();
                     if *last != (w, h) {
@@ -868,12 +882,7 @@ impl ChromiumSession {
                     let mobile = self.mobile_emulation.load(Ordering::Relaxed);
                     self.send_cdp(
                         "Emulation.setDeviceMetricsOverride",
-                        json!({
-                            "width": w,
-                            "height": h,
-                            "deviceScaleFactor": 1,
-                            "mobile": mobile,
-                        }),
+                        device_metrics_override_params(w, h, mobile),
                     );
                     let _ = self.a11y_trigger_tx.send(());
                 }
@@ -3082,5 +3091,27 @@ mod context_menu_tests {
         assert_eq!(truncate_utf8_bytes("aéb", 3), "aé");
         assert_eq!(truncate_utf8_bytes("🚀x", 3), "");
         assert_eq!(truncate_utf8_bytes("🚀x", 4), "🚀");
+    }
+
+    #[test]
+    fn clamp_viewport_allows_mobile_landscape_heights() {
+        assert_eq!(clamp_viewport(844.0, 210.0), (844, 210));
+        assert_eq!(clamp_viewport(390.0, 740.0), (390, 740));
+        assert_eq!(clamp_viewport(50.0, 50.0), (MIN_VIEWPORT_W, MIN_VIEWPORT_H));
+    }
+
+    #[test]
+    fn device_metrics_override_sets_screen_orientation() {
+        let portrait = device_metrics_override_params(390, 740, true);
+        assert_eq!(portrait["screenOrientation"]["type"], "portraitPrimary");
+        assert_eq!(portrait["screenOrientation"]["angle"], 0);
+        assert_eq!(portrait["screenWidth"], 390);
+        assert_eq!(portrait["screenHeight"], 740);
+
+        let landscape = device_metrics_override_params(844, 330, true);
+        assert_eq!(landscape["screenOrientation"]["type"], "landscapePrimary");
+        assert_eq!(landscape["screenOrientation"]["angle"], 90);
+        assert_eq!(landscape["screenWidth"], 844);
+        assert_eq!(landscape["screenHeight"], 330);
     }
 }

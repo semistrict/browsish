@@ -103,4 +103,5 @@ export type WorkerToMainMsg =
       canGoForward: boolean;
     }
   | { type: "scrollSync"; localX: number; localY: number }
+  | { type: "sceneViewport"; viewportW: number; viewportH: number }
   | { type: "error"; message: string };

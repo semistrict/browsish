@@ -1,0 +1,1021 @@
+// Server-rendered dark-mode Sign-in, Waitlist, and Instance Dashboard pages
+// for Browsish Cloudflare Workers.
+
+import type { SessionPayload } from "./auth.ts";
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+const SHARED_STYLES = `
+  :root {
+    color-scheme: dark;
+    --bg: #070b14;
+    --surface: #0d1424;
+    --surface-2: #111b2e;
+    --border: #1e293b;
+    --border-strong: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --accent: #38bdf8;
+    --accent-strong: #0284c7;
+    --green: #4ade80;
+    --amber: #fcd34d;
+    --red: #f87171;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    min-height: 100%;
+    background: radial-gradient(1200px 600px at 50% -10%, rgba(56, 189, 248, 0.08), transparent 60%), var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .logo-mark {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background: linear-gradient(180deg, #0c172e 0%, #060b16 100%);
+    border: 1px solid #1e3a5f;
+    box-shadow: 0 0 18px rgba(56, 189, 248, 0.18);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .btn {
+    height: 36px;
+    padding: 0 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: #111827;
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: #f8fafc;
+    text-decoration: none;
+  }
+  .btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  .btn-primary {
+    background: var(--accent-strong);
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: #0369a1;
+    border-color: #7dd3fc;
+    color: #ffffff;
+  }
+  .btn-danger {
+    border-color: rgba(248, 113, 113, 0.35);
+    color: #fca5a5;
+  }
+  .btn-danger:hover:not(:disabled) {
+    border-color: var(--red);
+    background: rgba(239, 68, 68, 0.12);
+    color: #fecaca;
+  }
+  .btn-sm {
+    height: 30px;
+    padding: 0 10px;
+    font-size: 12px;
+    border-radius: 6px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.8);
+    color: var(--muted);
+  }
+  .pill-admin {
+    border-color: rgba(56, 189, 248, 0.4);
+    background: rgba(56, 189, 248, 0.12);
+    color: #7dd3fc;
+  }
+  .pill-running {
+    border-color: rgba(74, 222, 128, 0.35);
+    background: rgba(34, 197, 94, 0.12);
+    color: #86efac;
+  }
+  .pill-sleeping {
+    border-color: rgba(148, 163, 184, 0.3);
+    background: rgba(148, 163, 184, 0.08);
+    color: #cbd5e1;
+  }
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .banner {
+    padding: 10px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    line-height: 1.45;
+    margin-bottom: 16px;
+  }
+  .banner-error {
+    background: rgba(239, 68, 68, 0.12);
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    color: #fecaca;
+  }
+  .banner-info {
+    background: rgba(56, 189, 248, 0.1);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    color: #bae6fd;
+  }
+`;
+
+const LOGO_SVG = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <circle cx="12" cy="12" r="8" stroke="#38bdf8" stroke-width="2.2"/>
+  <path d="M5.5 12H18.5M12 5.5V18.5" stroke="#7dd3fc" stroke-width="1.8" stroke-linecap="round"/>
+</svg>`;
+
+const BOUNCER_SHIELD_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M12 2.5L4.5 5.5V11.5C4.5 16.5 7.7 20.5 12 21.8C16.3 20.5 19.5 16.5 19.5 11.5V5.5L12 2.5Z"/>
+  <circle cx="12" cy="11" r="2"/>
+  <path d="M12 13V16"/>
+</svg>`;
+
+export function renderLoginPage(params: {
+  issuerHost: string;
+  waitlist: boolean;
+  errorMessage?: string | null;
+  returnTo?: string;
+}): Response {
+  const loginHref =
+    params.returnTo && params.returnTo !== "/"
+      ? `/auth/login?return_to=${encodeURIComponent(params.returnTo)}`
+      : "/auth/login";
+  const errHtml = params.errorMessage
+    ? `<div class="banner banner-error">${escapeHtml(params.errorMessage)}</div>`
+    : "";
+  const waitlistNote = params.waitlist
+    ? `<p class="hint">Access is waitlist-gated. Approved accounts and allowlisted domains enter immediately.</p>`
+    : `<p class="hint">Passwordless email magic-link authentication via ${escapeHtml(params.issuerHost)}.</p>`;
+
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>browsish — sign in</title>
+  <style>
+    ${SHARED_STYLES}
+    body {
+      display: grid;
+      place-items: center;
+      padding: 24px 16px;
+    }
+    .card {
+      width: 100%;
+      max-width: 410px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.5);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .brand-title {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin: 0;
+    }
+    .brand-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 2px 0 0;
+    }
+    .desc {
+      margin: 0 0 22px;
+      font-size: 13.5px;
+      color: var(--muted);
+      line-height: 1.55;
+    }
+    .cta {
+      width: 100%;
+      height: 42px;
+      font-size: 14px;
+    }
+    .hint {
+      margin: 16px 0 0;
+      font-size: 12px;
+      color: var(--dim);
+      line-height: 1.5;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <div class="logo-mark">${LOGO_SVG}</div>
+      <div>
+        <h1 class="brand-title">browsish</h1>
+        <p class="brand-sub">Vector-streamed cloud Chromium</p>
+      </div>
+    </div>
+    <p class="desc">Sign in to launch and manage your persistent remote browser instances.</p>
+    ${errHtml}
+    <a class="btn btn-primary cta" href="${escapeHtml(loginHref)}">
+      ${BOUNCER_SHIELD_SVG}
+      Sign in with ${escapeHtml(params.issuerHost)}
+    </a>
+    ${waitlistNote}
+  </main>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}
+
+export function renderWaitlistPage(params: {
+  session: SessionPayload;
+  issuerHost: string;
+}): Response {
+  const shortSub =
+    params.session.sub.length > 18
+      ? `${params.session.sub.slice(0, 14)}…`
+      : params.session.sub;
+
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>browsish — waitlist</title>
+  <style>
+    ${SHARED_STYLES}
+    body {
+      display: grid;
+      place-items: center;
+      padding: 24px 16px;
+    }
+    .card {
+      width: 100%;
+      max-width: 430px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.5);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    p {
+      margin: 0 0 16px;
+      font-size: 13.5px;
+      color: var(--muted);
+      line-height: 1.55;
+    }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--text);
+    }
+    .actions {
+      display: flex;
+      gap: 10px;
+      margin-top: 20px;
+    }
+    .actions > * { flex: 1; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <div class="logo-mark">${LOGO_SVG}</div>
+      <h1>You’re on the waitlist</h1>
+    </div>
+    <p>Your account (<span class="mono">${escapeHtml(shortSub)}</span>) is signed in via ${escapeHtml(params.issuerHost)}, but an administrator has not approved access yet.</p>
+    <p>Once approved, click <strong>Check status</strong> below to open your browser dashboard.</p>
+    <div class="actions">
+      <a class="btn btn-primary" href="/auth/login">Check status</a>
+      <form method="POST" action="/auth/logout" style="margin:0;display:flex;">
+        <button class="btn" type="submit" style="width:100%;">Sign out</button>
+      </form>
+    </div>
+  </main>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}
+
+export interface DashboardInitialInstance {
+  slug: string;
+  instanceId: string;
+  label: string;
+  startUrl: string | null;
+  createdAt: number;
+  lastOpenedAt: number;
+  owned: boolean;
+  readWriteUrl: string;
+  readUrl: string;
+  running?: boolean;
+  snapshotSizeBytes?: number;
+  activeClients?: number;
+}
+
+export function renderDashboardPage(params: {
+  session: SessionPayload;
+  issuerHost: string;
+  initialInstances?: DashboardInitialInstance[];
+}): Response {
+  const displayIdentity =
+    params.session.username ||
+    params.session.name ||
+    (params.session.sub.length > 18
+      ? `${params.session.sub.slice(0, 14)}…`
+      : params.session.sub);
+
+  const adminPill = params.session.isAdmin
+    ? `<span class="pill pill-admin">admin</span>`
+    : "";
+
+  const initialJson = JSON.stringify(params.initialInstances ?? []).replace(
+    /</g,
+    "\\u003c",
+  );
+
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>browsish — your browsers</title>
+  <style>
+    ${SHARED_STYLES}
+    .page {
+      max-width: 820px;
+      margin: 0 auto;
+      padding: calc(20px + env(safe-area-inset-top, 0px)) 16px calc(48px + env(safe-area-inset-bottom, 0px));
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 22px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .user-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .user-id {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .toolbar-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .toolbar h2 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--text);
+    }
+    .toolbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .custom-panel {
+      display: none;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .custom-panel.open {
+      display: block;
+    }
+    .launch-form {
+      display: grid;
+      grid-template-columns: 1fr 1.5fr auto;
+      gap: 10px;
+      align-items: end;
+    }
+    @media (max-width: 640px) {
+      .launch-form {
+        grid-template-columns: 1fr;
+      }
+    }
+    .field label {
+      display: block;
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+    .field input {
+      width: 100%;
+      height: 36px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: #060a12;
+      color: var(--text);
+      font-size: 13px;
+      outline: none;
+    }
+    .field input:focus {
+      border-color: var(--accent);
+    }
+    .instances {
+      display: grid;
+      gap: 10px;
+    }
+    .inst-row {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      display: flex;
+      align-items: stretch;
+      justify-content: space-between;
+      gap: 0;
+      overflow: hidden;
+      transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+    }
+    .inst-row:hover {
+      border-color: rgba(56, 189, 248, 0.55);
+      background: var(--surface-2);
+      box-shadow: 0 6px 24px rgba(2, 132, 199, 0.12);
+    }
+    .inst-enter {
+      flex: 1;
+      min-width: 0;
+      padding: 15px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      color: inherit;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .inst-enter:hover {
+      text-decoration: none;
+    }
+    .inst-main {
+      min-width: 0;
+      flex: 1;
+    }
+    .inst-top {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 4px;
+    }
+    .inst-label {
+      font-size: 15px;
+      font-weight: 650;
+      color: var(--text);
+    }
+    .inst-meta {
+      font-size: 12px;
+      color: var(--dim);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 460px;
+    }
+    .inst-enter-hint {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      white-space: nowrap;
+      opacity: 0.85;
+      flex-shrink: 0;
+    }
+    .inst-row:hover .inst-enter-hint {
+      opacity: 1;
+    }
+    .inst-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 10px 14px 10px 8px;
+      border-left: 1px solid rgba(30, 41, 59, 0.7);
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+    @media (max-width: 640px) {
+      .inst-row {
+        flex-direction: column;
+      }
+      .inst-actions {
+        border-left: none;
+        border-top: 1px solid rgba(30, 41, 59, 0.7);
+        padding: 10px 14px;
+      }
+      .inst-meta {
+        max-width: 100%;
+      }
+    }
+    .empty {
+      background: var(--surface);
+      border: 1px dashed var(--border-strong);
+      border-radius: 12px;
+      padding: 40px 20px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 14px;
+    }
+    .empty p { margin: 0 0 18px; }
+    #feedback { display: none; }
+    #feedback.show { display: block; }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header>
+      <div class="brand">
+        <div class="logo-mark">${LOGO_SVG}</div>
+        <h1>browsish</h1>
+      </div>
+      <div class="user-bar">
+        ${adminPill}
+        <span class="user-id" title="Bouncer account (${escapeHtml(params.issuerHost)})">${escapeHtml(displayIdentity)}</span>
+        <form method="POST" action="/auth/logout" style="margin:0;">
+          <button class="btn btn-sm" type="submit">Sign out</button>
+        </form>
+      </div>
+    </header>
+
+    <div id="feedback" class="banner banner-error" role="alert"></div>
+
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <h2>Your browsers</h2>
+        <span id="browser-count" class="pill">0</span>
+      </div>
+      <div class="toolbar-actions">
+        <button id="new-browser-btn" class="btn btn-primary" type="button">+ New browser</button>
+        <button id="custom-toggle-btn" class="btn btn-sm" type="button" aria-expanded="false" aria-controls="custom-panel">Custom…</button>
+        <button id="refresh-btn" class="btn btn-sm" type="button" title="Refresh status">Refresh</button>
+      </div>
+    </div>
+
+    <section id="custom-panel" class="custom-panel" aria-label="Custom browser launch options">
+      <form id="create-form" class="launch-form">
+        <div class="field">
+          <label for="inst-name">Name (optional)</label>
+          <input id="inst-name" name="label" type="text" maxlength="48" placeholder="work, research, personal…" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="inst-url">Start URL (optional)</label>
+          <input id="inst-url" name="startUrl" type="url" maxlength="2048" placeholder="https://news.ycombinator.com" autocomplete="off" />
+        </div>
+        <button id="create-btn" class="btn btn-primary" type="submit">Create &amp; enter</button>
+      </form>
+    </section>
+
+    <section>
+      <div id="instance-list" class="instances"></div>
+    </section>
+  </div>
+
+  <script>
+  (() => {
+    const INITIAL_INSTANCES = ${initialJson};
+    const listEl = document.getElementById("instance-list");
+    const countEl = document.getElementById("browser-count");
+    const feedbackEl = document.getElementById("feedback");
+    const newBrowserBtn = document.getElementById("new-browser-btn");
+    const customToggleBtn = document.getElementById("custom-toggle-btn");
+    const customPanel = document.getElementById("custom-panel");
+    const createForm = document.getElementById("create-form");
+    const createBtn = document.getElementById("create-btn");
+    const refreshBtn = document.getElementById("refresh-btn");
+
+    let creating = false;
+
+    function showError(msg) {
+      feedbackEl.textContent = msg;
+      feedbackEl.className = "banner banner-error show";
+    }
+    function clearError() {
+      feedbackEl.textContent = "";
+      feedbackEl.className = "banner banner-error";
+    }
+    function formatBytes(n) {
+      if (!n || n <= 0) return "";
+      if (n < 1024 * 1024) return Math.round(n / 1024) + " KB saved";
+      return (n / (1024 * 1024)).toFixed(1) + " MB saved";
+    }
+    function formatRelative(ms) {
+      if (!ms) return "";
+      const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+      if (sec < 60) return "just now";
+      if (sec < 3600) return Math.floor(sec / 60) + "m ago";
+      if (sec < 86400) return Math.floor(sec / 3600) + "h ago";
+      return Math.floor(sec / 86400) + "d ago";
+    }
+
+    async function copyLink(btn, url, label) {
+      const done = () => {
+        btn.textContent = "Copied!";
+        setTimeout(() => { btn.textContent = label; }, 1400);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+          await navigator.clipboard.writeText(url);
+          done();
+          return;
+        } catch {}
+      }
+      window.prompt("Copy link:", url);
+    }
+
+    async function createInstance(label, startUrl, triggerBtn) {
+      if (creating) return;
+      creating = true;
+      clearError();
+      const origText = triggerBtn ? triggerBtn.textContent : "";
+      newBrowserBtn.disabled = true;
+      createBtn.disabled = true;
+      if (triggerBtn) triggerBtn.textContent = "Starting…";
+      try {
+        const res = await fetch("/api/instances", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ label: label || "", startUrl: startUrl || "" }),
+        });
+        if (res.status === 401) {
+          location.href = "/auth/login";
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok) {
+          showError(data.error || "Failed to start browser");
+          return;
+        }
+        if (data.readWriteUrl) {
+          location.href = data.readWriteUrl;
+          return;
+        }
+        await loadInstances();
+      } catch (err) {
+        showError("Request failed: " + (err && err.message ? err.message : String(err)));
+      } finally {
+        creating = false;
+        newBrowserBtn.disabled = false;
+        createBtn.disabled = false;
+        if (triggerBtn) triggerBtn.textContent = origText;
+      }
+    }
+
+    function renderInstances(items, hydrated) {
+      countEl.textContent = String(items.length);
+      listEl.textContent = "";
+      if (!items.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        const p = document.createElement("p");
+        p.textContent = "You haven’t started a browser yet.";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-primary";
+        btn.textContent = "+ Start your first browser";
+        btn.addEventListener("click", () => createInstance("", "", btn));
+        empty.appendChild(p);
+        empty.appendChild(btn);
+        listEl.appendChild(empty);
+        return;
+      }
+
+      for (const item of items) {
+        const row = document.createElement("div");
+        row.className = "inst-row";
+
+        const enterLink = document.createElement("a");
+        enterLink.className = "inst-enter";
+        enterLink.href = item.readWriteUrl;
+        enterLink.addEventListener("click", () => {
+          fetch("/api/instances/" + encodeURIComponent(item.slug) + "/open", {
+            method: "POST",
+            keepalive: true,
+          }).catch(() => {});
+        });
+
+        const main = document.createElement("div");
+        main.className = "inst-main";
+
+        const top = document.createElement("div");
+        top.className = "inst-top";
+
+        const label = document.createElement("span");
+        label.className = "inst-label";
+        label.textContent = item.label;
+        top.appendChild(label);
+
+        const pill = document.createElement("span");
+        if (!hydrated && item.running === undefined) {
+          pill.className = "pill";
+          pill.textContent = "Checking…";
+        } else if (item.running) {
+          pill.className = "pill pill-running";
+          const clients = item.activeClients > 0 ? " · " + item.activeClients + " live" : "";
+          pill.innerHTML = '<span class="dot"></span>Running' + clients;
+        } else if (item.snapshotSizeBytes > 0) {
+          pill.className = "pill pill-sleeping";
+          pill.innerHTML = '<span class="dot"></span>Sleeping';
+        } else {
+          pill.className = "pill";
+          pill.textContent = "Ready";
+        }
+        top.appendChild(pill);
+        main.appendChild(top);
+
+        const metaParts = [];
+        if (item.startUrl) metaParts.push(item.startUrl);
+        const snapText = formatBytes(item.snapshotSizeBytes);
+        if (snapText) metaParts.push(snapText);
+        const openedText = formatRelative(item.lastOpenedAt);
+        if (openedText) metaParts.push("opened " + openedText);
+        if (!metaParts.length) metaParts.push(item.slug);
+
+        const meta = document.createElement("div");
+        meta.className = "inst-meta";
+        meta.textContent = metaParts.join(" · ");
+        main.appendChild(meta);
+
+        enterLink.appendChild(main);
+
+        const enterHint = document.createElement("span");
+        enterHint.className = "inst-enter-hint";
+        enterHint.textContent = "Enter →";
+        enterLink.appendChild(enterHint);
+
+        const actions = document.createElement("div");
+        actions.className = "inst-actions";
+
+        const renameBtn = document.createElement("button");
+        renameBtn.type = "button";
+        renameBtn.className = "btn btn-sm";
+        renameBtn.textContent = "Rename";
+        renameBtn.addEventListener("click", async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const next = window.prompt("Rename browser:", item.label);
+          if (next === null) return;
+          const trimmed = next.trim();
+          if (!trimmed || trimmed === item.label) return;
+          clearError();
+          renameBtn.disabled = true;
+          try {
+            const res = await fetch("/api/instances/" + encodeURIComponent(item.slug), {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ label: trimmed }),
+            });
+            if (!res.ok) {
+              const body = await res.json().catch(() => ({}));
+              showError(body.error || "Failed to rename browser");
+            }
+            await loadInstances();
+          } catch (err) {
+            showError("Rename failed: " + (err && err.message ? err.message : String(err)));
+            renameBtn.disabled = false;
+          }
+        });
+        actions.appendChild(renameBtn);
+
+        const shareBtn = document.createElement("button");
+        shareBtn.type = "button";
+        shareBtn.className = "btn btn-sm";
+        shareBtn.textContent = "Share";
+        shareBtn.title = "Copy read-only share link";
+        shareBtn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          copyLink(shareBtn, item.readUrl, "Share");
+        });
+        actions.appendChild(shareBtn);
+
+        if (item.running) {
+          const sleepBtn = document.createElement("button");
+          sleepBtn.type = "button";
+          sleepBtn.className = "btn btn-sm";
+          sleepBtn.textContent = "Sleep";
+          sleepBtn.addEventListener("click", async (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            clearError();
+            sleepBtn.disabled = true;
+            sleepBtn.textContent = "Sleeping…";
+            try {
+              const res = await fetch("/api/instances/" + encodeURIComponent(item.slug) + "/sleep", {
+                method: "POST",
+              });
+              if (!res.ok) {
+                const body = await res.json().catch(() => ({}));
+                showError(body.error || "Failed to sleep browser");
+              }
+              await loadInstances();
+            } catch (err) {
+              showError("Sleep failed: " + (err && err.message ? err.message : String(err)));
+              sleepBtn.disabled = false;
+              sleepBtn.textContent = "Sleep";
+            }
+          });
+          actions.appendChild(sleepBtn);
+        }
+
+        const isOwned = item.owned !== false;
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "btn btn-sm btn-danger";
+        rmBtn.textContent = isOwned ? "Remove" : "Forget";
+        rmBtn.addEventListener("click", async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const promptMsg = isOwned
+            ? 'Remove "' + item.label + '"? Its saved browser profile will be deleted.'
+            : 'Remove "' + item.label + '" from your list? (This shared link will not be destroyed.)';
+          if (!window.confirm(promptMsg)) {
+            return;
+          }
+          clearError();
+          rmBtn.disabled = true;
+          try {
+            const res = await fetch("/api/instances/" + encodeURIComponent(item.slug), {
+              method: "DELETE",
+            });
+            if (!res.ok) {
+              const body = await res.json().catch(() => ({}));
+              showError(body.error || "Failed to remove browser");
+            }
+            await loadInstances();
+          } catch (err) {
+            showError("Remove failed: " + (err && err.message ? err.message : String(err)));
+            rmBtn.disabled = false;
+          }
+        });
+        actions.appendChild(rmBtn);
+
+        row.appendChild(enterLink);
+        row.appendChild(actions);
+        listEl.appendChild(row);
+      }
+    }
+
+    async function loadInstances() {
+      refreshBtn.disabled = true;
+      try {
+        const res = await fetch("/api/instances", { cache: "no-store" });
+        if (res.status === 401) {
+          location.href = "/auth/login";
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok) {
+          showError(data.error || "Failed to load browsers");
+          return;
+        }
+        renderInstances(Array.isArray(data.instances) ? data.instances : [], true);
+      } catch (err) {
+        showError("Failed to load browsers: " + (err && err.message ? err.message : String(err)));
+      } finally {
+        refreshBtn.disabled = false;
+      }
+    }
+
+    newBrowserBtn.addEventListener("click", () => {
+      createInstance("", "", newBrowserBtn);
+    });
+
+    customToggleBtn.addEventListener("click", () => {
+      const open = customPanel.classList.toggle("open");
+      customToggleBtn.setAttribute("aria-expanded", String(open));
+      if (open) {
+        document.getElementById("inst-name").focus();
+      }
+    });
+
+    createForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const label = document.getElementById("inst-name").value.trim();
+      const startUrl = document.getElementById("inst-url").value.trim();
+      createInstance(label, startUrl, createBtn);
+    });
+
+    refreshBtn.addEventListener("click", () => loadInstances());
+    window.addEventListener("pageshow", (e) => {
+      if (e.persisted) loadInstances();
+    });
+
+    // Render server-supplied list immediately for instant 1-click enter,
+    // then hydrate live running/sleeping status in the background.
+    renderInstances(INITIAL_INSTANCES, false);
+    loadInstances();
+  })();
+  </script>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}

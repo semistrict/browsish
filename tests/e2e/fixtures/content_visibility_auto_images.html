@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>content-visibility: auto images inside overflow: hidden</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 40px 24px 120px;
+      background: #121212;
+      color: #f1f5f9;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    h1 { text-align: center; margin: 0 0 36px; }
+    .grid {
+      max-width: 980px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 40px;
+    }
+    .card {
+      will-change: opacity, transform;
+    }
+    .thumb {
+      position: relative;
+      overflow: hidden;
+      border-radius: 8px;
+      background: #1f2937;
+      aspect-ratio: 1 / 1;
+    }
+    img {
+      content-visibility: auto;
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    h2 {
+      margin: 14px 0 6px;
+      font-size: 18px;
+    }
+    p {
+      margin: 0;
+      color: #94a3b8;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <h1>content-visibility: auto + overflow: hidden regression fixture</h1>
+  <div class="grid" id="grid"></div>
+  <script>
+    const colors = [
+      ["#ef4444", "#991b1b"], ["#f59e0b", "#92400e"], ["#10b981", "#065f46"],
+      ["#3b82f6", "#1e3a8a"], ["#8b5cf6", "#4c1d95"], ["#ec4899", "#831843"],
+      ["#06b6d4", "#155e75"], ["#84cc16", "#3f6212"], ["#f97316", "#9a3412"],
+    ];
+    const grid = document.getElementById("grid");
+    colors.forEach(([c1, c2], idx) => {
+      const c = document.createElement("canvas");
+      c.width = 400;
+      c.height = 400;
+      const ctx = c.getContext("2d");
+      const g = ctx.createLinearGradient(0, 0, 400, 400);
+      g.addColorStop(0, c1);
+      g.addColorStop(1, c2);
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 400, 400);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 96px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(String(idx + 1), 200, 200);
+      const url = c.toDataURL("image/png");
+
+      const card = document.createElement("div");
+      card.className = "card";
+      card.innerHTML =
+        `<div class="thumb"><img src="${url}" alt="Card ${idx + 1}" /></div>` +
+        `<h2>Card #${idx + 1}</h2><p>Row ${Math.floor(idx / 3) + 1}</p>`;
+      grid.appendChild(card);
+    });
+  </script>
+</body>
+</html>

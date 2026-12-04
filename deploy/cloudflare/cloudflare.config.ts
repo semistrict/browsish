@@ -7,6 +7,8 @@ import {
 } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
+const imageRef = process.env.BROWSISH_IMAGE_REF?.trim();
+
 const browsishContainer = defineContainer({
   name: "browsish-container",
   schedulingPolicy: "durable-object",
@@ -15,15 +17,24 @@ const browsishContainer = defineContainer({
     logs: { enabled: true },
   },
   images: {
-    browsish: {
-      dockerfile: "./Dockerfile",
-      buildContext: ".",
-    },
+    browsish: imageRef
+      ? { reference: imageRef }
+      : {
+          dockerfile: "./Dockerfile",
+          buildContext: ".",
+        },
   },
 });
 
 const customDomain = process.env.BROWSISH_DOMAIN?.trim();
 const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+const bouncerIssuer =
+  process.env.BOUNCER_ISSUER?.trim() || "https://bouncer.semistrict.com";
+const bouncerWaitlist = process.env.BOUNCER_WAITLIST?.trim() || "true";
+const bouncerWaitlistMode =
+  process.env.BOUNCER_WAITLIST_MODE?.trim() || "bouncer";
+const bouncerAdmins = process.env.BOUNCER_ADMINS?.trim() || "";
+const bouncerAllowedDomains = process.env.BOUNCER_ALLOWED_DOMAINS?.trim() || "";
 
 const worker = defineWorker({
   name: "browsish",
@@ -39,16 +50,28 @@ const worker = defineWorker({
       storage: "sqlite",
       container: browsishContainer,
     }),
+    BrowsishUser: exports.durableObject({
+      storage: "sqlite",
+    }),
   },
   env: {
     BROWSISH: bindings.durableObject({
       worker: "browsish",
       exportName: "BrowsishContainer",
     }),
+    BROWSISH_USERS: bindings.durableObject({
+      worker: "browsish",
+      exportName: "BrowsishUser",
+    }),
     PROFILE_MIGRATIONS: bindings.r2({
       name: "browsish-profile-migrations",
     }),
     SHARED_SECRET: bindings.secret(),
+    BOUNCER_ISSUER: bindings.text(bouncerIssuer),
+    BOUNCER_WAITLIST: bindings.text(bouncerWaitlist),
+    BOUNCER_WAITLIST_MODE: bindings.text(bouncerWaitlistMode),
+    BOUNCER_ADMINS: bindings.text(bouncerAdmins),
+    BOUNCER_ALLOWED_DOMAINS: bindings.text(bouncerAllowedDomains),
   },
 });
 

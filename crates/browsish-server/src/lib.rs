@@ -1067,8 +1067,8 @@ async fn set_viewport_handler(
         .and_then(Value::as_f64)
         .unwrap_or(1.0)
         .clamp(0.5, 4.0) as f32;
-    let w = (width as f32).clamp(320.0, 7680.0);
-    let h = (height as f32).clamp(240.0, 4320.0);
+    let w = (width as f32).clamp(200.0, 7680.0);
+    let h = (height as f32).clamp(120.0, 4320.0);
 
     let scheme: Option<String> = parsed
         .get("color_scheme")
@@ -2380,8 +2380,8 @@ async fn open_tab_session(
         ProducerBackend::InProcess(host) => {
             let host = *host;
             let tab_id_u64 = u64::from(tab_id);
-            let w = (viewport_w.round() as u32).max(320);
-            let h = (viewport_h.round() as u32).max(240);
+            let w = (viewport_w.round() as u32).clamp(200, 7680);
+            let h = (viewport_h.round() as u32).clamp(120, 4320);
 
             let send_cdp_cb = host.send_cdp;
             let close_tab_cb = host.close_tab;

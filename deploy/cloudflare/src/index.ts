@@ -1,9 +1,43 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  buildSessionPayload,
+  clearCookieHeader,
+  constantTimeEqual,
+  isOwnedUserInstanceId,
+  isSameOriginMutation,
+  OAUTH_STATE_COOKIE,
+  OAUTH_STATE_TTL_SEC,
+  readCookie,
+  sanitizeReturnTo,
+  serializeCookie,
+  SESSION_COOKIE,
+  SESSION_TTL_SEC,
+  signOAuthStateCookie,
+  signSessionCookie,
+  verifyOAuthStateCookie,
+  verifySessionCookie,
+  type SessionPayload,
+} from "./auth";
+import {
+  BouncerError,
+  createAuthorizationUrl,
+  exchangeCode,
+  resolveBouncerConfig,
+  type BouncerConfig,
+  type BouncerEnv,
+} from "./bouncer";
+import {
   renderAppIconPng,
   renderManifest,
   renderServiceWorker,
 } from "./pwa";
+import {
+  renderDashboardPage,
+  renderLoginPage,
+  renderWaitlistPage,
+  type DashboardInitialInstance,
+} from "./ui";
+import { BrowsishUser, type UserInstanceRecord } from "./user_account";
 import {
   generateVapidKeyPair,
   sendWebPush,
@@ -12,8 +46,11 @@ import {
   type VapidKeys,
 } from "./webpush";
 
-export interface Env {
+export { BrowsishUser };
+
+export interface Env extends BouncerEnv {
   BROWSISH: DurableObjectNamespace<BrowsishContainer>;
+  BROWSISH_USERS: DurableObjectNamespace<BrowsishUser>;
   PROFILE_MIGRATIONS: R2Bucket;
   SHARED_SECRET: string;
 }
@@ -157,19 +194,6 @@ async function signToken(
   const signingInput = `${JWT_HEADER_B64}.${payloadB64}`;
   const sig = await computeJwtSignature(secret, signingInput);
   return `${signingInput}.${sig}`;
-}
-
-async function sha256Bytes(value: string): Promise<Uint8Array> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(value),
-  );
-  return new Uint8Array(digest);
-}
-
-async function constantTimeEqual(a: string, b: string): Promise<boolean> {
-  const [ha, hb] = await Promise.all([sha256Bytes(a), sha256Bytes(b)]);
-  return crypto.subtle.timingSafeEqual(ha, hb);
 }
 
 async function verifyToken(
@@ -382,8 +406,10 @@ function buildInjectedClientSnippet(params: {
   basePath: string;
   mode: AccessMode;
   instanceId: string;
+  instanceLabel?: string | null;
   readUrl: string;
   readWriteUrl: string | null;
+  hasDashboard?: boolean;
 }): string {
   const cfgJson = JSON.stringify(params).replace(/</g, "\\u003c");
   return `<script>
@@ -513,6 +539,147 @@ function buildInjectedClientSnippet(params: {
         opacity: 0.75;
         pointer-events: none;
       }
+      #browsish-switcher-popover {
+        position: fixed;
+        top: 76px;
+        right: 12px;
+        width: 280px;
+        max-width: calc(100vw - 24px);
+        max-height: min(420px, calc(100vh - 108px));
+        background: #0d1424;
+        border: 1px solid #334155;
+        border-radius: 12px;
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+        color: #e2e8f0;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+        display: none;
+        flex-direction: column;
+        overflow: hidden;
+        z-index: 99999;
+      }
+      #browsish-switcher-popover.open {
+        display: flex;
+      }
+      @media (max-width: 768px), (pointer: coarse) {
+        #browsish-switcher-popover {
+          top: auto;
+          bottom: calc(62px + env(safe-area-inset-bottom, 0px));
+          right: 10px;
+          left: 10px;
+          width: auto;
+          max-width: none;
+        }
+      }
+      .bsw-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 10px 12px;
+        border-bottom: 1px solid #1e293b;
+      }
+      .bsw-title {
+        font-size: 12px;
+        font-weight: 700;
+        color: #94a3b8;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+      .bsw-new-btn {
+        height: 28px;
+        padding: 0 10px;
+        border-radius: 7px;
+        border: 1px solid #38bdf8;
+        background: #0284c7;
+        color: #fff;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .bsw-new-btn:hover:not(:disabled) {
+        background: #0369a1;
+      }
+      .bsw-new-btn:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      .bsw-list {
+        overflow-y: auto;
+        padding: 6px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .bsw-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 9px 10px;
+        border-radius: 8px;
+        color: #e2e8f0;
+        text-decoration: none;
+        font-size: 13px;
+        font-weight: 500;
+        border: 1px solid transparent;
+      }
+      .bsw-item:hover {
+        background: #111b2e;
+        border-color: #334155;
+      }
+      .bsw-item.current {
+        background: rgba(56, 189, 248, 0.12);
+        border-color: rgba(56, 189, 248, 0.35);
+      }
+      .bsw-item-left {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+      .bsw-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        flex-shrink: 0;
+        background: #64748b;
+      }
+      .bsw-dot.running {
+        background: #4ade80;
+      }
+      .bsw-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .bsw-tag {
+        font-size: 10.5px;
+        color: #7dd3fc;
+        font-weight: 600;
+        flex-shrink: 0;
+      }
+      .bsw-msg {
+        padding: 12px;
+        font-size: 12px;
+        color: #94a3b8;
+        text-align: center;
+      }
+      .bsw-foot {
+        padding: 8px 12px;
+        border-top: 1px solid #1e293b;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+      .bsw-foot a {
+        color: #38bdf8;
+        font-size: 12px;
+        font-weight: 600;
+        text-decoration: none;
+      }
+      .bsw-foot a:hover {
+        text-decoration: underline;
+      }
     \`;
     document.head.appendChild(style);
 
@@ -532,7 +699,7 @@ function buildInjectedClientSnippet(params: {
     btnRead.type = "button";
     btnRead.className = "browsish-share-btn";
     btnRead.textContent = "share read";
-    btnRead.title = "Copy read-only link for " + CFG.instanceId;
+    btnRead.title = "Copy read-only link for " + (CFG.instanceLabel || CFG.instanceId);
     btnRead.addEventListener("click", () => copyWithFeedback(btnRead, CFG.readUrl, "share read"));
     group.appendChild(btnRead);
 
@@ -541,9 +708,170 @@ function buildInjectedClientSnippet(params: {
       btnWrite.type = "button";
       btnWrite.className = "browsish-share-btn write";
       btnWrite.textContent = "share write";
-      btnWrite.title = "Copy read/write link for " + CFG.instanceId;
+      btnWrite.title = "Copy read/write link for " + (CFG.instanceLabel || CFG.instanceId);
       btnWrite.addEventListener("click", () => copyWithFeedback(btnWrite, CFG.readWriteUrl, "share write"));
       group.appendChild(btnWrite);
+    }
+
+    if (CFG.hasDashboard) {
+      const popover = document.createElement("div");
+      popover.id = "browsish-switcher-popover";
+      popover.setAttribute("role", "dialog");
+      popover.setAttribute("aria-label", "Your browsers");
+
+      const head = document.createElement("div");
+      head.className = "bsw-head";
+      const title = document.createElement("span");
+      title.className = "bsw-title";
+      title.textContent = "Your browsers";
+      const newBtn = document.createElement("button");
+      newBtn.type = "button";
+      newBtn.className = "bsw-new-btn";
+      newBtn.textContent = "+ New";
+      head.appendChild(title);
+      head.appendChild(newBtn);
+
+      const list = document.createElement("div");
+      list.className = "bsw-list";
+
+      const foot = document.createElement("div");
+      foot.className = "bsw-foot";
+      const allLink = document.createElement("a");
+      allLink.href = "/";
+      allLink.textContent = "Manage all browsers →";
+      foot.appendChild(allLink);
+
+      popover.appendChild(head);
+      popover.appendChild(list);
+      popover.appendChild(foot);
+      document.body.appendChild(popover);
+
+      let loadingList = false;
+      async function refreshSwitcherList() {
+        if (loadingList) return;
+        loadingList = true;
+        list.innerHTML = '<div class="bsw-msg">Loading…</div>';
+        try {
+          const res = await origFetch("/api/instances", { cache: "no-store" });
+          if (res.status === 401) {
+            location.href = "/auth/login";
+            return;
+          }
+          const data = await res.json();
+          const items = Array.isArray(data.instances) ? data.instances : [];
+          list.textContent = "";
+          if (!items.length) {
+            list.innerHTML = '<div class="bsw-msg">No saved browsers yet.</div>';
+            return;
+          }
+          for (const item of items) {
+            const isCurrent = item.instanceId === CFG.instanceId;
+            const a = document.createElement("a");
+            a.className = "bsw-item" + (isCurrent ? " current" : "");
+            a.href = item.readWriteUrl;
+            const left = document.createElement("span");
+            left.className = "bsw-item-left";
+            const dot = document.createElement("span");
+            dot.className = "bsw-dot" + (item.running ? " running" : "");
+            const name = document.createElement("span");
+            name.className = "bsw-name";
+            name.textContent = item.label || item.slug;
+            left.appendChild(dot);
+            left.appendChild(name);
+            a.appendChild(left);
+            if (isCurrent) {
+              const tag = document.createElement("span");
+              tag.className = "bsw-tag";
+              tag.textContent = "current";
+              a.appendChild(tag);
+            }
+            list.appendChild(a);
+          }
+        } catch {
+          list.innerHTML = '<div class="bsw-msg">Could not load browsers.</div>';
+        } finally {
+          loadingList = false;
+        }
+      }
+
+      newBtn.addEventListener("click", async () => {
+        newBtn.disabled = true;
+        newBtn.textContent = "Starting…";
+        try {
+          const res = await origFetch("/api/instances", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          });
+          if (res.status === 401) {
+            location.href = "/auth/login";
+            return;
+          }
+          const data = await res.json();
+          if (res.ok && data.readWriteUrl) {
+            location.href = data.readWriteUrl;
+            return;
+          }
+          newBtn.disabled = false;
+          newBtn.textContent = "+ New";
+        } catch {
+          newBtn.disabled = false;
+          newBtn.textContent = "+ New";
+        }
+      });
+
+      function togglePopover(e) {
+        if (e) e.stopPropagation();
+        const willOpen = !popover.classList.contains("open");
+        popover.classList.toggle("open", willOpen);
+        if (willOpen) {
+          refreshSwitcherList();
+        }
+      }
+
+      const btnDash = document.createElement("button");
+      btnDash.type = "button";
+      btnDash.className = "browsish-share-btn";
+      btnDash.textContent = "browsers ▾";
+      btnDash.title = "Switch browser or start a new one";
+      btnDash.addEventListener("click", togglePopover);
+      group.appendChild(btnDash);
+
+      const mobileBar = document.getElementById("mobile-bar");
+      const mobileMenuBtn = document.getElementById("m-btn-menu");
+      if (mobileBar && !document.getElementById("m-btn-browsers")) {
+        const mBtn = document.createElement("button");
+        mBtn.id = "m-btn-browsers";
+        mBtn.type = "button";
+        mBtn.className = "m-btn";
+        mBtn.setAttribute("aria-label", "Switch or start browser");
+        mBtn.title = "Your browsers";
+        mBtn.innerHTML = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><path d="M11.5 9v5M9 11.5h5"/></svg>';
+        mBtn.addEventListener("click", togglePopover);
+        if (mobileMenuBtn && mobileMenuBtn.parentNode === mobileBar) {
+          mobileBar.insertBefore(mBtn, mobileMenuBtn);
+        } else {
+          mobileBar.appendChild(mBtn);
+        }
+      }
+
+      document.addEventListener("click", (e) => {
+        if (!popover.classList.contains("open")) return;
+        const target = e.target;
+        if (
+          target instanceof Node &&
+          !popover.contains(target) &&
+          target !== btnDash &&
+          !(target instanceof Element && target.closest("#m-btn-browsers"))
+        ) {
+          popover.classList.remove("open");
+        }
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && popover.classList.contains("open")) {
+          popover.classList.remove("open");
+        }
+      });
     }
 
     if (statusPill && statusPill.parentNode === chrome) {
@@ -552,7 +880,8 @@ function buildInjectedClientSnippet(params: {
       chrome.appendChild(group);
     }
 
-    document.title = "browsish — " + CFG.instanceId + (CFG.mode === "r" ? " (read-only)" : "");
+    const displayName = CFG.instanceLabel || CFG.instanceId;
+    document.title = "browsish — " + displayName + (CFG.mode === "r" ? " (read-only)" : "");
   }
 
   if (document.readyState === "loading") {
@@ -1556,6 +1885,25 @@ export class BrowsishContainer extends DurableObject<Env> {
       });
     }
 
+    if (url.pathname === "/_browsish/internal/destroy" && request.method === "POST") {
+      if (mode !== "rw") {
+        return new Response("Forbidden\n", { status: 403 });
+      }
+      return await this.exclusive(async () => {
+        const container = this.requireContainer();
+        if (container.running) {
+          await this.destroyAndWait("Instance removed by user");
+        }
+        this.clearSnapshot();
+        this.deleteState("active_image_ref");
+        this.deleteState("last_checkpoint_ms");
+        this.deleteState("last_activity_ms");
+        this.deleteState("start_url");
+        await this.ctx.storage.deleteAlarm();
+        return Response.json({ ok: true });
+      });
+    }
+
     // Enforce read-only on HTTP mutating routes and write-only debug/CDP/archive endpoints.
     if (mode === "r" && (request.method !== "GET" && request.method !== "HEAD")) {
       return new Response("Read-only link\n", { status: 403 });
@@ -1586,6 +1934,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     const forwarded = new Request(forwardUrl, request);
     forwarded.headers.delete("host");
     forwarded.headers.delete("authorization");
+    forwarded.headers.delete("cookie");
     forwarded.headers.delete("x-browsish-readonly");
     forwarded.headers.delete(TRUSTED_INSTANCE_HEADER);
     forwarded.headers.delete(TRUSTED_MODE_HEADER);
@@ -1604,9 +1953,154 @@ export class BrowsishContainer extends DurableObject<Env> {
   }
 }
 
+function friendlyAuthError(code: string | null): string | null {
+  if (!code) return null;
+  switch (code) {
+    case "access_denied":
+      return "Access was denied by Bouncer. If this deployment is waitlist-gated, ask an administrator for approval.";
+    case "waitlist_pending":
+      return "Your account is currently on the waitlist awaiting administrator approval.";
+    case "invalid_state":
+      return "Your sign-in session expired or did not match. Please try signing in again.";
+    case "policy_mismatch":
+      return "Authentication policy verification failed. Please sign in again.";
+    case "token_exchange_failed":
+      return "Could not complete sign-in with Bouncer. Please try again.";
+    case "config_failed":
+      return "Could not reach Bouncer to start sign-in. Please try again shortly.";
+    case "session_revoked":
+      return "Your session is no longer active. Please sign in again.";
+    default:
+      return "Sign-in did not complete. Please try again.";
+  }
+}
+
+function appendSetCookie(res: Response, setCookie: string | null): Response {
+  if (!setCookie) return res;
+  const headers = new Headers(res.headers);
+  headers.append("Set-Cookie", setCookie);
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
+
+async function resolveActiveSession(
+  request: Request,
+  env: Env,
+  bouncerConfig: BouncerConfig,
+  isHttps: boolean,
+): Promise<{
+  session: SessionPayload | null;
+  setCookie: string | null;
+  revoked: boolean;
+}> {
+  const raw = readCookie(request, SESSION_COOKIE);
+  if (!raw) {
+    return { session: null, setCookie: null, revoked: false };
+  }
+  const session = await verifySessionCookie(env.SHARED_SECRET, raw);
+  if (!session) {
+    return {
+      session: null,
+      setCookie: clearCookieHeader(SESSION_COOKIE, { secure: isHttps }),
+      revoked: false,
+    };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (nowSec < session.refreshAfter && !session.waitlisted) {
+    return { session, setCookie: null, revoked: false };
+  }
+
+  // Rotate single-use refresh token inside the per-user Durable Object to
+  // re-verify active/admin/waitlist status without racing parallel tabs.
+  const userStub = env.BROWSISH_USERS.getByName(session.sub);
+  const rotated = await userStub.rotateSession(bouncerConfig);
+  if (rotated.status === "ok") {
+    const nextPayload = buildSessionPayload(rotated.user, nowSec);
+    const signed = await signSessionCookie(env.SHARED_SECRET, nextPayload);
+    return {
+      session: nextPayload,
+      setCookie: serializeCookie(SESSION_COOKIE, signed, {
+        path: "/",
+        maxAge: SESSION_TTL_SEC,
+        secure: isHttps,
+        sameSite: "Lax",
+        httpOnly: true,
+      }),
+      revoked: false,
+    };
+  }
+  if (rotated.status === "revoked") {
+    return {
+      session: null,
+      setCookie: clearCookieHeader(SESSION_COOKIE, { secure: isHttps }),
+      revoked: true,
+    };
+  }
+  return { session, setCookie: null, revoked: false };
+}
+
+async function buildInstanceUrls(
+  secret: string,
+  origin: string,
+  record: UserInstanceRecord,
+): Promise<{ readWriteUrl: string; readUrl: string }> {
+  const [rwToken, rToken] = await Promise.all([
+    signToken(secret, "rw", record.instance_id, record.start_url),
+    signToken(secret, "r", record.instance_id, record.start_url),
+  ]);
+  return {
+    readWriteUrl: `${origin}/i/${rwToken}/`,
+    readUrl: `${origin}/i/${rToken}/`,
+  };
+}
+
+async function fetchContainerStatus(
+  env: Env,
+  instanceId: string,
+): Promise<{ running: boolean; snapshotSizeBytes: number; activeClients: number }> {
+  try {
+    const stub = env.BROWSISH.getByName(instanceId);
+    const req = new Request("http://container/_browsish/status", {
+      method: "GET",
+      headers: {
+        [TRUSTED_INSTANCE_HEADER]: instanceId,
+        [TRUSTED_MODE_HEADER]: "r",
+      },
+    });
+    const res = await stub.fetch(req);
+    if (!res.ok) {
+      await res.body?.cancel();
+      return { running: false, snapshotSizeBytes: 0, activeClients: 0 };
+    }
+    const data = (await res.json()) as {
+      running?: boolean;
+      snapshot?: { size_bytes?: number } | null;
+      activity?: { active_clients?: number } | null;
+    };
+    return {
+      running: Boolean(data.running),
+      snapshotSizeBytes:
+        typeof data.snapshot?.size_bytes === "number" ? data.snapshot.size_bytes : 0,
+      activeClients:
+        typeof data.activity?.active_clients === "number"
+          ? data.activity.active_clients
+          : 0,
+    };
+  } catch {
+    return { running: false, snapshotSizeBytes: 0, activeClients: 0 };
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const isHttps = url.protocol === "https:";
+    const bouncerConfig = resolveBouncerConfig(env, url.origin);
+    const issuerHost = new URL(bouncerConfig.issuer).host;
 
     // Internal container -> Durable Object notification webhook for Web Push delivery
     if (
@@ -1633,8 +2127,599 @@ export default {
       return stub.fetch(doReq);
     }
 
+    // Root favicon / icon for login & dashboard pages
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/favicon.ico" || url.pathname === "/icon-192.png")
+    ) {
+      const png = await renderAppIconPng(192);
+      return new Response(png, {
+        status: 200,
+        headers: {
+          "Content-Type": "image/png",
+          "Cache-Control": "public, max-age=604800, immutable",
+          "Referrer-Policy": "no-referrer",
+        },
+      });
+    }
+
+    // --- Bouncer OIDC authentication routes ---
+    if (url.pathname === "/auth/login" && request.method === "GET") {
+      if (!env.SHARED_SECRET) {
+        return new Response("Server authentication secret is not configured\n", {
+          status: 500,
+        });
+      }
+      const returnTo = sanitizeReturnTo(url.searchParams.get("return_to"));
+      const prompt =
+        url.searchParams.get("prompt") === "login" ? ("login" as const) : undefined;
+      try {
+        const auth = await createAuthorizationUrl(bouncerConfig, { prompt });
+        const nowSec = Math.floor(Date.now() / 1000);
+        const stateCookieVal = await signOAuthStateCookie(env.SHARED_SECRET, {
+          state: auth.state,
+          codeVerifier: auth.codeVerifier,
+          configId: auth.configId,
+          returnTo,
+          exp: nowSec + OAUTH_STATE_TTL_SEC,
+        });
+        const headers = new Headers({
+          Location: auth.url,
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        });
+        headers.append(
+          "Set-Cookie",
+          serializeCookie(OAUTH_STATE_COOKIE, stateCookieVal, {
+            path: "/auth",
+            maxAge: OAUTH_STATE_TTL_SEC,
+            secure: isHttps,
+            sameSite: "Lax",
+            httpOnly: true,
+          }),
+        );
+        return new Response(null, { status: 302, headers });
+      } catch (err) {
+        console.error("Failed to start Bouncer login:", err);
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: "/?error=config_failed",
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+          },
+        });
+      }
+    }
+
+    if (url.pathname === "/auth/callback" && request.method === "GET") {
+      const clearStateCookie = clearCookieHeader(OAUTH_STATE_COOKIE, {
+        path: "/auth",
+        secure: isHttps,
+      });
+      const oauthError = url.searchParams.get("error");
+      if (oauthError) {
+        const headers = new Headers({
+          Location: `/?error=${encodeURIComponent(oauthError)}`,
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        });
+        headers.append("Set-Cookie", clearStateCookie);
+        return new Response(null, { status: 302, headers });
+      }
+
+      const code = url.searchParams.get("code") ?? "";
+      const stateParam = url.searchParams.get("state") ?? "";
+      const stateCookieRaw = readCookie(request, OAUTH_STATE_COOKIE);
+      const saved = stateCookieRaw
+        ? await verifyOAuthStateCookie(env.SHARED_SECRET, stateCookieRaw)
+        : null;
+
+      if (
+        !saved ||
+        !code ||
+        !stateParam ||
+        !(await constantTimeEqual(stateParam, saved.state))
+      ) {
+        const headers = new Headers({
+          Location: "/?error=invalid_state",
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        });
+        headers.append("Set-Cookie", clearStateCookie);
+        return new Response(null, { status: 302, headers });
+      }
+
+      try {
+        const auth = await exchangeCode(bouncerConfig, {
+          code,
+          codeVerifier: saved.codeVerifier,
+          configId: saved.configId,
+        });
+
+        const userStub = env.BROWSISH_USERS.getByName(auth.user.sub);
+        await userStub.setRefreshToken(auth.refreshToken ?? null);
+
+        const sessionPayload = buildSessionPayload(auth.user);
+        const signedSession = await signSessionCookie(
+          env.SHARED_SECRET,
+          sessionPayload,
+        );
+
+        const headers = new Headers({
+          Location: sanitizeReturnTo(saved.returnTo),
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        });
+        headers.append("Set-Cookie", clearStateCookie);
+        headers.append(
+          "Set-Cookie",
+          serializeCookie(SESSION_COOKIE, signedSession, {
+            path: "/",
+            maxAge: SESSION_TTL_SEC,
+            secure: isHttps,
+            sameSite: "Lax",
+            httpOnly: true,
+          }),
+        );
+        return new Response(null, { status: 302, headers });
+      } catch (err) {
+        console.error("Bouncer callback exchange failed:", err);
+        const errCode =
+          err instanceof BouncerError ? err.code : "token_exchange_failed";
+        const headers = new Headers({
+          Location: `/?error=${encodeURIComponent(errCode)}`,
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        });
+        headers.append("Set-Cookie", clearStateCookie);
+        return new Response(null, { status: 302, headers });
+      }
+    }
+
+    if (url.pathname === "/auth/logout" && request.method === "POST") {
+      if (!isSameOriginMutation(request, url)) {
+        return new Response("Forbidden\n", { status: 403 });
+      }
+      const rawSession = readCookie(request, SESSION_COOKIE);
+      if (rawSession) {
+        const existing = await verifySessionCookie(env.SHARED_SECRET, rawSession);
+        if (existing) {
+          const userStub = env.BROWSISH_USERS.getByName(existing.sub);
+          await userStub
+            .revokeAndClearRefreshToken(bouncerConfig.issuer)
+            .catch((err) => console.warn("Failed to revoke Bouncer token:", err));
+        }
+      }
+      const clearSession = clearCookieHeader(SESSION_COOKIE, {
+        path: "/",
+        secure: isHttps,
+      });
+      const wantsJson = (request.headers.get("accept") ?? "").includes(
+        "application/json",
+      );
+      if (wantsJson) {
+        return appendSetCookie(
+          Response.json(
+            { ok: true },
+            {
+              headers: {
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+              },
+            },
+          ),
+          clearSession,
+        );
+      }
+      const headers = new Headers({
+        Location: "/",
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+      });
+      headers.append("Set-Cookie", clearSession);
+      return new Response(null, { status: 303, headers });
+    }
+
+    if (url.pathname === "/auth/me" && request.method === "GET") {
+      const resolved = await resolveActiveSession(
+        request,
+        env,
+        bouncerConfig,
+        isHttps,
+      );
+      if (!resolved.session) {
+        return appendSetCookie(
+          Response.json(
+            { authenticated: false },
+            {
+              status: 401,
+              headers: { "Cache-Control": "no-store" },
+            },
+          ),
+          resolved.setCookie,
+        );
+      }
+      return appendSetCookie(
+        Response.json(
+          {
+            authenticated: true,
+            user: {
+              sub: resolved.session.sub,
+              role: resolved.session.role,
+              roles: resolved.session.roles,
+              isAdmin: resolved.session.isAdmin,
+              waitlisted: resolved.session.waitlisted,
+              ...(resolved.session.name ? { name: resolved.session.name } : {}),
+              ...(resolved.session.username
+                ? { username: resolved.session.username }
+                : {}),
+            },
+          },
+          { headers: { "Cache-Control": "no-store" } },
+        ),
+        resolved.setCookie,
+      );
+    }
+
+    // --- Landing / Sign-in / Waitlist / Dashboard ---
+    if (url.pathname === "/" && request.method === "GET") {
+      const resolved = await resolveActiveSession(
+        request,
+        env,
+        bouncerConfig,
+        isHttps,
+      );
+      if (!resolved.session) {
+        const errCode =
+          url.searchParams.get("error") ??
+          (resolved.revoked ? "session_revoked" : null);
+        return appendSetCookie(
+          renderLoginPage({
+            issuerHost,
+            waitlist: bouncerConfig.waitlist,
+            errorMessage: friendlyAuthError(errCode),
+            returnTo: sanitizeReturnTo(url.searchParams.get("return_to")),
+          }),
+          resolved.setCookie,
+        );
+      }
+      if (resolved.session.waitlisted) {
+        return appendSetCookie(
+          renderWaitlistPage({ session: resolved.session, issuerHost }),
+          resolved.setCookie,
+        );
+      }
+      const userStub = env.BROWSISH_USERS.getByName(resolved.session.sub);
+      const records = await userStub.listInstances();
+      const initialInstances: DashboardInitialInstance[] = await Promise.all(
+        records.map(async (record) => {
+          const [urls, owned] = await Promise.all([
+            buildInstanceUrls(env.SHARED_SECRET, url.origin, record),
+            isOwnedUserInstanceId(resolved.session!.sub, record.instance_id),
+          ]);
+          return {
+            slug: record.slug,
+            instanceId: record.instance_id,
+            label: record.label,
+            startUrl: record.start_url,
+            createdAt: record.created_at,
+            lastOpenedAt: record.last_opened_at,
+            owned,
+            readWriteUrl: urls.readWriteUrl,
+            readUrl: urls.readUrl,
+          };
+        }),
+      );
+      return appendSetCookie(
+        renderDashboardPage({
+          session: resolved.session,
+          issuerHost,
+          initialInstances,
+        }),
+        resolved.setCookie,
+      );
+    }
+
+    // --- Authenticated per-user instance management API ---
+    if (url.pathname === "/api/instances" || url.pathname.startsWith("/api/instances/")) {
+      const resolved = await resolveActiveSession(
+        request,
+        env,
+        bouncerConfig,
+        isHttps,
+      );
+      if (!resolved.session) {
+        return appendSetCookie(
+          Response.json(
+            { error: "Authentication required" },
+            { status: 401, headers: { "Cache-Control": "no-store" } },
+          ),
+          resolved.setCookie,
+        );
+      }
+      if (resolved.session.waitlisted) {
+        return appendSetCookie(
+          Response.json(
+            { error: "Account is on the waitlist" },
+            { status: 403, headers: { "Cache-Control": "no-store" } },
+          ),
+          resolved.setCookie,
+        );
+      }
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        if (!isSameOriginMutation(request, url)) {
+          return appendSetCookie(
+            Response.json({ error: "Cross-origin request rejected" }, { status: 403 }),
+            resolved.setCookie,
+          );
+        }
+      }
+
+      const userStub = env.BROWSISH_USERS.getByName(resolved.session.sub);
+
+      if (url.pathname === "/api/instances" && request.method === "GET") {
+        const records = await userStub.listInstances();
+        const enriched = await Promise.all(
+          records.map(async (record) => {
+            const [status, urls, owned] = await Promise.all([
+              fetchContainerStatus(env, record.instance_id),
+              buildInstanceUrls(env.SHARED_SECRET, url.origin, record),
+              isOwnedUserInstanceId(resolved.session!.sub, record.instance_id),
+            ]);
+            return {
+              slug: record.slug,
+              instanceId: record.instance_id,
+              label: record.label,
+              startUrl: record.start_url,
+              createdAt: record.created_at,
+              lastOpenedAt: record.last_opened_at,
+              owned,
+              running: status.running,
+              snapshotSizeBytes: status.snapshotSizeBytes,
+              activeClients: status.activeClients,
+              readWriteUrl: urls.readWriteUrl,
+              readUrl: urls.readUrl,
+            };
+          }),
+        );
+        return appendSetCookie(
+          Response.json(
+            { instances: enriched },
+            {
+              headers: {
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+              },
+            },
+          ),
+          resolved.setCookie,
+        );
+      }
+
+      if (url.pathname === "/api/instances" && request.method === "POST") {
+        let body: { label?: unknown; startUrl?: unknown } = {};
+        const rawBody = await request.text();
+        if (rawBody.trim()) {
+          try {
+            body = JSON.parse(rawBody) as { label?: unknown; startUrl?: unknown };
+          } catch {
+            return appendSetCookie(
+              Response.json({ error: "Invalid JSON body" }, { status: 400 }),
+              resolved.setCookie,
+            );
+          }
+        }
+        const rawStartUrl =
+          typeof body.startUrl === "string" ? body.startUrl.trim() : "";
+        let validatedStartUrl: string | null = null;
+        if (rawStartUrl) {
+          validatedStartUrl = sanitizeStartUrl(rawStartUrl);
+          if (!validatedStartUrl) {
+            return appendSetCookie(
+              Response.json(
+                { error: "Start URL must be a valid http:// or https:// URL" },
+                { status: 400 },
+              ),
+              resolved.setCookie,
+            );
+          }
+        }
+        const label = typeof body.label === "string" ? body.label : null;
+        const created = await userStub.createInstance({
+          userSub: resolved.session.sub,
+          label,
+          startUrl: validatedStartUrl,
+        });
+        if (!created.ok) {
+          return appendSetCookie(
+            Response.json({ error: created.error }, { status: created.status }),
+            resolved.setCookie,
+          );
+        }
+        const urls = await buildInstanceUrls(
+          env.SHARED_SECRET,
+          url.origin,
+          created.instance,
+        );
+        return appendSetCookie(
+          Response.json(
+            {
+              instance: {
+                slug: created.instance.slug,
+                instanceId: created.instance.instance_id,
+                label: created.instance.label,
+                startUrl: created.instance.start_url,
+                createdAt: created.instance.created_at,
+                lastOpenedAt: created.instance.last_opened_at,
+                owned: true,
+              },
+              readWriteUrl: urls.readWriteUrl,
+              readUrl: urls.readUrl,
+            },
+            {
+              status: 201,
+              headers: {
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+              },
+            },
+          ),
+          resolved.setCookie,
+        );
+      }
+
+      const instActionMatch = /^\/api\/instances\/([^/]+)(?:\/(open|sleep))?$/.exec(
+        url.pathname,
+      );
+      if (instActionMatch) {
+        let slug: string;
+        try {
+          slug = decodeURIComponent(instActionMatch[1]);
+        } catch {
+          return appendSetCookie(
+            Response.json({ error: "Invalid instance slug" }, { status: 400 }),
+            resolved.setCookie,
+          );
+        }
+        const action = instActionMatch[2] ?? "";
+
+        if (action === "open" && request.method === "POST") {
+          const updated = await userStub.touchInstance(slug);
+          if (!updated) {
+            return appendSetCookie(
+              Response.json({ error: "Instance not found" }, { status: 404 }),
+              resolved.setCookie,
+            );
+          }
+          const urls = await buildInstanceUrls(env.SHARED_SECRET, url.origin, updated);
+          return appendSetCookie(
+            Response.json(
+              { ok: true, readWriteUrl: urls.readWriteUrl, readUrl: urls.readUrl },
+              {
+                headers: {
+                  "Cache-Control": "no-store",
+                  "Referrer-Policy": "no-referrer",
+                },
+              },
+            ),
+            resolved.setCookie,
+          );
+        }
+
+        if (action === "sleep" && request.method === "POST") {
+          const record = await userStub.getInstance(slug);
+          if (!record) {
+            return appendSetCookie(
+              Response.json({ error: "Instance not found" }, { status: 404 }),
+              resolved.setCookie,
+            );
+          }
+          const containerStub = env.BROWSISH.getByName(record.instance_id);
+          const sleepRes = await containerStub.fetch(
+            new Request("http://container/_browsish/sleep", {
+              method: "POST",
+              headers: {
+                [TRUSTED_INSTANCE_HEADER]: record.instance_id,
+                [TRUSTED_MODE_HEADER]: "rw",
+              },
+            }),
+          );
+          return appendSetCookie(sleepRes, resolved.setCookie);
+        }
+
+        if (!action && request.method === "PATCH") {
+          let body: { label?: unknown };
+          try {
+            body = (await request.json()) as { label?: unknown };
+          } catch {
+            return appendSetCookie(
+              Response.json({ error: "Invalid JSON body" }, { status: 400 }),
+              resolved.setCookie,
+            );
+          }
+          if (typeof body.label !== "string") {
+            return appendSetCookie(
+              Response.json({ error: "Browser name is required" }, { status: 400 }),
+              resolved.setCookie,
+            );
+          }
+          const renamed = await userStub.renameInstance(slug, body.label);
+          if (!renamed.ok) {
+            return appendSetCookie(
+              Response.json({ error: renamed.error }, { status: renamed.status }),
+              resolved.setCookie,
+            );
+          }
+          return appendSetCookie(
+            Response.json(
+              {
+                ok: true,
+                instance: {
+                  slug: renamed.instance.slug,
+                  instanceId: renamed.instance.instance_id,
+                  label: renamed.instance.label,
+                  startUrl: renamed.instance.start_url,
+                  createdAt: renamed.instance.created_at,
+                  lastOpenedAt: renamed.instance.last_opened_at,
+                },
+              },
+              {
+                headers: {
+                  "Cache-Control": "no-store",
+                  "Referrer-Policy": "no-referrer",
+                },
+              },
+            ),
+            resolved.setCookie,
+          );
+        }
+
+        if (!action && request.method === "DELETE") {
+          const record = await userStub.getInstance(slug);
+          if (!record) {
+            return appendSetCookie(
+              Response.json({ error: "Instance not found" }, { status: 404 }),
+              resolved.setCookie,
+            );
+          }
+          const owned = await isOwnedUserInstanceId(
+            resolved.session.sub,
+            record.instance_id,
+          );
+          if (owned) {
+            const containerStub = env.BROWSISH.getByName(record.instance_id);
+            await containerStub
+              .fetch(
+                new Request("http://container/_browsish/internal/destroy", {
+                  method: "POST",
+                  headers: {
+                    [TRUSTED_INSTANCE_HEADER]: record.instance_id,
+                    [TRUSTED_MODE_HEADER]: "rw",
+                  },
+                }),
+              )
+              .then((r) => r.body?.cancel())
+              .catch((err) =>
+                console.warn(`Failed to destroy container ${record.instance_id}:`, err),
+              );
+          }
+          await userStub.deleteInstance(slug);
+          return appendSetCookie(
+            Response.json({ ok: true, destroyed: owned }),
+            resolved.setCookie,
+          );
+        }
+      }
+
+      return appendSetCookie(
+        Response.json({ error: "Not found" }, { status: 404 }),
+        resolved.setCookie,
+      );
+    }
+
     // Signed capability URL routing: /i/<r|rw>.<instanceId>.<sig>/...
-    // Instances are minted offline with the local CLI using SHARED_SECRET.
+    // Instances can be opened from the Bouncer dashboard or minted offline via CLI.
     if (!url.pathname.startsWith("/i/")) {
       return new Response("Not found\n", {
         status: 404,
@@ -1672,6 +2757,14 @@ export default {
     const { mode, instanceId, startUrl } = verified;
     const innerPath = rest.slice(slash) || "/";
     const basePath = `/i/${token}/`;
+
+    // Block internal DO control routes from ever being reached via capability URLs.
+    if (innerPath.startsWith("/_browsish/internal/")) {
+      return new Response("Forbidden\n", {
+        status: 403,
+        headers: { "Referrer-Policy": "no-referrer" },
+      });
+    }
 
     // Edge-served PWA assets (instant response without waking the container!)
     if (innerPath === "/manifest.webmanifest") {
@@ -1764,12 +2857,32 @@ export default {
             `<link rel="apple-touch-icon" sizes="180x180" href="${basePath}icon-180.png" />\n`
           : "") +
         `<style>@media (max-width: 768px), (pointer: coarse) { #app { padding-top: env(safe-area-inset-top, 0px); } }</style>\n`;
+      const rawSession = readCookie(request, SESSION_COOKIE);
+      const activeSession = rawSession
+        ? await verifySessionCookie(env.SHARED_SECRET, rawSession)
+        : null;
+      const hasDashboard = Boolean(activeSession && !activeSession.waitlisted);
+      let trackedRecord: UserInstanceRecord | null = null;
+      if (hasDashboard && activeSession) {
+        const userStub = env.BROWSISH_USERS.getByName(activeSession.sub);
+        if (mode === "rw") {
+          trackedRecord = await userStub
+            .recordVisitedInstance({ instanceId, startUrl })
+            .catch(() => null);
+        } else {
+          trackedRecord = await userStub
+            .getInstanceById(instanceId)
+            .catch(() => null);
+        }
+      }
       const snippet = buildInjectedClientSnippet({
         basePath,
         mode,
         instanceId,
+        instanceLabel: trackedRecord?.label ?? null,
         readUrl,
         readWriteUrl,
+        hasDashboard,
       });
       const injected = html.includes("</head>")
         ? html.replace("</head>", `${pwaHeadTags}${snippet}\n</head>`)

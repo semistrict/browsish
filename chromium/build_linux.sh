@@ -9,7 +9,7 @@ set -euo pipefail
 # binary at `target/release/browsish`.
 #
 # Usage:
-#   ./chromium/build_linux.sh [--jobs N] [--component] [--gn-only] [--skip-client]
+#   ./chromium/build_linux.sh [--chrome] [--jobs N] [--component] [--gn-only] [--skip-client]
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CHROOT="${BROWSISH_CHROMIUM_DIR:-$ROOT/vendor/chromium}"
@@ -23,7 +23,7 @@ while [[ $# -gt 0 ]]; do
       export BROWSISH_JOBS="$2"
       shift 2
       ;;
-    --component|--gn-only|--skip-client)
+    --chrome|--component|--gn-only|--skip-client)
       FORWARD_ARGS+=("$1")
       shift
       ;;
