@@ -2,15 +2,18 @@
 set -euo pipefail
 
 PROFILE_DIR="${BROWSISH_PROFILE_DIR:-/data/profile}"
+TS_DIR="${BROWSISH_TAILSCALE_DIR:-/data/tailscale}"
+TS_PROXY_MARKER="$TS_DIR/proxy_enabled"
 RUN_DIR="/run/browsish"
 PID_FILE="$RUN_DIR/browsish.pid"
 QUIESCE_FILE="$RUN_DIR/quiesced"
+PROXIED_FILE="$RUN_DIR/chrome_proxied"
 PORT="${BROWSISH_PORT:-4747}"
 
-mkdir -p "$PROFILE_DIR" "$RUN_DIR" /home/browsish/.config /home/browsish/.cache
+mkdir -p "$PROFILE_DIR" "$TS_DIR" "$RUN_DIR" /run/tailscale /home/browsish/.config /home/browsish/.cache
 chown -R browsish:browsish "$PROFILE_DIR" /home/browsish
 # Always clear quiesce marker on container boot (e.g. when restored from an idle snapshot).
-rm -f "$QUIESCE_FILE" "$PID_FILE"
+rm -f "$QUIESCE_FILE" "$PID_FILE" "$PROXIED_FILE"
 
 CHILD_PID=""
 SHUTTING_DOWN=0
@@ -30,12 +33,13 @@ stop_child() {
     wait "$CHILD_PID" 2>/dev/null || true
   fi
   CHILD_PID=""
-  rm -f "$PID_FILE"
+  rm -f "$PID_FILE" "$PROXIED_FILE"
 }
 
 on_term() {
   SHUTTING_DOWN=1
   stop_child
+  /usr/local/bin/browsish-ctl ts-stop-daemon 2>/dev/null || true
   sync || true
   exit 0
 }
@@ -69,6 +73,23 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
     CLIENT_ARGS=(--client-dir /opt/browsish/client-dist)
   fi
 
+  PROXY_ARGS=()
+  if [ -f "$TS_PROXY_MARKER" ] && command -v tailscaled >/dev/null 2>&1; then
+    if /usr/local/bin/browsish-ctl ts-ensure; then
+      PROXY_ARGS=(
+        "--proxy-server=socks5://127.0.0.1:1055"
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost"
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+      )
+      printf '1\n' > "$PROXIED_FILE"
+    else
+      echo "warning: tailscaled failed to start; launching Chrome with direct egress" >&2
+      printf '0\n' > "$PROXIED_FILE"
+    fi
+  else
+    printf '0\n' > "$PROXIED_FILE"
+  fi
+
   chown -R browsish:browsish "$PROFILE_DIR" /home/browsish
 
   setpriv --reuid=browsish --regid=browsish --init-groups -- \
@@ -82,11 +103,12 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
       "${START_ARGS[@]}" \
       --hide-scrollbars \
       --disable-smooth-scrolling \
+      "${PROXY_ARGS[@]}" \
       "${SANDBOX_ARGS[@]}" &
   CHILD_PID=$!
   printf '%s\n' "$CHILD_PID" > "$PID_FILE"
 
-  # Wait until browsish exits (either crash or quiesce).
+  # Wait until browsish exits (either crash, proxy restart, or quiesce).
   set +e
   wait "$CHILD_PID"
   RC=$?

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node ./test-pwa.mjs && node ./test-bouncer.mjs",
+    "test": "node ./test-pwa.mjs && node ./test-bouncer.mjs && node ./test-tailscale.mjs",
     "mint": "node ./mint.mjs",
     "deploy": "cf deploy"
   },

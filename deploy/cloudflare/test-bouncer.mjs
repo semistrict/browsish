@@ -496,6 +496,7 @@ async function signEs256Jwt(privateKey, kid, claims) {
   assert.ok(dashHtml.includes("ramon"));
   assert.ok(dashHtml.includes("/auth/logout"));
   assert.ok(dashHtml.includes("+ New browser"));
+  assert.ok(dashHtml.includes("entering-overlay"));
   assert.ok(dashHtml.includes("browser-1"));
   assert.ok(!dashHtml.includes("</script><script>evil()"));
 

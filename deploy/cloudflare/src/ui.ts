@@ -586,6 +586,73 @@ export function renderDashboardPage(params: {
     .inst-row:hover .inst-enter-hint {
       opacity: 1;
     }
+    .inst-row.entering {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.08);
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35), 0 8px 28px rgba(2, 132, 199, 0.18);
+    }
+    .spinner {
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      border: 2px solid rgba(56, 189, 248, 0.25);
+      border-top-color: var(--accent);
+      animation: browsish-spin 0.75s linear infinite;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .spinner-lg {
+      width: 24px;
+      height: 24px;
+      border-width: 2.5px;
+    }
+    @keyframes browsish-spin {
+      to { transform: rotate(360deg); }
+    }
+    .inst-enter-hint {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    #entering-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(7, 11, 20, 0.72);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 9999;
+    }
+    #entering-overlay.show {
+      display: flex;
+    }
+    .entering-card {
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      padding: 20px 24px;
+      max-width: 340px;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+    }
+    .entering-title {
+      font-size: 14.5px;
+      font-weight: 650;
+      color: var(--text);
+      margin: 0 0 3px;
+    }
+    .entering-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 0;
+      line-height: 1.4;
+    }
     .inst-actions {
       display: flex;
       align-items: center;
@@ -671,6 +738,16 @@ export function renderDashboardPage(params: {
     </section>
   </div>
 
+  <div id="entering-overlay" role="status" aria-live="polite" aria-hidden="true">
+    <div class="entering-card">
+      <span class="spinner spinner-lg" aria-hidden="true"></span>
+      <div>
+        <p id="entering-title" class="entering-title">Opening browser…</p>
+        <p id="entering-sub" class="entering-sub">Waking your cloud browser container…</p>
+      </div>
+    </div>
+  </div>
+
   <script>
   (() => {
     const INITIAL_INSTANCES = ${initialJson};
@@ -683,8 +760,43 @@ export function renderDashboardPage(params: {
     const createForm = document.getElementById("create-form");
     const createBtn = document.getElementById("create-btn");
     const refreshBtn = document.getElementById("refresh-btn");
+    const enteringOverlay = document.getElementById("entering-overlay");
+    const enteringTitle = document.getElementById("entering-title");
+    const enteringSub = document.getElementById("entering-sub");
 
     let creating = false;
+    let navigating = false;
+    let enteringTimer = null;
+
+    function showEntering(title, sub) {
+      navigating = true;
+      if (enteringTimer) clearInterval(enteringTimer);
+      const startedAt = Date.now();
+      enteringTitle.textContent = title;
+      enteringSub.textContent = sub;
+      enteringOverlay.classList.add("show");
+      enteringOverlay.setAttribute("aria-hidden", "false");
+      enteringTimer = setInterval(() => {
+        const secs = Math.floor((Date.now() - startedAt) / 1000);
+        if (secs >= 3) {
+          enteringSub.textContent = sub + " (" + secs + "s)";
+        }
+      }, 1000);
+    }
+    function hideEntering() {
+      navigating = false;
+      if (enteringTimer) {
+        clearInterval(enteringTimer);
+        enteringTimer = null;
+      }
+      enteringOverlay.classList.remove("show");
+      enteringOverlay.setAttribute("aria-hidden", "true");
+      for (const el of listEl.querySelectorAll(".inst-row.entering")) {
+        el.classList.remove("entering");
+        const hint = el.querySelector(".inst-enter-hint");
+        if (hint) hint.textContent = "Enter →";
+      }
+    }
 
     function showError(msg) {
       feedbackEl.textContent = msg;
@@ -731,6 +843,10 @@ export function renderDashboardPage(params: {
       newBrowserBtn.disabled = true;
       createBtn.disabled = true;
       if (triggerBtn) triggerBtn.textContent = "Starting…";
+      showEntering(
+        label ? "Starting " + label + "…" : "Starting new browser…",
+        "Provisioning your cloud Chromium instance…",
+      );
       try {
         const res = await fetch("/api/instances", {
           method: "POST",
@@ -743,21 +859,27 @@ export function renderDashboardPage(params: {
         }
         const data = await res.json();
         if (!res.ok) {
+          hideEntering();
           showError(data.error || "Failed to start browser");
           return;
         }
         if (data.readWriteUrl) {
+          enteringSub.textContent = "Booting Chromium and connecting…";
           location.href = data.readWriteUrl;
           return;
         }
+        hideEntering();
         await loadInstances();
       } catch (err) {
+        hideEntering();
         showError("Request failed: " + (err && err.message ? err.message : String(err)));
       } finally {
         creating = false;
-        newBrowserBtn.disabled = false;
-        createBtn.disabled = false;
-        if (triggerBtn) triggerBtn.textContent = origText;
+        if (!navigating) {
+          newBrowserBtn.disabled = false;
+          createBtn.disabled = false;
+          if (triggerBtn) triggerBtn.textContent = origText;
+        }
       }
     }
 
@@ -787,11 +909,22 @@ export function renderDashboardPage(params: {
         const enterLink = document.createElement("a");
         enterLink.className = "inst-enter";
         enterLink.href = item.readWriteUrl;
-        enterLink.addEventListener("click", () => {
+        enterLink.addEventListener("click", (e) => {
           fetch("/api/instances/" + encodeURIComponent(item.slug) + "/open", {
             method: "POST",
             keepalive: true,
           }).catch(() => {});
+          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+            return;
+          }
+          row.classList.add("entering");
+          enterHint.innerHTML = '<span class="spinner" aria-hidden="true"></span>' + (item.running ? "Opening…" : "Waking…");
+          showEntering(
+            (item.running ? "Opening " : "Waking ") + item.label + "…",
+            item.running
+              ? "Connecting to your running browser…"
+              : "Starting container and restoring saved session…",
+          );
         });
 
         const main = document.createElement("div");
@@ -998,6 +1131,11 @@ export function renderDashboardPage(params: {
 
     refreshBtn.addEventListener("click", () => loadInstances());
     window.addEventListener("pageshow", (e) => {
+      hideEntering();
+      newBrowserBtn.disabled = false;
+      createBtn.disabled = false;
+      newBrowserBtn.textContent = "+ New browser";
+      createBtn.textContent = "Create & enter";
       if (e.persisted) loadInstances();
     });
 

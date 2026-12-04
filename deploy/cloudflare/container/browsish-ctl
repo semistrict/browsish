@@ -4,49 +4,276 @@ set -euo pipefail
 RUN_DIR="/run/browsish"
 PID_FILE="$RUN_DIR/browsish.pid"
 QUIESCE_FILE="$RUN_DIR/quiesced"
+PROXIED_FILE="$RUN_DIR/chrome_proxied"
 PROFILE_DIR="${BROWSISH_PROFILE_DIR:-/data/profile}"
+
+TS_DIR="${BROWSISH_TAILSCALE_DIR:-/data/tailscale}"
+TS_RUN_DIR="/run/tailscale"
+TS_STATE="$TS_DIR/tailscaled.state"
+TS_SOCK="$TS_RUN_DIR/tailscaled.sock"
+TS_PID_FILE="$TS_RUN_DIR/tailscaled.pid"
+TS_PROXY_MARKER="$TS_DIR/proxy_enabled"
+TS_SOCKS_ADDR="127.0.0.1:1055"
+TS_HTTP_PROXY_ADDR="127.0.0.1:1056"
+
+stop_chrome() {
+  if [ -f "$PID_FILE" ]; then
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+      for _ in $(seq 1 80); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+          break
+        fi
+        sleep 0.1
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    fi
+  fi
+  pkill -TERM -x browsish 2>/dev/null || true
+  pkill -TERM -x chrome 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    if ! pgrep -x browsish >/dev/null 2>&1 && ! pgrep -x chrome >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.1
+  done
+  pkill -KILL -x browsish 2>/dev/null || true
+  pkill -KILL -x chrome 2>/dev/null || true
+  rm -f \
+    "$PROFILE_DIR/SingletonLock" \
+    "$PROFILE_DIR/SingletonSocket" \
+    "$PROFILE_DIR/SingletonCookie"
+}
+
+is_ts_running() {
+  if [ -f "$TS_PID_FILE" ]; then
+    local pid
+    pid="$(cat "$TS_PID_FILE" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  pgrep -x tailscaled >/dev/null 2>&1
+}
+
+ts_stop_daemon() {
+  if [ -f "$TS_PID_FILE" ]; then
+    local pid
+    pid="$(cat "$TS_PID_FILE" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+      for _ in $(seq 1 30); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+          break
+        fi
+        sleep 0.1
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    fi
+  fi
+  pkill -TERM -x tailscaled 2>/dev/null || true
+  rm -f "$TS_PID_FILE" "$TS_SOCK"
+}
+
+ts_ensure() {
+  command -v tailscaled >/dev/null 2>&1 || { echo "tailscaled not installed" >&2; return 1; }
+  mkdir -p "$TS_DIR" "$TS_RUN_DIR"
+  if ! is_ts_running; then
+    rm -f "$TS_SOCK"
+    nohup /usr/local/bin/tailscaled \
+      --tun=userspace-networking \
+      --state="$TS_STATE" \
+      --socket="$TS_SOCK" \
+      --socks5-server="$TS_SOCKS_ADDR" \
+      --outbound-http-proxy-listen="$TS_HTTP_PROXY_ADDR" \
+      </dev/null >"$TS_RUN_DIR/tailscaled.log" 2>&1 &
+    printf '%s\n' "$!" > "$TS_PID_FILE"
+  fi
+  for _ in $(seq 1 50); do
+    if [ -S "$TS_SOCK" ] && /usr/local/bin/tailscale --socket="$TS_SOCK" status --json >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.15
+  done
+  echo "tailscaled socket failed to become ready" >&2
+  return 1
+}
+
+restart_chrome_for_proxy_change() {
+  # Trigger the entrypoint supervisor loop to relaunch Chrome with updated proxy flags
+  # while keeping /data/profile intact (tabs & cookies preserved).
+  if [ -f "$PID_FILE" ]; then
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+  fi
+  # Wait up to 12s for the restarted Chrome server to answer /healthz again.
+  sleep 1.2
+  for _ in $(seq 1 45); do
+    if curl -fsS --max-time 1 "http://127.0.0.1:${BROWSISH_PORT:-4747}/healthz" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  return 0
+}
+
+ts_emit_status() {
+  local installed="false"
+  local daemon_running="false"
+  local proxy_enabled="false"
+  local chrome_proxied="false"
+  local status_json="null"
+
+  if command -v tailscaled >/dev/null 2>&1 && command -v tailscale >/dev/null 2>&1; then
+    installed="true"
+  fi
+  if is_ts_running; then
+    daemon_running="true"
+    if [ -S "$TS_SOCK" ]; then
+      local raw
+      raw="$(/usr/local/bin/tailscale --socket="$TS_SOCK" status --json 2>/dev/null || true)"
+      if [ -n "$raw" ]; then
+        status_json="$raw"
+      fi
+    fi
+  fi
+  if [ -f "$TS_PROXY_MARKER" ]; then
+    proxy_enabled="true"
+  fi
+  if [ -f "$PROXIED_FILE" ] && [ "$(cat "$PROXIED_FILE" 2>/dev/null || true)" = "1" ]; then
+    chrome_proxied="true"
+  fi
+
+  printf '{"installed":%s,"daemonRunning":%s,"proxyEnabled":%s,"chromeProxied":%s,"status":%s}\n' \
+    "$installed" "$daemon_running" "$proxy_enabled" "$chrome_proxied" "$status_json"
+}
 
 case "${1:-}" in
   quiesce)
     mkdir -p "$RUN_DIR"
     touch "$QUIESCE_FILE"
-    if [ -f "$PID_FILE" ]; then
-      PID="$(cat "$PID_FILE" 2>/dev/null || true)"
-      if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-        kill -TERM "$PID" 2>/dev/null || true
-        for _ in $(seq 1 80); do
-          if ! kill -0 "$PID" 2>/dev/null; then
-            break
-          fi
-          sleep 0.1
-        done
-        if kill -0 "$PID" 2>/dev/null; then
-          kill -KILL "$PID" 2>/dev/null || true
-        fi
-      fi
-    fi
-    # Ensure no stray browsish/chrome renderer/helper processes still hold SQLite files open.
-    pkill -TERM -x browsish 2>/dev/null || true
-    pkill -TERM -x chrome 2>/dev/null || true
-    for _ in $(seq 1 20); do
-      if ! pgrep -x browsish >/dev/null 2>&1 && ! pgrep -x chrome >/dev/null 2>&1; then
-        break
-      fi
-      sleep 0.1
-    done
-    pkill -KILL -x browsish 2>/dev/null || true
-    pkill -KILL -x chrome 2>/dev/null || true
-    rm -f \
-      "$PROFILE_DIR/SingletonLock" \
-      "$PROFILE_DIR/SingletonSocket" \
-      "$PROFILE_DIR/SingletonCookie"
+    stop_chrome
+    ts_stop_daemon
     sync
     ;;
   resume)
     rm -f "$QUIESCE_FILE"
     ;;
+  ts-ensure)
+    ts_ensure
+    ;;
+  ts-stop-daemon)
+    ts_stop_daemon
+    ;;
+  ts-status)
+    ts_emit_status
+    ;;
+  ts-connect)
+    HOSTNAME_ARG="${2:-browsish}"
+    AUTH_KEY=""
+    if [ ! -t 0 ]; then
+      IFS= read -r AUTH_KEY || true
+    fi
+    ts_ensure
+    if [ -n "$AUTH_KEY" ]; then
+      /usr/local/bin/tailscale --socket="$TS_SOCK" up \
+        --authkey="$AUTH_KEY" \
+        --hostname="$HOSTNAME_ARG" \
+        --accept-dns=true \
+        --accept-routes=false \
+        --timeout=25s \
+        </dev/null >"$TS_RUN_DIR/tailscale-up.log" 2>&1
+      touch "$TS_PROXY_MARKER"
+      if [ ! -f "$PROXIED_FILE" ] || [ "$(cat "$PROXIED_FILE" 2>/dev/null || true)" != "1" ]; then
+        restart_chrome_for_proxy_change
+      fi
+    else
+      # Interactive browser login: detach `tailscale up` and wait briefly until AuthURL appears or Running.
+      pkill -f "tailscale --socket=$TS_SOCK up" 2>/dev/null || true
+      nohup /usr/local/bin/tailscale --socket="$TS_SOCK" up \
+        --hostname="$HOSTNAME_ARG" \
+        --accept-dns=true \
+        --accept-routes=false \
+        </dev/null >"$TS_RUN_DIR/tailscale-up.log" 2>&1 &
+      for _ in $(seq 1 40); do
+        RAW="$(/usr/local/bin/tailscale --socket="$TS_SOCK" status --json 2>/dev/null || true)"
+        if printf '%s' "$RAW" | grep -q '"BackendState"[[:space:]]*:[[:space:]]*"Running"'; then
+          touch "$TS_PROXY_MARKER"
+          if [ ! -f "$PROXIED_FILE" ] || [ "$(cat "$PROXIED_FILE" 2>/dev/null || true)" != "1" ]; then
+            restart_chrome_for_proxy_change
+          fi
+          break
+        fi
+        if printf '%s' "$RAW" | grep -q '"AuthURL"[[:space:]]*:[[:space:]]*"https://'; then
+          break
+        fi
+        sleep 0.25
+      done
+    fi
+    ts_emit_status
+    ;;
+  ts-sync-proxy)
+    if is_ts_running && [ -S "$TS_SOCK" ]; then
+      RAW="$(/usr/local/bin/tailscale --socket="$TS_SOCK" status --json 2>/dev/null || true)"
+      if printf '%s' "$RAW" | grep -q '"BackendState"[[:space:]]*:[[:space:]]*"Running"'; then
+        if [ ! -f "$TS_PROXY_MARKER" ] || [ ! -f "$PROXIED_FILE" ] || [ "$(cat "$PROXIED_FILE" 2>/dev/null || true)" != "1" ]; then
+          touch "$TS_PROXY_MARKER"
+          restart_chrome_for_proxy_change
+        fi
+      fi
+    fi
+    ts_emit_status
+    ;;
+  ts-exit-node)
+    EXIT_NODE="${2:-}"
+    ts_ensure
+    /usr/local/bin/tailscale --socket="$TS_SOCK" set \
+      --exit-node="$EXIT_NODE" \
+      --exit-node-allow-lan-access=false \
+      </dev/null >"$TS_RUN_DIR/tailscale-set.log" 2>&1
+    if [ -n "$EXIT_NODE" ]; then
+      if [ ! -f "$TS_PROXY_MARKER" ] || [ ! -f "$PROXIED_FILE" ] || [ "$(cat "$PROXIED_FILE" 2>/dev/null || true)" != "1" ]; then
+        touch "$TS_PROXY_MARKER"
+        restart_chrome_for_proxy_change
+      fi
+    fi
+    ts_emit_status
+    ;;
+  ts-ip)
+    if [ -f "$PROXIED_FILE" ] && [ "$(cat "$PROXIED_FILE" 2>/dev/null || true)" = "1" ] && is_ts_running; then
+      IP="$(curl -fsS --max-time 8 --socks5-hostname "$TS_SOCKS_ADDR" https://api.ipify.org 2>/dev/null \
+        || curl -fsS --max-time 8 --socks5-hostname "$TS_SOCKS_ADDR" https://ifconfig.me/ip 2>/dev/null \
+        || true)"
+    else
+      IP="$(curl -fsS --max-time 8 https://api.ipify.org 2>/dev/null \
+        || curl -fsS --max-time 8 https://ifconfig.me/ip 2>/dev/null \
+        || true)"
+    fi
+    printf '%s\n' "$IP"
+    ;;
+  ts-disconnect)
+    pkill -f "tailscale --socket=$TS_SOCK up" 2>/dev/null || true
+    if is_ts_running && [ -S "$TS_SOCK" ]; then
+      /usr/local/bin/tailscale --socket="$TS_SOCK" logout </dev/null >/dev/null 2>&1 || true
+    fi
+    ts_stop_daemon
+    rm -f "$TS_PROXY_MARKER" "$TS_STATE"
+    if [ -f "$PROXIED_FILE" ] && [ "$(cat "$PROXIED_FILE" 2>/dev/null || true)" = "1" ]; then
+      restart_chrome_for_proxy_change
+    fi
+    ts_emit_status
+    ;;
   *)
-    echo "usage: browsish-ctl {quiesce|resume}" >&2
+    echo "usage: browsish-ctl {quiesce|resume|ts-ensure|ts-stop-daemon|ts-status|ts-connect|ts-sync-proxy|ts-exit-node|ts-ip|ts-disconnect}" >&2
     exit 2
     ;;
 esac

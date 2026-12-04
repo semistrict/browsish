@@ -41,14 +41,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd -r -g 1000 browsish \
   && useradd -r -u 1000 -g browsish -m -d /home/browsish -s /usr/sbin/nologin browsish \
-  && mkdir -p /data/profile /run/browsish /opt/browsish /home/browsish/.config /home/browsish/.cache \
+  && mkdir -p /data/profile /data/tailscale /run/browsish /run/tailscale /opt/browsish /home/browsish/.config /home/browsish/.cache \
   && chown -R browsish:browsish /data/profile /home/browsish
 
+COPY --from=tailscale/tailscale:stable /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
 COPY bin/browsish-chrome/ /opt/browsish/
 COPY container/entrypoint.sh /usr/local/bin/browsish-entrypoint
 COPY container/browsish-ctl /usr/local/bin/browsish-ctl
 
-RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-entrypoint /usr/local/bin/browsish-ctl \
+RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-entrypoint /usr/local/bin/browsish-ctl /usr/local/bin/tailscale /usr/local/bin/tailscaled \
   && ln -sf /opt/browsish/chrome /usr/local/bin/browsish
 
 EXPOSE 4747

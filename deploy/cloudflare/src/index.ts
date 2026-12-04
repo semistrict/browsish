@@ -37,6 +37,13 @@ import {
   renderWaitlistPage,
   type DashboardInitialInstance,
 } from "./ui";
+import {
+  parseTailscaleCtlStatus,
+  sanitizeTailscaleHostname,
+  validateExitNodeTarget,
+  validateTailscaleAuthKey,
+  type TailscaleSummary,
+} from "./tailscale";
 import { BrowsishUser, type UserInstanceRecord } from "./user_account";
 import {
   generateVapidKeyPair,
@@ -680,6 +687,243 @@ function buildInjectedClientSnippet(params: {
       .bsw-foot a:hover {
         text-decoration: underline;
       }
+      @keyframes bsw-spin {
+        to { transform: rotate(360deg); }
+      }
+      .bsw-spinner {
+        width: 13px;
+        height: 13px;
+        border-radius: 50%;
+        border: 2px solid rgba(56, 189, 248, 0.25);
+        border-top-color: #38bdf8;
+        animation: bsw-spin 0.75s linear infinite;
+        display: inline-block;
+        flex-shrink: 0;
+      }
+      #browsish-switch-overlay {
+        position: fixed;
+        inset: 0;
+        background: rgba(7, 11, 20, 0.72);
+        backdrop-filter: blur(6px);
+        -webkit-backdrop-filter: blur(6px);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        z-index: 100000;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      }
+      #browsish-switch-overlay.show {
+        display: flex;
+      }
+      .bsw-overlay-card {
+        background: #0d1424;
+        border: 1px solid #334155;
+        border-radius: 14px;
+        padding: 18px 22px;
+        max-width: 320px;
+        width: 100%;
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        color: #e2e8f0;
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+      }
+      .bsw-overlay-spinner {
+        width: 22px;
+        height: 22px;
+        border-width: 2.5px;
+      }
+      .bsw-overlay-title {
+        font-size: 14px;
+        font-weight: 650;
+        margin: 0 0 2px;
+      }
+      .bsw-overlay-sub {
+        font-size: 12px;
+        color: #94a3b8;
+        margin: 0;
+      }
+      .browsish-share-btn.ts-active {
+        border-color: rgba(74, 222, 128, 0.55);
+        color: #86efac;
+        background: rgba(34, 197, 94, 0.12);
+      }
+      #browsish-ts-popover {
+        position: fixed;
+        top: 76px;
+        right: 12px;
+        width: 320px;
+        max-width: calc(100vw - 24px);
+        max-height: min(490px, calc(100vh - 108px));
+        background: #0d1424;
+        border: 1px solid #334155;
+        border-radius: 12px;
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+        color: #e2e8f0;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+        display: none;
+        flex-direction: column;
+        overflow: hidden;
+        z-index: 99999;
+      }
+      #browsish-ts-popover.open {
+        display: flex;
+      }
+      @media (max-width: 768px), (pointer: coarse) {
+        #browsish-ts-popover {
+          top: auto;
+          bottom: calc(62px + env(safe-area-inset-bottom, 0px));
+          right: 10px;
+          left: 10px;
+          width: auto;
+          max-width: none;
+        }
+      }
+      .bts-body {
+        padding: 12px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        font-size: 12.5px;
+      }
+      .bts-desc {
+        margin: 0;
+        color: #94a3b8;
+        line-height: 1.45;
+      }
+      .bts-err {
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: rgba(239, 68, 68, 0.14);
+        border: 1px solid rgba(239, 68, 68, 0.4);
+        color: #fecaca;
+        font-size: 12px;
+        line-height: 1.4;
+      }
+      .bts-card {
+        background: #070b14;
+        border: 1px solid #1e293b;
+        border-radius: 8px;
+        padding: 9px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .bts-kv {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12px;
+      }
+      .bts-k { color: #64748b; }
+      .bts-v {
+        color: #e2e8f0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11.5px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .bts-btn {
+        height: 32px;
+        padding: 0 12px;
+        border-radius: 8px;
+        border: 1px solid #334155;
+        background: #111827;
+        color: #e2e8f0;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        text-decoration: none;
+      }
+      .bts-btn:hover:not(:disabled) { border-color: #38bdf8; color: #f8fafc; }
+      .bts-btn:disabled { opacity: 0.55; cursor: default; }
+      .bts-btn-primary {
+        background: #0284c7;
+        border-color: #38bdf8;
+        color: #ffffff;
+      }
+      .bts-btn-primary:hover:not(:disabled) { background: #0369a1; }
+      .bts-btn-danger {
+        border-color: rgba(248, 113, 113, 0.4);
+        color: #fca5a5;
+      }
+      .bts-btn-danger:hover:not(:disabled) {
+        border-color: #f87171;
+        background: rgba(239, 68, 68, 0.14);
+      }
+      .bts-btn-sm { height: 26px; padding: 0 8px; font-size: 11px; border-radius: 6px; }
+      .bts-input {
+        width: 100%;
+        height: 32px;
+        padding: 0 9px;
+        border-radius: 7px;
+        border: 1px solid #334155;
+        background: #060a12;
+        color: #e2e8f0;
+        font-size: 12px;
+        outline: none;
+      }
+      .bts-input:focus { border-color: #38bdf8; }
+      .bts-section-label {
+        font-size: 11px;
+        font-weight: 700;
+        color: #94a3b8;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+      .bts-nodes {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .bts-node {
+        width: 100%;
+        text-align: left;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid #1e293b;
+        background: #070b14;
+        color: #e2e8f0;
+        cursor: pointer;
+        font-size: 12.5px;
+      }
+      .bts-node:hover:not(:disabled) {
+        border-color: #38bdf8;
+        background: #111b2e;
+      }
+      .bts-node.active {
+        border-color: rgba(74, 222, 128, 0.5);
+        background: rgba(34, 197, 94, 0.1);
+      }
+      .bts-node-meta {
+        font-size: 11px;
+        color: #64748b;
+        display: block;
+      }
+      .bts-row {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+      }
+      .bts-details summary {
+        cursor: pointer;
+        color: #94a3b8;
+        font-size: 11.5px;
+        user-select: none;
+      }
+      .bts-details[open] summary { margin-bottom: 8px; color: #cbd5e1; }
     \`;
     document.head.appendChild(style);
 
@@ -740,11 +984,63 @@ function buildInjectedClientSnippet(params: {
       allLink.href = "/";
       allLink.textContent = "Manage all browsers →";
       foot.appendChild(allLink);
+      if (CFG.mode === "rw") {
+        const mTsBtn = document.createElement("button");
+        mTsBtn.type = "button";
+        mTsBtn.className = "bts-btn bts-btn-sm";
+        mTsBtn.textContent = "Tailnet";
+        mTsBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          popover.classList.remove("open");
+          window.dispatchEvent(new CustomEvent("browsish:open-tailnet"));
+        });
+        foot.appendChild(mTsBtn);
+      }
 
       popover.appendChild(head);
       popover.appendChild(list);
       popover.appendChild(foot);
       document.body.appendChild(popover);
+
+      const overlay = document.createElement("div");
+      overlay.id = "browsish-switch-overlay";
+      overlay.setAttribute("role", "status");
+      overlay.setAttribute("aria-live", "polite");
+      overlay.innerHTML =
+        '<div class="bsw-overlay-card">' +
+        '<span class="bsw-spinner bsw-overlay-spinner" aria-hidden="true"></span>' +
+        '<div><p class="bsw-overlay-title"></p><p class="bsw-overlay-sub"></p></div>' +
+        '</div>';
+      document.body.appendChild(overlay);
+      const overlayTitle = overlay.querySelector(".bsw-overlay-title");
+      const overlaySub = overlay.querySelector(".bsw-overlay-sub");
+
+      let switchTimer = null;
+      function showSwitchLoading(msg, sub) {
+        if (switchTimer) clearInterval(switchTimer);
+        const startedAt = Date.now();
+        if (overlayTitle) overlayTitle.textContent = msg;
+        if (overlaySub) overlaySub.textContent = sub;
+        overlay.classList.add("show");
+        switchTimer = setInterval(() => {
+          const secs = Math.floor((Date.now() - startedAt) / 1000);
+          if (secs >= 3 && overlaySub) {
+            overlaySub.textContent = sub + " (" + secs + "s)";
+          }
+        }, 1000);
+      }
+      function hideSwitchLoading() {
+        if (switchTimer) {
+          clearInterval(switchTimer);
+          switchTimer = null;
+        }
+        overlay.classList.remove("show");
+      }
+      window.addEventListener("pageshow", () => {
+        hideSwitchLoading();
+        newBtn.disabled = false;
+        newBtn.textContent = "+ New";
+      });
 
       let loadingList = false;
       async function refreshSwitcherList() {
@@ -779,12 +1075,31 @@ function buildInjectedClientSnippet(params: {
             left.appendChild(dot);
             left.appendChild(name);
             a.appendChild(left);
+            const tag = document.createElement("span");
+            tag.className = "bsw-tag";
             if (isCurrent) {
-              const tag = document.createElement("span");
-              tag.className = "bsw-tag";
               tag.textContent = "current";
               a.appendChild(tag);
             }
+            a.addEventListener("click", (e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                return;
+              }
+              if (isCurrent) {
+                e.preventDefault();
+                popover.classList.remove("open");
+                return;
+              }
+              dot.className = "bsw-spinner";
+              popover.classList.remove("open");
+              const labelText = item.label || item.slug;
+              showSwitchLoading(
+                (item.running ? "Opening " : "Waking ") + labelText + "…",
+                item.running
+                  ? "Connecting to your running browser…"
+                  : "Starting container and restoring saved session…",
+              );
+            });
             list.appendChild(a);
           }
         } catch {
@@ -797,6 +1112,11 @@ function buildInjectedClientSnippet(params: {
       newBtn.addEventListener("click", async () => {
         newBtn.disabled = true;
         newBtn.textContent = "Starting…";
+        popover.classList.remove("open");
+        showSwitchLoading(
+          "Starting new browser…",
+          "Provisioning your cloud Chromium instance…",
+        );
         try {
           const res = await origFetch("/api/instances", {
             method: "POST",
@@ -809,12 +1129,15 @@ function buildInjectedClientSnippet(params: {
           }
           const data = await res.json();
           if (res.ok && data.readWriteUrl) {
+            if (overlaySub) overlaySub.textContent = "Booting Chromium and connecting…";
             location.href = data.readWriteUrl;
             return;
           }
+          hideSwitchLoading();
           newBtn.disabled = false;
           newBtn.textContent = "+ New";
         } catch {
+          hideSwitchLoading();
           newBtn.disabled = false;
           newBtn.textContent = "+ New";
         }
@@ -872,6 +1195,487 @@ function buildInjectedClientSnippet(params: {
           popover.classList.remove("open");
         }
       });
+    }
+
+    if (CFG.mode === "rw") {
+      const tsBtn = document.createElement("button");
+      tsBtn.id = "browsish-ts-btn";
+      tsBtn.type = "button";
+      tsBtn.className = "browsish-share-btn";
+      tsBtn.textContent = "tailnet";
+      tsBtn.title = "Attach to a Tailscale tailnet / residential exit node";
+      group.appendChild(tsBtn);
+
+      const tsPopover = document.createElement("div");
+      tsPopover.id = "browsish-ts-popover";
+      tsPopover.setAttribute("role", "dialog");
+      tsPopover.setAttribute("aria-label", "Tailscale exit node");
+
+      const tsHead = document.createElement("div");
+      tsHead.className = "bsw-head";
+      const tsTitle = document.createElement("span");
+      tsTitle.className = "bsw-title";
+      tsTitle.textContent = "Tailscale Exit Node";
+      const tsClose = document.createElement("button");
+      tsClose.type = "button";
+      tsClose.className = "bts-btn bts-btn-sm";
+      tsClose.textContent = "×";
+      tsClose.setAttribute("aria-label", "Close Tailscale panel");
+      tsClose.addEventListener("click", () => closeTsPopover());
+      tsHead.appendChild(tsTitle);
+      tsHead.appendChild(tsClose);
+
+      const tsBody = document.createElement("div");
+      tsBody.className = "bts-body";
+
+      tsPopover.appendChild(tsHead);
+      tsPopover.appendChild(tsBody);
+      document.body.appendChild(tsPopover);
+
+      let tsState = null;
+      let tsEgressIp = null;
+      let tsError = null;
+      let tsBusy = false;
+      let tsPollTimer = null;
+
+      function stopTsPoll() {
+        if (tsPollTimer) {
+          clearInterval(tsPollTimer);
+          tsPollTimer = null;
+        }
+      }
+
+      function closeTsPopover() {
+        tsPopover.classList.remove("open");
+        stopTsPoll();
+      }
+
+      function updateTsButtonBadge(st) {
+        if (!st || st.backendState !== "Running") {
+          tsBtn.classList.remove("ts-active");
+          tsBtn.textContent = st && st.authUrl ? "tailnet (login)" : "tailnet";
+          return;
+        }
+        tsBtn.classList.add("ts-active");
+        if (st.activeExitNode) {
+          tsBtn.textContent = "● " + st.activeExitNode.hostName;
+        } else {
+          tsBtn.textContent = "● tailnet";
+        }
+      }
+
+      async function tsApi(subpath, init) {
+        const res = await origFetch(CFG.basePath + "_browsish/tailscale/" + subpath, init);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || "Tailscale request failed (" + res.status + ")");
+        }
+        return data;
+      }
+
+      async function fetchTsIp() {
+        try {
+          const data = await tsApi("ip", { cache: "no-store" });
+          tsEgressIp = data.ip || null;
+        } catch {
+          tsEgressIp = null;
+        }
+        if (tsPopover.classList.contains("open")) {
+          renderTsBody();
+        }
+      }
+
+      async function refreshTsStatus(silent) {
+        if (!silent) {
+          tsError = null;
+          renderTsBody();
+        }
+        try {
+          const data = await tsApi("status", { cache: "no-store" });
+          tsState = data;
+          updateTsButtonBadge(data);
+          if (data.backendState === "Running") {
+            stopTsPoll();
+            if (!tsEgressIp) {
+              fetchTsIp();
+            }
+          }
+        } catch (err) {
+          if (!silent) {
+            tsError = err && err.message ? err.message : String(err);
+          }
+        }
+        if (tsPopover.classList.contains("open")) {
+          renderTsBody();
+        }
+      }
+
+      function startTsPoll() {
+        stopTsPoll();
+        tsPollTimer = setInterval(() => {
+          if (!tsPopover.classList.contains("open")) {
+            stopTsPoll();
+            return;
+          }
+          refreshTsStatus(true);
+        }, 2000);
+      }
+
+      async function connectTailscale(authKey, exitNode) {
+        tsBusy = true;
+        tsError = null;
+        renderTsBody();
+        try {
+          const data = await tsApi("connect", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ...(authKey ? { authKey } : {}),
+              ...(exitNode ? { exitNode } : {}),
+            }),
+          });
+          tsState = data;
+          updateTsButtonBadge(data);
+          if (data.backendState === "Running") {
+            stopTsPoll();
+            fetchTsIp();
+          } else if (data.authUrl) {
+            startTsPoll();
+          }
+        } catch (err) {
+          tsError = err && err.message ? err.message : String(err);
+        } finally {
+          tsBusy = false;
+          renderTsBody();
+        }
+      }
+
+      async function selectExitNode(target) {
+        tsBusy = true;
+        tsError = null;
+        renderTsBody();
+        try {
+          const data = await tsApi("exit-node", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ exitNode: target || "" }),
+          });
+          tsState = data;
+          tsEgressIp = data.egressIp || null;
+          updateTsButtonBadge(data);
+        } catch (err) {
+          tsError = err && err.message ? err.message : String(err);
+        } finally {
+          tsBusy = false;
+          renderTsBody();
+        }
+      }
+
+      async function disconnectTailscale() {
+        tsBusy = true;
+        tsError = null;
+        renderTsBody();
+        try {
+          stopTsPoll();
+          const data = await tsApi("disconnect", { method: "POST" });
+          tsState = data;
+          tsEgressIp = null;
+          updateTsButtonBadge(data);
+        } catch (err) {
+          tsError = err && err.message ? err.message : String(err);
+        } finally {
+          tsBusy = false;
+          renderTsBody();
+        }
+      }
+
+      function renderTsBody() {
+        tsBody.textContent = "";
+        if (tsError) {
+          const errEl = document.createElement("div");
+          errEl.className = "bts-err";
+          errEl.textContent = tsError;
+          tsBody.appendChild(errEl);
+        }
+
+        if (!tsState) {
+          const msg = document.createElement("div");
+          msg.className = "bsw-msg";
+          msg.textContent = "Checking Tailscale status…";
+          tsBody.appendChild(msg);
+          return;
+        }
+
+        if (!tsState.installed) {
+          const p = document.createElement("p");
+          p.className = "bts-desc";
+          p.textContent = "Tailscale is not installed in this container image.";
+          tsBody.appendChild(p);
+          return;
+        }
+
+        if (tsState.backendState !== "Running") {
+          const p = document.createElement("p");
+          p.className = "bts-desc";
+          p.textContent =
+            "Attach this browser to your Tailscale tailnet and select one of your home/residential exit nodes.";
+          tsBody.appendChild(p);
+
+          if (tsState.authUrl) {
+            const card = document.createElement("div");
+            card.className = "bts-card";
+            const hint = document.createElement("p");
+            hint.className = "bts-desc";
+            hint.textContent = "Approve this browser in Tailscale, then return here:";
+            const link = document.createElement("a");
+            link.className = "bts-btn bts-btn-primary";
+            link.href = tsState.authUrl;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = "Open Tailscale Login ↗";
+            const waitRow = document.createElement("div");
+            waitRow.className = "bts-row";
+            waitRow.style.marginTop = "4px";
+            waitRow.innerHTML =
+              '<span class="bsw-spinner" aria-hidden="true"></span><span style="font-size:11.5px;color:#94a3b8;">Waiting for Tailscale approval…</span>';
+            card.appendChild(hint);
+            card.appendChild(link);
+            card.appendChild(waitRow);
+            tsBody.appendChild(card);
+          } else {
+            const loginBtn = document.createElement("button");
+            loginBtn.type = "button";
+            loginBtn.className = "bts-btn bts-btn-primary";
+            loginBtn.disabled = tsBusy;
+            loginBtn.textContent = tsBusy ? "Starting Tailscale…" : "Sign in with Tailscale";
+            loginBtn.addEventListener("click", () => connectTailscale("", ""));
+            tsBody.appendChild(loginBtn);
+          }
+
+          const details = document.createElement("details");
+          details.className = "bts-details";
+          const summary = document.createElement("summary");
+          summary.textContent = "Or connect with an auth key";
+          details.appendChild(summary);
+
+          const keyForm = document.createElement("form");
+          keyForm.style.display = "flex";
+          keyForm.style.flexDirection = "column";
+          keyForm.style.gap = "6px";
+          const keyInput = document.createElement("input");
+          keyInput.className = "bts-input";
+          keyInput.type = "password";
+          keyInput.placeholder = "tskey-auth-…";
+          keyInput.autocomplete = "off";
+          const exitInput = document.createElement("input");
+          exitInput.className = "bts-input";
+          exitInput.type = "text";
+          exitInput.placeholder = "Optional exit node (IP or name)";
+          exitInput.autocomplete = "off";
+          const submitKey = document.createElement("button");
+          submitKey.type = "submit";
+          submitKey.className = "bts-btn";
+          submitKey.disabled = tsBusy;
+          submitKey.textContent = tsBusy ? "Connecting…" : "Connect with key";
+          keyForm.addEventListener("submit", (e) => {
+            e.preventDefault();
+            const k = keyInput.value.trim();
+            if (!k) return;
+            connectTailscale(k, exitInput.value.trim());
+          });
+          keyForm.appendChild(keyInput);
+          keyForm.appendChild(exitInput);
+          keyForm.appendChild(submitKey);
+          details.appendChild(keyForm);
+          tsBody.appendChild(details);
+          return;
+        }
+
+        // Connected state
+        const card = document.createElement("div");
+        card.className = "bts-card";
+        const addKv = (k, v) => {
+          const row = document.createElement("div");
+          row.className = "bts-kv";
+          const kEl = document.createElement("span");
+          kEl.className = "bts-k";
+          kEl.textContent = k;
+          const vEl = document.createElement("span");
+          vEl.className = "bts-v";
+          vEl.textContent = v;
+          row.appendChild(kEl);
+          row.appendChild(vEl);
+          card.appendChild(row);
+        };
+        if (tsState.tailnetName) addKv("Tailnet", tsState.tailnetName);
+        if (tsState.self && tsState.self.tailscaleIps && tsState.self.tailscaleIps[0]) {
+          addKv("Node IP", tsState.self.tailscaleIps[0]);
+        }
+        const ipRow = document.createElement("div");
+        ipRow.className = "bts-kv";
+        const ipK = document.createElement("span");
+        ipK.className = "bts-k";
+        ipK.textContent = "Egress IP";
+        const ipRight = document.createElement("span");
+        ipRight.className = "bts-row";
+        const ipV = document.createElement("span");
+        ipV.className = "bts-v";
+        ipV.textContent = tsEgressIp || "—";
+        const ipBtn = document.createElement("button");
+        ipBtn.type = "button";
+        ipBtn.className = "bts-btn bts-btn-sm";
+        ipBtn.textContent = "Check";
+        ipBtn.addEventListener("click", () => {
+          ipBtn.disabled = true;
+          ipBtn.textContent = "…";
+          fetchTsIp();
+        });
+        ipRight.appendChild(ipV);
+        ipRight.appendChild(ipBtn);
+        ipRow.appendChild(ipK);
+        ipRow.appendChild(ipRight);
+        card.appendChild(ipRow);
+        tsBody.appendChild(card);
+
+        const secLabel = document.createElement("div");
+        secLabel.className = "bts-section-label";
+        secLabel.textContent = "Exit node";
+        tsBody.appendChild(secLabel);
+
+        const nodesWrap = document.createElement("div");
+        nodesWrap.className = "bts-nodes";
+
+        const directBtn = document.createElement("button");
+        directBtn.type = "button";
+        directBtn.className = "bts-node" + (!tsState.activeExitNode ? " active" : "");
+        directBtn.disabled = tsBusy;
+        directBtn.innerHTML =
+          '<span><strong>Direct</strong><span class="bts-node-meta">Cloudflare datacenter IP</span></span>' +
+          (!tsState.activeExitNode ? '<span class="bsw-tag">active</span>' : "");
+        directBtn.addEventListener("click", () => selectExitNode(""));
+        nodesWrap.appendChild(directBtn);
+
+        const nodes = Array.isArray(tsState.exitNodes) ? tsState.exitNodes : [];
+        for (const node of nodes) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "bts-node" + (node.active ? " active" : "");
+          btn.disabled = tsBusy;
+          const left = document.createElement("span");
+          left.className = "bsw-item-left";
+          const dot = document.createElement("span");
+          dot.className = "bsw-dot" + (node.online ? " running" : "");
+          const txt = document.createElement("span");
+          const titleEl = document.createElement("strong");
+          titleEl.textContent = node.hostName;
+          const metaEl = document.createElement("span");
+          metaEl.className = "bts-node-meta";
+          const parts = [node.ip];
+          if (node.location) parts.push(node.location);
+          else if (node.os) parts.push(node.os);
+          if (!node.online) parts.push("offline");
+          metaEl.textContent = parts.filter(Boolean).join(" · ");
+          txt.appendChild(titleEl);
+          txt.appendChild(metaEl);
+          left.appendChild(dot);
+          left.appendChild(txt);
+          btn.appendChild(left);
+          if (node.active) {
+            const tag = document.createElement("span");
+            tag.className = "bsw-tag";
+            tag.textContent = "active";
+            btn.appendChild(tag);
+          }
+          btn.addEventListener("click", () => selectExitNode(node.ip || node.hostName));
+          nodesWrap.appendChild(btn);
+        }
+        tsBody.appendChild(nodesWrap);
+
+        if (!nodes.length) {
+          const tip = document.createElement("p");
+          tip.className = "bts-desc";
+          tip.textContent =
+            "No exit nodes advertised on this tailnet yet. Enable 'Run as exit node' on a home device in Tailscale, then click Refresh.";
+          tsBody.appendChild(tip);
+        }
+
+        const customForm = document.createElement("form");
+        customForm.className = "bts-row";
+        const customInput = document.createElement("input");
+        customInput.className = "bts-input";
+        customInput.type = "text";
+        customInput.placeholder = "Custom exit node IP or name";
+        const customGo = document.createElement("button");
+        customGo.type = "submit";
+        customGo.className = "bts-btn bts-btn-sm";
+        customGo.disabled = tsBusy;
+        customGo.textContent = "Use";
+        customForm.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const val = customInput.value.trim();
+          if (val) selectExitNode(val);
+        });
+        customForm.appendChild(customInput);
+        customForm.appendChild(customGo);
+        tsBody.appendChild(customForm);
+
+        const footRow = document.createElement("div");
+        footRow.className = "bts-row";
+        footRow.style.justifyContent = "space-between";
+        footRow.style.marginTop = "2px";
+        const refBtn = document.createElement("button");
+        refBtn.type = "button";
+        refBtn.className = "bts-btn bts-btn-sm";
+        refBtn.disabled = tsBusy;
+        refBtn.textContent = "Refresh";
+        refBtn.addEventListener("click", () => refreshTsStatus(false));
+        const discBtn = document.createElement("button");
+        discBtn.type = "button";
+        discBtn.className = "bts-btn bts-btn-sm bts-btn-danger";
+        discBtn.disabled = tsBusy;
+        discBtn.textContent = "Disconnect";
+        discBtn.addEventListener("click", () => disconnectTailscale());
+        footRow.appendChild(refBtn);
+        footRow.appendChild(discBtn);
+        tsBody.appendChild(footRow);
+      }
+
+      function openTsPopover(e) {
+        if (e) e.stopPropagation();
+        const willOpen = !tsPopover.classList.contains("open");
+        tsPopover.classList.toggle("open", willOpen);
+        if (willOpen) {
+          renderTsBody();
+          refreshTsStatus(false);
+        } else {
+          stopTsPoll();
+        }
+      }
+
+      tsBtn.addEventListener("click", openTsPopover);
+      window.addEventListener("browsish:open-tailnet", () => {
+        tsPopover.classList.add("open");
+        renderTsBody();
+        refreshTsStatus(false);
+      });
+
+      document.addEventListener("click", (e) => {
+        if (!tsPopover.classList.contains("open")) return;
+        const target = e.target;
+        if (target instanceof Node && !tsPopover.contains(target) && target !== tsBtn) {
+          closeTsPopover();
+        }
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && tsPopover.classList.contains("open")) {
+          closeTsPopover();
+        }
+      });
+
+      // Quietly reflect existing tailnet / exit node status in the toolbar badge.
+      setTimeout(() => {
+        refreshTsStatus(true);
+      }, 500);
     }
 
     if (statusPill && statusPill.parentNode === chrome) {
@@ -1162,6 +1966,52 @@ export class BrowsishContainer extends DurableObject<Env> {
     });
   }
 
+  private async execCtl(
+    args: string[],
+    stdinText?: string,
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const container = this.requireContainer();
+    const proc = await container.exec(["/usr/local/bin/browsish-ctl", ...args], {
+      ...(stdinText !== undefined ? { stdin: "pipe" as const } : {}),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (stdinText !== undefined && proc.stdin) {
+      const writer = proc.stdin.getWriter();
+      await writer.write(new TextEncoder().encode(stdinText));
+      await writer.close();
+    }
+    const [stdout, stderr, exitCode] = await Promise.all([
+      proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
+      proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
+      proc.exitCode,
+    ]);
+    return { exitCode, stdout, stderr };
+  }
+
+  private async getTailscaleStatus(): Promise<TailscaleSummary> {
+    const res = await this.execCtl(["ts-status"]);
+    let summary = parseTailscaleCtlStatus(res.stdout);
+    // If the user just completed interactive Tailscale login, switch Chrome onto
+    // the Tailscale SOCKS5 proxy automatically so traffic routes through the tailnet.
+    if (
+      summary.backendState === "Running" &&
+      (!summary.proxyEnabled || !summary.chromeProxied)
+    ) {
+      const synced = await this.execCtl(["ts-sync-proxy"]);
+      if (synced.exitCode === 0 && synced.stdout.trim()) {
+        summary = parseTailscaleCtlStatus(synced.stdout);
+      }
+    }
+    return summary;
+  }
+
+  private async getTailscaleEgressIp(): Promise<string | null> {
+    const res = await this.execCtl(["ts-ip"]);
+    const ip = res.stdout.trim().split(/\s+/)[0] ?? "";
+    return ip && /^[0-9a-fA-F:.]{3,64}$/.test(ip) ? ip : null;
+  }
+
   private async queryActivity(): Promise<ContainerActivity | null> {
     const container = this.requireContainer();
     if (!container.running) {
@@ -1320,7 +2170,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         [
           "sh",
           "-c",
-          'if [ -d /data/profile ] && [ -n "$(ls -A /data/profile 2>/dev/null)" ]; then tar -czf - -C /data profile; fi',
+          'DIRS=""; if [ -d /data/profile ] && [ -n "$(ls -A /data/profile 2>/dev/null)" ]; then DIRS="$DIRS profile"; fi; if [ -d /data/tailscale ] && [ -n "$(ls -A /data/tailscale 2>/dev/null)" ]; then DIRS="$DIRS tailscale"; fi; if [ -n "$DIRS" ]; then tar -czf - -C /data $DIRS; fi',
         ],
         { stdout: "pipe", stderr: "pipe" },
       );
@@ -1367,7 +2217,7 @@ export class BrowsishContainer extends DurableObject<Env> {
           [
             "sh",
             "-c",
-            "mkdir -p /data && rm -rf /data/profile && tar -xzf - -C /data && rm -f /data/profile/SingletonLock /data/profile/SingletonSocket /data/profile/SingletonCookie && sync",
+            "mkdir -p /data && rm -rf /data/profile /data/tailscale && tar -xzf - -C /data && rm -f /data/profile/SingletonLock /data/profile/SingletonSocket /data/profile/SingletonCookie && sync",
           ],
           { stdin: "pipe", stdout: "ignore", stderr: "pipe" },
         );
@@ -1829,6 +2679,131 @@ export class BrowsishContainer extends DurableObject<Env> {
         ok: true,
         subscriptions: this.listPushSubscriptions().length,
       });
+    }
+
+    // Tailscale tailnet & residential exit-node controls (read-write links only)
+    if (url.pathname.startsWith("/_browsish/tailscale/")) {
+      if (mode !== "rw") {
+        return Response.json(
+          { error: "Tailnet controls require a read-write link" },
+          { status: 403 },
+        );
+      }
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        const originHeader = request.headers.get("origin");
+        if (originHeader && publicOrigin && originHeader !== publicOrigin) {
+          return Response.json(
+            { error: "Cross-origin request rejected" },
+            { status: 403 },
+          );
+        }
+      }
+
+      await this.ensureRunning(instanceId, startUrl, publicOrigin);
+      this.setState("last_activity_ms", String(Date.now()));
+      await this.ensureAlarmScheduled();
+
+      if (url.pathname === "/_browsish/tailscale/status" && request.method === "GET") {
+        const summary = await this.getTailscaleStatus();
+        return Response.json(summary, {
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
+
+      if (url.pathname === "/_browsish/tailscale/ip" && request.method === "GET") {
+        const [summary, ip] = await Promise.all([
+          this.getTailscaleStatus(),
+          this.getTailscaleEgressIp(),
+        ]);
+        return Response.json(
+          {
+            ip,
+            chromeProxied: summary.chromeProxied,
+            activeExitNode: summary.activeExitNode,
+          },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      }
+
+      if (url.pathname === "/_browsish/tailscale/connect" && request.method === "POST") {
+        let body: { authKey?: unknown; exitNode?: unknown } = {};
+        const rawBody = await request.text();
+        if (rawBody.trim()) {
+          try {
+            body = JSON.parse(rawBody) as { authKey?: unknown; exitNode?: unknown };
+          } catch {
+            return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+          }
+        }
+        const keyCheck = validateTailscaleAuthKey(body.authKey);
+        if (!keyCheck.ok) {
+          return Response.json({ error: keyCheck.error }, { status: 400 });
+        }
+        const exitCheck = validateExitNodeTarget(body.exitNode);
+        if (!exitCheck.ok) {
+          return Response.json({ error: exitCheck.error }, { status: 400 });
+        }
+
+        const hostname = sanitizeTailscaleHostname(instanceId);
+        return await this.exclusive(async () => {
+          const stdinPayload = keyCheck.value ? `${keyCheck.value}\n` : undefined;
+          const res = await this.execCtl(["ts-connect", hostname], stdinPayload);
+          if (res.exitCode !== 0 && !res.stdout.trim()) {
+            const errDetail = res.stderr.trim() || "Failed to connect to Tailscale";
+            return Response.json({ error: errDetail }, { status: 500 });
+          }
+          let summary = parseTailscaleCtlStatus(res.stdout);
+          if (exitCheck.value && summary.backendState === "Running") {
+            const exitRes = await this.execCtl(["ts-exit-node", exitCheck.value]);
+            if (exitRes.exitCode === 0 && exitRes.stdout.trim()) {
+              summary = parseTailscaleCtlStatus(exitRes.stdout);
+            }
+          }
+          return Response.json(summary, {
+            headers: { "Cache-Control": "no-store" },
+          });
+        });
+      }
+
+      if (url.pathname === "/_browsish/tailscale/exit-node" && request.method === "POST") {
+        let body: { exitNode?: unknown };
+        try {
+          body = (await request.json()) as { exitNode?: unknown };
+        } catch {
+          return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+        }
+        const exitCheck = validateExitNodeTarget(body.exitNode);
+        if (!exitCheck.ok) {
+          return Response.json({ error: exitCheck.error }, { status: 400 });
+        }
+        return await this.exclusive(async () => {
+          const res = await this.execCtl(["ts-exit-node", exitCheck.value]);
+          if (res.exitCode !== 0) {
+            const errDetail =
+              res.stderr.trim() ||
+              "Failed to set exit node (verify the node advertises an exit node and is approved in Tailscale)";
+            return Response.json({ error: errDetail }, { status: 400 });
+          }
+          const summary = parseTailscaleCtlStatus(res.stdout);
+          const egressIp = await this.getTailscaleEgressIp().catch(() => null);
+          return Response.json(
+            { ...summary, egressIp },
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        });
+      }
+
+      if (url.pathname === "/_browsish/tailscale/disconnect" && request.method === "POST") {
+        return await this.exclusive(async () => {
+          const res = await this.execCtl(["ts-disconnect"]);
+          const summary = parseTailscaleCtlStatus(res.stdout);
+          return Response.json(summary, {
+            headers: { "Cache-Control": "no-store" },
+          });
+        });
+      }
+
+      return Response.json({ error: "Not found" }, { status: 404 });
     }
 
     // Control endpoints (read-only allowed for GET /_browsish/status only).

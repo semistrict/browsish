@@ -104,3 +104,4 @@ Per-instance control endpoints (under `/i/<token>/`):
 - `GET /_browsish/status` — active container state, connected clients, idle timer, stored snapshot
 - `POST /_browsish/snapshot` (`rw` only) — capture an immediate live checkpoint snapshot
 - `POST /_browsish/sleep` (`rw` only) — cleanly quiesce Chromium, snapshot, and stop the container immediately
+- `GET /_browsish/tailscale/status`, `POST /_browsish/tailscale/connect`, `POST /_browsish/tailscale/exit-node`, `GET /_browsish/tailscale/ip`, `POST /_browsish/tailscale/disconnect` (`rw` only) — attach the browser container to a Tailscale tailnet in userspace networking mode (`socks5://127.0.0.1:1055`, remote DNS + WebRTC non-proxied UDP disabled) and route browsing through a residential exit node
