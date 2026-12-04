@@ -13,6 +13,7 @@ import {
   type BouncerConfig,
   type BouncerUser,
 } from "./bouncer.ts";
+import type { TailscaleExitNode } from "./tailscale.ts";
 
 export const MAX_INSTANCES_PER_USER = 20;
 
@@ -24,6 +25,32 @@ export type UserInstanceRecord = {
   created_at: number;
   last_opened_at: number;
 };
+
+export type AccountTailscaleInternalConfig = {
+  configured: boolean;
+  authKey: string;
+  exitNode: string;
+  version: number;
+  tailnetName: string | null;
+  exitNodes: TailscaleExitNode[];
+  updatedAt: number;
+};
+
+export type AccountTailscalePublicConfig = {
+  configured: boolean;
+  keyHint: string | null;
+  exitNode: string;
+  version: number;
+  tailnetName: string | null;
+  exitNodes: TailscaleExitNode[];
+  updatedAt: number;
+};
+
+function maskTailscaleKey(authKey: string): string | null {
+  if (!authKey) return null;
+  if (authKey.length <= 14) return `${authKey.slice(0, 6)}••••`;
+  return `${authKey.slice(0, 12)}••••${authKey.slice(-4)}`;
+}
 
 export type RotateSessionResult =
   | { status: "ok"; user: BouncerUser }
@@ -336,5 +363,124 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
     if (!existing) return null;
     this.ctx.storage.sql.exec("DELETE FROM user_instances WHERE slug = ?", slug);
     return existing;
+  }
+
+  private readAccountTailscale(): AccountTailscaleInternalConfig {
+    const raw = this.getAuthValue("tailscale_config");
+    if (!raw) {
+      return {
+        configured: false,
+        authKey: "",
+        exitNode: "",
+        version: 0,
+        tailnetName: null,
+        exitNodes: [],
+        updatedAt: 0,
+      };
+    }
+    try {
+      const parsed = JSON.parse(raw) as Partial<AccountTailscaleInternalConfig>;
+      const authKey = typeof parsed.authKey === "string" ? parsed.authKey : "";
+      return {
+        configured: Boolean(authKey),
+        authKey,
+        exitNode: typeof parsed.exitNode === "string" ? parsed.exitNode : "",
+        version: typeof parsed.version === "number" && Number.isFinite(parsed.version) ? parsed.version : 0,
+        tailnetName: typeof parsed.tailnetName === "string" ? parsed.tailnetName : null,
+        exitNodes: Array.isArray(parsed.exitNodes) ? parsed.exitNodes : [],
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
+      };
+    } catch {
+      return {
+        configured: false,
+        authKey: "",
+        exitNode: "",
+        version: 0,
+        tailnetName: null,
+        exitNodes: [],
+        updatedAt: 0,
+      };
+    }
+  }
+
+  private toPublicTailscale(cfg: AccountTailscaleInternalConfig): AccountTailscalePublicConfig {
+    return {
+      configured: cfg.configured,
+      keyHint: maskTailscaleKey(cfg.authKey),
+      exitNode: cfg.exitNode,
+      version: cfg.version,
+      tailnetName: cfg.tailnetName,
+      exitNodes: cfg.exitNodes,
+      updatedAt: cfg.updatedAt,
+    };
+  }
+
+  async getTailscaleConfig(): Promise<AccountTailscalePublicConfig> {
+    return this.toPublicTailscale(this.readAccountTailscale());
+  }
+
+  async getTailscaleInternalConfig(): Promise<AccountTailscaleInternalConfig> {
+    return this.readAccountTailscale();
+  }
+
+  async setTailscaleConfig(params: {
+    authKey?: string;
+    exitNode?: string;
+  }): Promise<AccountTailscalePublicConfig> {
+    const current = this.readAccountTailscale();
+    const nextAuthKey =
+      params.authKey !== undefined && params.authKey.length > 0
+        ? params.authKey
+        : current.authKey;
+    const nextExitNode =
+      params.exitNode !== undefined ? params.exitNode : current.exitNode;
+    const next: AccountTailscaleInternalConfig = {
+      configured: Boolean(nextAuthKey),
+      authKey: nextAuthKey,
+      exitNode: nextExitNode,
+      version: current.version + 1,
+      tailnetName:
+        params.authKey && params.authKey !== current.authKey ? null : current.tailnetName,
+      exitNodes:
+        params.authKey && params.authKey !== current.authKey ? [] : current.exitNodes,
+      updatedAt: Date.now(),
+    };
+    this.setAuthValue("tailscale_config", JSON.stringify(next));
+    return this.toPublicTailscale(next);
+  }
+
+  async updateCachedTailscaleInfo(params: {
+    tailnetName?: string | null;
+    exitNodes?: TailscaleExitNode[];
+    exitNode?: string;
+  }): Promise<AccountTailscalePublicConfig> {
+    const current = this.readAccountTailscale();
+    if (!current.configured) {
+      return this.toPublicTailscale(current);
+    }
+    const next: AccountTailscaleInternalConfig = {
+      ...current,
+      tailnetName:
+        params.tailnetName !== undefined ? params.tailnetName : current.tailnetName,
+      exitNodes: params.exitNodes !== undefined ? params.exitNodes : current.exitNodes,
+      exitNode: params.exitNode !== undefined ? params.exitNode : current.exitNode,
+    };
+    this.setAuthValue("tailscale_config", JSON.stringify(next));
+    return this.toPublicTailscale(next);
+  }
+
+  async clearTailscaleConfig(): Promise<AccountTailscalePublicConfig> {
+    const current = this.readAccountTailscale();
+    const next: AccountTailscaleInternalConfig = {
+      configured: false,
+      authKey: "",
+      exitNode: "",
+      version: current.version + 1,
+      tailnetName: null,
+      exitNodes: [],
+      updatedAt: Date.now(),
+    };
+    this.setAuthValue("tailscale_config", JSON.stringify(next));
+    return this.toPublicTailscale(next);
   }
 }

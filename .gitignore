@@ -5,6 +5,7 @@
 /deploy/cloudflare/bin
 /deploy/cloudflare/node_modules
 /deploy/cloudflare/.cloudflare
+.wrangler/
 .env
 .env.*
 *.pem

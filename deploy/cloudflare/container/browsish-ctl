@@ -177,6 +177,66 @@ case "${1:-}" in
   ts-status)
     ts_emit_status
     ;;
+  ts-boot-connect)
+    HOSTNAME_ARG="${2:-browsish}"
+    EXIT_NODE="${3:-}"
+    AUTH_KEY=""
+    if [ ! -t 0 ]; then
+      IFS= read -r AUTH_KEY || true
+    fi
+    [ -n "$AUTH_KEY" ] || { echo "missing auth key" >&2; exit 1; }
+    ts_ensure
+    /usr/local/bin/tailscale --socket="$TS_SOCK" up \
+      --authkey="$AUTH_KEY" \
+      --hostname="$HOSTNAME_ARG" \
+      --accept-dns=true \
+      --accept-routes=false \
+      --timeout=25s \
+      </dev/null >"$TS_RUN_DIR/tailscale-up.log" 2>&1
+    if [ -n "$EXIT_NODE" ]; then
+      /usr/local/bin/tailscale --socket="$TS_SOCK" set \
+        --exit-node="$EXIT_NODE" \
+        --exit-node-allow-lan-access=false \
+        </dev/null >"$TS_RUN_DIR/tailscale-set.log" 2>&1 || true
+    fi
+    touch "$TS_PROXY_MARKER"
+    ;;
+  ts-apply)
+    HOSTNAME_ARG="${2:-browsish}"
+    EXIT_NODE="${3:-}"
+    AUTH_KEY=""
+    if [ ! -t 0 ]; then
+      IFS= read -r AUTH_KEY || true
+    fi
+    ts_ensure
+    RAW="$(/usr/local/bin/tailscale --socket="$TS_SOCK" status --json 2>/dev/null || true)"
+    ALREADY_RUNNING=0
+    if printf '%s' "$RAW" | grep -q '"BackendState"[[:space:]]*:[[:space:]]*"Running"'; then
+      ALREADY_RUNNING=1
+    fi
+    if [ "$ALREADY_RUNNING" -eq 0 ]; then
+      if [ -z "$AUTH_KEY" ]; then
+        echo "Tailscale is not connected and no auth key was supplied" >&2
+        exit 1
+      fi
+      /usr/local/bin/tailscale --socket="$TS_SOCK" up \
+        --authkey="$AUTH_KEY" \
+        --hostname="$HOSTNAME_ARG" \
+        --accept-dns=true \
+        --accept-routes=false \
+        --timeout=25s \
+        </dev/null >"$TS_RUN_DIR/tailscale-up.log" 2>&1
+    fi
+    /usr/local/bin/tailscale --socket="$TS_SOCK" set \
+      --exit-node="$EXIT_NODE" \
+      --exit-node-allow-lan-access=false \
+      </dev/null >"$TS_RUN_DIR/tailscale-set.log" 2>&1
+    touch "$TS_PROXY_MARKER"
+    if [ ! -f "$PROXIED_FILE" ] || [ "$(cat "$PROXIED_FILE" 2>/dev/null || true)" != "1" ]; then
+      restart_chrome_for_proxy_change
+    fi
+    ts_emit_status
+    ;;
   ts-connect)
     HOSTNAME_ARG="${2:-browsish}"
     AUTH_KEY=""

@@ -438,6 +438,27 @@ async function signEs256Jwt(privateKey, kid, claims) {
     isSameOriginMutation(new Request(targetUrl, { method: "POST" }), targetUrl),
     false,
   );
+  // HTML form POST under Referrer-Policy: no-referrer sends Origin: null with Sec-Fetch-Site: same-origin
+  assert.equal(
+    isSameOriginMutation(
+      new Request(targetUrl, {
+        method: "POST",
+        headers: { origin: "null", "sec-fetch-site": "same-origin" },
+      }),
+      targetUrl,
+    ),
+    true,
+  );
+  assert.equal(
+    isSameOriginMutation(
+      new Request(targetUrl, {
+        method: "POST",
+        headers: { origin: "null", "sec-fetch-site": "cross-site" },
+      }),
+      targetUrl,
+    ),
+    false,
+  );
 
   // User-scoped instance ID isolation & format
   assert.equal(normalizeInstanceSlug("  My Work Browser! "), "my-work-browser");

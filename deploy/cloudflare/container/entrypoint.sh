@@ -8,12 +8,37 @@ RUN_DIR="/run/browsish"
 PID_FILE="$RUN_DIR/browsish.pid"
 QUIESCE_FILE="$RUN_DIR/quiesced"
 PROXIED_FILE="$RUN_DIR/chrome_proxied"
+MIGRATION_READY_FILE="$RUN_DIR/migration_ready"
 PORT="${BROWSISH_PORT:-4747}"
 
 mkdir -p "$PROFILE_DIR" "$TS_DIR" "$RUN_DIR" /run/tailscale /home/browsish/.config /home/browsish/.cache
 chown -R browsish:browsish "$PROFILE_DIR" /home/browsish
 # Always clear quiesce marker on container boot (e.g. when restored from an idle snapshot).
 rm -f "$QUIESCE_FILE" "$PID_FILE" "$PROXIED_FILE"
+
+# When started for an in-place profile migration, wait until the Worker finishes
+# extracting /data/profile (+ /data/tailscale) and signals migration_ready.
+if [ "${BROWSISH_WAIT_FOR_MIGRATION:-0}" = "1" ]; then
+  for _ in $(seq 1 600); do
+    if [ -f "$MIGRATION_READY_FILE" ]; then
+      break
+    fi
+    sleep 0.1
+  done
+  rm -f "$MIGRATION_READY_FILE"
+fi
+
+# Auto-attach account-wide Tailscale before first Chrome launch if configured via env.
+if [ -n "${BROWSISH_TS_AUTHKEY:-}" ] && command -v tailscaled >/dev/null 2>&1; then
+  if [ ! -f "$TS_PROXY_MARKER" ]; then
+    if printf '%s\n' "$BROWSISH_TS_AUTHKEY" | /usr/local/bin/browsish-ctl ts-boot-connect \
+      "${BROWSISH_TS_HOSTNAME:-browsish}" "${BROWSISH_TS_EXIT_NODE:-}"; then
+      echo "Tailscale account auto-connected on boot" >&2
+    else
+      echo "warning: Tailscale boot auto-connect failed; continuing with direct egress" >&2
+    fi
+  fi
+fi
 
 CHILD_PID=""
 SHUTTING_DOWN=0

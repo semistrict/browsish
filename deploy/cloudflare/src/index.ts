@@ -44,7 +44,12 @@ import {
   validateTailscaleAuthKey,
   type TailscaleSummary,
 } from "./tailscale";
-import { BrowsishUser, type UserInstanceRecord } from "./user_account";
+import {
+  BrowsishUser,
+  type AccountTailscaleInternalConfig,
+  type AccountTailscalePublicConfig,
+  type UserInstanceRecord,
+} from "./user_account";
 import {
   generateVapidKeyPair,
   sendWebPush,
@@ -78,6 +83,9 @@ const TRUSTED_MODE_HEADER = "x-browsish-mode";
 const TRUSTED_START_URL_HEADER = "x-browsish-start-url";
 const TRUSTED_ORIGIN_HEADER = "x-browsish-origin";
 const TRUSTED_BASE_PATH_HEADER = "x-browsish-base-path";
+const TRUSTED_TS_VERSION_HEADER = "x-browsish-ts-version";
+const TRUSTED_TS_AUTHKEY_HEADER = "x-browsish-ts-authkey";
+const TRUSTED_TS_EXIT_NODE_HEADER = "x-browsish-ts-exit-node";
 
 // BVS binary wire envelope: [magic:u16][version:u8][msg_type:u8][flags:u8][reserved:u8][len:u32]
 const BVS_HEADER_LEN = 10;
@@ -1093,11 +1101,14 @@ function buildInjectedClientSnippet(params: {
               dot.className = "bsw-spinner";
               popover.classList.remove("open");
               const labelText = item.label || item.slug;
+              const isUpgrade = Boolean(item.needsUpgrade);
               showSwitchLoading(
-                (item.running ? "Opening " : "Waking ") + labelText + "…",
-                item.running
-                  ? "Connecting to your running browser…"
-                  : "Starting container and restoring saved session…",
+                (isUpgrade ? "Upgrading " : item.running ? "Opening " : "Waking ") + labelText + "…",
+                isUpgrade
+                  ? "Migrating saved profile to latest image (one-time)…"
+                  : item.running
+                    ? "Connecting to your running browser…"
+                    : "Starting container and restoring saved session…",
               );
             });
             list.appendChild(a);
@@ -1215,7 +1226,7 @@ function buildInjectedClientSnippet(params: {
       tsHead.className = "bsw-head";
       const tsTitle = document.createElement("span");
       tsTitle.className = "bsw-title";
-      tsTitle.textContent = "Tailscale Exit Node";
+      tsTitle.textContent = CFG.hasDashboard ? "Account Tailnet (all browsers)" : "Tailscale Exit Node";
       const tsClose = document.createElement("button");
       tsClose.type = "button";
       tsClose.className = "bts-btn bts-btn-sm";
@@ -1251,21 +1262,30 @@ function buildInjectedClientSnippet(params: {
       }
 
       function updateTsButtonBadge(st) {
-        if (!st || st.backendState !== "Running") {
+        const isAccount = Boolean(CFG.hasDashboard);
+        const connected = isAccount
+          ? Boolean(st && st.configured)
+          : Boolean(st && st.backendState === "Running");
+        if (!connected) {
           tsBtn.classList.remove("ts-active");
           tsBtn.textContent = st && st.authUrl ? "tailnet (login)" : "tailnet";
           return;
         }
         tsBtn.classList.add("ts-active");
-        if (st.activeExitNode) {
-          tsBtn.textContent = "● " + st.activeExitNode.hostName;
-        } else {
-          tsBtn.textContent = "● tailnet";
-        }
+        const activeName =
+          (st.activeExitNode && st.activeExitNode.hostName) ||
+          (isAccount && st.exitNode) ||
+          "";
+        tsBtn.textContent = activeName ? "● " + activeName : "● tailnet";
       }
 
       async function tsApi(subpath, init) {
-        const res = await origFetch(CFG.basePath + "_browsish/tailscale/" + subpath, init);
+        const url = CFG.hasDashboard
+          ? subpath === "ip"
+            ? "/api/tailscale/ip"
+            : "/api/tailscale"
+          : CFG.basePath + "_browsish/tailscale/" + subpath;
+        const res = await origFetch(url, init);
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(data.error || "Tailscale request failed (" + res.status + ")");
@@ -1293,8 +1313,12 @@ function buildInjectedClientSnippet(params: {
         try {
           const data = await tsApi("status", { cache: "no-store" });
           tsState = data;
+          if (data.egressIp) tsEgressIp = data.egressIp;
           updateTsButtonBadge(data);
-          if (data.backendState === "Running") {
+          const connected = CFG.hasDashboard
+            ? Boolean(data.configured)
+            : data.backendState === "Running";
+          if (connected) {
             stopTsPoll();
             if (!tsEgressIp) {
               fetchTsIp();
@@ -1335,10 +1359,12 @@ function buildInjectedClientSnippet(params: {
             }),
           });
           tsState = data;
+          if (data.egressIp !== undefined) tsEgressIp = data.egressIp;
+          if (data.warning) tsError = data.warning;
           updateTsButtonBadge(data);
-          if (data.backendState === "Running") {
+          if (CFG.hasDashboard ? data.configured : data.backendState === "Running") {
             stopTsPoll();
-            fetchTsIp();
+            if (!tsEgressIp) fetchTsIp();
           } else if (data.authUrl) {
             startTsPoll();
           }
@@ -1362,6 +1388,7 @@ function buildInjectedClientSnippet(params: {
           });
           tsState = data;
           tsEgressIp = data.egressIp || null;
+          if (data.warning) tsError = data.warning;
           updateTsButtonBadge(data);
         } catch (err) {
           tsError = err && err.message ? err.message : String(err);
@@ -1377,7 +1404,9 @@ function buildInjectedClientSnippet(params: {
         renderTsBody();
         try {
           stopTsPoll();
-          const data = await tsApi("disconnect", { method: "POST" });
+          const data = await tsApi("disconnect", {
+            method: CFG.hasDashboard ? "DELETE" : "POST",
+          });
           tsState = data;
           tsEgressIp = null;
           updateTsButtonBadge(data);
@@ -1406,7 +1435,7 @@ function buildInjectedClientSnippet(params: {
           return;
         }
 
-        if (!tsState.installed) {
+        if (!CFG.hasDashboard && !tsState.installed) {
           const p = document.createElement("p");
           p.className = "bts-desc";
           p.textContent = "Tailscale is not installed in this container image.";
@@ -1414,49 +1443,54 @@ function buildInjectedClientSnippet(params: {
           return;
         }
 
-        if (tsState.backendState !== "Running") {
+        const isConnected = CFG.hasDashboard
+          ? Boolean(tsState.configured)
+          : tsState.backendState === "Running";
+
+        if (!isConnected) {
           const p = document.createElement("p");
           p.className = "bts-desc";
-          p.textContent =
-            "Attach this browser to your Tailscale tailnet and select one of your home/residential exit nodes.";
+          if (CFG.hasDashboard) {
+            p.innerHTML =
+              'Set up once for your account — every browser automatically joins your tailnet &amp; residential exit node. Create a <strong>Reusable + Ephemeral</strong> key in <a href="https://login.tailscale.com/admin/settings/keys" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;">Tailscale Admin → Keys ↗</a>.';
+          } else {
+            p.textContent =
+              "Attach this browser to your Tailscale tailnet and select one of your home/residential exit nodes.";
+          }
           tsBody.appendChild(p);
 
-          if (tsState.authUrl) {
-            const card = document.createElement("div");
-            card.className = "bts-card";
-            const hint = document.createElement("p");
-            hint.className = "bts-desc";
-            hint.textContent = "Approve this browser in Tailscale, then return here:";
-            const link = document.createElement("a");
-            link.className = "bts-btn bts-btn-primary";
-            link.href = tsState.authUrl;
-            link.target = "_blank";
-            link.rel = "noopener noreferrer";
-            link.textContent = "Open Tailscale Login ↗";
-            const waitRow = document.createElement("div");
-            waitRow.className = "bts-row";
-            waitRow.style.marginTop = "4px";
-            waitRow.innerHTML =
-              '<span class="bsw-spinner" aria-hidden="true"></span><span style="font-size:11.5px;color:#94a3b8;">Waiting for Tailscale approval…</span>';
-            card.appendChild(hint);
-            card.appendChild(link);
-            card.appendChild(waitRow);
-            tsBody.appendChild(card);
-          } else {
-            const loginBtn = document.createElement("button");
-            loginBtn.type = "button";
-            loginBtn.className = "bts-btn bts-btn-primary";
-            loginBtn.disabled = tsBusy;
-            loginBtn.textContent = tsBusy ? "Starting Tailscale…" : "Sign in with Tailscale";
-            loginBtn.addEventListener("click", () => connectTailscale("", ""));
-            tsBody.appendChild(loginBtn);
+          if (!CFG.hasDashboard) {
+            if (tsState.authUrl) {
+              const card = document.createElement("div");
+              card.className = "bts-card";
+              const hint = document.createElement("p");
+              hint.className = "bts-desc";
+              hint.textContent = "Approve this browser in Tailscale, then return here:";
+              const link = document.createElement("a");
+              link.className = "bts-btn bts-btn-primary";
+              link.href = tsState.authUrl;
+              link.target = "_blank";
+              link.rel = "noopener noreferrer";
+              link.textContent = "Open Tailscale Login ↗";
+              const waitRow = document.createElement("div");
+              waitRow.className = "bts-row";
+              waitRow.style.marginTop = "4px";
+              waitRow.innerHTML =
+                '<span class="bsw-spinner" aria-hidden="true"></span><span style="font-size:11.5px;color:#94a3b8;">Waiting for Tailscale approval…</span>';
+              card.appendChild(hint);
+              card.appendChild(link);
+              card.appendChild(waitRow);
+              tsBody.appendChild(card);
+            } else {
+              const loginBtn = document.createElement("button");
+              loginBtn.type = "button";
+              loginBtn.className = "bts-btn bts-btn-primary";
+              loginBtn.disabled = tsBusy;
+              loginBtn.textContent = tsBusy ? "Starting Tailscale…" : "Sign in with Tailscale";
+              loginBtn.addEventListener("click", () => connectTailscale("", ""));
+              tsBody.appendChild(loginBtn);
+            }
           }
-
-          const details = document.createElement("details");
-          details.className = "bts-details";
-          const summary = document.createElement("summary");
-          summary.textContent = "Or connect with an auth key";
-          details.appendChild(summary);
 
           const keyForm = document.createElement("form");
           keyForm.style.display = "flex";
@@ -1465,7 +1499,7 @@ function buildInjectedClientSnippet(params: {
           const keyInput = document.createElement("input");
           keyInput.className = "bts-input";
           keyInput.type = "password";
-          keyInput.placeholder = "tskey-auth-…";
+          keyInput.placeholder = "tskey-auth-… (Reusable + Ephemeral)";
           keyInput.autocomplete = "off";
           const exitInput = document.createElement("input");
           exitInput.className = "bts-input";
@@ -1474,9 +1508,13 @@ function buildInjectedClientSnippet(params: {
           exitInput.autocomplete = "off";
           const submitKey = document.createElement("button");
           submitKey.type = "submit";
-          submitKey.className = "bts-btn";
+          submitKey.className = "bts-btn" + (CFG.hasDashboard ? " bts-btn-primary" : "");
           submitKey.disabled = tsBusy;
-          submitKey.textContent = tsBusy ? "Connecting…" : "Connect with key";
+          submitKey.textContent = tsBusy
+            ? "Connecting…"
+            : CFG.hasDashboard
+              ? "Save & connect all browsers"
+              : "Connect with key";
           keyForm.addEventListener("submit", (e) => {
             e.preventDefault();
             const k = keyInput.value.trim();
@@ -1486,8 +1524,18 @@ function buildInjectedClientSnippet(params: {
           keyForm.appendChild(keyInput);
           keyForm.appendChild(exitInput);
           keyForm.appendChild(submitKey);
-          details.appendChild(keyForm);
-          tsBody.appendChild(details);
+
+          if (CFG.hasDashboard) {
+            tsBody.appendChild(keyForm);
+          } else {
+            const details = document.createElement("details");
+            details.className = "bts-details";
+            const summary = document.createElement("summary");
+            summary.textContent = "Or connect with an auth key";
+            details.appendChild(summary);
+            details.appendChild(keyForm);
+            tsBody.appendChild(details);
+          }
           return;
         }
 
@@ -1508,6 +1556,7 @@ function buildInjectedClientSnippet(params: {
           card.appendChild(row);
         };
         if (tsState.tailnetName) addKv("Tailnet", tsState.tailnetName);
+        if (CFG.hasDashboard && tsState.keyHint) addKv("Auth key", tsState.keyHint);
         if (tsState.self && tsState.self.tailscaleIps && tsState.self.tailscaleIps[0]) {
           addKv("Node IP", tsState.self.tailscaleIps[0]);
         }
@@ -1545,21 +1594,33 @@ function buildInjectedClientSnippet(params: {
         const nodesWrap = document.createElement("div");
         nodesWrap.className = "bts-nodes";
 
+        const selectedExit = CFG.hasDashboard
+          ? tsState.exitNode || ""
+          : tsState.activeExitNode
+            ? tsState.activeExitNode.ip || tsState.activeExitNode.hostName
+            : "";
+
         const directBtn = document.createElement("button");
         directBtn.type = "button";
-        directBtn.className = "bts-node" + (!tsState.activeExitNode ? " active" : "");
+        directBtn.className = "bts-node" + (!selectedExit ? " active" : "");
         directBtn.disabled = tsBusy;
         directBtn.innerHTML =
           '<span><strong>Direct</strong><span class="bts-node-meta">Cloudflare datacenter IP</span></span>' +
-          (!tsState.activeExitNode ? '<span class="bsw-tag">active</span>' : "");
+          (!selectedExit ? '<span class="bsw-tag">active</span>' : "");
         directBtn.addEventListener("click", () => selectExitNode(""));
         nodesWrap.appendChild(directBtn);
 
         const nodes = Array.isArray(tsState.exitNodes) ? tsState.exitNodes : [];
         for (const node of nodes) {
+          const isNodeActive =
+            Boolean(node.active) ||
+            (selectedExit &&
+              (selectedExit === node.ip ||
+                selectedExit === node.hostName ||
+                selectedExit === node.dnsName));
           const btn = document.createElement("button");
           btn.type = "button";
-          btn.className = "bts-node" + (node.active ? " active" : "");
+          btn.className = "bts-node" + (isNodeActive ? " active" : "");
           btn.disabled = tsBusy;
           const left = document.createElement("span");
           left.className = "bsw-item-left";
@@ -1580,7 +1641,7 @@ function buildInjectedClientSnippet(params: {
           left.appendChild(dot);
           left.appendChild(txt);
           btn.appendChild(left);
-          if (node.active) {
+          if (isNodeActive) {
             const tag = document.createElement("span");
             tag.className = "bsw-tag";
             tag.textContent = "active";
@@ -2170,7 +2231,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         [
           "sh",
           "-c",
-          'DIRS=""; if [ -d /data/profile ] && [ -n "$(ls -A /data/profile 2>/dev/null)" ]; then DIRS="$DIRS profile"; fi; if [ -d /data/tailscale ] && [ -n "$(ls -A /data/tailscale 2>/dev/null)" ]; then DIRS="$DIRS tailscale"; fi; if [ -n "$DIRS" ]; then tar -czf - -C /data $DIRS; fi',
+          'DIRS=""; if [ -d /data/profile ] && [ -n "$(ls -A /data/profile 2>/dev/null)" ]; then DIRS="$DIRS profile"; fi; if [ -d /data/tailscale ] && [ -n "$(ls -A /data/tailscale 2>/dev/null)" ]; then DIRS="$DIRS tailscale"; fi; if [ -n "$DIRS" ]; then tar --exclude="profile/*/Cache" --exclude="profile/*/Code Cache" --exclude="profile/*/GPUCache" --exclude="profile/GrShaderCache" --exclude="profile/GraphiteDawnCache" --exclude="profile/ShaderCache" --exclude="profile/Crash Reports" --exclude="profile/BrowserMetrics*" -czf - -C /data $DIRS; fi',
         ],
         { stdout: "pipe", stderr: "pipe" },
       );
@@ -2264,10 +2325,160 @@ export class BrowsishContainer extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Fast in-place upgrade when an idle container is already running on an older image:
+   * quiesce -> stream /data directly to R2 -> destroy old -> start new image with
+   * BROWSISH_WAIT_FOR_MIGRATION=1 -> extract R2 tar -> signal migration_ready -> healthz.
+   */
+  private async upgradeRunningContainerToCurrentImage(
+    instanceId: string,
+    targetImage: string,
+    containerEnv: Record<string, string> | undefined,
+  ): Promise<void> {
+    const container = this.requireContainer();
+    const r2Key = `migrations/${sanitizeLabel(instanceId)}-${Date.now()}-${crypto.randomUUID()}.tar.gz`;
+    let uploadedBytes = 0;
+
+    console.log(`Fast-upgrading running container ${instanceId} -> ${targetImage}`);
+
+    try {
+      const quiesceRes = await this.execCtl(["quiesce"]);
+      if (quiesceRes.exitCode !== 0) {
+        await this.execCtl(["resume"]).catch(() => {});
+        throw new Error(`browsish-ctl quiesce failed during upgrade: ${quiesceRes.stderr}`);
+      }
+
+      const exportProc = await container.exec(
+        [
+          "sh",
+          "-c",
+          'DIRS=""; if [ -d /data/profile ] && [ -n "$(ls -A /data/profile 2>/dev/null)" ]; then DIRS="$DIRS profile"; fi; if [ -d /data/tailscale ] && [ -n "$(ls -A /data/tailscale 2>/dev/null)" ]; then DIRS="$DIRS tailscale"; fi; if [ -n "$DIRS" ]; then tar --exclude="profile/*/Cache" --exclude="profile/*/Code Cache" --exclude="profile/*/GPUCache" --exclude="profile/GrShaderCache" --exclude="profile/GraphiteDawnCache" --exclude="profile/ShaderCache" --exclude="profile/Crash Reports" --exclude="profile/BrowserMetrics*" -czf - -C /data $DIRS; fi',
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      const stderrPromise = exportProc.stderr
+        ? new Response(exportProc.stderr).text()
+        : Promise.resolve("");
+
+      if (exportProc.stdout) {
+        uploadedBytes = await streamToR2(
+          this.env.PROFILE_MIGRATIONS,
+          r2Key,
+          exportProc.stdout,
+        );
+      }
+
+      const [exportExit, exportErr] = await Promise.all([
+        exportProc.exitCode,
+        stderrPromise,
+      ]);
+      if (exportExit !== 0) {
+        await this.execCtl(["resume"]).catch(() => {});
+        throw new Error(`Fast-upgrade export tar failed (exit ${exportExit}): ${exportErr}`);
+      }
+
+      await this.destroyAndWait("Completed direct profile export for fast upgrade");
+
+      const bootEnv: Record<string, string> = {
+        ...(containerEnv ?? {}),
+        BROWSISH_WAIT_FOR_MIGRATION: "1",
+      };
+      container.start({
+        image: targetImage,
+        instance: INSTANCE_TYPE,
+        enableInternet: true,
+        env: bootEnv,
+      });
+      await container.setInactivityTimeout(CONTAINER_SAFETY_INACTIVITY_MS);
+      await this.waitForContainerShell();
+
+      if (uploadedBytes > 0) {
+        const obj = await this.env.PROFILE_MIGRATIONS.get(r2Key);
+        if (!obj || !obj.body) {
+          throw new Error(`Temporary migration archive ${r2Key} missing in R2`);
+        }
+        const importProc = await container.exec(
+          [
+            "sh",
+            "-c",
+            "mkdir -p /data /run/browsish && rm -rf /data/profile /data/tailscale && tar -xzf - -C /data && rm -f /data/profile/SingletonLock /data/profile/SingletonSocket /data/profile/SingletonCookie && sync && touch /run/browsish/migration_ready",
+          ],
+          { stdin: "pipe", stdout: "ignore", stderr: "pipe" },
+        );
+        const importStderrPromise = importProc.stderr
+          ? new Response(importProc.stderr).text()
+          : Promise.resolve("");
+        await obj.body.pipeTo(importProc.stdin!);
+        const [importExit, importErr] = await Promise.all([
+          importProc.exitCode,
+          importStderrPromise,
+        ]);
+        if (importExit !== 0) {
+          throw new Error(`Fast-upgrade import tar failed (exit ${importExit}): ${importErr}`);
+        }
+      } else {
+        await container.exec(["sh", "-c", "mkdir -p /run/browsish && touch /run/browsish/migration_ready"]);
+      }
+
+      await this.waitForHealthz();
+      const now = Date.now();
+      this.setState("active_image_ref", targetImage);
+      this.setState("last_activity_ms", String(now));
+      this.setState("last_checkpoint_ms", String(now));
+      this.clearSnapshot();
+    } finally {
+      if (uploadedBytes > 0) {
+        await this.env.PROFILE_MIGRATIONS.delete(r2Key).catch((err) =>
+          console.warn("Failed to clean up temp R2 migration archive:", err),
+        );
+      }
+    }
+  }
+
+  private async applyAccountTailscaleIfNeeded(
+    instanceId: string,
+    accountTs: { version: number; authKey: string; exitNode: string } | null | undefined,
+  ): Promise<TailscaleSummary | null> {
+    if (!accountTs || accountTs.version <= 0) {
+      return null;
+    }
+    const container = this.requireContainer();
+    if (!container.running) {
+      return null;
+    }
+    const syncedVersion = Number(this.getState("ts_synced_version") ?? "0");
+    if (syncedVersion === accountTs.version) {
+      return null;
+    }
+    return await this.exclusive(async () => {
+      if (!container.running) return null;
+      const latestSynced = Number(this.getState("ts_synced_version") ?? "0");
+      if (latestSynced === accountTs.version) return null;
+      const hostname = sanitizeTailscaleHostname(instanceId);
+      if (accountTs.authKey) {
+        const res = await this.execCtl(
+          ["ts-apply", hostname, accountTs.exitNode],
+          `${accountTs.authKey}\n`,
+        );
+        if (res.exitCode !== 0 && !res.stdout.trim()) {
+          throw new Error(res.stderr.trim() || "Failed to apply account Tailscale settings");
+        }
+        this.setState("ts_synced_version", String(accountTs.version));
+        return parseTailscaleCtlStatus(res.stdout);
+      } else {
+        const res = await this.execCtl(["ts-disconnect"]);
+        this.setState("ts_synced_version", String(accountTs.version));
+        return parseTailscaleCtlStatus(res.stdout);
+      }
+    });
+  }
+
   private async ensureRunning(
     instanceId: string,
     startUrl: string | null = null,
     publicOrigin: string | null = null,
+    accountTs?: { version: number; authKey: string; exitNode: string } | null,
   ): Promise<void> {
     const container = this.requireContainer();
     const currentImage = this.getCurrentImageRef();
@@ -2309,6 +2520,13 @@ export class BrowsishContainer extends DurableObject<Env> {
           instanceId,
         );
       }
+      if (accountTs && accountTs.authKey) {
+        envMap.BROWSISH_TS_AUTHKEY = accountTs.authKey;
+        envMap.BROWSISH_TS_HOSTNAME = sanitizeTailscaleHostname(instanceId);
+        if (accountTs.exitNode) {
+          envMap.BROWSISH_TS_EXIT_NODE = accountTs.exitNode;
+        }
+      }
       const containerEnv = Object.keys(envMap).length > 0 ? envMap : undefined;
 
       if (container.running && activeImage === targetImage) {
@@ -2316,11 +2534,20 @@ export class BrowsishContainer extends DurableObject<Env> {
         return;
       }
 
-      // If running an older image and idle, seamlessly upgrade now.
+      // If running an older image and idle, fast-upgrade in place (single container boot).
       if (container.running && activeImage && activeImage !== targetImage) {
         const activity = await this.queryActivity();
         if (!activity || activity.active_clients === 0) {
-          await this.quiesceAndSnapshotAndDestroy(instanceId, "pre-upgrade");
+          await this.upgradeRunningContainerToCurrentImage(
+            instanceId,
+            targetImage,
+            containerEnv,
+          );
+          if (accountTs && accountTs.version > 0) {
+            this.setState("ts_synced_version", String(accountTs.version));
+          }
+          await this.ensureAlarmScheduled();
+          return;
         } else {
           await this.waitForHealthz();
           return;
@@ -2358,6 +2585,7 @@ export class BrowsishContainer extends DurableObject<Env> {
           }
         };
 
+        let bootedFresh = false;
         if (snapshot) {
           try {
             await startAndWait({
@@ -2381,6 +2609,7 @@ export class BrowsishContainer extends DurableObject<Env> {
                 enableInternet: true,
                 env: containerEnv,
               });
+              bootedFresh = true;
             } else {
               // Do not boot an empty profile over a transient restore failure (whose next
               // checkpoint would overwrite the user's persisted profile).
@@ -2394,12 +2623,16 @@ export class BrowsishContainer extends DurableObject<Env> {
             enableInternet: true,
             env: containerEnv,
           });
+          bootedFresh = true;
         }
 
         const now = Date.now();
         this.setState("active_image_ref", targetImage);
         this.setState("last_activity_ms", String(now));
         this.setState("last_checkpoint_ms", String(now));
+        if (bootedFresh && accountTs && accountTs.version > 0) {
+          this.setState("ts_synced_version", String(accountTs.version));
+        }
         await this.ensureAlarmScheduled();
       }
     });
@@ -2815,17 +3048,25 @@ export class BrowsishContainer extends DurableObject<Env> {
         storedActivity,
         activity?.last_activity_ms ?? 0,
       );
+      const activeImageRef = this.getState("active_image_ref");
+      const currentImageRef = this.getCurrentImageRef();
+      const snapshot = this.getSnapshot();
+      const needsUpgrade = Boolean(
+        (container.running && activeImageRef && activeImageRef !== currentImageRef) ||
+          (!container.running && snapshot && snapshot.image_ref !== currentImageRef),
+      );
       return Response.json({
         instanceId,
         mode,
         instanceType: INSTANCE_TYPE,
         idleShutdownMs: IDLE_SHUTDOWN_MS,
         running: container.running,
-        activeImageRef: this.getState("active_image_ref"),
-        currentImageRef: this.getCurrentImageRef(),
+        needsUpgrade,
+        activeImageRef,
+        currentImageRef,
         activity,
         idleMs: container.running ? Math.max(0, Date.now() - lastActivityMs) : null,
-        snapshot: this.getSnapshot(),
+        snapshot,
       });
     }
 
@@ -2858,6 +3099,43 @@ export class BrowsishContainer extends DurableObject<Env> {
         const row = await this.quiesceAndSnapshotAndDestroy(instanceId, "manual-sleep");
         return Response.json({ ok: true, snapshot: row });
       });
+    }
+
+    if (url.pathname === "/_browsish/internal/tailscale/sync" && request.method === "POST") {
+      if (mode !== "rw") {
+        return new Response("Forbidden\n", { status: 403 });
+      }
+      const container = this.requireContainer();
+      if (!container.running) {
+        return Response.json({ ok: true, skipped: true });
+      }
+      let body: { configured?: boolean; authKey?: string; exitNode?: string; version?: number };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+      }
+      const version = typeof body.version === "number" ? body.version : 0;
+      const authKey = body.configured && typeof body.authKey === "string" ? body.authKey : "";
+      const exitNode = typeof body.exitNode === "string" ? body.exitNode : "";
+      try {
+        const summary = await this.applyAccountTailscaleIfNeeded(instanceId, {
+          version,
+          authKey,
+          exitNode,
+        });
+        const finalSummary = summary ?? (await this.getTailscaleStatus());
+        const egressIp =
+          finalSummary.backendState === "Running"
+            ? await this.getTailscaleEgressIp().catch(() => null)
+            : null;
+        return Response.json({ ok: true, summary: finalSummary, egressIp });
+      } catch (err) {
+        return Response.json(
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          { status: 500 },
+        );
+      }
     }
 
     if (url.pathname === "/_browsish/internal/destroy" && request.method === "POST") {
@@ -2897,8 +3175,23 @@ export class BrowsishContainer extends DurableObject<Env> {
       });
     }
 
+    const rawTsVersion = Number(request.headers.get(TRUSTED_TS_VERSION_HEADER) ?? "0");
+    const accountTs =
+      mode === "rw" && Number.isFinite(rawTsVersion) && rawTsVersion > 0
+        ? {
+            version: rawTsVersion,
+            authKey: request.headers.get(TRUSTED_TS_AUTHKEY_HEADER) ?? "",
+            exitNode: request.headers.get(TRUSTED_TS_EXIT_NODE_HEADER) ?? "",
+          }
+        : null;
+
     // Automatically start (or restore / migrate) the container for this instance.
-    await this.ensureRunning(instanceId, startUrl, publicOrigin);
+    await this.ensureRunning(instanceId, startUrl, publicOrigin, accountTs);
+    if (accountTs) {
+      await this.applyAccountTailscaleIfNeeded(instanceId, accountTs).catch((err) =>
+        console.warn(`[${instanceId}] Account Tailscale sync failed:`, err),
+      );
+    }
     this.setState("last_activity_ms", String(Date.now()));
     await this.ensureAlarmScheduled();
 
@@ -2916,6 +3209,9 @@ export class BrowsishContainer extends DurableObject<Env> {
     forwarded.headers.delete(TRUSTED_START_URL_HEADER);
     forwarded.headers.delete(TRUSTED_ORIGIN_HEADER);
     forwarded.headers.delete(TRUSTED_BASE_PATH_HEADER);
+    forwarded.headers.delete(TRUSTED_TS_VERSION_HEADER);
+    forwarded.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
+    forwarded.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
     if (mode === "r") {
       forwarded.headers.set("x-browsish-readonly", "1");
     }
@@ -3036,7 +3332,12 @@ async function buildInstanceUrls(
 async function fetchContainerStatus(
   env: Env,
   instanceId: string,
-): Promise<{ running: boolean; snapshotSizeBytes: number; activeClients: number }> {
+): Promise<{
+  running: boolean;
+  needsUpgrade: boolean;
+  snapshotSizeBytes: number;
+  activeClients: number;
+}> {
   try {
     const stub = env.BROWSISH.getByName(instanceId);
     const req = new Request("http://container/_browsish/status", {
@@ -3049,15 +3350,17 @@ async function fetchContainerStatus(
     const res = await stub.fetch(req);
     if (!res.ok) {
       await res.body?.cancel();
-      return { running: false, snapshotSizeBytes: 0, activeClients: 0 };
+      return { running: false, needsUpgrade: false, snapshotSizeBytes: 0, activeClients: 0 };
     }
     const data = (await res.json()) as {
       running?: boolean;
+      needsUpgrade?: boolean;
       snapshot?: { size_bytes?: number } | null;
       activity?: { active_clients?: number } | null;
     };
     return {
       running: Boolean(data.running),
+      needsUpgrade: Boolean(data.needsUpgrade),
       snapshotSizeBytes:
         typeof data.snapshot?.size_bytes === "number" ? data.snapshot.size_bytes : 0,
       activeClients:
@@ -3066,8 +3369,69 @@ async function fetchContainerStatus(
           : 0,
     };
   } catch {
-    return { running: false, snapshotSizeBytes: 0, activeClients: 0 };
+    return { running: false, needsUpgrade: false, snapshotSizeBytes: 0, activeClients: 0 };
   }
+}
+
+async function syncAccountTailscaleToRunningInstances(
+  env: Env,
+  records: UserInstanceRecord[],
+  tsCfg: AccountTailscaleInternalConfig,
+): Promise<{
+  syncedCount: number;
+  summary: TailscaleSummary | null;
+  egressIp: string | null;
+  error: string | null;
+}> {
+  let syncedCount = 0;
+  let firstSummary: TailscaleSummary | null = null;
+  let firstIp: string | null = null;
+  let firstError: string | null = null;
+
+  await Promise.all(
+    records.map(async (record) => {
+      try {
+        const stub = env.BROWSISH.getByName(record.instance_id);
+        const res = await stub.fetch(
+          new Request("http://container/_browsish/internal/tailscale/sync", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              [TRUSTED_INSTANCE_HEADER]: record.instance_id,
+              [TRUSTED_MODE_HEADER]: "rw",
+            },
+            body: JSON.stringify({
+              configured: tsCfg.configured,
+              authKey: tsCfg.authKey,
+              exitNode: tsCfg.exitNode,
+              version: tsCfg.version,
+            }),
+          }),
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          skipped?: boolean;
+          summary?: TailscaleSummary;
+          egressIp?: string | null;
+          error?: string;
+        };
+        if (data.skipped) return;
+        if (res.ok && data.ok) {
+          syncedCount++;
+          if (!firstSummary && data.summary) firstSummary = data.summary;
+          if (!firstIp && data.egressIp) firstIp = data.egressIp;
+        } else if (!firstError && data.error) {
+          firstError = data.error;
+        }
+      } catch (err) {
+        if (!firstError) {
+          firstError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }),
+  );
+
+  return { syncedCount, summary: firstSummary, egressIp: firstIp, error: firstError };
 }
 
 export default {
@@ -3366,7 +3730,10 @@ export default {
         );
       }
       const userStub = env.BROWSISH_USERS.getByName(resolved.session.sub);
-      const records = await userStub.listInstances();
+      const [records, tailscale] = await Promise.all([
+        userStub.listInstances(),
+        userStub.getTailscaleConfig(),
+      ]);
       const initialInstances: DashboardInitialInstance[] = await Promise.all(
         records.map(async (record) => {
           const [urls, owned] = await Promise.all([
@@ -3391,7 +3758,243 @@ export default {
           session: resolved.session,
           issuerHost,
           initialInstances,
+          tailscale,
         }),
+        resolved.setCookie,
+      );
+    }
+
+    // --- Account-wide Tailscale settings API (applies across ALL user browsers) ---
+    if (url.pathname === "/api/tailscale" || url.pathname === "/api/tailscale/ip") {
+      const resolved = await resolveActiveSession(
+        request,
+        env,
+        bouncerConfig,
+        isHttps,
+      );
+      if (!resolved.session) {
+        return appendSetCookie(
+          Response.json(
+            { error: "Authentication required" },
+            { status: 401, headers: { "Cache-Control": "no-store" } },
+          ),
+          resolved.setCookie,
+        );
+      }
+      if (resolved.session.waitlisted) {
+        return appendSetCookie(
+          Response.json(
+            { error: "Account is on the waitlist" },
+            { status: 403, headers: { "Cache-Control": "no-store" } },
+          ),
+          resolved.setCookie,
+        );
+      }
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        if (!isSameOriginMutation(request, url)) {
+          return appendSetCookie(
+            Response.json({ error: "Cross-origin request rejected" }, { status: 403 }),
+            resolved.setCookie,
+          );
+        }
+      }
+
+      const userStub = env.BROWSISH_USERS.getByName(resolved.session.sub);
+
+      if (url.pathname === "/api/tailscale" && request.method === "GET") {
+        const [publicCfg, internalCfg, records] = await Promise.all([
+          userStub.getTailscaleConfig(),
+          userStub.getTailscaleInternalConfig(),
+          userStub.listInstances(),
+        ]);
+
+        let latestPublic: AccountTailscalePublicConfig = publicCfg;
+        let runningCount = 0;
+        let liveSummary: TailscaleSummary | null = null;
+        let egressIp: string | null = null;
+
+        // Check if any browser is running to grab live tailnet/exit-node list without waking sleeping ones.
+        const statuses = await Promise.all(
+          records.map(async (r) => ({
+            record: r,
+            status: await fetchContainerStatus(env, r.instance_id),
+          })),
+        );
+        const runningRecords = statuses
+          .filter((s) => s.status.running && !s.status.needsUpgrade)
+          .map((s) => s.record);
+        runningCount = runningRecords.length;
+
+        if (internalCfg.configured && runningRecords.length > 0) {
+          const synced = await syncAccountTailscaleToRunningInstances(
+            env,
+            [runningRecords[0]],
+            internalCfg,
+          );
+          if (synced.summary && synced.summary.backendState === "Running") {
+            liveSummary = synced.summary;
+            egressIp = synced.egressIp;
+            latestPublic = await userStub.updateCachedTailscaleInfo({
+              tailnetName: synced.summary.tailnetName,
+              exitNodes: synced.summary.exitNodes,
+            });
+          }
+        }
+
+        return appendSetCookie(
+          Response.json(
+            {
+              ...latestPublic,
+              runningBrowsers: runningCount,
+              backendState:
+                liveSummary?.backendState ??
+                (latestPublic.configured ? "Configured" : "Disconnected"),
+              activeExitNode: liveSummary?.activeExitNode ?? null,
+              egressIp,
+            },
+            { headers: { "Cache-Control": "no-store" } },
+          ),
+          resolved.setCookie,
+        );
+      }
+
+      if (url.pathname === "/api/tailscale/ip" && request.method === "GET") {
+        const [publicCfg, records] = await Promise.all([
+          userStub.getTailscaleConfig(),
+          userStub.listInstances(),
+        ]);
+        let ip: string | null = null;
+        for (const rec of records) {
+          const st = await fetchContainerStatus(env, rec.instance_id);
+          if (!st.running || st.needsUpgrade) continue;
+          const stub = env.BROWSISH.getByName(rec.instance_id);
+          const res = await stub
+            .fetch(
+              new Request("http://container/_browsish/tailscale/ip", {
+                method: "GET",
+                headers: {
+                  [TRUSTED_INSTANCE_HEADER]: rec.instance_id,
+                  [TRUSTED_MODE_HEADER]: "rw",
+                },
+              }),
+            )
+            .catch(() => null);
+          if (res && res.ok) {
+            const data = (await res.json().catch(() => ({}))) as { ip?: string | null };
+            ip = data.ip ?? null;
+            break;
+          }
+        }
+        return appendSetCookie(
+          Response.json(
+            { ip, exitNode: publicCfg.exitNode, configured: publicCfg.configured },
+            { headers: { "Cache-Control": "no-store" } },
+          ),
+          resolved.setCookie,
+        );
+      }
+
+      if (url.pathname === "/api/tailscale" && request.method === "POST") {
+        let body: { authKey?: unknown; exitNode?: unknown } = {};
+        try {
+          body = (await request.json()) as { authKey?: unknown; exitNode?: unknown };
+        } catch {
+          return appendSetCookie(
+            Response.json({ error: "Invalid JSON body" }, { status: 400 }),
+            resolved.setCookie,
+          );
+        }
+
+        const keyCheck = validateTailscaleAuthKey(body.authKey);
+        if (!keyCheck.ok) {
+          return appendSetCookie(
+            Response.json({ error: keyCheck.error }, { status: 400 }),
+            resolved.setCookie,
+          );
+        }
+        const exitCheck = validateExitNodeTarget(body.exitNode);
+        if (!exitCheck.ok) {
+          return appendSetCookie(
+            Response.json({ error: exitCheck.error }, { status: 400 }),
+            resolved.setCookie,
+          );
+        }
+
+        const existing = await userStub.getTailscaleInternalConfig();
+        if (!existing.configured && !keyCheck.value) {
+          return appendSetCookie(
+            Response.json(
+              { error: "Paste a reusable Tailscale auth key (tskey-auth-…) to connect your account" },
+              { status: 400 },
+            ),
+            resolved.setCookie,
+          );
+        }
+
+        await userStub.setTailscaleConfig({
+          ...(keyCheck.value ? { authKey: keyCheck.value } : {}),
+          ...(body.exitNode !== undefined ? { exitNode: exitCheck.value } : {}),
+        });
+        const updatedInternal = await userStub.getTailscaleInternalConfig();
+        const records = await userStub.listInstances();
+
+        const synced = await syncAccountTailscaleToRunningInstances(
+          env,
+          records,
+          updatedInternal,
+        );
+        let latestPublic = await userStub.getTailscaleConfig();
+        if (synced.summary && synced.summary.backendState === "Running") {
+          latestPublic = await userStub.updateCachedTailscaleInfo({
+            tailnetName: synced.summary.tailnetName,
+            exitNodes: synced.summary.exitNodes,
+          });
+        }
+
+        return appendSetCookie(
+          Response.json(
+            {
+              ...latestPublic,
+              syncedRunning: synced.syncedCount,
+              backendState:
+                synced.summary?.backendState ??
+                (latestPublic.configured ? "Configured" : "Disconnected"),
+              activeExitNode: synced.summary?.activeExitNode ?? null,
+              egressIp: synced.egressIp,
+              ...(synced.error ? { warning: synced.error } : {}),
+            },
+            { headers: { "Cache-Control": "no-store" } },
+          ),
+          resolved.setCookie,
+        );
+      }
+
+      if (url.pathname === "/api/tailscale" && request.method === "DELETE") {
+        await userStub.clearTailscaleConfig();
+        const clearedInternal = await userStub.getTailscaleInternalConfig();
+        const records = await userStub.listInstances();
+        const synced = await syncAccountTailscaleToRunningInstances(
+          env,
+          records,
+          clearedInternal,
+        );
+        const latestPublic = await userStub.getTailscaleConfig();
+        return appendSetCookie(
+          Response.json(
+            {
+              ...latestPublic,
+              syncedRunning: synced.syncedCount,
+              backendState: "Disconnected",
+              egressIp: null,
+            },
+            { headers: { "Cache-Control": "no-store" } },
+          ),
+          resolved.setCookie,
+        );
+      }
+
+      return appendSetCookie(
+        Response.json({ error: "Method not allowed" }, { status: 405 }),
         resolved.setCookie,
       );
     }
@@ -3451,6 +4054,7 @@ export default {
               lastOpenedAt: record.last_opened_at,
               owned,
               running: status.running,
+              needsUpgrade: status.needsUpgrade,
               snapshotSizeBytes: status.snapshotSizeBytes,
               activeClients: status.activeClients,
               readWriteUrl: urls.readWriteUrl,
@@ -3796,6 +4400,9 @@ export default {
     doRequest.headers.set(TRUSTED_MODE_HEADER, mode);
     doRequest.headers.set(TRUSTED_ORIGIN_HEADER, url.origin);
     doRequest.headers.set(TRUSTED_BASE_PATH_HEADER, basePath);
+    doRequest.headers.delete(TRUSTED_TS_VERSION_HEADER);
+    doRequest.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
+    doRequest.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
     if (startUrl) {
       doRequest.headers.set(TRUSTED_START_URL_HEADER, startUrl);
     } else {
@@ -3804,6 +4411,31 @@ export default {
     doRequest.headers.set("x-forwarded-proto", url.protocol.replace(/:$/, ""));
     doRequest.headers.set("x-forwarded-host", url.host);
     doRequest.headers.set("x-forwarded-prefix", `/i/${token}`);
+
+    // If a signed-in user opens a read-write browser, pass their account-wide Tailscale
+    // config so every browser automatically inherits it without per-browser setup.
+    const rawSessionForInstance = readCookie(request, SESSION_COOKIE);
+    const activeSessionForInstance = rawSessionForInstance
+      ? await verifySessionCookie(env.SHARED_SECRET, rawSessionForInstance)
+      : null;
+    const hasDashboardForInstance = Boolean(
+      activeSessionForInstance && !activeSessionForInstance.waitlisted,
+    );
+    if (
+      mode === "rw" &&
+      hasDashboardForInstance &&
+      activeSessionForInstance &&
+      (innerPath === "/" || innerPath === "/ws")
+    ) {
+      const acctTs = await env.BROWSISH_USERS.getByName(activeSessionForInstance.sub)
+        .getTailscaleInternalConfig()
+        .catch(() => null);
+      if (acctTs && acctTs.version > 0) {
+        doRequest.headers.set(TRUSTED_TS_VERSION_HEADER, String(acctTs.version));
+        doRequest.headers.set(TRUSTED_TS_AUTHKEY_HEADER, acctTs.authKey);
+        doRequest.headers.set(TRUSTED_TS_EXIT_NODE_HEADER, acctTs.exitNode);
+      }
+    }
 
     const stub = env.BROWSISH.getByName(instanceId);
     const res = await stub.fetch(doRequest);
@@ -3832,14 +4464,10 @@ export default {
             `<link rel="apple-touch-icon" sizes="180x180" href="${basePath}icon-180.png" />\n`
           : "") +
         `<style>@media (max-width: 768px), (pointer: coarse) { #app { padding-top: env(safe-area-inset-top, 0px); } }</style>\n`;
-      const rawSession = readCookie(request, SESSION_COOKIE);
-      const activeSession = rawSession
-        ? await verifySessionCookie(env.SHARED_SECRET, rawSession)
-        : null;
-      const hasDashboard = Boolean(activeSession && !activeSession.waitlisted);
+      const hasDashboard = hasDashboardForInstance;
       let trackedRecord: UserInstanceRecord | null = null;
-      if (hasDashboard && activeSession) {
-        const userStub = env.BROWSISH_USERS.getByName(activeSession.sub);
+      if (hasDashboard && activeSessionForInstance) {
+        const userStub = env.BROWSISH_USERS.getByName(activeSessionForInstance.sub);
         if (mode === "rw") {
           trackedRecord = await userStub
             .recordVisitedInstance({ instanceId, startUrl })

@@ -285,7 +285,7 @@ export function sanitizeReturnTo(raw: string | null | undefined): string {
 
 export function isSameOriginMutation(request: Request, url: URL): boolean {
   const origin = request.headers.get("origin");
-  if (origin) {
+  if (origin && origin !== "null") {
     return origin === url.origin;
   }
   const secFetchSite = request.headers.get("sec-fetch-site");

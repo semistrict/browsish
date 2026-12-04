@@ -2,6 +2,7 @@
 // for Browsish Cloudflare Workers.
 
 import type { SessionPayload } from "./auth.ts";
+import type { AccountTailscalePublicConfig } from "./user_account.ts";
 
 function escapeHtml(raw: string): string {
   return raw
@@ -189,7 +190,7 @@ export function renderLoginPage(params: {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="referrer" content="no-referrer" />
+  <meta name="referrer" content="same-origin" />
   <title>browsish — sign in</title>
   <style>
     ${SHARED_STYLES}
@@ -269,7 +270,7 @@ export function renderLoginPage(params: {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
-      "Referrer-Policy": "no-referrer",
+      "Referrer-Policy": "same-origin",
     },
   });
 }
@@ -288,7 +289,7 @@ export function renderWaitlistPage(params: {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="referrer" content="no-referrer" />
+  <meta name="referrer" content="same-origin" />
   <title>browsish — waitlist</title>
   <style>
     ${SHARED_STYLES}
@@ -360,7 +361,7 @@ export function renderWaitlistPage(params: {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
-      "Referrer-Policy": "no-referrer",
+      "Referrer-Policy": "same-origin",
     },
   });
 }
@@ -376,6 +377,7 @@ export interface DashboardInitialInstance {
   readWriteUrl: string;
   readUrl: string;
   running?: boolean;
+  needsUpgrade?: boolean;
   snapshotSizeBytes?: number;
   activeClients?: number;
 }
@@ -384,6 +386,7 @@ export function renderDashboardPage(params: {
   session: SessionPayload;
   issuerHost: string;
   initialInstances?: DashboardInitialInstance[];
+  tailscale?: AccountTailscalePublicConfig;
 }): Response {
   const displayIdentity =
     params.session.username ||
@@ -400,13 +403,24 @@ export function renderDashboardPage(params: {
     /</g,
     "\\u003c",
   );
+  const initialTailscaleJson = JSON.stringify(
+    params.tailscale ?? {
+      configured: false,
+      keyHint: null,
+      exitNode: "",
+      version: 0,
+      tailnetName: null,
+      exitNodes: [],
+      updatedAt: 0,
+    },
+  ).replace(/</g, "\\u003c");
 
   const html = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="referrer" content="no-referrer" />
+  <meta name="referrer" content="same-origin" />
   <title>browsish — your browsers</title>
   <style>
     ${SHARED_STYLES}
@@ -687,6 +701,108 @@ export function renderDashboardPage(params: {
     .empty p { margin: 0 0 18px; }
     #feedback { display: none; }
     #feedback.show { display: block; }
+    .btn-ts-active {
+      border-color: rgba(74, 222, 128, 0.5);
+      background: rgba(34, 197, 94, 0.12);
+      color: #86efac;
+    }
+    .ts-panel {
+      display: none;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 18px;
+    }
+    .ts-panel.open { display: block; }
+    .ts-panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .ts-panel-head h3 {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 650;
+    }
+    .ts-desc {
+      margin: 0 0 12px;
+      font-size: 12.5px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .ts-grid {
+      display: grid;
+      grid-template-columns: 1.4fr 1fr auto;
+      gap: 10px;
+      align-items: end;
+    }
+    @media (max-width: 640px) {
+      .ts-grid { grid-template-columns: 1fr; }
+    }
+    .ts-summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 10px 12px;
+      background: #060a12;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      margin-bottom: 12px;
+      font-size: 12.5px;
+    }
+    .ts-mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--text);
+    }
+    .ts-nodes {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .ts-node-btn {
+      text-align: left;
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: #060a12;
+      color: var(--text);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+    }
+    .ts-node-btn:hover:not(:disabled) {
+      border-color: var(--accent);
+      background: var(--surface-2);
+    }
+    .ts-node-btn.active {
+      border-color: rgba(74, 222, 128, 0.55);
+      background: rgba(34, 197, 94, 0.1);
+    }
+    .ts-node-sub {
+      display: block;
+      font-size: 11px;
+      color: var(--dim);
+      margin-top: 2px;
+    }
+    .ts-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+    }
   </style>
 </head>
 <body>
@@ -714,10 +830,19 @@ export function renderDashboardPage(params: {
       </div>
       <div class="toolbar-actions">
         <button id="new-browser-btn" class="btn btn-primary" type="button">+ New browser</button>
+        <button id="ts-toggle-btn" class="btn btn-sm" type="button" aria-expanded="false" aria-controls="ts-panel">Tailnet</button>
         <button id="custom-toggle-btn" class="btn btn-sm" type="button" aria-expanded="false" aria-controls="custom-panel">Custom…</button>
         <button id="refresh-btn" class="btn btn-sm" type="button" title="Refresh status">Refresh</button>
       </div>
     </div>
+
+    <section id="ts-panel" class="ts-panel" aria-label="Account Tailscale settings">
+      <div class="ts-panel-head">
+        <h3>Account Tailscale Exit Node (applies to all your browsers)</h3>
+        <span id="ts-status-pill" class="pill">Not configured</span>
+      </div>
+      <div id="ts-panel-body"></div>
+    </section>
 
     <section id="custom-panel" class="custom-panel" aria-label="Custom browser launch options">
       <form id="create-form" class="launch-form">
@@ -751,10 +876,15 @@ export function renderDashboardPage(params: {
   <script>
   (() => {
     const INITIAL_INSTANCES = ${initialJson};
+    const INITIAL_TAILSCALE = ${initialTailscaleJson};
     const listEl = document.getElementById("instance-list");
     const countEl = document.getElementById("browser-count");
     const feedbackEl = document.getElementById("feedback");
     const newBrowserBtn = document.getElementById("new-browser-btn");
+    const tsToggleBtn = document.getElementById("ts-toggle-btn");
+    const tsPanel = document.getElementById("ts-panel");
+    const tsPanelBody = document.getElementById("ts-panel-body");
+    const tsStatusPill = document.getElementById("ts-status-pill");
     const customToggleBtn = document.getElementById("custom-toggle-btn");
     const customPanel = document.getElementById("custom-panel");
     const createForm = document.getElementById("create-form");
@@ -918,12 +1048,17 @@ export function renderDashboardPage(params: {
             return;
           }
           row.classList.add("entering");
-          enterHint.innerHTML = '<span class="spinner" aria-hidden="true"></span>' + (item.running ? "Opening…" : "Waking…");
+          const isUpgrade = Boolean(item.needsUpgrade);
+          enterHint.innerHTML =
+            '<span class="spinner" aria-hidden="true"></span>' +
+            (isUpgrade ? "Upgrading…" : item.running ? "Opening…" : "Waking…");
           showEntering(
-            (item.running ? "Opening " : "Waking ") + item.label + "…",
-            item.running
-              ? "Connecting to your running browser…"
-              : "Starting container and restoring saved session…",
+            (isUpgrade ? "Upgrading " : item.running ? "Opening " : "Waking ") + item.label + "…",
+            isUpgrade
+              ? "Migrating saved profile to latest image (one-time)…"
+              : item.running
+                ? "Connecting to your running browser…"
+                : "Starting container and restoring saved session…",
           );
         });
 
@@ -1110,6 +1245,260 @@ export function renderDashboardPage(params: {
       }
     }
 
+    let tsCfg = INITIAL_TAILSCALE;
+    let tsBusy = false;
+    let tsEgressIp = null;
+
+    function updateTsChrome() {
+      if (tsCfg && tsCfg.configured) {
+        tsToggleBtn.classList.add("btn-ts-active");
+        const activeLabel =
+          (tsCfg.activeExitNode && tsCfg.activeExitNode.hostName) ||
+          tsCfg.exitNode ||
+          "Direct";
+        tsToggleBtn.textContent = "● Tailnet: " + activeLabel;
+        tsStatusPill.className = "pill pill-running";
+        tsStatusPill.innerHTML = '<span class="dot"></span>' + (tsCfg.tailnetName || "Configured");
+      } else {
+        tsToggleBtn.classList.remove("btn-ts-active");
+        tsToggleBtn.textContent = "Tailnet";
+        tsStatusPill.className = "pill";
+        tsStatusPill.textContent = "Not configured";
+      }
+    }
+
+    async function loadTailscale() {
+      try {
+        const res = await fetch("/api/tailscale", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        tsCfg = data;
+        if (data.egressIp) tsEgressIp = data.egressIp;
+        updateTsChrome();
+        if (tsPanel.classList.contains("open")) renderTailscalePanel();
+      } catch {}
+    }
+
+    async function saveTailscale(payload) {
+      clearError();
+      tsBusy = true;
+      renderTailscalePanel();
+      try {
+        const res = await fetch("/api/tailscale", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showError(data.error || "Failed to update Tailscale settings");
+          return;
+        }
+        tsCfg = data;
+        if (data.egressIp !== undefined) tsEgressIp = data.egressIp;
+        if (data.warning) showError("Tailscale sync note: " + data.warning);
+        updateTsChrome();
+      } catch (err) {
+        showError("Tailscale request failed: " + (err && err.message ? err.message : String(err)));
+      } finally {
+        tsBusy = false;
+        renderTailscalePanel();
+      }
+    }
+
+    async function disconnectTailscaleAccount() {
+      if (!window.confirm("Disconnect Tailscale for your account? All browsers will return to direct egress.")) {
+        return;
+      }
+      clearError();
+      tsBusy = true;
+      renderTailscalePanel();
+      try {
+        const res = await fetch("/api/tailscale", { method: "DELETE" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showError(data.error || "Failed to disconnect Tailscale");
+          return;
+        }
+        tsCfg = data;
+        tsEgressIp = null;
+        updateTsChrome();
+      } catch (err) {
+        showError("Disconnect failed: " + (err && err.message ? err.message : String(err)));
+      } finally {
+        tsBusy = false;
+        renderTailscalePanel();
+      }
+    }
+
+    async function checkTailscaleIp(btn) {
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Checking…";
+      }
+      try {
+        const res = await fetch("/api/tailscale/ip", { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          tsEgressIp = data.ip || null;
+        }
+      } finally {
+        renderTailscalePanel();
+      }
+    }
+
+    function renderTailscalePanel() {
+      updateTsChrome();
+      tsPanelBody.textContent = "";
+
+      const desc = document.createElement("p");
+      desc.className = "ts-desc";
+      desc.innerHTML =
+        'Set up once for your account — every browser you start or open automatically joins your tailnet and uses your residential exit node. Create a <strong>Reusable + Ephemeral</strong> auth key in <a href="https://login.tailscale.com/admin/settings/keys" target="_blank" rel="noopener noreferrer">Tailscale Admin → Keys ↗</a>.';
+      tsPanelBody.appendChild(desc);
+
+      if (!tsCfg || !tsCfg.configured) {
+        const form = document.createElement("form");
+        form.className = "ts-grid";
+        form.innerHTML =
+          '<div class="field"><label for="ts-key-input">Reusable Tailscale Auth Key</label><input id="ts-key-input" type="password" placeholder="tskey-auth-…" autocomplete="off" required /></div>' +
+          '<div class="field"><label for="ts-exit-input">Default Exit Node (optional)</label><input id="ts-exit-input" type="text" placeholder="apple-tv or 100.x.y.z" autocomplete="off" /></div>' +
+          '<button class="btn btn-primary" type="submit"' + (tsBusy ? " disabled" : "") + '>' + (tsBusy ? "Connecting…" : "Save & connect") + '</button>';
+        form.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const authKey = form.querySelector("#ts-key-input").value.trim();
+          const exitNode = form.querySelector("#ts-exit-input").value.trim();
+          if (!authKey) return;
+          saveTailscale({ authKey, exitNode });
+        });
+        tsPanelBody.appendChild(form);
+        return;
+      }
+
+      const summary = document.createElement("div");
+      summary.className = "ts-summary";
+      const leftInfo = document.createElement("div");
+      leftInfo.innerHTML =
+        'Key: <span class="ts-mono"></span> · Exit: <span class="ts-mono"></span>';
+      const spans = leftInfo.querySelectorAll(".ts-mono");
+      spans[0].textContent = tsCfg.keyHint || "configured";
+      spans[1].textContent = tsCfg.exitNode || "Direct";
+      summary.appendChild(leftInfo);
+
+      const rightInfo = document.createElement("div");
+      rightInfo.style.display = "flex";
+      rightInfo.style.alignItems = "center";
+      rightInfo.style.gap = "8px";
+      const ipSpan = document.createElement("span");
+      ipSpan.className = "ts-mono";
+      ipSpan.textContent = tsEgressIp ? "IP: " + tsEgressIp : "IP: —";
+      const ipBtn = document.createElement("button");
+      ipBtn.type = "button";
+      ipBtn.className = "btn btn-sm";
+      ipBtn.disabled = tsBusy;
+      ipBtn.textContent = "Check IP";
+      ipBtn.addEventListener("click", () => checkTailscaleIp(ipBtn));
+      rightInfo.appendChild(ipSpan);
+      rightInfo.appendChild(ipBtn);
+      summary.appendChild(rightInfo);
+      tsPanelBody.appendChild(summary);
+
+      const nodesWrap = document.createElement("div");
+      nodesWrap.className = "ts-nodes";
+
+      const directBtn = document.createElement("button");
+      directBtn.type = "button";
+      directBtn.className = "ts-node-btn" + (!tsCfg.exitNode ? " active" : "");
+      directBtn.disabled = tsBusy;
+      directBtn.innerHTML =
+        '<span><strong>Direct</strong><span class="ts-node-sub">Cloudflare datacenter IP</span></span>' +
+        (!tsCfg.exitNode ? '<span class="pill pill-running">active</span>' : "");
+      directBtn.addEventListener("click", () => saveTailscale({ exitNode: "" }));
+      nodesWrap.appendChild(directBtn);
+
+      const nodes = Array.isArray(tsCfg.exitNodes) ? tsCfg.exitNodes : [];
+      for (const node of nodes) {
+        const target = node.ip || node.hostName;
+        const isActive =
+          Boolean(node.active) ||
+          (tsCfg.exitNode &&
+            (tsCfg.exitNode === node.ip ||
+              tsCfg.exitNode === node.hostName ||
+              tsCfg.exitNode === node.dnsName));
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ts-node-btn" + (isActive ? " active" : "");
+        btn.disabled = tsBusy;
+        const info = document.createElement("span");
+        const strong = document.createElement("strong");
+        strong.textContent = node.hostName;
+        const sub = document.createElement("span");
+        sub.className = "ts-node-sub";
+        const parts = [node.ip];
+        if (node.location) parts.push(node.location);
+        else if (node.os) parts.push(node.os);
+        if (!node.online) parts.push("offline");
+        sub.textContent = parts.filter(Boolean).join(" · ");
+        info.appendChild(strong);
+        info.appendChild(sub);
+        btn.appendChild(info);
+        if (isActive) {
+          const p = document.createElement("span");
+          p.className = "pill pill-running";
+          p.textContent = "active";
+          btn.appendChild(p);
+        }
+        btn.addEventListener("click", () => saveTailscale({ exitNode: target }));
+        nodesWrap.appendChild(btn);
+      }
+      tsPanelBody.appendChild(nodesWrap);
+
+      const customExitForm = document.createElement("form");
+      customExitForm.className = "ts-grid";
+      customExitForm.innerHTML =
+        '<div class="field"><label for="ts-custom-exit">Custom exit node (IP or MagicDNS name)</label><input id="ts-custom-exit" type="text" placeholder="apple-tv or 100.x.y.z" autocomplete="off" /></div>' +
+        '<div class="field"><label for="ts-rotate-key">Replace auth key (optional)</label><input id="ts-rotate-key" type="password" placeholder="tskey-auth-…" autocomplete="off" /></div>' +
+        '<button class="btn btn-primary" type="submit"' + (tsBusy ? " disabled" : "") + '>' + (tsBusy ? "Applying…" : "Apply to all") + '</button>';
+      customExitForm.querySelector("#ts-custom-exit").value = tsCfg.exitNode || "";
+      customExitForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const exitNode = customExitForm.querySelector("#ts-custom-exit").value.trim();
+        const authKey = customExitForm.querySelector("#ts-rotate-key").value.trim();
+        saveTailscale({
+          ...(authKey ? { authKey } : {}),
+          exitNode,
+        });
+      });
+      tsPanelBody.appendChild(customExitForm);
+
+      const foot = document.createElement("div");
+      foot.className = "ts-foot";
+      const refBtn = document.createElement("button");
+      refBtn.type = "button";
+      refBtn.className = "btn btn-sm";
+      refBtn.disabled = tsBusy;
+      refBtn.textContent = "Refresh exit nodes";
+      refBtn.addEventListener("click", () => loadTailscale());
+      const discBtn = document.createElement("button");
+      discBtn.type = "button";
+      discBtn.className = "btn btn-sm btn-danger";
+      discBtn.disabled = tsBusy;
+      discBtn.textContent = "Disconnect Tailscale";
+      discBtn.addEventListener("click", () => disconnectTailscaleAccount());
+      foot.appendChild(refBtn);
+      foot.appendChild(discBtn);
+      tsPanelBody.appendChild(foot);
+    }
+
+    tsToggleBtn.addEventListener("click", () => {
+      const open = tsPanel.classList.toggle("open");
+      tsToggleBtn.setAttribute("aria-expanded", String(open));
+      if (open) {
+        renderTailscalePanel();
+        loadTailscale();
+      }
+    });
+
     newBrowserBtn.addEventListener("click", () => {
       createInstance("", "", newBrowserBtn);
     });
@@ -1141,6 +1530,7 @@ export function renderDashboardPage(params: {
 
     // Render server-supplied list immediately for instant 1-click enter,
     // then hydrate live running/sleeping status in the background.
+    updateTsChrome();
     renderInstances(INITIAL_INSTANCES, false);
     loadInstances();
   })();
@@ -1153,7 +1543,7 @@ export function renderDashboardPage(params: {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
-      "Referrer-Policy": "no-referrer",
+      "Referrer-Policy": "same-origin",
     },
   });
 }
