@@ -53,7 +53,7 @@ sudo systemctl enable --now browsish-server
 
 ## 4. Cloudflare Containers (`deploy/cloudflare/`)
 
-`deploy/cloudflare/` deploys the Linux `browsish-chrome` runtime bundle on Cloudflare Containers using the `durable_object` scheduling policy, OpenID Connect login via [bouncer.semistrict.com](https://bouncer.semistrict.com), HS256 JWT capability URLs, one SQLite Durable Object (`BrowsishContainer`) per browser profile instance, one SQLite Durable Object (`BrowsishUser`) per authenticated user, native Container Snapshots (`ctx.container.snapshotContainer()`), automatic R2 profile migration across container image upgrades, iOS Home Screen PWA & Web Push, and automatic idle shutdown.
+`deploy/cloudflare/` deploys the Linux `browsish-chrome` runtime bundle on Cloudflare Containers using the `durable_object` scheduling policy, OpenID Connect login via [bouncer.semistrict.com](https://bouncer.semistrict.com), HS256 JWT capability URLs, one SQLite Durable Object (`BrowsishContainer`) per browser profile instance, one SQLite Durable Object (`BrowsishUser`) per authenticated user, decoupled R2 profile persistence (`/data/profile` + `/data/tailscale` streamed to versioned cache-excluded `.tar.gz` objects in R2 so profiles never couple to container image digests or expire after 30 days, with automatic one-time extraction of any legacy Container Snapshots), account-wide Tailscale userspace exit nodes, iOS Home Screen PWA & Web Push, and automatic idle shutdown.
 
 - **Bouncer Login & Instance Dashboard (`/`):**
   - Visiting `/` signs users in with passwordless email magic-link OIDC + PKCE S256 via `https://bouncer.semistrict.com` (zero app registration, ES256 JWKS verification, rotating `refresh_token` stored server-side per user).

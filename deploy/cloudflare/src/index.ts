@@ -104,6 +104,31 @@ type SnapshotRecord = {
   updated_at: number;
 };
 
+type ProfileArchiveRecord = {
+  r2_key: string;
+  size_bytes: number;
+  updated_at: number;
+};
+
+const PROFILE_TAR_EXCLUDES = [
+  '--exclude="profile/*/Cache"',
+  '--exclude="profile/*/Code Cache"',
+  '--exclude="profile/*/GPUCache"',
+  '--exclude="profile/*/DawnGraphiteCache"',
+  '--exclude="profile/*/DawnWebGPUCache"',
+  '--exclude="profile/*/Service Worker/CacheStorage"',
+  '--exclude="profile/*/Service Worker/ScriptCache"',
+  '--exclude="profile/GrShaderCache"',
+  '--exclude="profile/GraphiteDawnCache"',
+  '--exclude="profile/ShaderCache"',
+  '--exclude="profile/component_crx_cache"',
+  '--exclude="profile/Crash Reports"',
+  '--exclude="profile/BrowserMetrics*"',
+  '--exclude="profile/SingletonLock"',
+  '--exclude="profile/SingletonSocket"',
+  '--exclude="profile/SingletonCookie"',
+].join(" ");
+
 interface ContainerActivity {
   active_clients: number;
   last_activity_ms: number;
@@ -1802,6 +1827,12 @@ export class BrowsishContainer extends DurableObject<Env> {
         size_bytes INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS profile_archive (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        r2_key TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS runtime_state (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -1925,24 +1956,48 @@ export class BrowsishContainer extends DurableObject<Env> {
     return rows.length > 0 ? rows[0] : null;
   }
 
-  private saveSnapshot(row: SnapshotRecord): void {
+  private clearSnapshot(): void {
+    this.ctx.storage.sql.exec("DELETE FROM instance_snapshot WHERE id = 1");
+  }
+
+  private getProfileArchive(): ProfileArchiveRecord | null {
+    const rows = this.ctx.storage.sql
+      .exec<ProfileArchiveRecord>(
+        "SELECT r2_key, size_bytes, updated_at FROM profile_archive WHERE id = 1",
+      )
+      .toArray();
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  private saveProfileArchive(row: ProfileArchiveRecord): void {
     this.ctx.storage.sql.exec(
-      `INSERT INTO instance_snapshot (id, snapshot_id, image_ref, size_bytes, updated_at)
-       VALUES (1, ?, ?, ?, ?)
+      `INSERT INTO profile_archive (id, r2_key, size_bytes, updated_at)
+       VALUES (1, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
-         snapshot_id = excluded.snapshot_id,
-         image_ref = excluded.image_ref,
+         r2_key = excluded.r2_key,
          size_bytes = excluded.size_bytes,
          updated_at = excluded.updated_at`,
-      row.snapshot_id,
-      row.image_ref,
+      row.r2_key,
       row.size_bytes,
       row.updated_at,
     );
   }
 
-  private clearSnapshot(): void {
-    this.ctx.storage.sql.exec("DELETE FROM instance_snapshot WHERE id = 1");
+  private clearProfileArchive(): void {
+    this.ctx.storage.sql.exec("DELETE FROM profile_archive WHERE id = 1");
+  }
+
+  private getEffectiveStoredSnapshot(): SnapshotRecord | null {
+    const archive = this.getProfileArchive();
+    if (archive) {
+      return {
+        snapshot_id: archive.r2_key,
+        image_ref: "r2-profile",
+        size_bytes: archive.size_bytes,
+        updated_at: archive.updated_at,
+      };
+    }
+    return this.getSnapshot();
   }
 
   private requireContainer(): Container {
@@ -2110,6 +2165,177 @@ export class BrowsishContainer extends DurableObject<Env> {
     await scheduler.wait(350);
   }
 
+  /**
+   * Streams cache-excluded `/data/profile` (+ `/data/tailscale`) from the running
+   * container into a versioned R2 object, atomically updating `profile_archive`
+   * before deleting the previous R2 object so profiles are 100% decoupled from
+   * container images.
+   */
+  private async exportDataToR2(
+    instanceId: string,
+    options: { allowFileChanged?: boolean } = {},
+  ): Promise<ProfileArchiveRecord | null> {
+    const container = this.requireContainer();
+    const prev = this.getProfileArchive();
+    const r2Key = `profiles/${sanitizeLabel(instanceId)}/${Date.now()}-${crypto.randomUUID()}.tar.gz`;
+    const liveFlags = options.allowFileChanged
+      ? "--ignore-failed-read --warning=no-file-changed"
+      : "";
+
+    const exportProc = await container.exec(
+      [
+        "sh",
+        "-c",
+        `DIRS=""; if [ -d /data/profile ] && [ -n "$(ls -A /data/profile 2>/dev/null)" ]; then DIRS="$DIRS profile"; fi; if [ -d /data/tailscale ] && [ -n "$(ls -A /data/tailscale 2>/dev/null)" ]; then DIRS="$DIRS tailscale"; fi; if [ -n "$DIRS" ]; then tar ${liveFlags} ${PROFILE_TAR_EXCLUDES} -I "gzip -1" -cf - -C /data $DIRS; fi`,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+
+    const stderrPromise = exportProc.stderr
+      ? new Response(exportProc.stderr).text()
+      : Promise.resolve("");
+
+    let uploadedBytes = 0;
+    try {
+      if (exportProc.stdout) {
+        uploadedBytes = await streamToR2(
+          this.env.PROFILE_MIGRATIONS,
+          r2Key,
+          exportProc.stdout,
+        );
+      }
+
+      const [exportExit, exportErr] = await Promise.all([
+        exportProc.exitCode,
+        stderrPromise,
+      ]);
+
+      // GNU tar returns 1 when files change mid-read during a live checkpoint.
+      const exitOk =
+        exportExit === 0 || (Boolean(options.allowFileChanged) && exportExit === 1);
+      if (!exitOk) {
+        if (uploadedBytes > 0) {
+          await this.env.PROFILE_MIGRATIONS.delete(r2Key).catch(() => {});
+        }
+        throw new Error(
+          `Profile archive export failed (exit ${exportExit}): ${exportErr.slice(0, 300)}`,
+        );
+      }
+
+      if (uploadedBytes === 0) {
+        return prev;
+      }
+
+      const row: ProfileArchiveRecord = {
+        r2_key: r2Key,
+        size_bytes: uploadedBytes,
+        updated_at: Date.now(),
+      };
+      this.saveProfileArchive(row);
+      this.clearSnapshot();
+      this.setState("last_checkpoint_ms", String(row.updated_at));
+
+      if (prev && prev.r2_key !== r2Key) {
+        await this.env.PROFILE_MIGRATIONS.delete(prev.r2_key).catch((err) =>
+          console.warn("Failed to delete superseded R2 profile archive:", err),
+        );
+      }
+
+      return row;
+    } catch (err) {
+      if (uploadedBytes > 0) {
+        await this.env.PROFILE_MIGRATIONS.delete(r2Key).catch(() => {});
+      }
+      throw err;
+    }
+  }
+
+  private async restoreDataFromR2(archive: ProfileArchiveRecord): Promise<void> {
+    const container = this.requireContainer();
+    const obj = await this.env.PROFILE_MIGRATIONS.get(archive.r2_key);
+    if (!obj || !obj.body) {
+      console.warn(
+        `R2 profile archive ${archive.r2_key} missing; releasing container with empty profile`,
+      );
+      this.clearProfileArchive();
+      await container.exec(["sh", "-c", "mkdir -p /run/browsish && touch /run/browsish/migration_ready"]);
+      return;
+    }
+
+    const importProc = await container.exec(
+      [
+        "sh",
+        "-c",
+        "mkdir -p /data/profile /data/tailscale /run/browsish && tar -xzf - -C /data && rm -f /data/profile/SingletonLock /data/profile/SingletonSocket /data/profile/SingletonCookie && touch /run/browsish/migration_ready",
+      ],
+      { stdin: "pipe", stdout: "ignore", stderr: "pipe" },
+    );
+    const importStderrPromise = importProc.stderr
+      ? new Response(importProc.stderr).text()
+      : Promise.resolve("");
+
+    await obj.body.pipeTo(importProc.stdin!);
+
+    const [importExit, importErr] = await Promise.all([
+      importProc.exitCode,
+      importStderrPromise,
+    ]);
+    if (importExit !== 0) {
+      throw new Error(
+        `Profile archive restore failed (exit ${importExit}): ${importErr.slice(0, 300)}`,
+      );
+    }
+  }
+
+  /**
+   * One-time extraction of a legacy Cloudflare Container Snapshot into decoupled
+   * R2 profile storage. Once extracted, the legacy snapshot record is removed and
+   * all future wakes/upgrades boot directly onto the latest container image.
+   */
+  private async migrateLegacySnapshotToR2(
+    instanceId: string,
+    legacy: SnapshotRecord,
+  ): Promise<ProfileArchiveRecord | null> {
+    const container = this.requireContainer();
+    console.log(
+      `Extracting legacy container snapshot ${legacy.snapshot_id} for ${instanceId} to decoupled R2 profile`,
+    );
+
+    try {
+      container.start({
+        containerSnapshot: { id: legacy.snapshot_id },
+        entrypoint: ["sleep", "infinity"],
+        instance: INSTANCE_TYPE,
+        enableInternet: false,
+      });
+      await this.waitForContainerShell();
+    } catch (err) {
+      if (container.running) {
+        await this.destroyAndWait("Failed legacy snapshot extract start").catch(() => {});
+      }
+      if (isPermanentSnapshotMissingError(err)) {
+        console.warn(
+          `Legacy snapshot ${legacy.snapshot_id} permanently missing; starting fresh:`,
+          err,
+        );
+        this.clearSnapshot();
+        return null;
+      }
+      throw err;
+    }
+
+    try {
+      const archive = await this.exportDataToR2(instanceId, { allowFileChanged: false });
+      await this.destroyAndWait("Completed legacy snapshot extraction to R2");
+      return archive;
+    } catch (err) {
+      if (container.running) {
+        await this.destroyAndWait("Failed legacy snapshot export").catch(() => {});
+      }
+      throw err;
+    }
+  }
+
   private async quiesceAndSnapshotAndDestroy(
     instanceId: string,
     reason: string,
@@ -2117,10 +2343,8 @@ export class BrowsishContainer extends DurableObject<Env> {
     const container = this.requireContainer();
     if (!container.running) {
       this.deleteState("active_image_ref");
-      return null;
+      return this.getEffectiveStoredSnapshot();
     }
-
-    const imageRef = this.getState("active_image_ref") ?? this.getCurrentImageRef();
 
     try {
       const proc = await container.exec(["/usr/local/bin/browsish-ctl", "quiesce"]);
@@ -2131,309 +2355,49 @@ export class BrowsishContainer extends DurableObject<Env> {
       }
     } catch (err) {
       await container.exec(["/usr/local/bin/browsish-ctl", "resume"]).catch(() => {});
-      throw new Error("Refusing to snapshot/destroy container after quiesce failure", {
+      throw new Error("Refusing to archive/destroy container after quiesce failure", {
         cause: err,
       });
     }
 
-    let snap: { id: string; size: number };
+    let archive: ProfileArchiveRecord | null;
     try {
-      snap = await container.snapshotContainer({
-        name: `${reason}-${sanitizeLabel(instanceId)}-${Date.now()}`,
-      });
+      archive = await this.exportDataToR2(instanceId, { allowFileChanged: false });
     } catch (err) {
-      // Quiesce succeeded, so resume Chromium before propagating the error so the
-      // container doesn't remain stuck paused while still running.
       await container.exec(["/usr/local/bin/browsish-ctl", "resume"]).catch(() => {});
       throw err;
     }
 
-    const row: SnapshotRecord = {
-      snapshot_id: snap.id,
-      image_ref: imageRef,
-      size_bytes: snap.size,
-      updated_at: Date.now(),
-    };
-    this.saveSnapshot(row);
-    this.setState("last_checkpoint_ms", String(row.updated_at));
-
-    await this.destroyAndWait(`Stopped after ${reason} snapshot`);
+    await this.destroyAndWait(`Stopped after ${reason} R2 profile save`);
     this.deleteState("active_image_ref");
-    return row;
+    return archive
+      ? {
+          snapshot_id: archive.r2_key,
+          image_ref: "r2-profile",
+          size_bytes: archive.size_bytes,
+          updated_at: archive.updated_at,
+        }
+      : null;
   }
 
   private async takeLiveSnapshot(
     instanceId: string,
-    reason: string,
+    _reason: string,
   ): Promise<SnapshotRecord> {
     const container = this.requireContainer();
     if (!container.running) {
       throw new Error("Container is not running");
     }
-    const imageRef = this.getState("active_image_ref") ?? this.getCurrentImageRef();
-    const snap = await container.snapshotContainer({
-      name: `${reason}-${sanitizeLabel(instanceId)}-${Date.now()}`,
-    });
-    const row: SnapshotRecord = {
-      snapshot_id: snap.id,
-      image_ref: imageRef,
-      size_bytes: snap.size,
-      updated_at: Date.now(),
+    const archive = await this.exportDataToR2(instanceId, { allowFileChanged: true });
+    if (!archive) {
+      throw new Error("Profile directory is empty");
+    }
+    return {
+      snapshot_id: archive.r2_key,
+      image_ref: "r2-profile",
+      size_bytes: archive.size_bytes,
+      updated_at: archive.updated_at,
     };
-    this.saveSnapshot(row);
-    this.setState("last_checkpoint_ms", String(row.updated_at));
-    return row;
-  }
-
-  /**
-   * Automatically migrates `/data/profile` when a newer browsish container image is deployed.
-   */
-  private async migrateSnapshotToCurrentImage(
-    instanceId: string,
-    stored: SnapshotRecord,
-    targetImage: string,
-  ): Promise<SnapshotRecord | null> {
-    const container = this.requireContainer();
-    const r2Key = `migrations/${sanitizeLabel(instanceId)}-${Date.now()}-${crypto.randomUUID()}.tar.gz`;
-    let uploadedBytes = 0;
-
-    console.log(
-      `Migrating profile for ${instanceId} from ${stored.image_ref} -> ${targetImage}`,
-    );
-
-    try {
-      try {
-        container.start({
-          containerSnapshot: { id: stored.snapshot_id },
-          entrypoint: ["sleep", "infinity"],
-          instance: INSTANCE_TYPE,
-          enableInternet: false,
-        });
-        await this.waitForContainerShell();
-      } catch (err) {
-        if (container.running) {
-          await this.destroyAndWait("Failed migration source start").catch(() => {});
-        }
-        if (isPermanentSnapshotMissingError(err)) {
-          console.warn(
-            `Old snapshot ${stored.snapshot_id} is permanently unavailable; starting fresh on new image:`,
-            err,
-          );
-          this.clearSnapshot();
-          return null;
-        }
-        // Preserve stored snapshot metadata on transient startup/shell failures so
-        // the user's profile is never silently wiped.
-        throw err;
-      }
-
-      const exportProc = await container.exec(
-        [
-          "sh",
-          "-c",
-          'DIRS=""; if [ -d /data/profile ] && [ -n "$(ls -A /data/profile 2>/dev/null)" ]; then DIRS="$DIRS profile"; fi; if [ -d /data/tailscale ] && [ -n "$(ls -A /data/tailscale 2>/dev/null)" ]; then DIRS="$DIRS tailscale"; fi; if [ -n "$DIRS" ]; then tar --exclude="profile/*/Cache" --exclude="profile/*/Code Cache" --exclude="profile/*/GPUCache" --exclude="profile/GrShaderCache" --exclude="profile/GraphiteDawnCache" --exclude="profile/ShaderCache" --exclude="profile/Crash Reports" --exclude="profile/BrowserMetrics*" -czf - -C /data $DIRS; fi',
-        ],
-        { stdout: "pipe", stderr: "pipe" },
-      );
-
-      const stderrPromise = exportProc.stderr
-        ? new Response(exportProc.stderr).text()
-        : Promise.resolve("");
-
-      if (exportProc.stdout) {
-        uploadedBytes = await streamToR2(
-          this.env.PROFILE_MIGRATIONS,
-          r2Key,
-          exportProc.stdout,
-        );
-      }
-
-      const [exportExit, exportErr] = await Promise.all([
-        exportProc.exitCode,
-        stderrPromise,
-      ]);
-      if (exportExit !== 0) {
-        throw new Error(
-          `Profile export tar failed (exit ${exportExit}): ${exportErr}`,
-        );
-      }
-
-      await this.destroyAndWait("Completed profile export from old snapshot");
-
-      container.start({
-        image: targetImage,
-        entrypoint: ["sleep", "infinity"],
-        instance: INSTANCE_TYPE,
-        enableInternet: false,
-      });
-      await this.waitForContainerShell();
-
-      if (uploadedBytes > 0) {
-        const obj = await this.env.PROFILE_MIGRATIONS.get(r2Key);
-        if (!obj || !obj.body) {
-          throw new Error(`Temporary migration archive ${r2Key} missing in R2`);
-        }
-
-        const importProc = await container.exec(
-          [
-            "sh",
-            "-c",
-            "mkdir -p /data && rm -rf /data/profile /data/tailscale && tar -xzf - -C /data && rm -f /data/profile/SingletonLock /data/profile/SingletonSocket /data/profile/SingletonCookie && sync",
-          ],
-          { stdin: "pipe", stdout: "ignore", stderr: "pipe" },
-        );
-
-        const importStderrPromise = importProc.stderr
-          ? new Response(importProc.stderr).text()
-          : Promise.resolve("");
-
-        await obj.body.pipeTo(importProc.stdin!);
-
-        const [importExit, importErr] = await Promise.all([
-          importProc.exitCode,
-          importStderrPromise,
-        ]);
-        if (importExit !== 0) {
-          throw new Error(
-            `Profile import tar failed (exit ${importExit}): ${importErr}`,
-          );
-        }
-      }
-
-      const newSnap = await container.snapshotContainer({
-        name: `migrated-${sanitizeLabel(instanceId)}-${Date.now()}`,
-      });
-      const migratedRow: SnapshotRecord = {
-        snapshot_id: newSnap.id,
-        image_ref: targetImage,
-        size_bytes: newSnap.size,
-        updated_at: Date.now(),
-      };
-      this.saveSnapshot(migratedRow);
-
-      await this.destroyAndWait("Completed profile import onto new image");
-      console.log(
-        `Migrated ${instanceId} (${uploadedBytes} tar.gz bytes) -> snapshot ${newSnap.id}`,
-      );
-      return migratedRow;
-    } finally {
-      if (uploadedBytes > 0) {
-        await this.env.PROFILE_MIGRATIONS.delete(r2Key).catch((err) =>
-          console.warn("Failed to clean up temp R2 migration archive:", err),
-        );
-      }
-    }
-  }
-
-  /**
-   * Fast in-place upgrade when an idle container is already running on an older image:
-   * quiesce -> stream /data directly to R2 -> destroy old -> start new image with
-   * BROWSISH_WAIT_FOR_MIGRATION=1 -> extract R2 tar -> signal migration_ready -> healthz.
-   */
-  private async upgradeRunningContainerToCurrentImage(
-    instanceId: string,
-    targetImage: string,
-    containerEnv: Record<string, string> | undefined,
-  ): Promise<void> {
-    const container = this.requireContainer();
-    const r2Key = `migrations/${sanitizeLabel(instanceId)}-${Date.now()}-${crypto.randomUUID()}.tar.gz`;
-    let uploadedBytes = 0;
-
-    console.log(`Fast-upgrading running container ${instanceId} -> ${targetImage}`);
-
-    try {
-      const quiesceRes = await this.execCtl(["quiesce"]);
-      if (quiesceRes.exitCode !== 0) {
-        await this.execCtl(["resume"]).catch(() => {});
-        throw new Error(`browsish-ctl quiesce failed during upgrade: ${quiesceRes.stderr}`);
-      }
-
-      const exportProc = await container.exec(
-        [
-          "sh",
-          "-c",
-          'DIRS=""; if [ -d /data/profile ] && [ -n "$(ls -A /data/profile 2>/dev/null)" ]; then DIRS="$DIRS profile"; fi; if [ -d /data/tailscale ] && [ -n "$(ls -A /data/tailscale 2>/dev/null)" ]; then DIRS="$DIRS tailscale"; fi; if [ -n "$DIRS" ]; then tar --exclude="profile/*/Cache" --exclude="profile/*/Code Cache" --exclude="profile/*/GPUCache" --exclude="profile/GrShaderCache" --exclude="profile/GraphiteDawnCache" --exclude="profile/ShaderCache" --exclude="profile/Crash Reports" --exclude="profile/BrowserMetrics*" -czf - -C /data $DIRS; fi',
-        ],
-        { stdout: "pipe", stderr: "pipe" },
-      );
-
-      const stderrPromise = exportProc.stderr
-        ? new Response(exportProc.stderr).text()
-        : Promise.resolve("");
-
-      if (exportProc.stdout) {
-        uploadedBytes = await streamToR2(
-          this.env.PROFILE_MIGRATIONS,
-          r2Key,
-          exportProc.stdout,
-        );
-      }
-
-      const [exportExit, exportErr] = await Promise.all([
-        exportProc.exitCode,
-        stderrPromise,
-      ]);
-      if (exportExit !== 0) {
-        await this.execCtl(["resume"]).catch(() => {});
-        throw new Error(`Fast-upgrade export tar failed (exit ${exportExit}): ${exportErr}`);
-      }
-
-      await this.destroyAndWait("Completed direct profile export for fast upgrade");
-
-      const bootEnv: Record<string, string> = {
-        ...(containerEnv ?? {}),
-        BROWSISH_WAIT_FOR_MIGRATION: "1",
-      };
-      container.start({
-        image: targetImage,
-        instance: INSTANCE_TYPE,
-        enableInternet: true,
-        env: bootEnv,
-      });
-      await container.setInactivityTimeout(CONTAINER_SAFETY_INACTIVITY_MS);
-      await this.waitForContainerShell();
-
-      if (uploadedBytes > 0) {
-        const obj = await this.env.PROFILE_MIGRATIONS.get(r2Key);
-        if (!obj || !obj.body) {
-          throw new Error(`Temporary migration archive ${r2Key} missing in R2`);
-        }
-        const importProc = await container.exec(
-          [
-            "sh",
-            "-c",
-            "mkdir -p /data /run/browsish && rm -rf /data/profile /data/tailscale && tar -xzf - -C /data && rm -f /data/profile/SingletonLock /data/profile/SingletonSocket /data/profile/SingletonCookie && sync && touch /run/browsish/migration_ready",
-          ],
-          { stdin: "pipe", stdout: "ignore", stderr: "pipe" },
-        );
-        const importStderrPromise = importProc.stderr
-          ? new Response(importProc.stderr).text()
-          : Promise.resolve("");
-        await obj.body.pipeTo(importProc.stdin!);
-        const [importExit, importErr] = await Promise.all([
-          importProc.exitCode,
-          importStderrPromise,
-        ]);
-        if (importExit !== 0) {
-          throw new Error(`Fast-upgrade import tar failed (exit ${importExit}): ${importErr}`);
-        }
-      } else {
-        await container.exec(["sh", "-c", "mkdir -p /run/browsish && touch /run/browsish/migration_ready"]);
-      }
-
-      await this.waitForHealthz();
-      const now = Date.now();
-      this.setState("active_image_ref", targetImage);
-      this.setState("last_activity_ms", String(now));
-      this.setState("last_checkpoint_ms", String(now));
-      this.clearSnapshot();
-    } finally {
-      if (uploadedBytes > 0) {
-        await this.env.PROFILE_MIGRATIONS.delete(r2Key).catch((err) =>
-          console.warn("Failed to clean up temp R2 migration archive:", err),
-        );
-      }
-    }
   }
 
   private async applyAccountTailscaleIfNeeded(
@@ -2534,20 +2498,12 @@ export class BrowsishContainer extends DurableObject<Env> {
         return;
       }
 
-      // If running an older image and idle, fast-upgrade in place (single container boot).
+      // If running an older image and idle, flush `/data` to R2 and stop so the
+      // unified boot path below starts straight onto the latest image.
       if (container.running && activeImage && activeImage !== targetImage) {
         const activity = await this.queryActivity();
         if (!activity || activity.active_clients === 0) {
-          await this.upgradeRunningContainerToCurrentImage(
-            instanceId,
-            targetImage,
-            containerEnv,
-          );
-          if (accountTs && accountTs.version > 0) {
-            this.setState("ts_synced_version", String(accountTs.version));
-          }
-          await this.ensureAlarmScheduled();
-          return;
+          await this.quiesceAndSnapshotAndDestroy(instanceId, "pre-upgrade");
         } else {
           await this.waitForHealthz();
           return;
@@ -2557,27 +2513,43 @@ export class BrowsishContainer extends DurableObject<Env> {
       }
 
       if (!container.running) {
-        let snapshot = this.getSnapshot();
-
-        if (snapshot && snapshot.image_ref !== targetImage) {
-          snapshot = await this.migrateSnapshotToCurrentImage(
-            instanceId,
-            snapshot,
-            targetImage,
-          );
+        let archive = this.getProfileArchive();
+        if (!archive) {
+          const legacySnap = this.getSnapshot();
+          if (legacySnap) {
+            archive = await this.migrateLegacySnapshotToR2(instanceId, legacySnap);
+          }
         }
 
-        const startAndWait = async (opts: ContainerStartupOptions) => {
-          for (let attempt = 0; attempt < 2; attempt++) {
-            container.start(opts);
+        const startOnLatestImage = async () => {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const bootEnv: Record<string, string> | undefined = archive
+              ? { ...(containerEnv ?? {}), BROWSISH_WAIT_FOR_MIGRATION: "1" }
+              : containerEnv;
             try {
+              container.start({
+                image: targetImage,
+                instance: INSTANCE_TYPE,
+                enableInternet: true,
+                env: bootEnv,
+              });
               await container.setInactivityTimeout(CONTAINER_SAFETY_INACTIVITY_MS);
+              if (archive) {
+                await this.waitForContainerShell();
+                await this.restoreDataFromR2(archive);
+              }
               await this.waitForHealthz();
               return;
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
-              if (attempt === 0 && msg.includes("not been started")) {
-                await scheduler.wait(500);
+              console.error(
+                `[${instanceId}] startOnLatestImage attempt ${attempt} failed (running=${container.running}, hasArchive=${Boolean(archive)}): ${msg}`,
+              );
+              if (container.running) {
+                await this.destroyAndWait("Failed container startup").catch(() => {});
+              }
+              if (attempt < 2 && msg.includes("not been started")) {
+                await scheduler.wait(500 * (attempt + 1));
                 continue;
               }
               throw err;
@@ -2585,65 +2557,27 @@ export class BrowsishContainer extends DurableObject<Env> {
           }
         };
 
-        let bootedFresh = false;
-        if (snapshot) {
-          try {
-            await startAndWait({
-              containerSnapshot: { id: snapshot.snapshot_id },
-              instance: INSTANCE_TYPE,
-              enableInternet: true,
-            });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (container.running) {
-              await this.destroyAndWait("Failed snapshot boot").catch(() => {});
-            }
-            if (isPermanentSnapshotMissingError(err)) {
-              console.warn(
-                `Snapshot ${snapshot.snapshot_id} permanently missing (${msg}); falling back to fresh image`,
-              );
-              this.clearSnapshot();
-              await startAndWait({
-                image: targetImage,
-                instance: INSTANCE_TYPE,
-                enableInternet: true,
-                env: containerEnv,
-              });
-              bootedFresh = true;
-            } else {
-              // Do not boot an empty profile over a transient restore failure (whose next
-              // checkpoint would overwrite the user's persisted profile).
-              throw err;
-            }
-          }
-        } else {
-          await startAndWait({
-            image: targetImage,
-            instance: INSTANCE_TYPE,
-            enableInternet: true,
-            env: containerEnv,
-          });
-          bootedFresh = true;
-        }
+        await startOnLatestImage();
 
         const now = Date.now();
         this.setState("active_image_ref", targetImage);
         this.setState("last_activity_ms", String(now));
         this.setState("last_checkpoint_ms", String(now));
-        if (bootedFresh && accountTs && accountTs.version > 0) {
+        if (!archive && accountTs && accountTs.version > 0) {
           this.setState("ts_synced_version", String(accountTs.version));
         }
         await this.ensureAlarmScheduled();
       }
     });
 
-    this.startingPromise = startTask.finally(() => {
-      if (this.startingPromise === startTask) {
+    const trackedStart = startTask.finally(() => {
+      if (this.startingPromise === trackedStart) {
         this.startingPromise = null;
       }
     });
+    this.startingPromise = trackedStart;
 
-    await this.startingPromise;
+    await trackedStart;
   }
 
   private async proxyReadOnlyWebSocket(
@@ -3050,10 +2984,20 @@ export class BrowsishContainer extends DurableObject<Env> {
       );
       const activeImageRef = this.getState("active_image_ref");
       const currentImageRef = this.getCurrentImageRef();
-      const snapshot = this.getSnapshot();
+      const profileArchive = this.getProfileArchive();
+      const legacySnapshot = this.getSnapshot();
+      const snapshot = this.getEffectiveStoredSnapshot();
+      const profileStorage = profileArchive
+        ? "r2"
+        : legacySnapshot
+          ? "legacy-snapshot"
+          : "none";
       const needsUpgrade = Boolean(
         (container.running && activeImageRef && activeImageRef !== currentImageRef) ||
-          (!container.running && snapshot && snapshot.image_ref !== currentImageRef),
+          (!container.running &&
+            !profileArchive &&
+            legacySnapshot &&
+            legacySnapshot.image_ref !== currentImageRef),
       );
       return Response.json({
         instanceId,
@@ -3062,6 +3006,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         idleShutdownMs: IDLE_SHUTDOWN_MS,
         running: container.running,
         needsUpgrade,
+        profileStorage,
         activeImageRef,
         currentImageRef,
         activity,
@@ -3147,11 +3092,19 @@ export class BrowsishContainer extends DurableObject<Env> {
         if (container.running) {
           await this.destroyAndWait("Instance removed by user");
         }
+        const archive = this.getProfileArchive();
+        if (archive) {
+          await this.env.PROFILE_MIGRATIONS.delete(archive.r2_key).catch((err) =>
+            console.warn("Failed to delete R2 profile archive on destroy:", err),
+          );
+          this.clearProfileArchive();
+        }
         this.clearSnapshot();
         this.deleteState("active_image_ref");
         this.deleteState("last_checkpoint_ms");
         this.deleteState("last_activity_ms");
         this.deleteState("start_url");
+        this.deleteState("ts_synced_version");
         await this.ctx.storage.deleteAlarm();
         return Response.json({ ok: true });
       });
