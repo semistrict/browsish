@@ -88,6 +88,8 @@ def main() -> int:
     callbacks: dict[str, str] = {}
     webm_fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "test-vp8.webm")
     webm_bytes = open(webm_fixture, "rb").read() if os.path.exists(webm_fixture) else b""
+    mp4_fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "test-h264.mp4")
+    mp4_bytes = open(mp4_fixture, "rb").read() if os.path.exists(mp4_fixture) else b""
 
     class MainHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -106,6 +108,13 @@ def main() -> int:
                 self.send_header("Content-Length", str(len(webm_bytes)))
                 self.end_headers()
                 self.wfile.write(webm_bytes)
+                return
+            if self.path == "/test.mp4":
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(mp4_bytes)))
+                self.end_headers()
+                self.wfile.write(mp4_bytes)
                 return
             if self.path == "/favicon.svg":
                 svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="#38bdf8"/></svg>'
@@ -142,6 +151,25 @@ def main() -> int:
                     osc.start();
                     await ac.resume().catch(() => {});
                     document.title = 'MediaPlaying:' + vid.videoWidth + 'x' + vid.videoHeight;
+                  });
+                </script></body></html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(html)
+                return
+            if self.path == "/media-h264":
+                html = b"""<!doctype html><html><head><title>H264Ready</title></head><body style="margin:0;background:#111;">
+                <video id="vid" src="/test.mp4" width="160" height="120" loop playsinline style="position:fixed;left:20px;top:20px;width:160px;height:120px;"></video>
+                <button id="play-h264" style="position:fixed;left:20px;top:160px;width:200px;height:60px;">Play H264</button>
+                <script>
+                  document.getElementById('play-h264').addEventListener('click', async () => {
+                    const vid = document.getElementById('vid');
+                    vid.muted = false;
+                    await vid.play();
+                    const report = () => fetch('/h264-ok', { method: 'POST', body: vid.videoWidth + 'x' + vid.videoHeight });
+                    if (vid.videoWidth > 0) report();
+                    else vid.addEventListener('loadeddata', report, { once: true });
                   });
                 </script></body></html>"""
                 self.send_response(200)
@@ -209,9 +237,9 @@ def main() -> int:
             self.end_headers()
             self.wfile.write(html)
 
-    socketserver.TCPServer.allow_reuse_address = True
-    srv_main = socketserver.TCPServer(("127.0.0.1", p_main), MainHandler)
-    srv_child = socketserver.TCPServer(("127.0.0.1", p_child), ChildHandler)
+    socketserver.ThreadingTCPServer.allow_reuse_address = True
+    srv_main = socketserver.ThreadingTCPServer(("127.0.0.1", p_main), MainHandler)
+    srv_child = socketserver.ThreadingTCPServer(("127.0.0.1", p_child), ChildHandler)
     threading.Thread(target=srv_main.serve_forever, daemon=True).start()
     threading.Thread(target=srv_child.serve_forever, daemon=True).start()
 
@@ -389,9 +417,26 @@ def main() -> int:
             assert tabs["active_tab_id"] == tabs["tabs"][2]["tab_id"]
             print("[PASS] 4. Multi-tab TabPool + Cmd+Click bg tab + target=_blank fg tab + favicons")
 
-            # Verify sandboxed renderer processes (no --no-sandbox!)
+            # Verify sandboxed renderer processes (no --no-sandbox!) across descendant tree (Linux uses zygote)
             ps_out = subprocess.check_output(["ps", "-axo", "pid,ppid,args"], text=True)
-            renderers = [l for l in ps_out.splitlines() if f" {p1.pid} " in l and "--type=renderer" in l]
+            proc_rows = []
+            children_by_ppid: dict[int, list[int]] = {}
+            for line in ps_out.splitlines()[1:]:
+                parts = line.strip().split(None, 2)
+                if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+                    continue
+                pid_i, ppid_i, cmd = int(parts[0]), int(parts[1]), parts[2]
+                proc_rows.append((pid_i, ppid_i, cmd))
+                children_by_ppid.setdefault(ppid_i, []).append(pid_i)
+            descendants = {p1.pid}
+            stack = [p1.pid]
+            while stack:
+                cur = stack.pop()
+                for ch in children_by_ppid.get(cur, ()):
+                    if ch not in descendants:
+                        descendants.add(ch)
+                        stack.append(ch)
+            renderers = [cmd for pid_i, _, cmd in proc_rows if pid_i in descendants and "--type=renderer" in cmd]
             assert len(renderers) >= 2, f"expected >=2 renderers, got {len(renderers)}"
             for rline in renderers:
                 assert "--no-sandbox" not in rline, f"sandbox disabled on renderer: {rline}"
@@ -536,6 +581,11 @@ def main() -> int:
             }};
             ws.onopen = async () => {{
               sendHello();
+              // Select primary tab (tab 1) before navigating to /media
+              const t1 = new Uint8Array(4);
+              new DataView(t1.buffer).setUint32(0, 1, true);
+              sendMsg(0x89, t1);
+              await new Promise(r => setTimeout(r, 250));
               // Navigate active tab to /media
               sendMsg(0x82, strB("http://127.0.0.1:{p_main}/media"));
               for (let i = 0; i < 60; i++) {{
@@ -544,10 +594,13 @@ def main() -> int:
                 if (active && active.title === "MediaReady") break;
                 await new Promise(r => setTimeout(r, 100));
               }}
-              await new Promise(r => setTimeout(r, 250));
-              // Click Play Media button at (100, 190)
+              await new Promise(r => setTimeout(r, 350));
+              // Click Play Media button at (100, 190); retry once if first click races paint
               sendPtr(1, 1, 0, 100, 190); sendPtr(2, 2, 0, 100, 190);
               for (let i = 0; i < 40 && !(vp8.length >= 4 && opus.length >= 8); i++) {{
+                if (i === 12 && vp8.length === 0 && opus.length === 0) {{
+                  sendPtr(3, 1, 0, 100, 190); sendPtr(4, 2, 0, 100, 190);
+                }}
                 await new Promise(r => setTimeout(r, 100));
               }}
               console.log(JSON.stringify({{ vp8, opus }}));
@@ -644,6 +697,84 @@ def main() -> int:
                         cproc2.communicate()
                     shutil.rmtree(cprof2, ignore_errors=True)
             print(f"[PASS] 7. Real VP8 video ({len(mres['vp8'])} frames, kf={mres['vp8'][0]['len']}B) + Opus 48kHz audio ({len(mres['opus'])} pkts) decoded via WebCodecs over H3")
+
+            # 7b. Real H.264/AAC MP4 playback (requires proprietary_codecs + Chrome FFmpeg branding)
+            assert mp4_bytes, f"missing offline mp4 fixture at {mp4_fixture}"
+            node_h264 = f"""
+            const ws = new WebSocket("ws://127.0.0.1:{http1}/ws");
+            ws.binaryType = "arraybuffer";
+            const enc = new TextEncoder();
+            function sendMsg(type, payload) {{
+              const f = new Uint8Array(10 + payload.length);
+              const h = new DataView(f.buffer);
+              h.setUint16(0, 0x4256, true); h.setUint8(2, 1); h.setUint8(3, type);
+              h.setUint32(6, payload.length, true); f.set(payload, 10);
+              ws.send(f);
+            }}
+            function strB(s) {{
+              const b = enc.encode(s); const o = new Uint8Array(2 + b.length);
+              new DataView(o.buffer).setUint16(0, b.length, true); o.set(b, 2); return o;
+            }}
+            function sendHello() {{
+              const nb = strB("h264-e2e"); const p = new Uint8Array(12 + nb.length);
+              const dv = new DataView(p.buffer);
+              dv.setFloat32(0, 1280, true); dv.setFloat32(4, 800, true); dv.setFloat32(8, 1, true);
+              p.set(nb, 12); sendMsg(0x80, p);
+            }}
+            function sendPtr(seq, kind, btn, x, y) {{
+              const p = new Uint8Array(19); const dv = new DataView(p.buffer);
+              dv.setBigUint64(0, BigInt(seq), true); dv.setUint8(8, kind); dv.setUint8(9, btn);
+              dv.setFloat32(10, x, true); dv.setFloat32(14, y, true); dv.setUint8(18, 0);
+              sendMsg(0x83, p);
+            }}
+            const vp8 = [];
+            const opus = [];
+            let capturing = false;
+            ws.onmessage = (ev) => {{
+              if (!capturing) return;
+              const buf = new Uint8Array(ev.data);
+              const t = buf[3], flags = buf[4];
+              const dv = new DataView(buf.buffer, buf.byteOffset + 10);
+              if (t === 0x0b && flags === 0 && dv.getUint8(8) === 5) {{
+                vp8.push({{
+                  w: dv.getUint32(9, true),
+                  h: dv.getUint32(13, true),
+                  kf: dv.getUint8(25) !== 0,
+                  len: dv.getUint32(26, true),
+                }});
+              }} else if (t === 0x0c && flags === 0) {{
+                opus.push({{ codec: dv.getUint8(4), sr: dv.getUint32(5, true), len: dv.getUint32(18, true) }});
+              }}
+            }};
+            ws.onopen = async () => {{
+              sendHello();
+              sendMsg(0x82, strB("http://127.0.0.1:{p_main}/media-h264"));
+              for (let i = 0; i < 60; i++) {{
+                const tabs = await (await fetch("http://127.0.0.1:{http1}/api/tabs")).json();
+                const active = tabs.tabs.find(t => t.tab_id === tabs.active_tab_id);
+                if (active && active.title === "H264Ready") break;
+                await new Promise(r => setTimeout(r, 100));
+              }}
+              await new Promise(r => setTimeout(r, 350));
+              capturing = true;
+              sendPtr(1, 1, 0, 100, 190); sendPtr(2, 2, 0, 100, 190);
+              for (let i = 0; i < 40 && !(vp8.length >= 4 && opus.length >= 4); i++) {{
+                if (i === 12 && vp8.length === 0 && opus.length === 0) {{
+                  sendPtr(3, 1, 0, 100, 190); sendPtr(4, 2, 0, 100, 190);
+                }}
+                await new Promise(r => setTimeout(r, 100));
+              }}
+              console.log(JSON.stringify({{ vp8, opus }}));
+              ws.close();
+              process.exit(0);
+            }};
+            """
+            hres = json.loads(subprocess.check_output(["node", "-e", node_h264], text=True, timeout=25).strip())
+            assert callbacks.get("/h264-ok") == "160x120", f"H.264 playback callback missing: {callbacks}"
+            assert len(hres["vp8"]) >= 4, f"expected >=4 VP8 frames from H.264 video: {hres}"
+            assert hres["vp8"][0]["w"] == 160 and hres["vp8"][0]["h"] == 120
+            assert len(hres["opus"]) >= 4, f"expected >=4 Opus packets from AAC audio: {hres}"
+            print(f"[PASS] 7b. Real H.264/AAC MP4 video ({len(hres['vp8'])} VP8 frames + {len(hres['opus'])} Opus pkts)")
         finally:
             p1.terminate()
             try:

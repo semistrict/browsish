@@ -82,7 +82,8 @@ symbol_level = 0
 blink_symbol_level = 0
 v8_symbol_level = 0
 enable_widevine = false
-proprietary_codecs = false
+proprietary_codecs = true
+ffmpeg_branding = "Chrome"
 angle_enable_metal = false
 GN
   if [ -n "$CC_WRAPPER" ]; then

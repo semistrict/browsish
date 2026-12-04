@@ -205,7 +205,8 @@ symbol_level = 0
 blink_symbol_level = 0
 v8_symbol_level = 0
 enable_widevine = false
-proprietary_codecs = false
+proprietary_codecs = true
+ffmpeg_branding = "Chrome"
 browsish_server_obj = "$GN_OBJ_PATH"
 GN
   if [ "$OS" = "Darwin" ]; then
