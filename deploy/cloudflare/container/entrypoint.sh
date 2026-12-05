@@ -70,16 +70,6 @@ on_term() {
   exit 0
 }
 
-CHROME_MAJOR="161"
-if [ -x /opt/browsish/chrome ]; then
-  CHROME_VER="$(/opt/browsish/chrome --product-version 2>/dev/null || true)"
-  CHROME_VER="${CHROME_VER%%.*}"
-  if [[ "$CHROME_VER" =~ ^[0-9]+$ ]]; then
-    CHROME_MAJOR="$CHROME_VER"
-  fi
-fi
-USER_AGENT="${BROWSISH_USER_AGENT:-Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_MAJOR}.0.0.0 Safari/537.36}"
-
 trap on_term TERM INT
 
 while [ "$SHUTTING_DOWN" -eq 0 ]; do
@@ -141,9 +131,6 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
       --remote-debugging-address=127.0.0.1 \
       "${CLIENT_ARGS[@]}" \
       "${START_ARGS[@]}" \
-      --user-agent="$USER_AGENT" \
-      --disable-blink-features=AutomationControlled \
-      --lang=en-US \
       --hide-scrollbars \
       --disable-smooth-scrolling \
       "${PROXY_ARGS[@]}" \
