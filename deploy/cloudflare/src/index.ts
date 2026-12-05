@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { shimKeyEvent } from "./key_event_shim.ts";
 import {
   buildSessionPayload,
   clearCookieHeader,
@@ -2689,9 +2690,12 @@ export class BrowsishContainer extends DurableObject<Env> {
     await trackedStart;
   }
 
-  private async proxyReadOnlyWebSocket(
-    forwarded: Request,
-  ): Promise<Response> {
+  /**
+   * Proxies a client WebSocket to the container, passing each client→server binary frame
+   * through `filter` (null drops it) and text frames only when `filter.text` is set.
+   * Server→client frames pass through as-is.
+   */
+  private async proxyWebSocket(forwarded: Request, filter: ClientFrameFilter): Promise<Response> {
     const upstreamRes = await this.requireContainer()
       .getTcpPort(BROWSISH_PORT)
       .fetch(forwarded);
@@ -2704,8 +2708,6 @@ export class BrowsishContainer extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
-
-    let helloForwarded = false;
 
     upstream.addEventListener("message", (event) => {
       try {
@@ -2731,41 +2733,23 @@ export class BrowsishContainer extends DurableObject<Env> {
       }
     });
 
-    // Edge-enforced read-only gate: allow ONLY the initial BVS ClientHello (0x80)
-    // so the viewer can attach and stream frames; silently drop all input/navigation/tab mutations.
-    server.addEventListener("message", async (event) => {
-      if (helloForwarded) {
-        return;
-      }
-      const data = event.data as unknown;
-      let bytes: Uint8Array | null = null;
-      if (ArrayBuffer.isView(data)) {
-        bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-      } else if (
-        data instanceof ArrayBuffer ||
-        (typeof data === "object" &&
-          data !== null &&
-          typeof (data as { byteLength?: unknown }).byteLength === "number")
-      ) {
-        bytes = new Uint8Array(data as ArrayBuffer);
-      } else if (
-        typeof data === "object" &&
-        data !== null &&
-        typeof (data as { arrayBuffer?: unknown }).arrayBuffer === "function"
-      ) {
-        bytes = new Uint8Array(await (data as Blob).arrayBuffer());
-      }
-      if (!bytes || bytes.byteLength < BVS_HEADER_LEN) {
-        return;
-      }
-      if (bytes[3] === BVS_MSG_CLIENT_HELLO) {
-        helloForwarded = true;
-        try {
-          upstream.send(bytes);
-        } catch (err) {
-          console.error("RO WS upstream.send failed:", err);
+    // Client frames must reach the container in order, but Blob payloads decode
+    // asynchronously, so each frame waits for the one before it.
+    let clientFrames: Promise<void> = Promise.resolve();
+    server.addEventListener("message", (event) => {
+      const data = event.data;
+      clientFrames = clientFrames.then(async () => {
+        const bytes = await frameBytes(data);
+        const out = bytes ? filter(bytes) : filter.text && typeof data === "string" ? data : null;
+        if (out === null) {
+          return;
         }
-      }
+        try {
+          upstream.send(out);
+        } catch (err) {
+          console.error("WS upstream.send failed:", err);
+        }
+      });
     });
 
     server.addEventListener("close", (event) => {
@@ -3577,12 +3561,62 @@ export class BrowsishContainer extends DurableObject<Env> {
       forwarded.headers.set("x-browsish-readonly", "1");
     }
 
-    if (isWsUpgrade && mode === "r") {
-      return this.proxyReadOnlyWebSocket(forwarded);
+    if (isWsUpgrade) {
+      return this.proxyWebSocket(forwarded, mode === "r" ? readOnlyFilter() : readWriteFilter());
     }
 
     return this.requireContainer().getTcpPort(BROWSISH_PORT).fetch(forwarded);
   }
+}
+
+/**
+ * Edge-enforced read-only gate: forwards ONLY the initial BVS ClientHello (0x80) so the
+ * viewer can attach and stream frames, and silently drops all input/navigation/tab mutations.
+ */
+interface ClientFrameFilter {
+  (frame: Uint8Array): Uint8Array | null;
+  /** Forward text frames unchanged. */
+  text: boolean;
+}
+
+function readOnlyFilter(): ClientFrameFilter {
+  let helloForwarded = false;
+  const filter = (frame: Uint8Array) => {
+    if (helloForwarded || frame.byteLength < BVS_HEADER_LEN || frame[3] !== BVS_MSG_CLIENT_HELLO) {
+      return null;
+    }
+    helloForwarded = true;
+    return frame;
+  };
+  return Object.assign(filter, { text: false });
+}
+
+/** Read/write sessions forward everything, with key events fixed up for old containers. */
+function readWriteFilter(): ClientFrameFilter {
+  return Object.assign((frame: Uint8Array) => shimKeyEvent(frame), { text: true });
+}
+
+/** The bytes of a WebSocket message, or null for a text message. */
+async function frameBytes(data: unknown): Promise<Uint8Array | null> {
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (
+    data instanceof ArrayBuffer ||
+    (typeof data === "object" &&
+      data !== null &&
+      typeof (data as { byteLength?: unknown }).byteLength === "number")
+  ) {
+    return new Uint8Array(data as ArrayBuffer);
+  }
+  if (
+    typeof data === "object" &&
+    data !== null &&
+    typeof (data as { arrayBuffer?: unknown }).arrayBuffer === "function"
+  ) {
+    return new Uint8Array(await (data as Blob).arrayBuffer());
+  }
+  return null;
 }
 
 function friendlyAuthError(code: string | null): string | null {
