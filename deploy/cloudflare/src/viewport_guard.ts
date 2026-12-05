@@ -164,3 +164,18 @@ function isConstantStepShrinkCascade(history: ShrinkSample[]): boolean {
   if (d1 < 50 || d1 > 140 || d2 < 50 || d2 > 140 || d3 < 50 || d3 > 140) return false;
   return Math.abs(d1 - d2) <= 4 && Math.abs(d2 - d3) <= 4;
 }
+
+/**
+ * Edge shim for pre-fix container client bundles: honors `globalThis.__browsishForceSW`
+ * inside `BrowsishRenderer.makeSurface` so nested Browsish instances running on SwiftShader
+ * use a software 2D CanvasKit surface that the outer Browsish capturer can read.
+ */
+export function shimSoftwareCanvasFallback(js: string): string {
+  if (js.includes("__browsishForceSW") || js.includes("forceSoftware")) {
+    return js;
+  }
+  return js.replace(
+    /static makeSurface\((\w+),(\w+)\)\{/,
+    'static makeSurface($1,$2){if(globalThis.__browsishForceSW){const _sw=$1.MakeSWCanvasSurface($2);if(_sw)return{surface:_sw,backend:"Software"};}',
+  );
+}

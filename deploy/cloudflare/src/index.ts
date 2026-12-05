@@ -4,6 +4,7 @@ import {
   encodeViewportResizeFrame,
   parseViewportFrame,
   RwViewportTracker,
+  shimSoftwareCanvasFallback,
   WS_CLOSE_SELF_NESTED,
   WS_CLOSE_SELF_NESTED_REASON,
 } from "./viewport_guard.ts";
@@ -480,6 +481,36 @@ function buildInjectedClientSnippet(params: {
   return `<script>
 (() => {
   const CFG = ${cfgJson};
+
+  // Detect software WebGL (e.g. SwiftShader when nested inside another Browsish container).
+  // Staying on MainThread + CanvasKit Software 2D canvas allows the outer Browsish capturer
+  // to stream the inner canvas pixels instead of dropping an OffscreenCanvas/GPU surface.
+  try {
+    const _sp = new URLSearchParams(location.search);
+    if (_sp.get("worker") !== "1") {
+      const _probe = document.createElement("canvas");
+      const _gl = _probe.getContext("webgl2") || _probe.getContext("webgl");
+      let _isSw = _sp.get("sw") === "1" || !_gl;
+      if (!_isSw && _gl) {
+        const _dbg = _gl.getExtension("WEBGL_debug_renderer_info");
+        const _ren = String(
+          (_dbg ? _gl.getParameter(_dbg.UNMASKED_RENDERER_WEBGL) : _gl.getParameter(_gl.RENDERER)) || "",
+        );
+        _isSw = /swiftshader|llvmpipe|softpipe|mesa offscreen|basic render driver/i.test(_ren);
+        const _lose = _gl.getExtension("WEBGL_lose_context");
+        if (_lose) _lose.loseContext();
+      }
+      if (_isSw) {
+        window.__browsishForceSW = true;
+        if (typeof HTMLCanvasElement !== "undefined") {
+          Object.defineProperty(HTMLCanvasElement.prototype, "transferControlToOffscreen", {
+            value: undefined,
+            configurable: true,
+          });
+        }
+      }
+    }
+  } catch {}
 
   // Rewrite root-relative /api/... calls to stay inside /i/<token>/api/...
   const origFetch = window.fetch.bind(window);
@@ -6016,15 +6047,40 @@ export default {
         readWriteUrl,
         hasDashboard,
       });
-      const injected = html.includes("</head>")
-        ? html.replace("</head>", `${pwaHeadTags}${snippet}\n</head>`)
-        : `${pwaHeadTags}${snippet}\n${html}`;
+      const injectedHtml = html.replace(
+        /(<script\b[^>]*\bsrc="\.\/assets\/index-[^"?]+\.js)(")/,
+        "$1?v=sw1$2",
+      );
+      const injected = injectedHtml.includes("</head>")
+        ? injectedHtml.replace("</head>", `${pwaHeadTags}${snippet}\n</head>`)
+        : `${pwaHeadTags}${snippet}\n${injectedHtml}`;
 
       const headers = new Headers(res.headers);
       headers.delete("content-length");
       headers.set("Referrer-Policy", "no-referrer");
       headers.set("Cache-Control", "no-store");
       return new Response(injected, { status: res.status, headers });
+    }
+
+    if (
+      innerPath.startsWith("/assets/index-") &&
+      innerPath.endsWith(".js") &&
+      res.status === 200
+    ) {
+      const originalJs = await res.text();
+      const patchedJs = shimSoftwareCanvasFallback(originalJs);
+      const headers = new Headers(res.headers);
+      headers.set("Referrer-Policy", "no-referrer");
+      if (patchedJs !== originalJs) {
+        headers.delete("content-length");
+        headers.delete("etag");
+        headers.set("Cache-Control", "no-store");
+      }
+      return new Response(patchedJs, {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
     }
 
     // Add no-referrer on all other responses under /i/<token>/ so capability URLs never leak.

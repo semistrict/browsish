@@ -153,8 +153,33 @@ async function boot() {
   const forceWs = params.get("transport") === "ws";
   const dprOverride = Number(params.get("dpr"));
   const forceMainThread = params.get("worker") === "0";
+  const forceWorker = params.get("worker") === "1";
+  const detectSoftwareWebGL = (): boolean => {
+    try {
+      const probe = document.createElement("canvas");
+      const gl = (probe.getContext("webgl2") ?? probe.getContext("webgl")) as
+        | WebGLRenderingContext
+        | null;
+      if (!gl) return true;
+      const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+      const renderer = String(
+        (dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)) ?? "",
+      );
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+      return /swiftshader|llvmpipe|softpipe|mesa offscreen|basic render driver/i.test(renderer);
+    } catch {
+      return false;
+    }
+  };
+  // When running inside a software-GL environment (such as a headless Browsish container
+  // using SwiftShader), prefer MainThread + CanvasKit Software 2D canvas so the outer
+  // Browsish capturer can read pixels from a software TextureLayerImpl instead of an
+  // uncaptured OffscreenCanvas SurfaceLayer or GPU-only WebGL SharedImage.
+  const forceSoftware = params.get("sw") === "1" || (!forceWorker && detectSoftwareWebGL());
   const useWorker =
-    !forceMainThread && typeof canvas.transferControlToOffscreen === "function";
+    !forceMainThread &&
+    !forceSoftware &&
+    typeof canvas.transferControlToOffscreen === "function";
 
   // Unique per-document token exposed on window so browsish-server can detect when
   // an instance is opened inside one of its own tabs and reject the self-nesting loop.
@@ -1363,7 +1388,7 @@ async function boot() {
       latestStats: () => cachedStats,
     };
   } else {
-    const renderer = await BrowsishRenderer.create(canvas, "MainThread", false);
+    const renderer = await BrowsishRenderer.create(canvas, "MainThread", false, forceSoftware);
     renderer.resize(initialVp.w, initialVp.h, initialVp.dpr);
     let inputSeq = 0n;
 

@@ -704,25 +704,25 @@ def main() -> int:
         run_nested_distinct_test(
             chrome_bin,
             launch_browsish,
-            inner_qs="transport=ws&worker=0",
+            inner_qs="transport=ws",
             verify_pixels=True,
             verify_resize=True,
         )
         print(
-            "[PASS] 1. Nested distinct Browsish (Outer A -> Inner B -> Target, worker=0): "
-            "exact layout, unshifted pixels, double-hop click, and live resize"
+            "[PASS] 1. Nested distinct Browsish (Outer A -> Inner B -> Target, default URL): "
+            "auto-software fallback, exact layout, unshifted pixels, double-hop click, and live resize"
         )
 
         run_nested_distinct_test(
             chrome_bin,
             launch_browsish,
-            inner_qs="transport=ws",
-            verify_pixels=False,
+            inner_qs="transport=ws&worker=0&sw=1",
+            verify_pixels=True,
             verify_resize=True,
         )
         print(
-            "[PASS] 2. Nested distinct Browsish (Outer A -> Inner B -> Target, default OffscreenWorker): "
-            "stable viewport, double-hop click, and live resize"
+            "[PASS] 2. Nested distinct Browsish (Outer A -> Inner B -> Target, explicit worker=0&sw=1): "
+            "exact layout, unshifted pixels, double-hop click, and live resize"
         )
 
     if args.test_self_nesting or args.self_nesting_only:

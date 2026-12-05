@@ -4,6 +4,7 @@ import {
   encodeViewportResizeFrame,
   parseViewportFrame,
   RwViewportTracker,
+  shimSoftwareCanvasFallback,
 } from "./src/viewport_guard.ts";
 
 function buildClientHello(w, h, dpr, name = "test") {
@@ -100,4 +101,16 @@ test("RwViewportTracker allows normal window resizing even with two connected vi
   assert.equal(tracker.recordViewport(b, { w: 1200, h: 760, dpr: 2 }, 1150).selfNestedLoop, false);
   assert.equal(tracker.recordViewport(b, { w: 1200, h: 725, dpr: 2 }, 1200).selfNestedLoop, false);
   assert.equal(tracker.recordViewport(b, { w: 1200, h: 680, dpr: 2 }, 1250).selfNestedLoop, false);
+});
+
+test("shimSoftwareCanvasFallback patches pre-fix makeSurface and skips already-updated bundles", () => {
+  const preFix =
+    'class R{static makeSurface(t,i){const l=t.MakeWebGLCanvasSurface(i);return{surface:l,backend:"WebGL2"}}}';
+  const patched = shimSoftwareCanvasFallback(preFix);
+  assert.notEqual(patched, preFix);
+  assert.match(patched, /if\(globalThis\.__browsishForceSW\)/);
+  // Idempotent on already-patched or native bundles.
+  assert.equal(shimSoftwareCanvasFallback(patched), patched);
+  const nativeBundle = "class R{static makeSurface(t,i,forceSoftware){return null}}";
+  assert.equal(shimSoftwareCanvasFallback(nativeBundle), nativeBundle);
 });
