@@ -1,5 +1,6 @@
 mod a11y;
 mod font_subsetter;
+mod keys;
 mod oopif;
 mod session_sink;
 
@@ -19,6 +20,7 @@ use bvs_proto::{
 };
 use font_subsetter::FontSubsetter;
 use futures_util::{SinkExt, StreamExt};
+use keys::{cdp_modifiers, virtual_key_code};
 use oopif::OopifComposer;
 use serde_json::{Value, json};
 pub use session_sink::{ClientKnownResources, SessionSink};
@@ -2579,65 +2581,6 @@ fn spawn_refresh_nav_meta(
             sink.emit_meta(encode_server_message(&meta));
         }
     });
-}
-
-fn virtual_key_code(code: &str, key: &str) -> u32 {
-    match code {
-        "Backspace" => 8,
-        "Tab" => 9,
-        "Enter" | "NumpadEnter" => 13,
-        "ShiftLeft" | "ShiftRight" => 16,
-        "ControlLeft" | "ControlRight" => 17,
-        "AltLeft" | "AltRight" => 18,
-        "Escape" => 27,
-        "Space" => 32,
-        "PageUp" => 33,
-        "PageDown" => 34,
-        "End" => 35,
-        "Home" => 36,
-        "ArrowLeft" => 37,
-        "ArrowUp" => 38,
-        "ArrowRight" => 39,
-        "ArrowDown" => 40,
-        "Delete" => 46,
-        _ => {
-            if let Some(ch) = code.strip_prefix("Key")
-                && let Some(b) = ch.as_bytes().first()
-                && b.is_ascii_uppercase()
-            {
-                return u32::from(*b);
-            }
-            if let Some(ch) = code.strip_prefix("Digit")
-                && let Some(b) = ch.as_bytes().first()
-                && b.is_ascii_digit()
-            {
-                return u32::from(*b);
-            }
-            key.bytes()
-                .next()
-                .map(|b| u32::from(b.to_ascii_uppercase()))
-                .unwrap_or(0)
-        }
-    }
-}
-
-fn cdp_modifiers(m: u8) -> u32 {
-    // BVS: bit 0=Shift, 1=Ctrl, 2=Alt, 3=Meta
-    // CDP: 1=Alt, 2=Ctrl, 4=Meta, 8=Shift
-    let mut out = 0u32;
-    if (m & 1) != 0 {
-        out |= 8;
-    }
-    if (m & 2) != 0 {
-        out |= 2;
-    }
-    if (m & 4) != 0 {
-        out |= 1;
-    }
-    if (m & 8) != 0 {
-        out |= 4;
-    }
-    out
 }
 
 /// Reads raw length-prefixed BVS v1 frames emitted by Chromium over a Unix socket,
