@@ -542,9 +542,54 @@ pub struct SelectOptionItem {
     pub group: String,
 }
 
+/// What kind of browser surface a tab-list entry is. Extension popups, side
+/// panels and offscreen documents are streamed and automated like tabs, but
+/// clients present them outside the tab strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum TabKind {
+    #[default]
+    Tab = 0,
+    ExtensionPopup = 1,
+    ExtensionSidePanel = 2,
+    OffscreenDocument = 3,
+}
+
+impl TabKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Tab),
+            1 => Some(Self::ExtensionPopup),
+            2 => Some(Self::ExtensionSidePanel),
+            3 => Some(Self::OffscreenDocument),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tab => "tab",
+            Self::ExtensionPopup => "extension_popup",
+            Self::ExtensionSidePanel => "extension_side_panel",
+            Self::OffscreenDocument => "offscreen_document",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "tab" => Some(Self::Tab),
+            "extension_popup" => Some(Self::ExtensionPopup),
+            "extension_side_panel" => Some(Self::ExtensionSidePanel),
+            "offscreen_document" => Some(Self::OffscreenDocument),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabInfo {
     pub tab_id: u32,
+    pub kind: TabKind,
     pub title: String,
     pub url: String,
     pub is_loading: bool,

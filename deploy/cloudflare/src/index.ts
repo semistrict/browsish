@@ -4606,7 +4606,7 @@ function createUserMcpBackend(
       };
     },
 
-    async callPlaywrightTool(params) {
+    async callContainerTool(params) {
       const record = await resolveRecord(params.instance, true);
       const [tsHeaders] = await Promise.all([
         buildAccountTsHeaders(),

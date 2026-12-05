@@ -107,6 +107,7 @@ MCP server endpoints (OAuth 2.1 + real `@playwright/mcp` tools):
   - R2 video capture & signed download URL tools (`browsish_start_video_recording`, `browsish_stop_video_recording`, `browsish_list_recordings`, `browsish_get_recording_url`, `browsish_delete_recording`, served with HTTP Range support at `/api/recordings/download/<token>`)
   - Account-wide Tailscale tools (`browsish_tailscale_status`, `browsish_tailscale_configure`, `browsish_tailscale_disconnect`)
   - All real `@playwright/mcp` `core` + `vision` browser tools (including inline PNG/JPEG/WebP screenshots via `browser_take_screenshot`).
+  - Extension development tools (`browsish_extension_*`, `browsish_prompts`, `browsish_prompt_resolve`, `browsish_notifications`, `browsish_notification_action`): load/reload unpacked extensions, real toolbar clicks, popup/side panel/options selection for the browser tools, commands, context menus, site access, service worker control and logs. See [EXTENSIONS.md](EXTENSIONS.md); the same tools run locally via `container/mcp/stdio.mjs`.
 
 Per-instance control endpoints (under `/i/<token>/`):
 - `GET /_browsish/status` — active container state, connected clients, idle timer, stored snapshot

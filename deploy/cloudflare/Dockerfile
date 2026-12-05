@@ -4,7 +4,7 @@ WORKDIR /opt/browsish-mcp
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 COPY container/mcp/package.json ./
 RUN npm install --omit=dev --no-audit --no-fund && npm cache clean --force
-COPY container/mcp/server.mjs ./
+COPY container/mcp/*.mjs ./
 
 FROM --platform=linux/amd64 debian:trixie-slim
 

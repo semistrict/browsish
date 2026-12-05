@@ -1,0 +1,135 @@
+# Build the Browsish extensions host and let it own extension install/permission dialogs
+
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1022,6 +1022,8 @@ source_set("core") {
+     "chrome_content_browser_client.cc",
+     "chrome_content_browser_client_binder_policies.cc",
+     "chrome_content_browser_client_binder_policies.h",
++    "browsish/browsish_extensions_host.cc",
++    "browsish/browsish_extensions_host.h",
+     "chrome_content_browser_client_navigation_throttles.cc",
+     "chrome_content_browser_client_navigation_throttles.h",
+     "chrome_content_browser_client_receiver_bindings.cc",
+diff --git a/chrome/browser/extensions/extension_install_prompt.h b/chrome/browser/extensions/extension_install_prompt.h
+--- a/chrome/browser/extensions/extension_install_prompt.h
++++ b/chrome/browser/extensions/extension_install_prompt.h
+@@ -60,6 +60,13 @@ class ExtensionInstallPrompt : public extensions::ExtensionInstallPromptClient {
+   // The implementations of this function are platform-specific.
+   static ShowDialogCallback GetDefaultShowDialogCallback();
+ 
++  // When set, GetDefaultShowDialogCallback() returns `callback` instead of
++  // the platform dialog. Browsish routes install and permission prompts to
++  // its prompt API with this; pass a null callback to restore the default.
++  static void SetShowDialogCallbackOverride(ShowDialogCallback callback);
++  // The current override (null when unset).
++  static const ShowDialogCallback& GetShowDialogCallbackOverride();
++
+   // Returns the appropriate prompt type for the given `extension`.
+   // TODO(devlin): This method is yucky - callers probably only care about one
+   // prompt type. We just need to comb through and figure out what it is.
+diff --git a/chrome/browser/extensions/extension_install_prompt.cc b/chrome/browser/extensions/extension_install_prompt.cc
+--- a/chrome/browser/extensions/extension_install_prompt.cc
++++ b/chrome/browser/extensions/extension_install_prompt.cc
+@@ -61,6 +61,27 @@ InstallPromptData::PromptType
+     ExtensionInstallPrompt::g_last_prompt_type_for_tests =
+         InstallPromptData::UNSET_PROMPT_TYPE;
+ 
++namespace {
++
++ExtensionInstallPrompt::ShowDialogCallback& ShowDialogCallbackOverride() {
++  static auto* cb = new ExtensionInstallPrompt::ShowDialogCallback();
++  return *cb;
++}
++
++}  // namespace
++
++// static
++void ExtensionInstallPrompt::SetShowDialogCallbackOverride(
++    ShowDialogCallback callback) {
++  ShowDialogCallbackOverride() = std::move(callback);
++}
++
++// static
++const ExtensionInstallPrompt::ShowDialogCallback&
++ExtensionInstallPrompt::GetShowDialogCallbackOverride() {
++  return ShowDialogCallbackOverride();
++}
++
+ // static
+ InstallPromptData::PromptType
+ ExtensionInstallPrompt::GetReEnablePromptTypeForExtension(
+diff --git a/chrome/browser/ui/views/extensions/extension_install_dialog_view.cc b/chrome/browser/ui/views/extensions/extension_install_dialog_view.cc
+--- a/chrome/browser/ui/views/extensions/extension_install_dialog_view.cc
++++ b/chrome/browser/ui/views/extensions/extension_install_dialog_view.cc
+@@ -1016,5 +1016,8 @@ END_METADATA
+ // static
+ ExtensionInstallPrompt::ShowDialogCallback
+ ExtensionInstallPrompt::GetDefaultShowDialogCallback() {
++  if (!GetShowDialogCallbackOverride().is_null()) {
++    return GetShowDialogCallbackOverride();
++  }
+   return base::BindRepeating(&ShowExtensionInstallDialogImpl);
+ }
+diff --git a/chrome/browser/devtools/chrome_devtools_manager_delegate.cc b/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
+--- a/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
++++ b/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
+@@ -67,6 +67,8 @@
+ #include "content/public/browser/media_stream_request.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
++#include "content/public/browser/security_principal.h"
++#include "content/public/browser/site_instance.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/common/buildflags.h"
+ #include "content/public/common/content_switches.h"
+@@ -356,6 +358,22 @@ std::string ChromeDevToolsManagerDelegate::GetTargetType(
+     return DevToolsAgentHost::kTypePage;
+   }
+ 
++  // Extension popups and side panels are pages. DevTools announces targets
++  // from WebContents::Init(), before ExtensionHost sets the view type and
++  // before the first commit lets GetExtensionInfo() identify the extension, so
++  // extension contents start out as pages too; otherwise auto-attaching CDP
++  // clients (e.g. Playwright) would see an "other" target and ignore it.
++  const auto view_type = extensions::GetViewType(web_contents);
++  if (view_type == extensions::mojom::ViewType::kExtensionPopup ||
++      view_type == extensions::mojom::ViewType::kExtensionSidePanel) {
++    return DevToolsAgentHost::kTypePage;
++  }
++  if (view_type == extensions::mojom::ViewType::kInvalid &&
++      web_contents->GetSiteInstance()->GetSecurityPrincipal().SchemeIs(
++          extensions::kExtensionScheme)) {
++    return DevToolsAgentHost::kTypePage;
++  }
++
+   std::string extension_name;
+   std::string extension_type;
+   if (GetExtensionInfo(web_contents, &extension_name, &extension_type)) {
+diff --git a/extensions/browser/extension_host.cc b/extensions/browser/extension_host.cc
+--- a/extensions/browser/extension_host.cc
++++ b/extensions/browser/extension_host.cc
+@@ -21,6 +21,7 @@
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/site_instance.h"
+ #include "content/public/browser/web_contents.h"
+ #include "extensions/browser/bad_message.h"
+ #include "extensions/browser/event_router.h"
+@@ -148,6 +149,14 @@ ExtensionHost::ExtensionHost(const Extension* extension,
+   create_params.is_never_composited =
+       host_type == mojom::ViewType::kExtensionBackgroundPage ||
+       host_type == mojom::ViewType::kOffscreenDocument;
++  if (host_type == mojom::ViewType::kExtensionPopup ||
++      host_type == mojom::ViewType::kExtensionSidePanel) {
++    // Start visible extension views in the extension's site so DevTools
++    // announces them as pages from creation (see
++    // ChromeDevToolsManagerDelegate::GetTargetType).
++    create_params.site_instance =
++        content::SiteInstance::CreateForURL(browser_context_, url);
++  }
+   host_contents_ = WebContents::Create(create_params);
+   host_contents_->SetOwnerLocationForDebug(FROM_HERE);
+   content::WebContentsObserver::Observe(host_contents_.get());

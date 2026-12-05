@@ -13,6 +13,7 @@ import {
   type ScrollNode,
   type ServerMessage,
   type TabInfo,
+  type TabKind,
 } from "./types";
 
 const textDecoder = new TextDecoder();
@@ -345,6 +346,19 @@ class BinReader {
   }
 }
 
+const TAB_KINDS: readonly TabKind[] = [
+  "tab",
+  "extension_popup",
+  "extension_side_panel",
+  "offscreen_document",
+];
+
+function decodeTabKind(raw: number): TabKind {
+  const kind = TAB_KINDS[raw];
+  if (!kind) throw new Error(`Unknown TabKind ${raw}`);
+  return kind;
+}
+
 export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
   const r = new BinReader(buf);
   const magic = r.u16();
@@ -504,6 +518,7 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
       for (let i = 0; i < count; i++) {
         tabs[i] = {
           tabId: p.u32(),
+          kind: decodeTabKind(p.u8()),
           title: p.str(),
           url: p.str(),
           isLoading: p.u8() !== 0,

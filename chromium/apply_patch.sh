@@ -66,6 +66,8 @@ copy_if_changed "$CAP_SRC/browsish_main.cc" "$SRC/headless/app/browsish_main.cc"
 
 copy_if_changed "$CAP_SRC/browsish_chrome_host.h" "$SRC/chrome/browser/browsish/browsish_chrome_host.h"
 copy_if_changed "$CAP_SRC/browsish_chrome_host.cc" "$SRC/chrome/browser/browsish/browsish_chrome_host.cc"
+copy_if_changed "$CAP_SRC/browsish_extensions_host.h" "$SRC/chrome/browser/browsish/browsish_extensions_host.h"
+copy_if_changed "$CAP_SRC/browsish_extensions_host.cc" "$SRC/chrome/browser/browsish/browsish_extensions_host.cc"
 copy_if_changed "$CAP_SRC/chrome_browser_main_extra_parts_browsish.h" "$SRC/chrome/browser/browsish/chrome_browser_main_extra_parts_browsish.h"
 copy_if_changed "$CAP_SRC/chrome_browser_main_extra_parts_browsish.cc" "$SRC/chrome/browser/browsish/chrome_browser_main_extra_parts_browsish.cc"
 copy_if_changed "$CAP_SRC/browsish_cursor_hook.h" "$SRC/content/public/browser/browsish_cursor_hook.h"

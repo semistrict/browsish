@@ -4,15 +4,14 @@
 
 #include "chrome/browser/browsish/browsish_chrome_host.h"
 
+#include <algorithm>
 #include <optional>
 #include <utility>
 #include <variant>
 
-#include "base/base64.h"
 #include "base/command_line.h"
-#include "base/files/file_path.h"
-#include "base/files/file_util.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
@@ -20,16 +19,18 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/values.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
-#include "chrome/browser/extensions/extension_action_runner.h"
 #include "chrome/browser/lifetime/application_lifetime.h"
+#include "chrome/browser/notifications/notification_common.h"
 #include "chrome/browser/notifications/notification_display_service_factory.h"
+#include "chrome/browser/notifications/notification_display_service_impl.h"
 #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
 #include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/ui/browser.h"
-#include "chrome/browser/ui/browser_window.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+#include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/common/notifications/notification_operation.h"
 #include "chrome/common/pref_names.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "components/content_settings/core/common/content_settings.h"
@@ -43,7 +44,7 @@
 #include "components/permissions/request_type.h"
 #include "components/permissions/resolvers/permission_prompt_options.h"
 #include "components/prefs/pref_service.h"
-#include "components/sessions/content/session_tab_helper.h"
+#include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/browsish_cursor_hook.h"
 #include "content/public/browser/devtools_agent_host.h"
@@ -52,25 +53,15 @@
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
-#include "extensions/browser/crx_installer.h"
-#include "extensions/browser/disable_reason.h"
-#include "extensions/browser/extension_action.h"
-#include "extensions/browser/extension_action_manager.h"
-#include "extensions/browser/extension_registrar.h"
-#include "extensions/browser/extension_registry.h"
-#include "extensions/browser/install/crx_install_error.h"
-#include "extensions/browser/unpacked_installer.h"
-#include "extensions/browser/uninstall_reason.h"
-#include "extensions/common/constants.h"
-#include "extensions/common/extension.h"
-#include "extensions/common/extension_set.h"
-#include "extensions/common/manifest_handlers/icons_handler.h"
-#include "extensions/common/manifest_handlers/options_page_info.h"
+#include "content/public/browser/web_contents_observer.h"
+#include "extensions/browser/extension_host.h"
+#include "extensions/browser/extension_host_registry.h"
+#include "ui/base/base_window.h"
 #include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/message_center/public/cpp/notification.h"
-#include "ui/message_center/public/cpp/notification_delegate.h"
+#include "ui/message_center/public/cpp/notifier_id.h"
 #include "url/gurl.h"
 
 namespace browsish {
@@ -206,80 +197,6 @@ const char* ContentSettingToString(ContentSetting setting) {
     default:
       return "default";
   }
-}
-
-std::string ReadExtensionIconDataUrl(const extensions::Extension& ext) {
-  const auto& icons = extensions::IconsInfo::GetIcons(&ext);
-  std::string rel_path =
-      icons.Get(48, ExtensionIconSet::Match::kBigger);
-  if (rel_path.empty()) {
-    rel_path = icons.Get(32, ExtensionIconSet::Match::kSmaller);
-  }
-  if (rel_path.empty()) {
-    return "";
-  }
-  base::FilePath icon_path = ext.path().AppendASCII(rel_path);
-  std::string bytes;
-  if (!base::ReadFileToStringWithMaxSize(icon_path, &bytes, 256 * 1024)) {
-    return "";
-  }
-  std::string mime = "image/png";
-  if (icon_path.MatchesExtension(FILE_PATH_LITERAL(".svg"))) {
-    mime = "image/svg+xml";
-  } else if (icon_path.MatchesExtension(FILE_PATH_LITERAL(".jpg")) ||
-             icon_path.MatchesExtension(FILE_PATH_LITERAL(".jpeg"))) {
-    mime = "image/jpeg";
-  } else if (icon_path.MatchesExtension(FILE_PATH_LITERAL(".webp"))) {
-    mime = "image/webp";
-  }
-  return "data:" + mime + ";base64," + base::Base64Encode(bytes);
-}
-
-base::DictValue SerializeExtension(Profile* profile,
-                                   const extensions::Extension& ext,
-                                   bool enabled,
-                                   int active_session_tab_id) {
-  base::DictValue item;
-  item.Set("id", ext.id());
-  item.Set("name", ext.name());
-  item.Set("version", ext.VersionString());
-  const std::string* desc = ext.manifest()->FindStringPath("description");
-  item.Set("description", desc ? *desc : std::string());
-  item.Set("enabled", enabled);
-  item.Set("is_component",
-           extensions::Manifest::IsComponentLocation(ext.location()));
-
-  const GURL& options_url = extensions::OptionsPageInfo::GetOptionsPage(&ext);
-  if (options_url.is_valid()) {
-    item.Set("options_url", options_url.spec());
-  }
-
-  std::string icon = ReadExtensionIconDataUrl(ext);
-  if (!icon.empty()) {
-    item.Set("icon_data_url", std::move(icon));
-  }
-
-  if (auto* mgr = extensions::ExtensionActionManager::Get(profile)) {
-    if (auto* action = mgr->GetExtensionAction(ext)) {
-      item.Set("has_action", true);
-      const int tab_id = active_session_tab_id > 0
-                             ? active_session_tab_id
-                             : extensions::ExtensionAction::kDefaultTabId;
-      GURL popup = action->GetPopupUrl(tab_id);
-      if (popup.is_valid()) {
-        item.Set("popup_url", popup.spec());
-      }
-      std::string title = action->GetTitle(tab_id);
-      if (!title.empty()) {
-        item.Set("action_title", title);
-      }
-      std::string badge = action->GetDisplayBadgeText(tab_id);
-      if (!badge.empty()) {
-        item.Set("badge_text", badge);
-      }
-    }
-  }
-  return item;
 }
 
 // Lightweight headless PermissionPrompt view so PermissionRequestManager
@@ -435,18 +352,58 @@ class BrowsishChromeHost::TabPermissionObserver final
   std::string current_prompt_id_;
 };
 
+// Forwards a target's destruction (e.g. a popup closing before Rust attached
+// it) and its console messages (extension page logs) to the host.
+class BrowsishChromeHost::TargetContentsObserver final
+    : public content::WebContentsObserver {
+ public:
+  TargetContentsObserver(BrowsishChromeHost* host,
+                         uint64_t tab_id,
+                         content::WebContents* web_contents)
+      : content::WebContentsObserver(web_contents),
+        host_(host),
+        tab_id_(tab_id) {}
+
+  void WebContentsDestroyed() override {
+    host_->OnTargetContentsDestroyed(tab_id_);
+  }
+
+  void OnDidAddMessageToConsole(
+      content::RenderFrameHost* source_frame,
+      blink::mojom::ConsoleMessageLevel log_level,
+      const std::u16string& message,
+      int32_t line_no,
+      const std::u16string& source_id,
+      const std::optional<std::u16string>& untrusted_stack_trace) override {
+    host_->OnTargetConsoleMessage(source_frame, log_level, message, line_no,
+                                  source_id);
+  }
+
+ private:
+  raw_ptr<BrowsishChromeHost> host_;
+  uint64_t tab_id_;
+};
+
 BrowsishChromeHost::TabEntry::TabEntry() = default;
 BrowsishChromeHost::TabEntry::~TabEntry() = default;
 BrowsishChromeHost::TabEntry::TabEntry(TabEntry&&) = default;
 BrowsishChromeHost::TabEntry& BrowsishChromeHost::TabEntry::operator=(
     TabEntry&&) = default;
 
+BrowsishChromeHost::PendingBvsReceiver::PendingBvsReceiver() = default;
+BrowsishChromeHost::PendingBvsReceiver::~PendingBvsReceiver() = default;
+BrowsishChromeHost::PendingBvsReceiver::PendingBvsReceiver(
+    PendingBvsReceiver&&) = default;
+BrowsishChromeHost::PendingBvsReceiver&
+BrowsishChromeHost::PendingBvsReceiver::operator=(PendingBvsReceiver&&) =
+    default;
+
 BrowsishChromeHost::ActiveNotification::ActiveNotification() = default;
 BrowsishChromeHost::ActiveNotification::~ActiveNotification() = default;
 BrowsishChromeHost::ActiveNotification::ActiveNotification(
-    ActiveNotification&&) = default;
+    const ActiveNotification&) = default;
 BrowsishChromeHost::ActiveNotification&
-BrowsishChromeHost::ActiveNotification::operator=(ActiveNotification&&) =
+BrowsishChromeHost::ActiveNotification::operator=(const ActiveNotification&) =
     default;
 
 BrowsishChromeHost& BrowsishChromeHost::Get() {
@@ -499,6 +456,15 @@ void BrowsishChromeHost::Initialize(Profile* profile) {
   content::SetBrowsishCursorCallback(
       &BrowsishChromeHost::OnCursorChangedStatic);
 
+  if (auto* collection = ProfileBrowserCollection::GetForProfile(profile_)) {
+    browser_collection_observation_.Observe(collection);
+    collection->ForEach([this](BrowserWindowInterface* browser) {
+      ObserveBrowser(browser);
+      return true;
+    });
+  }
+  extensions_host_ = std::make_unique<BrowsishExtensionsHost>(profile_, this);
+
   rust_callbacks_.on_bvs_envelope = &browsish_inproc_on_bvs_envelope;
   rust_callbacks_.on_cdp_message = &browsish_inproc_on_cdp_message;
   rust_callbacks_.on_tab_closed = &browsish_inproc_on_tab_closed;
@@ -515,10 +481,20 @@ void BrowsishChromeHost::Initialize(Profile* profile) {
 
 void BrowsishChromeHost::Shutdown() {
   content::SetBrowsishCursorCallback(nullptr);
+  extensions_host_.reset();
   if (notification_service_) {
     notification_service_->RemoveObserver(this);
     notification_service_ = nullptr;
   }
+  browser_collection_observation_.Reset();
+  for (BrowserWindowInterface* browser : observed_browsers_) {
+    if (TabStripModel* model = browser->GetTabStripModel()) {
+      model->RemoveObserver(this);
+    }
+  }
+  observed_browsers_.clear();
+  pending_bvs_prune_timer_.Stop();
+  pending_bvs_receivers_.clear();
   active_notifications_.clear();
   bvs_receivers_.Clear();
   for (auto& [id, entry] : tabs_) {
@@ -528,6 +504,7 @@ void BrowsishChromeHost::Shutdown() {
     if (entry.agent_host && entry.devtools_client) {
       entry.agent_host->DetachClient(entry.devtools_client.get());
     }
+    entry.contents_observer.reset();
     entry.agent_host.reset();
     entry.devtools_client.reset();
     entry.web_contents = nullptr;
@@ -603,7 +580,167 @@ BrowserWindowInterface* BrowsishChromeHost::EnsureBrowser(uint32_t width,
   if (browser_ && browser_->GetWindow()) {
     browser_->GetWindow()->Show();
   }
+  if (browser_) {
+    ObserveBrowser(browser_);
+  }
   return browser_;
+}
+
+void BrowsishChromeHost::ObserveBrowser(BrowserWindowInterface* browser) {
+  if (!browser || std::ranges::find(observed_browsers_, browser) !=
+                      observed_browsers_.end()) {
+    return;
+  }
+  TabStripModel* model = browser->GetTabStripModel();
+  if (!model) {
+    return;
+  }
+  observed_browsers_.push_back(browser);
+  model->AddObserver(this);
+}
+
+void BrowsishChromeHost::OnBrowserCreated(BrowserWindowInterface* browser) {
+  ObserveBrowser(browser);
+}
+
+void BrowsishChromeHost::OnBrowserClosed(BrowserWindowInterface* browser) {
+  if (std::erase(observed_browsers_, browser) > 0) {
+    if (TabStripModel* model = browser->GetTabStripModel()) {
+      model->RemoveObserver(this);
+    }
+  }
+  if (browser_ == browser) {
+    browser_ = nullptr;
+  }
+}
+
+void BrowsishChromeHost::OnTabStripModelChanged(
+    TabStripModel* tab_strip_model,
+    const TabStripModelChange& change,
+    const TabStripSelectionChange& selection) {
+  if (change.type() != TabStripModelChange::kInserted) {
+    return;
+  }
+  // Tabs Chrome creates on its own (window.open, target=_blank, modifier
+  // clicks, chrome.tabs.create, options pages, identity auth flows) become
+  // Browsish targets so they are visible and automatable.
+  for (const auto& inserted : change.GetInsert()->contents) {
+    content::WebContents* wc = inserted.contents;
+    if (!wc || wc_to_tab_id_.contains(wc)) {
+      continue;
+    }
+    const bool activate = tab_strip_model->GetActiveWebContents() == wc;
+    AdoptWebContents(wc, TargetKind::kTab, std::string(), activate);
+  }
+}
+
+void BrowsishChromeHost::AdoptWebContents(content::WebContents* wc,
+                                          TargetKind kind,
+                                          const std::string& extension_id,
+                                          bool activate) {
+  if (!wc || wc_to_tab_id_.contains(wc) || !rust_callbacks_.on_host_event) {
+    return;
+  }
+  const uint64_t tab_id = next_adopted_tab_id_++;
+  TabEntry entry;
+  entry.web_contents = wc;
+  entry.kind = kind;
+  entry.extension_id = extension_id;
+  entry.attached = false;
+  entry.contents_observer =
+      std::make_unique<TargetContentsObserver>(this, tab_id, wc);
+  wc_to_tab_id_[wc] = tab_id;
+  tabs_.emplace(tab_id, std::move(entry));
+
+  base::DictValue ev;
+  ev.Set("event", "target.created");
+  ev.Set("tab_id", static_cast<int>(tab_id));
+  ev.Set("kind", TargetKindName(kind));
+  ev.Set("url", wc->GetVisibleURL().spec());
+  ev.Set("activate", activate);
+  if (!extension_id.empty()) {
+    ev.Set("extension_id", extension_id);
+  }
+  if (auto* view = wc->GetRenderWidgetHostView()) {
+    const gfx::Size size = view->GetViewBounds().size();
+    ev.Set("width", size.width());
+    ev.Set("height", size.height());
+  }
+  EmitHostEvent(ev);
+}
+
+std::optional<uint64_t> BrowsishChromeHost::TargetIdForWebContents(
+    content::WebContents* wc) {
+  auto it = wc_to_tab_id_.find(wc);
+  if (it == wc_to_tab_id_.end()) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
+content::WebContents* BrowsishChromeHost::WebContentsForTarget(
+    std::optional<uint64_t> tab_id) {
+  if (tab_id) {
+    auto it = tabs_.find(*tab_id);
+    return it == tabs_.end() ? nullptr : it->second.web_contents.get();
+  }
+  if (browser_ && browser_->GetTabStripModel()) {
+    return browser_->GetTabStripModel()->GetActiveWebContents();
+  }
+  return nullptr;
+}
+
+BrowserWindowInterface* BrowsishChromeHost::ActivateTab(
+    content::WebContents* wc) {
+  tabs::TabInterface* tab =
+      wc ? tabs::TabInterface::MaybeGetFromContents(wc) : nullptr;
+  BrowserWindowInterface* browser =
+      tab ? tab->GetBrowserWindowInterface() : nullptr;
+  if (!browser || !browser->GetTabStripModel()) {
+    return nullptr;
+  }
+  TabStripModel* model = browser->GetTabStripModel();
+  const int index = model->GetIndexOfWebContents(wc);
+  if (index != TabStripModel::kNoTab && model->active_index() != index) {
+    model->ActivateTabAt(index);
+  }
+  wc->WasShown();
+  return browser;
+}
+
+void BrowsishChromeHost::AttachTarget(uint64_t tab_id) {
+  auto it = tabs_.find(tab_id);
+  if (it == tabs_.end() || it->second.attached || !it->second.web_contents) {
+    return;
+  }
+  TabEntry& entry = it->second;
+  content::WebContents* wc = entry.web_contents.get();
+  entry.attached = true;
+  if (!entry.contents_observer) {
+    entry.contents_observer =
+        std::make_unique<TargetContentsObserver>(this, tab_id, wc);
+  }
+  entry.devtools_client = std::make_unique<TabDevToolsClient>(this, tab_id);
+  entry.agent_host = content::DevToolsAgentHost::GetOrCreateFor(wc);
+  entry.agent_host->AttachClient(entry.devtools_client.get());
+  if (auto* prm = permissions::PermissionRequestManager::FromWebContents(wc)) {
+    prm->set_view_factory_for_testing(base::BindRepeating(
+        [](content::WebContents*, permissions::PermissionPrompt::Delegate*)
+            -> std::unique_ptr<permissions::PermissionPrompt> {
+          return std::make_unique<BrowsishPermissionPrompt>();
+        }));
+    entry.perm_observer =
+        std::make_unique<TabPermissionObserver>(this, tab_id, prm);
+  }
+  BindPendingBvsReceivers(wc, tab_id);
+
+  // The DevTools target id lets CDP clients (e.g. Playwright over
+  // --remote-debugging-port) map their pages to Browsish targets.
+  base::DictValue ev;
+  ev.Set("event", "target.attached");
+  ev.Set("tab_id", static_cast<int>(tab_id));
+  ev.Set("devtools_id", entry.agent_host->GetId());
+  EmitHostEvent(ev);
 }
 
 void BrowsishChromeHost::BindBvsSink(
@@ -614,10 +751,56 @@ void BrowsishChromeHost::BindBvsSink(
   if (!wc) return;
 
   auto it = wc_to_tab_id_.find(wc);
-  if (it == wc_to_tab_id_.end()) {
-    return;
+  if (it != wc_to_tab_id_.end()) {
+    auto tab_it = tabs_.find(it->second);
+    if (tab_it != tabs_.end() && tab_it->second.attached) {
+      bvs_receivers_.Add(this, std::move(receiver), it->second);
+      return;
+    }
   }
-  bvs_receivers_.Add(this, std::move(receiver), it->second);
+  // Not a target yet (e.g. a popup or new tab Chrome is still creating):
+  // hold the receiver so the frame's envelopes queue until adoption.
+  PendingBvsReceiver pending;
+  pending.web_contents = wc->GetWeakPtr();
+  pending.frame_id = rfh->GetGlobalId();
+  pending.receiver = std::move(receiver);
+  pending.created = base::TimeTicks::Now();
+  pending_bvs_receivers_.push_back(std::move(pending));
+  if (!pending_bvs_prune_timer_.IsRunning()) {
+    pending_bvs_prune_timer_.Start(
+        FROM_HERE, base::Seconds(5), this,
+        &BrowsishChromeHost::PrunePendingBvsReceivers);
+  }
+}
+
+void BrowsishChromeHost::BindPendingBvsReceivers(content::WebContents* wc,
+                                                 uint64_t tab_id) {
+  for (auto it = pending_bvs_receivers_.begin();
+       it != pending_bvs_receivers_.end();) {
+    if (it->web_contents.get() == wc &&
+        content::RenderFrameHost::FromID(it->frame_id)) {
+      bvs_receivers_.Add(this, std::move(it->receiver), tab_id);
+      it = pending_bvs_receivers_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void BrowsishChromeHost::PrunePendingBvsReceivers() {
+  // WebContents that never became targets within a short window (prerenders,
+  // internal UI) drop their receivers so their frames stop queueing.
+  const base::TimeTicks cutoff = base::TimeTicks::Now() - base::Seconds(15);
+  std::erase_if(pending_bvs_receivers_, [&](const PendingBvsReceiver& p) {
+    if (!p.web_contents || !content::RenderFrameHost::FromID(p.frame_id)) {
+      return true;
+    }
+    return p.created < cutoff &&
+           !wc_to_tab_id_.contains(p.web_contents.get());
+  });
+  if (pending_bvs_receivers_.empty()) {
+    pending_bvs_prune_timer_.Stop();
+  }
 }
 
 void BrowsishChromeHost::OpenTab(uint64_t tab_id,
@@ -679,32 +862,17 @@ void BrowsishChromeHost::OpenTabOnUIThread(uint64_t tab_id,
       content::WebContents::Create(create_params);
   content::WebContents* wc = wc_owned.get();
 
-  TabEntry entry;
-  entry.web_contents = wc;
-  entry.devtools_client = std::make_unique<TabDevToolsClient>(this, tab_id);
-  entry.agent_host = content::DevToolsAgentHost::GetOrCreateFor(wc);
-  entry.agent_host->AttachClient(entry.devtools_client.get());
-
   // Register before inserting/navigating so the very first Mojo BvsSink bind
   // and DevTools events map cleanly to `tab_id`.
+  TabEntry entry;
+  entry.web_contents = wc;
+  entry.kind = TargetKind::kTab;
   wc_to_tab_id_[wc] = tab_id;
   tabs_.emplace(tab_id, std::move(entry));
 
-  browser->tab_strip_model()->AppendWebContents(std::move(wc_owned),
-                                                /*foreground=*/true);
-
-  if (auto* prm = permissions::PermissionRequestManager::FromWebContents(wc)) {
-    prm->set_view_factory_for_testing(base::BindRepeating(
-        [](content::WebContents*, permissions::PermissionPrompt::Delegate*)
-            -> std::unique_ptr<permissions::PermissionPrompt> {
-          return std::make_unique<BrowsishPermissionPrompt>();
-        }));
-    auto it = tabs_.find(tab_id);
-    if (it != tabs_.end()) {
-      it->second.perm_observer =
-          std::make_unique<TabPermissionObserver>(this, tab_id, prm);
-    }
-  }
+  browser->GetTabStripModel()->AppendWebContents(std::move(wc_owned),
+                                                 /*foreground=*/true);
+  AttachTarget(tab_id);
 
   if (auto* view = wc->GetRenderWidgetHostView()) {
     view->SetSize(gfx::Size(static_cast<int>(width), static_cast<int>(height)));
@@ -722,34 +890,57 @@ void BrowsishChromeHost::OpenTabOnUIThread(uint64_t tab_id,
 void BrowsishChromeHost::CloseTabOnUIThread(uint64_t tab_id) {
   auto it = tabs_.find(tab_id);
   if (it == tabs_.end()) return;
+  content::WebContents* wc = it->second.web_contents.get();
+  const TargetKind kind = it->second.kind;
+  ForgetTarget(tab_id);
+  if (!wc) {
+    return;
+  }
 
+  if (kind != TargetKind::kTab) {
+    // Popups, side panels and offscreen documents close through their
+    // ExtensionHost, as when Chrome dismisses them.
+    if (auto* host = extensions::ExtensionHostRegistry::Get(profile_)
+                         ->GetExtensionHostForPrimaryMainFrame(
+                             wc->GetPrimaryMainFrame())) {
+      host->Close();
+    }
+    return;
+  }
+  tabs::TabInterface* tab = tabs::TabInterface::MaybeGetFromContents(wc);
+  BrowserWindowInterface* browser =
+      tab ? tab->GetBrowserWindowInterface() : nullptr;
+  if (browser && browser->GetTabStripModel()) {
+    TabStripModel* model = browser->GetTabStripModel();
+    int idx = model->GetIndexOfWebContents(wc);
+    if (idx != TabStripModel::kNoTab) {
+      model->CloseWebContentsAt(idx, TabCloseTypes::CLOSE_NONE);
+    }
+  }
+}
+
+void BrowsishChromeHost::ForgetTarget(uint64_t tab_id) {
+  auto it = tabs_.find(tab_id);
+  if (it == tabs_.end()) return;
   TabEntry entry = std::move(it->second);
   tabs_.erase(it);
 
-  content::WebContents* wc = entry.web_contents.get();
   if (entry.perm_observer) {
     if (!entry.perm_observer->current_prompt_id().empty()) {
       prompt_id_to_tab_id_.erase(entry.perm_observer->current_prompt_id());
     }
     entry.perm_observer->Detach();
   }
-  if (wc) {
-    wc_to_tab_id_.erase(wc);
+  if (entry.web_contents) {
+    wc_to_tab_id_.erase(entry.web_contents.get());
     entry.web_contents = nullptr;
   }
+  entry.contents_observer.reset();
   if (entry.agent_host && entry.devtools_client) {
     entry.agent_host->DetachClient(entry.devtools_client.get());
   }
   entry.agent_host.reset();
   entry.devtools_client.reset();
-
-  if (wc && browser_ && browser_->tab_strip_model()) {
-    int idx = browser_->tab_strip_model()->GetIndexOfWebContents(wc);
-    if (idx != TabStripModel::kNoTab) {
-      browser_->tab_strip_model()->CloseWebContentsAt(
-          idx, TabCloseTypes::CLOSE_NONE);
-    }
-  }
 }
 
 void BrowsishChromeHost::SendCdpOnUIThread(uint64_t tab_id, std::string json) {
@@ -777,16 +968,31 @@ void BrowsishChromeHost::OnDevToolsMessage(uint64_t tab_id,
 void BrowsishChromeHost::OnDevToolsClosed(uint64_t tab_id) {
   auto it = tabs_.find(tab_id);
   if (it != tabs_.end()) {
-    if (it->second.perm_observer) {
-      it->second.perm_observer->Detach();
-    }
-    if (it->second.web_contents) {
-      wc_to_tab_id_.erase(it->second.web_contents.get());
-    }
-    tabs_.erase(it);
+    // The agent host already dropped this client; don't detach it again.
+    it->second.agent_host.reset();
   }
+  OnTargetContentsDestroyed(tab_id);
+}
+
+void BrowsishChromeHost::OnTargetContentsDestroyed(uint64_t tab_id) {
+  if (!tabs_.contains(tab_id)) {
+    return;
+  }
+  ForgetTarget(tab_id);
   if (rust_callbacks_.on_tab_closed) {
     rust_callbacks_.on_tab_closed(tab_id);
+  }
+}
+
+void BrowsishChromeHost::OnTargetConsoleMessage(
+    content::RenderFrameHost* frame,
+    blink::mojom::ConsoleMessageLevel level,
+    const std::u16string& message,
+    int32_t line,
+    const std::u16string& source) {
+  if (extensions_host_ && frame) {
+    extensions_host_->OnExtensionPageConsoleMessage(
+        frame->GetLastCommittedOrigin(), level, message, line, source);
   }
 }
 
@@ -808,7 +1014,7 @@ void BrowsishChromeHost::OnCursorChanged(content::WebContents* wc,
   if (it == wc_to_tab_id_.end()) return;
   uint64_t tab_id = it->second;
   auto tab_it = tabs_.find(tab_id);
-  if (tab_it == tabs_.end()) return;
+  if (tab_it == tabs_.end() || !tab_it->second.attached) return;
 
   const uint8_t bvs_cursor = MapChromiumCursorToBvs(cursor_type);
   if (tab_it->second.last_cursor == bvs_cursor) {
@@ -836,10 +1042,17 @@ void BrowsishChromeHost::OnNotificationDisplayed(
     const NotificationCommon::Metadata* const metadata) {
   ActiveNotification rec;
   rec.id = notification.id();
-  rec.origin = notification.origin_url().spec();
-  rec.title = base::UTF16ToUTF8(notification.title());
-  rec.body = base::UTF16ToUTF8(notification.message());
-  rec.delegate = notification.delegate();
+  rec.origin = notification.origin_url();
+  // Extension notifications (chrome.notifications) are owned by the
+  // extension handler; web notifications by the (non-)persistent handlers.
+  if (notification.notifier_id().type ==
+      message_center::NotifierType::APPLICATION) {
+    rec.type = NotificationHandler::Type::EXTENSION;
+  } else if (PersistentNotificationMetadata::From(metadata)) {
+    rec.type = NotificationHandler::Type::WEB_PERSISTENT;
+  } else {
+    rec.type = NotificationHandler::Type::WEB_NON_PERSISTENT;
+  }
 
   base::ListValue buttons;
   for (const auto& btn : notification.buttons()) {
@@ -849,11 +1062,14 @@ void BrowsishChromeHost::OnNotificationDisplayed(
   base::DictValue ev;
   ev.Set("event", "notification.shown");
   ev.Set("id", rec.id);
-  ev.Set("origin", rec.origin);
-  ev.Set("title", rec.title);
-  ev.Set("body", rec.body);
+  ev.Set("origin", rec.origin.spec());
+  ev.Set("title", base::UTF16ToUTF8(notification.title()));
+  ev.Set("body", base::UTF16ToUTF8(notification.message()));
   ev.Set("display_source", base::UTF16ToUTF8(notification.display_source()));
   ev.Set("buttons", std::move(buttons));
+  if (rec.type == NotificationHandler::Type::EXTENSION) {
+    ev.Set("extension_id", notification.notifier_id().id);
+  }
 
   active_notifications_[rec.id] = std::move(rec);
   EmitHostEvent(ev);
@@ -889,8 +1105,14 @@ void BrowsishChromeHost::SendHostCmdOnUIThread(std::string json) {
     ReplyHostError(req_id, "missing cmd");
     return;
   }
+  if (!profile_) {
+    ReplyHostError(req_id, "no profile");
+    return;
+  }
 
-  if (*cmd == "resolve_prompt") {
+  if (*cmd == "attach_target") {
+    HandleAttachTarget(req_id, *parsed);
+  } else if (*cmd == "resolve_prompt") {
     HandleResolvePrompt(req_id, *parsed);
   } else if (*cmd == "notification_action") {
     HandleNotificationAction(req_id, *parsed);
@@ -898,29 +1120,13 @@ void BrowsishChromeHost::SendHostCmdOnUIThread(std::string json) {
     HandleListPermissions(req_id, *parsed);
   } else if (*cmd == "set_permission") {
     HandleSetPermission(req_id, *parsed);
-  } else if (*cmd == "list_extensions") {
-    HandleListExtensions(req_id, *parsed);
-  } else if (*cmd == "install_crx") {
-    HandleInstallCrx(req_id, *parsed);
-  } else if (*cmd == "install_unpacked") {
-    HandleInstallUnpacked(req_id, *parsed);
-  } else if (*cmd == "set_extension_enabled") {
-    HandleSetExtensionEnabled(req_id, *parsed);
-  } else if (*cmd == "uninstall_extension") {
-    HandleUninstallExtension(req_id, *parsed);
-  } else if (*cmd == "trigger_extension_action") {
-    HandleTriggerExtensionAction(req_id, *parsed);
   } else if (*cmd == "activate_tab") {
-    std::optional<int> tid = parsed->FindInt("tab_id");
-    if (tid && *tid > 0 && browser_ && browser_->tab_strip_model()) {
+    std::optional<double> tid = parsed->FindDouble("tab_id");
+    if (tid && *tid > 0) {
       auto it = tabs_.find(static_cast<uint64_t>(*tid));
-      if (it != tabs_.end() && it->second.web_contents) {
-        int idx = browser_->tab_strip_model()->GetIndexOfWebContents(
-            it->second.web_contents.get());
-        if (idx != TabStripModel::kNoTab) {
-          browser_->tab_strip_model()->ActivateTabAt(idx);
-          it->second.web_contents->WasShown();
-        }
+      if (it != tabs_.end() && it->second.web_contents &&
+          it->second.kind == TargetKind::kTab) {
+        ActivateTab(it->second.web_contents.get());
       }
     }
     if (!req_id.empty()) {
@@ -928,9 +1134,24 @@ void BrowsishChromeHost::SendHostCmdOnUIThread(std::string json) {
       ok.Set("ok", true);
       ReplyHostCmd(req_id, std::move(ok));
     }
-  } else {
+  } else if (!extensions_host_ ||
+             !extensions_host_->HandleCommand(*cmd, req_id, *parsed)) {
     ReplyHostError(req_id, "unknown cmd: " + *cmd);
   }
+}
+
+void BrowsishChromeHost::HandleAttachTarget(const std::string& req_id,
+                                            const base::DictValue& cmd) {
+  std::optional<double> tid = cmd.FindDouble("tab_id");
+  auto it = tid ? tabs_.find(static_cast<uint64_t>(*tid)) : tabs_.end();
+  if (it == tabs_.end() || !it->second.web_contents) {
+    ReplyHostError(req_id, "target is gone");
+    return;
+  }
+  AttachTarget(it->first);
+  base::DictValue res;
+  res.Set("ok", true);
+  ReplyHostCmd(req_id, std::move(res));
 }
 
 void BrowsishChromeHost::HandleResolvePrompt(const std::string& req_id,
@@ -939,6 +1160,10 @@ void BrowsishChromeHost::HandleResolvePrompt(const std::string& req_id,
   const std::string* action = cmd.FindString("action");
   if (!prompt_id || !action) {
     ReplyHostError(req_id, "missing prompt_id or action");
+    return;
+  }
+  if (extensions_host_ &&
+      extensions_host_->ResolvePrompt(req_id, *prompt_id, *action)) {
     return;
   }
   auto pit = prompt_id_to_tab_id_.find(*prompt_id);
@@ -989,23 +1214,28 @@ void BrowsishChromeHost::HandleNotificationAction(const std::string& req_id,
     ReplyHostError(req_id, "notification not active");
     return;
   }
-  auto delegate = it->second.delegate;
+  const ActiveNotification rec = it->second;
+  NotificationDisplayServiceImpl* service =
+      NotificationDisplayServiceImpl::GetForProfile(profile_);
+  if (!service) {
+    ReplyHostError(req_id, "notification service unavailable");
+    return;
+  }
+  // The same dispatch the platform notification bridge uses for user
+  // clicks/dismissals, so chrome.notifications.onClicked / onButtonClicked /
+  // onClosed and ServiceWorker notificationclick fire as for a real user.
   if (*action == "click") {
     std::optional<int> btn_idx = cmd.FindInt("button_index");
-    if (delegate) {
-      delegate->Click(btn_idx, std::nullopt);
-    }
+    service->ProcessNotificationOperation(
+        NotificationOperation::kClick, rec.type, rec.origin, rec.id, btn_idx,
+        std::nullopt, std::nullopt, std::nullopt, base::DoNothing());
   } else {
-    if (delegate) {
-      delegate->Close(/*by_user=*/true);
-    }
-    if (notification_service_) {
-      notification_service_->Close(NotificationHandler::Type::WEB_NON_PERSISTENT,
-                                   *id);
-      notification_service_->Close(NotificationHandler::Type::WEB_PERSISTENT,
-                                   *id);
-    }
-    active_notifications_.erase(*id);
+    service->ProcessNotificationOperation(
+        NotificationOperation::kClose, rec.type, rec.origin, rec.id,
+        std::nullopt, std::nullopt, /*by_user=*/true, std::nullopt,
+        base::DoNothing());
+    service->Close(rec.type, rec.id);
+    active_notifications_.erase(rec.id);
   }
   base::DictValue res;
   res.Set("ok", true);
@@ -1100,261 +1330,6 @@ void BrowsishChromeHost::HandleSetPermission(const std::string& req_id,
   res.Set("origin", origin.spec());
   res.Set("permission", *perm_str);
   res.Set("setting", ContentSettingToString(cs));
-  ReplyHostCmd(req_id, std::move(res));
-}
-
-void BrowsishChromeHost::HandleListExtensions(const std::string& req_id,
-                                              const base::DictValue& cmd) {
-  if (!profile_) {
-    ReplyHostError(req_id, "no profile");
-    return;
-  }
-  auto* registry = extensions::ExtensionRegistry::Get(profile_);
-  if (!registry) {
-    ReplyHostError(req_id, "extensions registry unavailable");
-    return;
-  }
-
-  int active_session_tab_id = -1;
-  if (auto tab_id_opt = cmd.FindInt("tab_id")) {
-    auto it = tabs_.find(static_cast<uint64_t>(*tab_id_opt));
-    if (it != tabs_.end() && it->second.web_contents) {
-      active_session_tab_id =
-          sessions::SessionTabHelper::IdForTab(it->second.web_contents.get())
-              .id();
-    }
-  }
-
-  base::ListValue list;
-  for (const auto& ext : registry->enabled_extensions()) {
-    if (extensions::Manifest::IsComponentLocation(ext->location())) continue;
-    list.Append(
-        SerializeExtension(profile_, *ext, true, active_session_tab_id));
-  }
-  for (const auto& ext : registry->disabled_extensions()) {
-    if (extensions::Manifest::IsComponentLocation(ext->location())) continue;
-    list.Append(
-        SerializeExtension(profile_, *ext, false, active_session_tab_id));
-  }
-
-  base::DictValue res;
-  res.Set("ok", true);
-  res.Set("extensions", std::move(list));
-  ReplyHostCmd(req_id, std::move(res));
-}
-
-void BrowsishChromeHost::HandleInstallCrx(const std::string& req_id,
-                                          const base::DictValue& cmd) {
-  if (!profile_) {
-    ReplyHostError(req_id, "no profile");
-    return;
-  }
-  const std::string* path_str = cmd.FindString("path");
-  if (!path_str || path_str->empty()) {
-    ReplyHostError(req_id, "missing path");
-    return;
-  }
-  scoped_refptr<extensions::CrxInstaller> installer =
-      extensions::CrxInstaller::CreateSilent(profile_);
-  installer->set_allow_silent_install(true);
-  installer->set_off_store_install_allow_reason(
-      extensions::CrxInstaller::OffStoreInstallAllowedFromSettingsPage);
-  installer->AddInstallerCallback(base::BindOnce(
-      [](BrowsishChromeHost* host, std::string rid,
-         scoped_refptr<extensions::CrxInstaller> inst,
-         const std::optional<extensions::CrxInstallError>& err) {
-        if (err.has_value()) {
-          host->ReplyHostError(rid, base::UTF16ToUTF8(err->message()));
-          return;
-        }
-        base::DictValue res;
-        res.Set("ok", true);
-        if (inst && inst->extension()) {
-          if (auto* registrar =
-                  extensions::ExtensionRegistrar::Get(host->profile_)) {
-            registrar->EnableExtension(inst->extension()->id());
-          }
-          res.Set("extension",
-                  SerializeExtension(host->profile_, *inst->extension(), true,
-                                     -1));
-        }
-        host->ReplyHostCmd(rid, std::move(res));
-      },
-      base::Unretained(this), req_id, installer));
-  installer->InstallCrx(base::FilePath::FromUTF8Unsafe(*path_str));
-}
-
-void BrowsishChromeHost::HandleInstallUnpacked(const std::string& req_id,
-                                               const base::DictValue& cmd) {
-  if (!profile_) {
-    ReplyHostError(req_id, "no profile");
-    return;
-  }
-  const std::string* path_str = cmd.FindString("path");
-  if (!path_str || path_str->empty()) {
-    ReplyHostError(req_id, "missing path");
-    return;
-  }
-  scoped_refptr<extensions::UnpackedInstaller> installer =
-      extensions::UnpackedInstaller::Create(profile_);
-  installer->set_be_noisy_on_failure(false);
-  installer->set_completion_callback(base::BindOnce(
-      [](BrowsishChromeHost* host, std::string rid,
-         const extensions::Extension* ext, const base::FilePath&,
-         const std::u16string& err) {
-        if (!ext || !err.empty()) {
-          host->ReplyHostError(
-              rid, err.empty() ? "failed to load unpacked extension"
-                               : base::UTF16ToUTF8(err));
-          return;
-        }
-        if (auto* registrar =
-                extensions::ExtensionRegistrar::Get(host->profile_)) {
-          registrar->EnableExtension(ext->id());
-        }
-        base::DictValue res;
-        res.Set("ok", true);
-        res.Set("extension",
-                SerializeExtension(host->profile_, *ext, true, -1));
-        host->ReplyHostCmd(rid, std::move(res));
-      },
-      base::Unretained(this), req_id));
-  installer->Load(base::FilePath::FromUTF8Unsafe(*path_str));
-}
-
-void BrowsishChromeHost::HandleSetExtensionEnabled(const std::string& req_id,
-                                                   const base::DictValue& cmd) {
-  if (!profile_) {
-    ReplyHostError(req_id, "no profile");
-    return;
-  }
-  const std::string* id = cmd.FindString("id");
-  std::optional<bool> enabled = cmd.FindBool("enabled");
-  if (!id || !enabled.has_value()) {
-    ReplyHostError(req_id, "missing id or enabled");
-    return;
-  }
-  auto* registrar = extensions::ExtensionRegistrar::Get(profile_);
-  if (!registrar) {
-    ReplyHostError(req_id, "ExtensionRegistrar unavailable");
-    return;
-  }
-  if (*enabled) {
-    registrar->EnableExtension(*id);
-  } else {
-    registrar->DisableExtension(*id,
-                                {extensions::disable_reason::DISABLE_USER_ACTION});
-  }
-  base::DictValue res;
-  res.Set("ok", true);
-  res.Set("id", *id);
-  res.Set("enabled", *enabled);
-  ReplyHostCmd(req_id, std::move(res));
-}
-
-void BrowsishChromeHost::HandleUninstallExtension(const std::string& req_id,
-                                                  const base::DictValue& cmd) {
-  if (!profile_) {
-    ReplyHostError(req_id, "no profile");
-    return;
-  }
-  const std::string* id = cmd.FindString("id");
-  if (!id) {
-    ReplyHostError(req_id, "missing id");
-    return;
-  }
-  auto* registrar = extensions::ExtensionRegistrar::Get(profile_);
-  if (!registrar) {
-    ReplyHostError(req_id, "ExtensionRegistrar unavailable");
-    return;
-  }
-  std::u16string err;
-  bool ok = registrar->UninstallExtension(
-      *id, extensions::UNINSTALL_REASON_USER_INITIATED, &err);
-  if (!ok) {
-    ReplyHostError(req_id,
-                   err.empty() ? "uninstall failed" : base::UTF16ToUTF8(err));
-    return;
-  }
-  base::DictValue res;
-  res.Set("ok", true);
-  res.Set("id", *id);
-  ReplyHostCmd(req_id, std::move(res));
-}
-
-void BrowsishChromeHost::HandleTriggerExtensionAction(
-    const std::string& req_id,
-    const base::DictValue& cmd) {
-  if (!profile_) {
-    ReplyHostError(req_id, "no profile");
-    return;
-  }
-  const std::string* id = cmd.FindString("id");
-  std::optional<int> tab_id_opt = cmd.FindInt("tab_id");
-  if (!id) {
-    ReplyHostError(req_id, "missing id");
-    return;
-  }
-  auto* registry = extensions::ExtensionRegistry::Get(profile_);
-  const extensions::Extension* ext =
-      registry ? registry->enabled_extensions().GetByID(*id) : nullptr;
-  if (!ext) {
-    ReplyHostError(req_id, "enabled extension not found");
-    return;
-  }
-
-  content::WebContents* wc = nullptr;
-  if (tab_id_opt.has_value()) {
-    auto it = tabs_.find(static_cast<uint64_t>(*tab_id_opt));
-    if (it != tabs_.end()) {
-      wc = it->second.web_contents.get();
-    }
-  } else if (!tabs_.empty()) {
-    wc = tabs_.begin()->second.web_contents.get();
-  }
-
-  base::DictValue res;
-  res.Set("ok", true);
-  res.Set("id", *id);
-
-  int session_tab_id =
-      wc ? sessions::SessionTabHelper::IdForTab(wc).id()
-         : extensions::ExtensionAction::kDefaultTabId;
-
-  if (wc) {
-    if (auto* runner =
-            extensions::ExtensionActionRunner::GetForWebContents(wc)) {
-      auto show = runner->RunAction(ext, /*grant_tab_permissions=*/true);
-      if (show == extensions::ExtensionAction::ShowAction::kShowPopup) {
-        if (auto* mgr = extensions::ExtensionActionManager::Get(profile_)) {
-          if (auto* action = mgr->GetExtensionAction(*ext)) {
-            GURL popup = action->GetPopupUrl(session_tab_id);
-            if (popup.is_valid()) {
-              res.Set("action", "show_popup");
-              res.Set("popup_url", popup.spec());
-              ReplyHostCmd(req_id, std::move(res));
-              return;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // Fallback: if the extension declares a default popup URL, return it.
-  if (auto* mgr = extensions::ExtensionActionManager::Get(profile_)) {
-    if (auto* action = mgr->GetExtensionAction(*ext)) {
-      GURL popup = action->GetPopupUrl(session_tab_id);
-      if (popup.is_valid()) {
-        res.Set("action", "show_popup");
-        res.Set("popup_url", popup.spec());
-        ReplyHostCmd(req_id, std::move(res));
-        return;
-      }
-    }
-  }
-
-  res.Set("action", "triggered");
   ReplyHostCmd(req_id, std::move(res));
 }
 

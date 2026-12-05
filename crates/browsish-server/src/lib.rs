@@ -1,4 +1,6 @@
 mod chrome_api;
+mod extensions_api;
+mod targets;
 mod wt;
 
 use std::collections::{HashMap, HashSet};
@@ -23,7 +25,7 @@ use bvs_producer_chromium::{
 };
 use bvs_producer_synth::SyntheticProducer;
 use bvs_proto::{
-    ClientMessage, ServerMessage, TabInfo, decode_client_message, encode_server_message,
+    ClientMessage, ServerMessage, TabInfo, TabKind, decode_client_message, encode_server_message,
 };
 use chrome_api::ChromeBridge;
 use clap::Parser;
@@ -141,10 +143,33 @@ enum ProducerBackend {
 struct TabEntry {
     tab_id: u32,
     session: Arc<ChromiumSession>,
+    kind: TabKind,
+    /// Owning extension for extension popups, side panels and offscreen documents.
+    extension_id: Option<String>,
+}
+
+impl TabEntry {
+    fn tab(tab_id: u32, session: Arc<ChromiumSession>) -> Self {
+        Self {
+            tab_id,
+            session,
+            kind: TabKind::Tab,
+            extension_id: None,
+        }
+    }
+}
+
+/// A tab removed from the pool, and the tab that became active instead.
+struct RemovedTab {
+    session: Arc<ChromiumSession>,
+    next_active: Option<(u32, Arc<ChromiumSession>)>,
+    was_active: bool,
 }
 
 struct TabPool {
     tabs: Vec<TabEntry>,
+    /// DevTools target id of each tab, as seen by CDP clients on `--remote-debugging-port`.
+    devtools_ids: HashMap<u32, String>,
     active_tab_id: u32,
     next_tab_id: u32,
     last_viewport: (f32, f32, f32),
@@ -154,6 +179,7 @@ impl Default for TabPool {
     fn default() -> Self {
         Self {
             tabs: Vec::new(),
+            devtools_ids: HashMap::new(),
             active_tab_id: 0,
             next_tab_id: 1,
             last_viewport: (1280.0, 800.0, 1.0),
@@ -177,6 +203,42 @@ impl TabPool {
             .map(|t| Arc::clone(&t.session))
     }
 
+    /// The browser tab extension actions, commands and context menus apply to:
+    /// the active entry when it is a tab, otherwise the first tab.
+    fn active_page_tab_id(&self) -> Option<u32> {
+        self.tabs
+            .iter()
+            .find(|t| t.tab_id == self.active_tab_id && t.kind == TabKind::Tab)
+            .or_else(|| self.tabs.iter().find(|t| t.kind == TabKind::Tab))
+            .map(|t| t.tab_id)
+    }
+
+    /// Removes `tab_id`; if it was active, activates a neighbouring tab (preferring
+    /// real tabs over extension surfaces).
+    fn remove(&mut self, tab_id: u32) -> Option<RemovedTab> {
+        let pos = self.tabs.iter().position(|t| t.tab_id == tab_id)?;
+        let entry = self.tabs.remove(pos);
+        self.devtools_ids.remove(&tab_id);
+        let was_active = self.active_tab_id == tab_id;
+        let mut next_active = None;
+        if was_active {
+            let next = self
+                .tabs
+                .iter()
+                .skip(pos.min(self.tabs.len()))
+                .chain(self.tabs.iter().take(pos))
+                .find(|t| t.kind == TabKind::Tab)
+                .or_else(|| self.tabs.first());
+            next_active = next.map(|t| (t.tab_id, Arc::clone(&t.session)));
+            self.active_tab_id = next_active.as_ref().map_or(0, |(id, _)| *id);
+        }
+        Some(RemovedTab {
+            session: entry.session,
+            next_active,
+            was_active,
+        })
+    }
+
     fn alloc_tab_id(&mut self) -> u32 {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -193,6 +255,7 @@ impl TabPool {
                     let (title, url, is_loading, favicon_url) = t.session.tab_summary();
                     TabInfo {
                         tab_id: t.tab_id,
+                        kind: t.kind,
                         title,
                         url,
                         is_loading,
@@ -252,6 +315,17 @@ impl AppState {
     fn bump_tab_list(&self) {
         let next = self.tab_list_watch.borrow().wrapping_add(1);
         let _ = self.tab_list_watch.send(next);
+    }
+
+    /// Sender for tabs a page asks to open (window.open, target=_blank, modifier clicks).
+    /// Full Chrome opens those natively and Browsish adopts them as targets, so only the
+    /// headless backends emulate them.
+    fn page_open_tab_tx(&self) -> Option<mpsc::UnboundedSender<(String, bool)>> {
+        if self.chrome_bridge.has_chrome_host() {
+            None
+        } else {
+            Some(self.open_tab_tx.clone())
+        }
     }
 
     fn activate_chrome_tab(&self, tab_id: u32) {
@@ -609,28 +683,26 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
     tokio::spawn(async move {
         while let Some(raw_id) = tab_closed_rx.recv().await {
             let id = raw_id as u32;
-            let (removed, next_active_id) = {
-                let mut pool = tab_closed_state.tab_pool.lock().unwrap();
-                if let Some(pos) = pool.tabs.iter().position(|t| t.tab_id == id) {
-                    let entry = pool.tabs.remove(pos);
-                    if pool.active_tab_id == id {
-                        pool.active_tab_id = pool
-                            .tabs
-                            .get(pos.min(pool.tabs.len().saturating_sub(1)))
-                            .map(|t| t.tab_id)
-                            .unwrap_or(0);
-                    }
-                    (Some(entry.session), pool.active_tab_id)
-                } else {
-                    (None, 0)
-                }
-            };
-            if let Some(session) = removed {
+            let removed = tab_closed_state.tab_pool.lock().unwrap().remove(id);
+            if let Some(removed) = removed {
+                let next_active_id = removed.next_active.as_ref().map_or(0, |(id, _)| *id);
                 tracing::info!(tab_id = id, next_active_id, "removed externally closed tab from pool");
-                tab_closed_state.activate_chrome_tab(next_active_id);
+                if removed.was_active {
+                    tab_closed_state.activate_chrome_tab(next_active_id);
+                }
                 tab_closed_state.bump_tab_list();
-                drop(session);
+                drop(removed);
             }
+        }
+    });
+
+    // Adopt tabs, popups, side panels and offscreen documents that Chrome creates itself.
+    let (target_tx, mut target_rx) = mpsc::unbounded_channel::<Value>();
+    state.chrome_bridge.set_target_sink(target_tx);
+    let target_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        while let Some(event) = target_rx.recv().await {
+            targets::handle_target_event(&target_state, &event).await;
         }
     });
 
@@ -644,7 +716,7 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
                 Ok((tab_id, session)) => {
                     {
                         let mut pool = open_tab_state.tab_pool.lock().unwrap();
-                        pool.tabs.push(TabEntry { tab_id, session });
+                        pool.tabs.push(TabEntry::tab(tab_id, session));
                         if activate || pool.active_tab_id == 0 {
                             pool.active_tab_id = tab_id;
                         }
@@ -726,12 +798,7 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
             "/api/permissions",
             get(list_permissions_handler).put(set_permission_handler),
         )
-        .route("/api/extensions", get(list_extensions_handler))
-        .route("/api/extensions/install", post(install_extension_handler))
-        .route("/api/extensions/{id}/enable", post(enable_extension_handler))
-        .route("/api/extensions/{id}/disable", post(disable_extension_handler))
-        .route("/api/extensions/{id}", delete(uninstall_extension_handler))
-        .route("/api/extensions/{id}/action", post(trigger_extension_action_handler))
+        .merge(extensions_api::routes())
         .with_state(Arc::clone(&state))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -1283,7 +1350,7 @@ async fn resolve_prompt_handler(
     };
 
     match existing.kind.as_str() {
-        "permission" => {
+        "permission" | "extension_install" => {
             if let Err(err) = state
                 .chrome_bridge
                 .call_host(json!({
@@ -1402,17 +1469,23 @@ async fn test_notification_handler(
 async fn click_notification_handler(
     AxumPath(id): AxumPath<String>,
     State(state): State<Arc<AppState>>,
+    body: String,
 ) -> impl IntoResponse {
     state.touch_activity();
-    if state.chrome_bridge.has_chrome_host() {
-        let _ = state
-            .chrome_bridge
-            .call_host(json!({
-                "cmd": "notification_action",
-                "id": id,
-                "action": "click",
-            }))
-            .await;
+    // Synthetic notifications (POST /api/notifications/test) exist only in Browsish.
+    if state.chrome_bridge.has_chrome_host() && !chrome_api::is_synthetic_notification_id(&id) {
+        let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+        let mut cmd = json!({
+            "cmd": "notification_action",
+            "id": id,
+            "action": "click",
+        });
+        if let Some(button) = parsed.get("button_index").and_then(Value::as_u64) {
+            cmd["button_index"] = json!(button);
+        }
+        if let Err(err) = state.chrome_bridge.call_host(cmd).await {
+            return json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err }));
+        }
     }
     let updated = state
         .chrome_bridge
@@ -1526,178 +1599,6 @@ async fn set_permission_handler(
             }));
             json_resp(StatusCode::OK, reply)
         }
-        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
-    }
-}
-
-async fn list_extensions_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if !state.chrome_bridge.has_chrome_host() {
-        return json_resp(
-            StatusCode::OK,
-            json!({ "extensions": [], "full_chrome": false }),
-        );
-    }
-    match state
-        .chrome_bridge
-        .call_host(json!({ "cmd": "list_extensions" }))
-        .await
-    {
-        Ok(reply) => json_resp(StatusCode::OK, reply),
-        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
-    }
-}
-
-async fn install_extension_handler(
-    State(state): State<Arc<AppState>>,
-    body: String,
-) -> impl IntoResponse {
-    state.touch_activity();
-    if !state.chrome_bridge.has_chrome_host() {
-        return json_resp(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({ "error": "Chrome extensions require full Chrome mode" }),
-        );
-    }
-    let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
-        return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" }));
-    };
-    let stage_dir = state.chrome_bridge.extension_stage_dir();
-
-    let host_cmd = if let Some(unpacked) = parsed.get("unpacked_path").and_then(Value::as_str) {
-        json!({ "cmd": "install_unpacked", "path": unpacked })
-    } else if let Some(crx_path) = parsed.get("crx_path").and_then(Value::as_str) {
-        json!({ "cmd": "install_crx", "path": crx_path })
-    } else if let Some(crx_b64) = parsed.get("crx_base64").and_then(Value::as_str) {
-        let filename = parsed.get("filename").and_then(Value::as_str);
-        match chrome_api::write_crx_base64(crx_b64, filename, &stage_dir).await {
-            Ok(path) => json!({ "cmd": "install_crx", "path": path.to_string_lossy() }),
-            Err(err) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": err })),
-        }
-    } else if let Some(store_input) = parsed
-        .get("store_id_or_url")
-        .or_else(|| parsed.get("id"))
-        .or_else(|| parsed.get("url"))
-        .and_then(Value::as_str)
-    {
-        let Some(ext_id) = chrome_api::extract_extension_id(store_input) else {
-            return json_resp(
-                StatusCode::BAD_REQUEST,
-                json!({ "error": "invalid Chrome Web Store extension ID or URL (expected 32-char a-p ID)" }),
-            );
-        };
-        match chrome_api::download_cws_crx(&ext_id, &stage_dir).await {
-            Ok(path) => json!({ "cmd": "install_crx", "path": path.to_string_lossy() }),
-            Err(err) => return json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
-        }
-    } else {
-        return json_resp(
-            StatusCode::BAD_REQUEST,
-            json!({ "error": "provide store_id_or_url, crx_base64, crx_path, or unpacked_path" }),
-        );
-    };
-
-    match state.chrome_bridge.call_host(host_cmd).await {
-        Ok(reply) => {
-            state.chrome_bridge.emit_event(json!({
-                "type": "extensions.changed",
-                "action": "installed",
-                "extension": reply.get("extension").cloned().unwrap_or(Value::Null),
-            }));
-            json_resp(StatusCode::OK, reply)
-        }
-        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
-    }
-}
-
-async fn enable_extension_handler(
-    AxumPath(id): AxumPath<String>,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    state.touch_activity();
-    match state
-        .chrome_bridge
-        .call_host(json!({ "cmd": "set_extension_enabled", "id": id, "enabled": true }))
-        .await
-    {
-        Ok(reply) => {
-            state.chrome_bridge.emit_event(json!({
-                "type": "extensions.changed",
-                "action": "enabled",
-                "extension_id": id,
-            }));
-            json_resp(StatusCode::OK, reply)
-        }
-        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
-    }
-}
-
-async fn disable_extension_handler(
-    AxumPath(id): AxumPath<String>,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    state.touch_activity();
-    match state
-        .chrome_bridge
-        .call_host(json!({ "cmd": "set_extension_enabled", "id": id, "enabled": false }))
-        .await
-    {
-        Ok(reply) => {
-            state.chrome_bridge.emit_event(json!({
-                "type": "extensions.changed",
-                "action": "disabled",
-                "extension_id": id,
-            }));
-            json_resp(StatusCode::OK, reply)
-        }
-        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
-    }
-}
-
-async fn uninstall_extension_handler(
-    AxumPath(id): AxumPath<String>,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    state.touch_activity();
-    match state
-        .chrome_bridge
-        .call_host(json!({ "cmd": "uninstall_extension", "id": id }))
-        .await
-    {
-        Ok(reply) => {
-            state.chrome_bridge.emit_event(json!({
-                "type": "extensions.changed",
-                "action": "uninstalled",
-                "extension_id": id,
-            }));
-            json_resp(StatusCode::OK, reply)
-        }
-        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
-    }
-}
-
-async fn trigger_extension_action_handler(
-    AxumPath(id): AxumPath<String>,
-    State(state): State<Arc<AppState>>,
-    body: String,
-) -> impl IntoResponse {
-    state.touch_activity();
-    let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
-    let tab_id = parsed
-        .get("tab_id")
-        .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .or_else(|| state.tab_pool.lock().unwrap().active_session().map(|(id, _)| id))
-        .unwrap_or(0);
-    match state
-        .chrome_bridge
-        .call_host(json!({
-            "cmd": "trigger_extension_action",
-            "id": id,
-            "tab_id": tab_id,
-        }))
-        .await
-    {
-        Ok(reply) => json_resp(StatusCode::OK, reply),
         Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
     }
 }
@@ -1936,6 +1837,9 @@ async fn list_tabs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 let meta = t.session.meta_snapshot();
                 json!({
                     "tab_id": t.tab_id,
+                    "kind": t.kind.as_str(),
+                    "extension_id": t.extension_id,
+                    "devtools_id": pool.devtools_ids.get(&t.tab_id),
                     "url": meta.url,
                     "title": meta.title,
                     "is_loading": meta.is_loading,
@@ -1986,7 +1890,7 @@ async fn create_tab(
         Ok((tab_id, session)) => {
             let active_id = {
                 let mut pool = state.tab_pool.lock().unwrap();
-                pool.tabs.push(TabEntry { tab_id, session });
+                pool.tabs.push(TabEntry::tab(tab_id, session));
                 if pool.active_tab_id == 0 {
                     pool.active_tab_id = tab_id;
                 }
@@ -2012,38 +1916,16 @@ async fn delete_tab(
     AxumPath(id): AxumPath<u32>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let (removed, next_active_id) = {
-        let mut pool = state.tab_pool.lock().unwrap();
-        if let Some(pos) = pool.tabs.iter().position(|t| t.tab_id == id) {
-            let entry = pool.tabs.remove(pos);
-            if pool.active_tab_id == id {
-                pool.active_tab_id = pool
-                    .tabs
-                    .get(pos.min(pool.tabs.len().saturating_sub(1)))
-                    .map(|t| t.tab_id)
-                    .unwrap_or(0);
-            }
-            (Some(entry.session), pool.active_tab_id)
-        } else {
-            (None, 0)
-        }
+    let removed = state.tab_pool.lock().unwrap().remove(id);
+    let Some(removed) = removed else {
+        return json_resp(StatusCode::NOT_FOUND, json!({ "error": "tab not found" }));
     };
-    if let Some(session) = removed {
-        drop(session);
-        state.activate_chrome_tab(next_active_id);
-        state.bump_tab_list();
-        (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            json!({ "closed": id }).to_string(),
-        )
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "application/json")],
-            json!({ "error": "tab not found" }).to_string(),
-        )
+    if removed.was_active {
+        state.activate_chrome_tab(removed.next_active.as_ref().map_or(0, |(id, _)| *id));
     }
+    drop(removed);
+    state.bump_tab_list();
+    json_resp(StatusCode::OK, json!({ "closed": id }))
 }
 
 async fn tab_reference_png(
@@ -2143,6 +2025,7 @@ async fn cdp_json_list(
                     ),
                     "id": format!("tab-{}", t.tab_id),
                     "tab_id": t.tab_id,
+                    "kind": t.kind.as_str(),
                     "title": meta.title,
                     "type": "page",
                     "url": meta.url,
@@ -2389,7 +2272,7 @@ async fn open_tab_session(
             let (session, handle) = ChromiumSession::from_in_process(
                 url,
                 Some(state.meta_notify_tx.clone()),
-                Some(state.open_tab_tx.clone()),
+                state.page_open_tab_tx(),
                 Some(Arc::clone(&state.downloads)),
                 move |json_str| {
                     send_cdp_cb(tab_id_u64, json_str.as_ptr().cast::<c_char>(), json_str.len());
@@ -2684,7 +2567,7 @@ async fn drive_chromium_session(
                                 ).await {
                                     Ok((tab_id, s)) => {
                                         let mut pool = state.tab_pool.lock().unwrap();
-                                        pool.tabs.push(TabEntry { tab_id, session: Arc::clone(&s) });
+                                        pool.tabs.push(TabEntry::tab(tab_id, Arc::clone(&s)));
                                         pool.active_tab_id = tab_id;
                                         drop(pool);
                                         state.bump_tab_list();
@@ -2733,7 +2616,7 @@ async fn drive_chromium_session(
                                     }
                                     {
                                         let mut pool = state.tab_pool.lock().unwrap();
-                                        pool.tabs.push(TabEntry { tab_id, session: Arc::clone(&s) });
+                                        pool.tabs.push(TabEntry::tab(tab_id, Arc::clone(&s)));
                                         pool.active_tab_id = tab_id;
                                     }
                                     state.bump_tab_list();
@@ -2772,29 +2655,10 @@ async fn drive_chromium_session(
                             }
                         }
                         ClientMessage::TabClose { tab_id } => {
-                            let (removed, next_active, was_active) = {
-                                let mut pool = state.tab_pool.lock().unwrap();
-                                let was_active = pool.active_tab_id == tab_id;
-                                if let Some(pos) = pool.tabs.iter().position(|t| t.tab_id == tab_id) {
-                                    let removed = pool.tabs.remove(pos);
-                                    if was_active {
-                                        let next_choice = pool
-                                            .tabs
-                                            .get(pos.min(pool.tabs.len().saturating_sub(1)))
-                                            .map(|t| (t.tab_id, Arc::clone(&t.session)));
-                                        if let Some((next_id, next_session)) = next_choice {
-                                            pool.active_tab_id = next_id;
-                                            (Some(removed.session), Some((next_id, next_session)), true)
-                                        } else {
-                                            pool.active_tab_id = 0;
-                                            (Some(removed.session), None, true)
-                                        }
-                                    } else {
-                                        (Some(removed.session), None, false)
-                                    }
-                                } else {
-                                    (None, None, false)
-                                }
+                            let removed = state.tab_pool.lock().unwrap().remove(tab_id);
+                            let (removed, next_active, was_active) = match removed {
+                                Some(r) => (Some(r.session), r.next_active, r.was_active),
+                                None => (None, None, false),
                             };
 
                             if let Some(closed_session) = removed {
@@ -2822,7 +2686,7 @@ async fn drive_chromium_session(
                                     ).await {
                                         {
                                             let mut pool = state.tab_pool.lock().unwrap();
-                                            pool.tabs.push(TabEntry { tab_id: new_id, session: Arc::clone(&fresh) });
+                                            pool.tabs.push(TabEntry::tab(new_id, Arc::clone(&fresh)));
                                             pool.active_tab_id = new_id;
                                         }
                                         state.bump_tab_list();
@@ -2928,6 +2792,7 @@ async fn drive_synthetic_session(
                                     active_tab_id: 1,
                                     tabs: vec![TabInfo {
                                         tab_id: 1,
+                                        kind: TabKind::Tab,
                                         title: "browsish://demo".to_owned(),
                                         url: "browsish://demo".to_owned(),
                                         is_loading: false,

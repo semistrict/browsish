@@ -1181,6 +1181,7 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             w.u16(tabs.len() as u16);
             for t in tabs {
                 w.u32(t.tab_id);
+                w.u8(t.kind as u8);
                 w.str(&t.title);
                 w.str(&t.url);
                 w.u8(u8::from(t.is_loading));
@@ -1512,8 +1513,12 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
             let count = r.u16()? as usize;
             let mut tabs = Vec::with_capacity(count);
             for _ in 0..count {
+                let tab_id = r.u32()?;
+                let kind_raw = r.u8()?;
                 tabs.push(TabInfo {
-                    tab_id: r.u32()?,
+                    tab_id,
+                    kind: TabKind::from_u8(kind_raw)
+                        .ok_or(DecodeError::InvalidEnum("TabKind", kind_raw))?,
                     title: r.str()?,
                     url: r.str()?,
                     is_loading: r.u8()? != 0,
@@ -2044,6 +2049,7 @@ mod tests {
             tabs: vec![
                 TabInfo {
                     tab_id: 1,
+                    kind: TabKind::Tab,
                     title: "One".into(),
                     url: "https://one.test".into(),
                     is_loading: false,
@@ -2051,6 +2057,7 @@ mod tests {
                 },
                 TabInfo {
                     tab_id: 2,
+                    kind: TabKind::ExtensionPopup,
                     title: "Two".into(),
                     url: "https://two.test".into(),
                     is_loading: true,

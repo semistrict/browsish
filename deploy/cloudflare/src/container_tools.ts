@@ -1,5 +1,6 @@
-// Auto-generated from @playwright/mcp@0.0.86 (capabilities: core, vision).
-// Run `node scripts/sync-playwright-tools.mjs` to regenerate after upgrading @playwright/mcp.
+// Auto-generated from @playwright/mcp@0.0.86 (capabilities: core, vision)
+// and container/mcp/extension_tools.mjs.
+// Run `node scripts/sync-container-tools.mjs` to regenerate after changing either.
 
 export interface McpToolDefinition {
   name: string;
@@ -10,7 +11,8 @@ export interface McpToolDefinition {
 
 export const PLAYWRIGHT_MCP_VERSION = "0.0.86";
 
-export const PLAYWRIGHT_MCP_TOOLS: readonly McpToolDefinition[] = [
+/** Tools the container MCP bridge runs: @playwright/mcp browser tools + Browsish extension tools. */
+export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     "name": "browser_close",
     "description": "Close the browser and all open tabs.",
@@ -1246,9 +1248,851 @@ export const PLAYWRIGHT_MCP_TOOLS: readonly McpToolDefinition[] = [
       "destructiveHint": false,
       "openWorldHint": true
     }
+  },
+  {
+    "name": "browsish_extension_list",
+    "description": "List installed extensions with their toolbar action state (title, badge text and colors, icon, pinned), keyboard commands, site access and service worker state, as seen from the active tab.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tab_id": {
+          "type": "number",
+          "description": "Browsish tab id the interaction applies to. Defaults to the active browser tab."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List extensions",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_get",
+    "description": "Get one extension's full state: action title/badge/icon/popup/pinned for a tab, permissions, install warnings, commands, site access and whether its service worker is running.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
+        },
+        "tab_id": {
+          "type": "number",
+          "description": "Browsish tab id the interaction applies to. Defaults to the active browser tab."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "extension_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Get extension",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_load_unpacked",
+    "description": "Load an unpacked extension, like \"Load unpacked\" in chrome://extensions with developer mode on. Pass `path` (a directory containing manifest.json, readable by this MCP server; it is loaded in place when the browser runs on this machine, otherwise zipped and uploaded) or `zip_base64` (a zip of the extension directory). Re-loading the same directory or `name` keeps the extension id (the manifest `key` is honored).",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute path of the unpacked extension directory (e.g. a build's dist/)."
+        },
+        "zip_base64": {
+          "type": "string",
+          "description": "Base64 zip of the extension directory (manifest.json at the top level or in one folder)."
+        },
+        "name": {
+          "type": "string",
+          "description": "Stable slot name for uploads; defaults to the manifest name."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Load unpacked extension",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_reload",
+    "description": "Reload an unpacked extension after a rebuild (the Reload button in chrome://extensions) without recreating the browser session or profile. For extensions uploaded as a zip, pass the new build as `path` or `zip_base64`.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
+        },
+        "path": {
+          "type": "string",
+          "description": "New build directory to upload first (uploaded extensions only)."
+        },
+        "zip_base64": {
+          "type": "string",
+          "description": "New build as a base64 zip (uploaded extensions only)."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "extension_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Reload extension",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_click_action",
+    "description": "Click the extension's toolbar button on a tab exactly like a user: Chrome grants activeTab for that tab, then opens the popup, toggles the side panel, or fires action.onClicked. When a popup opens it becomes the current tab for browser_snapshot / browser_click / browser_type etc. (unless select_popup is false).",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
+        },
+        "tab_id": {
+          "type": "number",
+          "description": "Browsish tab id the interaction applies to. Defaults to the active browser tab."
+        },
+        "select_popup": {
+          "type": "boolean",
+          "description": "Make the opened popup the current tab for browser_* tools (default true)."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "extension_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Click extension action",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_close_popup",
+    "description": "Close the open extension popup, as clicking outside it does (the popup's pagehide/unload handlers run).",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Close extension popup",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_set_pinned",
+    "description": "Pin the extension's action to the toolbar or unpin it into the extensions menu.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "extension_id",
+        "pinned"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Pin or unpin extension",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_run_command",
+    "description": "Trigger one of the extension's `commands` through the browser window's keyboard shortcut handling, as pressing its shortcut does. `_execute_action` opens the popup (and grants activeTab). List commands with browsish_extension_get.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
+        },
+        "command": {
+          "type": "string",
+          "description": "Command name from the manifest, e.g. `_execute_action` or `toggle-feature`."
+        },
+        "tab_id": {
+          "type": "number",
+          "description": "Browsish tab id the interaction applies to. Defaults to the active browser tab."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "extension_id",
+        "command"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Press extension shortcut",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_context_menu",
+    "description": "Right-click a page element and list the extension's context menu items for it (as chrome.contextMenus shows them), or click one with `item_id` (fires contextMenus.onClicked and grants activeTab). Target the element with `target` (a ref from browser_snapshot, or a selector), or `x`/`y` CSS pixel coordinates. Use context \"action\" for items on the toolbar button's own menu.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
+        },
+        "target": {
+          "type": "string",
+          "description": "Exact target element reference from the current tab's browser_snapshot, or a unique element selector."
+        },
+        "element": {
+          "type": "string",
+          "description": "Human-readable element description (for the log)."
+        },
+        "x": {
+          "type": "number",
+          "description": "X coordinate in CSS pixels (when not using target)."
+        },
+        "y": {
+          "type": "number",
+          "description": "Y coordinate in CSS pixels (when not using target)."
+        },
+        "context": {
+          "type": "string",
+          "enum": [
+            "page",
+            "action"
+          ],
+          "description": "page (default): right-click the page; action: the toolbar button's context menu."
+        },
+        "item_id": {
+          "type": "string",
+          "description": "Menu item id (from a previous listing) to click."
+        },
+        "tab_id": {
+          "type": "number",
+          "description": "Browsish tab id the interaction applies to. Defaults to the active browser tab."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "extension_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Extension context menu",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_site_access",
+    "description": "Choose the extension's site access for the tab's site, as in the extensions menu: on_click, on_site, or on_all_sites.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
+        },
+        "access": {
+          "type": "string",
+          "enum": [
+            "on_click",
+            "on_site",
+            "on_all_sites"
+          ]
+        },
+        "tab_id": {
+          "type": "number",
+          "description": "Browsish tab id the interaction applies to. Defaults to the active browser tab."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "extension_id",
+        "access"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Set extension site access",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_side_panel",
+    "description": "Open or close the extension's side panel in the browser window. An opened side panel is listed by browsish_extension_surfaces and can be selected for browser_* tools.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
+        },
+        "tab_id": {
+          "type": "number",
+          "description": "Browsish tab id the interaction applies to. Defaults to the active browser tab."
+        },
+        "select": {
+          "type": "boolean",
+          "description": "Select the opened side panel for browser_* tools (default true)."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "extension_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Toggle extension side panel",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_open_options",
+    "description": "Open the extension's options page and make it the current tab. mode \"tab\" (default) opens the options URL in a tab; \"chrome\" uses Chrome's own behavior (may embed it in chrome://extensions).",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "tab",
+            "chrome"
+          ]
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "extension_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Open extension options",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_surfaces",
+    "description": "List open extension surfaces — action popup, side panel, offscreen documents, extension pages in tabs — and service workers, with the tab_id to select or evaluate in.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "description": "Only this extension (optional)."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List extension surfaces",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_select_surface",
+    "description": "Make an extension surface (popup, side panel, options or other extension tab) the current tab, so browser_snapshot, browser_click, browser_type, browser_press_key, browser_select_option, browser_hover, browser_take_screenshot and browser_evaluate act on it. Pass a tab_id from browsish_extension_surfaces, or extension_id + kind.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tab_id": {
+          "type": "number",
+          "description": "Surface tab_id from browsish_extension_surfaces."
+        },
+        "extension_id": {
+          "type": "string",
+          "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "extension_popup",
+            "extension_side_panel",
+            "offscreen_document",
+            "tab"
+          ]
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Select extension surface",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_evaluate",
+    "description": "Evaluate a JavaScript expression in any extension surface by tab_id, including offscreen documents that have no visible page. Returns the JSON value (promises are awaited).",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tab_id": {
+          "type": "number",
+          "description": "Surface tab_id from browsish_extension_surfaces."
+        },
+        "expression": {
+          "type": "string"
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "tab_id",
+        "expression"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Evaluate in extension surface",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_service_worker",
+    "description": "Inspect or control the extension's MV3 service worker: status (running or stopped), stop (terminate it, as Chrome does when idle), start (wake it), or evaluate an expression in it.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "status",
+            "stop",
+            "start",
+            "evaluate"
+          ]
+        },
+        "expression": {
+          "type": "string",
+          "description": "JavaScript expression for action=evaluate (promises are awaited)."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "extension_id",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Extension service worker",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_logs",
+    "description": "Read console output, uncaught errors and lifecycle events (service worker started/stopped) from the extension's service worker and pages. Poll incrementally with `since` (the returned last_seq).",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
+        },
+        "since": {
+          "type": "number",
+          "description": "Only entries with seq greater than this."
+        },
+        "level": {
+          "type": "string",
+          "enum": [
+            "debug",
+            "info",
+            "warning",
+            "error"
+          ],
+          "description": "Minimum level."
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "service_worker",
+            "extension_page",
+            "manifest",
+            "lifecycle"
+          ]
+        },
+        "limit": {
+          "type": "number",
+          "description": "Maximum entries (newest kept), default 200."
+        },
+        "clear": {
+          "type": "boolean",
+          "description": "Clear the stored log after reading."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "extension_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Extension logs",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_prompts",
+    "description": "List browser prompts: extension install/permission dialogs (chrome.permissions.request), web permission requests (notifications, camera, geolocation...) from pages and extension pages, JavaScript dialogs and file choosers.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "accepted",
+            "denied",
+            "dismissed"
+          ],
+          "description": "Filter by state (default pending)."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List browser prompts",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_prompt_resolve",
+    "description": "Answer a prompt from browsish_prompts as the user: accept / deny for permission and extension prompts (accept_once for one-time web permissions), accept / dismiss for dialogs.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "prompt_id": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "accept",
+            "accept_once",
+            "deny",
+            "dismiss"
+          ]
+        },
+        "prompt_text": {
+          "type": "string",
+          "description": "Text for window.prompt() dialogs."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "prompt_id",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Answer browser prompt",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_notifications",
+    "description": "List notifications shown by pages and extensions (chrome.notifications), newest first.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List notifications",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_notification_action",
+    "description": "Click (optionally a button) or close a notification as the user, firing chrome.notifications.onClicked / onButtonClicked / onClosed or the service worker notificationclick.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "notification_id": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "click",
+            "close"
+          ]
+        },
+        "button_index": {
+          "type": "number",
+          "description": "Button to click (action=click)."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "notification_id",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Click or close notification",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_install",
+    "description": "Install a packed extension from the Chrome Web Store (ID or URL) or a base64 .crx.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "store_id_or_url": {
+          "type": "string"
+        },
+        "crx_base64": {
+          "type": "string"
+        },
+        "filename": {
+          "type": "string"
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Install packed extension",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_set_enabled",
+    "description": "Enable or disable an installed extension.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "extension_id",
+        "enabled"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Enable or disable extension",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_extension_uninstall",
+    "description": "Uninstall an extension.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
+        },
+        "instance": {
+          "type": "string",
+          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
+        }
+      },
+      "required": [
+        "extension_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Uninstall extension",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
   }
 ];
 
-export const PLAYWRIGHT_TOOL_NAMES = new Set<string>(
-  PLAYWRIGHT_MCP_TOOLS.map((t) => t.name),
+export const CONTAINER_TOOL_NAMES = new Set<string>(
+  CONTAINER_MCP_TOOLS.map((t) => t.name),
 );

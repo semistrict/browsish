@@ -1,4 +1,5 @@
-import type { TabInfo } from "./bvs/types";
+import type { TabInfo, TabKind } from "./bvs/types";
+import { zipPickedFolder } from "./zip";
 
 export interface PromptRecord {
   id: string;
@@ -30,19 +31,49 @@ export interface NotificationRecord {
   closed_at_ms: number | null;
 }
 
+export interface ExtensionActionState {
+  title: string;
+  badge_text: string;
+  badge_background_color: string;
+  badge_text_color: string;
+  enabled: boolean;
+  popup_url?: string;
+  icon_data_url?: string;
+  pinned?: boolean;
+}
+
 export interface ExtensionRecord {
   id: string;
   name: string;
   version: string;
   description: string;
   enabled: boolean;
+  location: string;
+  path?: string;
   is_component?: boolean;
   icon_data_url?: string;
   options_url?: string;
-  has_action?: boolean;
-  popup_url?: string;
-  badge_text?: string;
+  install_warnings?: string[];
+  action?: ExtensionActionState;
+  service_worker?: { script: string; running: boolean };
 }
+
+export interface ExtensionLogEntry {
+  seq: number;
+  extension_id: string;
+  source: string;
+  level: string;
+  message: string;
+  url: string;
+  line: number;
+  created_at_ms: number;
+}
+
+/** Extension surfaces shown in the overlay banner instead of the tab strip. */
+const SURFACE_LABELS: Partial<Record<TabKind, string>> = {
+  extension_popup: "popup",
+  extension_side_panel: "side panel",
+};
 
 export interface PermissionEntry {
   origin: string;
@@ -52,7 +83,10 @@ export interface PermissionEntry {
 
 export interface ChromeUiCallbacks {
   getActiveTabId: () => number;
+  /** Page tabs shown in the tab strip. */
   getTabs: () => TabInfo[];
+  /** Every target, including extension popups, side panels and offscreen documents. */
+  getAllTargets: () => TabInfo[];
   getCurrentUrl: () => string;
   getCurrentTitle: () => string;
   navigate: (url: string) => void;
@@ -139,8 +173,13 @@ export class ChromeUiController {
   private toastTimer: number | null = null;
   private pushSupported = false;
   private pushSubscribed = false;
-  private activePopupTabId: number | null = null;
-  private previousTabBeforePopup: number | null = null;
+  /** Extension popup / side panel currently presented in the surface banner. */
+  private shownSurface: { tabId: number; kind: TabKind; extensionId: string | null } | null = null;
+  private tabBeforeSurface: number | null = null;
+  private knownSurfaceIds = new Set<number>();
+  private extensionLogs = new Map<string, ExtensionLogEntry[]>();
+  private openLogPanels = new Set<string>();
+  private refreshExtensionsTimer: number | null = null;
 
   // DOM elements
   private promptBar: HTMLElement | null;
@@ -292,9 +331,9 @@ export class ChromeUiController {
       if (e.target === this.tabSheetBackdrop) this.closeTabSheet();
     });
 
-    // Extension popup return bar
+    // Extension surface banner
     document.getElementById("ext-popup-close")?.addEventListener("click", () => {
-      this.closeExtensionPopup();
+      void this.dismissSurface();
     });
   }
 
@@ -532,8 +571,23 @@ export class ChromeUiController {
         if (this.drawerOpen && this.drawerTab === "inbox") this.renderDrawerBody();
         break;
       }
-      case "extensions.changed": {
-        void this.refreshExtensions();
+      case "extensions.changed":
+      case "extension.action_updated":
+      case "extension.service_worker": {
+        this.scheduleExtensionsRefresh();
+        break;
+      }
+      case "extension.log": {
+        const entry = ev.entry as ExtensionLogEntry | undefined;
+        if (!entry) break;
+        const list = this.extensionLogs.get(entry.extension_id);
+        if (list) {
+          list.push(entry);
+          if (list.length > 500) list.splice(0, list.length - 500);
+        }
+        if (this.drawerOpen && this.drawerTab === "extensions" && this.openLogPanels.has(entry.extension_id)) {
+          this.renderDrawerBody();
+        }
         break;
       }
       case "permission.updated": {
@@ -576,15 +630,93 @@ export class ChromeUiController {
   }
 
   public onTabsUpdate(tabs: TabInfo[], activeTabId: number): void {
+    const pageTabs = tabs.filter((t) => t.kind === "tab");
     if (this.mobileTabCount) {
-      this.mobileTabCount.textContent = String(Math.max(1, tabs.length));
+      this.mobileTabCount.textContent = String(Math.max(1, pageTabs.length));
     }
     if (this.tabSheetOpen) {
-      this.renderTabSheet(tabs, activeTabId);
+      this.renderTabSheet(pageTabs, activeTabId);
     }
-    if (this.activePopupTabId !== null && activeTabId !== this.activePopupTabId) {
-      // User switched away from popup tab; hide banner cleanly.
-      this.popupBanner?.classList.remove("open");
+    this.syncSurfaces(tabs, activeTabId);
+  }
+
+  /**
+   * Presents extension popups as Chrome does: a popup opened by any means (toolbar
+   * click, keyboard shortcut, chrome.action.openPopup) is shown over the page, and the
+   * page comes back when Chrome closes it.
+   */
+  private syncSurfaces(tabs: TabInfo[], activeTabId: number): void {
+    const surfaces = tabs.filter((t) => SURFACE_LABELS[t.kind]);
+    const newPopup = surfaces.find((t) => t.kind === "extension_popup" && !this.knownSurfaceIds.has(t.tabId));
+    this.knownSurfaceIds = new Set(surfaces.map((t) => t.tabId));
+    if (this.shownSurface && !this.knownSurfaceIds.has(this.shownSurface.tabId)) {
+      this.hideSurfaceBanner(true);
+    }
+    if (newPopup && !this.isReadOnly) {
+      this.showSurface(newPopup, activeTabId);
+      return;
+    }
+    if (this.shownSurface && activeTabId !== this.shownSurface.tabId) {
+      // The user switched to a page tab; Chrome closes popups when focus leaves them.
+      const leaving = this.shownSurface;
+      this.hideSurfaceBanner(false);
+      if (leaving.kind === "extension_popup") void this.postJson("/api/extensions/popup/close", {});
+    }
+  }
+
+  private showSurface(surface: TabInfo, activeTabId: number): void {
+    if (!this.shownSurface) {
+      this.tabBeforeSurface = activeTabId;
+    }
+    const extensionId = surface.url.startsWith("chrome-extension://")
+      ? surface.url.slice("chrome-extension://".length).split("/")[0]
+      : null;
+    this.shownSurface = { tabId: surface.tabId, kind: surface.kind, extensionId };
+    const ext = this.extensions.find((e) => e.id === extensionId);
+    const nameEl = document.getElementById("ext-popup-name");
+    if (nameEl) nameEl.textContent = `${ext?.name ?? "Extension"} ${SURFACE_LABELS[surface.kind]}`;
+    const closeBtn = document.getElementById("ext-popup-close");
+    if (closeBtn) closeBtn.textContent = surface.kind === "extension_popup" ? "Close popup" : "Back to page";
+    this.popupBanner?.classList.add("open");
+    if (activeTabId !== surface.tabId) this.cb.tabSelect(surface.tabId);
+  }
+
+  private hideSurfaceBanner(returnToPage: boolean): void {
+    this.popupBanner?.classList.remove("open");
+    const prev = this.tabBeforeSurface;
+    this.shownSurface = null;
+    this.tabBeforeSurface = null;
+    if (returnToPage && prev !== null) this.cb.tabSelect(prev);
+  }
+
+  private async dismissSurface(): Promise<void> {
+    const surface = this.shownSurface;
+    if (!surface) return;
+    if (surface.kind === "extension_popup") {
+      // Closing through Chrome runs the popup's unload handlers; the tab list update
+      // then returns to the page.
+      await this.postJson("/api/extensions/popup/close", {});
+    } else {
+      this.hideSurfaceBanner(true);
+    }
+  }
+
+  private async postJson(path: string, body: unknown): Promise<Record<string, unknown> | null> {
+    try {
+      const res = await fetch(apiPath(path), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = (await res.json()) as Record<string, unknown>;
+      if (!res.ok) {
+        this.showToast("Extension", String(data.error ?? `HTTP ${res.status}`));
+        return null;
+      }
+      return data;
+    } catch (err) {
+      this.showToast("Extension", String(err));
+      return null;
     }
   }
 
@@ -737,6 +869,24 @@ export class ChromeUiController {
   }
 
   private showNotificationToast(n: NotificationRecord): void {
+    this.presentToast(displayHost(n.origin), n.title || "Notification", n.body, {
+      onClick: () =>
+        void fetch(apiPath(`/api/notifications/${encodeURIComponent(n.id)}/click`), { method: "POST" }),
+      onClose: () =>
+        void fetch(apiPath(`/api/notifications/${encodeURIComponent(n.id)}/dismiss`), { method: "POST" }),
+    });
+  }
+
+  private showToast(title: string, message: string): void {
+    this.presentToast("browsish", title, message, {});
+  }
+
+  private presentToast(
+    origin: string,
+    title: string,
+    message: string,
+    handlers: { onClick?: () => void; onClose?: () => void },
+  ): void {
     if (!this.notifToast) return;
     this.notifToast.innerHTML = "";
 
@@ -744,22 +894,20 @@ export class ChromeUiController {
     bodyWrap.className = "notif-toast-body";
     bodyWrap.addEventListener("click", () => {
       this.notifToast?.classList.remove("open");
-      void fetch(apiPath(`/api/notifications/${encodeURIComponent(n.id)}/click`), {
-        method: "POST",
-      });
+      handlers.onClick?.();
     });
 
     const originEl = document.createElement("div");
     originEl.className = "notif-toast-origin";
-    originEl.textContent = displayHost(n.origin);
+    originEl.textContent = origin;
 
     const titleEl = document.createElement("div");
     titleEl.className = "notif-toast-title";
-    titleEl.textContent = n.title || "Notification";
+    titleEl.textContent = title;
 
     const textEl = document.createElement("div");
     textEl.className = "notif-toast-msg";
-    textEl.textContent = n.body;
+    textEl.textContent = message;
 
     bodyWrap.append(originEl, titleEl, textEl);
 
@@ -770,9 +918,7 @@ export class ChromeUiController {
     closeBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       this.notifToast?.classList.remove("open");
-      void fetch(apiPath(`/api/notifications/${encodeURIComponent(n.id)}/dismiss`), {
-        method: "POST",
-      });
+      handlers.onClose?.();
     });
 
     this.notifToast.append(bodyWrap, closeBtn);
@@ -781,6 +927,14 @@ export class ChromeUiController {
     this.toastTimer = window.setTimeout(() => {
       this.notifToast?.classList.remove("open");
     }, 6500);
+  }
+
+  private scheduleExtensionsRefresh(): void {
+    if (this.refreshExtensionsTimer !== null) return;
+    this.refreshExtensionsTimer = window.setTimeout(() => {
+      this.refreshExtensionsTimer = null;
+      void this.refreshExtensions();
+    }, 150);
   }
 
   public async refreshExtensions(): Promise<void> {
@@ -802,15 +956,19 @@ export class ChromeUiController {
   private renderExtensionStrip(): void {
     if (!this.extStrip) return;
     this.extStrip.innerHTML = "";
-    const enabled = this.extensions.filter((e) => e.enabled && !e.is_component);
-    for (const ext of enabled.slice(0, 6)) {
+    const withAction = this.extensions.filter((e) => e.enabled && !e.is_component && e.action);
+    // Pinned actions first, as in Chrome's toolbar.
+    withAction.sort((a, b) => Number(Boolean(b.action?.pinned)) - Number(Boolean(a.action?.pinned)));
+    for (const ext of withAction.slice(0, 6)) {
+      const action = ext.action!;
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "ext-toolbar-btn";
-      btn.title = `${ext.name}${ext.badge_text ? ` (${ext.badge_text})` : ""}`;
-      if (ext.icon_data_url) {
+      btn.title = action.title || ext.name;
+      const iconUrl = action.icon_data_url || ext.icon_data_url;
+      if (iconUrl) {
         const img = document.createElement("img");
-        img.src = ext.icon_data_url;
+        img.src = iconUrl;
         img.alt = ext.name;
         btn.append(img);
       } else {
@@ -818,72 +976,44 @@ export class ChromeUiController {
         span.textContent = (ext.name[0] || "E").toUpperCase();
         btn.append(span);
       }
-      if (ext.badge_text) {
+      if (action.badge_text) {
         const badge = document.createElement("span");
         badge.className = "ext-badge";
-        badge.textContent = ext.badge_text.slice(0, 4);
+        badge.textContent = action.badge_text.slice(0, 4);
+        if (!action.badge_background_color.endsWith("00")) {
+          badge.style.background = action.badge_background_color;
+        }
+        if (!action.badge_text_color.endsWith("00")) {
+          badge.style.color = action.badge_text_color;
+        }
         btn.append(badge);
       }
-      btn.addEventListener("click", () => void this.triggerExtensionAction(ext));
+      btn.disabled = !action.enabled;
+      btn.addEventListener("click", () => void this.clickExtensionAction(ext));
       this.extStrip.append(btn);
     }
   }
 
-  private async triggerExtensionAction(ext: ExtensionRecord): Promise<void> {
-    try {
-      const res = await fetch(
-        apiPath(`/api/extensions/${encodeURIComponent(ext.id)}/action`),
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tab_id: this.cb.getActiveTabId() }),
-        },
-      );
-      if (!res.ok) return;
-      const data = (await res.json()) as { popup_url?: string };
-      if (data.popup_url) {
-        this.openExtensionPopup(ext.name, data.popup_url);
-      }
-    } catch {
-      // ignore
+  /** A real toolbar click: Chrome grants activeTab and opens the popup (if any). */
+  private async clickExtensionAction(ext: ExtensionRecord): Promise<void> {
+    const tabId = this.cb.getActiveTabId();
+    const reply = await this.postJson(`/api/extensions/${encodeURIComponent(ext.id)}/action`, {
+      tab_id: this.shownSurface ? (this.tabBeforeSurface ?? tabId) : tabId,
+    });
+    if (reply?.result === "clicked") {
+      this.showToast(ext.name, "Action clicked");
     }
   }
 
-  private async openExtensionPopup(extName: string, popupUrl: string): Promise<void> {
-    this.previousTabBeforePopup = this.cb.getActiveTabId();
+  private async loadExtensionLogs(extensionId: string): Promise<void> {
     try {
-      const res = await fetch(apiPath("/api/tabs"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: popupUrl }),
-      });
+      const res = await fetch(apiPath(`/api/extensions/${encodeURIComponent(extensionId)}/logs?limit=500`));
       if (!res.ok) return;
-      const created = (await res.json()) as { tab_id?: number };
-      if (typeof created.tab_id === "number") {
-        this.activePopupTabId = created.tab_id;
-        this.cb.tabSelect(created.tab_id);
-        if (this.popupBanner) {
-          const nameEl = document.getElementById("ext-popup-name");
-          if (nameEl) nameEl.textContent = `${extName} popup`;
-          this.popupBanner.classList.add("open");
-        }
-      }
+      const data = (await res.json()) as { entries?: ExtensionLogEntry[] };
+      this.extensionLogs.set(extensionId, data.entries ?? []);
+      if (this.drawerOpen && this.drawerTab === "extensions") this.renderDrawerBody();
     } catch {
       // ignore
-    }
-  }
-
-  private closeExtensionPopup(): void {
-    this.popupBanner?.classList.remove("open");
-    const popupId = this.activePopupTabId;
-    const prevId = this.previousTabBeforePopup;
-    this.activePopupTabId = null;
-    this.previousTabBeforePopup = null;
-    if (popupId !== null) {
-      this.cb.tabClose(popupId);
-    }
-    if (prevId !== null && prevId !== popupId) {
-      this.cb.tabSelect(prevId);
     }
   }
 
@@ -1145,107 +1275,7 @@ export class ChromeUiController {
   }
 
   private renderExtensionsTab(body: HTMLElement): void {
-    const installCard = document.createElement("div");
-    installCard.className = "drawer-card";
-
-    const title = document.createElement("div");
-    title.className = "drawer-card-title";
-    title.textContent = "Install Chrome Extension";
-
-    const sub = document.createElement("div");
-    sub.className = "drawer-card-sub";
-    sub.textContent =
-      "Paste a Chrome Web Store URL or 32-character extension ID, or upload a .crx file.";
-
-    const form = document.createElement("form");
-    form.className = "drawer-install-form";
-    const input = document.createElement("input");
-    input.type = "text";
-    input.className = "drawer-input";
-    input.placeholder = "https://chromewebstore.google.com/detail/... or ID";
-
-    const installBtn = document.createElement("button");
-    installBtn.type = "submit";
-    installBtn.className = "drawer-btn primary";
-    installBtn.textContent = "Install";
-
-    const status = document.createElement("div");
-    status.className = "drawer-status";
-
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const val = input.value.trim();
-      if (!val) return;
-      installBtn.disabled = true;
-      status.textContent = "Downloading & installing…";
-      try {
-        const res = await fetch(apiPath("/api/extensions/install"), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ store_id_or_url: val }),
-        });
-        const data = (await res.json()) as { ok?: boolean; error?: string; extension?: { name?: string } };
-        if (!res.ok || data.error) {
-          status.textContent = data.error || "Install failed";
-        } else {
-          status.textContent = `Installed ${data.extension?.name || "extension"}!`;
-          input.value = "";
-          await this.refreshExtensions();
-        }
-      } catch (err) {
-        status.textContent = String(err);
-      } finally {
-        installBtn.disabled = false;
-      }
-    });
-
-    form.append(input, installBtn);
-
-    const crxRow = document.createElement("div");
-    crxRow.className = "drawer-row-actions";
-    crxRow.style.marginTop = "8px";
-
-    const crxBtn = document.createElement("button");
-    crxBtn.type = "button";
-    crxBtn.className = "drawer-btn";
-    crxBtn.textContent = "Upload .crx file";
-    crxBtn.addEventListener("click", () => {
-      const f = document.createElement("input");
-      f.type = "file";
-      f.accept = ".crx";
-      f.addEventListener("change", async () => {
-        const file = f.files?.[0];
-        if (!file) return;
-        status.textContent = `Installing ${file.name}…`;
-        const buf = new Uint8Array(await file.arrayBuffer());
-        let bin = "";
-        for (let i = 0; i < buf.length; i += 0x8000) {
-          bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-        }
-        const res = await fetch(apiPath("/api/extensions/install"), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ filename: file.name, crx_base64: btoa(bin) }),
-        });
-        const data = (await res.json()) as { error?: string };
-        status.textContent = res.ok && !data.error ? `Installed ${file.name}!` : data.error || "Failed";
-        await this.refreshExtensions();
-      });
-      f.click();
-    });
-
-    const openChromeExt = document.createElement("button");
-    openChromeExt.type = "button";
-    openChromeExt.className = "drawer-btn";
-    openChromeExt.textContent = "Open chrome://extensions";
-    openChromeExt.addEventListener("click", () => {
-      this.cb.tabCreate("chrome://extensions");
-      this.closeDrawer();
-    });
-
-    crxRow.append(crxBtn, openChromeExt);
-    installCard.append(title, sub, form, crxRow, status);
-    body.append(installCard);
+    body.append(this.renderInstallCard(), this.renderLoadUnpackedCard());
 
     const userExts = this.extensions.filter((e) => !e.is_component);
     if (userExts.length === 0) {
@@ -1257,88 +1287,328 @@ export class ChromeUiController {
       body.append(empty);
       return;
     }
-
     for (const ext of userExts) {
-      const card = document.createElement("div");
-      card.className = "drawer-card ext-card";
-
-      const hdr = document.createElement("div");
-      hdr.className = "ext-card-hdr";
-      if (ext.icon_data_url) {
-        const img = document.createElement("img");
-        img.className = "ext-card-icon";
-        img.src = ext.icon_data_url;
-        img.alt = ext.name;
-        hdr.append(img);
-      }
-      const meta = document.createElement("div");
-      meta.className = "ext-card-meta";
-      const nm = document.createElement("div");
-      nm.className = "drawer-card-title";
-      nm.textContent = `${ext.name} v${ext.version}`;
-      const desc = document.createElement("div");
-      desc.className = "drawer-card-sub";
-      desc.textContent = ext.description || ext.id;
-      meta.append(nm, desc);
-      hdr.append(meta);
-
-      const row = document.createElement("div");
-      row.className = "drawer-row-actions";
-      row.style.marginTop = "8px";
-
-      const toggleBtn = document.createElement("button");
-      toggleBtn.type = "button";
-      toggleBtn.className = `drawer-btn ${ext.enabled ? "primary" : ""}`;
-      toggleBtn.textContent = ext.enabled ? "Enabled" : "Disabled";
-      toggleBtn.addEventListener("click", async () => {
-        const endpoint = ext.enabled ? "disable" : "enable";
-        await fetch(
-          apiPath(`/api/extensions/${encodeURIComponent(ext.id)}/${endpoint}`),
-          { method: "POST" },
-        );
-        await this.refreshExtensions();
-      });
-      row.append(toggleBtn);
-
-      if (ext.enabled && ext.has_action) {
-        const actBtn = document.createElement("button");
-        actBtn.type = "button";
-        actBtn.className = "drawer-btn";
-        actBtn.textContent = ext.popup_url ? "Open Popup" : "Run Action";
-        actBtn.addEventListener("click", () => {
-          this.closeDrawer();
-          void this.triggerExtensionAction(ext);
-        });
-        row.append(actBtn);
-      }
-
-      if (ext.options_url) {
-        const optBtn = document.createElement("button");
-        optBtn.type = "button";
-        optBtn.className = "drawer-btn";
-        optBtn.textContent = "Options";
-        optBtn.addEventListener("click", () => {
-          this.cb.tabCreate(ext.options_url!);
-          this.closeDrawer();
-        });
-        row.append(optBtn);
-      }
-
-      const rmBtn = document.createElement("button");
-      rmBtn.type = "button";
-      rmBtn.className = "drawer-btn danger";
-      rmBtn.textContent = "Remove";
-      rmBtn.addEventListener("click", async () => {
-        await fetch(apiPath(`/api/extensions/${encodeURIComponent(ext.id)}`), {
-          method: "DELETE",
-        });
-        await this.refreshExtensions();
-      });
-      row.append(rmBtn);
-
-      card.append(hdr, row);
-      body.append(card);
+      body.append(this.renderExtensionCard(ext));
     }
+  }
+
+  private drawerButton(label: string, onClick: () => void | Promise<void>, variant = ""): HTMLButtonElement {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `drawer-btn ${variant}`.trim();
+    btn.textContent = label;
+    btn.addEventListener("click", () => void onClick());
+    return btn;
+  }
+
+  private drawerCard(titleText: string, subText: string): HTMLDivElement {
+    const card = document.createElement("div");
+    card.className = "drawer-card";
+    const title = document.createElement("div");
+    title.className = "drawer-card-title";
+    title.textContent = titleText;
+    const sub = document.createElement("div");
+    sub.className = "drawer-card-sub";
+    sub.textContent = subText;
+    card.append(title, sub);
+    return card;
+  }
+
+  private renderInstallCard(): HTMLElement {
+    const card = this.drawerCard(
+      "Install Chrome Extension",
+      "Paste a Chrome Web Store URL or 32-character extension ID, or upload a .crx file.",
+    );
+    const form = document.createElement("form");
+    form.className = "drawer-install-form";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "drawer-input";
+    input.placeholder = "https://chromewebstore.google.com/detail/... or ID";
+    const installBtn = document.createElement("button");
+    installBtn.type = "submit";
+    installBtn.className = "drawer-btn primary";
+    installBtn.textContent = "Install";
+    const status = document.createElement("div");
+    status.className = "drawer-status";
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const val = input.value.trim();
+      if (!val) return;
+      installBtn.disabled = true;
+      status.textContent = "Downloading & installing…";
+      const reply = await this.postJson("/api/extensions/install", { store_id_or_url: val });
+      installBtn.disabled = false;
+      if (reply) {
+        status.textContent = `Installed ${(reply.extension as ExtensionRecord | undefined)?.name ?? "extension"}`;
+        input.value = "";
+        await this.refreshExtensions();
+      } else {
+        status.textContent = "Install failed";
+      }
+    });
+    form.append(input, installBtn);
+
+    const row = document.createElement("div");
+    row.className = "drawer-row-actions";
+    row.style.marginTop = "8px";
+    row.append(
+      this.drawerButton("Upload .crx file", () => {
+        const f = document.createElement("input");
+        f.type = "file";
+        f.accept = ".crx";
+        f.addEventListener("change", async () => {
+          const file = f.files?.[0];
+          if (!file) return;
+          status.textContent = `Installing ${file.name}…`;
+          const buf = new Uint8Array(await file.arrayBuffer());
+          let bin = "";
+          for (let i = 0; i < buf.length; i += 0x8000) {
+            bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+          }
+          const reply = await this.postJson("/api/extensions/install", { filename: file.name, crx_base64: btoa(bin) });
+          status.textContent = reply ? `Installed ${file.name}` : "Install failed";
+          await this.refreshExtensions();
+        });
+        f.click();
+      }),
+      this.drawerButton("Open chrome://extensions", () => {
+        this.cb.tabCreate("chrome://extensions");
+        this.closeDrawer();
+      }),
+    );
+    card.append(form, row, status);
+    return card;
+  }
+
+  /** Uploads a zipped unpacked extension to `path` (load or reload). */
+  private async uploadUnpacked(path: string, zip: Blob, status: HTMLElement): Promise<void> {
+    status.textContent = "Uploading…";
+    try {
+      const res = await fetch(apiPath(path), {
+        method: "POST",
+        headers: { "Content-Type": "application/zip" },
+        body: zip,
+      });
+      const data = (await res.json()) as { error?: string; extension?: ExtensionRecord };
+      status.textContent = res.ok
+        ? `Loaded ${data.extension?.name ?? "extension"} v${data.extension?.version ?? "?"} (${data.extension?.id ?? ""})`
+        : data.error || `HTTP ${res.status}`;
+    } catch (err) {
+      status.textContent = String(err);
+    }
+    await this.refreshExtensions();
+  }
+
+  private pickFolder(onPicked: (zip: Blob, folder: string) => void): void {
+    const f = document.createElement("input");
+    f.type = "file";
+    f.webkitdirectory = true;
+    f.addEventListener("change", async () => {
+      if (!f.files?.length) return;
+      const { zip, folder } = await zipPickedFolder(f.files);
+      onPicked(zip, folder);
+    });
+    f.click();
+  }
+
+  private renderLoadUnpackedCard(): HTMLElement {
+    const card = this.drawerCard(
+      "Load unpacked",
+      "Load an extension you are developing (a folder with manifest.json), like chrome://extensions in developer mode. The id stays the same across reloads.",
+    );
+    const status = document.createElement("div");
+    status.className = "drawer-status";
+
+    const row = document.createElement("div");
+    row.className = "drawer-row-actions";
+    row.style.marginTop = "8px";
+    row.append(
+      this.drawerButton("Choose folder…", () =>
+        this.pickFolder((zip, folder) =>
+          void this.uploadUnpacked(`/api/extensions/unpacked?name=${encodeURIComponent(folder)}`, zip, status),
+        ),
+      "primary"),
+      this.drawerButton("Upload .zip", () => {
+        const f = document.createElement("input");
+        f.type = "file";
+        f.accept = ".zip,application/zip";
+        f.addEventListener("change", () => {
+          const file = f.files?.[0];
+          if (file) void this.uploadUnpacked(`/api/extensions/unpacked?name=${encodeURIComponent(file.name.replace(/\.zip$/i, ""))}`, file, status);
+        });
+        f.click();
+      }),
+    );
+
+    const form = document.createElement("form");
+    form.className = "drawer-install-form";
+    form.style.marginTop = "8px";
+    const pathInput = document.createElement("input");
+    pathInput.type = "text";
+    pathInput.className = "drawer-input";
+    pathInput.placeholder = "Path on the browser machine, e.g. /src/app/dist";
+    const loadBtn = document.createElement("button");
+    loadBtn.type = "submit";
+    loadBtn.className = "drawer-btn";
+    loadBtn.textContent = "Load path";
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const path = pathInput.value.trim();
+      if (!path) return;
+      status.textContent = "Loading…";
+      const reply = await this.postJson("/api/extensions/unpacked", { path });
+      const ext = reply?.extension as ExtensionRecord | undefined;
+      status.textContent = ext ? `Loaded ${ext.name} v${ext.version} (${ext.id})` : "Load failed";
+      await this.refreshExtensions();
+    });
+    form.append(pathInput, loadBtn);
+    card.append(row, form, status);
+    return card;
+  }
+
+  private renderExtensionCard(ext: ExtensionRecord): HTMLElement {
+    const id = encodeURIComponent(ext.id);
+    const card = document.createElement("div");
+    card.className = "drawer-card ext-card";
+
+    const hdr = document.createElement("div");
+    hdr.className = "ext-card-hdr";
+    const iconUrl = ext.action?.icon_data_url || ext.icon_data_url;
+    if (iconUrl) {
+      const img = document.createElement("img");
+      img.className = "ext-card-icon";
+      img.src = iconUrl;
+      img.alt = ext.name;
+      hdr.append(img);
+    }
+    const meta = document.createElement("div");
+    meta.className = "ext-card-meta";
+    const nm = document.createElement("div");
+    nm.className = "drawer-card-title";
+    nm.textContent = `${ext.name} v${ext.version}`;
+    const desc = document.createElement("div");
+    desc.className = "drawer-card-sub";
+    desc.textContent = [ext.id, ext.location === "unpacked" ? `unpacked${ext.path ? ` · ${ext.path}` : ""}` : ext.location]
+      .filter(Boolean)
+      .join(" · ");
+    meta.append(nm, desc);
+    if (ext.service_worker) {
+      const sw = document.createElement("div");
+      sw.className = "drawer-card-sub";
+      sw.textContent = `Service worker: ${ext.service_worker.running ? "running" : "stopped"}`;
+      meta.append(sw);
+    }
+    for (const warning of ext.install_warnings ?? []) {
+      const w = document.createElement("div");
+      w.className = "drawer-card-sub";
+      w.textContent = `⚠ ${warning}`;
+      meta.append(w);
+    }
+    hdr.append(meta);
+
+    const row = document.createElement("div");
+    row.className = "drawer-row-actions";
+    row.style.marginTop = "8px";
+    const status = document.createElement("div");
+    status.className = "drawer-status";
+
+    row.append(
+      this.drawerButton(ext.enabled ? "Enabled" : "Disabled", async () => {
+        await this.postJson(`/api/extensions/${id}/${ext.enabled ? "disable" : "enable"}`, {});
+        await this.refreshExtensions();
+      }, ext.enabled ? "primary" : ""),
+    );
+    if (ext.enabled && ext.action) {
+      row.append(
+        this.drawerButton(ext.action.popup_url ? "Open popup" : "Click action", () => {
+          this.closeDrawer();
+          void this.clickExtensionAction(ext);
+        }),
+        this.drawerButton(ext.action.pinned ? "Unpin" : "Pin", async () => {
+          await this.postJson(`/api/extensions/${id}/pin`, { pinned: !ext.action?.pinned });
+          await this.refreshExtensions();
+        }),
+      );
+    }
+    if (ext.location === "unpacked") {
+      row.append(
+        this.drawerButton("Reload", async () => {
+          status.textContent = "Reloading…";
+          const reply = await this.postJson(`/api/extensions/${id}/reload`, {});
+          const updated = reply?.extension as ExtensionRecord | undefined;
+          status.textContent = updated ? `Reloaded v${updated.version}` : "Reload failed";
+          await this.refreshExtensions();
+        }),
+        this.drawerButton("Reload from folder…", () =>
+          this.pickFolder((zip) => void this.uploadUnpacked(`/api/extensions/${id}/reload`, zip, status)),
+        ),
+      );
+    }
+    if (ext.enabled && ext.options_url) {
+      row.append(
+        this.drawerButton("Options", async () => {
+          const reply = await this.postJson(`/api/extensions/${id}/options`, {});
+          if (typeof reply?.tab_id === "number") this.cb.tabSelect(reply.tab_id);
+          this.closeDrawer();
+        }),
+      );
+    }
+    if (ext.enabled) {
+      row.append(
+        this.drawerButton("Side panel", async () => {
+          await this.postJson(`/api/extensions/${id}/side-panel`, {});
+          this.closeDrawer();
+          window.setTimeout(() => {
+            const panel = this.cb.getAllTargets().find(
+              (t) => t.kind === "extension_side_panel" && t.url.startsWith(`chrome-extension://${ext.id}/`),
+            );
+            if (panel) this.showSurface(panel, this.cb.getActiveTabId());
+          }, 400);
+        }),
+      );
+    }
+    if (ext.enabled && ext.service_worker) {
+      const op = ext.service_worker.running ? "stop" : "start";
+      row.append(
+        this.drawerButton(ext.service_worker.running ? "Stop worker" : "Start worker", async () => {
+          await this.postJson(`/api/extensions/${id}/service-worker/${op}`, {});
+          await this.refreshExtensions();
+        }),
+      );
+    }
+    const logsOpen = this.openLogPanels.has(ext.id);
+    row.append(
+      this.drawerButton(logsOpen ? "Hide logs" : "Logs", () => {
+        if (logsOpen) {
+          this.openLogPanels.delete(ext.id);
+          this.renderDrawerBody();
+        } else {
+          this.openLogPanels.add(ext.id);
+          void this.loadExtensionLogs(ext.id);
+        }
+      }),
+      this.drawerButton("Remove", async () => {
+        await fetch(apiPath(`/api/extensions/${id}`), { method: "DELETE" });
+        await this.refreshExtensions();
+      }, "danger"),
+    );
+
+    card.append(hdr, row, status);
+    if (logsOpen) {
+      const pre = document.createElement("pre");
+      pre.className = "ext-logs";
+      const entries = (this.extensionLogs.get(ext.id) ?? []).slice(-200);
+      pre.textContent = entries.length
+        ? entries
+            .map((e) => `[${e.source} ${e.level}] ${e.message}${e.url ? `  (${e.url}${e.line ? `:${e.line}` : ""})` : ""}`)
+            .join("\n")
+        : "No log entries yet.";
+      card.append(pre);
+      pre.scrollTop = pre.scrollHeight;
+    }
+    return card;
   }
 
   private renderPermissionsTab(body: HTMLElement): void {

@@ -15,9 +15,9 @@ import {
   handleMcpHttpRequest,
 } from "./src/mcp.ts";
 import {
-  PLAYWRIGHT_MCP_TOOLS,
-  PLAYWRIGHT_TOOL_NAMES,
-} from "./src/playwright_tools.ts";
+  CONTAINER_MCP_TOOLS,
+  CONTAINER_TOOL_NAMES,
+} from "./src/container_tools.ts";
 
 function generateMlDsa65KeyPair(kid) {
   const seed = new Uint8Array(32);
@@ -245,22 +245,36 @@ function signMlDsa65Jwt(secretKey, header, claims) {
   assert.equal(jwksFetches, 2);
 }
 
-// 3. Real Playwright MCP tool definitions + Browsish instance tool surface
+// 3. Real Playwright MCP + Browsish extension tool definitions + instance tool surface
 {
-  assert.ok(PLAYWRIGHT_MCP_TOOLS.length >= 25, "has real @playwright/mcp tools");
-  assert.ok(PLAYWRIGHT_TOOL_NAMES.has("browser_navigate"));
-  assert.ok(PLAYWRIGHT_TOOL_NAMES.has("browser_snapshot"));
-  assert.ok(PLAYWRIGHT_TOOL_NAMES.has("browser_click"));
-  assert.ok(PLAYWRIGHT_TOOL_NAMES.has("browser_take_screenshot"));
-  assert.ok(PLAYWRIGHT_TOOL_NAMES.has("browser_tabs"));
-  assert.ok(PLAYWRIGHT_TOOL_NAMES.has("browser_mouse_click_xy"));
+  assert.ok(CONTAINER_MCP_TOOLS.length >= 25, "has real @playwright/mcp tools");
+  for (const name of [
+    "browsish_extension_load_unpacked",
+    "browsish_extension_reload",
+    "browsish_extension_click_action",
+    "browsish_extension_select_surface",
+    "browsish_extension_context_menu",
+    "browsish_extension_run_command",
+    "browsish_extension_service_worker",
+    "browsish_extension_logs",
+    "browsish_prompt_resolve",
+    "browsish_notification_action",
+  ]) {
+    assert.ok(CONTAINER_TOOL_NAMES.has(name), `has extension tool ${name}`);
+  }
+  assert.ok(CONTAINER_TOOL_NAMES.has("browser_navigate"));
+  assert.ok(CONTAINER_TOOL_NAMES.has("browser_snapshot"));
+  assert.ok(CONTAINER_TOOL_NAMES.has("browser_click"));
+  assert.ok(CONTAINER_TOOL_NAMES.has("browser_take_screenshot"));
+  assert.ok(CONTAINER_TOOL_NAMES.has("browser_tabs"));
+  assert.ok(CONTAINER_TOOL_NAMES.has("browser_mouse_click_xy"));
   assert.equal(
     ALL_MCP_TOOLS.length,
-    BROWSISH_INSTANCE_TOOLS.length + PLAYWRIGHT_MCP_TOOLS.length,
+    BROWSISH_INSTANCE_TOOLS.length + CONTAINER_MCP_TOOLS.length,
   );
 
-  // Every Playwright tool should accept an optional `instance` parameter.
-  for (const tool of PLAYWRIGHT_MCP_TOOLS) {
+  // Every container tool should accept an optional `instance` parameter.
+  for (const tool of CONTAINER_MCP_TOOLS) {
     assert.ok(
       tool.inputSchema?.properties?.instance,
       `tool ${tool.name} exposes optional instance property`,
@@ -468,7 +482,7 @@ function signMlDsa65Jwt(secretKey, header, claims) {
         egressIp: null,
       };
     },
-    async callPlaywrightTool(params) {
+    async callContainerTool(params) {
       playwrightCalls.push(params);
       if (params.name === "browser_take_screenshot") {
         return {

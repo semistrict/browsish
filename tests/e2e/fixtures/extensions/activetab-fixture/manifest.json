@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Browsish ActiveTab Fixture",
+  "version": "1.0.0",
+  "description": "Exercises activeTab, scripting, storage, context menus, commands, notifications, side panel, offscreen documents and optional permissions for Browsish extension tests.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmimtN01jFc46ICmYrsd7jMNsDTdyIi1Kg96UYBUEa9ZIu87ScwSkID+7zSdKhYmIe5fJ/lQOyuIM0/nZoObGgcLsvi67entIBthqkrAIVFeILgqEypx9tKw4xUzAm/yVQKPjzEk+jiDE94ySZL42pgHTzA/Ezd3SXC13KTFHAWPXdyh9pD01Qy9oUmkMTHAPMXF/X40s8GJh8rlTOJ4lgOsYUf/ttxn3qZTMAFD84IAawKE19Y7anJCkXzusVcJdzcoOGnLMNYQTL/nSuYImvt6R8EKainv8z9WZOazDXLjPL35UXNde7lXrmu27VaS4ll2NMuGFnqtLt6vpaADc2wIDAQAB",
+  "icons": { "32": "icon.png" },
+  "permissions": ["activeTab", "scripting", "storage", "contextMenus", "notifications", "sidePanel", "offscreen"],
+  "optional_permissions": ["history"],
+  "action": {
+    "default_title": "ActiveTab Fixture",
+    "default_icon": { "32": "icon.png" },
+    "default_popup": "popup.html"
+  },
+  "background": { "service_worker": "sw.js" },
+  "options_page": "options.html",
+  "side_panel": { "default_path": "sidepanel.html" },
+  "commands": {
+    "_execute_action": { "suggested_key": { "default": "Alt+Shift+Y" } },
+    "say-hello": { "suggested_key": { "default": "Alt+Shift+U" }, "description": "Log hello from the service worker" }
+  }
+}

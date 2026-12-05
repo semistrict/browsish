@@ -1,15 +1,27 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
+#include "base/memory/weak_ptr.h"
+#include "base/scoped_observation.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/time/time.h"
+#include "base/timer/timer.h"
+#include "chrome/browser/browsish/browsish_extensions_host.h"
 #include "chrome/browser/notifications/notification_display_service.h"
+#include "chrome/browser/notifications/notification_handler.h"
+#include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
+#include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
+#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+#include "content/public/browser/global_routing_id.h"
 #include "headless/lib/common/browsish_bvs.mojom.h"
 #include "headless/lib/common/browsish_ffi.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
@@ -40,16 +52,20 @@ namespace browsish {
 //
 // Owns:
 //  - Real Chrome Profile + headless Browser window + TabStripModel tabs
-//  - In-process DevToolsAgentHostClient per tab (no TCP/WS loopback)
-//  - Sandbox-safe Mojo `headless.mojom.BrowsishBvsSink` receivers per RFH
+//  - Browsish targets: tabs Browsish opens, plus Chrome-created surfaces it
+//    adopts (tabs opened by pages or extensions, extension popups, side
+//    panels, offscreen documents), each with an in-process DevTools client
+//    and Mojo `headless.mojom.BrowsishBvsSink` receivers
 //  - PermissionRequestManager observers (interactive permission prompt API)
 //  - NotificationDisplayService observer (live Web Notifications API + actions)
 //  - HostContentSettingsMap permission policy queries/updates
-//  - Chrome Extensions API (list, CRX/unpacked install, enable/disable,
-//    uninstall, action trigger + popup URL)
+//  - BrowsishExtensionsHost (extension developer tooling)
 class BrowsishChromeHost final
     : public headless::mojom::BrowsishBvsSink,
-      public NotificationDisplayService::Observer {
+      public NotificationDisplayService::Observer,
+      public TabStripModelObserver,
+      public BrowserCollectionObserver,
+      public BrowsishExtensionsHost::Delegate {
  public:
   static BrowsishChromeHost& Get();
 
@@ -66,7 +82,7 @@ class BrowsishChromeHost final
   void Shutdown();
 
   // Called from PopulateChromeFrameBinders whenever any sandboxed renderer
-  // frame (main frame, OOPIF, or extension popup) binds BrowsishBvsSink.
+  // frame (main frame, OOPIF, or extension view) binds BrowsishBvsSink.
   void BindBvsSink(
       content::RenderFrameHost* rfh,
       mojo::PendingReceiver<headless::mojom::BrowsishBvsSink> receiver);
@@ -89,9 +105,36 @@ class BrowsishChromeHost final
   void OnNotificationDisplayServiceDestroyed(
       NotificationDisplayService* service) override;
 
+  // TabStripModelObserver:
+  void OnTabStripModelChanged(
+      TabStripModel* tab_strip_model,
+      const TabStripModelChange& change,
+      const TabStripSelectionChange& selection) override;
+
+  // BrowserCollectionObserver:
+  void OnBrowserCreated(BrowserWindowInterface* browser) override;
+  void OnBrowserClosed(BrowserWindowInterface* browser) override;
+
+  // BrowsishExtensionsHost::Delegate:
+  void EmitHostEvent(const base::DictValue& dict) override;
+  void ReplyHostCmd(const std::string& req_id, base::DictValue dict) override;
+  void ReplyHostError(const std::string& req_id,
+                      const std::string& error) override;
+  void AdoptWebContents(content::WebContents* web_contents,
+                        TargetKind kind,
+                        const std::string& extension_id,
+                        bool activate) override;
+  std::optional<uint64_t> TargetIdForWebContents(
+      content::WebContents* web_contents) override;
+  content::WebContents* WebContentsForTarget(
+      std::optional<uint64_t> tab_id) override;
+  BrowserWindowInterface* ActivateTab(
+      content::WebContents* web_contents) override;
+
  private:
   class TabDevToolsClient;
   class TabPermissionObserver;
+  class TargetContentsObserver;
 
   struct TabEntry {
     TabEntry();
@@ -100,32 +143,46 @@ class BrowsishChromeHost final
     TabEntry& operator=(TabEntry&&);
 
     raw_ptr<content::WebContents> web_contents = nullptr;
+    TargetKind kind = TargetKind::kTab;
+    std::string extension_id;
+    // False for adopted targets until Rust has created their session.
+    bool attached = false;
     scoped_refptr<content::DevToolsAgentHost> agent_host;
     std::unique_ptr<TabDevToolsClient> devtools_client;
     std::unique_ptr<TabPermissionObserver> perm_observer;
+    std::unique_ptr<TargetContentsObserver> contents_observer;
     uint8_t last_cursor = 0;
+  };
+
+  // A BvsSink bind from a frame whose WebContents is not (yet) an attached
+  // target. Mojo queues the frame's envelopes until the receiver is bound.
+  struct PendingBvsReceiver {
+    PendingBvsReceiver();
+    ~PendingBvsReceiver();
+    PendingBvsReceiver(PendingBvsReceiver&&);
+    PendingBvsReceiver& operator=(PendingBvsReceiver&&);
+
+    base::WeakPtr<content::WebContents> web_contents;
+    content::GlobalRenderFrameHostId frame_id;
+    mojo::PendingReceiver<headless::mojom::BrowsishBvsSink> receiver;
+    base::TimeTicks created;
   };
 
   struct ActiveNotification {
     ActiveNotification();
     ~ActiveNotification();
-    ActiveNotification(ActiveNotification&&);
-    ActiveNotification& operator=(ActiveNotification&&);
+    ActiveNotification(const ActiveNotification&);
+    ActiveNotification& operator=(const ActiveNotification&);
 
     std::string id;
-    std::string origin;
-    std::string title;
-    std::string body;
-    scoped_refptr<message_center::NotificationDelegate> delegate;
+    GURL origin;
+    NotificationHandler::Type type = NotificationHandler::Type::WEB_PERSISTENT;
   };
 
   BrowsishChromeHost();
   ~BrowsishChromeHost() override;
 
   BrowsishHostCallbacks MakeHostCallbacks();
-  void EmitHostEvent(const base::DictValue& dict);
-  void ReplyHostCmd(const std::string& req_id, base::DictValue dict);
-  void ReplyHostError(const std::string& req_id, const std::string& error);
 
   BrowserWindowInterface* EnsureBrowser(uint32_t width, uint32_t height);
 
@@ -143,8 +200,24 @@ class BrowsishChromeHost final
 
   void OnDevToolsMessage(uint64_t tab_id, const uint8_t* data, size_t len);
   void OnDevToolsClosed(uint64_t tab_id);
+  void OnTargetContentsDestroyed(uint64_t tab_id);
+  void OnTargetConsoleMessage(content::RenderFrameHost* frame,
+                              blink::mojom::ConsoleMessageLevel level,
+                              const std::u16string& message,
+                              int32_t line,
+                              const std::u16string& source);
+  void ForgetTarget(uint64_t tab_id);
 
-  // Prompt / permission / notification / extension command handlers (UI thread).
+  // Attaches DevTools, permission prompts and BVS capture to a target.
+  void AttachTarget(uint64_t tab_id);
+  void BindPendingBvsReceivers(content::WebContents* web_contents,
+                               uint64_t tab_id);
+  void PrunePendingBvsReceivers();
+  void ObserveBrowser(BrowserWindowInterface* browser);
+
+  // Prompt / permission / notification command handlers (UI thread).
+  void HandleAttachTarget(const std::string& req_id,
+                          const base::DictValue& cmd);
   void HandleResolvePrompt(const std::string& req_id,
                            const base::DictValue& cmd);
   void HandleNotificationAction(const std::string& req_id,
@@ -153,17 +226,6 @@ class BrowsishChromeHost final
                              const base::DictValue& cmd);
   void HandleSetPermission(const std::string& req_id,
                            const base::DictValue& cmd);
-  void HandleListExtensions(const std::string& req_id,
-                            const base::DictValue& cmd);
-  void HandleInstallCrx(const std::string& req_id, const base::DictValue& cmd);
-  void HandleInstallUnpacked(const std::string& req_id,
-                             const base::DictValue& cmd);
-  void HandleSetExtensionEnabled(const std::string& req_id,
-                                 const base::DictValue& cmd);
-  void HandleUninstallExtension(const std::string& req_id,
-                                const base::DictValue& cmd);
-  void HandleTriggerExtensionAction(const std::string& req_id,
-                                    const base::DictValue& cmd);
 
   // headless::mojom::BrowsishBvsSink:
   void SendEnvelope(mojo_base::BigBuffer envelope) override;
@@ -180,12 +242,20 @@ class BrowsishChromeHost final
   std::unique_ptr<ScopedProfileKeepAlive> profile_keep_alive_;
   scoped_refptr<base::SingleThreadTaskRunner> main_task_runner_;
   BrowsishRustCallbacks rust_callbacks_{};
+  std::unique_ptr<BrowsishExtensionsHost> extensions_host_;
 
   uint64_t next_prompt_seq_ = 1;
+  // Ids for Chrome-created targets; disjoint from the ids Rust allocates.
+  uint64_t next_adopted_tab_id_ = uint64_t{1} << 30;
   std::unordered_map<uint64_t, TabEntry> tabs_;
   std::unordered_map<content::WebContents*, uint64_t> wc_to_tab_id_;
   std::unordered_map<std::string, uint64_t> prompt_id_to_tab_id_;
   std::unordered_map<std::string, ActiveNotification> active_notifications_;
+  std::vector<PendingBvsReceiver> pending_bvs_receivers_;
+  base::RepeatingTimer pending_bvs_prune_timer_;
+  std::vector<raw_ptr<BrowserWindowInterface>> observed_browsers_;
+  base::ScopedObservation<ProfileBrowserCollection, BrowserCollectionObserver>
+      browser_collection_observation_{this};
   mojo::ReceiverSet<headless::mojom::BrowsishBvsSink, uint64_t> bvs_receivers_;
 };
 

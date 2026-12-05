@@ -3,11 +3,11 @@
 // @playwright/mcp browser automation & screenshot tools.
 
 import {
-  PLAYWRIGHT_MCP_TOOLS,
+  CONTAINER_MCP_TOOLS,
   PLAYWRIGHT_MCP_VERSION,
-  PLAYWRIGHT_TOOL_NAMES,
+  CONTAINER_TOOL_NAMES,
   type McpToolDefinition,
-} from "./playwright_tools.ts";
+} from "./container_tools.ts";
 
 export const MCP_SUPPORTED_PROTOCOL_VERSIONS = [
   "2025-11-25",
@@ -446,7 +446,7 @@ export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = [
 
 export const ALL_MCP_TOOLS: readonly McpToolDefinition[] = [
   ...BROWSISH_INSTANCE_TOOLS,
-  ...PLAYWRIGHT_MCP_TOOLS,
+  ...CONTAINER_MCP_TOOLS,
 ];
 
 export type McpContentItem =
@@ -589,7 +589,7 @@ export interface McpBackend {
     wakeIfNeeded?: boolean;
   }): Promise<Record<string, unknown>>;
   disconnectTailscale(): Promise<Record<string, unknown>>;
-  callPlaywrightTool(params: {
+  callContainerTool(params: {
     instance?: string | null;
     name: string;
     arguments: Record<string, unknown>;
@@ -857,14 +857,14 @@ async function executeToolCall(
       }
 
       default: {
-        if (!PLAYWRIGHT_TOOL_NAMES.has(name)) {
+        if (!CONTAINER_TOOL_NAMES.has(name)) {
           return textResult(`Unknown tool: ${name}`, true);
         }
         const targetInstance = optionalString(args, "instance");
         const forwardedArgs: Record<string, unknown> = { ...args };
         delete forwardedArgs.instance;
 
-        const { result } = await backend.callPlaywrightTool({
+        const { result } = await backend.callContainerTool({
           instance: targetInstance,
           name,
           arguments: forwardedArgs,

@@ -1,0 +1,125 @@
+//! Adoption of browser surfaces that Chrome creates on its own: tabs opened by pages or
+//! extensions (window.open, target=_blank, chrome.tabs.create, options pages, auth flows),
+//! extension action popups, side panels and offscreen documents.
+//!
+//! Chrome announces each with a `target.created` host event carrying a tab id from its own
+//! id range. Browsish creates a session for it, then asks Chrome to attach DevTools and BVS
+//! capture, so every surface is streamed and automatable exactly like a Browsish-opened tab.
+
+use std::ffi::c_char;
+use std::sync::Arc;
+
+use bvs_producer_chromium::ChromiumSession;
+use bvs_proto::TabKind;
+use serde_json::{Value, json};
+
+use crate::{AppState, ProducerBackend, TabEntry, inproc_tab_handles};
+
+pub(crate) async fn handle_target_event(state: &Arc<AppState>, event: &Value) {
+    match event.get("event").and_then(Value::as_str) {
+        Some("target.created") => adopt_chrome_target(state, event).await,
+        Some("target.attached") => record_devtools_id(state, event),
+        other => tracing::warn!(?other, "unexpected target event"),
+    }
+}
+
+fn record_devtools_id(state: &AppState, event: &Value) {
+    let (Some(tab_id), Some(devtools_id)) = (
+        event.get("tab_id").and_then(Value::as_u64),
+        event.get("devtools_id").and_then(Value::as_str),
+    ) else {
+        return;
+    };
+    state
+        .tab_pool
+        .lock()
+        .unwrap()
+        .devtools_ids
+        .insert(tab_id as u32, devtools_id.to_owned());
+}
+
+async fn adopt_chrome_target(state: &Arc<AppState>, event: &Value) {
+    let ProducerBackend::InProcess(host) = &state.backend else {
+        return;
+    };
+    let host = *host;
+    let Some(raw_id) = event.get("tab_id").and_then(Value::as_u64) else {
+        tracing::warn!(?event, "target.created without tab_id");
+        return;
+    };
+    let Ok(tab_id) = u32::try_from(raw_id) else {
+        tracing::warn!(raw_id, "target id out of range");
+        return;
+    };
+    let kind = event
+        .get("kind")
+        .and_then(Value::as_str)
+        .and_then(TabKind::parse)
+        .unwrap_or(TabKind::Tab);
+    let url = event.get("url").and_then(Value::as_str).unwrap_or("");
+    let activate = event.get("activate").and_then(Value::as_bool).unwrap_or(false);
+    let extension_id = event
+        .get("extension_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let send_cdp_cb = host.send_cdp;
+    let close_tab_cb = host.close_tab;
+    let (session, handle) = ChromiumSession::from_in_process(
+        url,
+        Some(state.meta_notify_tx.clone()),
+        state.page_open_tab_tx(),
+        Some(Arc::clone(&state.downloads)),
+        move |json_str| {
+            send_cdp_cb(raw_id, json_str.as_ptr().cast::<c_char>(), json_str.len());
+        },
+        move || {
+            inproc_tab_handles().lock().unwrap().remove(&raw_id);
+            close_tab_cb(raw_id);
+        },
+    );
+    inproc_tab_handles().lock().unwrap().insert(raw_id, handle);
+
+    if let Err(err) = state
+        .chrome_bridge
+        .call_host(json!({ "cmd": "attach_target", "tab_id": raw_id }))
+        .await
+    {
+        tracing::info!(tab_id, kind = kind.as_str(), %err, "Chrome target went away before attach");
+        drop(session);
+        return;
+    }
+
+    session.set_ui_event_tx(tab_id, state.ui_event_tx.clone());
+    if kind == TabKind::Tab {
+        let (w, h, _) = state.tab_pool.lock().unwrap().last_viewport;
+        session.initialize_in_process(w, h);
+    } else {
+        session.initialize_in_process_native_viewport();
+    }
+    if let Some(scheme) = state.color_scheme.lock().unwrap().clone() {
+        session.set_color_scheme(&scheme);
+    }
+
+    {
+        let mut pool = state.tab_pool.lock().unwrap();
+        pool.tabs.push(TabEntry {
+            tab_id,
+            session: Arc::new(session),
+            kind,
+            extension_id: extension_id.clone(),
+        });
+        if kind == TabKind::Tab && (activate || pool.active_tab_id == 0) {
+            pool.active_tab_id = tab_id;
+        }
+    }
+    tracing::info!(tab_id, kind = kind.as_str(), %url, activate, "adopted Chrome-created target");
+    state.chrome_bridge.emit_event(json!({
+        "type": "target.created",
+        "tab_id": tab_id,
+        "kind": kind.as_str(),
+        "url": url,
+        "extension_id": extension_id,
+    }));
+    state.bump_tab_list();
+}

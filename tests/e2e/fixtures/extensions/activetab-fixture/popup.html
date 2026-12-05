@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Fixture popup</title>
+    <style>
+      body { width: 280px; font: 14px sans-serif; margin: 12px; }
+      button { display: block; margin: 6px 0; }
+    </style>
+  </head>
+  <body>
+    <h1 id="version">Fixture</h1>
+    <button id="inject">Inject into page</button>
+    <label>Note <input id="note" /></label>
+    <button id="save">Save note</button>
+    <button id="notify">Show notification</button>
+    <button id="request-history">Request history permission</button>
+    <button id="offscreen">Create offscreen document</button>
+    <button id="close">Close popup</button>
+    <output id="result"></output>
+    <script src="popup.js"></script>
+  </body>
+</html>

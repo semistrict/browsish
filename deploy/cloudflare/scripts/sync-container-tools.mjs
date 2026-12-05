@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Generates deploy/cloudflare/src/playwright_tools.ts directly from the real
-// @playwright/mcp package so the Worker can serve accurate MCP tool schemas
+// Generates deploy/cloudflare/src/container_tools.ts from the tools the container's MCP
+// bridge serves — the real @playwright/mcp browser tools plus the Browsish extension
+// tools (container/mcp/extension_tools.mjs) — so the Worker can serve accurate schemas
 // without cold-starting a browser container on `tools/list`.
 
 import fs from "node:fs";
@@ -15,6 +16,7 @@ const mcpPkgDir =
   path.join(cloudflareDir, "container", "mcp");
 const requireFromMcp = createRequire(path.join(mcpPkgDir, "package.json"));
 const { createConnection } = requireFromMcp("@playwright/mcp");
+const { EXTENSION_TOOLS } = await import(path.join(mcpPkgDir, "extension_tools.mjs"));
 const pkgJson = requireFromMcp("@playwright/mcp/package.json");
 
 const server = await createConnection({
@@ -26,13 +28,13 @@ const server = await createConnection({
 const listHandler = server._requestHandlers.get("tools/list");
 const { tools } = await listHandler({ method: "tools/list", params: {} }, {});
 
-const normalized = tools.map((tool) => {
+const normalized = [...tools, ...EXTENSION_TOOLS].map((tool) => {
   const schema = structuredClone(tool.inputSchema || { type: "object", properties: {} });
   if (!schema.properties || typeof schema.properties !== "object") {
     schema.properties = {};
   }
-  // Allow targeting a specific Browsish instance on any Playwright tool call.
-  // The Worker strips `instance` before forwarding arguments to @playwright/mcp.
+  // Allow targeting a specific Browsish instance on any container tool call.
+  // The Worker strips `instance` before forwarding arguments to the container bridge.
   schema.properties.instance = {
     type: "string",
     description:
@@ -58,9 +60,10 @@ const normalized = tools.map((tool) => {
   };
 });
 
-const outPath = path.join(cloudflareDir, "src", "playwright_tools.ts");
-const content = `// Auto-generated from @playwright/mcp@${pkgJson.version} (capabilities: core, vision).
-// Run \`node scripts/sync-playwright-tools.mjs\` to regenerate after upgrading @playwright/mcp.
+const outPath = path.join(cloudflareDir, "src", "container_tools.ts");
+const content = `// Auto-generated from @playwright/mcp@${pkgJson.version} (capabilities: core, vision)
+// and container/mcp/extension_tools.mjs.
+// Run \`node scripts/sync-container-tools.mjs\` to regenerate after changing either.
 
 export interface McpToolDefinition {
   name: string;
@@ -71,13 +74,14 @@ export interface McpToolDefinition {
 
 export const PLAYWRIGHT_MCP_VERSION = ${JSON.stringify(pkgJson.version)};
 
-export const PLAYWRIGHT_MCP_TOOLS: readonly McpToolDefinition[] = ${JSON.stringify(normalized, null, 2)};
+/** Tools the container MCP bridge runs: @playwright/mcp browser tools + Browsish extension tools. */
+export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = ${JSON.stringify(normalized, null, 2)};
 
-export const PLAYWRIGHT_TOOL_NAMES = new Set<string>(
-  PLAYWRIGHT_MCP_TOOLS.map((t) => t.name),
+export const CONTAINER_TOOL_NAMES = new Set<string>(
+  CONTAINER_MCP_TOOLS.map((t) => t.name),
 );
 `;
 
 fs.writeFileSync(outPath, content, "utf8");
-console.log(`Wrote ${normalized.length} Playwright MCP tools (@playwright/mcp@${pkgJson.version}) to ${outPath}`);
+console.log(`Wrote ${normalized.length} container MCP tools (@playwright/mcp@${pkgJson.version} + ${EXTENSION_TOOLS.length} extension tools) to ${outPath}`);
 process.exit(0);

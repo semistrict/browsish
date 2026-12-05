@@ -282,7 +282,9 @@ async function boot() {
   let activeTransport: TransportKind = "WebSocket";
   let currentUrl = "";
   let isPageLoading = true;
+  /** Page tabs (the tab strip); `allTargets` also has extension popups and side panels. */
   let currentTabs: TabInfo[] = [];
+  let allTargets: TabInfo[] = [];
   let activeTabId = 0;
   let pendingTabSelectId: number | null = null;
   let pendingTabSelectAt = 0;
@@ -1004,12 +1006,15 @@ async function boot() {
     return dot;
   };
 
-  const renderTabBar = (nextActiveId: number, tabs: TabInfo[]) => {
+  const renderTabBar = (nextActiveId: number, targets: TabInfo[]) => {
     const prevActiveId = activeTabId;
+    allTargets = targets;
+    const tabs = targets.filter((t) => t.kind === "tab");
     currentTabs = tabs;
     const stillExists =
-      pendingTabSelectId !== null && tabs.some((t) => t.tabId === pendingTabSelectId);
-    const isBrandNewActiveTab = nextActiveId !== 0 && !tabElements.has(nextActiveId);
+      pendingTabSelectId !== null && targets.some((t) => t.tabId === pendingTabSelectId);
+    const isBrandNewActiveTab =
+      nextActiveId !== 0 && !tabElements.has(nextActiveId) && tabs.some((t) => t.tabId === nextActiveId);
     if (
       pendingTabSelectId !== null &&
       (nextActiveId === pendingTabSelectId ||
@@ -1137,13 +1142,14 @@ async function boot() {
         tabListEl.insertBefore(el, cursorNode);
       }
     }
-    chromeUi?.onTabsUpdate(tabs, displayActiveId);
+    chromeUi?.onTabsUpdate(targets, displayActiveId);
   };
 
   chromeUi = new ChromeUiController(
     {
       getActiveTabId: () => activeTabId,
       getTabs: () => currentTabs,
+      getAllTargets: () => allTargets,
       getCurrentUrl: () => currentUrl,
       getCurrentTitle: () => currentTitle,
       navigate: (url) => backend?.navigate(url),

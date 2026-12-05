@@ -153,18 +153,19 @@ def run_suite(base: str):
         print("5. Verifying Chrome Extension install / list / action / disable / enable / uninstall...")
         code, inst = http_json(
             base,
-            "/api/extensions/install",
+            "/api/extensions/unpacked",
             method="POST",
-            body={"unpacked_path": ext_dir},
+            body={"path": ext_dir},
         )
         assert code == 200 and inst.get("ok") is True, inst
         ext_id = inst["extension"]["id"]
         assert inst["extension"]["name"] == "Browsish E2E Test Extension", inst
+        assert inst["extension"]["location"] == "unpacked", inst
 
         code, exts = http_json(base, "/api/extensions")
         found = [e for e in exts.get("extensions", []) if e["id"] == ext_id]
         assert len(found) == 1 and found[0]["enabled"] is True, exts
-        assert "popup.html" in found[0].get("popup_url", ""), found[0]
+        assert found[0]["action"]["popup_url"].endswith("/popup.html"), found[0]
 
         code, act = http_json(
             base,
@@ -172,8 +173,14 @@ def run_suite(base: str):
             method="POST",
             body={"tab_id": tab_id},
         )
-        assert code == 200 and "popup.html" in act.get("popup_url", ""), act
-        print(f"   PASS Extension {ext_id} installed & action returned {act['popup_url']}")
+        assert code == 200 and act["result"] == "popup", act
+        assert act["popup_url"].endswith("/popup.html"), act
+        code, tabs_data = http_json(base, "/api/tabs")
+        popup = [t for t in tabs_data["tabs"] if t["tab_id"] == act["popup_tab_id"]]
+        assert popup and popup[0]["kind"] == "extension_popup", tabs_data
+        print(f"   PASS Extension {ext_id} loaded & toolbar click opened popup target {act['popup_tab_id']}")
+        code, closed = http_json(base, "/api/extensions/popup/close", method="POST", body={})
+        assert code == 200 and closed.get("ok") is True, closed
 
         code, dis = http_json(base, f"/api/extensions/{ext_id}/disable", method="POST")
         assert code == 200 and dis.get("ok") is True
@@ -292,6 +299,26 @@ def run_suite(base: str):
                 time.sleep(0.2)
             assert found_live_notif is not None, f"Expected live Chrome Notification in /api/notifications, got {ndata}"
             print(f"   PASS Live Chrome Web Notification captured via NotificationDisplayService: {found_live_notif['id']}")
+
+            # window.open(): Chrome opens the tab itself and Browsish adopts it, exactly once.
+            opened_url = f"{fixture_url}?opened"
+            ws_send_text(cdp_sock, json.dumps({
+                "id": 103,
+                "method": "Runtime.evaluate",
+                "params": {"expression": f"window.open({json.dumps(opened_url)}, '_blank') !== null", "userGesture": True},
+            }))
+            opened = []
+            for _ in range(25):
+                _, tabs_data = http_json(base, "/api/tabs")
+                opened = [t for t in tabs_data["tabs"] if t["url"] == opened_url]
+                if opened:
+                    break
+                time.sleep(0.2)
+            time.sleep(1.0)
+            _, tabs_data = http_json(base, "/api/tabs")
+            opened = [t for t in tabs_data["tabs"] if t["url"] == opened_url]
+            assert len(opened) == 1 and opened[0]["kind"] == "tab", f"Expected one adopted window.open tab, got {tabs_data}"
+            print(f"   PASS window.open() tab adopted once as target {opened[0]['tab_id']}")
         finally:
             cdp_sock.close()
 

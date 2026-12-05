@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_char;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -236,13 +236,115 @@ impl NotificationStore {
     }
 }
 
+/// One console message, error or lifecycle event from an extension context
+/// (service worker, popup, options page, side panel, offscreen document).
+#[derive(Clone, Debug)]
+pub struct ExtensionLogEntry {
+    pub seq: u64,
+    pub extension_id: String,
+    /// `service_worker`, `extension_page`, `manifest` or `lifecycle`.
+    pub source: String,
+    /// `debug`, `info`, `warning` or `error`.
+    pub level: String,
+    pub message: String,
+    pub url: String,
+    pub line: i64,
+    pub column: i64,
+    pub created_at_ms: u64,
+}
+
+impl ExtensionLogEntry {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "seq": self.seq,
+            "extension_id": self.extension_id,
+            "source": self.source,
+            "level": self.level,
+            "message": self.message,
+            "url": self.url,
+            "line": self.line,
+            "column": self.column,
+            "created_at_ms": self.created_at_ms,
+        })
+    }
+}
+
+const MAX_LOGS_PER_EXTENSION: usize = 2000;
+
+/// Bounded per-extension log history with a global sequence so clients can poll
+/// incrementally (`since`).
+#[derive(Default)]
+pub struct ExtensionLogStore {
+    logs: HashMap<String, VecDeque<ExtensionLogEntry>>,
+    seq: u64,
+}
+
+impl ExtensionLogStore {
+    /// Stores `entry`, assigning its sequence number and timestamp.
+    pub fn push(&mut self, mut entry: ExtensionLogEntry) -> ExtensionLogEntry {
+        self.seq += 1;
+        entry.seq = self.seq;
+        entry.created_at_ms = now_epoch_ms();
+        let ring = self.logs.entry(entry.extension_id.clone()).or_default();
+        ring.push_back(entry.clone());
+        if ring.len() > MAX_LOGS_PER_EXTENSION {
+            ring.pop_front();
+        }
+        entry
+    }
+
+    /// Entries for `extension_id` with `seq > since`, optionally filtered by
+    /// source/minimum level, newest last, at most `limit`.
+    pub fn query(
+        &self,
+        extension_id: &str,
+        since: u64,
+        source: Option<&str>,
+        min_level: Option<&str>,
+        limit: usize,
+    ) -> Vec<ExtensionLogEntry> {
+        let min_rank = min_level.map_or(0, level_rank);
+        let Some(ring) = self.logs.get(extension_id) else {
+            return Vec::new();
+        };
+        let matching: Vec<&ExtensionLogEntry> = ring
+            .iter()
+            .filter(|e| e.seq > since)
+            .filter(|e| source.is_none_or(|s| e.source == s))
+            .filter(|e| level_rank(&e.level) >= min_rank)
+            .collect();
+        let skip = matching.len().saturating_sub(limit);
+        matching.into_iter().skip(skip).cloned().collect()
+    }
+
+    pub fn clear(&mut self, extension_id: &str) -> usize {
+        self.logs.remove(extension_id).map_or(0, |r| r.len())
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.seq
+    }
+}
+
+fn level_rank(level: &str) -> u8 {
+    match level {
+        "debug" => 0,
+        "info" => 1,
+        "warning" => 2,
+        "error" => 3,
+        _ => 1,
+    }
+}
+
 pub struct ChromeBridge {
     send_host_cmd: Option<extern "C" fn(*const c_char, usize)>,
     next_req_id: AtomicU64,
     pending_replies: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     pub prompts: Mutex<PromptStore>,
     pub notifications: Mutex<NotificationStore>,
+    pub extension_logs: Mutex<ExtensionLogStore>,
     pub events_tx: broadcast::Sender<Value>,
+    target_sink: Mutex<Option<mpsc::UnboundedSender<Value>>>,
     pub user_data_dir: Option<PathBuf>,
     notify_webhook: Option<(String, String)>,
 }
@@ -270,7 +372,9 @@ impl ChromeBridge {
             pending_replies: Mutex::new(HashMap::new()),
             prompts: Mutex::new(PromptStore::default()),
             notifications: Mutex::new(NotificationStore::default()),
+            extension_logs: Mutex::new(ExtensionLogStore::default()),
             events_tx,
+            target_sink: Mutex::new(None),
             user_data_dir,
             notify_webhook,
         })
@@ -278,6 +382,28 @@ impl ChromeBridge {
 
     pub fn has_chrome_host(&self) -> bool {
         self.send_host_cmd.is_some()
+    }
+
+    /// Where `target.created` (Chrome-created tabs and extension surfaces) and
+    /// `target.attached` (DevTools target id of any target) host events go.
+    pub fn set_target_sink(&self, tx: mpsc::UnboundedSender<Value>) {
+        *self.target_sink.lock().unwrap() = Some(tx);
+    }
+
+    fn record_extension_log(&self, val: &Value) {
+        let field = |k: &str| val.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+        let entry = self.extension_logs.lock().unwrap().push(ExtensionLogEntry {
+            seq: 0,
+            extension_id: field("extension_id"),
+            source: field("source"),
+            level: field("level"),
+            message: field("message"),
+            url: field("url"),
+            line: val.get("line").and_then(Value::as_i64).unwrap_or(0),
+            column: val.get("column").and_then(Value::as_i64).unwrap_or(0),
+            created_at_ms: 0,
+        });
+        self.emit_event(json!({ "type": "extension.log", "entry": entry.to_json() }));
     }
 
     pub fn send_fire_and_forget(&self, cmd: Value) {
@@ -353,6 +479,42 @@ impl ChromeBridge {
             .unwrap_or("");
         match ev_type {
             "host.reply" => {}
+            "target.created" | "target.attached" => {
+                if let Some(tx) = self.target_sink.lock().unwrap().as_ref() {
+                    let _ = tx.send(val);
+                }
+            }
+            "extension.log" => self.record_extension_log(&val),
+            "extension.service_worker" => {
+                let ext_id = val.get("extension_id").and_then(Value::as_str).unwrap_or("");
+                let state = val.get("state").and_then(Value::as_str).unwrap_or("");
+                self.record_extension_log(&json!({
+                    "extension_id": ext_id,
+                    "source": "lifecycle",
+                    "level": "info",
+                    "message": format!("service worker {state}"),
+                }));
+                self.emit_event(json!({
+                    "type": "extension.service_worker",
+                    "extension_id": ext_id,
+                    "state": state,
+                }));
+            }
+            "extension.load_failed" => {
+                self.emit_event(json!({
+                    "type": "extension.load_failed",
+                    "path": val.get("path").cloned().unwrap_or(Value::Null),
+                    "error": val.get("error").cloned().unwrap_or(Value::Null),
+                }));
+            }
+            "extension.action_updated" => {
+                let mut ev = val.clone();
+                if let Some(obj) = ev.as_object_mut() {
+                    obj.remove("event");
+                    obj.insert("type".to_owned(), json!("extension.action_updated"));
+                }
+                self.emit_event(ev);
+            }
             "prompt.opened" => {
                 let id = val
                     .get("prompt_id")
@@ -387,22 +549,37 @@ impl ChromeBridge {
                     .unwrap_or_else(|| {
                         format!("{} wants permission: {}", origin, permissions.join(", "))
                     });
+                let kind = val
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("permission")
+                    .to_owned();
+                let title = val
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Permission request from {origin}"));
+                let actions: Vec<String> = val
+                    .get("actions")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                    .unwrap_or_else(|| {
+                        ["accept", "accept_once", "deny", "dismiss"]
+                            .map(str::to_owned)
+                            .to_vec()
+                    });
                 let rec = PromptRecord {
                     id,
-                    kind: "permission".to_owned(),
+                    kind,
                     tab_id,
                     origin: origin.clone(),
-                    title: format!("Permission request from {origin}"),
+                    title,
                     message,
                     dialog_type: None,
                     default_prompt: None,
                     permissions,
-                    actions: vec![
-                        "accept".to_owned(),
-                        "accept_once".to_owned(),
-                        "deny".to_owned(),
-                        "dismiss".to_owned(),
-                    ],
+                    actions,
                     details: val.clone(),
                     state: "pending".to_owned(),
                     decided_by: None,
@@ -725,7 +902,7 @@ impl ChromeBridge {
         body: String,
         origin: String,
     ) -> NotificationRecord {
-        let id = format!("browsish-notif-{}", now_epoch_ms());
+        let id = format!("{SYNTHETIC_NOTIFICATION_PREFIX}{}", now_epoch_ms());
         let rec = NotificationRecord {
             id,
             origin,
@@ -754,6 +931,13 @@ impl ChromeBridge {
             .unwrap_or_else(|| std::env::temp_dir().join("browsish-profile"))
             .join("browsish-extensions")
     }
+}
+
+const SYNTHETIC_NOTIFICATION_PREFIX: &str = "browsish-notif-";
+
+/// Whether `id` names a notification Browsish created itself rather than one Chrome showed.
+pub fn is_synthetic_notification_id(id: &str) -> bool {
+    id.starts_with(SYNTHETIC_NOTIFICATION_PREFIX)
 }
 
 fn extract_origin(url: &str) -> String {

@@ -166,8 +166,12 @@ export interface SelectOptionItem {
   group: string;
 }
 
+/** Browser surface behind a tab-list entry (mirrors `bvs_proto::TabKind`). */
+export type TabKind = "tab" | "extension_popup" | "extension_side_panel" | "offscreen_document";
+
 export interface TabInfo {
   tabId: number;
+  kind: TabKind;
   title: string;
   url: string;
   isLoading: boolean;

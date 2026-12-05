@@ -208,6 +208,10 @@ pub struct ChromiumSession {
     cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>>,
     meta_state: Arc<Mutex<PageMetaState>>,
     last_viewport: Mutex<(u32, u32)>,
+    /// True for surfaces Chrome sizes itself (extension popups auto-size to
+    /// their content, side panels follow the panel): client viewport changes
+    /// must not override their device metrics.
+    native_viewport: AtomicBool,
     mobile_emulation: Arc<AtomicBool>,
     has_native_cursor: bool,
     pointer_state: Mutex<PointerState>,
@@ -498,6 +502,7 @@ impl ChromiumSession {
             cdp_proxies,
             meta_state,
             last_viewport: Mutex::new((0, 0)),
+            native_viewport: AtomicBool::new(false),
             mobile_emulation: Arc::new(AtomicBool::new(false)),
             has_native_cursor: false,
             pointer_state: Mutex::new(PointerState::default()),
@@ -515,7 +520,7 @@ impl ChromiumSession {
             ],
         };
 
-        session.init_cdp_session(w, h);
+        session.init_cdp_session(Some((w, h)));
         Ok(session)
     }
 
@@ -661,6 +666,7 @@ impl ChromiumSession {
             cdp_proxies,
             meta_state,
             last_viewport: Mutex::new((0, 0)),
+            native_viewport: AtomicBool::new(false),
             mobile_emulation: Arc::new(AtomicBool::new(false)),
             has_native_cursor: true,
             pointer_state: Mutex::new(PointerState::default()),
@@ -684,10 +690,17 @@ impl ChromiumSession {
     /// Sends initial CDP domain enables + viewport metrics after `host.open_tab` has been posted.
     pub fn initialize_in_process(&self, viewport_w: f32, viewport_h: f32) {
         let (w, h) = clamp_viewport(viewport_w, viewport_h);
-        self.init_cdp_session(w, h);
+        self.init_cdp_session(Some((w, h)));
     }
 
-    fn init_cdp_session(&self, w: u32, h: u32) {
+    /// Initializes a session for a surface Chrome sizes itself (extension popup or
+    /// side panel): enables CDP domains but never overrides device metrics.
+    pub fn initialize_in_process_native_viewport(&self) {
+        self.native_viewport.store(true, Ordering::Relaxed);
+        self.init_cdp_session(None);
+    }
+
+    fn init_cdp_session(&self, viewport: Option<(u32, u32)>) {
         self.send_cdp("Page.enable", json!({}));
         self.send_cdp("DOM.enable", json!({}));
         self.send_cdp("Accessibility.enable", json!({}));
@@ -711,13 +724,16 @@ impl ChromiumSession {
             }),
         );
         let _ = self.a11y_trigger_tx.send(());
-        *self.last_viewport.lock().unwrap() = (w, h);
-        // Render in 1:1 CSS logical pixels remotely; the local CanvasKit GPU scales by client DPR
-        // so all vector paths and SFNT glyphs rasterize natively at 2x/3x Retina without double-scaling.
-        self.send_cdp(
-            "Emulation.setDeviceMetricsOverride",
-            device_metrics_override_params(w, h, false),
-        );
+        if let Some((w, h)) = viewport {
+            *self.last_viewport.lock().unwrap() = (w, h);
+            // Render in 1:1 CSS logical pixels remotely; the local CanvasKit GPU scales by client
+            // DPR so all vector paths and SFNT glyphs rasterize natively at 2x/3x Retina without
+            // double-scaling.
+            self.send_cdp(
+                "Emulation.setDeviceMetricsOverride",
+                device_metrics_override_params(w, h, false),
+            );
+        }
         spawn_refresh_nav_meta(
             self.cdp_tx.clone(),
             Arc::clone(&self.next_cdp_id),
@@ -785,6 +801,9 @@ impl ChromiumSession {
     }
 
     pub fn set_viewport(&self, viewport_w: f32, viewport_h: f32) {
+        if self.native_viewport.load(Ordering::Relaxed) {
+            return;
+        }
         let (w, h) = clamp_viewport(viewport_w, viewport_h);
         *self.last_viewport.lock().unwrap() = (w, h);
         let mobile = self.mobile_emulation.load(Ordering::Relaxed);
@@ -870,6 +889,9 @@ impl ChromiumSession {
                 viewport_h,
                 ..
             } => {
+                if self.native_viewport.load(Ordering::Relaxed) {
+                    return;
+                }
                 let (w, h) = clamp_viewport(viewport_w, viewport_h);
                 let changed = {
                     let mut last = self.last_viewport.lock().unwrap();

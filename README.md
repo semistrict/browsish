@@ -9,6 +9,7 @@ A remote Chromium browser that **renders locally in vectors** instead of streami
 - **Crisp vector rendering at native DPR** — text, paths, gradients, shadows, and transforms rasterize on the client GPU at native Retina/HiDPI resolution.
 - **Zero-RTT local scroll & touch momentum** — Worker-thread `OffscreenCanvas` compositor with phase-locked inertial flings, pinch-zoom, and pinned `position: fixed` / `sticky` headers.
 - **Full Chrome runtime** — patched `//chrome --headless=new` with persistent profiles, tabs, extensions, downloads, prompts/permissions/notifications, OOPIF compositing, WebCodecs VP8 video, and Opus audio.
+- **Extension development** — load an unpacked extension (local folder or zip upload), reload after a rebuild, click its toolbar action for real (activeTab), and drive and inspect popups, side panels, service worker logs and badges over HTTP or MCP. See [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
 - **Deploy anywhere** — standalone single binary or Cloudflare Containers (`deploy/cloudflare/`) with signed read/write & read-only capability URLs, snapshots, and iOS Home Screen PWA + Web Push.
 
 ## Repository Layout
@@ -39,7 +40,7 @@ Open `http://127.0.0.1:4747`.
 ./chromium/build_single_binary.sh --chrome
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PROTOCOL.md](docs/PROTOCOL.md), and [docs/DEPLOY.md](docs/DEPLOY.md) for architecture, wire format, and deployment instructions.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PROTOCOL.md](docs/PROTOCOL.md), [docs/DEPLOY.md](docs/DEPLOY.md), and [docs/EXTENSIONS.md](docs/EXTENSIONS.md) for architecture, wire format, deployment, and extension development.
 
 > **Security note:** `browsish` is experimental. `browsish-server` is intended to bind to `127.0.0.1` behind an authenticated reverse proxy (or the Cloudflare Worker capability-token gateway in `deploy/cloudflare/`). Do not expose `browsish-server` directly on a public interface without authentication.
 
