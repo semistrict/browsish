@@ -84,10 +84,16 @@ import {
   type StoredPushSubscription,
   type VapidKeys,
 } from "./webpush";
+import {
+  ProfileVolume,
+  profileVolumeBootEnv,
+  profileVolumeWantedFor,
+  type ProfileVolumeEnv,
+} from "./profile_volume";
 
 export { BrowsishUser };
 
-export interface Env extends BouncerEnv {
+export interface Env extends BouncerEnv, ProfileVolumeEnv {
   BROWSISH: DurableObjectNamespace<BrowsishContainer>;
   BROWSISH_USERS: DurableObjectNamespace<BrowsishUser>;
   PROFILE_MIGRATIONS: R2Bucket;
@@ -2052,7 +2058,113 @@ export class BrowsishContainer extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM profile_archive WHERE id = 1");
   }
 
+  /**
+   * The cladefs cell holding this instance's profile volume, once it has one. An instance with
+   * one boots onto it from then on, and its running container (if any) has it at /data.
+   */
+  private getVolumeCell(): string | null {
+    return this.getState("volume_cell");
+  }
+
+  /** The profile volume as a snapshot record: its cell, as of its last upload to R2. */
+  private volumeSnapshotRecord(cell: string): SnapshotRecord {
+    return {
+      snapshot_id: cell,
+      image_ref: "cladefs-volume",
+      size_bytes: 0,
+      updated_at: Number(this.getState("last_checkpoint_ms") ?? "0"),
+    };
+  }
+
+  /**
+   * Starts the next boot's placement: a token greater than every earlier boot's, stored before
+   * the container sees it, so no two boots ever take the cell with one token.
+   */
+  private nextVolumeToken(): number {
+    const token = Number(this.getState("volume_token") ?? "0") + 1;
+    this.setState("volume_token", String(token));
+    return token;
+  }
+
+  /**
+   * Mounts the profile volume in the just-started container (waiting at migration_ready), creating
+   * it on the instance's first boot onto a volume. That boot moves the profile in from its R2
+   * archive, if it has one, and drops the archive once the volume has it in R2.
+   */
+  private async attachProfileVolume(
+    archive: ProfileArchiveRecord | null,
+    bootEnv: Record<string, string>,
+  ): Promise<void> {
+    const volume = new ProfileVolume(this.requireContainer(), bootEnv);
+    const attached = await volume.attach(this.getVolumeCell());
+    if (attached.fresh) {
+      this.setState("volume_cell", attached.cell);
+    }
+    if (this.getState("volume_seeded") === "1") {
+      await this.signalMigrationReady();
+      return;
+    }
+    if (archive) {
+      // Releases the container (migration_ready) once the archive is extracted onto /data.
+      await this.restoreDataFromR2(archive);
+      await volume.sync();
+    } else {
+      await this.signalMigrationReady();
+    }
+    this.setState("volume_seeded", "1");
+    this.setState("last_checkpoint_ms", String(Date.now()));
+    if (archive) {
+      this.clearProfileArchive();
+      await this.env.PROFILE_MIGRATIONS.delete(archive.r2_key).catch((err) =>
+        console.warn(`Failed to delete migrated R2 profile archive ${archive.r2_key}:`, err),
+      );
+    }
+  }
+
+  /**
+   * Deletes the profile volume's cell: through the running container, which has it, or else
+   * through one started without the browser for this alone.
+   */
+  private async deleteProfileVolume(cell: string): Promise<void> {
+    const container = this.requireContainer();
+    if (container.running) {
+      await container.exec(["/usr/local/bin/browsish-ctl", "quiesce"]).catch(() => {});
+      await new ProfileVolume(container).delete();
+      return;
+    }
+    const bootEnv = profileVolumeBootEnv(this.env, this.nextVolumeToken());
+    container.start({
+      image: this.getCurrentImageRef(),
+      instance: INSTANCE_TYPE,
+      enableInternet: true,
+      entrypoint: ["sleep", "infinity"],
+      env: bootEnv,
+    });
+    try {
+      await this.waitForContainerShell();
+      await new ProfileVolume(container, bootEnv).delete(cell);
+    } finally {
+      await this.destroyAndWait("Deleted profile volume").catch(() => {});
+    }
+  }
+
+  private async signalMigrationReady(): Promise<void> {
+    const proc = await this.requireContainer().exec([
+      "sh",
+      "-c",
+      "mkdir -p /run/browsish && touch /run/browsish/migration_ready",
+    ]);
+    const code = await proc.exitCode;
+    if (code !== 0) {
+      throw new Error(`Failed to release container after profile volume attach (exit ${code})`);
+    }
+  }
+
   private getEffectiveStoredSnapshot(): SnapshotRecord | null {
+    const cell = this.getVolumeCell();
+    if (cell) {
+      return this.volumeSnapshotRecord(cell);
+    }
     const archive = this.getProfileArchive();
     if (archive) {
       return {
@@ -2480,6 +2592,27 @@ export class BrowsishContainer extends DurableObject<Env> {
       });
     }
 
+    const volumeCell = this.getVolumeCell();
+    if (volumeCell) {
+      const volume = new ProfileVolume(container);
+      try {
+        await volume.detach();
+      } catch (err) {
+        // Resume Chrome only onto the volume: with /data unmounted it would start an empty
+        // profile on the image's disk. Left quiesced, the next idle check detaches again.
+        if (await volume.attached().catch(() => false)) {
+          await container.exec(["/usr/local/bin/browsish-ctl", "resume"]).catch(() => {});
+        }
+        throw new Error("Refusing to destroy container: profile volume did not reach R2", {
+          cause: err,
+        });
+      }
+      this.setState("last_checkpoint_ms", String(Date.now()));
+      await this.destroyAndWait(`Stopped after ${reason} profile volume upload`);
+      this.deleteState("active_image_ref");
+      return this.volumeSnapshotRecord(volumeCell);
+    }
+
     let archive: ProfileArchiveRecord | null;
     try {
       archive = await this.exportDataToR2(instanceId, { allowFileChanged: false });
@@ -2507,6 +2640,12 @@ export class BrowsishContainer extends DurableObject<Env> {
     const container = this.requireContainer();
     if (!container.running) {
       throw new Error("Container is not running");
+    }
+    const volumeCell = this.getVolumeCell();
+    if (volumeCell) {
+      await new ProfileVolume(container).sync();
+      this.setState("last_checkpoint_ms", String(Date.now()));
+      return this.volumeSnapshotRecord(volumeCell);
     }
     const archive = await this.exportDataToR2(instanceId, { allowFileChanged: true });
     if (!archive) {
@@ -2672,10 +2811,18 @@ export class BrowsishContainer extends DurableObject<Env> {
           }
         }
 
+        // The profile volume: an instance on one keeps it; others move onto one when enabled.
+        const useVolume =
+          this.getVolumeCell() !== null || profileVolumeWantedFor(this.env, instanceId);
+        const volumeEnv = useVolume
+          ? profileVolumeBootEnv(this.env, this.nextVolumeToken())
+          : {};
+        const waitForMigration = useVolume || Boolean(archive);
+
         const startOnLatestImage = async () => {
           for (let attempt = 0; attempt < 3; attempt++) {
-            const bootEnv: Record<string, string> | undefined = archive
-              ? { ...(containerEnv ?? {}), BROWSISH_WAIT_FOR_MIGRATION: "1" }
+            const bootEnv: Record<string, string> | undefined = waitForMigration
+              ? { ...(containerEnv ?? {}), ...volumeEnv, BROWSISH_WAIT_FOR_MIGRATION: "1" }
               : containerEnv;
             try {
               container.start({
@@ -2685,7 +2832,10 @@ export class BrowsishContainer extends DurableObject<Env> {
                 env: bootEnv,
               });
               await container.setInactivityTimeout(CONTAINER_SAFETY_INACTIVITY_MS);
-              if (archive) {
+              if (useVolume) {
+                await this.waitForContainerShell();
+                await this.attachProfileVolume(archive, volumeEnv);
+              } else if (archive) {
                 await this.waitForContainerShell();
                 await this.restoreDataFromR2(archive);
               }
@@ -2898,7 +3048,11 @@ export class BrowsishContainer extends DurableObject<Env> {
         .catch((err) => console.warn("Failed to refresh inactivity timeout:", err));
 
       const lastCheckpointMs = Number(this.getState("last_checkpoint_ms") ?? "0");
-      if (now - lastCheckpointMs >= LIVE_CHECKPOINT_INTERVAL_MS) {
+      // A volume's checkpoint uploads only what changed since the last one: take it every alarm.
+      const checkpointIntervalMs = this.getVolumeCell()
+        ? ALARM_INTERVAL_MS
+        : LIVE_CHECKPOINT_INTERVAL_MS;
+      if (now - lastCheckpointMs >= checkpointIntervalMs) {
         try {
           await this.takeLiveSnapshot(instanceId, "checkpoint");
         } catch (err) {
@@ -3167,11 +3321,13 @@ export class BrowsishContainer extends DurableObject<Env> {
       const profileArchive = this.getProfileArchive();
       const legacySnapshot = this.getSnapshot();
       const snapshot = this.getEffectiveStoredSnapshot();
-      const profileStorage = profileArchive
-        ? "r2"
-        : legacySnapshot
-          ? "legacy-snapshot"
-          : "none";
+      const profileStorage = this.getVolumeCell()
+        ? "cladefs-volume"
+        : profileArchive
+          ? "r2"
+          : legacySnapshot
+            ? "legacy-snapshot"
+            : "none";
       const needsUpgrade = Boolean(
         (container.running && activeImageRef && activeImageRef !== currentImageRef) ||
           (!container.running &&
@@ -3568,6 +3724,14 @@ export class BrowsishContainer extends DurableObject<Env> {
       }
       return await this.exclusive(async () => {
         const container = this.requireContainer();
+        const volumeCell = this.getVolumeCell();
+        if (volumeCell) {
+          await this.deleteProfileVolume(volumeCell).catch((err) =>
+            console.warn(`Failed to delete profile volume ${volumeCell} on destroy:`, err),
+          );
+          this.deleteState("volume_cell");
+          this.deleteState("volume_seeded");
+        }
         if (container.running) {
           await this.destroyAndWait("Instance removed by user");
         }

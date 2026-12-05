@@ -16,6 +16,12 @@ chown -R browsish:browsish "$PROFILE_DIR" /home/browsish
 # Always clear quiesce marker on container boot (e.g. when restored from an idle snapshot).
 rm -f "$QUIESCE_FILE" "$PID_FILE" "$PROXIED_FILE"
 
+# With a cladefs profile volume, start its daemon now: the Worker attaches the volume at /data
+# (browsish-volume attach) before it signals migration_ready.
+if [ "${BROWSISH_VOLUME:-}" = "cladefs" ]; then
+  /usr/local/bin/browsish-volume daemon
+fi
+
 # When started for an in-place profile migration, wait until the Worker finishes
 # extracting /data/profile (+ /data/tailscale) and signals migration_ready.
 if [ "${BROWSISH_WAIT_FOR_MIGRATION:-0}" = "1" ]; then
@@ -67,6 +73,11 @@ on_term() {
   stop_child
   /usr/local/bin/browsish-ctl ts-stop-daemon 2>/dev/null || true
   sync || true
+  # Stopped without the Worker detaching the volume first (the host stopping the container):
+  # unmount it and upload what is left, so the next container loses nothing.
+  if /usr/local/bin/browsish-volume attached; then
+    /usr/local/bin/browsish-volume detach || echo "warning: profile volume detach failed" >&2
+  fi
   exit 0
 }
 

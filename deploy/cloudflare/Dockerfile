@@ -46,6 +46,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     tar \
     gzip \
+    xfsprogs \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd -r -g 1000 browsish \
   && useradd -r -u 1000 -g browsish -m -d /home/browsish -s /usr/sbin/nologin browsish \
@@ -57,10 +58,18 @@ COPY --from=mwader/static-ffmpeg:7.1.1 /ffmpeg /usr/local/bin/ffmpeg
 COPY --from=mcp-deps /usr/local/bin/node /usr/local/bin/node
 COPY --from=mcp-deps /opt/browsish-mcp /opt/browsish-mcp
 COPY bin/browsish-chrome/ /opt/browsish/
+# The profile volume's cladefs (container/browsish-volume). Pinned by scripts/update-cladefs.sh.
+ADD --checksum=sha256:776c4d8294326225b1dc6a7d62aa974fad714ede48ffec09c6256d1b31121158 \
+  https://github.com/semistrict/cladefs/releases/download/cladefs-e3415b68/cladefsd-linux-amd64 \
+  /usr/local/bin/cladefsd
+ADD --checksum=sha256:597832d4cbf887ac72e6ef67dbbca16015edf7192b706331b95e2b289b01f02a \
+  https://github.com/semistrict/cladefs/releases/download/cladefs-e3415b68/cladefsctl-linux-amd64 \
+  /usr/local/bin/cladefsctl
 COPY container/entrypoint.sh /usr/local/bin/browsish-entrypoint
 COPY container/browsish-ctl /usr/local/bin/browsish-ctl
+COPY container/browsish-volume /usr/local/bin/browsish-volume
 
-RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-entrypoint /usr/local/bin/browsish-ctl /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/ffmpeg /usr/local/bin/node \
+RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-entrypoint /usr/local/bin/browsish-ctl /usr/local/bin/browsish-volume /usr/local/bin/cladefsd /usr/local/bin/cladefsctl /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/ffmpeg /usr/local/bin/node \
   && ln -sf /opt/browsish/chrome /usr/local/bin/browsish
 
 EXPOSE 4747 4748

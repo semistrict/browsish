@@ -35,6 +35,13 @@ const bouncerWaitlistMode =
   process.env.BOUNCER_WAITLIST_MODE?.trim() || "bouncer";
 const bouncerAdmins = process.env.BOUNCER_ADMINS?.trim() || "";
 const bouncerAllowedDomains = process.env.BOUNCER_ALLOWED_DOMAINS?.trim() || "";
+// Instances whose profile moves onto a cladefs volume at their next start: IDs, or "*".
+const profileVolumeInstances = process.env.BROWSISH_PROFILE_VOLUME_INSTANCES?.trim() || "";
+
+// One R2 bucket holds both the legacy profile archives (`profiles/`) and the cladefs bucket of
+// profile volumes (`cladefs/`), which the container reaches over R2's S3 API.
+const profileBucket = "browsish-profile-migrations";
+const cladefsS3Endpoint = accountId ? `https://${accountId}.r2.cloudflarestorage.com` : "";
 
 const worker = defineWorker({
   name: "browsish",
@@ -64,8 +71,14 @@ const worker = defineWorker({
       exportName: "BrowsishUser",
     }),
     PROFILE_MIGRATIONS: bindings.r2({
-      name: "browsish-profile-migrations",
+      name: profileBucket,
     }),
+    CLADEFS_BUCKET_URL: bindings.text(`s3://${profileBucket}/cladefs`),
+    CLADEFS_S3_ENDPOINT: bindings.text(cladefsS3Endpoint),
+    CLADEFS_AWS_ACCESS_KEY_ID: bindings.secret(),
+    CLADEFS_AWS_SECRET_ACCESS_KEY: bindings.secret(),
+    CLADEFS_MASTER_KEY: bindings.secret(),
+    BROWSISH_PROFILE_VOLUME_INSTANCES: bindings.text(profileVolumeInstances),
     SHARED_SECRET: bindings.secret(),
     BOUNCER_ORIGIN_SEED: bindings.secret(),
     BOUNCER_ISSUER: bindings.text(bouncerIssuer),

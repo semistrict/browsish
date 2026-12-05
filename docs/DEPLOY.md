@@ -65,6 +65,14 @@ sudo systemctl enable --now browsish-server
     - `BOUNCER_WAITLIST_MODE` — `"bouncer"` (default, hosted Bouncer waitlist screen) or `"app"` (renders browsish's built-in waitlist status page)
     - `BOUNCER_ISSUER` — defaults to `https://bouncer.semistrict.com`
   - Origin key: the `BOUNCER_ORIGIN_SEED` secret (`bqs_...`) is this deployment's ML-DSA-65 origin key. Its public key is published at `/.well-known/bouncer.json`, which Bouncer uses to verify the origin. Generate one with `pnpm run origin-key` and keep it in `secrets.json` (production) or `.dev.vars` (local); never commit it.
+- **Profile volumes (cladefs):** an instance listed in `BROWSISH_PROFILE_VOLUME_INSTANCES` (IDs, comma-separated, or `*`) moves at its next start from the `.tar.gz` archive to a volume, and stays on it from then on. A volume is an XFS filesystem on a [cladefs](https://github.com/semistrict/cladefs) disk cell, mounted at `/data` (`container/browsish-volume`, `src/profile_volume.ts`).
+  - The container runs `cladefsd` against the `cladefs/` prefix of the same R2 bucket, over R2's S3 API. `cladefsd` shows the cell through FUSE as `volume.img`, which is loop-mounted at `/data`.
+  - Commits upload to R2 within about a second. Checkpoints (every alarm) and idle stops wait until everything is in R2. So the container image stays disposable: every start boots the latest image, which takes the cell over where the last container left it.
+  - Each boot takes the cell with a placement token greater than every earlier boot's, kept in the Durable Object. A container that was cut off can never write the cell again.
+  - The first boot onto a volume extracts the instance's archive onto it, then deletes the archive once the volume has it in R2.
+  - Secrets: `CLADEFS_AWS_ACCESS_KEY_ID` / `CLADEFS_AWS_SECRET_ACCESS_KEY` (an R2 API token scoped to the bucket: the token's ID, and the SHA-256 of its value) and `CLADEFS_MASTER_KEY` (64 hex digits, `openssl rand -hex 32`), which wraps every cell's keys. R2 never holds it, so losing it loses every volume.
+  - `CLOUDFLARE_ACCOUNT_ID` must be set at deploy, for the bucket's S3 endpoint.
+  - `deploy/cloudflare/cladefs-probe/` is a separate Worker that checks the hosted container (kernel, FUSE, loop + XFS) and runs a volume round trip across two containers (`GET /roundtrip`).
 - **Mint signed instance URLs offline (requires `SHARED_SECRET` locally — never sent over HTTP):**
   ```bash
   export BROWSISH_URL=https://browsish.example.com
@@ -82,7 +90,8 @@ sudo systemctl enable --now browsish-server
 cp -a target/release/browsish-chrome deploy/cloudflare/bin/browsish-chrome
 
 # 2. Provide secrets in deploy/cloudflare/secrets.json (gitignored):
-#    { "SHARED_SECRET": "<generated-secret>", "BOUNCER_ORIGIN_SEED": "<bqs_... from pnpm run origin-key>" }
+#    { "SHARED_SECRET": "<generated-secret>", "BOUNCER_ORIGIN_SEED": "<bqs_... from pnpm run origin-key>",
+#      "CLADEFS_AWS_ACCESS_KEY_ID": "...", "CLADEFS_AWS_SECRET_ACCESS_KEY": "...", "CLADEFS_MASTER_KEY": "..." }
 # 3. Deploy with the Cloudflare CLI:
 cd deploy/cloudflare
 pnpm install
@@ -90,6 +99,7 @@ CLOUDFLARE_ACCOUNT_ID=<your-account-id> \
   BROWSISH_DOMAIN=browsish.example.com \
   BOUNCER_WAITLIST=true \
   BOUNCER_ADMINS=you@example.com \
+  BROWSISH_PROFILE_VOLUME_INSTANCES='*' \
   pnpm exec cf deploy --secrets-file secrets.json
 ```
 

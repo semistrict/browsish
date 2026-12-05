@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# The browser profile's volume: an XFS filesystem on a cladefs disk cell, mounted at /data.
+#
+# cladefsd runs in the container as a host of the cladefs bucket in R2 and shows each disk cell
+# it holds as a file (FUSE), TENANT/CELL/volume.img, which is loop-mounted here. The image is
+# disposable; the profile is the cell, whose commits upload to R2, so a new container on a newer
+# image takes the cell up again where the last one left it.
+#
+# The Durable Object drives it (container.exec) and passes, in the container's environment:
+#   CLADEFS_BUCKET_URL     s3://BUCKET/PREFIX
+#   AWS_ENDPOINT           the bucket's S3 endpoint
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, CLADEFS_MASTER_KEY
+#   CLADEFSD_TOKEN         this boot's placement token, greater than every earlier boot's
+#
+# Commands:
+#   daemon             start cladefsd (idempotent) and wait for its control socket
+#   attach CELL|new CAPACITY_BYTES
+#                      take the cell onto this host (or create one), mkfs.xfs a new one, mount
+#                      it at /data; prints {"cell":"TENANT/CELL","fresh":true|false}
+#   sync               flush /data and wait until every commit is in R2
+#   detach             unmount /data, then wait until every commit is in R2
+#   delete [CELL CAPACITY_BYTES]
+#                      detach and delete the attached cell, or take CELL and delete it
+set -euo pipefail
+
+# The cladefs tenant of browsish's profiles (cladefs-probe uses its own).
+TENANT="${BROWSISH_VOLUME_TENANT:-1}"
+DATA_DIR="/data"
+CLADEFS_RUN="/run/cladefs"
+CLADEFS_CONFIG="$CLADEFS_RUN/cladefs.toml"
+CLADEFS_LOG="$CLADEFS_RUN/cladefsd.log"
+CLADEFS_PID_FILE="$CLADEFS_RUN/cladefsd.pid"
+CLADEFS_DISK="/var/lib/cladefs/disk0"
+FUSE_MOUNT="$CLADEFS_RUN/disks"
+CELL_FILE="$CLADEFS_RUN/cell"
+
+die() { echo "browsish-volume: $*" >&2; exit 1; }
+
+ctl() { cladefsctl --config "$CLADEFS_CONFIG" "$@"; }
+
+daemon_running() {
+  [ -f "$CLADEFS_PID_FILE" ] && kill -0 "$(cat "$CLADEFS_PID_FILE")" 2>/dev/null
+}
+
+write_config() {
+  : "${CLADEFS_BUCKET_URL:?}" "${CLADEFSD_TOKEN:?}"
+  mkdir -p "$CLADEFS_RUN" "$CLADEFS_DISK" "$FUSE_MOUNT"
+  # Memory is fixed (ungoverned): the container has no swap and shares its RAM with Chrome.
+  # fsync means the container's disk; sync and detach wait for R2 (see `sync`).
+  cat > "$CLADEFS_CONFIG" <<EOF
+[daemon]
+vm_socket = "$CLADEFS_RUN/vms.sock"
+control_socket = "$CLADEFS_RUN/control.sock"
+drain_secs = 120
+
+[bucket]
+url = "$CLADEFS_BUCKET_URL"
+
+[memory]
+bytes = "512MiB"
+
+[disk]
+headroom = "1GiB"
+cache_cap = "4GiB"
+
+[[disks]]
+path = "$CLADEFS_DISK"
+
+[fuse]
+mountpoint = "$FUSE_MOUNT"
+fsync = "local"
+EOF
+}
+
+cmd_daemon() {
+  if ! daemon_running; then
+    write_config
+    AWS_REGION="${AWS_REGION:-auto}" nohup cladefsd --config "$CLADEFS_CONFIG" \
+      </dev/null >>"$CLADEFS_LOG" 2>&1 &
+    printf '%s\n' "$!" > "$CLADEFS_PID_FILE"
+  fi
+  for _ in $(seq 1 300); do
+    if [ -S "$CLADEFS_RUN/control.sock" ] && ctl disks >/dev/null 2>&1; then
+      return 0
+    fi
+    daemon_running || { tail -n 50 "$CLADEFS_LOG" >&2; die "cladefsd exited while starting"; }
+    sleep 0.1
+  done
+  tail -n 50 "$CLADEFS_LOG" >&2
+  die "cladefsd did not become ready"
+}
+
+current_cell() {
+  [ -f "$CELL_FILE" ] || die "no volume attached"
+  cat "$CELL_FILE"
+}
+
+cmd_attach() {
+  local want="${1:?attach CELL|new CAPACITY_BYTES}" capacity="${2:?attach CELL|new CAPACITY_BYTES}"
+  local cell fresh
+  cmd_daemon
+  if mountpoint -q "$DATA_DIR"; then
+    die "$DATA_DIR is mounted already"
+  fi
+  if [ "$want" = "new" ]; then
+    cell="$(ctl create --tenant "$TENANT" --kind disk "$capacity")"
+    fresh=true
+  else
+    cell="$want"
+    ctl take --kind disk "$capacity" "$cell" "$CLADEFSD_TOKEN"
+    fresh=false
+  fi
+  printf '%s\n' "$cell" > "$CELL_FILE"
+  local image="$FUSE_MOUNT/$cell/volume.img"
+  [ -f "$image" ] || die "cell $cell has no $image"
+  if [ "$fresh" = true ]; then
+    mkfs.xfs -q -L browsish "$image"
+  fi
+  mkdir -p "$DATA_DIR"
+  mount -o loop,noatime "$image" "$DATA_DIR"
+  mkdir -p "$DATA_DIR/profile" "$DATA_DIR/tailscale"
+  chown browsish:browsish "$DATA_DIR/profile"
+  printf '{"cell":"%s","fresh":%s}\n' "$cell" "$fresh"
+}
+
+upload() {
+  ctl sync "$1"
+}
+
+cmd_sync() {
+  local cell
+  cell="$(current_cell)"
+  # syncfs commits XFS's journal and data through the loop device into the cell (fsync, local);
+  # cladefsctl sync then waits until every commit of the cell is in the bucket.
+  sync -f "$DATA_DIR"
+  upload "$cell"
+}
+
+cmd_detach() {
+  local cell
+  cell="$(current_cell)"
+  if mountpoint -q "$DATA_DIR"; then
+    # A loop device made by mount -o loop autoclears on umount: the kernel lets go of
+    # volume.img, and FUSE's last release commits the cell and closes it.
+    umount "$DATA_DIR"
+  fi
+  upload "$cell"
+  rm -f "$CELL_FILE"
+}
+
+cmd_delete() {
+  local cell
+  if [ "$#" -gt 0 ]; then
+    # A cell not attached here: take it onto this host, then delete it.
+    local capacity="${2:?delete CELL CAPACITY_BYTES}"
+    cell="$1"
+    cmd_daemon
+    ctl take --kind disk "$capacity" "$cell" "$CLADEFSD_TOKEN"
+  else
+    cell="$(current_cell)"
+    cmd_detach
+  fi
+  ctl delete "$cell"
+}
+
+case "${1:-}" in
+  daemon) cmd_daemon ;;
+  attach) shift; cmd_attach "$@" ;;
+  sync) cmd_sync ;;
+  detach) cmd_detach ;;
+  delete) shift; cmd_delete "$@" ;;
+  attached) [ -f "$CELL_FILE" ] && mountpoint -q "$DATA_DIR" ;;
+  *) die "usage: browsish-volume daemon|attach CELL|new CAPACITY_BYTES|sync|detach|delete|attached" ;;
+esac

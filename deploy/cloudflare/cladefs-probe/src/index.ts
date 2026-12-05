@@ -1,0 +1,174 @@
+import { DurableObject } from "cloudflare:workers";
+import {
+  ProfileVolume,
+  profileVolumeBootEnv,
+  type ProfileVolumeEnv,
+} from "../../src/profile_volume.ts";
+
+// Instance type browsish runs on, so the probe sees the same kernel and disk.
+const INSTANCE_TYPE = "standard-4" as const;
+// The probe's cells are its own tenant's in browsish's cladefs bucket, apart from the profiles'.
+const PROBE_TENANT = { BROWSISH_VOLUME_TENANT: "2" };
+
+type Env = ProfileVolumeEnv & {
+  PROBE: DurableObjectNamespace<CladefsProbe>;
+  PROBE_TOKEN: string;
+};
+
+/**
+ * Runs checks in fresh hosted containers:
+ * - `environment`: what the container offers cladefs (cladefs-probe: kernel, O_DIRECT, FUSE,
+ *   loop + XFS, cladefsd's boot checks);
+ * - `roundtrip`: browsish's profile volume across two containers, through browsish-volume and
+ *   profile_volume.ts as browsish runs them: the first creates the cell, writes a file and
+ *   detaches; the second takes the cell with a greater token, reads the file back, and deletes it.
+ */
+export class CladefsProbe extends DurableObject<Env> {
+  private log: string[] = [];
+
+  async environment(): Promise<string> {
+    this.log = [];
+    await this.withContainer({}, async (container) => {
+      const { stdout, stderr, code } = await this.exec(container, ["/usr/local/bin/cladefs-probe"]);
+      this.log.push(stdout, `--- stderr ---\n${stderr}`, `--- exit ${code} ---`);
+    });
+    return this.log.join("\n");
+  }
+
+  async roundtrip(): Promise<string> {
+    this.log = [];
+    const marker = crypto.randomUUID();
+    let token = Number((await this.ctx.storage.get<number>("token")) ?? 0);
+    const nextToken = async () => {
+      token += 1;
+      await this.ctx.storage.put("token", token);
+      return token;
+    };
+
+    let cell = "";
+    const first = await nextToken();
+    const firstEnv = { ...profileVolumeBootEnv(this.env, first), ...PROBE_TENANT };
+    await this.withContainer(firstEnv, async (container) => {
+      const volume = new ProfileVolume(container, firstEnv);
+      const attached = await volume.attach(null);
+      this.note(`A (token ${first}): attached ${JSON.stringify(attached)}`);
+      if (!attached.fresh) throw new Error("a new cell was not fresh");
+      cell = attached.cell;
+      await this.sh(container, `printf '%s' '${marker}' > /data/profile/marker && ls -la /data/profile`);
+      await this.sh(container, "df -h /data && cat /proc/mounts | grep -E ' /data | fuse' ");
+      const t0 = Date.now();
+      await volume.sync();
+      this.note(`A: sync took ${Date.now() - t0} ms`);
+      await this.sh(container, `printf more >> /data/profile/marker`);
+      const t1 = Date.now();
+      await volume.detach();
+      this.note(`A: detach took ${Date.now() - t1} ms; attached now: ${await volume.attached()}`);
+    });
+
+    const second = await nextToken();
+    const secondEnv = { ...profileVolumeBootEnv(this.env, second), ...PROBE_TENANT };
+    await this.withContainer(secondEnv, async (container) => {
+      const volume = new ProfileVolume(container, secondEnv);
+      const t0 = Date.now();
+      const attached = await volume.attach(cell);
+      this.note(`B (token ${second}): attached ${JSON.stringify(attached)} in ${Date.now() - t0} ms`);
+      if (attached.fresh) throw new Error("the taken cell came back fresh");
+      const got = (await this.sh(container, "cat /data/profile/marker")).trim();
+      const want = `${marker}more`;
+      this.note(got === want ? "PASS marker read back on the second container" : `FAIL marker: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+      await volume.delete();
+      this.note(`B: deleted ${cell}`);
+    });
+    return this.log.join("\n");
+  }
+
+  private note(line: string): void {
+    this.log.push(line);
+  }
+
+  private async sh(container: Container, script: string): Promise<string> {
+    const { stdout, stderr, code } = await this.exec(container, ["sh", "-c", script]);
+    this.note(`$ ${script}\n${stdout}${stderr ? `stderr: ${stderr}` : ""}`);
+    if (code !== 0) throw new Error(`exit ${code}: ${script}`);
+    return stdout;
+  }
+
+  private async exec(container: Container, argv: string[]) {
+    const proc = await container.exec(argv, { stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exitCode,
+    ]);
+    return { stdout, stderr, code };
+  }
+
+  private async withContainer(
+    env: Record<string, string>,
+    body: (container: Container) => Promise<void>,
+  ): Promise<void> {
+    const container = this.ctx.container;
+    if (!container) throw new Error("no container binding");
+    if (container.running) await container.destroy();
+    const image = container.images?.probe;
+    if (!image) throw new Error('named container image "probe" is not configured');
+    container.start({ image, instance: INSTANCE_TYPE, enableInternet: true, env });
+    // monitor() settles when the container stops: its error says why a start failed.
+    let exited: string | null = null;
+    container.monitor().then(
+      () => (exited = "container exited"),
+      (err) => (exited = `container failed: ${String(err)}`),
+    );
+    try {
+      await this.waitForShell(container, () => exited);
+      await body(container);
+    } catch (err) {
+      const log = await this.exec(container, ["sh", "-c", "tail -n 60 /run/cladefs/cladefsd.log"]).catch(() => null);
+      if (log) this.note(`--- cladefsd.log ---\n${log.stdout}`);
+      throw err;
+    } finally {
+      await container.destroy().catch(() => {});
+    }
+  }
+
+  private async waitForShell(container: Container, exited: () => string | null): Promise<void> {
+    const deadline = Date.now() + 120_000;
+    let last: unknown;
+    while (Date.now() < deadline) {
+      const why = exited();
+      if (why) throw new Error(why);
+      try {
+        const proc = await container.exec(["true"]);
+        if ((await proc.exitCode) === 0) return;
+      } catch (err) {
+        last = err;
+      }
+      await scheduler.wait(500);
+    }
+    throw new Error(`container shell not ready: ${String(last)}`);
+  }
+
+  /** The log so far, for a failed run. */
+  async lastLog(): Promise<string> {
+    return this.log.join("\n");
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const auth = request.headers.get("authorization");
+    if (!env.PROBE_TOKEN || auth !== `Bearer ${env.PROBE_TOKEN}`) {
+      return new Response("unauthorized\n", { status: 401 });
+    }
+    const stub = env.PROBE.getByName("probe");
+    const path = new URL(request.url).pathname;
+    try {
+      const out =
+        path === "/roundtrip" ? await stub.roundtrip() : await stub.environment();
+      return new Response(`${out}\n`, { headers: { "content-type": "text/plain; charset=utf-8" } });
+    } catch (err) {
+      const msg = err instanceof Error ? (err.stack ?? err.message) : String(err);
+      return new Response(`${await stub.lastLog()}\nprobe failed: ${msg}\n`, { status: 500 });
+    }
+  },
+} satisfies ExportedHandler<Env>;
