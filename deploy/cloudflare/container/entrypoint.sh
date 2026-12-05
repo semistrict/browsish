@@ -129,6 +129,7 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
       --user-data-dir "$PROFILE_DIR" \
       --remote-debugging-port=9222 \
       --remote-debugging-address=127.0.0.1 \
+      --enable-unsafe-swiftshader \
       "${CLIENT_ARGS[@]}" \
       "${START_ARGS[@]}" \
       --hide-scrollbars \

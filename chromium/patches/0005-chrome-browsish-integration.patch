@@ -88,7 +88,7 @@ index ac59e8b..3a65f23 100644
  #include "chrome/common/buildflags.h"
  #include "chrome/common/chrome_result_codes.h"
  #include "chrome/common/chrome_switches.h"
-@@ -161,9 +172,198 @@ int ChromeMain(int argc, const char** argv) {
+@@ -161,9 +172,199 @@ int ChromeMain(int argc, const char** argv) {
      base::debug::DumpWithoutCrashing();
    }
    base::CommandLine::Init(0, nullptr);
@@ -227,6 +227,7 @@ index ac59e8b..3a65f23 100644
 +    browsish_ch_args.emplace_back("--no-default-browser-check");
 +    browsish_ch_args.emplace_back("--no-startup-window");
 +    browsish_ch_args.emplace_back("--disable-gpu");
++    browsish_ch_args.emplace_back("--enable-unsafe-swiftshader");
 +    browsish_ch_args.emplace_back("--disable-dev-shm-usage");
 +    browsish_ch_args.emplace_back("--disable-audio-output");
 +    browsish_ch_args.emplace_back("--disable-background-timer-throttling");
