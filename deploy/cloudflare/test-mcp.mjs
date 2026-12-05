@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import {
   signRecordingDownloadToken,
   verifyRecordingDownloadToken,
@@ -24,39 +25,28 @@ import {
   PLAYWRIGHT_TOOL_NAMES,
 } from "./src/playwright_tools.ts";
 
-async function generateEs256KeyPair(kid) {
-  const kp = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
-    true,
-    ["sign", "verify"],
-  );
-  const pubJwk = await crypto.subtle.exportKey("jwk", kp.publicKey);
+function generateMlDsa65KeyPair(kid) {
+  const seed = new Uint8Array(32);
+  crypto.getRandomValues(seed);
+  const kp = ml_dsa65.keygen(seed);
   return {
-    privateKey: kp.privateKey,
+    secretKey: kp.secretKey,
     publicJwk: {
-      kty: "EC",
-      crv: "P-256",
-      x: pubJwk.x,
-      y: pubJwk.y,
-      kid,
+      kty: "AKP",
+      alg: "ML-DSA-65",
       use: "sig",
-      alg: "ES256",
+      kid,
+      pub: toBase64Url(kp.publicKey),
     },
   };
 }
 
-async function signEs256Jwt(privateKey, header, claims) {
+function signMlDsa65Jwt(secretKey, header, claims) {
   const enc = new TextEncoder();
   const headerB64 = toBase64Url(enc.encode(JSON.stringify(header)));
   const payloadB64 = toBase64Url(enc.encode(JSON.stringify(claims)));
   const signingInput = `${headerB64}.${payloadB64}`;
-  const sig = new Uint8Array(
-    await crypto.subtle.sign(
-      { name: "ECDSA", hash: "SHA-256" },
-      privateKey,
-      enc.encode(signingInput),
-    ),
-  );
+  const sig = ml_dsa65.sign(enc.encode(signingInput), secretKey);
   return `${signingInput}.${toBase64Url(sig)}`;
 }
 
@@ -108,11 +98,11 @@ async function signEs256Jwt(privateKey, header, claims) {
   assert.equal(extractBearerToken(new Request("https://browsish.example.com/mcp")), null);
 }
 
-// 2. Bouncer ES256 JWT Access Token (at+jwt) verification
+// 2. Bouncer Post-Quantum ML-DSA-65 (AKP) JWT Access Token (at+jwt) verification
 {
   clearBouncerCaches();
-  const key1 = await generateEs256KeyPair("at_k1");
-  const key2 = await generateEs256KeyPair("at_k2");
+  const key1 = generateMlDsa65KeyPair("at_k1");
+  const key2 = generateMlDsa65KeyPair("at_k2");
   let activeKeys = [key1.publicJwk];
   let jwksFetches = 0;
 
@@ -141,9 +131,9 @@ async function signEs256Jwt(privateKey, header, claims) {
     exp: nowSec + 3600,
   };
 
-  const validAt = await signEs256Jwt(
-    key1.privateKey,
-    { alg: "ES256", typ: "at+jwt", kid: "at_k1" },
+  const validAt = signMlDsa65Jwt(
+    key1.secretKey,
+    { alg: "ML-DSA-65", typ: "at+jwt", kid: "at_k1" },
     baseClaims,
   );
   const verified = await verifyAccessToken(validAt, {
@@ -160,9 +150,9 @@ async function signEs256Jwt(privateKey, header, claims) {
   assert.equal(jwksFetches, 1);
 
   // Agent client_credentials token with application/at+jwt typ
-  const agentAt = await signEs256Jwt(
-    key1.privateKey,
-    { alg: "ES256", typ: "application/at+jwt", kid: "at_k1" },
+  const agentAt = signMlDsa65Jwt(
+    key1.secretKey,
+    { alg: "ML-DSA-65", typ: "application/at+jwt", kid: "at_k1" },
     {
       ...baseClaims,
       sub: "agt_ci_runner",
@@ -182,10 +172,25 @@ async function signEs256Jwt(privateKey, header, claims) {
   assert.equal(verifiedAgent.user.sub, "agt_ci_runner");
   assert.equal(verifiedAgent.actorType, "agent");
 
+  // Must reject legacy ES256 access tokens
+  const legacyEs256Header = toBase64Url(
+    new TextEncoder().encode(JSON.stringify({ alg: "ES256", typ: "at+jwt", kid: "at_k1" })),
+  );
+  const legacyEs256At = `${legacyEs256Header}.${validAt.split(".")[1]}.${validAt.split(".")[2]}`;
+  await assert.rejects(
+    verifyAccessToken(legacyEs256At, {
+      issuer: "https://bouncer.semistrict.com",
+      audience: "https://browsish.example.com/mcp",
+      nowSec,
+      fetchFn: mockFetch,
+    }),
+    (err) => err instanceof BouncerError && err.code === "unsupported_alg",
+  );
+
   // Must reject ID tokens (typ: "JWT" instead of "at+jwt")
-  const idTokenWrongTyp = await signEs256Jwt(
-    key1.privateKey,
-    { alg: "ES256", typ: "JWT", kid: "at_k1" },
+  const idTokenWrongTyp = signMlDsa65Jwt(
+    key1.secretKey,
+    { alg: "ML-DSA-65", typ: "JWT", kid: "at_k1" },
     baseClaims,
   );
   await assert.rejects(
@@ -199,9 +204,9 @@ async function signEs256Jwt(privateKey, header, claims) {
   );
 
   // Must reject wrong audience
-  const wrongAudAt = await signEs256Jwt(
-    key1.privateKey,
-    { alg: "ES256", typ: "at+jwt", kid: "at_k1" },
+  const wrongAudAt = signMlDsa65Jwt(
+    key1.secretKey,
+    { alg: "ML-DSA-65", typ: "at+jwt", kid: "at_k1" },
     { ...baseClaims, aud: "https://other.example.com/mcp" },
   );
   await assert.rejects(
@@ -215,9 +220,9 @@ async function signEs256Jwt(privateKey, header, claims) {
   );
 
   // Must reject expired token
-  const expiredAt = await signEs256Jwt(
-    key1.privateKey,
-    { alg: "ES256", typ: "at+jwt", kid: "at_k1" },
+  const expiredAt = signMlDsa65Jwt(
+    key1.secretKey,
+    { alg: "ML-DSA-65", typ: "at+jwt", kid: "at_k1" },
     { ...baseClaims, exp: nowSec - 61 },
   );
   await assert.rejects(
@@ -232,9 +237,9 @@ async function signEs256Jwt(privateKey, header, claims) {
 
   // Key rotation refresh on unknown kid
   activeKeys = [key1.publicJwk, key2.publicJwk];
-  const rotatedAt = await signEs256Jwt(
-    key2.privateKey,
-    { alg: "ES256", typ: "at+jwt", kid: "at_k2" },
+  const rotatedAt = signMlDsa65Jwt(
+    key2.secretKey,
+    { alg: "ML-DSA-65", typ: "at+jwt", kid: "at_k2" },
     baseClaims,
   );
   const verifiedRotated = await verifyAccessToken(rotatedAt, {

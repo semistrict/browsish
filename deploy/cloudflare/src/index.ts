@@ -4661,7 +4661,7 @@ export default {
       return new Response("Method not allowed\n", { status: 405 });
     }
 
-    // --- Streamable HTTP MCP endpoint (/mcp) authenticated via Bouncer ES256 JWT access tokens ---
+    // --- Streamable HTTP MCP endpoint (/mcp) authenticated via Bouncer ML-DSA-65 JWT access tokens ---
     if (url.pathname === "/mcp" || url.pathname === "/mcp/") {
       if (request.method === "OPTIONS") {
         return new Response(null, { status: 204, headers: mcpCorsHeaders() });

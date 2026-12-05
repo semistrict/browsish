@@ -56,7 +56,7 @@ sudo systemctl enable --now browsish-server
 `deploy/cloudflare/` deploys the Linux `browsish-chrome` runtime bundle on Cloudflare Containers using the `durable_object` scheduling policy, OpenID Connect login via [bouncer.semistrict.com](https://bouncer.semistrict.com), HS256 JWT capability URLs, one SQLite Durable Object (`BrowsishContainer`) per browser profile instance, one SQLite Durable Object (`BrowsishUser`) per authenticated user, decoupled R2 profile persistence (`/data/profile` + `/data/tailscale` streamed to versioned cache-excluded `.tar.gz` objects in R2 so profiles never couple to container image digests or expire after 30 days, with automatic one-time extraction of any legacy Container Snapshots), account-wide Tailscale userspace exit nodes, iOS Home Screen PWA & Web Push, and automatic idle shutdown.
 
 - **Bouncer Login & Instance Dashboard (`/`):**
-  - Visiting `/` signs users in with passwordless email magic-link OIDC + PKCE S256 via `https://bouncer.semistrict.com` (zero app registration, ES256 JWKS verification, rotating `refresh_token` stored server-side per user).
+  - Visiting `/` signs users in with passwordless email magic-link OIDC + PKCE S256 via `https://bouncer.semistrict.com` (zero app registration, Post-Quantum ML-DSA-65 JWKS verification, rotating `refresh_token` stored server-side per user).
   - Signed-in users get an isolated per-user browser dashboard at `/` to create, open, share (read-only), sleep, and remove their own browser instances.
   - Access policy is configured via deploy-time environment variables (waitlist-gated by default):
     - `BOUNCER_WAITLIST` — `"true"` (default) or `"false"` for open login
@@ -95,14 +95,14 @@ CLOUDFLARE_ACCOUNT_ID=<your-account-id> \
 Authentication & dashboard endpoints:
 - `GET /` — Bouncer sign-in screen, waitlist status screen, or per-user instance dashboard
 - `GET /auth/login` — starts PKCE S256 OIDC authorization against Bouncer
-- `GET /auth/callback` — verifies state + ES256 `id_token` + `config_id`, establishes signed `HttpOnly` session cookie
+- `GET /auth/callback` — verifies state + ML-DSA-65 `id_token` + `config_id`, establishes signed `HttpOnly` session cookie
 - `POST /auth/logout` — revokes Bouncer refresh token and clears session cookie
 - `GET /auth/me` — returns current authenticated Bouncer user claims
 - `GET /api/instances`, `POST /api/instances`, `PATCH /api/instances/:slug`, `POST /api/instances/:slug/open`, `POST /api/instances/:slug/sleep`, `DELETE /api/instances/:slug` — per-user browser management
 
 MCP server endpoints (OAuth 2.1 + real `@playwright/mcp` tools):
 - `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-protected-resource/mcp`, `GET /.well-known/bouncer.json` — RFC 9728 Protected Resource Metadata advertising `https://bouncer.semistrict.com` and the deployment's verified `bouncer.config_id` (enforcing waitlist, admins, and allowed domains for DCR, CIMD, and static `client_credentials` agent clients)
-- `POST /mcp` (Streamable HTTP) — authenticated with Bouncer ES256 JWT access tokens (`typ: "at+jwt"`), sharing the same per-user pairwise `sub` as web sign-in. Exposes:
+- `POST /mcp` (Streamable HTTP) — authenticated with Bouncer ML-DSA-65 JWT access tokens (`typ: "at+jwt"`), sharing the same per-user pairwise `sub` as web sign-in. Exposes:
   - Per-user instance management tools (`browsish_list_instances`, `browsish_create_instance`, `browsish_select_instance`, `browsish_get_instance_status`, `browsish_rename_instance`, `browsish_snapshot_instance`, `browsish_sleep_instance`, `browsish_delete_instance`)
   - R2 video capture & signed download URL tools (`browsish_start_video_recording`, `browsish_stop_video_recording`, `browsish_list_recordings`, `browsish_get_recording_url`, `browsish_delete_recording`, served with HTTP Range support at `/api/recordings/download/<token>`)
   - Account-wide Tailscale tools (`browsish_tailscale_status`, `browsish_tailscale_configure`, `browsish_tailscale_disconnect`)

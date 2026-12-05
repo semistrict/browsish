@@ -35,39 +35,28 @@ import {
 
 const INSTANCE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
-async function generateEs256KeyPair(kid) {
-  const kp = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
-    true,
-    ["sign", "verify"],
-  );
-  const pubJwk = await crypto.subtle.exportKey("jwk", kp.publicKey);
+function generateMlDsa65KeyPair(kid) {
+  const seed = new Uint8Array(32);
+  crypto.getRandomValues(seed);
+  const kp = ml_dsa65.keygen(seed);
   return {
-    privateKey: kp.privateKey,
+    secretKey: kp.secretKey,
     publicJwk: {
-      kty: "EC",
-      crv: "P-256",
-      x: pubJwk.x,
-      y: pubJwk.y,
-      kid,
+      kty: "AKP",
+      alg: "ML-DSA-65",
       use: "sig",
-      alg: "ES256",
+      kid,
+      pub: toBase64Url(kp.publicKey),
     },
   };
 }
 
-async function signEs256Jwt(privateKey, kid, claims) {
+function signMlDsa65Jwt(secretKey, header, claims) {
   const enc = new TextEncoder();
-  const headerB64 = toBase64Url(enc.encode(JSON.stringify({ alg: "ES256", typ: "JWT", kid })));
+  const headerB64 = toBase64Url(enc.encode(JSON.stringify(header)));
   const payloadB64 = toBase64Url(enc.encode(JSON.stringify(claims)));
   const signingInput = `${headerB64}.${payloadB64}`;
-  const sig = new Uint8Array(
-    await crypto.subtle.sign(
-      { name: "ECDSA", hash: "SHA-256" },
-      privateKey,
-      enc.encode(signingInput),
-    ),
-  );
+  const sig = ml_dsa65.sign(enc.encode(signingInput), secretKey);
   return `${signingInput}.${toBase64Url(sig)}`;
 }
 
@@ -156,11 +145,11 @@ async function signEs256Jwt(privateKey, kid, claims) {
   assert.notEqual(second.codeVerifier, first.codeVerifier);
 }
 
-// 3. ES256 ID Token verification (valid, tampered, wrong iss/aud/config_id/exp, key rotation)
+// 3. ML-DSA-65 (IETF JOSE AKP) ID Token verification (valid, tampered, wrong iss/aud/config_id/exp/iat, key rotation, rejects ES256)
 {
   clearBouncerCaches();
-  const key1 = await generateEs256KeyPair("key_1");
-  const key2 = await generateEs256KeyPair("key_2");
+  const key1 = generateMlDsa65KeyPair("key_1");
+  const key2 = generateMlDsa65KeyPair("key_2");
   let activeKeys = [key1.publicJwk];
   let jwksFetches = 0;
 
@@ -188,7 +177,11 @@ async function signEs256Jwt(privateKey, kid, claims) {
     preferred_username: "ramon",
   };
 
-  const validJwt = await signEs256Jwt(key1.privateKey, "key_1", baseClaims);
+  const validJwt = signMlDsa65Jwt(
+    key1.secretKey,
+    { alg: "ML-DSA-65", typ: "JWT", kid: "key_1" },
+    baseClaims,
+  );
   const verified = await verifyIdToken(validJwt, {
     issuer: "https://bouncer.semistrict.com",
     audience: "https://browsish.example.com",
@@ -215,11 +208,44 @@ async function signEs256Jwt(privateKey, kid, claims) {
     (err) => err instanceof BouncerError && err.code === "invalid_signature",
   );
 
+  // Tampered payload must fail ML-DSA-65 verification
+  const tamperedPayloadJwt = validJwt.replace(
+    validJwt.split(".")[1],
+    toBase64Url(new TextEncoder().encode(JSON.stringify({ ...baseClaims, sub: "evil" }))),
+  );
+  await assert.rejects(
+    verifyIdToken(tamperedPayloadJwt, {
+      issuer: "https://bouncer.semistrict.com",
+      audience: "https://browsish.example.com",
+      expectedConfigId: "cfg_test123",
+      nowSec,
+      fetchFn: mockFetch,
+    }),
+    (err) => err instanceof BouncerError && err.code === "invalid_signature",
+  );
+
+  // Legacy ES256 algorithm must be rejected
+  const legacyEs256Header = toBase64Url(
+    new TextEncoder().encode(JSON.stringify({ alg: "ES256", typ: "JWT", kid: "key_1" })),
+  );
+  const legacyEs256Jwt = `${legacyEs256Header}.${validJwt.split(".")[1]}.${validJwt.split(".")[2]}`;
+  await assert.rejects(
+    verifyIdToken(legacyEs256Jwt, {
+      issuer: "https://bouncer.semistrict.com",
+      audience: "https://browsish.example.com",
+      expectedConfigId: "cfg_test123",
+      nowSec,
+      fetchFn: mockFetch,
+    }),
+    (err) => err instanceof BouncerError && err.code === "unsupported_alg",
+  );
+
   // Wrong config_id must fail with policy_mismatch
-  const wrongCfgJwt = await signEs256Jwt(key1.privateKey, "key_1", {
-    ...baseClaims,
-    config_id: "cfg_attacker",
-  });
+  const wrongCfgJwt = signMlDsa65Jwt(
+    key1.secretKey,
+    { alg: "ML-DSA-65", typ: "JWT", kid: "key_1" },
+    { ...baseClaims, config_id: "cfg_attacker" },
+  );
   await assert.rejects(
     verifyIdToken(wrongCfgJwt, {
       issuer: "https://bouncer.semistrict.com",
@@ -232,10 +258,11 @@ async function signEs256Jwt(privateKey, kid, claims) {
   );
 
   // Wrong audience must fail
-  const wrongAudJwt = await signEs256Jwt(key1.privateKey, "key_1", {
-    ...baseClaims,
-    aud: "https://other.example.com",
-  });
+  const wrongAudJwt = signMlDsa65Jwt(
+    key1.secretKey,
+    { alg: "ML-DSA-65", typ: "JWT", kid: "key_1" },
+    { ...baseClaims, aud: "https://other.example.com" },
+  );
   await assert.rejects(
     verifyIdToken(wrongAudJwt, {
       issuer: "https://bouncer.semistrict.com",
@@ -248,10 +275,11 @@ async function signEs256Jwt(privateKey, kid, claims) {
   );
 
   // Expired beyond 60s skew must fail
-  const expiredJwt = await signEs256Jwt(key1.privateKey, "key_1", {
-    ...baseClaims,
-    exp: nowSec - 61,
-  });
+  const expiredJwt = signMlDsa65Jwt(
+    key1.secretKey,
+    { alg: "ML-DSA-65", typ: "JWT", kid: "key_1" },
+    { ...baseClaims, exp: nowSec - 61 },
+  );
   await assert.rejects(
     verifyIdToken(expiredJwt, {
       issuer: "https://bouncer.semistrict.com",
@@ -263,9 +291,30 @@ async function signEs256Jwt(privateKey, kid, claims) {
     (err) => err instanceof BouncerError && err.code === "token_expired",
   );
 
+  // Future iat beyond 60s skew must fail
+  const futureIatJwt = signMlDsa65Jwt(
+    key1.secretKey,
+    { alg: "ML-DSA-65", typ: "JWT", kid: "key_1" },
+    { ...baseClaims, iat: nowSec + 61 },
+  );
+  await assert.rejects(
+    verifyIdToken(futureIatJwt, {
+      issuer: "https://bouncer.semistrict.com",
+      audience: "https://browsish.example.com",
+      expectedConfigId: "cfg_test123",
+      nowSec,
+      fetchFn: mockFetch,
+    }),
+    (err) => err instanceof BouncerError && err.code === "invalid_id_token",
+  );
+
   // Key rotation: unknown kid forces one JWKS refresh and succeeds
   activeKeys = [key1.publicJwk, key2.publicJwk];
-  const rotatedJwt = await signEs256Jwt(key2.privateKey, "key_2", baseClaims);
+  const rotatedJwt = signMlDsa65Jwt(
+    key2.secretKey,
+    { alg: "ML-DSA-65", typ: "JWT", kid: "key_2" },
+    baseClaims,
+  );
   const rotatedRes = await verifyIdToken(rotatedJwt, {
     issuer: "https://bouncer.semistrict.com",
     audience: "https://browsish.example.com",
@@ -275,12 +324,31 @@ async function signEs256Jwt(privateKey, kid, claims) {
   });
   assert.equal(rotatedRes.user.sub, "usr_abc123");
   assert.equal(jwksFetches, 2);
+
+  // JWKS entry without alg: "ML-DSA-65" or kty: "AKP" must be ignored/rejected
+  clearBouncerCaches();
+  const missingAlgKey = { ...key1.publicJwk };
+  delete missingAlgKey.alg;
+  activeKeys = [
+    missingAlgKey,
+    { kty: "EC", crv: "P-256", x: "abc", y: "def", kid: "key_1", alg: "ES256", use: "sig" },
+  ];
+  await assert.rejects(
+    verifyIdToken(validJwt, {
+      issuer: "https://bouncer.semistrict.com",
+      audience: "https://browsish.example.com",
+      expectedConfigId: "cfg_test123",
+      nowSec,
+      fetchFn: mockFetch,
+    }),
+    (err) => err instanceof BouncerError && err.code === "unknown_kid",
+  );
 }
 
 // 4. Code exchange, refresh token rotation, and revoke
 {
   clearBouncerCaches();
-  const key = await generateEs256KeyPair("key_ex");
+  const key = generateMlDsa65KeyPair("key_ex");
   const cfg = resolveBouncerConfig({}, "https://browsish.example.com");
   const nowSec = Math.floor(Date.now() / 1000);
   const tokenCalls = [];
@@ -304,16 +372,20 @@ async function signEs256Jwt(privateKey, kid, claims) {
           { status: 403 },
         );
       }
-      const idToken = await signEs256Jwt(key.privateKey, "key_ex", {
-        iss: cfg.issuer,
-        aud: cfg.origin,
-        sub: "usr_member1",
-        exp: nowSec + 3600,
-        config_id: "cfg_live",
-        role: "member",
-        roles: ["member"],
-        waitlisted: false,
-      });
+      const idToken = signMlDsa65Jwt(
+        key.secretKey,
+        { alg: "ML-DSA-65", typ: "JWT", kid: "key_ex" },
+        {
+          iss: cfg.issuer,
+          aud: cfg.origin,
+          sub: "usr_member1",
+          exp: nowSec + 3600,
+          config_id: "cfg_live",
+          role: "member",
+          roles: ["member"],
+          waitlisted: false,
+        },
+      );
       return Response.json({
         access_token: "at_1",
         id_token: idToken,
@@ -531,55 +603,15 @@ async function signEs256Jwt(privateKey, kid, claims) {
   assert.ok(waitHtml.includes("/auth/logout"));
 }
 
-// 9. Post-Quantum ML-DSA-65 (IETF JOSE AKP) id_token & access_token verification
+// 7. Post-Quantum ML-DSA-65 (IETF JOSE AKP) access_token verification
 {
   clearBouncerCaches();
-  const seed = new Uint8Array(32);
-  crypto.getRandomValues(seed);
-  const kp = ml_dsa65.keygen(seed);
-  const akpJwk = {
-    kty: "AKP",
-    alg: "ML-DSA-65",
-    use: "sig",
-    kid: "key_pq_1",
-    pub: toBase64Url(kp.publicKey),
-  };
-
-  const signPqJwt = (header, payload) => {
-    const enc = new TextEncoder();
-    const h = toBase64Url(enc.encode(JSON.stringify(header)));
-    const p = toBase64Url(enc.encode(JSON.stringify(payload)));
-    const sig = ml_dsa65.sign(enc.encode(`${h}.${p}`), kp.secretKey);
-    return `${h}.${p}.${toBase64Url(sig)}`;
-  };
-
+  const key = generateMlDsa65KeyPair("key_pq_1");
   const nowSec = Math.floor(Date.now() / 1000);
-  const mockFetch = async () => Response.json({ keys: [akpJwk] });
+  const mockFetch = async () => Response.json({ keys: [key.publicJwk] });
 
-  const pqIdToken = signPqJwt(
-    { alg: "ML-DSA-65", typ: "JWT", kid: "key_pq_1" },
-    {
-      iss: "https://bouncer.semistrict.com",
-      aud: "https://browsish.example.com",
-      sub: "usr_pq_user",
-      exp: nowSec + 3600,
-      config_id: "cfg_pq",
-      role: "admin",
-      roles: ["admin"],
-      waitlisted: false,
-    },
-  );
-  const idRes = await verifyIdToken(pqIdToken, {
-    issuer: "https://bouncer.semistrict.com",
-    audience: "https://browsish.example.com",
-    expectedConfigId: "cfg_pq",
-    nowSec,
-    fetchFn: mockFetch,
-  });
-  assert.equal(idRes.user.sub, "usr_pq_user");
-  assert.equal(idRes.user.isAdmin, true);
-
-  const pqAccessToken = signPqJwt(
+  const pqAccessToken = signMlDsa65Jwt(
+    key.secretKey,
     { alg: "ML-DSA-65", typ: "at+jwt", kid: "key_pq_1" },
     {
       iss: "https://bouncer.semistrict.com",
@@ -598,21 +630,6 @@ async function signEs256Jwt(privateKey, kid, claims) {
   });
   assert.equal(atRes.user.sub, "usr_pq_user");
   assert.equal(atRes.clientId, "cli_test");
-
-  // Tampered payload must fail ML-DSA-65 verification
-  const tampered = pqIdToken.replace(
-    pqIdToken.split(".")[1],
-    toBase64Url(new TextEncoder().encode(JSON.stringify({ sub: "evil" }))),
-  );
-  await assert.rejects(
-    verifyIdToken(tampered, {
-      issuer: "https://bouncer.semistrict.com",
-      audience: "https://browsish.example.com",
-      nowSec,
-      fetchFn: mockFetch,
-    }),
-    (err) => err instanceof BouncerError && err.code === "invalid_signature",
-  );
 }
 
 console.log("ALL Bouncer OIDC + auth + UI tests passed!");
