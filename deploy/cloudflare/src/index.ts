@@ -1,6 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import { shimKeyEvent } from "./key_event_shim.ts";
 import {
+  encodeViewportResizeFrame,
+  parseViewportFrame,
+  RwViewportTracker,
+  WS_CLOSE_SELF_NESTED,
+  WS_CLOSE_SELF_NESTED_REASON,
+} from "./viewport_guard.ts";
+import {
   buildSessionPayload,
   clearCookieHeader,
   computeUserInstancePrefix,
@@ -1825,6 +1832,7 @@ export class BrowsishContainer extends DurableObject<Env> {
   private startingPromise: Promise<void> | null = null;
   private mcpStartingPromise: Promise<void> | null = null;
   private vapidInitPromise: Promise<VapidKeys> | null = null;
+  private readonly rwViewports = new RwViewportTracker<WebSocket>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -2695,7 +2703,11 @@ export class BrowsishContainer extends DurableObject<Env> {
    * through `filter` (null drops it) and text frames only when `filter.text` is set.
    * Server→client frames pass through as-is.
    */
-  private async proxyWebSocket(forwarded: Request, filter: ClientFrameFilter): Promise<Response> {
+  private async proxyWebSocket(
+    forwarded: Request,
+    filter: ClientFrameFilter,
+    trackRwViewport = false,
+  ): Promise<Response> {
     const upstreamRes = await this.requireContainer()
       .getTcpPort(BROWSISH_PORT)
       .fetch(forwarded);
@@ -2708,6 +2720,23 @@ export class BrowsishContainer extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
+    const rwClientId = trackRwViewport ? this.rwViewports.register(upstream) : null;
+    let rwReleased = false;
+
+    const restoreViewport = (target: { vp: { w: number; h: number; dpr: number }; handle: WebSocket } | null) => {
+      if (!target) return;
+      try {
+        target.handle.send(encodeViewportResizeFrame(target.vp));
+      } catch {
+        // remaining viewer already closed
+      }
+    };
+
+    const releaseRwClient = () => {
+      if (rwClientId === null || rwReleased) return;
+      rwReleased = true;
+      restoreViewport(this.rwViewports.unregister(rwClientId));
+    };
 
     upstream.addEventListener("message", (event) => {
       try {
@@ -2718,6 +2747,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     });
 
     upstream.addEventListener("close", (event) => {
+      releaseRwClient();
       try {
         server.close(event.code || 1000, event.reason || "");
       } catch {
@@ -2726,6 +2756,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     });
 
     upstream.addEventListener("error", () => {
+      releaseRwClient();
       try {
         server.close(1011, "upstream error");
       } catch {
@@ -2744,6 +2775,27 @@ export class BrowsishContainer extends DurableObject<Env> {
         if (out === null) {
           return;
         }
+        if (rwClientId !== null && !rwReleased && out instanceof Uint8Array) {
+          const vp = parseViewportFrame(out);
+          if (vp) {
+            const outcome = this.rwViewports.recordViewport(rwClientId, vp);
+            if (outcome.selfNestedLoop) {
+              rwReleased = true;
+              restoreViewport(outcome.restoreTarget);
+              try {
+                server.close(WS_CLOSE_SELF_NESTED, WS_CLOSE_SELF_NESTED_REASON);
+              } catch {
+                // ignore
+              }
+              try {
+                upstream.close(WS_CLOSE_SELF_NESTED, WS_CLOSE_SELF_NESTED_REASON);
+              } catch {
+                // ignore
+              }
+              return;
+            }
+          }
+        }
         try {
           upstream.send(out);
         } catch (err) {
@@ -2753,6 +2805,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     });
 
     server.addEventListener("close", (event) => {
+      releaseRwClient();
       try {
         upstream.close(event.code || 1000, event.reason || "");
       } catch {
@@ -2761,6 +2814,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     });
 
     server.addEventListener("error", () => {
+      releaseRwClient();
       try {
         upstream.close(1011, "client error");
       } catch {
@@ -3562,7 +3616,11 @@ export class BrowsishContainer extends DurableObject<Env> {
     }
 
     if (isWsUpgrade) {
-      return this.proxyWebSocket(forwarded, mode === "r" ? readOnlyFilter() : readWriteFilter());
+      return this.proxyWebSocket(
+        forwarded,
+        mode === "r" ? readOnlyFilter() : readWriteFilter(),
+        mode === "rw" && url.pathname === "/ws",
+      );
     }
 
     return this.requireContainer().getTcpPort(BROWSISH_PORT).fetch(forwarded);

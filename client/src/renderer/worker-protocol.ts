@@ -22,6 +22,7 @@ export type MainToWorkerMsg =
       viewportW: number;
       viewportH: number;
       dpr: number;
+      clientToken: string;
     }
   | { type: "resize"; viewportW: number; viewportH: number; dpr: number }
   | { type: "navigate"; url: string }
@@ -105,4 +106,5 @@ export type WorkerToMainMsg =
     }
   | { type: "scrollSync"; localX: number; localY: number }
   | { type: "sceneViewport"; viewportW: number; viewportH: number }
+  | { type: "selfNested"; reason: string }
   | { type: "error"; message: string };

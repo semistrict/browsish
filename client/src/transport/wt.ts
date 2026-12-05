@@ -245,6 +245,7 @@ export class BvsAutoTransport implements BvsTransport {
   private active: BvsTransport;
   private currentProfile: string;
   private paused = false;
+  private fatalClosed = false;
 
   constructor(
     private readonly wsUrl: string,
@@ -257,7 +258,18 @@ export class BvsAutoTransport implements BvsTransport {
     this.active = this.open();
   }
 
+  private wrappedCallbacks(): AutoTransportCallbacks {
+    return {
+      ...this.cb,
+      onFatalClose: (code, reason) => {
+        this.fatalClosed = true;
+        this.cb.onFatalClose?.(code, reason);
+      },
+    };
+  }
+
   private open(): BvsTransport {
+    const wrapped = this.wrappedCallbacks();
     const WtCtor = (globalThis as unknown as { WebTransport?: Window["WebTransport"] })
       .WebTransport;
     if (this.wtUrl && WtCtor) {
@@ -265,17 +277,17 @@ export class BvsAutoTransport implements BvsTransport {
         this.wtUrl,
         this.wtCertHashBase64,
         this.currentProfile,
-        this.cb,
+        wrapped,
         () => {
           console.info("WebTransport unavailable; falling back to WebSocket");
-          this.active = new BvsWebSocket(this.wsUrl, this.currentProfile, this.cb);
+          this.active = new BvsWebSocket(this.wsUrl, this.currentProfile, wrapped);
           this.cb.onTransportChange?.("WebSocket");
         },
       );
       this.cb.onTransportChange?.("WebTransport");
       return wt;
     }
-    const ws = new BvsWebSocket(this.wsUrl, this.currentProfile, this.cb);
+    const ws = new BvsWebSocket(this.wsUrl, this.currentProfile, wrapped);
     this.cb.onTransportChange?.("WebSocket");
     return ws;
   }
@@ -285,7 +297,7 @@ export class BvsAutoTransport implements BvsTransport {
    * reconnecting; resuming opens a fresh one (reported through `onOpen`).
    */
   setPaused(paused: boolean): void {
-    if (paused === this.paused) return;
+    if (this.fatalClosed || paused === this.paused) return;
     this.paused = paused;
     if (paused) {
       this.active.close();

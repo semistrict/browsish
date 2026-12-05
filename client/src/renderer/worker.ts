@@ -124,7 +124,12 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
             onOpen: () => {
               post({ type: "status", connected: true, transport: ws?.kind() ?? transportKind });
               ws?.send(
-                encodeClientHello(viewportW, viewportH, dpr, "browsish-web-offscreen-worker"),
+                encodeClientHello(
+                  viewportW,
+                  viewportH,
+                  dpr,
+                  `browsish-web-offscreen-worker#${msg.clientToken}`,
+                ),
               );
               if (initialRoute) {
                 ws?.send(encodeNavigate(initialRoute));
@@ -133,6 +138,9 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
             },
             onClose: () => {
               post({ type: "status", connected: false, transport: ws?.kind() ?? transportKind });
+            },
+            onFatalClose: (_code, reason) => {
+              post({ type: "selfNested", reason });
             },
           onMessage: (serverMsg, byteLen, decodeMs) => {
             renderer?.recordWireBytes(byteLen, decodeMs);

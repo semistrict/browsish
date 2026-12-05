@@ -326,6 +326,7 @@ impl ChromiumSession {
         cmd.env("BROWSISH_SOCKET", &socket_path)
             .args(extra_args)
             .arg("--disable-gpu")
+            .arg("--enable-unsafe-swiftshader")
             .arg("--disable-dev-shm-usage")
             .arg("--disable-audio-output")
             .arg(format!("--remote-debugging-port={cdp_port}"))
@@ -812,6 +813,50 @@ impl ChromiumSession {
             device_metrics_override_params(w, h, mobile),
         );
         let _ = self.a11y_trigger_tx.send(());
+    }
+
+    /// Returns true if this tab (or an accessible iframe inside it) hosts the Browsish
+    /// web client identified by `token` (`window.__browsishClientToken`).
+    pub async fn has_client_token(&self, token: &str) -> bool {
+        let Ok(token_json) = serde_json::to_string(token) else {
+            return false;
+        };
+        let expr = format!(
+            "(() => {{ \
+                const target = {token_json}; \
+                const seen = new Set(); \
+                const check = (w) => {{ \
+                    if (!w || seen.has(w)) return false; \
+                    seen.add(w); \
+                    try {{ if (w.__browsishClientToken === target) return true; }} catch (_) {{ return false; }} \
+                    try {{ \
+                        for (let i = 0; i < w.frames.length; i++) {{ \
+                            if (check(w.frames[i])) return true; \
+                        }} \
+                    }} catch (_) {{}} \
+                    return false; \
+                }}; \
+                return check(window); \
+            }})()"
+        );
+        let call = cdp_call_raw(
+            &self.cdp_tx,
+            &self.next_cdp_id,
+            &self.pending_cdp_calls,
+            "Runtime.evaluate",
+            json!({
+                "expression": expr,
+                "returnByValue": true,
+                "silent": true,
+            }),
+        );
+        match tokio::time::timeout(Duration::from_millis(300), call).await {
+            Ok(Ok(val)) => val
+                .pointer("/result/value")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            _ => false,
+        }
     }
 
     pub async fn handle_javascript_dialog(

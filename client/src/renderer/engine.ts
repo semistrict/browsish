@@ -260,9 +260,19 @@ export class BrowsishRenderer {
   ): { surface: Surface; backend: "WebGL2" | "Software" } {
     // Opaque WebGL2 backbuffer (alpha: 0) avoids full-screen RGBA alpha blending
     // in Safari/WebKit's compositor at 3x DPR (2.78M pixels/frame on iPhone).
-    const glSurface =
-      ck.MakeWebGLCanvasSurface(canvasEl, ck.ColorSpace.SRGB, { alpha: 0 }) ??
-      ck.MakeWebGLCanvasSurface(canvasEl);
+    let glSurface: Surface | null = null;
+    try {
+      glSurface = ck.MakeWebGLCanvasSurface(canvasEl, ck.ColorSpace.SRGB, { alpha: 0 });
+    } catch {
+      glSurface = null;
+    }
+    if (!glSurface) {
+      try {
+        glSurface = ck.MakeWebGLCanvasSurface(canvasEl);
+      } catch {
+        glSurface = null;
+      }
+    }
     if (glSurface) {
       return { surface: glSurface, backend: "WebGL2" };
     }

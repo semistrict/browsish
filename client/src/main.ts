@@ -156,6 +156,14 @@ async function boot() {
   const useWorker =
     !forceMainThread && typeof canvas.transferControlToOffscreen === "function";
 
+  // Unique per-document token exposed on window so browsish-server can detect when
+  // an instance is opened inside one of its own tabs and reject the self-nesting loop.
+  const clientToken =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `tok-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  (window as unknown as { __browsishClientToken?: string }).__browsishClientToken = clientToken;
+
   let wtUrl: string | null = null;
   let wtCertHashBase64: string | null = null;
   if (!forceWs && typeof (window as unknown as { WebTransport?: unknown }).WebTransport === "function") {
@@ -367,7 +375,57 @@ async function boot() {
   let chromeUi: ChromeUiController | null = null;
   let currentTitle = "";
 
+  let selfNestedBlocked = false;
+  const onSelfNested = () => {
+    if (selfNestedBlocked) return;
+    selfNestedBlocked = true;
+    isConnected = false;
+    statusPill.textContent = "blocked · self-nested";
+    statusPill.classList.remove("connected");
+    chromeUi?.setConnectionState(false, statusPill.textContent);
+    chromeUi?.setPaused(true);
+
+    const existing = document.getElementById("self-nested-notice");
+    if (existing) return;
+    const notice = document.createElement("div");
+    notice.id = "self-nested-notice";
+    notice.setAttribute("role", "alert");
+    notice.style.cssText =
+      "position:absolute;inset:0;z-index:20;display:grid;place-items:center;padding:24px;background:rgba(7,11,20,0.94);color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif;";
+    const card = document.createElement("div");
+    card.style.cssText =
+      "max-width:440px;width:100%;background:#0d1424;border:1px solid #334155;border-radius:14px;padding:24px;box-shadow:0 20px 56px rgba(0,0,0,0.55);";
+    const h = document.createElement("h2");
+    h.textContent = "This browser cannot be opened inside itself";
+    h.style.cssText = "margin:0 0 10px;font-size:17px;font-weight:700;color:#f8fafc;";
+    const p = document.createElement("p");
+    p.textContent =
+      "Opening the same Browsish instance inside one of its own tabs would shrink the viewport in a feedback loop and mirror frames infinitely. Open a different browser instance instead.";
+    p.style.cssText = "margin:0 0 18px;font-size:13.5px;line-height:1.55;color:#94a3b8;";
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:10px;flex-wrap:wrap;";
+    const backBtn = document.createElement("button");
+    backBtn.type = "button";
+    backBtn.textContent = "Go back";
+    backBtn.style.cssText =
+      "height:34px;padding:0 14px;border-radius:8px;border:1px solid #38bdf8;background:#0284c7;color:#fff;font-size:13px;font-weight:600;cursor:pointer;";
+    backBtn.addEventListener("click", () => history.back());
+    row.appendChild(backBtn);
+    if (location.pathname.startsWith("/i/")) {
+      const dashLink = document.createElement("a");
+      dashLink.href = "/";
+      dashLink.textContent = "Your browsers";
+      dashLink.style.cssText =
+        "height:34px;padding:0 14px;border-radius:8px;border:1px solid #334155;background:#111827;color:#e2e8f0;font-size:13px;font-weight:600;text-decoration:none;display:inline-flex;align-items:center;";
+      row.appendChild(dashLink);
+    }
+    card.append(h, p, row);
+    notice.appendChild(card);
+    wrap.appendChild(notice);
+  };
+
   const onStatus = (connected: boolean, transport: TransportKind = activeTransport) => {
+    if (selfNestedBlocked) return;
     isConnected = connected;
     activeTransport = transport;
     if (connected) {
@@ -1242,6 +1300,8 @@ async function boot() {
         onScrollSync(msg.localX, msg.localY);
       } else if (msg.type === "sceneViewport") {
         onSceneViewport(msg.viewportW, msg.viewportH);
+      } else if (msg.type === "selfNested") {
+        onSelfNested();
       } else if (msg.type === "error") {
         hud.textContent = `Worker error: ${msg.message}`;
       }
@@ -1259,6 +1319,7 @@ async function boot() {
         viewportW: initialVp.w,
         viewportH: initialVp.h,
         dpr: initialVp.dpr,
+        clientToken,
       },
       [offscreen],
     );
@@ -1310,13 +1371,16 @@ async function boot() {
       onOpen: () => {
         onStatus(true, ws.kind());
         const vp = currentViewport();
-        ws.send(encodeClientHello(vp.w, vp.h, vp.dpr, "browsish-web-canvaskit"));
+        ws.send(
+          encodeClientHello(vp.w, vp.h, vp.dpr, `browsish-web-canvaskit#${clientToken}`),
+        );
         if (initialRoute) {
           ws.send(encodeNavigate(initialRoute));
           initialRoute = null;
         }
       },
       onClose: () => onStatus(false, ws.kind()),
+      onFatalClose: () => onSelfNested(),
       onMessage: (msg, byteLen, decodeMs) => {
         renderer.recordWireBytes(byteLen, decodeMs);
         renderer.handleMessage(msg);

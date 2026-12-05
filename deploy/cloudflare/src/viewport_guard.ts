@@ -1,0 +1,166 @@
+// Edge viewport tracking and self-nesting shrink-cascade guard for BrowsishContainer.
+//
+// 1. Tracks every active read-write client's latest viewport so when a smaller viewer
+//    disconnects, the remaining viewer's full viewport is immediately restored (even on
+//    pre-fix containers that don't track per-client viewports themselves).
+// 2. Detects the signature of a pre-fix self-nested instance (opening the same RW link
+//    inside itself): while another RW client is connected, the inner client sends 3+
+//    rapid, constant-step (~50-140px) height shrinks at the same width as it cascades
+//    down toward MIN_VIEWPORT_H=120. Rejecting that socket with close code 4009 stops
+//    the runaway loop and immediately restores the outer client's viewport.
+
+export const WS_CLOSE_SELF_NESTED = 4009;
+export const WS_CLOSE_SELF_NESTED_REASON = "browsish:self-nested";
+
+const BVS_HEADER_LEN = 10;
+const BVS_MAGIC_LO = 0x56;
+const BVS_MAGIC_HI = 0x42;
+const BVS_MSG_CLIENT_HELLO = 0x80;
+const BVS_MSG_VIEWPORT_RESIZE = 0x81;
+
+export interface ViewportMetrics {
+  w: number;
+  h: number;
+  dpr: number;
+}
+
+/** Parses viewport_w, viewport_h, dpr from an uncompressed BVS ClientHello or ViewportResize frame. */
+export function parseViewportFrame(frame: Uint8Array): ViewportMetrics | null {
+  if (frame.byteLength < BVS_HEADER_LEN + 12) return null;
+  if (frame[0] !== BVS_MAGIC_LO || frame[1] !== BVS_MAGIC_HI) return null;
+  const msgType = frame[3];
+  if (msgType !== BVS_MSG_CLIENT_HELLO && msgType !== BVS_MSG_VIEWPORT_RESIZE) return null;
+  // Compressed frames (flags & 1) are never emitted for tiny control messages.
+  if ((frame[4] & 1) !== 0) return null;
+  const dv = new DataView(frame.buffer, frame.byteOffset + BVS_HEADER_LEN, 12);
+  const w = dv.getFloat32(0, true);
+  const h = dv.getFloat32(4, true);
+  const dpr = dv.getFloat32(8, true);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || !Number.isFinite(dpr) || w <= 0 || h <= 0) {
+    return null;
+  }
+  return { w, h, dpr: dpr > 0 ? dpr : 1 };
+}
+
+/** Encodes a BVS ViewportResize (0x81) frame to restore a remaining RW client's viewport. */
+export function encodeViewportResizeFrame(vp: ViewportMetrics): Uint8Array {
+  const out = new Uint8Array(BVS_HEADER_LEN + 12);
+  const dv = new DataView(out.buffer);
+  dv.setUint16(0, 0x4256, true); // "VB" LE -> 0x56, 0x42
+  out[2] = 1; // version
+  out[3] = BVS_MSG_VIEWPORT_RESIZE;
+  dv.setUint16(4, 0, true); // flags
+  dv.setUint32(6, 12, true); // payload_len
+  dv.setFloat32(10, vp.w, true);
+  dv.setFloat32(14, vp.h, true);
+  dv.setFloat32(18, vp.dpr, true);
+  return out;
+}
+
+interface ShrinkSample {
+  w: number;
+  h: number;
+  atMs: number;
+}
+
+interface TrackedClient<T> {
+  vp: ViewportMetrics | null;
+  handle: T;
+  history: ShrinkSample[];
+}
+
+export interface ViewportUpdateOutcome<T> {
+  selfNestedLoop: boolean;
+  restoreTarget: { vp: ViewportMetrics; handle: T } | null;
+}
+
+/**
+ * Tracks active RW clients for one Browsish instance.
+ * Insertion/update order reflects recency, so removing a client restores the most
+ * recently active remaining client's viewport.
+ */
+export class RwViewportTracker<T> {
+  private nextId = 1;
+  private clients = new Map<number, TrackedClient<T>>();
+
+  register(handle: T): number {
+    const id = this.nextId++;
+    this.clients.set(id, { vp: null, handle, history: [] });
+    return id;
+  }
+
+  /**
+   * Records a viewport update from `clientId`.
+   * Returns `selfNestedLoop: true` (and the remaining client to restore) if this client
+   * exhibits the constant-step height-shrink cascade of a self-nested Browsish tab.
+   */
+  recordViewport(
+    clientId: number,
+    vp: ViewportMetrics,
+    nowMs = Date.now(),
+  ): ViewportUpdateOutcome<T> {
+    const entry = this.clients.get(clientId);
+    if (!entry) return { selfNestedLoop: false, restoreTarget: null };
+
+    const rwWithViewportCount = this.countOtherClientsWithViewport(clientId);
+    if (rwWithViewportCount > 0) {
+      entry.history.push({ w: Math.round(vp.w), h: Math.round(vp.h), atMs: nowMs });
+      // Keep only recent samples within a 3-second window.
+      while (entry.history.length > 0 && nowMs - entry.history[0].atMs > 3000) {
+        entry.history.shift();
+      }
+      if (isConstantStepShrinkCascade(entry.history)) {
+        const restoreTarget = this.unregister(clientId);
+        return { selfNestedLoop: true, restoreTarget };
+      }
+    } else {
+      entry.history.length = 0;
+    }
+
+    // Move updated client to the end (most recently active).
+    entry.vp = vp;
+    this.clients.delete(clientId);
+    this.clients.set(clientId, entry);
+    return { selfNestedLoop: false, restoreTarget: null };
+  }
+
+  /**
+   * Unregisters `clientId`. If at least one other RW client with a known viewport
+   * remains, returns the most recently active remaining client so its viewport can
+   * be restored on the container.
+   */
+  unregister(clientId: number): { vp: ViewportMetrics; handle: T } | null {
+    if (!this.clients.delete(clientId)) return null;
+    let fallback: { vp: ViewportMetrics; handle: T } | null = null;
+    for (const entry of this.clients.values()) {
+      if (entry.vp) {
+        fallback = { vp: entry.vp, handle: entry.handle };
+      }
+    }
+    return fallback;
+  }
+
+  private countOtherClientsWithViewport(excludeId: number): number {
+    let count = 0;
+    for (const [id, entry] of this.clients.entries()) {
+      if (id !== excludeId && entry.vp !== null) count += 1;
+    }
+    return count;
+  }
+}
+
+/**
+ * Checks whether the last 4 viewport samples form 3 consecutive height drops of an
+ * almost-identical chrome-height step (50-140px) at the same width within 3 seconds.
+ */
+function isConstantStepShrinkCascade(history: ShrinkSample[]): boolean {
+  if (history.length < 4) return false;
+  const s = history.slice(-4);
+  if (s[3].atMs - s[0].atMs > 3000) return false;
+  if (s[0].w !== s[1].w || s[1].w !== s[2].w || s[2].w !== s[3].w) return false;
+  const d1 = s[0].h - s[1].h;
+  const d2 = s[1].h - s[2].h;
+  const d3 = s[2].h - s[3].h;
+  if (d1 < 50 || d1 > 140 || d2 < 50 || d2 > 140 || d3 < 50 || d3 > 140) return false;
+  return Math.abs(d1 - d2) <= 4 && Math.abs(d2 - d3) <= 4;
+}

@@ -1,0 +1,103 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  encodeViewportResizeFrame,
+  parseViewportFrame,
+  RwViewportTracker,
+} from "./src/viewport_guard.ts";
+
+function buildClientHello(w, h, dpr, name = "test") {
+  const nameBytes = new TextEncoder().encode(name);
+  const payloadLen = 12 + 2 + nameBytes.length;
+  const out = new Uint8Array(10 + payloadLen);
+  const dv = new DataView(out.buffer);
+  dv.setUint16(0, 0x4256, true);
+  out[2] = 1;
+  out[3] = 0x80;
+  dv.setUint16(4, 0, true);
+  dv.setUint32(6, payloadLen, true);
+  dv.setFloat32(10, w, true);
+  dv.setFloat32(14, h, true);
+  dv.setFloat32(18, dpr, true);
+  dv.setUint16(22, nameBytes.length, true);
+  out.set(nameBytes, 24);
+  return out;
+}
+
+test("parseViewportFrame decodes ClientHello and ViewportResize round-trip", () => {
+  const hello = buildClientHello(1440, 820, 2, "browsish-web");
+  assert.deepEqual(parseViewportFrame(hello), { w: 1440, h: 820, dpr: 2 });
+
+  const resize = encodeViewportResizeFrame({ w: 1280, h: 720, dpr: 1.5 });
+  assert.deepEqual(parseViewportFrame(resize), { w: 1280, h: 720, dpr: 1.5 });
+
+  // Non-viewport frames return null.
+  const other = new Uint8Array(resize);
+  other[3] = 0x85;
+  assert.equal(parseViewportFrame(other), null);
+});
+
+test("RwViewportTracker restores remaining desktop viewport when mobile viewer disconnects", () => {
+  const tracker = new RwViewportTracker();
+  const desktop = tracker.register("desktop-ws");
+  const mobile = tracker.register("mobile-ws");
+
+  assert.equal(
+    tracker.recordViewport(desktop, { w: 1440, h: 820, dpr: 2 }, 1000).selfNestedLoop,
+    false,
+  );
+  assert.equal(
+    tracker.recordViewport(mobile, { w: 390, h: 640, dpr: 3 }, 1100).selfNestedLoop,
+    false,
+  );
+
+  const restored = tracker.unregister(mobile);
+  assert.deepEqual(restored, {
+    vp: { w: 1440, h: 820, dpr: 2 },
+    handle: "desktop-ws",
+  });
+
+  // Last client disconnecting has no remaining target to restore.
+  assert.equal(tracker.unregister(desktop), null);
+});
+
+test("RwViewportTracker catches constant-step self-nesting shrink cascade and restores outer viewer", () => {
+  const tracker = new RwViewportTracker();
+  const outer = tracker.register("outer-ws");
+  const inner = tracker.register("inner-ws");
+
+  tracker.recordViewport(outer, { w: 1440, h: 800, dpr: 2 }, 1000);
+
+  // Inner connects 78px shorter and cascades down by 78px per round-trip.
+  assert.equal(
+    tracker.recordViewport(inner, { w: 1440, h: 722, dpr: 2 }, 1100).selfNestedLoop,
+    false,
+  );
+  assert.equal(
+    tracker.recordViewport(inner, { w: 1440, h: 644, dpr: 2 }, 1180).selfNestedLoop,
+    false,
+  );
+  assert.equal(
+    tracker.recordViewport(inner, { w: 1440, h: 566, dpr: 2 }, 1260).selfNestedLoop,
+    false,
+  );
+  const cascade = tracker.recordViewport(inner, { w: 1440, h: 488, dpr: 2 }, 1340);
+  assert.equal(cascade.selfNestedLoop, true);
+  assert.deepEqual(cascade.restoreTarget, {
+    vp: { w: 1440, h: 800, dpr: 2 },
+    handle: "outer-ws",
+  });
+});
+
+test("RwViewportTracker allows normal window resizing even with two connected viewers", () => {
+  const tracker = new RwViewportTracker();
+  const a = tracker.register("a");
+  const b = tracker.register("b");
+
+  tracker.recordViewport(a, { w: 1440, h: 800, dpr: 2 }, 1000);
+  // Smooth human drag (small varying deltas or width changes) never triggers.
+  assert.equal(tracker.recordViewport(b, { w: 1200, h: 780, dpr: 2 }, 1100).selfNestedLoop, false);
+  assert.equal(tracker.recordViewport(b, { w: 1200, h: 760, dpr: 2 }, 1150).selfNestedLoop, false);
+  assert.equal(tracker.recordViewport(b, { w: 1200, h: 725, dpr: 2 }, 1200).selfNestedLoop, false);
+  assert.equal(tracker.recordViewport(b, { w: 1200, h: 680, dpr: 2 }, 1250).selfNestedLoop, false);
+});

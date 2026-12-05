@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, Request as AxumRequest, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
@@ -175,6 +175,9 @@ struct TabPool {
     active_tab_id: u32,
     next_tab_id: u32,
     last_viewport: (f32, f32, f32),
+    next_rw_client_id: u64,
+    /// Active read-write clients' viewports, ordered by most recently updated.
+    rw_clients: Vec<(u64, (f32, f32, f32))>,
 }
 
 impl Default for TabPool {
@@ -186,11 +189,37 @@ impl Default for TabPool {
             active_tab_id: 0,
             next_tab_id: 1,
             last_viewport: (1280.0, 800.0, 1.0),
+            next_rw_client_id: 1,
+            rw_clients: Vec::new(),
         }
     }
 }
 
 impl TabPool {
+    fn alloc_rw_client_id(&mut self) -> u64 {
+        let id = self.next_rw_client_id;
+        self.next_rw_client_id += 1;
+        id
+    }
+
+    fn set_rw_client_viewport(&mut self, client_id: u64, viewport: (f32, f32, f32)) {
+        self.rw_clients.retain(|(id, _)| *id != client_id);
+        self.rw_clients.push((client_id, viewport));
+        self.last_viewport = viewport;
+    }
+
+    /// Removes `client_id` and returns the most recently active remaining RW client's
+    /// viewport (also updating `last_viewport`) so the active tab can restore its layout.
+    fn remove_rw_client(&mut self, client_id: u64) -> Option<(f32, f32, f32)> {
+        let before = self.rw_clients.len();
+        self.rw_clients.retain(|(id, _)| *id != client_id);
+        if self.rw_clients.len() == before {
+            return None;
+        }
+        let next = self.rw_clients.last().map(|(_, vp)| *vp)?;
+        self.last_viewport = next;
+        Some(next)
+    }
     fn active_session(&self) -> Option<(u32, Arc<ChromiumSession>)> {
         self.tabs
             .iter()
@@ -2342,6 +2371,29 @@ async fn open_tab_session(
     }
 }
 
+const WS_CLOSE_SELF_NESTED: u16 = 4009;
+const WS_CLOSE_SELF_NESTED_REASON: &str = "browsish:self-nested";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionExit {
+    Normal,
+    SelfNested,
+}
+
+fn parse_client_token(client_name: &str) -> Option<&str> {
+    let (_, token) = client_name.rsplit_once('#')?;
+    if token.len() >= 8
+        && token.len() <= 128
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(token)
+    } else {
+        None
+    }
+}
+
 async fn handle_ws_socket(
     socket: WebSocket,
     state: Arc<AppState>,
@@ -2372,12 +2424,15 @@ async fn handle_ws_socket(
             requested_tab,
             read_only,
         )
-        .await;
+        .await
     });
 
     loop {
         tokio::select! {
-            Some(frame) = outbound_rx.recv() => {
+            maybe_frame = outbound_rx.recv() => {
+                let Some(frame) = maybe_frame else {
+                    break;
+                };
                 if ws_tx.send(Message::Binary(frame.into())).await.is_err() {
                     break;
                 }
@@ -2401,8 +2456,16 @@ async fn handle_ws_socket(
     }
 
     drop(inbound_tx);
-    let _ = driver.await;
-    tracing::info!(%session_id, "client disconnected");
+    let exit = driver.await.unwrap_or(SessionExit::Normal);
+    if exit == SessionExit::SelfNested {
+        let _ = ws_tx
+            .send(Message::Close(Some(CloseFrame {
+                code: WS_CLOSE_SELF_NESTED,
+                reason: WS_CLOSE_SELF_NESTED_REASON.into(),
+            })))
+            .await;
+    }
+    tracing::info!(%session_id, ?exit, "client disconnected");
 }
 
 /// Transport-agnostic BVS session driver shared by WebSocket (`/ws`) and WebTransport (HTTP/3 QUIC).
@@ -2412,7 +2475,7 @@ pub async fn drive_session(
     outbound_tx: mpsc::Sender<Vec<u8>>,
     state: Arc<AppState>,
 ) {
-    drive_session_with_tab(session_id, inbound_rx, outbound_tx, state, None, false).await;
+    let _ = drive_session_with_tab(session_id, inbound_rx, outbound_tx, state, None, false).await;
 }
 
 async fn drive_session_with_tab(
@@ -2422,7 +2485,7 @@ async fn drive_session_with_tab(
     state: Arc<AppState>,
     requested_tab: Option<u32>,
     read_only: bool,
-) {
+) -> SessionExit {
     let _active_guard = ActiveClientGuard::enter(Arc::clone(&state));
     match &state.backend {
         ProducerBackend::InProcess(_) | ProducerBackend::ExternalChromium(_) => {
@@ -2435,10 +2498,11 @@ async fn drive_session_with_tab(
                 requested_tab,
                 read_only,
             )
-            .await;
+            .await
         }
         ProducerBackend::Synthetic => {
             drive_synthetic_session(session_id, inbound_rx, outbound_tx, read_only).await;
+            SessionExit::Normal
         }
     }
 }
@@ -2451,7 +2515,7 @@ async fn drive_chromium_session(
     state: Arc<AppState>,
     requested_tab: Option<u32>,
     read_only: bool,
-) {
+) -> SessionExit {
     let hello_ack = ServerMessage::HelloAck {
         session_id: session_id.to_owned(),
         server_time_us: SystemTime::now()
@@ -2461,7 +2525,7 @@ async fn drive_chromium_session(
         capabilities: 0,
     };
     if out_tx.send(encode_server_message(&hello_ack)).await.is_err() {
-        return;
+        return SessionExit::Normal;
     }
 
     let known = Arc::new(Mutex::new(ClientKnownResources::default()));
@@ -2470,6 +2534,11 @@ async fn drive_chromium_session(
     let mut active: Option<(u32, Arc<ChromiumSession>, u64)> = None;
     let mut hello_received = false;
     let mut viewport = (1280.0_f32, 800.0_f32, 1.0_f32);
+    let rw_client_id = if !read_only {
+        Some(state.tab_pool.lock().unwrap().alloc_rw_client_id())
+    } else {
+        None
+    };
 
     let send_tab_list = |state: &AppState,
                          out_tx: &mpsc::Sender<Vec<u8>>,
@@ -2527,7 +2596,29 @@ async fn drive_chromium_session(
                             continue;
                         }
                         match msg {
-                        ClientMessage::ClientHello { viewport_w, viewport_h, dpr, .. } => {
+                        ClientMessage::ClientHello { viewport_w, viewport_h, dpr, client_name } => {
+                            if let Some(token) = parse_client_token(&client_name) {
+                                let open_sessions: Vec<Arc<ChromiumSession>> = {
+                                    let pool = state.tab_pool.lock().unwrap();
+                                    pool.tabs.iter().map(|t| Arc::clone(&t.session)).collect()
+                                };
+                                if !open_sessions.is_empty() {
+                                    let checks = futures_util::future::join_all(
+                                        open_sessions.iter().map(|s| s.has_client_token(token)),
+                                    )
+                                    .await;
+                                    if checks.into_iter().any(|matched| matched) {
+                                        tracing::warn!(
+                                            %session_id,
+                                            "rejecting self-nested browsish client to prevent viewport/frame feedback loop"
+                                        );
+                                        if let Some((_, prev, sub_id)) = active.take() {
+                                            prev.detach_if(sub_id);
+                                        }
+                                        return SessionExit::SelfNested;
+                                    }
+                                }
+                            }
                             hello_received = true;
                             if read_only {
                                 let existing = {
@@ -2550,7 +2641,11 @@ async fn drive_chromium_session(
                             viewport = (viewport_w, viewport_h, dpr);
                             let existing = {
                                 let mut pool = state.tab_pool.lock().unwrap();
-                                pool.last_viewport = viewport;
+                                if let Some(cid) = rw_client_id {
+                                    pool.set_rw_client_viewport(cid, viewport);
+                                } else {
+                                    pool.last_viewport = viewport;
+                                }
                                 if let Some(tid) = requested_tab
                                     && let Some(s) = pool.session_by_id(tid)
                                 {
@@ -2599,7 +2694,14 @@ async fn drive_chromium_session(
                         }
                         ClientMessage::ViewportResize { viewport_w, viewport_h, dpr } => {
                             viewport = (viewport_w, viewport_h, dpr);
-                            state.tab_pool.lock().unwrap().last_viewport = viewport;
+                            {
+                                let mut pool = state.tab_pool.lock().unwrap();
+                                if let Some(cid) = rw_client_id {
+                                    pool.set_rw_client_viewport(cid, viewport);
+                                } else {
+                                    pool.last_viewport = viewport;
+                                }
+                            }
                             if let Some((_, s, _)) = &active {
                                 s.handle_client_message(ClientMessage::ViewportResize {
                                     viewport_w,
@@ -2730,6 +2832,27 @@ async fn drive_chromium_session(
     if let Some((_, s, sub_id)) = active.take() {
         s.detach_if(sub_id);
     }
+    if let Some(cid) = rw_client_id {
+        let restore = {
+            let mut pool = state.tab_pool.lock().unwrap();
+            pool.remove_rw_client(cid)
+                .and_then(|vp| pool.active_session().map(|(_, s)| (vp, s)))
+        };
+        if let Some(((w, h, dpr), s)) = restore {
+            tracing::info!(
+                %session_id,
+                viewport_w = w,
+                viewport_h = h,
+                "restoring viewport to remaining RW client after disconnect"
+            );
+            s.handle_client_message(ClientMessage::ViewportResize {
+                viewport_w: w,
+                viewport_h: h,
+                dpr,
+            });
+        }
+    }
+    SessionExit::Normal
 }
 
 async fn send_batch_to_chan(
@@ -2875,5 +2998,37 @@ mod tests {
         assert!(check_bearer_or_query_token("s3cr3t", None, Some("tab=1&token=s3cr3t")));
         assert!(!check_bearer_or_query_token("s3cr3t", Some("Bearer wrong"), None));
         assert!(!check_bearer_or_query_token("s3cr3t", None, Some("tab=1")));
+    }
+
+    #[test]
+    fn parse_client_token_extracts_valid_tokens_only() {
+        assert_eq!(
+            parse_client_token("browsish-web-offscreen-worker#a1b2c3d4-e5f6"),
+            Some("a1b2c3d4-e5f6")
+        );
+        assert_eq!(parse_client_token("browsish-web-canvaskit"), None);
+        assert_eq!(parse_client_token("client#short"), None);
+        assert_eq!(parse_client_token("client#bad space token"), None);
+    }
+
+    #[test]
+    fn tab_pool_restores_remaining_rw_client_viewport_on_disconnect() {
+        let mut pool = TabPool::default();
+        let desktop = pool.alloc_rw_client_id();
+        let mobile = pool.alloc_rw_client_id();
+
+        pool.set_rw_client_viewport(desktop, (1440.0, 820.0, 2.0));
+        assert_eq!(pool.last_viewport, (1440.0, 820.0, 2.0));
+
+        pool.set_rw_client_viewport(mobile, (390.0, 640.0, 3.0));
+        assert_eq!(pool.last_viewport, (390.0, 640.0, 3.0));
+
+        // When the smaller client disconnects, desktop's viewport is restored.
+        assert_eq!(pool.remove_rw_client(mobile), Some((1440.0, 820.0, 2.0)));
+        assert_eq!(pool.last_viewport, (1440.0, 820.0, 2.0));
+
+        // Removing the last client returns None and preserves last_viewport.
+        assert_eq!(pool.remove_rw_client(desktop), None);
+        assert_eq!(pool.last_viewport, (1440.0, 820.0, 2.0));
     }
 }

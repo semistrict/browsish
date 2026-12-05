@@ -2,9 +2,12 @@ import { decodeServerMessage } from "../bvs/codec";
 import type { ServerMessage } from "../bvs/types";
 import { NetworkSimulator, type NetProfile, type NetSimStats } from "./netsim";
 
+export const WS_CLOSE_SELF_NESTED = 4009;
+
 export interface TransportCallbacks {
   onOpen: () => void;
   onClose: () => void;
+  onFatalClose?: (code: number, reason: string) => void;
   onMessage: (msg: ServerMessage, byteLength: number, decodeMs: number) => void;
 }
 
@@ -66,9 +69,14 @@ export class BvsWebSocket {
       this.netSim.enqueueRx(ev.data);
     });
 
-    ws.addEventListener("close", () => {
+    ws.addEventListener("close", (ev) => {
       if (this.closed) return;
       this.netSim.reset();
+      if (ev.code === WS_CLOSE_SELF_NESTED) {
+        this.closed = true;
+        this.cb.onFatalClose?.(ev.code, ev.reason || "browsish:self-nested");
+        return;
+      }
       this.cb.onClose();
       this.reconnectTimer = globalThis.setTimeout(() => this.connect(), 1000) as unknown as number;
     });
