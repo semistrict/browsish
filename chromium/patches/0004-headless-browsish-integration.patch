@@ -1,0 +1,235 @@
+# Wire Browsish Mojo sink, renderer bridge, and //headless:browsish target
+
+diff --git a/headless/BUILD.gn b/headless/BUILD.gn
+index fbb20e2..e6c5568 100644
+--- a/headless/BUILD.gn
++++ b/headless/BUILD.gn
+@@ -231,6 +231,27 @@ source_set("headless_common") {
+   ]
+ }
+ 
++mojom("browsish_mojom") {
++  sources = [ "lib/common/browsish_bvs.mojom" ]
++  public_deps = [ "//mojo/public/mojom/base" ]
++}
++
++source_set("browsish_renderer_bridge") {
++  sources = [
++    "lib/renderer/browsish_renderer_bridge.cc",
++    "lib/renderer/browsish_renderer_bridge.h",
++  ]
++  deps = [
++    ":browsish_mojom",
++    "//base",
++    "//cc",
++    "//content/public/common",
++    "//content/public/renderer",
++    "//media",
++    "//third_party/blink/public:blink",
++  ]
++}
++
+ source_set("headless_renderer") {
+   sources = [
+     "lib/renderer/allowlist.cc",
+@@ -240,6 +261,7 @@ source_set("headless_renderer") {
+   ]
+ 
+   deps = [
++    ":browsish_renderer_bridge",
+     "//content/public/common",
+     "//gin",
+     "//printing/buildflags",
+@@ -317,6 +339,9 @@ source_set("headless_browser") {
+     "lib/browser/headless_client_hints_controller_delegate.h",
+     "lib/browser/headless_content_browser_client.cc",
+     "lib/browser/headless_content_browser_client.h",
++    "lib/browser/browsish_browser_host.cc",
++    "lib/browser/browsish_browser_host.h",
++    "lib/common/browsish_ffi.h",
+     "lib/browser/headless_devtools.cc",
+     "lib/browser/headless_devtools.h",
+     "lib/browser/headless_devtools_manager_delegate.cc",
+@@ -367,6 +392,7 @@ source_set("headless_browser") {
+   defines = []
+ 
+   deps = [
++    ":browsish_mojom",
+     ":backend_cdp_bindings",
+     ":headless_common",
+     "//base:base_static",
+@@ -946,3 +972,84 @@ executable("headless_shell") {
+ 
+   configs += [ ":headless_defines_config" ]
+ }
++
++
++if (browsish_server_obj != "") {
++  executable("browsish") {
++    configs -= [ "//build/config/compiler:thinlto_optimize_default" ]
++    configs += [ "//build/config/compiler:thinlto_optimize_max" ]
++
++    sources = [
++      "app/browsish_main.cc",
++      "app/headless_shell.cc",
++      "public/headless_shell.h",
++    ]
++    defines = []
++
++    deps = [
++      ":headless_shell_lib",
++      "//build:branding_buildflags",
++      "//components/os_crypt/common:switches",
++      "//components/version_info",
++      "//content/public/app",
++      "//content/public/common",
++    ]
++
++    if (proprietary_codecs) {
++      deps += [ ":generate_headless_shell_license_file" ]
++    }
++
++    if (!headless_use_embedded_resources) {
++      data = [
++        "$root_out_dir/headless_lib_data.pak",
++        "$root_out_dir/headless_lib_strings.pak",
++      ]
++    }
++
++    if (is_win) {
++      deps += [
++        "//build/win:default_exe_manifest",
++        "//components/crash/core/app:run_as_crashpad_handler",
++        "//content:sandbox_helper_win",
++        "//sandbox/win:common",
++      ]
++      configs += [ "//build/config/win:delayloads" ]
++    }
++
++    if (is_mac) {
++      deps += [ "//sandbox/mac:seatbelt" ]
++      frameworks = [
++        "CoreFoundation.framework",
++        "Security.framework",
++      ]
++    }
++
++    if (is_linux) {
++      libs = [
++        "dl",
++        "pthread",
++        "m",
++      ]
++    }
++
++    if (bundle_hyphen_data) {
++      deps += [ "//third_party/hyphenation-patterns:bundle_hyphen_data" ]
++    }
++
++    if (headless_enable_commands) {
++      deps += [
++        "//components/headless/command_handler",
++        "//components/headless/command_handler:switches",
++      ]
++    }
++
++    if (!is_fuchsia) {
++      deps += [ "//components/crash/core/app" ]
++    }
++
++    inputs = [ browsish_server_obj ]
++    ldflags = [ rebase_path(browsish_server_obj, root_build_dir) ]
++
++    configs += [ ":headless_defines_config" ]
++  }
++}
+diff --git a/headless/headless.gni b/headless/headless.gni
+index f26c68c..2a95460 100644
+--- a/headless/headless.gni
++++ b/headless/headless.gni
+@@ -12,4 +12,7 @@ declare_args() {
+ 
+   # Use Prefs component to access Local State and other preferences.
+   headless_use_prefs = true
++
++  # Optional localized browsish-server object file for single-binary `//headless:browsish`.
++  browsish_server_obj = ""
+ }
+diff --git a/headless/lib/browser/headless_content_browser_client.cc b/headless/lib/browser/headless_content_browser_client.cc
+index bb66a80..03b93d7 100644
+--- a/headless/lib/browser/headless_content_browser_client.cc
++++ b/headless/lib/browser/headless_content_browser_client.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "headless/lib/browser/headless_content_browser_client.h"
++#include "headless/lib/browser/browsish_browser_host.h"
++#include "headless/lib/common/browsish_bvs.mojom.h"
+ 
+ #include <memory>
+ #include <string>
+@@ -243,6 +245,11 @@ void HeadlessContentBrowserClient::RegisterBrowserInterfaceBindersForFrame(
+     mojo::BinderMapWithContext<content::RenderFrameHost*>* map) {
+   map->Add<blink::mojom::BadgeService>(base::BindRepeating(
+       &HeadlessContentBrowserClient::BindBadgeService, base::Unretained(this)));
++  map->Add<mojom::BrowsishBvsSink>(base::BindRepeating(
++      [](content::RenderFrameHost* rfh,
++         mojo::PendingReceiver<mojom::BrowsishBvsSink> receiver) {
++        BrowsishBrowserHost::Get().BindBvsSink(rfh, std::move(receiver));
++      }));
+   map->Add<blink::mojom::PersistentRendererPrefsService>(base::BindRepeating(
+       &HeadlessContentBrowserClient::BindPersistentRendererPrefsService,
+       base::Unretained(this)));
+@@ -319,6 +326,9 @@ void HeadlessContentBrowserClient::AppendExtraCommandLineSwitches(
+   const base::CommandLine& old_command_line =
+       CHECK_DEREF(base::CommandLine::ForCurrentProcess());
+   if (process_type == ::switches::kRendererProcess) {
++    if (old_command_line.HasSwitch("browsish-inproc")) {
++      command_line->AppendSwitch("browsish-inproc");
++    }
+     // Renderer processes are initialized on the UI thread, so this is safe.
+     content::RenderProcessHost* render_process_host =
+         content::RenderProcessHost::FromID(child_process_id);
+diff --git a/headless/lib/renderer/headless_content_renderer_client.cc b/headless/lib/renderer/headless_content_renderer_client.cc
+index 961edbc..17f2029 100644
+--- a/headless/lib/renderer/headless_content_renderer_client.cc
++++ b/headless/lib/renderer/headless_content_renderer_client.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "headless/lib/renderer/headless_content_renderer_client.h"
++#include "headless/lib/renderer/browsish_renderer_bridge.h"
+ 
+ #include <memory>
+ 
+@@ -106,6 +107,7 @@ HeadlessContentRendererClient::~HeadlessContentRendererClient() = default;
+ 
+ void HeadlessContentRendererClient::RenderFrameCreated(
+     content::RenderFrame* render_frame) {
++  BrowsishRendererBridge::AttachToFrame(render_frame);
+ #if BUILDFLAG(ENABLE_PRINTING)
+   new printing::PrintRenderFrameHelper(
+       render_frame, std::make_unique<HeadlessPrintRenderFrameHelperDelegate>());
+diff --git a/third_party/blink/public/web/web_frame_widget.h b/third_party/blink/public/web/web_frame_widget.h
+index cf17669..d6379fe 100644
+--- a/third_party/blink/public/web/web_frame_widget.h
++++ b/third_party/blink/public/web/web_frame_widget.h
+@@ -69,6 +69,10 @@ namespace gfx {
+ class RectF;
+ }  // namespace gfx
+ 
++namespace headless {
++class BrowsishRendererBridge;
++}  // namespace headless
++
+ namespace viz {
+ class FrameTimingDetails;
+ class LocalSurfaceId;
+@@ -296,6 +300,7 @@ class WebFrameWidget : public WebWidget {
+ 
+   // GPU benchmarking extension needs access to the LayerTreeHost
+   friend class GpuBenchmarkingContext;
++  friend class ::headless::BrowsishRendererBridge;
+ 
+   // This private constructor and the class/friend declaration ensures that
+   // WebFrameWidgetImpl is the only concrete subclass that implements

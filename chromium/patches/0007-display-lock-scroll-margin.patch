@@ -1,0 +1,21 @@
+# Keep content-visibility:auto DisplayLists alive across optimistic scroll
+
+diff --git a/third_party/blink/renderer/core/display_lock/display_lock_document_state.cc b/third_party/blink/renderer/core/display_lock/display_lock_document_state.cc
+index 7626d07..50d91b1 100644
+--- a/third_party/blink/renderer/core/display_lock/display_lock_document_state.cc
++++ b/third_party/blink/renderer/core/display_lock/display_lock_document_state.cc
+@@ -129,8 +129,12 @@ IntersectionObserver& DisplayLockDocumentState::EnsureIntersectionObserver() {
+             WrapWeakPersistent(this)),
+         LocalFrameMetricsAggregator::kDisplayLockIntersectionObserver,
+         IntersectionObserver::Params{
+-            .margin = {Length::Percent(kViewportMarginPercentage)},
+-            .margin_target = IntersectionObserver::kApplyMarginToTarget,
++            // Browsish: apply a 200% scroll_margin to the viewport and
++            // scroll containers so overflow:hidden wrappers do not clip
++            // the proximity margin to 0px and strip cached DisplayLists.
++            .margin = {},
++            .margin_target = IntersectionObserver::kApplyMarginToRoot,
++            .scroll_margin = {Length::Percent(200.f)},
+             .thresholds = {std::numeric_limits<float>::min()},
+             .behavior = IntersectionObserver::kDeliverDuringPostLayoutSteps,
+             .use_overflow_clip_edge = true,

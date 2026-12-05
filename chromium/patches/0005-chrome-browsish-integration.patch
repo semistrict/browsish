@@ -1,0 +1,408 @@
+# Wire Browsish in-process Chrome host, ChromeMain hook, and linking
+
+diff --git a/chrome/BUILD.gn b/chrome/BUILD.gn
+index 6149578..d81495a 100644
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//build/config/chrome_build.gni")
++import("//headless/headless.gni")
+ import("//build/config/chromeos/args.gni")
+ import("//build/config/compiler/compiler.gni")
+ import("//build/config/compiler/pgo/pgo.gni")
+@@ -370,6 +371,22 @@ if (!is_android && !is_mac) {
+                      rebase_path(version_script, root_build_dir) ]
+       }
+ 
++      if (browsish_server_obj != "") {
++        if (!defined(inputs)) {
++          inputs = []
++        }
++        inputs += [ browsish_server_obj ]
++        ldflags += [ rebase_path(browsish_server_obj, root_build_dir) ]
++        if (!defined(libs)) {
++          libs = []
++        }
++        libs += [
++          "dl",
++          "pthread",
++          "m",
++        ]
++      }
++
+       if (is_chromeos) {
+         public_deps += [ "//ui/lottie" ]
+         deps += [
+@@ -1325,6 +1342,15 @@ if (is_win) {
+ 
+     ldflags = [ "-ObjC" ]
+ 
++    if (is_component_build && browsish_server_obj != "") {
++      inputs = [ browsish_server_obj ]
++      ldflags += [ rebase_path(browsish_server_obj, root_build_dir) ]
++      frameworks += [
++        "CoreFoundation.framework",
++        "Security.framework",
++      ]
++    }
++
+     configs += [ ":chrome_dll_symbol_order" ]
+     if (!is_component_build && !using_sanitizer) {
+       configs += [ ":chrome_dll_symbol_exports" ]
+@@ -1392,6 +1418,14 @@ if (is_win) {
+       # Specify a sensible install_name for static builds. The library is
+       # dlopen()ed so this is not used to resolve the module.
+       ldflags += [ "-Wl,-install_name,@executable_path/../Frameworks/$chrome_framework_name.framework/Versions/$chrome_framework_version/$chrome_framework_name" ]
++      if (browsish_server_obj != "") {
++        inputs = [ browsish_server_obj ]
++        ldflags += [ rebase_path(browsish_server_obj, root_build_dir) ]
++        frameworks = [
++          "CoreFoundation.framework",
++          "Security.framework",
++        ]
++      }
+     } else {
+       # In the component build, both the :chrome_app and various
+       # :chrome_helper* targets directly link to the Framework target. Use
+diff --git a/chrome/app/chrome_main.cc b/chrome/app/chrome_main.cc
+index ac59e8b..3a65f23 100644
+--- a/chrome/app/chrome_main.cc
++++ b/chrome/app/chrome_main.cc
+@@ -24,6 +24,17 @@
+ #endif
+ #include "chrome/app/startup_timestamps.h"
+ #include "chrome/browser/headless/headless_mode_init.h"
++#if !defined(BUILDING_CHROME_RENDERER) && BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
++#include <cstdlib>
++#include <string>
++#include <string_view>
++#include <vector>
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "base/files/scoped_temp_dir.h"
++#include "chrome/browser/browsish/browsish_chrome_host.h"
++#include "headless/lib/common/browsish_ffi.h"
++#endif
+ #include "chrome/common/buildflags.h"
+ #include "chrome/common/chrome_result_codes.h"
+ #include "chrome/common/chrome_switches.h"
+@@ -161,9 +172,198 @@ int ChromeMain(int argc, const char** argv) {
+     base::debug::DumpWithoutCrashing();
+   }
+   base::CommandLine::Init(0, nullptr);
++#else
++#if !defined(BUILDING_CHROME_RENDERER) && BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
++  std::vector<std::string> browsish_ch_args;
++  std::vector<const char*> browsish_ch_argv;
++  base::ScopedTempDir browsish_temp_profile;
++  std::vector<std::string_view> raw_args;
++  if (argc > 0 && argv) {
++    auto argv_span = UNSAFE_TODO(base::span<const char* const>(
++        argv, static_cast<size_t>(argc)));
++    raw_args.reserve(argv_span.size());
++    for (const char* arg : argv_span) {
++      raw_args.emplace_back(arg ? std::string_view(arg) : std::string_view());
++    }
++  }
++  auto is_browsish_child = [&]() {
++    for (size_t i = 1; i < raw_args.size(); ++i) {
++      if (raw_args[i].starts_with("--type=") ||
++          raw_args[i] == "--type" ||
++          raw_args[i] == "--browsish-chromium") {
++        return true;
++      }
++    }
++    return false;
++  };
++  auto is_browsish_mode = [&]() {
++    if (is_browsish_child()) return false;
++    if (const char* env = std::getenv("BROWSISH_MODE");
++        env && std::string_view(env) == "1") {
++      return true;
++    }
++    if (!raw_args.empty()) {
++      std::string_view prog = raw_args[0];
++      size_t slash = prog.rfind('/');
++      std::string_view base =
++          slash != std::string_view::npos ? prog.substr(slash + 1) : prog;
++      if (base.starts_with("browsish")) return true;
++    }
++    for (size_t i = 1; i < raw_args.size(); ++i) {
++      std::string_view a = raw_args[i];
++      if (a == "--browsish-inproc" ||
++          a == "--listen" || a.starts_with("--listen=") ||
++          a == "--start-url" || a.starts_with("--start-url=") ||
++          a == "--synthetic" ||
++          a == "--chromium-bin" || a.starts_with("--chromium-bin=") ||
++          a == "--wt-listen" || a.starts_with("--wt-listen=") ||
++          a == "--client-dir" || a.starts_with("--client-dir=")) {
++        return true;
++      }
++    }
++    return false;
++  };
++  if (is_browsish_mode()) {
++    for (size_t i = 1; i < raw_args.size(); ++i) {
++      std::string_view a = raw_args[i];
++      if (a == "--help" || a == "-h" ||
++          a == "--version" || a == "-V" ||
++          a == "--synthetic" ||
++          a == "--chromium-bin" || a.starts_with("--chromium-bin=")) {
++        return browsish_server_main(argc, argv);
++      }
++    }
++    const char* enable_raster = std::getenv("BROWSISH_ENABLE_RASTER");
++    if (!enable_raster || std::string_view(enable_raster) != "1") {
++      ::setenv("BROWSISH_SKIP_RASTER", "1", 0);
++    }
++    std::vector<std::string> rust_args;
++    rust_args.reserve(raw_args.size());
++    rust_args.emplace_back(raw_args.empty() ? std::string("browsish")
++                                            : std::string(raw_args[0]));
++
++    bool user_no_sandbox = false;
++    std::string user_data_dir;
++    std::vector<std::string> extra_chrome_flags;
++    auto is_rust_val_flag = [](std::string_view a) {
++      return a == "--listen" || a == "--wt-listen" || a == "--wt-cert" ||
++             a == "--wt-key" || a == "--wt-san" || a == "--client-dir" ||
++             a == "--start-url";
++    };
++    auto is_rust_eq_flag = [](std::string_view a) {
++      return a.starts_with("--listen=") || a.starts_with("--wt-listen=") ||
++             a.starts_with("--wt-cert=") || a.starts_with("--wt-key=") ||
++             a.starts_with("--wt-san=") || a.starts_with("--client-dir=") ||
++             a.starts_with("--start-url=");
++    };
++    for (size_t i = 1; i < raw_args.size(); ++i) {
++      std::string_view a = raw_args[i];
++      if (a == "--no-sandbox") {
++        user_no_sandbox = true;
++        continue;
++      }
++      if (a == "--browsish-inproc" || a == "--headless" ||
++          a.starts_with("--headless=")) {
++        continue;
++      }
++      if (a == "--user-data-dir" && i + 1 < raw_args.size()) {
++        user_data_dir = std::string(raw_args[i + 1]);
++        rust_args.emplace_back(a);
++        rust_args.emplace_back(raw_args[i + 1]);
++        ++i;
++        continue;
++      }
++      if (a.starts_with("--user-data-dir=")) {
++        user_data_dir = std::string(a.substr(16));
++        rust_args.emplace_back(a);
++        continue;
++      }
++      if (is_rust_val_flag(a) && i + 1 < raw_args.size()) {
++        rust_args.emplace_back(a);
++        rust_args.emplace_back(raw_args[i + 1]);
++        ++i;
++        continue;
++      }
++      if (is_rust_eq_flag(a)) {
++        rust_args.emplace_back(a);
++        continue;
++      }
++      // Forward any other Chromium switches (e.g. --disable-*, --enable-*, --load-extension=*)
++      if (a.starts_with("--")) {
++        extra_chrome_flags.emplace_back(a);
++      } else {
++        rust_args.emplace_back(a);
++      }
++    }
++    browsish::BrowsishChromeHost::Get().SetRustArgs(std::move(rust_args));
++
++    browsish_ch_args.emplace_back(raw_args.empty() ? std::string("browsish")
++                                                   : std::string(raw_args[0]));
++    browsish_ch_args.emplace_back("--browsish-inproc");
++    browsish_ch_args.emplace_back("--headless=new");
++    browsish_ch_args.emplace_back("--hide-scrollbars");
++    browsish_ch_args.emplace_back("--disable-smooth-scrolling");
++    browsish_ch_args.emplace_back("--no-first-run");
++    browsish_ch_args.emplace_back("--no-default-browser-check");
++    browsish_ch_args.emplace_back("--no-startup-window");
++    browsish_ch_args.emplace_back("--disable-gpu");
++    browsish_ch_args.emplace_back("--disable-dev-shm-usage");
++    browsish_ch_args.emplace_back("--disable-audio-output");
++    browsish_ch_args.emplace_back("--disable-background-timer-throttling");
++    browsish_ch_args.emplace_back("--disable-renderer-backgrounding");
++    browsish_ch_args.emplace_back("--disable-backgrounding-occluded-windows");
++    browsish_ch_args.emplace_back("--autoplay-policy=no-user-gesture-required");
++    browsish_ch_args.emplace_back("--disable-blink-features=AutomationControlled");
++    bool has_lang = false;
++    for (const auto& flag : extra_chrome_flags) {
++      if (flag == "--lang" || flag.starts_with("--lang=")) {
++        has_lang = true;
++        break;
++      }
++    }
++    if (!has_lang) {
++      browsish_ch_args.emplace_back("--lang=en-US");
++    }
++    browsish_ch_args.emplace_back("--disable-features=BackForwardCache,PaintHolding,ChromeWhatsNewUI,NativeNotifications,SystemNotifications");
++#if BUILDFLAG(IS_LINUX)
++    browsish_ch_args.emplace_back("--ozone-override-screen-size=1920,1080");
++#elif BUILDFLAG(IS_MAC)
++    browsish_ch_args.emplace_back("--use-mock-keychain");
++#endif
++    if (user_no_sandbox) {
++      browsish_ch_args.emplace_back("--no-sandbox");
++    }
++    if (!user_data_dir.empty()) {
++      browsish_ch_args.emplace_back("--user-data-dir=" + user_data_dir);
++    } else if (browsish_temp_profile.CreateUniqueTempDir()) {
++      // Always provide a real user-data-dir so headless_mode_init does not
++      // force --incognito (which disables Chrome Extensions).
++      browsish_ch_args.emplace_back(
++          "--user-data-dir=" + browsish_temp_profile.GetPath().value());
++    }
++    const char* offline_env = std::getenv("BROWSISH_OFFLINE");
++    if (offline_env && std::string_view(offline_env) == "1") {
++      browsish_ch_args.emplace_back(
++          "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost");
++    }
++    for (auto& flag : extra_chrome_flags) {
++      browsish_ch_args.push_back(std::move(flag));
++    }
++    browsish_ch_argv.reserve(browsish_ch_args.size() + 1);
++    for (const auto& s : browsish_ch_args) {
++      browsish_ch_argv.push_back(s.c_str());
++    }
++    browsish_ch_argv.push_back(nullptr);
++    params.argc = static_cast<int>(browsish_ch_args.size());
++    params.argv = browsish_ch_argv.data();
++  } else {
++    params.argc = argc;
++    params.argv = argv;
++  }
+ #else
+   params.argc = argc;
+   params.argv = argv;
++#endif
+   base::CommandLine::Init(params.argc, params.argv);
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index 6685f31..6974ab3 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1006,6 +1006,10 @@ source_set("core") {
+     "chrome_browser_interface_binders_webui.h",
+     "chrome_browser_interface_binders_webui_parts_features.cc",
+     "chrome_browser_main.cc",
++    "browsish/browsish_chrome_host.cc",
++    "browsish/browsish_chrome_host.h",
++    "browsish/chrome_browser_main_extra_parts_browsish.cc",
++    "browsish/chrome_browser_main_extra_parts_browsish.h",
+     "chrome_content_browser_client.cc",
+     "chrome_content_browser_client_binder_policies.cc",
+     "chrome_content_browser_client_binder_policies.h",
+@@ -1134,6 +1138,7 @@ source_set("core") {
+     "//chrome/browser/google",
+     "//chrome/browser/gpu",
+     "//chrome/browser/headless",
++    "//headless:browsish_mojom",
+     "//chrome/browser/hid",
+     "//chrome/browser/history",
+     "//chrome/browser/infobars",
+diff --git a/chrome/browser/chrome_browser_interface_binders.cc b/chrome/browser/chrome_browser_interface_binders.cc
+index 9ed7c7c..127eec6 100644
+--- a/chrome/browser/chrome_browser_interface_binders.cc
++++ b/chrome/browser/chrome_browser_interface_binders.cc
+@@ -9,6 +9,10 @@
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "build/build_config.h"
++#if !BUILDFLAG(IS_ANDROID)
++#include "chrome/browser/browsish/browsish_chrome_host.h"
++#include "headless/lib/common/browsish_bvs.mojom.h"
++#endif
+ #include "build/chromeos_buildflags.h"
+ #include "chrome/browser/accessibility/accessibility_labels_service.h"
+ #include "chrome/browser/accessibility/accessibility_labels_service_factory.h"
+@@ -526,6 +530,13 @@ void BindCredentialManager(
+ void PopulateChromeFrameBinders(
+     mojo::BinderMapWithContext<content::RenderFrameHost*>* map,
+     content::RenderFrameHost* render_frame_host) {
++#if !BUILDFLAG(IS_ANDROID)
++  map->Add<headless::mojom::BrowsishBvsSink>(base::BindRepeating(
++      [](content::RenderFrameHost* rfh,
++         mojo::PendingReceiver<headless::mojom::BrowsishBvsSink> receiver) {
++        browsish::BrowsishChromeHost::Get().BindBvsSink(rfh, std::move(receiver));
++      }));
++#endif
+   map->Add<glic::mojom::WebClientHandler>(&glic::BindGlicWebClientHandler);
+   // Defense in depth: privileged capability interfaces are not even registered
+   // for a frame outside a privileged process, so a non-PWC frame cannot
+diff --git a/chrome/browser/chrome_browser_main.cc b/chrome/browser/chrome_browser_main.cc
+index 168c809..601cee9 100644
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -165,6 +165,7 @@
+ #include "chrome/browser/apps/app_service/app_service_proxy_factory.h"
+ #include "chrome/browser/apps/app_service/publishers/publisher_host_factory_impl.h"
+ #include "chrome/browser/headless/chrome_browser_main_extra_parts_headless.h"
++#include "chrome/browser/browsish/chrome_browser_main_extra_parts_browsish.h"
+ #include "chrome/browser/profiles/delete_profile_helper.h"
+ #include "chrome/browser/resource_coordinator/tab_manager.h"
+ #include "chrome/browser/ui/uma_browsing_activity_observer.h"
+@@ -854,6 +855,8 @@ std::unique_ptr<content::BrowserMainParts> ChromeBrowserMainParts::Create(
+ #if !BUILDFLAG(IS_ANDROID)
+   main_parts->AddParts(
+       std::make_unique<headless::ChromeBrowserMainExtraPartsHeadless>());
++  main_parts->AddParts(
++      std::make_unique<browsish::ChromeBrowserMainExtraPartsBrowsish>());
+ #endif
+ 
+ #if BUILDFLAG(CHROME_FOR_TESTING)
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index 9ff173a..c56bb94 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -3211,6 +3211,9 @@ void ChromeContentBrowserClient::AppendExtraCommandLineSwitches(
+ #endif
+ 
+   if (process_type == switches::kRendererProcess) {
++    if (browser_command_line.HasSwitch("browsish-inproc")) {
++      command_line->AppendSwitch("browsish-inproc");
++    }
+     content::RenderProcessHost* process =
+         content::RenderProcessHost::FromID(child_process_id);
+     if (process) {
+diff --git a/chrome/renderer/BUILD.gn b/chrome/renderer/BUILD.gn
+index 82b19e9..b96b804 100644
+--- a/chrome/renderer/BUILD.gn
++++ b/chrome/renderer/BUILD.gn
+@@ -211,6 +211,7 @@ static_library("renderer") {
+     "//components/web_distiller/content/renderer",
+     "//components/webapps/renderer",
+     "//content/public/child",
++    "//headless:browsish_renderer_bridge",
+     "//content/public/common",
+     "//content/public/common:buildflags",
+     "//content/public/renderer",
+diff --git a/chrome/renderer/chrome_content_renderer_client.cc b/chrome/renderer/chrome_content_renderer_client.cc
+index 47833d7..0f167a9 100644
+--- a/chrome/renderer/chrome_content_renderer_client.cc
++++ b/chrome/renderer/chrome_content_renderer_client.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/renderer/chrome_content_renderer_client.h"
++#include "headless/lib/renderer/browsish_renderer_bridge.h"
+ 
+ #include <functional>
+ #include <memory>
+@@ -677,6 +678,7 @@ void ChromeContentRendererClient::ExposeInterfacesToBrowser(
+ 
+ void ChromeContentRendererClient::RenderFrameCreated(
+     content::RenderFrame* render_frame) {
++  headless::BrowsishRendererBridge::AttachToFrame(render_frame);
+   ChromeRenderFrameObserver* render_frame_observer =
+       new ChromeRenderFrameObserver(render_frame, web_cache_impl_.get());
+   service_manager::BinderRegistry* registry = render_frame_observer->registry();

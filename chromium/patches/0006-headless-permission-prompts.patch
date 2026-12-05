@@ -1,0 +1,16 @@
+# Allow live permission prompts under Browsish headless Chrome mode
+
+diff --git a/components/permissions/permission_request_manager.cc b/components/permissions/permission_request_manager.cc
+index 79bae77..bc07893 100644
+--- a/components/permissions/permission_request_manager.cc
++++ b/components/permissions/permission_request_manager.cc
+@@ -231,7 +231,8 @@ void PermissionRequestManager::AddRequest(
+     return;
+   }
+ 
+-  if (display::Screen::Get()->IsHeadless()) {
++  if (display::Screen::Get()->IsHeadless() &&
++      !base::CommandLine::ForCurrentProcess()->HasSwitch("browsish-port")) {
+     request->PermissionDenied();
+     return;
+   }

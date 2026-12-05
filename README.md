@@ -13,7 +13,7 @@ A remote Chromium browser that **renders locally in vectors** instead of streami
 
 ## Repository Layout
 
-- [`chromium/`](chromium/) — Chromium C++ compositor/browser hooks (`browsish_capture/`), patch script (`apply_patch.sh`), and single-binary build scripts.
+- [`chromium/`](chromium/) — Chromium C++ compositor/browser hooks (`browsish_capture/`), unified Chromium patches (`patches/*.patch` applied by `apply_patch.sh`), and single-binary build scripts.
 - [`crates/bvs-proto`](crates/bvs-proto/) — BVS v1 binary wire protocol encoder/decoder and shared types.
 - [`crates/bvs-producer-chromium`](crates/bvs-producer-chromium/) — Chromium BVS producer (font subsetting, OOPIF compositor, accessibility tree, display-list pacing).
 - [`crates/bvs-producer-synth`](crates/bvs-producer-synth/) — Interactive synthetic BVS producer for testing without Chromium.

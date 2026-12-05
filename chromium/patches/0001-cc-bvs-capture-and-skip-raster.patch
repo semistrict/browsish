@@ -1,0 +1,129 @@
+# Add cc/browsish BVS vector capture and BROWSISH_SKIP_RASTER bypass
+
+diff --git a/cc/BUILD.gn b/cc/BUILD.gn
+index 6457c69..113a1f4 100644
+--- a/cc/BUILD.gn
++++ b/cc/BUILD.gn
+@@ -439,6 +439,12 @@ cc_component("cc") {
+     "trees/layer_tree_host_delegate.cc",
+     "trees/layer_tree_host_delegate.h",
+     "trees/layer_tree_host_impl.cc",
++    "browsish/bvs_sk_canvas.cc",
++    "browsish/bvs_sk_canvas.h",
++    "browsish/bvs_writer.cc",
++    "browsish/bvs_writer.h",
++    "browsish/scene_capturer.cc",
++    "browsish/scene_capturer.h",
+     "trees/layer_tree_host_impl.h",
+     "trees/layer_tree_host_impl_delegate.h",
+     "trees/layer_tree_host_single_thread_delegate.h",
+@@ -540,6 +546,8 @@ cc_component("cc") {
+     "//gpu/ipc/client",
+     "//gpu/vulkan:buildflags",
+     "//media",  # For VideoLayerImpl.
++    "//third_party/libvpx",
++    "//third_party/opus",
+     "//mojo/public/cpp/bindings:struct_traits",
+     "//services/metrics/public/cpp:ukm_builders",
+     "//services/metrics/public/mojom",
+diff --git a/cc/raster/raster_source.cc b/cc/raster/raster_source.cc
+index 08072e5..f4c6f13 100644
+--- a/cc/raster/raster_source.cc
++++ b/cc/raster/raster_source.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "cc/raster/raster_source.h"
++#include "cc/browsish/bvs_writer.h"
+ 
+ #include <stddef.h>
+ 
+@@ -74,6 +75,9 @@ void RasterSource::PlaybackToCanvas(
+     const gfx::Rect& canvas_playback_rect,
+     const gfx::AxisTransform2d& raster_transform,
+     const PlaybackSettings& settings) const {
++  if (browsish::ShouldSkipSoftwareRaster()) {
++    return;
++  }
+   SkIRect raster_bounds = gfx::RectToSkIRect(canvas_bitmap_rect);
+   if (!canvas_playback_rect.IsEmpty() &&
+       !raster_bounds.intersect(gfx::RectToSkIRect(canvas_playback_rect)))
+diff --git a/cc/raster/raster_source.h b/cc/raster/raster_source.h
+index 53b3a77..0fd8d8f 100644
+--- a/cc/raster/raster_source.h
++++ b/cc/raster/raster_source.h
+@@ -142,6 +142,7 @@ class CC_EXPORT RasterSource : public base::RefCountedThreadSafe<RasterSource> {
+ 
+   void set_debug_name(const std::string& name) { debug_name_ = name; }
+   const std::string& debug_name() const { return debug_name_; }
++  const DisplayItemList* browsish_display_list() const { return display_list_.get(); }
+ 
+  protected:
+   // RecordingSource is the only class that can create a raster source.
+diff --git a/cc/tiles/tile_manager.cc b/cc/tiles/tile_manager.cc
+index 34c6ea1..62a9ad8 100644
+--- a/cc/tiles/tile_manager.cc
++++ b/cc/tiles/tile_manager.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "cc/tiles/tile_manager.h"
++#include "cc/browsish/bvs_writer.h"
+ 
+ #include <stddef.h>
+ #include <stdint.h>
+@@ -1416,20 +1417,19 @@ scoped_refptr<TileTask> TileManager::CreateRasterTask(
+   std::vector<PaintImage> checkered_images;
+   scoped_refptr<AnimatedImageFrameIndexMap> image_id_to_current_frame_index =
+       base::MakeRefCounted<AnimatedImageFrameIndexMap>();
+-  PartitionImagesForCheckering(
+-      prioritized_tile, target_color_params, &sync_decoded_images,
+-      &checkered_images, partial_tile_decode ? &invalidated_rect : nullptr,
+-      image_id_to_current_frame_index);
+-
+-  // Get the tasks for the required images.
+-  ImageDecodeCache::TracingInfo tracing_info(
+-      prepare_tiles_count_, prioritized_tile.priority().priority_bin);
+   bool has_at_raster_images = false;
+-  image_controller_.ConvertImagesToTasks(&sync_decoded_images, &decode_tasks,
+-                                         &has_at_raster_images, tracing_info);
+-  // Notify |decoded_image_tracker_| after |image_controller_| to ensure we've
+-  // taken new refs on the images before releasing the predecode API refs.
+-  decoded_image_tracker_.OnImagesUsedInDraw(sync_decoded_images);
++  if (!browsish::ShouldSkipSoftwareRaster()) {
++    PartitionImagesForCheckering(
++        prioritized_tile, target_color_params, &sync_decoded_images,
++        &checkered_images, partial_tile_decode ? &invalidated_rect : nullptr,
++        image_id_to_current_frame_index);
++
++    ImageDecodeCache::TracingInfo tracing_info(
++        prepare_tiles_count_, prioritized_tile.priority().priority_bin);
++    image_controller_.ConvertImagesToTasks(&sync_decoded_images, &decode_tasks,
++                                           &has_at_raster_images, tracing_info);
++    decoded_image_tracker_.OnImagesUsedInDraw(sync_decoded_images);
++  }
+ 
+   const bool has_checker_images = !checkered_images.empty();
+   tile->set_raster_task_scheduled_with_checker_images(has_checker_images);
+diff --git a/cc/trees/layer_tree_host_impl.cc b/cc/trees/layer_tree_host_impl.cc
+index f0b1070..df748fb 100644
+--- a/cc/trees/layer_tree_host_impl.cc
++++ b/cc/trees/layer_tree_host_impl.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "cc/trees/layer_tree_host_impl.h"
++#include "cc/browsish/scene_capturer.h"
+ 
+ #include <stddef.h>
+ #include <stdint.h>
+@@ -3150,6 +3151,9 @@ std::optional<SubmitInfo> LayerTreeHostImpl::DrawLayers(FrameData* frame) {
+ viz::CompositorFrame LayerTreeHostImpl::GenerateCompositorFrame(
+     FrameData* frame) {
+   CHECK(frame);
++  if (active_tree_ && !settings_.is_layer_tree_for_ui) {
++    browsish::CaptureActiveTree(*active_tree_, id());
++  }
+   if (!settings_.trees_in_viz_in_viz_process) {
+     memory_history_->SaveEntry(tile_manager_.memory_stats_from_last_assign());
+   }

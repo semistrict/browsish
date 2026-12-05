@@ -1,0 +1,267 @@
+# Capture video frames and per-frame audio streams for BVS
+
+diff --git a/cc/layers/surface_layer_impl.cc b/cc/layers/surface_layer_impl.cc
+index 462f348..21742e7 100644
+--- a/cc/layers/surface_layer_impl.cc
++++ b/cc/layers/surface_layer_impl.cc
+@@ -13,6 +13,7 @@
+ #include "base/memory/ptr_util.h"
+ #include "base/synchronization/waitable_event.h"
+ #include "base/trace_event/traced_value.h"
++#include "cc/browsish/bvs_writer.h"
+ #include "cc/debug/debug_colors.h"
+ #include "cc/layers/append_quads_data.h"
+ #include "cc/trees/layer_tree_impl.h"
+@@ -175,6 +176,13 @@ bool SurfaceLayerImpl::WillDraw(
+   if (will_draw_ != will_draw) {
+     will_draw_ = will_draw;
+     if (update_submission_state_callback_) {
++      const auto& frame_sink_id = surface_range_.end().frame_sink_id();
++      if (will_draw && !surface_hit_testable_ && frame_sink_id.is_valid()) {
++        browsish::RegisterSurfaceOwner(
++            browsish::ExternalSurfaceId(frame_sink_id.client_id(),
++                                       frame_sink_id.sink_id()),
++            layer_tree_impl()->host_impl()->id());
++      }
+       // If we're in synchronous composite mode, ensure that we finish running
+       // the update submission state callback. This is important to avoid race
+       // conditions in web_tests which results from a thread hop that happens in
+diff --git a/media/audio/audio_output_device.cc b/media/audio/audio_output_device.cc
+index 4559860..ebb5968 100644
+--- a/media/audio/audio_output_device.cc
++++ b/media/audio/audio_output_device.cc
+@@ -33,13 +33,15 @@ AudioOutputDevice::AudioOutputDevice(
+     std::unique_ptr<AudioOutputIPC> ipc,
+     const scoped_refptr<base::SingleThreadTaskRunner>& io_task_runner,
+     const AudioSinkParameters& sink_params,
+-    base::TimeDelta authorization_timeout)
++    base::TimeDelta authorization_timeout,
++    const base::UnguessableToken& browsish_frame_token)
+     : io_task_runner_(io_task_runner),
+       callback_(nullptr),
+       ipc_(std::move(ipc)),
+       state_(IDLE),
+       session_id_(sink_params.session_id),
+       device_id_(sink_params.device_id),
++      browsish_frame_token_(browsish_frame_token),
+       stopping_hack_(false),
+       did_receive_auth_(base::WaitableEvent::ResetPolicy::MANUAL,
+                         base::WaitableEvent::InitialState::NOT_SIGNALED),
+@@ -427,7 +429,8 @@ void AudioOutputDevice::OnStreamCreated(
+     DCHECK(!audio_callback_);
+ 
+     audio_callback_ = std::make_unique<AudioOutputDeviceThreadCallback>(
+-        audio_parameters_, std::move(shared_memory_region), callback_);
++        audio_parameters_, std::move(shared_memory_region), callback_,
++        browsish_frame_token_);
+     if (playing_automatically)
+       audio_callback_->InitializePlayStartTime();
+     audio_thread_ = std::make_unique<AudioDeviceThread>(
+diff --git a/media/audio/audio_output_device.h b/media/audio/audio_output_device.h
+index 3b71946..806edfb 100644
+--- a/media/audio/audio_output_device.h
++++ b/media/audio/audio_output_device.h
+@@ -72,6 +72,7 @@
+ #include "base/synchronization/waitable_event.h"
+ #include "base/thread_annotations.h"
+ #include "base/time/time.h"
++#include "base/unguessable_token.h"
+ #include "media/audio/audio_device_thread.h"
+ #include "media/audio/audio_output_ipc.h"
+ #include "media/audio/audio_sink_parameters.h"
+@@ -96,7 +97,8 @@ class MEDIA_EXPORT AudioOutputDevice : public AudioRendererSink,
+       std::unique_ptr<AudioOutputIPC> ipc,
+       const scoped_refptr<base::SingleThreadTaskRunner>& io_task_runner,
+       const AudioSinkParameters& sink_params,
+-      base::TimeDelta authorization_timeout);
++      base::TimeDelta authorization_timeout,
++      const base::UnguessableToken& browsish_frame_token = {});
+ 
+   AudioOutputDevice(const AudioOutputDevice&) = delete;
+   AudioOutputDevice& operator=(const AudioOutputDevice&) = delete;
+@@ -203,6 +205,8 @@ class MEDIA_EXPORT AudioOutputDevice : public AudioRendererSink,
+   // received in OnDeviceAuthorized().
+   std::string matched_device_id_;
+ 
++  const base::UnguessableToken browsish_frame_token_;
++
+   // In order to avoid a race between OnStreamCreated and Stop(), we use this
+   // guard to control stopping and starting the audio thread.
+   base::Lock audio_thread_lock_;
+diff --git a/media/audio/audio_output_device_thread_callback.cc b/media/audio/audio_output_device_thread_callback.cc
+index a8aa27f..36dce04 100644
+--- a/media/audio/audio_output_device_thread_callback.cc
++++ b/media/audio/audio_output_device_thread_callback.cc
+@@ -4,7 +4,10 @@
+ 
+ #include "media/audio/audio_output_device_thread_callback.h"
+ 
++#include <algorithm>
++#include <array>
+ #include <atomic>
++#include <cmath>
+ #include <utility>
+ 
+ #include "base/containers/span.h"
+@@ -22,16 +25,26 @@
+ 
+ namespace media {
+ 
++namespace {
++std::atomic<BrowsishAudioCaptureCallback> g_browsish_audio_cb{nullptr};
++}  // namespace
++
++void SetBrowsishAudioCaptureCallback(BrowsishAudioCaptureCallback cb) {
++  g_browsish_audio_cb.store(cb, std::memory_order_release);
++}
++
+ AudioOutputDeviceThreadCallback::AudioOutputDeviceThreadCallback(
+     const media::AudioParameters& audio_parameters,
+     base::UnsafeSharedMemoryRegion shared_memory_region,
+-    media::AudioRendererSink::RenderCallback* render_callback)
++    media::AudioRendererSink::RenderCallback* render_callback,
++    const base::UnguessableToken& browsish_frame_token)
+     : media::AudioDeviceThread::Callback(
+           audio_parameters,
+           ComputeAudioOutputBufferSize(audio_parameters),
+           /*segment count*/ 1),
+       shared_memory_region_(std::move(shared_memory_region)),
+       render_callback_(render_callback),
++      browsish_frame_token_(browsish_frame_token),
+       create_time_(base::TimeTicks::Now()),
+       stats_reporter_(audio_parameters,
+                       AudioDeviceStatsReporter::Type::kOutput) {
+@@ -115,6 +128,36 @@ void AudioOutputDeviceThreadCallback::Process(uint32_t control_signal) {
+   // memory.
+   render_callback_->Render(delay, delay_timestamp, glitch_info,
+                            output_bus_.get());
++  if (auto cb = g_browsish_audio_cb.load(std::memory_order_acquire);
++      cb && output_bus_ && !audio_parameters_.IsBitstreamFormat()) {
++    const int ch = output_bus_->channels();
++    const int frames = output_bus_->frames();
++    if (ch > 0 && ch <= 8 && frames > 0) {
++      std::array<const float*, 8> ptrs{};
++      float peak = 0.0f;
++      for (int c = 0; c < ch; ++c) {
++        auto chan = output_bus_->channel(c);
++        ptrs[static_cast<size_t>(c)] = chan.data();
++        for (float s : chan) {
++          float a = std::fabs(s);
++          if (a > peak) peak = a;
++        }
++      }
++      if (peak >= 1e-5f) {
++        const uint32_t sid =
++            static_cast<uint32_t>((trace_flow_base_id_ ^
++                                   (trace_flow_base_id_ >> 32)) &
++                                  0x7FFFFFFFu) |
++            1u;
++        const uint64_t ts_us = static_cast<uint64_t>(
++            std::max<int64_t>(0, (base::TimeTicks::Now() - create_time_)
++                                     .InMicroseconds()));
++        cb(browsish_frame_token_, sid, audio_parameters_.sample_rate(), ch,
++           frames, ptrs.data(), ts_us);
++      }
++      output_bus_->Zero();
++    }
++  }
+   stats_reporter_.ReportCallback(delay, glitch_info);
+ 
+ #if BUILDFLAG(ENABLE_PASSTHROUGH_AUDIO_CODECS)
+diff --git a/media/audio/audio_output_device_thread_callback.h b/media/audio/audio_output_device_thread_callback.h
+index 06d92f6..f634eaf 100644
+--- a/media/audio/audio_output_device_thread_callback.h
++++ b/media/audio/audio_output_device_thread_callback.h
+@@ -10,6 +10,7 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/unsafe_shared_memory_region.h"
+ #include "base/time/time.h"
++#include "base/unguessable_token.h"
+ #include "media/audio/audio_device_stats_reporter.h"
+ #include "media/audio/audio_device_thread.h"
+ #include "media/base/audio_renderer_sink.h"
+@@ -25,7 +26,8 @@ class MEDIA_EXPORT AudioOutputDeviceThreadCallback
+   AudioOutputDeviceThreadCallback(
+       const media::AudioParameters& audio_parameters,
+       base::UnsafeSharedMemoryRegion shared_memory_region,
+-      media::AudioRendererSink::RenderCallback* render_callback);
++      media::AudioRendererSink::RenderCallback* render_callback,
++      const base::UnguessableToken& browsish_frame_token = {});
+ 
+   AudioOutputDeviceThreadCallback(const AudioOutputDeviceThreadCallback&) =
+       delete;
+@@ -59,6 +61,7 @@ class MEDIA_EXPORT AudioOutputDeviceThreadCallback
+   raw_ptr<media::AudioRendererSink::RenderCallback, DanglingUntriaged>
+       render_callback_;
+   std::unique_ptr<media::AudioBus> output_bus_;
++  const base::UnguessableToken browsish_frame_token_;
+   uint64_t callback_num_ = 0;
+ 
+   // Base of the trace flow IDs shared with the audio service. See
+@@ -78,6 +81,17 @@ class MEDIA_EXPORT AudioOutputDeviceThreadCallback
+   AudioOutputBufferParametersHelper buffer_helper_;
+ };
+ 
++using BrowsishAudioCaptureCallback =
++    void (*)(const base::UnguessableToken& frame_token,
++             uint32_t stream_id,
++             int sample_rate,
++             int channels,
++             int frames,
++             const float* const* channel_data,
++             uint64_t timestamp_us);
++MEDIA_EXPORT void SetBrowsishAudioCaptureCallback(
++    BrowsishAudioCaptureCallback cb);
++
+ }  // namespace media
+ 
+ #endif  // MEDIA_AUDIO_AUDIO_OUTPUT_DEVICE_THREAD_CALLBACK_H_
+diff --git a/third_party/blink/renderer/modules/media/audio/audio_device_factory.cc b/third_party/blink/renderer/modules/media/audio/audio_device_factory.cc
+index 9868fd3..b8066f2 100644
+--- a/third_party/blink/renderer/modules/media/audio/audio_device_factory.cc
++++ b/third_party/blink/renderer/modules/media/audio/audio_device_factory.cc
+@@ -63,7 +63,7 @@ scoped_refptr<media::AudioOutputDevice> NewOutputDevice(
+       blink::AudioOutputIPCFactory::GetInstance().CreateAudioOutputIPC(
+           frame_token),
+       blink::AudioOutputIPCFactory::GetInstance().io_task_runner(), params,
+-      auth_timeout);
++      auth_timeout, frame_token.value());
+   device->RequestDeviceAuthorization();
+   return device;
+ }
+diff --git a/third_party/blink/renderer/platform/graphics/video_frame_submitter.cc b/third_party/blink/renderer/platform/graphics/video_frame_submitter.cc
+index 71fd7e6..33f8d8e 100644
+--- a/third_party/blink/renderer/platform/graphics/video_frame_submitter.cc
++++ b/third_party/blink/renderer/platform/graphics/video_frame_submitter.cc
+@@ -18,6 +18,7 @@
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
+ #include "cc/metrics/video_playback_roughness_reporter.h"
++#include "cc/browsish/bvs_writer.h"
+ #include "components/viz/common/quads/compositor_frame_metadata.h"
+ #include "components/viz/common/resources/resource_id.h"
+ #include "components/viz/common/resources/returned_resource.h"
+@@ -836,6 +837,23 @@ bool VideoFrameSubmitter::SubmitFrame(
+     roughness_reporter_->FrameSubmitted(frame_token, *video_frame.get(),
+                                         last_begin_frame_args_.interval);
+   }
++  if (video_frame->HasDirectCpuAccess() && frame_sink_id_.is_valid() &&
++      (video_frame->format() == media::PIXEL_FORMAT_I420 ||
++       video_frame->format() == media::PIXEL_FORMAT_I420A)) {
++    const uint64_t surface_id = browsish::ExternalSurfaceId(
++        frame_sink_id_.client_id(), frame_sink_id_.sink_id());
++    const gfx::Rect vis = video_frame->visible_rect();
++    const uint64_t ts_us = static_cast<uint64_t>(
++        std::max<int64_t>(0, video_frame->timestamp().InMicroseconds()));
++    browsish::SendExternalVideoI420ForSurface(
++        surface_id, vis.width(), vis.height(), ts_us,
++        video_frame->visible_data(media::VideoFrame::Plane::kY),
++        video_frame->stride(media::VideoFrame::Plane::kY),
++        video_frame->visible_data(media::VideoFrame::Plane::kU),
++        video_frame->stride(media::VideoFrame::Plane::kU),
++        video_frame->visible_data(media::VideoFrame::Plane::kV),
++        video_frame->stride(media::VideoFrame::Plane::kV));
++  }
+   auto compositor_frame = CreateCompositorFrame(
+       frame_token, begin_frame_ack, std::move(video_frame), transform);
+ 
