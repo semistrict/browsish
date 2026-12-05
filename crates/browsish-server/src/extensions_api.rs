@@ -666,6 +666,41 @@ fn sanitize_slot(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+/// The slot an upload without an explicit name goes to: the extension's display name (a
+/// `__MSG_name__` placeholder resolved from `_locales/<default_locale>/messages.json`, as
+/// Chrome shows it), sanitized, or a stable hash of that name when no ASCII letters or
+/// digits survive sanitizing.
+fn default_slot(ext_dir: &Path, manifest: &Value) -> Option<String> {
+    let raw = manifest.get("name")?.as_str()?;
+    let name = localized_message(ext_dir, manifest, raw).unwrap_or_else(|| raw.to_owned());
+    Some(sanitize_slot(&name).unwrap_or_else(|| format!("ext-{:016x}", fnv1a(name.as_bytes()))))
+}
+
+/// Resolves a `__MSG_key__` manifest string from the default locale's messages.
+fn localized_message(ext_dir: &Path, manifest: &Value, raw: &str) -> Option<String> {
+    let key = raw.strip_prefix("__MSG_")?.strip_suffix("__")?;
+    let locale = manifest.get("default_locale")?.as_str()?;
+    if locale.is_empty() || !locale.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return None;
+    }
+    let path = ext_dir.join("_locales").join(locale).join("messages.json");
+    let messages: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    // Message names are case-insensitive.
+    let (_, entry) = messages.as_object()?.iter().find(|(k, _)| k.eq_ignore_ascii_case(key))?;
+    entry
+        .get("message")?
+        .as_str()
+        .filter(|m| !m.trim().is_empty())
+        .map(str::to_owned)
+}
+
+/// 64-bit FNV-1a: a hash that stays the same across builds and Rust versions.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
 /// The slot name of `path` when it is a staged upload directly under `root` (canonical).
 fn staged_slot(root: &Path, path: &Path) -> Option<String> {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
@@ -697,7 +732,7 @@ fn stage_unpacked_zip(root: &Path, slot: Option<&str>, zip_bytes: &[u8]) -> Resu
         .map_err(|e| format!("manifest.json is not valid JSON: {e}"))?;
         let slot = slot
             .and_then(sanitize_slot)
-            .or_else(|| manifest.get("name").and_then(Value::as_str).and_then(sanitize_slot))
+            .or_else(|| default_slot(&ext_dir, &manifest))
             .ok_or("could not derive a slot name; pass `name`")?;
         let dest = root.join(&slot);
         if dest.exists() {
@@ -819,6 +854,28 @@ mod tests {
         assert_eq!(staged_slot(&root, &link.join("Linked")).as_deref(), Some("Linked"));
         assert_eq!(staged_slot(&root, &dir).as_deref(), Some("Linked"));
         std::fs::remove_file(&link).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn default_slots_use_localized_names_and_fall_back_to_a_hash() {
+        let root = temp_root("localized");
+        let one = make_zip(&[
+            ("manifest.json", r#"{"name":"__MSG_appName__","default_locale":"en","version":"1","manifest_version":3}"#),
+            ("_locales/en/messages.json", r#"{"appname":{"message":"Tab Saver"}}"#),
+        ]);
+        let two = make_zip(&[
+            ("manifest.json", r#"{"name":"__MSG_appName__","default_locale":"en","version":"1","manifest_version":3}"#),
+            ("_locales/en/messages.json", r#"{"appName":{"message":"Reader Mode"}}"#),
+        ]);
+        assert_eq!(stage_unpacked_zip(&root, None, &one).unwrap(), root.join("Tab-Saver"));
+        assert_eq!(stage_unpacked_zip(&root, None, &two).unwrap(), root.join("Reader-Mode"));
+        assert!(root.join("Tab-Saver/manifest.json").is_file(), "second upload must not replace the first");
+
+        let cjk = make_zip(&[("manifest.json", r#"{"name":"翻译助手","version":"1","manifest_version":3}"#)]);
+        let dir = stage_unpacked_zip(&root, None, &cjk).unwrap();
+        assert_eq!(dir, root.join(format!("ext-{:016x}", fnv1a("翻译助手".as_bytes()))));
+        assert_eq!(stage_unpacked_zip(&root, None, &cjk).unwrap(), dir, "stable across uploads");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
