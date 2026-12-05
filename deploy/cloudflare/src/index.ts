@@ -2481,9 +2481,38 @@ export class BrowsishContainer extends DurableObject<Env> {
     };
   }
 
+  private async readTailscaleFailureReason(): Promise<string> {
+    try {
+      const container = this.requireContainer();
+      if (!container.running) return "";
+      const proc = await container.exec(
+        [
+          "sh",
+          "-c",
+          "cat /run/tailscale/tailscale-up.log /run/tailscale/tailscale-set.log 2>/dev/null | tail -c 800",
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const [stdout] = await Promise.all([
+        proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
+        proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
+        proc.exitCode,
+      ]);
+      return stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .slice(-3)
+        .join(" | ");
+    } catch {
+      return "";
+    }
+  }
+
   private async applyAccountTailscaleIfNeeded(
     instanceId: string,
     accountTs: { version: number; authKey: string; exitNode: string } | null | undefined,
+    options?: { force?: boolean },
   ): Promise<TailscaleSummary | null> {
     if (!accountTs || accountTs.version <= 0) {
       return null;
@@ -2492,14 +2521,15 @@ export class BrowsishContainer extends DurableObject<Env> {
     if (!container.running) {
       return null;
     }
+    const force = Boolean(options?.force);
     const syncedVersion = Number(this.getState("ts_synced_version") ?? "0");
-    if (syncedVersion === accountTs.version) {
+    if (!force && syncedVersion === accountTs.version) {
       return null;
     }
     return await this.exclusive(async () => {
       if (!container.running) return null;
       const latestSynced = Number(this.getState("ts_synced_version") ?? "0");
-      if (latestSynced === accountTs.version) return null;
+      if (!force && latestSynced === accountTs.version) return null;
       const hostname = sanitizeTailscaleHostname(instanceId);
       if (accountTs.authKey) {
         const res = await this.execCtl(
@@ -2507,7 +2537,8 @@ export class BrowsishContainer extends DurableObject<Env> {
           `${accountTs.authKey}\n`,
         );
         if (res.exitCode !== 0 && !res.stdout.trim()) {
-          throw new Error(res.stderr.trim() || "Failed to apply account Tailscale settings");
+          const detail = res.stderr.trim() || (await this.readTailscaleFailureReason());
+          throw new Error(detail || "Failed to apply account Tailscale settings");
         }
         this.setState("ts_synced_version", String(accountTs.version));
         return parseTailscaleCtlStatus(res.stdout);
@@ -3131,11 +3162,15 @@ export class BrowsishContainer extends DurableObject<Env> {
       if (mode !== "rw") {
         return new Response("Forbidden\n", { status: 403 });
       }
-      const container = this.requireContainer();
-      if (!container.running) {
-        return Response.json({ ok: true, skipped: true });
-      }
-      let body: { configured?: boolean; authKey?: string; exitNode?: string; version?: number };
+      let body: {
+        configured?: boolean;
+        authKey?: string;
+        exitNode?: string;
+        version?: number;
+        wake?: boolean;
+        publicOrigin?: string;
+        startUrl?: string | null;
+      };
       try {
         body = (await request.json()) as typeof body;
       } catch {
@@ -3144,13 +3179,53 @@ export class BrowsishContainer extends DurableObject<Env> {
       const version = typeof body.version === "number" ? body.version : 0;
       const authKey = body.configured && typeof body.authKey === "string" ? body.authKey : "";
       const exitNode = typeof body.exitNode === "string" ? body.exitNode : "";
+      const container = this.requireContainer();
+      if (!container.running) {
+        if (!body.wake) {
+          return Response.json({ ok: true, skipped: true });
+        }
+        try {
+          await this.ensureRunning(
+            instanceId,
+            typeof body.startUrl === "string" ? body.startUrl : null,
+            typeof body.publicOrigin === "string" ? body.publicOrigin : null,
+            version > 0 ? { version, authKey, exitNode } : null,
+          );
+          this.setState("last_activity_ms", String(Date.now()));
+          await this.ensureAlarmScheduled();
+        } catch (err) {
+          return Response.json(
+            { ok: false, error: err instanceof Error ? err.message : String(err) },
+            { status: 500 },
+          );
+        }
+      }
       try {
-        const summary = await this.applyAccountTailscaleIfNeeded(instanceId, {
-          version,
-          authKey,
-          exitNode,
-        });
-        const finalSummary = summary ?? (await this.getTailscaleStatus());
+        const accountTs = { version, authKey, exitNode };
+        const summary = await this.applyAccountTailscaleIfNeeded(instanceId, accountTs);
+        let finalSummary = summary ?? (await this.getTailscaleStatus());
+        if (
+          authKey &&
+          version > 0 &&
+          (finalSummary.backendState !== "Running" ||
+            (exitNode !== "" && !finalSummary.activeExitNode))
+        ) {
+          const forced = await this.applyAccountTailscaleIfNeeded(instanceId, accountTs, {
+            force: true,
+          });
+          finalSummary = forced ?? (await this.getTailscaleStatus());
+        }
+        if (authKey && finalSummary.backendState !== "Running") {
+          const detail = await this.readTailscaleFailureReason();
+          return Response.json(
+            {
+              ok: false,
+              error: detail || `Tailscale is ${finalSummary.backendState} (check auth key)`,
+              summary: finalSummary,
+            },
+            { status: 500 },
+          );
+        }
         const egressIp =
           finalSummary.backendState === "Running"
             ? await this.getTailscaleEgressIp().catch(() => null)
@@ -3666,6 +3741,7 @@ async function syncAccountTailscaleToRunningInstances(
   env: Env,
   records: UserInstanceRecord[],
   tsCfg: AccountTailscaleInternalConfig,
+  options?: { wake?: boolean; publicOrigin?: string },
 ): Promise<{
   syncedCount: number;
   summary: TailscaleSummary | null;
@@ -3694,6 +3770,9 @@ async function syncAccountTailscaleToRunningInstances(
               authKey: tsCfg.authKey,
               exitNode: tsCfg.exitNode,
               version: tsCfg.version,
+              ...(options?.wake ? { wake: true } : {}),
+              ...(options?.publicOrigin ? { publicOrigin: options.publicOrigin } : {}),
+              ...(record.start_url ? { startUrl: record.start_url } : {}),
             }),
           }),
         );
@@ -5100,6 +5179,8 @@ export default {
       const userStub = env.BROWSISH_USERS.getByName(resolved.session.sub);
 
       if (url.pathname === "/api/tailscale" && request.method === "GET") {
+        const wake =
+          url.searchParams.get("wake") === "1" || url.searchParams.get("wake") === "true";
         const [publicCfg, internalCfg, records] = await Promise.all([
           userStub.getTailscaleConfig(),
           userStub.getTailscaleInternalConfig(),
@@ -5110,8 +5191,11 @@ export default {
         let runningCount = 0;
         let liveSummary: TailscaleSummary | null = null;
         let egressIp: string | null = null;
+        let syncWarning: string | null = null;
 
-        // Check if any browser is running to grab live tailnet/exit-node list without waking sleeping ones.
+        // Check if any browser is running to grab live tailnet/exit-node list.
+        // When explicitly requested with ?wake=1 (e.g. "Refresh exit nodes"), wake one
+        // sleeping browser if none are running so the user can discover exit nodes.
         const statuses = await Promise.all(
           records.map(async (r) => ({
             record: r,
@@ -5123,12 +5207,19 @@ export default {
           .map((s) => s.record);
         runningCount = runningRecords.length;
 
-        if (internalCfg.configured && runningRecords.length > 0) {
+        const targetRecord =
+          runningRecords[0] ?? (wake && records.length > 0 ? records[0] : null);
+        if (internalCfg.configured && targetRecord) {
+          const shouldWake = runningRecords.length === 0 && wake;
           const synced = await syncAccountTailscaleToRunningInstances(
             env,
-            [runningRecords[0]],
+            [targetRecord],
             internalCfg,
+            shouldWake ? { wake: true, publicOrigin: url.origin } : undefined,
           );
+          if (synced.syncedCount > 0 && runningCount === 0) {
+            runningCount = synced.syncedCount;
+          }
           if (synced.summary && synced.summary.backendState === "Running") {
             liveSummary = synced.summary;
             egressIp = synced.egressIp;
@@ -5137,6 +5228,9 @@ export default {
               exitNodes: synced.summary.exitNodes,
             });
           }
+          if (synced.error) {
+            syncWarning = synced.error;
+          }
         }
 
         return appendSetCookie(
@@ -5144,11 +5238,13 @@ export default {
             {
               ...latestPublic,
               runningBrowsers: runningCount,
+              totalBrowsers: records.length,
               backendState:
                 liveSummary?.backendState ??
                 (latestPublic.configured ? "Configured" : "Disconnected"),
               activeExitNode: liveSummary?.activeExitNode ?? null,
               egressIp,
+              ...(syncWarning ? { warning: syncWarning } : {}),
             },
             { headers: { "Cache-Control": "no-store" } },
           ),
@@ -5157,14 +5253,20 @@ export default {
       }
 
       if (url.pathname === "/api/tailscale/ip" && request.method === "GET") {
-        const [publicCfg, records] = await Promise.all([
+        const wake =
+          url.searchParams.get("wake") === "1" || url.searchParams.get("wake") === "true";
+        const [publicCfg, internalCfg, records] = await Promise.all([
           userStub.getTailscaleConfig(),
+          userStub.getTailscaleInternalConfig(),
           userStub.listInstances(),
         ]);
         let ip: string | null = null;
+        let warning: string | null = null;
+        let checkedRunning = false;
         for (const rec of records) {
           const st = await fetchContainerStatus(env, rec.instance_id);
           if (!st.running || st.needsUpgrade) continue;
+          checkedRunning = true;
           const stub = env.BROWSISH.getByName(rec.instance_id);
           const res = await stub
             .fetch(
@@ -5183,9 +5285,30 @@ export default {
             break;
           }
         }
+        if (!checkedRunning && wake && records.length > 0 && internalCfg.configured) {
+          const synced = await syncAccountTailscaleToRunningInstances(
+            env,
+            [records[0]],
+            internalCfg,
+            { wake: true, publicOrigin: url.origin },
+          );
+          ip = synced.egressIp;
+          warning = synced.error;
+          if (synced.summary && synced.summary.backendState === "Running") {
+            await userStub.updateCachedTailscaleInfo({
+              tailnetName: synced.summary.tailnetName,
+              exitNodes: synced.summary.exitNodes,
+            });
+          }
+        }
         return appendSetCookie(
           Response.json(
-            { ip, exitNode: publicCfg.exitNode, configured: publicCfg.configured },
+            {
+              ip,
+              exitNode: publicCfg.exitNode,
+              configured: publicCfg.configured,
+              ...(warning ? { warning } : {}),
+            },
             { headers: { "Cache-Control": "no-store" } },
           ),
           resolved.setCookie,
@@ -5236,11 +5359,19 @@ export default {
         const updatedInternal = await userStub.getTailscaleInternalConfig();
         const records = await userStub.listInstances();
 
-        const synced = await syncAccountTailscaleToRunningInstances(
+        let synced = await syncAccountTailscaleToRunningInstances(
           env,
           records,
           updatedInternal,
         );
+        if (updatedInternal.configured && synced.syncedCount === 0 && records.length > 0) {
+          synced = await syncAccountTailscaleToRunningInstances(
+            env,
+            [records[0]],
+            updatedInternal,
+            { wake: true, publicOrigin: url.origin },
+          );
+        }
         let latestPublic = await userStub.getTailscaleConfig();
         if (synced.summary && synced.summary.backendState === "Running") {
           latestPublic = await userStub.updateCachedTailscaleInfo({
@@ -5253,6 +5384,8 @@ export default {
           Response.json(
             {
               ...latestPublic,
+              runningBrowsers: synced.syncedCount,
+              totalBrowsers: records.length,
               syncedRunning: synced.syncedCount,
               backendState:
                 synced.summary?.backendState ??

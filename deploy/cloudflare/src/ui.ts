@@ -1325,16 +1325,36 @@ export function renderDashboardPage(params: {
       }
     }
 
-    async function loadTailscale() {
+    async function loadTailscale(opts) {
+      const wake = Boolean(opts && opts.wake);
+      if (wake) {
+        clearError();
+        tsBusy = true;
+        renderTailscalePanel();
+      }
       try {
-        const res = await fetch("/api/tailscale", { cache: "no-store" });
+        const res = await fetch(wake ? "/api/tailscale?wake=1" : "/api/tailscale", {
+          cache: "no-store",
+        });
         if (!res.ok) return;
         const data = await res.json();
         tsCfg = data;
-        if (data.egressIp) tsEgressIp = data.egressIp;
+        if (data.egressIp !== undefined) tsEgressIp = data.egressIp;
+        if (data.warning) showError("Tailscale sync note: " + data.warning);
         updateTsChrome();
+        if (wake && data.runningBrowsers > 0) {
+          loadInstances();
+        }
+      } catch (err) {
+        if (wake) {
+          showError("Tailscale refresh failed: " + (err && err.message ? err.message : String(err)));
+        }
+      } finally {
+        if (wake) {
+          tsBusy = false;
+        }
         if (tsPanel.classList.contains("open")) renderTailscalePanel();
-      } catch {}
+      }
     }
 
     async function saveTailscale(payload) {
@@ -1356,6 +1376,9 @@ export function renderDashboardPage(params: {
         if (data.egressIp !== undefined) tsEgressIp = data.egressIp;
         if (data.warning) showError("Tailscale sync note: " + data.warning);
         updateTsChrome();
+        if (data.syncedRunning > 0) {
+          loadInstances();
+        }
       } catch (err) {
         showError("Tailscale request failed: " + (err && err.message ? err.message : String(err)));
       } finally {
@@ -1390,15 +1413,18 @@ export function renderDashboardPage(params: {
     }
 
     async function checkTailscaleIp(btn) {
+      clearError();
       if (btn) {
         btn.disabled = true;
         btn.textContent = "Checking…";
       }
       try {
-        const res = await fetch("/api/tailscale/ip", { cache: "no-store" });
+        const res = await fetch("/api/tailscale/ip?wake=1", { cache: "no-store" });
         if (res.ok) {
           const data = await res.json();
           tsEgressIp = data.ip || null;
+          if (data.warning) showError("Tailscale sync note: " + data.warning);
+          if (data.ip) loadTailscale();
         }
       } finally {
         renderTailscalePanel();
@@ -1518,7 +1544,9 @@ export function renderDashboardPage(params: {
       }
       const runningNote =
         !nodes.length && !tsCfg.runningBrowsers
-          ? ' <strong>Note:</strong> Start or open a browser first so Browsish can query your tailnet, then click <strong>Refresh exit nodes</strong>.'
+          ? tsCfg.totalBrowsers === 0
+            ? ' <strong>Note:</strong> Create a browser first so Browsish can join your tailnet and list exit nodes.'
+            : ' <strong>Note:</strong> Click <strong>Refresh exit nodes</strong> below to wake a browser and discover your tailnet’s exit nodes.'
           : "";
       guide.innerHTML =
         '<summary>How to add a residential exit node</summary>' +
@@ -1553,8 +1581,8 @@ export function renderDashboardPage(params: {
       refBtn.type = "button";
       refBtn.className = "btn btn-sm";
       refBtn.disabled = tsBusy;
-      refBtn.textContent = "Refresh exit nodes";
-      refBtn.addEventListener("click", () => loadTailscale());
+      refBtn.textContent = tsBusy ? "Refreshing…" : "Refresh exit nodes";
+      refBtn.addEventListener("click", () => loadTailscale({ wake: true }));
       const discBtn = document.createElement("button");
       discBtn.type = "button";
       discBtn.className = "btn btn-sm btn-danger";
