@@ -1,10 +1,10 @@
 // Signed HttpOnly cookie helpers, CSRF checks, and user-scoped instance IDs.
 
 import {
-  fromBase64UrlText,
-  toBase64Url,
+  base64UrlEncode,
+  decodeBase64UrlJson,
   type BouncerUser,
-} from "./bouncer.ts";
+} from "@bouncer/client";
 
 export const OAUTH_STATE_COOKIE = "browsish_oauth";
 export const SESSION_COOKIE = "browsish_session";
@@ -30,7 +30,6 @@ export interface RecordingDownloadPayload {
 export interface OAuthStatePayload {
   state: string;
   codeVerifier: string;
-  configId: string;
   returnTo: string;
   exp: number;
 }
@@ -84,7 +83,7 @@ async function signScopedPayload(
   domainPrefix: string,
   payload: unknown,
 ): Promise<string> {
-  const payloadB64 = toBase64Url(
+  const payloadB64 = base64UrlEncode(
     new TextEncoder().encode(JSON.stringify(payload)),
   );
   const key = await importHmacKey(secret);
@@ -95,7 +94,7 @@ async function signScopedPayload(
       new TextEncoder().encode(`${domainPrefix}${payloadB64}`),
     ),
   );
-  return `${payloadB64}.${toBase64Url(sig)}`;
+  return `${payloadB64}.${base64UrlEncode(sig)}`;
 }
 
 async function verifyScopedPayload<T extends { exp?: unknown }>(
@@ -121,16 +120,14 @@ async function verifyScopedPayload<T extends { exp?: unknown }>(
       new TextEncoder().encode(`${domainPrefix}${payloadB64}`),
     ),
   );
-  const expectedSig = toBase64Url(expectedSigBytes);
+  const expectedSig = base64UrlEncode(expectedSigBytes);
   if (!(await constantTimeEqual(suppliedSig, expectedSig))) {
     return null;
   }
 
-  const decoded = fromBase64UrlText(payloadB64);
-  if (!decoded) return null;
   let parsed: T;
   try {
-    parsed = JSON.parse(decoded) as T;
+    parsed = decodeBase64UrlJson<T>(payloadB64);
   } catch {
     return null;
   }
@@ -168,7 +165,6 @@ export async function verifyOAuthStateCookie(
     !parsed ||
     typeof parsed.state !== "string" ||
     typeof parsed.codeVerifier !== "string" ||
-    typeof parsed.configId !== "string" ||
     typeof parsed.returnTo !== "string"
   ) {
     return null;

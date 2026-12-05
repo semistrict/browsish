@@ -5,13 +5,11 @@ import {
   verifyRecordingDownloadToken,
   verifySessionCookie,
 } from "./src/auth.ts";
+import { BouncerError, base64UrlEncode } from "@bouncer/client";
 import {
-  BouncerError,
   buildProtectedResourceMetadata,
-  clearBouncerCaches,
+  createBouncerClient,
   resolveBouncerConfig,
-  toBase64Url,
-  verifyAccessToken,
 } from "./src/bouncer.ts";
 import {
   ALL_MCP_TOOLS,
@@ -36,18 +34,18 @@ function generateMlDsa65KeyPair(kid) {
       alg: "ML-DSA-65",
       use: "sig",
       kid,
-      pub: toBase64Url(kp.publicKey),
+      pub: base64UrlEncode(kp.publicKey),
     },
   };
 }
 
 function signMlDsa65Jwt(secretKey, header, claims) {
   const enc = new TextEncoder();
-  const headerB64 = toBase64Url(enc.encode(JSON.stringify(header)));
-  const payloadB64 = toBase64Url(enc.encode(JSON.stringify(claims)));
+  const headerB64 = base64UrlEncode(enc.encode(JSON.stringify(header)));
+  const payloadB64 = base64UrlEncode(enc.encode(JSON.stringify(claims)));
   const signingInput = `${headerB64}.${payloadB64}`;
   const sig = ml_dsa65.sign(enc.encode(signingInput), secretKey);
-  return `${signingInput}.${toBase64Url(sig)}`;
+  return `${signingInput}.${base64UrlEncode(sig)}`;
 }
 
 // 1. Protected Resource Metadata (RFC 9728 + Bouncer config_id policy discovery)
@@ -100,7 +98,6 @@ function signMlDsa65Jwt(secretKey, header, claims) {
 
 // 2. Bouncer Post-Quantum ML-DSA-65 (AKP) JWT Access Token (at+jwt) verification
 {
-  clearBouncerCaches();
   const key1 = generateMlDsa65KeyPair("at_k1");
   const key2 = generateMlDsa65KeyPair("at_k2");
   let activeKeys = [key1.publicJwk];
@@ -114,6 +111,10 @@ function signMlDsa65Jwt(secretKey, header, claims) {
     }
     throw new Error(`Unexpected fetch: ${url}`);
   };
+  const client = createBouncerClient(
+    resolveBouncerConfig({}, "https://browsish.example.com"),
+    mockFetch,
+  );
 
   const nowSec = 1_800_000_000;
   const baseClaims = {
@@ -136,17 +137,16 @@ function signMlDsa65Jwt(secretKey, header, claims) {
     { alg: "ML-DSA-65", typ: "at+jwt", kid: "at_k1" },
     baseClaims,
   );
-  const verified = await verifyAccessToken(validAt, {
-    issuer: "https://bouncer.semistrict.com",
+  const verified = await client.verifyAccessToken(validAt, {
     audience: ["https://browsish.example.com/mcp", "https://browsish.example.com"],
     nowSec,
-    fetchFn: mockFetch,
   });
-  assert.equal(verified.user.sub, "usr_mcp_alice");
-  assert.equal(verified.user.isAdmin, true);
-  assert.equal(verified.actorType, "user");
-  assert.equal(verified.clientId, "dcr_client_123");
-  assert.deepEqual(verified.scopes, ["openid", "offline_access"]);
+  assert.equal(verified.sub, "usr_mcp_alice");
+  assert.equal(verified.role, "admin");
+  assert.equal(verified.waitlisted, false);
+  assert.equal(verified.actor_type, "user");
+  assert.equal(verified.client_id, "dcr_client_123");
+  assert.equal(verified.scope, "openid offline_access");
   assert.equal(jwksFetches, 1);
 
   // Agent client_credentials token with application/at+jwt typ
@@ -163,28 +163,24 @@ function signMlDsa65Jwt(secretKey, header, claims) {
       roles: ["member"],
     },
   );
-  const verifiedAgent = await verifyAccessToken(agentAt, {
-    issuer: "https://bouncer.semistrict.com",
+  const verifiedAgent = await client.verifyAccessToken(agentAt, {
     audience: "https://browsish.example.com/mcp",
     nowSec,
-    fetchFn: mockFetch,
   });
-  assert.equal(verifiedAgent.user.sub, "agt_ci_runner");
-  assert.equal(verifiedAgent.actorType, "agent");
+  assert.equal(verifiedAgent.sub, "agt_ci_runner");
+  assert.equal(verifiedAgent.actor_type, "agent");
 
   // Must reject legacy ES256 access tokens
-  const legacyEs256Header = toBase64Url(
+  const legacyEs256Header = base64UrlEncode(
     new TextEncoder().encode(JSON.stringify({ alg: "ES256", typ: "at+jwt", kid: "at_k1" })),
   );
   const legacyEs256At = `${legacyEs256Header}.${validAt.split(".")[1]}.${validAt.split(".")[2]}`;
   await assert.rejects(
-    verifyAccessToken(legacyEs256At, {
-      issuer: "https://bouncer.semistrict.com",
+    client.verifyAccessToken(legacyEs256At, {
       audience: "https://browsish.example.com/mcp",
       nowSec,
-      fetchFn: mockFetch,
     }),
-    (err) => err instanceof BouncerError && err.code === "unsupported_alg",
+    (err) => err instanceof BouncerError && err.code === "invalid_token",
   );
 
   // Must reject ID tokens (typ: "JWT" instead of "at+jwt")
@@ -194,11 +190,9 @@ function signMlDsa65Jwt(secretKey, header, claims) {
     baseClaims,
   );
   await assert.rejects(
-    verifyAccessToken(idTokenWrongTyp, {
-      issuer: "https://bouncer.semistrict.com",
+    client.verifyAccessToken(idTokenWrongTyp, {
       audience: "https://browsish.example.com/mcp",
       nowSec,
-      fetchFn: mockFetch,
     }),
     (err) => err instanceof BouncerError && err.code === "invalid_token",
   );
@@ -210,11 +204,9 @@ function signMlDsa65Jwt(secretKey, header, claims) {
     { ...baseClaims, aud: "https://other.example.com/mcp" },
   );
   await assert.rejects(
-    verifyAccessToken(wrongAudAt, {
-      issuer: "https://bouncer.semistrict.com",
+    client.verifyAccessToken(wrongAudAt, {
       audience: ["https://browsish.example.com/mcp", "https://browsish.example.com"],
       nowSec,
-      fetchFn: mockFetch,
     }),
     (err) => err instanceof BouncerError && err.code === "invalid_audience",
   );
@@ -226,11 +218,9 @@ function signMlDsa65Jwt(secretKey, header, claims) {
     { ...baseClaims, exp: nowSec - 61 },
   );
   await assert.rejects(
-    verifyAccessToken(expiredAt, {
-      issuer: "https://bouncer.semistrict.com",
+    client.verifyAccessToken(expiredAt, {
       audience: "https://browsish.example.com/mcp",
       nowSec,
-      fetchFn: mockFetch,
     }),
     (err) => err instanceof BouncerError && err.code === "token_expired",
   );
@@ -242,13 +232,11 @@ function signMlDsa65Jwt(secretKey, header, claims) {
     { alg: "ML-DSA-65", typ: "at+jwt", kid: "at_k2" },
     baseClaims,
   );
-  const verifiedRotated = await verifyAccessToken(rotatedAt, {
-    issuer: "https://bouncer.semistrict.com",
+  const verifiedRotated = await client.verifyAccessToken(rotatedAt, {
     audience: "https://browsish.example.com/mcp",
     nowSec,
-    fetchFn: mockFetch,
   });
-  assert.equal(verifiedRotated.user.sub, "usr_mcp_alice");
+  assert.equal(verifiedRotated.sub, "usr_mcp_alice");
   assert.equal(jwksFetches, 2);
 }
 

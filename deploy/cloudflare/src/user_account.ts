@@ -6,13 +6,8 @@ import {
   generateUserInstanceId,
   normalizeInstanceSlug,
 } from "./auth.ts";
-import {
-  BouncerError,
-  refreshSession,
-  revokeToken,
-  type BouncerConfig,
-  type BouncerUser,
-} from "./bouncer.ts";
+import { BouncerError, type BouncerUser } from "@bouncer/client";
+import { getBouncerClient, type BouncerConfig } from "./bouncer.ts";
 import type { TailscaleExitNode } from "./tailscale.ts";
 
 export const MAX_INSTANCES_PER_USER = 20;
@@ -136,11 +131,11 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
     }
   }
 
-  async revokeAndClearRefreshToken(issuer: string): Promise<void> {
+  async revokeAndClearRefreshToken(config: BouncerConfig): Promise<void> {
     const token = this.getAuthValue("refresh_token");
     this.deleteAuthValue("refresh_token");
     if (token) {
-      await revokeToken(issuer, token);
+      await getBouncerClient(config).revokeToken(token);
     }
   }
 
@@ -160,7 +155,7 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
       }
 
       try {
-        const next = await refreshSession(config, { refreshToken: token });
+        const next = await getBouncerClient(config).refresh({ refreshToken: token });
         if (next.refreshToken) {
           this.setAuthValue("refresh_token", next.refreshToken);
         }

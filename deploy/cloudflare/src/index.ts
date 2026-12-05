@@ -23,14 +23,11 @@ import {
   verifySessionCookie,
   type SessionPayload,
 } from "./auth";
+import { BouncerError } from "@bouncer/client";
 import {
-  BouncerError,
   buildProtectedResourceMetadata,
-  createAuthorizationUrl,
-  ensureConfigId,
-  exchangeCode,
+  getBouncerClient,
   resolveBouncerConfig,
-  verifyAccessToken,
   type BouncerConfig,
   type BouncerEnv,
 } from "./bouncer";
@@ -3597,6 +3594,7 @@ function friendlyAuthError(code: string | null): string | null {
       return "Your account is currently on the waitlist awaiting administrator approval.";
     case "invalid_state":
       return "Your sign-in session expired or did not match. Please try signing in again.";
+    case "config_mismatch":
     case "policy_mismatch":
       return "Authentication policy verification failed. Please sign in again.";
     case "token_exchange_failed":
@@ -4623,6 +4621,7 @@ export default {
     const url = new URL(request.url);
     const isHttps = url.protocol === "https:";
     const bouncerConfig = resolveBouncerConfig(env, url.origin);
+    const bouncer = getBouncerClient(bouncerConfig);
     const issuerHost = new URL(bouncerConfig.issuer).host;
 
     // --- RFC 9728 OAuth 2.1 Protected Resource Metadata (for MCP clients & Bouncer) ---
@@ -4642,7 +4641,7 @@ export default {
         });
       }
       if (request.method === "GET") {
-        const configId = await ensureConfigId(bouncerConfig).catch((err) => {
+        const configId = await bouncer.getConfigId().catch((err) => {
           console.warn("Failed to resolve Bouncer config_id for PRM:", err);
           return null;
         });
@@ -4684,10 +4683,9 @@ export default {
         );
       }
 
-      let verifiedToken;
+      let accessClaims;
       try {
-        verifiedToken = await verifyAccessToken(bearer, {
-          issuer: bouncerConfig.issuer,
+        accessClaims = await bouncer.verifyAccessToken(bearer, {
           audience: [`${url.origin}/mcp`, url.origin],
         });
       } catch (err) {
@@ -4710,7 +4708,7 @@ export default {
         );
       }
 
-      if (verifiedToken.user.waitlisted) {
+      if (accessClaims.waitlisted) {
         return Response.json(
           {
             error: "waitlist_pending",
@@ -4726,7 +4724,7 @@ export default {
         );
       }
 
-      const backend = createUserMcpBackend(env, url.origin, verifiedToken.user.sub);
+      const backend = createUserMcpBackend(env, url.origin, accessClaims.sub);
       return handleMcpHttpRequest(request, { backend });
     }
 
@@ -4869,12 +4867,11 @@ export default {
       const prompt =
         url.searchParams.get("prompt") === "login" ? ("login" as const) : undefined;
       try {
-        const auth = await createAuthorizationUrl(bouncerConfig, { prompt });
+        const auth = await bouncer.createAuthorizationUrl({ prompt });
         const nowSec = Math.floor(Date.now() / 1000);
         const stateCookieVal = await signOAuthStateCookie(env.SHARED_SECRET, {
           state: auth.state,
           codeVerifier: auth.codeVerifier,
-          configId: auth.configId,
           returnTo,
           exp: nowSec + OAUTH_STATE_TTL_SEC,
         });
@@ -4946,10 +4943,9 @@ export default {
       }
 
       try {
-        const auth = await exchangeCode(bouncerConfig, {
+        const auth = await bouncer.exchangeCode({
           code,
           codeVerifier: saved.codeVerifier,
-          configId: saved.configId,
         });
 
         const userStub = env.BROWSISH_USERS.getByName(auth.user.sub);
@@ -5002,7 +4998,7 @@ export default {
         if (existing) {
           const userStub = env.BROWSISH_USERS.getByName(existing.sub);
           await userStub
-            .revokeAndClearRefreshToken(bouncerConfig.issuer)
+            .revokeAndClearRefreshToken(bouncerConfig)
             .catch((err) => console.warn("Failed to revoke Bouncer token:", err));
         }
       }

@@ -1,3 +1,4 @@
+import { DEFAULT_BOUNCER_ISSUER } from "@bouncer/client";
 import {
   bindings,
   defineConfig,
@@ -28,8 +29,7 @@ const browsishContainer = defineContainer({
 
 const customDomain = process.env.BROWSISH_DOMAIN?.trim();
 const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
-const bouncerIssuer =
-  process.env.BOUNCER_ISSUER?.trim() || "https://bouncer.semistrict.com";
+const bouncerIssuer = process.env.BOUNCER_ISSUER?.trim() || DEFAULT_BOUNCER_ISSUER;
 const bouncerWaitlist = process.env.BOUNCER_WAITLIST?.trim() || "true";
 const bouncerWaitlistMode =
   process.env.BOUNCER_WAITLIST_MODE?.trim() || "bouncer";
