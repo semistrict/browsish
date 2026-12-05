@@ -1698,10 +1698,15 @@ function buildInjectedClientSnippet(params: {
         tsBody.appendChild(nodesWrap);
 
         if (!nodes.length) {
-          const tip = document.createElement("p");
-          tip.className = "bts-desc";
-          tip.textContent =
-            "No exit nodes advertised on this tailnet yet. Enable 'Run as exit node' on a home device in Tailscale, then click Refresh.";
+          const tip = document.createElement("div");
+          tip.className = "bts-card";
+          tip.innerHTML =
+            '<div style="font-size:11.5px;font-weight:600;color:#e2e8f0;margin-bottom:4px;">How to add an exit node</div>' +
+            '<ol style="margin:0;padding-left:16px;font-size:11.5px;color:#94a3b8;line-height:1.45;display:flex;flex-direction:column;gap:4px;">' +
+            '<li>On a home Mac/Windows/Apple TV, enable <strong>Run as exit node</strong> in Tailscale (on Linux: <code style="color:#e2e8f0;">sudo tailscale set --advertise-exit-node</code>).</li>' +
+            '<li>Approve it in <a href="https://login.tailscale.com/admin/machines" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;">Tailscale Admin → Machines ↗</a> → <strong>•••</strong> → <strong>Edit route settings</strong> → <strong>Use as exit node</strong>.</li>' +
+            '<li>Click <strong>Refresh</strong> below (or paste its <code style="color:#e2e8f0;">100.x.y.z</code> IP).</li>' +
+            '</ol>';
           tsBody.appendChild(tip);
         }
 

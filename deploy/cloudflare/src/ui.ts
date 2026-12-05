@@ -806,6 +806,39 @@ export function renderDashboardPage(params: {
       flex-wrap: wrap;
       margin-top: 10px;
     }
+    .ts-guide {
+      margin: 12px 0;
+      padding: 10px 12px;
+      background: #060a12;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      font-size: 12.5px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .ts-guide summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--text);
+      user-select: none;
+    }
+    .ts-guide[open] summary {
+      margin-bottom: 8px;
+    }
+    .ts-guide ol {
+      margin: 0;
+      padding-left: 18px;
+      display: grid;
+      gap: 6px;
+    }
+    .ts-guide code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      color: var(--text);
+      background: rgba(148, 163, 184, 0.12);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
   </style>
 </head>
 <body>
@@ -1477,6 +1510,24 @@ export function renderDashboardPage(params: {
         nodesWrap.appendChild(btn);
       }
       tsPanelBody.appendChild(nodesWrap);
+
+      const guide = document.createElement("details");
+      guide.className = "ts-guide";
+      if (!nodes.length) {
+        guide.open = true;
+      }
+      const runningNote =
+        !nodes.length && !tsCfg.runningBrowsers
+          ? ' <strong>Note:</strong> Start or open a browser first so Browsish can query your tailnet, then click <strong>Refresh exit nodes</strong>.'
+          : "";
+      guide.innerHTML =
+        '<summary>How to add a residential exit node</summary>' +
+        '<ol>' +
+        '<li><strong>Advertise on a home device:</strong> on macOS, Windows, or Apple TV open Tailscale → <strong>Exit Nodes</strong> → <strong>Run as exit node</strong>. On Linux / Raspberry Pi run <code>sudo tailscale set --advertise-exit-node</code>.</li>' +
+        '<li><strong>Approve in Tailscale Admin:</strong> open <a href="https://login.tailscale.com/admin/machines" target="_blank" rel="noopener noreferrer">Tailscale Admin → Machines ↗</a>, click <strong>•••</strong> next to the device → <strong>Edit route settings</strong> → enable <strong>Use as exit node</strong>.</li>' +
+        '<li><strong>Select it here:</strong> click <strong>Refresh exit nodes</strong> below (or paste the device’s <code>100.x.y.z</code> IP / hostname into Custom exit node).' + runningNote + '</li>' +
+        '</ol>';
+      tsPanelBody.appendChild(guide);
 
       const customExitForm = document.createElement("form");
       customExitForm.className = "ts-grid";
