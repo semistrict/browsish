@@ -22,6 +22,7 @@ export class BvsAudioPlayer {
   private lastCodec = -1;
   private lastSampleRate = 0;
   private lastChannels = 0;
+  private lastChunkAtMs = Number.NEGATIVE_INFINITY;
 
   getStats(): AudioStats {
     return {
@@ -34,6 +35,11 @@ export class BvsAudioPlayer {
       lastChannels: this.lastChannels,
       contextState: this.ctx?.state ?? "uninitialized",
     };
+  }
+
+  /** Whether the browser streamed audio in the last few seconds and it is being played. */
+  isAudible(): boolean {
+    return this.ctx?.state === "running" && performance.now() - this.lastChunkAtMs < 5000;
   }
 
   unlock(): void {
@@ -54,6 +60,7 @@ export class BvsAudioPlayer {
     data: Uint8Array,
   ): void {
     if (data.byteLength === 0) return;
+    this.lastChunkAtMs = performance.now();
     this.chunksReceived += 1;
     this.totalBytes += data.byteLength;
     this.lastCodec = codec;

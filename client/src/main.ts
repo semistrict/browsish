@@ -1,5 +1,6 @@
 import { A11yOverlay } from "./a11y/overlay";
 import { BvsAudioPlayer } from "./audio/player";
+import { BackgroundPause } from "./background_pause";
 import { ChromeUiController } from "./chrome_ui";
 import {
   encodeA11yAction,
@@ -103,6 +104,8 @@ interface ClientBackend {
     panY?: number,
   ): void;
   resetBench(): void;
+  /** Drops (true) or re-opens (false) the connection to the browser. */
+  setPaused(paused: boolean): void;
   capturePng(): Promise<Uint8Array | null>;
   latestStats(): {
     render: RenderStats;
@@ -144,7 +147,8 @@ async function boot() {
 
   const params = new URLSearchParams(location.search);
   const initialNet = params.get("net") ?? "direct";
-  const initialRoute = params.get("url");
+  // Opened once, on the first connection: reconnects keep wherever the user went since.
+  let initialRoute = params.get("url");
   const bareMode = params.get("bare") === "1";
   const forceWs = params.get("transport") === "ws";
   const dprOverride = Number(params.get("dpr"));
@@ -1288,6 +1292,7 @@ async function boot() {
       setViewZoom: (scale, originX, originY, panX, panY) =>
         sendToWorker({ type: "setViewZoom", scale, originX, originY, panX, panY }),
       resetBench: () => sendToWorker({ type: "resetBench" }),
+      setPaused: (paused) => sendToWorker({ type: "setPaused", paused }),
       capturePng: () =>
         new Promise((resolve) => {
           const reqId = nextCaptureId++;
@@ -1306,7 +1311,10 @@ async function boot() {
         onStatus(true, ws.kind());
         const vp = currentViewport();
         ws.send(encodeClientHello(vp.w, vp.h, vp.dpr, "browsish-web-canvaskit"));
-        if (initialRoute) ws.send(encodeNavigate(initialRoute));
+        if (initialRoute) {
+          ws.send(encodeNavigate(initialRoute));
+          initialRoute = null;
+        }
       },
       onClose: () => onStatus(false, ws.kind()),
       onMessage: (msg, byteLen, decodeMs) => {
@@ -1443,6 +1451,7 @@ async function boot() {
         }
       },
       resetBench: () => renderer.resetPeaks(),
+      setPaused: (paused) => ws.setPaused(paused),
       capturePng: async () => renderer.capturePng(),
       latestStats: () => {
         const sc = renderer.scroll.primaryScrollOffsets();
@@ -1455,6 +1464,18 @@ async function boot() {
       },
     };
   }
+
+  const backgroundPause = new BackgroundPause({
+    isHidden: () => document.visibilityState === "hidden",
+    isAudible: () => audioPlayer.isAudible(),
+    setTimer: (fn, ms) => window.setTimeout(fn, ms),
+    clearTimer: (handle) => window.clearTimeout(handle as number),
+    setPaused: (paused) => {
+      backend.setPaused(paused);
+      chromeUi?.setPaused(paused);
+    },
+  });
+  document.addEventListener("visibilitychange", () => backgroundPause.visibilityChanged());
 
   const setZoom = (scale: number, originX?: number, originY?: number): ViewZoomState => {
     const vp = currentViewport();

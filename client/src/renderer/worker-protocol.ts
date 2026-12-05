@@ -49,7 +49,8 @@ export type MainToWorkerMsg =
       panX?: number;
       panY?: number;
     }
-  | { type: "capturePng"; reqId: number };
+  | { type: "capturePng"; reqId: number }
+  | { type: "setPaused"; paused: boolean };
 
 export type WorkerToMainMsg =
   | { type: "status"; connected: boolean; transport: TransportKind }

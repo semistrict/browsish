@@ -13,6 +13,7 @@ export class BvsWebSocket {
   private url: string;
   private cb: TransportCallbacks;
   private reconnectTimer: number | null = null;
+  private closed = false;
   private netSim: NetworkSimulator;
 
   constructor(url: string, initialNetProfile: string, cb: TransportCallbacks) {
@@ -66,6 +67,7 @@ export class BvsWebSocket {
     });
 
     ws.addEventListener("close", () => {
+      if (this.closed) return;
       this.netSim.reset();
       this.cb.onClose();
       this.reconnectTimer = globalThis.setTimeout(() => this.connect(), 1000) as unknown as number;
@@ -76,7 +78,9 @@ export class BvsWebSocket {
     this.netSim.enqueueTx(bytes);
   }
 
+  /** Closes for good: no `onClose` callback and no reconnect. */
   close(): void {
+    this.closed = true;
     if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
     this.netSim.reset();
     this.ws?.close();

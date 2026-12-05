@@ -162,6 +162,7 @@ export class ChromeUiController {
   private wasConnected = false;
   private eventsWs: WebSocket | null = null;
   private eventsReconnectTimer: number | null = null;
+  private paused = false;
   private pendingPrompts: PromptRecord[] = [];
   private notifications: NotificationRecord[] = [];
   private unreadCount = 0;
@@ -465,8 +466,22 @@ export class ChromeUiController {
     }
   }
 
+  /** Drops (true) or re-opens (false) the browser events connection, alongside the stream. */
+  public setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (this.eventsReconnectTimer !== null) {
+      window.clearTimeout(this.eventsReconnectTimer);
+      this.eventsReconnectTimer = null;
+    }
+    if (paused) {
+      this.eventsWs?.close();
+    } else {
+      this.connectEventsWs();
+    }
+  }
+
   private connectEventsWs(): void {
-    if (this.isReadOnly) return;
+    if (this.isReadOnly || this.paused) return;
     if (this.eventsWs && this.eventsWs.readyState <= WebSocket.OPEN) return;
     try {
       const ws = new WebSocket(wsEventsUrl());
@@ -480,7 +495,8 @@ export class ChromeUiController {
         }
       });
       ws.addEventListener("close", () => {
-        this.eventsWs = null;
+        if (this.eventsWs === ws) this.eventsWs = null;
+        if (this.paused) return;
         if (this.eventsReconnectTimer !== null) window.clearTimeout(this.eventsReconnectTimer);
         this.eventsReconnectTimer = window.setTimeout(() => this.connectEventsWs(), 2500);
       });

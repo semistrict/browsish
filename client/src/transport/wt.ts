@@ -170,6 +170,10 @@ export class BvsWebTransport implements BvsTransport {
       }
 
       const bi = await wt.createBidirectionalStream();
+      if (this.closed) {
+        wt.close();
+        return;
+      }
       this.biWriter = bi.writable.getWriter();
       this.cb.onOpen();
 
@@ -233,36 +237,61 @@ export class BvsWebTransport implements BvsTransport {
   }
 }
 
+export type AutoTransportCallbacks = TransportCallbacks & {
+  onTransportChange?: (kind: TransportKind) => void;
+};
+
 export class BvsAutoTransport implements BvsTransport {
   private active: BvsTransport;
   private currentProfile: string;
+  private paused = false;
 
   constructor(
-    wsUrl: string,
-    wtUrl: string | null,
-    wtCertHashBase64: string | null,
+    private readonly wsUrl: string,
+    private readonly wtUrl: string | null,
+    private readonly wtCertHashBase64: string | null,
     initialNetProfile: string,
-    cb: TransportCallbacks & { onTransportChange?: (kind: TransportKind) => void },
+    private readonly cb: AutoTransportCallbacks,
   ) {
     this.currentProfile = initialNetProfile;
+    this.active = this.open();
+  }
+
+  private open(): BvsTransport {
     const WtCtor = (globalThis as unknown as { WebTransport?: Window["WebTransport"] })
       .WebTransport;
-    if (wtUrl && WtCtor) {
-      this.active = new BvsWebTransport(
-        wtUrl,
-        wtCertHashBase64,
-        initialNetProfile,
-        cb,
+    if (this.wtUrl && WtCtor) {
+      const wt = new BvsWebTransport(
+        this.wtUrl,
+        this.wtCertHashBase64,
+        this.currentProfile,
+        this.cb,
         () => {
           console.info("WebTransport unavailable; falling back to WebSocket");
-          this.active = new BvsWebSocket(wsUrl, this.currentProfile, cb);
-          cb.onTransportChange?.("WebSocket");
+          this.active = new BvsWebSocket(this.wsUrl, this.currentProfile, this.cb);
+          this.cb.onTransportChange?.("WebSocket");
         },
       );
-      cb.onTransportChange?.("WebTransport");
+      this.cb.onTransportChange?.("WebTransport");
+      return wt;
+    }
+    const ws = new BvsWebSocket(this.wsUrl, this.currentProfile, this.cb);
+    this.cb.onTransportChange?.("WebSocket");
+    return ws;
+  }
+
+  /**
+   * Pausing drops the connection (reported through `onClose`) and stops
+   * reconnecting; resuming opens a fresh one (reported through `onOpen`).
+   */
+  setPaused(paused: boolean): void {
+    if (paused === this.paused) return;
+    this.paused = paused;
+    if (paused) {
+      this.active.close();
+      this.cb.onClose();
     } else {
-      this.active = new BvsWebSocket(wsUrl, initialNetProfile, cb);
-      cb.onTransportChange?.("WebSocket");
+      this.active = this.open();
     }
   }
 

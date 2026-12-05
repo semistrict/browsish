@@ -128,6 +128,7 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
               );
               if (initialRoute) {
                 ws?.send(encodeNavigate(initialRoute));
+                initialRoute = null;
               }
             },
             onClose: () => {
@@ -332,6 +333,9 @@ self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
         break;
       case "resetBench":
         renderer?.resetPeaks();
+        break;
+      case "setPaused":
+        ws?.setPaused(msg.paused);
         break;
       case "setViewZoom": {
         if (!renderer) break;
