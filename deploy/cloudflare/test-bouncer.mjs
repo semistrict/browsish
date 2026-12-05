@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import {
   buildSessionPayload,
   generateUserInstanceId,
@@ -23,6 +24,7 @@ import {
   resolveBouncerConfig,
   revokeToken,
   toBase64Url,
+  verifyAccessToken,
   verifyIdToken,
 } from "./src/bouncer.ts";
 import {
@@ -527,6 +529,90 @@ async function signEs256Jwt(privateKey, kid, claims) {
   }).text();
   assert.ok(waitHtml.includes("waitlist"));
   assert.ok(waitHtml.includes("/auth/logout"));
+}
+
+// 9. Post-Quantum ML-DSA-65 (IETF JOSE AKP) id_token & access_token verification
+{
+  clearBouncerCaches();
+  const seed = new Uint8Array(32);
+  crypto.getRandomValues(seed);
+  const kp = ml_dsa65.keygen(seed);
+  const akpJwk = {
+    kty: "AKP",
+    alg: "ML-DSA-65",
+    use: "sig",
+    kid: "key_pq_1",
+    pub: toBase64Url(kp.publicKey),
+  };
+
+  const signPqJwt = (header, payload) => {
+    const enc = new TextEncoder();
+    const h = toBase64Url(enc.encode(JSON.stringify(header)));
+    const p = toBase64Url(enc.encode(JSON.stringify(payload)));
+    const sig = ml_dsa65.sign(enc.encode(`${h}.${p}`), kp.secretKey);
+    return `${h}.${p}.${toBase64Url(sig)}`;
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const mockFetch = async () => Response.json({ keys: [akpJwk] });
+
+  const pqIdToken = signPqJwt(
+    { alg: "ML-DSA-65", typ: "JWT", kid: "key_pq_1" },
+    {
+      iss: "https://bouncer.semistrict.com",
+      aud: "https://browsish.example.com",
+      sub: "usr_pq_user",
+      exp: nowSec + 3600,
+      config_id: "cfg_pq",
+      role: "admin",
+      roles: ["admin"],
+      waitlisted: false,
+    },
+  );
+  const idRes = await verifyIdToken(pqIdToken, {
+    issuer: "https://bouncer.semistrict.com",
+    audience: "https://browsish.example.com",
+    expectedConfigId: "cfg_pq",
+    nowSec,
+    fetchFn: mockFetch,
+  });
+  assert.equal(idRes.user.sub, "usr_pq_user");
+  assert.equal(idRes.user.isAdmin, true);
+
+  const pqAccessToken = signPqJwt(
+    { alg: "ML-DSA-65", typ: "at+jwt", kid: "key_pq_1" },
+    {
+      iss: "https://bouncer.semistrict.com",
+      aud: "https://browsish.example.com/mcp",
+      sub: "usr_pq_user",
+      client_id: "cli_test",
+      scope: "openid",
+      exp: nowSec + 3600,
+    },
+  );
+  const atRes = await verifyAccessToken(pqAccessToken, {
+    issuer: "https://bouncer.semistrict.com",
+    audience: "https://browsish.example.com/mcp",
+    nowSec,
+    fetchFn: mockFetch,
+  });
+  assert.equal(atRes.user.sub, "usr_pq_user");
+  assert.equal(atRes.clientId, "cli_test");
+
+  // Tampered payload must fail ML-DSA-65 verification
+  const tampered = pqIdToken.replace(
+    pqIdToken.split(".")[1],
+    toBase64Url(new TextEncoder().encode(JSON.stringify({ sub: "evil" }))),
+  );
+  await assert.rejects(
+    verifyIdToken(tampered, {
+      issuer: "https://bouncer.semistrict.com",
+      audience: "https://browsish.example.com",
+      nowSec,
+      fetchFn: mockFetch,
+    }),
+    (err) => err instanceof BouncerError && err.code === "invalid_signature",
+  );
 }
 
 console.log("ALL Bouncer OIDC + auth + UI tests passed!");

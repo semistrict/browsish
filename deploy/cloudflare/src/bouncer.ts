@@ -1,9 +1,15 @@
-// Zero-dependency Bouncer (https://bouncer.semistrict.com) OpenID Connect 1.0 + PKCE S256 client
-// built on Web Crypto & Fetch for Cloudflare Workers.
+// Bouncer (https://bouncer.semistrict.com) OpenID Connect 1.0 + PKCE S256 client
+// supporting Post-Quantum NIST FIPS 204 ML-DSA-65 (IETF JOSE AKP) and legacy ES256.
+
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 
 export const DEFAULT_BOUNCER_ISSUER = "https://bouncer.semistrict.com";
 const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
 const CLOCK_SKEW_SEC = 60;
+const ML_DSA_65_PUBLIC_KEY_LEN = 1952;
+const ML_DSA_65_SIGNATURE_LEN = 3309;
+
+type SupportedJwtAlg = "ML-DSA-65" | "ES256";
 
 export type WaitlistMode = "bouncer" | "app";
 
@@ -111,11 +117,12 @@ export class BouncerError extends Error {
   }
 }
 
-interface JwkEcPublic {
+interface JwkPublic {
   kty: string;
   crv?: string;
   x?: string;
   y?: string;
+  pub?: string;
   kid?: string;
   use?: string;
   alg?: string;
@@ -123,7 +130,7 @@ interface JwkEcPublic {
 
 interface CachedJwks {
   fetchedAt: number;
-  keys: JwkEcPublic[];
+  keys: JwkPublic[];
 }
 
 const configIdCache = new Map<string, string>();
@@ -341,7 +348,7 @@ async function fetchJwksKeys(
   issuer: string,
   forceRefresh: boolean,
   fetchFn: typeof fetch,
-): Promise<JwkEcPublic[]> {
+): Promise<JwkPublic[]> {
   const now = Date.now();
   const cached = jwksCache.get(issuer);
   if (!forceRefresh && cached && now - cached.fetchedAt < JWKS_CACHE_TTL_MS) {
@@ -362,19 +369,104 @@ async function fetchJwksKeys(
   if (!Array.isArray(data.keys)) {
     throw new BouncerError("invalid_jwks", "Bouncer JWKS response missing keys array");
   }
-  const keys = data.keys as JwkEcPublic[];
+  const keys = data.keys as JwkPublic[];
   jwksCache.set(issuer, { fetchedAt: now, keys });
   return keys;
 }
 
-function findMatchingKey(keys: JwkEcPublic[], kid: string | undefined): JwkEcPublic | null {
-  const ecKeys = keys.filter(
-    (k) => k.kty === "EC" && k.crv === "P-256" && typeof k.x === "string" && typeof k.y === "string",
-  );
-  if (kid) {
-    return ecKeys.find((k) => k.kid === kid) ?? null;
+function parseSupportedAlg(alg: unknown, tokenLabel: string): SupportedJwtAlg {
+  if (alg === "ML-DSA-65" || alg === "ES256") {
+    return alg;
   }
-  return ecKeys.length === 1 ? ecKeys[0] : null;
+  throw new BouncerError(
+    "unsupported_alg",
+    `Unsupported ${tokenLabel} algorithm: ${String(alg)}`,
+  );
+}
+
+function findMatchingKey(
+  keys: JwkPublic[],
+  alg: SupportedJwtAlg,
+  kid: string | undefined,
+): JwkPublic | null {
+  const matchingAlgKeys =
+    alg === "ML-DSA-65"
+      ? keys.filter(
+          (k) =>
+            k.kty === "AKP" &&
+            (k.alg === undefined || k.alg === "ML-DSA-65") &&
+            typeof k.pub === "string" &&
+            k.pub.length > 0,
+        )
+      : keys.filter(
+          (k) =>
+            k.kty === "EC" &&
+            k.crv === "P-256" &&
+            typeof k.x === "string" &&
+            typeof k.y === "string",
+        );
+  if (kid) {
+    return matchingAlgKeys.find((k) => k.kid === kid) ?? null;
+  }
+  return matchingAlgKeys.length === 1 ? matchingAlgKeys[0] : null;
+}
+
+async function verifyJwtSignature(
+  alg: SupportedJwtAlg,
+  jwk: JwkPublic,
+  signingInput: Uint8Array,
+  sigBytes: Uint8Array,
+  tokenLabel: string,
+): Promise<void> {
+  if (alg === "ML-DSA-65") {
+    const pubBytes = typeof jwk.pub === "string" ? fromBase64UrlBytes(jwk.pub) : null;
+    if (
+      !pubBytes ||
+      pubBytes.byteLength !== ML_DSA_65_PUBLIC_KEY_LEN ||
+      sigBytes.byteLength !== ML_DSA_65_SIGNATURE_LEN
+    ) {
+      throw new BouncerError(
+        "invalid_signature",
+        `Invalid ML-DSA-65 key or signature length on ${tokenLabel}`,
+      );
+    }
+    const verified = ml_dsa65.verify(sigBytes, signingInput, pubBytes);
+    if (!verified) {
+      throw new BouncerError(
+        "invalid_signature",
+        `Invalid ML-DSA-65 signature on ${tokenLabel}`,
+      );
+    }
+    return;
+  }
+
+  const cryptoKey = await crypto.subtle.importKey(
+    "jwk",
+    {
+      kty: "EC",
+      crv: "P-256",
+      x: jwk.x,
+      y: jwk.y,
+      ext: true,
+    },
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["verify"],
+  );
+
+  const sigBuf = new Uint8Array(sigBytes.byteLength);
+  sigBuf.set(sigBytes);
+  const inputBuf = new Uint8Array(signingInput.byteLength);
+  inputBuf.set(signingInput);
+  const verified = await crypto.subtle.verify(
+    { name: "ECDSA", hash: "SHA-256" },
+    cryptoKey,
+    sigBuf,
+    inputBuf,
+  );
+  if (!verified) {
+    throw new BouncerError("invalid_signature", `Invalid ES256 signature on ${tokenLabel}`);
+  }
 }
 
 function claimsToUser(
@@ -442,54 +534,25 @@ export async function verifyIdToken(
     throw new BouncerError("invalid_id_token", "Invalid JSON inside JWT id_token");
   }
 
-  if (header.alg !== "ES256") {
-    throw new BouncerError(
-      "unsupported_alg",
-      `Unsupported id_token algorithm: ${String(header.alg)}`,
-    );
-  }
+  const alg = parseSupportedAlg(header.alg, "id_token");
   const kid = typeof header.kid === "string" ? header.kid : undefined;
 
   let keys = await fetchJwksKeys(options.issuer, false, fetchFn);
-  let jwk = findMatchingKey(keys, kid);
+  let jwk = findMatchingKey(keys, alg, kid);
   if (!jwk) {
     // Key rotation: refresh JWKS once on unknown kid.
     keys = await fetchJwksKeys(options.issuer, true, fetchFn);
-    jwk = findMatchingKey(keys, kid);
+    jwk = findMatchingKey(keys, alg, kid);
   }
   if (!jwk) {
     throw new BouncerError(
       "unknown_kid",
-      `No matching ES256 signing key found in Bouncer JWKS${kid ? ` for kid ${kid}` : ""}`,
+      `No matching ${alg} signing key found in Bouncer JWKS${kid ? ` for kid ${kid}` : ""}`,
     );
   }
 
-  const cryptoKey = await crypto.subtle.importKey(
-    "jwk",
-    {
-      kty: "EC",
-      crv: "P-256",
-      x: jwk.x,
-      y: jwk.y,
-      ext: true,
-    },
-    { name: "ECDSA", namedCurve: "P-256" },
-    false,
-    ["verify"],
-  );
-
   const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
-  const sigBuf = new Uint8Array(sigBytes.byteLength);
-  sigBuf.set(sigBytes);
-  const verified = await crypto.subtle.verify(
-    { name: "ECDSA", hash: "SHA-256" },
-    cryptoKey,
-    sigBuf,
-    signingInput,
-  );
-  if (!verified) {
-    throw new BouncerError("invalid_signature", "Invalid ES256 signature on id_token");
-  }
+  await verifyJwtSignature(alg, jwk, signingInput, sigBytes, "id_token");
 
   if (claims.iss !== options.issuer) {
     throw new BouncerError(
@@ -561,12 +624,7 @@ export async function verifyAccessToken(
     throw new BouncerError("invalid_token", "Invalid JSON inside JWT access token");
   }
 
-  if (header.alg !== "ES256") {
-    throw new BouncerError(
-      "unsupported_alg",
-      `Unsupported access token algorithm: ${String(header.alg)}`,
-    );
-  }
+  const alg = parseSupportedAlg(header.alg, "access token");
   const normalizedTyp = typeof header.typ === "string" ? header.typ.toLowerCase() : "";
   if (normalizedTyp !== "at+jwt" && normalizedTyp !== "application/at+jwt") {
     throw new BouncerError(
@@ -577,44 +635,20 @@ export async function verifyAccessToken(
   const kid = typeof header.kid === "string" ? header.kid : undefined;
 
   let keys = await fetchJwksKeys(options.issuer, false, fetchFn);
-  let jwk = findMatchingKey(keys, kid);
+  let jwk = findMatchingKey(keys, alg, kid);
   if (!jwk) {
     keys = await fetchJwksKeys(options.issuer, true, fetchFn);
-    jwk = findMatchingKey(keys, kid);
+    jwk = findMatchingKey(keys, alg, kid);
   }
   if (!jwk) {
     throw new BouncerError(
       "unknown_kid",
-      `No matching ES256 signing key found in Bouncer JWKS${kid ? ` for kid ${kid}` : ""}`,
+      `No matching ${alg} signing key found in Bouncer JWKS${kid ? ` for kid ${kid}` : ""}`,
     );
   }
 
-  const cryptoKey = await crypto.subtle.importKey(
-    "jwk",
-    {
-      kty: "EC",
-      crv: "P-256",
-      x: jwk.x,
-      y: jwk.y,
-      ext: true,
-    },
-    { name: "ECDSA", namedCurve: "P-256" },
-    false,
-    ["verify"],
-  );
-
   const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
-  const sigBuf = new Uint8Array(sigBytes.byteLength);
-  sigBuf.set(sigBytes);
-  const verified = await crypto.subtle.verify(
-    { name: "ECDSA", hash: "SHA-256" },
-    cryptoKey,
-    sigBuf,
-    signingInput,
-  );
-  if (!verified) {
-    throw new BouncerError("invalid_signature", "Invalid ES256 signature on access token");
-  }
+  await verifyJwtSignature(alg, jwk, signingInput, sigBytes, "access token");
 
   const normalizedIssuer = options.issuer.replace(/\/+$/, "");
   if (claims.iss !== normalizedIssuer) {
