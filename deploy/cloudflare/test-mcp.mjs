@@ -5,12 +5,8 @@ import {
   verifyRecordingDownloadToken,
   verifySessionCookie,
 } from "./src/auth.ts";
-import { BouncerError, base64UrlEncode } from "@bouncer/client";
-import {
-  buildProtectedResourceMetadata,
-  createBouncerClient,
-  resolveBouncerConfig,
-} from "./src/bouncer.ts";
+import { BouncerClient, BouncerError, base64UrlEncode } from "@bouncer/client";
+import { getMcpResourceMetadata, resolveBouncerConfig } from "./src/bouncer.ts";
 import {
   ALL_MCP_TOOLS,
   BROWSISH_INSTANCE_TOOLS,
@@ -59,19 +55,28 @@ function signMlDsa65Jwt(secretKey, header, claims) {
     },
     "https://browsish.example.com",
   );
-  const prm = buildProtectedResourceMetadata(cfg, {
-    resourcePath: "/mcp",
-    configId: "cfg_1234567890ab",
-    resourceName: "Browsish",
-  });
-  assert.equal(prm.resource, "https://browsish.example.com/mcp");
-  assert.deepEqual(prm.authorization_servers, ["https://bouncer.semistrict.com"]);
-  assert.deepEqual(prm.scopes_supported, ["openid", "offline_access"]);
-  assert.deepEqual(prm.bearer_methods_supported, ["header"]);
-  assert.deepEqual(prm.bouncer, {
-    waitlist: true,
-    waitlist_mode: "bouncer",
-    config_id: "cfg_1234567890ab",
+  const configFetch = async (input) => {
+    const url = String(input);
+    if (url === "https://bouncer.semistrict.com/oauth/config") {
+      return Response.json({ config_id: "cfg_1234567890ab" });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  const prm = await getMcpResourceMetadata(new BouncerClient({ ...cfg, fetch: configFetch }));
+  assert.deepEqual(prm, {
+    resource: "https://browsish.example.com/mcp",
+    authorization_servers: ["https://bouncer.semistrict.com"],
+    scopes_supported: ["openid", "offline_access"],
+    bearer_methods_supported: ["header"],
+    resource_name: "Browsish",
+    bouncer: {
+      config_id: "cfg_1234567890ab",
+      orgs: false,
+      waitlist: true,
+      waitlist_mode: "bouncer",
+      default_role: "member",
+      multiple_roles: false,
+    },
   });
 
   const wwwAuth = buildWwwAuthenticateHeader("https://browsish.example.com/", {
@@ -111,10 +116,10 @@ function signMlDsa65Jwt(secretKey, header, claims) {
     }
     throw new Error(`Unexpected fetch: ${url}`);
   };
-  const client = createBouncerClient(
-    resolveBouncerConfig({}, "https://browsish.example.com"),
-    mockFetch,
-  );
+  const client = new BouncerClient({
+    ...resolveBouncerConfig({}, "https://browsish.example.com"),
+    fetch: mockFetch,
+  });
 
   const nowSec = 1_800_000_000;
   const baseClaims = {

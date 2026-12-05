@@ -23,12 +23,12 @@ import {
   verifySessionCookie,
   type SessionPayload,
 } from "./auth";
-import { BouncerError } from "@bouncer/client";
+import { BouncerError, type BouncerClient } from "@bouncer/client";
 import {
-  buildProtectedResourceMetadata,
   getBouncerClient,
+  getMcpResourceMetadata,
+  MCP_RESOURCE_PATH,
   resolveBouncerConfig,
-  type BouncerConfig,
   type BouncerEnv,
 } from "./bouncer";
 import {
@@ -3622,7 +3622,7 @@ function appendSetCookie(res: Response, setCookie: string | null): Response {
 async function resolveActiveSession(
   request: Request,
   env: Env,
-  bouncerConfig: BouncerConfig,
+  bouncer: BouncerClient,
   isHttps: boolean,
 ): Promise<{
   session: SessionPayload | null;
@@ -3650,7 +3650,7 @@ async function resolveActiveSession(
   // Rotate single-use refresh token inside the per-user Durable Object to
   // re-verify active/admin/waitlist status without racing parallel tabs.
   const userStub = env.BROWSISH_USERS.getByName(session.sub);
-  const rotated = await userStub.rotateSession(bouncerConfig);
+  const rotated = await userStub.rotateSession(bouncer.toConfig());
   if (rotated.status === "ok") {
     const nextPayload = buildSessionPayload(rotated.user, nowSec);
     const signed = await signSessionCookie(env.SHARED_SECRET, nextPayload);
@@ -4620,9 +4620,8 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const isHttps = url.protocol === "https:";
-    const bouncerConfig = resolveBouncerConfig(env, url.origin);
-    const bouncer = getBouncerClient(bouncerConfig);
-    const issuerHost = new URL(bouncerConfig.issuer).host;
+    const bouncer = getBouncerClient(resolveBouncerConfig(env, url.origin));
+    const issuerHost = new URL(bouncer.issuer).host;
 
     // --- RFC 9728 OAuth 2.1 Protected Resource Metadata (for MCP clients & Bouncer) ---
     if (
@@ -4641,15 +4640,26 @@ export default {
         });
       }
       if (request.method === "GET") {
-        const configId = await bouncer.getConfigId().catch((err) => {
-          console.warn("Failed to resolve Bouncer config_id for PRM:", err);
-          return null;
-        });
-        const metadata = buildProtectedResourceMetadata(bouncerConfig, {
-          resourcePath: "/mcp",
-          configId,
-          resourceName: "Browsish",
-        });
+        let metadata;
+        try {
+          metadata = await getMcpResourceMetadata(bouncer);
+        } catch (err) {
+          console.error("Failed to resolve Bouncer config_id for PRM:", err);
+          return Response.json(
+            {
+              error: "temporarily_unavailable",
+              error_description: "Could not register this deployment's policy with Bouncer",
+            },
+            {
+              status: 503,
+              headers: {
+                "Access-Control-Allow-Origin": "*",
+                "Cache-Control": "no-store",
+                "Retry-After": "30",
+              },
+            },
+          );
+        }
         return Response.json(metadata, {
           headers: {
             "Access-Control-Allow-Origin": "*",
@@ -4661,7 +4671,7 @@ export default {
     }
 
     // --- Streamable HTTP MCP endpoint (/mcp) authenticated via Bouncer ML-DSA-65 JWT access tokens ---
-    if (url.pathname === "/mcp" || url.pathname === "/mcp/") {
+    if (url.pathname === MCP_RESOURCE_PATH || url.pathname === `${MCP_RESOURCE_PATH}/`) {
       if (request.method === "OPTIONS") {
         return new Response(null, { status: 204, headers: mcpCorsHeaders() });
       }
@@ -4686,7 +4696,7 @@ export default {
       let accessClaims;
       try {
         accessClaims = await bouncer.verifyAccessToken(bearer, {
-          audience: [`${url.origin}/mcp`, url.origin],
+          audience: [`${url.origin}${MCP_RESOURCE_PATH}`, url.origin],
         });
       } catch (err) {
         const isScopeErr = err instanceof BouncerError && err.code === "insufficient_scope";
@@ -4998,7 +5008,7 @@ export default {
         if (existing) {
           const userStub = env.BROWSISH_USERS.getByName(existing.sub);
           await userStub
-            .revokeAndClearRefreshToken(bouncerConfig)
+            .revokeAndClearRefreshToken(bouncer.toConfig())
             .catch((err) => console.warn("Failed to revoke Bouncer token:", err));
         }
       }
@@ -5036,7 +5046,7 @@ export default {
       const resolved = await resolveActiveSession(
         request,
         env,
-        bouncerConfig,
+        bouncer,
         isHttps,
       );
       if (!resolved.session) {
@@ -5078,7 +5088,7 @@ export default {
       const resolved = await resolveActiveSession(
         request,
         env,
-        bouncerConfig,
+        bouncer,
         isHttps,
       );
       if (!resolved.session) {
@@ -5088,7 +5098,7 @@ export default {
         return appendSetCookie(
           renderLoginPage({
             issuerHost,
-            waitlist: bouncerConfig.waitlist,
+            waitlist: bouncer.waitlist,
             errorMessage: friendlyAuthError(errCode),
             returnTo: sanitizeReturnTo(url.searchParams.get("return_to")),
           }),
@@ -5142,7 +5152,7 @@ export default {
       const resolved = await resolveActiveSession(
         request,
         env,
-        bouncerConfig,
+        bouncer,
         isHttps,
       );
       if (!resolved.session) {
@@ -5431,7 +5441,7 @@ export default {
       const resolved = await resolveActiveSession(
         request,
         env,
-        bouncerConfig,
+        bouncer,
         isHttps,
       );
       if (!resolved.session) {

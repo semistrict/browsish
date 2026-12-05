@@ -1,8 +1,13 @@
 // Browsish glue around the official Bouncer (https://bouncer.semistrict.com)
-// client SDK: Worker env parsing, per-isolate client reuse, and RFC 9728
+// client SDK: Worker env parsing, per-isolate client reuse, and the RFC 9728
 // Protected Resource Metadata for the /mcp endpoint.
 
-import { BouncerClient, DEFAULT_BOUNCER_ISSUER, type WaitlistMode } from "@bouncer/client";
+import {
+  BouncerClient,
+  DEFAULT_BOUNCER_ISSUER,
+  type BouncerClientConfig,
+  type WaitlistMode,
+} from "@bouncer/client";
 
 export interface BouncerEnv {
   BOUNCER_ISSUER?: string;
@@ -12,21 +17,10 @@ export interface BouncerEnv {
   BOUNCER_ALLOWED_DOMAINS?: string;
 }
 
-/**
- * Plain-data Bouncer settings for one deployment origin. Kept serializable so
- * it can cross Durable Object RPC boundaries; turn it into a client with
- * {@link getBouncerClient}.
- */
-export interface BouncerConfig {
-  issuer: string;
-  origin: string;
-  redirectUri: string;
-  waitlist: boolean;
-  waitlistMode: WaitlistMode;
-  admins: string[];
-  allowedDomains: string[];
-  offlineAccess: boolean;
-}
+/** Plain, structured-cloneable client config (what `BouncerClient.toConfig()` returns). */
+export type BouncerConfig = Omit<BouncerClientConfig, "fetch">;
+
+export const MCP_RESOURCE_PATH = "/mcp";
 
 function parseList(raw: string | undefined): string[] {
   if (!raw) return [];
@@ -54,11 +48,8 @@ function parseBooleanDefault(raw: string | undefined, fallback: boolean): boolea
 export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerConfig {
   const normalizedOrigin = new URL(origin).origin;
   const rawIssuer = (env.BOUNCER_ISSUER ?? "").trim() || DEFAULT_BOUNCER_ISSUER;
-  const issuer = new URL(rawIssuer).origin;
-  const waitlist = parseBooleanDefault(env.BOUNCER_WAITLIST, true);
   const waitlistMode: WaitlistMode =
     env.BOUNCER_WAITLIST_MODE?.trim().toLowerCase() === "app" ? "app" : "bouncer";
-  const admins = parseList(env.BOUNCER_ADMINS);
   const allowedDomains = [
     ...new Set(
       parseList(env.BOUNCER_ALLOWED_DOMAINS)
@@ -67,72 +58,38 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
     ),
   ];
   return {
-    issuer,
+    issuer: new URL(rawIssuer).origin,
     origin: normalizedOrigin,
     redirectUri: `${normalizedOrigin}/auth/callback`,
-    waitlist,
+    waitlist: parseBooleanDefault(env.BOUNCER_WAITLIST, true),
     waitlistMode,
-    admins,
+    admins: parseList(env.BOUNCER_ADMINS),
     allowedDomains,
     offlineAccess: true,
   };
 }
 
-export function createBouncerClient(
-  config: BouncerConfig,
-  fetchImpl?: typeof fetch,
-): BouncerClient {
-  return new BouncerClient({
-    issuer: config.issuer,
-    origin: config.origin,
-    redirectUri: config.redirectUri,
-    waitlist: config.waitlist,
-    waitlistMode: config.waitlistMode,
-    admins: config.admins,
-    allowedDomains: config.allowedDomains,
-    offlineAccess: config.offlineAccess,
-    ...(fetchImpl ? { fetch: fetchImpl } : {}),
-  });
-}
-
 // One client per distinct config per isolate, so the registered `config_id`
-// and the JWKS stay cached across requests.
+// and the JWKS stay cached across requests and Durable Object RPC calls.
 const clients = new Map<string, BouncerClient>();
 
 export function getBouncerClient(config: BouncerConfig): BouncerClient {
   const key = JSON.stringify(config);
   let client = clients.get(key);
   if (!client) {
-    client = createBouncerClient(config);
+    client = new BouncerClient(config);
     clients.set(key, client);
   }
   return client;
 }
 
-export function buildProtectedResourceMetadata(
-  config: BouncerConfig,
-  options: {
-    resourcePath?: string;
-    configId?: string | null;
-    resourceName?: string;
-  } = {},
-): Record<string, unknown> {
-  const path = options.resourcePath ?? "/mcp";
-  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  const resource = `${config.origin}${normalizedPath === "/" ? "" : normalizedPath}`;
-  const bouncerBlock: Record<string, unknown> = {
-    waitlist: config.waitlist,
-    waitlist_mode: config.waitlistMode,
-  };
-  if (options.configId) {
-    bouncerBlock.config_id = options.configId;
-  }
-  return {
-    resource,
-    authorization_servers: [config.issuer],
-    scopes_supported: config.offlineAccess ? ["openid", "offline_access"] : ["openid"],
-    bearer_methods_supported: ["header"],
-    resource_name: options.resourceName ?? "Browsish",
-    bouncer: bouncerBlock,
-  };
+/** RFC 9728 metadata advertising Bouncer as the authorization server for `/mcp`. */
+export async function getMcpResourceMetadata(
+  client: BouncerClient,
+): Promise<Record<string, unknown>> {
+  const metadata = await client.getProtectedResourceMetadata({
+    resource: `${client.origin}${MCP_RESOURCE_PATH}`,
+    scopesSupported: client.offlineAccess ? ["openid", "offline_access"] : ["openid"],
+  });
+  return { ...metadata, resource_name: "Browsish" };
 }
