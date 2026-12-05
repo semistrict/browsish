@@ -66,14 +66,12 @@ export function zipStore(entries: ZipEntry[]): Blob {
 }
 
 /** Zips files picked with `<input webkitdirectory>`, dropping the picked folder's name. */
-export async function zipPickedFolder(files: FileList): Promise<{ zip: Blob; folder: string }> {
-  const list = Array.from(files);
-  const folder = (list[0]?.webkitRelativePath || "").split("/")[0] || "extension";
+export async function zipPickedFolder(files: FileList): Promise<Blob> {
   const entries: ZipEntry[] = [];
-  for (const file of list) {
+  for (const file of Array.from(files)) {
     const rel = file.webkitRelativePath.split("/").slice(1).join("/");
     if (!rel) continue;
     entries.push({ name: rel, data: new Uint8Array(await file.arrayBuffer()) });
   }
-  return { zip: zipStore(entries), folder };
+  return zipStore(entries);
 }

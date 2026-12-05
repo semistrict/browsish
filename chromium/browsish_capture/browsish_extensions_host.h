@@ -232,6 +232,7 @@ class BrowsishExtensionsHost final
   content::ServiceWorkerContext* service_worker_context() const;
   bool IsServiceWorkerRunning(const extensions::Extension& extension) const;
   void MaybeAdoptHost(extensions::ExtensionHost* host);
+  void ExpirePendingLoad(const std::string& req_id);
   void FinishPendingLoad(const base::FilePath& path,
                          const extensions::Extension* extension,
                          const std::string& error);

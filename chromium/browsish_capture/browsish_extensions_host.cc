@@ -4,6 +4,7 @@
 
 #include "chrome/browser/browsish/browsish_extensions_host.h"
 
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -83,6 +84,7 @@ namespace {
 
 constexpr char kPromptPrefix[] = "extprompt-";
 constexpr base::TimeDelta kContextMenuTimeout = base::Seconds(5);
+constexpr base::TimeDelta kReloadTimeout = base::Seconds(12);
 
 // The single live host, used by the static install-prompt override.
 BrowsishExtensionsHost* g_extensions_host = nullptr;
@@ -704,6 +706,10 @@ void BrowsishExtensionsHost::HandleUninstall(const std::string& req_id,
     delegate_->ReplyHostError(req_id, "missing id");
     return;
   }
+  if (!FindAny(*id)) {
+    delegate_->ReplyHostError(req_id, "extension not found");
+    return;
+  }
   std::u16string err;
   if (!extensions::ExtensionRegistrar::Get(profile_)->UninstallExtension(
           *id, extensions::UNINSTALL_REASON_USER_INITIATED, &err)) {
@@ -770,11 +776,39 @@ void BrowsishExtensionsHost::HandleReload(const std::string& req_id,
                               "only unpacked extensions can be reloaded");
     return;
   }
+  if (!FindEnabled(ext->id())) {
+    delegate_->ReplyHostError(req_id, "enable the extension before reloading");
+    return;
+  }
+  if (std::ranges::any_of(pending_loads_, [&](const PendingLoad& p) {
+        return p.extension_id == ext->id();
+      })) {
+    delegate_->ReplyHostError(req_id,
+                              "a reload of this extension is in progress");
+    return;
+  }
   pending_loads_.push_back({req_id, ext->path(), ext->id()});
+  // A reload that neither loads nor fails (no load/error notification) must
+  // not leave its request waiting forever or answer a later one.
+  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+      FROM_HERE,
+      base::BindOnce(&BrowsishExtensionsHost::ExpirePendingLoad,
+                     weak_factory_.GetWeakPtr(), req_id),
+      kReloadTimeout);
   // Same path as the Reload button in chrome://extensions: unload, re-read
   // the directory, and load again (keeping the extension id).
   extensions::ExtensionRegistrar::Get(profile_)
       ->ReloadExtensionWithQuietFailure(ext->id());
+}
+
+void BrowsishExtensionsHost::ExpirePendingLoad(const std::string& req_id) {
+  auto it = std::ranges::find(pending_loads_, req_id, &PendingLoad::req_id);
+  if (it == pending_loads_.end()) {
+    return;
+  }
+  pending_loads_.erase(it);
+  delegate_->ReplyHostError(req_id,
+                            "the extension did not finish reloading in time");
 }
 
 void BrowsishExtensionsHost::FinishPendingLoad(

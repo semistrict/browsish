@@ -7,6 +7,7 @@
 // uses the regular browser_* tools after `browsish_extension_select_surface` (or a click
 // that opens a popup) makes that surface the current Playwright tab.
 
+import fs from "node:fs/promises";
 import path from "node:path";
 import { zipDirectory } from "./zip.mjs";
 
@@ -60,7 +61,7 @@ export const EXTENSION_TOOLS = [
     {
       path: { type: "string", description: "Absolute path of the unpacked extension directory (e.g. a build's dist/)." },
       zip_base64: { type: "string", description: "Base64 zip of the extension directory (manifest.json at the top level or in one folder)." },
-      name: { type: "string", description: "Stable slot name for uploads; defaults to the manifest name." },
+      name: { type: "string", description: "Stable slot name for uploads; defaults to the manifest name. Uploads with the same name replace each other (same extension id)." },
     },
   ),
   tool(
@@ -428,11 +429,17 @@ async function findServiceWorker(context, extensionId, timeoutMs = 5000) {
   }
 }
 
+async function realpathOrSelf(p) {
+  return fs.realpath(path.resolve(p)).catch(() => path.resolve(p));
+}
+
 async function uploadBody(args) {
   if (args.zip_base64) return { zip_base64: args.zip_base64, name: args.name };
   if (args.path) {
     const zip = await zipDirectory(path.resolve(args.path));
-    return { zip_base64: zip.toString("base64"), name: args.name ?? path.basename(path.resolve(args.path)) };
+    // Without a name the server uses the manifest name, so two builds both
+    // living in dist/ folders get separate slots.
+    return { zip_base64: zip.toString("base64"), name: args.name };
   }
   return null;
 }
@@ -467,12 +474,13 @@ export async function callExtensionTool(name, args, deps) {
     case "browsish_extension_reload": {
       const id = required(args, "extension_id");
       const current = await api(`/api/extensions/${enc(id)}`);
-      const loadedFromPath = current.extension?.path;
       // A build loaded in place from this machine is re-read directly; uploads need the new files.
-      const upload =
-        args.zip_base64 || (args.path && !(isLoopback(deps.config.browsishHttp) && path.resolve(args.path) === loadedFromPath))
-          ? await uploadBody(args)
-          : null;
+      const loadedInPlace =
+        args.path &&
+        isLoopback(deps.config.browsishHttp) &&
+        current.extension?.path &&
+        (await realpathOrSelf(args.path)) === (await realpathOrSelf(current.extension.path));
+      const upload = args.zip_base64 || (args.path && !loadedInPlace) ? await uploadBody(args) : null;
       return result(await api(`/api/extensions/${enc(id)}/reload`, { method: "POST", body: upload ?? {}, timeoutMs: 60_000 }));
     }
     case "browsish_extension_click_action": {

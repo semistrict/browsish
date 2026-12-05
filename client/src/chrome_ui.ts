@@ -1401,14 +1401,13 @@ export class ChromeUiController {
     await this.refreshExtensions();
   }
 
-  private pickFolder(onPicked: (zip: Blob, folder: string) => void): void {
+  private pickFolder(onPicked: (zip: Blob) => void): void {
     const f = document.createElement("input");
     f.type = "file";
     f.webkitdirectory = true;
     f.addEventListener("change", async () => {
       if (!f.files?.length) return;
-      const { zip, folder } = await zipPickedFolder(f.files);
-      onPicked(zip, folder);
+      onPicked(await zipPickedFolder(f.files));
     });
     f.click();
   }
@@ -1425,10 +1424,10 @@ export class ChromeUiController {
     row.className = "drawer-row-actions";
     row.style.marginTop = "8px";
     row.append(
+      // Uploads are slotted by manifest name, so every build folder (often
+      // all called dist/) gets its own stable extension id.
       this.drawerButton("Choose folder…", () =>
-        this.pickFolder((zip, folder) =>
-          void this.uploadUnpacked(`/api/extensions/unpacked?name=${encodeURIComponent(folder)}`, zip, status),
-        ),
+        this.pickFolder((zip) => void this.uploadUnpacked("/api/extensions/unpacked", zip, status)),
       "primary"),
       this.drawerButton("Upload .zip", () => {
         const f = document.createElement("input");
@@ -1436,7 +1435,7 @@ export class ChromeUiController {
         f.accept = ".zip,application/zip";
         f.addEventListener("change", () => {
           const file = f.files?.[0];
-          if (file) void this.uploadUnpacked(`/api/extensions/unpacked?name=${encodeURIComponent(file.name.replace(/\.zip$/i, ""))}`, file, status);
+          if (file) void this.uploadUnpacked("/api/extensions/unpacked", file, status);
         });
         f.click();
       }),

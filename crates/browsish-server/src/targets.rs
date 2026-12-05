@@ -15,6 +15,14 @@ use serde_json::{Value, json};
 
 use crate::{AppState, ProducerBackend, TabEntry, inproc_tab_handles};
 
+/// Chrome assigns ids from here up to the targets it creates (see
+/// `BrowsishChromeHost::next_adopted_tab_id_`); Browsish-opened tabs count up from 1.
+const CHROME_CREATED_TAB_ID_BASE: u32 = 1 << 30;
+
+pub(crate) fn is_chrome_created(tab_id: u32) -> bool {
+    tab_id >= CHROME_CREATED_TAB_ID_BASE
+}
+
 pub(crate) async fn handle_target_event(state: &Arc<AppState>, event: &Value) {
     match event.get("event").and_then(Value::as_str) {
         Some("target.created") => adopt_chrome_target(state, event).await,
@@ -86,6 +94,7 @@ async fn adopt_chrome_target(state: &Arc<AppState>, event: &Value) {
         .await
     {
         tracing::info!(tab_id, kind = kind.as_str(), %err, "Chrome target went away before attach");
+        state.tab_pool.lock().unwrap().closed_before_adoption.remove(&tab_id);
         drop(session);
         return;
     }
@@ -103,6 +112,12 @@ async fn adopt_chrome_target(state: &Arc<AppState>, event: &Value) {
 
     {
         let mut pool = state.tab_pool.lock().unwrap();
+        if pool.closed_before_adoption.remove(&tab_id) {
+            drop(pool);
+            tracing::info!(tab_id, kind = kind.as_str(), "Chrome target closed during adoption");
+            drop(session);
+            return;
+        }
         pool.tabs.push(TabEntry {
             tab_id,
             session: Arc::new(session),

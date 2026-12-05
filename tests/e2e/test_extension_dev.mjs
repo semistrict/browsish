@@ -401,6 +401,10 @@ try {
   const third = await callJson("browsish_extension_load_unpacked", { zip_base64: zip, name: "keyless-fixture" });
   assert.equal(third.extension.id, first.extension.id);
   await callJson("browsish_extension_uninstall", { extension_id: first.extension.id });
+  assert.match(
+    await callError("browsish_extension_uninstall", { extension_id: first.extension.id }),
+    /extension not found/,
+  );
 
   console.log("\nALL EXTENSION DEVELOPMENT E2E CHECKS PASSED");
 } catch (err) {

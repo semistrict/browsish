@@ -170,6 +170,8 @@ struct TabPool {
     tabs: Vec<TabEntry>,
     /// DevTools target id of each tab, as seen by CDP clients on `--remote-debugging-port`.
     devtools_ids: HashMap<u32, String>,
+    /// Chrome-created targets that closed while their adoption was still in flight.
+    closed_before_adoption: HashSet<u32>,
     active_tab_id: u32,
     next_tab_id: u32,
     last_viewport: (f32, f32, f32),
@@ -180,6 +182,7 @@ impl Default for TabPool {
         Self {
             tabs: Vec::new(),
             devtools_ids: HashMap::new(),
+            closed_before_adoption: HashSet::new(),
             active_tab_id: 0,
             next_tab_id: 1,
             last_viewport: (1280.0, 800.0, 1.0),
@@ -683,7 +686,15 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
     tokio::spawn(async move {
         while let Some(raw_id) = tab_closed_rx.recv().await {
             let id = raw_id as u32;
-            let removed = tab_closed_state.tab_pool.lock().unwrap().remove(id);
+            let removed = {
+                let mut pool = tab_closed_state.tab_pool.lock().unwrap();
+                let removed = pool.remove(id);
+                if removed.is_none() && targets::is_chrome_created(id) {
+                    // Adoption may still be awaiting Chrome's attach reply.
+                    pool.closed_before_adoption.insert(id);
+                }
+                removed
+            };
             if let Some(removed) = removed {
                 let next_active_id = removed.next_active.as_ref().map_or(0, |(id, _)| *id);
                 tracing::info!(tab_id = id, next_active_id, "removed externally closed tab from pool");

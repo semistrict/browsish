@@ -245,6 +245,20 @@ fn parse_upload(headers: &HeaderMap, body: &Bytes) -> Result<(Value, Option<Vec<
     Ok((parsed, zip))
 }
 
+/// The directory uploads are staged in, with symlinks resolved: Chrome records an unpacked
+/// extension's path in canonical form, and staged paths are compared against it.
+fn staging_root(state: &AppState) -> Result<PathBuf, ApiError> {
+    let root = state.chrome_bridge.extension_stage_dir().join(UNPACKED_DIR);
+    std::fs::create_dir_all(&root)
+        .and_then(|()| std::fs::canonicalize(&root))
+        .map_err(|e| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("staging directory {}: {e}", root.display()),
+            )
+        })
+}
+
 async fn stage_zip(root: PathBuf, slot: Option<String>, zip: Vec<u8>) -> Result<PathBuf, ApiError> {
     tokio::task::spawn_blocking(move || stage_unpacked_zip(&root, slot.as_deref(), &zip))
         .await
@@ -276,8 +290,7 @@ async fn load_unpacked(
             .map(String::as_str)
             .or_else(|| parsed.get("name").and_then(Value::as_str))
             .map(str::to_owned);
-        let root = state.chrome_bridge.extension_stage_dir().join(UNPACKED_DIR);
-        (stage_zip(root, slot, zip).await?, true)
+        (stage_zip(staging_root(&state)?, slot, zip).await?, true)
     } else if let Some(path) = parsed.get("path").and_then(Value::as_str) {
         let dir = PathBuf::from(path);
         if !dir.is_absolute() {
@@ -323,7 +336,7 @@ async fn reload_extension(
             .pointer("/extension/path")
             .and_then(Value::as_str)
             .ok_or_else(|| error(StatusCode::BAD_REQUEST, "extension is not unpacked"))?;
-        let root = state.chrome_bridge.extension_stage_dir().join(UNPACKED_DIR);
+        let root = staging_root(&state)?;
         let slot = staged_slot(&root, Path::new(path)).ok_or_else(|| {
             error(
                 StatusCode::BAD_REQUEST,
@@ -653,8 +666,9 @@ fn sanitize_slot(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-/// The slot name of `path` when it is a staged upload directly under `root`.
+/// The slot name of `path` when it is a staged upload directly under `root` (canonical).
 fn staged_slot(root: &Path, path: &Path) -> Option<String> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let rel = path.strip_prefix(root).ok()?;
     let mut comps = rel.components();
     match (comps.next(), comps.next()) {
@@ -764,10 +778,11 @@ mod tests {
         buf.into_inner()
     }
 
+    /// A fresh canonical directory (as `staging_root` returns).
     fn temp_root(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("browsish-stage-test-{name}-{}", crate::now_epoch_ms()));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        std::fs::canonicalize(dir).unwrap()
     }
 
     #[test]
@@ -790,6 +805,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir2.join("popup.html")).unwrap(), "v2");
         assert_eq!(staged_slot(&root, &dir2).as_deref(), Some("My-Ext"));
         assert_eq!(staged_slot(&root, Path::new("/elsewhere/ext")), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_slot_sees_through_symlinked_paths() {
+        let root = temp_root("symlink");
+        let zip = make_zip(&[("manifest.json", r#"{"name":"Linked","version":"1","manifest_version":3}"#)]);
+        let dir = stage_unpacked_zip(&root, None, &zip).unwrap();
+        let link = std::env::temp_dir().join(format!("browsish-stage-link-{}", crate::now_epoch_ms()));
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert_eq!(staged_slot(&root, &link.join("Linked")).as_deref(), Some("Linked"));
+        assert_eq!(staged_slot(&root, &dir).as_deref(), Some("Linked"));
+        std::fs::remove_file(&link).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
