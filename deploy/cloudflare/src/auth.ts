@@ -12,9 +12,20 @@ export const SESSION_COOKIE = "browsish_session";
 export const OAUTH_STATE_TTL_SEC = 10 * 60; // 10 minutes
 export const SESSION_TTL_SEC = 7 * 24 * 60 * 60; // 7 days
 export const SESSION_REFRESH_INTERVAL_SEC = 60 * 60; // re-check Bouncer every 1 hour
+export const RECORDING_DOWNLOAD_DEFAULT_TTL_SEC = 60 * 60; // 1 hour
+export const RECORDING_DOWNLOAD_MAX_TTL_SEC = 7 * 24 * 60 * 60; // 7 days
 
 const OAUTH_DOMAIN_PREFIX = "browsish:oauth-state:v1:";
 const SESSION_DOMAIN_PREFIX = "browsish:session:v1:";
+const RECORDING_DOWNLOAD_DOMAIN_PREFIX = "browsish:recording-dl:v1:";
+
+export interface RecordingDownloadPayload {
+  recordingId: string;
+  r2Key: string;
+  contentType: string;
+  filename: string;
+  exp: number;
+}
 
 export interface OAuthStatePayload {
   state: string;
@@ -210,6 +221,40 @@ export async function verifySessionCookie(
     typeof parsed.isAdmin !== "boolean" ||
     typeof parsed.waitlisted !== "boolean" ||
     typeof parsed.refreshAfter !== "number"
+  ) {
+    return null;
+  }
+  return parsed;
+}
+
+export async function signRecordingDownloadToken(
+  secret: string,
+  payload: RecordingDownloadPayload,
+): Promise<string> {
+  return signScopedPayload(secret, RECORDING_DOWNLOAD_DOMAIN_PREFIX, payload);
+}
+
+export async function verifyRecordingDownloadToken(
+  secret: string,
+  token: string,
+  nowSec?: number,
+): Promise<RecordingDownloadPayload | null> {
+  const parsed = await verifyScopedPayload<RecordingDownloadPayload>(
+    secret,
+    RECORDING_DOWNLOAD_DOMAIN_PREFIX,
+    token,
+    nowSec,
+  );
+  if (
+    !parsed ||
+    typeof parsed.recordingId !== "string" ||
+    !parsed.recordingId ||
+    typeof parsed.r2Key !== "string" ||
+    !parsed.r2Key.startsWith("recordings/") ||
+    typeof parsed.contentType !== "string" ||
+    !parsed.contentType ||
+    typeof parsed.filename !== "string" ||
+    !parsed.filename
   ) {
     return null;
   }

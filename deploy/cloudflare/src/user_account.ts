@@ -26,6 +26,20 @@ export type UserInstanceRecord = {
   last_opened_at: number;
 };
 
+export type UserRecordingRecord = {
+  recording_id: string;
+  instance_id: string;
+  instance_slug: string;
+  instance_label: string;
+  r2_key: string;
+  format: string;
+  content_type: string;
+  size_bytes: number;
+  duration_ms: number;
+  fps: number;
+  created_at: number;
+};
+
 export type AccountTailscaleInternalConfig = {
   configured: boolean;
   authKey: string;
@@ -76,6 +90,19 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
         CREATE TABLE IF NOT EXISTS auth_state (
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS user_recordings (
+          recording_id TEXT PRIMARY KEY,
+          instance_id TEXT NOT NULL,
+          instance_slug TEXT NOT NULL,
+          instance_label TEXT NOT NULL,
+          r2_key TEXT NOT NULL,
+          format TEXT NOT NULL,
+          content_type TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL,
+          duration_ms INTEGER NOT NULL,
+          fps INTEGER NOT NULL,
+          created_at INTEGER NOT NULL
         );
       `);
     });
@@ -505,5 +532,74 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
     };
     this.setAuthValue("tailscale_config", JSON.stringify(next));
     return this.toPublicTailscale(next);
+  }
+
+  async saveRecording(record: UserRecordingRecord): Promise<UserRecordingRecord> {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO user_recordings (
+         recording_id, instance_id, instance_slug, instance_label,
+         r2_key, format, content_type, size_bytes, duration_ms, fps, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(recording_id) DO UPDATE SET
+         instance_id = excluded.instance_id,
+         instance_slug = excluded.instance_slug,
+         instance_label = excluded.instance_label,
+         r2_key = excluded.r2_key,
+         format = excluded.format,
+         content_type = excluded.content_type,
+         size_bytes = excluded.size_bytes,
+         duration_ms = excluded.duration_ms,
+         fps = excluded.fps,
+         created_at = excluded.created_at`,
+      record.recording_id,
+      record.instance_id,
+      record.instance_slug,
+      record.instance_label,
+      record.r2_key,
+      record.format,
+      record.content_type,
+      record.size_bytes,
+      record.duration_ms,
+      record.fps,
+      record.created_at,
+    );
+    return record;
+  }
+
+  async listRecordings(limit = 50): Promise<UserRecordingRecord[]> {
+    const capped = Math.max(1, Math.min(200, Math.floor(limit)));
+    return this.ctx.storage.sql
+      .exec<UserRecordingRecord>(
+        `SELECT recording_id, instance_id, instance_slug, instance_label,
+                r2_key, format, content_type, size_bytes, duration_ms, fps, created_at
+         FROM user_recordings
+         ORDER BY created_at DESC
+         LIMIT ?`,
+        capped,
+      )
+      .toArray();
+  }
+
+  async getRecording(recordingId: string): Promise<UserRecordingRecord | null> {
+    const rows = this.ctx.storage.sql
+      .exec<UserRecordingRecord>(
+        `SELECT recording_id, instance_id, instance_slug, instance_label,
+                r2_key, format, content_type, size_bytes, duration_ms, fps, created_at
+         FROM user_recordings
+         WHERE recording_id = ?`,
+        recordingId,
+      )
+      .toArray();
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  async deleteRecording(recordingId: string): Promise<UserRecordingRecord | null> {
+    const existing = await this.getRecording(recordingId);
+    if (!existing) return null;
+    this.ctx.storage.sql.exec(
+      "DELETE FROM user_recordings WHERE recording_id = ?",
+      recordingId,
+    );
+    return existing;
   }
 }

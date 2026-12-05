@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import {
+  signRecordingDownloadToken,
+  verifyRecordingDownloadToken,
+  verifySessionCookie,
+} from "./src/auth.ts";
+import {
   BouncerError,
   buildProtectedResourceMetadata,
   clearBouncerCaches,
@@ -359,6 +364,112 @@ async function signEs256Jwt(privateKey, header, claims) {
       if (selectedSlug === identifier) selectedSlug = null;
       return { slug: rec.slug, instanceId: rec.instanceId, label: rec.label, destroyed: true };
     },
+    async startVideoRecording(params) {
+      return {
+        recordingId: "rec_test_1",
+        instanceSlug: params.instance || selectedSlug || "work",
+        instanceId: "u-abcde12345-work-112233",
+        format: params.format || "mp4",
+        contentType: params.format === "webm" ? "video/webm" : "video/mp4",
+        fps: params.fps || 15,
+        quality: params.quality || 80,
+        maxDurationSec: params.maxDurationSec || 300,
+        startedAt: 1_800_000_000_000,
+        targetUrl: "https://example.com/",
+        targetTitle: "Example Domain",
+      };
+    },
+    async stopVideoRecording(params) {
+      return {
+        recording: {
+          recordingId: params.recordingId || "rec_test_1",
+          instanceId: "u-abcde12345-work-112233",
+          instanceSlug: params.instance || selectedSlug || "work",
+          instanceLabel: "Work Primary",
+          format: "mp4",
+          contentType: "video/mp4",
+          sizeBytes: 123456,
+          durationMs: 4200,
+          fps: 15,
+          createdAt: 1_800_000_004_200,
+        },
+        downloadUrl: "https://browsish.example.com/api/recordings/download/signed-tok",
+        expiresAt: 1_800_003_604_200,
+        framesWritten: 63,
+        cdpFramesReceived: 12,
+      };
+    },
+    async listRecordings() {
+      return {
+        recordings: [
+          {
+            recordingId: "rec_test_1",
+            instanceId: "u-abcde12345-work-112233",
+            instanceSlug: "work",
+            instanceLabel: "Work Primary",
+            format: "mp4",
+            contentType: "video/mp4",
+            sizeBytes: 123456,
+            durationMs: 4200,
+            fps: 15,
+            createdAt: 1_800_000_004_200,
+          },
+        ],
+        activeRecordings: [],
+      };
+    },
+    async getRecordingUrl(params) {
+      return {
+        recording: {
+          recordingId: params.recordingId,
+          instanceId: "u-abcde12345-work-112233",
+          instanceSlug: "work",
+          instanceLabel: "Work Primary",
+          format: "mp4",
+          contentType: "video/mp4",
+          sizeBytes: 123456,
+          durationMs: 4200,
+          fps: 15,
+          createdAt: 1_800_000_004_200,
+        },
+        downloadUrl: `https://browsish.example.com/api/recordings/download/signed-tok${params.download ? "?download=1" : ""}`,
+        expiresAt: 1_800_003_604_200,
+      };
+    },
+    async deleteRecording(recordingId) {
+      return { recordingId, deleted: true };
+    },
+    async getTailscaleStatus(params) {
+      return {
+        configured: true,
+        keyHint: "tskey-auth-k••••1234",
+        exitNode: "100.64.0.2",
+        tailnetName: "example.ts.net",
+        exitNodes: [{ id: "n1", hostName: "home-exit", ip: "100.64.0.2", online: true, active: true }],
+        runningBrowsers: 1,
+        backendState: "Running",
+        egressIp: params.checkEgressIp ? "203.0.113.42" : null,
+      };
+    },
+    async configureTailscale(params) {
+      return {
+        configured: true,
+        keyHint: "tskey-auth-k••••1234",
+        exitNode: params.exitNode ?? "",
+        syncedRunning: params.wakeIfNeeded ? 1 : 0,
+        backendState: "Running",
+      };
+    },
+    async disconnectTailscale() {
+      return {
+        configured: false,
+        keyHint: null,
+        exitNode: "",
+        syncedRunning: 1,
+        backendState: "Disconnected",
+        egressIp: null,
+      };
+    },
     async callPlaywrightTool(params) {
       playwrightCalls.push(params);
       if (params.name === "browser_take_screenshot") {
@@ -533,6 +644,123 @@ async function signEs256Jwt(privateKey, header, claims) {
     params: { name: "not_a_real_tool", arguments: {} },
   });
   assert.equal(unknownTool.json.result.isError, true);
+
+  // Video recording tools
+  const recStart = await rpc({
+    jsonrpc: "2.0",
+    id: 13,
+    method: "tools/call",
+    params: {
+      name: "browsish_start_video_recording",
+      arguments: { format: "mp4", fps: 20, quality: 85 },
+    },
+  });
+  assert.equal(JSON.parse(recStart.json.result.content[0].text).recordingId, "rec_test_1");
+  assert.equal(JSON.parse(recStart.json.result.content[0].text).fps, 20);
+
+  const recBadFmt = await rpc({
+    jsonrpc: "2.0",
+    id: 14,
+    method: "tools/call",
+    params: { name: "browsish_start_video_recording", arguments: { format: "avi" } },
+  });
+  assert.equal(recBadFmt.json.result.isError, true);
+
+  const recStop = await rpc({
+    jsonrpc: "2.0",
+    id: 15,
+    method: "tools/call",
+    params: { name: "browsish_stop_video_recording", arguments: { expires_in_seconds: 7200 } },
+  });
+  const recStopObj = JSON.parse(recStop.json.result.content[0].text);
+  assert.equal(recStopObj.recording.recordingId, "rec_test_1");
+  assert.ok(recStopObj.downloadUrl.includes("/api/recordings/download/"));
+
+  const recList = await rpc({
+    jsonrpc: "2.0",
+    id: 16,
+    method: "tools/call",
+    params: { name: "browsish_list_recordings", arguments: { limit: 10 } },
+  });
+  assert.equal(JSON.parse(recList.json.result.content[0].text).recordings.length, 1);
+
+  const recUrl = await rpc({
+    jsonrpc: "2.0",
+    id: 17,
+    method: "tools/call",
+    params: {
+      name: "browsish_get_recording_url",
+      arguments: { recording_id: "rec_test_1", download: true },
+    },
+  });
+  assert.ok(JSON.parse(recUrl.json.result.content[0].text).downloadUrl.endsWith("?download=1"));
+
+  const recDel = await rpc({
+    jsonrpc: "2.0",
+    id: 18,
+    method: "tools/call",
+    params: { name: "browsish_delete_recording", arguments: { recording_id: "rec_test_1" } },
+  });
+  assert.equal(JSON.parse(recDel.json.result.content[0].text).deleted, true);
+
+  // Tailscale tools
+  const tsStatus = await rpc({
+    jsonrpc: "2.0",
+    id: 19,
+    method: "tools/call",
+    params: { name: "browsish_tailscale_status", arguments: { check_egress_ip: true } },
+  });
+  assert.equal(JSON.parse(tsStatus.json.result.content[0].text).egressIp, "203.0.113.42");
+
+  const tsConf = await rpc({
+    jsonrpc: "2.0",
+    id: 20,
+    method: "tools/call",
+    params: {
+      name: "browsish_tailscale_configure",
+      arguments: { auth_key: "tskey-auth-test-1234", exit_node: "home-exit", wake_if_needed: true },
+    },
+  });
+  assert.equal(JSON.parse(tsConf.json.result.content[0].text).exitNode, "home-exit");
+  assert.equal(JSON.parse(tsConf.json.result.content[0].text).syncedRunning, 1);
+
+  const tsDisc = await rpc({
+    jsonrpc: "2.0",
+    id: 21,
+    method: "tools/call",
+    params: { name: "browsish_tailscale_disconnect", arguments: {} },
+  });
+  assert.equal(JSON.parse(tsDisc.json.result.content[0].text).configured, false);
 }
 
-console.log("ALL MCP + Bouncer OAuth 2.1 + Playwright tool tests passed!");
+// 5. Signed recording download token verification & domain separation
+{
+  const secret = "test-shared-secret-for-recordings";
+  const nowSec = 1_800_000_000;
+  const tok = await signRecordingDownloadToken(secret, {
+    recordingId: "rec_abc",
+    r2Key: "recordings/u-1234567890/rec_abc.mp4",
+    contentType: "video/mp4",
+    filename: "work-rec_abc.mp4",
+    exp: nowSec + 3600,
+  });
+  const ok = await verifyRecordingDownloadToken(secret, tok, nowSec);
+  assert.equal(ok?.recordingId, "rec_abc");
+  assert.equal(ok?.r2Key, "recordings/u-1234567890/rec_abc.mp4");
+  assert.equal(await verifyRecordingDownloadToken(secret, tok, nowSec + 3601), null);
+  assert.equal(await verifyRecordingDownloadToken("wrong-secret", tok, nowSec), null);
+  // Domain separation: cannot be reused as a session cookie
+  assert.equal(await verifySessionCookie(secret, tok, nowSec), null);
+
+  // Reject keys outside recordings/ prefix
+  const badKeyTok = await signRecordingDownloadToken(secret, {
+    recordingId: "rec_evil",
+    r2Key: "profiles/victim/backup.tar.gz",
+    contentType: "application/gzip",
+    filename: "backup.tar.gz",
+    exp: nowSec + 3600,
+  });
+  assert.equal(await verifyRecordingDownloadToken(secret, badKeyTok, nowSec), null);
+}
+
+console.log("ALL MCP + Bouncer OAuth 2.1 + Playwright + Recording + Tailscale tests passed!");

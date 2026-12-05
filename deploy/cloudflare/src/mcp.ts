@@ -22,8 +22,10 @@ export const MCP_SERVER_INFO = {
 } as const;
 
 export const MCP_INSTRUCTIONS = [
-  "Browsish provides persistent cloud Chromium browser instances with full Playwright MCP automation and screenshot capture.",
+  "Browsish provides persistent cloud Chromium browser instances with full Playwright MCP automation, screenshot capture, R2 video recording, and account-wide Tailscale exit-node routing.",
   "Use browsish_list_instances, browsish_create_instance, browsish_select_instance, browsish_rename_instance, browsish_get_instance_status, browsish_snapshot_instance, browsish_sleep_instance, and browsish_delete_instance to manage the user's browser instances.",
+  "Use browsish_start_video_recording and browsish_stop_video_recording to record browser activity as MP4/WebM directly to R2, and browsish_list_recordings, browsish_get_recording_url, and browsish_delete_recording to retrieve signed download URLs or manage saved recordings later.",
+  "Use browsish_tailscale_status, browsish_tailscale_configure, and browsish_tailscale_disconnect to configure account-wide Tailscale and residential exit nodes across all of the user's browsers.",
   "Use the Playwright browser_* tools (e.g. browser_navigate, browser_snapshot, browser_click, browser_type, browser_take_screenshot, browser_tabs) to automate the currently selected browser instance (or pass the optional `instance` parameter with a slug or instanceId to target a specific browser directly).",
   "If the user has no browser instances yet, calling any Playwright browser_* tool automatically creates and boots a default browser instance.",
 ].join(" ");
@@ -218,6 +220,228 @@ export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = [
       openWorldHint: false,
     },
   },
+  {
+    name: "browsish_start_video_recording",
+    description:
+      "Start recording video (MP4 or WebM) of the active browser tab using Chrome DevTools screencast + ffmpeg. When finished, call browsish_stop_video_recording to upload the recording to R2 and get a signed download URL.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        instance: {
+          type: "string",
+          description: "Optional browser slug or instanceId. Omit to record the currently selected browser instance.",
+        },
+        format: {
+          type: "string",
+          enum: ["mp4", "webm"],
+          description: "Output video container format (default: 'mp4', H.264/yuv420p faststart).",
+        },
+        fps: {
+          type: "number",
+          description: "Frames per second (5-30, default: 15).",
+        },
+        quality: {
+          type: "number",
+          description: "JPEG screencast capture quality (30-100, default: 80).",
+        },
+        max_width: {
+          type: "number",
+          description: "Optional maximum video width in pixels (320-3840).",
+        },
+        max_height: {
+          type: "number",
+          description: "Optional maximum video height in pixels (240-2160).",
+        },
+        max_duration_sec: {
+          type: "number",
+          description: "Safety auto-stop duration in seconds (5-900, default: 300).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: {
+      title: "Start video recording",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "browsish_stop_video_recording",
+    description:
+      "Stop the active video recording on a browser instance, finalize encoding, upload the video to R2, and return its recordingId and time-limited signed download URL.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        instance: {
+          type: "string",
+          description: "Optional browser slug or instanceId. Omit to stop recording on the currently selected browser instance.",
+        },
+        recording_id: {
+          type: "string",
+          description: "Optional recordingId returned by browsish_start_video_recording to verify which recording is stopped.",
+        },
+        expires_in_seconds: {
+          type: "number",
+          description: "Signed download URL lifetime in seconds (60-604800, default: 3600 = 1 hour).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: {
+      title: "Stop video recording & upload to R2",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "browsish_list_recordings",
+    description:
+      "List the authenticated user's saved R2 video recordings (newest first) and any active recordings currently in progress.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: {
+          type: "number",
+          description: "Maximum number of saved recordings to return (1-200, default: 20).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: {
+      title: "List video recordings",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "browsish_get_recording_url",
+    description:
+      "Generate a fresh time-limited signed download/streaming URL for a previously captured video recording stored in R2.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        recording_id: {
+          type: "string",
+          description: "The recordingId returned by browsish_stop_video_recording or browsish_list_recordings.",
+        },
+        expires_in_seconds: {
+          type: "number",
+          description: "Signed URL lifetime in seconds (60-604800, default: 3600 = 1 hour).",
+        },
+        download: {
+          type: "boolean",
+          description: "If true, sets Content-Disposition: attachment so browsers download the file instead of playing inline (default: false).",
+        },
+      },
+      required: ["recording_id"],
+      additionalProperties: false,
+    },
+    annotations: {
+      title: "Get signed recording download URL",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "browsish_delete_recording",
+    description:
+      "Permanently delete a saved video recording from R2 and remove it from the user's recordings list.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        recording_id: {
+          type: "string",
+          description: "The recordingId to delete.",
+        },
+      },
+      required: ["recording_id"],
+      additionalProperties: false,
+    },
+    annotations: {
+      title: "Delete video recording",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "browsish_tailscale_status",
+    description:
+      "Inspect the user's account-wide Tailscale configuration, connected tailnet, selected exit node, discovered residential/exit nodes, and optionally the live egress IP.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        check_egress_ip: {
+          type: "boolean",
+          description: "If true and a browser is running, also probe the live outbound egress IP address (default: false).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: {
+      title: "Get Tailscale status",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "browsish_tailscale_configure",
+    description:
+      "Configure or update account-wide Tailscale across all of the user's Browsish browsers using a reusable/ephemeral Tailscale auth key (tskey-auth-...) and/or select an exit node (or pass empty string '' for direct Cloudflare egress).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        auth_key: {
+          type: "string",
+          description: "Reusable + ephemeral Tailscale auth key (starts with 'tskey-auth-'). Required on first setup; omit when only changing exit_node.",
+        },
+        exit_node: {
+          type: "string",
+          description: "Exit node IP, hostname, or MagicDNS name to route traffic through, or '' (empty string) for direct egress.",
+        },
+        wake_if_needed: {
+          type: "boolean",
+          description: "If true and no browser is currently running, wake the selected browser (creating one if needed) so Tailscale connects and discovers available exit nodes immediately (default: false).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: {
+      title: "Configure Tailscale & exit node",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+  },
+  {
+    name: "browsish_tailscale_disconnect",
+    description:
+      "Disconnect account-wide Tailscale, clear the saved auth key, and switch all running browsers back to direct egress.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: {
+      title: "Disconnect Tailscale",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+  },
 ];
 
 export const ALL_MCP_TOOLS: readonly McpToolDefinition[] = [
@@ -254,6 +478,19 @@ export interface McpInstanceSummary {
   readUrl: string;
 }
 
+export interface McpRecordingSummary {
+  recordingId: string;
+  instanceId: string;
+  instanceSlug: string;
+  instanceLabel: string;
+  format: string;
+  contentType: string;
+  sizeBytes: number;
+  durationMs: number;
+  fps: number;
+  createdAt: number;
+}
+
 export interface McpBackend {
   listInstances(): Promise<{
     selectedSlug: string | null;
@@ -288,6 +525,70 @@ export interface McpBackend {
     label: string;
     destroyed: boolean;
   }>;
+  startVideoRecording(params: {
+    instance?: string | null;
+    format?: "mp4" | "webm";
+    fps?: number;
+    quality?: number;
+    maxWidth?: number;
+    maxHeight?: number;
+    maxDurationSec?: number;
+  }): Promise<{
+    recordingId: string;
+    instanceSlug: string;
+    instanceId: string;
+    format: string;
+    contentType: string;
+    fps: number;
+    quality: number;
+    maxDurationSec: number;
+    startedAt: number;
+    targetUrl: string;
+    targetTitle: string;
+  }>;
+  stopVideoRecording(params: {
+    instance?: string | null;
+    recordingId?: string | null;
+    expiresInSeconds?: number;
+  }): Promise<{
+    recording: McpRecordingSummary;
+    downloadUrl: string;
+    expiresAt: number;
+    framesWritten: number;
+    cdpFramesReceived: number;
+  }>;
+  listRecordings(params: { limit?: number }): Promise<{
+    recordings: McpRecordingSummary[];
+    activeRecordings: Array<{
+      instanceSlug: string;
+      instanceId: string;
+      recordingId: string;
+      format: string;
+      fps: number;
+      elapsedMs: number;
+      framesWritten: number;
+    }>;
+  }>;
+  getRecordingUrl(params: {
+    recordingId: string;
+    expiresInSeconds?: number;
+    download?: boolean;
+  }): Promise<{
+    recording: McpRecordingSummary;
+    downloadUrl: string;
+    expiresAt: number;
+  }>;
+  deleteRecording(recordingId: string): Promise<{
+    recordingId: string;
+    deleted: boolean;
+  }>;
+  getTailscaleStatus(params: { checkEgressIp?: boolean }): Promise<Record<string, unknown>>;
+  configureTailscale(params: {
+    authKey?: string;
+    exitNode?: string;
+    wakeIfNeeded?: boolean;
+  }): Promise<Record<string, unknown>>;
+  disconnectTailscale(): Promise<Record<string, unknown>>;
   callPlaywrightTool(params: {
     instance?: string | null;
     name: string;
@@ -393,6 +694,12 @@ function optionalString(obj: Record<string, unknown>, key: string): string | nul
   return trimmed || null;
 }
 
+function optionalNumber(obj: Record<string, unknown>, key: string): number | undefined {
+  const val = obj[key];
+  if (typeof val === "number" && Number.isFinite(val)) return val;
+  return undefined;
+}
+
 async function executeToolCall(
   backend: McpBackend,
   name: string,
@@ -462,6 +769,90 @@ async function executeToolCall(
           return textResult("Missing required argument: instance", true);
         }
         const res = await backend.deleteInstance(instance);
+        return textResult(res);
+      }
+
+      case "browsish_start_video_recording": {
+        const instance = optionalString(args, "instance");
+        const format =
+          args.format === "webm" ? "webm" : args.format === "mp4" || args.format === undefined ? "mp4" : null;
+        if (!format) {
+          return textResult("Invalid format: expected 'mp4' or 'webm'", true);
+        }
+        const res = await backend.startVideoRecording({
+          instance,
+          format,
+          fps: optionalNumber(args, "fps"),
+          quality: optionalNumber(args, "quality"),
+          maxWidth: optionalNumber(args, "max_width"),
+          maxHeight: optionalNumber(args, "max_height"),
+          maxDurationSec: optionalNumber(args, "max_duration_sec"),
+        });
+        return textResult(res);
+      }
+
+      case "browsish_stop_video_recording": {
+        const instance = optionalString(args, "instance");
+        const recordingId = optionalString(args, "recording_id");
+        const expiresInSeconds = optionalNumber(args, "expires_in_seconds");
+        const res = await backend.stopVideoRecording({
+          instance,
+          recordingId,
+          expiresInSeconds,
+        });
+        return textResult(res);
+      }
+
+      case "browsish_list_recordings": {
+        const limit = optionalNumber(args, "limit");
+        const res = await backend.listRecordings({ limit });
+        return textResult(res);
+      }
+
+      case "browsish_get_recording_url": {
+        const recordingId = optionalString(args, "recording_id");
+        if (!recordingId) {
+          return textResult("Missing required argument: recording_id", true);
+        }
+        const expiresInSeconds = optionalNumber(args, "expires_in_seconds");
+        const download = typeof args.download === "boolean" ? args.download : false;
+        const res = await backend.getRecordingUrl({
+          recordingId,
+          expiresInSeconds,
+          download,
+        });
+        return textResult(res);
+      }
+
+      case "browsish_delete_recording": {
+        const recordingId = optionalString(args, "recording_id");
+        if (!recordingId) {
+          return textResult("Missing required argument: recording_id", true);
+        }
+        const res = await backend.deleteRecording(recordingId);
+        return textResult(res);
+      }
+
+      case "browsish_tailscale_status": {
+        const checkEgressIp = typeof args.check_egress_ip === "boolean" ? args.check_egress_ip : false;
+        const res = await backend.getTailscaleStatus({ checkEgressIp });
+        return textResult(res);
+      }
+
+      case "browsish_tailscale_configure": {
+        const authKey = typeof args.auth_key === "string" ? args.auth_key.trim() : undefined;
+        const exitNode = typeof args.exit_node === "string" ? args.exit_node.trim() : undefined;
+        const wakeIfNeeded = typeof args.wake_if_needed === "boolean" ? args.wake_if_needed : false;
+        const res = await backend.configureTailscale({
+          authKey,
+          exitNode,
+          wakeIfNeeded,
+        });
+        return textResult(res);
+      }
+
+      case "browsish_tailscale_disconnect": {
+        const res = await backend.disconnectTailscale();
         return textResult(res);
       }
 

@@ -2,19 +2,24 @@ import { DurableObject } from "cloudflare:workers";
 import {
   buildSessionPayload,
   clearCookieHeader,
+  computeUserInstancePrefix,
   constantTimeEqual,
   isOwnedUserInstanceId,
   isSameOriginMutation,
   OAUTH_STATE_COOKIE,
   OAUTH_STATE_TTL_SEC,
   readCookie,
+  RECORDING_DOWNLOAD_DEFAULT_TTL_SEC,
+  RECORDING_DOWNLOAD_MAX_TTL_SEC,
   sanitizeReturnTo,
   serializeCookie,
   SESSION_COOKIE,
   SESSION_TTL_SEC,
   signOAuthStateCookie,
+  signRecordingDownloadToken,
   signSessionCookie,
   verifyOAuthStateCookie,
+  verifyRecordingDownloadToken,
   verifySessionCookie,
   type SessionPayload,
 } from "./auth";
@@ -36,6 +41,7 @@ import {
   mcpCorsHeaders,
   type McpBackend,
   type McpInstanceSummary,
+  type McpRecordingSummary,
   type McpToolResult,
 } from "./mcp";
 import {
@@ -61,6 +67,7 @@ import {
   type AccountTailscaleInternalConfig,
   type AccountTailscalePublicConfig,
   type UserInstanceRecord,
+  type UserRecordingRecord,
 } from "./user_account";
 import {
   generateVapidKeyPair,
@@ -3247,6 +3254,166 @@ export class BrowsishContainer extends DurableObject<Env> {
       });
     }
 
+    if (url.pathname === "/_browsish/internal/recording/start" && request.method === "POST") {
+      if (mode !== "rw") {
+        return new Response("Forbidden\n", { status: 403 });
+      }
+      const rawBody = await request.text();
+      const rawTsVersion = Number(request.headers.get(TRUSTED_TS_VERSION_HEADER) ?? "0");
+      const accountTs =
+        Number.isFinite(rawTsVersion) && rawTsVersion > 0
+          ? {
+              version: rawTsVersion,
+              authKey: request.headers.get(TRUSTED_TS_AUTHKEY_HEADER) ?? "",
+              exitNode: request.headers.get(TRUSTED_TS_EXIT_NODE_HEADER) ?? "",
+            }
+          : null;
+      await this.ensureRunning(instanceId, startUrl, publicOrigin, accountTs);
+      if (accountTs) {
+        await this.applyAccountTailscaleIfNeeded(instanceId, accountTs).catch((err) =>
+          console.warn(`[${instanceId}] Account Tailscale sync failed:`, err),
+        );
+      }
+      this.setState("last_activity_ms", String(Date.now()));
+      await this.ensureAlarmScheduled();
+      await this.ensureMcpBridgeRunning();
+
+      const bridgeRes = await this.requireContainer()
+        .getTcpPort(BROWSISH_MCP_PORT)
+        .fetch("http://container/recording/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: rawBody,
+        });
+      const text = await bridgeRes.text();
+      return new Response(text, {
+        status: bridgeRes.status,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    if (url.pathname === "/_browsish/internal/recording/status" && request.method === "GET") {
+      const container = this.requireContainer();
+      if (!container.running) {
+        return Response.json({ active: false });
+      }
+      try {
+        const res = await container
+          .getTcpPort(BROWSISH_MCP_PORT)
+          .fetch("http://container/recording/status", {
+            signal: AbortSignal.timeout(2000),
+          });
+        if (!res.ok) {
+          await res.body?.cancel();
+          return Response.json({ active: false });
+        }
+        const data = await res.json();
+        return Response.json(data);
+      } catch {
+        return Response.json({ active: false });
+      }
+    }
+
+    if (url.pathname === "/_browsish/internal/recording/stop" && request.method === "POST") {
+      if (mode !== "rw") {
+        return new Response("Forbidden\n", { status: 403 });
+      }
+      const container = this.requireContainer();
+      if (!container.running) {
+        return Response.json(
+          { error: "Container is not running; no active video recording" },
+          { status: 409 },
+        );
+      }
+      let reqBody: { recordingId?: string; r2KeyPrefix?: string } = {};
+      try {
+        reqBody = (await request.json()) as typeof reqBody;
+      } catch {
+        reqBody = {};
+      }
+      const mcpPort = container.getTcpPort(BROWSISH_MCP_PORT);
+      const stopRes = await mcpPort.fetch("http://container/recording/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(reqBody.recordingId ? { recordingId: reqBody.recordingId } : {}),
+        }),
+      });
+      const stopData = (await stopRes.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        recordingId?: string;
+        format?: string;
+        contentType?: string;
+        fps?: number;
+        sizeBytes?: number;
+        durationMs?: number;
+        framesWritten?: number;
+        cdpFramesReceived?: number;
+        startedAt?: number;
+        endedAt?: number;
+      };
+      if (!stopRes.ok || !stopData.ok || !stopData.recordingId) {
+        return Response.json(
+          { error: stopData.error || `Failed to stop video recording (${stopRes.status})` },
+          { status: stopRes.status >= 400 ? stopRes.status : 500 },
+        );
+      }
+
+      const recId = stopData.recordingId;
+      const format = stopData.format === "webm" ? "webm" : "mp4";
+      const contentType = stopData.contentType || (format === "webm" ? "video/webm" : "video/mp4");
+      const prefix =
+        typeof reqBody.r2KeyPrefix === "string" &&
+        /^recordings\/[a-zA-Z0-9._-]{1,64}$/.test(reqBody.r2KeyPrefix)
+          ? reqBody.r2KeyPrefix
+          : `recordings/${sanitizeLabel(instanceId)}`;
+      const r2Key = `${prefix}/${recId}.${format}`;
+
+      const fileRes = await mcpPort.fetch(
+        `http://container/recording/file/${encodeURIComponent(recId)}`,
+        { method: "GET" },
+      );
+      if (!fileRes.ok || !fileRes.body) {
+        const errText = await fileRes.text().catch(() => "");
+        return Response.json(
+          { error: `Failed to read finalized recording (${fileRes.status}): ${errText}` },
+          { status: 500 },
+        );
+      }
+
+      const uploadedBytes = await streamToR2(
+        this.env.PROFILE_MIGRATIONS,
+        r2Key,
+        fileRes.body,
+      );
+      await mcpPort
+        .fetch(`http://container/recording/file/${encodeURIComponent(recId)}`, {
+          method: "DELETE",
+        })
+        .then((r) => r.body?.cancel())
+        .catch(() => {});
+
+      this.setState("last_activity_ms", String(Date.now()));
+      return Response.json({
+        ok: true,
+        recordingId: recId,
+        r2Key,
+        format,
+        contentType,
+        fps: stopData.fps ?? 15,
+        sizeBytes: uploadedBytes,
+        durationMs: stopData.durationMs ?? 0,
+        framesWritten: stopData.framesWritten ?? 0,
+        cdpFramesReceived: stopData.cdpFramesReceived ?? 0,
+        startedAt: stopData.startedAt ?? Date.now(),
+        endedAt: stopData.endedAt ?? Date.now(),
+      });
+    }
+
     if (url.pathname === "/_browsish/internal/destroy" && request.method === "POST") {
       if (mode !== "rw") {
         return new Response("Forbidden\n", { status: 403 });
@@ -3692,6 +3859,48 @@ function createUserMcpBackend(
     return created.instance;
   };
 
+  const toRecordingSummary = (rec: UserRecordingRecord): McpRecordingSummary => ({
+    recordingId: rec.recording_id,
+    instanceId: rec.instance_id,
+    instanceSlug: rec.instance_slug,
+    instanceLabel: rec.instance_label,
+    format: rec.format,
+    contentType: rec.content_type,
+    sizeBytes: rec.size_bytes,
+    durationMs: rec.duration_ms,
+    fps: rec.fps,
+    createdAt: rec.created_at,
+  });
+
+  const buildSignedRecordingUrl = async (
+    rec: UserRecordingRecord,
+    expiresInSeconds?: number,
+    forceDownload = false,
+  ): Promise<{ downloadUrl: string; expiresAt: number }> => {
+    const ttl = Math.max(
+      60,
+      Math.min(
+        RECORDING_DOWNLOAD_MAX_TTL_SEC,
+        Math.round(expiresInSeconds ?? RECORDING_DOWNLOAD_DEFAULT_TTL_SEC),
+      ),
+    );
+    const expSec = Math.floor(Date.now() / 1000) + ttl;
+    const safeSlug = sanitizeLabel(rec.instance_slug);
+    const filename = `${safeSlug}-${rec.recording_id}.${rec.format}`;
+    const token = await signRecordingDownloadToken(env.SHARED_SECRET, {
+      recordingId: rec.recording_id,
+      r2Key: rec.r2_key,
+      contentType: rec.content_type,
+      filename,
+      exp: expSec,
+    });
+    const suffix = forceDownload ? "?download=1" : "";
+    return {
+      downloadUrl: `${origin}/api/recordings/download/${token}${suffix}`,
+      expiresAt: expSec * 1000,
+    };
+  };
+
   return {
     async listInstances() {
       const [records, selectedSlug] = await Promise.all([
@@ -3907,6 +4116,380 @@ function createUserMcpBackend(
       };
     },
 
+    async startVideoRecording(params) {
+      const record = await resolveRecord(params.instance, true);
+      const [tsHeaders] = await Promise.all([
+        buildAccountTsHeaders(),
+        userStub.touchInstance(record.slug).catch(() => null),
+      ]);
+      const recordingId = `rec_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+      const stub = env.BROWSISH.getByName(record.instance_id);
+      const res = await stub.fetch(
+        new Request("http://container/_browsish/internal/recording/start", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            [TRUSTED_INSTANCE_HEADER]: record.instance_id,
+            [TRUSTED_MODE_HEADER]: "rw",
+            [TRUSTED_ORIGIN_HEADER]: origin,
+            ...(record.start_url ? { [TRUSTED_START_URL_HEADER]: record.start_url } : {}),
+            ...tsHeaders,
+          },
+          body: JSON.stringify({
+            recordingId,
+            format: params.format ?? "mp4",
+            ...(params.fps !== undefined ? { fps: params.fps } : {}),
+            ...(params.quality !== undefined ? { quality: params.quality } : {}),
+            ...(params.maxWidth !== undefined ? { maxWidth: params.maxWidth } : {}),
+            ...(params.maxHeight !== undefined ? { maxHeight: params.maxHeight } : {}),
+            ...(params.maxDurationSec !== undefined
+              ? { maxDurationSec: params.maxDurationSec }
+              : {}),
+          }),
+        }),
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        recordingId?: string;
+        format?: string;
+        contentType?: string;
+        fps?: number;
+        quality?: number;
+        maxDurationSec?: number;
+        startedAt?: number;
+        targetUrl?: string;
+        targetTitle?: string;
+      };
+      if (!res.ok || !data.ok || !data.recordingId) {
+        throw new Error(data.error || `Failed to start video recording (${res.status})`);
+      }
+      return {
+        recordingId: data.recordingId,
+        instanceSlug: record.slug,
+        instanceId: record.instance_id,
+        format: data.format ?? "mp4",
+        contentType: data.contentType ?? "video/mp4",
+        fps: data.fps ?? 15,
+        quality: data.quality ?? 80,
+        maxDurationSec: data.maxDurationSec ?? 300,
+        startedAt: data.startedAt ?? Date.now(),
+        targetUrl: data.targetUrl ?? "",
+        targetTitle: data.targetTitle ?? "",
+      };
+    },
+
+    async stopVideoRecording(params) {
+      const record = await resolveRecord(params.instance, false);
+      const userPrefix = (await computeUserInstancePrefix(userSub)).replace(/-$/, "");
+      const stub = env.BROWSISH.getByName(record.instance_id);
+      const res = await stub.fetch(
+        new Request("http://container/_browsish/internal/recording/stop", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            [TRUSTED_INSTANCE_HEADER]: record.instance_id,
+            [TRUSTED_MODE_HEADER]: "rw",
+          },
+          body: JSON.stringify({
+            ...(params.recordingId ? { recordingId: params.recordingId } : {}),
+            r2KeyPrefix: `recordings/${userPrefix}`,
+          }),
+        }),
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        recordingId?: string;
+        r2Key?: string;
+        format?: string;
+        contentType?: string;
+        fps?: number;
+        sizeBytes?: number;
+        durationMs?: number;
+        framesWritten?: number;
+        cdpFramesReceived?: number;
+        endedAt?: number;
+      };
+      if (!res.ok || !data.ok || !data.recordingId || !data.r2Key) {
+        throw new Error(data.error || `Failed to stop video recording (${res.status})`);
+      }
+
+      const saved = await userStub.saveRecording({
+        recording_id: data.recordingId,
+        instance_id: record.instance_id,
+        instance_slug: record.slug,
+        instance_label: record.label,
+        r2_key: data.r2Key,
+        format: data.format ?? "mp4",
+        content_type: data.contentType ?? "video/mp4",
+        size_bytes: data.sizeBytes ?? 0,
+        duration_ms: data.durationMs ?? 0,
+        fps: data.fps ?? 15,
+        created_at: data.endedAt ?? Date.now(),
+      });
+      const signed = await buildSignedRecordingUrl(saved, params.expiresInSeconds, false);
+      return {
+        recording: toRecordingSummary(saved),
+        downloadUrl: signed.downloadUrl,
+        expiresAt: signed.expiresAt,
+        framesWritten: data.framesWritten ?? 0,
+        cdpFramesReceived: data.cdpFramesReceived ?? 0,
+      };
+    },
+
+    async listRecordings(params) {
+      const limit = Math.max(1, Math.min(200, Math.round(params.limit ?? 20)));
+      const [saved, instances] = await Promise.all([
+        userStub.listRecordings(limit),
+        userStub.listInstances(),
+      ]);
+      const activeChecks = await Promise.all(
+        instances.map(async (inst) => {
+          try {
+            const stub = env.BROWSISH.getByName(inst.instance_id);
+            const res = await stub.fetch(
+              new Request("http://container/_browsish/internal/recording/status", {
+                method: "GET",
+                headers: {
+                  [TRUSTED_INSTANCE_HEADER]: inst.instance_id,
+                  [TRUSTED_MODE_HEADER]: "r",
+                },
+              }),
+            );
+            if (!res.ok) {
+              await res.body?.cancel();
+              return null;
+            }
+            const data = (await res.json()) as {
+              active?: boolean;
+              recording?: {
+                recordingId: string;
+                format: string;
+                fps: number;
+                elapsedMs: number;
+                framesWritten: number;
+              };
+            };
+            if (!data.active || !data.recording) return null;
+            return {
+              instanceSlug: inst.slug,
+              instanceId: inst.instance_id,
+              recordingId: data.recording.recordingId,
+              format: data.recording.format,
+              fps: data.recording.fps,
+              elapsedMs: data.recording.elapsedMs,
+              framesWritten: data.recording.framesWritten,
+            };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      return {
+        recordings: saved.map(toRecordingSummary),
+        activeRecordings: activeChecks.filter(
+          (item): item is NonNullable<typeof item> => item !== null,
+        ),
+      };
+    },
+
+    async getRecordingUrl(params) {
+      const rec = await userStub.getRecording(params.recordingId);
+      if (!rec) {
+        throw new Error(
+          `Recording "${params.recordingId}" not found. Call browsish_list_recordings to see saved recordings.`,
+        );
+      }
+      const head = await env.PROFILE_MIGRATIONS.head(rec.r2_key);
+      if (!head) {
+        throw new Error(`Recording "${params.recordingId}" is no longer present in R2 storage.`);
+      }
+      const signed = await buildSignedRecordingUrl(
+        rec,
+        params.expiresInSeconds,
+        Boolean(params.download),
+      );
+      return {
+        recording: toRecordingSummary(rec),
+        downloadUrl: signed.downloadUrl,
+        expiresAt: signed.expiresAt,
+      };
+    },
+
+    async deleteRecording(recordingId) {
+      const deleted = await userStub.deleteRecording(recordingId);
+      if (!deleted) {
+        throw new Error(`Recording "${recordingId}" not found.`);
+      }
+      await env.PROFILE_MIGRATIONS.delete(deleted.r2_key).catch((err) =>
+        console.warn(`Failed to delete recording R2 object ${deleted.r2_key}:`, err),
+      );
+      return { recordingId: deleted.recording_id, deleted: true };
+    },
+
+    async getTailscaleStatus(params) {
+      const [publicCfg, internalCfg, records] = await Promise.all([
+        userStub.getTailscaleConfig(),
+        userStub.getTailscaleInternalConfig(),
+        userStub.listInstances(),
+      ]);
+      const statuses = await Promise.all(
+        records.map(async (r) => ({
+          record: r,
+          status: await fetchContainerStatus(env, r.instance_id),
+        })),
+      );
+      const runningRecords = statuses
+        .filter((s) => s.status.running && !s.status.needsUpgrade)
+        .map((s) => s.record);
+
+      let latestPublic = publicCfg;
+      let liveSummary: TailscaleSummary | null = null;
+      let egressIp: string | null = null;
+
+      if (internalCfg.configured && runningRecords.length > 0) {
+        const synced = await syncAccountTailscaleToRunningInstances(
+          env,
+          [runningRecords[0]],
+          internalCfg,
+        );
+        if (synced.summary && synced.summary.backendState === "Running") {
+          liveSummary = synced.summary;
+          egressIp = synced.egressIp;
+          latestPublic = await userStub.updateCachedTailscaleInfo({
+            tailnetName: synced.summary.tailnetName,
+            exitNodes: synced.summary.exitNodes,
+          });
+        }
+      }
+
+      if (params.checkEgressIp && !egressIp && runningRecords.length > 0) {
+        const rec = runningRecords[0];
+        const stub = env.BROWSISH.getByName(rec.instance_id);
+        const ipRes = await stub
+          .fetch(
+            new Request("http://container/_browsish/tailscale/ip", {
+              method: "GET",
+              headers: {
+                [TRUSTED_INSTANCE_HEADER]: rec.instance_id,
+                [TRUSTED_MODE_HEADER]: "rw",
+              },
+            }),
+          )
+          .catch(() => null);
+        if (ipRes && ipRes.ok) {
+          const data = (await ipRes.json().catch(() => ({}))) as { ip?: string | null };
+          egressIp = data.ip ?? null;
+        }
+      }
+
+      return {
+        ...latestPublic,
+        runningBrowsers: runningRecords.length,
+        backendState:
+          liveSummary?.backendState ??
+          (latestPublic.configured ? "Configured" : "Disconnected"),
+        activeExitNode: liveSummary?.activeExitNode ?? null,
+        egressIp,
+      };
+    },
+
+    async configureTailscale(params) {
+      const keyCheck = validateTailscaleAuthKey(params.authKey);
+      if (!keyCheck.ok) {
+        throw new Error(keyCheck.error);
+      }
+      const exitCheck = validateExitNodeTarget(params.exitNode);
+      if (!exitCheck.ok) {
+        throw new Error(exitCheck.error);
+      }
+
+      const existing = await userStub.getTailscaleInternalConfig();
+      if (!existing.configured && !keyCheck.value) {
+        throw new Error(
+          "Provide a reusable Tailscale auth key (tskey-auth-...) to configure Tailscale for your account",
+        );
+      }
+
+      await userStub.setTailscaleConfig({
+        ...(keyCheck.value ? { authKey: keyCheck.value } : {}),
+        ...(params.exitNode !== undefined ? { exitNode: exitCheck.value } : {}),
+      });
+      const updatedInternal = await userStub.getTailscaleInternalConfig();
+      let records = await userStub.listInstances();
+
+      if (params.wakeIfNeeded) {
+        const statuses = await Promise.all(
+          records.map(async (r) => ({
+            record: r,
+            status: await fetchContainerStatus(env, r.instance_id),
+          })),
+        );
+        const anyRunning = statuses.some((s) => s.status.running && !s.status.needsUpgrade);
+        if (!anyRunning) {
+          const target = await resolveRecord(null, true);
+          const tsHeaders = await buildAccountTsHeaders();
+          const stub = env.BROWSISH.getByName(target.instance_id);
+          const wakeRes = await stub.fetch(
+            new Request("http://container/_browsish/internal/wake", {
+              method: "POST",
+              headers: {
+                [TRUSTED_INSTANCE_HEADER]: target.instance_id,
+                [TRUSTED_MODE_HEADER]: "rw",
+                [TRUSTED_ORIGIN_HEADER]: origin,
+                ...(target.start_url ? { [TRUSTED_START_URL_HEADER]: target.start_url } : {}),
+                ...tsHeaders,
+              },
+            }),
+          );
+          await wakeRes.body?.cancel();
+          records = await userStub.listInstances();
+        }
+      }
+
+      const synced = await syncAccountTailscaleToRunningInstances(
+        env,
+        records,
+        updatedInternal,
+      );
+      let latestPublic = await userStub.getTailscaleConfig();
+      if (synced.summary && synced.summary.backendState === "Running") {
+        latestPublic = await userStub.updateCachedTailscaleInfo({
+          tailnetName: synced.summary.tailnetName,
+          exitNodes: synced.summary.exitNodes,
+        });
+      }
+      return {
+        ...latestPublic,
+        syncedRunning: synced.syncedCount,
+        backendState:
+          synced.summary?.backendState ??
+          (latestPublic.configured ? "Configured" : "Disconnected"),
+        activeExitNode: synced.summary?.activeExitNode ?? null,
+        egressIp: synced.egressIp,
+        ...(synced.error ? { warning: synced.error } : {}),
+      };
+    },
+
+    async disconnectTailscale() {
+      await userStub.clearTailscaleConfig();
+      const clearedInternal = await userStub.getTailscaleInternalConfig();
+      const records = await userStub.listInstances();
+      const synced = await syncAccountTailscaleToRunningInstances(
+        env,
+        records,
+        clearedInternal,
+      );
+      const latestPublic = await userStub.getTailscaleConfig();
+      return {
+        ...latestPublic,
+        syncedRunning: synced.syncedCount,
+        backendState: "Disconnected",
+        egressIp: null,
+      };
+    },
+
     async callPlaywrightTool(params) {
       const record = await resolveRecord(params.instance, true);
       const [tsHeaders] = await Promise.all([
@@ -4061,6 +4644,93 @@ export default {
 
       const backend = createUserMcpBackend(env, url.origin, verifiedToken.user.sub);
       return handleMcpHttpRequest(request, { backend });
+    }
+
+    // --- Signed R2 video recording download / streaming endpoint ---
+    if (url.pathname.startsWith("/api/recordings/download/")) {
+      if (request.method === "OPTIONS") {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers": "Range",
+          },
+        });
+      }
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return new Response("Method not allowed\n", { status: 405 });
+      }
+      const token = url.pathname.slice("/api/recordings/download/".length);
+      const payload = await verifyRecordingDownloadToken(env.SHARED_SECRET, token);
+      if (!payload) {
+        return new Response("Invalid or expired recording download link\n", {
+          status: 403,
+          headers: {
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+          },
+        });
+      }
+
+      const disposition =
+        url.searchParams.get("download") === "1" ? "attachment" : "inline";
+      const safeFilename = payload.filename.replace(/["\\\r\n]/g, "_");
+      const baseHeaders = new Headers({
+        "Content-Type": payload.contentType,
+        "Content-Disposition": `${disposition}; filename="${safeFilename}"`,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=300",
+        "Referrer-Policy": "no-referrer",
+        "Access-Control-Allow-Origin": "*",
+      });
+
+      if (request.method === "HEAD") {
+        const head = await env.PROFILE_MIGRATIONS.head(payload.r2Key);
+        if (!head) {
+          return new Response("Recording not found\n", {
+            status: 404,
+            headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
+          });
+        }
+        baseHeaders.set("Content-Length", String(head.size));
+        if (head.httpEtag) baseHeaders.set("ETag", head.httpEtag);
+        return new Response(null, { status: 200, headers: baseHeaders });
+      }
+
+      const hasRangeHeader = Boolean(request.headers.get("range"));
+      const obj = await env.PROFILE_MIGRATIONS.get(
+        payload.r2Key,
+        hasRangeHeader ? { range: request.headers } : undefined,
+      );
+      if (!obj || !obj.body) {
+        return new Response("Recording not found\n", {
+          status: 404,
+          headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
+        });
+      }
+      if (obj.httpEtag) baseHeaders.set("ETag", obj.httpEtag);
+
+      if (hasRangeHeader && obj.range) {
+        const total = obj.size;
+        let start = 0;
+        let length = total;
+        if ("offset" in obj.range && typeof obj.range.offset === "number") {
+          start = obj.range.offset;
+          length =
+            typeof obj.range.length === "number" ? obj.range.length : Math.max(0, total - start);
+        } else if ("suffix" in obj.range && typeof obj.range.suffix === "number") {
+          length = Math.min(obj.range.suffix, total);
+          start = Math.max(0, total - length);
+        }
+        const end = length > 0 ? start + length - 1 : 0;
+        baseHeaders.set("Content-Range", `bytes ${start}-${end}/${total}`);
+        baseHeaders.set("Content-Length", String(length));
+        return new Response(obj.body, { status: 206, headers: baseHeaders });
+      }
+
+      baseHeaders.set("Content-Length", String(obj.size));
+      return new Response(obj.body, { status: 200, headers: baseHeaders });
     }
 
     // Internal container -> Durable Object notification webhook for Web Push delivery

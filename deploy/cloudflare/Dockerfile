@@ -53,13 +53,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && chown -R browsish:browsish /data/profile /tmp/playwright-mcp /home/browsish
 
 COPY --from=tailscale/tailscale:stable /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
+COPY --from=mwader/static-ffmpeg:7.1.1 /ffmpeg /usr/local/bin/ffmpeg
 COPY --from=mcp-deps /usr/local/bin/node /usr/local/bin/node
 COPY --from=mcp-deps /opt/browsish-mcp /opt/browsish-mcp
 COPY bin/browsish-chrome/ /opt/browsish/
 COPY container/entrypoint.sh /usr/local/bin/browsish-entrypoint
 COPY container/browsish-ctl /usr/local/bin/browsish-ctl
 
-RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-entrypoint /usr/local/bin/browsish-ctl /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/node \
+RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-entrypoint /usr/local/bin/browsish-ctl /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/ffmpeg /usr/local/bin/node \
   && ln -sf /opt/browsish/chrome /usr/local/bin/browsish
 
 EXPOSE 4747 4748
