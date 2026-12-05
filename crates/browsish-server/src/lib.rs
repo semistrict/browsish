@@ -235,6 +235,13 @@ impl TabPool {
             .map(|t| Arc::clone(&t.session))
     }
 
+    /// Whether `tab_id` is an open browser tab (not an extension surface).
+    fn is_page_tab(&self, tab_id: u32) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| t.tab_id == tab_id && t.kind == TabKind::Tab)
+    }
+
     /// The browser tab extension actions, commands and context menus apply to:
     /// the active entry when it is a tab, otherwise the first tab.
     fn active_page_tab_id(&self) -> Option<u32> {

@@ -176,7 +176,11 @@ export class ChromeUiController {
   private pushSubscribed = false;
   /** Extension popup / side panel currently presented in the surface banner. */
   private shownSurface: { tabId: number; kind: TabKind; extensionId: string | null } | null = null;
-  private tabBeforeSurface: number | null = null;
+  /**
+   * The browser tab this viewer last showed, which surfaces open over. Null until it has
+   * shown one: a viewer can join while a popup is the active target.
+   */
+  private pageTabId: number | null = null;
   private knownSurfaceIds = new Set<number>();
   private extensionLogs = new Map<string, ExtensionLogEntry[]>();
   private openLogPanels = new Set<string>();
@@ -662,6 +666,12 @@ export class ChromeUiController {
    * page comes back when Chrome closes it.
    */
   private syncSurfaces(tabs: TabInfo[], activeTabId: number): void {
+    const pageTabIds = new Set(tabs.filter((t) => t.kind === "tab").map((t) => t.tabId));
+    if (pageTabIds.has(activeTabId)) {
+      this.pageTabId = activeTabId;
+    } else if (this.pageTabId !== null && !pageTabIds.has(this.pageTabId)) {
+      this.pageTabId = null;
+    }
     const surfaces = tabs.filter((t) => SURFACE_LABELS[t.kind]);
     const newPopup = surfaces.find((t) => t.kind === "extension_popup" && !this.knownSurfaceIds.has(t.tabId));
     this.knownSurfaceIds = new Set(surfaces.map((t) => t.tabId));
@@ -681,9 +691,6 @@ export class ChromeUiController {
   }
 
   private showSurface(surface: TabInfo, activeTabId: number): void {
-    if (!this.shownSurface) {
-      this.tabBeforeSurface = activeTabId;
-    }
     const extensionId = surface.url.startsWith("chrome-extension://")
       ? surface.url.slice("chrome-extension://".length).split("/")[0]
       : null;
@@ -699,10 +706,9 @@ export class ChromeUiController {
 
   private hideSurfaceBanner(returnToPage: boolean): void {
     this.popupBanner?.classList.remove("open");
-    const prev = this.tabBeforeSurface;
     this.shownSurface = null;
-    this.tabBeforeSurface = null;
-    if (returnToPage && prev !== null) this.cb.tabSelect(prev);
+    // Without a known page, the server has already activated a browser tab.
+    if (returnToPage && this.pageTabId !== null) this.cb.tabSelect(this.pageTabId);
   }
 
   private async dismissSurface(): Promise<void> {
@@ -1012,13 +1018,22 @@ export class ChromeUiController {
 
   /** A real toolbar click: Chrome grants activeTab and opens the popup (if any). */
   private async clickExtensionAction(ext: ExtensionRecord): Promise<void> {
-    const tabId = this.cb.getActiveTabId();
     const reply = await this.postJson(`/api/extensions/${encodeURIComponent(ext.id)}/action`, {
-      tab_id: this.shownSurface ? (this.tabBeforeSurface ?? tabId) : tabId,
+      tab_id: this.actionTabId(),
     });
     if (reply?.result === "clicked") {
       this.showToast(ext.name, "Action clicked");
     }
+  }
+
+  /**
+   * The browser tab a toolbar click applies to: the shown tab, else the page under the
+   * shown surface. Undefined lets the server pick its active browser tab.
+   */
+  private actionTabId(): number | undefined {
+    const active = this.cb.getActiveTabId();
+    if (this.cb.getTabs().some((t) => t.tabId === active)) return active;
+    return this.pageTabId ?? undefined;
   }
 
   private async loadExtensionLogs(extensionId: string): Promise<void> {

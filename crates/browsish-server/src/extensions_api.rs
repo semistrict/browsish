@@ -119,21 +119,44 @@ fn parse_json(body: &[u8]) -> Result<Value, ApiError> {
     serde_json::from_slice(body).map_err(|_| error(StatusCode::BAD_REQUEST, "invalid JSON body"))
 }
 
-/// The tab an extension interaction applies to: `tab_id` from the request, else the active
-/// browser tab (never an extension popup or side panel).
-fn page_tab_id(state: &AppState, params: &Value) -> Option<u32> {
-    params
-        .get("tab_id")
-        .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .or_else(|| state.tab_pool.lock().unwrap().active_page_tab_id())
+/// The browser tab an extension interaction applies to: the requested one, which must be an
+/// open browser tab, else the active browser tab (never an extension popup or side panel).
+fn resolve_page_tab(state: &AppState, requested: Option<u32>) -> Result<Option<u32>, ApiError> {
+    let pool = state.tab_pool.lock().unwrap();
+    match requested {
+        None => Ok(pool.active_page_tab_id()),
+        Some(tab_id) if pool.is_page_tab(tab_id) => Ok(Some(tab_id)),
+        Some(tab_id) => Err(error(
+            StatusCode::NOT_FOUND,
+            format!("tab {tab_id} is not an open browser tab"),
+        )),
+    }
 }
 
-fn query_tab_id(state: &AppState, query: &HashMap<String, String>) -> Option<u32> {
-    query
+fn page_tab_id(state: &AppState, params: &Value) -> Result<Option<u32>, ApiError> {
+    let requested = match params.get("tab_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| error(StatusCode::BAD_REQUEST, "`tab_id` must be a tab id"))?,
+        ),
+    };
+    resolve_page_tab(state, requested)
+}
+
+fn query_tab_id(
+    state: &AppState,
+    query: &HashMap<String, String>,
+) -> Result<Option<u32>, ApiError> {
+    let requested = query
         .get("tab_id")
-        .and_then(|v| v.parse::<u32>().ok())
-        .or_else(|| state.tab_pool.lock().unwrap().active_page_tab_id())
+        .map(|v| {
+            v.parse::<u32>()
+                .map_err(|_| error(StatusCode::BAD_REQUEST, "`tab_id` must be a tab id"))
+        })
+        .transpose()?;
+    resolve_page_tab(state, requested)
 }
 
 fn with_tab(mut cmd: Value, tab_id: Option<u32>) -> Value {
@@ -159,7 +182,7 @@ async fn list_extensions(
     if !state.chrome_bridge.has_chrome_host() {
         return ok(json!({ "extensions": [], "full_chrome": false }));
     }
-    let tab_id = query_tab_id(&state, &query);
+    let tab_id = query_tab_id(&state, &query)?;
     ok(call_host(&state, with_tab(json!({ "cmd": "list_extensions" }), tab_id)).await?)
 }
 
@@ -168,7 +191,7 @@ async fn get_extension(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let tab_id = query_tab_id(&state, &query);
+    let tab_id = query_tab_id(&state, &query)?;
     ok(call_host(&state, with_tab(json!({ "cmd": "get_extension", "id": id }), tab_id)).await?)
 }
 
@@ -401,7 +424,7 @@ async fn click_action(
 ) -> ApiResult {
     state.touch_activity();
     let parsed = parse_json(&body)?;
-    let tab_id = page_tab_id(&state, &parsed);
+    let tab_id = page_tab_id(&state, &parsed)?;
     let cmd = with_tab(json!({ "cmd": "click_extension_action", "id": id }), tab_id);
     let reply = call_host(&state, cmd).await?;
     if let Some(popup) = reply.get("popup_tab_id").and_then(Value::as_u64)
@@ -444,7 +467,7 @@ async fn run_command(
     let parsed = parse_json(&body)?;
     let cmd = with_tab(
         json!({ "cmd": "run_extension_command", "id": id, "command": command }),
-        page_tab_id(&state, &parsed),
+        page_tab_id(&state, &parsed)?,
     );
     ok(call_host(&state, cmd).await?)
 }
@@ -472,7 +495,7 @@ async fn context_menu(
             cmd[key] = v.clone();
         }
     }
-    ok(call_host(&state, with_tab(cmd, page_tab_id(&state, &parsed))).await?)
+    ok(call_host(&state, with_tab(cmd, page_tab_id(&state, &parsed)?)).await?)
 }
 
 /// Sets the site access the extensions menu offers: `on_click`, `on_site` or
@@ -488,7 +511,7 @@ async fn set_site_access(
     })?;
     let cmd = with_tab(
         json!({ "cmd": "set_extension_site_access", "id": id, "access": access }),
-        page_tab_id(&state, &parsed),
+        page_tab_id(&state, &parsed)?,
     );
     ok(call_host(&state, cmd).await?)
 }
@@ -501,7 +524,7 @@ async fn toggle_side_panel(
     let parsed = parse_json(&body)?;
     let cmd = with_tab(
         json!({ "cmd": "toggle_extension_side_panel", "id": id }),
-        page_tab_id(&state, &parsed),
+        page_tab_id(&state, &parsed)?,
     );
     ok(call_host(&state, cmd).await?)
 }

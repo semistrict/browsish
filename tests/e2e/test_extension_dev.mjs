@@ -274,6 +274,11 @@ try {
   console.log("7. Closing the popup like a click outside");
   await callJson("browsish_extension_close_popup");
   await waitFor("popup gone", async () => (await surfaces("extension_popup")).length === 0);
+  assert.match(
+    await callError("browsish_extension_click_action", { extension_id: FIXTURE_ID, tab_id: click.popup_tab_id }),
+    /is not an open browser tab/,
+    "a stale tab id is rejected, not run on some other tab",
+  );
 
   console.log("8. Context menu items from a real right-click, and clicking one");
   const menu = await callJson("browsish_extension_context_menu", { extension_id: FIXTURE_ID, x: 40, y: 40 });
