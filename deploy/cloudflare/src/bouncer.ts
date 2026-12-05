@@ -6,6 +6,7 @@
 import {
   BouncerClient,
   DEFAULT_BOUNCER_ISSUER,
+  type BouncerAccessTokenClaims,
   type BouncerClientConfig,
   type WaitlistMode,
 } from "@bouncer/client";
@@ -87,6 +88,29 @@ export function getBouncerClient(config: BouncerConfig): BouncerClient {
     clients.set(key, client);
   }
   return client;
+}
+
+/**
+ * The client for `origin` under this Worker's env. Durable Objects call this with their own env
+ * rather than receiving a config over RPC, so the origin seed never crosses an RPC boundary.
+ */
+export function bouncerClientFor(env: BouncerEnv, origin: string): BouncerClient {
+  return getBouncerClient(resolveBouncerConfig(env, origin));
+}
+
+/**
+ * Verifies a `/mcp` Bearer access token. Whoever starts a grant chooses its config, so the
+ * token's policy verdicts (`waitlisted`, `role`, `admin_hash`) count only under our own
+ * `config_id`.
+ */
+export async function verifyMcpAccessToken(
+  client: BouncerClient,
+  token: string,
+): Promise<BouncerAccessTokenClaims> {
+  return client.verifyAccessToken(token, {
+    audience: [`${client.origin}${MCP_RESOURCE_PATH}`, client.origin],
+    expectedConfigId: await client.getConfigId(),
+  });
 }
 
 /**

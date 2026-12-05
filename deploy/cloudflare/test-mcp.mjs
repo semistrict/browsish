@@ -5,8 +5,17 @@ import {
   verifyRecordingDownloadToken,
   verifySessionCookie,
 } from "./src/auth.ts";
-import { BouncerClient, BouncerError, base64UrlEncode } from "@bouncer/client";
-import { getMcpResourceMetadata, resolveBouncerConfig } from "./src/bouncer.ts";
+import {
+  BouncerClient,
+  BouncerError,
+  base64UrlEncode,
+  createBouncerClientCache,
+} from "@bouncer/client";
+import {
+  getMcpResourceMetadata,
+  resolveBouncerConfig,
+  verifyMcpAccessToken,
+} from "./src/bouncer.ts";
 import {
   ALL_MCP_TOOLS,
   BROWSISH_INSTANCE_TOOLS,
@@ -244,6 +253,71 @@ function signMlDsa65Jwt(secretKey, header, claims) {
   });
   assert.equal(verifiedRotated.sub, "usr_mcp_alice");
   assert.equal(jwksFetches, 2);
+}
+
+// 2b. /mcp access tokens count only under browsish's own config_id
+{
+  const key = generateMlDsa65KeyPair("mcp_bind_k1");
+  const ownConfigId = "cfg_browsish_own";
+  const fetches = [];
+  const client = new BouncerClient({
+    ...resolveBouncerConfig({}, "https://browsish.example.com"),
+    cache: createBouncerClientCache(),
+    fetch: async (input) => {
+      const url = String(input);
+      fetches.push(url);
+      if (url === "https://bouncer.semistrict.com/oauth/config") {
+        return Response.json({ config_id: ownConfigId });
+      }
+      if (url === "https://bouncer.semistrict.com/.well-known/jwks.json") {
+        return Response.json({ keys: [key.publicJwk] });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    },
+  });
+  const nowSec = Math.floor(Date.now() / 1000);
+  const sign = (claims) =>
+    signMlDsa65Jwt(key.secretKey, { alg: "ML-DSA-65", typ: "at+jwt", kid: "mcp_bind_k1" }, {
+      iss: "https://bouncer.semistrict.com",
+      sub: "usr_mcp_bob",
+      aud: "https://browsish.example.com/mcp",
+      client_id: "dcr_client_456",
+      scope: "openid",
+      actor_type: "user",
+      role: "member",
+      roles: ["member"],
+      iat: nowSec,
+      exp: nowSec + 3600,
+      ...claims,
+    });
+
+  const ok = await verifyMcpAccessToken(client, sign({ config_id: ownConfigId }));
+  assert.equal(ok.sub, "usr_mcp_bob");
+  assert.equal(ok.config_id, ownConfigId);
+
+  // Grant started under the browser-login client_id (aud = origin) is accepted too
+  const originAud = await verifyMcpAccessToken(
+    client,
+    sign({ aud: "https://browsish.example.com", config_id: ownConfigId }),
+  );
+  assert.equal(originAud.sub, "usr_mcp_bob");
+
+  // A self-made config (e.g. waitlist off, self as admin) must not count here
+  await assert.rejects(
+    verifyMcpAccessToken(client, sign({ config_id: "cfg_attacker", role: "admin", roles: ["admin"] })),
+    (err) =>
+      err instanceof BouncerError &&
+      err.code === "config_mismatch" &&
+      err.message === 'Access token config_id mismatch: expected "cfg_browsish_own", got "cfg_attacker"',
+  );
+  await assert.rejects(
+    verifyMcpAccessToken(client, sign({})),
+    (err) => err instanceof BouncerError && err.code === "config_mismatch",
+  );
+  assert.deepEqual(fetches, [
+    "https://bouncer.semistrict.com/oauth/config",
+    "https://bouncer.semistrict.com/.well-known/jwks.json",
+  ]);
 }
 
 // 3. Real Playwright MCP + Browsish extension tool definitions + instance tool surface

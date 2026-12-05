@@ -34,11 +34,11 @@ import {
 } from "./auth";
 import { BouncerError, type BouncerClient } from "@bouncer/client";
 import {
-  getBouncerClient,
+  bouncerClientFor,
   getMcpResourceMetadata,
   MCP_RESOURCE_PATH,
-  resolveBouncerConfig,
   serveWellKnownBouncerJson,
+  verifyMcpAccessToken,
   WELL_KNOWN_BOUNCER_PATH,
   type BouncerEnv,
 } from "./bouncer";
@@ -3775,7 +3775,7 @@ async function resolveActiveSession(
   // Rotate single-use refresh token inside the per-user Durable Object to
   // re-verify active/admin/waitlist status without racing parallel tabs.
   const userStub = env.BROWSISH_USERS.getByName(session.sub);
-  const rotated = await userStub.rotateSession(bouncer.toConfig());
+  const rotated = await userStub.rotateSession(bouncer.origin);
   if (rotated.status === "ok") {
     const nextPayload = buildSessionPayload(rotated.user, nowSec);
     const signed = await signSessionCookie(env.SHARED_SECRET, nextPayload);
@@ -4745,7 +4745,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const isHttps = url.protocol === "https:";
-    const bouncer = getBouncerClient(resolveBouncerConfig(env, url.origin));
+    const bouncer = bouncerClientFor(env, url.origin);
     const issuerHost = new URL(bouncer.issuer).host;
 
     // --- Bouncer origin-key document (public, unauthenticated, never redirected) ---
@@ -4824,9 +4824,7 @@ export default {
 
       let accessClaims;
       try {
-        accessClaims = await bouncer.verifyAccessToken(bearer, {
-          audience: [`${url.origin}${MCP_RESOURCE_PATH}`, url.origin],
-        });
+        accessClaims = await verifyMcpAccessToken(bouncer, bearer);
       } catch (err) {
         const isScopeErr = err instanceof BouncerError && err.code === "insufficient_scope";
         const errCode = isScopeErr ? "insufficient_scope" : "invalid_token";
@@ -5137,7 +5135,7 @@ export default {
         if (existing) {
           const userStub = env.BROWSISH_USERS.getByName(existing.sub);
           await userStub
-            .revokeAndClearRefreshToken(bouncer.toConfig())
+            .revokeAndClearRefreshToken(bouncer.origin)
             .catch((err) => console.warn("Failed to revoke Bouncer token:", err));
         }
       }

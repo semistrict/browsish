@@ -64,7 +64,7 @@ sudo systemctl enable --now browsish-server
     - `BOUNCER_ALLOWED_DOMAINS` — comma-separated email domains that automatically skip the waitlist as members
     - `BOUNCER_WAITLIST_MODE` — `"bouncer"` (default, hosted Bouncer waitlist screen) or `"app"` (renders browsish's built-in waitlist status page)
     - `BOUNCER_ISSUER` — defaults to `https://bouncer.semistrict.com`
-  - Origin key: the `BOUNCER_ORIGIN_SEED` secret (`bqs_...`) is this deployment's ML-DSA-65 origin key. Its public key is published at `/.well-known/bouncer.json`, which Bouncer uses to verify the origin. Generate one with `npm run origin-key` and keep it in `secrets.json` (production) or `.dev.vars` (local); never commit it.
+  - Origin key: the `BOUNCER_ORIGIN_SEED` secret (`bqs_...`) is this deployment's ML-DSA-65 origin key. Its public key is published at `/.well-known/bouncer.json`, which Bouncer uses to verify the origin. Generate one with `pnpm run origin-key` and keep it in `secrets.json` (production) or `.dev.vars` (local); never commit it.
 - **Mint signed instance URLs offline (requires `SHARED_SECRET` locally — never sent over HTTP):**
   ```bash
   export BROWSISH_URL=https://browsish.example.com
@@ -82,7 +82,7 @@ sudo systemctl enable --now browsish-server
 cp -a target/release/browsish-chrome deploy/cloudflare/bin/browsish-chrome
 
 # 2. Provide secrets in deploy/cloudflare/secrets.json (gitignored):
-#    { "SHARED_SECRET": "<generated-secret>", "BOUNCER_ORIGIN_SEED": "<bqs_... from npm run origin-key>" }
+#    { "SHARED_SECRET": "<generated-secret>", "BOUNCER_ORIGIN_SEED": "<bqs_... from pnpm run origin-key>" }
 # 3. Deploy with the Cloudflare CLI:
 cd deploy/cloudflare
 pnpm install

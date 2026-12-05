@@ -7,7 +7,7 @@ import {
   normalizeInstanceSlug,
 } from "./auth.ts";
 import { BouncerError, type BouncerUser } from "@bouncer/client";
-import { getBouncerClient, type BouncerConfig } from "./bouncer.ts";
+import { bouncerClientFor, type BouncerEnv } from "./bouncer.ts";
 import type { TailscaleExitNode } from "./tailscale.ts";
 
 export const MAX_INSTANCES_PER_USER = 20;
@@ -67,7 +67,7 @@ export type RotateSessionResult =
   | { status: "revoked"; reason: string }
   | { status: "transient_error"; message: string };
 
-export class BrowsishUser extends DurableObject<Record<string, unknown>> {
+export class BrowsishUser extends DurableObject<BouncerEnv> {
   private refreshInFlight: Promise<RotateSessionResult> | null = null;
 
   constructor(ctx: DurableObjectState, env: Record<string, unknown>) {
@@ -131,11 +131,11 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
     }
   }
 
-  async revokeAndClearRefreshToken(config: BouncerConfig): Promise<void> {
+  async revokeAndClearRefreshToken(origin: string): Promise<void> {
     const token = this.getAuthValue("refresh_token");
     this.deleteAuthValue("refresh_token");
     if (token) {
-      await getBouncerClient(config).revokeToken(token);
+      await bouncerClientFor(this.env, origin).revokeToken(token);
     }
   }
 
@@ -143,7 +143,7 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
    * Serializes single-use rotating refresh_token exchanges across concurrent
    * browser tabs/requests for the same user.
    */
-  async rotateSession(config: BouncerConfig): Promise<RotateSessionResult> {
+  async rotateSession(origin: string): Promise<RotateSessionResult> {
     if (this.refreshInFlight) {
       return this.refreshInFlight;
     }
@@ -155,7 +155,7 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
       }
 
       try {
-        const next = await getBouncerClient(config).refresh({ refreshToken: token });
+        const next = await bouncerClientFor(this.env, origin).refresh({ refreshToken: token });
         if (next.refreshToken) {
           this.setAuthValue("refresh_token", next.refreshToken);
         }

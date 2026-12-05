@@ -18,6 +18,7 @@ import {
   BouncerClient,
   BouncerError,
   base64UrlEncode,
+  createBouncerClientCache,
   generateOriginKeyPair,
 } from "@bouncer/client";
 import {
@@ -31,12 +32,6 @@ import {
   renderLoginPage,
   renderWaitlistPage,
 } from "./src/ui.ts";
-
-// BouncerClient shares one cache per isolate by default; tests that assert
-// fetch behavior give their client a private one.
-function freshCache() {
-  return { configIds: new Map(), discovery: new Map(), jwks: new Map() };
-}
 
 const INSTANCE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
@@ -297,7 +292,7 @@ function signMlDsa65Jwt(secretKey, header, claims) {
     missingAlgKey,
     { kty: "EC", crv: "P-256", x: "abc", y: "def", kid: "key_1", alg: "ES256", use: "sig" },
   ];
-  const freshClient = new BouncerClient({ ...cfg, fetch: mockFetch, cache: freshCache() });
+  const freshClient = new BouncerClient({ ...cfg, fetch: mockFetch, cache: createBouncerClientCache() });
   await assert.rejects(
     freshClient.verifyIdToken(validJwt, { expectedConfigId: "cfg_test123" }),
     (err) => err instanceof BouncerError && err.code === "unknown_kid",
