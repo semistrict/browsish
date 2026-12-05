@@ -385,6 +385,7 @@ export interface DashboardInitialInstance {
 export function renderDashboardPage(params: {
   session: SessionPayload;
   issuerHost: string;
+  origin?: string;
   initialInstances?: DashboardInitialInstance[];
   tailscale?: AccountTailscalePublicConfig;
 }): Response {
@@ -399,6 +400,8 @@ export function renderDashboardPage(params: {
     ? `<span class="pill pill-admin">admin</span>`
     : "";
 
+  const mcpUrl = params.origin ? `${params.origin.replace(/\/+$/, "")}/mcp` : "/mcp";
+  const mcpUrlJson = JSON.stringify(mcpUrl).replace(/</g, "\\u003c");
   const initialJson = JSON.stringify(params.initialInstances ?? []).replace(
     /</g,
     "\\u003c",
@@ -830,11 +833,27 @@ export function renderDashboardPage(params: {
       </div>
       <div class="toolbar-actions">
         <button id="new-browser-btn" class="btn btn-primary" type="button">+ New browser</button>
+        <button id="mcp-toggle-btn" class="btn btn-sm" type="button" aria-expanded="false" aria-controls="mcp-panel">MCP</button>
         <button id="ts-toggle-btn" class="btn btn-sm" type="button" aria-expanded="false" aria-controls="ts-panel">Tailnet</button>
         <button id="custom-toggle-btn" class="btn btn-sm" type="button" aria-expanded="false" aria-controls="custom-panel">Custom…</button>
         <button id="refresh-btn" class="btn btn-sm" type="button" title="Refresh status">Refresh</button>
       </div>
     </div>
+
+    <section id="mcp-panel" class="ts-panel" aria-label="MCP Server integration">
+      <div class="ts-panel-head">
+        <h3>MCP Server (Playwright + Browser Management)</h3>
+        <span class="pill pill-admin">OAuth 2.1 via ${escapeHtml(params.issuerHost)}</span>
+      </div>
+      <p class="ts-desc">Connect any Streamable HTTP MCP client (Claude Code, Cursor, T3 Code, etc.) to manage your Browsish instances, run real Playwright MCP tools, and capture screenshots.</p>
+      <div class="ts-summary">
+        <span id="mcp-endpoint-text" class="ts-mono">${escapeHtml(mcpUrl)}</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button id="mcp-copy-url" class="btn btn-sm" type="button">Copy URL</button>
+          <button id="mcp-copy-claude" class="btn btn-sm" type="button">Copy Claude CLI</button>
+        </div>
+      </div>
+    </section>
 
     <section id="ts-panel" class="ts-panel" aria-label="Account Tailscale settings">
       <div class="ts-panel-head">
@@ -877,10 +896,16 @@ export function renderDashboardPage(params: {
   (() => {
     const INITIAL_INSTANCES = ${initialJson};
     const INITIAL_TAILSCALE = ${initialTailscaleJson};
+    const MCP_URL = ${mcpUrlJson} === "/mcp" ? (location.origin + "/mcp") : ${mcpUrlJson};
     const listEl = document.getElementById("instance-list");
     const countEl = document.getElementById("browser-count");
     const feedbackEl = document.getElementById("feedback");
     const newBrowserBtn = document.getElementById("new-browser-btn");
+    const mcpToggleBtn = document.getElementById("mcp-toggle-btn");
+    const mcpPanel = document.getElementById("mcp-panel");
+    const mcpEndpointText = document.getElementById("mcp-endpoint-text");
+    const mcpCopyUrlBtn = document.getElementById("mcp-copy-url");
+    const mcpCopyClaudeBtn = document.getElementById("mcp-copy-claude");
     const tsToggleBtn = document.getElementById("ts-toggle-btn");
     const tsPanel = document.getElementById("ts-panel");
     const tsPanelBody = document.getElementById("ts-panel-body");
@@ -1488,6 +1513,24 @@ export function renderDashboardPage(params: {
       foot.appendChild(refBtn);
       foot.appendChild(discBtn);
       tsPanelBody.appendChild(foot);
+    }
+
+    if (mcpEndpointText) {
+      mcpEndpointText.textContent = MCP_URL;
+    }
+    if (mcpToggleBtn && mcpPanel) {
+      mcpToggleBtn.addEventListener("click", () => {
+        const isOpen = mcpPanel.classList.toggle("open");
+        mcpToggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      });
+    }
+    if (mcpCopyUrlBtn) {
+      mcpCopyUrlBtn.addEventListener("click", () => copyLink(mcpCopyUrlBtn, MCP_URL, "Copy URL"));
+    }
+    if (mcpCopyClaudeBtn) {
+      mcpCopyClaudeBtn.addEventListener("click", () =>
+        copyLink(mcpCopyClaudeBtn, "claude mcp add --transport http browsish " + MCP_URL, "Copy Claude CLI"),
+      );
     }
 
     tsToggleBtn.addEventListener("click", () => {

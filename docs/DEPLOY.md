@@ -100,6 +100,10 @@ Authentication & dashboard endpoints:
 - `GET /auth/me` — returns current authenticated Bouncer user claims
 - `GET /api/instances`, `POST /api/instances`, `PATCH /api/instances/:slug`, `POST /api/instances/:slug/open`, `POST /api/instances/:slug/sleep`, `DELETE /api/instances/:slug` — per-user browser management
 
+MCP server endpoints (OAuth 2.1 + real `@playwright/mcp` tools):
+- `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-protected-resource/mcp`, `GET /.well-known/bouncer.json` — RFC 9728 Protected Resource Metadata advertising `https://bouncer.semistrict.com` and the deployment's verified `bouncer.config_id` (enforcing waitlist, admins, and allowed domains for DCR, CIMD, and static `client_credentials` agent clients)
+- `POST /mcp` (Streamable HTTP) — authenticated with Bouncer ES256 JWT access tokens (`typ: "at+jwt"`), sharing the same per-user pairwise `sub` as web sign-in. Exposes per-user instance management tools (`browsish_list_instances`, `browsish_create_instance`, `browsish_select_instance`, `browsish_get_instance_status`, `browsish_rename_instance`, `browsish_snapshot_instance`, `browsish_sleep_instance`, `browsish_delete_instance`) alongside all real `@playwright/mcp` `core` + `vision` browser tools (including inline PNG/JPEG/WebP screenshots via `browser_take_screenshot`).
+
 Per-instance control endpoints (under `/i/<token>/`):
 - `GET /_browsish/status` — active container state, connected clients, idle timer, stored snapshot
 - `POST /_browsish/snapshot` (`rw` only) — capture an immediate live checkpoint snapshot

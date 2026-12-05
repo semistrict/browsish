@@ -16,6 +16,11 @@ TS_PROXY_MARKER="$TS_DIR/proxy_enabled"
 TS_SOCKS_ADDR="127.0.0.1:1055"
 TS_HTTP_PROXY_ADDR="127.0.0.1:1056"
 
+MCP_PID_FILE="$RUN_DIR/mcp.pid"
+MCP_LOG_FILE="$RUN_DIR/mcp.log"
+MCP_PORT="${BROWSISH_MCP_PORT:-4748}"
+MCP_OUTPUT_DIR="/tmp/playwright-mcp"
+
 stop_chrome() {
   if [ -f "$PID_FILE" ]; then
     local pid
@@ -157,16 +162,85 @@ ts_emit_status() {
     "$installed" "$daemon_running" "$proxy_enabled" "$chrome_proxied" "$status_json"
 }
 
+is_mcp_running() {
+  if [ -f "$MCP_PID_FILE" ]; then
+    local pid
+    pid="$(cat "$MCP_PID_FILE" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+mcp_stop() {
+  if [ -f "$MCP_PID_FILE" ]; then
+    local pid
+    pid="$(cat "$MCP_PID_FILE" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+      for _ in $(seq 1 30); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+          break
+        fi
+        sleep 0.1
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    fi
+  fi
+  rm -f "$MCP_PID_FILE"
+}
+
+mcp_ensure() {
+  command -v node >/dev/null 2>&1 || { echo "node not installed" >&2; return 1; }
+  [ -f /opt/browsish-mcp/server.mjs ] || { echo "Playwright MCP bridge not installed" >&2; return 1; }
+  mkdir -p "$RUN_DIR" "$MCP_OUTPUT_DIR"
+  chown -R browsish:browsish "$MCP_OUTPUT_DIR" 2>/dev/null || true
+  if curl -fsS --max-time 1 "http://127.0.0.1:${MCP_PORT}/healthz" >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! is_mcp_running; then
+    nohup setpriv --reuid=browsish --regid=browsish --init-groups -- \
+      env HOME=/home/browsish \
+          BROWSISH_MCP_PORT="$MCP_PORT" \
+          BROWSISH_MCP_HOST="0.0.0.0" \
+          BROWSISH_CDP_ENDPOINT="http://127.0.0.1:9222" \
+          BROWSISH_HTTP_ENDPOINT="http://127.0.0.1:${BROWSISH_PORT:-4747}" \
+          BROWSISH_MCP_OUTPUT_DIR="$MCP_OUTPUT_DIR" \
+      /usr/local/bin/node /opt/browsish-mcp/server.mjs \
+      </dev/null >"$MCP_LOG_FILE" 2>&1 &
+    printf '%s\n' "$!" > "$MCP_PID_FILE"
+  fi
+  for _ in $(seq 1 40); do
+    if curl -fsS --max-time 1 "http://127.0.0.1:${MCP_PORT}/healthz" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.15
+  done
+  echo "Playwright MCP bridge failed to become ready on port ${MCP_PORT}" >&2
+  cat "$MCP_LOG_FILE" >&2 || true
+  return 1
+}
+
 case "${1:-}" in
   quiesce)
     mkdir -p "$RUN_DIR"
     touch "$QUIESCE_FILE"
+    mcp_stop
     stop_chrome
     ts_stop_daemon
     sync
     ;;
   resume)
     rm -f "$QUIESCE_FILE"
+    ;;
+  mcp-ensure)
+    mcp_ensure
+    ;;
+  mcp-stop)
+    mcp_stop
     ;;
   ts-ensure)
     ts_ensure
@@ -333,7 +407,7 @@ case "${1:-}" in
     ts_emit_status
     ;;
   *)
-    echo "usage: browsish-ctl {quiesce|resume|ts-ensure|ts-stop-daemon|ts-status|ts-connect|ts-sync-proxy|ts-exit-node|ts-ip|ts-disconnect}" >&2
+    echo "usage: browsish-ctl {quiesce|resume|mcp-ensure|mcp-stop|ts-ensure|ts-stop-daemon|ts-status|ts-connect|ts-sync-proxy|ts-exit-node|ts-ip|ts-disconnect}" >&2
     exit 2
     ;;
 esac

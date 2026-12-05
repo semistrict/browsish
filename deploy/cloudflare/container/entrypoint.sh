@@ -63,6 +63,7 @@ stop_child() {
 
 on_term() {
   SHUTTING_DOWN=1
+  /usr/local/bin/browsish-ctl mcp-stop 2>/dev/null || true
   stop_child
   /usr/local/bin/browsish-ctl ts-stop-daemon 2>/dev/null || true
   sync || true
@@ -121,9 +122,12 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
     env HOME=/home/browsish \
         XDG_CONFIG_HOME=/home/browsish/.config \
         XDG_CACHE_HOME=/home/browsish/.cache \
+        BROWSISH_ENABLE_RASTER="${BROWSISH_ENABLE_RASTER:-1}" \
     /usr/local/bin/browsish \
       --listen "0.0.0.0:${PORT}" \
       --user-data-dir "$PROFILE_DIR" \
+      --remote-debugging-port=9222 \
+      --remote-debugging-address=127.0.0.1 \
       "${CLIENT_ARGS[@]}" \
       "${START_ARGS[@]}" \
       --hide-scrollbars \

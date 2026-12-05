@@ -1,3 +1,11 @@
+FROM --platform=linux/amd64 node:22-slim AS mcp-deps
+
+WORKDIR /opt/browsish-mcp
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+COPY container/mcp/package.json ./
+RUN npm install --omit=dev --no-audit --no-fund && npm cache clean --force
+COPY container/mcp/server.mjs ./
+
 FROM --platform=linux/amd64 debian:trixie-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -41,17 +49,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd -r -g 1000 browsish \
   && useradd -r -u 1000 -g browsish -m -d /home/browsish -s /usr/sbin/nologin browsish \
-  && mkdir -p /data/profile /data/tailscale /run/browsish /run/tailscale /opt/browsish /home/browsish/.config /home/browsish/.cache \
-  && chown -R browsish:browsish /data/profile /home/browsish
+  && mkdir -p /data/profile /data/tailscale /run/browsish /run/tailscale /opt/browsish /opt/browsish-mcp /tmp/playwright-mcp /home/browsish/.config /home/browsish/.cache \
+  && chown -R browsish:browsish /data/profile /tmp/playwright-mcp /home/browsish
 
 COPY --from=tailscale/tailscale:stable /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
+COPY --from=mcp-deps /usr/local/bin/node /usr/local/bin/node
+COPY --from=mcp-deps /opt/browsish-mcp /opt/browsish-mcp
 COPY bin/browsish-chrome/ /opt/browsish/
 COPY container/entrypoint.sh /usr/local/bin/browsish-entrypoint
 COPY container/browsish-ctl /usr/local/bin/browsish-ctl
 
-RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-entrypoint /usr/local/bin/browsish-ctl /usr/local/bin/tailscale /usr/local/bin/tailscaled \
+RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-entrypoint /usr/local/bin/browsish-ctl /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/node \
   && ln -sf /opt/browsish/chrome /usr/local/bin/browsish
 
-EXPOSE 4747
+EXPOSE 4747 4748
 
 ENTRYPOINT ["/usr/local/bin/browsish-entrypoint"]

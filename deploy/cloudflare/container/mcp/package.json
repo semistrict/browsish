@@ -1,0 +1,8 @@
+{
+  "name": "browsish-playwright-mcp",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@playwright/mcp": "0.0.86"
+  }
+}

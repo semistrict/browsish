@@ -56,6 +56,40 @@ export interface BouncerIdTokenClaims {
   preferred_username?: string;
 }
 
+export interface BouncerAccessTokenClaims {
+  iss: string;
+  sub: string;
+  aud: string | string[];
+  client_id: string;
+  scope?: string;
+  exp: number;
+  iat?: number;
+  jti?: string;
+  actor_type?: "user" | "agent";
+  role?: string;
+  roles?: string[];
+  permissions?: string[];
+  waitlisted?: boolean;
+  org_id?: string;
+  org_name?: string;
+  name?: string;
+  given_name?: string;
+  family_name?: string;
+  preferred_username?: string;
+  agent_name?: string;
+  agent_kind?: string;
+  config_id?: string;
+  policy_hash?: string;
+}
+
+export interface VerifiedAccessToken {
+  claims: BouncerAccessTokenClaims;
+  user: BouncerUser;
+  actorType: "user" | "agent";
+  clientId: string;
+  scopes: string[];
+}
+
 export interface BouncerAuthResult {
   user: BouncerUser;
   claims: BouncerIdTokenClaims;
@@ -343,7 +377,12 @@ function findMatchingKey(keys: JwkEcPublic[], kid: string | undefined): JwkEcPub
   return ecKeys.length === 1 ? ecKeys[0] : null;
 }
 
-function claimsToUser(claims: BouncerIdTokenClaims): BouncerUser {
+function claimsToUser(
+  claims: Pick<
+    BouncerIdTokenClaims,
+    "sub" | "role" | "roles" | "permissions" | "waitlisted" | "name" | "preferred_username"
+  >,
+): BouncerUser {
   const roles = Array.isArray(claims.roles)
     ? claims.roles.filter((r): r is string => typeof r === "string")
     : typeof claims.role === "string" && claims.role
@@ -488,6 +527,186 @@ export async function verifyIdToken(
   }
 
   return { claims, user: claimsToUser(claims) };
+}
+
+export async function verifyAccessToken(
+  accessToken: string,
+  options: {
+    issuer: string;
+    audience: string | string[];
+    requiredScopes?: string[];
+    nowSec?: number;
+    fetchFn?: typeof fetch;
+  },
+): Promise<VerifiedAccessToken> {
+  const fetchFn = options.fetchFn ?? globalThis.fetch;
+  const parts = accessToken.split(".");
+  if (parts.length !== 3) {
+    throw new BouncerError("invalid_token", "Malformed JWT access token");
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  const headerText = fromBase64UrlText(headerB64);
+  const payloadText = fromBase64UrlText(payloadB64);
+  const sigBytes = fromBase64UrlBytes(sigB64);
+  if (!headerText || !payloadText || !sigBytes) {
+    throw new BouncerError("invalid_token", "Failed to decode JWT access token segments");
+  }
+
+  let header: { alg?: unknown; typ?: unknown; kid?: unknown };
+  let claims: BouncerAccessTokenClaims;
+  try {
+    header = JSON.parse(headerText) as { alg?: unknown; typ?: unknown; kid?: unknown };
+    claims = JSON.parse(payloadText) as BouncerAccessTokenClaims;
+  } catch {
+    throw new BouncerError("invalid_token", "Invalid JSON inside JWT access token");
+  }
+
+  if (header.alg !== "ES256") {
+    throw new BouncerError(
+      "unsupported_alg",
+      `Unsupported access token algorithm: ${String(header.alg)}`,
+    );
+  }
+  const normalizedTyp = typeof header.typ === "string" ? header.typ.toLowerCase() : "";
+  if (normalizedTyp !== "at+jwt" && normalizedTyp !== "application/at+jwt") {
+    throw new BouncerError(
+      "invalid_token",
+      `Invalid access token typ: ${String(header.typ ?? "")}`,
+    );
+  }
+  const kid = typeof header.kid === "string" ? header.kid : undefined;
+
+  let keys = await fetchJwksKeys(options.issuer, false, fetchFn);
+  let jwk = findMatchingKey(keys, kid);
+  if (!jwk) {
+    keys = await fetchJwksKeys(options.issuer, true, fetchFn);
+    jwk = findMatchingKey(keys, kid);
+  }
+  if (!jwk) {
+    throw new BouncerError(
+      "unknown_kid",
+      `No matching ES256 signing key found in Bouncer JWKS${kid ? ` for kid ${kid}` : ""}`,
+    );
+  }
+
+  const cryptoKey = await crypto.subtle.importKey(
+    "jwk",
+    {
+      kty: "EC",
+      crv: "P-256",
+      x: jwk.x,
+      y: jwk.y,
+      ext: true,
+    },
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["verify"],
+  );
+
+  const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+  const sigBuf = new Uint8Array(sigBytes.byteLength);
+  sigBuf.set(sigBytes);
+  const verified = await crypto.subtle.verify(
+    { name: "ECDSA", hash: "SHA-256" },
+    cryptoKey,
+    sigBuf,
+    signingInput,
+  );
+  if (!verified) {
+    throw new BouncerError("invalid_signature", "Invalid ES256 signature on access token");
+  }
+
+  const normalizedIssuer = options.issuer.replace(/\/+$/, "");
+  if (claims.iss !== normalizedIssuer) {
+    throw new BouncerError(
+      "invalid_issuer",
+      `Unexpected access token issuer: ${String(claims.iss)}`,
+    );
+  }
+
+  const expectedAudiences = (Array.isArray(options.audience) ? options.audience : [options.audience])
+    .map((a) => a.trim())
+    .filter(Boolean);
+  const tokenAudiences = Array.isArray(claims.aud)
+    ? claims.aud
+    : typeof claims.aud === "string"
+      ? [claims.aud]
+      : [];
+  const audMatch = expectedAudiences.some((expected) => tokenAudiences.includes(expected));
+  if (!audMatch) {
+    throw new BouncerError(
+      "invalid_audience",
+      `Unexpected access token audience: ${JSON.stringify(claims.aud)}`,
+    );
+  }
+
+  if (typeof claims.sub !== "string" || claims.sub.length === 0) {
+    throw new BouncerError("invalid_sub", "Access token missing sub claim");
+  }
+  if (typeof claims.client_id !== "string" || claims.client_id.length === 0) {
+    throw new BouncerError("invalid_token", "Access token missing client_id claim");
+  }
+
+  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
+  if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp)) {
+    throw new BouncerError("invalid_exp", "Access token missing numeric exp claim");
+  }
+  if (nowSec > claims.exp + CLOCK_SKEW_SEC) {
+    throw new BouncerError("token_expired", "Access token has expired");
+  }
+  if (typeof claims.iat === "number" && Number.isFinite(claims.iat) && claims.iat - CLOCK_SKEW_SEC > nowSec) {
+    throw new BouncerError("invalid_token", "Access token issued in the future");
+  }
+
+  const scopes =
+    typeof claims.scope === "string" ? claims.scope.split(/\s+/).filter(Boolean) : [];
+  if (options.requiredScopes && options.requiredScopes.length > 0) {
+    const granted = new Set(scopes);
+    const missing = options.requiredScopes.filter((s) => !granted.has(s));
+    if (missing.length > 0) {
+      throw new BouncerError(
+        "insufficient_scope",
+        `Access token missing required scope(s): ${missing.join(", ")}`,
+        403,
+      );
+    }
+  }
+
+  return {
+    claims,
+    user: claimsToUser(claims),
+    actorType: claims.actor_type === "agent" ? "agent" : "user",
+    clientId: claims.client_id,
+    scopes,
+  };
+}
+
+export function buildProtectedResourceMetadata(
+  config: BouncerConfig,
+  options: {
+    resourcePath?: string;
+    configId?: string | null;
+    resourceName?: string;
+  } = {},
+): Record<string, unknown> {
+  const path = options.resourcePath ?? "/mcp";
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  const resource = `${config.origin}${normalizedPath === "/" ? "" : normalizedPath}`;
+  const bouncerBlock: Record<string, unknown> = {
+    waitlist: config.waitlist,
+    waitlist_mode: config.waitlistMode,
+  };
+  if (options.configId) {
+    bouncerBlock.config_id = options.configId;
+  }
+  return {
+    resource,
+    authorization_servers: [config.issuer],
+    scopes_supported: config.offlineAccess ? ["openid", "offline_access"] : ["openid"],
+    bearer_methods_supported: ["header"],
+    resource_name: options.resourceName ?? "Browsish",
+    bouncer: bouncerBlock,
+  };
 }
 
 interface TokenEndpointResponse {

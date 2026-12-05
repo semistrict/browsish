@@ -203,6 +203,26 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
     return rows.length > 0 ? rows[0] : null;
   }
 
+  async resolveInstance(identifier: string): Promise<UserInstanceRecord | null> {
+    const trimmed = identifier.trim();
+    if (!trimmed) return null;
+    const bySlug = await this.getInstance(trimmed);
+    if (bySlug) return bySlug;
+    return this.getInstanceById(trimmed);
+  }
+
+  async getMcpSelectedSlug(): Promise<string | null> {
+    return this.getAuthValue("mcp_selected_slug");
+  }
+
+  async setMcpSelectedSlug(slug: string | null): Promise<void> {
+    if (slug && slug.trim()) {
+      this.setAuthValue("mcp_selected_slug", slug.trim());
+    } else {
+      this.deleteAuthValue("mcp_selected_slug");
+    }
+  }
+
   private allocateUniqueSlug(
     existingSlugs: Set<string>,
     baseSlug: string,
@@ -362,6 +382,9 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
     const existing = await this.getInstance(slug);
     if (!existing) return null;
     this.ctx.storage.sql.exec("DELETE FROM user_instances WHERE slug = ?", slug);
+    if (this.getAuthValue("mcp_selected_slug") === slug) {
+      this.deleteAuthValue("mcp_selected_slug");
+    }
     return existing;
   }
 

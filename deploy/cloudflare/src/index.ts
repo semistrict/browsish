@@ -20,12 +20,24 @@ import {
 } from "./auth";
 import {
   BouncerError,
+  buildProtectedResourceMetadata,
   createAuthorizationUrl,
+  ensureConfigId,
   exchangeCode,
   resolveBouncerConfig,
+  verifyAccessToken,
   type BouncerConfig,
   type BouncerEnv,
 } from "./bouncer";
+import {
+  buildWwwAuthenticateHeader,
+  extractBearerToken,
+  handleMcpHttpRequest,
+  mcpCorsHeaders,
+  type McpBackend,
+  type McpInstanceSummary,
+  type McpToolResult,
+} from "./mcp";
 import {
   renderAppIconPng,
   renderManifest,
@@ -71,6 +83,7 @@ type AccessMode = "r" | "rw";
 
 const INSTANCE_TYPE = "standard-4" as const;
 const BROWSISH_PORT = 4747;
+const BROWSISH_MCP_PORT = 4748;
 const IDLE_SHUTDOWN_MS = 10 * 60 * 1000;
 const CONTAINER_SAFETY_INACTIVITY_MS = 15 * 60 * 1000;
 const ALARM_INTERVAL_MS = 2 * 60 * 1000;
@@ -1800,6 +1813,7 @@ export class BrowsishContainer extends DurableObject<Env> {
   private queue: Promise<unknown> = Promise.resolve();
   private exclusiveDepth = 0;
   private startingPromise: Promise<void> | null = null;
+  private mcpStartingPromise: Promise<void> | null = null;
   private vapidInitPromise: Promise<VapidKeys> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -2126,6 +2140,61 @@ export class BrowsishContainer extends DurableObject<Env> {
     const res = await this.execCtl(["ts-ip"]);
     const ip = res.stdout.trim().split(/\s+/)[0] ?? "";
     return ip && /^[0-9a-fA-F:.]{3,64}$/.test(ip) ? ip : null;
+  }
+
+  private async ensureMcpBridgeRunning(): Promise<void> {
+    const container = this.requireContainer();
+    const port = container.getTcpPort(BROWSISH_MCP_PORT);
+    try {
+      const quick = await port.fetch("http://container/healthz", {
+        signal: AbortSignal.timeout(1500),
+      });
+      await quick.body?.cancel();
+      if (quick.ok) {
+        return;
+      }
+    } catch {
+      // Not started yet; start below.
+    }
+
+    if (this.mcpStartingPromise) {
+      await this.mcpStartingPromise;
+      return;
+    }
+
+    const startTask = (async () => {
+      const res = await this.execCtl(["mcp-ensure"]);
+      if (res.exitCode !== 0) {
+        throw new Error(
+          res.stderr.trim() || `browsish-ctl mcp-ensure exited with code ${res.exitCode}`,
+        );
+      }
+      const deadline = Date.now() + 10_000;
+      let lastErr: unknown = null;
+      while (Date.now() < deadline) {
+        try {
+          const health = await port.fetch("http://container/healthz", {
+            signal: AbortSignal.timeout(1500),
+          });
+          await health.body?.cancel();
+          if (health.ok) return;
+          lastErr = new Error(`MCP bridge health returned ${health.status}`);
+        } catch (err) {
+          lastErr = err;
+        }
+        await scheduler.wait(150);
+      }
+      throw new Error("Timed out waiting for Playwright MCP bridge on port 4748", {
+        cause: lastErr,
+      });
+    })().finally(() => {
+      if (this.mcpStartingPromise === startTask) {
+        this.mcpStartingPromise = null;
+      }
+    });
+
+    this.mcpStartingPromise = startTask;
+    await startTask;
   }
 
   private async queryActivity(): Promise<ContainerActivity | null> {
@@ -3083,6 +3152,101 @@ export class BrowsishContainer extends DurableObject<Env> {
       }
     }
 
+    if (url.pathname === "/_browsish/internal/tabs" && request.method === "GET") {
+      const container = this.requireContainer();
+      if (!container.running) {
+        return Response.json({ running: false, active_tab_id: 0, tabs: [] });
+      }
+      try {
+        const res = await container
+          .getTcpPort(BROWSISH_PORT)
+          .fetch("http://container/api/tabs", {
+            signal: AbortSignal.timeout(3000),
+          });
+        if (!res.ok) {
+          await res.body?.cancel();
+          return Response.json({ running: true, active_tab_id: 0, tabs: [] });
+        }
+        const data = (await res.json()) as {
+          active_tab_id?: number;
+          tabs?: Array<{ tab_id: number; title: string; url: string; is_loading?: boolean }>;
+        };
+        return Response.json({
+          running: true,
+          active_tab_id: typeof data.active_tab_id === "number" ? data.active_tab_id : 0,
+          tabs: Array.isArray(data.tabs) ? data.tabs : [],
+        });
+      } catch {
+        return Response.json({ running: true, active_tab_id: 0, tabs: [] });
+      }
+    }
+
+    if (url.pathname === "/_browsish/internal/wake" && request.method === "POST") {
+      if (mode !== "rw") {
+        return new Response("Forbidden\n", { status: 403 });
+      }
+      const rawTsVersion = Number(request.headers.get(TRUSTED_TS_VERSION_HEADER) ?? "0");
+      const accountTs =
+        Number.isFinite(rawTsVersion) && rawTsVersion > 0
+          ? {
+              version: rawTsVersion,
+              authKey: request.headers.get(TRUSTED_TS_AUTHKEY_HEADER) ?? "",
+              exitNode: request.headers.get(TRUSTED_TS_EXIT_NODE_HEADER) ?? "",
+            }
+          : null;
+      await this.ensureRunning(instanceId, startUrl, publicOrigin, accountTs);
+      if (accountTs) {
+        await this.applyAccountTailscaleIfNeeded(instanceId, accountTs).catch((err) =>
+          console.warn(`[${instanceId}] Account Tailscale sync failed:`, err),
+        );
+      }
+      this.setState("last_activity_ms", String(Date.now()));
+      await this.ensureAlarmScheduled();
+      return Response.json({ ok: true });
+    }
+
+    if (url.pathname === "/_browsish/internal/mcp/call" && request.method === "POST") {
+      if (mode !== "rw") {
+        return new Response("Forbidden\n", { status: 403 });
+      }
+      const rawBody = await request.text();
+      const rawTsVersion = Number(request.headers.get(TRUSTED_TS_VERSION_HEADER) ?? "0");
+      const accountTs =
+        Number.isFinite(rawTsVersion) && rawTsVersion > 0
+          ? {
+              version: rawTsVersion,
+              authKey: request.headers.get(TRUSTED_TS_AUTHKEY_HEADER) ?? "",
+              exitNode: request.headers.get(TRUSTED_TS_EXIT_NODE_HEADER) ?? "",
+            }
+          : null;
+      await this.ensureRunning(instanceId, startUrl, publicOrigin, accountTs);
+      if (accountTs) {
+        await this.applyAccountTailscaleIfNeeded(instanceId, accountTs).catch((err) =>
+          console.warn(`[${instanceId}] Account Tailscale sync failed:`, err),
+        );
+      }
+      this.setState("last_activity_ms", String(Date.now()));
+      await this.ensureAlarmScheduled();
+      await this.ensureMcpBridgeRunning();
+
+      const bridgeRes = await this.requireContainer()
+        .getTcpPort(BROWSISH_MCP_PORT)
+        .fetch("http://container/call", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: rawBody,
+        });
+      this.setState("last_activity_ms", String(Date.now()));
+      const text = await bridgeRes.text();
+      return new Response(text, {
+        status: bridgeRes.status,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
     if (url.pathname === "/_browsish/internal/destroy" && request.method === "POST") {
       if (mode !== "rw") {
         return new Response("Forbidden\n", { status: 403 });
@@ -3387,12 +3551,517 @@ async function syncAccountTailscaleToRunningInstances(
   return { syncedCount, summary: firstSummary, egressIp: firstIp, error: firstError };
 }
 
+async function fetchContainerDetailedStatus(
+  env: Env,
+  instanceId: string,
+): Promise<{
+  running: boolean;
+  needsUpgrade: boolean;
+  snapshotSizeBytes: number;
+  activeClients: number;
+  idleMs: number | null;
+}> {
+  try {
+    const stub = env.BROWSISH.getByName(instanceId);
+    const req = new Request("http://container/_browsish/status", {
+      method: "GET",
+      headers: {
+        [TRUSTED_INSTANCE_HEADER]: instanceId,
+        [TRUSTED_MODE_HEADER]: "r",
+      },
+    });
+    const res = await stub.fetch(req);
+    if (!res.ok) {
+      await res.body?.cancel();
+      return {
+        running: false,
+        needsUpgrade: false,
+        snapshotSizeBytes: 0,
+        activeClients: 0,
+        idleMs: null,
+      };
+    }
+    const data = (await res.json()) as {
+      running?: boolean;
+      needsUpgrade?: boolean;
+      idleMs?: number | null;
+      snapshot?: { size_bytes?: number } | null;
+      activity?: { active_clients?: number } | null;
+    };
+    return {
+      running: Boolean(data.running),
+      needsUpgrade: Boolean(data.needsUpgrade),
+      snapshotSizeBytes:
+        typeof data.snapshot?.size_bytes === "number" ? data.snapshot.size_bytes : 0,
+      activeClients:
+        typeof data.activity?.active_clients === "number"
+          ? data.activity.active_clients
+          : 0,
+      idleMs: typeof data.idleMs === "number" ? data.idleMs : null,
+    };
+  } catch {
+    return {
+      running: false,
+      needsUpgrade: false,
+      snapshotSizeBytes: 0,
+      activeClients: 0,
+      idleMs: null,
+    };
+  }
+}
+
+function createUserMcpBackend(
+  env: Env,
+  origin: string,
+  userSub: string,
+): McpBackend {
+  const userStub = env.BROWSISH_USERS.getByName(userSub);
+
+  const enrichRecord = async (
+    record: UserInstanceRecord,
+    selectedSlug: string | null,
+  ): Promise<McpInstanceSummary> => {
+    const [status, urls, owned] = await Promise.all([
+      fetchContainerDetailedStatus(env, record.instance_id),
+      buildInstanceUrls(env.SHARED_SECRET, origin, record),
+      isOwnedUserInstanceId(userSub, record.instance_id),
+    ]);
+    return {
+      slug: record.slug,
+      instanceId: record.instance_id,
+      label: record.label,
+      startUrl: record.start_url,
+      createdAt: record.created_at,
+      lastOpenedAt: record.last_opened_at,
+      owned,
+      selected: selectedSlug === record.slug,
+      running: status.running,
+      needsUpgrade: status.needsUpgrade,
+      snapshotSizeBytes: status.snapshotSizeBytes,
+      activeClients: status.activeClients,
+      readWriteUrl: urls.readWriteUrl,
+      readUrl: urls.readUrl,
+    };
+  };
+
+  const buildAccountTsHeaders = async (): Promise<Record<string, string>> => {
+    const acctTs = await userStub.getTailscaleInternalConfig().catch(() => null);
+    if (!acctTs || acctTs.version <= 0) return {};
+    return {
+      [TRUSTED_TS_VERSION_HEADER]: String(acctTs.version),
+      [TRUSTED_TS_AUTHKEY_HEADER]: acctTs.authKey,
+      [TRUSTED_TS_EXIT_NODE_HEADER]: acctTs.exitNode,
+    };
+  };
+
+  const resolveRecord = async (
+    identifier: string | null | undefined,
+    autoCreate: boolean,
+  ): Promise<UserInstanceRecord> => {
+    if (identifier && identifier.trim()) {
+      const found = await userStub.resolveInstance(identifier);
+      if (!found) {
+        throw new Error(
+          `Browser instance "${identifier}" not found. Call browsish_list_instances to see available instances.`,
+        );
+      }
+      return found;
+    }
+
+    const selectedSlug = await userStub.getMcpSelectedSlug();
+    if (selectedSlug) {
+      const selected = await userStub.getInstance(selectedSlug);
+      if (selected) return selected;
+    }
+
+    const all = await userStub.listInstances();
+    if (all.length > 0) {
+      await userStub.setMcpSelectedSlug(all[0].slug);
+      return all[0];
+    }
+
+    if (!autoCreate) {
+      throw new Error("No browser instances exist yet. Call browsish_create_instance first.");
+    }
+
+    const created = await userStub.createInstance({ userSub });
+    if (!created.ok) {
+      throw new Error(created.error);
+    }
+    await userStub.setMcpSelectedSlug(created.instance.slug);
+    return created.instance;
+  };
+
+  return {
+    async listInstances() {
+      const [records, selectedSlug] = await Promise.all([
+        userStub.listInstances(),
+        userStub.getMcpSelectedSlug(),
+      ]);
+      const effectiveSelected =
+        selectedSlug && records.some((r) => r.slug === selectedSlug)
+          ? selectedSlug
+          : records[0]?.slug ?? null;
+      const instances = await Promise.all(
+        records.map((r) => enrichRecord(r, effectiveSelected)),
+      );
+      return { selectedSlug: effectiveSelected, instances };
+    },
+
+    async createInstance(params) {
+      let validatedStartUrl: string | null = null;
+      if (params.startUrl) {
+        validatedStartUrl = sanitizeStartUrl(params.startUrl);
+        if (!validatedStartUrl) {
+          throw new Error("start_url must be a valid http:// or https:// URL");
+        }
+      }
+      const created = await userStub.createInstance({
+        userSub,
+        label: params.label ?? null,
+        startUrl: validatedStartUrl,
+      });
+      if (!created.ok) {
+        throw new Error(created.error);
+      }
+      const shouldSelect = params.select !== false;
+      if (shouldSelect) {
+        await userStub.setMcpSelectedSlug(created.instance.slug);
+      }
+      if (params.wake) {
+        const tsHeaders = await buildAccountTsHeaders();
+        const stub = env.BROWSISH.getByName(created.instance.instance_id);
+        const wakeRes = await stub.fetch(
+          new Request("http://container/_browsish/internal/wake", {
+            method: "POST",
+            headers: {
+              [TRUSTED_INSTANCE_HEADER]: created.instance.instance_id,
+              [TRUSTED_MODE_HEADER]: "rw",
+              [TRUSTED_ORIGIN_HEADER]: origin,
+              ...(created.instance.start_url
+                ? { [TRUSTED_START_URL_HEADER]: created.instance.start_url }
+                : {}),
+              ...tsHeaders,
+            },
+          }),
+        );
+        if (!wakeRes.ok) {
+          const msg = await wakeRes.text().catch(() => "");
+          throw new Error(`Failed to wake browser container (${wakeRes.status}): ${msg}`);
+        }
+        await wakeRes.body?.cancel();
+      }
+      const selectedSlug = shouldSelect
+        ? created.instance.slug
+        : await userStub.getMcpSelectedSlug();
+      return enrichRecord(created.instance, selectedSlug);
+    },
+
+    async selectInstance(identifier) {
+      const found = await resolveRecord(identifier, false);
+      await userStub.setMcpSelectedSlug(found.slug);
+      await userStub.touchInstance(found.slug);
+      return enrichRecord(found, found.slug);
+    },
+
+    async getInstanceStatus(identifier) {
+      const record = await resolveRecord(identifier, false);
+      const [selectedSlug, detail, urls, owned, tabsRes] = await Promise.all([
+        userStub.getMcpSelectedSlug(),
+        fetchContainerDetailedStatus(env, record.instance_id),
+        buildInstanceUrls(env.SHARED_SECRET, origin, record),
+        isOwnedUserInstanceId(userSub, record.instance_id),
+        env.BROWSISH.getByName(record.instance_id)
+          .fetch(
+            new Request("http://container/_browsish/internal/tabs", {
+              method: "GET",
+              headers: {
+                [TRUSTED_INSTANCE_HEADER]: record.instance_id,
+                [TRUSTED_MODE_HEADER]: "r",
+              },
+            }),
+          )
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+      ]);
+      const tabsPayload = tabsRes as {
+        active_tab_id?: number;
+        tabs?: Array<{ tab_id: number; title: string; url: string; is_loading?: boolean }>;
+      } | null;
+      return {
+        instance: {
+          slug: record.slug,
+          instanceId: record.instance_id,
+          label: record.label,
+          startUrl: record.start_url,
+          createdAt: record.created_at,
+          lastOpenedAt: record.last_opened_at,
+          owned,
+          selected: selectedSlug === record.slug,
+          running: detail.running,
+          needsUpgrade: detail.needsUpgrade,
+          snapshotSizeBytes: detail.snapshotSizeBytes,
+          activeClients: detail.activeClients,
+          readWriteUrl: urls.readWriteUrl,
+          readUrl: urls.readUrl,
+        },
+        idleMs: detail.idleMs,
+        activeTabId:
+          typeof tabsPayload?.active_tab_id === "number" ? tabsPayload.active_tab_id : 0,
+        tabs: Array.isArray(tabsPayload?.tabs) ? tabsPayload.tabs : [],
+      };
+    },
+
+    async renameInstance(identifier, label) {
+      const record = await resolveRecord(identifier, false);
+      const renamed = await userStub.renameInstance(record.slug, label);
+      if (!renamed.ok) {
+        throw new Error(renamed.error);
+      }
+      const selectedSlug = await userStub.getMcpSelectedSlug();
+      return enrichRecord(renamed.instance, selectedSlug);
+    },
+
+    async snapshotInstance(identifier) {
+      const record = await resolveRecord(identifier, false);
+      const stub = env.BROWSISH.getByName(record.instance_id);
+      const res = await stub.fetch(
+        new Request("http://container/_browsish/snapshot", {
+          method: "POST",
+          headers: {
+            [TRUSTED_INSTANCE_HEADER]: record.instance_id,
+            [TRUSTED_MODE_HEADER]: "rw",
+          },
+        }),
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        snapshot?: { snapshot_id: string; size_bytes: number; updated_at: number };
+      };
+      if (!res.ok || !data.snapshot) {
+        throw new Error(data.error || `Snapshot failed (${res.status})`);
+      }
+      const selectedSlug = await userStub.getMcpSelectedSlug();
+      return {
+        instance: await enrichRecord(record, selectedSlug),
+        snapshot: data.snapshot,
+      };
+    },
+
+    async sleepInstance(identifier) {
+      const record = await resolveRecord(identifier, false);
+      const stub = env.BROWSISH.getByName(record.instance_id);
+      const res = await stub.fetch(
+        new Request("http://container/_browsish/sleep", {
+          method: "POST",
+          headers: {
+            [TRUSTED_INSTANCE_HEADER]: record.instance_id,
+            [TRUSTED_MODE_HEADER]: "rw",
+          },
+        }),
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        alreadyStopped?: boolean;
+        snapshot?: { snapshot_id: string; size_bytes: number; updated_at: number } | null;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || `Sleep failed (${res.status})`);
+      }
+      const selectedSlug = await userStub.getMcpSelectedSlug();
+      return {
+        instance: await enrichRecord(record, selectedSlug),
+        alreadyStopped: Boolean(data.alreadyStopped),
+        snapshot: data.snapshot ?? null,
+      };
+    },
+
+    async deleteInstance(identifier) {
+      const record = await resolveRecord(identifier, false);
+      const owned = await isOwnedUserInstanceId(userSub, record.instance_id);
+      if (owned) {
+        const stub = env.BROWSISH.getByName(record.instance_id);
+        await stub
+          .fetch(
+            new Request("http://container/_browsish/internal/destroy", {
+              method: "POST",
+              headers: {
+                [TRUSTED_INSTANCE_HEADER]: record.instance_id,
+                [TRUSTED_MODE_HEADER]: "rw",
+              },
+            }),
+          )
+          .then((r) => r.body?.cancel())
+          .catch((err) =>
+            console.warn(`Failed to destroy container ${record.instance_id}:`, err),
+          );
+      }
+      await userStub.deleteInstance(record.slug);
+      return {
+        slug: record.slug,
+        instanceId: record.instance_id,
+        label: record.label,
+        destroyed: owned,
+      };
+    },
+
+    async callPlaywrightTool(params) {
+      const record = await resolveRecord(params.instance, true);
+      const [tsHeaders] = await Promise.all([
+        buildAccountTsHeaders(),
+        userStub.touchInstance(record.slug).catch(() => null),
+      ]);
+
+      const stub = env.BROWSISH.getByName(record.instance_id);
+      const res = await stub.fetch(
+        new Request("http://container/_browsish/internal/mcp/call", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            [TRUSTED_INSTANCE_HEADER]: record.instance_id,
+            [TRUSTED_MODE_HEADER]: "rw",
+            [TRUSTED_ORIGIN_HEADER]: origin,
+            ...(record.start_url ? { [TRUSTED_START_URL_HEADER]: record.start_url } : {}),
+            ...tsHeaders,
+          },
+          body: JSON.stringify({
+            name: params.name,
+            arguments: params.arguments,
+          }),
+        }),
+      );
+
+      let result: McpToolResult;
+      try {
+        result = (await res.json()) as McpToolResult;
+      } catch {
+        const rawText = await res.text().catch(() => "");
+        throw new Error(
+          `Playwright MCP bridge returned non-JSON (${res.status}): ${rawText.slice(0, 200)}`,
+        );
+      }
+      return {
+        instanceSlug: record.slug,
+        instanceLabel: record.label,
+        result,
+      };
+    },
+  };
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const isHttps = url.protocol === "https:";
     const bouncerConfig = resolveBouncerConfig(env, url.origin);
     const issuerHost = new URL(bouncerConfig.issuer).host;
+
+    // --- RFC 9728 OAuth 2.1 Protected Resource Metadata (for MCP clients & Bouncer) ---
+    if (
+      url.pathname === "/.well-known/oauth-protected-resource" ||
+      url.pathname === "/.well-known/oauth-protected-resource/mcp" ||
+      url.pathname === "/.well-known/bouncer.json"
+    ) {
+      if (request.method === "OPTIONS") {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "Authorization, Content-Type",
+          },
+        });
+      }
+      if (request.method === "GET") {
+        const configId = await ensureConfigId(bouncerConfig).catch((err) => {
+          console.warn("Failed to resolve Bouncer config_id for PRM:", err);
+          return null;
+        });
+        const metadata = buildProtectedResourceMetadata(bouncerConfig, {
+          resourcePath: "/mcp",
+          configId,
+          resourceName: "Browsish",
+        });
+        return Response.json(metadata, {
+          headers: {
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "public, max-age=300",
+          },
+        });
+      }
+      return new Response("Method not allowed\n", { status: 405 });
+    }
+
+    // --- Streamable HTTP MCP endpoint (/mcp) authenticated via Bouncer ES256 JWT access tokens ---
+    if (url.pathname === "/mcp" || url.pathname === "/mcp/") {
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: mcpCorsHeaders() });
+      }
+      const bearer = extractBearerToken(request);
+      if (!bearer) {
+        return Response.json(
+          {
+            error: "unauthorized",
+            error_description: "Bearer access token required",
+          },
+          {
+            status: 401,
+            headers: {
+              ...mcpCorsHeaders(),
+              "WWW-Authenticate": buildWwwAuthenticateHeader(url.origin),
+              "Cache-Control": "no-store",
+            },
+          },
+        );
+      }
+
+      let verifiedToken;
+      try {
+        verifiedToken = await verifyAccessToken(bearer, {
+          issuer: bouncerConfig.issuer,
+          audience: [`${url.origin}/mcp`, url.origin],
+        });
+      } catch (err) {
+        const isScopeErr = err instanceof BouncerError && err.code === "insufficient_scope";
+        const errCode = isScopeErr ? "insufficient_scope" : "invalid_token";
+        const errDesc = err instanceof Error ? err.message : "Invalid access token";
+        return Response.json(
+          { error: errCode, error_description: errDesc },
+          {
+            status: isScopeErr ? 403 : 401,
+            headers: {
+              ...mcpCorsHeaders(),
+              "WWW-Authenticate": buildWwwAuthenticateHeader(url.origin, {
+                error: errCode,
+                errorDescription: errDesc,
+              }),
+              "Cache-Control": "no-store",
+            },
+          },
+        );
+      }
+
+      if (verifiedToken.user.waitlisted) {
+        return Response.json(
+          {
+            error: "waitlist_pending",
+            error_description: "Account is on the waitlist awaiting approval",
+          },
+          {
+            status: 403,
+            headers: {
+              ...mcpCorsHeaders(),
+              "Cache-Control": "no-store",
+            },
+          },
+        );
+      }
+
+      const backend = createUserMcpBackend(env, url.origin, verifiedToken.user.sub);
+      return handleMcpHttpRequest(request, { backend });
+    }
 
     // Internal container -> Durable Object notification webhook for Web Push delivery
     if (
@@ -3710,6 +4379,7 @@ export default {
         renderDashboardPage({
           session: resolved.session,
           issuerHost,
+          origin: url.origin,
           initialInstances,
           tailscale,
         }),
