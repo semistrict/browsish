@@ -1,6 +1,7 @@
 // Browsish glue around the official Bouncer (https://bouncer.semistrict.com)
-// client SDK: Worker env parsing, per-isolate client reuse, and the RFC 9728
-// Protected Resource Metadata for the /mcp endpoint.
+// client SDK: Worker env parsing, per-isolate client reuse, the app's
+// `/.well-known/bouncer.json` origin-key document, and the RFC 9728 Protected
+// Resource Metadata for the /mcp endpoint.
 
 import {
   BouncerClient,
@@ -15,12 +16,15 @@ export interface BouncerEnv {
   BOUNCER_WAITLIST_MODE?: string;
   BOUNCER_ADMINS?: string;
   BOUNCER_ALLOWED_DOMAINS?: string;
+  /** ML-DSA-65 origin key seed (`bqs_...`), published via `/.well-known/bouncer.json`. Secret. */
+  BOUNCER_ORIGIN_SEED?: string;
 }
 
 /** Plain, structured-cloneable client config (what `BouncerClient.toConfig()` returns). */
 export type BouncerConfig = Omit<BouncerClientConfig, "fetch">;
 
 export const MCP_RESOURCE_PATH = "/mcp";
+export const WELL_KNOWN_BOUNCER_PATH = "/.well-known/bouncer.json";
 
 function parseList(raw: string | undefined): string[] {
   if (!raw) return [];
@@ -57,6 +61,7 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
         .filter(Boolean),
     ),
   ];
+  const originSeed = env.BOUNCER_ORIGIN_SEED?.trim();
   return {
     issuer: new URL(rawIssuer).origin,
     origin: normalizedOrigin,
@@ -66,6 +71,7 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
     admins: parseList(env.BOUNCER_ADMINS),
     allowedDomains,
     offlineAccess: true,
+    ...(originSeed ? { originKey: { seed: originSeed } } : {}),
   };
 }
 
@@ -81,6 +87,33 @@ export function getBouncerClient(config: BouncerConfig): BouncerClient {
     clients.set(key, client);
   }
   return client;
+}
+
+/**
+ * Serves `GET /.well-known/bouncer.json`: this origin's ML-DSA-65 public key(s) plus its
+ * non-sensitive policy fields. Public, unauthenticated, never redirected. Answers 503 when no
+ * origin key is configured, since a document without keys lets Bouncer verify nothing.
+ */
+export async function serveWellKnownBouncerJson(
+  request: Request,
+  client: BouncerClient,
+): Promise<Response> {
+  if (request.method !== "GET") {
+    return new Response("Method not allowed\n", { status: 405, headers: { Allow: "GET" } });
+  }
+  if (!client.originKey) {
+    console.error("BOUNCER_ORIGIN_SEED is not configured; cannot serve bouncer.json");
+    return Response.json(
+      {
+        error: "temporarily_unavailable",
+        error_description: "This deployment has no Bouncer origin key configured",
+      },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+  return Response.json(await client.getWellKnownBouncerJson(), {
+    headers: { "Cache-Control": "public, max-age=300" },
+  });
 }
 
 /** RFC 9728 metadata advertising Bouncer as the authorization server for `/mcp`. */

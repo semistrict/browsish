@@ -71,6 +71,7 @@ function signMlDsa65Jwt(secretKey, header, claims) {
     resource_name: "Browsish",
     bouncer: {
       config_id: "cfg_1234567890ab",
+      origin: "https://browsish.example.com",
       orgs: false,
       waitlist: true,
       waitlist_mode: "bouncer",

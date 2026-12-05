@@ -67,6 +67,7 @@ const worker = defineWorker({
       name: "browsish-profile-migrations",
     }),
     SHARED_SECRET: bindings.secret(),
+    BOUNCER_ORIGIN_SEED: bindings.secret(),
     BOUNCER_ISSUER: bindings.text(bouncerIssuer),
     BOUNCER_WAITLIST: bindings.text(bouncerWaitlist),
     BOUNCER_WAITLIST_MODE: bindings.text(bouncerWaitlistMode),

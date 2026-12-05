@@ -38,6 +38,8 @@ import {
   getMcpResourceMetadata,
   MCP_RESOURCE_PATH,
   resolveBouncerConfig,
+  serveWellKnownBouncerJson,
+  WELL_KNOWN_BOUNCER_PATH,
   type BouncerEnv,
 } from "./bouncer";
 import {
@@ -4746,11 +4748,15 @@ export default {
     const bouncer = getBouncerClient(resolveBouncerConfig(env, url.origin));
     const issuerHost = new URL(bouncer.issuer).host;
 
+    // --- Bouncer origin-key document (public, unauthenticated, never redirected) ---
+    if (url.pathname === WELL_KNOWN_BOUNCER_PATH) {
+      return serveWellKnownBouncerJson(request, bouncer);
+    }
+
     // --- RFC 9728 OAuth 2.1 Protected Resource Metadata (for MCP clients & Bouncer) ---
     if (
       url.pathname === "/.well-known/oauth-protected-resource" ||
-      url.pathname === "/.well-known/oauth-protected-resource/mcp" ||
-      url.pathname === "/.well-known/bouncer.json"
+      url.pathname === "/.well-known/oauth-protected-resource/mcp"
     ) {
       if (request.method === "OPTIONS") {
         return new Response(null, {

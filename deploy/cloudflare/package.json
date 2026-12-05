@@ -7,7 +7,8 @@
     "typecheck": "tsc --noEmit",
     "test": "node ./test-pwa.mjs && node ./test-bouncer.mjs && node ./test-tailscale.mjs && node ./test-mcp.mjs && node ./test-key-event-shim.mjs && node --test ./test-viewport-guard.mjs",
     "mint": "node ./mint.mjs",
-    "deploy": "cf deploy"
+    "deploy": "cf deploy",
+    "origin-key": "node ./scripts/generate-origin-key.mjs"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "^2.0.0-rc.8",
@@ -18,6 +19,6 @@
     "vite": "^8.4.0"
   },
   "dependencies": {
-    "@bouncer/client": "^0.2.0"
+    "@bouncer/client": "^0.4.0"
   }
 }

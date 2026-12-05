@@ -14,13 +14,29 @@ import {
   verifyOAuthStateCookie,
   verifySessionCookie,
 } from "./src/auth.ts";
-import { BouncerClient, BouncerError, base64UrlEncode } from "@bouncer/client";
-import { getBouncerClient, resolveBouncerConfig } from "./src/bouncer.ts";
+import {
+  BouncerClient,
+  BouncerError,
+  base64UrlEncode,
+  generateOriginKeyPair,
+} from "@bouncer/client";
+import {
+  WELL_KNOWN_BOUNCER_PATH,
+  getBouncerClient,
+  resolveBouncerConfig,
+  serveWellKnownBouncerJson,
+} from "./src/bouncer.ts";
 import {
   renderDashboardPage,
   renderLoginPage,
   renderWaitlistPage,
 } from "./src/ui.ts";
+
+// BouncerClient shares one cache per isolate by default; tests that assert
+// fetch behavior give their client a private one.
+function freshCache() {
+  return { configIds: new Map(), discovery: new Map(), jwks: new Map() };
+}
 
 const INSTANCE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
@@ -281,7 +297,7 @@ function signMlDsa65Jwt(secretKey, header, claims) {
     missingAlgKey,
     { kty: "EC", crv: "P-256", x: "abc", y: "def", kid: "key_1", alg: "ES256", use: "sig" },
   ];
-  const freshClient = new BouncerClient({ ...cfg, fetch: mockFetch });
+  const freshClient = new BouncerClient({ ...cfg, fetch: mockFetch, cache: freshCache() });
   await assert.rejects(
     freshClient.verifyIdToken(validJwt, { expectedConfigId: "cfg_test123" }),
     (err) => err instanceof BouncerError && err.code === "unknown_kid",
@@ -590,6 +606,75 @@ function signMlDsa65Jwt(secretKey, header, claims) {
   });
   assert.equal(atRes.sub, "usr_pq_user");
   assert.equal(atRes.client_id, "cli_test");
+}
+
+// 8. /.well-known/bouncer.json origin-key document
+{
+  const originKey = await generateOriginKeyPair();
+  assert.match(originKey.seed, /^bqs_/);
+  const config = resolveBouncerConfig(
+    {
+      BOUNCER_ORIGIN_SEED: ` ${originKey.seed}\n`,
+      BOUNCER_ADMINS: "admin@acme.com",
+      BOUNCER_ALLOWED_DOMAINS: "acme.com",
+    },
+    "https://browsish.example.com",
+  );
+  assert.deepEqual(config.originKey, { seed: originKey.seed });
+  assert.equal(resolveBouncerConfig({ BOUNCER_ORIGIN_SEED: "  " }, "https://x.example").originKey, undefined);
+
+  const noNetwork = async (input) => {
+    throw new Error(`bouncer.json must not hit the network: ${input}`);
+  };
+  const client = new BouncerClient({ ...config, fetch: noNetwork });
+  const url = `https://browsish.example.com${WELL_KNOWN_BOUNCER_PATH}`;
+  assert.equal(WELL_KNOWN_BOUNCER_PATH, "/.well-known/bouncer.json");
+
+  const res = await serveWellKnownBouncerJson(new Request(url), client);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("Content-Type"), "application/json");
+  assert.equal(res.headers.get("Cache-Control"), "public, max-age=300");
+  assert.equal(res.headers.get("Location"), null);
+  const body = await res.text();
+  assert.ok(!body.includes(originKey.seed), "bouncer.json must not leak the origin seed");
+  assert.ok(!body.includes("admin@acme.com"), "bouncer.json must not publish admins");
+  const doc = JSON.parse(body);
+  assert.equal(doc.keys[0].alg, "ML-DSA-65");
+  assert.deepEqual(doc, {
+    origin: "https://browsish.example.com",
+    orgs: false,
+    waitlist: true,
+    waitlist_mode: "bouncer",
+    default_role: "member",
+    multiple_roles: false,
+    keys: [
+      {
+        kid: originKey.kid,
+        alg: "ML-DSA-65",
+        use: "sig",
+        public_key: originKey.publicKey,
+      },
+    ],
+  });
+
+  const post = await serveWellKnownBouncerJson(new Request(url, { method: "POST" }), client);
+  assert.equal(post.status, 405);
+  assert.equal(post.headers.get("Allow"), "GET");
+
+  const unkeyed = new BouncerClient({
+    ...resolveBouncerConfig({}, "https://browsish.example.com"),
+    fetch: noNetwork,
+  });
+  const origErr = console.error;
+  console.error = () => {};
+  const missing = await serveWellKnownBouncerJson(new Request(url), unkeyed);
+  console.error = origErr;
+  assert.equal(missing.status, 503);
+  assert.equal(missing.headers.get("Cache-Control"), "no-store");
+  assert.deepEqual(await missing.json(), {
+    error: "temporarily_unavailable",
+    error_description: "This deployment has no Bouncer origin key configured",
+  });
 }
 
 console.log("ALL Bouncer OIDC + auth + UI tests passed!");
