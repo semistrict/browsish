@@ -17,19 +17,26 @@ chown -R browsish:browsish "$PROFILE_DIR" /home/browsish
 rm -f "$QUIESCE_FILE" "$PID_FILE" "$PROXIED_FILE"
 
 # With a cladefs profile volume, start its daemon now: the Worker attaches the volume at /data
-# (browsish-volume attach) before it signals migration_ready.
+# (browsish-volume attach) before it signals migration_ready. The daemon keeps the bucket's
+# credentials and the master key; nothing started from here on (Chrome above all) gets them.
 if [ "${BROWSISH_VOLUME:-}" = "cladefs" ]; then
   /usr/local/bin/browsish-volume daemon
+  unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_ENDPOINT AWS_REGION CLADEFS_MASTER_KEY \
+    CLADEFS_BUCKET_URL CLADEFSD_TOKEN
 fi
 
 # When started for an in-place profile migration, wait until the Worker finishes
-# extracting /data/profile (+ /data/tailscale) and signals migration_ready.
+# extracting /data/profile (+ /data/tailscale) and signals migration_ready. A volume boot waits
+# for as long as it takes: without the volume at /data, Chrome would start an empty profile on
+# the image's disk (the Worker destroys a container whose start fails).
 if [ "${BROWSISH_WAIT_FOR_MIGRATION:-0}" = "1" ]; then
-  for _ in $(seq 1 600); do
-    if [ -f "$MIGRATION_READY_FILE" ]; then
+  waited=0
+  until [ -f "$MIGRATION_READY_FILE" ]; do
+    if [ "${BROWSISH_VOLUME:-}" != "cladefs" ] && [ "$waited" -ge 600 ]; then
       break
     fi
     sleep 0.1
+    waited=$((waited + 1))
   done
   rm -f "$MIGRATION_READY_FILE"
 fi
@@ -73,10 +80,17 @@ on_term() {
   stop_child
   /usr/local/bin/browsish-ctl ts-stop-daemon 2>/dev/null || true
   sync || true
-  # Stopped without the Worker detaching the volume first (the host stopping the container):
-  # unmount it and upload what is left, so the next container loses nothing.
-  if /usr/local/bin/browsish-volume attached; then
-    /usr/local/bin/browsish-volume detach || echo "warning: profile volume detach failed" >&2
+  # Stopped without the Worker detaching the volume first (the host stopping the container), or
+  # after a detach whose upload failed: unmount it and upload what is left, so the next
+  # container loses nothing. R2 may refuse for a moment: try again while the host lets us.
+  if /usr/local/bin/browsish-volume pending; then
+    for attempt in 1 2 3 4 5; do
+      if /usr/local/bin/browsish-volume detach; then
+        break
+      fi
+      echo "warning: profile volume detach failed (attempt $attempt)" >&2
+      sleep 2
+    done
   fi
   exit 0
 }

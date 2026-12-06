@@ -39,23 +39,33 @@ export class CladefsProbe extends DurableObject<Env> {
     this.log = [];
     const marker = crypto.randomUUID();
     let token = Number((await this.ctx.storage.get<number>("token")) ?? 0);
-    const nextToken = async () => {
+    const bootEnv = async (): Promise<Record<string, string>> => {
       token += 1;
       await this.ctx.storage.put("token", token);
-      return token;
+      return { ...profileVolumeBootEnv(this.env, token), ...PROBE_TENANT };
     };
 
+    // A cell an interrupted run left (recorded as soon as it was made): delete it first.
+    const leftover = await this.ctx.storage.get<string>("cell");
+    if (leftover) {
+      const env = await bootEnv();
+      await this.withContainer(env, async (container) => {
+        await new ProfileVolume(container, env).delete(leftover);
+      });
+      await this.ctx.storage.delete("cell");
+      this.note(`deleted ${leftover}, left by an earlier run`);
+    }
+
+    const firstEnv = await bootEnv();
     let cell = "";
-    const first = await nextToken();
-    const firstEnv = { ...profileVolumeBootEnv(this.env, first), ...PROBE_TENANT };
     await this.withContainer(firstEnv, async (container) => {
       const volume = new ProfileVolume(container, firstEnv);
-      const attached = await volume.attach(null);
-      this.note(`A (token ${first}): attached ${JSON.stringify(attached)}`);
-      if (!attached.fresh) throw new Error("a new cell was not fresh");
-      cell = attached.cell;
+      cell = await volume.create();
+      await this.ctx.storage.put("cell", cell);
+      await volume.attach(cell, true);
+      this.note(`A (token ${firstEnv.CLADEFSD_TOKEN}): created, formatted and attached ${cell}`);
       await this.sh(container, `printf '%s' '${marker}' > /data/profile/marker && ls -la /data/profile`);
-      await this.sh(container, "df -h /data && cat /proc/mounts | grep -E ' /data | fuse' ");
+      await this.sh(container, "df -h /data && grep -E ' /data | fuse' /proc/mounts");
       const t0 = Date.now();
       await volume.sync();
       this.note(`A: sync took ${Date.now() - t0} ms`);
@@ -65,18 +75,20 @@ export class CladefsProbe extends DurableObject<Env> {
       this.note(`A: detach took ${Date.now() - t1} ms; attached now: ${await volume.attached()}`);
     });
 
-    const second = await nextToken();
-    const secondEnv = { ...profileVolumeBootEnv(this.env, second), ...PROBE_TENANT };
+    const secondEnv = await bootEnv();
     await this.withContainer(secondEnv, async (container) => {
       const volume = new ProfileVolume(container, secondEnv);
       const t0 = Date.now();
-      const attached = await volume.attach(cell);
-      this.note(`B (token ${second}): attached ${JSON.stringify(attached)} in ${Date.now() - t0} ms`);
-      if (attached.fresh) throw new Error("the taken cell came back fresh");
+      await volume.attach(cell, false);
+      this.note(`B (token ${secondEnv.CLADEFSD_TOKEN}): took and attached ${cell} in ${Date.now() - t0} ms`);
       const got = (await this.sh(container, "cat /data/profile/marker")).trim();
       const want = `${marker}more`;
-      this.note(got === want ? "PASS marker read back on the second container" : `FAIL marker: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+      if (got !== want) {
+        throw new Error(`marker read back as ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+      }
+      this.note("PASS marker read back on the second container");
       await volume.delete();
+      await this.ctx.storage.delete("cell");
       this.note(`B: deleted ${cell}`);
     });
     return this.log.join("\n");

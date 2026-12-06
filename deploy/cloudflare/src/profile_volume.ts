@@ -83,14 +83,13 @@ export function profileVolumeBootEnv(env: ProfileVolumeEnv, token: number): Reco
   };
 }
 
-export type AttachedVolume = {
-  /** `TENANT/CELL`, cladefs's name of the cell. */
-  cell: string;
-  /** A new cell, its filesystem just made: nothing of the profile is on it yet. */
-  fresh: boolean;
-};
-
 const CELL_RE = /^[0-9A-Za-z]+\/[0-9A-Za-z]+$/;
+
+function checkCell(cell: string): void {
+  if (!CELL_RE.test(cell)) {
+    throw new Error(`Invalid profile volume cell ${JSON.stringify(cell)}`);
+  }
+}
 
 /**
  * The volume commands of a running container (container/browsish-volume). Commands that start
@@ -103,21 +102,28 @@ export class ProfileVolume {
     private readonly bootEnv?: Record<string, string>,
   ) {}
 
-  /** Takes `cell` onto the container (or creates one when null) and mounts it at /data. */
-  async attach(cell: string | null): Promise<AttachedVolume> {
-    if (cell !== null && !CELL_RE.test(cell)) {
-      throw new Error(`Invalid profile volume cell ${JSON.stringify(cell)}`);
+  /** Makes a new cell, in R2 once this returns; its name, `TENANT/CELL`. */
+  async create(): Promise<string> {
+    const out = await this.run(["create", String(PROFILE_VOLUME_CAPACITY_BYTES)]);
+    const cell = out.trim().split("\n").pop() ?? "";
+    if (!CELL_RE.test(cell)) {
+      throw new Error(`Unexpected browsish-volume create output: ${JSON.stringify(out)}`);
     }
-    const out = await this.run(["attach", cell ?? "new", String(PROFILE_VOLUME_CAPACITY_BYTES)]);
-    const line = out.trim().split("\n").pop() ?? "";
-    const parsed = JSON.parse(line) as AttachedVolume;
-    if (!CELL_RE.test(parsed.cell) || typeof parsed.fresh !== "boolean") {
-      throw new Error(`Unexpected browsish-volume attach output: ${line}`);
-    }
-    if (cell !== null && parsed.cell !== cell) {
-      throw new Error(`Attached ${parsed.cell}, asked for ${cell}`);
-    }
-    return parsed;
+    return cell;
+  }
+
+  /**
+   * Takes `cell` onto the container and mounts it at /data. With `format`, it first makes the
+   * cell's XFS filesystem, in R2 once this returns.
+   */
+  async attach(cell: string, format: boolean): Promise<void> {
+    checkCell(cell);
+    await this.run([
+      "attach",
+      cell,
+      String(PROFILE_VOLUME_CAPACITY_BYTES),
+      ...(format ? ["format"] : []),
+    ]);
   }
 
   /** Flushes /data and returns once every commit of the cell is in R2. */
@@ -141,9 +147,7 @@ export class ProfileVolume {
    * started without the browser for this alone.
    */
   async delete(cell?: string): Promise<void> {
-    if (cell !== undefined && !CELL_RE.test(cell)) {
-      throw new Error(`Invalid profile volume cell ${JSON.stringify(cell)}`);
-    }
+    if (cell !== undefined) checkCell(cell);
     await this.run(
       cell === undefined ? ["delete"] : ["delete", cell, String(PROFILE_VOLUME_CAPACITY_BYTES)],
     );

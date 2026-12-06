@@ -392,6 +392,26 @@ async function computeNotifySecret(
   return toBase64Url(full);
 }
 
+/**
+ * Destroys an instance's container and deletes its profile (volume or archive), throwing unless
+ * the Durable Object confirms: a caller removes the user's record of the instance only after.
+ */
+async function destroyInstance(env: Env, instanceId: string): Promise<void> {
+  const res = await env.BROWSISH.getByName(instanceId).fetch(
+    new Request("http://container/_browsish/internal/destroy", {
+      method: "POST",
+      headers: {
+        [TRUSTED_INSTANCE_HEADER]: instanceId,
+        [TRUSTED_MODE_HEADER]: "rw",
+      },
+    }),
+  );
+  const body = await res.text();
+  if (!res.ok) {
+    throw new Error(`Failed to destroy instance ${instanceId} (HTTP ${res.status}): ${body.slice(0, 300)}`);
+  }
+}
+
 function sanitizeLabel(input: string): string {
   return input.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 40) || "inst";
 }
@@ -2088,36 +2108,60 @@ export class BrowsishContainer extends DurableObject<Env> {
 
   /**
    * Mounts the profile volume in the just-started container (waiting at migration_ready), creating
-   * it on the instance's first boot onto a volume. That boot moves the profile in from its R2
-   * archive, if it has one, and drops the archive once the volume has it in R2.
+   * it on the instance's first boot onto a volume, and only then releases the container to start
+   * Chrome. Every step is recorded once done, so a boot cut short anywhere is taken up by the next:
+   *
+   * 1. `volume_cell`: the cell, once R2 has it (a new one is created and recorded before anything
+   *    is written to it, so it is never lost track of);
+   * 2. `volume_formatted`: its XFS filesystem, once R2 has it;
+   * 3. `volume_seeded`: the profile moved in from the R2 archive (if any), once R2 has it. Only
+   *    then does Chrome start, so an import never runs again over a profile Chrome changed.
+   *
+   * The migrated archive is deleted afterwards, and again by later boots until R2 confirms it.
+   * Returns whether the profile is new (no archive, nothing on the volume before).
    */
   private async attachProfileVolume(
     archive: ProfileArchiveRecord | null,
     bootEnv: Record<string, string>,
-  ): Promise<void> {
+  ): Promise<{ freshProfile: boolean }> {
     const volume = new ProfileVolume(this.requireContainer(), bootEnv);
-    const attached = await volume.attach(this.getVolumeCell());
-    if (attached.fresh) {
-      this.setState("volume_cell", attached.cell);
+    let cell = this.getVolumeCell();
+    if (!cell) {
+      cell = await volume.create();
+      this.setState("volume_cell", cell);
     }
-    if (this.getState("volume_seeded") === "1") {
-      await this.signalMigrationReady();
-      return;
+    const seeded = this.getState("volume_seeded") === "1";
+    // A seeded volume was formatted (instances seeded before volume_formatted existed included).
+    const format = !seeded && this.getState("volume_formatted") !== "1";
+    await volume.attach(cell, format);
+    if (format) {
+      this.setState("volume_formatted", "1");
     }
-    if (archive) {
-      // Releases the container (migration_ready) once the archive is extracted onto /data.
-      await this.restoreDataFromR2(archive);
+
+    let freshProfile = false;
+    if (!seeded) {
+      if (archive) {
+        await this.restoreDataFromR2(archive, { release: false });
+      }
       await volume.sync();
-    } else {
-      await this.signalMigrationReady();
+      this.setState("volume_seeded", "1");
+      this.setState("last_checkpoint_ms", String(Date.now()));
+      freshProfile = !archive;
     }
-    this.setState("volume_seeded", "1");
-    this.setState("last_checkpoint_ms", String(Date.now()));
+    await this.signalMigrationReady();
     if (archive) {
+      await this.dropMigratedArchive(archive);
+    }
+    return { freshProfile };
+  }
+
+  /** Deletes the R2 archive a seeded volume holds, forgetting it only once R2 confirms. */
+  private async dropMigratedArchive(archive: ProfileArchiveRecord): Promise<void> {
+    try {
+      await this.env.PROFILE_MIGRATIONS.delete(archive.r2_key);
       this.clearProfileArchive();
-      await this.env.PROFILE_MIGRATIONS.delete(archive.r2_key).catch((err) =>
-        console.warn(`Failed to delete migrated R2 profile archive ${archive.r2_key}:`, err),
-      );
+    } catch (err) {
+      console.warn(`Failed to delete migrated R2 profile archive ${archive.r2_key}; next boot retries:`, err);
     }
   }
 
@@ -2128,7 +2172,11 @@ export class BrowsishContainer extends DurableObject<Env> {
   private async deleteProfileVolume(cell: string): Promise<void> {
     const container = this.requireContainer();
     if (container.running) {
-      await container.exec(["/usr/local/bin/browsish-ctl", "quiesce"]).catch(() => {});
+      const quiesce = await container.exec(["/usr/local/bin/browsish-ctl", "quiesce"]);
+      const code = await quiesce.exitCode;
+      if (code !== 0) {
+        throw new Error(`browsish-ctl quiesce exited ${code} before deleting the profile volume`);
+      }
       await new ProfileVolume(container).delete();
       return;
     }
@@ -2482,23 +2530,34 @@ export class BrowsishContainer extends DurableObject<Env> {
     }
   }
 
-  private async restoreDataFromR2(archive: ProfileArchiveRecord): Promise<void> {
+  /**
+   * Extracts the R2 archive onto /data, then releases the container (migration_ready) unless
+   * `release` is false: a profile volume's migration releases it only once the volume holds the
+   * profile in R2.
+   */
+  private async restoreDataFromR2(
+    archive: ProfileArchiveRecord,
+    { release = true }: { release?: boolean } = {},
+  ): Promise<void> {
     const container = this.requireContainer();
     const obj = await this.env.PROFILE_MIGRATIONS.get(archive.r2_key);
     if (!obj || !obj.body) {
       console.warn(
-        `R2 profile archive ${archive.r2_key} missing; releasing container with empty profile`,
+        `R2 profile archive ${archive.r2_key} missing; starting with an empty profile`,
       );
       this.clearProfileArchive();
-      await container.exec(["sh", "-c", "mkdir -p /run/browsish && touch /run/browsish/migration_ready"]);
+      if (release) {
+        await this.signalMigrationReady();
+      }
       return;
     }
 
+    const releaseCmd = release ? " && touch /run/browsish/migration_ready" : "";
     const importProc = await container.exec(
       [
         "sh",
         "-c",
-        "mkdir -p /data/profile /data/tailscale /run/browsish && tar -xzf - -C /data && rm -f /data/profile/SingletonLock /data/profile/SingletonSocket /data/profile/SingletonCookie && touch /run/browsish/migration_ready",
+        `mkdir -p /data/profile /data/tailscale /run/browsish && tar -xzf - -C /data && rm -f /data/profile/SingletonLock /data/profile/SingletonSocket /data/profile/SingletonCookie${releaseCmd}`,
       ],
       { stdin: "pipe", stdout: "ignore", stderr: "pipe" },
     );
@@ -2594,14 +2653,19 @@ export class BrowsishContainer extends DurableObject<Env> {
 
     const volumeCell = this.getVolumeCell();
     if (volumeCell) {
+      // Until the container is gone, a stop in progress: a wake (ensureRunning) or the alarm
+      // finishes it rather than serving the quiesced browser. Detach takes up where it failed.
+      this.setState("volume_stopping", "1");
       const volume = new ProfileVolume(container);
       try {
         await volume.detach();
       } catch (err) {
-        // Resume Chrome only onto the volume: with /data unmounted it would start an empty
-        // profile on the image's disk. Left quiesced, the next idle check detaches again.
+        // Still mounted (umount refused): resume Chrome on it and call the stop off. Unmounted
+        // with its upload failed: Chrome must not start on the image's /data; the stop stays
+        // pending and is finished by the next wake or alarm.
         if (await volume.attached().catch(() => false)) {
           await container.exec(["/usr/local/bin/browsish-ctl", "resume"]).catch(() => {});
+          this.deleteState("volume_stopping");
         }
         throw new Error("Refusing to destroy container: profile volume did not reach R2", {
           cause: err,
@@ -2609,6 +2673,7 @@ export class BrowsishContainer extends DurableObject<Env> {
       }
       this.setState("last_checkpoint_ms", String(Date.now()));
       await this.destroyAndWait(`Stopped after ${reason} profile volume upload`);
+      this.deleteState("volume_stopping");
       this.deleteState("active_image_ref");
       return this.volumeSnapshotRecord(volumeCell);
     }
@@ -2741,7 +2806,8 @@ export class BrowsishContainer extends DurableObject<Env> {
       this.exclusiveDepth === 0 &&
       !this.startingPromise &&
       container.running &&
-      this.getState("active_image_ref") === currentImage
+      this.getState("active_image_ref") === currentImage &&
+      this.getState("volume_stopping") !== "1"
     ) {
       return;
     }
@@ -2783,6 +2849,11 @@ export class BrowsishContainer extends DurableObject<Env> {
       }
       const containerEnv = Object.keys(envMap).length > 0 ? envMap : undefined;
 
+      // A stop whose volume upload failed left Chrome quiesced: finish it, then boot afresh.
+      if (container.running && this.getState("volume_stopping") === "1") {
+        await this.quiesceAndSnapshotAndDestroy(instanceId, "pending");
+      }
+
       if (container.running && activeImage === targetImage) {
         await this.waitForHealthz();
         return;
@@ -2799,10 +2870,17 @@ export class BrowsishContainer extends DurableObject<Env> {
           return;
         }
       } else if (container.running && !activeImage) {
-        await this.destroyAndWait("Resetting container with unknown image state");
+        if (this.getVolumeCell()) {
+          // Its volume may hold commits R2 has not: upload them before letting it go.
+          await this.quiesceAndSnapshotAndDestroy(instanceId, "reset");
+        } else {
+          await this.destroyAndWait("Resetting container with unknown image state");
+        }
       }
 
       if (!container.running) {
+        // No container left to finish a pending stop in: what it had not uploaded is gone.
+        this.deleteState("volume_stopping");
         let archive = this.getProfileArchive();
         if (!archive) {
           const legacySnap = this.getSnapshot();
@@ -2814,13 +2892,17 @@ export class BrowsishContainer extends DurableObject<Env> {
         // The profile volume: an instance on one keeps it; others move onto one when enabled.
         const useVolume =
           this.getVolumeCell() !== null || profileVolumeWantedFor(this.env, instanceId);
-        const volumeEnv = useVolume
-          ? profileVolumeBootEnv(this.env, this.nextVolumeToken())
-          : {};
         const waitForMigration = useVolume || Boolean(archive);
+        // A profile new to this boot: no archive and, on a volume, nothing on it before.
+        let freshProfile = !archive;
 
         const startOnLatestImage = async () => {
           for (let attempt = 0; attempt < 3; attempt++) {
+            // Every start is a placement of its own: one that got as far as taking the cell must
+            // not share its token with the next.
+            const volumeEnv = useVolume
+              ? profileVolumeBootEnv(this.env, this.nextVolumeToken())
+              : {};
             const bootEnv: Record<string, string> | undefined = waitForMigration
               ? { ...(containerEnv ?? {}), ...volumeEnv, BROWSISH_WAIT_FOR_MIGRATION: "1" }
               : containerEnv;
@@ -2834,7 +2916,7 @@ export class BrowsishContainer extends DurableObject<Env> {
               await container.setInactivityTimeout(CONTAINER_SAFETY_INACTIVITY_MS);
               if (useVolume) {
                 await this.waitForContainerShell();
-                await this.attachProfileVolume(archive, volumeEnv);
+                ({ freshProfile } = await this.attachProfileVolume(archive, volumeEnv));
               } else if (archive) {
                 await this.waitForContainerShell();
                 await this.restoreDataFromR2(archive);
@@ -2864,7 +2946,9 @@ export class BrowsishContainer extends DurableObject<Env> {
         this.setState("active_image_ref", targetImage);
         this.setState("last_activity_ms", String(now));
         this.setState("last_checkpoint_ms", String(now));
-        if (!archive && accountTs && accountTs.version > 0) {
+        // A new profile booted with the account's Tailscale settings (boot env); an existing one
+        // keeps its own until applyAccountTailscaleIfNeeded brings it up to date.
+        if (freshProfile && accountTs && accountTs.version > 0) {
           this.setState("ts_synced_version", String(accountTs.version));
         }
         await this.ensureAlarmScheduled();
@@ -3020,6 +3104,15 @@ export class BrowsishContainer extends DurableObject<Env> {
       }
 
       const instanceId = this.getState("instance_id") ?? "default";
+      if (this.getState("volume_stopping") === "1") {
+        try {
+          await this.quiesceAndSnapshotAndDestroy(instanceId, "pending");
+        } catch (err) {
+          console.warn(`[${instanceId}] Pending profile volume stop failed; retrying next alarm:`, err);
+          await this.ctx.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS);
+        }
+        return;
+      }
       const now = Date.now();
       const storedActivity = Number(this.getState("last_activity_ms") ?? "0");
       const activity = await this.queryActivity();
@@ -3726,11 +3819,20 @@ export class BrowsishContainer extends DurableObject<Env> {
         const container = this.requireContainer();
         const volumeCell = this.getVolumeCell();
         if (volumeCell) {
-          await this.deleteProfileVolume(volumeCell).catch((err) =>
-            console.warn(`Failed to delete profile volume ${volumeCell} on destroy:`, err),
-          );
-          this.deleteState("volume_cell");
-          this.deleteState("volume_seeded");
+          // The profile is forgotten only once its cell is deleted: a failure leaves it recorded,
+          // and the caller keeps the instance, to try again.
+          try {
+            await this.deleteProfileVolume(volumeCell);
+          } catch (err) {
+            console.error(`Failed to delete profile volume ${volumeCell} on destroy:`, err);
+            return Response.json(
+              { error: `Failed to delete profile volume: ${err instanceof Error ? err.message : String(err)}` },
+              { status: 502 },
+            );
+          }
+          for (const key of ["volume_cell", "volume_formatted", "volume_seeded", "volume_stopping"]) {
+            this.deleteState(key);
+          }
         }
         if (container.running) {
           await this.destroyAndWait("Instance removed by user");
@@ -4462,21 +4564,7 @@ function createUserMcpBackend(
       const record = await resolveRecord(identifier, false);
       const owned = await isOwnedUserInstanceId(userSub, record.instance_id);
       if (owned) {
-        const stub = env.BROWSISH.getByName(record.instance_id);
-        await stub
-          .fetch(
-            new Request("http://container/_browsish/internal/destroy", {
-              method: "POST",
-              headers: {
-                [TRUSTED_INSTANCE_HEADER]: record.instance_id,
-                [TRUSTED_MODE_HEADER]: "rw",
-              },
-            }),
-          )
-          .then((r) => r.body?.cancel())
-          .catch((err) =>
-            console.warn(`Failed to destroy container ${record.instance_id}:`, err),
-          );
+        await destroyInstance(env, record.instance_id);
       }
       await userStub.deleteInstance(record.slug);
       return {
@@ -5995,21 +6083,18 @@ export default {
             record.instance_id,
           );
           if (owned) {
-            const containerStub = env.BROWSISH.getByName(record.instance_id);
-            await containerStub
-              .fetch(
-                new Request("http://container/_browsish/internal/destroy", {
-                  method: "POST",
-                  headers: {
-                    [TRUSTED_INSTANCE_HEADER]: record.instance_id,
-                    [TRUSTED_MODE_HEADER]: "rw",
-                  },
-                }),
-              )
-              .then((r) => r.body?.cancel())
-              .catch((err) =>
-                console.warn(`Failed to destroy container ${record.instance_id}:`, err),
+            try {
+              await destroyInstance(env, record.instance_id);
+            } catch (err) {
+              console.error(err);
+              return appendSetCookie(
+                Response.json(
+                  { error: err instanceof Error ? err.message : String(err) },
+                  { status: 502 },
+                ),
+                resolved.setCookie,
               );
+            }
           }
           await userStub.deleteInstance(slug);
           return appendSetCookie(

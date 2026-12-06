@@ -6,21 +6,28 @@
 # disposable; the profile is the cell, whose commits upload to R2, so a new container on a newer
 # image takes the cell up again where the last one left it.
 #
-# The Durable Object drives it (container.exec) and passes, in the container's environment:
+# The Durable Object drives it (container.exec). Starting cladefsd and taking a cell need the
+# boot's environment, which the Durable Object passes to those commands:
 #   CLADEFS_BUCKET_URL     s3://BUCKET/PREFIX
 #   AWS_ENDPOINT           the bucket's S3 endpoint
 #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, CLADEFS_MASTER_KEY
 #   CLADEFSD_TOKEN         this boot's placement token, greater than every earlier boot's
+# The others talk to the running daemon through its config alone.
 #
 # Commands:
-#   daemon             start cladefsd (idempotent) and wait for its control socket
-#   attach CELL|new CAPACITY_BYTES
-#                      take the cell onto this host (or create one), mkfs.xfs a new one, mount
-#                      it at /data; prints {"cell":"TENANT/CELL","fresh":true|false}
+#   daemon             start cladefsd (once, whoever asks first) and wait until it serves
+#   create CAPACITY_BYTES
+#                      make a new cell and wait until R2 has it; prints TENANT/CELL
+#   attach CELL CAPACITY_BYTES [format]
+#                      take the cell onto this host (unless it is here already), make its XFS
+#                      filesystem and wait until R2 has it (format), and mount it at /data
 #   sync               flush /data and wait until every commit is in R2
-#   detach             unmount /data, then wait until every commit is in R2
+#   detach             unmount /data and wait until every commit is in R2; again after a
+#                      failure, it finishes the upload; with nothing attached, it does nothing
 #   delete [CELL CAPACITY_BYTES]
 #                      detach and delete the attached cell, or take CELL and delete it
+#   attached           exit 0 when /data is the volume, mounted
+#   pending            exit 0 when a cell is attached or still uploading (detach to finish)
 set -euo pipefail
 
 # The cladefs tenant of browsish's profiles (cladefs-probe uses its own).
@@ -30,8 +37,10 @@ CLADEFS_RUN="/run/cladefs"
 CLADEFS_CONFIG="$CLADEFS_RUN/cladefs.toml"
 CLADEFS_LOG="$CLADEFS_RUN/cladefsd.log"
 CLADEFS_PID_FILE="$CLADEFS_RUN/cladefsd.pid"
+CLADEFS_LOCK="$CLADEFS_RUN/daemon.lock"
 CLADEFS_DISK="/var/lib/cladefs/disk0"
 FUSE_MOUNT="$CLADEFS_RUN/disks"
+# The cell attached here, from its attach until its last commit is in R2.
 CELL_FILE="$CLADEFS_RUN/cell"
 
 die() { echo "browsish-volume: $*" >&2; exit 1; }
@@ -42,9 +51,13 @@ daemon_running() {
   [ -f "$CLADEFS_PID_FILE" ] && kill -0 "$(cat "$CLADEFS_PID_FILE")" 2>/dev/null
 }
 
+daemon_ready() {
+  [ -S "$CLADEFS_RUN/control.sock" ] && ctl disks >/dev/null 2>&1
+}
+
 write_config() {
   : "${CLADEFS_BUCKET_URL:?}" "${CLADEFSD_TOKEN:?}"
-  mkdir -p "$CLADEFS_RUN" "$CLADEFS_DISK" "$FUSE_MOUNT"
+  mkdir -p "$CLADEFS_DISK" "$FUSE_MOUNT"
   # Memory is fixed (ungoverned): the container has no swap and shares its RAM with Chrome.
   # fsync means the container's disk; sync and detach wait for R2 (see `sync`).
   cat > "$CLADEFS_CONFIG" <<EOF
@@ -73,14 +86,19 @@ EOF
 }
 
 cmd_daemon() {
+  mkdir -p "$CLADEFS_RUN"
+  # The entrypoint and the Worker's commands may ask at once: one starts it, all wait for it.
+  exec 9>"$CLADEFS_LOCK"
+  flock 9
   if ! daemon_running; then
     write_config
     AWS_REGION="${AWS_REGION:-auto}" nohup cladefsd --config "$CLADEFS_CONFIG" \
-      </dev/null >>"$CLADEFS_LOG" 2>&1 &
+      </dev/null >>"$CLADEFS_LOG" 2>&1 9>&- &
     printf '%s\n' "$!" > "$CLADEFS_PID_FILE"
   fi
   for _ in $(seq 1 300); do
-    if [ -S "$CLADEFS_RUN/control.sock" ] && ctl disks >/dev/null 2>&1; then
+    if daemon_ready; then
+      exec 9>&-
       return 0
     fi
     daemon_running || { tail -n 50 "$CLADEFS_LOG" >&2; die "cladefsd exited while starting"; }
@@ -90,61 +108,59 @@ cmd_daemon() {
   die "cladefsd did not become ready"
 }
 
-current_cell() {
-  [ -f "$CELL_FILE" ] || die "no volume attached"
-  cat "$CELL_FILE"
+cmd_create() {
+  local capacity="${1:?create CAPACITY_BYTES}" cell
+  cmd_daemon
+  cell="$(ctl create --tenant "$TENANT" --kind disk "$capacity")"
+  # The Durable Object records the cell before anything else: R2 must have it by then.
+  ctl sync "$cell"
+  printf '%s\n' "$cell"
 }
 
 cmd_attach() {
-  local want="${1:?attach CELL|new CAPACITY_BYTES}" capacity="${2:?attach CELL|new CAPACITY_BYTES}"
-  local cell fresh
+  local cell="${1:?attach CELL CAPACITY_BYTES [format]}"
+  local capacity="${2:?attach CELL CAPACITY_BYTES [format]}"
+  local format="${3:-}"
   cmd_daemon
   if mountpoint -q "$DATA_DIR"; then
     die "$DATA_DIR is mounted already"
   fi
-  if [ "$want" = "new" ]; then
-    cell="$(ctl create --tenant "$TENANT" --kind disk "$capacity")"
-    fresh=true
-  else
-    cell="$want"
-    ctl take --kind disk "$capacity" "$cell" "$CLADEFSD_TOKEN"
-    fresh=false
-  fi
-  printf '%s\n' "$cell" > "$CELL_FILE"
   local image="$FUSE_MOUNT/$cell/volume.img"
+  # A cell this host created is here already; any other comes from R2, at this boot's token.
+  if [ ! -f "$image" ]; then
+    ctl take --kind disk "$capacity" "$cell" "$CLADEFSD_TOKEN"
+  fi
   [ -f "$image" ] || die "cell $cell has no $image"
-  if [ "$fresh" = true ]; then
-    mkfs.xfs -q -L browsish "$image"
+  printf '%s\n' "$cell" > "$CELL_FILE"
+  if [ "$format" = format ]; then
+    # -f: a format cut short before (the Durable Object records only a finished one) is redone.
+    mkfs.xfs -f -q -L browsish "$image"
+    ctl sync "$cell"
   fi
   mkdir -p "$DATA_DIR"
   mount -o loop,noatime "$image" "$DATA_DIR"
   mkdir -p "$DATA_DIR/profile" "$DATA_DIR/tailscale"
   chown browsish:browsish "$DATA_DIR/profile"
-  printf '{"cell":"%s","fresh":%s}\n' "$cell" "$fresh"
-}
-
-upload() {
-  ctl sync "$1"
 }
 
 cmd_sync() {
-  local cell
-  cell="$(current_cell)"
+  [ -f "$CELL_FILE" ] || die "no volume attached"
   # syncfs commits XFS's journal and data through the loop device into the cell (fsync, local);
   # cladefsctl sync then waits until every commit of the cell is in the bucket.
   sync -f "$DATA_DIR"
-  upload "$cell"
+  ctl sync "$(cat "$CELL_FILE")"
 }
 
 cmd_detach() {
-  local cell
-  cell="$(current_cell)"
   if mountpoint -q "$DATA_DIR"; then
+    [ -f "$CELL_FILE" ] || die "$DATA_DIR is mounted but no cell is recorded"
     # A loop device made by mount -o loop autoclears on umount: the kernel lets go of
     # volume.img, and FUSE's last release commits the cell and closes it.
     umount "$DATA_DIR"
   fi
-  upload "$cell"
+  # Nothing attached, nothing uploading: detached already.
+  [ -f "$CELL_FILE" ] || return 0
+  ctl sync "$(cat "$CELL_FILE")"
   rm -f "$CELL_FILE"
 }
 
@@ -157,7 +173,8 @@ cmd_delete() {
     cmd_daemon
     ctl take --kind disk "$capacity" "$cell" "$CLADEFSD_TOKEN"
   else
-    cell="$(current_cell)"
+    [ -f "$CELL_FILE" ] || die "no volume attached"
+    cell="$(cat "$CELL_FILE")"
     cmd_detach
   fi
   ctl delete "$cell"
@@ -165,10 +182,12 @@ cmd_delete() {
 
 case "${1:-}" in
   daemon) cmd_daemon ;;
+  create) shift; cmd_create "$@" ;;
   attach) shift; cmd_attach "$@" ;;
   sync) cmd_sync ;;
   detach) cmd_detach ;;
   delete) shift; cmd_delete "$@" ;;
   attached) [ -f "$CELL_FILE" ] && mountpoint -q "$DATA_DIR" ;;
-  *) die "usage: browsish-volume daemon|attach CELL|new CAPACITY_BYTES|sync|detach|delete|attached" ;;
+  pending) [ -f "$CELL_FILE" ] ;;
+  *) die "usage: browsish-volume daemon|create|attach|sync|detach|delete|attached|pending" ;;
 esac
