@@ -145,9 +145,10 @@ cmd_attach() {
   chown browsish:browsish "$DATA_DIR/profile"
 }
 
-# The bytes the profile takes on the volume, for the Worker to show ("N MB saved").
+# The bytes the profile's files take on the volume, for the Worker to show ("N MB saved"):
+# du, not df, which counts XFS's own metadata and log (some 650 MB of a fresh 32 GiB filesystem).
 used_bytes() {
-  df -B1 --output=used "$DATA_DIR" | tail -n 1 | tr -d ' '
+  du -sx --block-size=1 "$DATA_DIR" | cut -f1
 }
 
 cmd_sync() {
