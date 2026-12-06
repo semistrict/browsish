@@ -153,10 +153,8 @@ async function boot() {
 
   const HUD_STORAGE_KEY = "browsish.hud";
   const hudParam = params.get("hud");
-  const isCompactViewport = () =>
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(max-width: 768px), (pointer: coarse)").matches;
-  let hudVisible = !bareMode;
+  const hudToggleLabel = document.getElementById("hud-toggle-label");
+  let hudVisible = false;
   if (!bareMode) {
     if (hudParam === "0" || hudParam === "false") {
       hudVisible = false;
@@ -169,12 +167,8 @@ async function boot() {
       } catch {
         // ignore storage restrictions
       }
-      if (saved === "0") {
-        hudVisible = false;
-      } else if (saved === "1") {
+      if (saved === "1") {
         hudVisible = true;
-      } else if (isCompactViewport()) {
-        hudVisible = false;
       }
     }
   }
@@ -183,6 +177,7 @@ async function boot() {
     hud.classList.toggle("hidden", !hudVisible);
     btnHud.classList.toggle("active", hudVisible);
     btnHud.setAttribute("aria-pressed", hudVisible ? "true" : "false");
+    if (hudToggleLabel) hudToggleLabel.textContent = hudVisible ? "On" : "Off";
     if (persist) {
       try {
         localStorage.setItem(HUD_STORAGE_KEY, hudVisible ? "1" : "0");
@@ -192,15 +187,8 @@ async function boot() {
     }
   };
   setHudVisible(hudVisible, false);
-  btnHud.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    setHudVisible(!hudVisible);
-    canvas.focus();
-  });
   btnHud.addEventListener("click", (e) => {
-    // Support keyboard (Enter/Space) and assistive activation without double-firing on mouse
-    if (e.detail !== 0) return;
+    e.preventDefault();
     setHudVisible(!hudVisible);
     canvas.focus();
   });

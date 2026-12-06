@@ -1124,11 +1124,57 @@ function buildInjectedClientSnippet(params: {
         user-select: none;
       }
       .bts-details[open] summary { margin-bottom: 8px; color: #cbd5e1; }
+      .browsish-share-group.in-menu {
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 2px;
+        width: 100%;
+      }
+      .browsish-share-group.in-menu .browsish-share-btn {
+        height: auto;
+        width: 100%;
+        padding: 7px 9px;
+        border: none;
+        border-radius: 7px;
+        background: transparent;
+        color: #e2e8f0;
+        font-family: inherit;
+        font-size: 12.5px;
+        display: flex;
+        align-items: center;
+        justify-content: flex-start;
+        gap: 8px;
+        text-align: left;
+      }
+      .browsish-share-group.in-menu .browsish-share-btn:hover {
+        background: rgba(56, 189, 248, 0.12);
+        color: #f8fafc;
+      }
+      .browsish-share-group.in-menu .browsish-share-row {
+        display: flex;
+        gap: 6px;
+        padding: 4px 6px 2px;
+      }
+      .browsish-share-group.in-menu .browsish-share-row .browsish-share-btn {
+        flex: 1;
+        justify-content: center;
+        border: 1px solid #1e293b;
+        background: #111827;
+        font-size: 11.5px;
+        padding: 5px 8px;
+      }
+      .browsish-share-group.in-menu .browsish-share-row .browsish-share-btn:hover {
+        border-color: #38bdf8;
+      }
     \`;
     document.head.appendChild(style);
 
+    const menuCloudSlot = document.getElementById("browsish-chrome-menu-cloud");
+    const closeChromeMenu = () => window.dispatchEvent(new CustomEvent("browsish:close-chrome-menu"));
+
     const group = document.createElement("div");
-    group.className = "browsish-share-group";
+    group.className = menuCloudSlot ? "browsish-share-group in-menu" : "browsish-share-group";
 
     if (CFG.mode === "r") {
       document.body.classList.add("browsish-readonly");
@@ -1139,22 +1185,30 @@ function buildInjectedClientSnippet(params: {
       group.appendChild(badge);
     }
 
+    const shareRow = menuCloudSlot ? document.createElement("div") : group;
+    if (menuCloudSlot) {
+      shareRow.className = "browsish-share-row";
+    }
+
     const btnRead = document.createElement("button");
     btnRead.type = "button";
     btnRead.className = "browsish-share-btn";
-    btnRead.textContent = "share read";
+    btnRead.textContent = menuCloudSlot ? "Share read" : "share read";
     btnRead.title = "Copy read-only link for " + (CFG.instanceLabel || CFG.instanceId);
-    btnRead.addEventListener("click", () => copyWithFeedback(btnRead, CFG.readUrl, "share read"));
-    group.appendChild(btnRead);
+    btnRead.addEventListener("click", () => copyWithFeedback(btnRead, CFG.readUrl, menuCloudSlot ? "Share read" : "share read"));
+    shareRow.appendChild(btnRead);
 
     if (CFG.mode === "rw" && CFG.readWriteUrl) {
       const btnWrite = document.createElement("button");
       btnWrite.type = "button";
       btnWrite.className = "browsish-share-btn write";
-      btnWrite.textContent = "share write";
+      btnWrite.textContent = menuCloudSlot ? "Share write" : "share write";
       btnWrite.title = "Copy read/write link for " + (CFG.instanceLabel || CFG.instanceId);
-      btnWrite.addEventListener("click", () => copyWithFeedback(btnWrite, CFG.readWriteUrl, "share write"));
-      group.appendChild(btnWrite);
+      btnWrite.addEventListener("click", () => copyWithFeedback(btnWrite, CFG.readWriteUrl, menuCloudSlot ? "Share write" : "share write"));
+      shareRow.appendChild(btnWrite);
+    }
+    if (menuCloudSlot) {
+      group.appendChild(shareRow);
     }
 
     if (CFG.hasDashboard) {
@@ -1348,6 +1402,7 @@ function buildInjectedClientSnippet(params: {
 
       function togglePopover(e) {
         if (e) e.stopPropagation();
+        closeChromeMenu();
         const willOpen = !popover.classList.contains("open");
         popover.classList.toggle("open", willOpen);
         if (willOpen) {
@@ -1358,7 +1413,7 @@ function buildInjectedClientSnippet(params: {
       const btnDash = document.createElement("button");
       btnDash.type = "button";
       btnDash.className = "browsish-share-btn";
-      btnDash.textContent = "browsers ▾";
+      btnDash.textContent = menuCloudSlot ? "Browsers ▾" : "browsers ▾";
       btnDash.title = "Switch browser or start a new one";
       btnDash.addEventListener("click", togglePopover);
       group.appendChild(btnDash);
@@ -1910,7 +1965,10 @@ function buildInjectedClientSnippet(params: {
         }
       }
 
-      tsBtn.addEventListener("click", openTsPopover);
+      tsBtn.addEventListener("click", (e) => {
+        closeChromeMenu();
+        openTsPopover(e);
+      });
       window.addEventListener("browsish:open-tailnet", () => {
         tsPopover.classList.add("open");
         renderTsBody();
@@ -2128,12 +2186,15 @@ function buildInjectedClientSnippet(params: {
 
         exitBtn.addEventListener("click", (e) => {
           e.stopPropagation();
+          closeChromeMenu();
           if (exitPop.classList.contains("open")) {
             exitPop.classList.remove("open");
             return;
           }
-          const rect = exitBtn.getBoundingClientRect();
-          exitPop.style.top = Math.min(window.innerHeight - 240, rect.bottom + 8) + "px";
+          const menuBtn = document.getElementById("btn-menu");
+          const anchor = menuCloudSlot && menuBtn ? menuBtn : exitBtn;
+          const rect = anchor.getBoundingClientRect();
+          exitPop.style.top = Math.min(window.innerHeight - 280, rect.bottom + 8) + "px";
           exitPop.style.right = Math.max(8, window.innerWidth - rect.right) + "px";
           exitPop.classList.add("open");
           syncExitUi();
@@ -2141,14 +2202,16 @@ function buildInjectedClientSnippet(params: {
         document.addEventListener("click", (e) => {
           if (!exitPop.classList.contains("open")) return;
           const t = e.target;
-          if (t instanceof Node && !exitPop.contains(t) && t !== exitBtn) {
+          if (t instanceof Node && !exitPop.contains(t) && !exitBtn.contains(t)) {
             exitPop.classList.remove("open");
           }
         });
       }
     }
 
-    if (statusPill && statusPill.parentNode === chrome) {
+    if (menuCloudSlot) {
+      menuCloudSlot.appendChild(group);
+    } else if (statusPill && statusPill.parentNode === chrome) {
       chrome.insertBefore(group, statusPill);
     } else {
       chrome.appendChild(group);

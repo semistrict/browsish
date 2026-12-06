@@ -256,19 +256,63 @@ export class ChromeUiController {
   }
 
   private bindUiHandlers(): void {
+    const chromeMenu = document.getElementById("browsish-chrome-menu");
+    const closeChromeMenu = () => {
+      if (!chromeMenu) return;
+      chromeMenu.classList.remove("open");
+      this.btnMenu?.classList.remove("open");
+      this.btnMenu?.setAttribute("aria-expanded", "false");
+    };
+    const toggleChromeMenu = () => {
+      if (!chromeMenu) {
+        this.openDrawer("browser");
+        return;
+      }
+      const willOpen = !chromeMenu.classList.contains("open");
+      if (willOpen && this.btnMenu) {
+        const rect = this.btnMenu.getBoundingClientRect();
+        chromeMenu.style.top = `${Math.round(rect.bottom + 6)}px`;
+        chromeMenu.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
+      }
+      chromeMenu.classList.toggle("open", willOpen);
+      this.btnMenu?.classList.toggle("open", willOpen);
+      this.btnMenu?.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    };
+
     const btnFit = document.getElementById("btn-fit-device");
     btnFit?.addEventListener("click", async () => {
+      closeChromeMenu();
       await this.fitToCurrentDevice();
-      btnFit.style.borderColor = "#38bdf8";
-      btnFit.style.color = "#38bdf8";
-      window.setTimeout(() => {
-        btnFit.style.borderColor = "";
-        btnFit.style.color = "";
-      }, 650);
     });
-    this.btnInbox?.addEventListener("click", () => this.openDrawer("inbox"));
-    this.btnExtensions?.addEventListener("click", () => this.openDrawer("extensions"));
-    this.btnMenu?.addEventListener("click", () => this.openDrawer("browser"));
+    this.btnInbox?.addEventListener("click", () => {
+      closeChromeMenu();
+      this.openDrawer("inbox");
+    });
+    this.btnExtensions?.addEventListener("click", () => {
+      closeChromeMenu();
+      this.openDrawer("extensions");
+    });
+    document.getElementById("btn-chrome-settings")?.addEventListener("click", () => {
+      closeChromeMenu();
+      this.openDrawer("browser");
+    });
+    this.btnMenu?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleChromeMenu();
+    });
+    document.addEventListener("click", (e) => {
+      if (!chromeMenu || !chromeMenu.classList.contains("open")) return;
+      const t = e.target;
+      if (t instanceof Node && !chromeMenu.contains(t) && !this.btnMenu?.contains(t)) {
+        closeChromeMenu();
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && chromeMenu?.classList.contains("open")) {
+        closeChromeMenu();
+      }
+    });
+    window.addEventListener("browsish:close-chrome-menu", closeChromeMenu);
 
     document.getElementById("browsish-drawer-close")?.addEventListener("click", () => {
       this.closeDrawer();
@@ -956,7 +1000,11 @@ export class ChromeUiController {
   private renderExtensionStrip(): void {
     if (!this.extStrip) return;
     this.extStrip.innerHTML = "";
-    const withAction = this.extensions.filter((e) => e.enabled && !e.is_component && e.action);
+    // Hide Browsish's internal background WebAuthn bridge from the user toolbar.
+    const HIDDEN_SYSTEM_EXTENSIONS = new Set(["iagklnaimhfefaiehblgbfcebkpllaom"]);
+    const withAction = this.extensions.filter(
+      (e) => e.enabled && !e.is_component && e.action && !HIDDEN_SYSTEM_EXTENSIONS.has(e.id),
+    );
     // Pinned actions first, as in Chrome's toolbar.
     withAction.sort((a, b) => Number(Boolean(b.action?.pinned)) - Number(Boolean(a.action?.pinned)));
     for (const ext of withAction.slice(0, 6)) {
