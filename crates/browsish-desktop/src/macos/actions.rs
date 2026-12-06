@@ -8,7 +8,10 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, NSTimer};
 
-use crate::macos::state::{with_app, write_clipboard};
+use crate::macos::state::{
+    StatusClickOutcome, run_connect_remote_modal, run_create_cloud_instance_modal, with_app,
+    write_clipboard,
+};
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -22,6 +25,15 @@ define_class!(
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate(&self, _sender: &NSApplication) -> bool {
             true
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _notification: &NSNotification) {
+            with_app(|app| {
+                app.exit_node.configure(None, false);
+            });
+            // Brief grace window so the exit-node WebSocket Close frame flushes cleanly.
+            std::thread::sleep(std::time::Duration::from_millis(120));
         }
     }
 
@@ -175,7 +187,32 @@ define_class!(
 
         #[unsafe(method(onStatusClicked:))]
         fn on_status_clicked(&self, _sender: Option<&AnyObject>) {
-            with_app(|app| app.show_status_menu_or_connect());
+            match with_app(|app| app.prepare_status_click()) {
+                Some(StatusClickOutcome::Menu(menu, pt, view)) => {
+                    menu.popUpMenuPositioningItem_atLocation_inView(None, pt, Some(&view));
+                }
+                Some(StatusClickOutcome::PromptConnect { mtm, prefill }) => {
+                    run_connect_remote_modal(mtm, &prefill);
+                }
+                None => {}
+            }
+        }
+
+        #[unsafe(method(onExitNodeClicked:))]
+        fn on_exit_node_clicked(&self, _sender: Option<&AnyObject>) {
+            if let Some((menu, pt, view)) = with_app(|app| app.build_exit_node_menu()) {
+                menu.popUpMenuPositioningItem_atLocation_inView(None, pt, Some(&view));
+            }
+        }
+
+        #[unsafe(method(onToggleExitNode:))]
+        fn on_toggle_exit_node(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.toggle_exit_node());
+        }
+
+        #[unsafe(method(onToggleExitNodeAllowLan:))]
+        fn on_toggle_exit_node_allow_lan(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.toggle_exit_node_allow_lan());
         }
 
         #[unsafe(method(onSelectCloudInstance:))]
@@ -188,7 +225,17 @@ define_class!(
 
         #[unsafe(method(onCreateCloudInstance:))]
         fn on_create_cloud_instance(&self, _sender: Option<&AnyObject>) {
-            with_app(|app| app.prompt_create_cloud_instance());
+            let prep = with_app(|app| app.prepare_create_cloud_instance());
+            match prep {
+                Some(Some((mtm, sess))) => run_create_cloud_instance_modal(mtm, sess),
+                Some(None) => {
+                    with_app(|app| {
+                        app.create_tab("");
+                        app.focus_url_bar();
+                    });
+                }
+                None => {}
+            }
         }
 
         #[unsafe(method(onSignOutCloud:))]
@@ -198,7 +245,9 @@ define_class!(
 
         #[unsafe(method(onConnectRemote:))]
         fn on_connect_remote(&self, _sender: Option<&AnyObject>) {
-            with_app(|app| app.prompt_connect_remote());
+            if let Some((mtm, prefill)) = with_app(|app| app.prepare_connect_remote()) {
+                run_connect_remote_modal(mtm, &prefill);
+            }
         }
 
         #[unsafe(method(onDisconnectRemote:))]
@@ -337,7 +386,9 @@ define_class!(
 
         #[unsafe(method(onExtensionsMenuClick:))]
         fn on_extensions_menu_click(&self, _sender: Option<&AnyObject>) {
-            with_app(|app| app.show_extensions_menu());
+            if let Some((menu, pt, view)) = with_app(|app| app.build_extensions_menu()) {
+                menu.popUpMenuPositioningItem_atLocation_inView(None, pt, Some(&view));
+            }
         }
 
         #[unsafe(method(onExtensionMenuAction:))]

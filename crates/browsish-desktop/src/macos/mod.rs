@@ -27,6 +27,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSString, NSTimer};
 
 use crate::config::{DEFAULT_REMOTE_HOST, DesktopConfig};
+use crate::exit_node::ExitNodeHandle;
 use crate::macos::actions::BrowsishActionTarget;
 use crate::macos::menu::build_main_menu;
 use crate::macos::metal::MetalSkiaContext;
@@ -183,6 +184,25 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     );
     ext_menu_btn.setToolTip(Some(&NSString::from_str("Extensions")));
 
+    let exit_node_btn = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            &NSString::from_str("Exit: Direct"),
+            Some(target_obj),
+            Some(sel!(onExitNodeClicked:)),
+            mtm,
+        )
+    };
+    exit_node_btn.setBezelStyle(NSBezelStyle::AccessoryBarAction);
+    exit_node_btn.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+    exit_node_btn.setTranslatesAutoresizingMaskIntoConstraints(false);
+    exit_node_btn.setContentCompressionResistancePriority_forOrientation(
+        850.0 as NSLayoutPriority,
+        objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
+    );
+    exit_node_btn.setToolTip(Some(&NSString::from_str(
+        "Use this Mac as an exit node for the active cloud browser (no Tailscale needed)",
+    )));
+
     let status_btn = unsafe {
         NSButton::buttonWithTitle_target_action(
             &NSString::from_str("Connect…"),
@@ -206,6 +226,7 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     titlebar.addSubview(&url_field);
     titlebar.addSubview(&ext_strip_stack);
     titlebar.addSubview(&ext_menu_btn);
+    titlebar.addSubview(&exit_node_btn);
     titlebar.addSubview(&status_btn);
 
     let top_sep = NSBox::initWithFrame(
@@ -463,12 +484,18 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
             .constraintEqualToAnchor(&titlebar.centerYAnchor()),
         ext_menu_btn
             .trailingAnchor()
-            .constraintEqualToAnchor_constant(&status_btn.leadingAnchor(), -6.0),
+            .constraintEqualToAnchor_constant(&exit_node_btn.leadingAnchor(), -6.0),
         ext_menu_btn
             .centerYAnchor()
             .constraintEqualToAnchor(&titlebar.centerYAnchor()),
         ext_menu_btn.widthAnchor().constraintEqualToConstant(26.0),
         ext_menu_btn.heightAnchor().constraintEqualToConstant(26.0),
+        exit_node_btn
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&status_btn.leadingAnchor(), -6.0),
+        exit_node_btn
+            .centerYAnchor()
+            .constraintEqualToAnchor(&titlebar.centerYAnchor()),
         status_btn
             .trailingAnchor()
             .constraintEqualToAnchor_constant(&titlebar.trailingAnchor(), -12.0),
@@ -722,15 +749,23 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     }
 
     let wake_flag = Arc::new(AtomicBool::new(false));
-    let wake_ui = Arc::new(|| {
-        DispatchQueue::main().exec_async(|| {
-            with_app(|app| app.drain_transport());
+    let wake_flag_cb = Arc::clone(&wake_flag);
+    let wake_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let wf = Arc::clone(&wake_flag_cb);
+        DispatchQueue::main().exec_async(move || {
+            if with_app(|app| app.drain_transport()).is_none() {
+                wf.store(false, std::sync::atomic::Ordering::Release);
+            }
         });
     });
     let init_dpr = (window.backingScaleFactor() as f32).max(1.0);
-    let (transport, transport_rx) =
-        TransportHandle::spawn((1126.0, 817.0, init_dpr), Arc::clone(&wake_flag), wake_ui);
+    let (transport, transport_rx) = TransportHandle::spawn(
+        (1126.0, 817.0, init_dpr),
+        Arc::clone(&wake_flag),
+        Arc::clone(&wake_ui),
+    );
 
+    let exit_node = ExitNodeHandle::spawn(Arc::clone(&wake_ui));
     let config = DesktopConfig::load();
     let initial_remote = opts
         .remote_url
@@ -753,6 +788,8 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
         transport,
         transport_rx,
         wake_flag,
+        wake_ui,
+        parked_sessions: HashMap::new(),
         renderer: BvsRenderer::new(),
         metal,
         window: window.clone(),
@@ -764,6 +801,9 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
         ext_strip_stack,
         ext_toolbar_buttons: Vec::new(),
         ext_menu_btn,
+        exit_node_btn,
+        exit_node,
+        last_exit_node_label: "Exit: Direct".to_owned(),
         status_btn,
         sidebar_view,
         sidebar_sep,

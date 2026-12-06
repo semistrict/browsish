@@ -1,0 +1,24 @@
+[package]
+name = "browsish-exitd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+bvs-proto.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json.workspace = true
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio-tungstenite.workspace = true

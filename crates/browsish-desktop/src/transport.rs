@@ -824,9 +824,13 @@ async fn transport_loop(
 
         // Pin connect_fut inside a loop so pointer/scroll/resize events NEVER abort an
         // in-flight TLS/WebSocket handshake or Cloudflare container cold boot!
+        // Cap handshake + cold boot at 35s so a stalled TCP socket never wedges forever.
         let t_ws = Instant::now();
         let ws_result = {
-            let connect_fut = tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false);
+            let connect_fut = tokio::time::timeout(
+                Duration::from_secs(35),
+                tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false),
+            );
             tokio::pin!(connect_fut);
             let mut outcome = None;
             loop {
@@ -907,7 +911,7 @@ async fn transport_loop(
         };
 
         let ws_stream = match ws_result {
-            Ok((stream, _resp)) => {
+            Ok(Ok((stream, _resp))) => {
                 tracing::info!(
                     name = %display_name,
                     ms = t_ws.elapsed().as_millis(),
@@ -915,7 +919,7 @@ async fn transport_loop(
                 );
                 stream
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 let fatal = matches!(
                     &err,
                     WsError::Http(resp) if resp.status().as_u16() == 401 || resp.status().as_u16() == 403
@@ -930,6 +934,27 @@ async fn transport_loop(
                 emitter.emit(TransportEvent::State(ConnectionState::Reconnecting {
                     name: display_name.clone(),
                     reason,
+                }));
+                target = Some(active_target);
+                if !wait_or_handle_cmd(
+                    &mut cmd_rx,
+                    &mut target,
+                    &mut pending_initial_url,
+                    &mut pending_initial_tab_id,
+                    &mut viewport,
+                    &mut backoff_ms,
+                    &emitter,
+                )
+                .await
+                {
+                    return;
+                }
+                continue;
+            }
+            Err(_elapsed) => {
+                emitter.emit(TransportEvent::State(ConnectionState::Reconnecting {
+                    name: display_name.clone(),
+                    reason: "connection timed out (35s)".to_owned(),
                 }));
                 target = Some(active_target);
                 if !wait_or_handle_cmd(
@@ -1006,9 +1031,31 @@ async fn transport_loop(
         let mut fatal_close = false;
         let mut disconnect_reason = String::new();
         let mut switched_target = false;
+        let first_frame_deadline = tokio::time::sleep(Duration::from_secs(15));
+        tokio::pin!(first_frame_deadline);
+        let mut keepalive = tokio::time::interval(Duration::from_secs(20));
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await; // consume immediate initial tick
 
         loop {
             tokio::select! {
+                _ = &mut first_frame_deadline, if !got_first_scene => {
+                    disconnect_reason = "timed out waiting for first vector frame".to_owned();
+                    let _ = tokio::time::timeout(Duration::from_millis(400), sink.send(Message::Close(None))).await;
+                    break;
+                }
+                _ = keepalive.tick() => {
+                    if let Err(err) = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        sink.send(Message::Ping(Vec::new().into())),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(WsError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "ping timeout"))))
+                    {
+                        disconnect_reason = format!("keepalive failed: {err}");
+                        break;
+                    }
+                }
                 incoming = stream.next() => {
                     match incoming {
                         Some(Ok(Message::Binary(data))) => {
@@ -1099,7 +1146,11 @@ async fn transport_loop(
                             preferred_instance_slug,
                         } => {
                             surfaces.clear();
-                            let _ = sink.send(Message::Close(None)).await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(400),
+                                sink.send(Message::Close(None)),
+                            )
+                            .await;
                             let name =
                                 display_name.unwrap_or_else(|| next.display_host.clone());
                             target = Some(PendingTarget {
@@ -1118,7 +1169,11 @@ async fn transport_loop(
                         }
                         TransportCmd::CreateCloudInstance { mut session, label } => {
                             surfaces.clear();
-                            let _ = sink.send(Message::Close(None)).await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(400),
+                                sink.send(Message::Close(None)),
+                            )
+                            .await;
                             let name = label.clone().unwrap_or_else(|| "new browser".to_owned());
                             emitter.emit(TransportEvent::State(ConnectionState::WakingInstance {
                                 name,

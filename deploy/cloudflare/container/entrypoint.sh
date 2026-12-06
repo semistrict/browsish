@@ -9,6 +9,8 @@ PID_FILE="$RUN_DIR/browsish.pid"
 QUIESCE_FILE="$RUN_DIR/quiesced"
 MIGRATION_READY_FILE="$RUN_DIR/migration_ready"
 PORT="${BROWSISH_PORT:-4747}"
+EXITD_PORT="${BROWSISH_EXIT_NODE_PORT:-4749}"
+EXITD_PID_FILE="$RUN_DIR/exitd.pid"
 
 mkdir -p "$PROFILE_DIR" "$TS_DIR" "$RUN_DIR" /run/tailscale /home/browsish/.config /home/browsish/.cache
 chown -R browsish:browsish "$PROFILE_DIR" /home/browsish
@@ -77,6 +79,7 @@ on_term() {
   SHUTTING_DOWN=1
   /usr/local/bin/browsish-ctl mcp-stop 2>/dev/null || true
   stop_child
+  /usr/local/bin/browsish-ctl exitd-stop 2>/dev/null || true
   /usr/local/bin/browsish-ctl ts-stop-daemon 2>/dev/null || true
   sync || true
   # Stopped without the Worker detaching the volume first (the host stopping the container), or
@@ -129,6 +132,27 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
   if [ -f "$TS_PROXY_MARKER" ] && command -v tailscaled >/dev/null 2>&1; then
     if ! /usr/local/bin/browsish-ctl ts-ensure; then
       echo "warning: tailscaled failed to start; launching Chrome with direct egress" >&2
+    fi
+  fi
+
+  # Start the local desktop exit-node TUN daemon (runs as root so it can manage exit0
+  # and table 53 policy routes for Chrome uid 1000 while keeping its own port 4749 on main).
+  if [ -x /usr/local/bin/browsish-exitd ]; then
+    EXITD_ALIVE=0
+    if [ -f "$EXITD_PID_FILE" ]; then
+      EPID="$(cat "$EXITD_PID_FILE" 2>/dev/null || true)"
+      if [ -n "$EPID" ] && kill -0 "$EPID" 2>/dev/null; then
+        EXITD_ALIVE=1
+      fi
+    fi
+    if [ "$EXITD_ALIVE" -eq 0 ]; then
+      CHROME_UID="$(id -u browsish)"
+      nohup /usr/local/bin/browsish-exitd \
+        --listen "0.0.0.0:${EXITD_PORT}" \
+        --tun exit0 \
+        --chrome-uid "$CHROME_UID" \
+        </dev/null >"$RUN_DIR/exitd.log" 2>&1 &
+      printf '%s\n' "$!" > "$EXITD_PID_FILE"
     fi
   fi
 

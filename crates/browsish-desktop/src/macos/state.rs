@@ -8,6 +8,7 @@ use bvs_proto::{
     ClientMessage, CursorKind, KeyKind, NavActionKind, PointerKind, Rect, SelectOptionItem,
     ServerMessage, TabInfo, TabKind,
 };
+use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, sel};
@@ -27,6 +28,7 @@ use skia_safe::{
 
 use crate::cloud::CloudInstance;
 use crate::config::{DEFAULT_REMOTE_HOST, DesktopConfig, RemoteEndpoint, StoredCloudSession};
+use crate::exit_node::{ExitNodeHandle, ExitNodeState, exit_node_ws_url_for_base};
 use crate::extensions::{ExtensionRecord, SurfaceSlot};
 use crate::favicon::{decode_data_url, resolve_favicon_url};
 use crate::macos::actions::BrowsishActionTarget;
@@ -107,6 +109,39 @@ pub struct SurfaceRuntime {
     pub input_seq: u64,
 }
 
+pub enum StatusClickOutcome {
+    Menu(Retained<NSMenu>, CGPoint, Retained<NSView>),
+    PromptConnect {
+        mtm: MainThreadMarker,
+        prefill: String,
+    },
+}
+
+const MAX_PARKED_SESSIONS: usize = 6;
+
+/// Live background cloud browser session kept connected so switching between
+/// browsers in the sidebar is instant (0 ms) and never disconnects prior instances.
+pub struct ParkedBrowserSession {
+    pub endpoint: Option<RemoteEndpoint>,
+    pub transport: TransportHandle,
+    pub transport_rx: std::sync::mpsc::Receiver<TransportEvent>,
+    pub wake_flag: Arc<AtomicBool>,
+    pub renderer: BvsRenderer,
+    pub conn_state: ConnectionState,
+    pub connect_started_at: Instant,
+    pub conn_state_since: Instant,
+    pub extensions: Vec<ExtensionRecord>,
+    pub tabs: Vec<TabInfo>,
+    pub active_tab_id: u32,
+    pub current_url: String,
+    pub current_title: String,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub is_loading: bool,
+    pub last_viewport_sent: (f32, f32, f32),
+    pub last_used_at: Instant,
+}
+
 pub struct AppState {
     pub mtm: MainThreadMarker,
     pub config: DesktopConfig,
@@ -114,6 +149,8 @@ pub struct AppState {
     pub transport: TransportHandle,
     pub transport_rx: std::sync::mpsc::Receiver<TransportEvent>,
     pub wake_flag: Arc<AtomicBool>,
+    pub wake_ui: Arc<dyn Fn() + Send + Sync>,
+    pub parked_sessions: HashMap<String, ParkedBrowserSession>,
     pub renderer: BvsRenderer,
     pub metal: MetalSkiaContext,
 
@@ -126,6 +163,9 @@ pub struct AppState {
     pub ext_strip_stack: Retained<NSStackView>,
     pub ext_toolbar_buttons: Vec<(String, Retained<NSButton>)>,
     pub ext_menu_btn: Retained<NSButton>,
+    pub exit_node_btn: Retained<NSButton>,
+    pub exit_node: ExitNodeHandle,
+    pub last_exit_node_label: String,
     pub status_btn: Retained<NSButton>,
 
     // Collapsible left sidebar (grouped by browser with favicons)
@@ -344,6 +384,7 @@ impl AppState {
                     self.cloud_session = Some(session);
                     self.cloud_instances = instances;
                     self.active_cloud_slug = Some(active_slug);
+                    self.sync_exit_node_target();
                     need_status_update = true;
                     need_sidebar_rebuild = true;
                 }
@@ -498,14 +539,129 @@ impl AppState {
         }
 
         if let Some((sx, sy)) = popup_context_menu {
-            self.show_native_context_menu(sx, sy);
+            if let Some((menu, pt, view)) = self.build_native_context_menu(sx, sy) {
+                let menu_ptr = Retained::into_raw(menu) as usize;
+                let view_ptr = Retained::into_raw(view) as usize;
+                DispatchQueue::main().exec_async(move || unsafe {
+                    let menu = Retained::from_raw(menu_ptr as *mut NSMenu).unwrap();
+                    let view = Retained::from_raw(view_ptr as *mut NSView).unwrap();
+                    menu.popUpMenuPositioningItem_atLocation_inView(None, pt, Some(&view));
+                });
+            }
         }
         if let Some((rect, selected_index)) = popup_select {
-            self.show_native_select_menu(rect, selected_index);
+            let (menu, pt, view) = self.build_native_select_menu(rect, selected_index);
+            let menu_ptr = Retained::into_raw(menu) as usize;
+            let view_ptr = Retained::into_raw(view) as usize;
+            DispatchQueue::main().exec_async(move || unsafe {
+                let menu = Retained::from_raw(menu_ptr as *mut NSMenu).unwrap();
+                let view = Retained::from_raw(view_ptr as *mut NSView).unwrap();
+                let picked = menu.popUpMenuPositioningItem_atLocation_inView(None, pt, Some(&view));
+                if !picked {
+                    with_app(|app| {
+                        app.transport
+                            .send(ClientMessage::SelectOption { index: -1 });
+                    });
+                }
+            });
+        }
+    }
+
+    /// Drain events from live parked background browser sessions so their renderers,
+    /// connection states, and sidebar tab lists stay fresh while you use another browser.
+    fn drain_parked_sessions(&mut self) {
+        if self.parked_sessions.is_empty() {
+            return;
+        }
+        let mut need_sidebar_rebuild = false;
+        let mut newly_running_slugs = Vec::new();
+        let mut tab_updates: Vec<(String, Vec<TabInfo>)> = Vec::new();
+        let mut favicon_urls = Vec::new();
+
+        for (slug, sess) in self.parked_sessions.iter_mut() {
+            sess.wake_flag.store(false, Ordering::Release);
+            while let Ok(ev) = sess.transport_rx.try_recv() {
+                match ev {
+                    TransportEvent::State(st) => {
+                        if st != sess.conn_state {
+                            sess.conn_state_since = Instant::now();
+                        }
+                        if matches!(st, ConnectionState::Connected { .. }) {
+                            newly_running_slugs.push(slug.clone());
+                        }
+                        sess.conn_state = st;
+                        need_sidebar_rebuild = true;
+                    }
+                    TransportEvent::ExtensionsLoaded(exts) => {
+                        sess.extensions = exts;
+                    }
+                    TransportEvent::Message { msg, wire_bytes } => {
+                        match &msg {
+                            ServerMessage::PageMeta {
+                                url,
+                                title,
+                                can_go_back,
+                                can_go_forward,
+                                is_loading,
+                                ..
+                            } => {
+                                sess.current_url = url.clone();
+                                sess.current_title = title.clone();
+                                sess.can_go_back = *can_go_back;
+                                sess.can_go_forward = *can_go_forward;
+                                sess.is_loading = *is_loading;
+                            }
+                            ServerMessage::TabList {
+                                active_tab_id,
+                                tabs,
+                            } => {
+                                sess.active_tab_id = *active_tab_id;
+                                sess.tabs = tabs
+                                    .iter()
+                                    .filter(|t| t.kind == TabKind::Tab)
+                                    .cloned()
+                                    .collect();
+                                for t in &sess.tabs {
+                                    favicon_urls.push((t.favicon_url.clone(), t.url.clone()));
+                                }
+                                tab_updates.push((slug.clone(), sess.tabs.clone()));
+                                need_sidebar_rebuild = true;
+                            }
+                            _ => {}
+                        }
+                        sess.renderer.handle_message(msg, wire_bytes);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for slug in newly_running_slugs {
+            if let Some(inst) = self.cloud_instances.iter_mut().find(|i| i.slug == slug) {
+                if !inst.running {
+                    inst.running = true;
+                    need_sidebar_rebuild = true;
+                }
+            }
+        }
+        for (slug, tabs) in tab_updates {
+            self.cloud_instance_tabs.insert(slug, tabs);
+        }
+        for (furl, purl) in favicon_urls {
+            self.ensure_favicon_requested(&furl, &purl);
+        }
+        if need_sidebar_rebuild {
+            self.rebuild_sidebar();
         }
     }
 
     pub fn tick(&mut self) {
+        // Always drain active + parked transports on the 60Hz tick as a deadlock-proof
+        // backstop in case a GCD wake callback collided with a modal menu/sheet borrow.
+        self.drain_transport();
+        self.drain_parked_sessions();
+        self.sync_exit_node_ui();
+
         let now = Instant::now();
         let mut animated_layout = false;
         let mut anim_finished = false;
@@ -748,7 +904,7 @@ impl AppState {
             .click_extension_action(ext_id, self.active_tab_id);
     }
 
-    pub fn show_extensions_menu(&mut self) {
+    pub fn build_extensions_menu(&mut self) -> (Retained<NSMenu>, CGPoint, Retained<NSView>) {
         self.transport.refresh_extensions();
         let menu = NSMenu::initWithTitle(self.mtm.alloc(), &NSString::from_str("Extensions"));
         menu.setAutoenablesItems(false);
@@ -852,11 +1008,9 @@ impl AppState {
         menu.addItem(&manage);
 
         let bounds = self.ext_menu_btn.bounds();
-        menu.popUpMenuPositioningItem_atLocation_inView(
-            None,
-            CGPoint::new(0.0, bounds.size.height),
-            Some(&self.ext_menu_btn),
-        );
+        let view: Retained<NSView> =
+            Retained::into_super(Retained::into_super(self.ext_menu_btn.clone()));
+        (menu, CGPoint::new(0.0, bounds.size.height), view)
     }
 
     pub fn trigger_extension_action_by_index(&mut self, idx: usize) {
@@ -1351,6 +1505,7 @@ impl AppState {
         self.close_extension_side_panel(false);
         self.extensions.clear();
         self.rebuild_extension_toolbar();
+        self.parked_sessions.clear();
 
         self.endpoint = Some(ep.clone());
         self.connect_started_at = Instant::now();
@@ -1375,6 +1530,7 @@ impl AppState {
             stored_session,
             preferred_slug,
         );
+        self.sync_exit_node_target();
         self.update_status_ui();
         self.render_now(false);
         Ok(())
@@ -1405,13 +1561,106 @@ impl AppState {
         }
         self.dismiss_extension_popup(false);
         self.close_extension_side_panel(false);
-        self.extensions.clear();
-        self.rebuild_extension_toolbar();
 
-        self.active_cloud_slug = Some(inst.slug.clone());
-        self.connect_started_at = Instant::now();
-        self.conn_state_since = Instant::now();
-        self.conn_state = if is_sleeping {
+        let (w, h, dpr) = self.viewport_metrics();
+
+        // Save the currently active cloud browser into `parked_sessions` so its WebSocket,
+        // rendered SkPicture/Metal tiles, and tabs stay alive in the background!
+        let prev_slug = self.active_cloud_slug.clone();
+        if let Some(ref old_slug) = prev_slug {
+            if !self.tabs.is_empty() {
+                self.cloud_instance_tabs
+                    .insert(old_slug.clone(), self.tabs.clone());
+            }
+        }
+
+        // Case 1: Target browser is ALREADY live in `parked_sessions` — swap in 0ms!
+        if let Some(resumed) = self.parked_sessions.remove(&inst.slug) {
+            let old_transport = std::mem::replace(&mut self.transport, resumed.transport);
+            let old_rx = std::mem::replace(&mut self.transport_rx, resumed.transport_rx);
+            let old_wake = std::mem::replace(&mut self.wake_flag, resumed.wake_flag);
+            let old_renderer = std::mem::replace(&mut self.renderer, resumed.renderer);
+            let old_endpoint = std::mem::replace(&mut self.endpoint, resumed.endpoint);
+            let old_conn_state = std::mem::replace(&mut self.conn_state, resumed.conn_state);
+            let old_connect_started =
+                std::mem::replace(&mut self.connect_started_at, resumed.connect_started_at);
+            let old_conn_since =
+                std::mem::replace(&mut self.conn_state_since, resumed.conn_state_since);
+            let old_extensions = std::mem::replace(&mut self.extensions, resumed.extensions);
+            let old_tabs = std::mem::replace(&mut self.tabs, resumed.tabs);
+            let old_active_tab =
+                std::mem::replace(&mut self.active_tab_id, resumed.active_tab_id);
+            let old_url = std::mem::replace(&mut self.current_url, resumed.current_url);
+            let old_title = std::mem::replace(&mut self.current_title, resumed.current_title);
+            let old_back = std::mem::replace(&mut self.can_go_back, resumed.can_go_back);
+            let old_fwd = std::mem::replace(&mut self.can_go_forward, resumed.can_go_forward);
+            let old_loading = std::mem::replace(&mut self.is_loading, resumed.is_loading);
+            let old_vp =
+                std::mem::replace(&mut self.last_viewport_sent, resumed.last_viewport_sent);
+
+            if let Some(old_slug) = prev_slug {
+                self.park_session(
+                    old_slug,
+                    ParkedBrowserSession {
+                        endpoint: old_endpoint,
+                        transport: old_transport,
+                        transport_rx: old_rx,
+                        wake_flag: old_wake,
+                        renderer: old_renderer,
+                        conn_state: old_conn_state,
+                        connect_started_at: old_connect_started,
+                        conn_state_since: old_conn_since,
+                        extensions: old_extensions,
+                        tabs: old_tabs,
+                        active_tab_id: old_active_tab,
+                        current_url: old_url,
+                        current_title: old_title,
+                        can_go_back: old_back,
+                        can_go_forward: old_fwd,
+                        is_loading: old_loading,
+                        last_viewport_sent: old_vp,
+                        last_used_at: Instant::now(),
+                    },
+                );
+            }
+
+            self.active_cloud_slug = Some(inst.slug.clone());
+            self.pending_scroll = None;
+            if let Some(tid) = target_tab_id {
+                if tid != self.active_tab_id {
+                    self.active_tab_id = tid;
+                    self.transport.send(ClientMessage::TabSelect { tab_id: tid });
+                }
+            }
+            self.sync_viewport_if_changed();
+            self.sync_exit_node_target();
+            self.update_nav_ui();
+            self.update_status_ui();
+            self.rebuild_extension_toolbar();
+            self.rebuild_sidebar();
+            self.renderer.dirty = true;
+            self.render_now(false);
+            return;
+        }
+
+        // Case 2: Target browser is not yet connected — park the current live browser
+        // and spawn a dedicated TransportHandle for the target browser so the prior
+        // browser NEVER disconnects!
+        let new_wake = Arc::new(AtomicBool::new(false));
+        let new_wake_cb = Arc::clone(&new_wake);
+        let new_wake_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let wf = Arc::clone(&new_wake_cb);
+            DispatchQueue::main().exec_async(move || {
+                if with_app(|app| app.drain_transport()).is_none() {
+                    wf.store(false, Ordering::Release);
+                }
+            });
+        });
+        let (new_transport, new_rx) =
+            TransportHandle::spawn((w, h, dpr), Arc::clone(&new_wake), new_wake_ui);
+
+        let now = Instant::now();
+        let new_conn_state = if is_sleeping {
             ConnectionState::WakingInstance {
                 name: display_name.clone(),
                 host: ep.display_host.clone(),
@@ -1422,17 +1671,68 @@ impl AppState {
                 host: ep.display_host.clone(),
             }
         };
-        self.renderer.reset_for_reconnect();
-        self.pending_scroll = None;
-        self.tabs = self
+        let cached_tabs = self
             .cloud_instance_tabs
             .get(&inst.slug)
             .cloned()
             .unwrap_or_default();
-        self.active_tab_id = target_tab_id.unwrap_or(0);
+
+        let old_transport = std::mem::replace(&mut self.transport, new_transport);
+        let old_rx = std::mem::replace(&mut self.transport_rx, new_rx);
+        let old_wake = std::mem::replace(&mut self.wake_flag, new_wake);
+        let old_renderer = std::mem::replace(&mut self.renderer, BvsRenderer::new());
+        let old_endpoint = std::mem::replace(&mut self.endpoint, Some(ep.clone()));
+        let old_conn_state = std::mem::replace(&mut self.conn_state, new_conn_state);
+        let old_connect_started = std::mem::replace(&mut self.connect_started_at, now);
+        let old_conn_since = std::mem::replace(&mut self.conn_state_since, now);
+        let old_extensions = std::mem::replace(&mut self.extensions, Vec::new());
+        let old_tabs = std::mem::replace(&mut self.tabs, cached_tabs);
+        let old_active_tab =
+            std::mem::replace(&mut self.active_tab_id, target_tab_id.unwrap_or(0));
+        let old_url = std::mem::replace(&mut self.current_url, String::new());
+        let old_title = std::mem::replace(&mut self.current_title, String::new());
+        let old_back = std::mem::replace(&mut self.can_go_back, false);
+        let old_fwd = std::mem::replace(&mut self.can_go_forward, false);
+        let old_loading = std::mem::replace(&mut self.is_loading, false);
+        let old_vp = std::mem::replace(&mut self.last_viewport_sent, (w, h, dpr));
+
+        if let Some(old_slug) = prev_slug {
+            if !matches!(
+                old_conn_state,
+                ConnectionState::Disconnected | ConnectionState::Error(_)
+            ) {
+                self.park_session(
+                    old_slug,
+                    ParkedBrowserSession {
+                        endpoint: old_endpoint,
+                        transport: old_transport,
+                        transport_rx: old_rx,
+                        wake_flag: old_wake,
+                        renderer: old_renderer,
+                        conn_state: old_conn_state,
+                        connect_started_at: old_connect_started,
+                        conn_state_since: old_conn_since,
+                        extensions: old_extensions,
+                        tabs: old_tabs,
+                        active_tab_id: old_active_tab,
+                        current_url: old_url,
+                        current_title: old_title,
+                        can_go_back: old_back,
+                        can_go_forward: old_fwd,
+                        is_loading: old_loading,
+                        last_viewport_sent: old_vp,
+                        last_used_at: Instant::now(),
+                    },
+                );
+            }
+        }
+
+        self.active_cloud_slug = Some(inst.slug.clone());
+        self.pending_scroll = None;
+        self.sync_exit_node_target();
+        self.rebuild_extension_toolbar();
         self.rebuild_sidebar();
-        let (w, h, dpr) = self.viewport_metrics();
-        self.last_viewport_sent = (w, h, dpr);
+        self.update_nav_ui();
         self.transport.update_viewport(w, h, dpr);
         self.transport.connect(
             ep,
@@ -1447,39 +1747,42 @@ impl AppState {
         self.render_now(false);
     }
 
-    pub fn prompt_create_cloud_instance(&mut self) {
-        let Some(sess) = self.cloud_session.clone() else {
-            self.create_tab("");
-            self.focus_url_bar();
-            return;
-        };
-        let alert = NSAlert::new(self.mtm);
-        alert.setMessageText(&NSString::from_str("New Cloud Browser"));
-        alert.setInformativeText(&NSString::from_str(
-            "Give this persistent cloud browser a name (optional).",
-        ));
-        alert.addButtonWithTitle(&NSString::from_str("Create"));
-        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-        let input = NSTextField::initWithFrame(
-            self.mtm.alloc(),
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(320.0, 26.0)),
-        );
-        input.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
-        input.setPlaceholderString(Some(&NSString::from_str("e.g. Work, Research")));
-        alert.setAccessoryView(Some(&input));
-        if alert.runModal() == 1000 {
-            let label = input.stringValue().to_string();
-            let opt = (!label.trim().is_empty()).then_some(label);
-            self.dismiss_extension_popup(false);
-            self.close_extension_side_panel(false);
-            self.connect_started_at = Instant::now();
-            self.conn_state_since = Instant::now();
-            self.renderer.reset_for_reconnect();
-            self.tabs.clear();
-            self.rebuild_sidebar();
-            self.transport.create_cloud_instance(sess, opt);
-            self.render_now(false);
+    fn park_session(&mut self, slug: String, sess: ParkedBrowserSession) {
+        self.parked_sessions.insert(slug, sess);
+        while self.parked_sessions.len() > MAX_PARKED_SESSIONS {
+            if let Some(oldest_slug) = self
+                .parked_sessions
+                .iter()
+                .min_by_key(|(_, s)| s.last_used_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.parked_sessions.remove(&oldest_slug);
+            } else {
+                break;
+            }
         }
+    }
+
+    pub fn prepare_create_cloud_instance(
+        &self,
+    ) -> Option<(MainThreadMarker, StoredCloudSession)> {
+        self.cloud_session.clone().map(|s| (self.mtm, s))
+    }
+
+    pub fn finish_create_cloud_instance(
+        &mut self,
+        sess: StoredCloudSession,
+        label: Option<String>,
+    ) {
+        self.dismiss_extension_popup(false);
+        self.close_extension_side_panel(false);
+        self.connect_started_at = Instant::now();
+        self.conn_state_since = Instant::now();
+        self.renderer.reset_for_reconnect();
+        self.tabs.clear();
+        self.rebuild_sidebar();
+        self.transport.create_cloud_instance(sess, label);
+        self.render_now(false);
         self.focus_viewport();
     }
 
@@ -1489,6 +1792,7 @@ impl AppState {
         }
         self.cloud_instances.clear();
         self.cloud_instance_tabs.clear();
+        self.parked_sessions.clear();
         self.active_cloud_slug = None;
         self.disconnect_remote();
         self.rebuild_sidebar();
@@ -1499,17 +1803,178 @@ impl AppState {
         self.close_extension_side_panel(false);
         self.extensions.clear();
         self.rebuild_extension_toolbar();
+        self.parked_sessions.clear();
         self.transport.disconnect();
+        self.endpoint = None;
+        self.sync_exit_node_target();
         self.conn_state = ConnectionState::Disconnected;
         self.conn_state_since = Instant::now();
         self.update_status_ui();
         self.render_now(false);
     }
 
-    pub fn show_status_menu_or_connect(&mut self) {
+    pub fn active_exit_node_ws_url(&self) -> Option<String> {
+        if let Some(slug) = &self.active_cloud_slug {
+            if let Some(inst) = self.cloud_instances.iter().find(|i| &i.slug == slug) {
+                return exit_node_ws_url_for_base(&inst.read_write_url);
+            }
+        }
+        if let Some(ep) = &self.endpoint {
+            if ep.is_capability_url {
+                return exit_node_ws_url_for_base(&ep.base_url);
+            }
+        }
+        None
+    }
+
+    pub fn sync_exit_node_target(&mut self) {
+        let target = if self.config.exit_node_enabled {
+            self.active_exit_node_ws_url()
+        } else {
+            None
+        };
+        self.exit_node
+            .configure(target, self.config.exit_node_allow_lan);
+        self.sync_exit_node_ui();
+    }
+
+    pub fn sync_exit_node_ui(&mut self) {
+        let snap = self.exit_node.snapshot();
+        let label = if !self.config.exit_node_enabled {
+            "Exit: Direct".to_owned()
+        } else {
+            match &snap.state {
+                ExitNodeState::Off => "Exit: Direct".to_owned(),
+                ExitNodeState::Connecting => "◌ Exit: Connecting…".to_owned(),
+                ExitNodeState::Active => {
+                    if let Some(rtt) = snap.rtt_ms {
+                        format!("● Exit: This Mac · {rtt}ms")
+                    } else {
+                        "● Exit: This Mac".to_owned()
+                    }
+                }
+                ExitNodeState::Error(_) => "✕ Exit: Error".to_owned(),
+            }
+        };
+        if label != self.last_exit_node_label {
+            self.exit_node_btn.setTitle(&NSString::from_str(&label));
+            self.last_exit_node_label = label;
+        }
+    }
+
+    pub fn toggle_exit_node(&mut self) {
+        self.config.exit_node_enabled = !self.config.exit_node_enabled;
+        self.config.save();
+        self.sync_exit_node_target();
+    }
+
+    pub fn toggle_exit_node_allow_lan(&mut self) {
+        self.config.exit_node_allow_lan = !self.config.exit_node_allow_lan;
+        self.config.save();
+        self.sync_exit_node_target();
+    }
+
+    pub fn build_exit_node_menu(&mut self) -> (Retained<NSMenu>, CGPoint, Retained<NSView>) {
+        let snap = self.exit_node.snapshot();
+        let menu = NSMenu::initWithTitle(self.mtm.alloc(), &NSString::from_str("Exit Node"));
+        menu.setAutoenablesItems(false);
+        let target: &AnyObject = &self.action_target;
+
+        let status_line = if !self.config.exit_node_enabled {
+            "Direct cloud egress (not using this Mac)".to_owned()
+        } else {
+            match &snap.state {
+                ExitNodeState::Off => "Waiting for an active cloud browser…".to_owned(),
+                ExitNodeState::Connecting => "Connecting exit tunnel to active browser…".to_owned(),
+                ExitNodeState::Active => {
+                    let bytes = format_bytes(snap.bytes_up + snap.bytes_down);
+                    let rtt = snap
+                        .rtt_ms
+                        .map(|ms| format!(" · {ms}ms"))
+                        .unwrap_or_default();
+                    let tun_note = if snap.tun_ready { "" } else { " (no TUN)" };
+                    format!(
+                        "Active{rtt} · {} TCP / {} UDP · {bytes}{tun_note}",
+                        snap.active_tcp, snap.active_udp
+                    )
+                }
+                ExitNodeState::Error(err) => format!("Error: {err}"),
+            }
+        };
+        let hdr = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                self.mtm.alloc(),
+                &NSString::from_str(&status_line),
+                None,
+                &NSString::from_str(""),
+            )
+        };
+        hdr.setEnabled(false);
+        menu.addItem(&hdr);
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+
+        let toggle_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                self.mtm.alloc(),
+                &NSString::from_str("Use This Mac as Exit Node"),
+                Some(sel!(onToggleExitNode:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { toggle_item.setTarget(Some(target)) };
+        if self.config.exit_node_enabled {
+            toggle_item.setState(NSControlStateValueOn);
+        }
+        menu.addItem(&toggle_item);
+
+        let lan_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                self.mtm.alloc(),
+                &NSString::from_str("Allow Local Network & localhost"),
+                Some(sel!(onToggleExitNodeAllowLan:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { lan_item.setTarget(Some(target)) };
+        if self.config.exit_node_allow_lan {
+            lan_item.setState(NSControlStateValueOn);
+        }
+        menu.addItem(&lan_item);
+
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        let info = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                self.mtm.alloc(),
+                &NSString::from_str("Routes active browser traffic via this Mac's IP (no Tailscale needed)"),
+                None,
+                &NSString::from_str(""),
+            )
+        };
+        info.setEnabled(false);
+        menu.addItem(&info);
+
+        let view: Retained<NSView> =
+            Retained::into_super(Retained::into_super(self.exit_node_btn.clone()));
+        let pt = CGPoint::new(0.0, self.exit_node_btn.bounds().size.height + 4.0);
+        (menu, pt, view)
+    }
+
+    pub fn prepare_connect_remote(&self) -> (MainThreadMarker, String) {
+        let prefill = self
+            .cloud_session
+            .as_ref()
+            .map(|s| s.origin.as_str())
+            .or_else(|| self.endpoint.as_ref().map(|e| e.base_url.as_str()))
+            .or(self.config.last_remote_url.as_deref())
+            .unwrap_or(DEFAULT_REMOTE_HOST)
+            .to_owned();
+        (self.mtm, prefill)
+    }
+
+    pub fn prepare_status_click(&mut self) -> StatusClickOutcome {
         if self.cloud_instances.is_empty() && self.cloud_session.is_none() {
-            self.prompt_connect_remote();
-            return;
+            let (mtm, prefill) = self.prepare_connect_remote();
+            return StatusClickOutcome::PromptConnect { mtm, prefill };
         }
         let menu = NSMenu::initWithTitle(self.mtm.alloc(), &NSString::from_str("Cloud"));
         menu.setAutoenablesItems(false);
@@ -1590,11 +2055,9 @@ impl AppState {
         menu.addItem(&signout_item);
 
         let bounds = self.status_btn.bounds();
-        menu.popUpMenuPositioningItem_atLocation_inView(
-            None,
-            CGPoint::new(0.0, bounds.size.height),
-            Some(&self.status_btn),
-        );
+        let view: Retained<NSView> =
+            Retained::into_super(Retained::into_super(self.status_btn.clone()));
+        StatusClickOutcome::Menu(menu, CGPoint::new(0.0, bounds.size.height), view)
     }
 
     pub fn navigate_from_url_bar(&mut self) {
@@ -2433,47 +2896,12 @@ impl AppState {
         row
     }
 
-    pub fn prompt_connect_remote(&mut self) {
-        let alert = NSAlert::new(self.mtm);
-        alert.setMessageText(&NSString::from_str("Connect to Remote Browsish"));
-        alert.setInformativeText(&NSString::from_str(
-            "Enter a Browsish cloud host (e.g. https://browsish.semistrict.com), a signed capability link (/i/<token>/), or a local server.",
-        ));
-        alert.addButtonWithTitle(&NSString::from_str("Connect"));
-        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-
-        let input = NSTextField::initWithFrame(
-            self.mtm.alloc(),
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(420.0, 26.0)),
-        );
-        input.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
-        input.setPlaceholderString(Some(&NSString::from_str(DEFAULT_REMOTE_HOST)));
-        let prefill = self
-            .cloud_session
-            .as_ref()
-            .map(|s| s.origin.as_str())
-            .or_else(|| self.endpoint.as_ref().map(|e| e.base_url.as_str()))
-            .or(self.config.last_remote_url.as_deref())
-            .unwrap_or(DEFAULT_REMOTE_HOST);
-        input.setStringValue(&NSString::from_str(prefill));
-        alert.setAccessoryView(Some(&input));
-
-        if alert.runModal() == 1000 {
-            let entered = input.stringValue().to_string();
-            if let Err(err) = self.connect_remote(&entered, None) {
-                self.conn_state = ConnectionState::Error(err);
-                self.conn_state_since = Instant::now();
-                self.update_status_ui();
-                self.render_now(false);
-            }
-        }
-        self.focus_viewport();
-    }
-
-    fn show_native_context_menu(&self, sx: f32, sy: f32) {
-        let Some(ctx) = &self.last_context_menu else {
-            return;
-        };
+    fn build_native_context_menu(
+        &self,
+        sx: f32,
+        sy: f32,
+    ) -> Option<(Retained<NSMenu>, CGPoint, Retained<NSView>)> {
+        let ctx = self.last_context_menu.as_ref()?;
         let menu = NSMenu::initWithTitle(self.mtm.alloc(), &NSString::from_str("Context"));
         menu.setAutoenablesItems(false);
         let target: &AnyObject = &self.action_target;
@@ -2512,10 +2940,15 @@ impl AppState {
         let bounds = self.metal_view.bounds();
         let loc = self.last_pointer_view.unwrap_or((sx, sy));
         let pt = CGPoint::new(loc.0 as f64, (bounds.size.height - loc.1 as f64).max(0.0));
-        menu.popUpMenuPositioningItem_atLocation_inView(None, pt, Some(&self.metal_view));
+        let view: Retained<NSView> = Retained::into_super(self.metal_view.clone());
+        Some((menu, pt, view))
     }
 
-    fn show_native_select_menu(&self, rect: Rect, selected_index: i32) {
+    fn build_native_select_menu(
+        &self,
+        rect: Rect,
+        selected_index: i32,
+    ) -> (Retained<NSMenu>, CGPoint, Retained<NSView>) {
         let menu = NSMenu::initWithTitle(self.mtm.alloc(), &NSString::from_str("Select"));
         menu.setAutoenablesItems(false);
         let target: &AnyObject = &self.action_target;
@@ -2557,12 +2990,64 @@ impl AppState {
             rect.left as f64,
             (bounds.size.height - rect.bottom as f64).max(0.0),
         );
-        let picked =
-            menu.popUpMenuPositioningItem_atLocation_inView(None, pt, Some(&self.metal_view));
-        if !picked {
-            self.transport
-                .send(ClientMessage::SelectOption { index: -1 });
-        }
+        let view: Retained<NSView> = Retained::into_super(self.metal_view.clone());
+        (menu, pt, view)
+    }
+}
+
+pub fn run_create_cloud_instance_modal(mtm: MainThreadMarker, sess: StoredCloudSession) {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("New Cloud Browser"));
+    alert.setInformativeText(&NSString::from_str(
+        "Give this persistent cloud browser a name (optional).",
+    ));
+    alert.addButtonWithTitle(&NSString::from_str("Create"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    let input = NSTextField::initWithFrame(
+        mtm.alloc(),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(320.0, 26.0)),
+    );
+    input.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+    input.setPlaceholderString(Some(&NSString::from_str("e.g. Work, Research")));
+    alert.setAccessoryView(Some(&input));
+    if alert.runModal() == 1000 {
+        let label = input.stringValue().to_string();
+        let opt = (!label.trim().is_empty()).then_some(label);
+        with_app(|app| app.finish_create_cloud_instance(sess, opt));
+    } else {
+        with_app(|app| app.focus_viewport());
+    }
+}
+
+pub fn run_connect_remote_modal(mtm: MainThreadMarker, prefill: &str) {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("Connect to Browsish"));
+    alert.setInformativeText(&NSString::from_str(
+        "Enter a cloud host (e.g. https://browsish.semistrict.com), a signed /i/<token> link, or a local server (127.0.0.1:4747).",
+    ));
+    alert.addButtonWithTitle(&NSString::from_str("Connect"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    let input = NSTextField::initWithFrame(
+        mtm.alloc(),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(360.0, 26.0)),
+    );
+    input.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+    input.setPlaceholderString(Some(&NSString::from_str(DEFAULT_REMOTE_HOST)));
+    input.setStringValue(&NSString::from_str(prefill));
+    alert.setAccessoryView(Some(&input));
+    if alert.runModal() == 1000 {
+        let entered = input.stringValue().to_string();
+        with_app(|app| {
+            if let Err(err) = app.connect_remote(&entered, None) {
+                app.conn_state = ConnectionState::Error(err);
+                app.conn_state_since = Instant::now();
+                app.update_status_ui();
+                app.render_now(false);
+            }
+            app.focus_viewport();
+        });
+    } else {
+        with_app(|app| app.focus_viewport());
     }
 }
 
@@ -2796,19 +3281,40 @@ fn draw_status_card(
     step_font.set_size(12.0);
     for (i, label) in steps.iter().enumerate() {
         let y = cy + 96.0 + (i as f32) * 23.0;
-        let (glyph, col) = if is_err && i == step_idx {
-            ("✕", Color::from_argb(0xff, 0xf8, 0x71, 0x71))
-        } else if i < step_idx {
-            ("✓", Color::from_argb(0xff, 0x4a, 0xde, 0x80))
-        } else if i == step_idx && state.is_busy() {
-            ("●", Color::from_argb(0xff, 0x38, 0xbd, 0xf8))
-        } else {
-            ("○", Color::from_argb(0xff, 0x47, 0x55, 0x69))
-        };
+        let icon_x = cx + 28.0;
+        let icon_y = y - 4.0;
         let mut p = SkPaint::default();
         p.set_anti_alias(true);
-        p.set_color(col);
-        canvas.draw_str(glyph, (cx + 24.0, y), &step_font, &p);
+
+        if is_err && i == step_idx {
+            p.set_style(PaintStyle::Stroke);
+            p.set_stroke_width(1.8);
+            p.set_color(Color::from_argb(0xff, 0xf8, 0x71, 0x71));
+            let mut pb = PathBuilder::new();
+            pb.move_to((icon_x - 3.5, icon_y - 3.5));
+            pb.line_to((icon_x + 3.5, icon_y + 3.5));
+            pb.move_to((icon_x + 3.5, icon_y - 3.5));
+            pb.line_to((icon_x - 3.5, icon_y + 3.5));
+            canvas.draw_path(&pb.detach(), &p);
+        } else if i < step_idx {
+            p.set_style(PaintStyle::Stroke);
+            p.set_stroke_width(1.8);
+            p.set_color(Color::from_argb(0xff, 0x4a, 0xde, 0x80));
+            let mut pb = PathBuilder::new();
+            pb.move_to((icon_x - 4.0, icon_y + 0.2));
+            pb.line_to((icon_x - 1.2, icon_y + 3.0));
+            pb.line_to((icon_x + 4.2, icon_y - 3.0));
+            canvas.draw_path(&pb.detach(), &p);
+        } else if i == step_idx && state.is_busy() {
+            p.set_style(PaintStyle::Fill);
+            p.set_color(Color::from_argb(0xff, 0x38, 0xbd, 0xf8));
+            canvas.draw_circle((icon_x, icon_y), 3.2, &p);
+        } else {
+            p.set_style(PaintStyle::Stroke);
+            p.set_stroke_width(1.4);
+            p.set_color(Color::from_argb(0xff, 0x47, 0x55, 0x69));
+            canvas.draw_circle((icon_x, icon_y), 3.4, &p);
+        }
 
         let mut lp = SkPaint::default();
         lp.set_anti_alias(true);
@@ -2861,4 +3367,16 @@ fn draw_hud_overlay(
         canvas.draw_str(line, (22.0, 30.0 + i as f32 * 16.0), font, &text_paint);
     }
     canvas.restore();
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
 }

@@ -20,6 +20,9 @@ MCP_LOG_FILE="$RUN_DIR/mcp.log"
 MCP_PORT="${BROWSISH_MCP_PORT:-4748}"
 MCP_OUTPUT_DIR="/tmp/playwright-mcp"
 
+EXITD_PID_FILE="$RUN_DIR/exitd.pid"
+EXITD_PORT="${BROWSISH_EXIT_NODE_PORT:-4749}"
+
 stop_chrome() {
   if [ -f "$PID_FILE" ]; then
     local pid
@@ -95,7 +98,7 @@ ts_stop_daemon() {
 # tailscaled's (5210-5270), keep all other users' traffic (cladefs' R2 uploads, browsish-ctl)
 # and replies from the Worker-facing ports on the container's own route, so only Chrome's
 # browsing goes through the exit node.
-TS_RULE_PREFS="4980 4981 4990"
+TS_RULE_PREFS="4980 4981 4982 4990"
 
 ts_route_chrome() {
   local uid
@@ -105,6 +108,7 @@ ts_route_chrome() {
   for fam in -4 -6; do
     ip "$fam" rule add pref 4980 ipproto tcp sport "${BROWSISH_PORT:-4747}" lookup main 2>/dev/null || [ "$fam" = -6 ]
     ip "$fam" rule add pref 4981 ipproto tcp sport "$MCP_PORT" lookup main 2>/dev/null || [ "$fam" = -6 ]
+    ip "$fam" rule add pref 4982 ipproto tcp sport "$EXITD_PORT" lookup main 2>/dev/null || [ "$fam" = -6 ]
     ip "$fam" rule add pref 4990 not uidrange "$uid-$uid" lookup main 2>/dev/null || [ "$fam" = -6 ]
   done
 }
@@ -243,14 +247,45 @@ mcp_ensure() {
   return 1
 }
 
+exitd_stop() {
+  if [ -f "$EXITD_PID_FILE" ]; then
+    local pid
+    pid="$(cat "$EXITD_PID_FILE" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+      for _ in $(seq 1 30); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+          break
+        fi
+        sleep 0.1
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    fi
+  fi
+  pkill -TERM -x browsish-exitd 2>/dev/null || true
+  rm -f "$EXITD_PID_FILE"
+  local fam pref
+  for fam in -4 -6; do
+    for pref in 5050 4970 4971 4972; do
+      while ip "$fam" rule del pref "$pref" 2>/dev/null; do :; done
+    done
+  done
+}
+
 case "${1:-}" in
   quiesce)
     mkdir -p "$RUN_DIR"
     touch "$QUIESCE_FILE"
     mcp_stop
     stop_chrome
+    exitd_stop
     ts_stop_daemon
     sync
+    ;;
+  exitd-stop)
+    exitd_stop
     ;;
   resume)
     rm -f "$QUIESCE_FILE"

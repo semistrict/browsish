@@ -128,6 +128,10 @@ pub struct DesktopConfig {
     pub recent_urls: Vec<String>,
     #[serde(default)]
     pub cloud_sessions: HashMap<String, StoredCloudSession>,
+    #[serde(default)]
+    pub exit_node_enabled: bool,
+    #[serde(default)]
+    pub exit_node_allow_lan: bool,
 }
 
 impl DesktopConfig {

@@ -85,6 +85,7 @@ type AccessMode = "r" | "rw";
 const INSTANCE_TYPE = "standard-4" as const;
 const BROWSISH_PORT = 4747;
 const BROWSISH_MCP_PORT = 4748;
+const BROWSISH_EXIT_NODE_PORT = 4749;
 const IDLE_SHUTDOWN_MS = 10 * 60 * 1000;
 const CONTAINER_SAFETY_INACTIVITY_MS = 15 * 60 * 1000;
 const ALARM_INTERVAL_MS = 2 * 60 * 1000;
@@ -3129,6 +3130,98 @@ export class BrowsishContainer extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  /**
+   * Transparently proxies the desktop app's local exit-node WebSocket tunnel to
+   * `browsish-exitd` on container port 4749 (read-write links only).
+   */
+  private async proxyExitNodeWebSocket(forwarded: Request): Promise<Response> {
+    let upstreamRes: Response;
+    try {
+      upstreamRes = await this.requireContainer()
+        .getTcpPort(BROWSISH_EXIT_NODE_PORT)
+        .fetch(forwarded);
+    } catch (err) {
+      return Response.json(
+        {
+          error: "Desktop exit-node daemon is not reachable in this browser container",
+          detail: err instanceof Error ? err.message : String(err),
+        },
+        { status: 503 },
+      );
+    }
+
+    const upstream = upstreamRes.webSocket;
+    if (!upstream) {
+      return upstreamRes;
+    }
+
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    let lastActivityTouch = Date.now();
+    const touchActivity = () => {
+      const now = Date.now();
+      if (now - lastActivityTouch > 30_000) {
+        lastActivityTouch = now;
+        this.setState("last_activity_ms", String(now));
+      }
+    };
+
+    const safeCloseCode = (code: number): number =>
+      code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
+
+    upstream.addEventListener("message", (event) => {
+      touchActivity();
+      try {
+        server.send(event.data);
+      } catch {
+        // client already closed
+      }
+    });
+    upstream.addEventListener("close", (event) => {
+      try {
+        server.close(safeCloseCode(event.code), event.reason || "");
+      } catch {
+        // ignore
+      }
+    });
+    upstream.addEventListener("error", () => {
+      try {
+        server.close(1000, "upstream exit-node error");
+      } catch {
+        // ignore
+      }
+    });
+
+    server.addEventListener("message", (event) => {
+      touchActivity();
+      try {
+        upstream.send(event.data);
+      } catch {
+        // upstream already closed
+      }
+    });
+    server.addEventListener("close", (event) => {
+      try {
+        upstream.close(safeCloseCode(event.code), event.reason || "");
+      } catch {
+        // ignore
+      }
+    });
+    server.addEventListener("error", () => {
+      try {
+        upstream.close(1000, "client exit-node error");
+      } catch {
+        // ignore
+      }
+    });
+
+    upstream.accept();
+    server.accept();
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
   async alarm(): Promise<void> {
     await this.exclusive(async () => {
       const container = this.requireContainer();
@@ -3307,6 +3400,68 @@ export class BrowsishContainer extends DurableObject<Env> {
         ok: true,
         subscriptions: this.listPushSubscriptions().length,
       });
+    }
+
+    // Local desktop app exit-node tunnel (read-write links only)
+    if (url.pathname.startsWith("/_browsish/exit-node/")) {
+      if (mode !== "rw") {
+        return Response.json(
+          { error: "Desktop exit-node tunnel requires a read-write link" },
+          { status: 403 },
+        );
+      }
+
+      await this.ensureRunning(instanceId, startUrl, publicOrigin);
+      this.setState("last_activity_ms", String(Date.now()));
+      await this.ensureAlarmScheduled();
+
+      if (url.pathname === "/_browsish/exit-node/status" && request.method === "GET") {
+        try {
+          const resp = await this.requireContainer()
+            .getTcpPort(BROWSISH_EXIT_NODE_PORT)
+            .fetch(new Request("http://container/status", { method: "GET" }));
+          const body = await resp.text();
+          return new Response(body, {
+            status: resp.status,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store",
+            },
+          });
+        } catch {
+          return Response.json(
+            { connected: false, tunReady: false, available: false },
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        }
+      }
+
+      if (url.pathname === "/_browsish/exit-node/ws") {
+        const upgradeHeader = request.headers.get("upgrade");
+        if (!upgradeHeader || upgradeHeader.toLowerCase() !== "websocket") {
+          return new Response("Expected WebSocket upgrade\n", { status: 426 });
+        }
+        const forwardUrl = new URL("http://container/ws");
+        const forwarded = new Request(forwardUrl, {
+          method: "GET",
+          headers: request.headers,
+        });
+        forwarded.headers.delete("host");
+        forwarded.headers.delete("authorization");
+        forwarded.headers.delete("cookie");
+        forwarded.headers.delete("x-browsish-readonly");
+        forwarded.headers.delete(TRUSTED_INSTANCE_HEADER);
+        forwarded.headers.delete(TRUSTED_MODE_HEADER);
+        forwarded.headers.delete(TRUSTED_START_URL_HEADER);
+        forwarded.headers.delete(TRUSTED_ORIGIN_HEADER);
+        forwarded.headers.delete(TRUSTED_BASE_PATH_HEADER);
+        forwarded.headers.delete(TRUSTED_TS_VERSION_HEADER);
+        forwarded.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
+        forwarded.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
+        return this.proxyExitNodeWebSocket(forwarded);
+      }
+
+      return Response.json({ error: "Unknown exit-node endpoint" }, { status: 404 });
     }
 
     // Tailscale tailnet & residential exit-node controls (read-write links only)

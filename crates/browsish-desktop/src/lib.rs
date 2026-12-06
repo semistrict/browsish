@@ -1,5 +1,6 @@
 pub mod cloud;
 pub mod config;
+pub mod exit_node;
 pub mod extensions;
 pub mod favicon;
 pub mod keycodes;
