@@ -241,11 +241,20 @@ index 71fd7e6..33f8d8e 100644
  #include "components/viz/common/quads/compositor_frame_metadata.h"
  #include "components/viz/common/resources/resource_id.h"
  #include "components/viz/common/resources/returned_resource.h"
-@@ -836,6 +837,23 @@ bool VideoFrameSubmitter::SubmitFrame(
+@@ -836,6 +837,32 @@ bool VideoFrameSubmitter::SubmitFrame(
      roughness_reporter_->FrameSubmitted(frame_token, *video_frame.get(),
                                          last_begin_frame_args_.interval);
    }
-+  if (video_frame->HasDirectCpuAccess() && frame_sink_id_.is_valid() &&
++  if (auto* pt_stream = video_frame->browsish_passthrough_stream();
++      pt_stream && frame_sink_id_.is_valid()) {
++    const uint64_t surface_id = browsish::ExternalSurfaceId(
++        frame_sink_id_.client_id(), frame_sink_id_.sink_id());
++    pt_stream->BindSurfaceId(surface_id);
++    const uint64_t ts_us = static_cast<uint64_t>(
++        std::max<int64_t>(0, video_frame->timestamp().InMicroseconds()));
++    browsish::SendPresentExternalTextureForSurface(
++        surface_id, video_frame->browsish_passthrough_config_seq(), ts_us);
++  } else if (video_frame->HasDirectCpuAccess() && frame_sink_id_.is_valid() &&
 +      (video_frame->format() == media::PIXEL_FORMAT_I420 ||
 +       video_frame->format() == media::PIXEL_FORMAT_I420A)) {
 +    const uint64_t surface_id = browsish::ExternalSurfaceId(

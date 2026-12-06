@@ -509,4 +509,9 @@ void BrowsishBrowserHost::SendEnvelope(mojo_base::BigBuffer envelope) {
   rust_callbacks_.on_bvs_envelope(tab_id, envelope.data(), envelope.size());
 }
 
+void BrowsishBrowserHost::RegisterMediaControl(
+    mojo::PendingRemote<mojom::BrowsishMediaControl> control) {
+  media_controls_.Add(std::move(control));
+}
+
 }  // namespace headless

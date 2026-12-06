@@ -2,10 +2,19 @@ module headless.mojom;
 
 import "mojo/public/mojom/base/big_buffer.mojom";
 
+// Browser-to-renderer control channel pushing adaptive last-mile bitrate,
+// client codec capability mask, and keyframe requests into each renderer.
+interface BrowsishMediaControl {
+  UpdateMediaHints(uint32 target_kbps,
+                   uint8 supported_codecs,
+                   uint64 request_keyframe_surface_id);
+};
+
 // Sandbox-safe Mojo transport carrying raw BVS v1 envelopes (10-byte header +
 // payload) from a Chromium renderer process's cc::LayerTreeHostImpl to the
 // browser-process BrowsishBrowserHost. Bound per RenderFrameHost so every
 // envelope is authenticated to its owning WebContents / tab_id.
 interface BrowsishBvsSink {
   SendEnvelope(mojo_base.mojom.BigBuffer envelope);
+  RegisterMediaControl(pending_remote<BrowsishMediaControl> control);
 };

@@ -729,16 +729,29 @@ def main() -> int:
               dv.setFloat32(10, x, true); dv.setFloat32(14, y, true); dv.setUint8(18, 0);
               sendMsg(0x83, p);
             }}
-            const vp8 = [];
+            const h264 = [];
+            const configs = [];
+            const presents = [];
             const opus = [];
             let capturing = false;
             ws.onmessage = (ev) => {{
-              if (!capturing) return;
               const buf = new Uint8Array(ev.data);
-              const t = buf[3], flags = buf[4];
+              const t = buf[3], flags = buf[4], meta = buf[5];
               const dv = new DataView(buf.buffer, buf.byteOffset + 10);
-              if (t === 0x0b && flags === 0 && dv.getUint8(8) === 5) {{
-                vp8.push({{
+              if (t === 0x14 && flags === 0) {{
+                const codec = dv.getUint8(12);
+                const strLen = dv.getUint16(29, true);
+                const codecStr = new TextDecoder().decode(buf.subarray(10 + 31, 10 + 31 + strLen));
+                configs.push({{ codec, codecStr, codedW: dv.getUint32(13, true), codedH: dv.getUint32(17, true) }});
+                return;
+              }}
+              if (!capturing) return;
+              if (t === 0x15 && flags === 0) {{
+                presents.push({{ ts: Number(dv.getBigUint64(12, true)) }});
+              }} else if (t === 0x0b && flags === 0 && (dv.getUint8(8) === 4 || dv.getUint8(8) === 5)) {{
+                h264.push({{
+                  codec: dv.getUint8(8),
+                  passthrough: (meta & 0x08) !== 0,
                   w: dv.getUint32(9, true),
                   h: dv.getUint32(13, true),
                   kf: dv.getUint8(25) !== 0,
@@ -760,23 +773,89 @@ def main() -> int:
               await new Promise(r => setTimeout(r, 350));
               capturing = true;
               sendPtr(1, 1, 0, 100, 190); sendPtr(2, 2, 0, 100, 190);
-              for (let i = 0; i < 40 && !(vp8.length >= 4 && opus.length >= 4); i++) {{
-                if (i === 12 && vp8.length === 0 && opus.length === 0) {{
+              for (let i = 0; i < 40 && !(h264.length >= 4 && presents.length >= 4 && opus.length >= 4); i++) {{
+                if (i === 12 && h264.length === 0 && opus.length === 0) {{
                   sendPtr(3, 1, 0, 100, 190); sendPtr(4, 2, 0, 100, 190);
                 }}
                 await new Promise(r => setTimeout(r, 100));
               }}
-              console.log(JSON.stringify({{ vp8, opus }}));
+              console.log(JSON.stringify({{ h264, configs, presents, opus }}));
               ws.close();
               process.exit(0);
             }};
             """
             hres = json.loads(subprocess.check_output(["node", "-e", node_h264], text=True, timeout=25).strip())
             assert callbacks.get("/h264-ok") == "160x120", f"H.264 playback callback missing: {callbacks}"
-            assert len(hres["vp8"]) >= 4, f"expected >=4 VP8 frames from H.264 video: {hres}"
-            assert hres["vp8"][0]["w"] == 160 and hres["vp8"][0]["h"] == 120
+            assert len(hres["h264"]) >= 4, f"expected >=4 H.264 passthrough frames: {hres}"
+            assert hres["h264"][0]["codec"] == 4 and hres["h264"][0]["passthrough"], f"expected native H.264 passthrough: {hres['h264'][:2]}"
+            assert hres["h264"][0]["w"] == 160 and hres["h264"][0]["h"] == 120
+            avc_cfgs = [c for c in hres["configs"] if c["codecStr"].startswith("avc1.")]
+            assert avc_cfgs, f"expected ConfigureExternalVideo avc1: {hres['configs']}"
+            assert len(hres["presents"]) >= 4, f"expected >=4 PresentExternalTexture ticks: {hres['presents']}"
             assert len(hres["opus"]) >= 4, f"expected >=4 Opus packets from AAC audio: {hres}"
-            print(f"[PASS] 7b. Real H.264/AAC MP4 video ({len(hres['vp8'])} VP8 frames + {len(hres['opus'])} Opus pkts)")
+            print(f"[PASS] 7b. Native H.264 passthrough ({len(hres['h264'])} H.264 pkts, cfg={avc_cfgs[-1]['codecStr']}, {len(hres['presents'])} presents + {len(hres['opus'])} Opus pkts)")
+
+            # 7c. Verify split media lane: /ws?media_split=1 carries UI only while GET /media-stream streams video/audio.
+            node_split = f"""
+            const ac = new AbortController();
+            const ws = new WebSocket("ws://127.0.0.1:{http1}/ws?media_split=1");
+            ws.binaryType = "arraybuffer";
+            const wsTypes = new Set();
+            const wsVideoCodecs = [];
+            const mediaTypes = new Set();
+            ws.onmessage = (ev) => {{
+              const b = new Uint8Array(ev.data);
+              if (b.length >= 10) {{
+                wsTypes.add(b[3]);
+                if (b[3] === 0x0b && b[4] === 0 && b.length >= 19) {{
+                  wsVideoCodecs.push(b[18]);
+                }}
+              }}
+            }};
+            ws.onopen = async () => {{
+              const nb = new TextEncoder().encode("split-e2e");
+              const p = new Uint8Array(14 + nb.length);
+              const dv = new DataView(p.buffer);
+              dv.setFloat32(0, 1280, true); dv.setFloat32(4, 800, true); dv.setFloat32(8, 1, true);
+              dv.setUint16(12, nb.length, true); p.set(nb, 14);
+              const f = new Uint8Array(10 + p.length);
+              const h = new DataView(f.buffer);
+              h.setUint16(0, 0x4256, true); h.setUint8(2, 1); h.setUint8(3, 0x80); h.setUint32(6, p.length, true);
+              f.set(p, 10); ws.send(f);
+
+              const res = await fetch("http://127.0.0.1:{http1}/media-stream", {{ signal: ac.signal }});
+              const reader = res.body.getReader();
+              let stash = new Uint8Array(0);
+              const deadline = Date.now() + 2500;
+              while (Date.now() < deadline && !(mediaTypes.has(0x14) && mediaTypes.has(0x0b) && wsTypes.has(0x06))) {{
+                const {{ value, done }} = await Promise.race([
+                  reader.read(),
+                  new Promise(r => setTimeout(() => r({{ value: null, done: true }}), 500)),
+                ]);
+                if (done || !value) break;
+                const m = new Uint8Array(stash.length + value.length);
+                m.set(stash, 0); m.set(value, stash.length); stash = m;
+                let off = 0;
+                while (stash.length - off >= 4) {{
+                  const fl = new DataView(stash.buffer, stash.byteOffset + off, 4).getUint32(0, true);
+                  if (stash.length - off < 4 + fl) break;
+                  if (fl >= 10) mediaTypes.add(stash[off + 4 + 3]);
+                  off += 4 + fl;
+                }}
+                stash = stash.slice(off);
+              }}
+              ac.abort();
+              ws.close();
+              console.log(JSON.stringify({{ wsTypes: [...wsTypes], wsVideoCodecs, mediaTypes: [...mediaTypes] }}));
+              process.exit(0);
+            }};
+            """
+            sres = json.loads(subprocess.check_output(["node", "-e", node_split], text=True, timeout=15).strip())
+            assert 0x06 in sres["wsTypes"], f"expected SceneFrame on UI WS: {sres}"
+            assert all(c < 4 for c in sres["wsVideoCodecs"]), f"inter-frame video leaked onto split UI WS: {sres}"
+            assert 0x14 not in sres["wsTypes"] and 0x15 not in sres["wsTypes"] and 0x0c not in sres["wsTypes"], f"media leaked onto split UI WS: {sres}"
+            assert 0x14 in sres["mediaTypes"] and 0x0b in sres["mediaTypes"] and 0x15 in sres["mediaTypes"], f"expected video config+packets+presents on /media-stream: {sres}"
+            print(f"[PASS] 7c. Split media lane verified (UI WS={sres['wsTypes']}, /media-stream={sres['mediaTypes']})")
         finally:
             p1.terminate()
             try:

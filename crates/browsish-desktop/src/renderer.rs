@@ -1163,7 +1163,7 @@ impl BvsRenderer {
             TextureCodec::Jpeg | TextureCodec::Webp | TextureCodec::Png => {
                 Image::from_encoded(Data::new_copy(data))
             }
-            TextureCodec::H264 | TextureCodec::Vp8 | TextureCodec::Vp9 => None,
+            TextureCodec::H264 | TextureCodec::Vp8 | TextureCodec::Vp9 | TextureCodec::Av1 => None,
         };
         if let Some(img) = img {
             self.external_textures.insert(surface_id, img);

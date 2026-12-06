@@ -39,6 +39,8 @@ fn msg_kind_name(m: &ServerMessage) -> &'static str {
         ServerMessage::DownloadReady { .. } => "DownloadReady",
         ServerMessage::CursorRegions { .. } => "CursorRegions",
         ServerMessage::ContextMenu { .. } => "ContextMenu",
+        ServerMessage::ConfigureExternalVideo { .. } => "ConfigureExternalVideo",
+        ServerMessage::PresentExternalTexture { .. } => "PresentExternalTexture",
     }
 }
 

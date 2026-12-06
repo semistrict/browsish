@@ -708,7 +708,35 @@ pub enum ServerMessage {
         can_go_back: bool,
         can_go_forward: bool,
     },
+    ConfigureExternalVideo {
+        surface_id: u64,
+        config_seq: u32,
+        codec: TextureCodec,
+        coded_width: u32,
+        coded_height: u32,
+        visible_width: u32,
+        visible_height: u32,
+        codec_string: String,
+        description: Vec<u8>,
+    },
+    PresentExternalTexture {
+        surface_id: u64,
+        config_seq: u32,
+        timestamp_us: u64,
+    },
 }
+
+pub const MEDIA_FLAG_TEMPORAL_MASK: u8 = 0x03;
+pub const MEDIA_FLAG_KEYFRAME: u8 = 1 << 2;
+pub const MEDIA_FLAG_PASSTHROUGH: u8 = 1 << 3;
+pub const MEDIA_FLAG_DISCARDABLE: u8 = 1 << 4;
+
+pub const MEDIA_CODEC_BIT_H264: u8 = 1 << 0;
+pub const MEDIA_CODEC_BIT_VP8: u8 = 1 << 1;
+pub const MEDIA_CODEC_BIT_VP9: u8 = 1 << 2;
+pub const MEDIA_CODEC_BIT_AV1: u8 = 1 << 3;
+pub const MEDIA_CODEC_BITS_ALL: u8 =
+    MEDIA_CODEC_BIT_H264 | MEDIA_CODEC_BIT_VP8 | MEDIA_CODEC_BIT_VP9 | MEDIA_CODEC_BIT_AV1;
 
 pub const CURSOR_REGION_FIXED: u8 = 1 << 0;
 pub const CURSOR_REGION_PASS_THROUGH: u8 = 1 << 1;
@@ -731,6 +759,7 @@ pub enum TextureCodec {
     H264 = 4,
     Vp8 = 5,
     Vp9 = 6,
+    Av1 = 7,
 }
 
 impl TextureCodec {
@@ -743,6 +772,7 @@ impl TextureCodec {
             4 => Some(Self::H264),
             5 => Some(Self::Vp8),
             6 => Some(Self::Vp9),
+            7 => Some(Self::Av1),
             _ => None,
         }
     }
@@ -943,5 +973,10 @@ pub enum ClientMessage {
     ContextMenuRequest {
         x: f32,
         y: f32,
+    },
+    MediaFeedback {
+        last_mile_kbps: u32,
+        supported_codecs: u8,
+        request_keyframe_surface_id: u64,
     },
 }

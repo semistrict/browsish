@@ -15,6 +15,7 @@
 
 #include "base/unguessable_token.h"
 #include "media/audio/audio_output_device_thread_callback.h"
+#include "media/base/browsish_video_passthrough.h"
 #include "third_party/libvpx/source/libvpx/vpx/vp8cx.h"
 #include "third_party/libvpx/source/libvpx/vpx/vpx_encoder.h"
 #include "third_party/opus/src/include/opus.h"
@@ -24,6 +25,9 @@ namespace browsish {
 namespace {
 
 std::atomic<EnvelopeCallback> g_envelope_cb{nullptr};
+std::atomic<uint32_t> g_target_video_kbps{0};
+std::atomic<uint64_t> g_keyframe_req_gen{0};
+std::atomic<uint64_t> g_keyframe_req_surface{0};
 
 struct SurfaceOwnerEntry {
   int tree_id = 0;
@@ -62,7 +66,11 @@ struct VpxEncoderState {
   bool initialized = false;
   bool force_next_keyframe = true;
   uint64_t frame_count = 0;
+  uint64_t temporal_idx = 0;
   int64_t last_pts_us = -1;
+  unsigned int active_kbps = 0;
+  uint64_t seen_kf_req_gen = 0;
+  vpx_codec_enc_cfg_t cfg{};
   vpx_codec_ctx_t ctx{};
 
   ~VpxEncoderState() { Destroy(); }
@@ -75,18 +83,72 @@ struct VpxEncoderState {
     width = 0;
     height = 0;
     frame_count = 0;
+    temporal_idx = 0;
     last_pts_us = -1;
+    active_kbps = 0;
     force_next_keyframe = true;
   }
 
-  bool EnsureInitialized(uint32_t w, uint32_t h) {
+  unsigned int ComputeTargetKbps(uint32_t w, uint32_t h) const {
+    const uint64_t pixels = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    const unsigned int default_kbps = static_cast<unsigned int>(
+        std::clamp<uint64_t>(pixels / 250ULL, 400ULL, 4000ULL));
+    const uint32_t hint = g_target_video_kbps.load(std::memory_order_acquire);
+    if (hint == 0) {
+      return default_kbps;
+    }
+    // Budget ~75% of reported last-mile bandwidth for video, bounded reasonably.
+    const unsigned int budget = static_cast<unsigned int>(
+        std::clamp<uint64_t>((static_cast<uint64_t>(hint) * 75ULL) / 100ULL,
+                             200ULL, 6000ULL));
+    return std::min(default_kbps, budget);
+  }
+
+  void ApplyTemporalLayerBitrates(unsigned int kbps) {
+    cfg.rc_target_bitrate = kbps;
+    cfg.ts_number_layers = 3;
+    cfg.ts_periodicity = 4;
+    cfg.ts_layer_id[0] = 0;
+    cfg.ts_layer_id[1] = 2;
+    cfg.ts_layer_id[2] = 1;
+    cfg.ts_layer_id[3] = 2;
+    cfg.ts_rate_decimator[0] = 4;
+    cfg.ts_rate_decimator[1] = 2;
+    cfg.ts_rate_decimator[2] = 1;
+    // Cumulative bitrate targets for L0 (40%), L0+L1 (70%), L0+L1+L2 (100%).
+    cfg.ts_target_bitrate[0] = std::max(80u, (kbps * 40u) / 100u);
+    cfg.ts_target_bitrate[1] = std::max(cfg.ts_target_bitrate[0] + 40u,
+                                        (kbps * 70u) / 100u);
+    cfg.ts_target_bitrate[2] = std::max(cfg.ts_target_bitrate[1] + 40u, kbps);
+  }
+
+  bool EnsureInitialized(uint32_t w, uint32_t h, uint64_t surface_id) {
+    const uint64_t kf_gen = g_keyframe_req_gen.load(std::memory_order_acquire);
+    if (kf_gen != seen_kf_req_gen) {
+      seen_kf_req_gen = kf_gen;
+      const uint64_t req_sid =
+          g_keyframe_req_surface.load(std::memory_order_acquire);
+      if (req_sid == 0 || req_sid == surface_id) {
+        force_next_keyframe = true;
+      }
+    }
+
+    const unsigned int target_kbps = ComputeTargetKbps(w, h);
     if (initialized && width == w && height == h) {
+      if (active_kbps > 0 &&
+          (target_kbps * 100u < active_kbps * 85u ||
+           target_kbps * 100u > active_kbps * 115u)) {
+        ApplyTemporalLayerBitrates(target_kbps);
+        if (vpx_codec_enc_config_set(&ctx, &cfg) == VPX_CODEC_OK) {
+          active_kbps = target_kbps;
+        }
+      }
       return true;
     }
     Destroy();
     vpx_codec_iface_t* iface = vpx_codec_vp8_cx();
     if (!iface) return false;
-    vpx_codec_enc_cfg_t cfg{};
+    cfg = {};
     if (vpx_codec_enc_config_default(iface, &cfg, 0) != VPX_CODEC_OK) {
       return false;
     }
@@ -98,10 +160,7 @@ struct VpxEncoderState {
     cfg.g_lag_in_frames = 0;
     cfg.g_error_resilient = VPX_ERROR_RESILIENT_DEFAULT;
     cfg.rc_end_usage = VPX_CBR;
-    const uint64_t pixels = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
-    const unsigned int kbps = static_cast<unsigned int>(
-        std::clamp<uint64_t>(pixels / 250ULL, 400ULL, 4000ULL));
-    cfg.rc_target_bitrate = kbps;
+    ApplyTemporalLayerBitrates(target_kbps);
     cfg.rc_min_quantizer = 4;
     cfg.rc_max_quantizer = 56;
     cfg.kf_mode = VPX_KF_AUTO;
@@ -118,9 +177,11 @@ struct VpxEncoderState {
 
     width = w;
     height = h;
+    active_kbps = target_kbps;
     initialized = true;
     force_next_keyframe = true;
     frame_count = 0;
+    temporal_idx = 0;
     last_pts_us = -1;
     return true;
   }
@@ -262,6 +323,12 @@ void EnsureAudioHookRegistered() {
   static std::once_flag flag;
   std::call_once(flag, []() {
     media::SetBrowsishAudioCaptureCallback(&OnBrowsishAudioCapture);
+    media::SetBrowsishPassthroughVideoCallbacks(
+        &SendConfigureExternalVideoForSurface,
+        &SendExternalVideoPacketForSurface);
+    const char* pt_env = std::getenv("BROWSISH_PASSTHROUGH_VIDEO");
+    const bool pt_enabled = !(pt_env && std::strcmp(pt_env, "0") == 0);
+    media::SetBrowsishPassthroughVideoEnabled(pt_enabled);
   });
 }
 
@@ -363,6 +430,83 @@ void SendExternalVideoI420ForSurface(uint64_t surface_id,
                                   y_plane, y_stride, u_plane, u_stride, v_plane,
                                   v_stride);
   }
+}
+
+void SendConfigureExternalVideoForSurface(uint64_t surface_id,
+                                          uint32_t config_seq,
+                                          uint8_t codec,
+                                          uint32_t coded_width,
+                                          uint32_t coded_height,
+                                          uint32_t visible_width,
+                                          uint32_t visible_height,
+                                          const char* codec_string,
+                                          size_t codec_string_len,
+                                          const uint8_t* description,
+                                          size_t description_len) {
+  std::string_view cs(codec_string ? codec_string : "",
+                      codec_string ? codec_string_len : 0);
+  if (!UsesEnvelopeCallback()) {
+    BvsClient::Get().SendConfigureExternalVideo(
+        surface_id, config_seq, codec, coded_width, coded_height, visible_width,
+        visible_height, cs, description, description_len);
+    return;
+  }
+  if (auto client = BvsClient::ForTree(LookupSurfaceOwner(surface_id))) {
+    client->SendConfigureExternalVideo(
+        surface_id, config_seq, codec, coded_width, coded_height, visible_width,
+        visible_height, cs, description, description_len);
+  }
+}
+
+void SendExternalVideoPacketForSurface(uint64_t surface_id,
+                                       uint8_t codec,
+                                       uint32_t width,
+                                       uint32_t height,
+                                       uint64_t timestamp_us,
+                                       bool is_keyframe,
+                                       const uint8_t* data,
+                                       size_t len) {
+  const uint8_t media_flags =
+      kMediaFlagPassthrough | (is_keyframe ? kMediaFlagKeyframe : 0);
+  if (!UsesEnvelopeCallback()) {
+    BvsClient::Get().SendUpdateExternalTexture(
+        surface_id, codec, width, height, timestamp_us, is_keyframe, data, len,
+        media_flags);
+    return;
+  }
+  if (auto client = BvsClient::ForTree(LookupSurfaceOwner(surface_id))) {
+    client->SendUpdateExternalTexture(surface_id, codec, width, height,
+                                      timestamp_us, is_keyframe, data, len,
+                                      media_flags);
+  }
+}
+
+void SendPresentExternalTextureForSurface(uint64_t surface_id,
+                                          uint32_t config_seq,
+                                          uint64_t timestamp_us) {
+  if (!UsesEnvelopeCallback()) {
+    BvsClient::Get().SendPresentExternalTexture(surface_id, config_seq,
+                                                timestamp_us);
+    return;
+  }
+  if (auto client = BvsClient::ForTree(LookupSurfaceOwner(surface_id))) {
+    client->SendPresentExternalTexture(surface_id, config_seq, timestamp_us);
+  }
+}
+
+void SetTargetVideoBitrateKbps(uint32_t kbps) {
+  g_target_video_kbps.store(kbps, std::memory_order_release);
+}
+
+void SetClientSupportedVideoCodecs(uint8_t codec_mask) {
+  if (codec_mask != 0) {
+    media::SetBrowsishClientSupportedCodecs(codec_mask);
+  }
+}
+
+void RequestVideoKeyframe(uint64_t surface_id) {
+  g_keyframe_req_surface.store(surface_id, std::memory_order_release);
+  g_keyframe_req_gen.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool ShouldSkipSoftwareRaster() {
@@ -493,7 +637,8 @@ bool BvsClient::EnsureConnectedLocked() {
 }
 
 void BvsClient::SendEnvelopeLocked(uint8_t msg_type,
-                                   const std::vector<uint8_t>& payload) {
+                                   const std::vector<uint8_t>& payload,
+                                   uint8_t meta_byte) {
   if (!EnsureConnectedLocked()) return;
 
   if (EnvelopeCallback cb = g_envelope_cb.load(std::memory_order_acquire)) {
@@ -502,7 +647,7 @@ void BvsClient::SendEnvelopeLocked(uint8_t msg_type,
     frame.U8(kBvsVersion);
     frame.U8(msg_type);
     frame.U8(0);  // flags (browsish-server handles zstd compression)
-    frame.U8(0);  // reserved
+    frame.U8(meta_byte);
     frame.U32(static_cast<uint32_t>(payload.size()));
     frame.Bytes(payload.data(), payload.size());
     cb(layer_tree_id_, frame.data().data(), frame.data().size());
@@ -514,7 +659,7 @@ void BvsClient::SendEnvelopeLocked(uint8_t msg_type,
   hdr.U8(kBvsVersion);
   hdr.U8(msg_type);
   hdr.U8(0);  // flags (browsish-server handles zstd compression)
-  hdr.U8(0);  // reserved
+  hdr.U8(meta_byte);
   hdr.U32(static_cast<uint32_t>(payload.size()));
 
   auto write_all = [this](const uint8_t* ptr, size_t len) -> bool {
@@ -647,12 +792,13 @@ void BvsClient::SendUpdateExternalTexture(uint64_t surface_id,
                                           uint64_t timestamp_us,
                                           bool is_keyframe,
                                           const uint8_t* data,
-                                          size_t len) {
+                                          size_t len,
+                                          uint8_t media_flags) {
   std::lock_guard<std::mutex> lock(mu_);
   if (!EnsureConnectedLocked()) return;
 
   // Deduplicate intra-only frames (RGBA/JPEG/WebP/PNG), but never drop
-  // inter-frame video bitstream packets (H.264/VP8/VP9).
+  // inter-frame video bitstream packets (H.264/VP8/VP9/AV1).
   if (codec < 4) {
     uint64_t hash = HashBytes64(data, len);
     hash ^=
@@ -674,7 +820,51 @@ void BvsClient::SendUpdateExternalTexture(uint64_t surface_id,
   w.U8(is_keyframe ? 1 : 0);
   w.U32(static_cast<uint32_t>(len));
   w.Bytes(data, len);
-  SendEnvelopeLocked(kMsgUpdateExternalTexture, w.data());
+  const uint8_t meta =
+      media_flags | (is_keyframe ? kMediaFlagKeyframe : uint8_t{0});
+  SendEnvelopeLocked(kMsgUpdateExternalTexture, w.data(), meta);
+}
+
+void BvsClient::SendConfigureExternalVideo(uint64_t surface_id,
+                                           uint32_t config_seq,
+                                           uint8_t codec,
+                                           uint32_t coded_width,
+                                           uint32_t coded_height,
+                                           uint32_t visible_width,
+                                           uint32_t visible_height,
+                                           std::string_view codec_string,
+                                           const uint8_t* description,
+                                           size_t description_len) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!EnsureConnectedLocked()) return;
+
+  ByteWriter w(48 + codec_string.size() + description_len);
+  w.U64(surface_id);
+  w.U32(config_seq);
+  w.U8(codec);
+  w.U32(coded_width);
+  w.U32(coded_height);
+  w.U32(visible_width);
+  w.U32(visible_height);
+  w.Str(codec_string);
+  w.U32(static_cast<uint32_t>(description_len));
+  if (description && description_len > 0) {
+    w.Bytes(description, description_len);
+  }
+  SendEnvelopeLocked(kMsgConfigureExternalVideo, w.data());
+}
+
+void BvsClient::SendPresentExternalTexture(uint64_t surface_id,
+                                           uint32_t config_seq,
+                                           uint64_t timestamp_us) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!EnsureConnectedLocked()) return;
+
+  ByteWriter w(20);
+  w.U64(surface_id);
+  w.U32(config_seq);
+  w.U64(timestamp_us);
+  SendEnvelopeLocked(kMsgPresentExternalTexture, w.data());
 }
 
 void BvsClient::SendExternalVideoI420(uint64_t surface_id,
@@ -697,6 +887,7 @@ void BvsClient::SendExternalVideoI420(uint64_t surface_id,
     struct EncodedPacket {
       std::vector<uint8_t> data;
       bool is_keyframe = false;
+      uint8_t temporal_layer = 0;
     };
     std::vector<EncodedPacket> packets;
     bool encoded_ok = false;
@@ -713,7 +904,7 @@ void BvsClient::SendExternalVideoI420(uint64_t surface_id,
       if (!enc_ptr) {
         enc_ptr = std::make_unique<VpxEncoderState>();
       }
-      if (enc_ptr->EnsureInitialized(width, height)) {
+      if (enc_ptr->EnsureInitialized(width, height, surface_id)) {
         vpx_image_t img{};
         if (vpx_img_wrap(&img, VPX_IMG_FMT_I420, width, height, 1,
                          const_cast<uint8_t*>(y_plane)) != nullptr) {
@@ -735,13 +926,48 @@ void BvsClient::SendExternalVideoI420(uint64_t surface_id,
               duration = static_cast<unsigned long>(delta);
             }
           }
-          vpx_enc_frame_flags_t flags =
-              enc_ptr->force_next_keyframe ? VPX_EFLAG_FORCE_KF : 0;
+
+          // 3-layer VP8 temporal scalability pattern: [0, 2, 1, 2].
+          // Layer 2 never updates any reference buffer; Layer 1 updates only ARF;
+          // Layer 0 updates LAST and references only LAST, so higher layers can
+          // be dropped cleanly at the Edge Worker without corrupting decode.
+          vpx_enc_frame_flags_t flags = 0;
+          uint8_t tlayer = 0;
+          if (enc_ptr->force_next_keyframe || enc_ptr->frame_count == 0) {
+            flags = VPX_EFLAG_FORCE_KF;
+            tlayer = 0;
+            enc_ptr->temporal_idx = 0;
+          } else {
+            switch (enc_ptr->temporal_idx % 4) {
+              case 0:
+                tlayer = 0;
+                flags = VP8_EFLAG_NO_REF_GF | VP8_EFLAG_NO_REF_ARF |
+                        VP8_EFLAG_NO_UPD_GF | VP8_EFLAG_NO_UPD_ARF;
+                break;
+              case 1:
+                tlayer = 2;
+                flags = VP8_EFLAG_NO_REF_GF | VP8_EFLAG_NO_REF_ARF |
+                        VP8_EFLAG_NO_UPD_LAST | VP8_EFLAG_NO_UPD_GF |
+                        VP8_EFLAG_NO_UPD_ARF;
+                break;
+              case 2:
+                tlayer = 1;
+                flags = VP8_EFLAG_NO_REF_GF | VP8_EFLAG_NO_REF_ARF |
+                        VP8_EFLAG_NO_UPD_LAST | VP8_EFLAG_NO_UPD_GF;
+                break;
+              default:
+                tlayer = 2;
+                flags = VP8_EFLAG_NO_REF_GF | VP8_EFLAG_NO_UPD_LAST |
+                        VP8_EFLAG_NO_UPD_GF | VP8_EFLAG_NO_UPD_ARF;
+                break;
+            }
+          }
 
           if (vpx_codec_encode(&enc_ptr->ctx, &img, pts, duration, flags,
                                VPX_DL_REALTIME) == VPX_CODEC_OK) {
             enc_ptr->last_pts_us = pts;
             enc_ptr->frame_count += 1;
+            enc_ptr->temporal_idx += 1;
             enc_ptr->force_next_keyframe = false;
             encoded_ok = true;
 
@@ -757,6 +983,10 @@ void BvsClient::SendExternalVideoI420(uint64_t surface_id,
                 ep.data.assign(bytes, bytes + pkt->data.frame.sz);
                 ep.is_keyframe =
                     (pkt->data.frame.flags & VPX_FRAME_IS_KEY) != 0;
+                ep.temporal_layer = ep.is_keyframe ? 0 : tlayer;
+                if (ep.is_keyframe) {
+                  enc_ptr->temporal_idx = 1;
+                }
                 packets.push_back(std::move(ep));
               }
             }
@@ -767,9 +997,13 @@ void BvsClient::SendExternalVideoI420(uint64_t surface_id,
 
     if (encoded_ok) {
       for (const auto& ep : packets) {
+        const uint8_t media_flags =
+            (ep.temporal_layer & kMediaFlagTemporalMask) |
+            (ep.is_keyframe ? kMediaFlagKeyframe : uint8_t{0}) |
+            (ep.temporal_layer > 0 ? kMediaFlagDiscardable : uint8_t{0});
         SendUpdateExternalTexture(surface_id, kTexVp8, width, height,
                                   timestamp_us, ep.is_keyframe, ep.data.data(),
-                                  ep.data.size());
+                                  ep.data.size(), media_flags);
       }
       return;
     }

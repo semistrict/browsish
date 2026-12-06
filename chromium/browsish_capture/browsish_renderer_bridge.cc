@@ -5,6 +5,8 @@
 #include "headless/lib/renderer/browsish_renderer_bridge.h"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 
@@ -19,6 +21,7 @@
 #include "headless/lib/common/browsish_bvs.mojom.h"
 #include "mojo/public/cpp/base/big_buffer.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
+#include "mojo/public/cpp/bindings/receiver_set.h"
 #include "mojo/public/cpp/bindings/shared_remote.h"
 #include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
 #include "third_party/blink/public/web/web_frame_widget.h"
@@ -46,6 +49,34 @@ scoped_refptr<base::SequencedTaskRunner>& MojoTaskRunner() {
           {base::TaskPriority::USER_BLOCKING}));
   return *runner;
 }
+
+class MediaControlReceiver final : public mojom::BrowsishMediaControl {
+ public:
+  static MediaControlReceiver& Get() {
+    static auto* inst = new MediaControlReceiver();
+    return *inst;
+  }
+
+  void BindOnMojoThread(
+      mojo::PendingReceiver<mojom::BrowsishMediaControl> receiver) {
+    receivers_.Add(this, std::move(receiver));
+  }
+
+  void UpdateMediaHints(uint32_t target_kbps,
+                        uint8_t supported_codecs,
+                        uint64_t request_keyframe_surface_id) override {
+    browsish::SetTargetVideoBitrateKbps(target_kbps);
+    if (supported_codecs != 0) {
+      browsish::SetClientSupportedVideoCodecs(supported_codecs);
+    }
+    if (request_keyframe_surface_id != 0) {
+      browsish::RequestVideoKeyframe(request_keyframe_surface_id);
+    }
+  }
+
+ private:
+  mojo::ReceiverSet<mojom::BrowsishMediaControl> receivers_;
+};
 
 class BrowsishFrameLifetimeObserver final : public content::RenderFrameObserver {
  public:
@@ -112,6 +143,14 @@ void BrowsishRendererBridge::AttachToFrame(content::RenderFrame* render_frame) {
         pending_remote.InitWithNewPipeAndPassReceiver());
 
     BvsSinkRemote shared_remote(std::move(pending_remote), MojoTaskRunner());
+    mojo::PendingRemote<mojom::BrowsishMediaControl> control_remote;
+    auto control_receiver = control_remote.InitWithNewPipeAndPassReceiver();
+    MojoTaskRunner()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&MediaControlReceiver::BindOnMojoThread,
+                       base::Unretained(&MediaControlReceiver::Get()),
+                       std::move(control_receiver)));
+    shared_remote->RegisterMediaControl(std::move(control_remote));
     {
       std::lock_guard<std::mutex> lock(SinkMapMutex());
       SinkMap()[layer_tree_id] = std::move(shared_remote);

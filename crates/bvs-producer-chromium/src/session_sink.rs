@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bvs_proto::content_id;
+use bvs_proto::{content_id, is_media_message};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 
@@ -42,10 +42,34 @@ pub struct ClientKnownResources {
     pub external_textures: HashMap<u64, u64>,
 }
 
+/// Which traffic lanes a subscriber receives from a [`SessionSink`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubscriberFilter {
+    /// Vector UI + inline media (legacy / WebTransport / desktop clients).
+    All,
+    /// Vector UI, fonts, images, scenes, input acks only (media travels on `/media-stream`).
+    UiOnly,
+    /// Compressed video configs, inter-frame video packets, present ticks, and audio only.
+    MediaOnly,
+}
+
+impl SubscriberFilter {
+    #[inline]
+    fn wants_ui(self) -> bool {
+        !matches!(self, Self::MediaOnly)
+    }
+
+    #[inline]
+    fn wants_media(self) -> bool {
+        !matches!(self, Self::UiOnly)
+    }
+}
+
 struct ActiveSubscriber {
     id: u64,
     tx: mpsc::Sender<Vec<u8>>,
     known: Arc<Mutex<ClientKnownResources>>,
+    filter: SubscriberFilter,
 }
 
 #[derive(Default)]
@@ -57,9 +81,13 @@ struct SessionSnapshot {
     deferred_dls: HashMap<u64, u64>,
     dl_flush_scheduled: bool,
     external_textures: HashMap<u64, (u64, Vec<u8>)>,
-    /// Keyframe-rooted GOPs for inter-frame video codecs (H.264/VP8/VP9) so
+    /// Latest `ConfigureExternalVideo` frame per surface for passthrough WebCodecs streams.
+    external_video_configs: HashMap<u64, Vec<u8>>,
+    /// Keyframe-rooted GOPs for inter-frame video codecs (H.264/VP8/VP9/AV1) so
     /// reconnecting or tab-switching clients immediately decode a clean frame.
     external_texture_gops: HashMap<u64, (u64, Vec<Vec<u8>>)>,
+    /// Latest `PresentExternalTexture` frame per surface so late-joining viewers display immediately.
+    external_texture_presents: HashMap<u64, Vec<u8>>,
     gop_clock: u64,
     latest_scene: Option<Vec<u8>>,
     latest_meta: Option<Vec<u8>>,
@@ -116,71 +144,94 @@ impl SessionSink {
         tx: mpsc::Sender<Vec<u8>>,
         known: Arc<Mutex<ClientKnownResources>>,
     ) -> u64 {
+        self.attach_filtered(tx, known, SubscriberFilter::All)
+    }
+
+    pub fn attach_filtered(
+        &self,
+        tx: mpsc::Sender<Vec<u8>>,
+        known: Arc<Mutex<ClientKnownResources>>,
+        filter: SubscriberFilter,
+    ) -> u64 {
         let sub_id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
         subs.retain(|s| !s.tx.is_closed());
 
-        let mut k = known.lock().unwrap();
+        if filter.wants_ui() {
+            let mut k = known.lock().unwrap();
 
-        for (&font_id, (hash, frame)) in &snap.fonts {
-            if k.fonts.get(&font_id) != Some(hash) {
-                if send_required(&tx, frame.clone()) {
-                    k.fonts.insert(font_id, *hash);
+            for (&font_id, (hash, frame)) in &snap.fonts {
+                if k.fonts.get(&font_id) != Some(hash) {
+                    if send_required(&tx, frame.clone()) {
+                        k.fonts.insert(font_id, *hash);
+                    }
+                }
+            }
+            for (&image_id, frame) in &snap.images {
+                if !k.images.contains(&image_id) {
+                    if send_required(&tx, frame.clone()) {
+                        k.images.insert(image_id);
+                    }
+                }
+            }
+            // Send PictureShader child display lists (>= 0x5000...) before outer layer DLs (0x4000...).
+            let mut dls: Vec<(u64, u64, &Vec<u8>)> = snap
+                .display_lists
+                .iter()
+                .map(|(&id, (h, f))| (id, *h, f))
+                .collect();
+            dls.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (dl_id, hash, frame) in dls {
+                if k.display_lists.get(&dl_id) != Some(&hash) {
+                    if send_required(&tx, frame.clone()) {
+                        k.display_lists.insert(dl_id, hash);
+                    }
+                }
+            }
+            for (&surface_id, (hash, frame)) in &snap.external_textures {
+                if k.external_textures.get(&surface_id) != Some(hash) {
+                    if send_required(&tx, frame.clone()) {
+                        k.external_textures.insert(surface_id, *hash);
+                    }
                 }
             }
         }
-        for (&image_id, frame) in &snap.images {
-            if !k.images.contains(&image_id) {
-                if send_required(&tx, frame.clone()) {
-                    k.images.insert(image_id);
+
+        if filter.wants_media() {
+            for frame in snap.external_video_configs.values() {
+                let _ = send_droppable(&tx, frame.clone());
+            }
+            for (_, gop) in snap.external_texture_gops.values() {
+                for frame in gop {
+                    let _ = send_droppable(&tx, frame.clone());
                 }
             }
-        }
-        // Send PictureShader child display lists (>= 0x5000...) before outer layer DLs (0x4000...).
-        let mut dls: Vec<(u64, u64, &Vec<u8>)> = snap
-            .display_lists
-            .iter()
-            .map(|(&id, (h, f))| (id, *h, f))
-            .collect();
-        dls.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (dl_id, hash, frame) in dls {
-            if k.display_lists.get(&dl_id) != Some(&hash) {
-                if send_required(&tx, frame.clone()) {
-                    k.display_lists.insert(dl_id, hash);
-                }
-            }
-        }
-        for (&surface_id, (hash, frame)) in &snap.external_textures {
-            if k.external_textures.get(&surface_id) != Some(hash) {
-                if send_required(&tx, frame.clone()) {
-                    k.external_textures.insert(surface_id, *hash);
-                }
-            }
-        }
-        for (_, gop) in snap.external_texture_gops.values() {
-            for frame in gop {
+            for frame in snap.external_texture_presents.values() {
                 let _ = send_droppable(&tx, frame.clone());
             }
         }
-        if let Some(scene) = &snap.latest_scene {
-            let _ = send_droppable(&tx, scene.clone());
+
+        if filter.wants_ui() {
+            if let Some(scene) = &snap.latest_scene {
+                let _ = send_droppable(&tx, scene.clone());
+            }
+            if let Some(meta) = &snap.latest_meta {
+                let _ = send_droppable(&tx, meta.clone());
+            }
+            if let Some(regions) = &snap.latest_cursor_regions {
+                let _ = send_droppable(&tx, regions.clone());
+            }
+            if let Some(a11y) = &snap.latest_a11y {
+                let _ = send_droppable(&tx, a11y.clone());
+            }
         }
-        if let Some(meta) = &snap.latest_meta {
-            let _ = send_droppable(&tx, meta.clone());
-        }
-        if let Some(regions) = &snap.latest_cursor_regions {
-            let _ = send_droppable(&tx, regions.clone());
-        }
-        if let Some(a11y) = &snap.latest_a11y {
-            let _ = send_droppable(&tx, a11y.clone());
-        }
-        drop(k);
 
         subs.push(ActiveSubscriber {
             id: sub_id,
             tx,
             known: Arc::clone(&known),
+            filter,
         });
         sub_id
     }
@@ -200,6 +251,9 @@ impl SessionSink {
         let (snap, subs) = &mut *guard;
         snap.fonts.insert(font_id, (hash, frame.clone()));
         subs.retain(|s| {
+            if !s.filter.wants_ui() {
+                return !s.tx.is_closed();
+            }
             let mut k = s.known.lock().unwrap();
             if k.fonts.get(&font_id) != Some(&hash) {
                 if send_required(&s.tx, frame.clone()) {
@@ -219,6 +273,9 @@ impl SessionSink {
         let (snap, subs) = &mut *guard;
         snap.images.insert(image_id, frame.clone());
         subs.retain(|s| {
+            if !s.filter.wants_ui() {
+                return !s.tx.is_closed();
+            }
             let mut k = s.known.lock().unwrap();
             if !k.images.contains(&image_id) {
                 if send_required(&s.tx, frame.clone()) {
@@ -254,6 +311,9 @@ impl SessionSink {
             snap.deferred_dls.remove(id);
         }
         subs.retain(|s| {
+            if !s.filter.wants_ui() {
+                return !s.tx.is_closed();
+            }
             let mut k = s.known.lock().unwrap();
             for id in fonts {
                 k.fonts.remove(id);
@@ -397,6 +457,9 @@ impl SessionSink {
         frame: &[u8],
     ) {
         subs.retain(|s| {
+            if !s.filter.wants_ui() {
+                return !s.tx.is_closed();
+            }
             let mut k = s.known.lock().unwrap();
             if k.display_lists.get(&dl_id) != Some(&hash) {
                 if send_required(&s.tx, frame.to_vec()) {
@@ -411,6 +474,35 @@ impl SessionSink {
         });
     }
 
+    pub fn emit_external_video_config(&self, surface_id: u64, frame: Vec<u8>) {
+        let mut guard = self.state.lock().unwrap();
+        let (snap, subs) = &mut *guard;
+        snap.external_textures.remove(&surface_id);
+        snap.external_texture_gops.remove(&surface_id);
+        snap.external_texture_presents.remove(&surface_id);
+        snap.external_video_configs
+            .insert(surface_id, frame.clone());
+        subs.retain(|s| {
+            if !s.filter.wants_media() {
+                return !s.tx.is_closed();
+            }
+            send_droppable(&s.tx, frame.clone())
+        });
+    }
+
+    pub fn emit_external_texture_present(&self, surface_id: u64, frame: Vec<u8>) {
+        let mut guard = self.state.lock().unwrap();
+        let (snap, subs) = &mut *guard;
+        snap.external_texture_presents
+            .insert(surface_id, frame.clone());
+        subs.retain(|s| {
+            if !s.filter.wants_media() {
+                return !s.tx.is_closed();
+            }
+            send_droppable(&s.tx, frame.clone())
+        });
+    }
+
     pub fn emit_external_texture(
         &self,
         surface_id: u64,
@@ -419,9 +511,9 @@ impl SessionSink {
         frame: Vec<u8>,
     ) {
         if codec >= 4 {
-            // Inter-frame video bitstream (H.264/VP8/VP9): keep current keyframe-rooted
+            // Inter-frame video bitstream (H.264/VP8/VP9/AV1): keep current keyframe-rooted
             // GOP for fast tab-switch/reconnect resync and always forward live frames.
-            const MAX_GOP_FRAMES: usize = 90;
+            const MAX_GOP_FRAMES: usize = 120;
             const MAX_TRACKED_GOPS: usize = 8;
             let mut guard = self.state.lock().unwrap();
             let (snap, subs) = &mut *guard;
@@ -439,6 +531,8 @@ impl SessionSink {
                         .map(|(id, _)| id)
                 {
                     snap.external_texture_gops.remove(&oldest_id);
+                    snap.external_video_configs.remove(&oldest_id);
+                    snap.external_texture_presents.remove(&oldest_id);
                 }
             } else if let Some((last_tick, gop)) = snap.external_texture_gops.get_mut(&surface_id)
             {
@@ -447,7 +541,12 @@ impl SessionSink {
                     gop.push(frame.clone());
                 }
             }
-            subs.retain(|s| send_droppable(&s.tx, frame.clone()));
+            subs.retain(|s| {
+                if !s.filter.wants_media() {
+                    return !s.tx.is_closed();
+                }
+                send_droppable(&s.tx, frame.clone())
+            });
             return;
         }
 
@@ -455,9 +554,14 @@ impl SessionSink {
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
         snap.external_texture_gops.remove(&surface_id);
+        snap.external_video_configs.remove(&surface_id);
+        snap.external_texture_presents.remove(&surface_id);
         snap.external_textures
             .insert(surface_id, (hash, frame.clone()));
         subs.retain(|s| {
+            if !s.filter.wants_ui() {
+                return !s.tx.is_closed();
+            }
             let mut k = s.known.lock().unwrap();
             if k.external_textures.get(&surface_id) != Some(&hash) {
                 if send_droppable(&s.tx, frame.clone()) {
@@ -476,7 +580,12 @@ impl SessionSink {
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
         snap.latest_scene = Some(frame.clone());
-        subs.retain(|s| send_droppable(&s.tx, frame.clone()));
+        subs.retain(|s| {
+            if !s.filter.wants_ui() {
+                return !s.tx.is_closed();
+            }
+            send_droppable(&s.tx, frame.clone())
+        });
     }
 
     pub fn emit_meta(&self, frame: Vec<u8>) {
@@ -492,26 +601,52 @@ impl SessionSink {
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
         snap.latest_meta = Some(frame.clone());
-        subs.retain(|s| send_droppable(&s.tx, frame.clone()));
+        subs.retain(|s| {
+            if !s.filter.wants_ui() {
+                return !s.tx.is_closed();
+            }
+            send_droppable(&s.tx, frame.clone())
+        });
     }
 
     pub fn emit_cursor_regions(&self, frame: Vec<u8>) {
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
         snap.latest_cursor_regions = Some(frame.clone());
-        subs.retain(|s| send_droppable(&s.tx, frame.clone()));
+        subs.retain(|s| {
+            if !s.filter.wants_ui() {
+                return !s.tx.is_closed();
+            }
+            send_droppable(&s.tx, frame.clone())
+        });
     }
 
     pub fn emit_a11y(&self, frame: Vec<u8>) {
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
         snap.latest_a11y = Some(frame.clone());
-        subs.retain(|s| send_droppable(&s.tx, frame.clone()));
+        subs.retain(|s| {
+            if !s.filter.wants_ui() {
+                return !s.tx.is_closed();
+            }
+            send_droppable(&s.tx, frame.clone())
+        });
     }
 
     pub fn emit_transient(&self, frame: Vec<u8>) {
+        let is_media = frame.get(3).copied().is_some_and(is_media_message);
         let mut guard = self.state.lock().unwrap();
-        guard.1.retain(|s| send_droppable(&s.tx, frame.clone()));
+        guard.1.retain(|s| {
+            let wanted = if is_media {
+                s.filter.wants_media()
+            } else {
+                s.filter.wants_ui()
+            };
+            if !wanted {
+                return !s.tx.is_closed();
+            }
+            send_droppable(&s.tx, frame.clone())
+        });
     }
 }
 
@@ -658,5 +793,47 @@ mod tests {
             .unwrap();
         assert_eq!(flushed, b"v4");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn ui_only_and_media_only_subscribers_split_lanes_cleanly() {
+        let sink = SessionSink::new(None);
+        sink.emit_scene(b"scene-1".to_vec());
+        sink.emit_external_video_config(99, b"cfg-99".to_vec());
+        sink.emit_external_texture(99, 7, true, b"av1-kf".to_vec());
+        sink.emit_external_texture(99, 7, false, b"av1-d1".to_vec());
+        sink.emit_external_texture_present(99, b"pres-99".to_vec());
+
+        let (ui_tx, mut ui_rx) = mpsc::channel(64);
+        sink.attach_filtered(
+            ui_tx,
+            Arc::new(Mutex::new(ClientKnownResources::default())),
+            SubscriberFilter::UiOnly,
+        );
+        let mut ui_out = Vec::new();
+        while let Ok(f) = ui_rx.try_recv() {
+            ui_out.push(f);
+        }
+        assert_eq!(ui_out, vec![b"scene-1".to_vec()]);
+
+        let (media_tx, mut media_rx) = mpsc::channel(64);
+        sink.attach_filtered(
+            media_tx,
+            Arc::new(Mutex::new(ClientKnownResources::default())),
+            SubscriberFilter::MediaOnly,
+        );
+        let mut media_out = Vec::new();
+        while let Ok(f) = media_rx.try_recv() {
+            media_out.push(f);
+        }
+        assert_eq!(
+            media_out,
+            vec![
+                b"cfg-99".to_vec(),
+                b"av1-kf".to_vec(),
+                b"av1-d1".to_vec(),
+                b"pres-99".to_vec()
+            ]
+        );
     }
 }

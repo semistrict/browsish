@@ -1604,7 +1604,9 @@ fn server_msg_to_js_event(msg: &ServerMessage) -> Option<Value> {
         | ServerMessage::DefineDisplayList { .. }
         | ServerMessage::EvictResources { .. }
         | ServerMessage::SceneFrame { .. }
-        | ServerMessage::UpdateExternalTexture { .. } => None,
+        | ServerMessage::UpdateExternalTexture { .. }
+        | ServerMessage::ConfigureExternalVideo { .. }
+        | ServerMessage::PresentExternalTexture { .. } => None,
     }
 }
 

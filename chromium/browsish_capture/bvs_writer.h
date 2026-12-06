@@ -34,11 +34,21 @@ inline constexpr uint8_t kMsgSceneFrame = 0x06;
 inline constexpr uint8_t kMsgUpdateExternalTexture = 0x0B;
 inline constexpr uint8_t kMsgAudioChunk = 0x0C;
 inline constexpr uint8_t kMsgRendererScene = 0x0D;
+inline constexpr uint8_t kMsgConfigureExternalVideo = 0x14;
+inline constexpr uint8_t kMsgPresentExternalTexture = 0x15;
 
 // ExternalTexture codecs (matches bvs_proto::TextureCodec)
 inline constexpr uint8_t kTexRgba8888 = 0;
+inline constexpr uint8_t kTexH264 = 4;
 inline constexpr uint8_t kTexVp8 = 5;
 inline constexpr uint8_t kTexVp9 = 6;
+inline constexpr uint8_t kTexAv1 = 7;
+
+// Envelope byte 5 (`media_flags`) for kMsgUpdateExternalTexture
+inline constexpr uint8_t kMediaFlagTemporalMask = 0x03;
+inline constexpr uint8_t kMediaFlagKeyframe = 1 << 2;
+inline constexpr uint8_t kMediaFlagPassthrough = 1 << 3;
+inline constexpr uint8_t kMediaFlagDiscardable = 1 << 4;
 
 // AudioChunk codecs (matches bvs_proto::AudioCodec)
 inline constexpr uint8_t kAudioPcmF32 = 0;
@@ -236,6 +246,35 @@ CC_EXPORT void SendExternalVideoI420ForSurface(uint64_t surface_id,
                                               const uint8_t* v_plane,
                                               size_t v_stride);
 
+CC_EXPORT void SendConfigureExternalVideoForSurface(uint64_t surface_id,
+                                                    uint32_t config_seq,
+                                                    uint8_t codec,
+                                                    uint32_t coded_width,
+                                                    uint32_t coded_height,
+                                                    uint32_t visible_width,
+                                                    uint32_t visible_height,
+                                                    const char* codec_string,
+                                                    size_t codec_string_len,
+                                                    const uint8_t* description,
+                                                    size_t description_len);
+
+CC_EXPORT void SendExternalVideoPacketForSurface(uint64_t surface_id,
+                                                 uint8_t codec,
+                                                 uint32_t width,
+                                                 uint32_t height,
+                                                 uint64_t timestamp_us,
+                                                 bool is_keyframe,
+                                                 const uint8_t* data,
+                                                 size_t len);
+
+CC_EXPORT void SendPresentExternalTextureForSurface(uint64_t surface_id,
+                                                    uint32_t config_seq,
+                                                    uint64_t timestamp_us);
+
+CC_EXPORT void SetTargetVideoBitrateKbps(uint32_t kbps);
+CC_EXPORT void SetClientSupportedVideoCodecs(uint8_t codec_mask);
+CC_EXPORT void RequestVideoKeyframe(uint64_t surface_id);
+
 // Returns true when BROWSISH_SKIP_RASTER=1 is set, allowing Chromium's compositor
 // to bypass software tile rasterization & CPU image decodes.
 CC_EXPORT bool ShouldSkipSoftwareRaster();
@@ -286,7 +325,23 @@ class CC_EXPORT BvsClient {
                                  uint64_t timestamp_us,
                                  bool is_keyframe,
                                  const uint8_t* data,
-                                 size_t len);
+                                 size_t len,
+                                 uint8_t media_flags = 0);
+
+  void SendConfigureExternalVideo(uint64_t surface_id,
+                                  uint32_t config_seq,
+                                  uint8_t codec,
+                                  uint32_t coded_width,
+                                  uint32_t coded_height,
+                                  uint32_t visible_width,
+                                  uint32_t visible_height,
+                                  std::string_view codec_string,
+                                  const uint8_t* description,
+                                  size_t description_len);
+
+  void SendPresentExternalTexture(uint64_t surface_id,
+                                  uint32_t config_seq,
+                                  uint64_t timestamp_us);
 
   void SendExternalVideoI420(uint64_t surface_id,
                              uint32_t width,
@@ -339,7 +394,9 @@ class CC_EXPORT BvsClient {
   struct MediaState;
 
   bool EnsureConnectedLocked();
-  void SendEnvelopeLocked(uint8_t msg_type, const std::vector<uint8_t>& payload);
+  void SendEnvelopeLocked(uint8_t msg_type,
+                          const std::vector<uint8_t>& payload,
+                          uint8_t meta_byte = 0);
 
   int layer_tree_id_ = 0;
   bool socket_enabled_ = false;

@@ -56,6 +56,11 @@ for f in bvs_writer.h bvs_writer.cc bvs_sk_canvas.h bvs_sk_canvas.cc scene_captu
   copy_if_changed "$CAP_SRC/$f" "$SRC/cc/browsish/$f"
 done
 
+copy_if_changed "$CAP_SRC/browsish_video_passthrough.h" "$SRC/media/base/browsish_video_passthrough.h"
+copy_if_changed "$CAP_SRC/browsish_video_passthrough.cc" "$SRC/media/base/browsish_video_passthrough.cc"
+copy_if_changed "$CAP_SRC/browsish_passthrough_video_decoder.h" "$SRC/media/filters/browsish_passthrough_video_decoder.h"
+copy_if_changed "$CAP_SRC/browsish_passthrough_video_decoder.cc" "$SRC/media/filters/browsish_passthrough_video_decoder.cc"
+
 copy_if_changed "$CAP_SRC/browsish_bvs.mojom" "$SRC/headless/lib/common/browsish_bvs.mojom"
 copy_if_changed "$CAP_SRC/browsish_ffi.h" "$SRC/headless/lib/common/browsish_ffi.h"
 copy_if_changed "$CAP_SRC/browsish_renderer_bridge.h" "$SRC/headless/lib/renderer/browsish_renderer_bridge.h"

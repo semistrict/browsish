@@ -77,6 +77,7 @@ import {
   profileVolumeWantedFor,
   type ProfileVolumeEnv,
 } from "./profile_volume";
+import { createAdaptiveMediaStream } from "./media_stream";
 
 export { BrowsishUser };
 
@@ -6619,6 +6620,20 @@ export default {
     // Preserve WebSocket 101 upgrades untouched.
     if (res.status === 101) {
       return res;
+    }
+
+    // Wrap the dedicated HTTP/3 media stream in the Edge Worker's adaptive backpressure
+    // shedder right next to the user so slow last-mile links drop temporal layers cleanly
+    // without blocking the vector UI WebSocket.
+    if (innerPath === "/media-stream" && res.status === 200 && res.body) {
+      const headers = new Headers(res.headers);
+      headers.set("Content-Type", "application/octet-stream");
+      headers.set("Cache-Control", "no-store");
+      headers.set("X-Accel-Buffering", "no");
+      return new Response(createAdaptiveMediaStream(res.body), {
+        status: 200,
+        headers,
+      });
     }
 
     // Inject Share Read / Share Write controls + /api/ base-path shim into the main HTML page.

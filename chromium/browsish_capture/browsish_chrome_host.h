@@ -25,7 +25,9 @@
 #include "headless/lib/common/browsish_bvs.mojom.h"
 #include "headless/lib/common/browsish_ffi.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
+#include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
+#include "mojo/public/cpp/bindings/remote_set.h"
 
 class BrowserWindowInterface;
 class Profile;
@@ -236,6 +238,11 @@ class BrowsishChromeHost final
 
   // headless::mojom::BrowsishBvsSink:
   void SendEnvelope(mojo_base::BigBuffer envelope) override;
+  void RegisterMediaControl(
+      mojo::PendingRemote<headless::mojom::BrowsishMediaControl> control)
+      override;
+
+  void HandleMediaHints(const std::string& req_id, const base::DictValue& cmd);
 
   bool enabled_ = false;
   bool initialized_ = false;
@@ -264,6 +271,9 @@ class BrowsishChromeHost final
   base::ScopedObservation<ProfileBrowserCollection, BrowserCollectionObserver>
       browser_collection_observation_{this};
   mojo::ReceiverSet<headless::mojom::BrowsishBvsSink, uint64_t> bvs_receivers_;
+  mojo::RemoteSet<headless::mojom::BrowsishMediaControl> media_controls_;
+  uint32_t last_media_target_kbps_ = 0;
+  uint8_t last_media_supported_codecs_ = 0x0F;
 };
 
 }  // namespace browsish

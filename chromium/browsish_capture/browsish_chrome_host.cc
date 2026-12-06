@@ -577,6 +577,7 @@ void BrowsishChromeHost::Shutdown() {
   pending_bvs_receivers_.clear();
   active_notifications_.clear();
   bvs_receivers_.Clear();
+  media_controls_.Clear();
   for (auto& [id, entry] : tabs_) {
     if (entry.perm_observer) {
       entry.perm_observer->Detach();
@@ -1082,6 +1083,39 @@ void BrowsishChromeHost::SendEnvelope(mojo_base::BigBuffer envelope) {
   rust_callbacks_.on_bvs_envelope(tab_id, envelope.data(), envelope.size());
 }
 
+void BrowsishChromeHost::RegisterMediaControl(
+    mojo::PendingRemote<headless::mojom::BrowsishMediaControl> control) {
+  mojo::RemoteSetElementId id = media_controls_.Add(std::move(control));
+  if (auto* remote = media_controls_.Get(id)) {
+    remote->UpdateMediaHints(last_media_target_kbps_,
+                             last_media_supported_codecs_, 0);
+  }
+}
+
+void BrowsishChromeHost::HandleMediaHints(const std::string& req_id,
+                                          const base::DictValue& cmd) {
+  const uint32_t target_kbps =
+      static_cast<uint32_t>(std::max(0, cmd.FindInt("target_kbps").value_or(0)));
+  const uint8_t supported_codecs = static_cast<uint8_t>(
+      cmd.FindInt("supported_codecs").value_or(last_media_supported_codecs_) &
+      0xFF);
+  const uint64_t kf_surface = static_cast<uint64_t>(
+      std::max(0.0, cmd.FindDouble("request_keyframe_surface_id").value_or(0.0)));
+  last_media_target_kbps_ = target_kbps;
+  if (supported_codecs != 0) {
+    last_media_supported_codecs_ = supported_codecs;
+  }
+  for (const auto& remote : media_controls_) {
+    remote->UpdateMediaHints(last_media_target_kbps_,
+                             last_media_supported_codecs_, kf_surface);
+  }
+  if (!req_id.empty()) {
+    base::DictValue ok;
+    ok.Set("ok", true);
+    ReplyHostCmd(req_id, std::move(ok));
+  }
+}
+
 void BrowsishChromeHost::OnCursorChangedStatic(content::WebContents* wc,
                                                int cursor_type) {
   BrowsishChromeHost::Get().OnCursorChanged(wc, cursor_type);
@@ -1214,6 +1248,8 @@ void BrowsishChromeHost::SendHostCmdOnUIThread(std::string json) {
       ok.Set("ok", true);
       ReplyHostCmd(req_id, std::move(ok));
     }
+  } else if (*cmd == "media_hints") {
+    HandleMediaHints(req_id, *parsed);
   } else if (!extensions_host_ ||
              !extensions_host_->HandleCommand(*cmd, req_id, *parsed)) {
     ReplyHostError(req_id, "unknown cmd: " + *cmd);

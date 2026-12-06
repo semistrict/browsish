@@ -168,8 +168,20 @@ export class BrowsishRenderer {
   private sceneFrameCounter = 0;
   private videoDecoders = new Map<
     bigint,
-    { codec: string; width: number; height: number; gotKeyframe: boolean; decoder: VideoDecoder }
+    {
+      codec: string;
+      width: number;
+      height: number;
+      gotKeyframe: boolean;
+      passthrough: boolean;
+      configSeq: number;
+      wantedPtsUs: number | null;
+      hasPresented: boolean;
+      pendingFrames: VideoFrame[];
+      decoder: VideoDecoder;
+    }
   >();
+  private onKeyframeRequest: ((surfaceId: bigint) => void) | null = null;
   private externalVideoFramesReceived = 0;
   private externalVideoFramesDecoded = 0;
   private lastExternalVideoCodec = -1;
@@ -378,6 +390,10 @@ export class BrowsishRenderer {
     this.onKineticStep = fn;
   }
 
+  setKeyframeRequestHandler(handler: ((surfaceId: bigint) => void) | null): void {
+    this.onKeyframeRequest = handler;
+  }
+
   startFling(x: number, y: number, vxPxPerMs: number, vyPxPerMs: number): boolean {
     this.kineticAnchorX = x;
     this.kineticAnchorY = y;
@@ -544,8 +560,16 @@ export class BrowsishRenderer {
         }
         break;
       }
+      case "ConfigureExternalVideo": {
+        this.handleConfigureExternalVideo(msg);
+        break;
+      }
       case "UpdateExternalTexture": {
         this.handleExternalTexture(msg);
+        break;
+      }
+      case "PresentExternalTexture": {
+        this.handlePresentExternalTexture(msg);
         break;
       }
       case "SceneFrame": {
@@ -588,7 +612,11 @@ export class BrowsishRenderer {
               this.externalVideoFrames.get(sid)?.close();
               this.externalVideoFrames.delete(sid);
               const dec = this.videoDecoders.get(sid);
-              if (dec && dec.decoder.state !== "closed") dec.decoder.close();
+              if (dec) {
+                for (const pf of dec.pendingFrames) pf.close();
+                dec.pendingFrames.length = 0;
+                if (dec.decoder.state !== "closed") dec.decoder.close();
+              }
               this.videoDecoders.delete(sid);
               this.externalSurfaceLastSeenFrame.delete(sid);
             }
@@ -618,6 +646,186 @@ export class BrowsishRenderer {
     }
   }
 
+  private setExternalTextureImage(
+    surfaceId: bigint,
+    img: SkImage | null,
+    backingFrame?: VideoFrame,
+  ): void {
+    if (!img) {
+      backingFrame?.close();
+      return;
+    }
+    const prev = this.externalTextures.get(surfaceId);
+    if (prev) prev.delete();
+    const prevFrame = this.externalVideoFrames.get(surfaceId);
+    if (prevFrame && prevFrame !== backingFrame) {
+      prevFrame.close();
+    }
+    if (backingFrame) {
+      this.externalVideoFrames.set(surfaceId, backingFrame);
+    } else {
+      this.externalVideoFrames.delete(surfaceId);
+    }
+    this.externalTextures.set(surfaceId, img);
+    this.dirty = true;
+  }
+
+  private displayDecodedVideoFrame(surfaceId: bigint, frame: VideoFrame): void {
+    if (this.backend === "WebGL2") {
+      // Keep VideoFrame open until replaced so MakeLazyImageFromTextureSource
+      // uploads live GPU texture data during composite().
+      const img = this.ck.MakeLazyImageFromTextureSource(frame as unknown as ImageBitmap);
+      this.setExternalTextureImage(surfaceId, img, frame);
+    } else {
+      try {
+        const img = this.ck.MakeImageFromCanvasImageSource(frame as unknown as ImageBitmap);
+        this.setExternalTextureImage(surfaceId, img);
+      } finally {
+        frame.close();
+      }
+    }
+    this.externalVideoFramesDecoded += 1;
+  }
+
+  private presentQueuedFrame(surfaceId: bigint, targetPtsUs: number): boolean {
+    const entry = this.videoDecoders.get(surfaceId);
+    if (!entry || entry.pendingFrames.length === 0) return false;
+
+    // Pick the newest frame whose timestamp <= targetPtsUs + 4ms slack.
+    let chosenIdx = -1;
+    for (let i = 0; i < entry.pendingFrames.length; i++) {
+      if (entry.pendingFrames[i].timestamp <= targetPtsUs + 4000) {
+        chosenIdx = i;
+      } else {
+        break;
+      }
+    }
+    if (chosenIdx < 0) return false;
+
+    for (let i = 0; i < chosenIdx; i++) {
+      entry.pendingFrames[i].close();
+    }
+    const chosen = entry.pendingFrames[chosenIdx];
+    entry.pendingFrames.splice(0, chosenIdx + 1);
+    entry.hasPresented = true;
+    this.displayDecodedVideoFrame(surfaceId, chosen);
+    return true;
+  }
+
+  private openVideoDecoder(
+    surfaceId: bigint,
+    codecStr: string,
+    width: number,
+    height: number,
+    passthrough: boolean,
+    configSeq: number,
+    description?: Uint8Array,
+  ) {
+    const prev = this.videoDecoders.get(surfaceId);
+    if (prev) {
+      for (const pf of prev.pendingFrames) pf.close();
+      prev.pendingFrames.length = 0;
+      if (prev.decoder.state !== "closed") prev.decoder.close();
+    }
+
+    const entry = {
+      codec: codecStr,
+      width,
+      height,
+      gotKeyframe: false,
+      passthrough,
+      configSeq,
+      wantedPtsUs: null as number | null,
+      hasPresented: false,
+      pendingFrames: [] as VideoFrame[],
+      decoder: null as unknown as VideoDecoder,
+    };
+
+    const decoder = new VideoDecoder({
+      output: (frame) => {
+        if (!entry.passthrough) {
+          this.displayDecodedVideoFrame(surfaceId, frame);
+          return;
+        }
+        // Insert in ascending PTS order (handles B-frame decode/presentation order).
+        const ts = frame.timestamp;
+        let insertAt = entry.pendingFrames.length;
+        while (insertAt > 0 && entry.pendingFrames[insertAt - 1].timestamp > ts) {
+          insertAt -= 1;
+        }
+        entry.pendingFrames.splice(insertAt, 0, frame);
+        while (entry.pendingFrames.length > 16) {
+          entry.pendingFrames.shift()?.close();
+        }
+        if (entry.wantedPtsUs !== null) {
+          if (this.presentQueuedFrame(surfaceId, entry.wantedPtsUs)) {
+            entry.wantedPtsUs = null;
+          }
+        } else if (!entry.hasPresented) {
+          // Immediately paint frame 0 so paused/loading video isn't blank.
+          const first = entry.pendingFrames.shift();
+          if (first) {
+            entry.hasPresented = true;
+            this.displayDecodedVideoFrame(surfaceId, first);
+          }
+        }
+      },
+      error: () => {
+        entry.gotKeyframe = false;
+        this.onKeyframeRequest?.(surfaceId);
+      },
+    });
+
+    const cfg: VideoDecoderConfig = {
+      codec: codecStr,
+      codedWidth: width,
+      codedHeight: height,
+      optimizeForLatency: true,
+    };
+    if (description && description.byteLength > 0) {
+      cfg.description = description;
+    }
+    decoder.configure(cfg);
+    entry.decoder = decoder;
+    this.videoDecoders.set(surfaceId, entry);
+    return entry;
+  }
+
+  private handleConfigureExternalVideo(
+    msg: Extract<ServerMessage, { kind: "ConfigureExternalVideo" }>,
+  ): void {
+    if (typeof VideoDecoder !== "function" || !msg.codecString) return;
+    this.externalSurfaceLastSeenFrame.set(msg.surfaceId, {
+      frameNo: this.sceneFrameCounter,
+      atMs: performance.now(),
+    });
+    this.openVideoDecoder(
+      msg.surfaceId,
+      msg.codecString,
+      msg.codedWidth || msg.visibleWidth || 2,
+      msg.codedHeight || msg.visibleHeight || 2,
+      true,
+      msg.configSeq,
+      msg.description.byteLength > 0 ? msg.description : undefined,
+    );
+  }
+
+  private handlePresentExternalTexture(
+    msg: Extract<ServerMessage, { kind: "PresentExternalTexture" }>,
+  ): void {
+    const surfaceId = msg.surfaceId;
+    this.externalSurfaceLastSeenFrame.set(surfaceId, {
+      frameNo: this.sceneFrameCounter,
+      atMs: performance.now(),
+    });
+    const entry = this.videoDecoders.get(surfaceId);
+    if (!entry || !entry.passthrough) return;
+    const targetPtsUs = Number(msg.timestampUs);
+    if (!this.presentQueuedFrame(surfaceId, targetPtsUs)) {
+      entry.wantedPtsUs = targetPtsUs;
+    }
+  }
+
   private handleExternalTexture(
     msg: Extract<ServerMessage, { kind: "UpdateExternalTexture" }>,
   ): void {
@@ -628,26 +836,6 @@ export class BrowsishRenderer {
     });
     this.externalVideoFramesReceived += 1;
     this.lastExternalVideoCodec = msg.codec;
-
-    const setTexture = (img: SkImage | null, backingFrame?: VideoFrame) => {
-      if (!img) {
-        backingFrame?.close();
-        return;
-      }
-      const prev = this.externalTextures.get(surfaceId);
-      if (prev) prev.delete();
-      const prevFrame = this.externalVideoFrames.get(surfaceId);
-      if (prevFrame && prevFrame !== backingFrame) {
-        prevFrame.close();
-      }
-      if (backingFrame) {
-        this.externalVideoFrames.set(surfaceId, backingFrame);
-      } else {
-        this.externalVideoFrames.delete(surfaceId);
-      }
-      this.externalTextures.set(surfaceId, img);
-      this.dirty = true;
-    };
 
     if (msg.codec === 0) {
       // Raw RGBA8888 (zstd-compressed on wire)
@@ -663,7 +851,7 @@ export class BrowsishRenderer {
         msg.data,
         msg.width * 4,
       );
-      setTexture(img);
+      this.setExternalTextureImage(surfaceId, img);
       this.externalVideoFramesDecoded += 1;
       this.recordImageDecodeMs(performance.now() - t0);
       return;
@@ -682,82 +870,60 @@ export class BrowsishRenderer {
                 ? this.ck.MakeLazyImageFromTextureSource(bitmap)
                 : this.ck.MakeImageFromCanvasImageSource(bitmap);
             if (this.backend !== "WebGL2") bitmap.close();
-            setTexture(img);
+            this.setExternalTextureImage(surfaceId, img);
             this.externalVideoFramesDecoded += 1;
           })
           .catch(() => {});
       } else {
-        setTexture(this.ck.MakeImageFromEncoded(msg.data));
+        this.setExternalTextureImage(surfaceId, this.ck.MakeImageFromEncoded(msg.data));
         this.externalVideoFramesDecoded += 1;
       }
       return;
     }
 
-    if (msg.codec >= 4 && msg.codec <= 6 && typeof VideoDecoder === "function") {
-      // WebCodecs hardware/software video stream (4=H264, 5=VP8, 6=VP9)
-      const codecStr =
-        msg.codec === 4 ? "avc1.42001f" : msg.codec === 5 ? "vp8" : "vp09.00.10.08";
+    if (msg.codec >= 4 && msg.codec <= 7 && typeof VideoDecoder === "function") {
+      // WebCodecs hardware/software video stream (4=H264, 5=VP8, 6=VP9, 7=AV1)
       let entry = this.videoDecoders.get(surfaceId);
       if (
         !entry ||
-        entry.codec !== codecStr ||
-        entry.width !== msg.width ||
-        entry.height !== msg.height ||
-        entry.decoder.state === "closed"
+        entry.decoder.state === "closed" ||
+        (!entry.passthrough &&
+          (entry.width !== msg.width || entry.height !== msg.height))
       ) {
-        if (entry && entry.decoder.state !== "closed") {
-          entry.decoder.close();
-        }
-        const decoder = new VideoDecoder({
-          output: (frame) => {
-            if (this.backend === "WebGL2") {
-              // Keep VideoFrame open until replaced so MakeLazyImageFromTextureSource
-              // uploads live GPU texture data during composite().
-              const img = this.ck.MakeLazyImageFromTextureSource(
-                frame as unknown as ImageBitmap,
-              );
-              setTexture(img, frame);
-            } else {
-              try {
-                const img = this.ck.MakeImageFromCanvasImageSource(
-                  frame as unknown as ImageBitmap,
-                );
-                setTexture(img);
-              } finally {
-                frame.close();
-              }
-            }
-            this.externalVideoFramesDecoded += 1;
-          },
-          error: () => {},
-        });
-        decoder.configure({
-          codec: codecStr,
-          codedWidth: msg.width,
-          codedHeight: msg.height,
-          optimizeForLatency: true,
-        });
-        entry = {
-          codec: codecStr,
-          width: msg.width,
-          height: msg.height,
-          gotKeyframe: false,
-          decoder,
-        };
-        this.videoDecoders.set(surfaceId, entry);
+        const fallbackCodec =
+          msg.codec === 4
+            ? "avc1.64002a"
+            : msg.codec === 5
+              ? "vp8"
+              : msg.codec === 6
+                ? "vp09.00.41.08"
+                : "av01.0.08M.08";
+        entry = this.openVideoDecoder(
+          surfaceId,
+          entry?.passthrough ? entry.codec : fallbackCodec,
+          msg.width,
+          msg.height,
+          msg.isPassthrough,
+          entry?.configSeq ?? 0,
+        );
       }
       if (!entry.gotKeyframe) {
         if (!msg.isKeyframe) return;
         entry.gotKeyframe = true;
       }
       if (entry.decoder.state === "configured") {
-        entry.decoder.decode(
-          new EncodedVideoChunk({
-            type: msg.isKeyframe ? "key" : "delta",
-            timestamp: Number(msg.timestampUs),
-            data: msg.data,
-          }),
-        );
+        try {
+          entry.decoder.decode(
+            new EncodedVideoChunk({
+              type: msg.isKeyframe ? "key" : "delta",
+              timestamp: Number(msg.timestampUs),
+              data: msg.data,
+            }),
+          );
+        } catch {
+          entry.gotKeyframe = false;
+          this.onKeyframeRequest?.(surfaceId);
+        }
       }
     }
   }
@@ -828,6 +994,8 @@ export class BrowsishRenderer {
     for (const vf of this.externalVideoFrames.values()) vf.close();
     this.externalVideoFrames.clear();
     for (const d of this.videoDecoders.values()) {
+      for (const pf of d.pendingFrames) pf.close();
+      d.pendingFrames.length = 0;
       if (d.decoder.state !== "closed") d.decoder.close();
     }
     this.videoDecoders.clear();

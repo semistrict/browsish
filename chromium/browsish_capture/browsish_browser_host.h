@@ -12,7 +12,9 @@
 #include "headless/lib/common/browsish_ffi.h"
 #include "headless/public/headless_export.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
+#include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
+#include "mojo/public/cpp/bindings/remote_set.h"
 
 namespace content {
 class DevToolsAgentHost;
@@ -91,6 +93,8 @@ class HEADLESS_EXPORT BrowsishBrowserHost final
 
   // mojom::BrowsishBvsSink:
   void SendEnvelope(mojo_base::BigBuffer envelope) override;
+  void RegisterMediaControl(
+      mojo::PendingRemote<mojom::BrowsishMediaControl> control) override;
 
   raw_ptr<HeadlessBrowser> browser_ = nullptr;
   raw_ptr<HeadlessBrowserContext> browser_context_ = nullptr;
@@ -100,6 +104,7 @@ class HEADLESS_EXPORT BrowsishBrowserHost final
   std::unordered_map<uint64_t, TabEntry> tabs_;
   std::unordered_map<content::WebContents*, uint64_t> wc_to_tab_id_;
   mojo::ReceiverSet<mojom::BrowsishBvsSink, uint64_t> bvs_receivers_;
+  mojo::RemoteSet<mojom::BrowsishMediaControl> media_controls_;
 };
 
 }  // namespace headless

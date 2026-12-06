@@ -27,6 +27,18 @@ pub const MSG_FILE_CHOOSER_OPENED: u8 = 0x10;
 pub const MSG_DOWNLOAD_READY: u8 = 0x11;
 pub const MSG_CURSOR_REGIONS: u8 = 0x12;
 pub const MSG_CONTEXT_MENU: u8 = 0x13;
+pub const MSG_CONFIGURE_EXTERNAL_VIDEO: u8 = 0x14;
+pub const MSG_PRESENT_EXTERNAL_TEXTURE: u8 = 0x15;
+
+pub const fn is_media_message(msg_type: u8) -> bool {
+    matches!(
+        msg_type,
+        MSG_UPDATE_EXTERNAL_TEXTURE
+            | MSG_AUDIO_CHUNK
+            | MSG_CONFIGURE_EXTERNAL_VIDEO
+            | MSG_PRESENT_EXTERNAL_TEXTURE
+    )
+}
 
 const MSG_CLIENT_HELLO: u8 = 0x80;
 const MSG_VIEWPORT_RESIZE: u8 = 0x81;
@@ -43,6 +55,7 @@ const MSG_A11Y_ACTION: u8 = 0x8B;
 const MSG_FIND_IN_PAGE: u8 = 0x8C;
 const MSG_SELECT_OPTION: u8 = 0x8D;
 const MSG_CONTEXT_MENU_REQ: u8 = 0x8E;
+const MSG_MEDIA_FEEDBACK: u8 = 0x8F;
 
 const OP_SAVE: u8 = 0x01;
 const OP_RESTORE: u8 = 0x02;
@@ -505,6 +518,10 @@ impl Writer {
     }
 
     fn wrap_envelope(msg_type: u8, payload: &[u8]) -> Vec<u8> {
+        Self::wrap_envelope_with_meta(msg_type, 0, payload)
+    }
+
+    fn wrap_envelope_with_meta(msg_type: u8, meta: u8, payload: &[u8]) -> Vec<u8> {
         let (flags, body): (u8, std::borrow::Cow<'_, [u8]>) = if payload.len() >= ZSTD_THRESHOLD {
             match zstd::bulk::compress(payload, 3) {
                 Ok(compressed) if compressed.len() < payload.len() => {
@@ -521,7 +538,7 @@ impl Writer {
         out.push(BVS_VERSION);
         out.push(msg_type);
         out.push(flags);
-        out.push(0); // reserved
+        out.push(meta);
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
         out.extend_from_slice(&body);
         out
@@ -1432,8 +1449,45 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             w.u8(u8::from(*can_go_forward));
             MSG_CONTEXT_MENU
         }
+        ServerMessage::ConfigureExternalVideo {
+            surface_id,
+            config_seq,
+            codec,
+            coded_width,
+            coded_height,
+            visible_width,
+            visible_height,
+            codec_string,
+            description,
+        } => {
+            w.u64(*surface_id);
+            w.u32(*config_seq);
+            w.u8(*codec as u8);
+            w.u32(*coded_width);
+            w.u32(*coded_height);
+            w.u32(*visible_width);
+            w.u32(*visible_height);
+            w.str(codec_string);
+            w.u32(description.len() as u32);
+            w.bytes(description);
+            MSG_CONFIGURE_EXTERNAL_VIDEO
+        }
+        ServerMessage::PresentExternalTexture {
+            surface_id,
+            config_seq,
+            timestamp_us,
+        } => {
+            w.u64(*surface_id);
+            w.u32(*config_seq);
+            w.u64(*timestamp_us);
+            MSG_PRESENT_EXTERNAL_TEXTURE
+        }
     };
-    Writer::wrap_envelope(msg_type, &w.buf)
+    let meta = match msg {
+        ServerMessage::UpdateExternalTexture { is_keyframe: true, .. } => MEDIA_FLAG_KEYFRAME,
+        _ => 0,
+    };
+    Writer::wrap_envelope_with_meta(msg_type, meta, &w.buf)
 }
 
 fn take_tail_bytes(
@@ -1799,6 +1853,36 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
             is_editable: r.u8()? != 0,
             can_go_back: r.u8()? != 0,
             can_go_forward: r.u8()? != 0,
+        }),
+        MSG_CONFIGURE_EXTERNAL_VIDEO => {
+            let surface_id = r.u64()?;
+            let config_seq = r.u32()?;
+            let codec_raw = r.u8()?;
+            let codec = TextureCodec::from_u8(codec_raw)
+                .ok_or(DecodeError::InvalidEnum("TextureCodec", codec_raw))?;
+            let coded_width = r.u32()?;
+            let coded_height = r.u32()?;
+            let visible_width = r.u32()?;
+            let visible_height = r.u32()?;
+            let codec_string = r.str()?;
+            let desc_len = r.u32()? as usize;
+            let description = r.take(desc_len)?.to_vec();
+            Ok(ServerMessage::ConfigureExternalVideo {
+                surface_id,
+                config_seq,
+                codec,
+                coded_width,
+                coded_height,
+                visible_width,
+                visible_height,
+                codec_string,
+                description,
+            })
+        }
+        MSG_PRESENT_EXTERNAL_TEXTURE => Ok(ServerMessage::PresentExternalTexture {
+            surface_id: r.u64()?,
+            config_seq: r.u32()?,
+            timestamp_us: r.u64()?,
         }),
         other => Err(DecodeError::UnknownMessageType(other)),
     }
@@ -2417,6 +2501,16 @@ pub fn encode_client_message(msg: &ClientMessage) -> Vec<u8> {
             w.f32(*y);
             MSG_CONTEXT_MENU_REQ
         }
+        ClientMessage::MediaFeedback {
+            last_mile_kbps,
+            supported_codecs,
+            request_keyframe_surface_id,
+        } => {
+            w.u32(*last_mile_kbps);
+            w.u8(*supported_codecs);
+            w.u64(*request_keyframe_surface_id);
+            MSG_MEDIA_FEEDBACK
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -2508,6 +2602,11 @@ pub fn decode_client_message(frame: &[u8]) -> Result<ClientMessage, DecodeError>
         MSG_CONTEXT_MENU_REQ => Ok(ClientMessage::ContextMenuRequest {
             x: r.f32()?,
             y: r.f32()?,
+        }),
+        MSG_MEDIA_FEEDBACK => Ok(ClientMessage::MediaFeedback {
+            last_mile_kbps: r.u32()?,
+            supported_codecs: r.u8()?,
+            request_keyframe_surface_id: r.u64()?,
         }),
         other => Err(DecodeError::UnknownMessageType(other)),
     }
@@ -2909,5 +3008,42 @@ mod tests {
             matches!(err, DecodeError::UnexpectedEof),
             "expected UnexpectedEof, got {err:?}"
         );
+    }
+
+    #[test]
+    fn roundtrip_passthrough_video_and_media_feedback() {
+        let cfg = ServerMessage::ConfigureExternalVideo {
+            surface_id: 0xD000_0001_0000_0002,
+            config_seq: 3,
+            codec: TextureCodec::Av1,
+            coded_width: 1920,
+            coded_height: 1080,
+            visible_width: 1920,
+            visible_height: 1080,
+            codec_string: "av01.0.08M.08".to_string(),
+            description: vec![0x81, 0x08, 0x0c, 0x00],
+        };
+        let encoded_cfg = encode_server_message(&cfg);
+        assert_eq!(encoded_cfg[3], MSG_CONFIGURE_EXTERNAL_VIDEO);
+        assert!(is_media_message(encoded_cfg[3]));
+        assert_eq!(decode_server_message(&encoded_cfg).unwrap(), cfg);
+
+        let present = ServerMessage::PresentExternalTexture {
+            surface_id: 0xD000_0001_0000_0002,
+            config_seq: 3,
+            timestamp_us: 1_234_567,
+        };
+        let encoded_present = encode_server_message(&present);
+        assert_eq!(encoded_present[3], MSG_PRESENT_EXTERNAL_TEXTURE);
+        assert!(is_media_message(encoded_present[3]));
+        assert_eq!(decode_server_message(&encoded_present).unwrap(), present);
+
+        let fb = ClientMessage::MediaFeedback {
+            last_mile_kbps: 2400,
+            supported_codecs: MEDIA_CODEC_BIT_H264 | MEDIA_CODEC_BIT_VP9 | MEDIA_CODEC_BIT_AV1,
+            request_keyframe_surface_id: 0xD000_0001_0000_0002,
+        };
+        let encoded_fb = encode_client_message(&fb);
+        assert_eq!(decode_client_message(&encoded_fb).unwrap(), fb);
     }
 }

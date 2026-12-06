@@ -13,6 +13,7 @@ export type TransportKind = "WebTransport" | "WebSocket";
 export interface BvsTransport {
   setNetProfile(profileId: string): NetProfile;
   getNetStats(): NetSimStats;
+  getLastMileKbps?(): number;
   send(bytes: Uint8Array): void;
   close(): void;
   kind(): TransportKind;
@@ -318,6 +319,10 @@ export class BvsAutoTransport implements BvsTransport {
 
   getNetStats(): NetSimStats {
     return this.active.getNetStats();
+  }
+
+  getLastMileKbps(): number {
+    return this.active.getLastMileKbps?.() ?? 0;
   }
 
   send(bytes: Uint8Array): void {

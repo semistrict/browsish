@@ -289,6 +289,8 @@ export type ServerMessage =
       height: number;
       timestampUs: bigint;
       isKeyframe: boolean;
+      temporalLayer: number;
+      isPassthrough: boolean;
       data: Uint8Array;
     }
   | {
@@ -337,7 +339,30 @@ export type ServerMessage =
       isEditable: boolean;
       canGoBack: boolean;
       canGoForward: boolean;
+    }
+  | {
+      kind: "ConfigureExternalVideo";
+      surfaceId: bigint;
+      configSeq: number;
+      codec: number;
+      codedWidth: number;
+      codedHeight: number;
+      visibleWidth: number;
+      visibleHeight: number;
+      codecString: string;
+      description: Uint8Array;
+    }
+  | {
+      kind: "PresentExternalTexture";
+      surfaceId: bigint;
+      configSeq: number;
+      timestampUs: bigint;
     };
+
+export const MEDIA_CODEC_BIT_H264 = 1 << 0;
+export const MEDIA_CODEC_BIT_VP8 = 1 << 1;
+export const MEDIA_CODEC_BIT_VP9 = 1 << 2;
+export const MEDIA_CODEC_BIT_AV1 = 1 << 3;
 
 export const CURSOR_REGION_FIXED = 1 << 0;
 export const CURSOR_REGION_PASS_THROUGH = 1 << 1;

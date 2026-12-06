@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use bvs_proto::{
     A11yActionKind, BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, CursorRegion, KeyKind,
-    MSG_AUDIO_CHUNK, MSG_DEFINE_DISPLAY_LIST, MSG_DEFINE_FONT, MSG_DEFINE_IMAGE,
-    MSG_EVICT_RESOURCES, MSG_SCENE_FRAME, MSG_UPDATE_EXTERNAL_TEXTURE, NavActionKind, PointerKind,
-    Rect, SelectOptionItem, ServerMessage, content_id, encode_server_message,
+    MSG_AUDIO_CHUNK, MSG_CONFIGURE_EXTERNAL_VIDEO, MSG_DEFINE_DISPLAY_LIST, MSG_DEFINE_FONT,
+    MSG_DEFINE_IMAGE, MSG_EVICT_RESOURCES, MSG_PRESENT_EXTERNAL_TEXTURE, MSG_SCENE_FRAME,
+    MSG_UPDATE_EXTERNAL_TEXTURE, NavActionKind, PointerKind, Rect, SelectOptionItem,
+    ServerMessage, content_id, encode_server_message,
 };
 use cdp::Cdp;
 pub use display::BrowserDisplay;
@@ -27,7 +28,7 @@ use futures_util::{SinkExt, StreamExt};
 use keys::{cdp_modifiers, virtual_key_code};
 use oopif::OopifComposer;
 use serde_json::{Value, json};
-pub use session_sink::{ClientKnownResources, SessionSink};
+pub use session_sink::{ClientKnownResources, SessionSink, SubscriberFilter};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -210,6 +211,7 @@ pub struct ChromiumSession {
     meta_state: Arc<Mutex<PageMetaState>>,
     /// Viewport the client last asked for, in CSS pixels.
     last_viewport: Arc<Mutex<(u32, u32)>>,
+    last_throttled_kbps: AtomicU64,
     /// The browser display this tab's window lives on.
     display: Arc<BrowserDisplay>,
     /// True while `Emulation.setDeviceMetricsOverride` sizes the viewport (mobile
@@ -590,6 +592,7 @@ impl ChromiumSession {
             cdp_proxies,
             meta_state,
             last_viewport: Arc::new(Mutex::new((0, 0))),
+            last_throttled_kbps: AtomicU64::new(0),
             display,
             metrics_override: Arc::new(AtomicBool::new(false)),
             native_viewport: AtomicBool::new(false),
@@ -740,6 +743,7 @@ impl ChromiumSession {
             cdp_proxies,
             meta_state,
             last_viewport: Arc::new(Mutex::new((0, 0))),
+            last_throttled_kbps: AtomicU64::new(0),
             display,
             metrics_override: Arc::new(AtomicBool::new(false)),
             native_viewport: AtomicBool::new(false),
@@ -821,6 +825,66 @@ impl ChromiumSession {
         known: Arc<Mutex<ClientKnownResources>>,
     ) -> u64 {
         self.sink.attach(tx, known)
+    }
+
+    pub fn attach_filtered(
+        &self,
+        tx: mpsc::Sender<Vec<u8>>,
+        known: Arc<Mutex<ClientKnownResources>>,
+        filter: SubscriberFilter,
+    ) -> u64 {
+        self.sink.attach_filtered(tx, known, filter)
+    }
+
+    pub fn attach_media(&self, tx: mpsc::Sender<Vec<u8>>) -> u64 {
+        let known = Arc::new(Mutex::new(ClientKnownResources::default()));
+        self.sink
+            .attach_filtered(tx, known, SubscriberFilter::MediaOnly)
+    }
+
+    /// Feeds the viewer's measured last-mile throughput into Chromium's network
+    /// throttler when the user is on a constrained connection (< 8 Mbps), so
+    /// MSE ABR players (YouTube/Twitch/Vimeo) naturally select a sustainable
+    /// rendition instead of pulling 4K60 on a slow link.
+    pub fn apply_last_mile_kbps(&self, last_mile_kbps: u32) {
+        let desired = if last_mile_kbps > 0 && last_mile_kbps < 8_000 {
+            // Quantize to 250 kbps buckets (min 350 kbps) to avoid CDP churn.
+            ((last_mile_kbps.max(350) + 125) / 250) * 250
+        } else {
+            0
+        } as u64;
+
+        let prev = self.last_throttled_kbps.load(Ordering::Relaxed);
+        if desired == prev {
+            return;
+        }
+        // Hysteresis before releasing throttling once active.
+        if desired == 0 && prev > 0 && last_mile_kbps > 0 && last_mile_kbps < 9_500 {
+            return;
+        }
+        self.last_throttled_kbps.store(desired, Ordering::Relaxed);
+
+        let cdp = self.cdp.clone();
+        tokio::spawn(async move {
+            let download_bps: f64 = if desired == 0 {
+                -1.0
+            } else {
+                // Allow a small 15% headroom above measured media throughput so ABR
+                // can ramp smoothly without starving page assets.
+                (desired as f64) * 125.0 * 1.15
+            };
+            let _ = cdp
+                .call(
+                    "Network.emulateNetworkConditions",
+                    json!({
+                        "offline": false,
+                        "latency": 0,
+                        "downloadThroughput": download_bps,
+                        "uploadThroughput": -1
+                    }),
+                )
+                .await;
+        });
     }
 
     pub fn detach_if(&self, sub_id: u64) {
@@ -1829,7 +1893,8 @@ impl ChromiumSession {
             }
             ClientMessage::TabCreate { .. }
             | ClientMessage::TabSelect { .. }
-            | ClientMessage::TabClose { .. } => {}
+            | ClientMessage::TabClose { .. }
+            | ClientMessage::MediaFeedback { .. } => {}
         }
     }
 
@@ -2805,7 +2870,31 @@ fn process_bvs_envelope(
         None
     };
 
-    // Skip redundant zstd pass on already-compressed video bitstreams (JPEG/WebP/PNG/H264/VP8/VP9)
+    let ext_cfg_surface = if msg_type == MSG_CONFIGURE_EXTERNAL_VIDEO
+        && (flags & FLAG_ZSTD) == 0
+        && payload.len() >= 8
+    {
+        Some(u64::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+            payload[7],
+        ]))
+    } else {
+        None
+    };
+
+    let ext_present_surface = if msg_type == MSG_PRESENT_EXTERNAL_TEXTURE
+        && (flags & FLAG_ZSTD) == 0
+        && payload.len() >= 8
+    {
+        Some(u64::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+            payload[7],
+        ]))
+    } else {
+        None
+    };
+
+    // Skip redundant zstd pass on already-compressed video bitstreams (JPEG/WebP/PNG/H264/VP8/VP9/AV1)
     // and Opus audio packets.
     let already_compressed = ext_tex_meta.is_some_and(|(_, codec, _)| codec >= 1)
         || (msg_type == MSG_AUDIO_CHUNK
@@ -2823,7 +2912,7 @@ fn process_bvs_envelope(
                 out.push(BVS_VERSION);
                 out.push(msg_type);
                 out.push(flags | FLAG_ZSTD);
-                out.push(0);
+                out.push(hdr[5]);
                 out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
                 out.extend_from_slice(&comp);
                 out
@@ -2844,6 +2933,10 @@ fn process_bvs_envelope(
 
     if let Some(image_id) = image_id_opt {
         sink.emit_image(image_id, frame);
+    } else if let Some(surface_id) = ext_cfg_surface {
+        sink.emit_external_video_config(surface_id, frame);
+    } else if let Some(surface_id) = ext_present_surface {
+        sink.emit_external_texture_present(surface_id, frame);
     } else if let Some((surface_id, codec, is_keyframe)) = ext_tex_meta {
         sink.emit_external_texture(surface_id, codec, is_keyframe, frame);
     } else if msg_type == MSG_SCENE_FRAME {

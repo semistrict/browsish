@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, Request as AxumRequest, State};
@@ -24,7 +25,7 @@ use axum::routing::{delete, get, post};
 use base64::Engine as _;
 use bvs_producer_chromium::{
     BrowserDisplay, ChromiumError, ChromiumSession, ClientKnownResources, DownloadRegistry,
-    InProcessTabHandle,
+    InProcessTabHandle, SubscriberFilter,
 };
 use bvs_producer_synth::SyntheticProducer;
 use bvs_proto::{
@@ -888,6 +889,7 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         .route("/api/viewport", post(set_viewport_handler))
         .route("/ws", get(ws_handler))
         .route("/ws/surface", get(surface_ws_handler))
+        .route("/media-stream", get(media_stream_handler))
         .route("/api/events", get(events_ws_handler))
         .route("/api/wt-info", get(wt_info_handler))
         .route("/api/upload", post(upload_files_handler))
@@ -1108,7 +1110,7 @@ async fn origin_and_auth_middleware(
         }
     }
 
-    if (path.starts_with("/api/") || path == "/ws")
+    if (path.starts_with("/api/") || path == "/ws" || path == "/media-stream")
         && headers
             .get("sec-fetch-site")
             .and_then(|v| v.to_str().ok())
@@ -1893,11 +1895,107 @@ async fn ws_handler(
     Query(params): Query<HashMap<String, String>>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
+    let media_split = params
+        .get("media_split")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let viewer = Viewer::Page {
         requested_tab: params.get("tab").and_then(|v| v.parse::<u32>().ok()),
+        media_split,
     };
     let read_only = is_read_only(&headers);
     ws.on_upgrade(move |socket| handle_ws_socket(socket, state, viewer, read_only))
+}
+
+/// `GET /media-stream`: dedicated HTTP/3-friendly streaming media lane carrying
+/// length-prefixed `[len:u32 LE][bvs_envelope]` media frames (`ConfigureExternalVideo`,
+/// `UpdateExternalTexture`, `PresentExternalTexture`, `AudioChunk`) off the main BVS
+/// WebSocket so slow last-mile links never head-of-line block vector UI or input.
+async fn media_stream_handler(
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let requested_tab = params.get("tab").and_then(|v| v.parse::<u32>().ok());
+    let (wire_tx, wire_rx) = mpsc::channel::<Vec<u8>>(128);
+
+    tokio::spawn(async move {
+        let mut tab_list_rx = state.tab_list_watch.subscribe();
+        let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(128);
+        let mut active: Option<(u32, Arc<ChromiumSession>, u64)> = None;
+
+        let pick_target = |state: &AppState| -> Option<(u32, Arc<ChromiumSession>)> {
+            let pool = state.tab_pool.lock().unwrap();
+            requested_tab
+                .and_then(|tid| pool.session_by_id(tid).map(|s| (tid, s)))
+                .or_else(|| pool.active_session())
+        };
+
+        if let Some((tid, sess)) = pick_target(&state) {
+            let sub_id = sess.attach_media(raw_tx.clone());
+            active = Some((tid, sess, sub_id));
+        }
+
+        let mut keepalive = tokio::time::interval(Duration::from_secs(20));
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await; // consume immediate tick
+
+        loop {
+            tokio::select! {
+                changed = tab_list_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let cur_id = active.as_ref().map(|(id, _, _)| *id);
+                    if let Some((next_id, next_s)) = pick_target(&state) {
+                        if cur_id != Some(next_id) {
+                            if let Some((_, prev, sub_id)) = active.take() {
+                                prev.detach_if(sub_id);
+                            }
+                            let sub_id = next_s.attach_media(raw_tx.clone());
+                            active = Some((next_id, next_s, sub_id));
+                        }
+                    } else if let Some((_, prev, sub_id)) = active.take() {
+                        prev.detach_if(sub_id);
+                    }
+                }
+                maybe_frame = raw_rx.recv() => {
+                    let Some(frame) = maybe_frame else {
+                        break;
+                    };
+                    let mut chunk = Vec::with_capacity(4 + frame.len());
+                    chunk.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+                    chunk.extend_from_slice(&frame);
+                    if wire_tx.send(chunk).await.is_err() {
+                        break;
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if wire_tx.send(0u32.to_le_bytes().to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some((_, prev, sub_id)) = active.take() {
+            prev.detach_if(sub_id);
+        }
+    });
+
+    let stream = futures_util::stream::unfold(wire_rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|bytes| (Ok::<Vec<u8>, std::io::Error>(bytes), rx))
+    });
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        Body::from_stream(stream),
+    )
 }
 
 /// `/ws/surface?tab=<id>`: streams an extension popup or side panel (see [`surfaces`]).
@@ -2459,7 +2557,10 @@ impl SessionExit {
 enum Viewer {
     /// The active browser tab (`?tab=` picks one), following tab switches. Tab
     /// management, navigation and the shared viewport go through these connections.
-    Page { requested_tab: Option<u32> },
+    Page {
+        requested_tab: Option<u32>,
+        media_split: bool,
+    },
     /// One extension popup or side panel, which the client draws over or beside the
     /// page (see [`surfaces`]).
     Surface { tab_id: u32 },
@@ -2568,6 +2669,7 @@ pub async fn drive_session(
 ) {
     let page = Viewer::Page {
         requested_tab: None,
+        media_split: false,
     };
     let _ = drive_viewer(session_id, inbound_rx, outbound_tx, state, page, false).await;
 }
@@ -2586,7 +2688,10 @@ async fn drive_viewer(
         ProducerBackend::InProcess(_) | ProducerBackend::ExternalChromium(_)
     );
     match viewer {
-        Viewer::Page { requested_tab } if chromium => {
+        Viewer::Page {
+            requested_tab,
+            media_split,
+        } if chromium => {
             drive_chromium_session(
                 session_id,
                 state.start_url.clone(),
@@ -2595,6 +2700,7 @@ async fn drive_viewer(
                 state,
                 requested_tab,
                 read_only,
+                media_split,
             )
             .await
         }
@@ -2624,7 +2730,13 @@ async fn drive_chromium_session(
     state: Arc<AppState>,
     requested_tab: Option<u32>,
     read_only: bool,
+    media_split: bool,
 ) -> SessionExit {
+    let sub_filter = if media_split {
+        SubscriberFilter::UiOnly
+    } else {
+        SubscriberFilter::All
+    };
     if out_tx
         .send(encode_server_message(&hello_ack(session_id)))
         .await
@@ -2639,6 +2751,7 @@ async fn drive_chromium_session(
     let mut active: Option<(u32, Arc<ChromiumSession>, u64)> = None;
     let mut hello_received = false;
     let mut viewport = (1280.0_f32, 800.0_f32, 1.0_f32);
+    let mut last_media_kbps: u32 = 0;
     let rw_client_id = if !read_only {
         Some(state.tab_pool.lock().unwrap().alloc_rw_client_id())
     } else {
@@ -2680,7 +2793,11 @@ async fn drive_chromium_session(
                                 dpr: viewport.2,
                             });
                         }
-                        let sub_id = next_s.attach(out_tx.clone(), Arc::clone(&known));
+                        let sub_id =
+                            next_s.attach_filtered(out_tx.clone(), Arc::clone(&known), sub_filter);
+                        if last_media_kbps > 0 {
+                            next_s.apply_last_mile_kbps(last_media_kbps);
+                        }
                         active = Some((next_id, next_s, sub_id));
                     } else {
                         send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, false);
@@ -2734,7 +2851,11 @@ async fn drive_chromium_session(
                                 send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                                 if let Some((tid, s)) = existing {
                                     tracing::info!(%session_id, tab_id = tid, "attaching read-only viewer without mutating viewport");
-                                    let sub_id = s.attach(out_tx.clone(), Arc::clone(&known));
+                                    let sub_id = s.attach_filtered(
+                                        out_tx.clone(),
+                                        Arc::clone(&known),
+                                        sub_filter,
+                                    );
                                     active = Some((tid, s, sub_id));
                                 }
                                 continue;
@@ -2791,7 +2912,14 @@ async fn drive_chromium_session(
                                 prev.detach_if(sub_id);
                             }
                             send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
-                            let sub_id = session.attach(out_tx.clone(), Arc::clone(&known));
+                            let sub_id = session.attach_filtered(
+                                out_tx.clone(),
+                                Arc::clone(&known),
+                                sub_filter,
+                            );
+                            if last_media_kbps > 0 {
+                                session.apply_last_mile_kbps(last_media_kbps);
+                            }
                             active = Some((tab_id, session, sub_id));
                             // A requested tab can become active without a tab list change.
                             state.focus_active_tab();
@@ -2838,7 +2966,14 @@ async fn drive_chromium_session(
                                     }
                                     state.bump_tab_list();
                                     send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
-                                    let sub_id = s.attach(out_tx.clone(), Arc::clone(&known));
+                                    let sub_id = s.attach_filtered(
+                                        out_tx.clone(),
+                                        Arc::clone(&known),
+                                        sub_filter,
+                                    );
+                                    if last_media_kbps > 0 {
+                                        s.apply_last_mile_kbps(last_media_kbps);
+                                    }
                                     active = Some((tab_id, s, sub_id));
                                 }
                                 Err(err) => {
@@ -2872,7 +3007,14 @@ async fn drive_chromium_session(
                                     viewport_h: viewport.1,
                                     dpr: viewport.2,
                                 });
-                                let sub_id = s.attach(out_tx.clone(), Arc::clone(&known));
+                                let sub_id = s.attach_filtered(
+                                    out_tx.clone(),
+                                    Arc::clone(&known),
+                                    sub_filter,
+                                );
+                                if last_media_kbps > 0 {
+                                    s.apply_last_mile_kbps(last_media_kbps);
+                                }
                                 active = Some((tab_id, s, sub_id));
                             }
                         }
@@ -2897,7 +3039,14 @@ async fn drive_chromium_session(
                                             viewport_h: viewport.1,
                                             dpr: viewport.2,
                                         });
-                                        let sub_id = next_s.attach(out_tx.clone(), Arc::clone(&known));
+                                        let sub_id = next_s.attach_filtered(
+                                            out_tx.clone(),
+                                            Arc::clone(&known),
+                                            sub_filter,
+                                        );
+                                        if last_media_kbps > 0 {
+                                            next_s.apply_last_mile_kbps(last_media_kbps);
+                                        }
                                         active = Some((next_id, next_s, sub_id));
                                     } else if let Ok((new_id, fresh)) = open_tab_session(
                                         &state,
@@ -2913,7 +3062,14 @@ async fn drive_chromium_session(
                                         }
                                         state.bump_tab_list();
                                         send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
-                                        let sub_id = fresh.attach(out_tx.clone(), Arc::clone(&known));
+                                        let sub_id = fresh.attach_filtered(
+                                            out_tx.clone(),
+                                            Arc::clone(&known),
+                                            sub_filter,
+                                        );
+                                        if last_media_kbps > 0 {
+                                            fresh.apply_last_mile_kbps(last_media_kbps);
+                                        }
                                         active = Some((new_id, fresh, sub_id));
                                     }
                                 } else {
@@ -2921,6 +3077,22 @@ async fn drive_chromium_session(
                                     send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                                 }
                                 drop(closed_session);
+                            }
+                        }
+                        ClientMessage::MediaFeedback {
+                            last_mile_kbps,
+                            supported_codecs,
+                            request_keyframe_surface_id,
+                        } => {
+                            last_media_kbps = last_mile_kbps;
+                            state.chrome_bridge.send_fire_and_forget(json!({
+                                "cmd": "media_hints",
+                                "target_kbps": last_mile_kbps,
+                                "supported_codecs": supported_codecs,
+                                "request_keyframe_surface_id": request_keyframe_surface_id as f64,
+                            }));
+                            if let Some((_, s, _)) = &active {
+                                s.apply_last_mile_kbps(last_mile_kbps);
                             }
                         }
                         other => {
@@ -3060,7 +3232,8 @@ async fn drive_synthetic_session(
                             | ClientMessage::A11yAction { .. }
                             | ClientMessage::FindInPage { .. }
                             | ClientMessage::SelectOption { .. }
-                            | ClientMessage::ContextMenuRequest { .. } => Vec::new(),
+                            | ClientMessage::ContextMenuRequest { .. }
+                            | ClientMessage::MediaFeedback { .. } => Vec::new(),
                         };
                         if !send_batch_to_chan(&out_tx, &mut cache, out).await {
                             break;

@@ -367,7 +367,7 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
   if (version !== BVS_VERSION) throw new Error(`Unsupported BVS version ${version}`);
   const msgType = r.u8();
   const flags = r.u8();
-  r.u8(); // reserved
+  const meta = r.u8(); // reserved / media_flags
   const payloadLen = r.u32();
   if (payloadLen !== r.remaining()) {
     throw new RangeError(`BVS payload length mismatch: header=${payloadLen}, actual=${r.remaining()}`);
@@ -568,6 +568,8 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
         height,
         timestampUs,
         isKeyframe,
+        temporalLayer: meta & 0x03,
+        isPassthrough: (meta & 0x08) !== 0,
         data,
       };
     }
@@ -647,6 +649,37 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
         isEditable: p.u8() !== 0,
         canGoBack: p.u8() !== 0,
         canGoForward: p.u8() !== 0,
+      };
+    case 0x14: {
+      const surfaceId = p.u64();
+      const configSeq = p.u32();
+      const codec = p.u8();
+      const codedWidth = p.u32();
+      const codedHeight = p.u32();
+      const visibleWidth = p.u32();
+      const visibleHeight = p.u32();
+      const codecString = p.str();
+      const descLen = p.u32();
+      const description = new Uint8Array(p.slice(descLen));
+      return {
+        kind: "ConfigureExternalVideo",
+        surfaceId,
+        configSeq,
+        codec,
+        codedWidth,
+        codedHeight,
+        visibleWidth,
+        visibleHeight,
+        codecString,
+        description,
+      };
+    }
+    case 0x15:
+      return {
+        kind: "PresentExternalTexture",
+        surfaceId: p.u64(),
+        configSeq: p.u32(),
+        timestampUs: p.u64(),
       };
     default:
       throw new Error(`Unknown BVS server message 0x${msgType.toString(16)}`);
@@ -883,4 +916,16 @@ export function encodeContextMenuRequest(x: number, y: number): Uint8Array {
   w.f32(x);
   w.f32(y);
   return w.wrap(0x8e);
+}
+
+export function encodeMediaFeedback(
+  lastMileKbps: number,
+  supportedCodecs: number,
+  requestKeyframeSurfaceId = 0n,
+): Uint8Array {
+  const w = new BinWriter();
+  w.u32(Math.max(0, Math.round(lastMileKbps)) >>> 0);
+  w.u8(supportedCodecs & 0xff);
+  w.u64(requestKeyframeSurfaceId);
+  return w.wrap(0x8f);
 }

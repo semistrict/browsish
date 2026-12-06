@@ -1,0 +1,110 @@
+# Zero-decode compressed video passthrough for MSE and progressive <video>
+
+diff --git a/media/base/BUILD.gn b/media/base/BUILD.gn
+index 1111111..2222222 100644
+--- a/media/base/BUILD.gn
++++ b/media/base/BUILD.gn
+@@ -370,6 +370,8 @@ source_set("base") {
+     "video_encoder.cc",
+     "video_encoder.h",
+     "video_encoder_metrics_provider.h",
++    "browsish_video_passthrough.cc",
++    "browsish_video_passthrough.h",
+     "video_frame.cc",
+     "video_frame.h",
+     "video_frame_converter.cc",
+diff --git a/media/base/video_frame.cc b/media/base/video_frame.cc
+index 1111111..2222222 100644
+--- a/media/base/video_frame.cc
++++ b/media/base/video_frame.cc
+@@ -957,6 +957,10 @@ scoped_refptr<VideoFrame> VideoFrame::WrapVideoFrame(
+   wrapping_frame->metadata().MergeMetadataFrom(frame->metadata());
+   wrapping_frame->set_color_space(frame->ColorSpace());
+   wrapping_frame->set_hdr_metadata(frame->hdr_metadata());
++  if (frame->browsish_passthrough_stream_) {
++    wrapping_frame->browsish_passthrough_stream_ = frame->browsish_passthrough_stream_;
++    wrapping_frame->browsish_passthrough_config_seq_ = frame->browsish_passthrough_config_seq_;
++  }
+ 
+   if (frame->HasDirectCpuAccess()) {
+     for (size_t i = 0; i < new_plane_count; ++i) {
+diff --git a/media/base/video_frame.h b/media/base/video_frame.h
+index 1111111..2222222 100644
+--- a/media/base/video_frame.h
++++ b/media/base/video_frame.h
+@@ -32,6 +32,7 @@
+ #include "build/build_config.h"
+ #include "crypto/hash.h"
+ #include "gpu/command_buffer/client/client_shared_image.h"
++#include "media/base/browsish_video_passthrough.h"
+ #include "media/base/video_frame_layout.h"
+ #include "media/base/video_frame_metadata.h"
+ #include "media/base/video_types.h"
+@@ -679,6 +680,19 @@ class MEDIA_EXPORT VideoFrame : public base::RefCountedThreadSafe<VideoFrame> {
+   base::TimeDelta timestamp() const { return timestamp_; }
+   void set_timestamp(base::TimeDelta timestamp) { timestamp_ = timestamp; }
+ 
++  BrowsishPassthroughStream* browsish_passthrough_stream() const {
++    return browsish_passthrough_stream_.get();
++  }
++  uint32_t browsish_passthrough_config_seq() const {
++    return browsish_passthrough_config_seq_;
++  }
++  void set_browsish_passthrough_stream(
++      scoped_refptr<BrowsishPassthroughStream> stream,
++      uint32_t config_seq) {
++    browsish_passthrough_stream_ = std::move(stream);
++    browsish_passthrough_config_seq_ = config_seq;
++  }
++
+   // It uses |client| to insert a new sync token and potentially waits on an
+   // older sync token. The final sync point will be used to release this
+   // VideoFrame. Also returns the new sync token.
+@@ -852,6 +866,9 @@ class MEDIA_EXPORT VideoFrame : public base::RefCountedThreadSafe<VideoFrame> {
+ 
+   // Allocation which makes up |data_| planes for self-allocated frames.
+   std::unique_ptr<uint8_t, base::UncheckedFreeDeleter> private_data_;
++
++  scoped_refptr<BrowsishPassthroughStream> browsish_passthrough_stream_;
++  uint32_t browsish_passthrough_config_seq_ = 0;
+ };
+ 
+ }  // namespace media
+diff --git a/media/filters/BUILD.gn b/media/filters/BUILD.gn
+index 1111111..2222222 100644
+--- a/media/filters/BUILD.gn
++++ b/media/filters/BUILD.gn
+@@ -204,6 +204,11 @@ source_set("filters") {
+     deps += [ ":symphonia_demuxer_bridge" ]
+   }
+ 
++  sources += [
++    "browsish_passthrough_video_decoder.cc",
++    "browsish_passthrough_video_decoder.h",
++  ]
++
+   if (media_use_libvpx) {
+     sources += [
+       "vpx_video_decoder.cc",
+diff --git a/media/renderers/default_decoder_factory.cc b/media/renderers/default_decoder_factory.cc
+index 1111111..2222222 100644
+--- a/media/renderers/default_decoder_factory.cc
++++ b/media/renderers/default_decoder_factory.cc
+@@ -15,6 +15,7 @@
+ #include "media/base/media_log.h"
+ #include "media/base/media_switches.h"
+ #include "media/media_buildflags.h"
++#include "media/filters/browsish_passthrough_video_decoder.h"
+ #include "media/video/gpu_video_accelerator_factories.h"
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+@@ -128,6 +129,8 @@ void DefaultDecoderFactory::CreateVideoDecoders(
+       std::make_unique<DecryptingVideoDecoder>(task_runner, media_log));
+ #endif
+ 
++  video_decoders->push_back(std::make_unique<BrowsishPassthroughVideoDecoder>());
++
+   // Prefer an external decoder since one will only exist if it is hardware
+   // accelerated.
+   if (external_decoder_factory_ && gpu_factories &&
+

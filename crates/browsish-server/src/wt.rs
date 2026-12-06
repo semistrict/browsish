@@ -5,9 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use bvs_proto::{
-    MSG_ACCESSIBILITY_TREE, MSG_AUDIO_CHUNK, MSG_CLIPBOARD_COPY, MSG_CONTEXT_MENU,
-    MSG_CURSOR_REGIONS, MSG_DEFINE_IMAGE, MSG_DOWNLOAD_READY, MSG_FILE_CHOOSER_OPENED,
-    MSG_FIND_RESULT, MSG_PAGE_META, MSG_SELECT_POPUP, MSG_TAB_LIST, MSG_UPDATE_EXTERNAL_TEXTURE,
+    MSG_ACCESSIBILITY_TREE, MSG_AUDIO_CHUNK, MSG_CLIPBOARD_COPY, MSG_CONFIGURE_EXTERNAL_VIDEO,
+    MSG_CONTEXT_MENU, MSG_CURSOR_REGIONS, MSG_DEFINE_IMAGE, MSG_DOWNLOAD_READY,
+    MSG_FILE_CHOOSER_OPENED, MSG_FIND_RESULT, MSG_PAGE_META, MSG_PRESENT_EXTERNAL_TEXTURE,
+    MSG_SELECT_POPUP, MSG_TAB_LIST, MSG_UPDATE_EXTERNAL_TEXTURE,
 };
 use tokio::sync::mpsc;
 use wtransport::{Endpoint, Identity, ServerConfig};
@@ -225,7 +226,10 @@ async fn handle_wt_incoming(
                 Err(mpsc::error::TrySendError::Full(f)) => bi_tx.send(f).await.is_ok(),
                 Err(mpsc::error::TrySendError::Closed(f)) => bi_tx.send(f).await.is_ok(),
             },
-            MSG_UPDATE_EXTERNAL_TEXTURE | MSG_AUDIO_CHUNK => {
+            MSG_UPDATE_EXTERNAL_TEXTURE
+            | MSG_AUDIO_CHUNK
+            | MSG_CONFIGURE_EXTERNAL_VIDEO
+            | MSG_PRESENT_EXTERNAL_TEXTURE => {
                 let _ = media_tx.try_send(frame);
                 !media_tx.is_closed()
             }
