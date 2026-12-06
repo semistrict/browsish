@@ -3,6 +3,7 @@
 
 import type { BouncerUser } from "@bouncer/client";
 import type { AccountTailscalePublicConfig } from "./user_account.ts";
+import { formatRemainingDuration, type UserQuotaSummary } from "./quota.ts";
 
 function escapeHtml(raw: string): string {
   return raw
@@ -178,6 +179,7 @@ const BOUNCER_SHIELD_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill
 export function renderLoginPage(params: {
   issuerHost: string;
   waitlist: boolean;
+  newUserLimitMinutes?: number;
   errorMessage?: string | null;
   returnTo?: string;
 }): Response {
@@ -188,9 +190,12 @@ export function renderLoginPage(params: {
   const errHtml = params.errorMessage
     ? `<div class="banner banner-error">${escapeHtml(params.errorMessage)}</div>`
     : "";
+  const limitMins = params.newUserLimitMinutes ?? 0;
   const waitlistNote = params.waitlist
     ? `<p class="hint">Access is waitlist-gated. Approved accounts and allowlisted domains enter immediately.</p>`
-    : `<p class="hint">Passwordless email magic-link authentication via ${escapeHtml(params.issuerHost)}.</p>`;
+    : limitMins > 0
+      ? `<p class="hint">Open access via ${escapeHtml(params.issuerHost)} — new accounts include ${limitMins} free browser minutes.</p>`
+      : `<p class="hint">Passwordless email magic-link authentication via ${escapeHtml(params.issuerHost)}.</p>`;
 
   const html = `<!doctype html>
 <html lang="en">
@@ -393,12 +398,80 @@ export interface DashboardInitialInstance {
   activeClients?: number;
 }
 
+export function renderQuotaExceededPage(quota: UserQuotaSummary): Response {
+  const limitMins = Math.max(1, Math.round((quota.limitMs ?? 600_000) / 60_000));
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="referrer" content="same-origin" />
+  <title>browsish — trial limit reached</title>
+  <style>
+    ${SHARED_STYLES}
+    body {
+      display: grid;
+      place-items: center;
+      padding: 24px 16px;
+    }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.5);
+    }
+    .title {
+      margin: 0 0 10px;
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .desc {
+      margin: 0 0 20px;
+      font-size: 13.5px;
+      color: var(--muted);
+      line-height: 1.55;
+    }
+    .actions {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1 class="title">Free trial limit reached</h1>
+    <p class="desc">
+      This account has used its ${limitMins} free cloud browser minutes. Your saved profile stays intact if your account is upgraded, or you can self-host Browsish anytime from GitHub.
+    </p>
+    <div class="actions">
+      <a class="btn btn-primary" href="/">Back to dashboard</a>
+      <a class="btn" href="https://github.com/semistrict/browsish" target="_blank" rel="noopener noreferrer">Self-host on GitHub ↗</a>
+    </div>
+  </main>
+</body>
+</html>`;
+  return new Response(html, {
+    status: 403,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "same-origin",
+    },
+  });
+}
+
 export function renderDashboardPage(params: {
   session: BouncerUser;
   issuerHost: string;
   origin?: string;
   initialInstances?: DashboardInitialInstance[];
   tailscale?: AccountTailscalePublicConfig;
+  quota?: UserQuotaSummary;
 }): Response {
   const displayIdentity =
     params.session.username ||
@@ -410,6 +483,19 @@ export function renderDashboardPage(params: {
   const adminPill = params.session.isAdmin
     ? `<span class="pill pill-admin">admin</span>`
     : "";
+
+  const quota = params.quota;
+  const trialPill =
+    quota && quota.tier === "trial"
+      ? quota.exhausted
+        ? `<span class="pill" style="background:rgba(248,113,113,0.14);border:1px solid rgba(248,113,113,0.38);color:#fca5a5;">Trial ended (${Math.round((quota.limitMs ?? 600_000) / 60_000)}m / ${Math.round((quota.limitMs ?? 600_000) / 60_000)}m)</span>`
+        : `<span class="pill pill-admin" title="New signup free browser minutes remaining">${escapeHtml(formatRemainingDuration(quota.remainingMs ?? 0))} / ${Math.round((quota.limitMs ?? 600_000) / 60_000)}m left</span>`
+      : "";
+
+  const trialBanner =
+    quota && quota.tier === "trial" && quota.exhausted
+      ? `<div class="banner banner-error" style="display:block;margin-bottom:14px;">Your ${Math.round((quota.limitMs ?? 600_000) / 60_000)}-minute free cloud browser trial has ended. You can self-host Browsish anytime from <a href="https://github.com/semistrict/browsish" target="_blank" rel="noopener noreferrer" style="color:#7dd3fc;">GitHub ↗</a>.</div>`
+      : "";
 
   const mcpUrl = params.origin ? `${params.origin.replace(/\/+$/, "")}/mcp` : "/mcp";
   const mcpUrlJson = JSON.stringify(mcpUrl).replace(/</g, "\\u003c");
@@ -865,6 +951,7 @@ export function renderDashboardPage(params: {
           macOS App
         </a>
         ${adminPill}
+        ${trialPill}
         <span class="user-id" title="Bouncer account (${escapeHtml(params.issuerHost)})">${escapeHtml(displayIdentity)}</span>
         <form method="POST" action="/auth/logout" style="margin:0;">
           <button class="btn btn-sm" type="submit">Sign out</button>
@@ -872,6 +959,7 @@ export function renderDashboardPage(params: {
       </div>
     </header>
 
+    ${trialBanner}
     <div id="feedback" class="banner banner-error" role="alert"></div>
 
     <div class="toolbar">

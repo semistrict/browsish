@@ -40,9 +40,16 @@ import {
 import {
   renderDashboardPage,
   renderLoginPage,
+  renderQuotaExceededPage,
   renderWaitlistPage,
   type DashboardInitialInstance,
 } from "./ui";
+import {
+  TRIAL_ALARM_INTERVAL_MS,
+  isPrivilegedQuotaUser,
+  parseNewUserLimitMinutes,
+  type UserQuotaSummary,
+} from "./quota";
 import {
   parseTailscaleCtlStatus,
   sanitizeTailscaleHostname,
@@ -78,6 +85,7 @@ export interface Env extends BouncerEnv, ProfileVolumeEnv {
   BROWSISH_USERS: DurableObjectNamespace<BrowsishUser>;
   PROFILE_MIGRATIONS: R2Bucket;
   SHARED_SECRET: string;
+  BROWSISH_NEW_USER_LIMIT_MINUTES?: string;
 }
 
 type AccessMode = "r" | "rw";
@@ -101,6 +109,66 @@ const TRUSTED_BASE_PATH_HEADER = "x-browsish-base-path";
 const TRUSTED_TS_VERSION_HEADER = "x-browsish-ts-version";
 const TRUSTED_TS_AUTHKEY_HEADER = "x-browsish-ts-authkey";
 const TRUSTED_TS_EXIT_NODE_HEADER = "x-browsish-ts-exit-node";
+const TRUSTED_OWNER_SUB_HEADER = "x-browsish-owner-sub";
+
+class QuotaExceededError extends Error {
+  readonly quota: UserQuotaSummary;
+  constructor(quota: UserQuotaSummary) {
+    super("Free trial browser time limit reached");
+    this.name = "QuotaExceededError";
+    this.quota = quota;
+  }
+}
+
+function quotaExceededResponse(request: Request, quota: UserQuotaSummary): Response {
+  const accept = request.headers.get("accept") ?? "";
+  const isWs = (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
+  if (!isWs && request.method === "GET" && accept.includes("text/html")) {
+    return renderQuotaExceededPage(quota);
+  }
+  const limitMins = Math.max(1, Math.round((quota.limitMs ?? 600_000) / 60_000));
+  return Response.json(
+    {
+      error: "quota_exceeded",
+      message: `Free trial limit reached (${limitMins} browser minutes used).`,
+      quota,
+    },
+    { status: 403, headers: { "Cache-Control": "no-store" } },
+  );
+}
+
+async function ensureUserQuota(env: Env, user: BouncerUser): Promise<UserQuotaSummary> {
+  const isPrivileged = isPrivilegedQuotaUser({
+    isAdmin: user.isAdmin,
+    roles: user.roles,
+    permissions: user.permissions,
+  });
+  const newUserLimitMinutes = parseNewUserLimitMinutes(env.BROWSISH_NEW_USER_LIMIT_MINUTES);
+  return env.BROWSISH_USERS.getByName(user.sub).ensureQuota({
+    isPrivileged,
+    newUserLimitMinutes,
+  });
+}
+
+async function bindInstanceOwner(
+  env: Env,
+  instanceId: string,
+  ownerSub: string,
+): Promise<void> {
+  await env.BROWSISH.getByName(instanceId)
+    .fetch(
+      new Request("http://container/_browsish/internal/owner", {
+        method: "POST",
+        headers: {
+          [TRUSTED_INSTANCE_HEADER]: instanceId,
+          [TRUSTED_MODE_HEADER]: "rw",
+          [TRUSTED_OWNER_SUB_HEADER]: ownerSub,
+        },
+      }),
+    )
+    .then((r) => r.body?.cancel())
+    .catch((err) => console.warn(`[${instanceId}] Failed to bind owner_sub:`, err));
+}
 
 // BVS binary wire envelope: [magic:u16][version:u8][msg_type:u8][flags:u8][reserved:u8][len:u32]
 const BVS_HEADER_LEN = 10;
@@ -2432,12 +2500,33 @@ export class BrowsishContainer extends DurableObject<Env> {
     return ref;
   }
 
-  private async ensureAlarmScheduled(): Promise<void> {
+  private async ensureAlarmScheduled(overrideDelayMs?: number): Promise<void> {
     const existing = await this.ctx.storage.getAlarm();
-    const target = Date.now() + ALARM_INTERVAL_MS;
-    if (existing === null || existing > target + 30_000) {
+    const interval =
+      overrideDelayMs ??
+      (this.getState("quota_metered") === "1" ? TRIAL_ALARM_INTERVAL_MS : ALARM_INTERVAL_MS);
+    const target = Date.now() + interval;
+    if (existing === null || existing > target + 5_000) {
       await this.ctx.storage.setAlarm(target);
     }
+  }
+
+  private async enforceAndStartOwnerLease(instanceId: string): Promise<void> {
+    const ownerSub = this.getState("owner_sub");
+    if (!ownerSub) return;
+    const res = await this.env.BROWSISH_USERS.getByName(ownerSub).checkAndStartLease(instanceId);
+    this.setState("quota_metered", res.quota.tier === "trial" ? "1" : "0");
+    if (!res.allowed) {
+      throw new QuotaExceededError(res.quota);
+    }
+  }
+
+  private async endOwnerQuotaLease(instanceId: string): Promise<void> {
+    const ownerSub = this.getState("owner_sub");
+    if (!ownerSub) return;
+    await this.env.BROWSISH_USERS.getByName(ownerSub)
+      .endLease(instanceId)
+      .catch((err) => console.warn(`[${instanceId}] endLease failed:`, err));
   }
 
   private async waitForHealthz(): Promise<void> {
@@ -2824,12 +2913,19 @@ export class BrowsishContainer extends DurableObject<Env> {
     const container = this.requireContainer();
     if (!container.running) {
       this.deleteState("active_image_ref");
+      await this.endOwnerQuotaLease(instanceId);
       return this.getEffectiveStoredSnapshot();
     }
 
     const volumeCell = this.getVolumeCell();
     if (volumeCell) {
-      return await this.stopVolumeContainer(volumeCell, reason);
+      try {
+        return await this.stopVolumeContainer(volumeCell, reason);
+      } finally {
+        if (!this.requireContainer().running) {
+          await this.endOwnerQuotaLease(instanceId);
+        }
+      }
     }
 
     try {
@@ -2856,6 +2952,7 @@ export class BrowsishContainer extends DurableObject<Env> {
 
     await this.destroyAndWait(`Stopped after ${reason} R2 profile save`);
     this.deleteState("active_image_ref");
+    await this.endOwnerQuotaLease(instanceId);
     return archive
       ? {
           snapshot_id: archive.r2_key,
@@ -3024,6 +3121,9 @@ export class BrowsishContainer extends DurableObject<Env> {
       this.getState("active_image_ref") === currentImage &&
       this.getState("volume_stopping") !== "1"
     ) {
+      if (this.getState("quota_metered") === "1") {
+        await this.enforceAndStartOwnerLease(instanceId);
+      }
       return;
     }
 
@@ -3031,6 +3131,9 @@ export class BrowsishContainer extends DurableObject<Env> {
       await this.startingPromise;
       return;
     }
+
+    // Check trial quota BEFORE starting a container.
+    await this.enforceAndStartOwnerLease(instanceId);
 
     const startTask = this.exclusive(async () => {
       const targetImage = this.getCurrentImageRef();
@@ -3408,12 +3511,13 @@ export class BrowsishContainer extends DurableObject<Env> {
   async alarm(): Promise<void> {
     await this.exclusive(async () => {
       const container = this.requireContainer();
+      const instanceId = this.getState("instance_id") ?? "default";
       if (!container.running) {
         this.deleteState("active_image_ref");
+        await this.endOwnerQuotaLease(instanceId);
         return;
       }
 
-      const instanceId = this.getState("instance_id") ?? "default";
       if (this.getState("volume_stopping") === "1") {
         try {
           await this.quiesceAndSnapshotAndDestroy(instanceId, "pending");
@@ -3424,6 +3528,31 @@ export class BrowsishContainer extends DurableObject<Env> {
         return;
       }
       const now = Date.now();
+
+      // Meter browser runtime for trial accounts and shut down cleanly when 10-minute cap is reached.
+      let nextAlarmDelayMs = ALARM_INTERVAL_MS;
+      const ownerSub = this.getState("owner_sub");
+      if (ownerSub) {
+        const beat = await this.env.BROWSISH_USERS.getByName(ownerSub)
+          .heartbeatLease(instanceId, now)
+          .catch(() => null);
+        if (beat) {
+          this.setState("quota_metered", beat.quota.tier === "trial" ? "1" : "0");
+          if (!beat.allowed) {
+            console.log(
+              `[${instanceId}] Trial quota exhausted (${beat.quota.usedMs}ms / ${beat.quota.limitMs}ms); shutting down`,
+            );
+            await this.quiesceAndSnapshotAndDestroy(instanceId, "quota-exceeded");
+            return;
+          }
+          if (beat.quota.tier === "trial" && beat.quota.remainingMs !== null) {
+            nextAlarmDelayMs = Math.min(
+              TRIAL_ALARM_INTERVAL_MS,
+              Math.max(1_000, beat.quota.remainingMs + 1_000),
+            );
+          }
+        }
+      }
       const storedActivity = Number(this.getState("last_activity_ms") ?? "0");
       const activity = await this.queryActivity();
 
@@ -3463,24 +3592,46 @@ export class BrowsishContainer extends DurableObject<Env> {
         }
       }
 
-      await this.ctx.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS);
+      await this.ctx.storage.setAlarm(Date.now() + nextAlarmDelayMs);
     });
   }
 
   async fetch(request: Request): Promise<Response> {
+    try {
+      return await this.fetchInner(request);
+    } catch (err) {
+      if (err instanceof QuotaExceededError) {
+        return quotaExceededResponse(request, err.quota);
+      }
+      throw err;
+    }
+  }
+
+  private async fetchInner(request: Request): Promise<Response> {
     const instanceId = request.headers.get(TRUSTED_INSTANCE_HEADER);
     const mode = request.headers.get(TRUSTED_MODE_HEADER) as AccessMode | null;
     const startUrl = sanitizeStartUrl(request.headers.get(TRUSTED_START_URL_HEADER));
     const publicOrigin = request.headers.get(TRUSTED_ORIGIN_HEADER);
     const basePath = request.headers.get(TRUSTED_BASE_PATH_HEADER);
+    const ownerSubHeader = request.headers.get(TRUSTED_OWNER_SUB_HEADER);
     if (!instanceId || (mode !== "r" && mode !== "rw")) {
       return new Response("Forbidden\n", { status: 403 });
+    }
+    if (ownerSubHeader && mode === "rw") {
+      this.setState("owner_sub", ownerSubHeader);
     }
     if (basePath && mode === "rw") {
       this.setState("rw_base_path", basePath);
     }
 
     const url = new URL(request.url);
+
+    if (url.pathname === "/_browsish/internal/owner" && request.method === "POST") {
+      if (mode !== "rw") {
+        return new Response("Forbidden\n", { status: 403 });
+      }
+      return Response.json({ ok: true });
+    }
 
     // Internal notification webhook from the container -> fan out Web Push to subscribed iOS/browsers
     if (url.pathname === "/_browsish/internal/notify" && request.method === "POST") {
@@ -3641,6 +3792,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         forwarded.headers.delete(TRUSTED_TS_VERSION_HEADER);
         forwarded.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
         forwarded.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
+        forwarded.headers.delete(TRUSTED_OWNER_SUB_HEADER);
         return this.proxyExitNodeWebSocket(forwarded);
       }
 
@@ -4295,6 +4447,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     forwarded.headers.delete(TRUSTED_TS_VERSION_HEADER);
     forwarded.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
     forwarded.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
+    forwarded.headers.delete(TRUSTED_OWNER_SUB_HEADER);
     if (mode === "r") {
       forwarded.headers.set("x-browsish-readonly", "1");
     }
@@ -4732,6 +4885,7 @@ function createUserMcpBackend(
       if (!created.ok) {
         throw new Error(created.error);
       }
+      await bindInstanceOwner(env, created.instance.instance_id, userSub);
       const shouldSelect = params.select !== false;
       if (shouldSelect) {
         await userStub.setMcpSelectedSlug(created.instance.slug);
@@ -5345,6 +5499,7 @@ export default {
         return new Response(res.body, { status: res.status, headers });
       }
 
+      await ensureUserQuota(env, auth.user);
       const backend = createUserMcpBackend(env, url.origin, auth.user.sub);
       return handleMcpHttpRequest(request, { backend });
     }
@@ -5485,6 +5640,7 @@ export default {
           renderLoginPage({
             issuerHost,
             waitlist: bouncer.policy.waitlist === true,
+            newUserLimitMinutes: parseNewUserLimitMinutes(env.BROWSISH_NEW_USER_LIMIT_MINUTES),
             // A failed sign-in lands here (web.errorPath) with `bouncer_error` and `return_to`
             errorMessage: friendlyAuthError(
               url.searchParams.get("bouncer_error") ?? (resolved.ended ? "session_ended" : null),
@@ -5501,6 +5657,7 @@ export default {
         );
       }
       const userStub = env.BROWSISH_USERS.getByName(resolved.user.sub);
+      const quota = await ensureUserQuota(env, resolved.user);
       const [records, tailscale] = await Promise.all([
         userStub.listInstances(),
         userStub.getTailscaleConfig(),
@@ -5531,6 +5688,7 @@ export default {
           origin: url.origin,
           initialInstances,
           tailscale,
+          quota,
         }),
         resolved.setCookie,
       );
@@ -5851,6 +6009,7 @@ export default {
       }
 
       const userStub = env.BROWSISH_USERS.getByName(resolved.user.sub);
+      const userQuota = await ensureUserQuota(env, resolved.user);
 
       if (url.pathname === "/api/instances" && request.method === "GET") {
         const records = await userStub.listInstances();
@@ -5880,7 +6039,7 @@ export default {
         );
         return appendSetCookie(
           Response.json(
-            { instances: enriched },
+            { instances: enriched, quota: userQuota },
             {
               headers: {
                 "Cache-Control": "no-store",
@@ -5932,6 +6091,7 @@ export default {
             resolved.setCookie,
           );
         }
+        await bindInstanceOwner(env, created.instance.instance_id, resolved.user.sub);
         const urls = await buildInstanceUrls(
           env.SHARED_SECRET,
           url.origin,
@@ -6216,6 +6376,7 @@ export default {
     doRequest.headers.delete(TRUSTED_TS_VERSION_HEADER);
     doRequest.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
     doRequest.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
+    doRequest.headers.delete(TRUSTED_OWNER_SUB_HEADER);
     if (startUrl) {
       doRequest.headers.set(TRUSTED_START_URL_HEADER, startUrl);
     } else {
@@ -6248,9 +6409,16 @@ export default {
       activeSessionForInstance &&
       (innerPath === "/" || innerPath === "/ws")
     ) {
-      const acctTs = await env.BROWSISH_USERS.getByName(activeSessionForInstance.sub)
-        .getTailscaleInternalConfig()
-        .catch(() => null);
+      const [acctTs, ownedBySession] = await Promise.all([
+        env.BROWSISH_USERS.getByName(activeSessionForInstance.sub)
+          .getTailscaleInternalConfig()
+          .catch(() => null),
+        isOwnedUserInstanceId(activeSessionForInstance.sub, instanceId),
+      ]);
+      if (ownedBySession) {
+        await ensureUserQuota(env, activeSessionForInstance).catch(() => {});
+        doRequest.headers.set(TRUSTED_OWNER_SUB_HEADER, activeSessionForInstance.sub);
+      }
       if (acctTs && acctTs.version > 0) {
         doRequest.headers.set(TRUSTED_TS_VERSION_HEADER, String(acctTs.version));
         doRequest.headers.set(TRUSTED_TS_AUTHKEY_HEADER, acctTs.authKey);

@@ -7,6 +7,15 @@ import {
   generateUserInstanceId,
   normalizeInstanceSlug,
 } from "./auth.ts";
+import {
+  MAX_TRIAL_INSTANCES_PER_USER,
+  computeBillableDeltaMs,
+  resolveInitialQuotaTier,
+  summarizeQuota,
+  type ActiveLeaseRow,
+  type QuotaTier,
+  type UserQuotaSummary,
+} from "./quota.ts";
 import type { TailscaleExitNode } from "./tailscale.ts";
 
 export const MAX_INSTANCES_PER_USER = 20;
@@ -92,6 +101,11 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
           duration_ms INTEGER NOT NULL,
           fps INTEGER NOT NULL,
           created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS browser_usage_leases (
+          instance_id TEXT PRIMARY KEY,
+          started_at INTEGER NOT NULL,
+          last_billed_at INTEGER NOT NULL
         );
       `);
       // Drop the refresh token stored by the pre-SDK session code, so no dead secret lingers.
@@ -186,6 +200,172 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
     return slug;
   }
 
+  private listActiveLeases(): ActiveLeaseRow[] {
+    return this.ctx.storage.sql
+      .exec<ActiveLeaseRow>(
+        "SELECT instance_id, started_at, last_billed_at FROM browser_usage_leases",
+      )
+      .toArray();
+  }
+
+  private readQuotaState(): {
+    initialized: boolean;
+    tier: QuotaTier;
+    limitMs: number | null;
+    usedMs: number;
+  } {
+    const rawTier = this.getAuthValue("quota_tier");
+    if (!rawTier) {
+      return { initialized: false, tier: "unlimited", limitMs: null, usedMs: 0 };
+    }
+    const tier: QuotaTier = rawTier === "trial" ? "trial" : "unlimited";
+    const rawLimit = this.getAuthValue("quota_limit_ms");
+    const limitMs =
+      tier === "trial" && rawLimit !== null ? Math.max(0, Number(rawLimit) || 0) : null;
+    const usedMs = Math.max(0, Number(this.getAuthValue("quota_used_ms") ?? "0") || 0);
+    return { initialized: true, tier, limitMs, usedMs };
+  }
+
+  private settleAllLeases(nowMs: number): void {
+    const leases = this.listActiveLeases();
+    if (leases.length === 0) return;
+    let deltaTotal = 0;
+    for (const lease of leases) {
+      deltaTotal += computeBillableDeltaMs(lease.last_billed_at, nowMs);
+      this.ctx.storage.sql.exec(
+        "UPDATE browser_usage_leases SET last_billed_at = ? WHERE instance_id = ?",
+        nowMs,
+        lease.instance_id,
+      );
+    }
+    if (deltaTotal > 0) {
+      const prev = Math.max(0, Number(this.getAuthValue("quota_used_ms") ?? "0") || 0);
+      this.setAuthValue("quota_used_ms", String(prev + deltaTotal));
+    }
+  }
+
+  async ensureQuota(params: {
+    isPrivileged: boolean;
+    newUserLimitMinutes: number;
+    nowMs?: number;
+  }): Promise<UserQuotaSummary> {
+    const nowMs = params.nowMs ?? Date.now();
+    const state = this.readQuotaState();
+    if (params.isPrivileged) {
+      if (!state.initialized || state.tier !== "unlimited") {
+        this.setAuthValue("quota_tier", "unlimited");
+        this.deleteAuthValue("quota_limit_ms");
+      }
+      return this.getQuotaSummary(nowMs);
+    }
+    if (!state.initialized) {
+      const existingRows = this.ctx.storage.sql
+        .exec<{ c: number }>("SELECT COUNT(*) AS c FROM user_instances")
+        .toArray();
+      const existingCount = existingRows[0]?.c ?? 0;
+      const resolved = resolveInitialQuotaTier({
+        isPrivileged: false,
+        existingInstanceCount: existingCount,
+        newUserLimitMinutes: params.newUserLimitMinutes,
+      });
+      this.setAuthValue("quota_tier", resolved.tier);
+      if (resolved.limitMs !== null) {
+        this.setAuthValue("quota_limit_ms", String(resolved.limitMs));
+      } else {
+        this.deleteAuthValue("quota_limit_ms");
+      }
+      if (this.getAuthValue("quota_used_ms") === null) {
+        this.setAuthValue("quota_used_ms", "0");
+      }
+    }
+    return this.getQuotaSummary(nowMs);
+  }
+
+  async getQuotaSummary(nowMs = Date.now()): Promise<UserQuotaSummary> {
+    const state = this.readQuotaState();
+    return summarizeQuota({
+      tier: state.tier,
+      limitMs: state.limitMs,
+      storedUsedMs: state.usedMs,
+      activeLeases: this.listActiveLeases(),
+      nowMs,
+    });
+  }
+
+  async checkAndStartLease(
+    instanceId: string,
+    nowMs = Date.now(),
+  ): Promise<{ allowed: boolean; quota: UserQuotaSummary }> {
+    this.settleAllLeases(nowMs);
+    const quota = await this.getQuotaSummary(nowMs);
+    if (quota.tier === "trial" && quota.exhausted) {
+      return { allowed: false, quota };
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO browser_usage_leases (instance_id, started_at, last_billed_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(instance_id) DO UPDATE SET last_billed_at = excluded.last_billed_at`,
+      instanceId,
+      nowMs,
+      nowMs,
+    );
+    return { allowed: true, quota };
+  }
+
+  async heartbeatLease(
+    instanceId: string,
+    nowMs = Date.now(),
+  ): Promise<{ allowed: boolean; quota: UserQuotaSummary }> {
+    const rows = this.ctx.storage.sql
+      .exec<ActiveLeaseRow>(
+        "SELECT instance_id, started_at, last_billed_at FROM browser_usage_leases WHERE instance_id = ?",
+        instanceId,
+      )
+      .toArray();
+    if (rows.length > 0) {
+      const delta = computeBillableDeltaMs(rows[0].last_billed_at, nowMs);
+      if (delta > 0) {
+        const prev = Math.max(0, Number(this.getAuthValue("quota_used_ms") ?? "0") || 0);
+        this.setAuthValue("quota_used_ms", String(prev + delta));
+      }
+      this.ctx.storage.sql.exec(
+        "UPDATE browser_usage_leases SET last_billed_at = ? WHERE instance_id = ?",
+        nowMs,
+        instanceId,
+      );
+    } else {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO browser_usage_leases (instance_id, started_at, last_billed_at) VALUES (?, ?, ?)",
+        instanceId,
+        nowMs,
+        nowMs,
+      );
+    }
+    const quota = await this.getQuotaSummary(nowMs);
+    return { allowed: !(quota.tier === "trial" && quota.exhausted), quota };
+  }
+
+  async endLease(instanceId: string, nowMs = Date.now()): Promise<UserQuotaSummary> {
+    const rows = this.ctx.storage.sql
+      .exec<ActiveLeaseRow>(
+        "SELECT instance_id, started_at, last_billed_at FROM browser_usage_leases WHERE instance_id = ?",
+        instanceId,
+      )
+      .toArray();
+    if (rows.length > 0) {
+      const delta = computeBillableDeltaMs(rows[0].last_billed_at, nowMs);
+      if (delta > 0) {
+        const prev = Math.max(0, Number(this.getAuthValue("quota_used_ms") ?? "0") || 0);
+        this.setAuthValue("quota_used_ms", String(prev + delta));
+      }
+      this.ctx.storage.sql.exec(
+        "DELETE FROM browser_usage_leases WHERE instance_id = ?",
+        instanceId,
+      );
+    }
+    return this.getQuotaSummary(nowMs);
+  }
+
   async createInstance(params: {
     userSub: string;
     label?: string | null;
@@ -193,11 +373,22 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
   }): Promise<
     { ok: true; instance: UserInstanceRecord } | { ok: false; error: string; status: number }
   > {
-    const existing = await this.listInstances();
-    if (existing.length >= MAX_INSTANCES_PER_USER) {
+    const quota = await this.getQuotaSummary();
+    if (quota.tier === "trial" && quota.exhausted) {
+      const mins = Math.round((quota.limitMs ?? 600_000) / 60_000);
       return {
         ok: false,
-        error: `Maximum of ${MAX_INSTANCES_PER_USER} browsers reached. Remove an existing browser first.`,
+        error: `Free trial limit reached (${mins} browser minutes used).`,
+        status: 403,
+      };
+    }
+    const existing = await this.listInstances();
+    const maxInstances =
+      quota.tier === "trial" ? MAX_TRIAL_INSTANCES_PER_USER : MAX_INSTANCES_PER_USER;
+    if (existing.length >= maxInstances) {
+      return {
+        ok: false,
+        error: `Maximum of ${maxInstances} browsers reached. Remove an existing browser first.`,
         status: 400,
       };
     }
