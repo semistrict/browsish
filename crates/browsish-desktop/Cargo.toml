@@ -15,6 +15,7 @@ base64.workspace = true
 bvs-proto.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -31,6 +32,45 @@ url = "2.5"
 block2 = "0.6"
 dispatch2 = "0.3"
 objc2 = "0.6"
+objc2-authentication-services = { version = "0.3", features = [
+    "block2",
+    "ASAuthorization",
+    "ASAuthorizationController",
+    "ASAuthorizationCredential",
+    "ASAuthorizationError",
+    "ASAuthorizationPlatformPublicKeyCredentialAssertion",
+    "ASAuthorizationPlatformPublicKeyCredentialAssertionRequest",
+    "ASAuthorizationPlatformPublicKeyCredentialDescriptor",
+    "ASAuthorizationPlatformPublicKeyCredentialProvider",
+    "ASAuthorizationPlatformPublicKeyCredentialRegistration",
+    "ASAuthorizationPlatformPublicKeyCredentialRegistrationRequest",
+    "ASAuthorizationPublicKeyCredentialAssertion",
+    "ASAuthorizationPublicKeyCredentialAssertionRequest",
+    "ASAuthorizationPublicKeyCredentialConstants",
+    "ASAuthorizationPublicKeyCredentialDescriptor",
+    "ASAuthorizationPublicKeyCredentialRegistration",
+    "ASAuthorizationPublicKeyCredentialRegistrationRequest",
+    "ASAuthorizationRequest",
+    "ASAuthorizationSecurityKeyPublicKeyCredentialAssertion",
+    "ASAuthorizationSecurityKeyPublicKeyCredentialAssertionRequest",
+    "ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor",
+    "ASAuthorizationSecurityKeyPublicKeyCredentialProvider",
+    "ASAuthorizationSecurityKeyPublicKeyCredentialRegistration",
+    "ASAuthorizationSecurityKeyPublicKeyCredentialRegistrationRequest",
+    "ASAuthorizationWebBrowserPlatformPublicKeyCredentialAssertionRequest",
+    "ASAuthorizationWebBrowserPlatformPublicKeyCredentialProvider",
+    "ASAuthorizationWebBrowserPlatformPublicKeyCredentialRegistrationRequest",
+    "ASAuthorizationWebBrowserPublicKeyCredentialManager",
+    "ASAuthorizationWebBrowserSecurityKeyPublicKeyCredentialProvider",
+    "ASFoundation",
+    "ASPublicKeyCredential",
+    "ASPublicKeyCredentialClientData",
+] }
+objc2-local-authentication = { version = "0.3", features = [
+    "block2",
+    "LAContext",
+    "LAError",
+] }
 objc2-app-kit = { version = "0.3", features = [
     "bitflags",
     "objc2-core-foundation",

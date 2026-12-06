@@ -1,0 +1,9 @@
+{
+  "name": "com.semistrict.browsish.webauthn",
+  "description": "Browsish Desktop WebAuthn & Passkeys Bridge",
+  "path": "/usr/local/lib/browsish-nm/com.semistrict.browsish.webauthn",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://iagklnaimhfefaiehblgbfcebkpllaom/"
+  ]
+}

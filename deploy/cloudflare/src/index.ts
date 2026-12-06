@@ -1964,6 +1964,10 @@ function buildInjectedClientSnippet(params: {
           typeof nativeBridge.getExitNodeState === "function"
             ? nativeBridge.getExitNodeState() || {}
             : {};
+        let bridgeState =
+          typeof nativeBridge.getDeviceBridgeState === "function"
+            ? nativeBridge.getDeviceBridgeState() || {}
+            : {};
 
         const fmtBytes = (b) => {
           const n = Number(b || 0);
@@ -2054,12 +2058,69 @@ function buildInjectedClientSnippet(params: {
             }),
           );
 
+          // Local Mac Passkeys & Password Managers bridge status
+          const sep = document.createElement("div");
+          sep.style.cssText = "height:1px;background:rgba(148,163,184,0.18);margin:8px 0;";
+          body.appendChild(sep);
+
+          const secTitle = document.createElement("div");
+          secTitle.style.cssText = "font-size:11px;font-weight:600;color:#94a3b8;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:4px;";
+          secTitle.textContent = "Passkeys & Password Managers";
+          body.appendChild(secTitle);
+
+          const pkRow = document.createElement("div");
+          pkRow.className = "bts-muted";
+          const pkBackend = bridgeState.passkeysBackend || "touch_id_fallback";
+          const pkText =
+            pkBackend === "apple_passkeys"
+              ? "Passkeys: Apple Passwords & iCloud Keychain (entitled)"
+              : pkBackend === "touch_id_fallback"
+                ? "Passkeys: Mac Touch ID (fallback — Apple entitlement pending)"
+                : "Passkeys: Local fallback";
+          const brSt = bridgeState.state || "off";
+          pkRow.textContent =
+            pkText + (brSt === "active" ? " · Connected" : brSt === "connecting" ? " · Connecting…" : "");
+          body.appendChild(pkRow);
+
+          const hosts = Array.isArray(bridgeState.hosts) ? bridgeState.hosts : [];
+          const installedHosts = hosts.filter((h) => h && h.installed);
+          if (installedHosts.length > 0) {
+            const list = document.createElement("div");
+            list.style.cssText = "display:flex;flex-direction:column;gap:3px;margin-top:4px;";
+            for (const h of installedHosts) {
+              const row = document.createElement("div");
+              row.style.cssText = "display:flex;justify-content:space-between;font-size:11.5px;color:#cbd5e1;";
+              const nameEl = document.createElement("span");
+              nameEl.textContent = h.label || h.name;
+              const badge = document.createElement("span");
+              badge.style.cssText =
+                h.status === "ready"
+                  ? "color:#4ade80;"
+                  : "color:#fbbf24;";
+              badge.textContent =
+                h.status === "ready"
+                  ? "Ready"
+                  : h.status === "requires_entitlement"
+                    ? "Awaiting Apple entitlement"
+                    : h.status;
+              row.append(nameEl, badge);
+              list.appendChild(row);
+            }
+            body.appendChild(list);
+          }
+
           exitPop.appendChild(body);
         };
 
         if (typeof nativeBridge.onExitNodeState === "function") {
           nativeBridge.onExitNodeState((next) => {
             exitState = next || {};
+            syncExitUi();
+          });
+        }
+        if (typeof nativeBridge.onDeviceBridgeState === "function") {
+          nativeBridge.onDeviceBridgeState((next) => {
+            bridgeState = next || {};
             syncExitUi();
           });
         }
@@ -3797,6 +3858,69 @@ export class BrowsishContainer extends DurableObject<Env> {
       }
 
       return Response.json({ error: "Unknown exit-node endpoint" }, { status: 404 });
+    }
+
+    // Local desktop app device bridge (WebAuthn Passkeys + Native Messaging Password Managers, rw-only)
+    if (url.pathname.startsWith("/_browsish/bridge/")) {
+      if (mode !== "rw") {
+        return Response.json(
+          { error: "Desktop device bridge requires a read-write link" },
+          { status: 403 },
+        );
+      }
+
+      await this.ensureRunning(instanceId, startUrl, publicOrigin);
+      this.setState("last_activity_ms", String(Date.now()));
+      await this.ensureAlarmScheduled();
+
+      if (url.pathname === "/_browsish/bridge/status" && request.method === "GET") {
+        try {
+          const resp = await this.requireContainer()
+            .getTcpPort(BROWSISH_EXIT_NODE_PORT)
+            .fetch(new Request("http://container/bridge/status", { method: "GET" }));
+          const body = await resp.text();
+          return new Response(body, {
+            status: resp.status,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store",
+            },
+          });
+        } catch {
+          return Response.json(
+            { connected: false, availableHosts: [], webauthnReady: false },
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        }
+      }
+
+      if (url.pathname === "/_browsish/bridge/ws") {
+        const upgradeHeader = request.headers.get("upgrade");
+        if (!upgradeHeader || upgradeHeader.toLowerCase() !== "websocket") {
+          return new Response("Expected WebSocket upgrade\n", { status: 426 });
+        }
+        const forwardUrl = new URL("http://container/bridge/ws");
+        const forwarded = new Request(forwardUrl, {
+          method: "GET",
+          headers: request.headers,
+        });
+        forwarded.headers.delete("host");
+        forwarded.headers.delete("authorization");
+        forwarded.headers.delete("cookie");
+        forwarded.headers.delete("x-browsish-readonly");
+        forwarded.headers.delete(TRUSTED_INSTANCE_HEADER);
+        forwarded.headers.delete(TRUSTED_MODE_HEADER);
+        forwarded.headers.delete(TRUSTED_START_URL_HEADER);
+        forwarded.headers.delete(TRUSTED_ORIGIN_HEADER);
+        forwarded.headers.delete(TRUSTED_BASE_PATH_HEADER);
+        forwarded.headers.delete(TRUSTED_TS_VERSION_HEADER);
+        forwarded.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
+        forwarded.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
+        forwarded.headers.delete(TRUSTED_OWNER_SUB_HEADER);
+        return this.proxyExitNodeWebSocket(forwarded);
+      }
+
+      return Response.json({ error: "Unknown bridge endpoint" }, { status: 404 });
     }
 
     // Tailscale tailnet & residential exit-node controls (read-write links only)

@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Browsish Passkeys Bridge",
+  "version": "1.0.0",
+  "description": "Forwards WebAuthn/Passkey requests to the connected local Browsish desktop app.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuhRJe5hSHapqzqV6fS3141kqF48kEVVLFb5MfVVtGpnXNdid+4buf/nrh38kOdSN5SzFGhB5Zk8oEzVk/hj/99BfDBuMgyV7H3dQZ+93sMIte9POIG2N7OnCd9pwQYiPmzoHMWKfQN6YxuhC0TReihp22gtcgiht/wop7m6fd3bc25m+zCDGckcWAKDFmKpXDX0Uj5dR3CfqAq8iR/Fb0wBgUFf3K2+13v77CH9agoDQlAGD2eKxWzoKpclK99WPhTdesa3ucZL9W6QWr2Rp2+FT7yuHlplNPjiL7EsgeiFLGWiXAcvGMouUglbMmJX07he6xuMNYcvo/xRli4s/qwIDAQAB",
+  "permissions": [
+    "webAuthenticationProxy",
+    "nativeMessaging",
+    "alarms"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
+}

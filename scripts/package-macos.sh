@@ -125,10 +125,24 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
     <string>${VERSION}</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>Web site URL</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>http</string>
+                <string>https</string>
+            </array>
+        </dict>
+    </array>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
+    <string>13.5</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
@@ -137,10 +151,40 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+CODESIGN_ENTITLEMENTS_ARGS=()
+ENTITLEMENTS_TMP=""
+if [[ -n "${BROWSISH_PROVISIONING_PROFILE:-}" ]]; then
+  if [[ ! -f "${BROWSISH_PROVISIONING_PROFILE}" ]]; then
+    echo "BROWSISH_PROVISIONING_PROFILE not found: ${BROWSISH_PROVISIONING_PROFILE}" >&2
+    exit 1
+  fi
+  echo "==> Embedding provisioning profile and extracting entitlements..."
+  cp "${BROWSISH_PROVISIONING_PROFILE}" "${APP_BUNDLE}/Contents/embedded.provisionprofile"
+  ENTITLEMENTS_TMP="$(mktemp -d)/Browsish.entitlements"
+  PROFILE_PLIST="$(dirname "${ENTITLEMENTS_TMP}")/profile.plist"
+  security cms -D -i "${BROWSISH_PROVISIONING_PROFILE}" > "${PROFILE_PLIST}"
+  plutil -extract Entitlements xml1 -o "${ENTITLEMENTS_TMP}" "${PROFILE_PLIST}"
+  CODESIGN_ENTITLEMENTS_ARGS=(--entitlements "${ENTITLEMENTS_TMP}")
+  echo "==> Entitlements extracted from provisioning profile:"
+  cat "${ENTITLEMENTS_TMP}"
+else
+  echo "==> No BROWSISH_PROVISIONING_PROFILE set; signing without restricted Apple browser entitlements (Touch ID fallback active)."
+fi
+
 echo "==> Signing ${APP_BUNDLE} with hardened runtime..."
-codesign --force --deep --options runtime --timestamp \
-  --sign "${SIGN_IDENTITY}" \
-  "${APP_BUNDLE}"
+if [[ ${#CODESIGN_ENTITLEMENTS_ARGS[@]} -gt 0 ]]; then
+  codesign --force --deep --options runtime --timestamp \
+    "${CODESIGN_ENTITLEMENTS_ARGS[@]}" \
+    --sign "${SIGN_IDENTITY}" \
+    "${APP_BUNDLE}"
+else
+  codesign --force --deep --options runtime --timestamp \
+    --sign "${SIGN_IDENTITY}" \
+    "${APP_BUNDLE}"
+fi
+if [[ -n "${ENTITLEMENTS_TMP}" ]]; then
+  rm -rf "$(dirname "${ENTITLEMENTS_TMP}")"
+fi
 codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
 
 NOTARY_ARGS=()

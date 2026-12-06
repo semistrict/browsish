@@ -1,3 +1,4 @@
+pub mod bridge;
 pub mod netstack;
 #[cfg(target_os = "linux")]
 pub mod tun_linux;
@@ -17,6 +18,7 @@ use serde::Serialize;
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tracing::{debug, info, warn};
 
+use crate::bridge::{BridgeState, BridgeStatusJson, handle_bridge_ws_session};
 use crate::netstack::{TunnelCounters, run_netstack_loop};
 
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -57,6 +59,8 @@ pub struct ExitdState {
     meta: RwLock<ActiveSessionMeta>,
     /// Optional injected packet channel hook for unit/integration tests without root TUN.
     test_tun_hook: Mutex<Option<TestTunFactory>>,
+    /// Device bridge state (WebAuthn + Native Messaging multiplexing).
+    pub bridge: Arc<BridgeState>,
 }
 
 pub type TestTunFactory = Box<
@@ -81,6 +85,7 @@ impl ExitdState {
             cancel_current: Mutex::new(None),
             meta: RwLock::new(ActiveSessionMeta::default()),
             test_tun_hook: Mutex::new(None),
+            bridge: Arc::new(BridgeState::new()),
         })
     }
 
@@ -92,6 +97,7 @@ impl ExitdState {
             cancel_current: Mutex::new(None),
             meta: RwLock::new(ActiveSessionMeta::default()),
             test_tun_hook: Mutex::new(Some(factory)),
+            bridge: Arc::new(BridgeState::new()),
         })
     }
 
@@ -124,6 +130,7 @@ impl ExitdState {
     }
 
     pub async fn shutdown_active(&self) {
+        self.bridge.shutdown_active().await;
         if let Some(tx) = self.cancel_current.lock().await.take() {
             let _ = tx.send(true);
         }
@@ -139,11 +146,17 @@ pub fn build_router(state: Arc<ExitdState>) -> Router {
         .route("/status", get(handle_status))
         .route("/healthz", get(|| async { "ok" }))
         .route("/ws", get(handle_ws_upgrade))
+        .route("/bridge/status", get(handle_bridge_status))
+        .route("/bridge/ws", get(handle_bridge_ws_upgrade))
         .with_state(state)
 }
 
 async fn handle_status(State(state): State<Arc<ExitdState>>) -> Json<ExitNodeStatusJson> {
     Json(state.status().await)
+}
+
+async fn handle_bridge_status(State(state): State<Arc<ExitdState>>) -> Json<BridgeStatusJson> {
+    Json(state.bridge.status().await)
 }
 
 async fn handle_ws_upgrade(
@@ -152,6 +165,14 @@ async fn handle_ws_upgrade(
 ) -> impl IntoResponse {
     ws.max_message_size(4 * 1024 * 1024)
         .on_upgrade(move |socket| handle_ws_session(socket, state))
+}
+
+async fn handle_bridge_ws_upgrade(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<ExitdState>>,
+) -> impl IntoResponse {
+    ws.max_message_size(4 * 1024 * 1024)
+        .on_upgrade(move |socket| handle_bridge_ws_session(socket, Arc::clone(&state.bridge)))
 }
 
 fn now_unix_ms() -> u64 {

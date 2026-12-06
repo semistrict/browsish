@@ -53,10 +53,11 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 EOF
-    CARGO_TARGET_DIR=/tmp/target cargo build --release -p browsish-exitd --bin browsish-exitd
+    CARGO_TARGET_DIR=/tmp/target cargo build --release -p browsish-exitd --bin browsish-exitd --bin browsish-nm-bridge
     cp /tmp/target/release/browsish-exitd /out/browsish-exitd
-    chmod +x /out/browsish-exitd
+    cp /tmp/target/release/browsish-nm-bridge /out/browsish-nm-bridge
+    chmod +x /out/browsish-exitd /out/browsish-nm-bridge
   '
 
-ls -lh "$OUT_BIN"
-file "$OUT_BIN"
+ls -lh "$OUT_BIN" "$OUT_DIR/browsish-nm-bridge"
+file "$OUT_BIN" "$OUT_DIR/browsish-nm-bridge"

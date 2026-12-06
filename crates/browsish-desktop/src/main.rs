@@ -16,6 +16,10 @@ struct Cli {
     /// Show the Metal performance HUD overlay on startup (toggle anytime with Option+Cmd+I)
     #[arg(long)]
     hud: bool,
+
+    /// Print macOS browser entitlements, passkey backend, and discovered password-manager hosts as JSON and exit
+    #[arg(long)]
+    probe_entitlements: bool,
 }
 
 fn main() {
@@ -27,6 +31,15 @@ fn main() {
         .init();
 
     let cli = Cli::parse();
+
+    if cli.probe_entitlements {
+        let snap = browsish_desktop::bridge::DeviceBridgeSnapshot::probe_initial();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into())
+        );
+        return;
+    }
 
     #[cfg(target_os = "macos")]
     {

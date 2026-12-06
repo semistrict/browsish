@@ -1,0 +1,10 @@
+{
+  "name": "org.keepassxc.keepassxc_browser",
+  "description": "KeePassXC Browser Bridge (bridged via Browsish desktop)",
+  "path": "/usr/local/lib/browsish-nm/org.keepassxc.keepassxc_browser",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://oboonakemofpalcgghocfoadofidjkkk/",
+    "chrome-extension://pdffhmdngciaglkoonimfcmckehcpafo/"
+  ]
+}

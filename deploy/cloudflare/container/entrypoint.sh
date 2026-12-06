@@ -126,6 +126,11 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
     CLIENT_ARGS=(--client-dir /opt/browsish/client-dist)
   fi
 
+  EXT_ARGS=()
+  if [ -f /opt/browsish/webauthn-ext/manifest.json ]; then
+    EXT_ARGS=(--load-extension=/opt/browsish/webauthn-ext)
+  fi
+
   # With the tailnet enabled, Chrome's traffic follows its routes (an exit node, if one is
   # chosen) by policy routing on Chrome's user (browsish-ctl ts-ensure); Chrome itself
   # connects directly, with no proxy flags.
@@ -171,6 +176,7 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
       --remote-debugging-address=127.0.0.1 \
       --enable-unsafe-swiftshader \
       "${CLIENT_ARGS[@]}" \
+      "${EXT_ARGS[@]}" \
       "${START_ARGS[@]}" \
       --hide-scrollbars \
       --disable-smooth-scrolling \

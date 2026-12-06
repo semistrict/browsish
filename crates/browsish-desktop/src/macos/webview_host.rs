@@ -33,6 +33,7 @@ use objc2_web_kit::{
 use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 
+use crate::bridge::{DeviceBridgeHandle, DeviceBridgeState, bridge_ws_url_for_base};
 use crate::cloud::open_system_browser;
 use crate::config::{DEFAULT_REMOTE_HOST, DesktopConfig, RemoteEndpoint};
 use crate::exit_node::{ExitNodeHandle, ExitNodeState, exit_node_ws_url_for_base};
@@ -49,6 +50,7 @@ const NATIVE_BRIDGE_JS: &str = r#"
   if (window.__BROWSISH_NATIVE__) return;
   const viewListeners = new Map();
   const exitListeners = new Set();
+  const bridgeListeners = new Set();
   let cachedExitState = {
     enabled: false,
     allowLan: false,
@@ -60,6 +62,17 @@ const NATIVE_BRIDGE_JS: &str = r#"
     bytesUp: 0,
     bytesDown: 0,
     error: null
+  };
+  let cachedBridgeState = {
+    state: "off",
+    rttMs: null,
+    hasAppleBrowserEntitlement: false,
+    applePasskeysAuthState: "unentitled",
+    applePasskeysAvailable: false,
+    touchIdAvailable: false,
+    passkeysBackend: "touch_id_fallback",
+    hosts: [],
+    activeChannels: 0
   };
 
   function post(payload) {
@@ -123,6 +136,14 @@ const NATIVE_BRIDGE_JS: &str = r#"
       try { cb(cachedExitState); } catch {}
       return () => exitListeners.delete(cb);
     },
+    getDeviceBridgeState() {
+      return cachedBridgeState;
+    },
+    onDeviceBridgeState(cb) {
+      bridgeListeners.add(cb);
+      try { cb(cachedBridgeState); } catch {}
+      return () => bridgeListeners.delete(cb);
+    },
     startWindowDrag() {
       post({ type: "window.drag" });
     },
@@ -140,6 +161,12 @@ const NATIVE_BRIDGE_JS: &str = r#"
       cachedExitState = state || cachedExitState;
       for (const cb of exitListeners) {
         try { cb(cachedExitState); } catch (e) { console.error("[browsish-native] exit listener error:", e); }
+      }
+    },
+    _dispatchDeviceBridgeState(state) {
+      cachedBridgeState = state || cachedBridgeState;
+      for (const cb of bridgeListeners) {
+        try { cb(cachedBridgeState); } catch (e) { console.error("[browsish-native] bridge listener error:", e); }
       }
     }
   };
@@ -289,8 +316,10 @@ struct HostState {
     webview: Retained<WKWebView>,
     metal: MetalSkiaContext,
     exit_node: ExitNodeHandle,
+    device_bridge: DeviceBridgeHandle,
     active_exit_base_url: Option<String>,
     last_exit_json: String,
+    last_bridge_json: String,
     active_view: Option<NativeViewSession>,
     parked_views: HashMap<String, NativeViewSession>,
 }
@@ -324,6 +353,7 @@ impl HostState {
         self.drain_active_view();
         self.drain_parked_views();
         self.sync_exit_node_to_js(false);
+        self.sync_device_bridge_to_js(false);
     }
 
     fn eval_js(&self, script: &str) {
@@ -375,6 +405,17 @@ impl HostState {
         self.exit_node
             .configure(target, self.config.exit_node_allow_lan);
         self.sync_exit_node_to_js(true);
+
+        let bridge_target = std::env::var("BROWSISH_BRIDGE_WS")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.active_exit_base_url
+                    .as_deref()
+                    .and_then(bridge_ws_url_for_base)
+            });
+        self.device_bridge.configure(bridge_target);
+        self.sync_device_bridge_to_js(true);
     }
 
     fn sync_exit_node_to_js(&mut self, force: bool) {
@@ -388,6 +429,52 @@ impl HostState {
             "window.__BROWSISH_NATIVE__&&window.__BROWSISH_NATIVE__._dispatchExitNodeState({serialized});"
         );
         self.eval_js(&script);
+    }
+
+    fn sync_device_bridge_to_js(&mut self, force: bool) {
+        let snap = self.device_bridge.snapshot();
+        let (state_str, err_msg) = match &snap.state {
+            DeviceBridgeState::Off => ("off", None),
+            DeviceBridgeState::Connecting => ("connecting", None),
+            DeviceBridgeState::Active => ("active", None),
+            DeviceBridgeState::Error(e) => ("error", Some(e.clone())),
+        };
+        let payload = json!({
+            "state": state_str,
+            "error": err_msg,
+            "rttMs": snap.rtt_ms,
+            "hasAppleBrowserEntitlement": snap.has_apple_browser_entitlement,
+            "applePasskeysAuthState": snap.apple_passkeys_auth_state,
+            "applePasskeysAvailable": snap.apple_passkeys_available,
+            "touchIdAvailable": snap.touch_id_available,
+            "passkeysBackend": snap.passkeys_backend,
+            "hosts": snap.hosts,
+            "activeChannels": snap.active_channels,
+        });
+        let serialized = serde_json::to_string(&payload).unwrap_or_default();
+        if !force && serialized == self.last_bridge_json {
+            return;
+        }
+        self.last_bridge_json = serialized.clone();
+        let script = format!(
+            "window.__BROWSISH_NATIVE__&&window.__BROWSISH_NATIVE__._dispatchDeviceBridgeState({serialized});"
+        );
+        self.eval_js(&script);
+    }
+
+    fn open_external_urls(&mut self, urls: &[String]) {
+        for raw in urls {
+            let trimmed = raw.trim();
+            if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                continue;
+            }
+            if let Some(view) = self.active_view.as_ref() {
+                view.transport.send(ClientMessage::TabCreate {
+                    url: trimmed.to_owned(),
+                });
+            }
+        }
+        self.window.makeKeyAndOrderFront(None);
     }
 
     fn apply_metal_frame(&mut self, rect: ViewRect, sync_present: bool) {
@@ -1114,6 +1201,7 @@ impl HostState {
 
     fn shutdown(&mut self) {
         self.exit_node.configure(None, false);
+        self.device_bridge.configure(None);
         if let Some(v) = self.active_view.take() {
             v.transport.disconnect();
         }
@@ -1354,6 +1442,17 @@ define_class!(
             true
         }
 
+        #[unsafe(method(application:openURLs:))]
+        fn open_urls(&self, _sender: &NSApplication, urls: &objc2_foundation::NSArray<NSURL>) {
+            let list: Vec<String> = urls
+                .iter()
+                .filter_map(|u| u.absoluteString().map(|s| s.to_string()))
+                .collect();
+            if !list.is_empty() {
+                with_host(|host| host.open_external_urls(&list));
+            }
+        }
+
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
             with_host(|host| host.shutdown());
@@ -1415,6 +1514,7 @@ define_class!(
                     }
                 }
                 host.sync_exit_node_to_js(true);
+                host.sync_device_bridge_to_js(true);
             });
         }
     }
@@ -1771,6 +1871,18 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     });
     let exit_node = ExitNodeHandle::spawn(exit_wake);
 
+    let bridge_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
+        DispatchQueue::main().exec_async(|| {
+            with_host(|host| host.sync_device_bridge_to_js(false));
+        });
+    });
+    let device_bridge = DeviceBridgeHandle::spawn(bridge_wake);
+    if let Ok(override_ws) = std::env::var("BROWSISH_BRIDGE_WS") {
+        if !override_ws.trim().is_empty() {
+            device_bridge.configure(Some(override_ws));
+        }
+    }
+
     HOST.with(|cell| {
         *cell.borrow_mut() = Some(HostState {
             config: desktop_cfg,
@@ -1780,8 +1892,10 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
             webview: webview.clone(),
             metal,
             exit_node,
+            device_bridge,
             active_exit_base_url: None,
             last_exit_json: String::new(),
+            last_bridge_json: String::new(),
             active_view: None,
             parked_views: HashMap::new(),
         });

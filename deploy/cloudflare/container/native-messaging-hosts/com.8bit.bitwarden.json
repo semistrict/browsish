@@ -1,0 +1,12 @@
+{
+  "name": "com.8bit.bitwarden",
+  "description": "Bitwarden Desktop Bridge (bridged via Browsish desktop)",
+  "path": "/usr/local/lib/browsish-nm/com.8bit.bitwarden",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://nngceckbapebfimnlniiiahkandclblb/",
+    "chrome-extension://jbkfoedolllekgbhcbcoahefnbanhhlh/",
+    "chrome-extension://hccnnhgbibccigepcmlgppchkpfdophk/",
+    "chrome-extension://ccnckbpmaceehanjmeomladnmlffdjgn/"
+  ]
+}

@@ -60,6 +60,10 @@ COPY --from=mcp-deps /usr/local/bin/node /usr/local/bin/node
 COPY --from=mcp-deps /opt/browsish-mcp /opt/browsish-mcp
 COPY bin/browsish-chrome/ /opt/browsish/
 COPY bin/browsish-exitd /usr/local/bin/browsish-exitd
+COPY bin/browsish-nm-bridge /usr/local/bin/browsish-nm-bridge
+COPY container/webauthn-ext/ /opt/browsish/webauthn-ext/
+COPY container/native-messaging-hosts/ /etc/chromium/native-messaging-hosts/
+COPY container/policies/browsish-passwords.json /etc/chromium/policies/managed/browsish-passwords.json
 # The profile volume's cladefs (container/browsish-volume). Pinned by scripts/update-cladefs.sh.
 ADD --checksum=sha256:776c4d8294326225b1dc6a7d62aa974fad714ede48ffec09c6256d1b31121158 \
   https://github.com/semistrict/cladefs/releases/download/cladefs-e3415b68/cladefsd-linux-amd64 \
@@ -71,8 +75,12 @@ COPY container/entrypoint.sh /usr/local/bin/browsish-entrypoint
 COPY container/browsish-ctl /usr/local/bin/browsish-ctl
 COPY container/browsish-volume /usr/local/bin/browsish-volume
 
-RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-exitd /usr/local/bin/browsish-entrypoint /usr/local/bin/browsish-ctl /usr/local/bin/browsish-volume /usr/local/bin/cladefsd /usr/local/bin/cladefsctl /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/ffmpeg /usr/local/bin/node \
-  && ln -sf /opt/browsish/chrome /usr/local/bin/browsish
+RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-exitd /usr/local/bin/browsish-nm-bridge /usr/local/bin/browsish-entrypoint /usr/local/bin/browsish-ctl /usr/local/bin/browsish-volume /usr/local/bin/cladefsd /usr/local/bin/cladefsctl /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/ffmpeg /usr/local/bin/node \
+  && ln -sf /opt/browsish/chrome /usr/local/bin/browsish \
+  && mkdir -p /usr/local/lib/browsish-nm \
+  && for h in com.semistrict.browsish.webauthn com.apple.passwordmanager com.1password.1password com.8bit.bitwarden org.keepassxc.keepassxc_browser; do \
+       ln -sf /usr/local/bin/browsish-nm-bridge "/usr/local/lib/browsish-nm/$h"; \
+     done
 
 EXPOSE 4747 4748 4749
 
