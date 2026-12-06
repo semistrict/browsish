@@ -1,0 +1,66 @@
+# Report a real GPU instead of SwiftShader in WEBGL_debug_renderer_info
+#
+# Browsish runs without a GPU, so WebGL renders on SwiftShader and the
+# unmasked renderer string names it, which bot detectors treat as an
+# automation tell. When the context is SwiftShader, report a common Linux
+# GPU (Intel Iris Xe on Mesa) instead. The claim keeps ANGLE's Vulkan
+# backend, which SwiftShader really runs, so it agrees with the SPIR-V that
+# WEBGL_debug_shaders exposes.
+
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+index 2e4f7f7092..73ece6612a 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -28,6 +28,7 @@
+ #include <inttypes.h>
+ 
+ #include <memory>
++#include <string_view>
+ #include <utility>
+ 
+ #include "base/bit_cast.h"
+@@ -207,6 +208,24 @@ unsigned WebGLRenderingContextBase::max_active_webgl_contexts_on_worker_ = 0;
+ 
+ namespace {
+ 
++// Browsish runs without a GPU, so WebGL renders on SwiftShader, and the
++// unmasked renderer string would name it: an automation tell for bot
++// detectors. Report a common Linux GPU instead. The claim keeps ANGLE's
++// Vulkan backend, which is what SwiftShader really runs, so it agrees with
++// the SPIR-V that WEBGL_debug_shaders exposes.
++constexpr char kBrowsishUnmaskedVendor[] = "Google Inc. (Intel)";
++constexpr char kBrowsishUnmaskedRenderer[] =
++    "ANGLE (Intel, Vulkan 1.4.318 (Intel(R) Iris(R) Xe Graphics (TGL GT2) "
++    "(0x00009A49)), Intel open-source Mesa driver)";
++
++bool IsSwiftShaderRenderer(gpu::gles2::GLES2Interface* gl) {
++  const char* renderer =
++      reinterpret_cast<const char*>(gl->GetString(GL_RENDERER));
++  return renderer &&
++         std::string_view(renderer).find("SwiftShader") !=
++             std::string_view::npos;
++}
++
+ // LINT.IfChange(WebGLANGLEImplementation)
+ enum class WebGLANGLEImplementation {
+   // These values are persisted to logs. Entries should not be renumbered and
+@@ -4343,6 +4362,9 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
+       return ScriptValue::CreateNull(script_state->GetIsolate());
+     case WebGLDebugRendererInfo::kUnmaskedRendererWebgl:
+       if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
++        if (IsSwiftShaderRenderer(ContextGL())) {
++          return WebGLAny(script_state, String(kBrowsishUnmaskedRenderer));
++        }
+         return WebGLAny(script_state,
+                         String(ContextGL()->GetString(GL_RENDERER)));
+       }
+@@ -4352,6 +4374,9 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
+       return ScriptValue::CreateNull(script_state->GetIsolate());
+     case WebGLDebugRendererInfo::kUnmaskedVendorWebgl:
+       if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
++        if (IsSwiftShaderRenderer(ContextGL())) {
++          return WebGLAny(script_state, String(kBrowsishUnmaskedVendor));
++        }
+         return WebGLAny(script_state,
+                         String(ContextGL()->GetString(GL_VENDOR)));
+       }
