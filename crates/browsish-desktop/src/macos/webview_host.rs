@@ -303,6 +303,7 @@ struct NativeViewSession {
     last_scene_size: Option<(f32, f32)>,
     last_page_meta_event: Option<Value>,
     last_tab_list_event: Option<Value>,
+    last_cursor_regions_event: Option<Value>,
     rect: ViewRect,
     dpr: f32,
     last_used_at: Instant,
@@ -630,6 +631,7 @@ impl HostState {
                 let replay_status = reused.connected;
                 let replay_meta = reused.last_page_meta_event.clone();
                 let replay_tabs = reused.last_tab_list_event.clone();
+                let replay_cursors = reused.last_cursor_regions_event.clone();
                 let reuse_rect = reused.rect;
                 self.active_view = Some(reused);
                 if replay_status {
@@ -643,6 +645,9 @@ impl HostState {
                 }
                 if let Some(m) = replay_meta {
                     self.dispatch_view_event(view_id, &m);
+                }
+                if let Some(c) = replay_cursors {
+                    self.dispatch_view_event(view_id, &c);
                 }
                 self.apply_metal_frame(reuse_rect, true);
                 return;
@@ -664,6 +669,7 @@ impl HostState {
             let replay_status = parked.connected;
             let replay_meta = parked.last_page_meta_event.clone();
             let replay_tabs = parked.last_tab_list_event.clone();
+            let replay_cursors = parked.last_cursor_regions_event.clone();
             let replay_scene = parked.last_scene_size;
             let parked_rect = parked.rect;
             self.active_view = Some(parked);
@@ -678,6 +684,9 @@ impl HostState {
             }
             if let Some(m) = replay_meta {
                 self.dispatch_view_event(view_id, &m);
+            }
+            if let Some(c) = replay_cursors {
+                self.dispatch_view_event(view_id, &c);
             }
             if let Some((sw, sh)) = replay_scene {
                 self.dispatch_view_event(
@@ -728,6 +737,7 @@ impl HostState {
             last_scene_size: None,
             last_page_meta_event: None,
             last_tab_list_event: None,
+            last_cursor_regions_event: None,
             rect: ViewRect::default(),
             dpr,
             last_used_at: now,
@@ -1087,6 +1097,8 @@ impl HostState {
                                 view.last_page_meta_event = Some(js_ev.clone());
                             } else if matches!(msg, ServerMessage::TabList { .. }) {
                                 view.last_tab_list_event = Some(js_ev.clone());
+                            } else if matches!(msg, ServerMessage::CursorRegions { .. }) {
+                                view.last_cursor_regions_event = Some(js_ev.clone());
                             }
                             outgoing_events.push((view_id, js_ev));
                         }
@@ -1188,6 +1200,8 @@ impl HostState {
                                 view.last_page_meta_event = Some(js_ev);
                             } else if matches!(msg, ServerMessage::TabList { .. }) {
                                 view.last_tab_list_event = Some(js_ev);
+                            } else if matches!(msg, ServerMessage::CursorRegions { .. }) {
+                                view.last_cursor_regions_event = Some(js_ev);
                             }
                         }
                         if let ServerMessage::SceneFrame {
@@ -1289,12 +1303,7 @@ fn server_msg_to_js_event(msg: &ServerMessage) -> Option<Value> {
                         "name": n.name,
                         "description": n.description,
                         "value": n.value,
-                        "bounds": n.bounds.map(|b| json!({
-                            "left": b.left,
-                            "top": b.top,
-                            "right": b.right,
-                            "bottom": b.bottom,
-                        })),
+                        "bounds": n.bounds.map(|b| json!([b.left, b.top, b.right, b.bottom])),
                         "flags": n.flags,
                         "headingLevel": n.heading_level,
                         "live": n.live,
@@ -1351,12 +1360,7 @@ fn server_msg_to_js_event(msg: &ServerMessage) -> Option<Value> {
                 .collect();
             Some(json!({
                 "type": "selectPopup",
-                "rect": {
-                    "left": rect.left,
-                    "top": rect.top,
-                    "right": rect.right,
-                    "bottom": rect.bottom,
-                },
+                "rect": [rect.left, rect.top, rect.right, rect.bottom],
                 "selectedIndex": selected_index,
                 "options": opts,
             }))
@@ -1388,12 +1392,7 @@ fn server_msg_to_js_event(msg: &ServerMessage) -> Option<Value> {
                 .iter()
                 .map(|r| {
                     json!({
-                        "rect": {
-                            "left": r.rect.left,
-                            "top": r.rect.top,
-                            "right": r.rect.right,
-                            "bottom": r.rect.bottom,
-                        },
+                        "rect": [r.rect.left, r.rect.top, r.rect.right, r.rect.bottom],
                         "cursor": r.cursor as u8,
                         "flags": r.flags,
                     })
@@ -1939,4 +1938,67 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     app.activateIgnoringOtherApps(true);
     app.run();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bvs_proto::{AxNode, CursorKind, CursorRegion, Rect, SelectOptionItem};
+
+    #[test]
+    fn server_msg_rects_serialize_as_four_element_arrays_for_web_client() {
+        let rect = Rect {
+            left: 10.0,
+            top: 20.0,
+            right: 110.0,
+            bottom: 45.0,
+        };
+
+        let cr = server_msg_to_js_event(&ServerMessage::CursorRegions {
+            scroll_x: 0.0,
+            scroll_y: 12.0,
+            regions: vec![CursorRegion {
+                rect,
+                cursor: CursorKind::Text,
+                flags: 0,
+            }],
+        })
+        .unwrap();
+        assert_eq!(cr["regions"][0]["rect"], json!([10.0, 20.0, 110.0, 45.0]));
+        assert_eq!(cr["regions"][0]["cursor"], json!(CursorKind::Text as u8));
+
+        let sp = server_msg_to_js_event(&ServerMessage::SelectPopup {
+            rect,
+            selected_index: 0,
+            options: vec![SelectOptionItem {
+                index: 0,
+                label: "One".into(),
+                disabled: false,
+                group: String::new(),
+            }],
+        })
+        .unwrap();
+        assert_eq!(sp["rect"], json!([10.0, 20.0, 110.0, 45.0]));
+
+        let ax = server_msg_to_js_event(&ServerMessage::AccessibilityTree {
+            tree_seq: 1,
+            focused_node_id: 0,
+            nodes: vec![AxNode {
+                node_id: 1,
+                parent_id: 0,
+                backend_dom_node_id: 1,
+                role: "link".into(),
+                name: "HN".into(),
+                description: String::new(),
+                value: String::new(),
+                bounds: Some(rect),
+                flags: 0,
+                heading_level: 0,
+                live: 0,
+                href: "https://news.ycombinator.com/".into(),
+            }],
+        })
+        .unwrap();
+        assert_eq!(ax["nodes"][0]["bounds"], json!([10.0, 20.0, 110.0, 45.0]));
+    }
 }
