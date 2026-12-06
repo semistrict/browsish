@@ -17,7 +17,7 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor,
     NSEventModifierFlags, NSMenu, NSMenuItem, NSTextField, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -123,6 +123,12 @@ const NATIVE_BRIDGE_JS: &str = r#"
       try { cb(cachedExitState); } catch {}
       return () => exitListeners.delete(cb);
     },
+    startWindowDrag() {
+      post({ type: "window.drag" });
+    },
+    toggleWindowZoom() {
+      post({ type: "window.zoom" });
+    },
 
     _dispatchViewEvent(viewId, ev) {
       const cb = viewListeners.get(viewId);
@@ -137,6 +143,77 @@ const NATIVE_BRIDGE_JS: &str = r#"
       }
     }
   };
+
+  // Integrate macOS traffic lights seamlessly into the web chrome (no separate titlebar strip).
+  function installFramelessChrome() {
+    document.documentElement.classList.add("browsish-native-macos");
+    if (!document.getElementById("browsish-native-macos-style")) {
+      const style = document.createElement("style");
+      style.id = "browsish-native-macos-style";
+      style.textContent = `
+        html.browsish-native-macos #tab-bar {
+          padding-left: 78px !important;
+          min-height: 38px !important;
+          padding-top: 6px !important;
+          padding-bottom: 0 !important;
+          align-items: flex-end !important;
+          -webkit-user-select: none;
+          user-select: none;
+        }
+        html.browsish-native-macos #tab-bar .tab-item {
+          height: 30px;
+        }
+        html.browsish-native-macos:not(.browsish-has-tabbar) .page {
+          padding-top: 42px !important;
+        }
+        html.browsish-native-macos:not(.browsish-has-tabbar) body > .card,
+        html.browsish-native-macos:not(.browsish-has-tabbar) main {
+          margin-top: 28px;
+        }
+      `;
+      (document.head || document.documentElement).appendChild(style);
+    }
+
+    const syncHasTabbar = () => {
+      const hasTabBar = !!document.getElementById("tab-bar");
+      document.documentElement.classList.toggle("browsish-has-tabbar", hasTabBar);
+    };
+    syncHasTabbar();
+
+    const isInteractive = (el) => {
+      if (!(el instanceof Element)) return false;
+      return !!el.closest("button, a, input, select, textarea, label, [role='button'], [role='tab'], .tab-item, .tab-close");
+    };
+
+    window.addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (isInteractive(e.target)) return;
+      const tabBar = document.getElementById("tab-bar");
+      const inTabBar = tabBar && e.target instanceof Node && tabBar.contains(e.target);
+      const inTopStrip = !tabBar && e.clientY <= 38;
+      if (inTabBar || inTopStrip) {
+        e.preventDefault();
+        window.__BROWSISH_NATIVE__.startWindowDrag();
+      }
+    }, true);
+
+    window.addEventListener("dblclick", (e) => {
+      if (isInteractive(e.target)) return;
+      const tabBar = document.getElementById("tab-bar");
+      const inTabBar = tabBar && e.target instanceof Node && tabBar.contains(e.target);
+      const inTopStrip = !tabBar && e.clientY <= 38;
+      if (inTabBar || inTopStrip) {
+        e.preventDefault();
+        window.__BROWSISH_NATIVE__.toggleWindowZoom();
+      }
+    }, true);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", installFramelessChrome, { once: true });
+  } else {
+    installFramelessChrome();
+  }
 })();
 "#;
 
@@ -384,6 +461,17 @@ impl HostState {
                 }
                 self.config.save();
                 self.sync_exit_node_target();
+            }
+            "window.drag" => {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let app = NSApplication::sharedApplication(mtm);
+                    if let Some(ev) = app.currentEvent() {
+                        self.window.performWindowDragWithEvent(&ev);
+                    }
+                }
+            }
+            "window.zoom" => {
+                self.window.performZoom(None);
             }
             _ => debug!(kind, "ignoring unknown native bridge message"),
         }
@@ -1553,7 +1641,8 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::Miniaturizable
-        | NSWindowStyleMask::Resizable;
+        | NSWindowStyleMask::Resizable
+        | NSWindowStyleMask::FullSizeContentView;
     let window_frame = CGRect::new(CGPoint::new(100.0, 100.0), CGSize::new(1360.0, 860.0));
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -1565,6 +1654,8 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
         )
     };
     window.setTitle(&NSString::from_str("Browsish"));
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setTitlebarAppearsTransparent(true);
     window.setMinSize(CGSize::new(640.0, 420.0));
     window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
         0.027, 0.043, 0.078, 1.0,
