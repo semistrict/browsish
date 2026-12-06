@@ -2088,14 +2088,25 @@ export class BrowsishContainer extends DurableObject<Env> {
     return this.getState("volume_cell");
   }
 
-  /** The profile volume as a snapshot record: its cell, as of its last upload to R2. */
+  /**
+   * The profile volume as a snapshot record: its cell, as of its last upload to R2, with the bytes
+   * the profile used on it then (what the dashboard shows as saved).
+   */
   private volumeSnapshotRecord(cell: string): SnapshotRecord {
     return {
       snapshot_id: cell,
       image_ref: "cladefs-volume",
-      size_bytes: 0,
+      size_bytes: Number(this.getState("volume_size_bytes") ?? "0"),
       updated_at: Number(this.getState("last_checkpoint_ms") ?? "0"),
     };
+  }
+
+  /** Records a checkpoint of the volume: now, with the bytes it used (if known). */
+  private recordVolumeCheckpoint(usedBytes: number | null): void {
+    if (usedBytes !== null) {
+      this.setState("volume_size_bytes", String(usedBytes));
+    }
+    this.setState("last_checkpoint_ms", String(Date.now()));
   }
 
   /**
@@ -2150,9 +2161,8 @@ export class BrowsishContainer extends DurableObject<Env> {
       if (archive) {
         await this.restoreDataFromR2(archive, { release: false });
       }
-      await volume.sync();
+      this.recordVolumeCheckpoint(await volume.sync());
       this.setState("volume_seeded", "1");
-      this.setState("last_checkpoint_ms", String(Date.now()));
       freshProfile = !archive;
     }
     await this.signalMigrationReady();
@@ -2705,9 +2715,10 @@ export class BrowsishContainer extends DurableObject<Env> {
     const container = this.requireContainer();
     this.setState("volume_stopping", "1");
     const volume = new ProfileVolume(container);
+    let usedBytes: number | null;
     try {
       await this.execCtlOrThrow(["quiesce"]);
-      await volume.detach();
+      usedBytes = await volume.detach();
     } catch (err) {
       if ((await volume.attached().catch(() => false)) && (await this.resumeChrome())) {
         this.deleteState("volume_stopping");
@@ -2716,7 +2727,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         cause: err,
       });
     }
-    this.setState("last_checkpoint_ms", String(Date.now()));
+    this.recordVolumeCheckpoint(usedBytes);
     await this.destroyAndWait(`Stopped after ${reason} profile volume upload`);
     this.deleteState("volume_stopping");
     this.deleteState("active_image_ref");
@@ -2749,8 +2760,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     }
     const volumeCell = this.getVolumeCell();
     if (volumeCell) {
-      await new ProfileVolume(container).sync();
-      this.setState("last_checkpoint_ms", String(Date.now()));
+      this.recordVolumeCheckpoint(await new ProfileVolume(container).sync());
       return this.volumeSnapshotRecord(volumeCell);
     }
     const archive = await this.exportDataToR2(instanceId, { allowFileChanged: true });
@@ -3877,7 +3887,13 @@ export class BrowsishContainer extends DurableObject<Env> {
           } catch (err) {
             return failed(`profile volume ${volumeCell}`, err);
           }
-          for (const key of ["volume_cell", "volume_needs_format", "volume_seeded", "volume_stopping"]) {
+          for (const key of [
+            "volume_cell",
+            "volume_needs_format",
+            "volume_seeded",
+            "volume_stopping",
+            "volume_size_bytes",
+          ]) {
             this.deleteState(key);
           }
         }

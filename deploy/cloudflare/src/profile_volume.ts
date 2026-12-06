@@ -85,6 +85,12 @@ export function profileVolumeBootEnv(env: ProfileVolumeEnv, token: number): Reco
 
 const CELL_RE = /^[0-9A-Za-z]+\/[0-9A-Za-z]+$/;
 
+/** The byte count browsish-volume printed last, if any. */
+function usedBytes(out: string): number | null {
+  const n = Number(out.trim().split("\n").pop());
+  return out.trim() && Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
 function checkCell(cell: string): void {
   if (!CELL_RE.test(cell)) {
     throw new Error(`Invalid profile volume cell ${JSON.stringify(cell)}`);
@@ -126,14 +132,17 @@ export class ProfileVolume {
     ]);
   }
 
-  /** Flushes /data and returns once every commit of the cell is in R2. */
-  async sync(): Promise<void> {
-    await this.run(["sync"]);
+  /** Flushes /data and returns once every commit of the cell is in R2; the bytes it uses. */
+  async sync(): Promise<number | null> {
+    return usedBytes(await this.run(["sync"]));
   }
 
-  /** Unmounts /data and returns once every commit of the cell is in R2. */
-  async detach(): Promise<void> {
-    await this.run(["detach"]);
+  /**
+   * Unmounts /data and returns once every commit of the cell is in R2; the bytes it used, or
+   * null when it was unmounted already (a detach finishing an earlier one's upload).
+   */
+  async detach(): Promise<number | null> {
+    return usedBytes(await this.run(["detach"]));
   }
 
   /** Whether /data is the volume, mounted. */
