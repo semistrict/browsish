@@ -181,13 +181,15 @@ async function boot() {
     !forceSoftware &&
     typeof canvas.transferControlToOffscreen === "function";
 
-  // Unique per-document token exposed on window so browsish-server can detect when
-  // an instance is opened inside one of its own tabs and reject the self-nesting loop.
+  // Unique per-document token published on the document element so browsish-server can
+  // detect when an instance is opened inside one of its own tabs and reject the
+  // self-nesting loop. It is a DOM attribute because the server reads it from an isolated
+  // world, which shares the DOM but not the page's JavaScript globals.
   const clientToken =
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : `tok-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
-  (window as unknown as { __browsishClientToken?: string }).__browsishClientToken = clientToken;
+  document.documentElement.setAttribute("data-browsish-client-token", clientToken);
 
   let wtUrl: string | null = null;
   let wtCertHashBase64: string | null = null;

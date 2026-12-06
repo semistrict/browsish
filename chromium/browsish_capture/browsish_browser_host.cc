@@ -6,22 +6,31 @@
 
 #include <utility>
 
+#include "base/base64.h"
 #include "base/command_line.h"
 #include "base/containers/span.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
+#include "base/json/json_writer.h"
 #include "base/logging.h"
+#include "base/memory/weak_ptr.h"
+#include "base/values.h"
 #include "content/public/browser/browsish_cursor_hook.h"
 #include "content/public/browser/devtools_agent_host.h"
 #include "content/public/browser/devtools_agent_host_client.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_observer.h"
 #include "headless/lib/browser/headless_web_contents_impl.h"
 #include "headless/public/headless_browser.h"
 #include "headless/public/headless_browser_context.h"
 #include "headless/public/headless_web_contents.h"
+#include "third_party/blink/public/mojom/favicon/favicon_url.mojom.h"
+#include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
+#include "ui/gfx/codec/png_codec.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/size.h"
 #include "url/gurl.h"
 
 namespace headless {
@@ -134,6 +143,89 @@ class BrowsishBrowserHost::TabDevToolsClient final
  private:
   raw_ptr<BrowsishBrowserHost> host_;
   uint64_t tab_id_;
+};
+
+// Downloads each tab's favicon the way Chrome's FaviconHandler does (a
+// browser-initiated, no-cors favicon request via WebContents::DownloadImage)
+// and relays it to Rust, so Browsish never requests icons from inside the page.
+class BrowsishBrowserHost::TabFaviconFetcher final
+    : public content::WebContentsObserver {
+ public:
+  TabFaviconFetcher(BrowsishBrowserHost* host,
+                    uint64_t tab_id,
+                    content::WebContents* web_contents)
+      : content::WebContentsObserver(web_contents),
+        host_(host),
+        tab_id_(tab_id) {}
+
+  // A new page has no icon until its own arrives.
+  void PrimaryPageChanged(content::Page& page) override {
+    icon_url_ = GURL();
+    host_->EmitFavicon(tab_id_, std::string());
+  }
+
+  void DidUpdateFaviconURL(
+      content::RenderFrameHost* render_frame_host,
+      const std::vector<blink::mojom::FaviconURLPtr>& candidates,
+      blink::mojom::FaviconUpdateReason reason) override {
+    if (!render_frame_host->IsInPrimaryMainFrame()) {
+      return;
+    }
+    GURL icon_url;
+    for (const auto& candidate : candidates) {
+      if (candidate->icon_type == blink::mojom::FaviconIconType::kFavicon &&
+          candidate->icon_url.is_valid()) {
+        icon_url = candidate->icon_url;
+        break;
+      }
+    }
+    if (!icon_url.is_valid() || icon_url == icon_url_) {
+      return;
+    }
+    icon_url_ = icon_url;
+    web_contents()->DownloadImage(
+        icon_url, /*is_favicon=*/true, gfx::Size(kIconSize, kIconSize),
+        /*max_bitmap_size=*/0, /*bypass_cache=*/false,
+        base::BindOnce(&TabFaviconFetcher::OnDownloaded,
+                       weak_factory_.GetWeakPtr()));
+  }
+
+ private:
+  static constexpr int kIconSize = 16;
+
+  void OnDownloaded(int id,
+                    int http_status_code,
+                    const GURL& image_url,
+                    const std::vector<SkBitmap>& bitmaps,
+                    const std::vector<gfx::Size>& sizes) {
+    if (image_url != icon_url_ || bitmaps.empty()) {
+      return;
+    }
+    // The smallest bitmap at least kIconSize wide, else the largest.
+    const SkBitmap* best = nullptr;
+    for (const SkBitmap& bitmap : bitmaps) {
+      const bool big_enough = bitmap.width() >= kIconSize;
+      if (!best || (big_enough && (best->width() < kIconSize ||
+                                   bitmap.width() < best->width())) ||
+          (!big_enough && best->width() < kIconSize &&
+           bitmap.width() > best->width())) {
+        best = &bitmap;
+      }
+    }
+    std::optional<std::vector<uint8_t>> png =
+        gfx::PNGCodec::EncodeBGRASkBitmap(*best,
+                                          /*discard_transparency=*/false);
+    if (!png) {
+      return;
+    }
+    host_->EmitFavicon(tab_id_,
+                       "data:image/png;base64," + base::Base64Encode(*png));
+  }
+
+  raw_ptr<BrowsishBrowserHost> host_;
+  uint64_t tab_id_;
+  GURL icon_url_;
+  base::WeakPtrFactory<TabFaviconFetcher> weak_factory_{this};
 };
 
 BrowsishBrowserHost::TabEntry::TabEntry() = default;
@@ -278,6 +370,7 @@ void BrowsishBrowserHost::OpenTabOnUIThread(uint64_t tab_id,
   entry.devtools_client = std::make_unique<TabDevToolsClient>(this, tab_id);
   entry.agent_host = content::DevToolsAgentHost::GetOrCreateFor(wc);
   entry.agent_host->AttachClient(entry.devtools_client.get());
+  entry.favicon_fetcher = std::make_unique<TabFaviconFetcher>(this, tab_id, wc);
 
   wc_to_tab_id_[wc] = tab_id;
   tabs_.emplace(tab_id, std::move(entry));
@@ -305,8 +398,24 @@ void BrowsishBrowserHost::CloseTabOnUIThread(uint64_t tab_id) {
   }
   entry.agent_host.reset();
   entry.devtools_client.reset();
+  entry.favicon_fetcher.reset();
   if (entry.headless_wc) {
     entry.headless_wc.ExtractAsDangling()->Close();
+  }
+}
+
+void BrowsishBrowserHost::EmitFavicon(uint64_t tab_id,
+                                      const std::string& data_url) {
+  if (!rust_callbacks_.on_host_event) {
+    return;
+  }
+  base::DictValue event;
+  event.Set("event", "tab.favicon");
+  event.Set("tab_id", static_cast<int>(tab_id));
+  event.Set("data_url", data_url);
+  std::optional<std::string> json = base::WriteJson(event);
+  if (json) {
+    rust_callbacks_.on_host_event(json->data(), json->size());
   }
 }
 

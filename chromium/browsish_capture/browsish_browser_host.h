@@ -56,6 +56,7 @@ class HEADLESS_EXPORT BrowsishBrowserHost final
 
  private:
   class TabDevToolsClient;
+  class TabFaviconFetcher;
   struct TabEntry {
     TabEntry();
     ~TabEntry();
@@ -66,6 +67,7 @@ class HEADLESS_EXPORT BrowsishBrowserHost final
     raw_ptr<content::WebContents> web_contents = nullptr;
     scoped_refptr<content::DevToolsAgentHost> agent_host;
     std::unique_ptr<TabDevToolsClient> devtools_client;
+    std::unique_ptr<TabFaviconFetcher> favicon_fetcher;
     uint8_t last_cursor = 0;
   };
 
@@ -84,6 +86,8 @@ class HEADLESS_EXPORT BrowsishBrowserHost final
   void ShutdownOnUIThread();
   void OnDevToolsMessage(uint64_t tab_id, const uint8_t* data, size_t len);
   void OnDevToolsClosed(uint64_t tab_id);
+  // Relays a tab's favicon (a data: URL, or empty for none) to Rust.
+  void EmitFavicon(uint64_t tab_id, const std::string& data_url);
 
   // mojom::BrowsishBvsSink:
   void SendEnvelope(mojo_base::BigBuffer envelope) override;

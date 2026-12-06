@@ -344,7 +344,7 @@ pub struct ChromeBridge {
     pub notifications: Mutex<NotificationStore>,
     pub extension_logs: Mutex<ExtensionLogStore>,
     pub events_tx: broadcast::Sender<Value>,
-    target_sink: Mutex<Option<mpsc::UnboundedSender<Value>>>,
+    tab_event_sink: Mutex<Option<mpsc::UnboundedSender<Value>>>,
     pub user_data_dir: Option<PathBuf>,
     notify_webhook: Option<(String, String)>,
 }
@@ -374,7 +374,7 @@ impl ChromeBridge {
             notifications: Mutex::new(NotificationStore::default()),
             extension_logs: Mutex::new(ExtensionLogStore::default()),
             events_tx,
-            target_sink: Mutex::new(None),
+            tab_event_sink: Mutex::new(None),
             user_data_dir,
             notify_webhook,
         })
@@ -384,10 +384,10 @@ impl ChromeBridge {
         self.send_host_cmd.is_some()
     }
 
-    /// Where `target.created` (Chrome-created tabs and extension surfaces) and
-    /// `target.attached` (DevTools target id of any target) host events go.
-    pub fn set_target_sink(&self, tx: mpsc::UnboundedSender<Value>) {
-        *self.target_sink.lock().unwrap() = Some(tx);
+    /// Where per-tab host events go: `target.created` (Chrome-created tabs and extension
+    /// surfaces), `target.attached` (DevTools target id of any target) and `tab.favicon`.
+    pub fn set_tab_event_sink(&self, tx: mpsc::UnboundedSender<Value>) {
+        *self.tab_event_sink.lock().unwrap() = Some(tx);
     }
 
     fn record_extension_log(&self, val: &Value) {
@@ -479,8 +479,8 @@ impl ChromeBridge {
             .unwrap_or("");
         match ev_type {
             "host.reply" => {}
-            "target.created" | "target.attached" => {
-                if let Some(tx) = self.target_sink.lock().unwrap().as_ref() {
+            "target.created" | "target.attached" | "tab.favicon" => {
+                if let Some(tx) = self.tab_event_sink.lock().unwrap().as_ref() {
                     let _ = tx.send(val);
                 }
             }

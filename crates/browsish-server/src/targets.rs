@@ -23,11 +23,29 @@ pub(crate) fn is_chrome_created(tab_id: u32) -> bool {
     tab_id >= CHROME_CREATED_TAB_ID_BASE
 }
 
-pub(crate) async fn handle_target_event(state: &Arc<AppState>, event: &Value) {
+/// Handles a per-tab event from the browser host: target lifecycle, and favicons.
+pub(crate) async fn handle_tab_event(state: &Arc<AppState>, event: &Value) {
     match event.get("event").and_then(Value::as_str) {
         Some("target.created") => adopt_chrome_target(state, event).await,
         Some("target.attached") => record_devtools_id(state, event),
-        other => tracing::warn!(?other, "unexpected target event"),
+        Some("tab.favicon") => set_favicon(state, event),
+        other => tracing::warn!(?other, "unexpected tab event"),
+    }
+}
+
+/// Shows the favicon the browser downloaded for a tab (a `data:` URL, empty for none).
+fn set_favicon(state: &AppState, event: &Value) {
+    let (Some(tab_id), Some(data_url)) = (
+        event.get("tab_id").and_then(Value::as_u64),
+        event.get("data_url").and_then(Value::as_str),
+    ) else {
+        return;
+    };
+    let session = u32::try_from(tab_id)
+        .ok()
+        .and_then(|id| state.tab_pool.lock().unwrap().session_by_id(id));
+    if let Some(session) = session {
+        session.set_favicon(data_url);
     }
 }
 
@@ -75,6 +93,7 @@ async fn adopt_chrome_target(state: &Arc<AppState>, event: &Value) {
     let close_tab_cb = host.close_tab;
     let (session, handle) = ChromiumSession::from_in_process(
         url,
+        Arc::clone(&state.display),
         Some(state.meta_notify_tx.clone()),
         state.page_open_tab_tx(),
         Some(Arc::clone(&state.downloads)),
@@ -106,9 +125,7 @@ async fn adopt_chrome_target(state: &Arc<AppState>, event: &Value) {
     } else {
         session.initialize_in_process_native_viewport();
     }
-    if let Some(scheme) = state.color_scheme.lock().unwrap().clone() {
-        session.set_color_scheme(&scheme);
-    }
+    state.apply_environment(&session);
 
     {
         let mut pool = state.tab_pool.lock().unwrap();

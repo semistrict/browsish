@@ -1,4 +1,5 @@
 mod chrome_api;
+mod environment;
 mod extensions_api;
 mod targets;
 mod wt;
@@ -21,7 +22,8 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use base64::Engine as _;
 use bvs_producer_chromium::{
-    ChromiumError, ChromiumSession, ClientKnownResources, DownloadRegistry, InProcessTabHandle,
+    BrowserDisplay, ChromiumError, ChromiumSession, ClientKnownResources, DownloadRegistry,
+    InProcessTabHandle,
 };
 use bvs_producer_synth::SyntheticProducer;
 use bvs_proto::{
@@ -29,6 +31,7 @@ use bvs_proto::{
 };
 use chrome_api::ChromeBridge;
 use clap::Parser;
+use environment::{ClientEnvironment, OwnedEnvironment};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -173,6 +176,8 @@ struct TabPool {
     /// Chrome-created targets that closed while their adoption was still in flight.
     closed_before_adoption: HashSet<u32>,
     active_tab_id: u32,
+    /// The tab last given input focus (see `AppState::focus_active_tab`).
+    focused_tab_id: u32,
     next_tab_id: u32,
     last_viewport: (f32, f32, f32),
     next_rw_client_id: u64,
@@ -187,6 +192,7 @@ impl Default for TabPool {
             devtools_ids: HashMap::new(),
             closed_before_adoption: HashSet::new(),
             active_tab_id: 0,
+            focused_tab_id: 0,
             next_tab_id: 1,
             last_viewport: (1280.0, 800.0, 1.0),
             next_rw_client_id: 1,
@@ -320,7 +326,9 @@ pub struct AppState {
     wt_info: Option<WtInfo>,
     active_clients: Arc<AtomicUsize>,
     last_activity_ms: Arc<AtomicU64>,
-    color_scheme: Arc<Mutex<Option<String>>>,
+    environment: Arc<Mutex<OwnedEnvironment>>,
+    /// The shared headless display of the in-process browser's windows.
+    display: Arc<BrowserDisplay>,
     auth_token: Option<String>,
 }
 
@@ -352,8 +360,62 @@ impl Drop for ActiveClientGuard {
 
 impl AppState {
     fn bump_tab_list(&self) {
+        self.focus_active_tab();
         let next = self.tab_list_watch.borrow().wrapping_add(1);
         let _ = self.tab_list_watch.send(next);
+    }
+
+    /// Gives the active tab input focus when it changes, as a foreground browser window
+    /// would; a headless window is otherwise never focused, which pages can see in
+    /// `document.hasFocus()`.
+    fn focus_active_tab(&self) {
+        let session = {
+            let mut pool = self.tab_pool.lock().unwrap();
+            let active = pool.active_tab_id;
+            if active == 0 || pool.focused_tab_id == active {
+                return;
+            }
+            let Some(entry) = pool
+                .tabs
+                .iter()
+                .find(|t| t.tab_id == active && t.kind == TabKind::Tab)
+            else {
+                return;
+            };
+            let session = Arc::clone(&entry.session);
+            pool.focused_tab_id = active;
+            session
+        };
+        session.bring_to_front();
+    }
+
+    fn apply_environment(&self, session: &ChromiumSession) {
+        self.environment.lock().unwrap().current().apply_to(session);
+    }
+
+    /// Merges a client's environment report (see `OwnedEnvironment::update`) and, when it
+    /// takes effect, applies it to every tab. Returns whether it took effect.
+    fn update_environment(&self, update: ClientEnvironment, initial: bool) -> bool {
+        let current = {
+            let mut owned = self.environment.lock().unwrap();
+            if !owned.update(update, initial) {
+                return false;
+            }
+            owned.current().clone()
+        };
+        let sessions: Vec<Arc<ChromiumSession>> = self
+            .tab_pool
+            .lock()
+            .unwrap()
+            .tabs
+            .iter()
+            .map(|t| Arc::clone(&t.session))
+            .collect();
+        for session in &sessions {
+            current.apply_to(session);
+        }
+        tracing::info!(environment = %current.to_json(), tabs = sessions.len(), "applied client environment");
+        true
     }
 
     /// Sender for tabs a page asks to open (window.open, target=_blank, modifier clicks).
@@ -708,7 +770,8 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         wt_info: wt_listener.as_ref().map(|l| l.info.clone()),
         active_clients: Arc::new(AtomicUsize::new(0)),
         last_activity_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
-        color_scheme: Arc::new(Mutex::new(None)),
+        environment: Arc::new(Mutex::new(OwnedEnvironment::default())),
+        display: BrowserDisplay::new(),
         auth_token: args
             .auth_token
             .or_else(|| std::env::var("BROWSISH_AUTH_TOKEN").ok())
@@ -743,13 +806,14 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         }
     });
 
-    // Adopt tabs, popups, side panels and offscreen documents that Chrome creates itself.
-    let (target_tx, mut target_rx) = mpsc::unbounded_channel::<Value>();
-    state.chrome_bridge.set_target_sink(target_tx);
-    let target_state = Arc::clone(&state);
+    // Adopt tabs, popups, side panels and offscreen documents that Chrome creates itself,
+    // and show the favicons the browser downloads.
+    let (tab_event_tx, mut tab_event_rx) = mpsc::unbounded_channel::<Value>();
+    state.chrome_bridge.set_tab_event_sink(tab_event_tx);
+    let tab_event_state = Arc::clone(&state);
     tokio::spawn(async move {
-        while let Some(event) = target_rx.recv().await {
-            targets::handle_target_event(&target_state, &event).await;
+        while let Some(event) = tab_event_rx.recv().await {
+            targets::handle_tab_event(&tab_event_state, &event).await;
         }
     });
 
@@ -809,7 +873,10 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/api/activity", get(activity_handler))
         .route("/api/capabilities", get(capabilities_handler))
-        .route("/api/theme", get(get_theme_handler).post(set_theme_handler))
+        .route(
+            "/api/environment",
+            get(get_environment_handler).post(set_environment_handler),
+        )
         .route("/api/viewport", post(set_viewport_handler))
         .route("/ws", get(ws_handler))
         .route("/api/events", get(events_ws_handler))
@@ -1075,7 +1142,7 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
     let full_chrome = state.chrome_bridge.has_chrome_host();
     let pending_prompts = state.chrome_bridge.prompts.lock().unwrap().pending_count();
     let unread_notifications = state.chrome_bridge.notifications.lock().unwrap().unread_count();
-    let color_scheme = state.color_scheme.lock().unwrap().clone();
+    let environment = state.environment.lock().unwrap().current().to_json();
     json_resp(
         StatusCode::OK,
         json!({
@@ -1087,74 +1154,38 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
             "chrome_urls": full_chrome,
             "pending_prompts": pending_prompts,
             "unread_notifications": unread_notifications,
-            "color_scheme": color_scheme,
+            "environment": environment,
         }),
     )
 }
 
-async fn get_theme_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let color_scheme = state.color_scheme.lock().unwrap().clone();
-    json_resp(StatusCode::OK, json!({ "color_scheme": color_scheme }))
+async fn get_environment_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let environment = state.environment.lock().unwrap().current().to_json();
+    json_resp(StatusCode::OK, environment)
 }
 
-async fn set_theme_handler(
+/// A read/write client reports its color scheme and timezone: on connect with
+/// `initial: true` (claiming the environment if nobody has), then as they change.
+async fn set_environment_handler(
     State(state): State<Arc<AppState>>,
     body: String,
 ) -> impl IntoResponse {
     let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
-    let Some(raw) = parsed.get("color_scheme").and_then(Value::as_str) else {
-        return json_resp(
-            StatusCode::BAD_REQUEST,
-            json!({ "error": "missing color_scheme (expected 'dark' or 'light')" }),
-        );
-    };
-    let scheme = match raw.trim().to_ascii_lowercase().as_str() {
-        "dark" => "dark".to_owned(),
-        "light" => "light".to_owned(),
-        _ => {
-            return json_resp(
-                StatusCode::BAD_REQUEST,
-                json!({ "error": "invalid color_scheme (expected 'dark' or 'light')" }),
-            );
-        }
+    let update = match ClientEnvironment::from_json(&parsed) {
+        Ok(update) => update,
+        Err(error) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": error })),
     };
     let initial = parsed
         .get("initial")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-
-    let applied = {
-        let mut guard = state.color_scheme.lock().unwrap();
-        if initial && guard.is_some() {
-            false
-        } else {
-            *guard = Some(scheme.clone());
-            true
-        }
-    };
-
-    let active_scheme = state.color_scheme.lock().unwrap().clone();
-    if applied {
-        let sessions: Vec<Arc<ChromiumSession>> = state
-            .tab_pool
-            .lock()
-            .unwrap()
-            .tabs
-            .iter()
-            .map(|t| Arc::clone(&t.session))
-            .collect();
-        for s in sessions {
-            s.set_color_scheme(&scheme);
-        }
-        tracing::info!(%scheme, "propagated prefers-color-scheme to remote Chrome tabs");
-    }
-
+    let applied = state.update_environment(update, initial);
     json_resp(
         StatusCode::OK,
         json!({
             "ok": true,
             "applied": applied,
-            "color_scheme": active_scheme,
+            "environment": state.environment.lock().unwrap().current().to_json(),
         }),
     )
 }
@@ -1184,18 +1215,9 @@ async fn set_viewport_handler(
     let w = (width as f32).clamp(200.0, 7680.0);
     let h = (height as f32).clamp(120.0, 4320.0);
 
-    let scheme: Option<String> = parsed
-        .get("color_scheme")
-        .and_then(Value::as_str)
-        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-            "dark" => Some("dark".to_owned()),
-            "light" => Some("light".to_owned()),
-            _ => None,
-        });
-
-    if let Some(ref s) = scheme {
-        *state.color_scheme.lock().unwrap() = Some(s.clone());
-    }
+    // "Resize to this device" also makes this device the environment's owner.
+    let environment = ClientEnvironment::from_json(&parsed).unwrap_or_default();
+    state.update_environment(environment, false);
 
     let sessions: Vec<Arc<ChromiumSession>> = {
         let mut pool = state.tab_pool.lock().unwrap();
@@ -1205,18 +1227,14 @@ async fn set_viewport_handler(
 
     for s in &sessions {
         s.set_viewport(w, h);
-        if let Some(ref cs) = scheme {
-            s.set_color_scheme(cs);
-        }
     }
 
     tracing::info!(
         width = w,
         height = h,
         dpr,
-        color_scheme = ?scheme,
         tabs = sessions.len(),
-        "resized remote Chrome window & theme to current device"
+        "resized remote Chrome window to current device"
     );
 
     json_resp(
@@ -1226,7 +1244,7 @@ async fn set_viewport_handler(
             "width": w.round() as u32,
             "height": h.round() as u32,
             "dpr": dpr,
-            "color_scheme": state.color_scheme.lock().unwrap().clone(),
+            "environment": state.environment.lock().unwrap().current().to_json(),
             "tabs_updated": sessions.len(),
         }),
     )
@@ -2318,6 +2336,7 @@ async fn open_tab_session(
 
             let (session, handle) = ChromiumSession::from_in_process(
                 url,
+                Arc::clone(&state.display),
                 Some(state.meta_notify_tx.clone()),
                 state.page_open_tab_tx(),
                 Some(Arc::clone(&state.downloads)),
@@ -2341,9 +2360,7 @@ async fn open_tab_session(
             (host.open_tab)(tab_id_u64, url.as_ptr().cast::<c_char>(), url.len(), w, h);
             session.set_ui_event_tx(tab_id, state.ui_event_tx.clone());
             session.initialize_in_process(viewport_w, viewport_h);
-            if let Some(scheme) = state.color_scheme.lock().unwrap().clone() {
-                session.set_color_scheme(&scheme);
-            }
+            state.apply_environment(&session);
 
             Ok((tab_id, Arc::new(session)))
         }
@@ -2367,9 +2384,7 @@ async fn open_tab_session(
             )
             .await?;
             session.set_ui_event_tx(tab_id, state.ui_event_tx.clone());
-            if let Some(scheme) = state.color_scheme.lock().unwrap().clone() {
-                session.set_color_scheme(&scheme);
-            }
+            state.apply_environment(&session);
             Ok((tab_id, Arc::new(session)))
         }
         ProducerBackend::Synthetic => Err(ChromiumError::Cdp(
@@ -2698,6 +2713,8 @@ async fn drive_chromium_session(
                             send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                             let sub_id = session.attach(out_tx.clone(), Arc::clone(&known));
                             active = Some((tab_id, session, sub_id));
+                            // A requested tab can become active without a tab list change.
+                            state.focus_active_tab();
                         }
                         ClientMessage::ViewportResize { viewport_w, viewport_h, dpr } => {
                             viewport = (viewport_w, viewport_h, dpr);

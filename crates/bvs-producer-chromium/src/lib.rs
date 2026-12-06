@@ -1,4 +1,6 @@
 mod a11y;
+mod cdp;
+mod display;
 mod font_subsetter;
 mod keys;
 mod oopif;
@@ -18,6 +20,8 @@ use bvs_proto::{
     MSG_EVICT_RESOURCES, MSG_SCENE_FRAME, MSG_UPDATE_EXTERNAL_TEXTURE, NavActionKind, PointerKind,
     Rect, SelectOptionItem, ServerMessage, content_id, encode_server_message,
 };
+use cdp::Cdp;
+pub use display::BrowserDisplay;
 use font_subsetter::FontSubsetter;
 use futures_util::{SinkExt, StreamExt};
 use keys::{cdp_modifiers, virtual_key_code};
@@ -28,7 +32,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 const FLAG_ZSTD: u8 = 1 << 0;
@@ -147,12 +151,11 @@ struct CdpProxySubscriber {
 }
 
 /// Live bidirectional CDP proxy handle multiplexed onto a tab's existing `DevToolsAgentHost`.
-/// External CDP request IDs are remapped into `next_cdp_id` so they never collide with
-/// internal `browsish` CDP calls, and restored on the way back.
+/// External CDP request IDs are remapped onto the tab's own command ids so they never
+/// collide with internal `browsish` CDP calls, and restored on the way back.
 pub struct CdpProxyHandle {
     id: u64,
-    cdp_tx: mpsc::UnboundedSender<Value>,
-    next_cdp_id: Arc<AtomicU64>,
+    cdp: Cdp,
     id_map: Arc<Mutex<HashMap<u64, Value>>>,
     proxies: Arc<Mutex<Vec<CdpProxySubscriber>>>,
     rx: mpsc::UnboundedReceiver<String>,
@@ -167,18 +170,18 @@ impl CdpProxyHandle {
         };
         let mut remapped_id: Option<u64> = None;
         if let Some(orig_id) = obj.get("id").cloned() {
-            let internal_id = self.next_cdp_id.fetch_add(1, Ordering::Relaxed);
+            let internal_id = self.cdp.alloc_id();
             self.id_map.lock().unwrap().insert(internal_id, orig_id);
             obj.insert("id".to_owned(), json!(internal_id));
             remapped_id = Some(internal_id);
         }
-        if self.cdp_tx.send(val).is_err() {
-            if let Some(internal_id) = remapped_id {
-                self.id_map.lock().unwrap().remove(&internal_id);
-            }
-            return Err(ChromiumError::Cdp("CDP channel closed".into()));
+        let sent = self.cdp.send_message(val);
+        if sent.is_err()
+            && let Some(internal_id) = remapped_id
+        {
+            self.id_map.lock().unwrap().remove(&internal_id);
         }
-        Ok(())
+        sent
     }
 
     pub async fn recv(&mut self) -> Option<String> {
@@ -201,13 +204,17 @@ pub struct ChromiumSession {
     on_close: Option<Box<dyn FnOnce() + Send + Sync>>,
     sink: Arc<SessionSink>,
     font_subsetter: Arc<Mutex<FontSubsetter>>,
-    cdp_tx: mpsc::UnboundedSender<Value>,
-    next_cdp_id: Arc<AtomicU64>,
+    cdp: Cdp,
     pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>>,
-    pending_cdp_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>>,
     meta_state: Arc<Mutex<PageMetaState>>,
-    last_viewport: Mutex<(u32, u32)>,
+    /// Viewport the client last asked for, in CSS pixels.
+    last_viewport: Arc<Mutex<(u32, u32)>>,
+    /// The browser display this tab's window lives on.
+    display: Arc<BrowserDisplay>,
+    /// True while `Emulation.setDeviceMetricsOverride` sizes the viewport (mobile
+    /// emulation, or the fallback when the window can't be resized).
+    metrics_override: Arc<AtomicBool>,
     /// True for surfaces Chrome sizes itself (extension popups auto-size to
     /// their content, side panels follow the panel): client viewport changes
     /// must not override their device metrics.
@@ -256,6 +263,52 @@ fn device_metrics_override_params(w: u32, h: u32, mobile: bool) -> Value {
     })
 }
 
+/// What it takes to size one tab's viewport, detached from the session so a resize can
+/// run on a task of its own.
+struct ViewportSizer {
+    cdp: Cdp,
+    display: Arc<BrowserDisplay>,
+    last_viewport: Arc<Mutex<(u32, u32)>>,
+    mobile_emulation: Arc<AtomicBool>,
+    metrics_override: Arc<AtomicBool>,
+}
+
+impl ViewportSizer {
+    /// Sizes the viewport by emulation. Pages render in 1:1 CSS pixels; the client scales
+    /// by its own device pixel ratio.
+    fn override_metrics(&self, mobile: bool) {
+        let (w, h) = *self.last_viewport.lock().unwrap();
+        self.metrics_override.store(true, Ordering::Relaxed);
+        self.cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            device_metrics_override_params(w, h, mobile),
+        );
+    }
+
+    async fn fit_desktop(&self) {
+        match self
+            .display
+            .fit_window(&self.cdp, &self.last_viewport)
+            .await
+        {
+            Ok(()) => {
+                if !self.mobile_emulation.load(Ordering::Relaxed)
+                    && self.metrics_override.swap(false, Ordering::Relaxed)
+                {
+                    self.cdp
+                        .send("Emulation.clearDeviceMetricsOverride", json!({}));
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "could not size the browser window; emulating the viewport");
+                if !self.mobile_emulation.load(Ordering::Relaxed) {
+                    self.override_metrics(false);
+                }
+            }
+        }
+    }
+}
+
 impl ChromiumSession {
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
@@ -297,6 +350,8 @@ impl ChromiumSession {
         open_tab_tx: Option<mpsc::UnboundedSender<(String, bool)>>,
         downloads: Option<DownloadRegistry>,
     ) -> Result<Self, ChromiumError> {
+        // Each spawned tab is a browser process of its own, with its own display.
+        let display = BrowserDisplay::new();
         let socket_path = std::env::temp_dir().join(format!("browsish-{session_id}.sock"));
         let _ = std::fs::remove_file(&socket_path);
         let unix_listener = UnixListener::bind(&socket_path)?;
@@ -349,8 +404,6 @@ impl ChromiumSession {
 
         let acked_input_seq = Arc::new(AtomicU64::new(0));
         let pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let pending_cdp_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let font_subsetter = Arc::new(Mutex::new(FontSubsetter::new()));
         let oopif_composer = Arc::new(Mutex::new(OopifComposer::default()));
@@ -415,8 +468,7 @@ impl ChromiumSession {
             .map_err(|e| ChromiumError::Cdp(e.to_string()))?;
         let (mut ws_write, mut ws_read) = ws_stream.split();
 
-        let (cdp_tx, mut cdp_rx) = mpsc::unbounded_channel::<Value>();
-        let next_cdp_id = Arc::new(AtomicU64::new(1));
+        let (cdp, mut cdp_rx) = Cdp::new();
 
         let writer_task = tokio::spawn(async move {
             while let Some(cmd) = cdp_rx.recv().await {
@@ -431,19 +483,10 @@ impl ChromiumSession {
             ..PageMetaState::default()
         }));
         let cursor_probe_in_flight = Arc::new(AtomicBool::new(false));
-        let (cursor_regions_tx, cursor_regions_task) = spawn_cursor_regions_publisher(
-            cdp_tx.clone(),
-            Arc::clone(&next_cdp_id),
-            Arc::clone(&pending_cdp_calls),
-            Arc::clone(&sink),
-        );
-        let (a11y_trigger_tx, a11y_task) = spawn_a11y_publisher(
-            cdp_tx.clone(),
-            Arc::clone(&next_cdp_id),
-            Arc::clone(&pending_cdp_calls),
-            Arc::clone(&sink),
-            cursor_regions_tx,
-        );
+        let (cursor_regions_tx, cursor_regions_task) =
+            spawn_cursor_regions_publisher(cdp.clone(), Arc::clone(&sink));
+        let (a11y_trigger_tx, a11y_task) =
+            spawn_a11y_publisher(cdp.clone(), Arc::clone(&sink), cursor_regions_tx);
 
         let download_dir = std::env::temp_dir().join("browsish-downloads");
         let _ = std::fs::create_dir_all(&download_dir);
@@ -458,15 +501,13 @@ impl ChromiumSession {
         let reader_downloads = downloads.clone();
         let reader_ack = Arc::clone(&acked_input_seq);
         let reader_pending = Arc::clone(&pending_scroll_acks);
-        let reader_cdp_calls = Arc::clone(&pending_cdp_calls);
         let cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>> = Arc::new(Mutex::new(Vec::new()));
         let reader_cdp_proxies = Arc::clone(&cdp_proxies);
         let ui_event_tx: Arc<Mutex<Option<(u32, mpsc::UnboundedSender<Value>)>>> =
             Arc::new(Mutex::new(None));
         let reader_ui_event_tx = Arc::clone(&ui_event_tx);
         let reader_meta_state = Arc::clone(&meta_state);
-        let reader_cdp_tx = cdp_tx.clone();
-        let reader_next_id = Arc::clone(&next_cdp_id);
+        let reader_cdp = cdp.clone();
         let reader_task = tokio::spawn(async move {
             while let Some(Ok(msg)) = ws_read.next().await {
                 let WsMsg::Text(txt) = msg else { continue };
@@ -474,11 +515,9 @@ impl ChromiumSession {
                     &txt,
                     &reader_pending,
                     &reader_ack,
-                    &reader_cdp_calls,
                     &reader_cdp_proxies,
                     &reader_meta_state,
-                    &reader_cdp_tx,
-                    &reader_next_id,
+                    &reader_cdp,
                     &meta_sink,
                     &reader_a11y_tx,
                     reader_open_tab_tx.as_ref(),
@@ -496,13 +535,13 @@ impl ChromiumSession {
             on_close: None,
             sink,
             font_subsetter,
-            cdp_tx,
-            next_cdp_id,
+            cdp,
             pending_scroll_acks,
-            pending_cdp_calls,
             cdp_proxies,
             meta_state,
-            last_viewport: Mutex::new((0, 0)),
+            last_viewport: Arc::new(Mutex::new((0, 0))),
+            display,
+            metrics_override: Arc::new(AtomicBool::new(false)),
             native_viewport: AtomicBool::new(false),
             mobile_emulation: Arc::new(AtomicBool::new(false)),
             has_native_cursor: false,
@@ -531,8 +570,10 @@ impl ChromiumSession {
     ///
     /// Call `initialize_in_process(viewport_w, viewport_h)` right after posting `open_tab`
     /// to Chromium so initial CDP setup commands are guaranteed to arrive after the tab exists.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_in_process<F, C>(
         initial_url: &str,
+        display: Arc<BrowserDisplay>,
         on_meta_change: Option<mpsc::UnboundedSender<()>>,
         open_tab_tx: Option<mpsc::UnboundedSender<(String, bool)>>,
         downloads: Option<DownloadRegistry>,
@@ -546,8 +587,6 @@ impl ChromiumSession {
         let acked_input_seq = Arc::new(AtomicU64::new(0));
         let pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let pending_cdp_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
         let font_subsetter = Arc::new(Mutex::new(FontSubsetter::new()));
         let oopif_composer = Arc::new(Mutex::new(OopifComposer::default()));
         let sink = Arc::new(SessionSink::new(on_meta_change));
@@ -556,9 +595,8 @@ impl ChromiumSession {
             ..PageMetaState::default()
         }));
         let cursor_probe_in_flight = Arc::new(AtomicBool::new(false));
-        let next_cdp_id = Arc::new(AtomicU64::new(1));
 
-        let (cdp_tx, mut cdp_rx) = mpsc::unbounded_channel::<Value>();
+        let (cdp, mut cdp_rx) = Cdp::new();
         let writer_task = tokio::spawn(async move {
             while let Some(cmd) = cdp_rx.recv().await {
                 let txt = cmd.to_string();
@@ -566,32 +604,21 @@ impl ChromiumSession {
             }
         });
 
-        let (cursor_regions_tx, cursor_regions_task) = spawn_cursor_regions_publisher(
-            cdp_tx.clone(),
-            Arc::clone(&next_cdp_id),
-            Arc::clone(&pending_cdp_calls),
-            Arc::clone(&sink),
-        );
-        let (a11y_trigger_tx, a11y_task) = spawn_a11y_publisher(
-            cdp_tx.clone(),
-            Arc::clone(&next_cdp_id),
-            Arc::clone(&pending_cdp_calls),
-            Arc::clone(&sink),
-            cursor_regions_tx.clone(),
-        );
+        let (cursor_regions_tx, cursor_regions_task) =
+            spawn_cursor_regions_publisher(cdp.clone(), Arc::clone(&sink));
+        let (a11y_trigger_tx, a11y_task) =
+            spawn_a11y_publisher(cdp.clone(), Arc::clone(&sink), cursor_regions_tx.clone());
 
         let (cdp_in_tx, mut cdp_in_rx) = mpsc::unbounded_channel::<String>();
         let reader_pending = Arc::clone(&pending_scroll_acks);
         let reader_ack = Arc::clone(&acked_input_seq);
-        let reader_cdp_calls = Arc::clone(&pending_cdp_calls);
         let cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>> = Arc::new(Mutex::new(Vec::new()));
         let reader_cdp_proxies = Arc::clone(&cdp_proxies);
         let ui_event_tx: Arc<Mutex<Option<(u32, mpsc::UnboundedSender<Value>)>>> =
             Arc::new(Mutex::new(None));
         let reader_ui_event_tx = Arc::clone(&ui_event_tx);
         let reader_meta_state = Arc::clone(&meta_state);
-        let reader_cdp_tx = cdp_tx.clone();
-        let reader_next_id = Arc::clone(&next_cdp_id);
+        let reader_cdp = cdp.clone();
         let download_dir = std::env::temp_dir().join("browsish-downloads");
         let _ = std::fs::create_dir_all(&download_dir);
         let pending_downloads: Arc<Mutex<HashMap<String, String>>> =
@@ -609,11 +636,9 @@ impl ChromiumSession {
                     &txt,
                     &reader_pending,
                     &reader_ack,
-                    &reader_cdp_calls,
                     &reader_cdp_proxies,
                     &reader_meta_state,
-                    &reader_cdp_tx,
-                    &reader_next_id,
+                    &reader_cdp,
                     &reader_sink,
                     &reader_a11y_tx,
                     reader_open_tab_tx.as_ref(),
@@ -660,13 +685,13 @@ impl ChromiumSession {
             on_close: Some(Box::new(on_close)),
             sink,
             font_subsetter,
-            cdp_tx,
-            next_cdp_id,
+            cdp,
             pending_scroll_acks,
-            pending_cdp_calls,
             cdp_proxies,
             meta_state,
-            last_viewport: Mutex::new((0, 0)),
+            last_viewport: Arc::new(Mutex::new((0, 0))),
+            display,
+            metrics_override: Arc::new(AtomicBool::new(false)),
             native_viewport: AtomicBool::new(false),
             mobile_emulation: Arc::new(AtomicBool::new(false)),
             has_native_cursor: true,
@@ -727,18 +752,10 @@ impl ChromiumSession {
         let _ = self.a11y_trigger_tx.send(());
         if let Some((w, h)) = viewport {
             *self.last_viewport.lock().unwrap() = (w, h);
-            // Render in 1:1 CSS logical pixels remotely; the local CanvasKit GPU scales by client
-            // DPR so all vector paths and SFNT glyphs rasterize natively at 2x/3x Retina without
-            // double-scaling.
-            self.send_cdp(
-                "Emulation.setDeviceMetricsOverride",
-                device_metrics_override_params(w, h, false),
-            );
+            self.apply_viewport();
         }
         spawn_refresh_nav_meta(
-            self.cdp_tx.clone(),
-            Arc::clone(&self.next_cdp_id),
-            Arc::clone(&self.pending_cdp_calls),
+            self.cdp.clone(),
             Arc::clone(&self.meta_state),
             Arc::clone(&self.sink),
         );
@@ -754,6 +771,21 @@ impl ChromiumSession {
 
     pub fn detach_if(&self, sub_id: u64) {
         self.sink.detach_if(sub_id);
+    }
+
+    /// Sets the tab's favicon (a `data:` URL, or empty for none). The browser host
+    /// supplies it from the favicon the browser itself downloaded, so Browsish never
+    /// requests icons from inside the page.
+    pub fn set_favicon(&self, data_url: &str) {
+        let meta = {
+            let mut st = self.meta_state.lock().unwrap();
+            if st.favicon_url == data_url {
+                return;
+            }
+            st.favicon_url = data_url.to_owned();
+            st.to_message()
+        };
+        self.sink.emit_meta(encode_server_message(&meta));
     }
 
     pub fn tab_summary(&self) -> (String, String, bool, String) {
@@ -801,22 +833,50 @@ impl ChromiumSession {
         );
     }
 
+    /// Makes the page report `timezone` (an IANA zone id such as `America/New_York`) in
+    /// `Date` and `Intl`, for its main thread and workers.
+    pub fn set_timezone(&self, timezone: &str) {
+        self.send_cdp(
+            "Emulation.setTimezoneOverride",
+            json!({ "timezoneId": timezone }),
+        );
+    }
+
+    /// Activates this tab and gives its page input focus, so `document.hasFocus()` and
+    /// focus events behave as in a foreground browser window.
+    pub fn bring_to_front(&self) {
+        self.send_cdp("Page.bringToFront", json!({}));
+    }
+
     pub fn set_viewport(&self, viewport_w: f32, viewport_h: f32) {
         if self.native_viewport.load(Ordering::Relaxed) {
             return;
         }
-        let (w, h) = clamp_viewport(viewport_w, viewport_h);
-        *self.last_viewport.lock().unwrap() = (w, h);
-        let mobile = self.mobile_emulation.load(Ordering::Relaxed);
-        self.send_cdp(
-            "Emulation.setDeviceMetricsOverride",
-            device_metrics_override_params(w, h, mobile),
-        );
+        *self.last_viewport.lock().unwrap() = clamp_viewport(viewport_w, viewport_h);
+        self.apply_viewport();
         let _ = self.a11y_trigger_tx.send(());
     }
 
-    /// Returns true if this tab (or an accessible iframe inside it) hosts the Browsish
-    /// web client identified by `token` (`window.__browsishClientToken`).
+    /// Sizes the viewport to `last_viewport`: by device-metrics emulation in mobile mode,
+    /// otherwise by resizing the real browser window (see [`BrowserDisplay`]).
+    fn apply_viewport(&self) {
+        let viewport = ViewportSizer {
+            cdp: self.cdp.clone(),
+            display: Arc::clone(&self.display),
+            last_viewport: Arc::clone(&self.last_viewport),
+            mobile_emulation: Arc::clone(&self.mobile_emulation),
+            metrics_override: Arc::clone(&self.metrics_override),
+        };
+        if self.mobile_emulation.load(Ordering::Relaxed) {
+            viewport.override_metrics(true);
+        } else {
+            tokio::spawn(async move { viewport.fit_desktop().await });
+        }
+    }
+
+    /// Returns true if this tab (or a same-origin iframe inside it) hosts the Browsish
+    /// web client identified by `token`, which the client publishes as the
+    /// `data-browsish-client-token` attribute of its document element.
     pub async fn has_client_token(&self, token: &str) -> bool {
         let Ok(token_json) = serde_json::to_string(token) else {
             return false;
@@ -828,7 +888,9 @@ impl ChromiumSession {
                 const check = (w) => {{ \
                     if (!w || seen.has(w)) return false; \
                     seen.add(w); \
-                    try {{ if (w.__browsishClientToken === target) return true; }} catch (_) {{ return false; }} \
+                    try {{ \
+                        if (w.document.documentElement.getAttribute('data-browsish-client-token') === target) return true; \
+                    }} catch (_) {{ return false; }} \
                     try {{ \
                         for (let i = 0; i < w.frames.length; i++) {{ \
                             if (check(w.frames[i])) return true; \
@@ -839,17 +901,11 @@ impl ChromiumSession {
                 return check(window); \
             }})()"
         );
-        let call = cdp_call_raw(
-            &self.cdp_tx,
-            &self.next_cdp_id,
-            &self.pending_cdp_calls,
-            "Runtime.evaluate",
-            json!({
-                "expression": expr,
-                "returnByValue": true,
-                "silent": true,
-            }),
-        );
+        let call = self.cdp.evaluate(json!({
+            "expression": expr,
+            "returnByValue": true,
+            "silent": true,
+        }));
         match tokio::time::timeout(Duration::from_millis(300), call).await {
             Ok(Ok(val)) => val
                 .pointer("/result/value")
@@ -868,14 +924,7 @@ impl ChromiumSession {
         if let Some(txt) = prompt_text {
             params["promptText"] = json!(txt);
         }
-        cdp_call_raw(
-            &self.cdp_tx,
-            &self.next_cdp_id,
-            &self.pending_cdp_calls,
-            "Page.handleJavaScriptDialog",
-            params,
-        )
-        .await?;
+        self.cdp.call("Page.handleJavaScriptDialog", params).await?;
         Ok(())
     }
 
@@ -885,40 +934,28 @@ impl ChromiumSession {
         user_agent: Option<&str>,
     ) -> Result<(), ChromiumError> {
         self.mobile_emulation.store(mobile, Ordering::Relaxed);
-        let (w, h) = {
-            let vp = *self.last_viewport.lock().unwrap();
-            (vp.0.max(MIN_VIEWPORT_W), vp.1.max(MIN_VIEWPORT_H))
-        };
+        {
+            let mut vp = self.last_viewport.lock().unwrap();
+            *vp = (vp.0.max(MIN_VIEWPORT_W), vp.1.max(MIN_VIEWPORT_H));
+        }
         let default_ua = if mobile {
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
         } else {
             ""
         };
         let ua = user_agent.unwrap_or(default_ua);
-        let _ = cdp_call_raw(
-            &self.cdp_tx,
-            &self.next_cdp_id,
-            &self.pending_cdp_calls,
-            "Emulation.setUserAgentOverride",
-            json!({ "userAgent": ua }),
-        )
-        .await;
-        let _ = cdp_call_raw(
-            &self.cdp_tx,
-            &self.next_cdp_id,
-            &self.pending_cdp_calls,
-            "Emulation.setTouchEmulationEnabled",
-            json!({ "enabled": mobile, "maxTouchPoints": if mobile { 5 } else { 0 } }),
-        )
-        .await;
-        cdp_call_raw(
-            &self.cdp_tx,
-            &self.next_cdp_id,
-            &self.pending_cdp_calls,
-            "Emulation.setDeviceMetricsOverride",
-            device_metrics_override_params(w, h, mobile),
-        )
-        .await?;
+        let _ = self
+            .cdp
+            .call("Emulation.setUserAgentOverride", json!({ "userAgent": ua }))
+            .await;
+        let _ = self
+            .cdp
+            .call(
+                "Emulation.setTouchEmulationEnabled",
+                json!({ "enabled": mobile, "maxTouchPoints": if mobile { 5 } else { 0 } }),
+            )
+            .await;
+        self.apply_viewport();
         Ok(())
     }
 
@@ -948,11 +985,7 @@ impl ChromiumSession {
                     }
                 };
                 if changed {
-                    let mobile = self.mobile_emulation.load(Ordering::Relaxed);
-                    self.send_cdp(
-                        "Emulation.setDeviceMetricsOverride",
-                        device_metrics_override_params(w, h, mobile),
-                    );
+                    self.apply_viewport();
                     let _ = self.a11y_trigger_tx.send(());
                 }
             }
@@ -984,10 +1017,7 @@ impl ChromiumSession {
                     if let Some(id) = entry_id {
                         self.send_cdp("Page.navigateToHistoryEntry", json!({ "entryId": id }));
                     } else {
-                        self.send_cdp(
-                            "Runtime.evaluate",
-                            json!({ "expression": "history.back()" }),
-                        );
+                        self.run_page_script("history.back()");
                     }
                 }
                 NavActionKind::Forward => {
@@ -998,10 +1028,7 @@ impl ChromiumSession {
                     if let Some(id) = entry_id {
                         self.send_cdp("Page.navigateToHistoryEntry", json!({ "entryId": id }));
                     } else {
-                        self.send_cdp(
-                            "Runtime.evaluate",
-                            json!({ "expression": "history.forward()" }),
-                        );
+                        self.run_page_script("history.forward()");
                     }
                 }
                 NavActionKind::Reload => {
@@ -1036,22 +1063,15 @@ impl ChromiumSession {
                 let is_bg_tab_click = kind == PointerKind::Down
                     && (raw_button == 1 || (raw_button == 0 && (modifiers & (2 | 8)) != 0));
                 if is_bg_tab_click && let Some(open_tx) = self.open_tab_tx.clone() {
-                    let cdp_tx = self.cdp_tx.clone();
-                    let next_id = Arc::clone(&self.next_cdp_id);
-                    let pending = Arc::clone(&self.pending_cdp_calls);
+                    let cdp = self.cdp.clone();
                     let mods_cdp = cdp_modifiers(modifiers);
                     tokio::spawn(async move {
                         let expr = format!(
                             "(()=>{{const el=document.elementFromPoint({x},{y});const a=el&&el.closest?el.closest('a[href]'):null;return a&&a.href&&!/^javascript:/i.test(a.href)?a.href:'';}})()"
                         );
-                        if let Ok(res) = cdp_call_raw(
-                            &cdp_tx,
-                            &next_id,
-                            &pending,
-                            "Runtime.evaluate",
-                            json!({ "expression": expr, "returnByValue": true }),
-                        )
-                        .await
+                        if let Ok(res) = cdp
+                            .evaluate(json!({ "expression": expr, "returnByValue": true }))
+                            .await
                             && let Some(href) = res.pointer("/result/value").and_then(Value::as_str)
                             && !href.is_empty()
                         {
@@ -1060,11 +1080,9 @@ impl ChromiumSession {
                         }
                         // Not a link — forward the original click normally.
                         let btn = if raw_button == 1 { "middle" } else { "left" };
-                        let id = next_id.fetch_add(1, Ordering::Relaxed);
-                        let _ = cdp_tx.send(json!({
-                            "id": id,
-                            "method": "Input.dispatchMouseEvent",
-                            "params": {
+                        cdp.send(
+                            "Input.dispatchMouseEvent",
+                            json!({
                                 "type": "mousePressed",
                                 "x": x,
                                 "y": y,
@@ -1072,8 +1090,8 @@ impl ChromiumSession {
                                 "buttons": if raw_button == 1 { 4 } else { 1 },
                                 "clickCount": 1,
                                 "modifiers": mods_cdp,
-                            }
-                        }));
+                            }),
+                        );
                     });
                     return;
                 }
@@ -1182,9 +1200,7 @@ impl ChromiumSession {
                 {
                     // Probe for a native dropdown <select> at (x, y) since headless Chromium
                     // doesn't paint OS popup menus into cc::LayerTreeImpl.
-                    let cdp_tx = self.cdp_tx.clone();
-                    let next_id = Arc::clone(&self.next_cdp_id);
-                    let pending = Arc::clone(&self.pending_cdp_calls);
+                    let cdp = self.cdp.clone();
                     let sink = Arc::clone(&self.sink);
                     let ui_event_tx = Arc::clone(&self.ui_event_tx);
                     tokio::spawn(async move {
@@ -1212,14 +1228,9 @@ impl ChromiumSession {
                               }};
                             }})()"#
                         );
-                        if let Ok(res) = cdp_call_raw(
-                            &cdp_tx,
-                            &next_id,
-                            &pending,
-                            "Runtime.evaluate",
-                            json!({ "expression": expr, "returnByValue": true }),
-                        )
-                        .await
+                        if let Ok(res) = cdp
+                            .evaluate(json!({ "expression": expr, "returnByValue": true }))
+                            .await
                             && let Some(val) = res.pointer("/result/value")
                             && val.is_object()
                         {
@@ -1298,9 +1309,7 @@ impl ChromiumSession {
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                         .is_ok()
                 {
-                    let cdp_tx = self.cdp_tx.clone();
-                    let next_id = Arc::clone(&self.next_cdp_id);
-                    let pending = Arc::clone(&self.pending_cdp_calls);
+                    let cdp = self.cdp.clone();
                     let meta_state = Arc::clone(&self.meta_state);
                     let sink = Arc::clone(&self.sink);
                     let in_flight = Arc::clone(&self.cursor_probe_in_flight);
@@ -1308,14 +1317,9 @@ impl ChromiumSession {
                         let expr = format!(
                             "(()=>{{const el=document.elementFromPoint({x},{y});if(!el)return 0;const c=getComputedStyle(el).cursor;if(c==='pointer')return 1;if(c==='text'||c==='vertical-text')return 2;if(c==='grab')return 3;if(c==='grabbing')return 4;if(c==='not-allowed'||c==='no-drop')return 5;if(c==='ew-resize'||c==='col-resize'||c==='e-resize'||c==='w-resize')return 6;if(c==='ns-resize'||c==='row-resize'||c==='n-resize'||c==='s-resize')return 7;if(el.closest('a[href],button,[role=\"button\"],select,summary'))return 1;if(el.matches('input:not([type=button]):not([type=submit]):not([type=checkbox]):not([type=radio]),textarea,[contenteditable]'))return 2;return 0;}})()"
                         );
-                        if let Ok(res) = cdp_call_raw(
-                            &cdp_tx,
-                            &next_id,
-                            &pending,
-                            "Runtime.evaluate",
-                            json!({ "expression": expr, "returnByValue": true }),
-                        )
-                        .await
+                        if let Ok(res) = cdp
+                            .evaluate(json!({ "expression": expr, "returnByValue": true }))
+                            .await
                             && let Some(raw) = res.pointer("/result/value").and_then(Value::as_u64)
                             && let Some(cursor) = CursorKind::from_u8(raw as u8)
                         {
@@ -1396,21 +1400,14 @@ impl ChromiumSession {
 
                 // For Copy/Cut, extract the selected text BEFORE Cut mutates the DOM.
                 if want_clipboard_copy {
-                    let cdp_tx = self.cdp_tx.clone();
-                    let next_id = Arc::clone(&self.next_cdp_id);
-                    let pending = Arc::clone(&self.pending_cdp_calls);
+                    let cdp = self.cdp.clone();
                     let sink = Arc::clone(&self.sink);
                     let is_cut = code == "KeyX";
                     tokio::spawn(async move {
                         let expr = "(()=>{const ae=document.activeElement;if(ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA')&&typeof ae.selectionStart==='number'&&typeof ae.selectionEnd==='number'&&ae.selectionEnd>ae.selectionStart){return ae.value.slice(ae.selectionStart,ae.selectionEnd);}return window.getSelection?window.getSelection().toString():'';})()";
-                        if let Ok(res) = cdp_call_raw(
-                            &cdp_tx,
-                            &next_id,
-                            &pending,
-                            "Runtime.evaluate",
-                            json!({ "expression": expr, "returnByValue": true }),
-                        )
-                        .await
+                        if let Ok(res) = cdp
+                            .evaluate(json!({ "expression": expr, "returnByValue": true }))
+                            .await
                             && let Some(copied) =
                                 res.pointer("/result/value").and_then(Value::as_str)
                             && !copied.is_empty()
@@ -1421,14 +1418,9 @@ impl ChromiumSession {
                             sink.emit_transient(encode_server_message(&msg));
                         }
                         if is_cut {
-                            let _ = cdp_call_raw(
-                                &cdp_tx,
-                                &next_id,
-                                &pending,
-                                "Runtime.evaluate",
-                                json!({ "expression": "document.execCommand('cut')" }),
-                            )
-                            .await;
+                            let _ = cdp
+                                .evaluate(json!({ "expression": "document.execCommand('cut')" }))
+                                .await;
                         }
                     });
                     return;
@@ -1479,47 +1471,24 @@ impl ChromiumSession {
                 if backend_dom_node_id == 0 {
                     return;
                 }
-                let cdp_tx = self.cdp_tx.clone();
-                let next_id = Arc::clone(&self.next_cdp_id);
-                let pending = Arc::clone(&self.pending_cdp_calls);
+                let cdp = self.cdp.clone();
                 let trigger = self.a11y_trigger_tx.clone();
                 tokio::spawn(async move {
                     match action {
                         A11yActionKind::Focus => {
-                            let _ = cdp_call_raw(
-                                &cdp_tx,
-                                &next_id,
-                                &pending,
-                                "DOM.scrollIntoViewIfNeeded",
-                                json!({ "backendNodeId": backend_dom_node_id }),
-                            )
-                            .await;
-                            let _ = cdp_call_raw(
-                                &cdp_tx,
-                                &next_id,
-                                &pending,
-                                "DOM.focus",
-                                json!({ "backendNodeId": backend_dom_node_id }),
-                            )
-                            .await;
+                            let _ = cdp
+                                .call(
+                                    "DOM.scrollIntoViewIfNeeded",
+                                    json!({ "backendNodeId": backend_dom_node_id }),
+                                )
+                                .await;
+                            let _ = cdp
+                                .call("DOM.focus", json!({ "backendNodeId": backend_dom_node_id }))
+                                .await;
                         }
                         A11yActionKind::Click => {
-                            if let Ok(resolved) = cdp_call_raw(
-                                &cdp_tx,
-                                &next_id,
-                                &pending,
-                                "DOM.resolveNode",
-                                json!({ "backendNodeId": backend_dom_node_id }),
-                            )
-                            .await
-                                && let Some(obj_id) =
-                                    resolved.pointer("/object/objectId").and_then(Value::as_str)
-                            {
-                                let _ = cdp_call_raw(
-                                    &cdp_tx,
-                                    &next_id,
-                                    &pending,
-                                    "Runtime.callFunctionOn",
+                            if let Ok(obj_id) = cdp.resolve_node(backend_dom_node_id).await {
+                                let _ = cdp.call("Runtime.callFunctionOn",
                                     json!({
                                         "objectId": obj_id,
                                         "functionDeclaration": "function() { if (this.focus) this.focus(); if (this.click) this.click(); }",
@@ -1530,22 +1499,8 @@ impl ChromiumSession {
                             }
                         }
                         A11yActionKind::SetValue => {
-                            if let Ok(resolved) = cdp_call_raw(
-                                &cdp_tx,
-                                &next_id,
-                                &pending,
-                                "DOM.resolveNode",
-                                json!({ "backendNodeId": backend_dom_node_id }),
-                            )
-                            .await
-                                && let Some(obj_id) =
-                                    resolved.pointer("/object/objectId").and_then(Value::as_str)
-                            {
-                                let _ = cdp_call_raw(
-                                    &cdp_tx,
-                                    &next_id,
-                                    &pending,
-                                    "Runtime.callFunctionOn",
+                            if let Ok(obj_id) = cdp.resolve_node(backend_dom_node_id).await {
+                                let _ = cdp.call("Runtime.callFunctionOn",
                                     json!({
                                         "objectId": obj_id,
                                         "functionDeclaration": "function(v) { if (this.focus) this.focus(); if ('value' in this) { this.value = v; this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); } }",
@@ -1565,9 +1520,7 @@ impl ChromiumSession {
                 forward,
                 next,
             } => {
-                let cdp_tx = self.cdp_tx.clone();
-                let next_id = Arc::clone(&self.next_cdp_id);
-                let pending = Arc::clone(&self.pending_cdp_calls);
+                let cdp = self.cdp.clone();
                 let sink = Arc::clone(&self.sink);
                 let q_json = serde_json::to_string(&query).unwrap_or_else(|_| "\"\"".to_owned());
                 tokio::spawn(async move {
@@ -1643,14 +1596,9 @@ impl ChromiumSession {
                           return {{ active: total > 0 ? idx + 1 : 0, total }};
                         }})()"#
                     );
-                    if let Ok(res) = cdp_call_raw(
-                        &cdp_tx,
-                        &next_id,
-                        &pending,
-                        "Runtime.evaluate",
-                        json!({ "expression": expr, "returnByValue": true }),
-                    )
-                    .await
+                    if let Ok(res) = cdp
+                        .evaluate(json!({ "expression": expr, "returnByValue": true }))
+                        .await
                         && let Some(val) = res.pointer("/result/value")
                     {
                         let active_match =
@@ -1666,9 +1614,7 @@ impl ChromiumSession {
                 });
             }
             ClientMessage::SelectOption { index } => {
-                let cdp_tx = self.cdp_tx.clone();
-                let next_id = Arc::clone(&self.next_cdp_id);
-                let pending = Arc::clone(&self.pending_cdp_calls);
+                let cdp = self.cdp.clone();
                 let trigger = self.a11y_trigger_tx.clone();
                 tokio::spawn(async move {
                     let expr = if index >= 0 {
@@ -1678,14 +1624,9 @@ impl ChromiumSession {
                     } else {
                         "window.__browsishActiveSelect=null;".to_owned()
                     };
-                    let _ = cdp_call_raw(
-                        &cdp_tx,
-                        &next_id,
-                        &pending,
-                        "Runtime.evaluate",
-                        json!({ "expression": expr, "userGesture": true }),
-                    )
-                    .await;
+                    let _ = cdp
+                        .evaluate(json!({ "expression": expr, "userGesture": true }))
+                        .await;
                     let _ = trigger.send(());
                 });
             }
@@ -1700,9 +1641,7 @@ impl ChromiumSession {
                 } else {
                     0.0
                 };
-                let cdp_tx = self.cdp_tx.clone();
-                let next_id = Arc::clone(&self.next_cdp_id);
-                let pending = Arc::clone(&self.pending_cdp_calls);
+                let cdp = self.cdp.clone();
                 let meta_state = Arc::clone(&self.meta_state);
                 let sink = Arc::clone(&self.sink);
                 let ui_event_tx = Arc::clone(&self.ui_event_tx);
@@ -1781,14 +1720,9 @@ impl ChromiumSession {
                     let mut selection_text = String::new();
                     let mut is_editable = false;
 
-                    if let Ok(res) = cdp_call_raw(
-                        &cdp_tx,
-                        &next_id,
-                        &pending,
-                        "Runtime.evaluate",
-                        json!({ "expression": expr, "returnByValue": true }),
-                    )
-                    .await
+                    if let Ok(res) = cdp
+                        .evaluate(json!({ "expression": expr, "returnByValue": true }))
+                        .await
                         && let Some(val) = res.pointer("/result/value")
                         && val.is_object()
                     {
@@ -1842,24 +1776,21 @@ impl ChromiumSession {
     }
 
     fn send_cdp(&self, method: &str, params: Value) -> u64 {
-        let id = self.next_cdp_id.fetch_add(1, Ordering::Relaxed);
-        let _ = self.cdp_tx.send(json!({
-            "id": id,
-            "method": method,
-            "params": params,
-        }));
-        id
+        self.cdp.send(method, params)
+    }
+
+    /// Runs a fire-and-forget page script in Browsish's isolated world.
+    fn run_page_script(&self, expression: &'static str) {
+        let cdp = self.cdp.clone();
+        tokio::spawn(async move {
+            if let Err(err) = cdp.evaluate(json!({ "expression": expression })).await {
+                tracing::debug!(%err, expression, "page script failed");
+            }
+        });
     }
 
     pub async fn cdp_call(&self, method: &str, params: Value) -> Result<Value, ChromiumError> {
-        cdp_call_raw(
-            &self.cdp_tx,
-            &self.next_cdp_id,
-            &self.pending_cdp_calls,
-            method,
-            params,
-        )
-        .await
+        self.cdp.call(method, params).await
     }
 
     /// Attaches local server-staged file paths to a Chromium `<input type="file">` element.
@@ -1930,8 +1861,7 @@ impl ChromiumSession {
         }
         CdpProxyHandle {
             id,
-            cdp_tx: self.cdp_tx.clone(),
-            next_cdp_id: Arc::clone(&self.next_cdp_id),
+            cdp: self.cdp.clone(),
             id_map,
             proxies: Arc::clone(&self.cdp_proxies),
             rx,
@@ -2107,9 +2037,7 @@ const CURSOR_REGIONS_JS: &str = r#"(() => {
 })()"#;
 
 fn spawn_cursor_regions_publisher(
-    cdp_tx: mpsc::UnboundedSender<Value>,
-    next_id: Arc<AtomicU64>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    cdp: Cdp,
     sink: Arc<SessionSink>,
 ) -> (mpsc::UnboundedSender<()>, tokio::task::JoinHandle<()>) {
     let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel::<()>();
@@ -2133,17 +2061,12 @@ fn spawn_cursor_regions_publisher(
                 }
             }
 
-            let Ok(resp) = cdp_call_raw(
-                &cdp_tx,
-                &next_id,
-                &pending,
-                "Runtime.evaluate",
-                json!({
+            let Ok(resp) = cdp
+                .evaluate(json!({
                     "expression": CURSOR_REGIONS_JS,
                     "returnByValue": true,
-                }),
-            )
-            .await
+                }))
+                .await
             else {
                 continue;
             };
@@ -2191,9 +2114,7 @@ fn spawn_cursor_regions_publisher(
 }
 
 fn spawn_a11y_publisher(
-    cdp_tx: mpsc::UnboundedSender<Value>,
-    next_id: Arc<AtomicU64>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    cdp: Cdp,
     sink: Arc<SessionSink>,
     cursor_regions_tx: mpsc::UnboundedSender<()>,
 ) -> (mpsc::UnboundedSender<()>, tokio::task::JoinHandle<()>) {
@@ -2221,26 +2142,16 @@ fn spawn_a11y_publisher(
             }
             let _ = cursor_regions_tx.send(());
 
-            let Ok(ax_val) = cdp_call_raw(
-                &cdp_tx,
-                &next_id,
-                &pending,
-                "Accessibility.getFullAXTree",
-                json!({}),
-            )
-            .await
-            else {
+            let Ok(ax_val) = cdp.call("Accessibility.getFullAXTree", json!({})).await else {
                 continue;
             };
-            let snap_val = cdp_call_raw(
-                &cdp_tx,
-                &next_id,
-                &pending,
-                "DOMSnapshot.captureSnapshot",
-                json!({ "computedStyles": [] }),
-            )
-            .await
-            .ok();
+            let snap_val = cdp
+                .call(
+                    "DOMSnapshot.captureSnapshot",
+                    json!({ "computedStyles": [] }),
+                )
+                .await
+                .ok();
 
             let next_seq = tree_seq + 1;
             let Some(msg) = a11y::parse_cdp_ax_tree(&ax_val, snap_val.as_ref(), next_seq) else {
@@ -2276,11 +2187,9 @@ fn handle_cdp_incoming(
     txt: &str,
     pending_scroll_acks: &Mutex<HashMap<u64, u64>>,
     acked_input_seq: &AtomicU64,
-    pending_cdp_calls: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     cdp_proxies: &Arc<Mutex<Vec<CdpProxySubscriber>>>,
     meta_state: &Arc<Mutex<PageMetaState>>,
-    cdp_tx: &mpsc::UnboundedSender<Value>,
-    next_cdp_id: &Arc<AtomicU64>,
+    cdp: &Cdp,
     sink: &Arc<SessionSink>,
     a11y_trigger_tx: &mpsc::UnboundedSender<()>,
     open_tab_tx: Option<&mpsc::UnboundedSender<(String, bool)>>,
@@ -2296,9 +2205,7 @@ fn handle_cdp_incoming(
         if let Some(input_seq) = pending_scroll_acks.lock().unwrap().remove(&cdp_id) {
             acked_input_seq.fetch_max(input_seq, Ordering::Relaxed);
         }
-        if let Some(waiter) = pending_cdp_calls.lock().unwrap().remove(&cdp_id) {
-            let _ = waiter.send(val.clone());
-        }
+        cdp.complete(cdp_id, &val);
         let mut proxies = cdp_proxies.lock().unwrap();
         proxies.retain(|p| !p.tx.is_closed());
         for proxy in proxies.iter() {
@@ -2330,13 +2237,7 @@ fn handle_cdp_incoming(
                         st.to_message()
                     };
                     sink.emit_meta(encode_server_message(&meta));
-                    spawn_refresh_nav_meta(
-                        cdp_tx.clone(),
-                        Arc::clone(next_cdp_id),
-                        Arc::clone(pending_cdp_calls),
-                        Arc::clone(meta_state),
-                        Arc::clone(sink),
-                    );
+                    spawn_refresh_nav_meta(cdp.clone(), Arc::clone(meta_state), Arc::clone(sink));
                 }
             }
             "Page.navigatedWithinDocument" => {
@@ -2347,23 +2248,11 @@ fn handle_cdp_incoming(
                         st.to_message()
                     };
                     sink.emit_meta(encode_server_message(&meta));
-                    spawn_refresh_nav_meta(
-                        cdp_tx.clone(),
-                        Arc::clone(next_cdp_id),
-                        Arc::clone(pending_cdp_calls),
-                        Arc::clone(meta_state),
-                        Arc::clone(sink),
-                    );
+                    spawn_refresh_nav_meta(cdp.clone(), Arc::clone(meta_state), Arc::clone(sink));
                 }
             }
             "Page.domContentEventFired" => {
-                spawn_refresh_nav_meta(
-                    cdp_tx.clone(),
-                    Arc::clone(next_cdp_id),
-                    Arc::clone(pending_cdp_calls),
-                    Arc::clone(meta_state),
-                    Arc::clone(sink),
-                );
+                spawn_refresh_nav_meta(cdp.clone(), Arc::clone(meta_state), Arc::clone(sink));
             }
             "Page.loadEventFired" | "Page.frameStoppedLoading" => {
                 let maybe_meta = {
@@ -2378,13 +2267,7 @@ fn handle_cdp_incoming(
                 if let Some(meta) = maybe_meta {
                     sink.emit_meta(encode_server_message(&meta));
                     let _ = a11y_trigger_tx.send(());
-                    spawn_refresh_nav_meta(
-                        cdp_tx.clone(),
-                        Arc::clone(next_cdp_id),
-                        Arc::clone(pending_cdp_calls),
-                        Arc::clone(meta_state),
-                        Arc::clone(sink),
-                    );
+                    spawn_refresh_nav_meta(cdp.clone(), Arc::clone(meta_state), Arc::clone(sink));
                 }
             }
             "Page.windowOpen" => {
@@ -2506,59 +2389,10 @@ fn handle_cdp_incoming(
     }
 }
 
-async fn cdp_call_raw(
-    cdp_tx: &mpsc::UnboundedSender<Value>,
-    next_cdp_id: &AtomicU64,
-    pending_cdp_calls: &Mutex<HashMap<u64, oneshot::Sender<Value>>>,
-    method: &str,
-    params: Value,
-) -> Result<Value, ChromiumError> {
-    let id = next_cdp_id.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = oneshot::channel();
-    pending_cdp_calls.lock().unwrap().insert(id, tx);
-    if cdp_tx
-        .send(json!({
-            "id": id,
-            "method": method,
-            "params": params,
-        }))
-        .is_err()
-    {
-        pending_cdp_calls.lock().unwrap().remove(&id);
-        return Err(ChromiumError::Cdp("CDP channel closed".into()));
-    }
-    match tokio::time::timeout(Duration::from_secs(15), rx).await {
-        Ok(Ok(val)) => {
-            if let Some(err) = val.get("error") {
-                return Err(ChromiumError::Cdp(format!("{method} failed: {err}")));
-            }
-            Ok(val.get("result").cloned().unwrap_or(Value::Null))
-        }
-        Ok(Err(_)) => Err(ChromiumError::Cdp(format!("{method} channel dropped"))),
-        Err(_) => {
-            pending_cdp_calls.lock().unwrap().remove(&id);
-            Err(ChromiumError::Cdp(format!("{method} timed out")))
-        }
-    }
-}
-
-fn spawn_refresh_nav_meta(
-    cdp_tx: mpsc::UnboundedSender<Value>,
-    next_id: Arc<AtomicU64>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
-    meta_state: Arc<Mutex<PageMetaState>>,
-    sink: Arc<SessionSink>,
-) {
+fn spawn_refresh_nav_meta(cdp: Cdp, meta_state: Arc<Mutex<PageMetaState>>, sink: Arc<SessionSink>) {
     tokio::spawn(async move {
         let mut updated = false;
-        if let Ok(hist) = cdp_call_raw(
-            &cdp_tx,
-            &next_id,
-            &pending,
-            "Page.getNavigationHistory",
-            json!({}),
-        )
-        .await
+        if let Ok(hist) = cdp.call("Page.getNavigationHistory", json!({})).await
             && let Some(idx) = hist.get("currentIndex").and_then(Value::as_u64)
             && let Some(entries) = hist.get("entries").and_then(Value::as_array)
         {
@@ -2591,57 +2425,14 @@ fn spawn_refresh_nav_meta(
             }
             updated = true;
         }
-        if let Ok(res) = cdp_call_raw(
-            &cdp_tx,
-            &next_id,
-            &pending,
-            "Runtime.evaluate",
-            json!({ "expression": "document.title", "returnByValue": true }),
-        )
-        .await
+        if let Ok(res) = cdp
+            .evaluate(json!({ "expression": "document.title", "returnByValue": true }))
+            .await
             && let Some(t) = res.pointer("/result/value").and_then(Value::as_str)
             && !t.is_empty()
         {
             meta_state.lock().unwrap().title = t.to_owned();
             updated = true;
-        }
-        // Probe page favicon and inline as a compact data: URI (<= 16 KiB) so even
-        // remote/intranet origins display crisp favicons in the client tab bar.
-        let fav_expr = r#"(async () => {
-            const link = document.querySelector('link[rel~="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"]');
-            const href = (link && link.href) ? link.href : (location.origin && location.origin !== 'null' ? location.origin + '/favicon.ico' : '');
-            if (!href) return '';
-            if (href.startsWith('data:')) return href.length <= 24576 ? href : '';
-            try {
-                const resp = await fetch(href, { credentials: 'include' });
-                if (!resp.ok) return '';
-                const ct = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-                if (!ct.startsWith('image/') && !ct.includes('icon')) return '';
-                const buf = await resp.arrayBuffer();
-                if (buf.byteLength === 0 || buf.byteLength > 16384) return '';
-                const bytes = new Uint8Array(buf);
-                let bin = '';
-                for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-                return 'data:' + (ct || 'image/x-icon') + ';base64,' + btoa(bin);
-            } catch {
-                return '';
-            }
-        })()"#;
-        if let Ok(res) = cdp_call_raw(
-            &cdp_tx,
-            &next_id,
-            &pending,
-            "Runtime.evaluate",
-            json!({ "expression": fav_expr, "returnByValue": true, "awaitPromise": true }),
-        )
-        .await
-            && let Some(fav) = res.pointer("/result/value").and_then(Value::as_str)
-        {
-            let mut st = meta_state.lock().unwrap();
-            if st.favicon_url != fav {
-                st.favicon_url = fav.to_owned();
-                updated = true;
-            }
         }
         if updated {
             let meta = meta_state.lock().unwrap().to_message();

@@ -152,13 +152,28 @@ function displayHost(rawUrl: string): string {
   }
 }
 
+/** This device's color scheme and IANA timezone, as `/api/environment` takes them. */
+function localEnvironment(): { color_scheme: "dark" | "light"; timezone?: string } {
+  const dark =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches;
+  let timezone: string | undefined;
+  try {
+    timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    timezone = undefined;
+  }
+  return { color_scheme: dark ? "dark" : "light", timezone };
+}
+
 export class ChromeUiController {
   private cb: ChromeUiCallbacks;
   private isReadOnly = false;
   private fullChrome = false;
   private mobileMode = false;
-  private ownsColorScheme = false;
-  private colorSchemeListenerBound = false;
+  /** True once this client owns the remote browser's color scheme and timezone. */
+  private ownsEnvironment = false;
+  private environmentListenersBound = false;
   private wasConnected = false;
   private eventsWs: WebSocket | null = null;
   private eventsReconnectTimer: number | null = null;
@@ -402,42 +417,46 @@ export class ChromeUiController {
     if (!this.isReadOnly) {
       this.connectEventsWs();
       void this.refreshExtensions();
-      this.setupColorSchemePropagation();
+      this.setupEnvironmentPropagation();
     }
   }
 
-  private setupColorSchemePropagation(): void {
-    if (this.isReadOnly || typeof window.matchMedia !== "function") return;
-    void this.syncColorScheme(true);
-    if (!this.colorSchemeListenerBound) {
-      this.colorSchemeListenerBound = true;
-      const mql = window.matchMedia("(prefers-color-scheme: dark)");
-      const onChange = () => {
-        if (!this.isReadOnly && this.ownsColorScheme) {
-          void this.syncColorScheme(false);
-        }
-      };
-      if (typeof mql.addEventListener === "function") {
-        mql.addEventListener("change", onChange);
+  /**
+   * Reports this device's color scheme and timezone so the remote browser matches it.
+   * The first read-write client claims the environment; it then keeps it current.
+   */
+  private setupEnvironmentPropagation(): void {
+    if (this.isReadOnly) return;
+    void this.syncEnvironment(true);
+    if (this.environmentListenersBound) return;
+    this.environmentListenersBound = true;
+    const resync = () => {
+      if (!this.isReadOnly && this.ownsEnvironment) {
+        void this.syncEnvironment(false);
       }
+    };
+    if (typeof window.matchMedia === "function") {
+      window.matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", resync);
     }
+    // There is no timezone change event; pick up a change (travel, OS setting) when the
+    // user comes back to the page.
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") resync();
+    });
   }
 
-  private async syncColorScheme(initial: boolean): Promise<void> {
-    if (this.isReadOnly || typeof window.matchMedia !== "function") return;
-    const scheme = window.matchMedia("(prefers-color-scheme: dark)").matches
-      ? "dark"
-      : "light";
+  private async syncEnvironment(initial: boolean): Promise<void> {
+    if (this.isReadOnly) return;
     try {
-      const res = await fetch(apiPath("/api/theme"), {
+      const res = await fetch(apiPath("/api/environment"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ color_scheme: scheme, initial }),
+        body: JSON.stringify({ ...localEnvironment(), initial }),
       });
       if (res.ok && initial) {
         const data = (await res.json()) as { applied?: boolean };
         if (data.applied) {
-          this.ownsColorScheme = true;
+          this.ownsEnvironment = true;
         }
       }
     } catch {
@@ -448,12 +467,7 @@ export class ChromeUiController {
   public async fitToCurrentDevice(): Promise<void> {
     if (this.isReadOnly) return;
     const vp = this.cb.applyLocalResize();
-    const scheme =
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-color-scheme: dark)").matches
-        ? "dark"
-        : "light";
-    this.ownsColorScheme = true;
+    this.ownsEnvironment = true;
     try {
       await fetch(apiPath("/api/viewport"), {
         method: "POST",
@@ -462,7 +476,7 @@ export class ChromeUiController {
           width: vp.w,
           height: vp.h,
           dpr: vp.dpr,
-          color_scheme: scheme,
+          ...localEnvironment(),
         }),
       });
     } catch {
@@ -623,7 +637,7 @@ export class ChromeUiController {
     const justConnected = connected && !this.wasConnected;
     this.wasConnected = connected;
     if (justConnected && !this.isReadOnly) {
-      this.setupColorSchemePropagation();
+      this.setupEnvironmentPropagation();
     }
     if (!this.wakeOverlay) return;
     if (connected) {

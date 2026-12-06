@@ -211,6 +211,7 @@ int main(int argc, const char** argv) {
         rust_cbs.on_bvs_envelope = &browsish_inproc_on_bvs_envelope;
         rust_cbs.on_cdp_message = &browsish_inproc_on_cdp_message;
         rust_cbs.on_tab_closed = &browsish_inproc_on_tab_closed;
+        rust_cbs.on_host_event = &browsish_inproc_on_host_event;
 
         auto& host = headless::BrowsishBrowserHost::Get();
         host.SetRustCallbacks(rust_cbs);

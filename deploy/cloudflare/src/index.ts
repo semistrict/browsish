@@ -365,6 +365,8 @@ function isWriteOnlyDebugPath(pathname: string): boolean {
     pathname === "/api/extensions" ||
     pathname.startsWith("/api/extensions/") ||
     pathname === "/api/events" ||
+    pathname === "/api/environment" ||
+    // Containers started before /api/environment replaced /api/theme still serve it.
     pathname === "/api/theme" ||
     pathname === "/api/viewport" ||
     pathname.startsWith("/_browsish/push/")

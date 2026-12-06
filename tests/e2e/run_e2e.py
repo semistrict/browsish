@@ -7,8 +7,8 @@ Verifies (with zero external network access and OS sandbox ENABLED):
   2. Sandboxed Chromium renderer processes (no --no-sandbox)
   3. HTTP/3 QUIC WebTransport (/api/wt-info + real client `connected · H3`)
      and WebSocket fallback (`?transport=ws`) reattaching to the same persistent tab
-  4. Persistent multi-tab TabPool, Cmd+Click background tabs, target=_blank foreground tabs,
-     and in-page fetched tab favicons
+  4. Persistent multi-tab TabPool, Ctrl+Click background tabs, target=_blank foreground tabs,
+     and browser-downloaded tab favicons
   5. Cross-origin OOPIF pure-vector compositing (127.0.0.1 embedding localhost)
   6. <canvas> ExternalTexture streaming
   7. Accessibility tree (AXTree) semantic overlay + live DOM updates
@@ -377,10 +377,12 @@ def main() -> int:
               sendPtr(5, 1, 0, 460, 125, 0); sendPtr(6, 2, 0, 460, 125, 0);
               for (let i = 0; i < 40 && !st.download; i++) await new Promise(r => setTimeout(r, 100));
 
-              // Cmd+Click -> background tab (/bg), then click target=_blank -> foreground tab (/blank)
-              sendPtr(7, 1, 0, 80, 74, 8);
+              // Ctrl+Click -> background tab (/bg): the Linux open-in-background gesture, which
+              // full Chrome handles natively and headless Browsish emulates on press. Then click
+              // target=_blank -> foreground tab (/blank).
+              sendPtr(7, 1, 0, 80, 74, 2); sendPtr(8, 2, 0, 80, 74, 2);
               await new Promise(r => setTimeout(r, 600));
-              sendPtr(8, 1, 0, 260, 74, 0); sendPtr(9, 2, 0, 260, 74, 0);
+              sendPtr(9, 1, 0, 260, 74, 0); sendPtr(10, 2, 0, 260, 74, 0);
               await new Promise(r => setTimeout(r, 800));
 
               console.log(JSON.stringify(st));
@@ -411,11 +413,11 @@ def main() -> int:
             with urllib.request.urlopen(f"http://127.0.0.1:{http1}/api/tabs", timeout=2) as r:
                 tabs = json.loads(r.read().decode())
             assert len(tabs["tabs"]) == 3, f"expected 3 tabs: {tabs}"
-            assert tabs["tabs"][0]["favicon_url"].startswith("data:image/svg+xml;base64,")
+            assert tabs["tabs"][0]["favicon_url"].startswith("data:image/png;base64,"), tabs["tabs"][0]["favicon_url"][:64]
             assert "/bg" in tabs["tabs"][1]["url"]
             assert "/blank" in tabs["tabs"][2]["url"]
             assert tabs["active_tab_id"] == tabs["tabs"][2]["tab_id"]
-            print("[PASS] 4. Multi-tab TabPool + Cmd+Click bg tab + target=_blank fg tab + favicons")
+            print("[PASS] 4. Multi-tab TabPool + Ctrl+Click bg tab + target=_blank fg tab + favicons")
 
             # Verify sandboxed renderer processes (no --no-sandbox!) across descendant tree (Linux uses zygote)
             ps_out = subprocess.check_output(["ps", "-axo", "pid,ppid,args"], text=True)

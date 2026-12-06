@@ -12,9 +12,11 @@
 #include "base/command_line.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/base64.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
+#include "base/scoped_observation.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/values.h"
@@ -35,6 +37,8 @@
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "components/content_settings/core/common/content_settings.h"
 #include "components/content_settings/core/common/content_settings_types.h"
+#include "components/favicon/content/content_favicon_driver.h"
+#include "components/favicon/core/favicon_driver_observer.h"
 #include "components/keep_alive_registry/keep_alive_types.h"
 #include "components/keep_alive_registry/scoped_keep_alive.h"
 #include "components/permissions/permission_prompt.h"
@@ -60,6 +64,7 @@
 #include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/image/image.h"
 #include "ui/message_center/public/cpp/notification.h"
 #include "ui/message_center/public/cpp/notifier_id.h"
 #include "url/gurl.h"
@@ -353,19 +358,51 @@ class BrowsishChromeHost::TabPermissionObserver final
 };
 
 // Forwards a target's destruction (e.g. a popup closing before Rust attached
-// it) and its console messages (extension page logs) to the host.
+// it), its console messages (extension page logs) and its favicon to the host.
+//
+// The favicon is the one Chrome's own FaviconDriver downloaded for the tab
+// strip, so Browsish shows tab icons without ever requesting them itself.
 class BrowsishChromeHost::TargetContentsObserver final
-    : public content::WebContentsObserver {
+    : public content::WebContentsObserver,
+      public favicon::FaviconDriverObserver {
  public:
   TargetContentsObserver(BrowsishChromeHost* host,
                          uint64_t tab_id,
                          content::WebContents* web_contents)
       : content::WebContentsObserver(web_contents),
         host_(host),
-        tab_id_(tab_id) {}
+        tab_id_(tab_id) {
+    if (auto* driver =
+            favicon::ContentFaviconDriver::FromWebContents(web_contents)) {
+      favicon_observation_.Observe(driver);
+    }
+  }
 
   void WebContentsDestroyed() override {
+    favicon_observation_.Reset();
     host_->OnTargetContentsDestroyed(tab_id_);
+  }
+
+  // A new page has no icon until its own arrives.
+  void PrimaryPageChanged(content::Page& page) override {
+    if (favicon_observation_.IsObserving()) {
+      EmitFavicon(std::string());
+    }
+  }
+
+  void OnFaviconUpdated(favicon::FaviconDriver* favicon_driver,
+                        NotificationIconType notification_icon_type,
+                        const GURL& icon_url,
+                        bool icon_url_changed,
+                        const gfx::Image& image) override {
+    if (notification_icon_type != NON_TOUCH_16_DIP || image.IsEmpty()) {
+      return;
+    }
+    scoped_refptr<base::RefCountedMemory> png = image.As1xPNGBytes();
+    if (!png || png->size() == 0) {
+      return;
+    }
+    EmitFavicon("data:image/png;base64," + base::Base64Encode(*png));
   }
 
   void OnDidAddMessageToConsole(
@@ -380,8 +417,19 @@ class BrowsishChromeHost::TargetContentsObserver final
   }
 
  private:
+  void EmitFavicon(const std::string& data_url) {
+    base::DictValue ev;
+    ev.Set("event", "tab.favicon");
+    ev.Set("tab_id", static_cast<int>(tab_id_));
+    ev.Set("data_url", data_url);
+    host_->EmitHostEvent(ev);
+  }
+
   raw_ptr<BrowsishChromeHost> host_;
   uint64_t tab_id_;
+  base::ScopedObservation<favicon::FaviconDriver,
+                          favicon::FaviconDriverObserver>
+      favicon_observation_{this};
 };
 
 BrowsishChromeHost::TabEntry::TabEntry() = default;
