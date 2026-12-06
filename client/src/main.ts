@@ -497,6 +497,12 @@ async function boot() {
 
   const onClipboardCopy = (text: string) => {
     if (!text) return;
+    const native = (window as unknown as { __BROWSISH_NATIVE__?: { writeClipboard?: (t: string) => void } })
+      .__BROWSISH_NATIVE__;
+    if (native && typeof native.writeClipboard === "function") {
+      native.writeClipboard(text);
+      return;
+    }
     navigator.clipboard?.writeText(text).catch(() => {});
   };
 
@@ -719,6 +725,12 @@ async function boot() {
         label: "Paste",
         shortcut: `${modSymbol}V`,
         action: () => {
+          const native = (window as unknown as { __BROWSISH_NATIVE__?: { requestPaste?: () => void } })
+            .__BROWSISH_NATIVE__;
+          if (native && typeof native.requestPaste === "function") {
+            native.requestPaste();
+            return;
+          }
           if (navigator.clipboard?.readText) {
             navigator.clipboard
               .readText()
@@ -1525,6 +1537,28 @@ async function boot() {
     if (e.detail !== 0) return;
     triggerNewTab();
   });
+  if (!(urlInput as unknown as { __browsishSelectAllWired?: boolean }).__browsishSelectAllWired) {
+    (urlInput as unknown as { __browsishSelectAllWired?: boolean }).__browsishSelectAllWired = true;
+    let urlInputSelectAllOnMouseUp = false;
+    urlInput.addEventListener("mousedown", () => {
+      if (document.activeElement !== urlInput) {
+        urlInputSelectAllOnMouseUp = true;
+      }
+    });
+    urlInput.addEventListener("focus", () => {
+      urlInput.select();
+    });
+    urlInput.addEventListener("mouseup", (e) => {
+      if (urlInputSelectAllOnMouseUp) {
+        urlInputSelectAllOnMouseUp = false;
+        e.preventDefault();
+        urlInput.select();
+      }
+    });
+    urlInput.addEventListener("blur", () => {
+      urlInputSelectAllOnMouseUp = false;
+    });
+  }
   urlForm.addEventListener("submit", (e) => {
     e.preventDefault();
     const target = urlInput.value.trim();
@@ -2162,6 +2196,13 @@ async function boot() {
         return;
       }
       if (e.code === "KeyV") {
+        const native = (window as unknown as { __BROWSISH_NATIVE__?: { requestPaste?: () => void } })
+          .__BROWSISH_NATIVE__;
+        if (native && typeof native.requestPaste === "function") {
+          e.preventDefault();
+          native.requestPaste();
+          return;
+        }
         // Let the browser fire the native `paste` event when possible; fallback to Clipboard API.
         if (navigator.clipboard?.readText) {
           e.preventDefault();

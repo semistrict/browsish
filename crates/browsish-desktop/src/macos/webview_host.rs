@@ -16,8 +16,8 @@ use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor,
-    NSEventModifierFlags, NSMenu, NSMenuItem, NSTextField, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSEventModifierFlags, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSTextField,
+    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -150,6 +150,68 @@ const NATIVE_BRIDGE_JS: &str = r#"
     toggleWindowZoom() {
       post({ type: "window.zoom" });
     },
+    requestPaste() {
+      post({ type: "clipboard.paste" });
+    },
+    writeClipboard(text) {
+      post({ type: "clipboard.write", text: String(text ?? "") });
+    },
+
+    _handleNativePaste(text) {
+      if (typeof text !== "string" || !text.length) return;
+      const el = document.activeElement;
+      const isTextInput =
+        el instanceof HTMLTextAreaElement ||
+        (el instanceof HTMLInputElement &&
+          !["checkbox", "radio", "button", "submit", "reset", "file", "range", "color"].includes(
+            (el.type || "text").toLowerCase(),
+          ));
+      if (isTextInput && !el.readOnly && !el.disabled) {
+        const start = typeof el.selectionStart === "number" ? el.selectionStart : el.value.length;
+        const end = typeof el.selectionEnd === "number" ? el.selectionEnd : el.value.length;
+        el.setRangeText(text, start, end, "end");
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        return;
+      }
+      if (el instanceof HTMLElement && el.isContentEditable) {
+        document.execCommand("insertText", false, text);
+        return;
+      }
+      post({ type: "clipboard.pasteToActiveView", text });
+    },
+    _handleNativeEdit(action) {
+      const el = document.activeElement;
+      const isTextInput =
+        el instanceof HTMLTextAreaElement ||
+        (el instanceof HTMLInputElement &&
+          !["checkbox", "radio", "button", "submit", "reset", "file", "range", "color"].includes(
+            (el.type || "text").toLowerCase(),
+          ));
+      const isLocalEditable =
+        (isTextInput && !el.disabled) || (el instanceof HTMLElement && el.isContentEditable);
+      if (isLocalEditable) {
+        if (action === "selectAll" && isTextInput) {
+          el.select();
+          return;
+        }
+        if ((action === "copy" || action === "cut") && isTextInput) {
+          const start = typeof el.selectionStart === "number" ? el.selectionStart : 0;
+          const end = typeof el.selectionEnd === "number" ? el.selectionEnd : 0;
+          const selected = el.value.slice(start, end);
+          if (selected) {
+            post({ type: "clipboard.write", text: selected });
+            if (action === "cut" && !el.readOnly) {
+              el.setRangeText("", start, end, "end");
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+            }
+          }
+          return;
+        }
+        document.execCommand(action);
+        return;
+      }
+      post({ type: "edit.forwardToActiveView", action });
+    },
 
     _dispatchViewEvent(viewId, ev) {
       const cb = viewListeners.get(viewId);
@@ -207,6 +269,29 @@ const NATIVE_BRIDGE_JS: &str = r#"
       const hudEl = document.getElementById("hud");
       if (hudEl && /canvaskit/i.test(hudEl.textContent || "")) {
         hudEl.textContent = "connecting Metal…";
+      }
+      const urlInput = document.getElementById("url-input");
+      if (urlInput instanceof HTMLInputElement && !urlInput.__browsishSelectAllWired) {
+        urlInput.__browsishSelectAllWired = true;
+        let selectOnUp = false;
+        urlInput.addEventListener("mousedown", () => {
+          if (document.activeElement !== urlInput) {
+            selectOnUp = true;
+          }
+        });
+        urlInput.addEventListener("focus", () => {
+          urlInput.select();
+        });
+        urlInput.addEventListener("mouseup", (e) => {
+          if (selectOnUp) {
+            selectOnUp = false;
+            e.preventDefault();
+            urlInput.select();
+          }
+        });
+        urlInput.addEventListener("blur", () => {
+          selectOnUp = false;
+        });
       }
     };
     syncHasTabbar();
@@ -478,6 +563,28 @@ impl HostState {
         self.window.makeKeyAndOrderFront(None);
     }
 
+    fn handle_native_paste(&self) {
+        let Some(text) = read_macos_clipboard_text() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let encoded = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".to_owned());
+        let script = format!(
+            "window.__BROWSISH_NATIVE__&&window.__BROWSISH_NATIVE__._handleNativePaste({encoded});"
+        );
+        self.eval_js(&script);
+    }
+
+    fn handle_native_edit(&self, action: &str) {
+        let encoded = serde_json::to_string(action).unwrap_or_else(|_| "\"\"".to_owned());
+        let script = format!(
+            "window.__BROWSISH_NATIVE__&&window.__BROWSISH_NATIVE__._handleNativeEdit({encoded});"
+        );
+        self.eval_js(&script);
+    }
+
     fn apply_metal_frame(&mut self, rect: ViewRect, sync_present: bool) {
         let content_h = self
             .window
@@ -564,6 +671,61 @@ impl HostState {
             }
             "window.zoom" => {
                 self.window.performZoom(None);
+            }
+            "clipboard.paste" => {
+                self.handle_native_paste();
+            }
+            "clipboard.pasteToActiveView" => {
+                if let Some(text) = msg.get("text").and_then(|v| v.as_str()) {
+                    if !text.is_empty() {
+                        if let Some(view) = self.active_view.as_ref() {
+                            view.transport.send(ClientMessage::ClipboardPaste {
+                                text: text.to_owned(),
+                            });
+                        }
+                    }
+                }
+            }
+            "clipboard.write" => {
+                if let Some(text) = msg.get("text").and_then(|v| v.as_str()) {
+                    write_macos_clipboard_text(text);
+                }
+            }
+            "edit.forwardToActiveView" => {
+                if let Some(action) = msg.get("action").and_then(|v| v.as_str()) {
+                    let key_spec = match action {
+                        "copy" => Some((8u8, "KeyC", "c")),
+                        "cut" => Some((8u8, "KeyX", "x")),
+                        "selectAll" => Some((8u8, "KeyA", "a")),
+                        "undo" => Some((8u8, "KeyZ", "z")),
+                        "redo" => Some((9u8, "KeyZ", "z")),
+                        _ => None,
+                    };
+                    if let (Some((modifiers, code, key)), Some(view)) =
+                        (key_spec, self.active_view.as_mut())
+                    {
+                        let seq_down = view.input_seq;
+                        view.input_seq = view.input_seq.wrapping_add(1);
+                        view.transport.send(ClientMessage::KeyEvent {
+                            seq: seq_down,
+                            kind: KeyKind::Down,
+                            modifiers,
+                            code: code.to_owned(),
+                            key: key.to_owned(),
+                            text: String::new(),
+                        });
+                        let seq_up = view.input_seq;
+                        view.input_seq = view.input_seq.wrapping_add(1);
+                        view.transport.send(ClientMessage::KeyEvent {
+                            seq: seq_up,
+                            kind: KeyKind::Up,
+                            modifiers,
+                            code: code.to_owned(),
+                            key: key.to_owned(),
+                            text: String::new(),
+                        });
+                    }
+                }
             }
             _ => debug!(kind, "ignoring unknown native bridge message"),
         }
@@ -1092,6 +1254,12 @@ impl HostState {
                             }
                         }
 
+                        if let ServerMessage::ClipboardCopy { text } = &msg {
+                            if !text.is_empty() {
+                                write_macos_clipboard_text(text);
+                            }
+                        }
+
                         if let Some(js_ev) = server_msg_to_js_event(&msg) {
                             if matches!(msg, ServerMessage::PageMeta { .. }) {
                                 view.last_page_meta_event = Some(js_ev.clone());
@@ -1195,6 +1363,12 @@ impl HostState {
                         );
                     }
                     TransportEvent::Message { msg, wire_bytes } => {
+                        if let ServerMessage::ClipboardCopy { text } = &msg {
+                            if !text.is_empty() {
+                                write_macos_clipboard_text(text);
+                            }
+                        }
+
                         if let Some(js_ev) = server_msg_to_js_event(&msg) {
                             if matches!(msg, ServerMessage::PageMeta { .. }) {
                                 view.last_page_meta_event = Some(js_ev);
@@ -1652,8 +1826,50 @@ define_class!(
                 let _ = host.webview.reload();
             });
         }
+
+        #[unsafe(method(onPaste:))]
+        fn on_paste(&self, _sender: Option<&AnyObject>) {
+            with_host(|host| host.handle_native_paste());
+        }
+
+        #[unsafe(method(onCopy:))]
+        fn on_copy(&self, _sender: Option<&AnyObject>) {
+            with_host(|host| host.handle_native_edit("copy"));
+        }
+
+        #[unsafe(method(onCut:))]
+        fn on_cut(&self, _sender: Option<&AnyObject>) {
+            with_host(|host| host.handle_native_edit("cut"));
+        }
+
+        #[unsafe(method(onSelectAll:))]
+        fn on_select_all(&self, _sender: Option<&AnyObject>) {
+            with_host(|host| host.handle_native_edit("selectAll"));
+        }
+
+        #[unsafe(method(onUndo:))]
+        fn on_undo(&self, _sender: Option<&AnyObject>) {
+            with_host(|host| host.handle_native_edit("undo"));
+        }
+
+        #[unsafe(method(onRedo:))]
+        fn on_redo(&self, _sender: Option<&AnyObject>) {
+            with_host(|host| host.handle_native_edit("redo"));
+        }
     }
 );
+
+fn read_macos_clipboard_text() -> Option<String> {
+    let pb = NSPasteboard::generalPasteboard();
+    let s = pb.stringForType(unsafe { NSPasteboardTypeString })?;
+    Some(s.to_string())
+}
+
+fn write_macos_clipboard_text(text: &str) {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let _ = pb.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+}
 
 impl WebHostDelegate {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
@@ -1684,12 +1900,12 @@ fn install_minimal_menu(mtm: MainThreadMarker, app: &NSApplication, target: &Any
     let edit_item = NSMenuItem::new(mtm);
     let edit_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Edit"));
     for (title, action, key) in [
-        ("Undo", sel!(undo:), "z"),
-        ("Redo", sel!(redo:), "Z"),
-        ("Cut", sel!(cut:), "x"),
-        ("Copy", sel!(copy:), "c"),
-        ("Paste", sel!(paste:), "v"),
-        ("Select All", sel!(selectAll:), "a"),
+        ("Undo", sel!(onUndo:), "z"),
+        ("Redo", sel!(onRedo:), "Z"),
+        ("Cut", sel!(onCut:), "x"),
+        ("Copy", sel!(onCopy:), "c"),
+        ("Paste", sel!(onPaste:), "v"),
+        ("Select All", sel!(onSelectAll:), "a"),
     ] {
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -1699,6 +1915,7 @@ fn install_minimal_menu(mtm: MainThreadMarker, app: &NSApplication, target: &Any
                 &NSString::from_str(key),
             )
         };
+        unsafe { item.setTarget(Some(target)) };
         edit_menu.addItem(&item);
     }
     edit_item.setSubmenu(Some(&edit_menu));
