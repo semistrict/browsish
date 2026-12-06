@@ -6,6 +6,7 @@ members = [
     "crates/bvs-producer-chromium",
     "crates/browsish-server",
     "crates/browsish-fidelity",
+    "crates/browsish-desktop",
 ]
 
 [workspace.package]

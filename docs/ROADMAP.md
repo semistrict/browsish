@@ -27,4 +27,4 @@
 - [x] `<video>` and `<canvas>` / WebGL `ExternalTexture` pipeline (`cc::TextureLayerImpl` & `VideoFrameSubmitter` → `UpdateExternalTexture` / WebCodecs `VideoDecoder` → CanvasKit WebGL texture) + WebCodecs Opus/PCM WebAudio player
 - [x] WebTransport (HTTP/3 QUIC) server (`wtransport` + self-signed 14-day ECDSA / CA PEM + zero-HoL-blocking uni media streams) & client (`BvsAutoTransport` with automatic WebSocket fallback), plus Linux build & systemd WAN deployment tooling (`chromium/build_linux.sh`, `deploy/browsish-server.service`, `docs/DEPLOY.md`)
 - [ ] Run one-time Linux `browsish-chromium` build (`./chromium/build_linux.sh`) & deploy live to a remote WAN host
-- [ ] Optional native Rust desktop client (`skia-safe` + `winit` + `wgpu`) sharing `bvs-proto`
+- [x] Native Rust desktop client MVP for macOS (`crates/browsish-desktop`: `skia-safe` Metal + native AppKit chrome + remote WebSocket/capability-URL support) sharing `bvs-proto`

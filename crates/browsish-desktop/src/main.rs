@@ -1,0 +1,50 @@
+use clap::Parser;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "browsish-desktop",
+    about = "Native macOS Metal + AppKit desktop client for browsish"
+)]
+struct Cli {
+    /// Remote browsish URL or Cloudflare capability link (e.g. https://host/i/<token>/ or http://127.0.0.1:4747)
+    remote: Option<String>,
+
+    /// Optional initial webpage URL to navigate to after connecting
+    #[arg(long)]
+    url: Option<String>,
+
+    /// Show the Metal performance HUD overlay on startup (toggle anytime with Option+Cmd+I)
+    #[arg(long)]
+    hud: bool,
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    #[cfg(target_os = "macos")]
+    {
+        let opts = browsish_desktop::macos::LaunchOptions {
+            remote_url: cli.remote,
+            initial_page_url: cli.url,
+            show_hud: cli.hud,
+        };
+        if let Err(err) = browsish_desktop::macos::run(opts) {
+            eprintln!("browsish-desktop error: {err}");
+            std::process::exit(1);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cli;
+        eprintln!("browsish-desktop currently targets macOS (Metal + AppKit) only.");
+        std::process::exit(1);
+    }
+}

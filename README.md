@@ -19,6 +19,7 @@ A remote Chromium browser that **renders locally in vectors** instead of streami
 - [`crates/bvs-producer-chromium`](crates/bvs-producer-chromium/) — Chromium BVS producer (font subsetting, OOPIF compositor, accessibility tree, display-list pacing).
 - [`crates/bvs-producer-synth`](crates/bvs-producer-synth/) — Interactive synthetic BVS producer for testing without Chromium.
 - [`crates/browsish-server`](crates/browsish-server/) — Rust session server (WebSocket + WebTransport HTTP/3, tab pool, Chrome control API).
+- [`crates/browsish-desktop`](crates/browsish-desktop/) — Native macOS desktop client (`skia-safe` Metal GPU renderer + native AppKit chrome) sharing `bvs-proto`.
 - [`client/`](client/) — TypeScript + CanvasKit WebGL2 web client (desktop & mobile).
 - [`deploy/cloudflare/`](deploy/cloudflare/) — Cloudflare Worker + Containers deployment with capability-URL auth and snapshot persistence.
 
@@ -31,7 +32,13 @@ cd client && pnpm install && pnpm build && cd ..
 cargo run -p browsish-server -- --synthetic --client-dir client/dist --listen 127.0.0.1:4747
 ```
 
-Open `http://127.0.0.1:4747`.
+Open `http://127.0.0.1:4747`, or launch the native macOS Metal desktop client:
+
+```sh
+cargo run -p browsish-desktop -- https://your-browsish-host/i/<token>/
+# or against a local server:
+cargo run -p browsish-desktop -- http://127.0.0.1:4747
+```
 
 ### Full Chromium single binary
 

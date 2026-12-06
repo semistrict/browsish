@@ -1,0 +1,292 @@
+use bvs_proto::{ClientMessage, KeyKind, NavActionKind};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, Sel};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSApplication, NSApplicationDelegate, NSButton, NSControl, NSControlTextEditingDelegate,
+    NSMenuItem, NSTextFieldDelegate, NSTextView, NSWindowDelegate,
+};
+use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, NSTimer};
+
+use crate::macos::state::{with_app, write_clipboard};
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "BrowsishActionTarget"]
+    pub struct BrowsishActionTarget;
+
+    unsafe impl NSObjectProtocol for BrowsishActionTarget {}
+
+    unsafe impl NSApplicationDelegate for BrowsishActionTarget {
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn should_terminate(&self, _sender: &NSApplication) -> bool {
+            true
+        }
+    }
+
+    unsafe impl NSWindowDelegate for BrowsishActionTarget {
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, _notification: &NSNotification) {
+            with_app(|app| {
+                app.sync_viewport_if_changed();
+                app.render_now();
+            });
+        }
+
+        #[unsafe(method(windowDidChangeBackingProperties:))]
+        fn window_did_change_backing(&self, _notification: &NSNotification) {
+            with_app(|app| {
+                app.sync_viewport_if_changed();
+                app.render_now();
+            });
+        }
+    }
+
+    unsafe impl NSControlTextEditingDelegate for BrowsishActionTarget {
+        #[unsafe(method(controlTextDidChange:))]
+        fn control_text_did_change(&self, notification: &NSNotification) {
+            with_app(|app| {
+                let Some(obj) = notification.object() else {
+                    return;
+                };
+                let obj_ptr: *const AnyObject = &*obj;
+                let find_ptr: *const AnyObject = (&*app.find_field) as *const _ as *const AnyObject;
+                if obj_ptr == find_ptr {
+                    app.find_query(true, false);
+                }
+            });
+        }
+
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn control_do_command(
+            &self,
+            control: &NSControl,
+            _text_view: &NSTextView,
+            command_selector: Sel,
+        ) -> bool {
+            let handled = if command_selector == sel!(cancelOperation:) {
+                with_app(|app| {
+                    let ctrl_ptr: *const AnyObject = control as *const _ as *const AnyObject;
+                    let find_ptr: *const AnyObject =
+                        (&*app.find_field) as *const _ as *const AnyObject;
+                    let url_ptr: *const AnyObject =
+                        (&*app.url_field) as *const _ as *const AnyObject;
+                    if ctrl_ptr == find_ptr {
+                        app.set_find_open(false);
+                        return true;
+                    }
+                    if ctrl_ptr == url_ptr {
+                        app.url_field
+                            .setStringValue(&NSString::from_str(&app.current_url));
+                        app.focus_viewport();
+                        return true;
+                    }
+                    false
+                })
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            handled
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for BrowsishActionTarget {}
+
+    impl BrowsishActionTarget {
+        #[unsafe(method(onTick:))]
+        fn on_tick(&self, _timer: &NSTimer) {
+            with_app(|app| app.tick());
+        }
+
+        #[unsafe(method(onBack:))]
+        fn on_back(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.nav_action(NavActionKind::Back));
+        }
+
+        #[unsafe(method(onForward:))]
+        fn on_forward(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.nav_action(NavActionKind::Forward));
+        }
+
+        #[unsafe(method(onReload:))]
+        fn on_reload(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.nav_action(NavActionKind::Reload));
+        }
+
+        #[unsafe(method(onUrlSubmit:))]
+        fn on_url_submit(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.navigate_from_url_bar());
+        }
+
+        #[unsafe(method(onFocusUrlBar:))]
+        fn on_focus_url_bar(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.focus_url_bar());
+        }
+
+        #[unsafe(method(onNewTab:))]
+        fn on_new_tab(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| {
+                app.create_tab("");
+                app.focus_url_bar();
+            });
+        }
+
+        #[unsafe(method(onCloseTab:))]
+        fn on_close_tab(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.close_active_tab());
+        }
+
+        #[unsafe(method(onTabClicked:))]
+        fn on_tab_clicked(&self, sender: &NSButton) {
+            let tab_id = sender.tag() as u32;
+            with_app(|app| app.select_tab(tab_id));
+        }
+
+        #[unsafe(method(onSelectTabByTag:))]
+        fn on_select_tab_by_tag(&self, sender: &NSMenuItem) {
+            let idx = sender.tag();
+            if idx >= 0 {
+                with_app(|app| app.select_tab_by_index(idx as usize));
+            }
+        }
+
+        #[unsafe(method(onConnectRemote:))]
+        fn on_connect_remote(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.prompt_connect_remote());
+        }
+
+        #[unsafe(method(onDisconnectRemote:))]
+        fn on_disconnect_remote(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.disconnect_remote());
+        }
+
+        #[unsafe(method(onToggleFind:))]
+        fn on_toggle_find(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.set_find_open(true));
+        }
+
+        #[unsafe(method(onCloseFind:))]
+        fn on_close_find(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.set_find_open(false));
+        }
+
+        #[unsafe(method(onFindSubmit:))]
+        fn on_find_submit(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.find_query(true, true));
+        }
+
+        #[unsafe(method(onFindNext:))]
+        fn on_find_next(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| {
+                if !app.find_open {
+                    app.set_find_open(true);
+                } else {
+                    app.find_query(true, true);
+                }
+            });
+        }
+
+        #[unsafe(method(onFindPrev:))]
+        fn on_find_prev(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| {
+                if !app.find_open {
+                    app.set_find_open(true);
+                } else {
+                    app.find_query(false, true);
+                }
+            });
+        }
+
+        #[unsafe(method(onZoomIn:))]
+        fn on_zoom_in(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| {
+                let (vw, vh, _) = app.viewport_metrics();
+                app.handle_zoom_factor(1.15, vw * 0.5, vh * 0.5);
+            });
+        }
+
+        #[unsafe(method(onZoomOut:))]
+        fn on_zoom_out(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| {
+                let (vw, vh, _) = app.viewport_metrics();
+                app.handle_zoom_factor(1.0 / 1.15, vw * 0.5, vh * 0.5);
+            });
+        }
+
+        #[unsafe(method(onZoomReset:))]
+        fn on_zoom_reset(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.reset_zoom());
+        }
+
+        #[unsafe(method(onToggleHud:))]
+        fn on_toggle_hud(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| {
+                app.show_hud = !app.show_hud;
+                app.render_now();
+            });
+        }
+
+        #[unsafe(method(ctxOpenLinkNewTab:))]
+        fn ctx_open_link_new_tab(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| {
+                if let Some(ctx) = app.last_context_menu.clone() {
+                    if !ctx.link_url.is_empty() {
+                        app.create_tab(&ctx.link_url);
+                    }
+                }
+            });
+        }
+
+        #[unsafe(method(ctxCopyLink:))]
+        fn ctx_copy_link(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| {
+                if let Some(ctx) = &app.last_context_menu {
+                    if !ctx.link_url.is_empty() {
+                        write_clipboard(&ctx.link_url);
+                    }
+                }
+            });
+        }
+
+        #[unsafe(method(ctxCopySelection:))]
+        fn ctx_copy_selection(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| {
+                if let Some(ctx) = &app.last_context_menu {
+                    if !ctx.selection_text.is_empty() {
+                        write_clipboard(&ctx.selection_text);
+                    }
+                }
+            });
+        }
+
+        #[unsafe(method(ctxPaste:))]
+        fn ctx_paste(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.paste_from_clipboard());
+        }
+
+        #[unsafe(method(ctxSelectAll:))]
+        fn ctx_select_all(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| {
+                app.send_key(KeyKind::Down, 8, "KeyA", "a", "");
+                app.send_key(KeyKind::Up, 8, "KeyA", "a", "");
+            });
+        }
+
+        #[unsafe(method(onSelectOption:))]
+        fn on_select_option(&self, sender: &NSMenuItem) {
+            let idx = sender.tag() as i32;
+            with_app(|app| {
+                app.transport
+                    .send(ClientMessage::SelectOption { index: idx });
+            });
+        }
+    }
+);
+
+impl BrowsishActionTarget {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![mtm.alloc::<Self>(), init] }
+    }
+}
