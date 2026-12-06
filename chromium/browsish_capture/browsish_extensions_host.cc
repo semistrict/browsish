@@ -46,8 +46,10 @@
 #include "extensions/browser/extension_error.h"
 #include "extensions/browser/extension_host.h"
 #include "extensions/browser/extension_registrar.h"
+#include "extensions/browser/extension_system.h"
 #include "extensions/browser/install/crx_install_error.h"
 #include "extensions/browser/install_prompt_data.h"
+#include "extensions/browser/management_policy.h"
 #include "extensions/browser/permissions/site_permissions_helper.h"
 #include "extensions/browser/permissions_manager.h"
 #include "extensions/browser/uninstall_reason.h"
@@ -685,12 +687,29 @@ void BrowsishExtensionsHost::HandleSetEnabled(const std::string& req_id,
     delegate_->ReplyHostError(req_id, "missing id or enabled");
     return;
   }
+  if (!FindAny(*id)) {
+    delegate_->ReplyHostError(req_id, "extension not found");
+    return;
+  }
   auto* registrar = extensions::ExtensionRegistrar::Get(profile_);
   if (*enabled) {
     registrar->EnableExtension(*id);
   } else {
     registrar->DisableExtension(
         *id, {extensions::disable_reason::DISABLE_USER_ACTION});
+  }
+  // Chrome ignores the request when policy decides (a force-installed
+  // extension stays enabled), so report what it did, not what was asked.
+  if ((FindEnabled(*id) != nullptr) != *enabled) {
+    std::u16string why;
+    extensions::ExtensionSystem::Get(profile_)
+        ->management_policy()
+        ->UserMayModifySettings(FindAny(*id), &why);
+    delegate_->ReplyHostError(
+        req_id, !why.empty() ? base::UTF16ToUTF8(why)
+                : *enabled  ? "Chrome kept the extension disabled"
+                            : "Chrome kept the extension enabled");
+    return;
   }
   base::DictValue res;
   res.Set("ok", true);

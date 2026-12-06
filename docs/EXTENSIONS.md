@@ -57,6 +57,39 @@ pnpm build && curl -s -X POST localhost:4747/api/extensions/<id>/reload
 Open `http://127.0.0.1:4747`, click the extension in the toolbar strip, and the real popup
 appears under its button, over the page.
 
+## Preinstalled extensions (bundled policy)
+
+Every Browsish instance, local or deployed, on any profile, runs with the managed Chrome
+policy its bundle ships: [`chromium/policies/managed/*.json`](../chromium/policies/managed/),
+staged at `<bundle>/policies/` by `build_single_binary.sh --chrome`. In Browsish mode,
+Chrome reads machine policy from that directory instead of `/etc/chromium/policies` (Linux;
+`BROWSISH_POLICY_DIR=<dir>` points it elsewhere, e.g. at an empty directory to run
+without it).
+
+The policy force-installs [loopin](https://github.com/semistrict/loopin)
+(`bckkdkglbcghhkppcpdigcpgjccdggig`, the id its manifest `key` fixes) from the Chrome Web
+Store and pins it to the toolbar. Being policy, it is there in a fresh profile, after a
+restart and after a profile reset, and cannot be disabled or uninstalled (the API refuses);
+`location` is `policy`.
+
+**Updates.** Chrome keeps it up to date from its `update_url`: a loopin release
+(`pnpm --filter @loopin/extension run deploy`, which publishes to the Web Store) reaches
+instances at Chrome's next extension update check once the store has published it, with no
+Browsish rebuild. Nothing in Browsish pins a loopin version. To preinstall another
+extension, add it to `ExtensionSettings` in that file and rebuild the bundle.
+
+The policy also sets `DeveloperToolsAvailability` to `1` (allowed everywhere). Chrome's
+default blocks DevTools on policy-installed extensions, and Browsish streams and drives
+every target, popups and side panels included, over DevTools: without it a force-installed
+extension's popup never loads in Browsish.
+
+Because policy owns that id, an unpacked loopin build cannot be loaded over it. To try an
+unreleased loopin build, run a local instance with `BROWSISH_POLICY_DIR` set to an empty
+directory and load it unpacked.
+
+`tests/e2e/test_bundled_policy.mjs` checks all of this for every extension the bundle's
+policy force-installs (it needs access to the Web Store).
+
 ## Remote (Cloudflare) sessions
 
 The browser runs in a container, so upload the build as a zip. Use a signed instance URL
@@ -190,6 +223,7 @@ docks at its real size, the page narrows to make room, and widens again when it 
 npm install --prefix deploy/cloudflare/container/mcp
 node tests/e2e/test_extension_dev.mjs --bin target/release/browsish-chrome/browsish
 node tests/e2e/test_extension_surfaces.mjs --bin target/release/browsish-chrome/browsish
+node tests/e2e/test_bundled_policy.mjs --bin target/release/browsish-chrome/browsish
 ```
 
 ## Notes and limits

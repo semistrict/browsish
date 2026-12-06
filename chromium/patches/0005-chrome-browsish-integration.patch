@@ -88,7 +88,7 @@ index ac59e8b..3a65f23 100644
  #include "chrome/common/buildflags.h"
  #include "chrome/common/chrome_result_codes.h"
  #include "chrome/common/chrome_switches.h"
-@@ -161,9 +172,199 @@ int ChromeMain(int argc, const char** argv) {
+@@ -161,9 +172,200 @@ int ChromeMain(int argc, const char** argv) {
      base::debug::DumpWithoutCrashing();
    }
    base::CommandLine::Init(0, nullptr);
@@ -216,6 +216,7 @@ index ac59e8b..3a65f23 100644
 +      }
 +    }
 +    browsish::BrowsishChromeHost::Get().SetRustArgs(std::move(rust_args));
++    browsish::BrowsishChromeHost::UseBundledPolicy();
 +
 +    browsish_ch_args.emplace_back(raw_args.empty() ? std::string("browsish")
 +                                                   : std::string(raw_args[0]));

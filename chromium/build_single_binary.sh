@@ -340,6 +340,9 @@ if [ "$CHROME_MODE" = "1" ]; then
     if [ -f "$SRC/$OUT_DIR/locales/en-US.pak" ]; then
       cp "$SRC/$OUT_DIR/locales/en-US.pak" "$BUNDLE_DIR/locales/en-US.pak"
     fi
+    # Managed Chrome policy every instance runs with (UseBundledPolicy in
+    # browsish_chrome_host.cc), e.g. the force-installed extensions.
+    cp -R "$ROOT/chromium/policies" "$BUNDLE_DIR/policies"
     echo "==> Staged Linux Chrome runtime bundle at: $BUNDLE_DIR"
     ls -lh "$BUNDLE_DIR"
   elif [ "$OS" = "Darwin" ]; then

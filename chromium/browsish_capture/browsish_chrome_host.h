@@ -74,6 +74,13 @@ class BrowsishChromeHost final
   void SetRustArgs(std::vector<std::string> args);
   bool IsEnabled() const { return enabled_; }
 
+  // Called early in ChromeMain, before ContentMain, in Browsish mode. Points
+  // Chrome's machine policy directory at the policy the Browsish bundle ships
+  // (`<bundle>/policies`, or `$BROWSISH_POLICY_DIR`), so every instance, on
+  // any profile, runs with it (e.g. its force-installed extensions) without
+  // writing to /etc. Linux only; elsewhere Chrome's own policy sources apply.
+  static void UseBundledPolicy();
+
   // Called from ChromeBrowserMainExtraPartsBrowsish::PostProfileInit once the
   // initial non-OTR Profile is ready.
   void Initialize(Profile* profile);

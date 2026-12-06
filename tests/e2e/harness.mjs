@@ -41,9 +41,13 @@ export function startFixtureServer() {
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server)));
 }
 
-/** Starts `bin` in Browsish mode with a fresh profile and Chrome's DevTools port. */
-export async function startBrowsish({ bin, port, cdpPort, startUrl = "about:blank" }) {
-  const profile = await fs.mkdtemp(path.join(os.tmpdir(), "browsish-e2e-profile-"));
+/**
+ * Starts `bin` in Browsish mode with Chrome's DevTools port, on `profile` (kept on stop)
+ * or a fresh profile (removed on stop).
+ */
+export async function startBrowsish({ bin, port, cdpPort, startUrl = "about:blank", profile }) {
+  const ownProfile = !profile;
+  profile ??= await fs.mkdtemp(path.join(os.tmpdir(), "browsish-e2e-profile-"));
   const proc = spawn(
     bin,
     [
@@ -56,18 +60,26 @@ export async function startBrowsish({ bin, port, cdpPort, startUrl = "about:blan
     ],
     { stdio: ["ignore", "inherit", "inherit"] },
   );
+  const exited = new Promise((r) => proc.once("exit", r));
+  let stopping;
+  // Idempotent: a second call waits for the same exit.
+  const stop = () =>
+    (stopping ??= (async () => {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGTERM");
+      await exited;
+      if (ownProfile) {
+        // Chrome's helper processes may still be flushing the profile briefly.
+        await fs.rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      }
+    })());
   const base = `http://127.0.0.1:${port}`;
-  await waitFor("browsish /healthz", async () => (await fetch(`${base}/healthz`)).ok, 40_000);
-  return {
-    base,
-    cdp: `http://127.0.0.1:${cdpPort}`,
-    stop: async () => {
-      proc.kill("SIGTERM");
-      await new Promise((r) => proc.once("exit", r));
-      // Chrome's helper processes may still be flushing the profile briefly.
-      await fs.rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-    },
-  };
+  try {
+    await waitFor("browsish /healthz", async () => (await fetch(`${base}/healthz`)).ok, 40_000);
+  } catch (err) {
+    await stop();
+    throw err;
+  }
+  return { base, cdp: `http://127.0.0.1:${cdpPort}`, stop };
 }
 
 /** Calls the Browsish HTTP API and returns its JSON reply, failing on HTTP errors. */

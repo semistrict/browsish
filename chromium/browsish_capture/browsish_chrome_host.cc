@@ -5,6 +5,7 @@
 #include "chrome/browser/browsish/browsish_chrome_host.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -13,13 +14,17 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/base64.h"
+#include "base/base_paths.h"
+#include "base/files/file_path.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
+#include "base/path_service.h"
 #include "base/scoped_observation.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
 #include "chrome/browser/lifetime/application_lifetime.h"
 #include "chrome/browser/notifications/notification_common.h"
@@ -32,6 +37,7 @@
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/common/chrome_paths.h"
 #include "chrome/common/notifications/notification_operation.h"
 #include "chrome/common/pref_names.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
@@ -471,6 +477,32 @@ void BrowsishChromeHost::SetRustArgs(std::vector<std::string> args) {
     rust_argv_.push_back(s.c_str());
   }
   rust_argv_.push_back(nullptr);
+}
+
+// static
+void BrowsishChromeHost::UseBundledPolicy() {
+#if BUILDFLAG(IS_LINUX)
+  // Chrome reads `<dir>/managed/*.json` and `<dir>/recommended/*.json` from
+  // this directory (by default /etc/chromium/policies, which needs root).
+  base::FilePath dir;
+  const char* env = std::getenv("BROWSISH_POLICY_DIR");
+  const bool explicit_dir = env && *env;
+  if (explicit_dir) {
+    dir = base::FilePath(env);
+  } else if (base::PathService::Get(base::DIR_EXE, &dir)) {
+    dir = dir.Append(FILE_PATH_LITERAL("policies"));
+  }
+  // Without creating it (PathService::Override would), so the override fails
+  // for a directory that does not exist and a bundle without one keeps
+  // Chrome's default.
+  if (!dir.empty() &&
+      !base::PathService::OverrideAndCreateIfNeeded(
+          chrome::DIR_POLICY_FILES, dir, /*is_absolute=*/false,
+          /*create=*/false) &&
+      explicit_dir) {
+    LOG(WARNING) << "BROWSISH_POLICY_DIR " << dir << " does not exist";
+  }
+#endif
 }
 
 void BrowsishChromeHost::Initialize(Profile* profile) {
