@@ -31,7 +31,6 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
     {
       BOUNCER_ORIGIN_SEED: ORIGIN_SEED,
       BOUNCER_ADMINS: "admin@example.com",
-      BOUNCER_ALLOWED_DOMAINS: "example.com",
     },
     "https://browsish.example.com",
   );

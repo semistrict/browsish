@@ -16,7 +16,6 @@ export interface BouncerEnv {
   BOUNCER_WAITLIST?: string;
   BOUNCER_WAITLIST_MODE?: string;
   BOUNCER_ADMINS?: string;
-  BOUNCER_ALLOWED_DOMAINS?: string;
   /**
    * ML-DSA-65 origin key seed (`bqs_...`). Secret. Its public key is published in
    * `/.well-known/bouncer.json`, and it signs the client assertion on every token request.
@@ -63,43 +62,60 @@ function resolveIssuer(env: BouncerEnv): string {
 }
 
 /**
+ * Whether `origin` is a private app: one Bouncer cannot fetch `bouncer.json` from (local dev on
+ * `http://localhost:8787`, a LAN or tailnet name), i.e. anything but https on port 443. Bouncer
+ * knows a private app by its origin and key (`urn:bouncer:private:...`), so it owns no resource
+ * URL: no `/mcp` protected resource metadata, and its tokens are for its `client_id`.
+ */
+function isPrivateOrigin(origin: URL): boolean {
+  return origin.protocol !== "https:" || origin.port !== "";
+}
+
+/**
  * The Bouncer client config for `origin`. Without `BOUNCER_ORIGIN_SEED` the client has no origin
  * key: the SDK then refuses every Bouncer route and session read loudly, while routes that need
  * no Bouncer (signed instance URLs) keep working.
  */
 export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerConfig {
   const seed = env.BOUNCER_ORIGIN_SEED?.trim();
-  const normalizedOrigin = new URL(origin).origin;
+  const url = new URL(origin);
+  const normalizedOrigin = url.origin;
+  const privateApp = isPrivateOrigin(url);
   const waitlistMode: WaitlistMode =
     env.BOUNCER_WAITLIST_MODE?.trim().toLowerCase() === "app" ? "app" : "bouncer";
-  const allowedDomains = [
-    ...new Set(
-      parseList(env.BOUNCER_ALLOWED_DOMAINS)
-        .map((raw) => raw.replace(/^@+/, ""))
-        .filter(Boolean),
-    ),
-  ];
   return {
     issuer: resolveIssuer(env),
     origin: normalizedOrigin,
+    privateApp,
     ...(seed ? { originKey: { seed } } : {}),
     redirectUri: `${normalizedOrigin}${AUTH_BASE_PATH}/callback`,
     name: APP_NAME,
     waitlist: parseBooleanDefault(env.BOUNCER_WAITLIST, true),
     waitlistMode,
     admins: parseList(env.BOUNCER_ADMINS),
-    allowedDomains,
     offlineAccess: true,
     web: {
       basePath: AUTH_BASE_PATH,
       errorPath: SIGN_IN_ERROR_PATH,
-      protectedResource: {
-        resource: `${normalizedOrigin}${MCP_RESOURCE_PATH}`,
-        scopesSupported: ["openid", "offline_access"],
-        resourceName: APP_NAME,
-      },
+      ...(privateApp
+        ? {}
+        : {
+            protectedResource: {
+              resource: `${normalizedOrigin}${MCP_RESOURCE_PATH}`,
+              scopesSupported: ["openid", "offline_access"],
+              resourceName: APP_NAME,
+            },
+          }),
     },
   };
+}
+
+/**
+ * The resource `/mcp` bearer tokens must be for: the public app's `/mcp` URL, or none for a
+ * private app (the SDK then accepts only tokens for its `client_id`).
+ */
+export function mcpBearerResource(client: BouncerClient): string | undefined {
+  return client.privateApp ? undefined : `${client.origin}${MCP_RESOURCE_PATH}`;
 }
 
 /**

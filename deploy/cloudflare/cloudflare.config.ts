@@ -34,7 +34,6 @@ const bouncerWaitlist = process.env.BOUNCER_WAITLIST?.trim() || "true";
 const bouncerWaitlistMode =
   process.env.BOUNCER_WAITLIST_MODE?.trim() || "bouncer";
 const bouncerAdmins = process.env.BOUNCER_ADMINS?.trim() || "";
-const bouncerAllowedDomains = process.env.BOUNCER_ALLOWED_DOMAINS?.trim() || "";
 const newUserLimitMinutes = process.env.BROWSISH_NEW_USER_LIMIT_MINUTES?.trim() || "10";
 // Instances whose profile moves onto a cladefs volume at their next start: IDs, or "*".
 const profileVolumeInstances = process.env.BROWSISH_PROFILE_VOLUME_INSTANCES?.trim() || "";
@@ -86,7 +85,6 @@ const worker = defineWorker({
     BOUNCER_WAITLIST: bindings.text(bouncerWaitlist),
     BOUNCER_WAITLIST_MODE: bindings.text(bouncerWaitlistMode),
     BOUNCER_ADMINS: bindings.text(bouncerAdmins),
-    BOUNCER_ALLOWED_DOMAINS: bindings.text(bouncerAllowedDomains),
     BROWSISH_NEW_USER_LIMIT_MINUTES: bindings.text(newUserLimitMinutes),
   },
 });

@@ -21,6 +21,7 @@ import {
 import type { BouncerUser } from "@bouncer/client";
 import {
   bouncerClientFor,
+  mcpBearerResource,
   MCP_RESOURCE_PATH,
   type BouncerEnv,
 } from "./bouncer";
@@ -5676,9 +5677,7 @@ export default {
       if (request.method === "OPTIONS") {
         return new Response(null, { status: 204, headers: mcpCorsHeaders() });
       }
-      const auth = await bouncer.verifyBearerRequest(request, {
-        resource: `${url.origin}${MCP_RESOURCE_PATH}`,
-      });
+      const auth = await bouncer.verifyBearerRequest(request, { resource: mcpBearerResource(bouncer) });
       if (!auth.ok) {
         const res = auth.response;
         const headers = new Headers(res.headers);

@@ -61,7 +61,7 @@ sudo systemctl enable --now browsish-server
   - Access policy is configured via deploy-time environment variables (waitlist-gated by default). The Worker seals it to Bouncer inside `/.well-known/bouncer.json`, so only Bouncer can read it (admins included):
     - `BOUNCER_WAITLIST` — `"true"` (default) or `"false"` for open login
     - `BOUNCER_ADMINS` — comma-separated admin email addresses (admins bypass the waitlist and manage approvals in Bouncer)
-    - `BOUNCER_ALLOWED_DOMAINS` — comma-separated email domains that automatically skip the waitlist as members
+    - Skipping the waitlist without an admin's approval is not configured here: it is managed in Bouncer's global waitlist bypass (emails and email domains, shared by every app), which Bouncer's superadmin keeps in Bouncer's console.
     - `BOUNCER_WAITLIST_MODE` — `"bouncer"` (default, hosted Bouncer waitlist screen) or `"app"` (renders browsish's built-in waitlist status page)
     - `BOUNCER_ISSUER` — defaults to `https://bouncer.semistrict.com`
   - Origin key (required): the `BOUNCER_ORIGIN_SEED` secret (`bqs_...`) is this deployment's ML-DSA-65 identity. Its public key is published in `/.well-known/bouncer.json`, it signs the RFC 7523 client assertion on every Bouncer token request (code exchange, refresh), and the session cookie is sealed under keys derived from it (rotating it signs everyone out). Generate one with `pnpm run origin-key` and keep it in `secrets.json` (production) or `.dev.vars` (local); never commit it. While it is unset, sign-in and the dashboard fail but signed instance URLs keep working.

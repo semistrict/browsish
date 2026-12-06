@@ -13,7 +13,7 @@ import {
   createBouncerClientCache,
   generateOriginKeyPair,
 } from "@bouncer/client";
-import { bouncerClientFor, resolveBouncerConfig } from "./src/bouncer.ts";
+import { bouncerClientFor, mcpBearerResource, resolveBouncerConfig } from "./src/bouncer.ts";
 import {
   renderDashboardPage,
   renderLoginPage,
@@ -37,13 +37,13 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   assert.deepEqual(defaults, {
     issuer: "https://bouncer.semistrict.com",
     origin: ORIGIN,
+    privateApp: false,
     originKey: { seed: originKey.seed },
     redirectUri: `${ORIGIN}/auth/callback`,
     name: "Browsish",
     waitlist: true,
     waitlistMode: "bouncer",
     admins: [],
-    allowedDomains: [],
     offlineAccess: true,
     web: {
       basePath: "/auth",
@@ -63,7 +63,6 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
       BOUNCER_WAITLIST: "false",
       BOUNCER_WAITLIST_MODE: "app",
       BOUNCER_ADMINS: "Alice@Acme.com, bob@acme.com; alice@acme.com",
-      BOUNCER_ALLOWED_DOMAINS: "@Acme.com, acme.com, @langchain.dev, example.org",
     }),
     "http://localhost:8787",
   );
@@ -72,7 +71,9 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   assert.equal(custom.waitlist, false);
   assert.equal(custom.waitlistMode, "app");
   assert.deepEqual(custom.admins, ["alice@acme.com", "bob@acme.com"]);
-  assert.deepEqual(custom.allowedDomains, ["acme.com", "langchain.dev", "example.org"]);
+  // Local dev: Bouncer cannot reach localhost, so it is a private app with no /mcp resource URL
+  assert.equal(custom.privateApp, true);
+  assert.equal(custom.web.protectedResource, undefined);
 
   // Without a seed the client has no origin key (the SDK refuses Bouncer routes, see 1b)
   for (const seed of [undefined, "", "  "]) {
@@ -94,6 +95,38 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
       path,
     );
   }
+}
+
+// 1c. Public vs private origins: browsish's choice matches the SDK's, and a private app (local dev
+// on http://localhost:8787) serves its routes and checks /mcp bearers for its client_id
+{
+  for (const [origin, privateApp] of [
+    [ORIGIN, false],
+    ["https://browsish.example.com:8443", true],
+    ["http://localhost:8787", true],
+    ["http://127.0.0.1:8787", true],
+  ]) {
+    const client = bouncerClientFor(envWith(), origin);
+    assert.equal(client.privateApp, privateApp, origin);
+    assert.equal(mcpBearerResource(client), privateApp ? undefined : `${origin}/mcp`, origin);
+  }
+
+  const local = "http://localhost:8787";
+  const client = new BouncerClient({
+    ...resolveBouncerConfig(envWith(), local),
+    fetch: async (input) => {
+      throw new Error(`must not hit the network: ${input}`);
+    },
+    cache: createBouncerClientCache(),
+  });
+  for (const path of ["/", "/i/tok/", "/mcp", "/.well-known/oauth-protected-resource"]) {
+    assert.equal(await client.handleRequest(new Request(`${local}${path}`)), null, path);
+  }
+  const denied = await client.verifyBearerRequest(new Request(`${local}/mcp`), {
+    resource: mcpBearerResource(client),
+  });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.response.status, 401);
 }
 
 // 2. Sign-in, session, refresh and sign-out through the SDK web layer with browsish's config
@@ -469,10 +502,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
 // 7. /.well-known/bouncer.json: origin key + policy sealed to Bouncer
 {
   const bouncer = new FakeBouncer();
-  const cfg = resolveBouncerConfig(
-    envWith({ BOUNCER_ADMINS: "admin@acme.com", BOUNCER_ALLOWED_DOMAINS: "acme.com" }),
-    ORIGIN,
-  );
+  const cfg = resolveBouncerConfig(envWith({ BOUNCER_ADMINS: "admin@acme.com" }), ORIGIN);
   const client = new BouncerClient({ ...cfg, fetch: bouncer.fetch, cache: createBouncerClientCache() });
   const url = `${ORIGIN}${WELL_KNOWN_BOUNCER_PATH}`;
   assert.equal(WELL_KNOWN_BOUNCER_PATH, "/.well-known/bouncer.json");
@@ -499,7 +529,6 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     name: "Browsish",
     waitlist: true,
     admins: ["admin@acme.com"],
-    allowed_domains: ["acme.com"],
   });
 
   // Other paths fall through to browsish's own routing
