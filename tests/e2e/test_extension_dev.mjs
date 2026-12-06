@@ -88,6 +88,14 @@ async function snapshot() {
   return textOf(await call("browser_snapshot"));
 }
 
+/** A snapshot of the selected page once it shows `pattern`: pages fill in as their scripts run. */
+async function snapshotShowing(pattern) {
+  return waitFor(`snapshot showing ${pattern}`, async () => {
+    const snap = await snapshot();
+    return pattern.test(snap) && snap;
+  });
+}
+
 /** Ref of the element whose snapshot line matches `pattern`, e.g. /button "Save note"/. */
 function refFor(snap, pattern) {
   const line = snap.split("\n").find((l) => pattern.test(l));
@@ -195,8 +203,7 @@ try {
   assert.equal(click.result, "popup");
   assert.ok(click.popup_tab_id, "popup is a Browsish target");
   assert.match(click.popup_url, /popup\.html$/);
-  let snap = await snapshot();
-  assert.match(snap, /Fixture v1\.0\.0/);
+  let snap = await snapshotShowing(/Fixture v1\.0\.0/);
   await clickButton("Inject into page");
   await waitFor("inject result", async () => /inject: ok \(Fixture Target Page\)/.test(await snapshot()));
   const ext = (await callJson("browsish_extension_get", { extension_id: FIXTURE_ID })).extension;
@@ -290,8 +297,7 @@ try {
 
   console.log("15. Options page");
   await callJson("browsish_extension_open_options", { extension_id: FIXTURE_ID });
-  snap = await snapshot();
-  assert.match(snap, /Fixture options/);
+  snap = await snapshotShowing(/Fixture options/);
   await call("browser_click", { element: "Feature enabled", target: refFor(snap, /checkbox "Feature enabled"/) });
   await waitFor("option saved", async () => (await storage("featureEnabled")) === true);
 
@@ -299,7 +305,7 @@ try {
   await selectTargetPage(fixtureUrl);
   const panel = await callJson("browsish_extension_side_panel", { extension_id: FIXTURE_ID });
   assert.ok(panel.side_panel?.tab_id, `side panel opened: ${JSON.stringify(panel)}`);
-  assert.match(await snapshot(), /note: hello from mcp/);
+  await snapshotShowing(/note: hello from mcp/);
   await callJson("browsish_extension_side_panel", { extension_id: FIXTURE_ID, select: false });
 
   console.log("17. Service worker errors and lifecycle");
@@ -331,7 +337,7 @@ try {
   );
   await selectTargetPage(fixtureUrl);
   await callJson("browsish_extension_click_action", { extension_id: FIXTURE_ID });
-  assert.match(await snapshot(), /Fixture v1\.0\.1/);
+  await snapshotShowing(/Fixture v1\.0\.1/);
   await callJson("browsish_extension_close_popup");
 
   console.log("19. Zip uploads keep a stable id per slot");

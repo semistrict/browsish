@@ -309,19 +309,17 @@ async function pageForDevtoolsId(context, devtoolsId, timeoutMs = 5000) {
   throw new Error(`no Playwright page for DevTools target ${devtoolsId}`);
 }
 
-async function browsishTab(deps, tabId) {
-  const { tabs } = await deps.browsishFetch("/api/tabs");
-  const tab = tabs.find((t) => t.tab_id === tabId);
-  if (!tab) throw new Error(`Browsish tab ${tabId} not found`);
-  return tab;
-}
-
 async function waitForDevtoolsId(deps, tabId, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const tab = await browsishTab(deps, tabId);
-    if (tab.devtools_id) return tab.devtools_id;
-    if (Date.now() > deadline) throw new Error(`tab ${tabId} has no DevTools target yet`);
+    // A surface Chrome has just opened (listed by /api/extensions/surfaces) may not be
+    // adopted into Browsish's tab list yet, nor have its DevTools target.
+    const { tabs } = await deps.browsishFetch("/api/tabs");
+    const tab = tabs.find((t) => t.tab_id === tabId);
+    if (tab?.devtools_id) return tab.devtools_id;
+    if (Date.now() > deadline) {
+      throw new Error(tab ? `tab ${tabId} has no DevTools target yet` : `Browsish tab ${tabId} not found`);
+    }
     await new Promise((r) => setTimeout(r, 100));
   }
 }
