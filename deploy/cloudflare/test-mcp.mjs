@@ -1,114 +1,65 @@
 import assert from "node:assert/strict";
-import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
-import {
-  signRecordingDownloadToken,
-  verifyRecordingDownloadToken,
-  verifySessionCookie,
-} from "./src/auth.ts";
+import { signRecordingDownloadToken, verifyRecordingDownloadToken } from "./src/auth.ts";
 import {
   BouncerClient,
   BouncerError,
   base64UrlEncode,
   createBouncerClientCache,
+  generateOriginKeyPair,
 } from "@bouncer/client";
-import {
-  getMcpResourceMetadata,
-  resolveBouncerConfig,
-  verifyMcpAccessToken,
-} from "./src/bouncer.ts";
+import { resolveBouncerConfig } from "./src/bouncer.ts";
 import {
   ALL_MCP_TOOLS,
   BROWSISH_INSTANCE_TOOLS,
-  buildWwwAuthenticateHeader,
-  extractBearerToken,
   handleMcpHttpRequest,
 } from "./src/mcp.ts";
 import {
   CONTAINER_MCP_TOOLS,
   CONTAINER_TOOL_NAMES,
 } from "./src/container_tools.ts";
+import {
+  FakeBouncer,
+  generateMlDsa65KeyPair,
+  signMlDsa65Jwt,
+} from "./test-support/fake-bouncer.mjs";
 
-function generateMlDsa65KeyPair(kid) {
-  const seed = new Uint8Array(32);
-  crypto.getRandomValues(seed);
-  const kp = ml_dsa65.keygen(seed);
-  return {
-    secretKey: kp.secretKey,
-    publicJwk: {
-      kty: "AKP",
-      alg: "ML-DSA-65",
-      use: "sig",
-      kid,
-      pub: base64UrlEncode(kp.publicKey),
-    },
-  };
-}
+const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
 
-function signMlDsa65Jwt(secretKey, header, claims) {
-  const enc = new TextEncoder();
-  const headerB64 = base64UrlEncode(enc.encode(JSON.stringify(header)));
-  const payloadB64 = base64UrlEncode(enc.encode(JSON.stringify(claims)));
-  const signingInput = `${headerB64}.${payloadB64}`;
-  const sig = ml_dsa65.sign(enc.encode(signingInput), secretKey);
-  return `${signingInput}.${base64UrlEncode(sig)}`;
-}
-
-// 1. Protected Resource Metadata (RFC 9728 + Bouncer config_id policy discovery)
+// 1. Protected Resource Metadata (RFC 9728) for /mcp, served by the SDK with CORS, no network
 {
   const cfg = resolveBouncerConfig(
     {
-      BOUNCER_WAITLIST: "true",
-      BOUNCER_WAITLIST_MODE: "bouncer",
+      BOUNCER_ORIGIN_SEED: ORIGIN_SEED,
       BOUNCER_ADMINS: "admin@example.com",
       BOUNCER_ALLOWED_DOMAINS: "example.com",
     },
     "https://browsish.example.com",
   );
-  const configFetch = async (input) => {
-    const url = String(input);
-    if (url === "https://bouncer.semistrict.com/oauth/config") {
-      return Response.json({ config_id: "cfg_1234567890ab" });
-    }
-    throw new Error(`Unexpected fetch: ${url}`);
-  };
-  const prm = await getMcpResourceMetadata(new BouncerClient({ ...cfg, fetch: configFetch }));
-  assert.deepEqual(prm, {
-    resource: "https://browsish.example.com/mcp",
-    authorization_servers: ["https://bouncer.semistrict.com"],
-    scopes_supported: ["openid", "offline_access"],
-    bearer_methods_supported: ["header"],
-    resource_name: "Browsish",
-    bouncer: {
-      config_id: "cfg_1234567890ab",
-      origin: "https://browsish.example.com",
-      orgs: false,
-      waitlist: true,
-      waitlist_mode: "bouncer",
-      default_role: "member",
-      multiple_roles: false,
+  const client = new BouncerClient({
+    ...cfg,
+    fetch: async (input) => {
+      throw new Error(`PRM must not hit the network: ${input}`);
     },
+    cache: createBouncerClientCache(),
   });
-
-  const wwwAuth = buildWwwAuthenticateHeader("https://browsish.example.com/", {
-    error: "invalid_token",
-    errorDescription: "Token expired",
-  });
-  assert.ok(
-    wwwAuth.includes(
-      'resource_metadata="https://browsish.example.com/.well-known/oauth-protected-resource/mcp"',
-    ),
+  for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]) {
+    const res = await client.handleRequest(new Request(`https://browsish.example.com${path}`));
+    assert.equal(res.status, 200, path);
+    assert.equal(res.headers.get("Access-Control-Allow-Origin"), "*");
+    assert.deepEqual(await res.json(), {
+      resource: "https://browsish.example.com/mcp",
+      authorization_servers: ["https://bouncer.semistrict.com"],
+      scopes_supported: ["openid", "offline_access"],
+      bearer_methods_supported: ["header"],
+      resource_name: "Browsish",
+    });
+  }
+  const preflight = await client.handleRequest(
+    new Request("https://browsish.example.com/.well-known/oauth-protected-resource/mcp", {
+      method: "OPTIONS",
+    }),
   );
-  assert.ok(wwwAuth.includes('error="invalid_token"'));
-
-  assert.equal(
-    extractBearerToken(
-      new Request("https://browsish.example.com/mcp", {
-        headers: { Authorization: "Bearer tok_abc.def.ghi" },
-      }),
-    ),
-    "tok_abc.def.ghi",
-  );
-  assert.equal(extractBearerToken(new Request("https://browsish.example.com/mcp")), null);
+  assert.equal(preflight.status, 204);
 }
 
 // 2. Bouncer Post-Quantum ML-DSA-65 (AKP) JWT Access Token (at+jwt) verification
@@ -127,8 +78,9 @@ function signMlDsa65Jwt(secretKey, header, claims) {
     throw new Error(`Unexpected fetch: ${url}`);
   };
   const client = new BouncerClient({
-    ...resolveBouncerConfig({}, "https://browsish.example.com"),
+    ...resolveBouncerConfig({ BOUNCER_ORIGIN_SEED: ORIGIN_SEED }, "https://browsish.example.com"),
     fetch: mockFetch,
+    cache: createBouncerClientCache(),
   });
 
   const nowSec = 1_800_000_000;
@@ -255,69 +207,104 @@ function signMlDsa65Jwt(secretKey, header, claims) {
   assert.equal(jwksFetches, 2);
 }
 
-// 2b. /mcp access tokens count only under browsish's own config_id
+// 2b. /mcp bearer verification: the /mcp resource as audience, RFC 9728 challenges, waitlist gate
 {
-  const key = generateMlDsa65KeyPair("mcp_bind_k1");
-  const ownConfigId = "cfg_browsish_own";
-  const fetches = [];
+  const bouncer = new FakeBouncer();
   const client = new BouncerClient({
-    ...resolveBouncerConfig({}, "https://browsish.example.com"),
+    ...resolveBouncerConfig({ BOUNCER_ORIGIN_SEED: ORIGIN_SEED }, "https://browsish.example.com"),
+    fetch: bouncer.fetch,
     cache: createBouncerClientCache(),
-    fetch: async (input) => {
-      const url = String(input);
-      fetches.push(url);
-      if (url === "https://bouncer.semistrict.com/oauth/config") {
-        return Response.json({ config_id: ownConfigId });
-      }
-      if (url === "https://bouncer.semistrict.com/.well-known/jwks.json") {
-        return Response.json({ keys: [key.publicJwk] });
-      }
-      throw new Error(`Unexpected fetch: ${url}`);
-    },
   });
+  const resource = "https://browsish.example.com/mcp";
   const nowSec = Math.floor(Date.now() / 1000);
-  const sign = (claims) =>
-    signMlDsa65Jwt(key.secretKey, { alg: "ML-DSA-65", typ: "at+jwt", kid: "mcp_bind_k1" }, {
-      iss: "https://bouncer.semistrict.com",
-      sub: "usr_mcp_bob",
-      aud: "https://browsish.example.com/mcp",
-      client_id: "dcr_client_456",
-      scope: "openid",
-      actor_type: "user",
-      role: "member",
-      roles: ["member"],
-      iat: nowSec,
-      exp: nowSec + 3600,
-      ...claims,
-    });
+  const call = (claims) =>
+    client.verifyBearerRequest(
+      new Request(resource, {
+        method: "POST",
+        headers: claims
+          ? {
+              Authorization: `Bearer ${bouncer.signAccessToken({
+                sub: "usr_mcp_bob",
+                aud: resource,
+                client_id: "dcr_client_456",
+                scope: "openid",
+                actor_type: "user",
+                app_role: "member",
+                role: "member",
+                roles: ["member"],
+                iat: nowSec,
+                exp: nowSec + 3600,
+                ...claims,
+              })}`,
+            }
+          : {},
+      }),
+      { resource },
+    );
+  const challenge = (res) => res.headers.get("WWW-Authenticate");
 
-  const ok = await verifyMcpAccessToken(client, sign({ config_id: ownConfigId }));
-  assert.equal(ok.sub, "usr_mcp_bob");
-  assert.equal(ok.config_id, ownConfigId);
+  const ok = await call({});
+  assert.equal(ok.ok, true);
+  assert.equal(ok.user.sub, "usr_mcp_bob");
+  assert.equal(ok.claims.client_id, "dcr_client_456");
 
-  // Grant started under the browser-login client_id (aud = origin) is accepted too
-  const originAud = await verifyMcpAccessToken(
-    client,
-    sign({ aud: "https://browsish.example.com", config_id: ownConfigId }),
+  const missing = await call(null);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.response.status, 401);
+  assert.match(
+    challenge(missing.response),
+    /resource_metadata="https:\/\/browsish\.example\.com\/\.well-known\/oauth-protected-resource\/mcp"/,
   );
-  assert.equal(originAud.sub, "usr_mcp_bob");
 
-  // A self-made config (e.g. waitlist off, self as admin) must not count here
-  await assert.rejects(
-    verifyMcpAccessToken(client, sign({ config_id: "cfg_attacker", role: "admin", roles: ["admin"] })),
-    (err) =>
-      err instanceof BouncerError &&
-      err.code === "config_mismatch" &&
-      err.message === 'Access token config_id mismatch: expected "cfg_browsish_own", got "cfg_attacker"',
+  const wrongAud = await call({ aud: "https://other.example.com/mcp" });
+  assert.equal(wrongAud.ok, false);
+  assert.equal(wrongAud.response.status, 401);
+  assert.match(challenge(wrongAud.response), /error="invalid_token"/);
+
+  const queued = await call({ waitlisted: true });
+  assert.equal(queued.ok, false);
+  assert.equal(queued.response.status, 403);
+
+  // Opaque `bat_` tokens (Bouncer's default) are introspected with the app's own app token
+  bouncer.appDocument = await client.getWellKnownBouncerJson();
+  const opaque = (claims) =>
+    client.verifyBearerRequest(
+      new Request(resource, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${bouncer.issueOpaqueAccessToken({
+            sub: "usr_mcp_carol",
+            aud: resource,
+            client_id: "dcr_client_789",
+            scope: "openid",
+            actor_type: "user",
+            app_role: "member",
+            role: "member",
+            roles: ["member"],
+            iat: nowSec,
+            exp: nowSec + 3600,
+            ...claims,
+          })}`,
+        },
+      }),
+      { resource },
+    );
+  const active = await opaque({});
+  assert.equal(active.ok, true);
+  assert.equal(active.user.sub, "usr_mcp_carol");
+  const otherResource = await opaque({ aud: "https://other.example.com/mcp" });
+  assert.equal(otherResource.ok, false);
+  assert.equal(otherResource.response.status, 401);
+  const queuedOpaque = await opaque({ waitlisted: true });
+  assert.equal(queuedOpaque.ok, false);
+  assert.equal(queuedOpaque.response.status, 403);
+  const unknown = await client.verifyBearerRequest(
+    new Request(resource, { method: "POST", headers: { Authorization: "Bearer bat_unknown" } }),
+    { resource },
   );
-  await assert.rejects(
-    verifyMcpAccessToken(client, sign({})),
-    (err) => err instanceof BouncerError && err.code === "config_mismatch",
-  );
-  assert.deepEqual(fetches, [
-    "https://bouncer.semistrict.com/oauth/config",
-    "https://bouncer.semistrict.com/.well-known/jwks.json",
-  ]);
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.response.status, 401);
+  assert.equal(bouncer.appTokens.size, 1, "one cached app token for every introspection");
 }
 
 // 3. Real Playwright MCP + Browsish extension tool definitions + instance tool surface
@@ -836,8 +823,6 @@ function signMlDsa65Jwt(secretKey, header, claims) {
   assert.equal(ok?.r2Key, "recordings/u-1234567890/rec_abc.mp4");
   assert.equal(await verifyRecordingDownloadToken(secret, tok, nowSec + 3601), null);
   assert.equal(await verifyRecordingDownloadToken("wrong-secret", tok, nowSec), null);
-  // Domain separation: cannot be reused as a session cookie
-  assert.equal(await verifySessionCookie(secret, tok, nowSec), null);
 
   // Reject keys outside recordings/ prefix
   const badKeyTok = await signRecordingDownloadToken(secret, {

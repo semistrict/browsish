@@ -1,13 +1,12 @@
-// Per-user SQLite Durable Object managing a Bouncer user's browser instances
-// and single-use rotating refresh tokens.
+// Per-user SQLite Durable Object (one per Bouncer `sub`) managing a user's
+// browser instances, recordings, MCP selection and account-wide Tailscale config.
+// Bouncer sessions themselves live in the SDK's sealed session cookie.
 
 import { DurableObject } from "cloudflare:workers";
 import {
   generateUserInstanceId,
   normalizeInstanceSlug,
 } from "./auth.ts";
-import { BouncerError, type BouncerUser } from "@bouncer/client";
-import { bouncerClientFor, type BouncerEnv } from "./bouncer.ts";
 import type { TailscaleExitNode } from "./tailscale.ts";
 
 export const MAX_INSTANCES_PER_USER = 20;
@@ -61,15 +60,10 @@ function maskTailscaleKey(authKey: string): string | null {
   return `${authKey.slice(0, 12)}••••${authKey.slice(-4)}`;
 }
 
-export type RotateSessionResult =
-  | { status: "ok"; user: BouncerUser }
-  | { status: "no_token" }
-  | { status: "revoked"; reason: string }
-  | { status: "transient_error"; message: string };
+/** auth_state key that held the user's Bouncer refresh token before the SDK session layer. */
+const LEGACY_REFRESH_TOKEN_KEY = "refresh_token";
 
-export class BrowsishUser extends DurableObject<BouncerEnv> {
-  private refreshInFlight: Promise<RotateSessionResult> | null = null;
-
+export class BrowsishUser extends DurableObject<Record<string, unknown>> {
   constructor(ctx: DurableObjectState, env: Record<string, unknown>) {
     super(ctx, env);
     void ctx.blockConcurrencyWhile(async () => {
@@ -100,6 +94,8 @@ export class BrowsishUser extends DurableObject<BouncerEnv> {
           created_at INTEGER NOT NULL
         );
       `);
+      // Drop the refresh token stored by the pre-SDK session code, so no dead secret lingers.
+      this.ctx.storage.sql.exec("DELETE FROM auth_state WHERE key = ?", LEGACY_REFRESH_TOKEN_KEY);
     });
   }
 
@@ -121,74 +117,6 @@ export class BrowsishUser extends DurableObject<BouncerEnv> {
 
   private deleteAuthValue(key: string): void {
     this.ctx.storage.sql.exec("DELETE FROM auth_state WHERE key = ?", key);
-  }
-
-  async setRefreshToken(token: string | null): Promise<void> {
-    if (token) {
-      this.setAuthValue("refresh_token", token);
-    } else {
-      this.deleteAuthValue("refresh_token");
-    }
-  }
-
-  async revokeAndClearRefreshToken(origin: string): Promise<void> {
-    const token = this.getAuthValue("refresh_token");
-    this.deleteAuthValue("refresh_token");
-    if (token) {
-      await bouncerClientFor(this.env, origin).revokeToken(token);
-    }
-  }
-
-  /**
-   * Serializes single-use rotating refresh_token exchanges across concurrent
-   * browser tabs/requests for the same user.
-   */
-  async rotateSession(origin: string): Promise<RotateSessionResult> {
-    if (this.refreshInFlight) {
-      return this.refreshInFlight;
-    }
-
-    const task = (async (): Promise<RotateSessionResult> => {
-      const token = this.getAuthValue("refresh_token");
-      if (!token) {
-        return { status: "no_token" };
-      }
-
-      try {
-        const next = await bouncerClientFor(this.env, origin).refresh({ refreshToken: token });
-        if (next.refreshToken) {
-          this.setAuthValue("refresh_token", next.refreshToken);
-        }
-        return { status: "ok", user: next.user };
-      } catch (err) {
-        if (err instanceof BouncerError) {
-          if (
-            err.code === "access_denied" ||
-            err.code === "invalid_grant" ||
-            err.code === "waitlist_pending" ||
-            err.status === 400 ||
-            err.status === 401 ||
-            err.status === 403
-          ) {
-            this.deleteAuthValue("refresh_token");
-            return { status: "revoked", reason: err.code };
-          }
-          return { status: "transient_error", message: err.message };
-        }
-        return {
-          status: "transient_error",
-          message: err instanceof Error ? err.message : String(err),
-        };
-      }
-    })();
-
-    this.refreshInFlight = task.finally(() => {
-      if (this.refreshInFlight === task) {
-        this.refreshInFlight = null;
-      }
-    });
-
-    return this.refreshInFlight;
   }
 
   async listInstances(): Promise<UserInstanceRecord[]> {

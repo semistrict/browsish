@@ -1,12 +1,12 @@
 // Browsish glue around the official Bouncer (https://bouncer.semistrict.com)
-// client SDK: Worker env parsing, per-isolate client reuse, the app's
-// `/.well-known/bouncer.json` origin-key document, and the RFC 9728 Protected
-// Resource Metadata for the /mcp endpoint.
+// client SDK: Worker env parsing into the app's identity (origin key), policy
+// and web-layer options. The SDK serves everything else: /.well-known/bouncer.json
+// (policy sealed to Bouncer), the /mcp protected resource metadata, the /auth/*
+// sign-in routes, sessions, and /mcp bearer verification.
 
 import {
   BouncerClient,
   DEFAULT_BOUNCER_ISSUER,
-  type BouncerAccessTokenClaims,
   type BouncerClientConfig,
   type WaitlistMode,
 } from "@bouncer/client";
@@ -17,7 +17,10 @@ export interface BouncerEnv {
   BOUNCER_WAITLIST_MODE?: string;
   BOUNCER_ADMINS?: string;
   BOUNCER_ALLOWED_DOMAINS?: string;
-  /** ML-DSA-65 origin key seed (`bqs_...`), published via `/.well-known/bouncer.json`. Secret. */
+  /**
+   * ML-DSA-65 origin key seed (`bqs_...`). Secret. Its public key is published in
+   * `/.well-known/bouncer.json`, and it signs the client assertion on every token request.
+   */
   BOUNCER_ORIGIN_SEED?: string;
 }
 
@@ -25,7 +28,11 @@ export interface BouncerEnv {
 export type BouncerConfig = Omit<BouncerClientConfig, "fetch">;
 
 export const MCP_RESOURCE_PATH = "/mcp";
-export const WELL_KNOWN_BOUNCER_PATH = "/.well-known/bouncer.json";
+export const APP_NAME = "Browsish";
+/** The SDK web layer's route prefix (its default `web.basePath`). */
+const AUTH_BASE_PATH = "/auth";
+/** Where a failed sign-in lands (with `bouncer_error` and `return_to`): the login page. */
+const SIGN_IN_ERROR_PATH = "/";
 
 function parseList(raw: string | undefined): string[] {
   if (!raw) return [];
@@ -50,9 +57,19 @@ function parseBooleanDefault(raw: string | undefined, fallback: boolean): boolea
   return fallback;
 }
 
+/** The Bouncer issuer origin (`BOUNCER_ISSUER`, default `https://bouncer.semistrict.com`). */
+function resolveIssuer(env: BouncerEnv): string {
+  return new URL((env.BOUNCER_ISSUER ?? "").trim() || DEFAULT_BOUNCER_ISSUER).origin;
+}
+
+/**
+ * The Bouncer client config for `origin`. Without `BOUNCER_ORIGIN_SEED` the client has no origin
+ * key: the SDK then refuses every Bouncer route and session read loudly, while routes that need
+ * no Bouncer (signed instance URLs) keep working.
+ */
 export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerConfig {
+  const seed = env.BOUNCER_ORIGIN_SEED?.trim();
   const normalizedOrigin = new URL(origin).origin;
-  const rawIssuer = (env.BOUNCER_ISSUER ?? "").trim() || DEFAULT_BOUNCER_ISSUER;
   const waitlistMode: WaitlistMode =
     env.BOUNCER_WAITLIST_MODE?.trim().toLowerCase() === "app" ? "app" : "bouncer";
   const allowedDomains = [
@@ -62,91 +79,33 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
         .filter(Boolean),
     ),
   ];
-  const originSeed = env.BOUNCER_ORIGIN_SEED?.trim();
   return {
-    issuer: new URL(rawIssuer).origin,
+    issuer: resolveIssuer(env),
     origin: normalizedOrigin,
-    redirectUri: `${normalizedOrigin}/auth/callback`,
+    ...(seed ? { originKey: { seed } } : {}),
+    redirectUri: `${normalizedOrigin}${AUTH_BASE_PATH}/callback`,
+    name: APP_NAME,
     waitlist: parseBooleanDefault(env.BOUNCER_WAITLIST, true),
     waitlistMode,
     admins: parseList(env.BOUNCER_ADMINS),
     allowedDomains,
     offlineAccess: true,
-    ...(originSeed ? { originKey: { seed: originSeed } } : {}),
+    web: {
+      basePath: AUTH_BASE_PATH,
+      errorPath: SIGN_IN_ERROR_PATH,
+      protectedResource: {
+        resource: `${normalizedOrigin}${MCP_RESOURCE_PATH}`,
+        scopesSupported: ["openid", "offline_access"],
+        resourceName: APP_NAME,
+      },
+    },
   };
 }
 
-// One client per distinct config per isolate, so the registered `config_id`
-// and the JWKS stay cached across requests and Durable Object RPC calls.
-const clients = new Map<string, BouncerClient>();
-
-export function getBouncerClient(config: BouncerConfig): BouncerClient {
-  const key = JSON.stringify(config);
-  let client = clients.get(key);
-  if (!client) {
-    client = new BouncerClient(config);
-    clients.set(key, client);
-  }
-  return client;
-}
-
 /**
- * The client for `origin` under this Worker's env. Durable Objects call this with their own env
- * rather than receiving a config over RPC, so the origin seed never crosses an RPC boundary.
+ * The client for `origin` under this Worker's env (the SDK caches the derived key, sealed
+ * bouncer.json, JWKS and app token isolate-wide, so building one per request is cheap).
  */
 export function bouncerClientFor(env: BouncerEnv, origin: string): BouncerClient {
-  return getBouncerClient(resolveBouncerConfig(env, origin));
-}
-
-/**
- * Verifies a `/mcp` Bearer access token. Whoever starts a grant chooses its config, so the
- * token's policy verdicts (`waitlisted`, `role`, `admin_hash`) count only under our own
- * `config_id`.
- */
-export async function verifyMcpAccessToken(
-  client: BouncerClient,
-  token: string,
-): Promise<BouncerAccessTokenClaims> {
-  return client.verifyAccessToken(token, {
-    audience: [`${client.origin}${MCP_RESOURCE_PATH}`, client.origin],
-    expectedConfigId: await client.getConfigId(),
-  });
-}
-
-/**
- * Serves `GET /.well-known/bouncer.json`: this origin's ML-DSA-65 public key(s) plus its
- * non-sensitive policy fields. Public, unauthenticated, never redirected. Answers 503 when no
- * origin key is configured, since a document without keys lets Bouncer verify nothing.
- */
-export async function serveWellKnownBouncerJson(
-  request: Request,
-  client: BouncerClient,
-): Promise<Response> {
-  if (request.method !== "GET") {
-    return new Response("Method not allowed\n", { status: 405, headers: { Allow: "GET" } });
-  }
-  if (!client.originKey) {
-    console.error("BOUNCER_ORIGIN_SEED is not configured; cannot serve bouncer.json");
-    return Response.json(
-      {
-        error: "temporarily_unavailable",
-        error_description: "This deployment has no Bouncer origin key configured",
-      },
-      { status: 503, headers: { "Cache-Control": "no-store" } },
-    );
-  }
-  return Response.json(await client.getWellKnownBouncerJson(), {
-    headers: { "Cache-Control": "public, max-age=300" },
-  });
-}
-
-/** RFC 9728 metadata advertising Bouncer as the authorization server for `/mcp`. */
-export async function getMcpResourceMetadata(
-  client: BouncerClient,
-): Promise<Record<string, unknown>> {
-  const metadata = await client.getProtectedResourceMetadata({
-    resource: `${client.origin}${MCP_RESOURCE_PATH}`,
-    scopesSupported: client.offlineAccess ? ["openid", "offline_access"] : ["openid"],
-  });
-  return { ...metadata, resource_name: "Browsish" };
+  return new BouncerClient(resolveBouncerConfig(env, origin));
 }

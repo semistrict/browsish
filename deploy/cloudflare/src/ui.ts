@@ -1,7 +1,7 @@
 // Server-rendered dark-mode Sign-in, Waitlist, and Instance Dashboard pages
 // for Browsish Cloudflare Workers.
 
-import type { SessionPayload } from "./auth.ts";
+import type { BouncerUser } from "@bouncer/client";
 import type { AccountTailscalePublicConfig } from "./user_account.ts";
 
 function escapeHtml(raw: string): string {
@@ -276,7 +276,7 @@ export function renderLoginPage(params: {
 }
 
 export function renderWaitlistPage(params: {
-  session: SessionPayload;
+  session: BouncerUser;
   issuerHost: string;
 }): Response {
   const shortSub =
@@ -383,7 +383,7 @@ export interface DashboardInitialInstance {
 }
 
 export function renderDashboardPage(params: {
-  session: SessionPayload;
+  session: BouncerUser;
   issuerHost: string;
   origin?: string;
   initialInstances?: DashboardInitialInstance[];

@@ -56,15 +56,15 @@ sudo systemctl enable --now browsish-server
 `deploy/cloudflare/` deploys the Linux `browsish-chrome` runtime bundle on Cloudflare Containers using the `durable_object` scheduling policy, OpenID Connect login via [bouncer.semistrict.com](https://bouncer.semistrict.com), HS256 JWT capability URLs, one SQLite Durable Object (`BrowsishContainer`) per browser profile instance, one SQLite Durable Object (`BrowsishUser`) per authenticated user, decoupled R2 profile persistence (`/data/profile` + `/data/tailscale` streamed to versioned cache-excluded `.tar.gz` objects in R2 so profiles never couple to container image digests or expire after 30 days, with automatic one-time extraction of any legacy Container Snapshots), account-wide Tailscale userspace exit nodes, iOS Home Screen PWA & Web Push, and automatic idle shutdown.
 
 - **Bouncer Login & Instance Dashboard (`/`):**
-  - Visiting `/` signs users in with passwordless email magic-link OIDC + PKCE S256 via `https://bouncer.semistrict.com` (zero app registration, Post-Quantum ML-DSA-65 JWKS verification, rotating `refresh_token` stored server-side per user).
+  - Visiting `/` signs users in with passwordless email magic-link OIDC + PKCE S256 via `https://bouncer.semistrict.com` (zero app registration, Post-Quantum ML-DSA-65 JWKS verification, rotating refresh token sealed inside the session cookie). Sign-in routes, sessions, `bouncer.json`, the MCP resource metadata and `/mcp` bearer checks all come from the `@bouncer/client` web layer (`handleRequest`, `getSession`, `verifyBearerRequest`).
   - Signed-in users get an isolated per-user browser dashboard at `/` to create, open, share (read-only), sleep, and remove their own browser instances.
-  - Access policy is configured via deploy-time environment variables (waitlist-gated by default):
+  - Access policy is configured via deploy-time environment variables (waitlist-gated by default). The Worker seals it to Bouncer inside `/.well-known/bouncer.json`, so only Bouncer can read it (admins included):
     - `BOUNCER_WAITLIST` — `"true"` (default) or `"false"` for open login
     - `BOUNCER_ADMINS` — comma-separated admin email addresses (admins bypass the waitlist and manage approvals in Bouncer)
     - `BOUNCER_ALLOWED_DOMAINS` — comma-separated email domains that automatically skip the waitlist as members
     - `BOUNCER_WAITLIST_MODE` — `"bouncer"` (default, hosted Bouncer waitlist screen) or `"app"` (renders browsish's built-in waitlist status page)
     - `BOUNCER_ISSUER` — defaults to `https://bouncer.semistrict.com`
-  - Origin key: the `BOUNCER_ORIGIN_SEED` secret (`bqs_...`) is this deployment's ML-DSA-65 origin key. Its public key is published at `/.well-known/bouncer.json`, which Bouncer uses to verify the origin. Generate one with `pnpm run origin-key` and keep it in `secrets.json` (production) or `.dev.vars` (local); never commit it.
+  - Origin key (required): the `BOUNCER_ORIGIN_SEED` secret (`bqs_...`) is this deployment's ML-DSA-65 identity. Its public key is published in `/.well-known/bouncer.json`, it signs the RFC 7523 client assertion on every Bouncer token request (code exchange, refresh), and the session cookie is sealed under keys derived from it (rotating it signs everyone out). Generate one with `pnpm run origin-key` and keep it in `secrets.json` (production) or `.dev.vars` (local); never commit it. While it is unset, sign-in and the dashboard fail but signed instance URLs keep working.
 - **Profile volumes (cladefs):** an instance listed in `BROWSISH_PROFILE_VOLUME_INSTANCES` (IDs, comma-separated, or `*`) moves at its next start from the `.tar.gz` archive to a volume, and stays on it from then on. A volume is an XFS filesystem on a [cladefs](https://github.com/semistrict/cladefs) disk cell, mounted at `/data` (`container/browsish-volume`, `src/profile_volume.ts`).
   - The container runs `cladefsd` against the `cladefs/` prefix of the same R2 bucket, over R2's S3 API. `cladefsd` shows the cell through FUSE as `volume.img`, which is loop-mounted at `/data`.
   - Commits upload to R2 within about a second. Checkpoints (every alarm) and idle stops wait until everything is in R2. So the container image stays disposable: every start boots the latest image, which takes the cell over where the last container left it.
@@ -104,16 +104,16 @@ CLOUDFLARE_ACCOUNT_ID=<your-account-id> \
 ```
 
 Authentication & dashboard endpoints:
-- `GET /.well-known/bouncer.json` — public ML-DSA-65 origin key(s) and non-sensitive policy for Bouncer (503 when `BOUNCER_ORIGIN_SEED` is unset)
+- `GET /.well-known/bouncer.json` — this origin's ML-DSA-65 public key and its policy sealed to Bouncer (ML-KEM-768 + AES-256-GCM)
 - `GET /` — Bouncer sign-in screen, waitlist status screen, or per-user instance dashboard
-- `GET /auth/login` — starts PKCE S256 OIDC authorization against Bouncer
-- `GET /auth/callback` — verifies state + ML-DSA-65 `id_token` + `config_id`, establishes signed `HttpOnly` session cookie
-- `POST /auth/logout` — revokes Bouncer refresh token and clears session cookie
-- `GET /auth/me` — returns current authenticated Bouncer user claims
+- `GET /auth/login?return_to=<path>` — starts PKCE S256 OIDC authorization against Bouncer
+- `GET /auth/callback` — redeems the code with PKCE + a signed client assertion, verifies the ML-DSA-65 `id_token`, sets the sealed `__Host-bouncer_session` cookie and lands on `return_to` (a failed sign-in lands on the login page `/` with `?bouncer_error=<code>&return_to=<url>`)
+- `GET|POST /auth/logout` — revokes the refresh token, clears the session cookie, and signs out of Bouncer via its `/oauth/logout`
+- `GET /auth/session` — the signed-in user as JSON (`401 { user: null }` when signed out)
 - `GET /api/instances`, `POST /api/instances`, `PATCH /api/instances/:slug`, `POST /api/instances/:slug/open`, `POST /api/instances/:slug/sleep`, `DELETE /api/instances/:slug` — per-user browser management
 
 MCP server endpoints (OAuth 2.1 + real `@playwright/mcp` tools):
-- `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-protected-resource/mcp`, `GET /.well-known/bouncer.json` — RFC 9728 Protected Resource Metadata advertising `https://bouncer.semistrict.com` and the deployment's verified `bouncer.config_id` (enforcing waitlist, admins, and allowed domains for DCR, CIMD, and static `client_credentials` agent clients)
+- `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-protected-resource/mcp` — RFC 9728 Protected Resource Metadata advertising `https://bouncer.semistrict.com` (Bouncer applies the policy sealed in this origin's `bouncer.json` to DCR, CIMD, and static `client_credentials` agent clients)
 - `POST /mcp` (Streamable HTTP) — authenticated with Bouncer ML-DSA-65 JWT access tokens (`typ: "at+jwt"`), sharing the same per-user pairwise `sub` as web sign-in. Exposes:
   - Per-user instance management tools (`browsish_list_instances`, `browsish_create_instance`, `browsish_select_instance`, `browsish_get_instance_status`, `browsish_rename_instance`, `browsish_snapshot_instance`, `browsish_sleep_instance`, `browsish_delete_instance`)
   - R2 video capture & signed download URL tools (`browsish_start_video_recording`, `browsish_stop_video_recording`, `browsish_list_recordings`, `browsish_get_recording_url`, `browsish_delete_recording`, served with HTTP Range support at `/api/recordings/download/<token>`)

@@ -610,33 +610,6 @@ export function mcpCorsHeaders(): Record<string, string> {
   };
 }
 
-export function buildWwwAuthenticateHeader(
-  origin: string,
-  options?: { error?: string; errorDescription?: string },
-): string {
-  const metadataUrl = `${origin.replace(/\/+$/, "")}/.well-known/oauth-protected-resource/mcp`;
-  const parts = [
-    `Bearer realm="browsish"`,
-    `resource_metadata="${metadataUrl}"`,
-  ];
-  if (options?.error) {
-    parts.push(`error="${options.error.replace(/"/g, "")}"`);
-  }
-  if (options?.errorDescription) {
-    parts.push(
-      `error_description="${options.errorDescription.replace(/["\r\n]/g, " ").slice(0, 200)}"`,
-    );
-  }
-  return parts.join(", ");
-}
-
-export function extractBearerToken(request: Request): string | null {
-  const auth = request.headers.get("authorization");
-  if (!auth) return null;
-  const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
-  return match ? match[1].trim() || null : null;
-}
-
 interface JsonRpcRequest {
   jsonrpc?: unknown;
   id?: string | number | null;

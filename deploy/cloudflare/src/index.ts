@@ -9,42 +9,22 @@ import {
   WS_CLOSE_SELF_NESTED_REASON,
 } from "./viewport_guard.ts";
 import {
-  buildSessionPayload,
-  clearCookieHeader,
   computeUserInstancePrefix,
   constantTimeEqual,
   isOwnedUserInstanceId,
   isSameOriginMutation,
-  OAUTH_STATE_COOKIE,
-  OAUTH_STATE_TTL_SEC,
-  readCookie,
   RECORDING_DOWNLOAD_DEFAULT_TTL_SEC,
   RECORDING_DOWNLOAD_MAX_TTL_SEC,
-  sanitizeReturnTo,
-  serializeCookie,
-  SESSION_COOKIE,
-  SESSION_TTL_SEC,
-  signOAuthStateCookie,
   signRecordingDownloadToken,
-  signSessionCookie,
-  verifyOAuthStateCookie,
   verifyRecordingDownloadToken,
-  verifySessionCookie,
-  type SessionPayload,
 } from "./auth";
-import { BouncerError, type BouncerClient } from "@bouncer/client";
+import type { BouncerUser } from "@bouncer/client";
 import {
   bouncerClientFor,
-  getMcpResourceMetadata,
   MCP_RESOURCE_PATH,
-  serveWellKnownBouncerJson,
-  verifyMcpAccessToken,
-  WELL_KNOWN_BOUNCER_PATH,
   type BouncerEnv,
 } from "./bouncer";
 import {
-  buildWwwAuthenticateHeader,
-  extractBearerToken,
   handleMcpHttpRequest,
   mcpCorsHeaders,
   type McpBackend,
@@ -4041,6 +4021,7 @@ async function frameBytes(data: unknown): Promise<Uint8Array | null> {
   return null;
 }
 
+/** Login-page copy for the `bouncer_error` code a failed sign-in lands with. */
 function friendlyAuthError(code: string | null): string | null {
   if (!code) return null;
   switch (code) {
@@ -4048,88 +4029,28 @@ function friendlyAuthError(code: string | null): string | null {
       return "Access was denied by Bouncer. If this deployment is waitlist-gated, ask an administrator for approval.";
     case "waitlist_pending":
       return "Your account is currently on the waitlist awaiting administrator approval.";
+    case "temporarily_unavailable":
+      return "Could not reach Bouncer to sign in. Please try again shortly.";
     case "invalid_state":
-      return "Your sign-in session expired or did not match. Please try signing in again.";
-    case "config_mismatch":
-    case "policy_mismatch":
-      return "Authentication policy verification failed. Please sign in again.";
-    case "token_exchange_failed":
-      return "Could not complete sign-in with Bouncer. Please try again.";
-    case "config_failed":
-      return "Could not reach Bouncer to start sign-in. Please try again shortly.";
-    case "session_revoked":
+      return "Your sign-in expired or was started in another browser. Please sign in again.";
+    case "session_ended":
       return "Your session is no longer active. Please sign in again.";
+    case "invalid_client":
+      return "Bouncer could not verify this deployment's identity. Please try again shortly.";
     default:
       return "Sign-in did not complete. Please try again.";
   }
 }
 
-function appendSetCookie(res: Response, setCookie: string | null): Response {
-  if (!setCookie) return res;
+function appendSetCookie(res: Response, setCookie: readonly string[]): Response {
+  if (setCookie.length === 0) return res;
   const headers = new Headers(res.headers);
-  headers.append("Set-Cookie", setCookie);
+  for (const cookie of setCookie) headers.append("Set-Cookie", cookie);
   return new Response(res.body, {
     status: res.status,
     statusText: res.statusText,
     headers,
   });
-}
-
-async function resolveActiveSession(
-  request: Request,
-  env: Env,
-  bouncer: BouncerClient,
-  isHttps: boolean,
-): Promise<{
-  session: SessionPayload | null;
-  setCookie: string | null;
-  revoked: boolean;
-}> {
-  const raw = readCookie(request, SESSION_COOKIE);
-  if (!raw) {
-    return { session: null, setCookie: null, revoked: false };
-  }
-  const session = await verifySessionCookie(env.SHARED_SECRET, raw);
-  if (!session) {
-    return {
-      session: null,
-      setCookie: clearCookieHeader(SESSION_COOKIE, { secure: isHttps }),
-      revoked: false,
-    };
-  }
-
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (nowSec < session.refreshAfter && !session.waitlisted) {
-    return { session, setCookie: null, revoked: false };
-  }
-
-  // Rotate single-use refresh token inside the per-user Durable Object to
-  // re-verify active/admin/waitlist status without racing parallel tabs.
-  const userStub = env.BROWSISH_USERS.getByName(session.sub);
-  const rotated = await userStub.rotateSession(bouncer.origin);
-  if (rotated.status === "ok") {
-    const nextPayload = buildSessionPayload(rotated.user, nowSec);
-    const signed = await signSessionCookie(env.SHARED_SECRET, nextPayload);
-    return {
-      session: nextPayload,
-      setCookie: serializeCookie(SESSION_COOKIE, signed, {
-        path: "/",
-        maxAge: SESSION_TTL_SEC,
-        secure: isHttps,
-        sameSite: "Lax",
-        httpOnly: true,
-      }),
-      revoked: false,
-    };
-  }
-  if (rotated.status === "revoked") {
-    return {
-      session: null,
-      setCookie: clearCookieHeader(SESSION_COOKIE, { secure: isHttps }),
-      revoked: true,
-    };
-  }
-  return { session, setCookie: null, revoked: false };
 }
 
 async function buildInstanceUrls(
@@ -5061,124 +4982,30 @@ function createUserMcpBackend(
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    const isHttps = url.protocol === "https:";
     const bouncer = bouncerClientFor(env, url.origin);
     const issuerHost = new URL(bouncer.issuer).host;
 
-    // --- Bouncer origin-key document (public, unauthenticated, never redirected) ---
-    if (url.pathname === WELL_KNOWN_BOUNCER_PATH) {
-      return serveWellKnownBouncerJson(request, bouncer);
-    }
-
-    // --- RFC 9728 OAuth 2.1 Protected Resource Metadata (for MCP clients & Bouncer) ---
-    if (
-      url.pathname === "/.well-known/oauth-protected-resource" ||
-      url.pathname === "/.well-known/oauth-protected-resource/mcp"
-    ) {
-      if (request.method === "OPTIONS") {
-        return new Response(null, {
-          status: 204,
-          headers: {
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "GET, OPTIONS",
-            "Access-Control-Allow-Headers": "Authorization, Content-Type",
-          },
-        });
-      }
-      if (request.method === "GET") {
-        let metadata;
-        try {
-          metadata = await getMcpResourceMetadata(bouncer);
-        } catch (err) {
-          console.error("Failed to resolve Bouncer config_id for PRM:", err);
-          return Response.json(
-            {
-              error: "temporarily_unavailable",
-              error_description: "Could not register this deployment's policy with Bouncer",
-            },
-            {
-              status: 503,
-              headers: {
-                "Access-Control-Allow-Origin": "*",
-                "Cache-Control": "no-store",
-                "Retry-After": "30",
-              },
-            },
-          );
-        }
-        return Response.json(metadata, {
-          headers: {
-            "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "public, max-age=300",
-          },
-        });
-      }
-      return new Response("Method not allowed\n", { status: 405 });
-    }
+    // --- Bouncer: bouncer.json, /mcp protected resource metadata, /auth/* sign-in routes ---
+    const handled = await bouncer.handleRequest(request);
+    if (handled) return handled;
 
     // --- Streamable HTTP MCP endpoint (/mcp) authenticated via Bouncer ML-DSA-65 JWT access tokens ---
     if (url.pathname === MCP_RESOURCE_PATH || url.pathname === `${MCP_RESOURCE_PATH}/`) {
       if (request.method === "OPTIONS") {
         return new Response(null, { status: 204, headers: mcpCorsHeaders() });
       }
-      const bearer = extractBearerToken(request);
-      if (!bearer) {
-        return Response.json(
-          {
-            error: "unauthorized",
-            error_description: "Bearer access token required",
-          },
-          {
-            status: 401,
-            headers: {
-              ...mcpCorsHeaders(),
-              "WWW-Authenticate": buildWwwAuthenticateHeader(url.origin),
-              "Cache-Control": "no-store",
-            },
-          },
-        );
+      const auth = await bouncer.verifyBearerRequest(request, {
+        resource: `${url.origin}${MCP_RESOURCE_PATH}`,
+      });
+      if (!auth.ok) {
+        const res = auth.response;
+        const headers = new Headers(res.headers);
+        for (const [k, v] of Object.entries(mcpCorsHeaders())) headers.set(k, v);
+        headers.set("Cache-Control", "no-store");
+        return new Response(res.body, { status: res.status, headers });
       }
 
-      let accessClaims;
-      try {
-        accessClaims = await verifyMcpAccessToken(bouncer, bearer);
-      } catch (err) {
-        const isScopeErr = err instanceof BouncerError && err.code === "insufficient_scope";
-        const errCode = isScopeErr ? "insufficient_scope" : "invalid_token";
-        const errDesc = err instanceof Error ? err.message : "Invalid access token";
-        return Response.json(
-          { error: errCode, error_description: errDesc },
-          {
-            status: isScopeErr ? 403 : 401,
-            headers: {
-              ...mcpCorsHeaders(),
-              "WWW-Authenticate": buildWwwAuthenticateHeader(url.origin, {
-                error: errCode,
-                errorDescription: errDesc,
-              }),
-              "Cache-Control": "no-store",
-            },
-          },
-        );
-      }
-
-      if (accessClaims.waitlisted) {
-        return Response.json(
-          {
-            error: "waitlist_pending",
-            error_description: "Account is on the waitlist awaiting approval",
-          },
-          {
-            status: 403,
-            headers: {
-              ...mcpCorsHeaders(),
-              "Cache-Control": "no-store",
-            },
-          },
-        );
-      }
-
-      const backend = createUserMcpBackend(env, url.origin, accessClaims.sub);
+      const backend = createUserMcpBackend(env, url.origin, auth.user.sub);
       return handleMcpHttpRequest(request, { backend });
     }
 
@@ -5310,252 +5137,30 @@ export default {
       });
     }
 
-    // --- Bouncer OIDC authentication routes ---
-    if (url.pathname === "/auth/login" && request.method === "GET") {
-      if (!env.SHARED_SECRET) {
-        return new Response("Server authentication secret is not configured\n", {
-          status: 500,
-        });
-      }
-      const returnTo = sanitizeReturnTo(url.searchParams.get("return_to"));
-      const prompt =
-        url.searchParams.get("prompt") === "login" ? ("login" as const) : undefined;
-      try {
-        const auth = await bouncer.createAuthorizationUrl({ prompt });
-        const nowSec = Math.floor(Date.now() / 1000);
-        const stateCookieVal = await signOAuthStateCookie(env.SHARED_SECRET, {
-          state: auth.state,
-          codeVerifier: auth.codeVerifier,
-          returnTo,
-          exp: nowSec + OAUTH_STATE_TTL_SEC,
-        });
-        const headers = new Headers({
-          Location: auth.url,
-          "Cache-Control": "no-store",
-          "Referrer-Policy": "no-referrer",
-        });
-        headers.append(
-          "Set-Cookie",
-          serializeCookie(OAUTH_STATE_COOKIE, stateCookieVal, {
-            path: "/auth",
-            maxAge: OAUTH_STATE_TTL_SEC,
-            secure: isHttps,
-            sameSite: "Lax",
-            httpOnly: true,
-          }),
-        );
-        return new Response(null, { status: 302, headers });
-      } catch (err) {
-        console.error("Failed to start Bouncer login:", err);
-        return new Response(null, {
-          status: 302,
-          headers: {
-            Location: "/?error=config_failed",
-            "Cache-Control": "no-store",
-            "Referrer-Policy": "no-referrer",
-          },
-        });
-      }
-    }
-
-    if (url.pathname === "/auth/callback" && request.method === "GET") {
-      const clearStateCookie = clearCookieHeader(OAUTH_STATE_COOKIE, {
-        path: "/auth",
-        secure: isHttps,
-      });
-      const oauthError = url.searchParams.get("error");
-      if (oauthError) {
-        const headers = new Headers({
-          Location: `/?error=${encodeURIComponent(oauthError)}`,
-          "Cache-Control": "no-store",
-          "Referrer-Policy": "no-referrer",
-        });
-        headers.append("Set-Cookie", clearStateCookie);
-        return new Response(null, { status: 302, headers });
-      }
-
-      const code = url.searchParams.get("code") ?? "";
-      const stateParam = url.searchParams.get("state") ?? "";
-      const stateCookieRaw = readCookie(request, OAUTH_STATE_COOKIE);
-      const saved = stateCookieRaw
-        ? await verifyOAuthStateCookie(env.SHARED_SECRET, stateCookieRaw)
-        : null;
-
-      if (
-        !saved ||
-        !code ||
-        !stateParam ||
-        !(await constantTimeEqual(stateParam, saved.state))
-      ) {
-        const headers = new Headers({
-          Location: "/?error=invalid_state",
-          "Cache-Control": "no-store",
-          "Referrer-Policy": "no-referrer",
-        });
-        headers.append("Set-Cookie", clearStateCookie);
-        return new Response(null, { status: 302, headers });
-      }
-
-      try {
-        const auth = await bouncer.exchangeCode({
-          code,
-          codeVerifier: saved.codeVerifier,
-        });
-
-        const userStub = env.BROWSISH_USERS.getByName(auth.user.sub);
-        await userStub.setRefreshToken(auth.refreshToken ?? null);
-
-        const sessionPayload = buildSessionPayload(auth.user);
-        const signedSession = await signSessionCookie(
-          env.SHARED_SECRET,
-          sessionPayload,
-        );
-
-        const headers = new Headers({
-          Location: sanitizeReturnTo(saved.returnTo),
-          "Cache-Control": "no-store",
-          "Referrer-Policy": "no-referrer",
-        });
-        headers.append("Set-Cookie", clearStateCookie);
-        headers.append(
-          "Set-Cookie",
-          serializeCookie(SESSION_COOKIE, signedSession, {
-            path: "/",
-            maxAge: SESSION_TTL_SEC,
-            secure: isHttps,
-            sameSite: "Lax",
-            httpOnly: true,
-          }),
-        );
-        return new Response(null, { status: 302, headers });
-      } catch (err) {
-        console.error("Bouncer callback exchange failed:", err);
-        const errCode =
-          err instanceof BouncerError ? err.code : "token_exchange_failed";
-        const headers = new Headers({
-          Location: `/?error=${encodeURIComponent(errCode)}`,
-          "Cache-Control": "no-store",
-          "Referrer-Policy": "no-referrer",
-        });
-        headers.append("Set-Cookie", clearStateCookie);
-        return new Response(null, { status: 302, headers });
-      }
-    }
-
-    if (url.pathname === "/auth/logout" && request.method === "POST") {
-      if (!isSameOriginMutation(request, url)) {
-        return new Response("Forbidden\n", { status: 403 });
-      }
-      const rawSession = readCookie(request, SESSION_COOKIE);
-      if (rawSession) {
-        const existing = await verifySessionCookie(env.SHARED_SECRET, rawSession);
-        if (existing) {
-          const userStub = env.BROWSISH_USERS.getByName(existing.sub);
-          await userStub
-            .revokeAndClearRefreshToken(bouncer.origin)
-            .catch((err) => console.warn("Failed to revoke Bouncer token:", err));
-        }
-      }
-      const clearSession = clearCookieHeader(SESSION_COOKIE, {
-        path: "/",
-        secure: isHttps,
-      });
-      const wantsJson = (request.headers.get("accept") ?? "").includes(
-        "application/json",
-      );
-      if (wantsJson) {
-        return appendSetCookie(
-          Response.json(
-            { ok: true },
-            {
-              headers: {
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-              },
-            },
-          ),
-          clearSession,
-        );
-      }
-      const headers = new Headers({
-        Location: "/",
-        "Cache-Control": "no-store",
-        "Referrer-Policy": "no-referrer",
-      });
-      headers.append("Set-Cookie", clearSession);
-      return new Response(null, { status: 303, headers });
-    }
-
-    if (url.pathname === "/auth/me" && request.method === "GET") {
-      const resolved = await resolveActiveSession(
-        request,
-        env,
-        bouncer,
-        isHttps,
-      );
-      if (!resolved.session) {
-        return appendSetCookie(
-          Response.json(
-            { authenticated: false },
-            {
-              status: 401,
-              headers: { "Cache-Control": "no-store" },
-            },
-          ),
-          resolved.setCookie,
-        );
-      }
-      return appendSetCookie(
-        Response.json(
-          {
-            authenticated: true,
-            user: {
-              sub: resolved.session.sub,
-              role: resolved.session.role,
-              roles: resolved.session.roles,
-              isAdmin: resolved.session.isAdmin,
-              waitlisted: resolved.session.waitlisted,
-              ...(resolved.session.name ? { name: resolved.session.name } : {}),
-              ...(resolved.session.username
-                ? { username: resolved.session.username }
-                : {}),
-            },
-          },
-          { headers: { "Cache-Control": "no-store" } },
-        ),
-        resolved.setCookie,
-      );
-    }
-
     // --- Landing / Sign-in / Waitlist / Dashboard ---
     if (url.pathname === "/" && request.method === "GET") {
-      const resolved = await resolveActiveSession(
-        request,
-        env,
-        bouncer,
-        isHttps,
-      );
-      if (!resolved.session) {
-        const errCode =
-          url.searchParams.get("error") ??
-          (resolved.revoked ? "session_revoked" : null);
+      const resolved = await bouncer.getSession(request);
+      if (!resolved.user) {
         return appendSetCookie(
           renderLoginPage({
             issuerHost,
-            waitlist: bouncer.waitlist,
-            errorMessage: friendlyAuthError(errCode),
-            returnTo: sanitizeReturnTo(url.searchParams.get("return_to")),
+            waitlist: bouncer.policy.waitlist === true,
+            // A failed sign-in lands here (web.errorPath) with `bouncer_error` and `return_to`
+            errorMessage: friendlyAuthError(
+              url.searchParams.get("bouncer_error") ?? (resolved.ended ? "session_ended" : null),
+            ),
+            returnTo: url.searchParams.get("return_to") ?? undefined,
           }),
           resolved.setCookie,
         );
       }
-      if (resolved.session.waitlisted) {
+      if (resolved.user.waitlisted) {
         return appendSetCookie(
-          renderWaitlistPage({ session: resolved.session, issuerHost }),
+          renderWaitlistPage({ session: resolved.user, issuerHost }),
           resolved.setCookie,
         );
       }
-      const userStub = env.BROWSISH_USERS.getByName(resolved.session.sub);
+      const userStub = env.BROWSISH_USERS.getByName(resolved.user.sub);
       const [records, tailscale] = await Promise.all([
         userStub.listInstances(),
         userStub.getTailscaleConfig(),
@@ -5564,7 +5169,7 @@ export default {
         records.map(async (record) => {
           const [urls, owned] = await Promise.all([
             buildInstanceUrls(env.SHARED_SECRET, url.origin, record),
-            isOwnedUserInstanceId(resolved.session!.sub, record.instance_id),
+            isOwnedUserInstanceId(resolved.user!.sub, record.instance_id),
           ]);
           return {
             slug: record.slug,
@@ -5581,7 +5186,7 @@ export default {
       );
       return appendSetCookie(
         renderDashboardPage({
-          session: resolved.session,
+          session: resolved.user,
           issuerHost,
           origin: url.origin,
           initialInstances,
@@ -5593,13 +5198,8 @@ export default {
 
     // --- Account-wide Tailscale settings API (applies across ALL user browsers) ---
     if (url.pathname === "/api/tailscale" || url.pathname === "/api/tailscale/ip") {
-      const resolved = await resolveActiveSession(
-        request,
-        env,
-        bouncer,
-        isHttps,
-      );
-      if (!resolved.session) {
+      const resolved = await bouncer.getSession(request);
+      if (!resolved.user) {
         return appendSetCookie(
           Response.json(
             { error: "Authentication required" },
@@ -5608,7 +5208,7 @@ export default {
           resolved.setCookie,
         );
       }
-      if (resolved.session.waitlisted) {
+      if (resolved.user.waitlisted) {
         return appendSetCookie(
           Response.json(
             { error: "Account is on the waitlist" },
@@ -5626,7 +5226,7 @@ export default {
         }
       }
 
-      const userStub = env.BROWSISH_USERS.getByName(resolved.session.sub);
+      const userStub = env.BROWSISH_USERS.getByName(resolved.user.sub);
 
       if (url.pathname === "/api/tailscale" && request.method === "GET") {
         const wake =
@@ -5882,13 +5482,8 @@ export default {
 
     // --- Authenticated per-user instance management API ---
     if (url.pathname === "/api/instances" || url.pathname.startsWith("/api/instances/")) {
-      const resolved = await resolveActiveSession(
-        request,
-        env,
-        bouncer,
-        isHttps,
-      );
-      if (!resolved.session) {
+      const resolved = await bouncer.getSession(request);
+      if (!resolved.user) {
         return appendSetCookie(
           Response.json(
             { error: "Authentication required" },
@@ -5897,7 +5492,7 @@ export default {
           resolved.setCookie,
         );
       }
-      if (resolved.session.waitlisted) {
+      if (resolved.user.waitlisted) {
         return appendSetCookie(
           Response.json(
             { error: "Account is on the waitlist" },
@@ -5915,7 +5510,7 @@ export default {
         }
       }
 
-      const userStub = env.BROWSISH_USERS.getByName(resolved.session.sub);
+      const userStub = env.BROWSISH_USERS.getByName(resolved.user.sub);
 
       if (url.pathname === "/api/instances" && request.method === "GET") {
         const records = await userStub.listInstances();
@@ -5924,7 +5519,7 @@ export default {
             const [status, urls, owned] = await Promise.all([
               fetchContainerStatus(env, record.instance_id),
               buildInstanceUrls(env.SHARED_SECRET, url.origin, record),
-              isOwnedUserInstanceId(resolved.session!.sub, record.instance_id),
+              isOwnedUserInstanceId(resolved.user!.sub, record.instance_id),
             ]);
             return {
               slug: record.slug,
@@ -5987,7 +5582,7 @@ export default {
         }
         const label = typeof body.label === "string" ? body.label : null;
         const created = await userStub.createInstance({
-          userSub: resolved.session.sub,
+          userSub: resolved.user.sub,
           label,
           startUrl: validatedStartUrl,
         });
@@ -6144,7 +5739,7 @@ export default {
             );
           }
           const owned = await isOwnedUserInstanceId(
-            resolved.session.sub,
+            resolved.user.sub,
             record.instance_id,
           );
           if (owned) {
@@ -6292,10 +5887,18 @@ export default {
 
     // If a signed-in user opens a read-write browser, pass their account-wide Tailscale
     // config so every browser automatically inherits it without per-browser setup.
-    const rawSessionForInstance = readCookie(request, SESSION_COOKIE);
-    const activeSessionForInstance = rawSessionForInstance
-      ? await verifySessionCookie(env.SHARED_SECRET, rawSessionForInstance)
-      : null;
+    // The document load ("/") may refresh the session, and its HTML response carries the new
+    // cookie; asset and WebSocket requests read it without calling Bouncer. Bouncer trouble never
+    // breaks the browser itself.
+    let activeSessionForInstance: BouncerUser | null = null;
+    let instanceSessionCookies: string[] = [];
+    try {
+      const session = await bouncer.getSession(request, { refresh: innerPath === "/" });
+      activeSessionForInstance = session.user;
+      instanceSessionCookies = session.setCookie;
+    } catch (err) {
+      console.error("Could not read the Bouncer session for an instance request:", err);
+    }
     const hasDashboardForInstance = Boolean(
       activeSessionForInstance && !activeSessionForInstance.waitlisted,
     );
@@ -6377,6 +5980,7 @@ export default {
       headers.delete("content-length");
       headers.set("Referrer-Policy", "no-referrer");
       headers.set("Cache-Control", "no-store");
+      for (const cookie of instanceSessionCookies) headers.append("Set-Cookie", cookie);
       return new Response(injected, { status: res.status, headers });
     }
 

@@ -1,164 +1,245 @@
 import assert from "node:assert/strict";
-import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import {
-  buildSessionPayload,
   generateUserInstanceId,
   isOwnedUserInstanceId,
   isSameOriginMutation,
   normalizeInstanceSlug,
-  readCookie,
-  sanitizeReturnTo,
-  serializeCookie,
-  signOAuthStateCookie,
-  signSessionCookie,
-  verifyOAuthStateCookie,
-  verifySessionCookie,
 } from "./src/auth.ts";
 import {
   BouncerClient,
   BouncerError,
+  WELL_KNOWN_BOUNCER_PATH,
   base64UrlEncode,
   createBouncerClientCache,
   generateOriginKeyPair,
 } from "@bouncer/client";
-import {
-  WELL_KNOWN_BOUNCER_PATH,
-  getBouncerClient,
-  resolveBouncerConfig,
-  serveWellKnownBouncerJson,
-} from "./src/bouncer.ts";
+import { bouncerClientFor, resolveBouncerConfig } from "./src/bouncer.ts";
 import {
   renderDashboardPage,
   renderLoginPage,
   renderWaitlistPage,
 } from "./src/ui.ts";
+import {
+  FakeBouncer,
+  generateMlDsa65KeyPair,
+  signMlDsa65Jwt,
+} from "./test-support/fake-bouncer.mjs";
 
 const INSTANCE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const ORIGIN = "https://browsish.example.com";
+const originKey = await generateOriginKeyPair();
+/** Worker env with this run's origin seed plus `extra`. */
+const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra });
 
-function generateMlDsa65KeyPair(kid) {
-  const seed = new Uint8Array(32);
-  crypto.getRandomValues(seed);
-  const kp = ml_dsa65.keygen(seed);
-  return {
-    secretKey: kp.secretKey,
-    publicJwk: {
-      kty: "AKP",
-      alg: "ML-DSA-65",
-      use: "sig",
-      kid,
-      pub: base64UrlEncode(kp.publicKey),
-    },
-  };
-}
-
-function signMlDsa65Jwt(secretKey, header, claims) {
-  const enc = new TextEncoder();
-  const headerB64 = base64UrlEncode(enc.encode(JSON.stringify(header)));
-  const payloadB64 = base64UrlEncode(enc.encode(JSON.stringify(claims)));
-  const signingInput = `${headerB64}.${payloadB64}`;
-  const sig = ml_dsa65.sign(enc.encode(signingInput), secretKey);
-  return `${signingInput}.${base64UrlEncode(sig)}`;
-}
-
-// 1. Config resolution
+// 1. Config resolution: identity (origin key) + policy from Worker env
 {
-  const defaults = resolveBouncerConfig({}, "https://browsish.example.com/some/path");
-  assert.equal(defaults.issuer, "https://bouncer.semistrict.com");
-  assert.equal(defaults.origin, "https://browsish.example.com");
-  assert.equal(defaults.redirectUri, "https://browsish.example.com/auth/callback");
-  assert.equal(defaults.waitlist, true);
-  assert.equal(defaults.waitlistMode, "bouncer");
-  assert.deepEqual(defaults.admins, []);
-  assert.deepEqual(defaults.allowedDomains, []);
-  assert.equal(defaults.offlineAccess, true);
+  const defaults = resolveBouncerConfig(envWith(), `${ORIGIN}/some/path`);
+  assert.deepEqual(defaults, {
+    issuer: "https://bouncer.semistrict.com",
+    origin: ORIGIN,
+    originKey: { seed: originKey.seed },
+    redirectUri: `${ORIGIN}/auth/callback`,
+    name: "Browsish",
+    waitlist: true,
+    waitlistMode: "bouncer",
+    admins: [],
+    allowedDomains: [],
+    offlineAccess: true,
+    web: {
+      basePath: "/auth",
+      errorPath: "/",
+      protectedResource: {
+        resource: `${ORIGIN}/mcp`,
+        scopesSupported: ["openid", "offline_access"],
+        resourceName: "Browsish",
+      },
+    },
+  });
 
   const custom = resolveBouncerConfig(
-    {
+    envWith({
+      BOUNCER_ORIGIN_SEED: ` ${originKey.seed}\n`,
       BOUNCER_ISSUER: "https://auth.example.org/",
       BOUNCER_WAITLIST: "false",
       BOUNCER_WAITLIST_MODE: "app",
       BOUNCER_ADMINS: "Alice@Acme.com, bob@acme.com; alice@acme.com",
       BOUNCER_ALLOWED_DOMAINS: "@Acme.com, acme.com, @langchain.dev, example.org",
-    },
+    }),
     "http://localhost:8787",
   );
   assert.equal(custom.issuer, "https://auth.example.org");
+  assert.deepEqual(custom.originKey, { seed: originKey.seed });
   assert.equal(custom.waitlist, false);
   assert.equal(custom.waitlistMode, "app");
   assert.deepEqual(custom.admins, ["alice@acme.com", "bob@acme.com"]);
   assert.deepEqual(custom.allowedDomains, ["acme.com", "langchain.dev", "example.org"]);
+
+  // Without a seed the client has no origin key (the SDK refuses Bouncer routes, see 1b)
+  for (const seed of [undefined, "", "  "]) {
+    assert.equal(resolveBouncerConfig({ BOUNCER_ORIGIN_SEED: seed }, ORIGIN).originKey, undefined);
+  }
 }
 
-// 2. Config registration, caching, and PKCE S256 authorization URL
+// 1b. Without an origin seed: browsish's own routes still pass through, Bouncer routes fail loudly
 {
-  const cfg = resolveBouncerConfig(
-    {
-      BOUNCER_WAITLIST: "true",
-      BOUNCER_ADMINS: "admin@example.com",
-      BOUNCER_ALLOWED_DOMAINS: "example.com",
-    },
-    "https://browsish.example.com",
-  );
-
-  let configCalls = 0;
-  let lastConfigBody = null;
-  const mockFetch = async (input, init) => {
-    const url = String(input);
-    if (url === "https://bouncer.semistrict.com/oauth/config") {
-      configCalls++;
-      lastConfigBody = JSON.parse(init.body);
-      return Response.json({ config_id: "cfg_test123", created: true }, { status: 201 });
-    }
-    throw new Error(`Unexpected fetch: ${url}`);
-  };
-
-  const client = new BouncerClient({ ...cfg, fetch: mockFetch });
-  const first = await client.createAuthorizationUrl();
-  assert.equal(configCalls, 1);
-  assert.deepEqual(lastConfigBody, {
-    origin: "https://browsish.example.com",
-    waitlist: true,
-    admins: ["admin@example.com"],
-    allowed_domains: ["example.com"],
-  });
-  assert.equal(first.configId, "cfg_test123");
-  const verifierDigest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(first.codeVerifier),
-  );
-  assert.equal(first.codeChallenge, base64UrlEncode(verifierDigest));
-
-  const authUrl = new URL(first.url);
-  assert.equal(authUrl.origin, "https://bouncer.semistrict.com");
-  assert.equal(authUrl.pathname, "/oauth/authorize");
-  assert.equal(authUrl.searchParams.get("response_type"), "code");
-  assert.equal(authUrl.searchParams.get("client_id"), "https://browsish.example.com");
-  assert.equal(authUrl.searchParams.get("redirect_uri"), "https://browsish.example.com/auth/callback");
-  assert.equal(authUrl.searchParams.get("scope"), "openid offline_access");
-  assert.equal(authUrl.searchParams.get("state"), first.state);
-  assert.equal(authUrl.searchParams.get("code_challenge"), first.codeChallenge);
-  assert.equal(authUrl.searchParams.get("code_challenge_method"), "S256");
-  assert.equal(authUrl.searchParams.get("config_id"), "cfg_test123");
-
-  // Second call should hit the client's config_id cache and not re-POST /oauth/config
-  const second = await client.createAuthorizationUrl();
-  assert.equal(configCalls, 1);
-  assert.equal(second.configId, "cfg_test123");
-  assert.notEqual(second.state, first.state);
-  assert.notEqual(second.codeVerifier, first.codeVerifier);
-
-  // `prompt=login` forces a fresh Bouncer magic-link verification
-  const forced = await client.createAuthorizationUrl({ prompt: "login" });
-  assert.equal(new URL(forced.url).searchParams.get("prompt"), "login");
-
-  // The isolate keeps one client per distinct config so caches survive across requests,
-  // and toConfig() round-trips the plain config passed over Durable Object RPC
-  assert.equal(getBouncerClient(cfg), getBouncerClient({ ...cfg }));
-  assert.notEqual(getBouncerClient(cfg), getBouncerClient({ ...cfg, waitlist: false }));
-  assert.equal(getBouncerClient(getBouncerClient(cfg).toConfig()), getBouncerClient(cfg));
+  const unkeyed = bouncerClientFor({}, ORIGIN);
+  assert.equal(unkeyed.issuer, "https://bouncer.semistrict.com");
+  for (const path of ["/", "/i/tok/", "/api/instances", "/mcp", "/manifest.webmanifest"]) {
+    assert.equal(await unkeyed.handleRequest(new Request(`${ORIGIN}${path}`)), null, path);
+  }
+  for (const path of ["/auth/login", "/.well-known/bouncer.json"]) {
+    await assert.rejects(
+      unkeyed.handleRequest(new Request(`${ORIGIN}${path}`)),
+      (err) => err instanceof BouncerError && err.code === "invalid_config",
+      path,
+    );
+  }
 }
 
-// 3. ML-DSA-65 (IETF JOSE AKP) ID Token verification (valid, tampered, wrong aud/config_id/exp/iat, key rotation, rejects ES256)
+// 2. Sign-in, session, refresh and sign-out through the SDK web layer with browsish's config
+{
+  const bouncer = new FakeBouncer();
+  const client = new BouncerClient({
+    ...resolveBouncerConfig(envWith(), ORIGIN),
+    fetch: bouncer.fetch,
+    cache: createBouncerClientCache(),
+  });
+  const doc = await client.getWellKnownBouncerJson();
+  const cookieHeader = (res) => res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+  const tokenGrants = [];
+  let nowSec = Math.floor(Date.now() / 1000);
+  /** When set, the next refresh grant is refused with this OAuth error and status. */
+  let refuseRefresh = null;
+  bouncer.onToken = (form) => {
+    bouncer.verifyClientAssertion(form, doc);
+    tokenGrants.push(form.get("grant_type"));
+    const refresh = form.get("grant_type") === "refresh_token";
+    if (refresh && refuseRefresh) {
+      const { error, status } = refuseRefresh;
+      refuseRefresh = null;
+      return Response.json({ error, error_description: error }, { status });
+    }
+    return Response.json({
+      access_token: "at_1",
+      id_token: bouncer.signIdToken({
+        aud: ORIGIN,
+        sub: "usr_member1",
+        iat: nowSec,
+        exp: nowSec + 3600,
+        app_role: "member",
+        role: "member",
+        roles: ["member"],
+        waitlisted: false,
+        preferred_username: refresh ? "member1-refreshed" : "member1",
+      }),
+      refresh_token: refresh ? "rt_2" : "rt_1",
+      expires_in: 3600,
+    });
+  };
+  async function signIn(returnTo) {
+    const login = await client.handleRequest(
+      new Request(`${ORIGIN}/auth/login?return_to=${encodeURIComponent(returnTo)}`),
+    );
+    assert.equal(login.status, 302);
+    const authUrl = new URL(login.headers.get("Location"));
+    assert.equal(`${authUrl.origin}${authUrl.pathname}`, "https://bouncer.semistrict.com/oauth/authorize");
+    assert.equal(authUrl.searchParams.get("client_id"), ORIGIN);
+    assert.equal(authUrl.searchParams.get("redirect_uri"), `${ORIGIN}/auth/callback`);
+    assert.equal(authUrl.searchParams.get("code_challenge_method"), "S256");
+    const state = authUrl.searchParams.get("state");
+    return client.handleRequest(
+      new Request(`${ORIGIN}/auth/callback?code=code_xyz&state=${state}`, {
+        headers: { cookie: cookieHeader(login) },
+      }),
+    );
+  }
+
+  const callback = await signIn("/i/some-browser/");
+  assert.equal(callback.status, 302);
+  assert.equal(callback.headers.get("Location"), `${ORIGIN}/i/some-browser/`);
+  assert.deepEqual(tokenGrants, ["authorization_code"]);
+  const sessionCookie = callback.headers
+    .getSetCookie()
+    .find((c) => c.startsWith("__Host-bouncer_session="));
+  assert.match(sessionCookie, /HttpOnly/);
+  assert.match(sessionCookie, /SameSite=Lax/);
+  assert.match(sessionCookie, /Secure/);
+  const cookie = sessionCookie.split(";")[0];
+
+  const session = await client.getSession(new Request(`${ORIGIN}/`, { headers: { cookie } }));
+  assert.deepEqual(session.setCookie, []);
+  assert.equal(session.user.sub, "usr_member1");
+  assert.equal(session.user.isAdmin, false);
+  assert.equal(session.user.username, "member1");
+
+  // Open redirects are refused: an off-origin return_to lands on the origin itself
+  const evil = await signIn("//evil.example.com/x");
+  assert.equal(new URL(evil.headers.get("Location")).origin, ORIGIN);
+
+  // A refused sign-in lands on the login page (web.errorPath) with bouncer_error and return_to
+  const login = await client.handleRequest(new Request(`${ORIGIN}/auth/login?return_to=/i/b/`));
+  const state = new URL(login.headers.get("Location")).searchParams.get("state");
+  const denied = await client.handleRequest(
+    new Request(`${ORIGIN}/auth/callback?error=access_denied&state=${state}`, {
+      headers: { cookie: cookieHeader(login) },
+    }),
+  );
+  const deniedUrl = new URL(denied.headers.get("Location"));
+  assert.equal(`${deniedUrl.origin}${deniedUrl.pathname}`, `${ORIGIN}/`);
+  assert.equal(deniedUrl.searchParams.get("bouncer_error"), "access_denied");
+  assert.equal(deniedUrl.searchParams.get("return_to"), `${ORIGIN}/i/b/`);
+
+  // After refreshAfterSec the session refreshes (signed refresh grant); refresh:false never does
+  const realNow = Date.now;
+  Date.now = () => realNow() + 301_000;
+  nowSec += 301;
+  try {
+    const stale = new Request(`${ORIGIN}/i/x/`, { headers: { cookie } });
+    const hot = await client.getSession(stale, { refresh: false });
+    assert.equal(hot.user.username, "member1");
+    assert.deepEqual(tokenGrants, ["authorization_code", "authorization_code"]);
+    const refreshed = await client.getSession(stale);
+    assert.equal(refreshed.user.username, "member1-refreshed");
+    assert.equal(refreshed.setCookie.length, 1);
+    assert.match(refreshed.setCookie[0], /^__Host-bouncer_session=/);
+    assert.deepEqual(tokenGrants, ["authorization_code", "authorization_code", "refresh_token"]);
+
+    // An app-side refusal (e.g. invalid_client while a rotated key propagates) keeps the session
+    refuseRefresh = { error: "invalid_client", status: 401 };
+    const kept = await client.getSession(stale);
+    assert.equal(kept.user.sub, "usr_member1");
+    assert.equal(kept.ended, false);
+    assert.deepEqual(kept.setCookie, []);
+
+    // A refused grant ends it, and says so (the login page shows "no longer active")
+    refuseRefresh = { error: "invalid_grant", status: 400 };
+    const ended = await client.getSession(stale);
+    assert.equal(ended.user, null);
+    assert.equal(ended.ended, true);
+    assert.match(ended.setCookie[0], /^__Host-bouncer_session=;/);
+  } finally {
+    Date.now = realNow;
+  }
+
+  // Sign-out only from browsish's own pages; it revokes and goes through Bouncer's logout
+  const forged = await client.handleRequest(
+    new Request(`${ORIGIN}/auth/logout`, {
+      method: "POST",
+      headers: { cookie, origin: "https://evil.example.com" },
+    }),
+  );
+  assert.equal(forged.status, 403);
+  assert.deepEqual(bouncer.revoked, []);
+  const logout = await client.handleRequest(
+    new Request(`${ORIGIN}/auth/logout`, { method: "POST", headers: { cookie, origin: ORIGIN } }),
+  );
+  assert.equal(logout.status, 303);
+  assert.equal(new URL(logout.headers.get("Location")).pathname, "/oauth/logout");
+  assert.deepEqual(bouncer.revoked, ["rt_1"]);
+  assert.match(cookieHeader(logout), /__Host-bouncer_session=(;|$)/);
+}
+
+// 3. ML-DSA-65 (IETF JOSE AKP) ID Token verification (valid, tampered, wrong aud/exp/iat, key rotation, rejects ES256)
 {
   const key1 = generateMlDsa65KeyPair("key_1");
   const key2 = generateMlDsa65KeyPair("key_2");
@@ -174,29 +255,26 @@ function signMlDsa65Jwt(secretKey, header, claims) {
     throw new Error(`Unexpected fetch: ${url}`);
   };
 
-  const cfg = resolveBouncerConfig({}, "https://browsish.example.com");
-  const client = new BouncerClient({ ...cfg, fetch: mockFetch });
+  const cfg = resolveBouncerConfig(envWith(), ORIGIN);
+  const client = new BouncerClient({ ...cfg, fetch: mockFetch, cache: createBouncerClientCache() });
   const nowSec = Math.floor(Date.now() / 1000);
   const baseClaims = {
     iss: "https://bouncer.semistrict.com",
-    aud: "https://browsish.example.com",
+    aud: ORIGIN,
     sub: "usr_abc123",
     exp: nowSec + 3600,
     iat: nowSec,
-    config_id: "cfg_test123",
     role: "admin",
     roles: ["admin"],
     permissions: ["*"],
     waitlisted: false,
     preferred_username: "ramon",
   };
+  const sign = (secretKey, kid, claims) =>
+    signMlDsa65Jwt(secretKey, { alg: "ML-DSA-65", typ: "JWT", kid }, claims);
 
-  const validJwt = signMlDsa65Jwt(
-    key1.secretKey,
-    { alg: "ML-DSA-65", typ: "JWT", kid: "key_1" },
-    baseClaims,
-  );
-  const verified = await client.verifyIdToken(validJwt, { expectedConfigId: "cfg_test123" });
+  const validJwt = sign(key1.secretKey, "key_1", baseClaims);
+  const verified = await client.verifyIdToken(validJwt);
   assert.equal(verified.sub, "usr_abc123");
   assert.equal(verified.role, "admin");
   assert.equal(verified.waitlisted, false);
@@ -206,7 +284,7 @@ function signMlDsa65Jwt(secretKey, header, claims) {
   // Tampered signature must fail
   const tamperedJwt = validJwt.slice(0, -4) + (validJwt.endsWith("AAAA") ? "BBBB" : "AAAA");
   await assert.rejects(
-    client.verifyIdToken(tamperedJwt, { expectedConfigId: "cfg_test123" }),
+    client.verifyIdToken(tamperedJwt),
     (err) => err instanceof BouncerError && err.code === "invalid_signature",
   );
 
@@ -216,7 +294,7 @@ function signMlDsa65Jwt(secretKey, header, claims) {
     base64UrlEncode(new TextEncoder().encode(JSON.stringify({ ...baseClaims, sub: "evil" }))),
   );
   await assert.rejects(
-    client.verifyIdToken(tamperedPayloadJwt, { expectedConfigId: "cfg_test123" }),
+    client.verifyIdToken(tamperedPayloadJwt),
     (err) => err instanceof BouncerError && err.code === "invalid_signature",
   );
 
@@ -226,62 +304,31 @@ function signMlDsa65Jwt(secretKey, header, claims) {
   );
   const legacyEs256Jwt = `${legacyEs256Header}.${validJwt.split(".")[1]}.${validJwt.split(".")[2]}`;
   await assert.rejects(
-    client.verifyIdToken(legacyEs256Jwt, { expectedConfigId: "cfg_test123" }),
+    client.verifyIdToken(legacyEs256Jwt),
     (err) => err instanceof BouncerError && err.code === "invalid_token",
   );
 
-  // Wrong config_id must fail with config_mismatch
-  const wrongCfgJwt = signMlDsa65Jwt(
-    key1.secretKey,
-    { alg: "ML-DSA-65", typ: "JWT", kid: "key_1" },
-    { ...baseClaims, config_id: "cfg_attacker" },
-  );
-  await assert.rejects(
-    client.verifyIdToken(wrongCfgJwt, { expectedConfigId: "cfg_test123" }),
-    (err) => err instanceof BouncerError && err.code === "config_mismatch",
-  );
-
   // Wrong audience must fail
-  const wrongAudJwt = signMlDsa65Jwt(
-    key1.secretKey,
-    { alg: "ML-DSA-65", typ: "JWT", kid: "key_1" },
-    { ...baseClaims, aud: "https://other.example.com" },
-  );
   await assert.rejects(
-    client.verifyIdToken(wrongAudJwt, { expectedConfigId: "cfg_test123" }),
+    client.verifyIdToken(sign(key1.secretKey, "key_1", { ...baseClaims, aud: "https://other.example.com" })),
     (err) => err instanceof BouncerError && err.code === "invalid_audience",
   );
 
   // Expired beyond 60s skew must fail
-  const expiredJwt = signMlDsa65Jwt(
-    key1.secretKey,
-    { alg: "ML-DSA-65", typ: "JWT", kid: "key_1" },
-    { ...baseClaims, exp: nowSec - 61 },
-  );
   await assert.rejects(
-    client.verifyIdToken(expiredJwt, { expectedConfigId: "cfg_test123" }),
+    client.verifyIdToken(sign(key1.secretKey, "key_1", { ...baseClaims, exp: nowSec - 61 })),
     (err) => err instanceof BouncerError && err.code === "token_expired",
   );
 
-  // Future iat beyond 60s skew must fail
-  const futureIatJwt = signMlDsa65Jwt(
-    key1.secretKey,
-    { alg: "ML-DSA-65", typ: "JWT", kid: "key_1" },
-    { ...baseClaims, iat: nowSec + 61 },
-  );
+  // Future iat beyond the 60s skew must fail (well beyond it: nowSec was taken earlier)
   await assert.rejects(
-    client.verifyIdToken(futureIatJwt, { expectedConfigId: "cfg_test123" }),
+    client.verifyIdToken(sign(key1.secretKey, "key_1", { ...baseClaims, iat: nowSec + 600 })),
     (err) => err instanceof BouncerError && err.code === "invalid_token",
   );
 
   // Key rotation: unknown kid forces one JWKS refresh and succeeds
   activeKeys = [key1.publicJwk, key2.publicJwk];
-  const rotatedJwt = signMlDsa65Jwt(
-    key2.secretKey,
-    { alg: "ML-DSA-65", typ: "JWT", kid: "key_2" },
-    baseClaims,
-  );
-  const rotatedRes = await client.verifyIdToken(rotatedJwt, { expectedConfigId: "cfg_test123" });
+  const rotatedRes = await client.verifyIdToken(sign(key2.secretKey, "key_2", baseClaims));
   assert.equal(rotatedRes.sub, "usr_abc123");
   assert.equal(jwksFetches, 2);
 
@@ -294,168 +341,13 @@ function signMlDsa65Jwt(secretKey, header, claims) {
   ];
   const freshClient = new BouncerClient({ ...cfg, fetch: mockFetch, cache: createBouncerClientCache() });
   await assert.rejects(
-    freshClient.verifyIdToken(validJwt, { expectedConfigId: "cfg_test123" }),
+    freshClient.verifyIdToken(validJwt),
     (err) => err instanceof BouncerError && err.code === "unknown_kid",
   );
 }
 
-// 4. Code exchange, refresh token rotation, and revoke
+// 5. CSRF checks for browsish's own mutating routes, and user-scoped instance IDs
 {
-  const key = generateMlDsa65KeyPair("key_ex");
-  const cfg = resolveBouncerConfig({}, "https://browsish.example.com");
-  const nowSec = Math.floor(Date.now() / 1000);
-  const tokenCalls = [];
-  let revokedToken = null;
-
-  const mockFetch = async (input, init) => {
-    const url = String(input);
-    if (url.endsWith("/.well-known/jwks.json")) {
-      return Response.json({ keys: [key.publicJwk] });
-    }
-    if (url.endsWith("/oauth/config")) {
-      return Response.json({ config_id: "cfg_live", created: false });
-    }
-    if (url.endsWith("/oauth/token")) {
-      const form = new URLSearchParams(init.body);
-      tokenCalls.push(Object.fromEntries(form.entries()));
-      const grantType = form.get("grant_type");
-      if (grantType === "refresh_token" && form.get("refresh_token") === "rt_no_id_token") {
-        return Response.json({ access_token: "at_x", expires_in: 3600 });
-      }
-      if (grantType === "refresh_token" && form.get("refresh_token") === "rt_revoked") {
-        return Response.json(
-          { error: "access_denied", error_description: "User denied" },
-          { status: 403 },
-        );
-      }
-      const idToken = signMlDsa65Jwt(
-        key.secretKey,
-        { alg: "ML-DSA-65", typ: "JWT", kid: "key_ex" },
-        {
-          iss: cfg.issuer,
-          aud: cfg.origin,
-          sub: "usr_member1",
-          exp: nowSec + 3600,
-          config_id: "cfg_live",
-          role: "member",
-          roles: ["member"],
-          waitlisted: false,
-          preferred_username: "member1",
-        },
-      );
-      return Response.json({
-        access_token: "at_1",
-        id_token: idToken,
-        refresh_token: grantType === "authorization_code" ? "rt_1" : "rt_2",
-        expires_in: 3600,
-      });
-    }
-    if (url.endsWith("/oauth/revoke")) {
-      revokedToken = new URLSearchParams(init.body).get("token");
-      return new Response("", { status: 200 });
-    }
-    throw new Error(`Unexpected fetch: ${url}`);
-  };
-
-  const client = new BouncerClient({ ...cfg, fetch: mockFetch });
-  const exchanged = await client.exchangeCode({
-    code: "code_xyz",
-    codeVerifier: "ver_xyz",
-  });
-  assert.deepEqual(exchanged.user, {
-    sub: "usr_member1",
-    role: "member",
-    roles: ["member"],
-    permissions: [],
-    isAdmin: false,
-    waitlisted: false,
-    username: "member1",
-  });
-  assert.equal(exchanged.refreshToken, "rt_1");
-  assert.deepEqual(tokenCalls[0], {
-    grant_type: "authorization_code",
-    code: "code_xyz",
-    redirect_uri: "https://browsish.example.com/auth/callback",
-    client_id: "https://browsish.example.com",
-    code_verifier: "ver_xyz",
-  });
-
-  const refreshed = await client.refresh({ refreshToken: "rt_1" });
-  assert.equal(refreshed.refreshToken, "rt_2");
-  assert.equal(tokenCalls[1].grant_type, "refresh_token");
-  assert.equal(tokenCalls[1].config_id, "cfg_live");
-
-  await assert.rejects(
-    client.refresh({ refreshToken: "rt_revoked" }),
-    (err) => err instanceof BouncerError && err.code === "access_denied" && err.status === 403,
-  );
-
-  await assert.rejects(
-    client.refresh({ refreshToken: "rt_no_id_token" }),
-    (err) => err instanceof BouncerError && err.code === "invalid_token_response",
-  );
-
-  await client.revokeToken("rt_2");
-  assert.equal(revokedToken, "rt_2");
-}
-
-// 5. Signed cookies, domain separation, CSRF checks, and user-scoped instance IDs
-{
-  const secret = "test-shared-secret-32-bytes-minimum";
-  const nowSec = 1_800_000_000;
-
-  const stateCookie = await signOAuthStateCookie(secret, {
-    state: "st_123",
-    codeVerifier: "cv_456",
-    returnTo: "/dashboard",
-    exp: nowSec + 600,
-  });
-  const parsedState = await verifyOAuthStateCookie(secret, stateCookie, nowSec);
-  assert.equal(parsedState?.state, "st_123");
-  assert.equal(parsedState?.codeVerifier, "cv_456");
-  assert.equal(await verifyOAuthStateCookie(secret, stateCookie, nowSec + 601), null);
-  assert.equal(await verifySessionCookie(secret, stateCookie, nowSec), null);
-
-  const sessionPayload = buildSessionPayload(
-    {
-      sub: "usr_alice",
-      role: "admin",
-      roles: ["admin"],
-      permissions: [],
-      isAdmin: true,
-      waitlisted: false,
-    },
-    nowSec,
-  );
-  const sessionCookie = await signSessionCookie(secret, sessionPayload);
-  const parsedSession = await verifySessionCookie(secret, sessionCookie, nowSec);
-  assert.equal(parsedSession?.sub, "usr_alice");
-  assert.equal(parsedSession?.isAdmin, true);
-  assert.equal(await verifyOAuthStateCookie(secret, sessionCookie, nowSec), null);
-  assert.equal(await verifySessionCookie("wrong-secret", sessionCookie, nowSec), null);
-
-  const cookieHeader = serializeCookie("browsish_session", sessionCookie, {
-    path: "/",
-    maxAge: 3600,
-    secure: true,
-  });
-  assert.ok(cookieHeader.includes("HttpOnly"));
-  assert.ok(cookieHeader.includes("SameSite=Lax"));
-  assert.ok(cookieHeader.includes("Secure"));
-
-  const fakeReq = new Request("https://browsish.example.com/", {
-    headers: { cookie: `other=1; browsish_session=${sessionCookie}` },
-  });
-  assert.equal(readCookie(fakeReq, "browsish_session"), sessionCookie);
-
-  // Open-redirect sanitization
-  assert.equal(sanitizeReturnTo("/"), "/");
-  assert.equal(sanitizeReturnTo("/i/abc/"), "/i/abc/");
-  assert.equal(sanitizeReturnTo("//evil.com"), "/");
-  assert.equal(sanitizeReturnTo("https://evil.com"), "/");
-  assert.equal(sanitizeReturnTo("/\\evil.com"), "/");
-  assert.equal(sanitizeReturnTo("/ok\r\nSet-Cookie: bad"), "/");
-
   // Same-origin CSRF verification
   const targetUrl = new URL("https://browsish.example.com/api/instances");
   assert.equal(
@@ -531,15 +423,16 @@ function signMlDsa65Jwt(secretKey, header, claims) {
   assert.ok(!loginHtml.includes("<script>alert"));
   assert.ok(loginHtml.includes("&lt;script&gt;"));
 
-  const session = buildSessionPayload({
+  const session = {
     sub: "usr_1234567890abcdef",
+    appRole: "admin",
     role: "admin",
     roles: ["admin"],
     permissions: [],
     isAdmin: true,
     waitlisted: false,
     username: "ramon",
-  });
+  };
   const dashHtml = await renderDashboardPage({
     session,
     issuerHost: "bouncer.semistrict.com",
@@ -573,103 +466,49 @@ function signMlDsa65Jwt(secretKey, header, claims) {
   assert.ok(waitHtml.includes("/auth/logout"));
 }
 
-// 7. Post-Quantum ML-DSA-65 (IETF JOSE AKP) access_token verification
+// 7. /.well-known/bouncer.json: origin key + policy sealed to Bouncer
 {
-  const key = generateMlDsa65KeyPair("key_pq_1");
-  const nowSec = Math.floor(Date.now() / 1000);
-  const mockFetch = async () => Response.json({ keys: [key.publicJwk] });
-  const client = new BouncerClient({
-    ...resolveBouncerConfig({}, "https://browsish.example.com"),
-    fetch: mockFetch,
-  });
-
-  const pqAccessToken = signMlDsa65Jwt(
-    key.secretKey,
-    { alg: "ML-DSA-65", typ: "at+jwt", kid: "key_pq_1" },
-    {
-      iss: "https://bouncer.semistrict.com",
-      aud: "https://browsish.example.com/mcp",
-      sub: "usr_pq_user",
-      client_id: "cli_test",
-      scope: "openid",
-      exp: nowSec + 3600,
-    },
+  const bouncer = new FakeBouncer();
+  const cfg = resolveBouncerConfig(
+    envWith({ BOUNCER_ADMINS: "admin@acme.com", BOUNCER_ALLOWED_DOMAINS: "acme.com" }),
+    ORIGIN,
   );
-  const atRes = await client.verifyAccessToken(pqAccessToken, {
-    audience: "https://browsish.example.com/mcp",
-    nowSec,
-  });
-  assert.equal(atRes.sub, "usr_pq_user");
-  assert.equal(atRes.client_id, "cli_test");
-}
-
-// 8. /.well-known/bouncer.json origin-key document
-{
-  const originKey = await generateOriginKeyPair();
-  assert.match(originKey.seed, /^bqs_/);
-  const config = resolveBouncerConfig(
-    {
-      BOUNCER_ORIGIN_SEED: ` ${originKey.seed}\n`,
-      BOUNCER_ADMINS: "admin@acme.com",
-      BOUNCER_ALLOWED_DOMAINS: "acme.com",
-    },
-    "https://browsish.example.com",
-  );
-  assert.deepEqual(config.originKey, { seed: originKey.seed });
-  assert.equal(resolveBouncerConfig({ BOUNCER_ORIGIN_SEED: "  " }, "https://x.example").originKey, undefined);
-
-  const noNetwork = async (input) => {
-    throw new Error(`bouncer.json must not hit the network: ${input}`);
-  };
-  const client = new BouncerClient({ ...config, fetch: noNetwork });
-  const url = `https://browsish.example.com${WELL_KNOWN_BOUNCER_PATH}`;
+  const client = new BouncerClient({ ...cfg, fetch: bouncer.fetch, cache: createBouncerClientCache() });
+  const url = `${ORIGIN}${WELL_KNOWN_BOUNCER_PATH}`;
   assert.equal(WELL_KNOWN_BOUNCER_PATH, "/.well-known/bouncer.json");
 
-  const res = await serveWellKnownBouncerJson(new Request(url), client);
+  const res = await client.handleRequest(new Request(url));
   assert.equal(res.status, 200);
   assert.equal(res.headers.get("Content-Type"), "application/json");
   assert.equal(res.headers.get("Cache-Control"), "public, max-age=300");
   assert.equal(res.headers.get("Location"), null);
   const body = await res.text();
   assert.ok(!body.includes(originKey.seed), "bouncer.json must not leak the origin seed");
-  assert.ok(!body.includes("admin@acme.com"), "bouncer.json must not publish admins");
+  assert.ok(!body.includes("admin@acme.com"), "admins are only readable by Bouncer");
   const doc = JSON.parse(body);
   assert.equal(doc.keys[0].alg, "ML-DSA-65");
-  assert.deepEqual(doc, {
-    origin: "https://browsish.example.com",
-    orgs: false,
+  assert.deepEqual(Object.keys(doc), ["origin", "keys", "policy"]);
+  assert.equal(doc.origin, ORIGIN);
+  assert.deepEqual(doc.keys, [
+    { kid: originKey.kid, alg: "ML-DSA-65", use: "sig", public_key: originKey.publicKey },
+  ]);
+  assert.equal(doc.policy.alg, "ML-KEM-768+A256GCM");
+  assert.equal(doc.policy.kid, bouncer.kemJwk.kid);
+  assert.deepEqual(await bouncer.openPolicy(doc), {
+    v: 1,
+    name: "Browsish",
     waitlist: true,
-    waitlist_mode: "bouncer",
-    default_role: "member",
-    multiple_roles: false,
-    keys: [
-      {
-        kid: originKey.kid,
-        alg: "ML-DSA-65",
-        use: "sig",
-        public_key: originKey.publicKey,
-      },
-    ],
+    admins: ["admin@acme.com"],
+    allowed_domains: ["acme.com"],
   });
 
-  const post = await serveWellKnownBouncerJson(new Request(url, { method: "POST" }), client);
+  // Other paths fall through to browsish's own routing
+  assert.equal(await client.handleRequest(new Request(`${ORIGIN}/`)), null);
+  assert.equal(await client.handleRequest(new Request(`${ORIGIN}/i/tok/`)), null);
+
+  const post = await client.handleRequest(new Request(url, { method: "POST" }));
   assert.equal(post.status, 405);
-  assert.equal(post.headers.get("Allow"), "GET");
-
-  const unkeyed = new BouncerClient({
-    ...resolveBouncerConfig({}, "https://browsish.example.com"),
-    fetch: noNetwork,
-  });
-  const origErr = console.error;
-  console.error = () => {};
-  const missing = await serveWellKnownBouncerJson(new Request(url), unkeyed);
-  console.error = origErr;
-  assert.equal(missing.status, 503);
-  assert.equal(missing.headers.get("Cache-Control"), "no-store");
-  assert.deepEqual(await missing.json(), {
-    error: "temporarily_unavailable",
-    error_description: "This deployment has no Bouncer origin key configured",
-  });
+  assert.equal(post.headers.get("Allow"), "GET, HEAD");
 }
 
 console.log("ALL Bouncer OIDC + auth + UI tests passed!");
