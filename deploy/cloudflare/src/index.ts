@@ -2179,7 +2179,20 @@ export class BrowsishContainer extends DurableObject<Env> {
   private async deleteProfileVolume(cell: string): Promise<void> {
     const container = this.requireContainer();
     if (container.running) {
-      await this.stopVolumeContainer(cell, "delete");
+      try {
+        await this.stopVolumeContainer(cell, "delete");
+      } catch (err) {
+        // The profile is being deleted: what the container could not upload (its cladefsd gone,
+        // say) does not matter. Let it go anyway; the helper below takes the cell with a greater
+        // token, which fences this container off for good.
+        console.warn(`Destroying container despite failed volume stop before delete of ${cell}:`, err);
+        await this.destroyAndWait("Deleting profile volume");
+        if (container.running) {
+          throw new Error(`Container still running; cannot delete profile volume ${cell}`);
+        }
+        this.deleteState("volume_stopping");
+        this.deleteState("active_image_ref");
+      }
     }
     const bootEnv = profileVolumeBootEnv(this.env, this.nextVolumeToken());
     container.start({
