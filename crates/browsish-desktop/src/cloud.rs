@@ -247,7 +247,7 @@ where
 
     // RFC 7591 Dynamic Client Registration (public PKCE native client)
     let reg_body = serde_json::json!({
-        "client_name": "Browsish Desktop",
+        "client_name": "Browsish",
         "redirect_uris": [redirect_uri],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],

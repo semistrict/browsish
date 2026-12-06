@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Native macOS Metal + AppKit desktop client for browsish"
+description = "Native macOS Metal + AppKit desktop client for Browsish"
+
+[[bin]]
+name = "Browsish"
+path = "src/main.rs"
 
 [dependencies]
 base64.workspace = true

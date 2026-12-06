@@ -270,15 +270,14 @@ impl BvsRenderer {
         })
     }
 
-    pub fn current_scene_fit(&self, view_w: f32, view_h: f32) -> SceneFit {
-        match &self.latest_scene {
-            Some(s) => SceneFit::compute(view_w, view_h, s.viewport_w, s.viewport_h),
-            None => SceneFit {
-                scale: 1.0,
-                offset_x: 0.0,
-                offset_y: 0.0,
-                letterboxed: false,
-            },
+    pub fn current_scene_fit(&self, _view_w: f32, _view_h: f32) -> SceneFit {
+        // Desktop viewport renders 1:1 CSS pixels anchored top-left; never shrink-letterbox
+        // into a black border while resizing or sliding the sidebar.
+        SceneFit {
+            scale: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            letterboxed: false,
         }
     }
 
@@ -289,11 +288,11 @@ impl BvsRenderer {
             return;
         };
 
-        let fit = SceneFit::compute(view_w, view_h, scene.viewport_w, scene.viewport_h);
+        let fit = self.current_scene_fit(view_w, view_h);
         let zoom = self.zoom;
 
         canvas.save();
-        if zoom.scale < 1.0 || fit.letterboxed {
+        if zoom.scale < 1.0 {
             canvas.clear(argb_to_color(0xff070b14));
         } else {
             canvas.clear(argb_to_color(scene.clear_color));
@@ -311,8 +310,7 @@ impl BvsRenderer {
             canvas.scale((fit.scale, fit.scale));
         }
 
-        if (zoom.scale < 1.0 || fit.letterboxed) && scene.viewport_w > 0.0 && scene.viewport_h > 0.0
-        {
+        if zoom.scale < 1.0 && scene.viewport_w > 0.0 && scene.viewport_h > 0.0 {
             let vp_rect = SkRect::from_ltrb(0.0, 0.0, scene.viewport_w, scene.viewport_h);
             canvas.clip_rect(vp_rect, ClipOp::Intersect, false);
             let mut bg = SkPaint::default();

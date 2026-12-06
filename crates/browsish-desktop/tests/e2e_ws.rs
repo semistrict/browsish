@@ -105,7 +105,7 @@ fn transport_and_skia_renderer_roundtrip_over_websocket() {
 
     // Connect using a capability-style path to verify path preservation too.
     let ep = RemoteEndpoint::parse(&format!("http://{addr}/i/rw.test.sig")).unwrap();
-    handle.connect(ep, None, None, None, None);
+    handle.connect(ep, None, false, None, None, None, None);
 
     let mut renderer = BvsRenderer::new();
     let mut connected = false;
@@ -357,7 +357,7 @@ fn pointer_and_resize_events_during_slow_connect_never_cancel_handshake() {
         Arc::new(|| {}),
     );
     let ep = RemoteEndpoint::parse(&format!("http://{addr}/i/rw.slow.sig")).unwrap();
-    handle.connect(ep, None, None, None, None);
+    handle.connect(ep, Some("Work".to_owned()), true, None, None, None, None);
 
     // Spam pointer moves & viewport resizes while the handshake is sleeping 350ms.
     for i in 0..25 {

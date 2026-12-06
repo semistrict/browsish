@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -18,6 +19,10 @@ use crate::cloud::{
     refresh_session, sign_in_interactive,
 };
 use crate::config::{RemoteEndpoint, StoredCloudSession};
+use crate::extensions::{
+    ExtensionRecord, SurfaceSlot, click_extension_action, close_extension_popup, fetch_extensions,
+    reload_extension, run_surface_stream, set_extension_enabled, toggle_extension_side_panel,
+};
 use crate::favicon::fetch_favicon_bytes;
 
 pub const WS_CLOSE_SELF_NESTED: u16 = 4009;
@@ -69,6 +74,17 @@ pub enum TransportEvent {
         url: String,
         bytes: Vec<u8>,
     },
+    ExtensionsLoaded(Vec<ExtensionRecord>),
+    SurfaceMessage {
+        slot: SurfaceSlot,
+        tab_id: u32,
+        msg: ServerMessage,
+        wire_bytes: usize,
+    },
+    SurfaceClosed {
+        slot: SurfaceSlot,
+        tab_id: u32,
+    },
     Message {
         msg: ServerMessage,
         wire_bytes: usize,
@@ -79,6 +95,8 @@ pub enum TransportEvent {
 pub enum TransportCmd {
     Connect {
         endpoint: RemoteEndpoint,
+        display_name: Option<String>,
+        is_sleeping: bool,
         initial_url: Option<String>,
         initial_tab_id: Option<u32>,
         stored_session: Option<StoredCloudSession>,
@@ -89,6 +107,35 @@ pub enum TransportCmd {
         label: Option<String>,
     },
     FetchFavicon(String),
+    RefreshExtensions,
+    ClickExtensionAction {
+        extension_id: String,
+        tab_id: u32,
+    },
+    ToggleExtensionSidePanel {
+        extension_id: String,
+        tab_id: u32,
+    },
+    CloseExtensionPopup,
+    ReloadExtension {
+        extension_id: String,
+    },
+    SetExtensionEnabled {
+        extension_id: String,
+        enabled: bool,
+    },
+    OpenSurface {
+        slot: SurfaceSlot,
+        tab_id: u32,
+        viewport: (f32, f32, f32),
+    },
+    CloseSurface {
+        slot: SurfaceSlot,
+    },
+    SendSurface {
+        slot: SurfaceSlot,
+        msg: ClientMessage,
+    },
     Disconnect,
     Send(ClientMessage),
     UpdateViewport {
@@ -135,6 +182,8 @@ impl TransportHandle {
     pub fn connect(
         &self,
         endpoint: RemoteEndpoint,
+        display_name: Option<String>,
+        is_sleeping: bool,
         initial_url: Option<String>,
         initial_tab_id: Option<u32>,
         stored_session: Option<StoredCloudSession>,
@@ -142,6 +191,8 @@ impl TransportHandle {
     ) {
         let _ = self.cmd_tx.send(TransportCmd::Connect {
             endpoint,
+            display_name,
+            is_sleeping,
             initial_url,
             initial_tab_id,
             stored_session,
@@ -151,6 +202,52 @@ impl TransportHandle {
 
     pub fn fetch_favicon(&self, url: String) {
         let _ = self.cmd_tx.send(TransportCmd::FetchFavicon(url));
+    }
+
+    pub fn refresh_extensions(&self) {
+        let _ = self.cmd_tx.send(TransportCmd::RefreshExtensions);
+    }
+
+    pub fn click_extension_action(&self, extension_id: String, tab_id: u32) {
+        let _ = self.cmd_tx.send(TransportCmd::ClickExtensionAction {
+            extension_id,
+            tab_id,
+        });
+    }
+
+    pub fn toggle_extension_side_panel(&self, extension_id: String, tab_id: u32) {
+        let _ = self.cmd_tx.send(TransportCmd::ToggleExtensionSidePanel {
+            extension_id,
+            tab_id,
+        });
+    }
+
+    pub fn close_extension_popup(&self) {
+        let _ = self.cmd_tx.send(TransportCmd::CloseExtensionPopup);
+    }
+
+    pub fn reload_extension(&self, extension_id: String) {
+        let _ = self.cmd_tx.send(TransportCmd::ReloadExtension { extension_id });
+    }
+
+    pub fn set_extension_enabled(&self, extension_id: String, enabled: bool) {
+        let _ = self
+            .cmd_tx
+            .send(TransportCmd::SetExtensionEnabled { extension_id, enabled });
+    }
+
+    pub fn open_surface(&self, slot: SurfaceSlot, tab_id: u32, viewport: (f32, f32, f32)) {
+        let _ = self
+            .cmd_tx
+            .send(TransportCmd::OpenSurface { slot, tab_id, viewport });
+    }
+
+    pub fn close_surface(&self, slot: SurfaceSlot) {
+        let _ = self.cmd_tx.send(TransportCmd::CloseSurface { slot });
+    }
+
+    pub fn send_surface(&self, slot: SurfaceSlot, msg: ClientMessage) {
+        let _ = self.cmd_tx.send(TransportCmd::SendSurface { slot, msg });
     }
 
     pub fn create_cloud_instance(&self, session: StoredCloudSession, label: Option<String>) {
@@ -360,6 +457,144 @@ async fn resolve_cloud_target(
     Ok((ep, display_name, is_sleeping))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_aux_cmd(
+    cmd: TransportCmd,
+    http: &reqwest::Client,
+    active_endpoint: Option<&RemoteEndpoint>,
+    surfaces: &mut HashMap<SurfaceSlot, mpsc::UnboundedSender<ClientMessage>>,
+    emitter: &Emitter,
+) -> Option<TransportCmd> {
+    match cmd {
+        TransportCmd::FetchFavicon(url) => {
+            let http_c = http.clone();
+            let em_c = emitter.clone();
+            tokio::spawn(async move {
+                if let Some(bytes) = fetch_favicon_bytes(&http_c, &url).await {
+                    em_c.emit(TransportEvent::FaviconLoaded { url, bytes });
+                }
+            });
+            None
+        }
+        TransportCmd::RefreshExtensions => {
+            if let Some(ep) = active_endpoint.cloned() {
+                let http_c = http.clone();
+                let em_c = emitter.clone();
+                tokio::spawn(async move {
+                    if let Ok(exts) = fetch_extensions(&http_c, &ep).await {
+                        em_c.emit(TransportEvent::ExtensionsLoaded(exts));
+                    }
+                });
+            }
+            None
+        }
+        TransportCmd::ClickExtensionAction {
+            extension_id,
+            tab_id,
+        } => {
+            if let Some(ep) = active_endpoint.cloned() {
+                let http_c = http.clone();
+                let em_c = emitter.clone();
+                tokio::spawn(async move {
+                    if let Err(err) =
+                        click_extension_action(&http_c, &ep, &extension_id, tab_id).await
+                    {
+                        tracing::warn!(%extension_id, %err, "extension action click failed");
+                    }
+                    if let Ok(exts) = fetch_extensions(&http_c, &ep).await {
+                        em_c.emit(TransportEvent::ExtensionsLoaded(exts));
+                    }
+                });
+            }
+            None
+        }
+        TransportCmd::ToggleExtensionSidePanel {
+            extension_id,
+            tab_id,
+        } => {
+            if let Some(ep) = active_endpoint.cloned() {
+                let http_c = http.clone();
+                tokio::spawn(async move {
+                    if let Err(err) =
+                        toggle_extension_side_panel(&http_c, &ep, &extension_id, tab_id).await
+                    {
+                        tracing::warn!(%extension_id, %err, "toggle extension side panel failed");
+                    }
+                });
+            }
+            None
+        }
+        TransportCmd::CloseExtensionPopup => {
+            if let Some(ep) = active_endpoint.cloned() {
+                let http_c = http.clone();
+                tokio::spawn(async move {
+                    let _ = close_extension_popup(&http_c, &ep).await;
+                });
+            }
+            None
+        }
+        TransportCmd::ReloadExtension { extension_id } => {
+            if let Some(ep) = active_endpoint.cloned() {
+                let http_c = http.clone();
+                let em_c = emitter.clone();
+                tokio::spawn(async move {
+                    let _ = reload_extension(&http_c, &ep, &extension_id).await;
+                    if let Ok(exts) = fetch_extensions(&http_c, &ep).await {
+                        em_c.emit(TransportEvent::ExtensionsLoaded(exts));
+                    }
+                });
+            }
+            None
+        }
+        TransportCmd::SetExtensionEnabled {
+            extension_id,
+            enabled,
+        } => {
+            if let Some(ep) = active_endpoint.cloned() {
+                let http_c = http.clone();
+                let em_c = emitter.clone();
+                tokio::spawn(async move {
+                    let _ = set_extension_enabled(&http_c, &ep, &extension_id, enabled).await;
+                    if let Ok(exts) = fetch_extensions(&http_c, &ep).await {
+                        em_c.emit(TransportEvent::ExtensionsLoaded(exts));
+                    }
+                });
+            }
+            None
+        }
+        TransportCmd::OpenSurface {
+            slot,
+            tab_id,
+            viewport,
+        } => {
+            surfaces.remove(&slot);
+            if let Some(ep) = active_endpoint.cloned() {
+                let (tx, rx) = mpsc::unbounded_channel();
+                surfaces.insert(slot, tx);
+                let ev_tx = emitter.ev_tx.clone();
+                let wake_flag = Arc::clone(&emitter.wake_flag);
+                let on_wake = Arc::clone(&emitter.on_wake);
+                tokio::spawn(async move {
+                    run_surface_stream(slot, tab_id, ep, viewport, rx, ev_tx, wake_flag, on_wake)
+                        .await;
+                });
+            }
+            None
+        }
+        TransportCmd::CloseSurface { slot } => {
+            surfaces.remove(&slot);
+            None
+        }
+        TransportCmd::SendSurface { slot, msg } => {
+            if let Some(tx) = surfaces.get(&slot) {
+                let _ = tx.send(msg);
+            }
+            None
+        }
+        other => Some(other),
+    }
+}
+
 async fn transport_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<TransportCmd>,
     ev_tx: std::sync::mpsc::Sender<TransportEvent>,
@@ -378,44 +613,43 @@ async fn transport_loop(
     let mut pending_initial_url: Option<String> = None;
     let mut pending_initial_tab_id: Option<u32> = None;
     let mut backoff_ms: u64 = 500;
-
-    let spawn_favicon_fetch = |http: &reqwest::Client, emitter: &Emitter, url: String| {
-        let http_c = http.clone();
-        let em_c = emitter.clone();
-        tokio::spawn(async move {
-            if let Some(bytes) = fetch_favicon_bytes(&http_c, &url).await {
-                em_c.emit(TransportEvent::FaviconLoaded { url, bytes });
-            }
-        });
-    };
+    let mut surfaces: HashMap<SurfaceSlot, mpsc::UnboundedSender<ClientMessage>> = HashMap::new();
 
     loop {
         let Some(pending) = target.take() else {
-            match cmd_rx.recv().await {
-                Some(TransportCmd::Connect {
+            let Some(raw_cmd) = cmd_rx.recv().await else {
+                return;
+            };
+            let Some(cmd) = handle_aux_cmd(raw_cmd, &http, None, &mut surfaces, &emitter) else {
+                continue;
+            };
+            match cmd {
+                TransportCmd::Connect {
                     endpoint,
+                    display_name,
+                    is_sleeping,
                     initial_url,
                     initial_tab_id,
                     stored_session,
                     preferred_instance_slug,
-                }) => {
-                    let display_name = endpoint.display_host.clone();
+                } => {
+                    surfaces.clear();
+                    let display_name =
+                        display_name.unwrap_or_else(|| endpoint.display_host.clone());
                     target = Some(PendingTarget {
                         endpoint,
                         display_name,
                         stored_session,
                         preferred_instance_slug,
                         needs_cloud_resolve: true,
-                        instance_is_sleeping: false,
+                        instance_is_sleeping: is_sleeping,
                     });
                     pending_initial_url = initial_url;
                     pending_initial_tab_id = initial_tab_id;
                     backoff_ms = 500;
                 }
-                Some(TransportCmd::FetchFavicon(url)) => {
-                    spawn_favicon_fetch(&http, &emitter, url);
-                }
-                Some(TransportCmd::CreateCloudInstance { mut session, label }) => {
+                TransportCmd::CreateCloudInstance { mut session, label } => {
+                    surfaces.clear();
                     let name = label
                         .clone()
                         .unwrap_or_else(|| "new browser".to_owned());
@@ -472,11 +706,11 @@ async fn transport_loop(
                         }
                     }
                 }
-                Some(TransportCmd::UpdateViewport { w, h, dpr }) => {
+                TransportCmd::UpdateViewport { w, h, dpr } => {
                     viewport = (w.max(1.0), h.max(1.0), dpr.max(1.0));
                 }
-                Some(TransportCmd::Disconnect) | Some(TransportCmd::Send(_)) => {}
-                None => return,
+                TransportCmd::Disconnect | TransportCmd::Send(_) => {}
+                _ => {}
             }
             continue;
         };
@@ -494,43 +728,48 @@ async fn transport_loop(
                         break;
                     }
                     cmd = cmd_rx.recv() => {
+                        let Some(raw_cmd) = cmd else {
+                            return;
+                        };
+                        let Some(cmd) = handle_aux_cmd(raw_cmd, &http, None, &mut surfaces, &emitter) else {
+                            continue;
+                        };
                         match cmd {
-                            Some(TransportCmd::UpdateViewport { w, h, dpr }) => {
+                            TransportCmd::UpdateViewport { w, h, dpr } => {
                                 viewport = (w.max(1.0), h.max(1.0), dpr.max(1.0));
                             }
-                            Some(TransportCmd::Send(_)) => {
-                                // Ignore pointer/scroll/key events before connected.
-                            }
-                            Some(TransportCmd::FetchFavicon(url)) => {
-                                spawn_favicon_fetch(&http, &emitter, url);
-                            }
-                            Some(TransportCmd::Connect {
+                            TransportCmd::Send(_) => {}
+                            TransportCmd::Connect {
                                 endpoint: next,
+                                display_name,
+                                is_sleeping,
                                 initial_url,
                                 initial_tab_id,
                                 stored_session,
                                 preferred_instance_slug,
-                            }) => {
-                                let display_name = next.display_host.clone();
+                            } => {
+                                surfaces.clear();
+                                let display_name =
+                                    display_name.unwrap_or_else(|| next.display_host.clone());
                                 target = Some(PendingTarget {
                                     endpoint: next,
                                     display_name,
                                     stored_session,
                                     preferred_instance_slug,
                                     needs_cloud_resolve: true,
-                                    instance_is_sleeping: false,
+                                    instance_is_sleeping: is_sleeping,
                                 });
                                 pending_initial_url = initial_url;
                                 pending_initial_tab_id = initial_tab_id;
                                 backoff_ms = 500;
                                 break;
                             }
-                            Some(TransportCmd::Disconnect) => {
+                            TransportCmd::Disconnect => {
+                                surfaces.clear();
                                 emitter.emit(TransportEvent::State(ConnectionState::Disconnected));
                                 break;
                             }
-                            Some(TransportCmd::CreateCloudInstance { .. }) => {}
-                            None => return,
+                            _ => {}
                         }
                     }
                 }
@@ -597,38 +836,44 @@ async fn transport_loop(
                         break;
                     }
                     cmd = cmd_rx.recv() => {
+                        let Some(raw_cmd) = cmd else {
+                            return;
+                        };
+                        let Some(cmd) = handle_aux_cmd(raw_cmd, &http, Some(&resolved_endpoint), &mut surfaces, &emitter) else {
+                            continue;
+                        };
                         match cmd {
-                            Some(TransportCmd::UpdateViewport { w, h, dpr }) => {
+                            TransportCmd::UpdateViewport { w, h, dpr } => {
                                 viewport = (w.max(1.0), h.max(1.0), dpr.max(1.0));
                             }
-                            Some(TransportCmd::Send(_)) => {
-                                // Ignore input while WS handshake / container wake is in flight.
-                            }
-                            Some(TransportCmd::FetchFavicon(url)) => {
-                                spawn_favicon_fetch(&http, &emitter, url);
-                            }
-                            Some(TransportCmd::Connect {
+                            TransportCmd::Send(_) => {}
+                            TransportCmd::Connect {
                                 endpoint: next,
+                                display_name,
+                                is_sleeping,
                                 initial_url,
                                 initial_tab_id,
                                 stored_session,
                                 preferred_instance_slug,
-                            }) => {
-                                let name = next.display_host.clone();
+                            } => {
+                                surfaces.clear();
+                                let name =
+                                    display_name.unwrap_or_else(|| next.display_host.clone());
                                 target = Some(PendingTarget {
                                     endpoint: next,
                                     display_name: name,
                                     stored_session,
                                     preferred_instance_slug,
                                     needs_cloud_resolve: true,
-                                    instance_is_sleeping: false,
+                                    instance_is_sleeping: is_sleeping,
                                 });
                                 pending_initial_url = initial_url;
                                 pending_initial_tab_id = initial_tab_id;
                                 backoff_ms = 500;
                                 break;
                             }
-                            Some(TransportCmd::CreateCloudInstance { session, label }) => {
+                            TransportCmd::CreateCloudInstance { session, label } => {
+                                surfaces.clear();
                                 if let Ok(created) = create_instance(&http, &session.origin, &session.access_token, label.as_deref(), true).await {
                                     if let Ok(ep) = RemoteEndpoint::parse(&created.read_write_url) {
                                         let name = if created.label.trim().is_empty() { created.slug.clone() } else { created.label.clone() };
@@ -644,11 +889,12 @@ async fn transport_loop(
                                 }
                                 break;
                             }
-                            Some(TransportCmd::Disconnect) => {
+                            TransportCmd::Disconnect => {
+                                surfaces.clear();
                                 emitter.emit(TransportEvent::State(ConnectionState::Disconnected));
                                 break;
                             }
-                            None => return,
+                            _ => {}
                         }
                     }
                 }
@@ -710,7 +956,7 @@ async fn transport_loop(
             viewport_w: viewport.0,
             viewport_h: viewport.1,
             dpr: viewport.2,
-            client_name: "browsish-desktop-macos".to_owned(),
+            client_name: "Browsish-macos".to_owned(),
         };
         if let Err(err) = sink
             .send(Message::Binary(encode_client_message(&hello).into()))
@@ -743,6 +989,18 @@ async fn transport_loop(
                 host: resolved_endpoint.display_host.clone(),
             },
         ));
+
+        // Fetch installed Chrome extensions for this browser in the background.
+        {
+            let http_c = http.clone();
+            let ep_c = resolved_endpoint.clone();
+            let em_c = emitter.clone();
+            tokio::spawn(async move {
+                if let Ok(exts) = fetch_extensions(&http_c, &ep_c).await {
+                    em_c.emit(TransportEvent::ExtensionsLoaded(exts));
+                }
+            });
+        }
 
         let mut got_first_scene = false;
         let mut fatal_close = false;
@@ -802,15 +1060,23 @@ async fn transport_loop(
                     }
                 }
                 cmd = cmd_rx.recv() => {
+                    let Some(raw_cmd) = cmd else {
+                        surfaces.clear();
+                        let _ = sink.send(Message::Close(None)).await;
+                        return;
+                    };
+                    let Some(cmd) = handle_aux_cmd(raw_cmd, &http, Some(&resolved_endpoint), &mut surfaces, &emitter) else {
+                        continue;
+                    };
                     match cmd {
-                        Some(TransportCmd::Send(msg)) => {
+                        TransportCmd::Send(msg) => {
                             let bytes = encode_client_message(&msg);
                             if let Err(err) = sink.send(Message::Binary(bytes.into())).await {
                                 disconnect_reason = format!("send failed: {err}");
                                 break;
                             }
                         }
-                        Some(TransportCmd::UpdateViewport { w, h, dpr }) => {
+                        TransportCmd::UpdateViewport { w, h, dpr } => {
                             viewport = (w.max(1.0), h.max(1.0), dpr.max(1.0));
                             let resize = ClientMessage::ViewportResize {
                                 viewport_w: viewport.0,
@@ -823,25 +1089,26 @@ async fn transport_loop(
                                 break;
                             }
                         }
-                        Some(TransportCmd::FetchFavicon(url)) => {
-                            spawn_favicon_fetch(&http, &emitter, url);
-                        }
-                        Some(TransportCmd::Connect {
+                        TransportCmd::Connect {
                             endpoint: next,
+                            display_name,
+                            is_sleeping,
                             initial_url,
                             initial_tab_id,
                             stored_session,
                             preferred_instance_slug,
-                        }) => {
+                        } => {
+                            surfaces.clear();
                             let _ = sink.send(Message::Close(None)).await;
-                            let name = next.display_host.clone();
+                            let name =
+                                display_name.unwrap_or_else(|| next.display_host.clone());
                             target = Some(PendingTarget {
                                 endpoint: next,
                                 display_name: name,
                                 stored_session,
                                 preferred_instance_slug,
                                 needs_cloud_resolve: true,
-                                instance_is_sleeping: false,
+                                instance_is_sleeping: is_sleeping,
                             });
                             pending_initial_url = initial_url;
                             pending_initial_tab_id = initial_tab_id;
@@ -849,7 +1116,8 @@ async fn transport_loop(
                             switched_target = true;
                             break;
                         }
-                        Some(TransportCmd::CreateCloudInstance { mut session, label }) => {
+                        TransportCmd::CreateCloudInstance { mut session, label } => {
+                            surfaces.clear();
                             let _ = sink.send(Message::Close(None)).await;
                             let name = label.clone().unwrap_or_else(|| "new browser".to_owned());
                             emitter.emit(TransportEvent::State(ConnectionState::WakingInstance {
@@ -894,16 +1162,14 @@ async fn transport_loop(
                             switched_target = true;
                             break;
                         }
-                        Some(TransportCmd::Disconnect) => {
+                        TransportCmd::Disconnect => {
+                            surfaces.clear();
                             let _ = sink.send(Message::Close(None)).await;
                             switched_target = true;
                             emitter.emit(TransportEvent::State(ConnectionState::Disconnected));
                             break;
                         }
-                        None => {
-                            let _ = sink.send(Message::Close(None)).await;
-                            return;
-                        }
+                        _ => {}
                     }
                 }
             }
@@ -959,19 +1225,22 @@ async fn wait_or_handle_cmd(
                 match cmd {
                     Some(TransportCmd::Connect {
                         endpoint,
+                        display_name,
+                        is_sleeping,
                         initial_url,
                         initial_tab_id,
                         stored_session,
                         preferred_instance_slug,
                     }) => {
-                        let name = endpoint.display_host.clone();
+                        let name =
+                            display_name.unwrap_or_else(|| endpoint.display_host.clone());
                         *target = Some(PendingTarget {
                             endpoint,
                             display_name: name,
                             stored_session,
                             preferred_instance_slug,
                             needs_cloud_resolve: true,
-                            instance_is_sleeping: false,
+                            instance_is_sleeping: is_sleeping,
                         });
                         *pending_initial_url = initial_url;
                         *pending_initial_tab_id = initial_tab_id;
@@ -986,10 +1255,7 @@ async fn wait_or_handle_cmd(
                     Some(TransportCmd::UpdateViewport { w, h, dpr }) => {
                         *viewport = (w.max(1.0), h.max(1.0), dpr.max(1.0));
                     }
-                    Some(TransportCmd::Send(_))
-                    | Some(TransportCmd::CreateCloudInstance { .. })
-                    | Some(TransportCmd::FetchFavicon(_)) => {}
-                    None => return false,
+                    _ => {}
                 }
             }
         }

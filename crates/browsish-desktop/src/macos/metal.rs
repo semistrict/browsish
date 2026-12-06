@@ -5,8 +5,10 @@ use objc2_metal::{
     MTLCommandBuffer, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable,
     MTLPixelFormat,
 };
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer, CATransaction};
-use skia_safe::gpu::{DirectContext, SurfaceOrigin, backend_render_targets, direct_contexts, mtl, surfaces};
+use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer, CATransaction, kCAGravityTopLeft};
+use skia_safe::gpu::{
+    DirectContext, SurfaceOrigin, backend_render_targets, direct_contexts, mtl, surfaces,
+};
 use skia_safe::{Canvas, ColorType};
 
 pub struct MetalSkiaContext {
@@ -17,6 +19,7 @@ pub struct MetalSkiaContext {
     last_drawable_w: u32,
     last_drawable_h: u32,
     last_scale: f64,
+    presents_with_transaction: bool,
 }
 
 impl MetalSkiaContext {
@@ -33,6 +36,9 @@ impl MetalSkiaContext {
         // Must be false so Skia Ganesh can read back for backdrop-filter / SaveLayer.
         layer.setFramebufferOnly(false);
         layer.setDisplaySyncEnabled(true);
+        unsafe {
+            layer.setContentsGravity(kCAGravityTopLeft);
+        }
 
         let backend = unsafe {
             mtl::BackendContext::new(
@@ -51,6 +57,7 @@ impl MetalSkiaContext {
             last_drawable_w: 0,
             last_drawable_h: 0,
             last_scale: 0.0,
+            presents_with_transaction: false,
         })
     }
 
@@ -58,7 +65,11 @@ impl MetalSkiaContext {
         &self.layer
     }
 
-    pub fn render<F>(&mut self, view_w: f32, view_h: f32, dpr: f32, draw: F)
+    /// Render a frame into the `CAMetalLayer`.
+    /// When `sync_present` is true (or the drawable size changed this frame), presents inside
+    /// the current CoreAnimation transaction (`presentsWithTransaction` + `waitUntilScheduled`
+    /// + `drawable.present()`) so live window resizes and sidebar slides never flash black.
+    pub fn render<F>(&mut self, view_w: f32, view_h: f32, dpr: f32, sync_present: bool, draw: F)
     where
         F: FnOnce(&Canvas),
     {
@@ -66,10 +77,17 @@ impl MetalSkiaContext {
         let px_w = ((view_w as f64) * scale).round().max(1.0) as u32;
         let px_h = ((view_h as f64) * scale).round().max(1.0) as u32;
 
-        if px_w != self.last_drawable_w
+        let size_changed = px_w != self.last_drawable_w
             || px_h != self.last_drawable_h
-            || (scale - self.last_scale).abs() > 1e-3
-        {
+            || (scale - self.last_scale).abs() > 1e-3;
+        let use_tx = sync_present || size_changed;
+
+        if use_tx != self.presents_with_transaction {
+            self.layer.setPresentsWithTransaction(use_tx);
+            self.presents_with_transaction = use_tx;
+        }
+
+        if size_changed {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
             self.layer.setContentsScale(scale);
@@ -86,8 +104,10 @@ impl MetalSkiaContext {
                 return;
             };
             let texture = drawable.texture();
-            let tex_info = unsafe { mtl::TextureInfo::new(Retained::as_ptr(&texture) as mtl::Handle) };
-            let backend_rt = backend_render_targets::make_mtl((px_w as i32, px_h as i32), &tex_info);
+            let tex_info =
+                unsafe { mtl::TextureInfo::new(Retained::as_ptr(&texture) as mtl::Handle) };
+            let backend_rt =
+                backend_render_targets::make_mtl((px_w as i32, px_h as i32), &tex_info);
 
             let Some(mut surface) = surfaces::wrap_backend_render_target(
                 &mut self.direct_context,
@@ -107,8 +127,14 @@ impl MetalSkiaContext {
             if let Some(cmd_buf) = self.queue.commandBuffer() {
                 let mtl_drawable: &ProtocolObject<dyn MTLDrawable> =
                     ProtocolObject::from_ref(&*drawable);
-                cmd_buf.presentDrawable(mtl_drawable);
-                cmd_buf.commit();
+                if use_tx {
+                    cmd_buf.commit();
+                    cmd_buf.waitUntilScheduled();
+                    mtl_drawable.present();
+                } else {
+                    cmd_buf.presentDrawable(mtl_drawable);
+                    cmd_buf.commit();
+                }
             }
         });
     }

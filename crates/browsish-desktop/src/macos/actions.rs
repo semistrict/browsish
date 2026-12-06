@@ -29,16 +29,22 @@ define_class!(
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _notification: &NSNotification) {
             with_app(|app| {
-                app.sync_viewport_if_changed();
-                app.render_now();
+                app.on_metal_view_resized();
+                app.reposition_extension_popup();
+            });
+        }
+
+        #[unsafe(method(windowDidMove:))]
+        fn window_did_move(&self, _notification: &NSNotification) {
+            with_app(|app| {
+                app.reposition_extension_popup();
             });
         }
 
         #[unsafe(method(windowDidChangeBackingProperties:))]
         fn window_did_change_backing(&self, _notification: &NSNotification) {
             with_app(|app| {
-                app.sync_viewport_if_changed();
-                app.render_now();
+                app.on_metal_view_resized();
             });
         }
     }
@@ -262,7 +268,7 @@ define_class!(
         fn on_toggle_hud(&self, _sender: Option<&AnyObject>) {
             with_app(|app| {
                 app.show_hud = !app.show_hud;
-                app.render_now();
+                app.render_now(false);
             });
         }
 
@@ -319,6 +325,63 @@ define_class!(
                 app.transport
                     .send(ClientMessage::SelectOption { index: idx });
             });
+        }
+
+        #[unsafe(method(onExtensionToolbarClick:))]
+        fn on_extension_toolbar_click(&self, sender: &NSButton) {
+            let idx = sender.tag();
+            if idx >= 0 {
+                with_app(|app| app.click_toolbar_extension(idx as usize));
+            }
+        }
+
+        #[unsafe(method(onExtensionsMenuClick:))]
+        fn on_extensions_menu_click(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.show_extensions_menu());
+        }
+
+        #[unsafe(method(onExtensionMenuAction:))]
+        fn on_extension_menu_action(&self, sender: &NSMenuItem) {
+            let idx = sender.tag();
+            if idx >= 0 {
+                with_app(|app| app.trigger_extension_action_by_index(idx as usize));
+            }
+        }
+
+        #[unsafe(method(onExtensionMenuSidePanel:))]
+        fn on_extension_menu_side_panel(&self, sender: &NSMenuItem) {
+            let idx = sender.tag();
+            if idx >= 0 {
+                with_app(|app| app.toggle_extension_side_panel_by_index(idx as usize));
+            }
+        }
+
+        #[unsafe(method(onExtensionMenuReload:))]
+        fn on_extension_menu_reload(&self, sender: &NSMenuItem) {
+            let idx = sender.tag();
+            if idx >= 0 {
+                with_app(|app| app.reload_extension_by_index(idx as usize));
+            }
+        }
+
+        #[unsafe(method(onExtensionMenuToggleEnabled:))]
+        fn on_extension_menu_toggle_enabled(&self, sender: &NSMenuItem) {
+            let idx = sender.tag();
+            if idx >= 0 {
+                with_app(|app| app.toggle_extension_enabled_by_index(idx as usize));
+            }
+        }
+
+        #[unsafe(method(onManageExtensions:))]
+        fn on_manage_extensions(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| {
+                app.create_tab("chrome://extensions");
+            });
+        }
+
+        #[unsafe(method(onCloseSidePanel:))]
+        fn on_close_side_panel(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.close_extension_side_panel(true));
         }
     }
 );

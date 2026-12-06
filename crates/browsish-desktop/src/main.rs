@@ -2,8 +2,8 @@ use clap::Parser;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "browsish-desktop",
-    about = "Native macOS Metal + AppKit desktop client for browsish"
+    name = "Browsish",
+    about = "Native macOS Metal + AppKit desktop browser for Browsish"
 )]
 struct Cli {
     /// Remote browsish host or capability link (defaults to https://browsish.semistrict.com)

@@ -3,6 +3,7 @@ pub mod menu;
 pub mod metal;
 pub mod metal_view;
 pub mod state;
+pub mod surface_view;
 pub mod titlebar_view;
 
 use std::collections::{HashMap, HashSet};
@@ -16,10 +17,11 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSBox,
-    NSBoxType, NSButton, NSColor, NSFont, NSImage, NSLayoutAttribute, NSLayoutConstraint,
-    NSLayoutPriority, NSScrollView, NSStackView, NSTextField, NSTextFieldBezelStyle,
-    NSUserInterfaceLayoutOrientation, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSBoxType, NSButton, NSColor, NSFont, NSImage, NSImageScaling, NSImageView, NSLayoutAttribute,
+    NSLayoutConstraint, NSLayoutPriority, NSScrollView, NSStackView, NSTextField,
+    NSTextFieldBezelStyle, NSUserInterfaceLayoutOrientation, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSString, NSTimer};
@@ -29,7 +31,9 @@ use crate::macos::actions::BrowsishActionTarget;
 use crate::macos::menu::build_main_menu;
 use crate::macos::metal::MetalSkiaContext;
 use crate::macos::metal_view::BrowsishMetalView;
-use crate::macos::state::{AppState, SIDEBAR_EXPANDED_WIDTH, install_app_state, with_app};
+use crate::macos::state::{
+    AppState, SIDE_PANEL_EXPANDED_WIDTH, SIDEBAR_EXPANDED_WIDTH, install_app_state, with_app,
+};
 use crate::macos::titlebar_view::{BrowsishFlippedView, BrowsishTitlebarView};
 use crate::renderer::BvsRenderer;
 use crate::transport::{ConnectionState, TransportHandle};
@@ -85,7 +89,7 @@ fn make_vibrant_bar(
 
 pub fn run(opts: LaunchOptions) -> Result<(), String> {
     let mtm = MainThreadMarker::new()
-        .ok_or_else(|| "browsish-desktop must run on the main thread".to_owned())?;
+        .ok_or_else(|| "Browsish must run on the main thread".to_owned())?;
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
@@ -144,7 +148,7 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
 
     let url_field = NSTextField::initWithFrame(
         mtm.alloc(),
-        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(600.0, 26.0)),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(540.0, 26.0)),
     );
     url_field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
     url_field.setPlaceholderString(Some(&NSString::from_str("Enter URL or search…")));
@@ -159,6 +163,25 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
         100.0 as NSLayoutPriority,
         objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
     );
+
+    // Extension action toolbar strip + puzzle overflow menu button
+    let ext_strip_stack = NSStackView::new(mtm);
+    ext_strip_stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+    ext_strip_stack.setSpacing(2.0);
+    ext_strip_stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+    ext_strip_stack.setContentHuggingPriority_forOrientation(
+        750.0 as NSLayoutPriority,
+        objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
+    );
+
+    let ext_menu_btn = symbol_button(
+        mtm,
+        "puzzlepiece.extension",
+        "🧩",
+        target_obj,
+        sel!(onExtensionsMenuClick:),
+    );
+    ext_menu_btn.setToolTip(Some(&NSString::from_str("Extensions")));
 
     let status_btn = unsafe {
         NSButton::buttonWithTitle_target_action(
@@ -181,6 +204,8 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     titlebar.addSubview(&fwd_btn);
     titlebar.addSubview(&reload_btn);
     titlebar.addSubview(&url_field);
+    titlebar.addSubview(&ext_strip_stack);
+    titlebar.addSubview(&ext_menu_btn);
     titlebar.addSubview(&status_btn);
 
     let top_sep = NSBox::initWithFrame(
@@ -190,8 +215,19 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     top_sep.setBoxType(NSBoxType::Separator);
     top_sep.setTranslatesAutoresizingMaskIntoConstraints(false);
 
-    // --- Collapsible Left Sidebar (grouped by browser + favicons) ---
+    // --- Collapsible Left Sidebar (clipped outer container + fixed-width sliding inner view) ---
     let sidebar_vfx = make_vibrant_bar(mtm, NSVisualEffectMaterial::Sidebar);
+    sidebar_vfx.setWantsLayer(true);
+    if let Some(layer) = sidebar_vfx.layer() {
+        layer.setMasksToBounds(true);
+    }
+
+    let sidebar_inner = NSView::initWithFrame(
+        mtm.alloc(),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDEBAR_EXPANDED_WIDTH, 700.0)),
+    );
+    sidebar_inner.setTranslatesAutoresizingMaskIntoConstraints(false);
+    sidebar_vfx.addSubview(&sidebar_inner);
 
     let sidebar_hdr_label = NSTextField::initWithFrame(
         mtm.alloc(),
@@ -212,6 +248,7 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
         target_obj,
         sel!(onCreateCloudInstance:),
     );
+    add_browser_btn.setToolTip(Some(&NSString::from_str("New Cloud Browser")));
 
     let sidebar_scroll = NSScrollView::initWithFrame(
         mtm.alloc(),
@@ -231,9 +268,9 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     sidebar_doc.addSubview(&sidebar_stack);
     sidebar_scroll.setDocumentView(Some(&sidebar_doc));
 
-    sidebar_vfx.addSubview(&sidebar_hdr_label);
-    sidebar_vfx.addSubview(&add_browser_btn);
-    sidebar_vfx.addSubview(&sidebar_scroll);
+    sidebar_inner.addSubview(&sidebar_hdr_label);
+    sidebar_inner.addSubview(&add_browser_btn);
+    sidebar_inner.addSubview(&sidebar_scroll);
 
     let sidebar_sep_box = NSBox::initWithFrame(
         mtm.alloc(),
@@ -241,6 +278,69 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     );
     sidebar_sep_box.setBoxType(NSBoxType::Separator);
     sidebar_sep_box.setTranslatesAutoresizingMaskIntoConstraints(false);
+
+    // --- Docked Right Extension Side Panel (clipped outer container + fixed-width inner view) ---
+    let side_panel_vfx = make_vibrant_bar(mtm, NSVisualEffectMaterial::Sidebar);
+    side_panel_vfx.setWantsLayer(true);
+    if let Some(layer) = side_panel_vfx.layer() {
+        layer.setMasksToBounds(true);
+    }
+    side_panel_vfx.setHidden(true);
+
+    let side_panel_inner = NSView::initWithFrame(
+        mtm.alloc(),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDE_PANEL_EXPANDED_WIDTH, 700.0)),
+    );
+    side_panel_inner.setTranslatesAutoresizingMaskIntoConstraints(false);
+    side_panel_vfx.addSubview(&side_panel_inner);
+
+    let side_panel_icon = NSImageView::initWithFrame(
+        mtm.alloc(),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(16.0, 16.0)),
+    );
+    side_panel_icon.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+    side_panel_icon.setTranslatesAutoresizingMaskIntoConstraints(false);
+
+    let side_panel_title = NSTextField::initWithFrame(
+        mtm.alloc(),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(220.0, 18.0)),
+    );
+    side_panel_title.setEditable(false);
+    side_panel_title.setBordered(false);
+    side_panel_title.setDrawsBackground(false);
+    side_panel_title.setStringValue(&NSString::from_str("Side Panel"));
+    side_panel_title.setFont(Some(&NSFont::boldSystemFontOfSize(12.5)));
+    side_panel_title.setTranslatesAutoresizingMaskIntoConstraints(false);
+
+    let side_panel_close_btn =
+        symbol_button(mtm, "xmark", "✕", target_obj, sel!(onCloseSidePanel:));
+
+    let side_panel_hdr_sep = NSBox::initWithFrame(
+        mtm.alloc(),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDE_PANEL_EXPANDED_WIDTH, 1.0)),
+    );
+    side_panel_hdr_sep.setBoxType(NSBoxType::Separator);
+    side_panel_hdr_sep.setTranslatesAutoresizingMaskIntoConstraints(false);
+
+    let side_panel_host = NSView::initWithFrame(
+        mtm.alloc(),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDE_PANEL_EXPANDED_WIDTH, 660.0)),
+    );
+    side_panel_host.setTranslatesAutoresizingMaskIntoConstraints(false);
+
+    side_panel_inner.addSubview(&side_panel_icon);
+    side_panel_inner.addSubview(&side_panel_title);
+    side_panel_inner.addSubview(&side_panel_close_btn);
+    side_panel_inner.addSubview(&side_panel_hdr_sep);
+    side_panel_inner.addSubview(&side_panel_host);
+
+    let side_panel_sep_box = NSBox::initWithFrame(
+        mtm.alloc(),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 700.0)),
+    );
+    side_panel_sep_box.setBoxType(NSBoxType::Separator);
+    side_panel_sep_box.setTranslatesAutoresizingMaskIntoConstraints(false);
+    side_panel_sep_box.setHidden(true);
 
     // --- Collapsible Find Bar (Cmd+F) ---
     let find_bar = make_vibrant_bar(mtm, NSVisualEffectMaterial::HeaderView);
@@ -288,10 +388,13 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     root.addSubview(&sidebar_sep_box);
     root.addSubview(&find_bar);
     root.addSubview(&metal_view);
+    root.addSubview(&side_panel_sep_box);
+    root.addSubview(&side_panel_vfx);
 
     let sidebar_width = sidebar_vfx
         .widthAnchor()
         .constraintEqualToConstant(SIDEBAR_EXPANDED_WIDTH);
+    let side_panel_width = side_panel_vfx.widthAnchor().constraintEqualToConstant(0.0);
     let find_bar_height = find_bar.heightAnchor().constraintEqualToConstant(0.0);
 
     let constraints: Vec<Retained<NSLayoutConstraint>> = vec![
@@ -348,10 +451,24 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
             .constraintEqualToAnchor_constant(&reload_btn.trailingAnchor(), 10.0),
         url_field
             .trailingAnchor()
-            .constraintEqualToAnchor_constant(&status_btn.leadingAnchor(), -10.0),
+            .constraintEqualToAnchor_constant(&ext_strip_stack.leadingAnchor(), -8.0),
         url_field
             .centerYAnchor()
             .constraintEqualToAnchor(&titlebar.centerYAnchor()),
+        ext_strip_stack
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&ext_menu_btn.leadingAnchor(), -4.0),
+        ext_strip_stack
+            .centerYAnchor()
+            .constraintEqualToAnchor(&titlebar.centerYAnchor()),
+        ext_menu_btn
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&status_btn.leadingAnchor(), -6.0),
+        ext_menu_btn
+            .centerYAnchor()
+            .constraintEqualToAnchor(&titlebar.centerYAnchor()),
+        ext_menu_btn.widthAnchor().constraintEqualToConstant(26.0),
+        ext_menu_btn.heightAnchor().constraintEqualToConstant(26.0),
         status_btn
             .trailingAnchor()
             .constraintEqualToAnchor_constant(&titlebar.trailingAnchor(), -12.0),
@@ -369,7 +486,7 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
             .trailingAnchor()
             .constraintEqualToAnchor(&root.trailingAnchor()),
         top_sep.heightAnchor().constraintEqualToConstant(1.0),
-        // Collapsible left sidebar
+        // Collapsible left sidebar outer clip container
         sidebar_vfx
             .topAnchor()
             .constraintEqualToAnchor(&top_sep.bottomAnchor()),
@@ -380,19 +497,32 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
             .bottomAnchor()
             .constraintEqualToAnchor(&root.bottomAnchor()),
         sidebar_width.clone(),
-        // Sidebar header & scroll view
+        // Fixed-width inner sidebar pinned to trailing edge so content slides smoothly off left
+        sidebar_inner
+            .topAnchor()
+            .constraintEqualToAnchor(&sidebar_vfx.topAnchor()),
+        sidebar_inner
+            .bottomAnchor()
+            .constraintEqualToAnchor(&sidebar_vfx.bottomAnchor()),
+        sidebar_inner
+            .trailingAnchor()
+            .constraintEqualToAnchor(&sidebar_vfx.trailingAnchor()),
+        sidebar_inner
+            .widthAnchor()
+            .constraintEqualToConstant(SIDEBAR_EXPANDED_WIDTH),
+        // Inside sidebar_inner
         sidebar_hdr_label
             .topAnchor()
-            .constraintEqualToAnchor_constant(&sidebar_vfx.topAnchor(), 10.0),
+            .constraintEqualToAnchor_constant(&sidebar_inner.topAnchor(), 10.0),
         sidebar_hdr_label
             .leadingAnchor()
-            .constraintEqualToAnchor_constant(&sidebar_vfx.leadingAnchor(), 12.0),
+            .constraintEqualToAnchor_constant(&sidebar_inner.leadingAnchor(), 12.0),
         add_browser_btn
             .centerYAnchor()
             .constraintEqualToAnchor(&sidebar_hdr_label.centerYAnchor()),
         add_browser_btn
             .trailingAnchor()
-            .constraintEqualToAnchor_constant(&sidebar_vfx.trailingAnchor(), -8.0),
+            .constraintEqualToAnchor_constant(&sidebar_inner.trailingAnchor(), -8.0),
         add_browser_btn.widthAnchor().constraintEqualToConstant(24.0),
         add_browser_btn
             .heightAnchor()
@@ -402,14 +532,13 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
             .constraintEqualToAnchor_constant(&sidebar_hdr_label.bottomAnchor(), 8.0),
         sidebar_scroll
             .leadingAnchor()
-            .constraintEqualToAnchor(&sidebar_vfx.leadingAnchor()),
+            .constraintEqualToAnchor(&sidebar_inner.leadingAnchor()),
         sidebar_scroll
             .trailingAnchor()
-            .constraintEqualToAnchor(&sidebar_vfx.trailingAnchor()),
+            .constraintEqualToAnchor(&sidebar_inner.trailingAnchor()),
         sidebar_scroll
             .bottomAnchor()
-            .constraintEqualToAnchor(&sidebar_vfx.bottomAnchor()),
-        // Sidebar document + vertical stack
+            .constraintEqualToAnchor(&sidebar_inner.bottomAnchor()),
         sidebar_doc
             .widthAnchor()
             .constraintEqualToAnchor(&sidebar_scroll.contentView().widthAnchor()),
@@ -418,14 +547,14 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
             .constraintEqualToAnchor_constant(&sidebar_doc.topAnchor(), 2.0),
         sidebar_stack
             .leadingAnchor()
-            .constraintEqualToAnchor_constant(&sidebar_doc.leadingAnchor(), 4.0),
+            .constraintEqualToAnchor_constant(&sidebar_doc.leadingAnchor(), 6.0),
         sidebar_stack
             .trailingAnchor()
-            .constraintEqualToAnchor_constant(&sidebar_doc.trailingAnchor(), -4.0),
+            .constraintEqualToAnchor_constant(&sidebar_doc.trailingAnchor(), -6.0),
         sidebar_stack
             .bottomAnchor()
             .constraintEqualToAnchor_constant(&sidebar_doc.bottomAnchor(), -8.0),
-        // Vertical hairline divider between sidebar and viewport
+        // Left sidebar vertical divider
         sidebar_sep_box
             .topAnchor()
             .constraintEqualToAnchor(&top_sep.bottomAnchor()),
@@ -436,7 +565,99 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
             .bottomAnchor()
             .constraintEqualToAnchor(&root.bottomAnchor()),
         sidebar_sep_box.widthAnchor().constraintEqualToConstant(1.0),
-        // Find bar on the right side above Metal viewport
+        // Right extension side panel outer clip container
+        side_panel_vfx
+            .topAnchor()
+            .constraintEqualToAnchor(&top_sep.bottomAnchor()),
+        side_panel_vfx
+            .trailingAnchor()
+            .constraintEqualToAnchor(&root.trailingAnchor()),
+        side_panel_vfx
+            .bottomAnchor()
+            .constraintEqualToAnchor(&root.bottomAnchor()),
+        side_panel_width.clone(),
+        // Fixed-width inner side panel pinned to leading edge so content slides smoothly off right
+        side_panel_inner
+            .topAnchor()
+            .constraintEqualToAnchor(&side_panel_vfx.topAnchor()),
+        side_panel_inner
+            .bottomAnchor()
+            .constraintEqualToAnchor(&side_panel_vfx.bottomAnchor()),
+        side_panel_inner
+            .leadingAnchor()
+            .constraintEqualToAnchor(&side_panel_vfx.leadingAnchor()),
+        side_panel_inner
+            .widthAnchor()
+            .constraintEqualToConstant(SIDE_PANEL_EXPANDED_WIDTH),
+        // Inside side_panel_inner
+        side_panel_icon
+            .topAnchor()
+            .constraintEqualToAnchor_constant(&side_panel_inner.topAnchor(), 10.0),
+        side_panel_icon
+            .leadingAnchor()
+            .constraintEqualToAnchor_constant(&side_panel_inner.leadingAnchor(), 12.0),
+        side_panel_icon
+            .widthAnchor()
+            .constraintEqualToConstant(16.0),
+        side_panel_icon
+            .heightAnchor()
+            .constraintEqualToConstant(16.0),
+        side_panel_title
+            .centerYAnchor()
+            .constraintEqualToAnchor(&side_panel_icon.centerYAnchor()),
+        side_panel_title
+            .leadingAnchor()
+            .constraintEqualToAnchor_constant(&side_panel_icon.trailingAnchor(), 8.0),
+        side_panel_title
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&side_panel_close_btn.leadingAnchor(), -6.0),
+        side_panel_close_btn
+            .centerYAnchor()
+            .constraintEqualToAnchor(&side_panel_icon.centerYAnchor()),
+        side_panel_close_btn
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&side_panel_inner.trailingAnchor(), -8.0),
+        side_panel_close_btn
+            .widthAnchor()
+            .constraintEqualToConstant(24.0),
+        side_panel_hdr_sep
+            .topAnchor()
+            .constraintEqualToAnchor_constant(&side_panel_inner.topAnchor(), 36.0),
+        side_panel_hdr_sep
+            .leadingAnchor()
+            .constraintEqualToAnchor(&side_panel_inner.leadingAnchor()),
+        side_panel_hdr_sep
+            .trailingAnchor()
+            .constraintEqualToAnchor(&side_panel_inner.trailingAnchor()),
+        side_panel_hdr_sep
+            .heightAnchor()
+            .constraintEqualToConstant(1.0),
+        side_panel_host
+            .topAnchor()
+            .constraintEqualToAnchor(&side_panel_hdr_sep.bottomAnchor()),
+        side_panel_host
+            .leadingAnchor()
+            .constraintEqualToAnchor(&side_panel_inner.leadingAnchor()),
+        side_panel_host
+            .trailingAnchor()
+            .constraintEqualToAnchor(&side_panel_inner.trailingAnchor()),
+        side_panel_host
+            .bottomAnchor()
+            .constraintEqualToAnchor(&side_panel_inner.bottomAnchor()),
+        // Right side panel vertical divider
+        side_panel_sep_box
+            .topAnchor()
+            .constraintEqualToAnchor(&top_sep.bottomAnchor()),
+        side_panel_sep_box
+            .trailingAnchor()
+            .constraintEqualToAnchor(&side_panel_vfx.leadingAnchor()),
+        side_panel_sep_box
+            .bottomAnchor()
+            .constraintEqualToAnchor(&root.bottomAnchor()),
+        side_panel_sep_box
+            .widthAnchor()
+            .constraintEqualToConstant(1.0),
+        // Find bar between left sidebar and right side panel
         find_bar
             .topAnchor()
             .constraintEqualToAnchor(&top_sep.bottomAnchor()),
@@ -445,7 +666,7 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
             .constraintEqualToAnchor(&sidebar_sep_box.trailingAnchor()),
         find_bar
             .trailingAnchor()
-            .constraintEqualToAnchor(&root.trailingAnchor()),
+            .constraintEqualToAnchor(&side_panel_sep_box.leadingAnchor()),
         find_bar_height.clone(),
         // Inside find bar
         find_field
@@ -482,7 +703,7 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
             .centerYAnchor()
             .constraintEqualToAnchor(&find_bar.centerYAnchor()),
         find_close_btn.widthAnchor().constraintEqualToConstant(24.0),
-        // Metal Skia viewport fills all remaining space
+        // Metal Skia viewport fills space between left sidebar and right side panel
         metal_view
             .topAnchor()
             .constraintEqualToAnchor(&find_bar.bottomAnchor()),
@@ -491,7 +712,7 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
             .constraintEqualToAnchor(&sidebar_sep_box.trailingAnchor()),
         metal_view
             .trailingAnchor()
-            .constraintEqualToAnchor(&root.trailingAnchor()),
+            .constraintEqualToAnchor(&side_panel_sep_box.leadingAnchor()),
         metal_view
             .bottomAnchor()
             .constraintEqualToAnchor(&root.bottomAnchor()),
@@ -500,7 +721,6 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
         c.setActive(true);
     }
 
-    // Spawn background Tokio BVS transport with coalesced main-queue GCD wakeups.
     let wake_flag = Arc::new(AtomicBool::new(false));
     let wake_ui = Arc::new(|| {
         DispatchQueue::main().exec_async(|| {
@@ -509,7 +729,7 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     });
     let init_dpr = (window.backingScaleFactor() as f32).max(1.0);
     let (transport, transport_rx) =
-        TransportHandle::spawn((1127.0, 817.0, init_dpr), Arc::clone(&wake_flag), wake_ui);
+        TransportHandle::spawn((1126.0, 817.0, init_dpr), Arc::clone(&wake_flag), wake_ui);
 
     let config = DesktopConfig::load();
     let initial_remote = opts
@@ -522,6 +742,8 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     let find_bar_view: Retained<NSView> = Retained::into_super(find_bar);
     let sidebar_view: Retained<NSView> = Retained::into_super(sidebar_vfx);
     let sidebar_sep: Retained<NSView> = Retained::into_super(sidebar_sep_box);
+    let side_panel_view: Retained<NSView> = Retained::into_super(side_panel_vfx);
+    let side_panel_sep: Retained<NSView> = Retained::into_super(side_panel_sep_box);
     let now = Instant::now();
 
     let state = AppState {
@@ -539,6 +761,9 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
         back_btn,
         fwd_btn,
         reload_btn,
+        ext_strip_stack,
+        ext_toolbar_buttons: Vec::new(),
+        ext_menu_btn,
         status_btn,
         sidebar_view,
         sidebar_sep,
@@ -547,6 +772,18 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
         sidebar_rows: Vec::new(),
         sidebar_tab_targets: Vec::new(),
         sidebar_open: true,
+        sidebar_anim: None,
+        side_panel_view,
+        side_panel_sep,
+        side_panel_width,
+        side_panel_title,
+        side_panel_icon,
+        side_panel_host,
+        side_panel_open: false,
+        side_panel_anim: None,
+        extensions: Vec::new(),
+        popup_surface: None,
+        side_panel_surface: None,
         find_field,
         find_count_label,
         find_bar_height,
@@ -607,7 +844,7 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
                 app.conn_state = ConnectionState::Error(err);
                 app.conn_state_since = Instant::now();
                 app.update_status_ui();
-                app.render_now();
+                app.render_now(false);
             }
         });
     });

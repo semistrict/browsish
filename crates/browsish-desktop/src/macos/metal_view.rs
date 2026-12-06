@@ -27,8 +27,7 @@ define_class!(
         fn set_frame_size(&self, new_size: CGSize) {
             let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
             with_app(|app| {
-                app.sync_viewport_if_changed();
-                app.render_now();
+                app.on_metal_view_resized();
             });
         }
 
@@ -36,8 +35,7 @@ define_class!(
         fn view_did_change_backing_properties(&self) {
             let _: () = unsafe { msg_send![super(self), viewDidChangeBackingProperties] };
             with_app(|app| {
-                app.sync_viewport_if_changed();
-                app.render_now();
+                app.on_metal_view_resized();
             });
         }
 
@@ -47,7 +45,10 @@ define_class!(
             let (vx, vy) = self.event_point(event);
             let clicks = event.clickCount().clamp(1, 3) as u8;
             let mods = modifiers_from_ns(event.modifierFlags());
-            with_app(|app| app.handle_pointer(PointerKind::Down, 0, clicks, vx, vy, mods));
+            with_app(|app| {
+                app.dismiss_extension_popup(true);
+                app.handle_pointer(PointerKind::Down, 0, clicks, vx, vy, mods);
+            });
         }
 
         #[unsafe(method(mouseUp:))]
