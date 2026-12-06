@@ -569,6 +569,7 @@ impl HostState {
     }
 
     fn park_view(&mut self, mut session: NativeViewSession) {
+        session.rect.visible = false;
         session.last_used_at = Instant::now();
         let key = session.ws_url.clone();
         self.parked_views.insert(key, session);
@@ -629,6 +630,7 @@ impl HostState {
                 let replay_status = reused.connected;
                 let replay_meta = reused.last_page_meta_event.clone();
                 let replay_tabs = reused.last_tab_list_event.clone();
+                let reuse_rect = reused.rect;
                 self.active_view = Some(reused);
                 if replay_status {
                     self.dispatch_view_event(
@@ -642,7 +644,7 @@ impl HostState {
                 if let Some(m) = replay_meta {
                     self.dispatch_view_event(view_id, &m);
                 }
-                self.render_active(false);
+                self.apply_metal_frame(reuse_rect, true);
                 return;
             }
         }
@@ -663,6 +665,7 @@ impl HostState {
             let replay_meta = parked.last_page_meta_event.clone();
             let replay_tabs = parked.last_tab_list_event.clone();
             let replay_scene = parked.last_scene_size;
+            let parked_rect = parked.rect;
             self.active_view = Some(parked);
             if replay_status {
                 self.dispatch_view_event(
@@ -682,7 +685,9 @@ impl HostState {
                     &json!({ "type": "sceneViewport", "viewportW": sw, "viewportH": sh }),
                 );
             }
-            self.render_active(false);
+            if parked_rect.visible {
+                self.apply_metal_frame(parked_rect, true);
+            }
             return;
         }
 
@@ -742,7 +747,9 @@ impl HostState {
         };
         if let Some(view) = self.active_view.as_mut() {
             if view.view_id == view_id {
-                let changed = (view.rect.x - rect.x).abs() > 0.25
+                let visibility_mismatch = rect.visible == self.metal_view.isHidden();
+                let changed = visibility_mismatch
+                    || (view.rect.x - rect.x).abs() > 0.25
                     || (view.rect.y - rect.y).abs() > 0.25
                     || (view.rect.width - rect.width).abs() > 0.25
                     || (view.rect.height - rect.height).abs() > 0.25
