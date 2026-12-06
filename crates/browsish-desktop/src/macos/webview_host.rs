@@ -177,6 +177,10 @@ const NATIVE_BRIDGE_JS: &str = r#"
     const syncHasTabbar = () => {
       const hasTabBar = !!document.getElementById("tab-bar");
       document.documentElement.classList.toggle("browsish-has-tabbar", hasTabBar);
+      const hudEl = document.getElementById("hud");
+      if (hudEl && /canvaskit/i.test(hudEl.textContent || "")) {
+        hudEl.textContent = "connecting Metal…";
+      }
     };
     syncHasTabbar();
 
@@ -1026,7 +1030,9 @@ impl HostState {
                 view.renderer.dirty = true;
                 need_render = true;
             }
-            if now.duration_since(view.last_stats_push).as_millis() >= STATS_INTERVAL_MS {
+            if now.duration_since(view.last_stats_push).as_millis() >= STATS_INTERVAL_MS
+                || (need_render && view.renderer.stats().frame_seq <= 2)
+            {
                 view.last_stats_push = now;
                 let st = view.renderer.stats();
                 let (local_x, local_y) = view.renderer.scroll.document_scroll_offsets();
@@ -1035,21 +1041,28 @@ impl HostState {
                     json!({
                         "type": "stats",
                         "render": {
+                            "mode": "Native",
+                            "backend": "Metal",
                             "frameSeq": st.frame_seq,
                             "layers": st.layers,
-                            "fonts": st.fonts_cached,
-                            "images": st.images_cached,
-                            "displayLists": st.pictures_cached,
-                            "compositeMs": st.last_composite_ms,
-                            "backend": "Metal (Native)",
+                            "fontsCached": st.fonts_cached,
+                            "imagesCached": st.images_cached,
+                            "picturesCached": st.pictures_cached,
+                            "lastCompositeMs": st.last_composite_ms,
+                            "peakCompileMs": st.last_composite_ms,
+                            "peakImageDecodeMs": 0.0,
+                            "wireBytesPerSec": 0.0,
+                            "wireBytesTotal": st.wire_bytes_total,
                         },
                         "net": {
-                            "rxBytes": st.wire_bytes_total,
-                            "txBytes": 0,
-                            "rttMs": 0,
+                            "rxQueuedBytes": 0,
+                            "profile": {
+                                "rttMs": 0,
+                                "downlinkKbps": 0,
+                            },
                         },
-                        "localScrollY": local_y,
-                        "serverScrollY": local_x,
+                        "localScrollY": local_y.round() as i64,
+                        "serverScrollY": local_x.round() as i64,
                     }),
                 ));
             }

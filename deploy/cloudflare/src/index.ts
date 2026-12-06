@@ -849,7 +849,8 @@ function buildInjectedClientSnippet(params: {
         color: #86efac;
         background: rgba(34, 197, 94, 0.12);
       }
-      #browsish-ts-popover {
+      #browsish-ts-popover,
+      #browsish-exit-popover {
         position: fixed;
         top: 76px;
         right: 12px;
@@ -867,11 +868,42 @@ function buildInjectedClientSnippet(params: {
         overflow: hidden;
         z-index: 99999;
       }
-      #browsish-ts-popover.open {
+      #browsish-ts-popover.open,
+      #browsish-exit-popover.open {
         display: flex;
       }
+      #browsish-exit-popover .bts-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 12px;
+        border-bottom: 1px solid #1e293b;
+        font-size: 12.5px;
+        font-weight: 600;
+        color: #f1f5f9;
+      }
+      #browsish-exit-popover .bts-close {
+        background: transparent;
+        border: none;
+        color: #94a3b8;
+        font-size: 16px;
+        line-height: 1;
+        cursor: pointer;
+        padding: 2px 6px;
+        border-radius: 4px;
+      }
+      #browsish-exit-popover .bts-close:hover {
+        background: #1e293b;
+        color: #f8fafc;
+      }
+      #browsish-exit-popover .bts-muted {
+        color: #94a3b8;
+        font-size: 12px;
+        line-height: 1.45;
+      }
       @media (max-width: 768px), (pointer: coarse) {
-        #browsish-ts-popover {
+        #browsish-ts-popover,
+        #browsish-exit-popover {
           top: auto;
           bottom: calc(62px + env(safe-area-inset-bottom, 0px));
           right: 10px;
@@ -1855,7 +1887,7 @@ function buildInjectedClientSnippet(params: {
         group.appendChild(exitBtn);
 
         const exitPop = document.createElement("div");
-        exitPop.className = "browsish-ts-popover";
+        exitPop.id = "browsish-exit-popover";
         exitPop.setAttribute("role", "dialog");
         exitPop.setAttribute("aria-label", "Local Mac Exit Node");
         document.body.appendChild(exitPop);
