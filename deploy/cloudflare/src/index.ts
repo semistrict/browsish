@@ -2112,8 +2112,9 @@ export class BrowsishContainer extends DurableObject<Env> {
    * Chrome. Every step is recorded once done, so a boot cut short anywhere is taken up by the next:
    *
    * 1. `volume_cell`: the cell, once R2 has it (a new one is created and recorded before anything
-   *    is written to it, so it is never lost track of);
-   * 2. `volume_formatted`: its XFS filesystem, once R2 has it;
+   *    is written to it, so it is never lost track of), with `volume_needs_format`;
+   * 2. `volume_needs_format` cleared: its XFS filesystem made, in R2. Nothing else is ever
+   *    formatted;
    * 3. `volume_seeded`: the profile moved in from the R2 archive (if any), once R2 has it. Only
    *    then does Chrome start, so an import never runs again over a profile Chrome changed.
    *
@@ -2128,14 +2129,18 @@ export class BrowsishContainer extends DurableObject<Env> {
     let cell = this.getVolumeCell();
     if (!cell) {
       cell = await volume.create();
-      this.setState("volume_cell", cell);
+      // Recorded with the cell: only a cell made here, never one with a filesystem on it, is
+      // formatted, however a boot before was cut short.
+      this.ctx.storage.transactionSync(() => {
+        this.setState("volume_cell", cell!);
+        this.setState("volume_needs_format", "1");
+      });
     }
     const seeded = this.getState("volume_seeded") === "1";
-    // A seeded volume was formatted (instances seeded before volume_formatted existed included).
-    const format = !seeded && this.getState("volume_formatted") !== "1";
+    const format = this.getState("volume_needs_format") === "1";
     await volume.attach(cell, format);
     if (format) {
-      this.setState("volume_formatted", "1");
+      this.deleteState("volume_needs_format");
     }
 
     let freshProfile = false;
@@ -2166,19 +2171,15 @@ export class BrowsishContainer extends DurableObject<Env> {
   }
 
   /**
-   * Deletes the profile volume's cell: through the running container, which has it, or else
-   * through one started without the browser for this alone.
+   * Deletes the profile volume's cell, by its name: the running container stopped first (its
+   * volume detached, as any stop does), then the cell taken onto a container started without the
+   * browser for this alone and deleted there. A cell deleted already counts as deleted, so this
+   * can be retried after any failure, an answer lost included.
    */
   private async deleteProfileVolume(cell: string): Promise<void> {
     const container = this.requireContainer();
     if (container.running) {
-      const quiesce = await container.exec(["/usr/local/bin/browsish-ctl", "quiesce"]);
-      const code = await quiesce.exitCode;
-      if (code !== 0) {
-        throw new Error(`browsish-ctl quiesce exited ${code} before deleting the profile volume`);
-      }
-      await new ProfileVolume(container).delete();
-      return;
+      await this.stopVolumeContainer(cell, "delete");
     }
     const bootEnv = profileVolumeBootEnv(this.env, this.nextVolumeToken());
     container.start({
@@ -2637,6 +2638,11 @@ export class BrowsishContainer extends DurableObject<Env> {
       return this.getEffectiveStoredSnapshot();
     }
 
+    const volumeCell = this.getVolumeCell();
+    if (volumeCell) {
+      return await this.stopVolumeContainer(volumeCell, reason);
+    }
+
     try {
       const proc = await container.exec(["/usr/local/bin/browsish-ctl", "quiesce"]);
       const out = await proc.output();
@@ -2649,33 +2655,6 @@ export class BrowsishContainer extends DurableObject<Env> {
       throw new Error("Refusing to archive/destroy container after quiesce failure", {
         cause: err,
       });
-    }
-
-    const volumeCell = this.getVolumeCell();
-    if (volumeCell) {
-      // Until the container is gone, a stop in progress: a wake (ensureRunning) or the alarm
-      // finishes it rather than serving the quiesced browser. Detach takes up where it failed.
-      this.setState("volume_stopping", "1");
-      const volume = new ProfileVolume(container);
-      try {
-        await volume.detach();
-      } catch (err) {
-        // Still mounted (umount refused): resume Chrome on it and call the stop off. Unmounted
-        // with its upload failed: Chrome must not start on the image's /data; the stop stays
-        // pending and is finished by the next wake or alarm.
-        if (await volume.attached().catch(() => false)) {
-          await container.exec(["/usr/local/bin/browsish-ctl", "resume"]).catch(() => {});
-          this.deleteState("volume_stopping");
-        }
-        throw new Error("Refusing to destroy container: profile volume did not reach R2", {
-          cause: err,
-        });
-      }
-      this.setState("last_checkpoint_ms", String(Date.now()));
-      await this.destroyAndWait(`Stopped after ${reason} profile volume upload`);
-      this.deleteState("volume_stopping");
-      this.deleteState("active_image_ref");
-      return this.volumeSnapshotRecord(volumeCell);
     }
 
     let archive: ProfileArchiveRecord | null;
@@ -2696,6 +2675,53 @@ export class BrowsishContainer extends DurableObject<Env> {
           updated_at: archive.updated_at,
         }
       : null;
+  }
+
+  /**
+   * Stops a container whose /data is the profile volume: Chrome quiesced, the volume unmounted with
+   * every commit in R2, then the container destroyed. `volume_stopping` is recorded before Chrome
+   * is touched and cleared only once the container is gone or Chrome serves again on the mounted
+   * volume: until then a wake (ensureRunning) or the alarm finishes the stop rather than serving a
+   * quiesced browser. Every step may run again: quiesce stops what is running, detach takes up a
+   * failed upload. Chrome is resumed only on the mounted volume: on an unmounted /data it would
+   * start an empty profile on the image's disk.
+   */
+  private async stopVolumeContainer(cell: string, reason: string): Promise<SnapshotRecord> {
+    const container = this.requireContainer();
+    this.setState("volume_stopping", "1");
+    const volume = new ProfileVolume(container);
+    try {
+      await this.execCtlOrThrow(["quiesce"]);
+      await volume.detach();
+    } catch (err) {
+      if ((await volume.attached().catch(() => false)) && (await this.resumeChrome())) {
+        this.deleteState("volume_stopping");
+      }
+      throw new Error("Refusing to destroy container: profile volume did not reach R2", {
+        cause: err,
+      });
+    }
+    this.setState("last_checkpoint_ms", String(Date.now()));
+    await this.destroyAndWait(`Stopped after ${reason} profile volume upload`);
+    this.deleteState("volume_stopping");
+    this.deleteState("active_image_ref");
+    return this.volumeSnapshotRecord(cell);
+  }
+
+  private async execCtlOrThrow(args: string[]): Promise<void> {
+    const res = await this.execCtl(args);
+    if (res.exitCode !== 0) {
+      throw new Error(`browsish-ctl ${args[0]} exited ${res.exitCode}: ${res.stderr.trim().slice(-300)}`);
+    }
+  }
+
+  /** Lets the entrypoint start Chrome again after a quiesce; whether it took. */
+  private async resumeChrome(): Promise<boolean> {
+    try {
+      return (await this.execCtl(["resume"])).exitCode === 0;
+    } catch {
+      return false;
+    }
   }
 
   private async takeLiveSnapshot(
@@ -2881,6 +2907,9 @@ export class BrowsishContainer extends DurableObject<Env> {
       if (!container.running) {
         // No container left to finish a pending stop in: what it had not uploaded is gone.
         this.deleteState("volume_stopping");
+        // A start cut short must not look like a running browser to the fast path: the image is
+        // recorded again once this boot passes its health check.
+        this.deleteState("active_image_ref");
         let archive = this.getProfileArchive();
         if (!archive) {
           const legacySnap = this.getSnapshot();
@@ -3817,20 +3846,23 @@ export class BrowsishContainer extends DurableObject<Env> {
       }
       return await this.exclusive(async () => {
         const container = this.requireContainer();
+        // The profile is forgotten only once R2 has let go of it (its volume's cell, its archive):
+        // a failure leaves it recorded, and the caller keeps the instance, to try again.
+        const failed = (what: string, err: unknown) => {
+          console.error(`Failed to delete ${what} on destroy:`, err);
+          return Response.json(
+            { error: `Failed to delete ${what}: ${err instanceof Error ? err.message : String(err)}` },
+            { status: 502 },
+          );
+        };
         const volumeCell = this.getVolumeCell();
         if (volumeCell) {
-          // The profile is forgotten only once its cell is deleted: a failure leaves it recorded,
-          // and the caller keeps the instance, to try again.
           try {
             await this.deleteProfileVolume(volumeCell);
           } catch (err) {
-            console.error(`Failed to delete profile volume ${volumeCell} on destroy:`, err);
-            return Response.json(
-              { error: `Failed to delete profile volume: ${err instanceof Error ? err.message : String(err)}` },
-              { status: 502 },
-            );
+            return failed(`profile volume ${volumeCell}`, err);
           }
-          for (const key of ["volume_cell", "volume_formatted", "volume_seeded", "volume_stopping"]) {
+          for (const key of ["volume_cell", "volume_needs_format", "volume_seeded", "volume_stopping"]) {
             this.deleteState(key);
           }
         }
@@ -3839,9 +3871,11 @@ export class BrowsishContainer extends DurableObject<Env> {
         }
         const archive = this.getProfileArchive();
         if (archive) {
-          await this.env.PROFILE_MIGRATIONS.delete(archive.r2_key).catch((err) =>
-            console.warn("Failed to delete R2 profile archive on destroy:", err),
-          );
+          try {
+            await this.env.PROFILE_MIGRATIONS.delete(archive.r2_key);
+          } catch (err) {
+            return failed(`R2 profile archive ${archive.r2_key}`, err);
+          }
           this.clearProfileArchive();
         }
         this.clearSnapshot();

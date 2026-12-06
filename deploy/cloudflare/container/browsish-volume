@@ -24,8 +24,9 @@
 #   sync               flush /data and wait until every commit is in R2
 #   detach             unmount /data and wait until every commit is in R2; again after a
 #                      failure, it finishes the upload; with nothing attached, it does nothing
-#   delete [CELL CAPACITY_BYTES]
-#                      detach and delete the attached cell, or take CELL and delete it
+#   delete CELL CAPACITY_BYTES
+#                      delete CELL (detached first if attached here); a cell deleted already
+#                      or gone from R2 counts as deleted
 #   attached           exit 0 when /data is the volume, mounted
 #   pending            exit 0 when a cell is attached or still uploading (detach to finish)
 set -euo pipefail
@@ -165,17 +166,24 @@ cmd_detach() {
 }
 
 cmd_delete() {
-  local cell
-  if [ "$#" -gt 0 ]; then
-    # A cell not attached here: take it onto this host, then delete it.
-    local capacity="${2:?delete CELL CAPACITY_BYTES}"
-    cell="$1"
-    cmd_daemon
-    ctl take --kind disk "$capacity" "$cell" "$CLADEFSD_TOKEN"
-  else
-    [ -f "$CELL_FILE" ] || die "no volume attached"
-    cell="$(cat "$CELL_FILE")"
+  local cell="${1:?delete CELL CAPACITY_BYTES}" capacity="${2:?delete CELL CAPACITY_BYTES}" out
+  cmd_daemon
+  if [ "$(cat "$CELL_FILE" 2>/dev/null || true)" = "$cell" ]; then
     cmd_detach
+  fi
+  if [ ! -f "$FUSE_MOUNT/$cell/volume.img" ]; then
+    # Taking it may find it deleted already (an earlier delete whose answer was lost), or gone
+    # from R2 altogether (the collector removed what it left): either way, deleted.
+    if ! out="$(ctl take --kind disk "$capacity" "$cell" "$CLADEFSD_TOKEN" 2>&1)"; then
+      case "$out" in
+        *"the cell was deleted"*|*"no such cell"*)
+          echo "browsish-volume: $cell is deleted already" >&2
+          return 0
+          ;;
+      esac
+      printf '%s\n' "$out" >&2
+      die "could not take $cell to delete it"
+    fi
   fi
   ctl delete "$cell"
 }

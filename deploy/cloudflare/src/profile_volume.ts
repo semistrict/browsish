@@ -143,14 +143,12 @@ export class ProfileVolume {
   }
 
   /**
-   * Deletes the cell: the attached one (unmounted first), or `cell`, taken onto a container
-   * started without the browser for this alone.
+   * Deletes `cell` (detached first if attached here; taken onto this container otherwise). A cell
+   * deleted already counts as deleted, so a delete whose answer was lost can be retried.
    */
-  async delete(cell?: string): Promise<void> {
-    if (cell !== undefined) checkCell(cell);
-    await this.run(
-      cell === undefined ? ["delete"] : ["delete", cell, String(PROFILE_VOLUME_CAPACITY_BYTES)],
-    );
+  async delete(cell: string): Promise<void> {
+    checkCell(cell);
+    await this.run(["delete", cell, String(PROFILE_VOLUME_CAPACITY_BYTES)]);
   }
 
   private async run(args: string[]): Promise<string> {

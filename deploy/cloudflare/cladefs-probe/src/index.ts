@@ -87,9 +87,16 @@ export class CladefsProbe extends DurableObject<Env> {
         throw new Error(`marker read back as ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
       }
       this.note("PASS marker read back on the second container");
-      await volume.delete();
+      await volume.delete(cell);
       await this.ctx.storage.delete("cell");
       this.note(`B: deleted ${cell}`);
+    });
+
+    // A delete whose answer was lost is retried: deleting the cell again must succeed.
+    const thirdEnv = await bootEnv();
+    await this.withContainer(thirdEnv, async (container) => {
+      await new ProfileVolume(container, thirdEnv).delete(cell);
+      this.note(`PASS deleting ${cell} again counts as deleted`);
     });
     return this.log.join("\n");
   }
