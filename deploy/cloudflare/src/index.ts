@@ -2339,8 +2339,8 @@ export class BrowsishContainer extends DurableObject<Env> {
   private async getTailscaleStatus(): Promise<TailscaleSummary> {
     const res = await this.execCtl(["ts-status"]);
     let summary = parseTailscaleCtlStatus(res.stdout);
-    // If the user just completed interactive Tailscale login, switch Chrome onto
-    // the Tailscale SOCKS5 proxy automatically so traffic routes through the tailnet.
+    // If the user just completed interactive Tailscale login, route Chrome's traffic
+    // through the tailnet automatically.
     if (
       summary.backendState === "Running" &&
       (!summary.proxyEnabled || !summary.chromeProxied)

@@ -46,6 +46,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     tar \
     gzip \
+    iproute2 \
     xfsprogs \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd -r -g 1000 browsish \
