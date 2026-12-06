@@ -7,9 +7,9 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer, CATransaction, kCAGravityTopLeft};
 use skia_safe::gpu::{
-    DirectContext, SurfaceOrigin, backend_render_targets, direct_contexts, mtl, surfaces,
+    Budgeted, DirectContext, SurfaceOrigin, backend_render_targets, direct_contexts, mtl, surfaces,
 };
-use skia_safe::{Canvas, ColorType};
+use skia_safe::{AlphaType, Canvas, ColorSpace, ColorType, EncodedImageFormat, ImageInfo, Surface};
 
 pub struct MetalSkiaContext {
     _device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -20,6 +20,7 @@ pub struct MetalSkiaContext {
     last_drawable_h: u32,
     last_scale: f64,
     presents_with_transaction: bool,
+    framebuffer_only: bool,
 }
 
 impl MetalSkiaContext {
@@ -33,8 +34,8 @@ impl MetalSkiaContext {
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(&device));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        // Must be false so Skia Ganesh can read back for backdrop-filter / SaveLayer.
-        layer.setFramebufferOnly(false);
+        // Enable Apple Silicon TBDR fast-path by default; switch to false only when backdrop-filter is present.
+        layer.setFramebufferOnly(true);
         layer.setDisplaySyncEnabled(true);
         unsafe {
             layer.setContentsGravity(kCAGravityTopLeft);
@@ -46,8 +47,9 @@ impl MetalSkiaContext {
                 Retained::as_ptr(&queue) as mtl::Handle,
             )
         };
-        let direct_context = direct_contexts::make_metal(&backend, None)
+        let mut direct_context = direct_contexts::make_metal(&backend, None)
             .ok_or_else(|| "failed to create Skia Metal DirectContext".to_owned())?;
+        direct_context.set_resource_cache_limit(128 * 1024 * 1024);
 
         Ok(Self {
             _device: device,
@@ -58,7 +60,16 @@ impl MetalSkiaContext {
             last_drawable_h: 0,
             last_scale: 0.0,
             presents_with_transaction: false,
+            framebuffer_only: true,
         })
+    }
+
+    pub fn set_needs_readback(&mut self, needs_readback: bool) {
+        let want_fb_only = !needs_readback;
+        if want_fb_only != self.framebuffer_only {
+            self.layer.setFramebufferOnly(want_fb_only);
+            self.framebuffer_only = want_fb_only;
+        }
     }
 
     pub fn layer(&self) -> &CAMetalLayer {
@@ -137,5 +148,77 @@ impl MetalSkiaContext {
                 }
             }
         });
+    }
+}
+
+/// Offscreen Metal GPU render target for headless fidelity testing and benchmarking.
+pub struct HeadlessMetalSurface {
+    _device: Retained<ProtocolObject<dyn MTLDevice>>,
+    _queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    direct_context: DirectContext,
+    surface: Surface,
+    px_w: i32,
+    px_h: i32,
+}
+
+impl HeadlessMetalSurface {
+    pub fn new(px_w: i32, px_h: i32) -> Result<Self, String> {
+        let device =
+            MTLCreateSystemDefaultDevice().ok_or_else(|| "Metal device unavailable".to_owned())?;
+        let queue = device
+            .newCommandQueue()
+            .ok_or_else(|| "failed to create Metal command queue".to_owned())?;
+        let backend = unsafe {
+            mtl::BackendContext::new(
+                Retained::as_ptr(&device) as mtl::Handle,
+                Retained::as_ptr(&queue) as mtl::Handle,
+            )
+        };
+        let mut direct_context = direct_contexts::make_metal(&backend, None)
+            .ok_or_else(|| "failed to create Skia Metal DirectContext".to_owned())?;
+        direct_context.set_resource_cache_limit(128 * 1024 * 1024);
+        let info = ImageInfo::new(
+            (px_w.max(1), px_h.max(1)),
+            ColorType::BGRA8888,
+            AlphaType::Premul,
+            Some(ColorSpace::new_srgb()),
+        );
+        let surface = surfaces::render_target(
+            &mut direct_context,
+            Budgeted::Yes,
+            &info,
+            None,
+            SurfaceOrigin::TopLeft,
+            None,
+            false,
+            false,
+        )
+        .ok_or_else(|| "failed to create Metal offscreen render target".to_owned())?;
+        Ok(Self {
+            _device: device,
+            _queue: queue,
+            direct_context,
+            surface,
+            px_w,
+            px_h,
+        })
+    }
+
+    pub fn render_and_encode_png<F>(&mut self, draw: F) -> Result<Vec<u8>, String>
+    where
+        F: FnOnce(&Canvas),
+    {
+        draw(self.surface.canvas());
+        let _ = self.direct_context.flush_submit_and_sync_cpu();
+        let img = self.surface.image_snapshot();
+        let data = img
+            .encode(Some(&mut self.direct_context), EncodedImageFormat::PNG, Some(100))
+            .ok_or_else(|| {
+                format!(
+                    "failed to encode Metal surface ({}x{}) to PNG",
+                    self.px_w, self.px_h
+                )
+            })?;
+        Ok(data.as_bytes().to_vec())
     }
 }

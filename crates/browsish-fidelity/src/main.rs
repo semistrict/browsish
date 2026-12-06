@@ -9,7 +9,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use base64::Engine as _;
-use clap::Parser;
+use browsish_desktop::renderer::{BvsRenderer, HeadlessRenderTarget};
+use bvs_proto::{
+    ClientMessage, ServerMessage, decode_server_message, encode_client_message,
+};
+use clap::{Parser, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,12 +25,40 @@ use tower_http::services::ServeDir;
 
 use crate::metrics::{RgbaImage, compare, write_triptych_png};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BackendArg {
+    /// Stock headless Chrome running the CanvasKit Wasm web client.
+    Wasm,
+    /// Native Rust + Skia Metal GPU renderer (`browsish-desktop`).
+    Native,
+    /// Run every fidelity target on both Wasm and Native backends.
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleBackend {
+    Wasm,
+    Native,
+}
+
+impl SingleBackend {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Wasm => "wasm",
+            Self::Native => "native",
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "browsish-fidelity",
-    about = "Automated visual fidelity harness comparing browsish CanvasKit output against Chromium reference screenshots"
+    about = "Automated visual fidelity harness comparing browsish Wasm and/or Native renderers against Chromium reference screenshots"
 )]
 struct Args {
+    /// Which renderer backend(s) to evaluate (`wasm`, `native`, or `both`).
+    #[arg(long, value_enum, default_value_t = BackendArg::Both)]
+    backend: BackendArg,
     /// Path to unified single-binary `browsish` executable (runs in-process sandboxed Mojo + DevTools mode).
     /// When set, `--chromium-bin` and `--server-bin` are ignored.
     #[arg(long)]
@@ -498,8 +530,426 @@ async fn main() {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct ClientSnapshot {
+    frame_seq: u64,
+    is_loading: bool,
+    wire_bytes_total: u64,
+    fonts_cached: u64,
+    images_cached: u64,
+    pictures_cached: u64,
+}
+
+struct NativeClient {
+    tx: mpsc::UnboundedSender<ClientMessage>,
+    rx: mpsc::UnboundedReceiver<(ServerMessage, usize)>,
+    renderer: BvsRenderer,
+    is_loading: bool,
+    target: HeadlessRenderTarget,
+    _tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl NativeClient {
+    async fn connect(server_port: u16, width: u32, height: u32) -> Result<Self, String> {
+        let ws_url = format!("ws://127.0.0.1:{server_port}/ws");
+        let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .map_err(|e| format!("native WS connect failed: {e}"))?;
+        let (mut write, mut read) = ws.split();
+        let (tx, mut cmd_rx) = mpsc::unbounded_channel::<ClientMessage>();
+
+        let writer = tokio::spawn(async move {
+            while let Some(msg) = cmd_rx.recv().await {
+                let bytes = encode_client_message(&msg);
+                if write.send(WsMsg::Binary(bytes.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (msg_tx, rx) = mpsc::unbounded_channel::<(ServerMessage, usize)>();
+        let hello_ready = Arc::new(tokio::sync::Notify::new());
+        let ready_clone = Arc::clone(&hello_ready);
+        let reader = tokio::spawn(async move {
+            while let Some(Ok(msg)) = read.next().await {
+                let WsMsg::Binary(bytes) = msg else { continue };
+                let wire_len = bytes.len();
+                let Ok(decoded) = decode_server_message(&bytes) else {
+                    continue;
+                };
+                if matches!(decoded, ServerMessage::HelloAck { .. }) {
+                    ready_clone.notify_waiters();
+                }
+                if msg_tx.send((decoded, wire_len)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        tx.send(ClientMessage::ClientHello {
+            viewport_w: width as f32,
+            viewport_h: height as f32,
+            dpr: 1.0,
+            client_name: "browsish-fidelity-native".into(),
+        })
+        .map_err(|_| "failed to send ClientHello".to_string())?;
+
+        tokio::time::timeout(Duration::from_secs(20), hello_ready.notified())
+            .await
+            .map_err(|_| "timed out waiting for native HelloAck".to_string())?;
+
+        let target = HeadlessRenderTarget::new(width, height)?;
+        let mut client = Self {
+            tx,
+            rx,
+            renderer: BvsRenderer::new(),
+            is_loading: false,
+            target,
+            _tasks: vec![writer, reader],
+        };
+        client.drain();
+        Ok(client)
+    }
+
+    fn drain(&mut self) {
+        while let Ok((msg, wire_len)) = self.rx.try_recv() {
+            if let ServerMessage::PageMeta { is_loading, .. } = &msg {
+                self.is_loading = *is_loading;
+            }
+            self.renderer.handle_message(msg, wire_len);
+        }
+    }
+
+    fn navigate(&mut self, url: &str) -> Result<(), String> {
+        self.drain();
+        self.is_loading = true;
+        self.tx
+            .send(ClientMessage::Navigate {
+                url: url.to_string(),
+            })
+            .map_err(|_| "native WS writer closed".to_string())
+    }
+
+    fn snapshot(&mut self) -> ClientSnapshot {
+        self.drain();
+        let stats = self.renderer.stats();
+        ClientSnapshot {
+            frame_seq: stats.frame_seq,
+            is_loading: self.is_loading,
+            wire_bytes_total: stats.wire_bytes_total,
+            fonts_cached: stats.fonts_cached as u64,
+            images_cached: stats.images_cached as u64,
+            pictures_cached: stats.pictures_cached as u64,
+        }
+    }
+
+    fn capture_png(&mut self) -> Result<Vec<u8>, String> {
+        self.drain();
+        self.target.render_png(&mut self.renderer, 1.0)
+    }
+}
+
+enum FidelityDriver {
+    Wasm {
+        cdp: CdpClient,
+        chrome_child: Child,
+        _profile_guard: TempDirGuard,
+    },
+    Native(NativeClient),
+}
+
+impl FidelityDriver {
+    async fn connect(
+        backend: SingleBackend,
+        chrome_bin: &Path,
+        server_port: u16,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        match backend {
+            SingleBackend::Wasm => {
+                let cdp_port = free_port().await;
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_micros();
+                let profile_dir =
+                    std::env::temp_dir().join(format!("browsish-fidelity-chrome-{stamp}"));
+                let profile_guard = TempDirGuard(profile_dir.clone());
+
+                let client_url = format!("http://127.0.0.1:{server_port}/?bare=1&dpr=1&sw=1");
+                let chrome_child = spawn_headless_chrome(
+                    chrome_bin,
+                    cdp_port,
+                    width,
+                    height,
+                    &client_url,
+                    &profile_dir,
+                )
+                .await?;
+
+                let ws_url = wait_for_cdp_ws(cdp_port).await?;
+                let cdp = CdpClient::connect(&ws_url).await?;
+                cdp.call(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": width,
+                        "height": height,
+                        "deviceScaleFactor": 1,
+                        "mobile": false,
+                    }),
+                )
+                .await?;
+
+                let boot_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                loop {
+                    if tokio::time::Instant::now() > boot_deadline {
+                        return Err("timed out waiting for browsish wasm client to connect".into());
+                    }
+                    if let Ok(state) = cdp
+                        .eval(
+                            "window.__browsish ? window.__browsish.getState() : null",
+                            false,
+                        )
+                        .await
+                        && state.get("connected").and_then(Value::as_bool) == Some(true)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(600)).await;
+
+                Ok(Self::Wasm {
+                    cdp,
+                    chrome_child,
+                    _profile_guard: profile_guard,
+                })
+            }
+            SingleBackend::Native => {
+                let client = NativeClient::connect(server_port, width, height).await?;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(Self::Native(client))
+            }
+        }
+    }
+
+    async fn snapshot(&mut self) -> ClientSnapshot {
+        match self {
+            Self::Wasm { cdp, .. } => {
+                let st = cdp
+                    .eval("window.__browsish.getState()", false)
+                    .await
+                    .unwrap_or(Value::Null);
+                ClientSnapshot {
+                    frame_seq: st.get("frameSeq").and_then(Value::as_u64).unwrap_or(0),
+                    is_loading: st
+                        .get("isLoading")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    wire_bytes_total: st
+                        .get("wireBytesTotal")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    fonts_cached: st.get("fontsCached").and_then(Value::as_u64).unwrap_or(0),
+                    images_cached: st.get("imagesCached").and_then(Value::as_u64).unwrap_or(0),
+                    pictures_cached: st
+                        .get("picturesCached")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                }
+            }
+            Self::Native(native) => native.snapshot(),
+        }
+    }
+
+    async fn navigate(&mut self, url: &str) -> Result<(), String> {
+        match self {
+            Self::Wasm { cdp, .. } => {
+                let nav_expr = format!("window.__browsish.navigate({})", json!(url));
+                cdp.eval(&nav_expr, false).await?;
+                Ok(())
+            }
+            Self::Native(native) => native.navigate(url),
+        }
+    }
+
+    async fn capture_png(&mut self, name: &str) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Wasm { cdp, .. } => {
+                let cand_b64_val = cdp
+                    .eval("window.__browsish.capturePngBase64()", true)
+                    .await?;
+                let cand_b64 = cand_b64_val
+                    .as_str()
+                    .ok_or_else(|| format!("{name}: capturePngBase64 returned non-string"))?;
+                base64::engine::general_purpose::STANDARD
+                    .decode(cand_b64)
+                    .map_err(|e| format!("{name}: candidate base64 decode failed: {e}"))
+            }
+            Self::Native(native) => native.capture_png(),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Self::Wasm { chrome_child, .. } = self {
+            let _ = chrome_child.start_kill();
+        }
+    }
+}
+
+async fn run_backend_suite(
+    backend: SingleBackend,
+    multi_backend: bool,
+    args: &Args,
+    chrome_bin: &Path,
+    server_port: u16,
+    targets: &[(String, String)],
+) -> Result<(Vec<Value>, f64, bool), String> {
+    let mut driver =
+        FidelityDriver::connect(backend, chrome_bin, server_port, args.width, args.height).await?;
+
+    println!(
+        "\n=== Backend: {} ===\n{:<28} {:>7} {:>6} {:>7} {:>7} {:>7} {:>9} {:>12}  Diff PNG",
+        backend.as_str(),
+        "Target",
+        "SSIM",
+        "MAE",
+        "PSNR",
+        ">12px%",
+        ">32px%",
+        "Wire KB",
+        "f/i/dl"
+    );
+    println!("{}", "-".repeat(118));
+
+    let mut reports = Vec::new();
+    let mut failed_threshold = false;
+
+    for (name, url) in targets {
+        let before = driver.snapshot().await;
+        driver.navigate(url).await?;
+
+        let nav_start = tokio::time::Instant::now();
+        let max_wait = Duration::from_secs(15);
+        let settle = Duration::from_millis(args.settle_ms);
+        let mut last_seq = before.frame_seq;
+        let mut last_change = tokio::time::Instant::now();
+        let mut saw_new_frame = false;
+
+        while nav_start.elapsed() < max_wait {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let st = driver.snapshot().await;
+            if st.frame_seq != last_seq {
+                last_seq = st.frame_seq;
+                last_change = tokio::time::Instant::now();
+                saw_new_frame = true;
+            }
+            if saw_new_frame && !st.is_loading && last_change.elapsed() >= settle {
+                break;
+            }
+            if !st.is_loading && nav_start.elapsed() > Duration::from_millis(args.settle_ms * 2 + 1200)
+            {
+                break;
+            }
+        }
+
+        let cand_png_bytes = driver.capture_png(name).await?;
+        let (status, ref_png_bytes) = http_get_bytes(server_port, "/api/reference.png").await?;
+        if status != 200 {
+            driver.shutdown();
+            return Err(format!(
+                "{name}: /api/reference.png returned HTTP {status}: {}",
+                String::from_utf8_lossy(&ref_png_bytes)
+            ));
+        }
+
+        let after = driver.snapshot().await;
+        let delta_kb = (after.wire_bytes_total.saturating_sub(before.wire_bytes_total) as f64)
+            / 1024.0;
+
+        let ref_img = RgbaImage::decode_png(&ref_png_bytes)?;
+        let cand_img = RgbaImage::decode_png(&cand_png_bytes)?;
+        let m = compare(&ref_img, &cand_img)?;
+
+        let png_name = if multi_backend {
+            format!("{name}-{}.png", backend.as_str())
+        } else {
+            format!("{name}.png")
+        };
+        let triptych_path = args.out_dir.join(png_name);
+        write_triptych_png(&triptych_path, &ref_img, &cand_img)?;
+
+        if let Some(min_ssim) = args.min_ssim
+            && m.ssim < min_ssim
+        {
+            failed_threshold = true;
+        }
+
+        let cache_str = format!(
+            "{}f/{}i/{}dl",
+            after.fonts_cached, after.images_cached, after.pictures_cached
+        );
+        println!(
+            "{:<28} {:>7.4} {:>6.2} {:>6.1}dB {:>6.2}% {:>6.2}% {:>8.1} {:>12}  {}",
+            name,
+            m.ssim,
+            m.mae,
+            m.psnr_db,
+            m.diff12_pct,
+            m.diff32_pct,
+            delta_kb,
+            cache_str,
+            triptych_path.display()
+        );
+
+        reports.push(json!({
+            "backend": backend.as_str(),
+            "name": name,
+            "url": url,
+            "width": m.width,
+            "height": m.height,
+            "ref_size": [ref_img.width, ref_img.height],
+            "cand_size": [cand_img.width, cand_img.height],
+            "ssim": (m.ssim * 10000.0).round() / 10000.0,
+            "mae": (m.mae * 100.0).round() / 100.0,
+            "psnr_db": (m.psnr_db * 100.0).round() / 100.0,
+            "diff12_pct": (m.diff12_pct * 100.0).round() / 100.0,
+            "diff32_pct": (m.diff32_pct * 100.0).round() / 100.0,
+            "wire_kb": (delta_kb * 10.0).round() / 10.0,
+            "fonts_cached": after.fonts_cached,
+            "images_cached": after.images_cached,
+            "display_lists_cached": after.pictures_cached,
+            "triptych_png": triptych_path.display().to_string(),
+        }));
+    }
+
+    driver.shutdown();
+
+    let avg_ssim = reports
+        .iter()
+        .filter_map(|r| r.get("ssim").and_then(Value::as_f64))
+        .sum::<f64>()
+        / (reports.len().max(1) as f64);
+    println!("{}", "-".repeat(118));
+    println!(
+        "Mean SSIM [{}] across {} targets: {:.4}",
+        backend.as_str(),
+        reports.len(),
+        avg_ssim
+    );
+    Ok((reports, avg_ssim, failed_threshold))
+}
+
 async fn run(args: Args) -> Result<(), String> {
     let chrome_bin = args.chrome_bin.clone().unwrap_or_else(default_chrome_bin);
+    let backends: Vec<SingleBackend> = match args.backend {
+        BackendArg::Wasm => vec![SingleBackend::Wasm],
+        BackendArg::Native => vec![SingleBackend::Native],
+        BackendArg::Both => vec![SingleBackend::Wasm, SingleBackend::Native],
+    };
+    let needs_wasm = backends.contains(&SingleBackend::Wasm);
+
     let single_bin = args.single_binary.clone();
     let server_bin = if let Some(ref sb) = single_bin {
         if !sb.exists() {
@@ -520,7 +970,7 @@ async fn run(args: Args) -> Result<(), String> {
                 sb.display()
             ));
         }
-        if !args.client_dir.exists() {
+        if needs_wasm && !args.client_dir.exists() {
             return Err(format!(
                 "client dist dir not found at {}",
                 args.client_dir.display()
@@ -563,11 +1013,8 @@ async fn run(args: Args) -> Result<(), String> {
     }
 
     // 2. Start browsish-server pointing at patched headless_shell
-    // Enforce offline DNS resolution unless explicit `--url` live targets were requested.
     let server_port = free_port().await;
     let mut server_cmd = Command::new(&server_bin);
-    // Keep software tile rasterization enabled in fidelity runs so CDP Page.captureScreenshot
-    // produces ground-truth Chromium reference PNGs for comparison.
     server_cmd.env("BROWSISH_ENABLE_RASTER", "1");
     if args.urls.is_empty() {
         server_cmd.env("BROWSISH_OFFLINE", "1");
@@ -589,7 +1036,6 @@ async fn run(args: Args) -> Result<(), String> {
             .arg("--chromium-bin")
             .arg(&args.chromium_bin);
     } else if args.client_dir.exists() {
-        // Optional disk override in single-binary dev runs; embedded client/dist is used otherwise.
         server_cmd.arg("--client-dir").arg(&args.client_dir);
     }
     let mut server_child = server_cmd
@@ -599,7 +1045,6 @@ async fn run(args: Args) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("failed to launch browsish server: {e}"))?;
 
-    // Wait for /healthz
     let mut ready = false;
     for _ in 0..50 {
         if let Ok((200, _)) = http_get_bytes(server_port, "/healthz").await {
@@ -612,207 +1057,39 @@ async fn run(args: Args) -> Result<(), String> {
         return Err("browsish-server failed to become healthy".into());
     }
 
-    // 3. Launch headless stock Chrome running the browsish web client in bare 1x DPR mode
-    let cdp_port = free_port().await;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros();
-    let profile_dir = std::env::temp_dir().join(format!("browsish-fidelity-chrome-{stamp}"));
-    let _profile_guard = TempDirGuard(profile_dir.clone());
+    let multi_backend = backends.len() > 1;
+    let mut all_reports = Vec::new();
+    let mut per_backend_summary = serde_json::Map::new();
+    let mut any_failed = false;
 
-    let client_url = format!("http://127.0.0.1:{server_port}/?bare=1&dpr=1");
-    let mut chrome_child = spawn_headless_chrome(
-        &chrome_bin,
-        cdp_port,
-        args.width,
-        args.height,
-        &client_url,
-        &profile_dir,
-    )
-    .await?;
-
-    let ws_url = wait_for_cdp_ws(cdp_port).await?;
-    let cdp = CdpClient::connect(&ws_url).await?;
-    cdp.call(
-        "Emulation.setDeviceMetricsOverride",
-        json!({
-            "width": args.width,
-            "height": args.height,
-            "deviceScaleFactor": 1,
-            "mobile": false,
-        }),
-    )
-    .await?;
-
-    // Wait until browsish WebSocket & CanvasKit worker are connected
-    let boot_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        if tokio::time::Instant::now() > boot_deadline {
-            return Err("timed out waiting for browsish client to connect".into());
-        }
-        if let Ok(state) = cdp
-            .eval("window.__browsish ? window.__browsish.getState() : null", false)
-            .await
-            && state.get("connected").and_then(Value::as_bool) == Some(true)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-    // Let initial about:blank session settle briefly
-    tokio::time::sleep(Duration::from_millis(600)).await;
-
-    println!(
-        "\n{:<28} {:>7} {:>6} {:>7} {:>7} {:>7} {:>9} {:>12}  Diff PNG",
-        "Target", "SSIM", "MAE", "PSNR", ">12px%", ">32px%", "Wire KB", "f/i/dl"
-    );
-    println!("{}", "-".repeat(118));
-
-    let mut reports = Vec::new();
-    let mut failed_threshold = false;
-
-    for (name, url) in &targets {
-        let before_state = cdp
-            .eval("window.__browsish.getState()", false)
-            .await
-            .unwrap_or(Value::Null);
-        let before_seq = before_state
-            .get("frameSeq")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let before_bytes = before_state
-            .get("wireBytesTotal")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-
-        let nav_expr = format!("window.__browsish.navigate({})", json!(url));
-        cdp.eval(&nav_expr, false).await?;
-
-        // Wait until page finishes loading and BVS frames go quiet for `settle_ms`.
-        let nav_start = tokio::time::Instant::now();
-        let max_wait = Duration::from_secs(15);
-        let settle = Duration::from_millis(args.settle_ms);
-        let mut last_seq = before_seq;
-        let mut last_change = tokio::time::Instant::now();
-        let mut saw_new_frame = false;
-
-        while nav_start.elapsed() < max_wait {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let st = cdp
-                .eval("window.__browsish.getState()", false)
-                .await
-                .unwrap_or(Value::Null);
-            let seq = st.get("frameSeq").and_then(Value::as_u64).unwrap_or(0);
-            let loading = st.get("isLoading").and_then(Value::as_bool).unwrap_or(true);
-            if seq != last_seq {
-                last_seq = seq;
-                last_change = tokio::time::Instant::now();
-                saw_new_frame = true;
-            }
-            if saw_new_frame && !loading && last_change.elapsed() >= settle {
-                break;
-            }
-            if !loading && nav_start.elapsed() > Duration::from_millis(args.settle_ms * 2 + 1200) {
-                break;
-            }
-        }
-
-        // Capture candidate PNG directly from CanvasKit surface + reference PNG from same Chromium session
-        let cand_b64_val = cdp
-            .eval("window.__browsish.capturePngBase64()", true)
-            .await?;
-        let cand_b64 = cand_b64_val
-            .as_str()
-            .ok_or_else(|| format!("{name}: capturePngBase64 returned non-string"))?;
-        let cand_png_bytes = base64::engine::general_purpose::STANDARD
-            .decode(cand_b64)
-            .map_err(|e| format!("{name}: candidate base64 decode failed: {e}"))?;
-
-        let (status, ref_png_bytes) = http_get_bytes(server_port, "/api/reference.png").await?;
-        if status != 200 {
-            return Err(format!(
-                "{name}: /api/reference.png returned HTTP {status}: {}",
-                String::from_utf8_lossy(&ref_png_bytes)
-            ));
-        }
-
-        let after_state = cdp
-            .eval("window.__browsish.getState()", false)
-            .await
-            .unwrap_or(Value::Null);
-        let after_bytes = after_state
-            .get("wireBytesTotal")
-            .and_then(Value::as_u64)
-            .unwrap_or(before_bytes);
-        let delta_kb = (after_bytes.saturating_sub(before_bytes) as f64) / 1024.0;
-        let fonts = after_state.get("fontsCached").and_then(Value::as_u64).unwrap_or(0);
-        let imgs = after_state.get("imagesCached").and_then(Value::as_u64).unwrap_or(0);
-        let dls = after_state
-            .get("picturesCached")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-
-        let ref_img = RgbaImage::decode_png(&ref_png_bytes)?;
-        let cand_img = RgbaImage::decode_png(&cand_png_bytes)?;
-        let m = compare(&ref_img, &cand_img)?;
-
-        let triptych_path = args.out_dir.join(format!("{name}.png"));
-        write_triptych_png(&triptych_path, &ref_img, &cand_img)?;
-
-        if let Some(min_ssim) = args.min_ssim
-            && m.ssim < min_ssim
-        {
-            failed_threshold = true;
-        }
-
-        let cache_str = format!("{fonts}f/{imgs}i/{dls}dl");
-        println!(
-            "{:<28} {:>7.4} {:>6.2} {:>6.1}dB {:>6.2}% {:>6.2}% {:>8.1} {:>12}  {}",
-            name,
-            m.ssim,
-            m.mae,
-            m.psnr_db,
-            m.diff12_pct,
-            m.diff32_pct,
-            delta_kb,
-            cache_str,
-            triptych_path.display()
+    for backend in &backends {
+        let (reports, avg_ssim, failed) =
+            run_backend_suite(*backend, multi_backend, &args, &chrome_bin, server_port, &targets)
+                .await?;
+        any_failed |= failed;
+        per_backend_summary.insert(
+            backend.as_str().to_string(),
+            json!({
+                "mean_ssim": (avg_ssim * 10000.0).round() / 10000.0,
+                "targets": reports,
+            }),
         );
-
-        reports.push(json!({
-            "name": name,
-            "url": url,
-            "width": m.width,
-            "height": m.height,
-            "ref_size": [ref_img.width, ref_img.height],
-            "cand_size": [cand_img.width, cand_img.height],
-            "ssim": (m.ssim * 10000.0).round() / 10000.0,
-            "mae": (m.mae * 100.0).round() / 100.0,
-            "psnr_db": (m.psnr_db * 100.0).round() / 100.0,
-            "diff12_pct": (m.diff12_pct * 100.0).round() / 100.0,
-            "diff32_pct": (m.diff32_pct * 100.0).round() / 100.0,
-            "wire_kb": (delta_kb * 10.0).round() / 10.0,
-            "fonts_cached": fonts,
-            "images_cached": imgs,
-            "display_lists_cached": dls,
-            "triptych_png": triptych_path.display().to_string(),
-        }));
+        all_reports.extend(reports);
     }
 
-    let avg_ssim = reports
+    let overall_ssim = all_reports
         .iter()
         .filter_map(|r| r.get("ssim").and_then(Value::as_f64))
         .sum::<f64>()
-        / (reports.len() as f64);
-    println!("{}", "-".repeat(118));
-    println!("Mean SSIM across {} targets: {:.4}", reports.len(), avg_ssim);
+        / (all_reports.len().max(1) as f64);
 
     let report_path = args.out_dir.join("report.json");
     let report_json = json!({
         "viewport": [args.width, args.height],
-        "mean_ssim": (avg_ssim * 10000.0).round() / 10000.0,
-        "targets": reports,
+        "backends": backends.iter().map(|b| b.as_str()).collect::<Vec<_>>(),
+        "mean_ssim": (overall_ssim * 10000.0).round() / 10000.0,
+        "by_backend": per_backend_summary,
+        "targets": all_reports,
     });
     std::fs::write(
         &report_path,
@@ -821,10 +1098,9 @@ async fn run(args: Args) -> Result<(), String> {
     .map_err(|e| format!("write report.json failed: {e}"))?;
     println!("Saved JSON report to {}", report_path.display());
 
-    let _ = chrome_child.start_kill();
     let _ = server_child.start_kill();
 
-    if failed_threshold {
+    if any_failed {
         return Err(format!(
             "one or more targets scored below --min-ssim {:.4}",
             args.min_ssim.unwrap()

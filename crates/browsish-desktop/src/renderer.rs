@@ -2,9 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use bvs_proto::{
-    BlendMode, CursorKind, CursorRegion, FontAxis, ImageEncoding, LayerQuad, LayerQuadKind,
-    Matrix2d, Paint, PaintOp, PaintShader, PathVerb, Rect, ScrollNode, ServerMessage, TextureCodec,
-    TileMode, CURSOR_REGION_EDITABLE, CURSOR_REGION_FIXED, CURSOR_REGION_PASS_THROUGH,
+    BlendMode, BorrowedPaint, BorrowedPaintOp, CursorKind, CursorRegion, DecodeError, FontAxis,
+    ImageEncoding, LayerQuad, LayerQuadKind, MSG_DEFINE_DISPLAY_LIST, Matrix2d, Paint, PaintOp,
+    PaintShader, PathVerb, Rect, ScrollNode, ServerMessage, TextureCodec, TileMode,
+    CURSOR_REGION_EDITABLE, CURSOR_REGION_FIXED, CURSOR_REGION_PASS_THROUGH, decode_ops_slice,
+    decode_server_envelope, decode_server_message, visit_display_list_payload,
 };
 use skia_safe::canvas::{SaveLayerRec, SrcRectConstraint};
 use skia_safe::font_arguments::variation_position::Coordinate;
@@ -19,6 +21,9 @@ use skia_safe::{
 };
 
 use crate::scroll::{SceneFit, ScrollPredictor, ViewZoom};
+
+const GPU_TILE_PX: i32 = 1024;
+const GPU_TILE_CACHE_BUDGET_BYTES: usize = 96 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CachedScene {
@@ -41,6 +46,218 @@ struct PendingDl {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct PictureMeta {
+    cull_rect: Rect,
+    /// True if any op inside the picture uses a non-SrcOver blend mode (which must blend
+    /// directly against the root framebuffer rather than an isolated transparent tile).
+    has_non_src_over: bool,
+    op_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TileKey {
+    dl_id: u64,
+    scale_x_q: u32,
+    scale_y_q: u32,
+    tx: i32,
+    ty: i32,
+}
+
+struct CachedTile {
+    image: Image,
+    local_rect: SkRect,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct GpuTileCache {
+    tiles: HashMap<TileKey, CachedTile>,
+    total_bytes: usize,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl GpuTileCache {
+    fn invalidate_dl(&mut self, dl_id: u64) {
+        self.tiles.retain(|k, v| {
+            if k.dl_id == dl_id {
+                self.total_bytes = self.total_bytes.saturating_sub(v.bytes);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn clear(&mut self) {
+        self.tiles.clear();
+        self.total_bytes = 0;
+    }
+
+    fn insert(&mut self, key: TileKey, image: Image, local_rect: SkRect, bytes: usize) {
+        self.clock = self.clock.wrapping_add(1);
+        if let Some(old) = self.tiles.insert(
+            key,
+            CachedTile {
+                image,
+                local_rect,
+                bytes,
+                last_used: self.clock,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        if self.total_bytes > GPU_TILE_CACHE_BUDGET_BYTES {
+            self.evict_lru();
+        }
+    }
+
+    fn get(&mut self, key: &TileKey) -> Option<(&Image, SkRect)> {
+        self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
+        if let Some(entry) = self.tiles.get_mut(key) {
+            self.hits += 1;
+            entry.last_used = clock;
+            Some((&entry.image, entry.local_rect))
+        } else {
+            None
+        }
+    }
+
+    fn evict_lru(&mut self) {
+        let target = GPU_TILE_CACHE_BUDGET_BYTES * 3 / 4;
+        let mut order: Vec<(u64, TileKey)> = self
+            .tiles
+            .iter()
+            .map(|(k, v)| (v.last_used, *k))
+            .collect();
+        order.sort_unstable_by_key(|(tick, _)| *tick);
+        for (_, key) in order {
+            if self.total_bytes <= target {
+                break;
+            }
+            if let Some(removed) = self.tiles.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+}
+
+/// Reusable `SkPaint` state tracker that avoids constructing/dropping a C++ `SkPaint` across FFI
+/// on every PaintOp during DisplayList compilation.
+struct ReusableSkPaint {
+    sk: SkPaint,
+    color: u32,
+    antialias: bool,
+    stroke: bool,
+    stroke_width: f32,
+    blend_mode: BlendMode,
+    has_shader: bool,
+    has_blur: bool,
+    has_dash: bool,
+}
+
+impl ReusableSkPaint {
+    fn new() -> Self {
+        let mut sk = SkPaint::default();
+        sk.set_anti_alias(true);
+        sk.set_color(Color::BLACK);
+        sk.set_style(PaintStyle::Fill);
+        Self {
+            sk,
+            color: 0xff000000,
+            antialias: true,
+            stroke: false,
+            stroke_width: 0.0,
+            blend_mode: BlendMode::SrcOver,
+            has_shader: false,
+            has_blur: false,
+            has_dash: false,
+        }
+    }
+
+    #[inline(always)]
+    fn apply_common(
+        &mut self,
+        color: u32,
+        antialias: bool,
+        stroke: bool,
+        stroke_width: f32,
+        blend_mode: BlendMode,
+        shader: Option<Shader>,
+        blur_sigma: Option<f32>,
+        dash: Option<PathEffect>,
+    ) -> &SkPaint {
+        if antialias != self.antialias {
+            self.sk.set_anti_alias(antialias);
+            self.antialias = antialias;
+        }
+        if color != self.color {
+            self.sk.set_color(Color::new(color));
+            self.color = color;
+        }
+        if stroke != self.stroke {
+            self.sk.set_style(if stroke {
+                PaintStyle::Stroke
+            } else {
+                PaintStyle::Fill
+            });
+            self.stroke = stroke;
+        }
+        if stroke && stroke_width.to_bits() != self.stroke_width.to_bits() {
+            self.sk.set_stroke_width(stroke_width);
+            self.stroke_width = stroke_width;
+        }
+        if blend_mode != self.blend_mode {
+            self.sk.set_blend_mode(to_sk_blend_mode(blend_mode));
+            self.blend_mode = blend_mode;
+        }
+        match shader {
+            Some(s) => {
+                self.sk.set_shader(s);
+                self.has_shader = true;
+            }
+            None if self.has_shader => {
+                self.sk.set_shader(None);
+                self.has_shader = false;
+            }
+            None => {}
+        }
+        match blur_sigma.filter(|&s| s > 0.0) {
+            Some(sigma) => {
+                if let Some(mf) = MaskFilter::blur(BlurStyle::Normal, sigma, true) {
+                    self.sk.set_mask_filter(mf);
+                    self.has_blur = true;
+                } else if self.has_blur {
+                    self.sk.set_mask_filter(None);
+                    self.has_blur = false;
+                }
+            }
+            None if self.has_blur => {
+                self.sk.set_mask_filter(None);
+                self.has_blur = false;
+            }
+            None => {}
+        }
+        match dash {
+            Some(pe) => {
+                self.sk.set_path_effect(pe);
+                self.has_dash = true;
+            }
+            None if self.has_dash => {
+                self.sk.set_path_effect(None);
+                self.has_dash = false;
+            }
+            None => {}
+        }
+        &self.sk
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct CursorHit {
     pub cursor: CursorKind,
     pub pass_through: bool,
@@ -56,17 +273,105 @@ pub struct RenderStats {
     pub frame_seq: u64,
     pub wire_bytes_total: u64,
     pub last_composite_ms: f32,
+    pub tile_cache_hits: u64,
+    pub tile_cache_misses: u64,
+    pub tile_cache_bytes: usize,
+}
+
+/// Cached glyph+advance lookup table (`0x20..=0x7e` flat array + lazy cache for common
+/// non-combining symbols/punctuation like `•`, `—`, `…`, `→`) so `DrawText` avoids calling
+/// CoreText per string inside `SkCanvas::draw_str`.
+struct CachedFontEntry {
+    font: Font,
+    ascii_glyphs: [u16; 128],
+    ascii_advances: [f32; 128],
+    extra_glyphs: HashMap<char, Option<(u16, f32)>>,
+    ascii_ready: bool,
+}
+
+#[inline(always)]
+fn is_simple_cacheable_char(ch: char) -> bool {
+    let cp = ch as u32;
+    // Basic Latin printable (handled by fast ASCII path), Latin-1 Supplement (non-control),
+    // General Punctuation (`•`, `—`, `–`, `…`, curly quotes), Currency, Arrows, Math, Box, Misc Symbols.
+    (0x00A0..=0x00FF).contains(&cp) || (0x2000..=0x27BF).contains(&cp)
+}
+
+impl CachedFontEntry {
+    fn new(font: Font) -> Self {
+        let mut ascii_glyphs = [0u16; 128];
+        let mut ascii_advances = [0.0f32; 128];
+        let mut ascii_ready = true;
+        let mut chars = [0u8; 95];
+        for i in 0..95 {
+            chars[i] = (0x20 + i) as u8;
+        }
+        if let Ok(s) = std::str::from_utf8(&chars) {
+            let glyphs = font.str_to_glyphs_vec(s);
+            if glyphs.len() == 95 {
+                let mut widths = [0.0f32; 95];
+                font.get_widths(&glyphs, &mut widths);
+                for i in 0..95 {
+                    let ch = 0x20 + i;
+                    ascii_glyphs[ch] = glyphs[i];
+                    ascii_advances[ch] = widths[i];
+                    if glyphs[i] == 0 && ch != 0x20 {
+                        ascii_ready = false;
+                    }
+                }
+            } else {
+                ascii_ready = false;
+            }
+        } else {
+            ascii_ready = false;
+        }
+        Self {
+            font,
+            ascii_glyphs,
+            ascii_advances,
+            extra_glyphs: HashMap::new(),
+            ascii_ready,
+        }
+    }
+
+    #[inline(always)]
+    fn lookup_extra(&mut self, ch: char) -> Option<(u16, f32)> {
+        if let Some(&cached) = self.extra_glyphs.get(&ch) {
+            return cached;
+        }
+        if !is_simple_cacheable_char(ch) {
+            return None;
+        }
+        let gid = self.font.unichar_to_glyph(ch as i32);
+        let res = if gid != 0 {
+            let mut w = [0.0f32; 1];
+            self.font.get_widths(&[gid], &mut w);
+            Some((gid, w[0]))
+        } else {
+            None
+        };
+        self.extra_glyphs.insert(ch, res);
+        res
+    }
 }
 
 pub struct BvsRenderer {
     font_mgr: FontMgr,
     fallback_typeface: Option<Typeface>,
     typefaces: HashMap<u64, Typeface>,
+    font_cache: HashMap<(u64, u32), CachedFontEntry>,
+    last_font_key: (u64, u32),
+    last_font: Option<*mut CachedFontEntry>,
+    reusable_paint: ReusableSkPaint,
+    scratch_glyphs: Vec<u16>,
+    scratch_points: Vec<Point>,
+    scratch_f32: Vec<f32>,
     images: HashMap<u64, Image>,
     image_declared_dims: HashMap<u64, (u32, u32)>,
     external_textures: HashMap<u64, Image>,
     pictures: HashMap<u64, Picture>,
-    picture_cull_rects: HashMap<u64, Rect>,
+    picture_meta: HashMap<u64, PictureMeta>,
+    tile_cache: GpuTileCache,
     dl_generation: HashMap<u64, u64>,
     next_dl_gen: u64,
     pending_image_deps: HashMap<u64, Vec<PendingDl>>,
@@ -99,11 +404,19 @@ impl BvsRenderer {
             font_mgr,
             fallback_typeface,
             typefaces: HashMap::new(),
+            font_cache: HashMap::new(),
+            last_font_key: (u64::MAX, 0),
+            last_font: None,
+            reusable_paint: ReusableSkPaint::new(),
+            scratch_glyphs: Vec::new(),
+            scratch_points: Vec::new(),
+            scratch_f32: Vec::new(),
             images: HashMap::new(),
             image_declared_dims: HashMap::new(),
             external_textures: HashMap::new(),
             pictures: HashMap::new(),
-            picture_cull_rects: HashMap::new(),
+            picture_meta: HashMap::new(),
+            tile_cache: GpuTileCache::default(),
             dl_generation: HashMap::new(),
             next_dl_gen: 1,
             pending_image_deps: HashMap::new(),
@@ -124,7 +437,17 @@ impl BvsRenderer {
         self.zoom.reset();
         self.cursor_regions = None;
         self.latest_scene = None;
+        self.tile_cache.clear();
         self.dirty = true;
+    }
+
+    /// True if any layer in the current scene uses a backdrop filter requiring framebuffer readback.
+    pub fn needs_framebuffer_readback(&self) -> bool {
+        self.latest_scene.as_ref().is_some_and(|s| {
+            s.layers
+                .iter()
+                .any(|l| l.backdrop_blur_sigma > 0.0)
+        })
     }
 
     pub fn stats(&self) -> RenderStats {
@@ -136,7 +459,24 @@ impl BvsRenderer {
             frame_seq: self.latest_scene.as_ref().map_or(0, |s| s.frame_seq),
             wire_bytes_total: self.wire_bytes_total,
             last_composite_ms: self.last_composite_ms,
+            tile_cache_hits: self.tile_cache.hits,
+            tile_cache_misses: self.tile_cache.misses,
+            tile_cache_bytes: self.tile_cache.total_bytes,
         }
+    }
+
+    /// Zero-copy wire ingest: decodes and compiles `MSG_DEFINE_DISPLAY_LIST` directly from the
+    /// decompressed byte stream without allocating intermediate `Vec<PaintOp>` or `String`s.
+    pub fn ingest_wire_frame(&mut self, frame: &[u8]) -> Result<Option<ServerMessage>, DecodeError> {
+        let (msg_type, payload) = decode_server_envelope(frame)?;
+        if msg_type == MSG_DEFINE_DISPLAY_LIST {
+            self.wire_bytes_total = self.wire_bytes_total.saturating_add(frame.len() as u64);
+            self.define_display_list_from_payload(&payload)?;
+            return Ok(None);
+        }
+        let msg = decode_server_message(frame)?;
+        self.handle_message_ref(&msg, frame.len());
+        Ok(Some(msg))
     }
 
     pub fn handle_message(&mut self, msg: ServerMessage, wire_bytes: usize) {
@@ -165,27 +505,14 @@ impl BvsRenderer {
                 bounds,
                 ops,
             } => {
-                self.define_display_list(display_list_id, bounds, ops);
+                self.define_display_list(display_list_id, bounds, &ops);
             }
             ServerMessage::EvictResources {
                 fonts,
                 images,
                 display_lists,
             } => {
-                for id in fonts {
-                    self.typefaces.remove(&id);
-                }
-                for id in images {
-                    self.images.remove(&id);
-                    self.image_declared_dims.remove(&id);
-                    self.pending_image_deps.remove(&id);
-                }
-                for id in display_lists {
-                    self.pictures.remove(&id);
-                    self.picture_cull_rects.remove(&id);
-                    self.dl_generation.remove(&id);
-                    self.picture_deps.remove(&id);
-                }
+                self.evict_resources(&fonts, &images, &display_lists);
             }
             ServerMessage::SceneFrame {
                 frame_seq,
@@ -198,7 +525,8 @@ impl BvsRenderer {
                 layers,
             } => {
                 let now = Instant::now();
-                self.scroll.sync_from_server(&scroll_nodes, ack_input_seq, now);
+                self.scroll
+                    .sync_from_server(&scroll_nodes, ack_input_seq, now);
                 self.latest_scene = Some(CachedScene {
                     frame_seq,
                     ack_input_seq,
@@ -232,6 +560,113 @@ impl BvsRenderer {
                 self.last_server_cursor = cursor;
             }
             _ => {}
+        }
+    }
+
+    pub fn handle_message_ref(&mut self, msg: &ServerMessage, wire_bytes: usize) {
+        self.wire_bytes_total = self.wire_bytes_total.saturating_add(wire_bytes as u64);
+        match msg {
+            ServerMessage::DefineFont {
+                font_id,
+                ttc_index,
+                axes,
+                data,
+                ..
+            } => {
+                self.define_font(*font_id, *ttc_index, axes, data);
+            }
+            ServerMessage::DefineImage {
+                image_id,
+                encoding,
+                width,
+                height,
+                data,
+            } => {
+                self.define_image(*image_id, *encoding, *width, *height, data);
+            }
+            ServerMessage::DefineDisplayList {
+                display_list_id,
+                bounds,
+                ops,
+            } => {
+                self.define_display_list(*display_list_id, *bounds, ops);
+            }
+            ServerMessage::EvictResources {
+                fonts,
+                images,
+                display_lists,
+            } => {
+                self.evict_resources(fonts, images, display_lists);
+            }
+            ServerMessage::SceneFrame {
+                frame_seq,
+                ack_input_seq,
+                viewport_w,
+                viewport_h,
+                dpr,
+                clear_color,
+                scroll_nodes,
+                layers,
+            } => {
+                let now = Instant::now();
+                self.scroll
+                    .sync_from_server(scroll_nodes, *ack_input_seq, now);
+                self.latest_scene = Some(CachedScene {
+                    frame_seq: *frame_seq,
+                    ack_input_seq: *ack_input_seq,
+                    viewport_w: *viewport_w,
+                    viewport_h: *viewport_h,
+                    dpr: *dpr,
+                    clear_color: *clear_color,
+                    scroll_nodes: scroll_nodes.clone(),
+                    layers: layers.clone(),
+                });
+                self.dirty = true;
+            }
+            ServerMessage::UpdateExternalTexture {
+                surface_id,
+                codec,
+                width,
+                height,
+                data,
+                ..
+            } => {
+                self.update_external_texture(*surface_id, *codec, *width, *height, data);
+            }
+            ServerMessage::CursorRegions {
+                scroll_x,
+                scroll_y,
+                regions,
+            } => {
+                self.cursor_regions = Some((*scroll_x, *scroll_y, regions.clone()));
+            }
+            ServerMessage::PageMeta { cursor, .. } => {
+                self.last_server_cursor = *cursor;
+            }
+            _ => {}
+        }
+    }
+
+    fn evict_resources(&mut self, fonts: &[u64], images: &[u64], display_lists: &[u64]) {
+        for &id in fonts {
+            self.typefaces.remove(&id);
+            self.font_cache.retain(|(fid, _), _| *fid != id);
+            if self.last_font_key.0 == id {
+                self.last_font = None;
+                self.last_font_key = (u64::MAX, 0);
+            }
+        }
+        for &id in images {
+            self.images.remove(&id);
+            self.image_declared_dims.remove(&id);
+            self.pending_image_deps.remove(&id);
+        }
+        for &id in display_lists {
+            self.pictures.remove(&id);
+            self.picture_meta.remove(&id);
+            self.tile_cache.invalidate_dl(id);
+            self.dl_generation.remove(&id);
+            self.picture_deps.remove(&id);
         }
     }
 
@@ -283,13 +718,15 @@ impl BvsRenderer {
 
     pub fn composite(&mut self, canvas: &Canvas, view_w: f32, view_h: f32, dpr: f32) {
         let t0 = Instant::now();
-        let Some(scene) = self.latest_scene.clone() else {
+        let Some(scene) = self.latest_scene.take() else {
             canvas.clear(Color::from_argb(0xff, 0x12, 0x14, 0x1a));
             return;
         };
 
         let fit = self.current_scene_fit(view_w, view_h);
         let zoom = self.zoom;
+        let is_gpu_canvas = canvas.recording_context().is_some();
+        let root_scale = dpr * zoom.scale * fit.scale;
 
         canvas.save();
         if zoom.scale < 1.0 {
@@ -318,6 +755,9 @@ impl BvsRenderer {
             canvas.draw_rect(vp_rect, &bg);
         }
 
+        let vis_css_w = view_w.max(scene.viewport_w);
+        let vis_css_h = view_h.max(scene.viewport_h);
+
         for layer in &scene.layers {
             // Never apply destructive Porter-Duff mask blend modes directly onto flattened root.
             if matches!(
@@ -334,22 +774,22 @@ impl BvsRenderer {
                 (0.0, 0.0)
             };
 
+            let axis_aligned = kx == 0.0 && ky == 0.0 && sx > 0.0 && sy > 0.0;
+
             // Offscreen culling for unrotated DisplayList layers at 1x zoom.
             if let LayerQuadKind::DisplayList { display_list_id } = layer.kind {
                 if !zoom.is_zoomed()
-                    && kx == 0.0
-                    && ky == 0.0
-                    && sx > 0.0
-                    && sy > 0.0
+                    && axis_aligned
                     && layer.filter_blur_sigma == 0.0
                     && layer.backdrop_blur_sigma == 0.0
                 {
-                    if let Some(cr) = self.picture_cull_rects.get(&display_list_id) {
+                    if let Some(meta) = self.picture_meta.get(&display_list_id) {
+                        let cr = meta.cull_rect;
                         let l = cr.left * sx + tx - off_x;
                         let t = cr.top * sy + ty - off_y;
                         let r = cr.right * sx + tx - off_x;
                         let b = cr.bottom * sy + ty - off_y;
-                        if r < 0.0 || b < 0.0 || l > scene.viewport_w || t > scene.viewport_h {
+                        if r < 0.0 || b < 0.0 || l > vis_css_w || t > vis_css_h {
                             continue;
                         }
                     }
@@ -430,7 +870,48 @@ impl BvsRenderer {
 
             match layer.kind {
                 LayerQuadKind::DisplayList { display_list_id } => {
-                    if let Some(pic) = self.pictures.get(&display_list_id) {
+                    let eff_sx = sx * root_scale;
+                    let eff_sy = sy * root_scale;
+                    let can_tile = is_gpu_canvas
+                        && axis_aligned
+                        && layer.filter_blur_sigma == 0.0
+                        && layer.backdrop_blur_sigma == 0.0
+                        && eff_sx >= 0.25
+                        && eff_sx <= 8.0
+                        && eff_sy >= 0.25
+                        && eff_sy <= 8.0
+                        && self.picture_meta.get(&display_list_id).is_some_and(|m| {
+                            !m.has_non_src_over && m.op_count >= 12
+                        });
+
+                    if can_tile {
+                        // Compute visible bounds in layer-local coordinates.
+                        let css_l = (-zoom.pan_x / zoom.scale) - fit.offset_x;
+                        let css_t = (-zoom.pan_y / zoom.scale) - fit.offset_y;
+                        let css_r = css_l + vis_css_w / zoom.scale;
+                        let css_b = css_t + vis_css_h / zoom.scale;
+                        let vis_local = Rect::new(
+                            (css_l + off_x - tx) / sx,
+                            (css_t + off_y - ty) / sy,
+                            (css_r + off_x - tx) / sx,
+                            (css_b + off_y - ty) / sy,
+                        );
+                        let pixel_aligned = !zoom.is_zoomed()
+                            && ((off_x - tx) * eff_sx).fract().abs() < 1e-3
+                            && ((off_y - ty) * eff_sy).fract().abs() < 1e-3;
+                        if !self.draw_tiled_picture(
+                            canvas,
+                            display_list_id,
+                            vis_local,
+                            eff_sx,
+                            eff_sy,
+                            pixel_aligned,
+                        ) {
+                            if let Some(pic) = self.pictures.get(&display_list_id) {
+                                canvas.draw_picture(pic, None, None);
+                            }
+                        }
+                    } else if let Some(pic) = self.pictures.get(&display_list_id) {
                         canvas.draw_picture(pic, None, None);
                     }
                 }
@@ -465,15 +946,145 @@ impl BvsRenderer {
         }
 
         canvas.restore();
+        self.latest_scene = Some(scene);
         self.dirty = false;
         self.last_composite_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    fn draw_tiled_picture(
+        &mut self,
+        canvas: &Canvas,
+        dl_id: u64,
+        vis_local: Rect,
+        eff_sx: f32,
+        eff_sy: f32,
+        pixel_aligned: bool,
+    ) -> bool {
+        let Some(meta) = self.picture_meta.get(&dl_id).copied() else {
+            return false;
+        };
+        let cr = meta.cull_rect;
+        if cr.right <= cr.left || cr.bottom <= cr.top {
+            return true;
+        }
+
+        // Physical-pixel bounds of the picture and visible intersection.
+        let pic_px_l = (cr.left * eff_sx).floor() as i32;
+        let pic_px_t = (cr.top * eff_sy).floor() as i32;
+        let pic_px_r = (cr.right * eff_sx).ceil() as i32;
+        let pic_px_b = (cr.bottom * eff_sy).ceil() as i32;
+
+        let vis_px_l = ((vis_local.left * eff_sx).floor() as i32).max(pic_px_l);
+        let vis_px_t = ((vis_local.top * eff_sy).floor() as i32).max(pic_px_t);
+        let vis_px_r = ((vis_local.right * eff_sx).ceil() as i32).min(pic_px_r);
+        let vis_px_b = ((vis_local.bottom * eff_sy).ceil() as i32).min(pic_px_b);
+
+        if vis_px_r <= vis_px_l || vis_px_b <= vis_px_t {
+            return true;
+        }
+
+        let tx0 = vis_px_l.div_euclid(GPU_TILE_PX);
+        let tx1 = (vis_px_r - 1).div_euclid(GPU_TILE_PX);
+        let ty0 = vis_px_t.div_euclid(GPU_TILE_PX);
+        let ty1 = (vis_px_b - 1).div_euclid(GPU_TILE_PX);
+
+        // Guard against pathological zoom/scroll producing excessive tiles.
+        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 64 {
+            return false;
+        }
+
+        let scale_x_q = (eff_sx * 256.0).round() as u32;
+        let scale_y_q = (eff_sy * 256.0).round() as u32;
+        let sampling = SamplingOptions::new(
+            if pixel_aligned {
+                FilterMode::Nearest
+            } else {
+                FilterMode::Linear
+            },
+            MipmapMode::None,
+        );
+        let paint = SkPaint::default();
+
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let key = TileKey {
+                    dl_id,
+                    scale_x_q,
+                    scale_y_q,
+                    tx,
+                    ty,
+                };
+                if let Some((img, dst_rect)) = self.tile_cache.get(&key) {
+                    canvas.draw_image_rect_with_sampling_options(
+                        img,
+                        None,
+                        dst_rect,
+                        sampling,
+                        &paint,
+                    );
+                    continue;
+                }
+                self.tile_cache.misses += 1;
+
+                // Rasterize this tile once into a GPU-resident Metal texture via `canvas.new_surface`.
+                let tile_px_l = (tx * GPU_TILE_PX).max(pic_px_l);
+                let tile_px_t = (ty * GPU_TILE_PX).max(pic_px_t);
+                let tile_px_r = ((tx + 1) * GPU_TILE_PX).min(pic_px_r);
+                let tile_px_b = ((ty + 1) * GPU_TILE_PX).min(pic_px_b);
+                let tw = tile_px_r - tile_px_l;
+                let th = tile_px_b - tile_px_t;
+                if tw <= 0 || th <= 0 {
+                    continue;
+                }
+
+                let info = ImageInfo::new(
+                    (tw, th),
+                    ColorType::BGRA8888,
+                    AlphaType::Premul,
+                    Some(ColorSpace::new_srgb()),
+                );
+                let Some(mut tile_surf) = canvas.new_surface(&info, None) else {
+                    return false;
+                };
+                let Some(pic) = self.pictures.get(&dl_id) else {
+                    return false;
+                };
+                let tile_left_local = tile_px_l as f32 / eff_sx;
+                let tile_top_local = tile_px_t as f32 / eff_sy;
+                let tile_right_local = tile_px_r as f32 / eff_sx;
+                let tile_bottom_local = tile_px_b as f32 / eff_sy;
+                let dst_rect = SkRect::from_ltrb(
+                    tile_left_local,
+                    tile_top_local,
+                    tile_right_local,
+                    tile_bottom_local,
+                );
+
+                {
+                    let tc = tile_surf.canvas();
+                    tc.clear(Color::TRANSPARENT);
+                    tc.scale((eff_sx, eff_sy));
+                    tc.translate((-tile_left_local, -tile_top_local));
+                    tc.draw_picture(pic, None, None);
+                }
+                let img = tile_surf.image_snapshot();
+                canvas.draw_image_rect_with_sampling_options(&img, None, dst_rect, sampling, &paint);
+
+                let bytes = (tw as usize) * (th as usize) * 4;
+                self.tile_cache.insert(key, img, dst_rect, bytes);
+            }
+        }
+        true
     }
 
     fn define_font(&mut self, font_id: u64, ttc_index: u32, axes: &[FontAxis], data: &[u8]) {
         if data.is_empty() {
             return;
         }
-        let Some(base) = self.font_mgr.new_from_data(Data::new_copy(data), Some(ttc_index)) else {
+        let Some(base) = self
+            .font_mgr
+            .new_from_data(Data::new_copy(data), Some(ttc_index))
+        else {
             tracing::debug!(font_id, ttc_index, len = data.len(), "failed to decode font");
             return;
         };
@@ -493,6 +1104,11 @@ impl BvsRenderer {
             base
         };
         self.typefaces.insert(font_id, tf);
+        self.font_cache.retain(|(fid, _), _| *fid != font_id);
+        if self.last_font_key.0 == font_id {
+            self.last_font = None;
+            self.last_font_key = (u64::MAX, 0);
+        }
         self.dirty = true;
     }
 
@@ -547,10 +1163,7 @@ impl BvsRenderer {
             TextureCodec::Jpeg | TextureCodec::Webp | TextureCodec::Png => {
                 Image::from_encoded(Data::new_copy(data))
             }
-            TextureCodec::H264 | TextureCodec::Vp8 | TextureCodec::Vp9 => {
-                // Hardware video decode (VideoToolbox) is planned for Phase 2.
-                None
-            }
+            TextureCodec::H264 | TextureCodec::Vp8 | TextureCodec::Vp9 => None,
         };
         if let Some(img) = img {
             self.external_textures.insert(surface_id, img);
@@ -599,67 +1212,93 @@ impl BvsRenderer {
         {
             return false;
         }
-        if let Some(pic) =
+        if let Some((pic, has_non_src_over)) =
             self.compile_display_list(dep.id, dep.generation, dep.bounds, &dep.ops)
         {
-            self.store_picture(dep.id, pic);
+            self.store_picture(dep.id, pic, has_non_src_over, dep.ops.len());
             return true;
         }
         false
     }
 
-    fn define_display_list(&mut self, id: u64, bounds: Rect, ops: Vec<PaintOp>) {
+    fn define_display_list(&mut self, id: u64, bounds: Rect, ops: &[PaintOp]) {
         let generation = self.next_dl_gen;
         self.next_dl_gen += 1;
         self.dl_generation.insert(id, generation);
-        if let Some(pic) = self.compile_display_list(id, generation, bounds, &ops) {
-            self.store_picture(id, pic);
+        if let Some((pic, has_non_src_over)) = self.compile_display_list(id, generation, bounds, ops)
+        {
+            self.store_picture(id, pic, has_non_src_over, ops.len());
         }
         self.dirty = true;
     }
 
-    fn store_picture(&mut self, id: u64, pic: Picture) {
+    fn define_display_list_from_payload(&mut self, payload: &[u8]) -> Result<(), DecodeError> {
+        let mut recorder = PictureRecorder::new();
+        let canvas_ptr = std::cell::Cell::new(std::ptr::null::<Canvas>());
+        let mut missing_images = Vec::new();
+        let mut picture_refs = Vec::new();
+        let mut has_non_src_over = false;
+
+        let (id, bounds, ops_slice, op_count) = visit_display_list_payload(
+            payload,
+            |_id, bounds, op_count| {
+                let use_bbh = op_count > 128;
+                let c = recorder.begin_recording(to_sk_rect(bounds), use_bbh);
+                canvas_ptr.set(c as *const Canvas);
+            },
+            |op| {
+                // SAFETY: `recorder` lives for the entire `visit_display_list_payload` call and
+                // its recording canvas remains valid until `finish_recording_as_picture` below.
+                let canvas = unsafe { &*canvas_ptr.get() };
+                self.replay_borrowed_op(
+                    canvas,
+                    op,
+                    &mut missing_images,
+                    &mut picture_refs,
+                    &mut has_non_src_over,
+                );
+            },
+        )?;
+
+        let generation = self.next_dl_gen;
+        self.next_dl_gen += 1;
+        self.dl_generation.insert(id, generation);
+
+        if !missing_images.is_empty() || !picture_refs.is_empty() {
+            let ops = decode_ops_slice(ops_slice, op_count)?;
+            self.register_pending_deps(id, generation, bounds, &ops, &missing_images, &picture_refs);
+        }
+
+        if let Some(pic) = recorder.finish_recording_as_picture(None) {
+            self.store_picture(id, pic, has_non_src_over, op_count);
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn store_picture(&mut self, id: u64, pic: Picture, has_non_src_over: bool, op_count: usize) {
         let cr = pic.cull_rect();
-        self.picture_cull_rects
-            .insert(id, Rect::new(cr.left, cr.top, cr.right, cr.bottom));
+        self.picture_meta.insert(
+            id,
+            PictureMeta {
+                cull_rect: Rect::new(cr.left, cr.top, cr.right, cr.bottom),
+                has_non_src_over,
+                op_count,
+            },
+        );
+        self.tile_cache.invalidate_dl(id);
         self.pictures.insert(id, pic);
     }
 
-    fn compile_display_list(
+    fn register_pending_deps(
         &mut self,
         id: u64,
         generation: u64,
         bounds: Rect,
         ops: &[PaintOp],
-    ) -> Option<Picture> {
-        let mut missing_images = Vec::new();
-        let mut picture_refs = Vec::new();
-        for op in ops {
-            match op {
-                PaintOp::DrawImageRect { image_id, .. } => {
-                    if !self.images.contains_key(image_id) {
-                        missing_images.push(*image_id);
-                    }
-                }
-                _ => {
-                    if let Some(paint) = op_paint(op) {
-                        match &paint.shader {
-                            Some(PaintShader::Image { image_id, .. }) => {
-                                if !self.images.contains_key(image_id) {
-                                    missing_images.push(*image_id);
-                                }
-                            }
-                            Some(PaintShader::Picture {
-                                display_list_id, ..
-                            }) => {
-                                picture_refs.push(*display_list_id);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
+        missing_images: &[u64],
+        picture_refs: &[u64],
+    ) {
         if !missing_images.is_empty() {
             let entry = PendingDl {
                 id,
@@ -667,7 +1306,7 @@ impl BvsRenderer {
                 bounds,
                 ops: ops.to_vec(),
             };
-            for img_id in missing_images {
+            for &img_id in missing_images {
                 let list = self.pending_image_deps.entry(img_id).or_default();
                 if let Some(slot) = list.iter_mut().find(|d| d.id == id) {
                     *slot = entry.clone();
@@ -683,7 +1322,7 @@ impl BvsRenderer {
                 bounds,
                 ops: ops.to_vec(),
             };
-            for child_id in picture_refs {
+            for &child_id in picture_refs {
                 let list = self.picture_deps.entry(child_id).or_default();
                 if let Some(slot) = list.iter_mut().find(|d| d.id == id) {
                     *slot = entry.clone();
@@ -692,64 +1331,252 @@ impl BvsRenderer {
                 }
             }
         }
+    }
+
+    fn compile_display_list(
+        &mut self,
+        id: u64,
+        generation: u64,
+        bounds: Rect,
+        ops: &[PaintOp],
+    ) -> Option<(Picture, bool)> {
+        let mut missing_images = Vec::new();
+        let mut picture_refs = Vec::new();
+        let mut has_non_src_over = false;
 
         let mut recorder = PictureRecorder::new();
-        let canvas = recorder.begin_recording(to_sk_rect(bounds), true);
+        let use_bbh = ops.len() > 128;
+        let canvas = recorder.begin_recording(to_sk_rect(bounds), use_bbh);
         for op in ops {
-            self.replay_op(canvas, op);
+            self.replay_op(
+                canvas,
+                op,
+                &mut missing_images,
+                &mut picture_refs,
+                &mut has_non_src_over,
+            );
         }
-        recorder.finish_recording_as_picture(None)
+        let pic = recorder.finish_recording_as_picture(None)?;
+
+        if !missing_images.is_empty() || !picture_refs.is_empty() {
+            self.register_pending_deps(id, generation, bounds, ops, &missing_images, &picture_refs);
+        }
+
+        Some((pic, has_non_src_over))
     }
 
-    fn font_for(&self, font_id: u64, size: f32) -> Font {
-        let tf = self
-            .typefaces
-            .get(&font_id)
-            .or(self.fallback_typeface.as_ref());
-        let mut font = match tf {
-            Some(tf) => Font::from_typeface(tf, size),
-            None => Font::default(),
-        };
-        font.set_subpixel(true);
-        font.set_edging(skia_safe::font::Edging::SubpixelAntiAlias);
-        font
+    #[inline(always)]
+    fn ensure_font_entry_ptr(&mut self, font_id: u64, size: f32) -> *mut CachedFontEntry {
+        let key = (font_id, size.to_bits());
+        if self.last_font_key == key {
+            if let Some(ptr) = self.last_font {
+                return ptr;
+            }
+        }
+        if !self.font_cache.contains_key(&key) {
+            let tf = self
+                .typefaces
+                .get(&font_id)
+                .or(self.fallback_typeface.as_ref());
+            let mut font = match tf {
+                Some(tf) => Font::from_typeface(tf, size),
+                None => Font::default(),
+            };
+            font.set_subpixel(true);
+            font.set_edging(skia_safe::font::Edging::SubpixelAntiAlias);
+            // HashMap insertion may rehash, invalidating any cached raw pointer.
+            self.last_font = None;
+            self.last_font_key = (u64::MAX, 0);
+            self.font_cache.insert(key, CachedFontEntry::new(font));
+        }
+        let ptr: *mut CachedFontEntry = self.font_cache.get_mut(&key).unwrap();
+        self.last_font_key = key;
+        self.last_font = Some(ptr);
+        ptr
     }
 
-    fn build_paint(&self, paint: &Paint) -> SkPaint {
-        let mut sk = SkPaint::default();
-        sk.set_anti_alias(paint.antialias);
-        sk.set_color4f(argb_to_color4f(paint.color), None);
-        sk.set_style(if paint.stroke {
-            PaintStyle::Stroke
-        } else {
-            PaintStyle::Fill
-        });
-        if paint.stroke {
-            sk.set_stroke_width(paint.stroke_width);
+    #[inline(always)]
+    fn draw_text_fast(
+        &mut self,
+        canvas: &Canvas,
+        font_id: u64,
+        size: f32,
+        x: f32,
+        y: f32,
+        text: &str,
+        sk_paint_ready: impl FnOnce(&mut Self) -> *const SkPaint,
+    ) {
+        if text.is_empty() {
+            return;
         }
+        let entry_ptr = self.ensure_font_entry_ptr(font_id, size);
+        // SAFETY: `entry_ptr` points into `self.font_cache`, which is never mutated by
+        // `sk_paint_ready` or `scratch_*`.
+        let entry = unsafe { &mut *entry_ptr };
+        if entry.ascii_ready {
+            self.scratch_glyphs.clear();
+            self.scratch_points.clear();
+            let bytes = text.as_bytes();
+            self.scratch_glyphs.reserve(bytes.len());
+            self.scratch_points.reserve(bytes.len());
+            let mut pen_x = 0.0f32;
+            let mut all_mapped = true;
+
+            if text.is_ascii() {
+                for &b in bytes {
+                    if (0x20..=0x7e).contains(&b) {
+                        let idx = b as usize;
+                        self.scratch_glyphs.push(entry.ascii_glyphs[idx]);
+                        self.scratch_points.push(Point::new(pen_x, 0.0));
+                        pen_x += entry.ascii_advances[idx];
+                    } else {
+                        all_mapped = false;
+                        break;
+                    }
+                }
+            } else {
+                for ch in text.chars() {
+                    let cp = ch as u32;
+                    if (0x20..=0x7e).contains(&cp) {
+                        let idx = cp as usize;
+                        self.scratch_glyphs.push(entry.ascii_glyphs[idx]);
+                        self.scratch_points.push(Point::new(pen_x, 0.0));
+                        pen_x += entry.ascii_advances[idx];
+                    } else if let Some((gid, adv)) = entry.lookup_extra(ch) {
+                        self.scratch_glyphs.push(gid);
+                        self.scratch_points.push(Point::new(pen_x, 0.0));
+                        pen_x += adv;
+                    } else {
+                        all_mapped = false;
+                        break;
+                    }
+                }
+            }
+
+            if all_mapped {
+                let g_ptr = self.scratch_glyphs.as_ptr();
+                let g_len = self.scratch_glyphs.len();
+                let p_ptr = self.scratch_points.as_ptr();
+                let p_len = self.scratch_points.len();
+                let font_ptr: *const Font = &entry.font;
+                let paint_ptr = sk_paint_ready(self);
+                unsafe {
+                    let glyphs = std::slice::from_raw_parts(g_ptr, g_len);
+                    let pts = std::slice::from_raw_parts(p_ptr, p_len);
+                    canvas.draw_glyphs_at(glyphs, pts, Point::new(x, y), &*font_ptr, &*paint_ptr);
+                }
+                return;
+            }
+        }
+        let font_ptr: *const Font = &entry.font;
+        let paint_ptr = sk_paint_ready(self);
+        unsafe {
+            canvas.draw_str(text, (x, y), &*font_ptr, &*paint_ptr);
+        }
+    }
+
+    #[inline(always)]
+    fn prepare_paint(
+        &mut self,
+        paint: &Paint,
+        missing_images: &mut Vec<u64>,
+        picture_refs: &mut Vec<u64>,
+        has_non_src_over: &mut bool,
+    ) -> &SkPaint {
         if paint.blend_mode != BlendMode::SrcOver {
-            sk.set_blend_mode(to_sk_blend_mode(paint.blend_mode));
+            *has_non_src_over = true;
         }
-        if let Some(shader) = &paint.shader {
-            if let Some(sk_shader) = self.build_shader(shader) {
-                sk.set_shader(sk_shader);
-            }
-        }
-        if let Some(sigma) = paint.blur_sigma {
-            if sigma > 0.0 {
-                if let Some(mf) = MaskFilter::blur(BlurStyle::Normal, sigma, true) {
-                    sk.set_mask_filter(mf);
+        let shader = match &paint.shader {
+            Some(s) => {
+                match s {
+                    PaintShader::Image { image_id, .. } => {
+                        if !self.images.contains_key(image_id) {
+                            missing_images.push(*image_id);
+                        }
+                    }
+                    PaintShader::Picture {
+                        display_list_id, ..
+                    } => {
+                        picture_refs.push(*display_list_id);
+                    }
+                    _ => {}
                 }
+                self.build_shader(s)
             }
+            None => None,
+        };
+        let dash = paint.dash.as_ref().and_then(|d| {
+            if d.intervals.len() >= 2 {
+                PathEffect::dash(&d.intervals, d.phase)
+            } else {
+                None
+            }
+        });
+        self.reusable_paint.apply_common(
+            paint.color,
+            paint.antialias,
+            paint.stroke,
+            paint.stroke_width,
+            paint.blend_mode,
+            shader,
+            paint.blur_sigma,
+            dash,
+        )
+    }
+
+    #[inline(always)]
+    fn prepare_borrowed_paint(
+        &mut self,
+        paint: &BorrowedPaint<'_>,
+        missing_images: &mut Vec<u64>,
+        picture_refs: &mut Vec<u64>,
+        has_non_src_over: &mut bool,
+    ) -> &SkPaint {
+        if paint.blend_mode != BlendMode::SrcOver {
+            *has_non_src_over = true;
         }
-        if let Some(dash) = &paint.dash {
-            if dash.intervals.len() >= 2 {
-                if let Some(pe) = PathEffect::dash(&dash.intervals, dash.phase) {
-                    sk.set_path_effect(pe);
+        let shader = match &paint.shader {
+            Some(s) => {
+                match s {
+                    PaintShader::Image { image_id, .. } => {
+                        if !self.images.contains_key(image_id) {
+                            missing_images.push(*image_id);
+                        }
+                    }
+                    PaintShader::Picture {
+                        display_list_id, ..
+                    } => {
+                        picture_refs.push(*display_list_id);
+                    }
+                    _ => {}
                 }
+                self.build_shader(s)
             }
-        }
-        sk
+            None => None,
+        };
+        let dash = paint.dash.and_then(|(phase, bytes)| {
+            let n = bytes.len() / 4;
+            if n < 2 {
+                return None;
+            }
+            self.scratch_f32.clear();
+            self.scratch_f32.reserve(n);
+            for c in bytes.chunks_exact(4) {
+                self.scratch_f32
+                    .push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            PathEffect::dash(&self.scratch_f32, phase)
+        });
+        self.reusable_paint.apply_common(
+            paint.color,
+            paint.antialias,
+            paint.stroke,
+            paint.stroke_width,
+            paint.blend_mode,
+            shader,
+            paint.blur_sigma,
+            dash,
+        )
     }
 
     fn build_shader(&self, shader: &PaintShader) -> Option<Shader> {
@@ -840,7 +1667,15 @@ impl BvsRenderer {
         }
     }
 
-    fn replay_op(&self, canvas: &Canvas, op: &PaintOp) {
+    #[inline(always)]
+    fn replay_op(
+        &mut self,
+        canvas: &Canvas,
+        op: &PaintOp,
+        missing_images: &mut Vec<u64>,
+        picture_refs: &mut Vec<u64>,
+        has_non_src_over: &mut bool,
+    ) {
         match op {
             PaintOp::Save => {
                 canvas.save();
@@ -854,6 +1689,9 @@ impl BvsRenderer {
                 blend_mode,
                 blur_sigma,
             } => {
+                if *blend_mode != BlendMode::SrcOver {
+                    *has_non_src_over = true;
+                }
                 let mut p = SkPaint::default();
                 p.set_alpha(*alpha);
                 p.set_blend_mode(to_sk_blend_mode(*blend_mode));
@@ -936,7 +1774,9 @@ impl BvsRenderer {
                 );
             }
             PaintOp::DrawRect { rect, paint } => {
-                canvas.draw_rect(to_sk_rect(*rect), &self.build_paint(paint));
+                let sk_paint =
+                    self.prepare_paint(paint, missing_images, picture_refs, has_non_src_over);
+                canvas.draw_rect(to_sk_rect(*rect), sk_paint);
             }
             PaintOp::DrawRRect {
                 rect,
@@ -944,10 +1784,9 @@ impl BvsRenderer {
                 ry,
                 paint,
             } => {
-                canvas.draw_rrect(
-                    RRect::new_rect_xy(to_sk_rect(*rect), *rx, *ry),
-                    &self.build_paint(paint),
-                );
+                let sk_paint =
+                    self.prepare_paint(paint, missing_images, picture_refs, has_non_src_over);
+                canvas.draw_rrect(RRect::new_rect_xy(to_sk_rect(*rect), *rx, *ry), sk_paint);
             }
             PaintOp::DrawDRRect {
                 outer,
@@ -958,14 +1797,18 @@ impl BvsRenderer {
                 inner_ry,
                 paint,
             } => {
+                let sk_paint =
+                    self.prepare_paint(paint, missing_images, picture_refs, has_non_src_over);
                 canvas.draw_drrect(
                     RRect::new_rect_xy(to_sk_rect(*outer), *outer_rx, *outer_ry),
                     RRect::new_rect_xy(to_sk_rect(*inner), *inner_rx, *inner_ry),
-                    &self.build_paint(paint),
+                    sk_paint,
                 );
             }
             PaintOp::DrawOval { rect, paint } => {
-                canvas.draw_oval(to_sk_rect(*rect), &self.build_paint(paint));
+                let sk_paint =
+                    self.prepare_paint(paint, missing_images, picture_refs, has_non_src_over);
+                canvas.draw_oval(to_sk_rect(*rect), sk_paint);
             }
             PaintOp::DrawCircle {
                 cx,
@@ -973,7 +1816,9 @@ impl BvsRenderer {
                 radius,
                 paint,
             } => {
-                canvas.draw_circle((*cx, *cy), *radius, &self.build_paint(paint));
+                let sk_paint =
+                    self.prepare_paint(paint, missing_images, picture_refs, has_non_src_over);
+                canvas.draw_circle((*cx, *cy), *radius, sk_paint);
             }
             PaintOp::DrawLine {
                 x0,
@@ -982,7 +1827,9 @@ impl BvsRenderer {
                 y1,
                 paint,
             } => {
-                canvas.draw_line((*x0, *y0), (*x1, *y1), &self.build_paint(paint));
+                let sk_paint =
+                    self.prepare_paint(paint, missing_images, picture_refs, has_non_src_over);
+                canvas.draw_line((*x0, *y0), (*x1, *y1), sk_paint);
             }
             PaintOp::DrawPath {
                 verbs,
@@ -992,14 +1839,16 @@ impl BvsRenderer {
                 paint,
             } => {
                 let path = build_path(verbs, points, *even_odd);
-                let sk_paint = self.build_paint(paint);
+                let aa = paint.antialias;
+                let sk_paint =
+                    self.prepare_paint(paint, missing_images, picture_refs, has_non_src_over);
                 if *inverse {
                     canvas.save();
-                    canvas.clip_path(&path, ClipOp::Difference, paint.antialias);
-                    canvas.draw_paint(&sk_paint);
+                    canvas.clip_path(&path, ClipOp::Difference, aa);
+                    canvas.draw_paint(sk_paint);
                     canvas.restore();
                 } else {
-                    canvas.draw_path(&path, &sk_paint);
+                    canvas.draw_path(&path, sk_paint);
                 }
             }
             PaintOp::DrawImageRect {
@@ -1010,6 +1859,7 @@ impl BvsRenderer {
                 alpha,
             } => {
                 let Some(img) = self.images.get(image_id) else {
+                    missing_images.push(*image_id);
                     return;
                 };
                 let adj_src = image_source_rect(
@@ -1046,19 +1896,25 @@ impl BvsRenderer {
                 if glyphs.is_empty() || positions.len() < glyphs.len() * 2 {
                     return;
                 }
-                let font = self.font_for(*font_id, *size);
-                let sk_paint = self.build_paint(paint);
-                let pts: Vec<Point> = positions
-                    .chunks_exact(2)
-                    .take(glyphs.len())
-                    .map(|c| Point::new(c[0], c[1]))
-                    .collect();
+                let entry_ptr = self.ensure_font_entry_ptr(*font_id, *size);
+                self.scratch_points.clear();
+                self.scratch_points.reserve(glyphs.len());
+                for c in positions.chunks_exact(2).take(glyphs.len()) {
+                    self.scratch_points.push(Point::new(c[0], c[1]));
+                }
+                let pts_ptr = self.scratch_points.as_ptr();
+                let pts_len = self.scratch_points.len();
+                let sk_paint =
+                    self.prepare_paint(paint, missing_images, picture_refs, has_non_src_over);
+                // SAFETY: `prepare_paint` never mutates `font_cache` or `scratch_points`.
+                let pts = unsafe { std::slice::from_raw_parts(pts_ptr, pts_len) };
+                let font = unsafe { &(*entry_ptr).font };
                 canvas.draw_glyphs_at(
                     glyphs,
-                    pts.as_slice(),
+                    pts,
                     Point::new(*origin_x, *origin_y),
-                    &font,
-                    &sk_paint,
+                    font,
+                    sk_paint,
                 );
             }
             PaintOp::DrawText {
@@ -1069,26 +1925,337 @@ impl BvsRenderer {
                 paint,
                 text,
             } => {
-                let font = self.font_for(*font_id, *size);
-                let sk_paint = self.build_paint(paint);
-                canvas.draw_str(text, (*x, *y), &font, &sk_paint);
+                self.draw_text_fast(canvas, *font_id, *size, *x, *y, text, |this| {
+                    this.prepare_paint(paint, missing_images, picture_refs, has_non_src_over)
+                        as *const SkPaint
+                });
             }
         }
     }
-}
 
-fn op_paint(op: &PaintOp) -> Option<&Paint> {
-    match op {
-        PaintOp::DrawRect { paint, .. }
-        | PaintOp::DrawRRect { paint, .. }
-        | PaintOp::DrawDRRect { paint, .. }
-        | PaintOp::DrawOval { paint, .. }
-        | PaintOp::DrawCircle { paint, .. }
-        | PaintOp::DrawLine { paint, .. }
-        | PaintOp::DrawPath { paint, .. }
-        | PaintOp::DrawGlyphs { paint, .. }
-        | PaintOp::DrawText { paint, .. } => Some(paint),
-        _ => None,
+    #[inline(always)]
+    fn replay_borrowed_op(
+        &mut self,
+        canvas: &Canvas,
+        op: BorrowedPaintOp<'_>,
+        missing_images: &mut Vec<u64>,
+        picture_refs: &mut Vec<u64>,
+        has_non_src_over: &mut bool,
+    ) {
+        match op {
+            BorrowedPaintOp::Save => {
+                canvas.save();
+            }
+            BorrowedPaintOp::Restore => {
+                canvas.restore();
+            }
+            BorrowedPaintOp::SaveLayer {
+                bounds,
+                alpha,
+                blend_mode,
+                blur_sigma,
+            } => {
+                if blend_mode != BlendMode::SrcOver {
+                    *has_non_src_over = true;
+                }
+                let mut p = SkPaint::default();
+                p.set_alpha(alpha);
+                p.set_blend_mode(to_sk_blend_mode(blend_mode));
+                if blur_sigma > 0.0 {
+                    if let Some(blur) = image_filters::blur(
+                        (blur_sigma, blur_sigma),
+                        SkTileMode::Decal,
+                        None,
+                        None,
+                    ) {
+                        p.set_image_filter(blur);
+                    }
+                }
+                let b = bounds.map(to_sk_rect);
+                let mut rec = SaveLayerRec::default().paint(&p);
+                if let Some(ref r) = b {
+                    rec = rec.bounds(r);
+                }
+                canvas.save_layer(&rec);
+            }
+            BorrowedPaintOp::Translate { dx, dy } => {
+                canvas.translate((dx, dy));
+            }
+            BorrowedPaintOp::Scale { sx, sy } => {
+                canvas.scale((sx, sy));
+            }
+            BorrowedPaintOp::ConcatMatrix { matrix } => {
+                canvas.concat(&to_sk_matrix(matrix));
+            }
+            BorrowedPaintOp::ClipRect {
+                rect,
+                antialias,
+                difference,
+            } => {
+                canvas.clip_rect(
+                    to_sk_rect(rect),
+                    if difference {
+                        ClipOp::Difference
+                    } else {
+                        ClipOp::Intersect
+                    },
+                    antialias,
+                );
+            }
+            BorrowedPaintOp::ClipRRect {
+                rect,
+                rx,
+                ry,
+                antialias,
+                difference,
+            } => {
+                canvas.clip_rrect(
+                    RRect::new_rect_xy(to_sk_rect(rect), rx, ry),
+                    if difference {
+                        ClipOp::Difference
+                    } else {
+                        ClipOp::Intersect
+                    },
+                    antialias,
+                );
+            }
+            BorrowedPaintOp::ClipPath {
+                verbs,
+                points_le,
+                antialias,
+                difference,
+                even_odd,
+                inverse,
+            } => {
+                let path = build_path_borrowed(verbs, points_le, even_odd);
+                let is_diff = difference != inverse;
+                canvas.clip_path(
+                    &path,
+                    if is_diff {
+                        ClipOp::Difference
+                    } else {
+                        ClipOp::Intersect
+                    },
+                    antialias,
+                );
+            }
+            BorrowedPaintOp::DrawRect { rect, paint } => {
+                let sk_paint = self.prepare_borrowed_paint(
+                    &paint,
+                    missing_images,
+                    picture_refs,
+                    has_non_src_over,
+                );
+                canvas.draw_rect(to_sk_rect(rect), sk_paint);
+            }
+            BorrowedPaintOp::DrawRRect {
+                rect,
+                rx,
+                ry,
+                paint,
+            } => {
+                let sk_paint = self.prepare_borrowed_paint(
+                    &paint,
+                    missing_images,
+                    picture_refs,
+                    has_non_src_over,
+                );
+                canvas.draw_rrect(RRect::new_rect_xy(to_sk_rect(rect), rx, ry), sk_paint);
+            }
+            BorrowedPaintOp::DrawDRRect {
+                outer,
+                outer_rx,
+                outer_ry,
+                inner,
+                inner_rx,
+                inner_ry,
+                paint,
+            } => {
+                let sk_paint = self.prepare_borrowed_paint(
+                    &paint,
+                    missing_images,
+                    picture_refs,
+                    has_non_src_over,
+                );
+                canvas.draw_drrect(
+                    RRect::new_rect_xy(to_sk_rect(outer), outer_rx, outer_ry),
+                    RRect::new_rect_xy(to_sk_rect(inner), inner_rx, inner_ry),
+                    sk_paint,
+                );
+            }
+            BorrowedPaintOp::DrawOval { rect, paint } => {
+                let sk_paint = self.prepare_borrowed_paint(
+                    &paint,
+                    missing_images,
+                    picture_refs,
+                    has_non_src_over,
+                );
+                canvas.draw_oval(to_sk_rect(rect), sk_paint);
+            }
+            BorrowedPaintOp::DrawCircle {
+                cx,
+                cy,
+                radius,
+                paint,
+            } => {
+                let sk_paint = self.prepare_borrowed_paint(
+                    &paint,
+                    missing_images,
+                    picture_refs,
+                    has_non_src_over,
+                );
+                canvas.draw_circle((cx, cy), radius, sk_paint);
+            }
+            BorrowedPaintOp::DrawLine {
+                x0,
+                y0,
+                x1,
+                y1,
+                paint,
+            } => {
+                let sk_paint = self.prepare_borrowed_paint(
+                    &paint,
+                    missing_images,
+                    picture_refs,
+                    has_non_src_over,
+                );
+                canvas.draw_line((x0, y0), (x1, y1), sk_paint);
+            }
+            BorrowedPaintOp::DrawPath {
+                verbs,
+                points_le,
+                even_odd,
+                inverse,
+                paint,
+            } => {
+                let path = build_path_borrowed(verbs, points_le, even_odd);
+                let aa = paint.antialias;
+                let sk_paint = self.prepare_borrowed_paint(
+                    &paint,
+                    missing_images,
+                    picture_refs,
+                    has_non_src_over,
+                );
+                if inverse {
+                    canvas.save();
+                    canvas.clip_path(&path, ClipOp::Difference, aa);
+                    canvas.draw_paint(sk_paint);
+                    canvas.restore();
+                } else {
+                    canvas.draw_path(&path, sk_paint);
+                }
+            }
+            BorrowedPaintOp::DrawImageRect {
+                image_id,
+                src,
+                dst,
+                sampling,
+                alpha,
+            } => {
+                let Some(img) = self.images.get(&image_id) else {
+                    missing_images.push(image_id);
+                    return;
+                };
+                let adj_src = image_source_rect(
+                    src,
+                    self.image_declared_dims.get(&image_id).copied(),
+                    img.width() as u32,
+                    img.height() as u32,
+                );
+                let sk_src = to_sk_rect(adj_src);
+                let mut p = SkPaint::default();
+                p.set_alpha(alpha);
+                let filter = if sampling == 0 {
+                    FilterMode::Nearest
+                } else {
+                    FilterMode::Linear
+                };
+                canvas.draw_image_rect_with_sampling_options(
+                    img,
+                    Some((&sk_src, SrcRectConstraint::Fast)),
+                    to_sk_rect(dst),
+                    SamplingOptions::new(filter, MipmapMode::None),
+                    &p,
+                );
+            }
+            BorrowedPaintOp::DrawGlyphs {
+                font_id,
+                size,
+                origin_x,
+                origin_y,
+                paint,
+                glyphs_le,
+                positions_le,
+                count,
+            } => {
+                if count == 0 {
+                    return;
+                }
+                let entry_ptr = self.ensure_font_entry_ptr(font_id, size);
+                self.scratch_glyphs.clear();
+                self.scratch_glyphs.reserve(count);
+                #[cfg(target_endian = "little")]
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        glyphs_le.as_ptr(),
+                        self.scratch_glyphs.as_mut_ptr() as *mut u8,
+                        count * 2,
+                    );
+                    self.scratch_glyphs.set_len(count);
+                }
+                #[cfg(not(target_endian = "little"))]
+                for c in glyphs_le.chunks_exact(2) {
+                    self.scratch_glyphs.push(u16::from_le_bytes([c[0], c[1]]));
+                }
+
+                self.scratch_points.clear();
+                self.scratch_points.reserve(count);
+                for c in positions_le.chunks_exact(8) {
+                    let x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    let y = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                    self.scratch_points.push(Point::new(x, y));
+                }
+
+                let glyphs_ptr = self.scratch_glyphs.as_ptr();
+                let glyphs_len = self.scratch_glyphs.len();
+                let pts_ptr = self.scratch_points.as_ptr();
+                let pts_len = self.scratch_points.len();
+                let sk_paint = self.prepare_borrowed_paint(
+                    &paint,
+                    missing_images,
+                    picture_refs,
+                    has_non_src_over,
+                );
+                // SAFETY: `prepare_borrowed_paint` only touches `scratch_f32`, never `font_cache`/`scratch_glyphs`/`scratch_points`.
+                let glyphs_slice = unsafe { std::slice::from_raw_parts(glyphs_ptr, glyphs_len) };
+                let pts_slice = unsafe { std::slice::from_raw_parts(pts_ptr, pts_len) };
+                let font = unsafe { &(*entry_ptr).font };
+                canvas.draw_glyphs_at(
+                    glyphs_slice,
+                    pts_slice,
+                    Point::new(origin_x, origin_y),
+                    font,
+                    sk_paint,
+                );
+            }
+            BorrowedPaintOp::DrawText {
+                font_id,
+                size,
+                x,
+                y,
+                paint,
+                text,
+            } => {
+                self.draw_text_fast(canvas, font_id, size, x, y, text, |this| {
+                    this.prepare_borrowed_paint(
+                        &paint,
+                        missing_images,
+                        picture_refs,
+                        has_non_src_over,
+                    ) as *const SkPaint
+                });
+            }
+        }
     }
 }
 
@@ -1140,36 +2307,96 @@ fn build_path(verbs: &[PathVerb], points: &[f32], even_odd: bool) -> Path {
     pb.detach()
 }
 
-fn argb_to_color(argb: u32) -> Color {
-    Color::from_argb(
-        ((argb >> 24) & 0xff) as u8,
-        ((argb >> 16) & 0xff) as u8,
-        ((argb >> 8) & 0xff) as u8,
-        (argb & 0xff) as u8,
-    )
+fn build_path_borrowed(verbs: &[u8], points_le: &[u8], even_odd: bool) -> Path {
+    let mut pb = PathBuilder::new_with_fill_type(if even_odd {
+        PathFillType::EvenOdd
+    } else {
+        PathFillType::Winding
+    });
+    let f32_at = |idx: usize| -> f32 {
+        let o = idx * 4;
+        f32::from_le_bytes([
+            points_le[o],
+            points_le[o + 1],
+            points_le[o + 2],
+            points_le[o + 3],
+        ])
+    };
+    let n_pts = points_le.len() / 4;
+    let mut pi = 0usize;
+    for &raw in verbs {
+        match PathVerb::from_u8(raw) {
+            Some(PathVerb::Move) => {
+                if pi + 1 < n_pts {
+                    pb.move_to((f32_at(pi), f32_at(pi + 1)));
+                }
+                pi += 2;
+            }
+            Some(PathVerb::Line) => {
+                if pi + 1 < n_pts {
+                    pb.line_to((f32_at(pi), f32_at(pi + 1)));
+                }
+                pi += 2;
+            }
+            Some(PathVerb::Quad) => {
+                if pi + 3 < n_pts {
+                    pb.quad_to(
+                        (f32_at(pi), f32_at(pi + 1)),
+                        (f32_at(pi + 2), f32_at(pi + 3)),
+                    );
+                }
+                pi += 4;
+            }
+            Some(PathVerb::Cubic) => {
+                if pi + 5 < n_pts {
+                    pb.cubic_to(
+                        (f32_at(pi), f32_at(pi + 1)),
+                        (f32_at(pi + 2), f32_at(pi + 3)),
+                        (f32_at(pi + 4), f32_at(pi + 5)),
+                    );
+                }
+                pi += 6;
+            }
+            Some(PathVerb::Close) => {
+                pb.close();
+            }
+            None => {}
+        }
+    }
+    pb.detach()
 }
 
+#[inline(always)]
+fn argb_to_color(argb: u32) -> Color {
+    Color::new(argb)
+}
+
+#[inline(always)]
 fn argb_to_color4f(argb: u32) -> Color4f {
     Color4f::new(
-        ((argb >> 16) & 0xff) as f32 / 255.0,
-        ((argb >> 8) & 0xff) as f32 / 255.0,
-        (argb & 0xff) as f32 / 255.0,
-        ((argb >> 24) & 0xff) as f32 / 255.0,
+        ((argb >> 16) & 0xff) as f32 * (1.0 / 255.0),
+        ((argb >> 8) & 0xff) as f32 * (1.0 / 255.0),
+        (argb & 0xff) as f32 * (1.0 / 255.0),
+        ((argb >> 24) & 0xff) as f32 * (1.0 / 255.0),
     )
 }
 
+#[inline(always)]
 fn to_sk_rect(r: Rect) -> SkRect {
     SkRect::from_ltrb(r.left, r.top, r.right, r.bottom)
 }
 
+#[inline(always)]
 fn is_identity_matrix(m: Matrix2d) -> bool {
     m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 0.0 && m[4] == 1.0 && m[5] == 0.0
 }
 
+#[inline(always)]
 fn to_sk_matrix(m: Matrix2d) -> Matrix {
     Matrix::new_all(m[0], m[1], m[2], m[3], m[4], m[5], 0.0, 0.0, 1.0)
 }
 
+#[inline(always)]
 fn to_sk_tile_mode(m: TileMode) -> SkTileMode {
     match m {
         TileMode::Clamp => SkTileMode::Clamp,
@@ -1179,6 +2406,7 @@ fn to_sk_tile_mode(m: TileMode) -> SkTileMode {
     }
 }
 
+#[inline(always)]
 fn to_sk_blend_mode(m: BlendMode) -> SkBlendMode {
     match m {
         BlendMode::SrcOver => SkBlendMode::SrcOver,
@@ -1240,6 +2468,60 @@ fn image_shader_matrix(
     let sy = dh as f32 / height as f32;
     let [a, b, tx, c, d, ty] = matrix;
     [a * sx, b * sy, tx, c * sx, d * sy, ty]
+}
+
+/// Cross-platform headless render surface (Metal GPU on macOS, Skia CPU raster elsewhere)
+/// used by `browsish-fidelity` to run all pixel-perfect fidelity tests on the native backend.
+pub struct HeadlessRenderTarget {
+    #[cfg(target_os = "macos")]
+    metal: crate::macos::metal::HeadlessMetalSurface,
+    #[cfg(not(target_os = "macos"))]
+    raster: skia_safe::Surface,
+    width: u32,
+    height: u32,
+}
+
+impl HeadlessRenderTarget {
+    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let metal = crate::macos::metal::HeadlessMetalSurface::new(width as i32, height as i32)?;
+            Ok(Self {
+                metal,
+                width,
+                height,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let raster = skia_safe::surfaces::raster_n32_premul((width as i32, height as i32))
+                .ok_or_else(|| "failed to create Skia raster surface".to_owned())?;
+            Ok(Self {
+                raster,
+                width,
+                height,
+            })
+        }
+    }
+
+    pub fn render_png(&mut self, renderer: &mut BvsRenderer, dpr: f32) -> Result<Vec<u8>, String> {
+        let w = self.width as f32 / dpr.max(1.0);
+        let h = self.height as f32 / dpr.max(1.0);
+        #[cfg(target_os = "macos")]
+        {
+            self.metal
+                .render_and_encode_png(|canvas| renderer.composite(canvas, w, h, dpr))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            renderer.composite(self.raster.canvas(), w, h, dpr);
+            let img = self.raster.image_snapshot();
+            let data = img
+                .encode(None, skia_safe::EncodedImageFormat::PNG, Some(100))
+                .ok_or_else(|| "failed to encode raster surface to PNG".to_owned())?;
+            Ok(data.as_bytes().to_vec())
+        }
+    }
 }
 
 #[cfg(test)]

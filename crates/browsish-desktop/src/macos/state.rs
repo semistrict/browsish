@@ -587,6 +587,8 @@ impl AppState {
         let hud_font = self.hud_font.clone();
         let renderer = &mut self.renderer;
 
+        self.metal
+            .set_needs_readback(renderer.needs_framebuffer_readback());
         self.metal.render(view_w, view_h, dpr, sync_present, |canvas| {
             renderer.composite(canvas, view_w, view_h, dpr);
 
@@ -1210,6 +1212,8 @@ impl AppState {
             let w = (bounds.size.width as f32).max(1.0);
             let h = (bounds.size.height as f32).max(1.0);
             let renderer = &mut surf.renderer;
+            surf.metal
+                .set_needs_readback(renderer.needs_framebuffer_readback());
             surf.metal.render(w, h, dpr, sync_present, |canvas| {
                 renderer.composite(canvas, w, h, dpr);
             });

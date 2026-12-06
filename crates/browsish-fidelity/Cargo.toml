@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 axum.workspace = true
 base64.workspace = true
+browsish-desktop = { path = "../browsish-desktop" }
+bvs-proto.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 png.workspace = true

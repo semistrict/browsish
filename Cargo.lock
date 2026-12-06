@@ -307,6 +307,8 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "browsish-desktop",
+ "bvs-proto",
  "clap",
  "futures-util",
  "png",

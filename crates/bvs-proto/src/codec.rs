@@ -1,6 +1,13 @@
+use std::cell::RefCell;
+
 use thiserror::Error;
 
 use crate::types::*;
+
+thread_local! {
+    static ZSTD_DCTX: RefCell<zstd::zstd_safe::DCtx<'static>> =
+        RefCell::new(zstd::zstd_safe::DCtx::create());
+}
 
 pub const MSG_HELLO_ACK: u8 = 0x01;
 pub const MSG_DEFINE_FONT: u8 = 0x02;
@@ -527,25 +534,30 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    #[inline(always)]
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
+    #[inline(always)]
     fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
-        if self.pos + n > self.buf.len() {
+        let end = self.pos.checked_add(n).ok_or(DecodeError::UnexpectedEof)?;
+        if end > self.buf.len() {
             return Err(DecodeError::UnexpectedEof);
         }
-        let s = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
 
+    #[inline(always)]
     fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
     }
 
     /// Validates that `count` elements of at least `min_elem_bytes` each can fit in
     /// the remaining buffer before pre-allocating a `Vec` with `Vec::with_capacity`.
+    #[inline(always)]
     fn checked_cap(&self, count: usize, min_elem_bytes: usize) -> Result<usize, DecodeError> {
         let min_bytes = count
             .checked_mul(min_elem_bytes)
@@ -556,20 +568,29 @@ impl<'a> Reader<'a> {
         Ok(count)
     }
 
+    #[inline(always)]
     fn u8(&mut self) -> Result<u8, DecodeError> {
-        Ok(self.take(1)?[0])
+        if self.pos >= self.buf.len() {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        let v = self.buf[self.pos];
+        self.pos += 1;
+        Ok(v)
     }
 
+    #[inline(always)]
     fn u16(&mut self) -> Result<u16, DecodeError> {
         let b = self.take(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
+    #[inline(always)]
     fn u32(&mut self) -> Result<u32, DecodeError> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    #[inline(always)]
     fn u64(&mut self) -> Result<u64, DecodeError> {
         let b = self.take(8)?;
         Ok(u64::from_le_bytes([
@@ -577,16 +598,93 @@ impl<'a> Reader<'a> {
         ]))
     }
 
+    #[inline(always)]
     fn f32(&mut self) -> Result<f32, DecodeError> {
         Ok(f32::from_bits(self.u32()?))
     }
 
-    fn str(&mut self) -> Result<String, DecodeError> {
+    #[inline(always)]
+    fn str_ref(&mut self) -> Result<&'a str, DecodeError> {
         let len = self.u16()? as usize;
         let b = self.take(len)?;
-        Ok(std::str::from_utf8(b)?.to_owned())
+        Ok(std::str::from_utf8(b)?)
     }
 
+    #[inline(always)]
+    fn str(&mut self) -> Result<String, DecodeError> {
+        Ok(self.str_ref()?.to_owned())
+    }
+
+    #[inline(always)]
+    fn u16_vec(&mut self, count: usize) -> Result<Vec<u16>, DecodeError> {
+        let byte_len = count.checked_mul(2).ok_or(DecodeError::UnexpectedEof)?;
+        let bytes = self.take(byte_len)?;
+        #[cfg(target_endian = "little")]
+        {
+            let mut out = Vec::<u16>::with_capacity(count);
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, byte_len);
+                out.set_len(count);
+            }
+            Ok(out)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut out = Vec::with_capacity(count);
+            for c in bytes.chunks_exact(2) {
+                out.push(u16::from_le_bytes([c[0], c[1]]));
+            }
+            Ok(out)
+        }
+    }
+
+    #[inline(always)]
+    fn u32_vec(&mut self, count: usize) -> Result<Vec<u32>, DecodeError> {
+        let byte_len = count.checked_mul(4).ok_or(DecodeError::UnexpectedEof)?;
+        let bytes = self.take(byte_len)?;
+        #[cfg(target_endian = "little")]
+        {
+            let mut out = Vec::<u32>::with_capacity(count);
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, byte_len);
+                out.set_len(count);
+            }
+            Ok(out)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut out = Vec::with_capacity(count);
+            for c in bytes.chunks_exact(4) {
+                out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            Ok(out)
+        }
+    }
+
+    #[inline(always)]
+    fn f32_vec(&mut self, count: usize) -> Result<Vec<f32>, DecodeError> {
+        let byte_len = count.checked_mul(4).ok_or(DecodeError::UnexpectedEof)?;
+        let bytes = self.take(byte_len)?;
+        #[cfg(target_endian = "little")]
+        {
+            let mut out = Vec::<f32>::with_capacity(count);
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, byte_len);
+                out.set_len(count);
+            }
+            Ok(out)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut out = Vec::with_capacity(count);
+            for c in bytes.chunks_exact(4) {
+                out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            Ok(out)
+        }
+    }
+
+    #[inline(always)]
     fn rect(&mut self) -> Result<Rect, DecodeError> {
         Ok(Rect {
             left: self.f32()?,
@@ -596,6 +694,7 @@ impl<'a> Reader<'a> {
         })
     }
 
+    #[inline(always)]
     fn opt_rect(&mut self) -> Result<Option<Rect>, DecodeError> {
         let r = self.rect()?;
         if r.left.is_nan() {
@@ -605,6 +704,7 @@ impl<'a> Reader<'a> {
         }
     }
 
+    #[inline(always)]
     fn matrix(&mut self) -> Result<Matrix2d, DecodeError> {
         Ok([
             self.f32()?,
@@ -622,14 +722,8 @@ impl<'a> Reader<'a> {
             TileMode::from_u8(tm_raw).ok_or(DecodeError::InvalidEnum("TileMode", tm_raw))?;
         let matrix = self.matrix()?;
         let n = self.u8()? as usize;
-        let mut colors = Vec::with_capacity(n);
-        for _ in 0..n {
-            colors.push(self.u32()?);
-        }
-        let mut positions = Vec::with_capacity(n);
-        for _ in 0..n {
-            positions.push(self.f32()?);
-        }
+        let colors = self.u32_vec(n)?;
+        let positions = self.f32_vec(n)?;
         Ok((tile_mode, matrix, colors, positions))
     }
 
@@ -837,17 +931,13 @@ impl<'a> Reader<'a> {
             OP_CLIP_PATH => {
                 let v_len = self.u32()? as usize;
                 let mut verbs = Vec::with_capacity(self.checked_cap(v_len, 1)?);
-                for _ in 0..v_len {
-                    let raw = self.u8()?;
+                for &raw in self.take(v_len)? {
                     verbs.push(
                         PathVerb::from_u8(raw).ok_or(DecodeError::InvalidEnum("PathVerb", raw))?,
                     );
                 }
                 let p_len = self.u32()? as usize;
-                let mut points = Vec::with_capacity(self.checked_cap(p_len, 4)?);
-                for _ in 0..p_len {
-                    points.push(self.f32()?);
-                }
+                let points = self.f32_vec(p_len)?;
                 let flags = self.u8()?;
                 Ok(PaintOp::ClipPath {
                     verbs,
@@ -897,17 +987,13 @@ impl<'a> Reader<'a> {
             OP_DRAW_PATH => {
                 let v_len = self.u32()? as usize;
                 let mut verbs = Vec::with_capacity(self.checked_cap(v_len, 1)?);
-                for _ in 0..v_len {
-                    let raw = self.u8()?;
+                for &raw in self.take(v_len)? {
                     verbs.push(
                         PathVerb::from_u8(raw).ok_or(DecodeError::InvalidEnum("PathVerb", raw))?,
                     );
                 }
                 let p_len = self.u32()? as usize;
-                let mut points = Vec::with_capacity(self.checked_cap(p_len, 4)?);
-                for _ in 0..p_len {
-                    points.push(self.f32()?);
-                }
+                let points = self.f32_vec(p_len)?;
                 let path_flags = self.u8()?;
                 let paint = self.paint()?;
                 Ok(PaintOp::DrawPath {
@@ -932,14 +1018,8 @@ impl<'a> Reader<'a> {
                 let origin_y = self.f32()?;
                 let paint = self.paint()?;
                 let count = self.u16()? as usize;
-                let mut glyphs = Vec::with_capacity(self.checked_cap(count, 10)?);
-                for _ in 0..count {
-                    glyphs.push(self.u16()?);
-                }
-                let mut positions = Vec::with_capacity(self.checked_cap(count * 2, 4)?);
-                for _ in 0..count * 2 {
-                    positions.push(self.f32()?);
-                }
+                let glyphs = self.u16_vec(count)?;
+                let positions = self.f32_vec(count * 2)?;
                 Ok(PaintOp::DrawGlyphs {
                     font_id,
                     size,
@@ -988,6 +1068,32 @@ fn unwrap_envelope(
         });
     }
     if (flags & FLAG_ZSTD) != 0 {
+        if let Ok(Some(content_size)) = zstd::zstd_safe::get_frame_content_size(remaining) {
+            let content_size = content_size as usize;
+            if content_size > max_decompressed_bytes {
+                return Err(DecodeError::PayloadTooLarge {
+                    max: max_decompressed_bytes,
+                });
+            }
+            let mut decompressed = Vec::<u8>::with_capacity(content_size);
+            let written = ZSTD_DCTX
+                .with(|cell| {
+                    let mut dctx = cell.borrow_mut();
+                    dctx.decompress(&mut decompressed, remaining)
+                })
+                .map_err(|code| {
+                    DecodeError::DecompressFailed(std::io::Error::other(
+                        zstd::zstd_safe::get_error_name(code),
+                    ))
+                })?;
+            debug_assert_eq!(written, decompressed.len());
+            if decompressed.len() > max_decompressed_bytes {
+                return Err(DecodeError::PayloadTooLarge {
+                    max: max_decompressed_bytes,
+                });
+            }
+            return Ok((msg_type, std::borrow::Cow::Owned(decompressed)));
+        }
         use std::io::Read;
         let decoder = zstd::stream::read::Decoder::new(remaining)?;
         let mut limited = decoder.take((max_decompressed_bytes as u64).saturating_add(1));
@@ -1330,16 +1436,32 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
     Writer::wrap_envelope(msg_type, &w.buf)
 }
 
+fn take_tail_bytes(
+    payload: std::borrow::Cow<'_, [u8]>,
+    offset: usize,
+    len: usize,
+) -> Result<Vec<u8>, DecodeError> {
+    let end = offset.checked_add(len).ok_or(DecodeError::UnexpectedEof)?;
+    if end > payload.len() {
+        return Err(DecodeError::UnexpectedEof);
+    }
+    match payload {
+        std::borrow::Cow::Owned(mut v) => {
+            if offset > 0 {
+                v.copy_within(offset..end, 0);
+            }
+            v.truncate(len);
+            Ok(v)
+        }
+        std::borrow::Cow::Borrowed(s) => Ok(s[offset..end].to_vec()),
+    }
+}
+
 pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError> {
     let (msg_type, payload) = unwrap_envelope(frame, MAX_SERVER_DECOMPRESSED_BYTES)?;
-    let mut r = Reader::new(&payload);
     match msg_type {
-        MSG_HELLO_ACK => Ok(ServerMessage::HelloAck {
-            session_id: r.str()?,
-            server_time_us: r.u64()?,
-            capabilities: r.u32()?,
-        }),
         MSG_DEFINE_FONT => {
+            let mut r = Reader::new(&payload);
             let font_id = r.u64()?;
             let ttc_index = r.u32()?;
             let family_hint = r.str()?;
@@ -1352,16 +1474,18 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                 });
             }
             let data_len = r.u32()? as usize;
-            let data = r.take(data_len)?.to_vec();
-            Ok(ServerMessage::DefineFont {
+            let data_offset = r.pos;
+            let data = take_tail_bytes(payload, data_offset, data_len)?;
+            return Ok(ServerMessage::DefineFont {
                 font_id,
                 ttc_index,
                 family_hint,
                 axes,
                 data,
-            })
+            });
         }
         MSG_DEFINE_IMAGE => {
+            let mut r = Reader::new(&payload);
             let image_id = r.u64()?;
             let enc_raw = r.u8()?;
             let encoding = ImageEncoding::from_u8(enc_raw)
@@ -1369,15 +1493,49 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
             let width = r.u32()?;
             let height = r.u32()?;
             let data_len = r.u32()? as usize;
-            let data = r.take(data_len)?.to_vec();
-            Ok(ServerMessage::DefineImage {
+            let data_offset = r.pos;
+            let data = take_tail_bytes(payload, data_offset, data_len)?;
+            return Ok(ServerMessage::DefineImage {
                 image_id,
                 encoding,
                 width,
                 height,
                 data,
-            })
+            });
         }
+        MSG_UPDATE_EXTERNAL_TEXTURE => {
+            let mut r = Reader::new(&payload);
+            let surface_id = r.u64()?;
+            let codec_raw = r.u8()?;
+            let codec = TextureCodec::from_u8(codec_raw)
+                .ok_or(DecodeError::InvalidEnum("TextureCodec", codec_raw))?;
+            let width = r.u32()?;
+            let height = r.u32()?;
+            let timestamp_us = r.u64()?;
+            let is_keyframe = r.u8()? != 0;
+            let len = r.u32()? as usize;
+            let data_offset = r.pos;
+            let data = take_tail_bytes(payload, data_offset, len)?;
+            return Ok(ServerMessage::UpdateExternalTexture {
+                surface_id,
+                codec,
+                width,
+                height,
+                timestamp_us,
+                is_keyframe,
+                data,
+            });
+        }
+        _ => {}
+    }
+    let mut r = Reader::new(&payload);
+    match msg_type {
+        MSG_HELLO_ACK => Ok(ServerMessage::HelloAck {
+            session_id: r.str()?,
+            server_time_us: r.u64()?,
+            capabilities: r.u32()?,
+        }),
+        MSG_DEFINE_FONT | MSG_DEFINE_IMAGE | MSG_UPDATE_EXTERNAL_TEXTURE => unreachable!(),
         MSG_DEFINE_DISPLAY_LIST => {
             let display_list_id = r.u64()?;
             let bounds = r.rect()?;
@@ -1559,27 +1717,6 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                 nodes,
             })
         }
-        MSG_UPDATE_EXTERNAL_TEXTURE => {
-            let surface_id = r.u64()?;
-            let codec_raw = r.u8()?;
-            let codec = TextureCodec::from_u8(codec_raw)
-                .ok_or(DecodeError::InvalidEnum("TextureCodec", codec_raw))?;
-            let width = r.u32()?;
-            let height = r.u32()?;
-            let timestamp_us = r.u64()?;
-            let is_keyframe = r.u8()? != 0;
-            let len = r.u32()? as usize;
-            let data = r.take(len)?.to_vec();
-            Ok(ServerMessage::UpdateExternalTexture {
-                surface_id,
-                codec,
-                width,
-                height,
-                timestamp_us,
-                is_keyframe,
-                data,
-            })
-        }
         MSG_AUDIO_CHUNK => {
             let stream_id = r.u32()?;
             let codec_raw = r.u8()?;
@@ -1665,6 +1802,489 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
         }),
         other => Err(DecodeError::UnknownMessageType(other)),
     }
+}
+
+/// Unwrap and (if needed) zstd-decompress a server frame envelope using the
+/// thread-local reusable zstd context.
+pub fn decode_server_envelope(
+    frame: &[u8],
+) -> Result<(u8, std::borrow::Cow<'_, [u8]>), DecodeError> {
+    unwrap_envelope(frame, MAX_SERVER_DECOMPRESSED_BYTES)
+}
+
+/// Decode a batch of wire frames in parallel across warm worker threads when the
+/// batch contains multiple large/compressed frames, preserving exact input order.
+pub fn decode_server_messages_batch<T: AsRef<[u8]> + Sync>(
+    frames: &[T],
+) -> Result<Vec<ServerMessage>, DecodeError> {
+    let total_bytes: usize = frames.iter().map(|f| f.as_ref().len()).sum();
+    if frames.len() < 2 || total_bytes < 48 * 1024 {
+        let mut out = Vec::with_capacity(frames.len());
+        for f in frames {
+            out.push(decode_server_message(f.as_ref())?);
+        }
+        return Ok(out);
+    }
+
+    // Partition into parallel work items for heavy frames (>= 16 KiB wire) while
+    // decoding tiny frames inline on the calling thread.
+    let heavy_count = frames.iter().filter(|f| f.as_ref().len() >= 16 * 1024).count();
+    if heavy_count < 2 {
+        let mut out = Vec::with_capacity(frames.len());
+        for f in frames {
+            out.push(decode_server_message(f.as_ref())?);
+        }
+        return Ok(out);
+    }
+
+    let mut slots: Vec<Option<Result<ServerMessage, DecodeError>>> =
+        (0..frames.len()).map(|_| None).collect();
+
+    // Dispatch heavy frames across a persistent worker pool so each worker keeps a
+    // hot thread-local ZSTD_DCtx with zero thread-spawn overhead.
+    static POOL: std::sync::OnceLock<DecodePool> = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(DecodePool::new);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<(usize, Result<ServerMessage, DecodeError>)>();
+    let mut in_flight = 0usize;
+    let mut heavy_seen = 0usize;
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let slice = frame.as_ref();
+        if slice.len() >= 16 * 1024 {
+            heavy_seen += 1;
+            // Keep the first heavy frame on the caller thread so we don't sit idle
+            // while workers decode the remaining heavy frames concurrently.
+            if heavy_seen == 1 {
+                continue;
+            }
+            let ptr = slice.as_ptr() as usize;
+            let len = slice.len();
+            let tx = done_tx.clone();
+            pool.submit(Box::new(move || {
+                // SAFETY: `frames` stays alive and immutable until we collect all `in_flight` replies below.
+                let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+                let _ = tx.send((idx, decode_server_message(bytes)));
+            }));
+            in_flight += 1;
+        }
+    }
+    drop(done_tx);
+
+    // Decode the first heavy frame + all lightweight frames on the calling thread in parallel with workers.
+    let mut first_heavy = true;
+    for (idx, frame) in frames.iter().enumerate() {
+        let slice = frame.as_ref();
+        if slice.len() >= 16 * 1024 {
+            if first_heavy {
+                first_heavy = false;
+                slots[idx] = Some(decode_server_message(slice));
+            }
+        } else {
+            slots[idx] = Some(decode_server_message(slice));
+        }
+    }
+
+    for _ in 0..in_flight {
+        let (idx, res) = done_rx.recv().expect("decode pool worker disconnected");
+        slots[idx] = Some(res);
+    }
+
+    let mut out = Vec::with_capacity(frames.len());
+    for slot in slots {
+        out.push(slot.expect("missing decoded frame")?);
+    }
+    Ok(out)
+}
+
+struct DecodePool {
+    tx: std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>,
+}
+
+impl DecodePool {
+    fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 6))
+            .unwrap_or(4);
+        for i in 0..workers {
+            let rx = std::sync::Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("bvs-decode-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let guard = rx.lock().unwrap();
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(f) => f(),
+                            Err(_) => break,
+                        }
+                    }
+                });
+        }
+        Self { tx }
+    }
+
+    fn submit(&self, job: Box<dyn FnOnce() + Send>) {
+        let _ = self.tx.send(job);
+    }
+}
+
+/// Borrowed paint metadata for zero-allocation DisplayList streaming.
+#[derive(Debug)]
+pub struct BorrowedPaint<'a> {
+    pub color: u32,
+    pub stroke: bool,
+    pub stroke_width: f32,
+    pub antialias: bool,
+    pub blend_mode: BlendMode,
+    pub shader: Option<PaintShader>,
+    pub blur_sigma: Option<f32>,
+    pub dash: Option<(f32, &'a [u8])>,
+}
+
+/// Borrowed PaintOp for zero-allocation direct wire-to-SkPicture compilation.
+#[derive(Debug)]
+pub enum BorrowedPaintOp<'a> {
+    Save,
+    Restore,
+    SaveLayer {
+        bounds: Option<Rect>,
+        alpha: u8,
+        blend_mode: BlendMode,
+        blur_sigma: f32,
+    },
+    Translate { dx: f32, dy: f32 },
+    Scale { sx: f32, sy: f32 },
+    ConcatMatrix { matrix: Matrix2d },
+    ClipRect { rect: Rect, antialias: bool, difference: bool },
+    ClipRRect { rect: Rect, rx: f32, ry: f32, antialias: bool, difference: bool },
+    ClipPath { verbs: &'a [u8], points_le: &'a [u8], antialias: bool, difference: bool, even_odd: bool, inverse: bool },
+    DrawRect { rect: Rect, paint: BorrowedPaint<'a> },
+    DrawRRect { rect: Rect, rx: f32, ry: f32, paint: BorrowedPaint<'a> },
+    DrawDRRect {
+        outer: Rect, outer_rx: f32, outer_ry: f32,
+        inner: Rect, inner_rx: f32, inner_ry: f32,
+        paint: BorrowedPaint<'a>,
+    },
+    DrawOval { rect: Rect, paint: BorrowedPaint<'a> },
+    DrawCircle { cx: f32, cy: f32, radius: f32, paint: BorrowedPaint<'a> },
+    DrawLine { x0: f32, y0: f32, x1: f32, y1: f32, paint: BorrowedPaint<'a> },
+    DrawPath { verbs: &'a [u8], points_le: &'a [u8], even_odd: bool, inverse: bool, paint: BorrowedPaint<'a> },
+    DrawImageRect { image_id: u64, src: Rect, dst: Rect, sampling: u8, alpha: u8 },
+    DrawGlyphs {
+        font_id: u64,
+        size: f32,
+        origin_x: f32,
+        origin_y: f32,
+        paint: BorrowedPaint<'a>,
+        glyphs_le: &'a [u8],
+        positions_le: &'a [u8],
+        count: usize,
+    },
+    DrawText {
+        font_id: u64,
+        size: f32,
+        x: f32,
+        y: f32,
+        paint: BorrowedPaint<'a>,
+        text: &'a str,
+    },
+}
+
+impl<'a> Reader<'a> {
+    #[inline(always)]
+    fn borrowed_paint(&mut self) -> Result<BorrowedPaint<'a>, DecodeError> {
+        let flags = self.u8()?;
+        let color = self.u32()?;
+        let stroke = (flags & PAINT_FLAG_STROKE) != 0;
+        let antialias = (flags & PAINT_FLAG_ANTIALIAS) != 0;
+        let stroke_width = if stroke { self.f32()? } else { 0.0 };
+        let bm_raw = self.u8()?;
+        let blend_mode =
+            BlendMode::from_u8(bm_raw).ok_or(DecodeError::InvalidEnum("BlendMode", bm_raw))?;
+        let shader = if (flags & PAINT_FLAG_SHADER) != 0 {
+            let kind = self.u8()?;
+            match kind {
+                SHADER_LINEAR => {
+                    let x0 = self.f32()?;
+                    let y0 = self.f32()?;
+                    let x1 = self.f32()?;
+                    let y1 = self.f32()?;
+                    let (tile_mode, matrix, colors, positions) = self.read_gradient_stops()?;
+                    Some(PaintShader::Linear(LinearGradient {
+                        x0, y0, x1, y1, tile_mode, matrix, colors, positions,
+                    }))
+                }
+                SHADER_RADIAL => {
+                    let cx = self.f32()?;
+                    let cy = self.f32()?;
+                    let radius = self.f32()?;
+                    let (tile_mode, matrix, colors, positions) = self.read_gradient_stops()?;
+                    Some(PaintShader::Radial(RadialGradient {
+                        cx, cy, radius, tile_mode, matrix, colors, positions,
+                    }))
+                }
+                SHADER_CONICAL => {
+                    let start_x = self.f32()?;
+                    let start_y = self.f32()?;
+                    let start_r = self.f32()?;
+                    let end_x = self.f32()?;
+                    let end_y = self.f32()?;
+                    let end_r = self.f32()?;
+                    let (tile_mode, matrix, colors, positions) = self.read_gradient_stops()?;
+                    Some(PaintShader::Conical(ConicalGradient {
+                        start_x, start_y, start_r, end_x, end_y, end_r,
+                        tile_mode, matrix, colors, positions,
+                    }))
+                }
+                SHADER_SWEEP => {
+                    let cx = self.f32()?;
+                    let cy = self.f32()?;
+                    let start_angle = self.f32()?;
+                    let end_angle = self.f32()?;
+                    let (tile_mode, matrix, colors, positions) = self.read_gradient_stops()?;
+                    Some(PaintShader::Sweep(SweepGradient {
+                        cx, cy, start_angle, end_angle, tile_mode, matrix, colors, positions,
+                    }))
+                }
+                SHADER_IMAGE => {
+                    let image_id = self.u64()?;
+                    let tmx_raw = self.u8()?;
+                    let tmy_raw = self.u8()?;
+                    let tmx = TileMode::from_u8(tmx_raw)
+                        .ok_or(DecodeError::InvalidEnum("TileMode", tmx_raw))?;
+                    let tmy = TileMode::from_u8(tmy_raw)
+                        .ok_or(DecodeError::InvalidEnum("TileMode", tmy_raw))?;
+                    let matrix = self.matrix()?;
+                    Some(PaintShader::Image { image_id, tmx, tmy, matrix })
+                }
+                SHADER_PICTURE => {
+                    let display_list_id = self.u64()?;
+                    let tile = self.rect()?;
+                    let tmx_raw = self.u8()?;
+                    let tmy_raw = self.u8()?;
+                    let tmx = TileMode::from_u8(tmx_raw)
+                        .ok_or(DecodeError::InvalidEnum("TileMode", tmx_raw))?;
+                    let tmy = TileMode::from_u8(tmy_raw)
+                        .ok_or(DecodeError::InvalidEnum("TileMode", tmy_raw))?;
+                    let matrix = self.matrix()?;
+                    Some(PaintShader::Picture { display_list_id, tile, tmx, tmy, matrix })
+                }
+                other => return Err(DecodeError::InvalidEnum("PaintShader", other)),
+            }
+        } else {
+            None
+        };
+        let blur_sigma = if (flags & PAINT_FLAG_BLUR) != 0 {
+            Some(self.f32()?)
+        } else {
+            None
+        };
+        let dash = if (flags & PAINT_FLAG_DASH) != 0 {
+            let phase = self.f32()?;
+            let n = self.u8()? as usize;
+            let bytes = self.take(n * 4)?;
+            Some((phase, bytes))
+        } else {
+            None
+        };
+        Ok(BorrowedPaint {
+            color,
+            stroke,
+            stroke_width,
+            antialias,
+            blend_mode,
+            shader,
+            blur_sigma,
+            dash,
+        })
+    }
+
+    #[inline(always)]
+    fn borrowed_paint_op(&mut self) -> Result<BorrowedPaintOp<'a>, DecodeError> {
+        let op = self.u8()?;
+        match op {
+            OP_SAVE => Ok(BorrowedPaintOp::Save),
+            OP_RESTORE => Ok(BorrowedPaintOp::Restore),
+            OP_SAVE_LAYER => {
+                let bounds = self.opt_rect()?;
+                let alpha = self.u8()?;
+                let bm_raw = self.u8()?;
+                let blend_mode = BlendMode::from_u8(bm_raw)
+                    .ok_or(DecodeError::InvalidEnum("BlendMode", bm_raw))?;
+                let blur_sigma = self.f32()?;
+                Ok(BorrowedPaintOp::SaveLayer { bounds, alpha, blend_mode, blur_sigma })
+            }
+            OP_TRANSLATE => Ok(BorrowedPaintOp::Translate { dx: self.f32()?, dy: self.f32()? }),
+            OP_SCALE => Ok(BorrowedPaintOp::Scale { sx: self.f32()?, sy: self.f32()? }),
+            OP_CONCAT_MATRIX => Ok(BorrowedPaintOp::ConcatMatrix { matrix: self.matrix()? }),
+            OP_CLIP_RECT => {
+                let rect = self.rect()?;
+                let flags = self.u8()?;
+                Ok(BorrowedPaintOp::ClipRect {
+                    rect,
+                    antialias: (flags & 1) != 0,
+                    difference: (flags & 2) != 0,
+                })
+            }
+            OP_CLIP_RRECT => {
+                let rect = self.rect()?;
+                let rx = self.f32()?;
+                let ry = self.f32()?;
+                let flags = self.u8()?;
+                Ok(BorrowedPaintOp::ClipRRect {
+                    rect,
+                    rx,
+                    ry,
+                    antialias: (flags & 1) != 0,
+                    difference: (flags & 2) != 0,
+                })
+            }
+            OP_CLIP_PATH => {
+                let v_len = self.u32()? as usize;
+                let verbs = self.take(v_len)?;
+                let p_len = self.u32()? as usize;
+                let points_le = self.take(p_len.checked_mul(4).ok_or(DecodeError::UnexpectedEof)?)?;
+                let flags = self.u8()?;
+                Ok(BorrowedPaintOp::ClipPath {
+                    verbs,
+                    points_le,
+                    antialias: (flags & 1) != 0,
+                    difference: (flags & 2) != 0,
+                    even_odd: (flags & 4) != 0,
+                    inverse: (flags & 8) != 0,
+                })
+            }
+            OP_DRAW_RECT => Ok(BorrowedPaintOp::DrawRect {
+                rect: self.rect()?,
+                paint: self.borrowed_paint()?,
+            }),
+            OP_DRAW_RRECT => Ok(BorrowedPaintOp::DrawRRect {
+                rect: self.rect()?,
+                rx: self.f32()?,
+                ry: self.f32()?,
+                paint: self.borrowed_paint()?,
+            }),
+            OP_DRAW_DRRECT => Ok(BorrowedPaintOp::DrawDRRect {
+                outer: self.rect()?,
+                outer_rx: self.f32()?,
+                outer_ry: self.f32()?,
+                inner: self.rect()?,
+                inner_rx: self.f32()?,
+                inner_ry: self.f32()?,
+                paint: self.borrowed_paint()?,
+            }),
+            OP_DRAW_OVAL => Ok(BorrowedPaintOp::DrawOval {
+                rect: self.rect()?,
+                paint: self.borrowed_paint()?,
+            }),
+            OP_DRAW_CIRCLE => Ok(BorrowedPaintOp::DrawCircle {
+                cx: self.f32()?,
+                cy: self.f32()?,
+                radius: self.f32()?,
+                paint: self.borrowed_paint()?,
+            }),
+            OP_DRAW_LINE => Ok(BorrowedPaintOp::DrawLine {
+                x0: self.f32()?,
+                y0: self.f32()?,
+                x1: self.f32()?,
+                y1: self.f32()?,
+                paint: self.borrowed_paint()?,
+            }),
+            OP_DRAW_PATH => {
+                let v_len = self.u32()? as usize;
+                let verbs = self.take(v_len)?;
+                let p_len = self.u32()? as usize;
+                let points_le = self.take(p_len.checked_mul(4).ok_or(DecodeError::UnexpectedEof)?)?;
+                let path_flags = self.u8()?;
+                let paint = self.borrowed_paint()?;
+                Ok(BorrowedPaintOp::DrawPath {
+                    verbs,
+                    points_le,
+                    even_odd: (path_flags & 1) != 0,
+                    inverse: (path_flags & 2) != 0,
+                    paint,
+                })
+            }
+            OP_DRAW_IMAGE_RECT => Ok(BorrowedPaintOp::DrawImageRect {
+                image_id: self.u64()?,
+                src: self.rect()?,
+                dst: self.rect()?,
+                sampling: self.u8()?,
+                alpha: self.u8()?,
+            }),
+            OP_DRAW_GLYPHS => {
+                let font_id = self.u64()?;
+                let size = self.f32()?;
+                let origin_x = self.f32()?;
+                let origin_y = self.f32()?;
+                let paint = self.borrowed_paint()?;
+                let count = self.u16()? as usize;
+                let glyphs_le = self.take(count.checked_mul(2).ok_or(DecodeError::UnexpectedEof)?)?;
+                let positions_le =
+                    self.take(count.checked_mul(8).ok_or(DecodeError::UnexpectedEof)?)?;
+                Ok(BorrowedPaintOp::DrawGlyphs {
+                    font_id,
+                    size,
+                    origin_x,
+                    origin_y,
+                    paint,
+                    glyphs_le,
+                    positions_le,
+                    count,
+                })
+            }
+            OP_DRAW_TEXT => Ok(BorrowedPaintOp::DrawText {
+                font_id: self.u64()?,
+                size: self.f32()?,
+                x: self.f32()?,
+                y: self.f32()?,
+                paint: self.borrowed_paint()?,
+                text: self.str_ref()?,
+            }),
+            other => Err(DecodeError::UnknownOpcode(other)),
+        }
+    }
+}
+
+/// Stream a `MSG_DEFINE_DISPLAY_LIST` payload directly without allocating `Vec<PaintOp>` or `String`s.
+/// Calls `on_header(display_list_id, bounds, op_count)` once, then `on_op(op)` for each op.
+pub fn visit_display_list_payload<'a, FH, FO>(
+    payload: &'a [u8],
+    on_header: FH,
+    mut on_op: FO,
+) -> Result<(u64, Rect, &'a [u8], usize), DecodeError>
+where
+    FH: FnOnce(u64, Rect, usize),
+    FO: FnMut(BorrowedPaintOp<'a>),
+{
+    let mut r = Reader::new(payload);
+    let display_list_id = r.u64()?;
+    let bounds = r.rect()?;
+    let op_count = r.u32()? as usize;
+    let ops_len = r.u32()? as usize;
+    let ops_slice = r.take(ops_len)?;
+    on_header(display_list_id, bounds, op_count);
+    let mut ops_r = Reader::new(ops_slice);
+    for _ in 0..op_count {
+        let op = ops_r.borrowed_paint_op()?;
+        on_op(op);
+    }
+    Ok((display_list_id, bounds, ops_slice, op_count))
+}
+
+/// Materialize owned `Vec<PaintOp>` from a previously validated `ops_slice` (only needed on missing-dep fallback).
+pub fn decode_ops_slice(ops_slice: &[u8], op_count: usize) -> Result<Vec<PaintOp>, DecodeError> {
+    let mut ops_r = Reader::new(ops_slice);
+    let mut ops = Vec::with_capacity(ops_r.checked_cap(op_count, 1)?);
+    for _ in 0..op_count {
+        ops.push(ops_r.paint_op()?);
+    }
+    Ok(ops)
 }
 
 pub fn encode_client_message(msg: &ClientMessage) -> Vec<u8> {
