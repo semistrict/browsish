@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bvs_proto::content_id;
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, watch};
 
 static NEXT_SUBSCRIBER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -73,6 +73,8 @@ pub struct SessionSink {
     state: Mutex<(SessionSnapshot, Vec<ActiveSubscriber>)>,
     on_meta_change: Option<mpsc::UnboundedSender<()>>,
     last_scroll_ms: AtomicU64,
+    /// The size, in CSS pixels, the tab last rendered at.
+    rendered_viewport: watch::Sender<(u32, u32)>,
 }
 
 impl SessionSink {
@@ -81,7 +83,23 @@ impl SessionSink {
             state: Mutex::new((SessionSnapshot::default(), Vec::new())),
             on_meta_change,
             last_scroll_ms: AtomicU64::new(0),
+            rendered_viewport: watch::Sender::new((0, 0)),
         }
+    }
+
+    /// Records the viewport size of a scene the tab rendered.
+    pub fn note_rendered_viewport(&self, width: f32, height: f32) {
+        let size = (width.round() as u32, height.round() as u32);
+        self.rendered_viewport.send_if_modified(|current| {
+            let changed = *current != size;
+            *current = size;
+            changed
+        });
+    }
+
+    /// Follows the size the tab renders at, which changes when its window does.
+    pub fn watch_rendered_viewport(&self) -> watch::Receiver<(u32, u32)> {
+        self.rendered_viewport.subscribe()
     }
 
     pub fn note_scroll_activity(&self) {

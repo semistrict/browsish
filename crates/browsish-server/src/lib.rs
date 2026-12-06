@@ -1,6 +1,7 @@
 mod chrome_api;
 mod environment;
 mod extensions_api;
+mod surfaces;
 mod targets;
 mod wt;
 
@@ -226,12 +227,12 @@ impl TabPool {
         self.last_viewport = next;
         Some(next)
     }
+
+    /// The session page viewers show: the active browser tab's, else the first tab's.
+    /// Never an extension surface, which viewers show beside the page (see [`surfaces`]).
     fn active_session(&self) -> Option<(u32, Arc<ChromiumSession>)> {
-        self.tabs
-            .iter()
-            .find(|t| t.tab_id == self.active_tab_id)
-            .or_else(|| self.tabs.first())
-            .map(|t| (t.tab_id, Arc::clone(&t.session)))
+        let tab_id = self.active_page_tab_id()?;
+        self.session_by_id(tab_id).map(|s| (tab_id, s))
     }
 
     fn session_by_id(&self, tab_id: u32) -> Option<Arc<ChromiumSession>> {
@@ -248,6 +249,14 @@ impl TabPool {
             .any(|t| t.tab_id == tab_id && t.kind == TabKind::Tab)
     }
 
+    /// The session of `tab_id` when it is an open extension popup or side panel.
+    fn surface_session(&self, tab_id: u32) -> Option<Arc<ChromiumSession>> {
+        self.tabs
+            .iter()
+            .find(|t| t.tab_id == tab_id && surfaces::is_viewer_surface(t.kind))
+            .map(|t| Arc::clone(&t.session))
+    }
+
     /// The browser tab extension actions, commands and context menus apply to:
     /// the active entry when it is a tab, otherwise the first tab.
     fn active_page_tab_id(&self) -> Option<u32> {
@@ -258,8 +267,7 @@ impl TabPool {
             .map(|t| t.tab_id)
     }
 
-    /// Removes `tab_id`; if it was active, activates a neighbouring tab (preferring
-    /// real tabs over extension surfaces).
+    /// Removes `tab_id`; if it was active, activates a neighbouring browser tab.
     fn remove(&mut self, tab_id: u32) -> Option<RemovedTab> {
         let pos = self.tabs.iter().position(|t| t.tab_id == tab_id)?;
         let entry = self.tabs.remove(pos);
@@ -272,8 +280,7 @@ impl TabPool {
                 .iter()
                 .skip(pos.min(self.tabs.len()))
                 .chain(self.tabs.iter().take(pos))
-                .find(|t| t.kind == TabKind::Tab)
-                .or_else(|| self.tabs.first());
+                .find(|t| t.kind == TabKind::Tab);
             next_active = next.map(|t| (t.tab_id, Arc::clone(&t.session)));
             self.active_tab_id = next_active.as_ref().map_or(0, |(id, _)| *id);
         }
@@ -305,6 +312,7 @@ impl TabPool {
                         url,
                         is_loading,
                         favicon_url,
+                        extension_id: t.extension_id.clone().unwrap_or_default(),
                     }
                 })
                 .collect(),
@@ -879,6 +887,7 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
         )
         .route("/api/viewport", post(set_viewport_handler))
         .route("/ws", get(ws_handler))
+        .route("/ws/surface", get(surface_ws_handler))
         .route("/api/events", get(events_ws_handler))
         .route("/api/wt-info", get(wt_info_handler))
         .route("/api/upload", post(upload_files_handler))
@@ -1884,12 +1893,35 @@ async fn ws_handler(
     Query(params): Query<HashMap<String, String>>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let requested_tab = params.get("tab").and_then(|v| v.parse::<u32>().ok());
-    let read_only = headers
+    let viewer = Viewer::Page {
+        requested_tab: params.get("tab").and_then(|v| v.parse::<u32>().ok()),
+    };
+    let read_only = is_read_only(&headers);
+    ws.on_upgrade(move |socket| handle_ws_socket(socket, state, viewer, read_only))
+}
+
+/// `/ws/surface?tab=<id>`: streams an extension popup or side panel (see [`surfaces`]).
+async fn surface_ws_handler(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<Arc<AppState>>,
+) -> axum::response::Response {
+    let Some(tab_id) = params.get("tab").and_then(|v| v.parse::<u32>().ok()) else {
+        return (StatusCode::BAD_REQUEST, "`tab` must be a surface's tab id").into_response();
+    };
+    let read_only = is_read_only(&headers);
+    ws.on_upgrade(move |socket| {
+        handle_ws_socket(socket, state, Viewer::Surface { tab_id }, read_only)
+    })
+}
+
+/// Whether the edge marked this request as coming from a read-only link.
+fn is_read_only(headers: &HeaderMap) -> bool {
+    headers
         .get("x-browsish-readonly")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    ws.on_upgrade(move |socket| handle_ws_socket(socket, state, requested_tab, read_only))
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 async fn list_tabs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -2400,6 +2432,48 @@ const WS_CLOSE_SELF_NESTED_REASON: &str = "browsish:self-nested";
 enum SessionExit {
     Normal,
     SelfNested,
+    /// The popup or side panel a surface viewer showed has closed.
+    SurfaceClosed,
+}
+
+impl SessionExit {
+    /// The close frame that tells the client not to reconnect, if any.
+    fn close_frame(self) -> Option<CloseFrame> {
+        let (code, reason) = match self {
+            Self::Normal => return None,
+            Self::SelfNested => (WS_CLOSE_SELF_NESTED, WS_CLOSE_SELF_NESTED_REASON),
+            Self::SurfaceClosed => (
+                surfaces::WS_CLOSE_SURFACE_CLOSED,
+                surfaces::WS_CLOSE_SURFACE_CLOSED_REASON,
+            ),
+        };
+        Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        })
+    }
+}
+
+/// What a BVS connection shows.
+#[derive(Debug, Clone, Copy)]
+enum Viewer {
+    /// The active browser tab (`?tab=` picks one), following tab switches. Tab
+    /// management, navigation and the shared viewport go through these connections.
+    Page { requested_tab: Option<u32> },
+    /// One extension popup or side panel, which the client draws over or beside the
+    /// page (see [`surfaces`]).
+    Surface { tab_id: u32 },
+}
+
+fn hello_ack(session_id: &str) -> ServerMessage {
+    ServerMessage::HelloAck {
+        session_id: session_id.to_owned(),
+        server_time_us: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64,
+        capabilities: 0,
+    }
 }
 
 fn parse_client_token(client_name: &str) -> Option<&str> {
@@ -2419,7 +2493,7 @@ fn parse_client_token(client_name: &str) -> Option<&str> {
 async fn handle_ws_socket(
     socket: WebSocket,
     state: Arc<AppState>,
-    requested_tab: Option<u32>,
+    viewer: Viewer,
     read_only: bool,
 ) {
     let session_id = format!(
@@ -2429,7 +2503,7 @@ async fn handle_ws_socket(
             .unwrap_or_default()
             .as_micros()
     );
-    tracing::info!(%session_id, ?requested_tab, read_only, "client connected");
+    tracing::info!(%session_id, ?viewer, read_only, "client connected");
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(256);
@@ -2438,12 +2512,12 @@ async fn handle_ws_socket(
     let sid_clone = session_id.clone();
     let driver_state = Arc::clone(&state);
     let driver = tokio::spawn(async move {
-        drive_session_with_tab(
+        drive_viewer(
             &sid_clone,
             inbound_rx,
             outbound_tx,
             driver_state,
-            requested_tab,
+            viewer,
             read_only,
         )
         .await
@@ -2479,13 +2553,8 @@ async fn handle_ws_socket(
 
     drop(inbound_tx);
     let exit = driver.await.unwrap_or(SessionExit::Normal);
-    if exit == SessionExit::SelfNested {
-        let _ = ws_tx
-            .send(Message::Close(Some(CloseFrame {
-                code: WS_CLOSE_SELF_NESTED,
-                reason: WS_CLOSE_SELF_NESTED_REASON.into(),
-            })))
-            .await;
+    if let Some(frame) = exit.close_frame() {
+        let _ = ws_tx.send(Message::Close(Some(frame))).await;
     }
     tracing::info!(%session_id, ?exit, "client disconnected");
 }
@@ -2497,20 +2566,27 @@ pub async fn drive_session(
     outbound_tx: mpsc::Sender<Vec<u8>>,
     state: Arc<AppState>,
 ) {
-    let _ = drive_session_with_tab(session_id, inbound_rx, outbound_tx, state, None, false).await;
+    let page = Viewer::Page {
+        requested_tab: None,
+    };
+    let _ = drive_viewer(session_id, inbound_rx, outbound_tx, state, page, false).await;
 }
 
-async fn drive_session_with_tab(
+async fn drive_viewer(
     session_id: &str,
     inbound_rx: mpsc::Receiver<Vec<u8>>,
     outbound_tx: mpsc::Sender<Vec<u8>>,
     state: Arc<AppState>,
-    requested_tab: Option<u32>,
+    viewer: Viewer,
     read_only: bool,
 ) -> SessionExit {
     let _active_guard = ActiveClientGuard::enter(Arc::clone(&state));
-    match &state.backend {
-        ProducerBackend::InProcess(_) | ProducerBackend::ExternalChromium(_) => {
+    let chromium = matches!(
+        state.backend,
+        ProducerBackend::InProcess(_) | ProducerBackend::ExternalChromium(_)
+    );
+    match viewer {
+        Viewer::Page { requested_tab } if chromium => {
             drive_chromium_session(
                 session_id,
                 state.start_url.clone(),
@@ -2522,9 +2598,20 @@ async fn drive_session_with_tab(
             )
             .await
         }
-        ProducerBackend::Synthetic => {
+        Viewer::Page { .. } => {
             drive_synthetic_session(session_id, inbound_rx, outbound_tx, read_only).await;
             SessionExit::Normal
+        }
+        Viewer::Surface { tab_id } => {
+            surfaces::drive_surface_session(
+                session_id,
+                inbound_rx,
+                outbound_tx,
+                &state,
+                tab_id,
+                read_only,
+            )
+            .await
         }
     }
 }
@@ -2538,15 +2625,11 @@ async fn drive_chromium_session(
     requested_tab: Option<u32>,
     read_only: bool,
 ) -> SessionExit {
-    let hello_ack = ServerMessage::HelloAck {
-        session_id: session_id.to_owned(),
-        server_time_us: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64,
-        capabilities: 0,
-    };
-    if out_tx.send(encode_server_message(&hello_ack)).await.is_err() {
+    if out_tx
+        .send(encode_server_message(&hello_ack(session_id)))
+        .await
+        .is_err()
+    {
         return SessionExit::Normal;
     }
 
@@ -2581,13 +2664,9 @@ async fn drive_chromium_session(
                     // If a foreground tab was opened externally (e.g. target=_blank / window.open),
                     // or a read-only viewer was waiting for the first tab, smoothly attach to the active tab.
                     let maybe_switch = {
-                        let pool = state.tab_pool.lock().unwrap();
                         let cur_id = active.as_ref().map(|(id, _, _)| *id);
-                        if cur_id != Some(pool.active_tab_id) {
-                            pool.active_session()
-                        } else {
-                            None
-                        }
+                        let pool = state.tab_pool.lock().unwrap();
+                        pool.active_session().filter(|(id, _)| cur_id != Some(*id))
                     };
                     if let Some((next_id, next_s)) = maybe_switch {
                         if let Some((_, prev, sub_id)) = active.take() {
@@ -2669,6 +2748,7 @@ async fn drive_chromium_session(
                                     pool.last_viewport = viewport;
                                 }
                                 if let Some(tid) = requested_tab
+                                    && pool.is_page_tab(tid)
                                     && let Some(s) = pool.session_by_id(tid)
                                 {
                                     pool.active_tab_id = tid;
@@ -2767,9 +2847,14 @@ async fn drive_chromium_session(
                             }
                         }
                         ClientMessage::TabSelect { tab_id } => {
+                            // Only browser tabs: extension surfaces have connections of
+                            // their own and never replace the page.
                             let target = {
                                 let mut pool = state.tab_pool.lock().unwrap();
-                                let found = pool.session_by_id(tab_id);
+                                let found = pool
+                                    .is_page_tab(tab_id)
+                                    .then(|| pool.session_by_id(tab_id))
+                                    .flatten();
                                 if found.is_some() {
                                     pool.active_tab_id = tab_id;
                                 }
@@ -2906,15 +2991,7 @@ async fn drive_synthetic_session(
     let mut producer = SyntheticProducer::new(1280.0, 800.0, 2.0);
     let mut initialized = false;
 
-    let hello_ack = ServerMessage::HelloAck {
-        session_id: session_id.to_owned(),
-        server_time_us: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64,
-        capabilities: 0,
-    };
-    if !send_batch_to_chan(&out_tx, &mut cache, vec![hello_ack]).await {
+    if !send_batch_to_chan(&out_tx, &mut cache, vec![hello_ack(session_id)]).await {
         return;
     }
 
@@ -2955,6 +3032,7 @@ async fn drive_synthetic_session(
                                         url: "browsish://demo".to_owned(),
                                         is_loading: false,
                                         favicon_url: String::new(),
+                                        extension_id: String::new(),
                                     }],
                                 });
                                 msgs
@@ -3054,5 +3132,62 @@ mod tests {
         // Removing the last client returns None and preserves last_viewport.
         assert_eq!(pool.remove_rw_client(desktop), None);
         assert_eq!(pool.last_viewport, (1440.0, 820.0, 2.0));
+    }
+
+    fn test_session() -> Arc<ChromiumSession> {
+        let (session, _handle) = ChromiumSession::from_in_process(
+            "about:blank",
+            BrowserDisplay::new(),
+            None,
+            None,
+            None,
+            |_| {},
+            || {},
+        );
+        Arc::new(session)
+    }
+
+    fn surface(tab_id: u32, kind: TabKind) -> TabEntry {
+        TabEntry {
+            tab_id,
+            session: test_session(),
+            kind,
+            extension_id: Some("hmaofbgpjonamenppkpekefbacnbpmll".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn page_viewers_show_browser_tabs_and_surface_viewers_show_surfaces() {
+        let popup = 1 << 30;
+        let panel = popup + 1;
+        let mut pool = TabPool::default();
+        pool.tabs.push(surface(popup, TabKind::ExtensionPopup));
+        pool.tabs.push(surface(panel, TabKind::ExtensionSidePanel));
+        pool.tabs.push(surface(panel + 1, TabKind::OffscreenDocument));
+        assert!(pool.active_session().is_none(), "a popup is never the page");
+
+        pool.tabs.push(TabEntry::tab(1, test_session()));
+        pool.tabs.push(TabEntry::tab(2, test_session()));
+        assert_eq!(pool.active_session().map(|(id, _)| id), Some(1));
+        pool.active_tab_id = 2;
+        assert_eq!(pool.active_session().map(|(id, _)| id), Some(2));
+
+        assert!(pool.surface_session(popup).is_some());
+        assert!(pool.surface_session(panel).is_some());
+        assert!(pool.surface_session(panel + 1).is_none());
+        assert!(pool.surface_session(2).is_none());
+    }
+
+    #[tokio::test]
+    async fn closing_the_last_tab_never_activates_a_surface() {
+        let mut pool = TabPool::default();
+        pool.tabs.push(TabEntry::tab(1, test_session()));
+        pool.tabs.push(surface(1 << 30, TabKind::ExtensionPopup));
+        pool.active_tab_id = 1;
+
+        let removed = pool.remove(1).expect("tab 1 was open");
+        assert!(removed.was_active);
+        assert!(removed.next_active.is_none());
+        assert_eq!(pool.active_tab_id, 0);
     }
 }

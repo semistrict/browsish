@@ -176,6 +176,8 @@ export interface TabInfo {
   url: string;
   isLoading: boolean;
   faviconUrl: string;
+  /** The extension that owns a popup, side panel or offscreen document; empty for tabs. */
+  extensionId: string;
 }
 
 export const AX_FLAG_FOCUSABLE = 1 << 0;

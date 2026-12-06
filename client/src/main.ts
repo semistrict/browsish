@@ -3,24 +3,6 @@ import { BvsAudioPlayer } from "./audio/player";
 import { BackgroundPause } from "./background_pause";
 import { ChromeUiController } from "./chrome_ui";
 import {
-  encodeA11yAction,
-  encodeClientHello,
-  encodeClipboardPaste,
-  encodeContextMenuRequest,
-  encodeFindInPage,
-  encodeKeyEvent,
-  encodeNavAction,
-  encodeNavigate,
-  encodePointerEvent,
-  encodeScrollEvent,
-  encodeSelectOption,
-  encodeTabClose,
-  encodeTabCreate,
-  encodeTabSelect,
-  encodeViewportResize,
-} from "./bvs/codec";
-import {
-  type A11yActionKind,
   CURSOR_CSS,
   CURSOR_REGION_EDITABLE,
   CURSOR_REGION_FIXED,
@@ -30,8 +12,6 @@ import {
   type SelectOptionItem,
   type TabInfo,
 } from "./bvs/types";
-import { BrowsishRenderer, type RenderStats } from "./renderer/engine";
-import { ScrollWireCoalescer } from "./renderer/scroll";
 import { TouchController, ViewZoomController, type ViewZoomState } from "./renderer/touch";
 import {
   computeSceneFit,
@@ -39,18 +19,11 @@ import {
   viewPointToScene,
   type SceneFit,
 } from "./renderer/viewport";
-import type { MainToWorkerMsg, WorkerToMainMsg } from "./renderer/worker-protocol";
-import { NET_PROFILES, type NetSimStats } from "./transport/netsim";
-import { BvsAutoTransport, type TransportKind, type WtInfo } from "./transport/wt";
-
-function modifiersFromEvent(e: MouseEvent | KeyboardEvent): number {
-  let m = 0;
-  if (e.shiftKey) m |= 1;
-  if (e.ctrlKey) m |= 2;
-  if (e.altKey) m |= 4;
-  if (e.metaKey) m |= 8;
-  return m;
-}
+import { ClickCounter, keyText, modifiersFromEvent, REMOTE_EDIT_CODES, wireButton } from "./input";
+import { createRemoteView, type RemoteView, type RemoteViewEvent } from "./remote_view";
+import { NET_PROFILES } from "./transport/netsim";
+import { WS_CLOSE_SELF_NESTED } from "./transport/ws";
+import type { TransportKind, WtInfo } from "./transport/wt";
 
 function wsEndpoint(): string {
   const basePath = location.pathname.endsWith(".html")
@@ -76,43 +49,6 @@ function uint8ToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
   }
   return btoa(binary);
-}
-
-interface ClientBackend {
-  resize(w: number, h: number, dpr: number): void;
-  navigate(url: string): void;
-  navAction(action: 0 | 1 | 2): void;
-  setNetProfile(profileId: string): void;
-  pointer(kind: 0 | 1 | 2, button: number, x: number, y: number, modifiers: number): void;
-  wheel(x: number, y: number, deltaX: number, deltaY: number): void;
-  fling(x: number, y: number, vx: number, vy: number): boolean;
-  cancelFling(): void;
-  key(kind: 0 | 1, modifiers: number, code: string, key: string, text: string): void;
-  clipboardPaste(text: string): void;
-  tabCreate(url?: string): void;
-  tabSelect(tabId: number): void;
-  tabClose(tabId: number): void;
-  a11yAction(backendDomNodeId: number, action: A11yActionKind, value?: string): void;
-  findInPage(query: string, forward: boolean, next: boolean): void;
-  selectOption(index: number): void;
-  requestContextMenu(x: number, y: number): void;
-  setViewZoom(
-    scale: number,
-    originX: number,
-    originY: number,
-    panX?: number,
-    panY?: number,
-  ): void;
-  resetBench(): void;
-  /** Drops (true) or re-opens (false) the connection to the browser. */
-  setPaused(paused: boolean): void;
-  capturePng(): Promise<Uint8Array | null>;
-  latestStats(): {
-    render: RenderStats;
-    net: NetSimStats;
-    localScrollY: number;
-    serverScrollY: number;
-  } | null;
 }
 
 async function boot() {
@@ -148,7 +84,7 @@ async function boot() {
   const params = new URLSearchParams(location.search);
   const initialNet = params.get("net") ?? "direct";
   // Opened once, on the first connection: reconnects keep wherever the user went since.
-  let initialRoute = params.get("url");
+  const initialRoute = params.get("url");
   const bareMode = params.get("bare") === "1";
   const forceWs = params.get("transport") === "ws";
   const dprOverride = Number(params.get("dpr"));
@@ -321,9 +257,8 @@ async function boot() {
   let activeTransport: TransportKind = "WebSocket";
   let currentUrl = "";
   let isPageLoading = true;
-  /** Page tabs (the tab strip); `allTargets` also has extension popups and side panels. */
+  /** Page tabs (the tab strip); the target list also has extension popups and side panels. */
   let currentTabs: TabInfo[] = [];
-  let allTargets: TabInfo[] = [];
   let activeTabId = 0;
   let pendingTabSelectId: number | null = null;
   let pendingTabSelectAt = 0;
@@ -988,7 +923,7 @@ async function boot() {
     }
   };
 
-  let backend: ClientBackend;
+  let backend: RemoteView;
   const initialVp = currentViewport();
   let sceneViewportW = initialVp.w;
   let sceneViewportH = initialVp.h;
@@ -1097,7 +1032,6 @@ async function boot() {
 
   const renderTabBar = (nextActiveId: number, targets: TabInfo[]) => {
     const prevActiveId = activeTabId;
-    allTargets = targets;
     const tabs = targets.filter((t) => t.kind === "tab");
     currentTabs = tabs;
     const stillExists =
@@ -1238,12 +1172,11 @@ async function boot() {
     {
       getActiveTabId: () => activeTabId,
       getTabs: () => currentTabs,
-      getAllTargets: () => allTargets,
       getCurrentUrl: () => currentUrl,
       getCurrentTitle: () => currentTitle,
       navigate: (url) => backend?.navigate(url),
       navAction: (action) => backend?.navAction(action),
-      tabCreate: (url) => backend?.tabCreate(url),
+      tabCreate: (url) => backend?.tabCreate(url ?? ""),
       tabSelect: (tabId) => selectTabOptimistic(tabId),
       tabClose: (tabId) => backend?.tabClose(tabId),
       focusUrlBar: () => {
@@ -1260,301 +1193,98 @@ async function boot() {
         backend?.setViewZoom(1, vp.w * 0.5, vp.h * 0.5, 0, 0);
         return vp;
       },
+      createSurfaceView: (surfaceCanvas, tabId, onEvent) =>
+        createRemoteView(
+          surfaceCanvas,
+          {
+            useWorker,
+            forceSoftware,
+            wsUrl: `${wsEndpoint()}/surface?tab=${tabId}`,
+            wtUrl: null,
+            wtCertHashBase64: null,
+            netProfile: netSelect.value,
+            initialRoute: null,
+            viewportW: 1,
+            viewportH: 1,
+            dpr: currentViewport().dpr,
+            clientName: "browsish-surface",
+          },
+          onEvent,
+        ),
+      focusPage: () => canvas.focus({ preventScroll: true }),
     },
     bareMode,
   );
 
-  if (useWorker) {
-    const offscreen = canvas.transferControlToOffscreen();
-    const worker = new Worker(new URL("./renderer/worker.ts", import.meta.url), {
-      type: "module",
-    });
-    let cachedStats: ReturnType<ClientBackend["latestStats"]> = null;
-    let nextCaptureId = 1;
-    const pendingCaptures = new Map<number, (png: Uint8Array | null) => void>();
-    const sendToWorker = (msg: MainToWorkerMsg, transfer?: Transferable[]) => {
-      if (transfer) worker.postMessage(msg, transfer);
-      else worker.postMessage(msg);
-    };
-
-    worker.addEventListener("message", (ev: MessageEvent<WorkerToMainMsg>) => {
-      const msg = ev.data;
-      if (msg.type === "status") onStatus(msg.connected, msg.transport);
-      else if (msg.type === "pageMeta") onPageMeta(msg);
-      else if (msg.type === "stats") {
-        cachedStats = {
-          render: msg.render,
-          net: msg.net,
-          localScrollY: msg.localScrollY,
-          serverScrollY: msg.serverScrollY,
-        };
-      } else if (msg.type === "pngCaptured") {
-        const resolve = pendingCaptures.get(msg.reqId);
-        if (resolve) {
-          pendingCaptures.delete(msg.reqId);
-          resolve(msg.png);
-        }
-      } else if (msg.type === "clipboardCopy") {
-        onClipboardCopy(msg.text);
-      } else if (msg.type === "tabList") {
-        renderTabBar(msg.activeTabId, msg.tabs);
-      } else if (msg.type === "a11yTree") {
-        if (!bareMode) {
-          a11yOverlay.update(msg.treeSeq, msg.focusedNodeId, msg.nodes);
-        }
-      } else if (msg.type === "audioChunk") {
-        audioPlayer.enqueue(
-          msg.streamId,
-          msg.codec,
-          msg.sampleRate,
-          msg.channels,
-          msg.timestampUs,
-          msg.data,
-        );
-      } else if (msg.type === "findResult") {
-        onFindResult(msg.activeMatch, msg.totalMatches);
-      } else if (msg.type === "selectPopup") {
-        onSelectPopup(msg.rect, msg.selectedIndex, msg.options);
-      } else if (msg.type === "fileChooserOpened") {
-        onFileChooserOpened(msg.backendDomNodeId, msg.multiple);
-      } else if (msg.type === "downloadReady") {
-        onDownloadReady(msg.downloadId, msg.filename, msg.sizeBytes);
-      } else if (msg.type === "cursorRegions") {
-        onCursorRegions(msg.scrollX, msg.scrollY, msg.regions);
-      } else if (msg.type === "contextMenu") {
-        onContextMenu(msg);
-      } else if (msg.type === "scrollSync") {
-        onScrollSync(msg.localX, msg.localY);
-      } else if (msg.type === "sceneViewport") {
-        onSceneViewport(msg.viewportW, msg.viewportH);
-      } else if (msg.type === "selfNested") {
-        onSelfNested();
-      } else if (msg.type === "error") {
-        hud.textContent = `Worker error: ${msg.message}`;
-      }
-    });
-
-    sendToWorker(
-      {
-        type: "init",
-        canvas: offscreen,
-        wsUrl: wsEndpoint(),
-        wtUrl,
-        wtCertHashBase64,
-        initialNetProfile: netSelect.value,
-        initialRoute,
-        viewportW: initialVp.w,
-        viewportH: initialVp.h,
-        dpr: initialVp.dpr,
-        clientToken,
-      },
-      [offscreen],
-    );
-
-    backend = {
-      resize: (viewportW, viewportH, dpr) =>
-        sendToWorker({ type: "resize", viewportW, viewportH, dpr }),
-      navigate: (url) => sendToWorker({ type: "navigate", url }),
-      navAction: (action) => sendToWorker({ type: "navAction", action }),
-      setNetProfile: (profileId) => sendToWorker({ type: "setNetProfile", profileId }),
-      pointer: (kind, button, x, y, modifiers) =>
-        sendToWorker({ type: "pointer", kind, button, x, y, modifiers }),
-      wheel: (x, y, deltaX, deltaY) => sendToWorker({ type: "wheel", x, y, deltaX, deltaY }),
-      fling: (x, y, vx, vy) => {
-        sendToWorker({ type: "fling", x, y, vx, vy });
-        return true;
-      },
-      cancelFling: () => sendToWorker({ type: "cancelFling" }),
-      key: (kind, modifiers, code, key, text) =>
-        sendToWorker({ type: "key", kind, modifiers, code, key, text }),
-      clipboardPaste: (text) => sendToWorker({ type: "clipboardPaste", text }),
-      tabCreate: (url = "") => sendToWorker({ type: "tabCreate", url }),
-      tabSelect: (tabId) => sendToWorker({ type: "tabSelect", tabId }),
-      tabClose: (tabId) => sendToWorker({ type: "tabClose", tabId }),
-      a11yAction: (backendDomNodeId, action, value = "") =>
-        sendToWorker({ type: "a11yAction", backendDomNodeId, action, value }),
-      findInPage: (query, forward, next) =>
-        sendToWorker({ type: "findInPage", query, forward, next }),
-      selectOption: (index) => sendToWorker({ type: "selectOption", index }),
-      requestContextMenu: (x, y) => sendToWorker({ type: "contextMenuRequest", x, y }),
-      setViewZoom: (scale, originX, originY, panX, panY) =>
-        sendToWorker({ type: "setViewZoom", scale, originX, originY, panX, panY }),
-      resetBench: () => sendToWorker({ type: "resetBench" }),
-      setPaused: (paused) => sendToWorker({ type: "setPaused", paused }),
-      capturePng: () =>
-        new Promise((resolve) => {
-          const reqId = nextCaptureId++;
-          pendingCaptures.set(reqId, resolve);
-          sendToWorker({ type: "capturePng", reqId });
-        }),
-      latestStats: () => cachedStats,
-    };
-  } else {
-    const renderer = await BrowsishRenderer.create(canvas, "MainThread", false, forceSoftware);
-    renderer.resize(initialVp.w, initialVp.h, initialVp.dpr);
-    let inputSeq = 0n;
-
-    const ws = new BvsAutoTransport(wsEndpoint(), wtUrl, wtCertHashBase64, netSelect.value, {
-      onOpen: () => {
-        onStatus(true, ws.kind());
-        const vp = currentViewport();
-        ws.send(
-          encodeClientHello(vp.w, vp.h, vp.dpr, `browsish-web-canvaskit#${clientToken}`),
-        );
-        if (initialRoute) {
-          ws.send(encodeNavigate(initialRoute));
-          initialRoute = null;
-        }
-      },
-      onClose: () => onStatus(false, ws.kind()),
-      onFatalClose: () => onSelfNested(),
-      onMessage: (msg, byteLen, decodeMs) => {
-        renderer.recordWireBytes(byteLen, decodeMs);
-        renderer.handleMessage(msg);
-        if (msg.kind === "PageMeta") onPageMeta(msg);
-        else if (msg.kind === "ClipboardCopy") onClipboardCopy(msg.text);
-        else if (msg.kind === "TabList") {
-          if (msg.activeTabId !== activeTabId) {
-            renderer.scroll.reset();
-            renderer.resetViewZoom();
-          }
-          renderTabBar(msg.activeTabId, msg.tabs);
-        } else if (msg.kind === "AccessibilityTree" && !bareMode) {
-          a11yOverlay.update(msg.treeSeq, msg.focusedNodeId, msg.nodes);
-        } else if (msg.kind === "AudioChunk") {
-          audioPlayer.enqueue(
-            msg.streamId,
-            msg.codec,
-            msg.sampleRate,
-            msg.channels,
-            msg.timestampUs,
-            msg.data,
-          );
-        } else if (msg.kind === "FindResult") {
-          onFindResult(msg.activeMatch, msg.totalMatches);
-        } else if (msg.kind === "SelectPopup") {
-          onSelectPopup(msg.rect, msg.selectedIndex, msg.options);
-        } else if (msg.kind === "FileChooserOpened") {
-          onFileChooserOpened(msg.backendDomNodeId, msg.multiple);
-        } else if (msg.kind === "DownloadReady") {
-          onDownloadReady(msg.downloadId, msg.filename, msg.sizeBytes);
-        } else if (msg.kind === "CursorRegions") {
-          onCursorRegions(msg.scrollX, msg.scrollY, msg.regions);
-        } else if (msg.kind === "ContextMenu") {
-          onContextMenu(msg);
-        } else if (msg.kind === "SceneFrame") {
-          onSceneViewport(msg.viewportW, msg.viewportH);
-          const sc = renderer.scroll.documentScrollOffsets();
-          onScrollSync(sc.localX, sc.localY);
-        }
-      },
-    });
-
-    const scrollCoalescer = new ScrollWireCoalescer((ev) => {
-      ws.send(
-        encodeScrollEvent(
-          ev.seq,
-          ev.scrollId,
-          ev.x,
-          ev.y,
-          ev.deltaX,
-          ev.deltaY,
-          ev.predX,
-          ev.predY,
-        ),
-      );
-    });
-
-    const applyMainWheelDelta = (x: number, y: number, deltaX: number, deltaY: number) => {
-      const scrollId = renderer.scroll.hitTest(x, y);
-      if (scrollId === null) return;
-      inputSeq += 1n;
-      const pred = renderer.scroll.applyLocalDelta(scrollId, deltaX, deltaY, inputSeq);
-      if (pred.changed) {
-        renderer.noteLocalScroll();
-        renderer.markDirty();
-        const sc = renderer.scroll.documentScrollOffsets();
-        onScrollSync(sc.localX, sc.localY);
-      }
-      scrollCoalescer.enqueue({
-        seq: inputSeq,
-        scrollId,
-        x,
-        y,
-        deltaX,
-        deltaY,
-        predX: pred.x,
-        predY: pred.y,
-      });
-    };
-    renderer.setKineticStepHandler(applyMainWheelDelta);
-
-    backend = {
-      resize: (w, h, dpr) => {
-        renderer.resize(w, h, dpr);
-        ws.send(encodeViewportResize(w, h, dpr));
-      },
-      navigate: (url) => ws.send(encodeNavigate(url)),
-      navAction: (action) => ws.send(encodeNavAction(action)),
-      setNetProfile: (profileId) => {
-        ws.setNetProfile(profileId);
-      },
-      pointer: (kind, button, x, y, modifiers) => {
-        inputSeq += 1n;
-        ws.send(encodePointerEvent(inputSeq, kind, button, x, y, modifiers));
-      },
-      wheel: applyMainWheelDelta,
-      fling: (x, y, vx, vy) => renderer.startFling(x, y, vx, vy),
-      cancelFling: () => renderer.cancelFling(),
-      key: (kind, modifiers, code, key, text) => {
-        inputSeq += 1n;
-        ws.send(encodeKeyEvent(inputSeq, kind, modifiers, code, key, text));
-      },
-      clipboardPaste: (text) => ws.send(encodeClipboardPaste(text)),
-      tabCreate: (url = "") => {
-        scrollCoalescer.reset();
-        renderer.cancelFling();
-        renderer.scroll.reset();
-        renderer.resetViewZoom();
-        ws.send(encodeTabCreate(url));
-      },
-      tabSelect: (tabId) => {
-        scrollCoalescer.reset();
-        renderer.cancelFling();
-        renderer.scroll.reset();
-        renderer.resetViewZoom();
-        ws.send(encodeTabSelect(tabId));
-      },
-      tabClose: (tabId) => {
-        ws.send(encodeTabClose(tabId));
-      },
-      a11yAction: (backendDomNodeId, action, value = "") =>
-        ws.send(encodeA11yAction(backendDomNodeId, action, value)),
-      findInPage: (query, forward, next) =>
-        ws.send(encodeFindInPage(query, forward, next)),
-      selectOption: (index) => ws.send(encodeSelectOption(index)),
-      requestContextMenu: (x, y) => ws.send(encodeContextMenuRequest(x, y)),
-      setViewZoom: (scale, originX, originY, panX, panY) => {
-        if (typeof panX === "number" && typeof panY === "number") {
-          renderer.setViewZoomState(scale, panX, panY);
-        } else {
-          renderer.setViewZoom(scale, originX, originY);
-        }
-      },
-      resetBench: () => renderer.resetPeaks(),
-      setPaused: (paused) => ws.setPaused(paused),
-      capturePng: async () => renderer.capturePng(),
-      latestStats: () => {
-        const sc = renderer.scroll.primaryScrollOffsets();
-        return {
-          render: renderer.getStats(),
-          net: ws.getNetStats(),
-          localScrollY: Math.round(sc.localY),
-          serverScrollY: Math.round(sc.serverY),
-        };
-      },
-    };
-  }
+  const onRemoteEvent = (ev: RemoteViewEvent) => {
+    switch (ev.type) {
+      case "status":
+        onStatus(ev.connected, ev.transport);
+        break;
+      case "fatalClose":
+        if (ev.code === WS_CLOSE_SELF_NESTED) onSelfNested();
+        break;
+      case "pageMeta":
+        onPageMeta(ev);
+        break;
+      case "clipboardCopy":
+        onClipboardCopy(ev.text);
+        break;
+      case "tabList":
+        renderTabBar(ev.activeTabId, ev.tabs);
+        break;
+      case "a11yTree":
+        if (!bareMode) a11yOverlay.update(ev.treeSeq, ev.focusedNodeId, ev.nodes);
+        break;
+      case "audioChunk":
+        audioPlayer.enqueue(ev.streamId, ev.codec, ev.sampleRate, ev.channels, ev.timestampUs, ev.data);
+        break;
+      case "findResult":
+        onFindResult(ev.activeMatch, ev.totalMatches);
+        break;
+      case "selectPopup":
+        onSelectPopup(ev.rect, ev.selectedIndex, ev.options);
+        break;
+      case "fileChooserOpened":
+        onFileChooserOpened(ev.backendDomNodeId, ev.multiple);
+        break;
+      case "downloadReady":
+        onDownloadReady(ev.downloadId, ev.filename, ev.sizeBytes);
+        break;
+      case "cursorRegions":
+        onCursorRegions(ev.scrollX, ev.scrollY, ev.regions);
+        break;
+      case "contextMenu":
+        onContextMenu(ev);
+        break;
+      case "scrollSync":
+        onScrollSync(ev.localX, ev.localY);
+        break;
+      case "sceneViewport":
+        onSceneViewport(ev.viewportW, ev.viewportH);
+        break;
+      case "error":
+        hud.textContent = `Worker error: ${ev.message}`;
+        break;
+    }
+  };
+  backend = await createRemoteView(
+    canvas,
+    {
+      useWorker,
+      forceSoftware,
+      wsUrl: wsEndpoint(),
+      wtUrl,
+      wtCertHashBase64,
+      netProfile: netSelect.value,
+      initialRoute,
+      viewportW: initialVp.w,
+      viewportH: initialVp.h,
+      dpr: initialVp.dpr,
+      clientName: `browsish-web-${useWorker ? "offscreen-worker" : "canvaskit"}#${clientToken}`,
+    },
+    onRemoteEvent,
+  );
 
   const backgroundPause = new BackgroundPause({
     isHidden: () => document.visibilityState === "hidden",
@@ -1831,16 +1561,8 @@ async function boot() {
   // Pointer forwarding with client-side click-count tracking (immune to network jitter),
   // live held-button bitmask propagation, 0ms local CursorRegions hit-testing, and
   // leading-edge pointermove coalescing.
-  let lastDownTimeMs = 0;
-  let lastDownX = 0;
-  let lastDownY = 0;
-  let lastDownButton = -1;
-  let localClickCount = 0;
-  resetClickTracking = () => {
-    localClickCount = 0;
-    lastDownTimeMs = 0;
-    lastDownButton = -1;
-  };
+  const clicks = new ClickCounter();
+  resetClickTracking = () => clicks.reset();
   let pendingMove: { x: number; y: number; buttons: number; modifiers: number } | null = null;
   let moveRafId = 0;
   let lastMoveSentAt = 0;
@@ -2009,7 +1731,7 @@ async function boot() {
         lastHitPassThrough = hit.passThrough;
         setCanvasCursor(CURSOR_CSS[hit.cursor] ?? "default");
       }
-      const wireBtn = (0 & 0x0f) | ((Math.max(1, clickCount) & 0x03) << 4);
+      const wireBtn = wireButton(0, Math.max(1, clickCount));
       backend.pointer(0, 0x80, x, y, 0);
       backend.pointer(1, wireBtn, x, y, 0);
       backend.pointer(2, wireBtn, x, y, 0);
@@ -2144,24 +1866,8 @@ async function boot() {
     lastPointerX = x;
     lastPointerY = y;
     isPointerDragging = true;
-    const now = e.timeStamp;
-    if (
-      e.button === lastDownButton &&
-      now - lastDownTimeMs <= 500 &&
-      Math.abs(x - lastDownX) <= 6 &&
-      Math.abs(y - lastDownY) <= 6
-    ) {
-      localClickCount = (localClickCount % 3) + 1;
-    } else {
-      localClickCount = 1;
-    }
-    lastDownTimeMs = now;
-    lastDownX = x;
-    lastDownY = y;
-    lastDownButton = e.button;
-    // Pack client-computed clickCount (1..3) into bits 4..5 of button byte.
-    const wireBtn = (e.button & 0x0f) | ((localClickCount & 0x03) << 4);
-    backend.pointer(1, wireBtn, x, y, modifiersFromEvent(e));
+    const clickCount = clicks.press(e.button, x, y, e.timeStamp);
+    backend.pointer(1, wireButton(e.button, clickCount), x, y, modifiersFromEvent(e));
   });
   canvas.addEventListener("pointerup", (e) => {
     if (e.pointerType === "touch") return;
@@ -2179,8 +1885,7 @@ async function boot() {
     lastPointerX = x;
     lastPointerY = y;
     applyLocalCursor(x, y);
-    const wireBtn = (e.button & 0x0f) | ((Math.max(1, localClickCount) & 0x03) << 4);
-    backend.pointer(2, wireBtn, x, y, modifiersFromEvent(e));
+    backend.pointer(2, wireButton(e.button, clicks.current()), x, y, modifiersFromEvent(e));
   });
   canvas.addEventListener("pointercancel", (e) => {
     if (e.pointerType === "touch") return;
@@ -2443,7 +2148,6 @@ async function boot() {
   });
 
   // Keyboard forwarding + remote editing shortcuts
-  const REMOTE_EDIT_CODES = new Set(["KeyA", "KeyC", "KeyX", "KeyZ", "KeyY"]);
   canvas.addEventListener("keydown", (e) => {
     const accel = e.metaKey || e.ctrlKey;
     if (accel) {
@@ -2496,8 +2200,7 @@ async function boot() {
       return;
     }
     e.preventDefault();
-    const text = e.key.length === 1 ? e.key : "";
-    backend.key(0, modifiersFromEvent(e), e.code, e.key, text);
+    backend.key(0, modifiersFromEvent(e), e.code, e.key, keyText(e));
   });
   canvas.addEventListener("keyup", (e) => {
     const accel = e.metaKey || e.ctrlKey;

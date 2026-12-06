@@ -310,9 +310,16 @@
         color: #4ade80;
         border-color: #14532d;
       }
+      #content-row {
+        position: relative;
+        flex: 1;
+        display: flex;
+        min-height: 0;
+      }
       #viewport-wrap {
         position: relative;
         flex: 1;
+        min-width: 0;
         overflow: hidden;
       }
       #surface {
@@ -827,24 +834,87 @@
         padding: 0 4px;
       }
 
-      /* Extension popup active banner */
-      #ext-popup-banner {
-        position: absolute;
-        top: 8px;
-        right: 12px;
-        z-index: 36;
-        display: none;
-        align-items: center;
-        gap: 10px;
-        padding: 6px 10px;
+      /* Extension popup: a bubble under its toolbar button, over the page (surfaces.ts) */
+      .ext-popup-bubble {
+        position: fixed;
+        z-index: 50;
+        overflow: hidden;
         border-radius: 8px;
-        background: rgba(15, 23, 42, 0.96);
-        border: 1px solid #0284c7;
-        font-size: 12px;
-        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+        background: #fff;
+        box-shadow:
+          0 0 0 1px rgba(0, 0, 0, 0.18),
+          0 2px 6px 2px rgba(0, 0, 0, 0.22),
+          0 1px 2px rgba(0, 0, 0, 0.35);
+        animation: ext-popup-in 120ms ease-out;
       }
-      #ext-popup-banner.open {
+      .ext-popup-bubble.pending {
+        visibility: hidden;
+      }
+      @keyframes ext-popup-in {
+        from {
+          opacity: 0;
+          transform: translateY(-4px);
+        }
+      }
+      .ext-surface-canvas {
+        display: block;
+        outline: none;
+        touch-action: none;
+        -webkit-touch-callout: none;
+        user-select: none;
+      }
+
+      /* Extension side panel, docked right of the page (surfaces.ts) */
+      #ext-side-panel {
+        display: none;
+        flex: 0 0 auto;
+        flex-direction: column;
+        min-width: 0;
+        background: var(--chrome);
+        border-left: 1px solid var(--border);
+      }
+      #ext-side-panel.open {
         display: flex;
+      }
+      .ext-side-panel-header {
+        flex: 0 0 auto;
+        height: 40px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 0 8px 0 12px;
+        border-bottom: 1px solid var(--border);
+        font-size: 13px;
+        font-weight: 600;
+        user-select: none;
+      }
+      .ext-side-panel-icon {
+        width: 16px;
+        height: 16px;
+        object-fit: contain;
+      }
+      .ext-side-panel-name {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .ext-side-panel-body {
+        flex: 1;
+        min-height: 0;
+        overflow: hidden;
+        background: #fff;
+      }
+      @media (max-width: 600px) {
+        /* No room to dock: the panel covers the page, as a sheet. */
+        #ext-side-panel {
+          position: absolute;
+          inset: 0;
+          z-index: 40;
+          width: auto !important;
+          border-left: 0;
+        }
       }
 
       /* Slide-over drawer (Inbox / Extensions / Permissions / Browser) */
@@ -1459,6 +1529,7 @@
         <span id="status-pill" role="status" aria-live="polite">connecting…</span>
         <div id="load-bar" aria-hidden="true"><div id="load-bar-fill"></div></div>
       </header>
+      <div id="content-row">
       <main id="viewport-wrap">
         <canvas id="surface" tabindex="0" role="presentation"></canvas>
         <input
@@ -1476,10 +1547,6 @@
         <div id="prompt-bar" role="alertdialog" aria-label="Browser permission prompt"></div>
         <div id="js-dialog-backdrop" role="dialog" aria-modal="true" aria-label="Page dialog"></div>
         <div id="notif-toast" role="status" aria-live="polite"></div>
-        <div id="ext-popup-banner">
-          <span id="ext-popup-name">Extension popup</span>
-          <button id="ext-popup-close" class="prompt-btn dismiss" type="button">Close Popup</button>
-        </div>
         <div id="find-bar" role="search" aria-label="Find in page">
           <input id="find-input" type="text" placeholder="Find in page…" aria-label="Find query" />
           <span id="find-count"></span>
@@ -1498,6 +1565,15 @@
         </div>
         <div id="hud" aria-hidden="true">booting CanvasKit…</div>
       </main>
+      <aside id="ext-side-panel" aria-label="Extension side panel">
+        <header class="ext-side-panel-header">
+          <img class="ext-side-panel-icon" alt="" hidden />
+          <span class="ext-side-panel-name"></span>
+          <button class="ext-side-panel-close nav-btn" type="button" title="Close side panel" aria-label="Close side panel">&#215;</button>
+        </header>
+        <div class="ext-side-panel-body"></div>
+      </aside>
+      </div>
       <nav id="mobile-bar" aria-label="Mobile browser controls">
         <button id="m-btn-back" class="m-btn" type="button" aria-label="Back" disabled>&#8592;</button>
         <button id="m-btn-fwd" class="m-btn" type="button" aria-label="Forward" disabled>&#8594;</button>

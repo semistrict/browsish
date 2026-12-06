@@ -594,6 +594,8 @@ pub struct TabInfo {
     pub url: String,
     pub is_loading: bool,
     pub favicon_url: String,
+    /// The extension that owns a popup, side panel or offscreen document; empty for tabs.
+    pub extension_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -26,7 +26,7 @@ All strings are UTF-8 encoded as `u16 byte_len` followed by `byte_len` bytes.
 | `0x05` | `EvictResources` | Drop unused font/image/display-list IDs from client cache |
 | `0x06` | `SceneFrame` | Lightweight compositor tree (`frame_seq`, `ack_input_seq`, `ScrollNode[]`, `LayerQuad[]`) |
 | `0x07` | `PageMeta` | URL, title, cursor shape, navigation state |
-| `0x09` | `TabList` | Active target id + targets (`tab_id u32`, `kind u8`, title, URL, loading, favicon). `kind`: 0 tab, 1 extension popup, 2 extension side panel, 3 offscreen document; clients show only tabs in the tab strip |
+| `0x09` | `TabList` | Active tab id + targets (`tab_id u32`, `kind u8`, title, URL, loading, favicon, owning extension id). `kind`: 0 tab, 1 extension popup, 2 extension side panel, 3 offscreen document. The active target is always a tab; clients show only tabs in the tab strip and draw popups and side panels next to the page over their own connections (see below) |
 
 ## PaintOp Opcodes (inside `DefineDisplayList`)
 
@@ -68,3 +68,12 @@ The client immediately updates its local predicted scroll offset for `scroll_id`
 Every `SceneFrame` carries `ack_input_seq` plus the server's authoritative `scroll_x / scroll_y`.
 - While `frame.ack_input_seq < latest_local_scroll_seq`, the client keeps its local predicted scroll offset (preventing snap-back jitter on high-RTT links).
 - Once `frame.ack_input_seq >= latest_local_scroll_seq`, the client reconciles directly to the server's authoritative offset.
+
+## Connections
+
+| Endpoint | Shows | Closes with |
+|---|---|---|
+| `/ws` (or WebTransport `/wt`) | The active browser tab (`?tab=<id>` picks one), following tab switches. Carries tab management, navigation and the viewport the page connections share. | `4009 browsish:self-nested` when the client is open inside one of the instance's own tabs |
+| `/ws/surface?tab=<id>` | One extension popup or side panel, at the size Chrome gives it. Takes input (pointer, scroll, keys, paste, accessibility actions); viewport, navigation and tab messages are ignored. Read-only links get a read-only stream. | `4010 browsish:surface-closed` when the surface closes (or is not open) |
+
+Clients do not reconnect after either close code.

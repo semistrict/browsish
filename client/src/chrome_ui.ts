@@ -1,4 +1,6 @@
-import type { TabInfo, TabKind } from "./bvs/types";
+import type { TabInfo } from "./bvs/types";
+import type { RemoteView, RemoteViewEvent } from "./remote_view";
+import { ExtensionSurfaces } from "./surfaces";
 import { zipPickedFolder } from "./zip";
 
 export interface PromptRecord {
@@ -69,12 +71,6 @@ export interface ExtensionLogEntry {
   created_at_ms: number;
 }
 
-/** Extension surfaces shown in the overlay banner instead of the tab strip. */
-const SURFACE_LABELS: Partial<Record<TabKind, string>> = {
-  extension_popup: "popup",
-  extension_side_panel: "side panel",
-};
-
 export interface PermissionEntry {
   origin: string;
   permission: string;
@@ -85,8 +81,6 @@ export interface ChromeUiCallbacks {
   getActiveTabId: () => number;
   /** Page tabs shown in the tab strip. */
   getTabs: () => TabInfo[];
-  /** Every target, including extension popups, side panels and offscreen documents. */
-  getAllTargets: () => TabInfo[];
   getCurrentUrl: () => string;
   getCurrentTitle: () => string;
   navigate: (url: string) => void;
@@ -98,6 +92,13 @@ export interface ChromeUiCallbacks {
   toggleHud: () => void;
   getViewport: () => { w: number; h: number; dpr: number };
   applyLocalResize: () => { w: number; h: number; dpr: number };
+  /** Connects `canvas` to an extension popup or side panel. */
+  createSurfaceView: (
+    canvas: HTMLCanvasElement,
+    tabId: number,
+    onEvent: (event: RemoteViewEvent) => void,
+  ) => Promise<RemoteView>;
+  focusPage: () => void;
 }
 
 function getBasePath(): string {
@@ -189,14 +190,7 @@ export class ChromeUiController {
   private toastTimer: number | null = null;
   private pushSupported = false;
   private pushSubscribed = false;
-  /** Extension popup / side panel currently presented in the surface banner. */
-  private shownSurface: { tabId: number; kind: TabKind; extensionId: string | null } | null = null;
-  /**
-   * The browser tab this viewer last showed, which surfaces open over. Null until it has
-   * shown one: a viewer can join while a popup is the active target.
-   */
-  private pageTabId: number | null = null;
-  private knownSurfaceIds = new Set<number>();
+  private readonly surfaces: ExtensionSurfaces;
   private extensionLogs = new Map<string, ExtensionLogEntry[]>();
   private openLogPanels = new Set<string>();
   private refreshExtensionsTimer: number | null = null;
@@ -224,7 +218,6 @@ export class ChromeUiController {
   private mobileBackBtn: HTMLButtonElement | null;
   private mobileFwdBtn: HTMLButtonElement | null;
   private wakeOverlay: HTMLElement | null;
-  private popupBanner: HTMLElement | null;
 
   constructor(cb: ChromeUiCallbacks, bareMode: boolean) {
     this.cb = cb;
@@ -252,7 +245,7 @@ export class ChromeUiController {
     this.mobileBackBtn = document.getElementById("m-btn-back") as HTMLButtonElement | null;
     this.mobileFwdBtn = document.getElementById("m-btn-fwd") as HTMLButtonElement | null;
     this.wakeOverlay = document.getElementById("wake-overlay");
-    this.popupBanner = document.getElementById("ext-popup-banner");
+    this.surfaces = this.createSurfaces();
 
     if (bareMode) return;
 
@@ -350,11 +343,44 @@ export class ChromeUiController {
     this.tabSheetBackdrop?.addEventListener("click", (e) => {
       if (e.target === this.tabSheetBackdrop) this.closeTabSheet();
     });
+  }
 
-    // Extension surface banner
-    document.getElementById("ext-popup-close")?.addEventListener("click", () => {
-      void this.dismissSurface();
-    });
+  private createSurfaces(): ExtensionSurfaces {
+    const content = document.getElementById("viewport-wrap");
+    return new ExtensionSurfaces(
+      {
+        readOnly: this.isReadOnly,
+        createView: (canvas, tabId, onEvent) => this.cb.createSurfaceView(canvas, tabId, onEvent),
+        devicePixelRatio: () => this.cb.getViewport().dpr,
+        contentArea: () => content?.getBoundingClientRect() ?? new DOMRect(0, 0, innerWidth, innerHeight),
+        popupAnchor: (extensionId) => this.popupAnchor(extensionId),
+        describeExtension: (extensionId) => {
+          const ext = this.extensions.find((e) => e.id === extensionId);
+          return {
+            name: ext?.name ?? "Extension",
+            iconUrl: ext?.action?.icon_data_url || ext?.icon_data_url || null,
+          };
+        },
+        closePopup: () => void this.postJson("/api/extensions/popup/close", {}),
+        closeSidePanel: (extensionId) =>
+          void this.postJson(`/api/extensions/${encodeURIComponent(extensionId)}/side-panel`, {
+            tab_id: this.actionTabId(),
+          }),
+        focusPage: () => this.cb.focusPage(),
+      },
+      document.getElementById("ext-side-panel"),
+    );
+  }
+
+  /**
+   * The toolbar button a popup hangs from: its extension's action, else the extensions
+   * menu (as Chrome anchors popups of unpinned extensions).
+   */
+  private popupAnchor(extensionId: string | null): HTMLElement | null {
+    const action = extensionId
+      ? this.extStrip?.querySelector<HTMLElement>(`[data-extension-id="${extensionId}"]`)
+      : null;
+    return action ?? this.btnExtensions;
   }
 
   private setupVisualViewport(): void {
@@ -496,6 +522,7 @@ export class ChromeUiController {
     } else {
       this.connectEventsWs();
     }
+    this.surfaces.setPaused(paused);
   }
 
   private connectEventsWs(): void {
@@ -671,70 +698,7 @@ export class ChromeUiController {
     if (this.tabSheetOpen) {
       this.renderTabSheet(pageTabs, activeTabId);
     }
-    this.syncSurfaces(tabs, activeTabId);
-  }
-
-  /**
-   * Presents extension popups as Chrome does: a popup opened by any means (toolbar
-   * click, keyboard shortcut, chrome.action.openPopup) is shown over the page, and the
-   * page comes back when Chrome closes it.
-   */
-  private syncSurfaces(tabs: TabInfo[], activeTabId: number): void {
-    const pageTabIds = new Set(tabs.filter((t) => t.kind === "tab").map((t) => t.tabId));
-    if (pageTabIds.has(activeTabId)) {
-      this.pageTabId = activeTabId;
-    } else if (this.pageTabId !== null && !pageTabIds.has(this.pageTabId)) {
-      this.pageTabId = null;
-    }
-    const surfaces = tabs.filter((t) => SURFACE_LABELS[t.kind]);
-    const newPopup = surfaces.find((t) => t.kind === "extension_popup" && !this.knownSurfaceIds.has(t.tabId));
-    this.knownSurfaceIds = new Set(surfaces.map((t) => t.tabId));
-    if (this.shownSurface && !this.knownSurfaceIds.has(this.shownSurface.tabId)) {
-      this.hideSurfaceBanner(true);
-    }
-    if (newPopup && !this.isReadOnly) {
-      this.showSurface(newPopup, activeTabId);
-      return;
-    }
-    if (this.shownSurface && activeTabId !== this.shownSurface.tabId) {
-      // The user switched to a page tab; Chrome closes popups when focus leaves them.
-      const leaving = this.shownSurface;
-      this.hideSurfaceBanner(false);
-      if (leaving.kind === "extension_popup") void this.postJson("/api/extensions/popup/close", {});
-    }
-  }
-
-  private showSurface(surface: TabInfo, activeTabId: number): void {
-    const extensionId = surface.url.startsWith("chrome-extension://")
-      ? surface.url.slice("chrome-extension://".length).split("/")[0]
-      : null;
-    this.shownSurface = { tabId: surface.tabId, kind: surface.kind, extensionId };
-    const ext = this.extensions.find((e) => e.id === extensionId);
-    const nameEl = document.getElementById("ext-popup-name");
-    if (nameEl) nameEl.textContent = `${ext?.name ?? "Extension"} ${SURFACE_LABELS[surface.kind]}`;
-    const closeBtn = document.getElementById("ext-popup-close");
-    if (closeBtn) closeBtn.textContent = surface.kind === "extension_popup" ? "Close popup" : "Back to page";
-    this.popupBanner?.classList.add("open");
-    if (activeTabId !== surface.tabId) this.cb.tabSelect(surface.tabId);
-  }
-
-  private hideSurfaceBanner(returnToPage: boolean): void {
-    this.popupBanner?.classList.remove("open");
-    this.shownSurface = null;
-    // Without a known page, the server has already activated a browser tab.
-    if (returnToPage && this.pageTabId !== null) this.cb.tabSelect(this.pageTabId);
-  }
-
-  private async dismissSurface(): Promise<void> {
-    const surface = this.shownSurface;
-    if (!surface) return;
-    if (surface.kind === "extension_popup") {
-      // Closing through Chrome runs the popup's unload handlers; the tab list update
-      // then returns to the page.
-      await this.postJson("/api/extensions/popup/close", {});
-    } else {
-      this.hideSurfaceBanner(true);
-    }
+    this.surfaces.sync(tabs);
   }
 
   private async postJson(path: string, body: unknown): Promise<Record<string, unknown> | null> {
@@ -1000,6 +964,7 @@ export class ChromeUiController {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "ext-toolbar-btn";
+      btn.dataset.extensionId = ext.id;
       btn.title = action.title || ext.name;
       const iconUrl = action.icon_data_url || ext.icon_data_url;
       if (iconUrl) {
@@ -1030,8 +995,15 @@ export class ChromeUiController {
     }
   }
 
-  /** A real toolbar click: Chrome grants activeTab and opens the popup (if any). */
+  /**
+   * A real toolbar click: Chrome grants activeTab and opens the popup (if any). Clicking
+   * the action of the popup that is showing closes it.
+   */
   private async clickExtensionAction(ext: ExtensionRecord): Promise<void> {
+    if (this.surfaces.popupExtensionId() === ext.id) {
+      this.surfaces.dismissPopup(true);
+      return;
+    }
     const reply = await this.postJson(`/api/extensions/${encodeURIComponent(ext.id)}/action`, {
       tab_id: this.actionTabId(),
     });
@@ -1040,14 +1012,9 @@ export class ChromeUiController {
     }
   }
 
-  /**
-   * The browser tab a toolbar click applies to: the shown tab, else the page under the
-   * shown surface. Undefined lets the server pick its active browser tab.
-   */
+  /** The browser tab toolbar clicks apply to: the shown one (else the server picks). */
   private actionTabId(): number | undefined {
-    const active = this.cb.getActiveTabId();
-    if (this.cb.getTabs().some((t) => t.tabId === active)) return active;
-    return this.pageTabId ?? undefined;
+    return this.cb.getActiveTabId() || undefined;
   }
 
   private async loadExtensionLogs(extensionId: string): Promise<void> {
@@ -1602,14 +1569,8 @@ export class ChromeUiController {
     if (ext.enabled) {
       row.append(
         this.drawerButton("Side panel", async () => {
-          await this.postJson(`/api/extensions/${id}/side-panel`, {});
+          await this.postJson(`/api/extensions/${id}/side-panel`, { tab_id: this.actionTabId() });
           this.closeDrawer();
-          window.setTimeout(() => {
-            const panel = this.cb.getAllTargets().find(
-              (t) => t.kind === "extension_side_panel" && t.url.startsWith(`chrome-extension://${ext.id}/`),
-            );
-            if (panel) this.showSurface(panel, this.cb.getActiveTabId());
-          }, 400);
         }),
       );
     }

@@ -28,6 +28,15 @@ popup and side panel as pages). Tabs that Chrome opens on its own — `chrome.ta
 `window.open`, `target=_blank`, options pages, `chrome.identity.launchWebAuthFlow` windows
 — become targets too.
 
+The client presents popups and side panels as Chrome does, alongside the page rather than
+in its place. A popup is a bubble hanging from its toolbar button (or from the extensions
+button, for an extension without one), drawn over the live page at the size Chrome gives
+it; a click outside it, Escape or its toolbar button again closes it through Chrome. A
+side panel docks to the right of the page, which narrows to make room, and its close
+button closes it through Chrome. Each streams over a connection of its own
+(`/ws/surface?tab=<id>`, see `docs/PROTOCOL.md`), so the page keeps streaming
+underneath, and opening a popup in one viewer never switches what another viewer shows.
+
 ## Quick start (local)
 
 ```sh
@@ -46,7 +55,7 @@ pnpm build && curl -s -X POST localhost:4747/api/extensions/<id>/reload
 ```
 
 Open `http://127.0.0.1:4747`, click the extension in the toolbar strip, and the real popup
-appears over the page.
+appears under its button, over the page.
 
 ## Remote (Cloudflare) sessions
 
@@ -171,9 +180,16 @@ badge, clicks context menu items and notifications, answers the permission promp
 evaluates in the offscreen document, opens the side panel and options page, stops/starts
 the service worker, reads its logs and errors, and reloads a rebuild with the same id.
 
+`tests/e2e/test_extension_surfaces.mjs` checks how the client presents the fixture's popup
+and side panel. A second Browsish instance plays the user's browser and clicks through the
+client: the popup is a bubble under its toolbar button at the popup's real size, rendered,
+takes clicks and keys, and closes on a click outside, Escape or its button; the side panel
+docks at its real size, the page narrows to make room, and widens again when it closes.
+
 ```sh
 npm install --prefix deploy/cloudflare/container/mcp
 node tests/e2e/test_extension_dev.mjs --bin target/release/browsish-chrome/browsish
+node tests/e2e/test_extension_surfaces.mjs --bin target/release/browsish-chrome/browsish
 ```
 
 ## Notes and limits

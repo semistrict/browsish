@@ -3912,7 +3912,9 @@ export class BrowsishContainer extends DurableObject<Env> {
 
     const isWsUpgrade =
       request.headers.get("upgrade")?.toLowerCase() === "websocket";
-    if (isWsUpgrade && mode === "r" && url.pathname !== "/ws") {
+    // Read-only links may stream the page and the extension popups and side panels
+    // drawn with it (`/ws/surface`); readOnlyFilter drops their input.
+    if (isWsUpgrade && mode === "r" && url.pathname !== "/ws" && url.pathname !== "/ws/surface") {
       return new Response("WebSocket endpoint requires a read-write link\n", {
         status: 403,
       });

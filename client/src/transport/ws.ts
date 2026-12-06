@@ -2,7 +2,12 @@ import { decodeServerMessage } from "../bvs/codec";
 import type { ServerMessage } from "../bvs/types";
 import { NetworkSimulator, type NetProfile, type NetSimStats } from "./netsim";
 
+/** The viewer opened this Browsish instance inside one of its own tabs. */
 export const WS_CLOSE_SELF_NESTED = 4009;
+/** The extension popup or side panel a surface connection showed has closed. */
+export const WS_CLOSE_SURFACE_CLOSED = 4010;
+/** Close codes after which reconnecting cannot help. */
+const FATAL_CLOSE_CODES = new Set([WS_CLOSE_SELF_NESTED, WS_CLOSE_SURFACE_CLOSED]);
 
 export interface TransportCallbacks {
   onOpen: () => void;
@@ -72,9 +77,9 @@ export class BvsWebSocket {
     ws.addEventListener("close", (ev) => {
       if (this.closed) return;
       this.netSim.reset();
-      if (ev.code === WS_CLOSE_SELF_NESTED) {
+      if (FATAL_CLOSE_CODES.has(ev.code)) {
         this.closed = true;
-        this.cb.onFatalClose?.(ev.code, ev.reason || "browsish:self-nested");
+        this.cb.onFatalClose?.(ev.code, ev.reason);
         return;
       }
       this.cb.onClose();

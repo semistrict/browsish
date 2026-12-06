@@ -523,6 +523,7 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
           url: p.str(),
           isLoading: p.u8() !== 0,
           faviconUrl: p.str(),
+          extensionId: p.str(),
         };
       }
       return { kind: "TabList", activeTabId, tabs };

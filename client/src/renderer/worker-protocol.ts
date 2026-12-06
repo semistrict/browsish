@@ -10,51 +10,28 @@ import type { NetSimStats } from "../transport/netsim";
 import type { TransportKind } from "../transport/wt";
 import type { RenderStats } from "./engine";
 
-export type MainToWorkerMsg =
-  | {
-      type: "init";
-      canvas: OffscreenCanvas;
-      wsUrl: string;
-      wtUrl: string | null;
-      wtCertHashBase64: string | null;
-      initialNetProfile: string;
-      initialRoute: string | null;
-      viewportW: number;
-      viewportH: number;
-      dpr: number;
-      clientToken: string;
-    }
-  | { type: "resize"; viewportW: number; viewportH: number; dpr: number }
-  | { type: "navigate"; url: string }
-  | { type: "navAction"; action: 0 | 1 | 2 }
-  | { type: "setNetProfile"; profileId: string }
-  | { type: "pointer"; kind: 0 | 1 | 2; button: number; x: number; y: number; modifiers: number }
-  | { type: "wheel"; x: number; y: number; deltaX: number; deltaY: number }
-  | { type: "fling"; x: number; y: number; vx: number; vy: number }
-  | { type: "cancelFling" }
-  | { type: "key"; kind: 0 | 1; modifiers: number; code: string; key: string; text: string }
-  | { type: "clipboardPaste"; text: string }
-  | { type: "tabCreate"; url: string }
-  | { type: "tabSelect"; tabId: number }
-  | { type: "tabClose"; tabId: number }
-  | { type: "a11yAction"; backendDomNodeId: number; action: A11yActionKind; value: string }
-  | { type: "findInPage"; query: string; forward: boolean; next: boolean }
-  | { type: "selectOption"; index: number }
-  | { type: "contextMenuRequest"; x: number; y: number }
-  | { type: "resetBench" }
-  | {
-      type: "setViewZoom";
-      scale: number;
-      originX: number;
-      originY: number;
-      panX?: number;
-      panY?: number;
-    }
-  | { type: "capturePng"; reqId: number }
-  | { type: "setPaused"; paused: boolean };
+/** How a remote view connects; see `RemoteSession`. */
+export interface RemoteSessionConfig {
+  wsUrl: string;
+  wtUrl: string | null;
+  wtCertHashBase64: string | null;
+  netProfile: string;
+  /** Opened once, on the first connection. */
+  initialRoute: string | null;
+  viewportW: number;
+  viewportH: number;
+  dpr: number;
+  /** Sent in `ClientHello`; a `#token` suffix lets the server detect self-nesting. */
+  clientName: string;
+  /** Minimum interval between `scrollSync` events. */
+  scrollSyncIntervalMs: number;
+}
 
-export type WorkerToMainMsg =
+/** What a remote view tells the UI, whether it renders in a worker or on the main thread. */
+export type RemoteViewEvent =
   | { type: "status"; connected: boolean; transport: TransportKind }
+  /** The server closed the connection for good (see `FATAL_CLOSE_CODES`). */
+  | { type: "fatalClose"; code: number; reason: string }
   | {
       type: "pageMeta";
       url: string;
@@ -64,14 +41,6 @@ export type WorkerToMainMsg =
       canGoForward: boolean;
       isLoading: boolean;
     }
-  | {
-      type: "stats";
-      render: RenderStats;
-      net: NetSimStats;
-      localScrollY: number;
-      serverScrollY: number;
-    }
-  | { type: "pngCaptured"; reqId: number; png: Uint8Array | null }
   | { type: "clipboardCopy"; text: string }
   | { type: "tabList"; activeTabId: number; tabs: TabInfo[] }
   | { type: "a11yTree"; treeSeq: bigint; focusedNodeId: number; nodes: AxNode[] }
@@ -105,6 +74,57 @@ export type WorkerToMainMsg =
       canGoForward: boolean;
     }
   | { type: "scrollSync"; localX: number; localY: number }
+  /** The remote scene's CSS size changed (the tab's viewport, or a popup's own size). */
   | { type: "sceneViewport"; viewportW: number; viewportH: number }
-  | { type: "selfNested"; reason: string }
+  /** The render worker failed. */
   | { type: "error"; message: string };
+
+export interface RemoteViewStats {
+  render: RenderStats;
+  net: NetSimStats;
+  localScrollY: number;
+  serverScrollY: number;
+}
+
+/** Fire-and-forget operations on a remote view, forwarded verbatim to a worker. */
+export interface RemoteViewCommands {
+  resize(viewportW: number, viewportH: number, dpr: number): void;
+  navigate(url: string): void;
+  navAction(action: 0 | 1 | 2): void;
+  setNetProfile(profileId: string): void;
+  pointer(kind: 0 | 1 | 2, button: number, x: number, y: number, modifiers: number): void;
+  wheel(x: number, y: number, deltaX: number, deltaY: number): void;
+  cancelFling(): void;
+  key(kind: 0 | 1, modifiers: number, code: string, key: string, text: string): void;
+  clipboardPaste(text: string): void;
+  tabCreate(url: string): void;
+  tabSelect(tabId: number): void;
+  tabClose(tabId: number): void;
+  a11yAction(backendDomNodeId: number, action: A11yActionKind, value: string): void;
+  findInPage(query: string, forward: boolean, next: boolean): void;
+  selectOption(index: number): void;
+  requestContextMenu(x: number, y: number): void;
+  setViewZoom(scale: number, originX: number, originY: number, panX?: number, panY?: number): void;
+  resetBench(): void;
+  /** Drops (true) or re-opens (false) the connection to the browser. */
+  setPaused(paused: boolean): void;
+}
+
+export type RemoteViewCommand = {
+  [K in keyof RemoteViewCommands]: {
+    type: "command";
+    name: K;
+    args: Parameters<RemoteViewCommands[K]>;
+  };
+}[keyof RemoteViewCommands];
+
+export type MainToWorkerMsg =
+  | { type: "init"; canvas: OffscreenCanvas; config: RemoteSessionConfig }
+  | RemoteViewCommand
+  | { type: "fling"; x: number; y: number; vx: number; vy: number }
+  | { type: "capturePng"; reqId: number };
+
+export type WorkerToMainMsg =
+  | RemoteViewEvent
+  | ({ type: "stats" } & RemoteViewStats)
+  | { type: "pngCaptured"; reqId: number; png: Uint8Array | null };

@@ -14,14 +14,14 @@
 //   node tests/e2e/test_extension_dev.mjs --base-url http://127.0.0.1:4747 --cdp-url http://127.0.0.1:9222
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+
+import { startBrowsish, startFixtureServer, waitFor } from "./harness.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, "../..");
@@ -46,70 +46,14 @@ const { values: opts } = parseArgs({
   },
 });
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function waitFor(what, fn, timeoutMs = 10_000) {
-  const deadline = Date.now() + timeoutMs;
-  let last;
-  for (;;) {
-    try {
-      const v = await fn();
-      if (v) return v;
-      last = v;
-    } catch (err) {
-      last = err;
-    }
-    if (Date.now() > deadline) {
-      throw new Error(`timed out waiting for ${what}: ${last instanceof Error ? last.message : JSON.stringify(last)}`);
-    }
-    await sleep(150);
-  }
-}
-
-// --- Browser + fixture page ---------------------------------------------------------------
-
-function startFixtureServer() {
-  const server = http.createServer((req, res) => {
-    const html =
-      "<!doctype html><html><head><title>Fixture Target Page</title></head>" +
-      "<body style='margin:0'><h1 style='height:200px;margin:0'>Target page</h1>" +
-      "<a id='link' href='/other'>A link</a></body></html>";
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    res.end(html);
-  });
-  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server)));
-}
+// --- Browser ------------------------------------------------------------------------------
 
 async function startBrowser() {
   if (opts["base-url"]) {
     return { base: opts["base-url"], cdp: opts["cdp-url"] ?? "http://127.0.0.1:9222", stop: async () => {} };
   }
   assert.ok(opts.bin, "pass --bin or --base-url");
-  const profile = await fs.mkdtemp(path.join(os.tmpdir(), "browsish-ext-e2e-profile-"));
-  const proc = spawn(
-    opts.bin,
-    [
-      "--listen", `127.0.0.1:${opts.port}`,
-      "--user-data-dir", profile,
-      "--start-url", "about:blank",
-      `--remote-debugging-port=${opts["cdp-port"]}`,
-      "--remote-debugging-address=127.0.0.1",
-      "--no-sandbox",
-    ],
-    { stdio: ["ignore", "inherit", "inherit"] },
-  );
-  const base = `http://127.0.0.1:${opts.port}`;
-  await waitFor("browsish /healthz", async () => (await fetch(`${base}/healthz`)).ok, 40_000);
-  return {
-    base,
-    cdp: `http://127.0.0.1:${opts["cdp-port"]}`,
-    stop: async () => {
-      proc.kill("SIGTERM");
-      await new Promise((r) => proc.once("exit", r));
-      // Chrome's helper processes may still be flushing the profile briefly.
-      await fs.rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-    },
-  };
+  return startBrowsish({ bin: opts.bin, port: opts.port, cdpPort: opts["cdp-port"] });
 }
 
 // --- MCP client helpers -------------------------------------------------------------------

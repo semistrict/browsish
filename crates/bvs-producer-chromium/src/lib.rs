@@ -32,7 +32,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 const FLAG_ZSTD: u8 = 1 << 0;
@@ -232,6 +232,9 @@ pub struct ChromiumSession {
 
 const MIN_VIEWPORT_W: u32 = 200;
 const MIN_VIEWPORT_H: u32 = 120;
+/// How long a tab's rendered size must hold before it counts as a layout change rather
+/// than a resize in progress.
+const VIEWPORT_SETTLE: Duration = Duration::from_millis(200);
 
 fn clamp_viewport(viewport_w: f32, viewport_h: f32) -> (u32, u32) {
     let w = if viewport_w.is_finite() {
@@ -306,6 +309,53 @@ impl ViewportSizer {
                 }
             }
         }
+    }
+
+    /// Keeps the window fitted as Chrome's own UI changes the room the tab has: a side
+    /// panel opening takes width from the tab after the window was sized, and closing it
+    /// gives the width back. When the size the tab renders at settles away from the
+    /// requested viewport, fits the window again.
+    async fn keep_fitted(self, mut rendered: watch::Receiver<(u32, u32)>) {
+        let mut drift = DriftGuard::default();
+        while rendered.changed().await.is_ok() {
+            loop {
+                match tokio::time::timeout(VIEWPORT_SETTLE, rendered.changed()).await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(_)) => return,
+                    Err(_) => break,
+                }
+            }
+            if self.mobile_emulation.load(Ordering::Relaxed) {
+                continue;
+            }
+            let size = *rendered.borrow_and_update();
+            let wanted = *self.last_viewport.lock().unwrap();
+            if drift.should_refit(size, wanted) {
+                tracing::info!(?size, ?wanted, "tab no longer matches its viewport; refitting the window");
+                self.fit_desktop().await;
+            }
+        }
+    }
+}
+
+/// Refits once per drift (a tab rendering at one size while another is wanted), so a
+/// size the window cannot reach does not refit forever.
+#[derive(Default)]
+struct DriftGuard {
+    refitted: Option<((u32, u32), (u32, u32))>,
+}
+
+impl DriftGuard {
+    fn should_refit(&mut self, rendered: (u32, u32), wanted: (u32, u32)) -> bool {
+        if rendered == wanted || rendered == (0, 0) {
+            self.refitted = None;
+            return false;
+        }
+        if self.refitted == Some((rendered, wanted)) {
+            return false;
+        }
+        self.refitted = Some((rendered, wanted));
+        true
     }
 }
 
@@ -753,6 +803,10 @@ impl ChromiumSession {
         if let Some((w, h)) = viewport {
             *self.last_viewport.lock().unwrap() = (w, h);
             self.apply_viewport();
+            tokio::spawn(
+                self.viewport_sizer()
+                    .keep_fitted(self.sink.watch_rendered_viewport()),
+            );
         }
         spawn_refresh_nav_meta(
             self.cdp.clone(),
@@ -860,17 +914,21 @@ impl ChromiumSession {
     /// Sizes the viewport to `last_viewport`: by device-metrics emulation in mobile mode,
     /// otherwise by resizing the real browser window (see [`BrowserDisplay`]).
     fn apply_viewport(&self) {
-        let viewport = ViewportSizer {
+        let viewport = self.viewport_sizer();
+        if self.mobile_emulation.load(Ordering::Relaxed) {
+            viewport.override_metrics(true);
+        } else {
+            tokio::spawn(async move { viewport.fit_desktop().await });
+        }
+    }
+
+    fn viewport_sizer(&self) -> ViewportSizer {
+        ViewportSizer {
             cdp: self.cdp.clone(),
             display: Arc::clone(&self.display),
             last_viewport: Arc::clone(&self.last_viewport),
             mobile_emulation: Arc::clone(&self.mobile_emulation),
             metrics_override: Arc::clone(&self.metrics_override),
-        };
-        if self.mobile_emulation.load(Ordering::Relaxed) {
-            viewport.override_metrics(true);
-        } else {
-            tokio::spawn(async move { viewport.fit_desktop().await });
         }
     }
 
@@ -2651,6 +2709,7 @@ fn process_bvs_envelope(
                 if layers.is_empty() {
                     return;
                 }
+                sink.note_rendered_viewport(viewport_w, viewport_h);
             }
         }
         MSG_RENDERER_SCENE => {
@@ -2698,6 +2757,14 @@ fn process_bvs_envelope(
                         c.compose(ack)
                     };
                     if let Some(scene_msg) = composed {
+                        if let ServerMessage::SceneFrame {
+                            viewport_w,
+                            viewport_h,
+                            ..
+                        } = &scene_msg
+                        {
+                            sink.note_rendered_viewport(*viewport_w, *viewport_h);
+                        }
                         sink.emit_scene(encode_server_message(&scene_msg));
                     }
                 }
@@ -2892,6 +2959,20 @@ mod context_menu_tests {
         assert_eq!(truncate_utf8_bytes("aéb", 3), "aé");
         assert_eq!(truncate_utf8_bytes("🚀x", 3), "");
         assert_eq!(truncate_utf8_bytes("🚀x", 4), "🚀");
+    }
+
+    #[test]
+    fn drift_guard_refits_once_per_drift() {
+        let mut drift = DriftGuard::default();
+        assert!(!drift.should_refit((0, 0), (1280, 800)), "nothing rendered yet");
+        assert!(!drift.should_refit((1280, 800), (1280, 800)), "fitted");
+        // A side panel opened after the fit: refit once, not again for the same drift.
+        assert!(drift.should_refit((920, 800), (1280, 800)));
+        assert!(!drift.should_refit((920, 800), (1280, 800)));
+        // A different drift is refitted, and so is a recurrence once the tab fitted.
+        assert!(drift.should_refit((1640, 800), (1280, 800)));
+        assert!(!drift.should_refit((1280, 800), (1280, 800)));
+        assert!(drift.should_refit((1640, 800), (1280, 800)));
     }
 
     #[test]
