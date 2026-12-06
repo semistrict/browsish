@@ -103,7 +103,7 @@ fn transport_and_skia_renderer_roundtrip_over_websocket() {
 
     // Connect using a capability-style path to verify path preservation too.
     let ep = RemoteEndpoint::parse(&format!("http://{addr}/i/rw.test.sig")).unwrap();
-    handle.connect(ep, None);
+    handle.connect(ep, None, None, None);
 
     let mut renderer = BvsRenderer::new();
     let mut connected = false;
@@ -163,6 +163,157 @@ fn transport_and_skia_renderer_roundtrip_over_websocket() {
             .unwrap();
     });
     handle.disconnect();
+}
+
+#[test]
+fn cloud_oauth_pkce_and_mcp_instance_discovery_roundtrip() {
+    use browsish_desktop::cloud::{
+        build_http_client, create_instance, discover_cloud_auth, list_instances,
+        sign_in_interactive,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let origin_srv = origin.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..6 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first = req.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                let (status, body) = match (method, path) {
+                    ("GET", "/.well-known/oauth-protected-resource/mcp") => (
+                        "200 OK",
+                        format!(
+                            r#"{{"resource":"{origin_srv}/mcp","authorization_servers":["{origin_srv}"]}}"#
+                        ),
+                    ),
+                    ("GET", "/.well-known/oauth-authorization-server") => (
+                        "200 OK",
+                        format!(
+                            r#"{{"authorization_endpoint":"{origin_srv}/oauth/authorize","token_endpoint":"{origin_srv}/oauth/token","registration_endpoint":"{origin_srv}/oauth/register"}}"#
+                        ),
+                    ),
+                    ("POST", "/oauth/register") => {
+                        ("200 OK", r#"{"client_id":"browsish-desktop-test-client"}"#.to_owned())
+                    }
+                    ("POST", "/oauth/token") => (
+                        "200 OK",
+                        r#"{"access_token":"tok-access-1","refresh_token":"tok-refresh-1","expires_in":3600}"#
+                            .to_owned(),
+                    ),
+                    ("POST", "/mcp") => {
+                        assert!(
+                            req.contains("authorization: Bearer tok-access-1")
+                                || req.contains("Authorization: Bearer tok-access-1")
+                        );
+                        if req.contains("browsish_create_instance") {
+                            let inner = serde_json::json!({
+                                "slug": "browser-2",
+                                "instanceId": "u-inst-2",
+                                "label": "Work",
+                                "running": true,
+                                "selected": true,
+                                "readWriteUrl": format!("{origin_srv}/i/rw.u-inst-2.sig/")
+                            })
+                            .to_string();
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": { "content": [{ "type": "text", "text": inner }] }
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            let inner = serde_json::json!({
+                                "selectedInstanceId": "u-inst-1",
+                                "instances": [{
+                                    "slug": "browser-1",
+                                    "instanceId": "u-inst-1",
+                                    "label": "Personal",
+                                    "running": true,
+                                    "selected": true,
+                                    "readWriteUrl": format!("{origin_srv}/i/rw.u-inst-1.sig/")
+                                }]
+                            })
+                            .to_string();
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": { "content": [{ "type": "text", "text": inner }] }
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    _ => ("404 Not Found", "{}".to_owned()),
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let http = build_http_client();
+        let disc = discover_cloud_auth(&http, &origin)
+            .await
+            .unwrap()
+            .expect("discovery should succeed");
+        assert_eq!(disc.resource, format!("{origin}/mcp"));
+
+        let session = sign_in_interactive(&http, &origin, &disc, |auth_url| {
+            // Simulate browser completing Bouncer login and redirecting to loopback callback.
+            let parsed = url::Url::parse(auth_url).unwrap();
+            let params: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+            let redirect_uri = params.get("redirect_uri").unwrap().clone();
+            let state = params.get("state").unwrap().clone();
+            assert_eq!(params.get("code_challenge_method").unwrap(), "S256");
+            assert_eq!(params.get("client_id").unwrap(), "browsish-desktop-test-client");
+            let cb_url = format!("{redirect_uri}?code=auth-code-xyz&state={state}");
+            tokio::spawn(async move {
+                let c = build_http_client();
+                let r = c.get(&cb_url).send().await.unwrap();
+                assert_eq!(r.status().as_u16(), 200);
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(session.access_token, "tok-access-1");
+        assert_eq!(session.refresh_token.as_deref(), Some("tok-refresh-1"));
+
+        let list = list_instances(&http, &origin, &session.access_token)
+            .await
+            .unwrap();
+        assert_eq!(list.instances.len(), 1);
+        assert_eq!(list.instances[0].slug, "browser-1");
+
+        let created = create_instance(&http, &origin, &session.access_token, Some("Work"), true)
+            .await
+            .unwrap();
+        assert_eq!(created.slug, "browser-2");
+        assert_eq!(created.label, "Work");
+
+        server.await.unwrap();
+    });
 }
 
 #[cfg(target_os = "macos")]

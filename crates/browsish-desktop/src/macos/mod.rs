@@ -21,7 +21,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSString, NSTimer};
 
-use crate::config::DesktopConfig;
+use crate::config::{DEFAULT_REMOTE_HOST, DesktopConfig};
 use crate::macos::actions::BrowsishActionTarget;
 use crate::macos::menu::build_main_menu;
 use crate::macos::metal::MetalSkiaContext;
@@ -137,7 +137,7 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
         NSButton::buttonWithTitle_target_action(
             &NSString::from_str("Connect…"),
             Some(target_obj),
-            Some(sel!(onConnectRemote:)),
+            Some(sel!(onStatusClicked:)),
             mtm,
         )
     };
@@ -389,7 +389,8 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     let config = DesktopConfig::load();
     let initial_remote = opts
         .remote_url
-        .or_else(|| config.last_remote_url.clone());
+        .or_else(|| config.last_remote_url.clone())
+        .unwrap_or_else(|| DEFAULT_REMOTE_HOST.to_owned());
 
     let hud_font = AppState::make_hud_font();
     let find_bar_view: Retained<NSView> = Retained::into_super(find_bar);
@@ -418,6 +419,9 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
         find_open: false,
         action_target: action_target.clone(),
         conn_state: ConnectionState::Disconnected,
+        cloud_session: None,
+        cloud_instances: Vec::new(),
+        active_cloud_slug: None,
         tabs: Vec::new(),
         active_tab_id: 0,
         current_url: String::new(),
@@ -454,20 +458,15 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
 
-    // Connect immediately if a remote URL was provided (or saved); otherwise open the connect sheet.
+    // Connect immediately to CLI URL, saved URL, or default https://browsish.semistrict.com.
     let initial_page = opts.initial_page_url;
     DispatchQueue::main().exec_async(move || {
         with_app(|app| {
             app.sync_viewport_if_changed();
-            if let Some(url) = initial_remote {
-                if let Err(err) = app.connect_remote(&url, initial_page) {
-                    app.conn_state = ConnectionState::Error(err);
-                    app.update_status_ui();
-                    app.render_now();
-                }
-            } else {
+            if let Err(err) = app.connect_remote(&initial_remote, initial_page) {
+                app.conn_state = ConnectionState::Error(err);
+                app.update_status_ui();
                 app.render_now();
-                app.prompt_connect_remote();
             }
         });
     });

@@ -1,3 +1,4 @@
+pub mod cloud;
 pub mod config;
 pub mod keycodes;
 pub mod renderer;

@@ -152,6 +152,29 @@ define_class!(
             }
         }
 
+        #[unsafe(method(onStatusClicked:))]
+        fn on_status_clicked(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.show_status_menu_or_connect());
+        }
+
+        #[unsafe(method(onSelectCloudInstance:))]
+        fn on_select_cloud_instance(&self, sender: &NSMenuItem) {
+            let idx = sender.tag();
+            if idx >= 0 {
+                with_app(|app| app.switch_cloud_instance(idx as usize));
+            }
+        }
+
+        #[unsafe(method(onCreateCloudInstance:))]
+        fn on_create_cloud_instance(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.prompt_create_cloud_instance());
+        }
+
+        #[unsafe(method(onSignOutCloud:))]
+        fn on_sign_out_cloud(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.sign_out_cloud());
+        }
+
         #[unsafe(method(onConnectRemote:))]
         fn on_connect_remote(&self, _sender: Option<&AnyObject>) {
             with_app(|app| app.prompt_connect_remote());

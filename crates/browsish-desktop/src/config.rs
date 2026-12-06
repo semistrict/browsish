@@ -1,8 +1,11 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+pub const DEFAULT_REMOTE_HOST: &str = "https://browsish.semistrict.com";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteEndpoint {
@@ -14,6 +17,10 @@ pub struct RemoteEndpoint {
     pub origin: String,
     /// Human-readable short label for titlebar/status (e.g. `host` or `127.0.0.1:4747`).
     pub display_host: String,
+    /// True when the URL already targets a signed `/i/<token>/` capability path.
+    pub is_capability_url: bool,
+    /// True when the URL was explicitly given with `ws://` or `wss://` or `/ws`.
+    pub is_explicit_ws: bool,
 }
 
 impl RemoteEndpoint {
@@ -36,6 +43,7 @@ impl RemoteEndpoint {
 
         let mut url = Url::parse(&normalized).map_err(|e| format!("invalid URL: {e}"))?;
         let scheme = url.scheme().to_ascii_lowercase();
+        let is_explicit_ws = matches!(scheme.as_str(), "ws" | "wss") || url.path().ends_with("/ws");
         let (http_scheme, ws_scheme) = match scheme.as_str() {
             "http" | "ws" => ("http", "ws"),
             "https" | "wss" => ("https", "wss"),
@@ -64,6 +72,7 @@ impl RemoteEndpoint {
         if !path.ends_with('/') {
             path.push('/');
         }
+        let is_capability_url = path.starts_with("/i/") && path.len() > 4;
 
         let mut base = url.clone();
         base.set_scheme(http_scheme).ok();
@@ -82,7 +91,15 @@ impl RemoteEndpoint {
             ws_url: url.to_string(),
             origin,
             display_host,
+            is_capability_url,
+            is_explicit_ws,
         })
+    }
+
+    /// True if this URL points to a root cloud host (like `https://browsish.semistrict.com/`)
+    /// where we should probe Bouncer OAuth + MCP instance discovery before opening `/ws`.
+    pub fn should_probe_cloud_auth(&self) -> bool {
+        !self.is_capability_url && !self.is_explicit_ws
     }
 
     pub fn api_url(&self, subpath: &str) -> String {
@@ -91,11 +108,26 @@ impl RemoteEndpoint {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredCloudSession {
+    pub origin: String,
+    pub client_id: String,
+    pub token_endpoint: String,
+    pub resource: String,
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at_unix: u64,
+    #[serde(default)]
+    pub last_instance_slug: Option<String>,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct DesktopConfig {
     pub last_remote_url: Option<String>,
     #[serde(default)]
     pub recent_urls: Vec<String>,
+    #[serde(default)]
+    pub cloud_sessions: HashMap<String, StoredCloudSession>,
 }
 
 impl DesktopConfig {
@@ -123,11 +155,7 @@ impl DesktopConfig {
         serde_json::from_slice(&bytes).unwrap_or_default()
     }
 
-    pub fn save_remote_url(&mut self, url: &str) {
-        self.last_remote_url = Some(url.to_owned());
-        self.recent_urls.retain(|u| u != url);
-        self.recent_urls.insert(0, url.to_owned());
-        self.recent_urls.truncate(10);
+    pub fn save(&self) {
         if let Some(path) = Self::config_path() {
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -136,6 +164,24 @@ impl DesktopConfig {
                 let _ = fs::write(path, json);
             }
         }
+    }
+
+    pub fn save_remote_url(&mut self, url: &str) {
+        self.last_remote_url = Some(url.to_owned());
+        self.recent_urls.retain(|u| u != url);
+        self.recent_urls.insert(0, url.to_owned());
+        self.recent_urls.truncate(10);
+        self.save();
+    }
+
+    pub fn save_cloud_session(&mut self, session: StoredCloudSession) {
+        self.cloud_sessions.insert(session.origin.clone(), session);
+        self.save();
+    }
+
+    pub fn clear_cloud_session(&mut self, origin: &str) {
+        self.cloud_sessions.remove(origin);
+        self.save();
     }
 }
 
@@ -150,6 +196,16 @@ mod tests {
         assert_eq!(ep.ws_url, "wss://browsish.example.com/i/rw.abc123.sigxyz/ws");
         assert_eq!(ep.origin, "https://browsish.example.com");
         assert_eq!(ep.display_host, "browsish.example.com");
+        assert!(ep.is_capability_url);
+        assert!(!ep.should_probe_cloud_auth());
+    }
+
+    #[test]
+    fn parses_default_cloud_host() {
+        let ep = RemoteEndpoint::parse(DEFAULT_REMOTE_HOST).unwrap();
+        assert_eq!(ep.origin, "https://browsish.semistrict.com");
+        assert!(!ep.is_capability_url);
+        assert!(ep.should_probe_cloud_auth());
     }
 
     #[test]
@@ -161,5 +217,7 @@ mod tests {
         let ep2 = RemoteEndpoint::parse("wss://demo.example.com/i/tok/ws?tab=3").unwrap();
         assert_eq!(ep2.base_url, "https://demo.example.com/i/tok/");
         assert_eq!(ep2.ws_url, "wss://demo.example.com/i/tok/ws?tab=3");
+        assert!(ep2.is_explicit_ws);
+        assert!(!ep2.should_probe_cloud_auth());
     }
 }

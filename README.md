@@ -32,11 +32,11 @@ cd client && pnpm install && pnpm build && cd ..
 cargo run -p browsish-server -- --synthetic --client-dir client/dist --listen 127.0.0.1:4747
 ```
 
-Open `http://127.0.0.1:4747`, or launch the native macOS Metal desktop client:
+Open `http://127.0.0.1:4747`, or launch the native macOS Metal desktop client (defaults to `https://browsish.semistrict.com` with Bouncer sign-in):
 
 ```sh
-cargo run -p browsish-desktop -- https://your-browsish-host/i/<token>/
-# or against a local server:
+cargo run -p browsish-desktop
+# or point at a signed capability link or local server:
 cargo run -p browsish-desktop -- http://127.0.0.1:4747
 ```
 

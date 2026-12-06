@@ -17,7 +17,8 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 use skia_safe::{Color, Font as SkFont, FontMgr, Paint as SkPaint, RRect, Rect as SkRect};
 
-use crate::config::{DesktopConfig, RemoteEndpoint};
+use crate::cloud::CloudInstance;
+use crate::config::{DEFAULT_REMOTE_HOST, DesktopConfig, RemoteEndpoint, StoredCloudSession};
 use crate::macos::actions::BrowsishActionTarget;
 use crate::macos::metal::MetalSkiaContext;
 use crate::macos::metal_view::BrowsishMetalView;
@@ -73,6 +74,9 @@ pub struct AppState {
     pub action_target: Retained<BrowsishActionTarget>,
 
     pub conn_state: ConnectionState,
+    pub cloud_session: Option<StoredCloudSession>,
+    pub cloud_instances: Vec<CloudInstance>,
+    pub active_cloud_slug: Option<String>,
     pub tabs: Vec<TabInfo>,
     pub active_tab_id: u32,
     pub current_url: String,
@@ -176,6 +180,17 @@ impl AppState {
                     }
                     self.update_status_ui();
                     self.renderer.dirty = true;
+                }
+                TransportEvent::CloudReady {
+                    session,
+                    instances,
+                    active_slug,
+                } => {
+                    self.config.save_cloud_session(session.clone());
+                    self.cloud_session = Some(session);
+                    self.cloud_instances = instances;
+                    self.active_cloud_slug = Some(active_slug);
+                    self.update_status_ui();
                 }
                 TransportEvent::Message { msg, wire_bytes } => {
                     match msg {
@@ -316,7 +331,21 @@ impl AppState {
 
     pub fn connect_remote(&mut self, raw_url: &str, initial_url: Option<String>) -> Result<(), String> {
         let ep = RemoteEndpoint::parse(raw_url)?;
-        self.config.save_remote_url(&ep.base_url);
+        // Save the host URL (for cloud hosts) or capability URL as last remote target.
+        let save_str = if ep.should_probe_cloud_auth() {
+            ep.origin.clone()
+        } else {
+            ep.base_url.clone()
+        };
+        self.config.save_remote_url(&save_str);
+        let stored_session = self.config.cloud_sessions.get(&ep.origin).cloned();
+        let preferred_slug = stored_session
+            .as_ref()
+            .and_then(|s| s.last_instance_slug.clone());
+        if !ep.should_probe_cloud_auth() {
+            self.cloud_instances.clear();
+            self.active_cloud_slug = None;
+        }
         self.endpoint = Some(ep.clone());
         self.renderer.reset_for_reconnect();
         self.pending_scroll = None;
@@ -325,10 +354,166 @@ impl AppState {
         let (w, h, dpr) = self.viewport_metrics();
         self.last_viewport_sent = (w, h, dpr);
         self.transport.update_viewport(w, h, dpr);
-        self.transport.connect(ep, initial_url);
+        self.transport
+            .connect(ep, initial_url, stored_session, preferred_slug);
         self.update_status_ui();
         self.render_now();
         Ok(())
+    }
+
+    pub fn switch_cloud_instance(&mut self, index: usize) {
+        let Some(inst) = self.cloud_instances.get(index).cloned() else {
+            return;
+        };
+        let Ok(ep) = RemoteEndpoint::parse(&inst.read_write_url) else {
+            return;
+        };
+        if let Some(sess) = &mut self.cloud_session {
+            sess.last_instance_slug = Some(inst.slug.clone());
+            self.config.save_cloud_session(sess.clone());
+        }
+        self.active_cloud_slug = Some(inst.slug.clone());
+        self.renderer.reset_for_reconnect();
+        self.pending_scroll = None;
+        self.tabs.clear();
+        self.rebuild_tab_strip();
+        let (w, h, dpr) = self.viewport_metrics();
+        self.last_viewport_sent = (w, h, dpr);
+        self.transport.update_viewport(w, h, dpr);
+        self.transport
+            .connect(ep, None, self.cloud_session.clone(), Some(inst.slug));
+        self.update_status_ui();
+        self.render_now();
+    }
+
+    pub fn prompt_create_cloud_instance(&mut self) {
+        let Some(sess) = self.cloud_session.clone() else {
+            return;
+        };
+        let alert = NSAlert::new(self.mtm);
+        alert.setMessageText(&NSString::from_str("New Cloud Browser"));
+        alert.setInformativeText(&NSString::from_str(
+            "Give this persistent cloud browser a name (optional).",
+        ));
+        alert.addButtonWithTitle(&NSString::from_str("Create"));
+        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+        let input = NSTextField::initWithFrame(
+            self.mtm.alloc(),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(320.0, 26.0)),
+        );
+        input.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+        input.setPlaceholderString(Some(&NSString::from_str("e.g. Work, Research")));
+        alert.setAccessoryView(Some(&input));
+        if alert.runModal() == 1000 {
+            let label = input.stringValue().to_string();
+            let opt = (!label.trim().is_empty()).then_some(label);
+            self.renderer.reset_for_reconnect();
+            self.tabs.clear();
+            self.rebuild_tab_strip();
+            self.transport.create_cloud_instance(sess, opt);
+            self.render_now();
+        }
+        self.focus_viewport();
+    }
+
+    pub fn sign_out_cloud(&mut self) {
+        if let Some(sess) = self.cloud_session.take() {
+            self.config.clear_cloud_session(&sess.origin);
+        }
+        self.cloud_instances.clear();
+        self.active_cloud_slug = None;
+        self.disconnect_remote();
+    }
+
+    pub fn show_status_menu_or_connect(&mut self) {
+        if self.cloud_instances.is_empty() && self.cloud_session.is_none() {
+            self.prompt_connect_remote();
+            return;
+        }
+        let menu = NSMenu::initWithTitle(self.mtm.alloc(), &NSString::from_str("Cloud"));
+        menu.setAutoenablesItems(false);
+        let target: &AnyObject = &self.action_target;
+
+        if let Some(sess) = &self.cloud_session {
+            let hdr = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    self.mtm.alloc(),
+                    &NSString::from_str(&sess.origin),
+                    None,
+                    &NSString::from_str(""),
+                )
+            };
+            hdr.setEnabled(false);
+            menu.addItem(&hdr);
+        }
+
+        for (i, inst) in self.cloud_instances.iter().enumerate() {
+            let dot = if inst.running { "●" } else { "○" };
+            let name = if inst.label.trim().is_empty() {
+                &inst.slug
+            } else {
+                &inst.label
+            };
+            let title = format!("{dot} {name}");
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    self.mtm.alloc(),
+                    &NSString::from_str(&title),
+                    Some(sel!(onSelectCloudInstance:)),
+                    &NSString::from_str(""),
+                )
+            };
+            unsafe { item.setTarget(Some(target)) };
+            item.setTag(i as isize);
+            if self.active_cloud_slug.as_deref() == Some(inst.slug.as_str()) {
+                item.setState(NSControlStateValueOn);
+            }
+            menu.addItem(&item);
+        }
+
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+
+        let new_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                self.mtm.alloc(),
+                &NSString::from_str("New Cloud Browser…"),
+                Some(sel!(onCreateCloudInstance:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { new_item.setTarget(Some(target)) };
+        menu.addItem(&new_item);
+
+        let connect_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                self.mtm.alloc(),
+                &NSString::from_str("Connect to URL…"),
+                Some(sel!(onConnectRemote:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { connect_item.setTarget(Some(target)) };
+        menu.addItem(&connect_item);
+
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+
+        let signout_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                self.mtm.alloc(),
+                &NSString::from_str("Sign Out"),
+                Some(sel!(onSignOutCloud:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { signout_item.setTarget(Some(target)) };
+        menu.addItem(&signout_item);
+
+        let bounds = self.status_btn.bounds();
+        menu.popUpMenuPositioningItem_atLocation_inView(
+            None,
+            CGPoint::new(0.0, bounds.size.height),
+            Some(&self.status_btn),
+        );
     }
 
     pub fn disconnect_remote(&mut self) {
@@ -616,11 +801,30 @@ impl AppState {
     }
 
     pub fn update_status_ui(&self) {
+        let active_name = self.active_cloud_slug.as_deref().and_then(|slug| {
+            self.cloud_instances
+                .iter()
+                .find(|i| i.slug == slug)
+                .map(|i| {
+                    if i.label.trim().is_empty() {
+                        i.slug.as_str()
+                    } else {
+                        i.label.as_str()
+                    }
+                })
+        });
         let label = match &self.conn_state {
             ConnectionState::Disconnected => "Connect…".to_owned(),
-            ConnectionState::Connecting(h) => format!("◌ {h}"),
-            ConnectionState::Connected(h) => format!("● {h}"),
-            ConnectionState::Reconnecting { host, .. } => format!("↻ {host}"),
+            ConnectionState::Authenticating(_) => "Signing in…".to_owned(),
+            ConnectionState::Connecting(h) => {
+                format!("◌ {}", active_name.unwrap_or(h.as_str()))
+            }
+            ConnectionState::Connected(h) => {
+                format!("● {}", active_name.unwrap_or(h.as_str()))
+            }
+            ConnectionState::Reconnecting { host, .. } => {
+                format!("↻ {}", active_name.unwrap_or(host.as_str()))
+            }
             ConnectionState::Error(_) => "⚠ Remote…".to_owned(),
         };
         self.status_btn.setTitle(&NSString::from_str(&label));
@@ -698,7 +902,7 @@ impl AppState {
         let alert = NSAlert::new(self.mtm);
         alert.setMessageText(&NSString::from_str("Connect to Remote Browsish"));
         alert.setInformativeText(&NSString::from_str(
-            "Paste a remote Browsish URL or Cloudflare capability link (e.g. https://host/i/<token>/ or http://127.0.0.1:4747).",
+            "Enter a Browsish cloud host (e.g. https://browsish.semistrict.com), a signed capability link (/i/<token>/), or a local server.",
         ));
         alert.addButtonWithTitle(&NSString::from_str("Connect"));
         alert.addButtonWithTitle(&NSString::from_str("Cancel"));
@@ -708,15 +912,15 @@ impl AppState {
             CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(420.0, 26.0)),
         );
         input.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
-        input.setPlaceholderString(Some(&NSString::from_str("https://.../i/<token>/")));
-        if let Some(cur) = self
-            .endpoint
+        input.setPlaceholderString(Some(&NSString::from_str(DEFAULT_REMOTE_HOST)));
+        let prefill = self
+            .cloud_session
             .as_ref()
-            .map(|e| e.base_url.as_str())
+            .map(|s| s.origin.as_str())
+            .or_else(|| self.endpoint.as_ref().map(|e| e.base_url.as_str()))
             .or(self.config.last_remote_url.as_deref())
-        {
-            input.setStringValue(&NSString::from_str(cur));
-        }
+            .unwrap_or(DEFAULT_REMOTE_HOST);
+        input.setStringValue(&NSString::from_str(prefill));
         alert.setAccessoryView(Some(&input));
 
         // NSAlertFirstButtonReturn == 1000
@@ -909,7 +1113,11 @@ fn draw_connection_banner(
     canvas.scale((dpr, dpr));
     let msg = match state {
         ConnectionState::Disconnected => {
-            "Not connected — press ⌘K or click Connect… to open a remote Browsish URL".to_owned()
+            "Not connected — press ⌘K or click Connect… to connect to browsish.semistrict.com"
+                .to_owned()
+        }
+        ConnectionState::Authenticating(h) => {
+            format!("Finish signing in to {h} in your browser…")
         }
         ConnectionState::Connecting(h) => format!("Connecting to {h}…"),
         ConnectionState::Connected(h) => format!("Connected to {h} — waiting for first frame…"),

@@ -6,7 +6,7 @@ use clap::Parser;
     about = "Native macOS Metal + AppKit desktop client for browsish"
 )]
 struct Cli {
-    /// Remote browsish URL or Cloudflare capability link (e.g. https://host/i/<token>/ or http://127.0.0.1:4747)
+    /// Remote browsish host or capability link (defaults to https://browsish.semistrict.com)
     remote: Option<String>,
 
     /// Optional initial webpage URL to navigate to after connecting
@@ -30,8 +30,13 @@ fn main() {
 
     #[cfg(target_os = "macos")]
     {
+        let remote_url = cli.remote.or_else(|| {
+            std::env::var("BROWSISH_REMOTE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
         let opts = browsish_desktop::macos::LaunchOptions {
-            remote_url: cli.remote,
+            remote_url,
             initial_page_url: cli.url,
             show_hud: cli.hud,
         };
