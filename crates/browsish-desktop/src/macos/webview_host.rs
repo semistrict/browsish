@@ -1,0 +1,1717 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use bvs_proto::{
+    A11yActionKind, ClientMessage, KeyKind, NavActionKind, PointerKind, ServerMessage, TabKind,
+};
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor,
+    NSEventModifierFlags, NSMenu, NSMenuItem, NSTextField, NSView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask,
+};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_foundation::{
+    NSNotification, NSNumber, NSObject, NSObjectProtocol, NSString, NSTimer, NSURL, NSURLRequest,
+};
+use objc2_quartz_core::CATransaction;
+use objc2_web_kit::{
+    WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationDelegate, WKScriptMessage,
+    WKScriptMessageHandler, WKUIDelegate, WKUserContentController, WKUserScript,
+    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+    WKWindowFeatures,
+};
+use serde_json::{Value, json};
+use tracing::{debug, info, warn};
+
+use crate::cloud::open_system_browser;
+use crate::config::{DEFAULT_REMOTE_HOST, DesktopConfig, RemoteEndpoint};
+use crate::exit_node::{ExitNodeHandle, ExitNodeState, exit_node_ws_url_for_base};
+use crate::macos::metal::MetalSkiaContext;
+use crate::renderer::BvsRenderer;
+use crate::transport::{ConnectionState, TransportEvent, TransportHandle, WS_CLOSE_SELF_NESTED};
+
+const MAX_PARKED_VIEWS: usize = 6;
+const SCROLL_WIRE_INTERVAL_MS: u128 = 33;
+const STATS_INTERVAL_MS: u128 = 500;
+
+const NATIVE_BRIDGE_JS: &str = r#"
+(() => {
+  if (window.__BROWSISH_NATIVE__) return;
+  const viewListeners = new Map();
+  const exitListeners = new Set();
+  let cachedExitState = {
+    enabled: false,
+    allowLan: false,
+    state: "off",
+    tunReady: false,
+    rttMs: null,
+    activeTcp: 0,
+    activeUdp: 0,
+    bytesUp: 0,
+    bytesDown: 0,
+    error: null
+  };
+
+  function post(payload) {
+    try {
+      window.webkit.messageHandlers.browsish.postMessage(JSON.stringify(payload));
+    } catch (e) {
+      console.error("[browsish-native] postMessage failed:", e);
+    }
+  }
+
+  window.__BROWSISH_NATIVE__ = {
+    version: "0.2.0",
+    platform: "macos-metal",
+
+    createView(viewId, config) {
+      post({ type: "view.create", viewId, config });
+    },
+    setViewRect(viewId, rect) {
+      post({
+        type: "view.rect",
+        viewId,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        visible: !!rect.visible
+      });
+    },
+    command(viewId, name, args) {
+      post({ type: "view.cmd", viewId, name, args });
+    },
+    fling(viewId, x, y, vx, vy) {
+      post({ type: "view.fling", viewId, x, y, vx, vy });
+    },
+    disposeView(viewId) {
+      viewListeners.delete(viewId);
+      post({ type: "view.dispose", viewId });
+    },
+    onViewEvent(viewId, cb) {
+      viewListeners.set(viewId, cb);
+      return () => {
+        if (viewListeners.get(viewId) === cb) viewListeners.delete(viewId);
+      };
+    },
+
+    setActiveInstance(baseUrl) {
+      post({ type: "exitNode.setInstance", baseUrl: baseUrl || null });
+    },
+    setExitNode(enabled, allowLan) {
+      post({
+        type: "exitNode.setConfig",
+        enabled: !!enabled,
+        allowLan: allowLan === undefined ? !!cachedExitState.allowLan : !!allowLan
+      });
+    },
+    getExitNodeState() {
+      return cachedExitState;
+    },
+    onExitNodeState(cb) {
+      exitListeners.add(cb);
+      try { cb(cachedExitState); } catch {}
+      return () => exitListeners.delete(cb);
+    },
+
+    _dispatchViewEvent(viewId, ev) {
+      const cb = viewListeners.get(viewId);
+      if (cb) {
+        try { cb(ev); } catch (e) { console.error("[browsish-native] view listener error:", e); }
+      }
+    },
+    _dispatchExitNodeState(state) {
+      cachedExitState = state || cachedExitState;
+      for (const cb of exitListeners) {
+        try { cb(cachedExitState); } catch (e) { console.error("[browsish-native] exit listener error:", e); }
+      }
+    }
+  };
+})();
+"#;
+
+#[derive(Debug, Clone)]
+pub struct LaunchOptions {
+    pub remote_url: Option<String>,
+    pub initial_page_url: Option<String>,
+    pub show_hud: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ViewRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
+}
+
+impl Default for ViewRect {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            visible: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingScroll {
+    seq: u64,
+    scroll_id: u32,
+    x: f32,
+    y: f32,
+    delta_x: f32,
+    delta_y: f32,
+    pred_x: f32,
+    pred_y: f32,
+}
+
+struct NativeViewSession {
+    view_id: u32,
+    ws_url: String,
+    transport: TransportHandle,
+    transport_rx: std::sync::mpsc::Receiver<TransportEvent>,
+    wake_flag: Arc<AtomicBool>,
+    renderer: BvsRenderer,
+    connected: bool,
+    input_seq: u64,
+    pending_scroll: Option<PendingScroll>,
+    last_scroll_flush: Instant,
+    last_stats_push: Instant,
+    last_scene_size: Option<(f32, f32)>,
+    last_page_meta_event: Option<Value>,
+    last_tab_list_event: Option<Value>,
+    rect: ViewRect,
+    dpr: f32,
+    last_used_at: Instant,
+}
+
+struct HostState {
+    config: DesktopConfig,
+    root_origin: String,
+    window: Retained<NSWindow>,
+    metal_view: Retained<NSView>,
+    webview: Retained<WKWebView>,
+    metal: MetalSkiaContext,
+    exit_node: ExitNodeHandle,
+    active_exit_base_url: Option<String>,
+    last_exit_json: String,
+    active_view: Option<NativeViewSession>,
+    parked_views: HashMap<String, NativeViewSession>,
+}
+
+thread_local! {
+    static HOST: RefCell<Option<HostState>> = const { RefCell::new(None) };
+}
+
+fn with_host<R>(f: impl FnOnce(&mut HostState) -> R) -> Option<R> {
+    HOST.with(|cell| {
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return None;
+        };
+        borrow.as_mut().map(f)
+    })
+}
+
+fn make_wake_callback(wake_flag: Arc<AtomicBool>) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        let wf = Arc::clone(&wake_flag);
+        DispatchQueue::main().exec_async(move || {
+            if with_host(|host| host.drain_all()).is_none() {
+                wf.store(false, Ordering::Release);
+            }
+        });
+    })
+}
+
+impl HostState {
+    fn drain_all(&mut self) {
+        self.drain_active_view();
+        self.drain_parked_views();
+        self.sync_exit_node_to_js(false);
+    }
+
+    fn eval_js(&self, script: &str) {
+        let ns = NSString::from_str(script);
+        unsafe {
+            self.webview
+                .evaluateJavaScript_completionHandler(&ns, None);
+        }
+    }
+
+    fn dispatch_view_event(&self, view_id: u32, ev: &Value) {
+        let json_str = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_owned());
+        let script = format!(
+            "window.__BROWSISH_NATIVE__&&window.__BROWSISH_NATIVE__._dispatchViewEvent({view_id},{json_str});"
+        );
+        self.eval_js(&script);
+    }
+
+    fn build_exit_node_json(&self) -> Value {
+        let snap = self.exit_node.snapshot();
+        let (state_str, err_msg) = match &snap.state {
+            ExitNodeState::Off => ("off", None),
+            ExitNodeState::Connecting => ("connecting", None),
+            ExitNodeState::Active => ("active", None),
+            ExitNodeState::Error(e) => ("error", Some(e.clone())),
+        };
+        json!({
+            "enabled": self.config.exit_node_enabled,
+            "allowLan": self.config.exit_node_allow_lan,
+            "state": state_str,
+            "tunReady": snap.tun_ready,
+            "rttMs": snap.rtt_ms,
+            "activeTcp": snap.active_tcp,
+            "activeUdp": snap.active_udp,
+            "bytesUp": snap.bytes_up,
+            "bytesDown": snap.bytes_down,
+            "error": err_msg,
+        })
+    }
+
+    fn sync_exit_node_target(&mut self) {
+        let target = if self.config.exit_node_enabled {
+            self.active_exit_base_url
+                .as_deref()
+                .and_then(exit_node_ws_url_for_base)
+        } else {
+            None
+        };
+        self.exit_node
+            .configure(target, self.config.exit_node_allow_lan);
+        self.sync_exit_node_to_js(true);
+    }
+
+    fn sync_exit_node_to_js(&mut self, force: bool) {
+        let payload = self.build_exit_node_json();
+        let serialized = serde_json::to_string(&payload).unwrap_or_default();
+        if !force && serialized == self.last_exit_json {
+            return;
+        }
+        self.last_exit_json = serialized.clone();
+        let script = format!(
+            "window.__BROWSISH_NATIVE__&&window.__BROWSISH_NATIVE__._dispatchExitNodeState({serialized});"
+        );
+        self.eval_js(&script);
+    }
+
+    fn apply_metal_frame(&mut self, rect: ViewRect, sync_present: bool) {
+        let content_h = self
+            .window
+            .contentView()
+            .map(|v| v.bounds().size.height)
+            .unwrap_or(860.0);
+        let visible = rect.visible && rect.width >= 1.0 && rect.height >= 1.0;
+
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        if visible {
+            let appkit_y = (content_h - rect.y - rect.height).max(0.0);
+            self.metal_view.setFrame(CGRect::new(
+                CGPoint::new(rect.x, appkit_y),
+                CGSize::new(rect.width, rect.height),
+            ));
+            self.metal_view.setHidden(false);
+        } else {
+            self.metal_view.setHidden(true);
+        }
+        CATransaction::commit();
+
+        if visible {
+            self.render_active(sync_present);
+        }
+    }
+
+    fn render_active(&mut self, sync_present: bool) {
+        let Some(view) = self.active_view.as_mut() else {
+            return;
+        };
+        if !view.rect.visible || view.rect.width < 1.0 || view.rect.height < 1.0 {
+            return;
+        }
+        let dpr = (self.window.backingScaleFactor() as f32).max(1.0);
+        view.dpr = dpr;
+        let vw = view.rect.width as f32;
+        let vh = view.rect.height as f32;
+        self.metal
+            .set_needs_readback(view.renderer.needs_framebuffer_readback());
+        self.metal.render(vw, vh, dpr, sync_present, |canvas| {
+            view.renderer.composite(canvas, vw, vh, dpr);
+        });
+    }
+
+    fn on_js_message(&mut self, raw: &str) {
+        let Ok(msg) = serde_json::from_str::<Value>(raw) else {
+            warn!("ignoring invalid JSON message from WKWebView");
+            return;
+        };
+        let Some(kind) = msg.get("type").and_then(|v| v.as_str()) else {
+            return;
+        };
+        match kind {
+            "view.create" => self.handle_view_create(&msg),
+            "view.rect" => self.handle_view_rect(&msg),
+            "view.cmd" => self.handle_view_cmd(&msg),
+            "view.fling" => self.handle_view_fling(&msg),
+            "view.dispose" => self.handle_view_dispose(&msg),
+            "exitNode.setInstance" => {
+                self.active_exit_base_url = msg
+                    .get("baseUrl")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_owned());
+                self.sync_exit_node_target();
+            }
+            "exitNode.setConfig" => {
+                if let Some(enabled) = msg.get("enabled").and_then(|v| v.as_bool()) {
+                    self.config.exit_node_enabled = enabled;
+                }
+                if let Some(allow_lan) = msg.get("allowLan").and_then(|v| v.as_bool()) {
+                    self.config.exit_node_allow_lan = allow_lan;
+                }
+                self.config.save();
+                self.sync_exit_node_target();
+            }
+            _ => debug!(kind, "ignoring unknown native bridge message"),
+        }
+    }
+
+    fn park_view(&mut self, mut session: NativeViewSession) {
+        session.last_used_at = Instant::now();
+        let key = session.ws_url.clone();
+        self.parked_views.insert(key, session);
+        while self.parked_views.len() > MAX_PARKED_VIEWS {
+            if let Some(oldest) = self
+                .parked_views
+                .iter()
+                .min_by_key(|(_, s)| s.last_used_at)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(evicted) = self.parked_views.remove(&oldest) {
+                    evicted.transport.disconnect();
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn handle_view_create(&mut self, msg: &Value) {
+        let Some(view_id) = msg.get("viewId").and_then(|v| v.as_u64()).map(|v| v as u32) else {
+            return;
+        };
+        let Some(cfg) = msg.get("config") else {
+            return;
+        };
+        let Some(ws_url) = cfg.get("wsUrl").and_then(|v| v.as_str()).map(|s| s.to_owned()) else {
+            return;
+        };
+        let vp_w = cfg
+            .get("viewportW")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1280.0) as f32;
+        let vp_h = cfg
+            .get("viewportH")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(760.0) as f32;
+        let dpr = cfg
+            .get("dpr")
+            .and_then(|v| v.as_f64())
+            .unwrap_or_else(|| self.window.backingScaleFactor()) as f32;
+        let initial_route = cfg
+            .get("initialRoute")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_owned());
+
+        // Park any previously active view (if different URL) so switching back is instant.
+        if let Some(prev) = self.active_view.take() {
+            if prev.ws_url != ws_url && prev.connected {
+                self.park_view(prev);
+            } else if prev.ws_url == ws_url {
+                // Reuse directly!
+                let mut reused = prev;
+                reused.view_id = view_id;
+                reused.dpr = dpr;
+                reused.transport.update_viewport(vp_w, vp_h, dpr);
+                reused.renderer.dirty = true;
+                let replay_status = reused.connected;
+                let replay_meta = reused.last_page_meta_event.clone();
+                let replay_tabs = reused.last_tab_list_event.clone();
+                self.active_view = Some(reused);
+                if replay_status {
+                    self.dispatch_view_event(
+                        view_id,
+                        &json!({ "type": "status", "connected": true, "transport": "ws" }),
+                    );
+                }
+                if let Some(t) = replay_tabs {
+                    self.dispatch_view_event(view_id, &t);
+                }
+                if let Some(m) = replay_meta {
+                    self.dispatch_view_event(view_id, &m);
+                }
+                self.render_active(false);
+                return;
+            }
+        }
+
+        // Check parked pool first for 0ms instant switch!
+        if let Some(mut parked) = self.parked_views.remove(&ws_url) {
+            info!(%ws_url, view_id, "resuming parked native Metal view");
+            parked.view_id = view_id;
+            parked.dpr = dpr;
+            parked.transport.update_viewport(vp_w, vp_h, dpr);
+            parked.transport.send(ClientMessage::ViewportResize {
+                viewport_w: vp_w,
+                viewport_h: vp_h,
+                dpr,
+            });
+            parked.renderer.dirty = true;
+            let replay_status = parked.connected;
+            let replay_meta = parked.last_page_meta_event.clone();
+            let replay_tabs = parked.last_tab_list_event.clone();
+            let replay_scene = parked.last_scene_size;
+            self.active_view = Some(parked);
+            if replay_status {
+                self.dispatch_view_event(
+                    view_id,
+                    &json!({ "type": "status", "connected": true, "transport": "ws" }),
+                );
+            }
+            if let Some(t) = replay_tabs {
+                self.dispatch_view_event(view_id, &t);
+            }
+            if let Some(m) = replay_meta {
+                self.dispatch_view_event(view_id, &m);
+            }
+            if let Some((sw, sh)) = replay_scene {
+                self.dispatch_view_event(
+                    view_id,
+                    &json!({ "type": "sceneViewport", "viewportW": sw, "viewportH": sh }),
+                );
+            }
+            self.render_active(false);
+            return;
+        }
+
+        let Ok(ep) = RemoteEndpoint::parse(&ws_url) else {
+            self.dispatch_view_event(
+                view_id,
+                &json!({ "type": "error", "message": format!("Invalid WebSocket URL: {ws_url}") }),
+            );
+            return;
+        };
+
+        // If this view connects to a capability URL, remember its base for Exit Node auto-attach.
+        if ep.is_capability_url {
+            self.active_exit_base_url = Some(ep.base_url.clone());
+            self.sync_exit_node_target();
+        }
+
+        let wake_flag = Arc::new(AtomicBool::new(false));
+        let wake_cb = make_wake_callback(Arc::clone(&wake_flag));
+        let (transport, transport_rx) =
+            TransportHandle::spawn((vp_w, vp_h, dpr), Arc::clone(&wake_flag), wake_cb);
+        transport.connect(ep, None, false, initial_route, None, None, None);
+
+        let now = Instant::now();
+        info!(%ws_url, view_id, "created native Metal view");
+        self.active_view = Some(NativeViewSession {
+            view_id,
+            ws_url,
+            transport,
+            transport_rx,
+            wake_flag,
+            renderer: BvsRenderer::new(),
+            connected: false,
+            input_seq: 1,
+            pending_scroll: None,
+            last_scroll_flush: now,
+            last_stats_push: now,
+            last_scene_size: None,
+            last_page_meta_event: None,
+            last_tab_list_event: None,
+            rect: ViewRect::default(),
+            dpr,
+            last_used_at: now,
+        });
+    }
+
+    fn handle_view_rect(&mut self, msg: &Value) {
+        let Some(view_id) = msg.get("viewId").and_then(|v| v.as_u64()).map(|v| v as u32) else {
+            return;
+        };
+        let rect = ViewRect {
+            x: msg.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            y: msg.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            width: msg.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            height: msg.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            visible: msg.get("visible").and_then(|v| v.as_bool()).unwrap_or(false),
+        };
+        if let Some(view) = self.active_view.as_mut() {
+            if view.view_id == view_id {
+                let changed = (view.rect.x - rect.x).abs() > 0.25
+                    || (view.rect.y - rect.y).abs() > 0.25
+                    || (view.rect.width - rect.width).abs() > 0.25
+                    || (view.rect.height - rect.height).abs() > 0.25
+                    || view.rect.visible != rect.visible;
+                view.rect = rect;
+                if changed {
+                    self.apply_metal_frame(rect, true);
+                }
+            }
+        }
+    }
+
+    fn handle_view_dispose(&mut self, msg: &Value) {
+        let Some(view_id) = msg.get("viewId").and_then(|v| v.as_u64()).map(|v| v as u32) else {
+            return;
+        };
+        if let Some(active) = self.active_view.as_ref() {
+            if active.view_id == view_id {
+                let session = self.active_view.take().unwrap();
+                if session.connected {
+                    self.park_view(session);
+                } else {
+                    session.transport.disconnect();
+                }
+                self.metal_view.setHidden(true);
+            }
+        }
+    }
+
+    fn handle_view_fling(&mut self, msg: &Value) {
+        let Some(view_id) = msg.get("viewId").and_then(|v| v.as_u64()).map(|v| v as u32) else {
+            return;
+        };
+        let Some(view) = self.active_view.as_mut() else {
+            return;
+        };
+        if view.view_id != view_id {
+            return;
+        }
+        let x = msg.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let y = msg.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let vx = msg.get("vx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let vy = msg.get("vy").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        // Translate a fling impulse into a smooth initial scroll delta.
+        self.apply_wheel(x, y, vx * 0.016, vy * 0.016);
+    }
+
+    fn apply_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        let Some(view) = self.active_view.as_mut() else {
+            return;
+        };
+        let Some(scroll_id) = view.renderer.scroll.hit_test(x, y) else {
+            let seq = view.input_seq;
+            view.input_seq += 1;
+            view.transport.send(ClientMessage::ScrollEvent {
+                seq,
+                scroll_id: 0,
+                x,
+                y,
+                delta_x: dx,
+                delta_y: dy,
+                predicted_x: 0.0,
+                predicted_y: 0.0,
+            });
+            return;
+        };
+        let seq = view.input_seq;
+        view.input_seq += 1;
+        let now = Instant::now();
+        let (pred_x, pred_y, _) = view
+            .renderer
+            .scroll
+            .apply_local_delta(scroll_id, dx, dy, seq, now);
+        view.renderer.dirty = true;
+
+        match &mut view.pending_scroll {
+            Some(p) if p.scroll_id == scroll_id => {
+                p.seq = seq;
+                p.x = x;
+                p.y = y;
+                p.delta_x += dx;
+                p.delta_y += dy;
+                p.pred_x = pred_x;
+                p.pred_y = pred_y;
+            }
+            _ => {
+                view.pending_scroll = Some(PendingScroll {
+                    seq,
+                    scroll_id,
+                    x,
+                    y,
+                    delta_x: dx,
+                    delta_y: dy,
+                    pred_x,
+                    pred_y,
+                });
+            }
+        }
+        if now.duration_since(view.last_scroll_flush).as_millis() >= SCROLL_WIRE_INTERVAL_MS {
+            if let Some(p) = view.pending_scroll.take() {
+                view.last_scroll_flush = now;
+                view.transport.send(ClientMessage::ScrollEvent {
+                    seq: p.seq,
+                    scroll_id: p.scroll_id,
+                    x: p.x,
+                    y: p.y,
+                    delta_x: p.delta_x,
+                    delta_y: p.delta_y,
+                    predicted_x: p.pred_x,
+                    predicted_y: p.pred_y,
+                });
+            }
+        }
+        self.render_active(false);
+    }
+
+    fn handle_view_cmd(&mut self, msg: &Value) {
+        let Some(view_id) = msg.get("viewId").and_then(|v| v.as_u64()).map(|v| v as u32) else {
+            return;
+        };
+        let Some(name) = msg.get("name").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let args = msg
+            .get("args")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let Some(view) = self.active_view.as_mut() else {
+            return;
+        };
+        if view.view_id != view_id {
+            return;
+        }
+
+        let arg_f32 = |i: usize| args.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let arg_u32 = |i: usize| args.get(i).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let arg_i32 = |i: usize| args.get(i).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let arg_u8 = |i: usize| args.get(i).and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+        let arg_bool = |i: usize| args.get(i).and_then(|v| v.as_bool()).unwrap_or(false);
+        let arg_str = |i: usize| {
+            args.get(i)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned()
+        };
+
+        match name {
+            "resize" => {
+                let w = arg_f32(0).max(1.0);
+                let h = arg_f32(1).max(1.0);
+                let dpr = arg_f32(2).max(1.0);
+                view.dpr = dpr;
+                view.transport.update_viewport(w, h, dpr);
+                view.transport.send(ClientMessage::ViewportResize {
+                    viewport_w: w,
+                    viewport_h: h,
+                    dpr,
+                });
+            }
+            "navigate" => {
+                view.transport.send(ClientMessage::Navigate { url: arg_str(0) });
+            }
+            "navAction" => {
+                if let Some(action) = NavActionKind::from_u8(arg_u8(0)) {
+                    view.transport.send(ClientMessage::NavAction { action });
+                }
+            }
+            "pointer" => {
+                if let Some(kind) = PointerKind::from_u8(arg_u8(0)) {
+                    let seq = view.input_seq;
+                    view.input_seq += 1;
+                    view.transport.send(ClientMessage::PointerEvent {
+                        seq,
+                        kind,
+                        button: arg_u8(1),
+                        x: arg_f32(2),
+                        y: arg_f32(3),
+                        modifiers: arg_u8(4),
+                    });
+                }
+            }
+            "wheel" => {
+                let x = arg_f32(0);
+                let y = arg_f32(1);
+                let dx = arg_f32(2);
+                let dy = arg_f32(3);
+                self.apply_wheel(x, y, dx, dy);
+            }
+            "key" => {
+                if let Some(kind) = KeyKind::from_u8(arg_u8(0)) {
+                    let seq = view.input_seq;
+                    view.input_seq += 1;
+                    view.transport.send(ClientMessage::KeyEvent {
+                        seq,
+                        kind,
+                        modifiers: arg_u8(1),
+                        code: arg_str(2),
+                        key: arg_str(3),
+                        text: arg_str(4),
+                    });
+                }
+            }
+            "clipboardPaste" => {
+                view.transport
+                    .send(ClientMessage::ClipboardPaste { text: arg_str(0) });
+            }
+            "tabCreate" => {
+                view.transport
+                    .send(ClientMessage::TabCreate { url: arg_str(0) });
+            }
+            "tabSelect" => {
+                view.transport
+                    .send(ClientMessage::TabSelect { tab_id: arg_u32(0) });
+            }
+            "tabClose" => {
+                view.transport
+                    .send(ClientMessage::TabClose { tab_id: arg_u32(0) });
+            }
+            "a11yAction" => {
+                if let Some(action) = A11yActionKind::from_u8(arg_u8(1)) {
+                    view.transport.send(ClientMessage::A11yAction {
+                        backend_dom_node_id: arg_u32(0),
+                        action,
+                        value: arg_str(2),
+                    });
+                }
+            }
+            "findInPage" => {
+                view.transport.send(ClientMessage::FindInPage {
+                    query: arg_str(0),
+                    forward: arg_bool(1),
+                    next: arg_bool(2),
+                });
+            }
+            "selectOption" => {
+                view.transport
+                    .send(ClientMessage::SelectOption { index: arg_i32(0) });
+            }
+            "requestContextMenu" => {
+                view.transport.send(ClientMessage::ContextMenuRequest {
+                    x: arg_f32(0),
+                    y: arg_f32(1),
+                });
+            }
+            "setViewZoom" => {
+                let scale = arg_f32(0).clamp(1.0, 5.0);
+                let pan_x = args.get(3).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let pan_y = args.get(4).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                view.renderer.zoom.scale = scale;
+                view.renderer.zoom.pan_x = pan_x;
+                view.renderer.zoom.pan_y = pan_y;
+                view.renderer.dirty = true;
+                self.render_active(false);
+            }
+            "setPaused" => {
+                let paused = arg_bool(0);
+                if paused {
+                    view.transport.disconnect();
+                } else if let Ok(ep) = RemoteEndpoint::parse(&view.ws_url) {
+                    view.transport
+                        .connect(ep, None, false, None, None, None, None);
+                }
+            }
+            "cancelFling" | "setNetProfile" | "resetBench" => {}
+            _ => debug!(name, "unhandled native view command"),
+        }
+    }
+
+    fn drain_active_view(&mut self) {
+        let mut outgoing_events: Vec<(u32, Value)> = Vec::new();
+        let mut need_render = false;
+
+        if let Some(view) = self.active_view.as_mut() {
+            view.wake_flag.store(false, Ordering::Release);
+            let view_id = view.view_id;
+
+            while let Ok(ev) = view.transport_rx.try_recv() {
+                match ev {
+                    TransportEvent::State(st) => {
+                        let now_connected = matches!(
+                            st,
+                            ConnectionState::Connected { .. }
+                                | ConnectionState::WaitingForFirstFrame { .. }
+                        );
+                        if now_connected != view.connected {
+                            view.connected = now_connected;
+                            outgoing_events.push((
+                                view_id,
+                                json!({
+                                    "type": "status",
+                                    "connected": now_connected,
+                                    "transport": "ws",
+                                }),
+                            ));
+                        }
+                        if let ConnectionState::Error(msg) = &st {
+                            if msg.contains("self-nested") {
+                                outgoing_events.push((
+                                    view_id,
+                                    json!({
+                                        "type": "fatalClose",
+                                        "code": WS_CLOSE_SELF_NESTED,
+                                        "reason": msg,
+                                    }),
+                                ));
+                            }
+                        }
+                    }
+                    TransportEvent::Message { msg, wire_bytes } => {
+                        // Track scene size changes & UI metadata before feeding renderer.
+                        if let ServerMessage::SceneFrame {
+                            viewport_w,
+                            viewport_h,
+                            ..
+                        } = &msg
+                        {
+                            let sz = (*viewport_w, *viewport_h);
+                            if view.last_scene_size != Some(sz) {
+                                view.last_scene_size = Some(sz);
+                                outgoing_events.push((
+                                    view_id,
+                                    json!({
+                                        "type": "sceneViewport",
+                                        "viewportW": viewport_w,
+                                        "viewportH": viewport_h,
+                                    }),
+                                ));
+                            }
+                        }
+
+                        if let Some(js_ev) = server_msg_to_js_event(&msg) {
+                            if matches!(msg, ServerMessage::PageMeta { .. }) {
+                                view.last_page_meta_event = Some(js_ev.clone());
+                            } else if matches!(msg, ServerMessage::TabList { .. }) {
+                                view.last_tab_list_event = Some(js_ev.clone());
+                            }
+                            outgoing_events.push((view_id, js_ev));
+                        }
+
+                        view.renderer.handle_message(msg, wire_bytes);
+                        if view.renderer.dirty {
+                            need_render = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Flush coalesced scroll + reconcile quiet prediction + push periodic HUD stats.
+            let now = Instant::now();
+            if let Some(p) = &view.pending_scroll {
+                if now.duration_since(view.last_scroll_flush).as_millis() >= SCROLL_WIRE_INTERVAL_MS
+                {
+                    let p = p.clone();
+                    view.pending_scroll = None;
+                    view.last_scroll_flush = now;
+                    view.transport.send(ClientMessage::ScrollEvent {
+                        seq: p.seq,
+                        scroll_id: p.scroll_id,
+                        x: p.x,
+                        y: p.y,
+                        delta_x: p.delta_x,
+                        delta_y: p.delta_y,
+                        predicted_x: p.pred_x,
+                        predicted_y: p.pred_y,
+                    });
+                }
+            }
+            if view.renderer.scroll.reconcile_if_quiet(now) {
+                view.renderer.dirty = true;
+                need_render = true;
+            }
+            if now.duration_since(view.last_stats_push).as_millis() >= STATS_INTERVAL_MS {
+                view.last_stats_push = now;
+                let st = view.renderer.stats();
+                let (local_x, local_y) = view.renderer.scroll.document_scroll_offsets();
+                outgoing_events.push((
+                    view_id,
+                    json!({
+                        "type": "stats",
+                        "render": {
+                            "frameSeq": st.frame_seq,
+                            "layers": st.layers,
+                            "fonts": st.fonts_cached,
+                            "images": st.images_cached,
+                            "displayLists": st.pictures_cached,
+                            "compositeMs": st.last_composite_ms,
+                            "backend": "Metal (Native)",
+                        },
+                        "net": {
+                            "rxBytes": st.wire_bytes_total,
+                            "txBytes": 0,
+                            "rttMs": 0,
+                        },
+                        "localScrollY": local_y,
+                        "serverScrollY": local_x,
+                    }),
+                ));
+            }
+        }
+
+        for (vid, ev) in outgoing_events {
+            self.dispatch_view_event(vid, &ev);
+        }
+        if need_render {
+            self.render_active(false);
+        }
+    }
+
+    fn drain_parked_views(&mut self) {
+        for view in self.parked_views.values_mut() {
+            view.wake_flag.store(false, Ordering::Release);
+            while let Ok(ev) = view.transport_rx.try_recv() {
+                match ev {
+                    TransportEvent::State(st) => {
+                        view.connected = matches!(
+                            st,
+                            ConnectionState::Connected { .. }
+                                | ConnectionState::WaitingForFirstFrame { .. }
+                        );
+                    }
+                    TransportEvent::Message { msg, wire_bytes } => {
+                        if let Some(js_ev) = server_msg_to_js_event(&msg) {
+                            if matches!(msg, ServerMessage::PageMeta { .. }) {
+                                view.last_page_meta_event = Some(js_ev);
+                            } else if matches!(msg, ServerMessage::TabList { .. }) {
+                                view.last_tab_list_event = Some(js_ev);
+                            }
+                        }
+                        if let ServerMessage::SceneFrame {
+                            viewport_w,
+                            viewport_h,
+                            ..
+                        } = &msg
+                        {
+                            view.last_scene_size = Some((*viewport_w, *viewport_h));
+                        }
+                        view.renderer.handle_message(msg, wire_bytes);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.exit_node.configure(None, false);
+        if let Some(v) = self.active_view.take() {
+            v.transport.disconnect();
+        }
+        for (_, v) in self.parked_views.drain() {
+            v.transport.disconnect();
+        }
+    }
+}
+
+fn tab_kind_str(k: TabKind) -> &'static str {
+    match k {
+        TabKind::Tab => "tab",
+        TabKind::ExtensionPopup => "extension_popup",
+        TabKind::ExtensionSidePanel => "extension_side_panel",
+        TabKind::OffscreenDocument => "offscreen_document",
+    }
+}
+
+fn server_msg_to_js_event(msg: &ServerMessage) -> Option<Value> {
+    match msg {
+        ServerMessage::PageMeta {
+            url,
+            title,
+            cursor,
+            can_go_back,
+            can_go_forward,
+            is_loading,
+        } => Some(json!({
+            "type": "pageMeta",
+            "url": url,
+            "title": title,
+            "cursor": *cursor as u8,
+            "canGoBack": can_go_back,
+            "canGoForward": can_go_forward,
+            "isLoading": is_loading,
+        })),
+        ServerMessage::ClipboardCopy { text } => Some(json!({
+            "type": "clipboardCopy",
+            "text": text,
+        })),
+        ServerMessage::TabList {
+            active_tab_id,
+            tabs,
+        } => {
+            let items: Vec<Value> = tabs
+                .iter()
+                .map(|t| {
+                    json!({
+                        "tabId": t.tab_id,
+                        "kind": tab_kind_str(t.kind),
+                        "title": t.title,
+                        "url": t.url,
+                        "isLoading": t.is_loading,
+                        "faviconUrl": t.favicon_url,
+                        "extensionId": t.extension_id,
+                    })
+                })
+                .collect();
+            Some(json!({
+                "type": "tabList",
+                "activeTabId": active_tab_id,
+                "tabs": items,
+            }))
+        }
+        ServerMessage::AccessibilityTree {
+            tree_seq,
+            focused_node_id,
+            nodes,
+        } => {
+            let items: Vec<Value> = nodes
+                .iter()
+                .map(|n| {
+                    json!({
+                        "nodeId": n.node_id,
+                        "parentId": n.parent_id,
+                        "backendDomNodeId": n.backend_dom_node_id,
+                        "role": n.role,
+                        "name": n.name,
+                        "description": n.description,
+                        "value": n.value,
+                        "bounds": n.bounds.map(|b| json!({
+                            "left": b.left,
+                            "top": b.top,
+                            "right": b.right,
+                            "bottom": b.bottom,
+                        })),
+                        "flags": n.flags,
+                        "headingLevel": n.heading_level,
+                        "live": n.live,
+                        "href": n.href,
+                    })
+                })
+                .collect();
+            Some(json!({
+                "type": "a11yTree",
+                "treeSeq": tree_seq.to_string(),
+                "focusedNodeId": focused_node_id,
+                "nodes": items,
+            }))
+        }
+        ServerMessage::AudioChunk {
+            stream_id,
+            codec,
+            sample_rate,
+            channels,
+            timestamp_us,
+            data,
+        } => Some(json!({
+            "type": "audioChunk",
+            "streamId": stream_id,
+            "codec": *codec as u8,
+            "sampleRate": sample_rate,
+            "channels": channels,
+            "timestampUs": timestamp_us.to_string(),
+            "dataB64": BASE64.encode(data),
+        })),
+        ServerMessage::FindResult {
+            active_match,
+            total_matches,
+        } => Some(json!({
+            "type": "findResult",
+            "activeMatch": active_match,
+            "totalMatches": total_matches,
+        })),
+        ServerMessage::SelectPopup {
+            rect,
+            selected_index,
+            options,
+        } => {
+            let opts: Vec<Value> = options
+                .iter()
+                .map(|o| {
+                    json!({
+                        "index": o.index,
+                        "label": o.label,
+                        "disabled": o.disabled,
+                        "group": o.group,
+                    })
+                })
+                .collect();
+            Some(json!({
+                "type": "selectPopup",
+                "rect": {
+                    "left": rect.left,
+                    "top": rect.top,
+                    "right": rect.right,
+                    "bottom": rect.bottom,
+                },
+                "selectedIndex": selected_index,
+                "options": opts,
+            }))
+        }
+        ServerMessage::FileChooserOpened {
+            backend_dom_node_id,
+            multiple,
+        } => Some(json!({
+            "type": "fileChooserOpened",
+            "backendDomNodeId": backend_dom_node_id,
+            "multiple": multiple,
+        })),
+        ServerMessage::DownloadReady {
+            download_id,
+            filename,
+            size_bytes,
+        } => Some(json!({
+            "type": "downloadReady",
+            "downloadId": download_id,
+            "filename": filename,
+            "sizeBytes": size_bytes.to_string(),
+        })),
+        ServerMessage::CursorRegions {
+            scroll_x,
+            scroll_y,
+            regions,
+        } => {
+            let regs: Vec<Value> = regions
+                .iter()
+                .map(|r| {
+                    json!({
+                        "rect": {
+                            "left": r.rect.left,
+                            "top": r.rect.top,
+                            "right": r.rect.right,
+                            "bottom": r.rect.bottom,
+                        },
+                        "cursor": r.cursor as u8,
+                        "flags": r.flags,
+                    })
+                })
+                .collect();
+            Some(json!({
+                "type": "cursorRegions",
+                "scrollX": scroll_x,
+                "scrollY": scroll_y,
+                "regions": regs,
+            }))
+        }
+        ServerMessage::ContextMenu {
+            x,
+            y,
+            link_url,
+            selection_text,
+            is_editable,
+            can_go_back,
+            can_go_forward,
+        } => Some(json!({
+            "type": "contextMenu",
+            "x": x,
+            "y": y,
+            "linkUrl": link_url,
+            "selectionText": selection_text,
+            "isEditable": is_editable,
+            "canGoBack": can_go_back,
+            "canGoForward": can_go_forward,
+        })),
+        // Rendering-only messages stay 100% in native Rust + Metal GPU!
+        ServerMessage::HelloAck { .. }
+        | ServerMessage::DefineFont { .. }
+        | ServerMessage::DefineImage { .. }
+        | ServerMessage::DefineDisplayList { .. }
+        | ServerMessage::EvictResources { .. }
+        | ServerMessage::SceneFrame { .. }
+        | ServerMessage::UpdateExternalTexture { .. } => None,
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "BrowsishWebHostDelegate"]
+    struct WebHostDelegate;
+
+    unsafe impl NSObjectProtocol for WebHostDelegate {}
+
+    unsafe impl NSApplicationDelegate for WebHostDelegate {
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn should_terminate(&self, _sender: &NSApplication) -> bool {
+            true
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _notification: &NSNotification) {
+            with_host(|host| host.shutdown());
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+
+    unsafe impl NSWindowDelegate for WebHostDelegate {
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, _notification: &NSNotification) {
+            with_host(|host| {
+                if let Some(rect) = host.active_view.as_ref().map(|v| v.rect) {
+                    host.apply_metal_frame(rect, true);
+                }
+            });
+        }
+
+        #[unsafe(method(windowDidChangeBackingProperties:))]
+        fn window_did_change_backing(&self, _notification: &NSNotification) {
+            with_host(|host| host.render_active(true));
+        }
+    }
+
+    unsafe impl WKScriptMessageHandler for WebHostDelegate {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn did_receive_script_message(
+            &self,
+            _controller: &WKUserContentController,
+            message: &WKScriptMessage,
+        ) {
+            let body = unsafe { message.body() };
+            let raw = body
+                .downcast_ref::<NSString>()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            if !raw.is_empty() {
+                with_host(|host| host.on_js_message(&raw));
+            }
+        }
+    }
+
+    unsafe impl WKNavigationDelegate for WebHostDelegate {
+        #[unsafe(method(webView:didFinishNavigation:))]
+        fn did_finish_navigation(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            with_host(|host| {
+                if let Some(title) = unsafe { web_view.title() } {
+                    let t = title.to_string();
+                    if !t.is_empty() {
+                        host.window.setTitle(&NSString::from_str(&t));
+                    }
+                }
+                if let Some(url) = unsafe { web_view.URL() } {
+                    if let Some(s) = url.absoluteString() {
+                        let url_str = s.to_string();
+                        if !url_str.contains("/i/") {
+                            host.active_exit_base_url = None;
+                            host.sync_exit_node_target();
+                        }
+                    }
+                }
+                host.sync_exit_node_to_js(true);
+            });
+        }
+    }
+
+    unsafe impl WKUIDelegate for WebHostDelegate {
+        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn create_webview(
+            &self,
+            web_view: &WKWebView,
+            _configuration: &WKWebViewConfiguration,
+            navigation_action: &WKNavigationAction,
+            _window_features: &WKWindowFeatures,
+        ) -> Option<Retained<WKWebView>> {
+            let req = unsafe { navigation_action.request() };
+            if let Some(url) = req.URL() {
+                if let Some(abs) = url.absoluteString() {
+                    let s = abs.to_string();
+                    let same_origin = with_host(|host| s.starts_with(&host.root_origin)).unwrap_or(false);
+                    if same_origin {
+                        unsafe {
+                            let _ = web_view.loadRequest(&req);
+                        }
+                    } else {
+                        let _ = open_system_browser(&s);
+                    }
+                }
+            }
+            None
+        }
+
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn js_alert(
+            &self,
+            _web_view: &WKWebView,
+            message: &NSString,
+            _frame: &WKFrameInfo,
+            completion_handler: &block2::Block<dyn Fn()>,
+        ) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                let alert = NSAlert::new(mtm);
+                alert.setMessageText(&NSString::from_str("Browsish"));
+                alert.setInformativeText(message);
+                alert.addButtonWithTitle(&NSString::from_str("OK"));
+                alert.runModal();
+            }
+            completion_handler.call(());
+        }
+
+        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn js_confirm(
+            &self,
+            _web_view: &WKWebView,
+            message: &NSString,
+            _frame: &WKFrameInfo,
+            completion_handler: &block2::Block<dyn Fn(objc2::runtime::Bool)>,
+        ) {
+            let ok = if let Some(mtm) = MainThreadMarker::new() {
+                let alert = NSAlert::new(mtm);
+                alert.setMessageText(&NSString::from_str("Browsish"));
+                alert.setInformativeText(message);
+                alert.addButtonWithTitle(&NSString::from_str("OK"));
+                alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+                alert.runModal() == NSAlertFirstButtonReturn
+            } else {
+                false
+            };
+            completion_handler.call((objc2::runtime::Bool::new(ok),));
+        }
+
+        #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
+        fn js_prompt(
+            &self,
+            _web_view: &WKWebView,
+            prompt: &NSString,
+            default_text: Option<&NSString>,
+            _frame: &WKFrameInfo,
+            completion_handler: &block2::Block<dyn Fn(*mut NSString)>,
+        ) {
+            let result = if let Some(mtm) = MainThreadMarker::new() {
+                let alert = NSAlert::new(mtm);
+                alert.setMessageText(prompt);
+                alert.addButtonWithTitle(&NSString::from_str("OK"));
+                alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+                let input = NSTextField::initWithFrame(
+                    mtm.alloc(),
+                    CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(300.0, 24.0)),
+                );
+                if let Some(dt) = default_text {
+                    input.setStringValue(dt);
+                }
+                alert.setAccessoryView(Some(&input));
+                if alert.runModal() == NSAlertFirstButtonReturn {
+                    Some(input.stringValue())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            match result {
+                Some(s) => completion_handler.call((Retained::as_ptr(&s) as *mut NSString,)),
+                None => completion_handler.call((std::ptr::null_mut(),)),
+            }
+        }
+    }
+
+    impl WebHostDelegate {
+        #[unsafe(method(onTick:))]
+        fn on_tick(&self, _timer: &NSTimer) {
+            with_host(|host| host.drain_all());
+        }
+
+        #[unsafe(method(onOpenDashboard:))]
+        fn on_open_dashboard(&self, _sender: Option<&AnyObject>) {
+            with_host(|host| {
+                let url_str = format!("{}/", host.root_origin.trim_end_matches('/'));
+                if let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(&url_str)) {
+                    let req = NSURLRequest::requestWithURL(&ns_url);
+                    unsafe {
+                        let _ = host.webview.loadRequest(&req);
+                    }
+                }
+            });
+        }
+
+        #[unsafe(method(onReloadPage:))]
+        fn on_reload_page(&self, _sender: Option<&AnyObject>) {
+            with_host(|host| unsafe {
+                let _ = host.webview.reload();
+            });
+        }
+    }
+);
+
+impl WebHostDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc().set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn install_minimal_menu(mtm: MainThreadMarker, app: &NSApplication, target: &AnyObject) {
+    let main_menu = NSMenu::new(mtm);
+
+    // App menu
+    let app_item = NSMenuItem::new(mtm);
+    let app_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Browsish"));
+    let quit = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str("Quit Browsish"),
+            Some(sel!(terminate:)),
+            &NSString::from_str("q"),
+        )
+    };
+    app_menu.addItem(&quit);
+    app_item.setSubmenu(Some(&app_menu));
+    main_menu.addItem(&app_item);
+
+    // Edit menu (essential so Cmd+C / Cmd+V / Cmd+X / Cmd+A / Cmd+Z work inside WKWebView!)
+    let edit_item = NSMenuItem::new(mtm);
+    let edit_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Edit"));
+    for (title, action, key) in [
+        ("Undo", sel!(undo:), "z"),
+        ("Redo", sel!(redo:), "Z"),
+        ("Cut", sel!(cut:), "x"),
+        ("Copy", sel!(copy:), "c"),
+        ("Paste", sel!(paste:), "v"),
+        ("Select All", sel!(selectAll:), "a"),
+    ] {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str(title),
+                Some(action),
+                &NSString::from_str(key),
+            )
+        };
+        edit_menu.addItem(&item);
+    }
+    edit_item.setSubmenu(Some(&edit_menu));
+    main_menu.addItem(&edit_item);
+
+    // View menu
+    let view_item = NSMenuItem::new(mtm);
+    let view_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("View"));
+    let dash = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str("Browsers Dashboard"),
+            Some(sel!(onOpenDashboard:)),
+            &NSString::from_str("h"),
+        )
+    };
+    unsafe { dash.setTarget(Some(target)) };
+    dash.setKeyEquivalentModifierMask(
+        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+    );
+    view_menu.addItem(&dash);
+
+    let reload = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str("Reload Shell"),
+            Some(sel!(onReloadPage:)),
+            &NSString::from_str("r"),
+        )
+    };
+    unsafe { reload.setTarget(Some(target)) };
+    reload.setKeyEquivalentModifierMask(
+        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+    );
+    view_menu.addItem(&reload);
+
+    view_item.setSubmenu(Some(&view_menu));
+    main_menu.addItem(&view_item);
+
+    app.setMainMenu(Some(&main_menu));
+}
+
+pub fn run(opts: LaunchOptions) -> Result<(), String> {
+    let mtm = MainThreadMarker::new().ok_or_else(|| "must run on macOS main thread".to_owned())?;
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+
+    if let Some(dark) =
+        NSAppearance::appearanceNamed(&NSString::from_str("NSAppearanceNameDarkAqua"))
+    {
+        app.setAppearance(Some(&dark));
+    }
+
+    let delegate = WebHostDelegate::new(mtm);
+    let delegate_obj: &AnyObject = &delegate;
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    install_minimal_menu(mtm, &app, delegate_obj);
+
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable;
+    let window_frame = CGRect::new(CGPoint::new(100.0, 100.0), CGSize::new(1360.0, 860.0));
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            mtm.alloc(),
+            window_frame,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    window.setTitle(&NSString::from_str("Browsish"));
+    window.setMinSize(CGSize::new(640.0, 420.0));
+    window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.027, 0.043, 0.078, 1.0,
+    )));
+    window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    window.center();
+
+    let content_view = window
+        .contentView()
+        .ok_or_else(|| "window missing contentView".to_owned())?;
+    let bounds = content_view.bounds();
+
+    // 1. Native Metal backing view (sits behind the transparent WKWebView)
+    let metal = MetalSkiaContext::new()?;
+    let metal_view = NSView::initWithFrame(mtm.alloc(), bounds);
+    metal_view.setWantsLayer(true);
+    metal_view.setLayer(Some(metal.layer()));
+    metal_view.setHidden(true);
+    content_view.addSubview(&metal_view);
+
+    // 2. Transparent WKWebView (renders 100% of the shared web UI above Metal)
+    let config = unsafe { WKWebViewConfiguration::new(mtm) };
+    let data_store = unsafe { WKWebsiteDataStore::defaultDataStore(mtm) };
+    unsafe {
+        config.setWebsiteDataStore(&data_store);
+        config.setApplicationNameForUserAgent(Some(&NSString::from_str(
+            "Version/18.0 Safari/605.1.15 Browsish/0.2",
+        )));
+    }
+
+    let user_content = unsafe { WKUserContentController::new(mtm) };
+    let bridge_script = unsafe {
+        WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+            mtm.alloc(),
+            &NSString::from_str(NATIVE_BRIDGE_JS),
+            WKUserScriptInjectionTime::AtDocumentStart,
+            true,
+        )
+    };
+    unsafe {
+        user_content.addUserScript(&bridge_script);
+        user_content.addScriptMessageHandler_name(
+            ProtocolObject::from_ref(&*delegate),
+            &NSString::from_str("browsish"),
+        );
+        config.setUserContentController(&user_content);
+    }
+
+    let webview =
+        unsafe { WKWebView::initWithFrame_configuration(mtm.alloc(), bounds, &config) };
+    webview.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    unsafe {
+        // Transparent WKWebView background so our CAMetalLayer shines cleanly through `#surface`.
+        let false_num = NSNumber::new_bool(false);
+        let _: () = msg_send![
+            &*webview,
+            setValue: &*false_num,
+            forKey: &*NSString::from_str("drawsBackground")
+        ];
+        // Enable Safari Web Inspector when running macOS 13.3+.
+        let can_inspect: bool = msg_send![&*webview, respondsToSelector: sel!(setInspectable:)];
+        if can_inspect {
+            let _: () = msg_send![&*webview, setInspectable: true];
+        }
+        webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        webview.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    }
+    content_view.addSubview(&webview);
+
+    let desktop_cfg = DesktopConfig::load();
+    let initial_raw = opts
+        .remote_url
+        .or_else(|| desktop_cfg.last_remote_url.clone())
+        .unwrap_or_else(|| DEFAULT_REMOTE_HOST.to_owned());
+    let normalized_url = if initial_raw.contains("://") {
+        initial_raw
+    } else if initial_raw.starts_with("127.0.0.1") || initial_raw.starts_with("localhost") {
+        format!("http://{initial_raw}")
+    } else {
+        format!("https://{initial_raw}")
+    };
+    let parsed_start = url::Url::parse(&normalized_url)
+        .unwrap_or_else(|_| url::Url::parse(DEFAULT_REMOTE_HOST).unwrap());
+    let root_origin = format!(
+        "{}://{}{}",
+        parsed_start.scheme(),
+        parsed_start.host_str().unwrap_or("browsish.semistrict.com"),
+        parsed_start
+            .port()
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default()
+    );
+
+    let exit_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
+        DispatchQueue::main().exec_async(|| {
+            with_host(|host| host.sync_exit_node_to_js(false));
+        });
+    });
+    let exit_node = ExitNodeHandle::spawn(exit_wake);
+
+    HOST.with(|cell| {
+        *cell.borrow_mut() = Some(HostState {
+            config: desktop_cfg,
+            root_origin,
+            window: window.clone(),
+            metal_view,
+            webview: webview.clone(),
+            metal,
+            exit_node,
+            active_exit_base_url: None,
+            last_exit_json: String::new(),
+            active_view: None,
+            parked_views: HashMap::new(),
+        });
+    });
+
+    // Navigate WKWebView to the target Browsish URL (append ?url=... if --url was supplied).
+    let mut final_url = parsed_start;
+    if let Some(page_url) = opts.initial_page_url {
+        final_url.query_pairs_mut().append_pair("url", &page_url);
+    }
+    if opts.show_hud {
+        final_url.query_pairs_mut().append_pair("hud", "1");
+    }
+    if let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(final_url.as_str())) {
+        let req = NSURLRequest::requestWithURL(&ns_url);
+        unsafe {
+            let _ = webview.loadRequest(&req);
+        }
+    }
+
+    // 60 Hz tick backstop for transport drain, scroll reconciliation, and stats updates.
+    let _timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            1.0 / 60.0,
+            delegate_obj,
+            sel!(onTick:),
+            None,
+            true,
+        )
+    };
+
+    window.makeKeyAndOrderFront(None);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    app.run();
+    Ok(())
+}

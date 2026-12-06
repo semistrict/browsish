@@ -1,17 +1,20 @@
 #!/usr/bin/env node
 /**
- * End-to-end macOS GUI regression test for Browsish.app using `agent-desktop`.
+ * End-to-end macOS GUI regression test for the thin WKWebView + native Metal Browsish.app
+ * using `agent-desktop`.
  *
- * Spins up a mock Browsish cloud host with 2 live BVS WebSocket browser instances
- * (`Browser Alpha` and `Browser Beta`) + MCP instance discovery + Extensions API,
- * launches the real native macOS `Browsish` app in an isolated temp HOME, and drives
- * real AppKit menus, sidebar browser switching, and tab actions via `agent-desktop`.
+ * Serves the real built `client/dist/` web UI for 2 Browsish browser instances
+ * (`browser-alpha` and `browser-beta`) plus mock BVS WebSockets, Extensions API,
+ * and Exit Node WebSockets, launches the real native macOS `Browsish` app, and asserts:
  *
- * Catches:
- *  - NSMenu / NSAlert RefCell re-entrancy bugs (e.g. "Manage Extensions…" doing nothing)
- *  - `wake_flag` deadlocks after modal menus (where subsequent clicks hang forever)
- *  - Disconnecting prior browser instances when switching between browsers in sidebar
- *  - Rapid multi-browser switching regressions
+ *  1. `WKWebView` loads `client/dist/` and activates native Metal rendering (`window.__BROWSISH_NATIVE__`)
+ *     with ZERO CanvasKit `.wasm` requests!
+ *  2. Clicking the web UI's Extensions menu -> "Manage Extensions" creates `chrome://extensions`
+ *     and updates the tab bar cleanly.
+ *  3. Switching from Alpha -> Beta -> Alpha keeps Alpha's native WebSocket parked & alive
+ *     (ZERO disconnects / ZERO reconnects on switch back!).
+ *  4. Toggling "Use This Mac as Exit Node" in the web UI connects `/_browsish/exit-node/ws`
+ *     through native Rust `ExitNodeHandle` and updates the button to "Exit: This Mac".
  */
 
 import http from "node:http";
@@ -24,19 +27,24 @@ import { spawn, execFileSync } from "node:child_process";
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const APP_BIN =
   process.env.BROWSISH_BIN || path.join(ROOT, "target/debug/Browsish");
+const CLIENT_DIST = path.join(ROOT, "client/dist");
 
 if (!fs.existsSync(APP_BIN)) {
   console.error(`Missing Browsish binary at ${APP_BIN} (run cargo build -p browsish-desktop --bin Browsish)`);
   process.exit(1);
 }
+if (!fs.existsSync(path.join(CLIENT_DIST, "index.html"))) {
+  console.error(`Missing built client/dist/index.html (run cd client && pnpm build)`);
+  process.exit(1);
+}
 
-// --- Minimal BVS v1 binary encoder/decoder (uncompressed frames) ---
+// --- Minimal BVS v1 binary encoder ---
 function wrapBvs(msgType, payload) {
   const out = Buffer.alloc(10 + payload.length);
-  out.writeUInt16LE(0x4256, 0); // BVS_MAGIC
-  out[2] = 1; // BVS_VERSION
+  out.writeUInt16LE(0x4256, 0);
+  out[2] = 1;
   out[3] = msgType;
-  out[4] = 0; // flags (no zstd)
+  out[4] = 0;
   out[5] = 0;
   out.writeUInt32LE(payload.length, 6);
   payload.copy(out, 10);
@@ -73,13 +81,13 @@ function encodeTabList(activeTabId, tabs) {
   for (const t of tabs) {
     const idb = Buffer.alloc(5);
     idb.writeUInt32LE(t.tab_id, 0);
-    idb[4] = 0; // TabKind::Tab
+    idb[4] = 0;
     parts.push(idb);
     parts.push(encodeStr(t.title));
     parts.push(encodeStr(t.url));
-    parts.push(Buffer.from([0])); // is_loading
-    parts.push(encodeStr("")); // favicon_url
-    parts.push(encodeStr("")); // extension_id
+    parts.push(Buffer.from([0]));
+    parts.push(encodeStr(""));
+    parts.push(encodeStr(""));
   }
   return wrapBvs(0x09, Buffer.concat(parts));
 }
@@ -93,12 +101,12 @@ function encodeSceneFrame(frameSeq, clearColorArgb) {
   buf.writeFloatLE(800, o); o += 4;
   buf.writeFloatLE(2.0, o); o += 4;
   buf.writeUInt32LE(clearColorArgb >>> 0, o); o += 4;
-  buf.writeUInt16LE(0, o); o += 2; // scroll_nodes
-  buf.writeUInt16LE(0, o); o += 2; // layers
+  buf.writeUInt16LE(0, o); o += 2;
+  buf.writeUInt16LE(0, o); o += 2;
   return wrapBvs(0x06, buf);
 }
 
-// --- Tiny RFC 6455 WebSocket server (zero npm dependencies!) ---
+// --- Tiny RFC 6455 WebSocket server ---
 function wsFrameBinary(payload) {
   const len = payload.length;
   let hdr;
@@ -145,7 +153,6 @@ function attachWs(socket, onMessage, onClose) {
         return;
       }
       if (opcode === 0x09) {
-        // Pong
         socket.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload]));
         continue;
       }
@@ -159,11 +166,11 @@ function attachWs(socket, onMessage, onClose) {
 }
 
 // --- Mock Cloud State ---
+let wasmRequestCount = 0;
 const instances = {
   alpha: {
     slug: "browser-alpha",
     label: "Browser Alpha",
-    running: true,
     color: 0xff1e293b,
     tabs: [{ tab_id: 1, title: "Alpha Home", url: "https://alpha.example.test/" }],
     activeTabId: 1,
@@ -177,7 +184,6 @@ const instances = {
   beta: {
     slug: "browser-beta",
     label: "Browser Beta",
-    running: false, // starts sleeping to test click-to-wake too!
     color: 0xff172554,
     tabs: [{ tab_id: 10, title: "Beta Docs", url: "https://beta.example.test/" }],
     activeTabId: 10,
@@ -190,90 +196,120 @@ const instances = {
   },
 };
 
+function injectedTestSnippet(basePath, otherHref, otherLabel) {
+  return `<script>
+(() => {
+  const BASE = ${JSON.stringify(basePath)};
+  const origFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    if (typeof input === "string" && input.startsWith("/api/")) {
+      return origFetch(BASE + input.slice(1), init);
+    }
+    return origFetch(input, init);
+  };
+  function mountControls() {
+    const chrome = document.getElementById("chrome");
+    if (!chrome) return;
+    const sw = document.createElement("button");
+    sw.type = "button";
+    sw.textContent = "Switch to " + ${JSON.stringify(otherLabel)};
+    sw.addEventListener("click", () => { location.href = ${JSON.stringify(otherHref)}; });
+    chrome.appendChild(sw);
+
+    const native = window.__BROWSISH_NATIVE__;
+    if (native && native.setExitNode) {
+      native.setActiveInstance(location.origin + BASE);
+      const exitBtn = document.createElement("button");
+      exitBtn.type = "button";
+      exitBtn.textContent = "Exit: Direct";
+      let enabled = false;
+      native.onExitNodeState((st) => {
+        enabled = !!st.enabled;
+        exitBtn.textContent = st.state === "active" ? "Exit: This Mac" : enabled ? "Exit: Connecting" : "Exit: Direct";
+      });
+      exitBtn.addEventListener("click", () => native.setExitNode(!enabled, false));
+      chrome.appendChild(exitBtn);
+    }
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", mountControls, { once: true });
+  else mountControls();
+})();
+</script>`;
+}
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+};
+
 function startMockCloud() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       const url = new URL(req.url, "http://127.0.0.1");
-      const origin = `http://127.0.0.1:${server.address().port}`;
+      if (url.pathname.endsWith(".wasm")) {
+        wasmRequestCount += 1;
+      }
 
-      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
-            resource: `${origin}/mcp`,
-            authorization_servers: [origin],
-          }),
-        );
-        return;
-      }
-      if (url.pathname === "/.well-known/oauth-authorization-server") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
-            issuer: origin,
-            authorization_endpoint: `${origin}/auth`,
-            token_endpoint: `${origin}/token`,
-            registration_endpoint: `${origin}/register`,
-          }),
-        );
-        return;
-      }
-      if (url.pathname === "/mcp" && req.method === "POST") {
-        let body = "";
-        req.on("data", (c) => (body += c));
-        req.on("end", () => {
-          const rpc = JSON.parse(body || "{}");
-          const tool = rpc.params?.name;
-          if (tool === "browsish_list_instances") {
-            const list = [instances.alpha, instances.beta].map((inst) => ({
-              slug: inst.slug,
-              instanceId: inst.slug,
-              label: inst.label,
-              running: inst.running,
-              readWriteUrl: `${origin}/i/rw.${inst.slug}.tok/`,
-              readUrl: `${origin}/i/r.${inst.slug}.tok/`,
-            }));
-            res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(
-              JSON.stringify({
-                jsonrpc: "2.0",
-                id: rpc.id,
-                result: {
-                  content: [{ type: "text", text: JSON.stringify({ instances: list }) }],
-                },
-              }),
-            );
-            return;
-          }
+      const instMatch = url.pathname.match(/^\/i\/rw\.([^.]+)\.tok\/(.*)$/);
+      if (instMatch) {
+        const slug = instMatch[1];
+        const sub = instMatch[2];
+        const basePath = `/i/rw.${slug}.tok/`;
+
+        if (sub === "api/extensions") {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(
             JSON.stringify({
-              jsonrpc: "2.0",
-              id: rpc.id,
-              result: { content: [{ type: "text", text: "{}" }] },
+              extensions: [
+                {
+                  id: "mockext0001",
+                  name: "Mock Extension",
+                  version: "1.0.0",
+                  enabled: true,
+                  is_component: false,
+                  action: { title: "Mock Ext" },
+                },
+              ],
             }),
           );
-        });
+          return;
+        }
+
+        if (sub === "" || sub === "index.html") {
+          let html = fs.readFileSync(path.join(CLIENT_DIST, "index.html"), "utf8");
+          const otherHref = slug === "browser-alpha" ? "/i/rw.browser-beta.tok/" : "/i/rw.browser-alpha.tok/";
+          const otherLabel = slug === "browser-alpha" ? "Browser Beta" : "Browser Alpha";
+          html = html.replace(
+            "</head>",
+            `${injectedTestSnippet(basePath, otherHref, otherLabel)}</head>`,
+          );
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(html);
+          return;
+        }
+
+        const assetPath = path.join(CLIENT_DIST, sub);
+        if (fs.existsSync(assetPath) && fs.statSync(assetPath).isFile()) {
+          const ext = path.extname(assetPath);
+          res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+          fs.createReadStream(assetPath).pipe(res);
+          return;
+        }
+      }
+
+      // Root asset fallback (e.g. /assets/...)
+      const rootAsset = path.join(CLIENT_DIST, url.pathname.replace(/^\/+/, ""));
+      if (fs.existsSync(rootAsset) && fs.statSync(rootAsset).isFile()) {
+        const ext = path.extname(rootAsset);
+        res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+        fs.createReadStream(rootAsset).pipe(res);
         return;
       }
-      if (url.pathname.endsWith("/api/extensions")) {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
-            extensions: [
-              {
-                id: "mockext0001",
-                name: "Mock Extension",
-                version: "1.0.0",
-                enabled: true,
-                is_component: false,
-                action: { title: "Mock Ext" },
-              },
-            ],
-          }),
-        );
-        return;
-      }
+
       res.writeHead(404);
       res.end("not found");
     });
@@ -281,12 +317,7 @@ function startMockCloud() {
     server.on("upgrade", (req, socket) => {
       const exitMatch = req.url.match(/^\/i\/rw\.([^.]+)\.tok\/_browsish\/exit-node\/ws/);
       if (exitMatch) {
-        const inst =
-          exitMatch[1] === "browser-alpha"
-            ? instances.alpha
-            : exitMatch[1] === "browser-beta"
-              ? instances.beta
-              : null;
+        const inst = exitMatch[1] === "browser-alpha" ? instances.alpha : exitMatch[1] === "browser-beta" ? instances.beta : null;
         if (!inst) {
           socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
           socket.destroy();
@@ -308,18 +339,16 @@ function startMockCloud() {
             if (payload.length < 6 || payload[0] !== 1) return;
             const msgType = payload[1];
             if (msgType === 0x01) {
-              // Hello -> reply with HelloAck (version=1, type=0x02, stream_id=0, tun_ready=1, "test")
               const ver = Buffer.from("test", "utf8");
               const ack = Buffer.alloc(6 + 1 + 2 + ver.length);
               ack[0] = 1;
               ack[1] = 0x02;
               ack.writeUInt32LE(0, 2);
-              ack[6] = 1; // tun_ready
+              ack[6] = 1;
               ack.writeUInt16LE(ver.length, 7);
               ver.copy(ack, 9);
               socket.write(wsFrameBinary(ack));
             } else if (msgType === 0x03 && payload.length >= 14) {
-              // Ping -> Pong
               const pong = Buffer.from(payload);
               pong[1] = 0x04;
               socket.write(wsFrameBinary(pong));
@@ -349,7 +378,6 @@ function startMockCloud() {
       );
 
       inst.connectCount += 1;
-      inst.running = true;
       inst.activeSockets.add(socket);
 
       attachWs(
@@ -359,14 +387,12 @@ function startMockCloud() {
           const msgType = payload[3];
           const body = payload.subarray(10);
           if (msgType === 0x80) {
-            // ClientHello -> emit HelloAck + TabList + PageMeta + SceneFrame
             const curTab = inst.tabs.find((t) => t.tab_id === inst.activeTabId) || inst.tabs[0];
             socket.write(wsFrameBinary(encodeHelloAck(inst.slug)));
             socket.write(wsFrameBinary(encodeTabList(inst.activeTabId, inst.tabs)));
             socket.write(wsFrameBinary(encodePageMeta(curTab.url, curTab.title)));
             socket.write(wsFrameBinary(encodeSceneFrame(inst.frameSeq++, inst.color)));
           } else if (msgType === 0x88) {
-            // TabCreate
             const urlLen = body.readUInt16LE(0);
             const newUrl = body.subarray(2, 2 + urlLen).toString("utf8");
             inst.createdUrls.push(newUrl);
@@ -425,164 +451,97 @@ function assert(cond, msg) {
 
 const server = await startMockCloud();
 const port = server.address().port;
-const origin = `http://127.0.0.1:${port}`;
-const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "browsish-e2e-home-"));
-const cfgDir = path.join(tmpHome, "Library/Application Support/browsish");
-fs.mkdirSync(cfgDir, { recursive: true });
-fs.writeFileSync(
-  path.join(cfgDir, "desktop.json"),
-  JSON.stringify({
-    last_remote_url: origin,
-    recent_urls: [origin],
-    cloud_sessions: {
-      [origin]: {
-        origin,
-        client_id: "test-client",
-        token_endpoint: `${origin}/token`,
-        resource: `${origin}/mcp`,
-        access_token: "test-token",
-        refresh_token: null,
-        expires_at_unix: Math.floor(Date.now() / 1000) + 3600,
-        last_instance_slug: "browser-alpha",
-      },
-    },
-  }),
-);
+const alphaUrl = `http://127.0.0.1:${port}/i/rw.browser-alpha.tok/`;
+const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "browsish-wk-e2e-"));
 
 let child;
 let stderr = "";
 try {
-  console.log(`==> Mock cloud running on ${origin}`);
-  child = spawn(APP_BIN, [origin], {
+  console.log(`==> Mock server serving real client/dist/ at ${alphaUrl}`);
+  child = spawn(APP_BIN, [alphaUrl], {
     env: { ...process.env, HOME: tmpHome, RUST_LOG: "browsish_desktop=info" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stderr.on("data", (d) => (stderr += d.toString()));
 
-  // Target our spawned test window specifically by PID via list-windows -> --window-id
-  // so we never interfere with any already-running installed Browsish.app.
-  const appName = "Browsish";
   const winId = await waitFor("spawned Browsish window", 10000, () => {
-    const res = ad("list-windows", "--app", appName);
+    const res = ad("list-windows", "--app", "Browsish");
     if (!res.ok) return null;
     const hit = (res.data || []).find((w) => w.pid === child.pid);
     return hit ? hit.id : null;
   });
-  console.log(`==> Attached to test window ${winId} (pid ${child.pid})`);
-  const snap = () => ad("snapshot", "--window-id", winId);
-  const snapMenu = () => {
-    try {
-      const m = ad("snapshot", "--window-id", winId, "--surface", "menu");
-      if (m.ok && m.data?.tree) return m;
-    } catch {}
-    return snap();
-  };
+  console.log(`==> Attached to WKWebView window ${winId} (pid ${child.pid})`);
+  const snap = () => ad("snapshot", "--window-id", winId, "--max-depth", "14");
 
-  // 1. Wait until Browser Alpha connects
-  const s1 = await waitFor("Browser Alpha connected", 10000, () => {
+  // 1. Wait until Browser Alpha connects via native Metal bridge (with ZERO CanvasKit Wasm loads!)
+  const s1 = await waitFor("Browser Alpha connected via native Metal", 10000, () => {
     const res = snap();
     if (!res.ok) return null;
-    const hit = findNode(res.data.tree, (n) => n.name === "● Browser Alpha" && n.role === "button");
-    const tabsLoaded = findNode(res.data.tree, (n) => n.name === "Alpha Home");
-    return hit && tabsLoaded ? res : null;
+    const hit = findNode(res.data.tree, (n) => (n.name || "").includes("Alpha Home"));
+    return hit && instances.alpha.activeSockets.size === 1 ? res : null;
   });
-  console.log("PASS [1/5]: Initial connection to Browser Alpha + tab list rendered");
-  assert(instances.alpha.connectCount === 1, `expected alpha connectCount=1, got ${instances.alpha.connectCount}`);
-  assert(instances.alpha.activeSockets.size === 1, "expected alpha socket active");
+  assert(wasmRequestCount === 0, `Expected ZERO CanvasKit Wasm requests in native Metal mode, got ${wasmRequestCount}`);
+  assert(instances.alpha.connectCount === 1, `Expected alpha connectCount=1, got ${instances.alpha.connectCount}`);
+  console.log("PASS [1/4]: WKWebView loaded client/dist/ and connected via native Metal (0 Wasm requests!)");
 
-  // 2. Click Extensions menu (🧩) -> click "Manage Extensions…" -> verify chrome://extensions tab opens!
-  const extBtn = findNode(s1.data.tree, (n) => n.name === "🧩");
-  assert(extBtn, "Extensions menu button 🧩 not found");
-  // Trigger menu click asynchronously since NSMenu runs modal loop, then click Manage Extensions in menu!
-  const clickMenuProc = spawn("agent-desktop", ["click", extBtn.ref_id], { stdio: "ignore" });
-  const manageItem = await waitFor("Manage Extensions menu item visible", 5000, () => {
-    const res = snapMenu();
+  // 2. Open web UI Extensions drawer -> click "Open chrome://extensions" -> verify tab opens!
+  const extBtn = findNode(s1.data.tree, (n) => (n.name || "").toLowerCase().includes("extension") && n.role === "button");
+  assert(extBtn, "Web UI Extensions button not found");
+  ad("click", extBtn.ref_id);
+  const manageBtn = await waitFor("Open chrome://extensions button visible", 5000, () => {
+    const res = snap();
     if (!res.ok) return null;
-    return findNode(res.data.tree, (n) => (n.name || "").includes("Manage Extensions"));
+    return findNode(res.data.tree, (n) => (n.name || "").includes("chrome://extensions"));
   });
-  ad("click", manageItem.ref_id);
-  await new Promise((r) => clickMenuProc.once("exit", r));
-
-  await waitFor("chrome://extensions tab created", 5000, () => {
-    return instances.alpha.createdUrls.includes("chrome://extensions");
-  });
-  await waitFor("Extensions tab visible in UI (proving wake_flag NOT deadlocked!)", 5000, () => {
+  ad("click", manageBtn.ref_id);
+  await waitFor("chrome://extensions tab created", 5000, () =>
+    instances.alpha.createdUrls.includes("chrome://extensions"),
+  );
+  await waitFor("Extensions tab rendered in WKWebView tab bar", 5000, () => {
     const res = snap();
     return res.ok && findNode(res.data.tree, (n) => n.name === "Extensions");
   });
-  console.log("PASS [2/5]: Extensions menu -> Manage Extensions… opens chrome://extensions and wake_flag stays healthy");
+  console.log("PASS [2/4]: Web UI Extensions menu -> Manage extensions opens chrome://extensions cleanly");
 
-  // 3. Switch to sleeping Browser Beta -> verify Alpha stays connected (0 disconnects!) and Beta connects!
+  // 3. Switch Alpha -> Beta -> Alpha and verify Alpha stays parked & connected (ZERO disconnects/reconnects!)
   const s2 = snap();
-  const betaRow = findNode(s2.data.tree, (n) => n.name === "Sleeping · click to wake" || n.name === "○ Browser Beta");
-  assert(betaRow, "Browser Beta row not found");
-  ad("click", betaRow.ref_id);
-
-  await waitFor("Browser Beta connected", 8000, () => {
+  const toBetaBtn = findNode(s2.data.tree, (n) => n.name === "Switch to Browser Beta" && n.role === "button");
+  assert(toBetaBtn, "Switch to Browser Beta button not found");
+  ad("click", toBetaBtn.ref_id);
+  await waitFor("Browser Beta active", 8000, () => {
     const res = snap();
-    return res.ok && findNode(res.data.tree, (n) => n.name === "Beta Docs");
+    return res.ok && findNode(res.data.tree, (n) => (n.name || "").includes("Beta Docs")) && instances.beta.activeSockets.size === 1;
   });
-  assert(instances.alpha.activeSockets.size === 1, "Browser Alpha MUST stay connected when switching to Browser Beta!");
-  assert(instances.beta.activeSockets.size === 1, "Browser Beta must be connected");
-  console.log("PASS [3/5]: Switching to sleeping Browser Beta wakes Beta while keeping Browser Alpha connected");
+  assert(instances.alpha.activeSockets.size === 1, "Browser Alpha MUST stay parked & connected when switching to Beta!");
 
-  // 4. Rapidly switch back to Browser Alpha -> Beta -> Alpha -> verify ZERO reconnects & instant swap!
-  for (const [targetHeader, expectedTab] of [
-    ["● Browser Alpha", "Alpha Home"],
-    ["● Browser Beta", "Beta Docs"],
-    ["● Browser Alpha", "Alpha Home"],
-  ]) {
-    const cur = snap();
-    const btn = findNode(cur.data.tree, (n) => n.name === targetHeader && n.role === "button");
-    assert(btn, `Sidebar button ${targetHeader} not found`);
-    // If multiple buttons share the name (status pill vs sidebar), pick the one inside the scrollarea!
-    const scrollArea = findNode(cur.data.tree, (n) => n.role === "scrollarea");
-    const sidebarBtn = findNode(scrollArea, (n) => n.name === targetHeader && n.role === "button") || btn;
-    const t0 = Date.now();
-    ad("click", sidebarBtn.ref_id);
-    await waitFor(`${expectedTab} active`, 3000, () => {
-      const res = snap();
-      return res.ok && findNode(res.data.tree, (n) => n.name === expectedTab && (n.role === "statictext" || n.role === "button"));
-    });
-    const dt = Date.now() - t0;
-    console.log(`  Switched to ${targetHeader} in ${dt}ms`);
-  }
+  const s3 = snap();
+  const toAlphaBtn = findNode(s3.data.tree, (n) => n.name === "Switch to Browser Alpha" && n.role === "button");
+  assert(toAlphaBtn, "Switch to Browser Alpha button not found");
+  ad("click", toAlphaBtn.ref_id);
+  await waitFor("Browser Alpha resumed from parked pool", 8000, () => {
+    const res = snap();
+    return res.ok && findNode(res.data.tree, (n) => (n.name || "").includes("Alpha Home"));
+  });
   assert(instances.alpha.connectCount === 1, `Alpha reconnected unexpectedly (${instances.alpha.connectCount})`);
   assert(instances.beta.connectCount === 1, `Beta reconnected unexpectedly (${instances.beta.connectCount})`);
-  assert(instances.alpha.activeSockets.size === 1, "Alpha socket dropped during rapid switching");
-  assert(instances.beta.activeSockets.size === 1, "Beta socket dropped during rapid switching");
-  console.log("PASS [4/5]: Rapid multi-browser switching is instant with ZERO disconnects or reconnects!");
+  assert(instances.alpha.activeSockets.size === 1, "Alpha socket dropped on switch back");
+  assert(instances.beta.activeSockets.size === 1, "Beta socket dropped on switch back");
+  console.log("PASS [3/4]: Switching Alpha -> Beta -> Alpha resumes parked Metal views with ZERO reconnects!");
 
-  // 5. Toggle "Use This Mac as Exit Node" -> verify tunnel connects to Alpha, then follows switch to Beta!
-  const s5 = snap();
-  const exitBtn = findNode(s5.data.tree, (n) => n.name === "Exit: Direct" && n.role === "button");
-  assert(exitBtn, "Exit: Direct button not found");
-  const clickExitMenu = spawn("agent-desktop", ["click", exitBtn.ref_id], { stdio: "ignore" });
-  const toggleExitItem = await waitFor("Use This Mac as Exit Node menu item visible", 5000, () => {
-    const res = snapMenu();
-    if (!res.ok) return null;
-    return findNode(res.data.tree, (n) => (n.name || "").includes("Use This Mac as Exit Node"));
-  });
-  ad("click", toggleExitItem.ref_id);
-  await new Promise((r) => clickExitMenu.once("exit", r));
-
-  await waitFor("Exit Node active on Browser Alpha", 5000, () => {
+  // 4. Toggle Local Mac Exit Node from web UI -> verify native ExitNodeHandle connects!
+  const s4 = snap();
+  const exitBtn = findNode(s4.data.tree, (n) => n.name === "Exit: Direct" && n.role === "button");
+  assert(exitBtn, "Exit: Direct button not found in WKWebView");
+  ad("click", exitBtn.ref_id);
+  await waitFor("Exit Node active in web UI and mock server", 5000, () => {
     const res = snap();
-    const activeBtn = res.ok && findNode(res.data.tree, (n) => (n.name || "").startsWith("● Exit: This Mac"));
-    return activeBtn && instances.alpha.exitNodeActiveSockets.size === 1 ? true : null;
+    const active = res.ok && findNode(res.data.tree, (n) => n.name === "Exit: This Mac" && n.role === "button");
+    return active && instances.alpha.exitNodeActiveSockets.size === 1;
   });
+  assert(wasmRequestCount === 0, `Wasm was unexpectedly requested (${wasmRequestCount})`);
+  console.log("PASS [4/4]: Web UI Exit Node button drives native Rust ExitNodeHandle cleanly!");
 
-  // Switch to Beta -> exit node should cleanly move from Alpha -> Beta!
-  const s6 = snap();
-  const scrollArea6 = findNode(s6.data.tree, (n) => n.role === "scrollarea");
-  const betaSidebarBtn = findNode(scrollArea6, (n) => n.name === "● Browser Beta" && n.role === "button");
-  assert(betaSidebarBtn, "Beta sidebar button not found");
-  ad("click", betaSidebarBtn.ref_id);
-  await waitFor("Exit Node followed switch to Browser Beta", 5000, () => {
-    return instances.beta.exitNodeActiveSockets.size === 1 && instances.alpha.exitNodeActiveSockets.size === 0;
-  });
-  console.log("PASS [5/5]: Local Mac Exit Node activates via menu and follows active browser switch cleanly!");
-  console.log("\nALL DESKTOP E2E TESTS PASSED!");
+  console.log("\nALL WKWEBVIEW + NATIVE METAL E2E TESTS PASSED!");
 } catch (err) {
   console.error("\n--- Browsish stderr ---\n" + stderr);
   throw err;

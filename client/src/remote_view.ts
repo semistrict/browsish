@@ -26,7 +26,35 @@ export interface RemoteViewOptions extends Omit<RemoteSessionConfig, "scrollSync
   useWorker: boolean;
   /** CanvasKit's software surface, for software-GL hosts (main thread only). */
   forceSoftware: boolean;
+  /** When true and running inside the native Browsish desktop WKWebView, render on Metal. */
+  preferNativeMetal?: boolean;
 }
+
+export interface BrowsishNativeBridge {
+  version: string;
+  platform: string;
+  createView(viewId: number, config: RemoteSessionConfig): void;
+  setViewRect(
+    viewId: number,
+    rect: { x: number; y: number; width: number; height: number; visible: boolean },
+  ): void;
+  command(viewId: number, name: string, args: unknown[]): void;
+  fling(viewId: number, x: number, y: number, vx: number, vy: number): void;
+  disposeView(viewId: number): void;
+  onViewEvent(viewId: number, cb: (ev: Record<string, unknown>) => void): () => void;
+  setActiveInstance?(baseUrl: string | null): void;
+  setExitNode?(enabled: boolean, allowLan?: boolean): void;
+  getExitNodeState?(): Record<string, unknown>;
+  onExitNodeState?(cb: (state: Record<string, unknown>) => void): () => void;
+}
+
+declare global {
+  interface Window {
+    __BROWSISH_NATIVE__?: BrowsishNativeBridge;
+  }
+}
+
+let nextNativeViewId = 1;
 
 /** postMessage traffic is not free; cursor hit-testing needs ~15 scroll updates a second. */
 const WORKER_SCROLL_SYNC_MS = 66;
@@ -36,7 +64,15 @@ export async function createRemoteView(
   options: RemoteViewOptions,
   onEvent: (event: RemoteViewEvent) => void,
 ): Promise<RemoteView> {
-  const { useWorker, forceSoftware, ...connection } = options;
+  const { useWorker, forceSoftware, preferNativeMetal, ...connection } = options;
+  if (preferNativeMetal && typeof window !== "undefined" && window.__BROWSISH_NATIVE__) {
+    return createNativeMetalView(
+      window.__BROWSISH_NATIVE__,
+      canvas,
+      { ...connection, scrollSyncIntervalMs: 16 },
+      onEvent,
+    );
+  }
   if (useWorker) {
     return createWorkerView(canvas, { ...connection, scrollSyncIntervalMs: WORKER_SCROLL_SYNC_MS }, onEvent);
   }
@@ -48,6 +84,122 @@ export async function createRemoteView(
     onEvent,
   );
   return mainThreadView(session);
+}
+
+function base64ToUint8(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function createNativeMetalView(
+  native: BrowsishNativeBridge,
+  canvas: HTMLCanvasElement,
+  config: RemoteSessionConfig,
+  onEvent: (event: RemoteViewEvent) => void,
+): RemoteView {
+  const viewId = nextNativeViewId++;
+  let stats: RemoteViewStats | null = null;
+  let disposed = false;
+
+  document.documentElement.classList.add("browsish-native-metal");
+
+  const syncRect = () => {
+    if (disposed) return;
+    const r = canvas.getBoundingClientRect();
+    native.setViewRect(viewId, {
+      x: r.left,
+      y: r.top,
+      width: Math.max(0, r.width),
+      height: Math.max(0, r.height),
+      visible: r.width > 0 && r.height > 0,
+    });
+  };
+
+  const unsubscribe = native.onViewEvent(viewId, (raw) => {
+    if (disposed || !raw || typeof raw.type !== "string") return;
+    if (raw.type === "stats") {
+      stats = {
+        render: raw.render as RemoteViewStats["render"],
+        net: raw.net as RemoteViewStats["net"],
+        localScrollY: Number(raw.localScrollY ?? 0),
+        serverScrollY: Number(raw.serverScrollY ?? 0),
+      };
+      return;
+    }
+    if (raw.type === "a11yTree") {
+      onEvent({
+        type: "a11yTree",
+        treeSeq: BigInt(String(raw.treeSeq ?? 0)),
+        focusedNodeId: Number(raw.focusedNodeId ?? 0),
+        nodes: (raw.nodes as never[]) ?? [],
+      });
+      return;
+    }
+    if (raw.type === "audioChunk") {
+      onEvent({
+        type: "audioChunk",
+        streamId: Number(raw.streamId ?? 0),
+        codec: Number(raw.codec ?? 0),
+        sampleRate: Number(raw.sampleRate ?? 48000),
+        channels: Number(raw.channels ?? 2),
+        timestampUs: BigInt(String(raw.timestampUs ?? 0)),
+        data: typeof raw.dataB64 === "string" ? base64ToUint8(raw.dataB64) : new Uint8Array(0),
+      });
+      return;
+    }
+    if (raw.type === "downloadReady") {
+      onEvent({
+        type: "downloadReady",
+        downloadId: String(raw.downloadId ?? ""),
+        filename: String(raw.filename ?? ""),
+        sizeBytes: BigInt(String(raw.sizeBytes ?? 0)),
+      });
+      return;
+    }
+    onEvent(raw as unknown as RemoteViewEvent);
+  });
+
+  native.createView(viewId, config);
+  syncRect();
+
+  const ro = new ResizeObserver(() => syncRect());
+  ro.observe(canvas);
+  const onWinResize = () => syncRect();
+  window.addEventListener("resize", onWinResize);
+  const onUnload = () => {
+    if (!disposed) {
+      disposed = true;
+      native.disposeView(viewId);
+    }
+  };
+  window.addEventListener("pagehide", onUnload);
+
+  return {
+    ...forwardCommands((name, args) => {
+      if (disposed) return;
+      if (name === "resize") syncRect();
+      native.command(viewId, name, args);
+    }),
+    fling: (x, y, vx, vy) => {
+      if (disposed) return false;
+      native.fling(viewId, x, y, vx, vy);
+      return true;
+    },
+    capturePng: async () => null,
+    latestStats: () => stats,
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      ro.disconnect();
+      window.removeEventListener("resize", onWinResize);
+      window.removeEventListener("pagehide", onUnload);
+      unsubscribe();
+      document.documentElement.classList.remove("browsish-native-metal");
+      native.disposeView(viewId);
+    },
+  };
 }
 
 function createWorkerView(

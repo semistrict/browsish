@@ -1834,6 +1834,157 @@ function buildInjectedClientSnippet(params: {
       setTimeout(() => {
         refreshTsStatus(true);
       }, 500);
+
+      // Native desktop app "Use This Mac as Exit Node" control (only shown inside Browsish.app).
+      const nativeBridge = window.__BROWSISH_NATIVE__;
+      if (nativeBridge && typeof nativeBridge.setExitNode === "function") {
+        const activeBase = location.origin + CFG.basePath;
+        if (typeof nativeBridge.setActiveInstance === "function") {
+          nativeBridge.setActiveInstance(activeBase);
+        }
+
+        const exitBtn = document.createElement("button");
+        exitBtn.type = "button";
+        exitBtn.className = "browsish-share-btn browsish-ts-btn";
+        exitBtn.title = "Route this browser's internet traffic through this Mac (no Tailscale needed)";
+        const exitDot = document.createElement("span");
+        exitDot.className = "browsish-ts-dot";
+        const exitLabel = document.createElement("span");
+        exitLabel.textContent = "Exit: Direct";
+        exitBtn.append(exitDot, exitLabel);
+        group.appendChild(exitBtn);
+
+        const exitPop = document.createElement("div");
+        exitPop.className = "browsish-ts-popover";
+        exitPop.setAttribute("role", "dialog");
+        exitPop.setAttribute("aria-label", "Local Mac Exit Node");
+        document.body.appendChild(exitPop);
+
+        let exitState =
+          typeof nativeBridge.getExitNodeState === "function"
+            ? nativeBridge.getExitNodeState() || {}
+            : {};
+
+        const fmtBytes = (b) => {
+          const n = Number(b || 0);
+          if (n < 1024) return n + " B";
+          if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+          return (n / (1024 * 1024)).toFixed(1) + " MB";
+        };
+
+        const syncExitUi = () => {
+          const st = exitState.state || "off";
+          const enabled = !!exitState.enabled;
+          exitBtn.classList.remove("connected", "pending");
+          if (!enabled || st === "off") {
+            exitLabel.textContent = "Exit: Direct";
+          } else if (st === "connecting") {
+            exitBtn.classList.add("pending");
+            exitLabel.textContent = "Exit: Connecting…";
+          } else if (st === "active") {
+            exitBtn.classList.add("connected");
+            exitLabel.textContent =
+              typeof exitState.rttMs === "number"
+                ? "Exit: This Mac · " + exitState.rttMs + "ms"
+                : "Exit: This Mac";
+          } else {
+            exitBtn.classList.add("pending");
+            exitLabel.textContent = "Exit: Error";
+          }
+
+          if (!exitPop.classList.contains("open")) return;
+          exitPop.textContent = "";
+
+          const hdr = document.createElement("div");
+          hdr.className = "bts-hdr";
+          const title = document.createElement("span");
+          title.textContent = "Local Mac Exit Node";
+          const closeBtn = document.createElement("button");
+          closeBtn.type = "button";
+          closeBtn.className = "bts-close";
+          closeBtn.textContent = "×";
+          closeBtn.addEventListener("click", () => exitPop.classList.remove("open"));
+          hdr.append(title, closeBtn);
+          exitPop.appendChild(hdr);
+
+          const body = document.createElement("div");
+          body.className = "bts-body";
+
+          const desc = document.createElement("div");
+          desc.className = "bts-muted";
+          desc.textContent =
+            st === "active"
+              ? "Active" +
+                (typeof exitState.rttMs === "number" ? " · " + exitState.rttMs + "ms" : "") +
+                " · " +
+                (exitState.activeTcp || 0) +
+                " TCP / " +
+                (exitState.activeUdp || 0) +
+                " UDP · " +
+                fmtBytes((exitState.bytesUp || 0) + (exitState.bytesDown || 0))
+              : st === "connecting"
+                ? "Connecting exit tunnel to this browser…"
+                : st === "error"
+                  ? "Error: " + (exitState.error || "failed to connect")
+                  : "Direct cloud egress. Enable below to browse from this Mac's residential IP without Tailscale.";
+          body.appendChild(desc);
+
+          const makeToggle = (labelText, checked, onChange) => {
+            const row = document.createElement("label");
+            row.style.cssText =
+              "display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px;color:#e2e8f0;padding:4px 0;";
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.checked = checked;
+            cb.addEventListener("change", () => onChange(cb.checked));
+            const sp = document.createElement("span");
+            sp.textContent = labelText;
+            row.append(cb, sp);
+            return row;
+          };
+
+          body.appendChild(
+            makeToggle("Use This Mac as Exit Node", !!exitState.enabled, (on) => {
+              nativeBridge.setExitNode(on, !!exitState.allowLan);
+            }),
+          );
+          body.appendChild(
+            makeToggle("Allow Local Network & localhost", !!exitState.allowLan, (lan) => {
+              nativeBridge.setExitNode(!!exitState.enabled, lan);
+            }),
+          );
+
+          exitPop.appendChild(body);
+        };
+
+        if (typeof nativeBridge.onExitNodeState === "function") {
+          nativeBridge.onExitNodeState((next) => {
+            exitState = next || {};
+            syncExitUi();
+          });
+        }
+        syncExitUi();
+
+        exitBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (exitPop.classList.contains("open")) {
+            exitPop.classList.remove("open");
+            return;
+          }
+          const rect = exitBtn.getBoundingClientRect();
+          exitPop.style.top = Math.min(window.innerHeight - 240, rect.bottom + 8) + "px";
+          exitPop.style.right = Math.max(8, window.innerWidth - rect.right) + "px";
+          exitPop.classList.add("open");
+          syncExitUi();
+        });
+        document.addEventListener("click", (e) => {
+          if (!exitPop.classList.contains("open")) return;
+          const t = e.target;
+          if (t instanceof Node && !exitPop.contains(t) && t !== exitBtn) {
+            exitPop.classList.remove("open");
+          }
+        });
+      }
     }
 
     if (statusPill && statusPill.parentNode === chrome) {

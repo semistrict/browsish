@@ -1273,6 +1273,7 @@ async function boot() {
     {
       useWorker,
       forceSoftware,
+      preferNativeMetal: true,
       wsUrl: wsEndpoint(),
       wtUrl,
       wtCertHashBase64,
@@ -1281,7 +1282,10 @@ async function boot() {
       viewportW: initialVp.w,
       viewportH: initialVp.h,
       dpr: initialVp.dpr,
-      clientName: `browsish-web-${useWorker ? "offscreen-worker" : "canvaskit"}#${clientToken}`,
+      clientName:
+        typeof window !== "undefined" && window.__BROWSISH_NATIVE__
+          ? `browsish-desktop-metal#${clientToken}`
+          : `browsish-web-${useWorker ? "offscreen-worker" : "canvaskit"}#${clientToken}`,
     },
     onRemoteEvent,
   );

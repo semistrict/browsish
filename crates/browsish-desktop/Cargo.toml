@@ -81,7 +81,9 @@ objc2-foundation = { version = "0.3", features = [
     "NSArray",
     "NSData",
     "NSDictionary",
+    "NSError",
     "NSGeometry",
+    "NSKeyValueCoding",
     "NSNotification",
     "NSObject",
     "NSRunLoop",
@@ -89,6 +91,8 @@ objc2-foundation = { version = "0.3", features = [
     "NSThread",
     "NSTimer",
     "NSURL",
+    "NSURLRequest",
+    "NSValue",
 ] }
 objc2-metal = { version = "0.3", features = [
     "MTLCommandBuffer",
@@ -105,6 +109,23 @@ objc2-quartz-core = { version = "0.3", features = [
     "CALayer",
     "CAMetalLayer",
     "CATransaction",
+] }
+objc2-web-kit = { version = "0.3", features = [
+    "objc2-app-kit",
+    "objc2-core-foundation",
+    "WKNavigation",
+    "WKNavigationAction",
+    "WKNavigationDelegate",
+    "WKPreferences",
+    "WKScriptMessage",
+    "WKScriptMessageHandler",
+    "WKUIDelegate",
+    "WKUserContentController",
+    "WKUserScript",
+    "WKWebView",
+    "WKWebViewConfiguration",
+    "WKWebsiteDataStore",
+    "WKWindowFeatures",
 ] }
 
 [dev-dependencies]
