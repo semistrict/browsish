@@ -1,7 +1,10 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use bvs_proto::{ClientMessage, ServerMessage, decode_server_message, encode_client_message};
+use bvs_proto::{
+    ClientMessage, ServerMessage, TabInfo, TabKind, decode_server_message, encode_client_message,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -10,31 +13,61 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crate::cloud::{
-    self, CloudApiError, CloudInstance, build_http_client, create_instance, discover_cloud_auth,
-    list_instances, now_unix_secs, open_system_browser, pick_preferred_instance, refresh_session,
-    sign_in_interactive,
+    CloudApiError, CloudInstance, build_http_client, create_instance, discover_cloud_auth,
+    get_instance_tabs, list_instances, now_unix_secs, open_system_browser, pick_preferred_instance,
+    refresh_session, sign_in_interactive,
 };
 use crate::config::{RemoteEndpoint, StoredCloudSession};
+use crate::favicon::fetch_favicon_bytes;
 
 pub const WS_CLOSE_SELF_NESTED: u16 = 4009;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
     Disconnected,
+    Discovering(String),
     Authenticating(String),
-    Connecting(String),
-    Connected(String),
-    Reconnecting { host: String, reason: String },
+    LoadingInstances(String),
+    WakingInstance { name: String, host: String },
+    Connecting { name: String, host: String },
+    WaitingForFirstFrame { name: String, host: String },
+    Connected { name: String, host: String },
+    Reconnecting { name: String, reason: String },
     Error(String),
+}
+
+impl ConnectionState {
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Discovering(_)
+                | Self::Authenticating(_)
+                | Self::LoadingInstances(_)
+                | Self::WakingInstance { .. }
+                | Self::Connecting { .. }
+                | Self::WaitingForFirstFrame { .. }
+                | Self::Reconnecting { .. }
+        )
+    }
 }
 
 #[derive(Debug)]
 pub enum TransportEvent {
     State(ConnectionState),
+    /// Emitted right after browser OAuth finishes so the desktop app can bring itself to the front.
+    BringToFront,
     CloudReady {
         session: StoredCloudSession,
         instances: Vec<CloudInstance>,
         active_slug: String,
+    },
+    CloudInstanceTabs {
+        slug: String,
+        tabs: Vec<TabInfo>,
+    },
+    FaviconLoaded {
+        url: String,
+        bytes: Vec<u8>,
     },
     Message {
         msg: ServerMessage,
@@ -47,6 +80,7 @@ pub enum TransportCmd {
     Connect {
         endpoint: RemoteEndpoint,
         initial_url: Option<String>,
+        initial_tab_id: Option<u32>,
         stored_session: Option<StoredCloudSession>,
         preferred_instance_slug: Option<String>,
     },
@@ -54,6 +88,7 @@ pub enum TransportCmd {
         session: StoredCloudSession,
         label: Option<String>,
     },
+    FetchFavicon(String),
     Disconnect,
     Send(ClientMessage),
     UpdateViewport {
@@ -70,6 +105,7 @@ pub struct TransportHandle {
 impl TransportHandle {
     pub fn spawn(
         initial_viewport: (f32, f32, f32),
+        wake_flag: Arc<AtomicBool>,
         on_wake: Arc<dyn Fn() + Send + Sync>,
     ) -> (Self, std::sync::mpsc::Receiver<TransportEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -83,7 +119,13 @@ impl TransportHandle {
                     .enable_all()
                     .build()
                     .expect("failed to build tokio runtime");
-                rt.block_on(transport_loop(cmd_rx, ev_tx, on_wake, initial_viewport));
+                rt.block_on(transport_loop(
+                    cmd_rx,
+                    ev_tx,
+                    wake_flag,
+                    on_wake,
+                    initial_viewport,
+                ));
             })
             .expect("failed to spawn transport thread");
 
@@ -94,19 +136,27 @@ impl TransportHandle {
         &self,
         endpoint: RemoteEndpoint,
         initial_url: Option<String>,
+        initial_tab_id: Option<u32>,
         stored_session: Option<StoredCloudSession>,
         preferred_instance_slug: Option<String>,
     ) {
         let _ = self.cmd_tx.send(TransportCmd::Connect {
             endpoint,
             initial_url,
+            initial_tab_id,
             stored_session,
             preferred_instance_slug,
         });
     }
 
+    pub fn fetch_favicon(&self, url: String) {
+        let _ = self.cmd_tx.send(TransportCmd::FetchFavicon(url));
+    }
+
     pub fn create_cloud_instance(&self, session: StoredCloudSession, label: Option<String>) {
-        let _ = self.cmd_tx.send(TransportCmd::CreateCloudInstance { session, label });
+        let _ = self
+            .cmd_tx
+            .send(TransportCmd::CreateCloudInstance { session, label });
     }
 
     pub fn disconnect(&self) {
@@ -122,38 +172,57 @@ impl TransportHandle {
     }
 }
 
-fn emit(
-    ev_tx: &std::sync::mpsc::Sender<TransportEvent>,
-    on_wake: &Arc<dyn Fn() + Send + Sync>,
-    event: TransportEvent,
-) {
-    if ev_tx.send(event).is_ok() {
-        on_wake();
+#[derive(Clone)]
+struct Emitter {
+    ev_tx: std::sync::mpsc::Sender<TransportEvent>,
+    wake_flag: Arc<AtomicBool>,
+    on_wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Emitter {
+    fn emit(&self, event: TransportEvent) {
+        if self.ev_tx.send(event).is_ok() {
+            // Coalesce main-thread wakeups so bursts of BVS frames don't flood GCD.
+            if !self.wake_flag.swap(true, Ordering::AcqRel) {
+                (self.on_wake)();
+            }
+        }
     }
 }
 
 #[derive(Clone)]
 struct PendingTarget {
     endpoint: RemoteEndpoint,
+    display_name: String,
     stored_session: Option<StoredCloudSession>,
     preferred_instance_slug: Option<String>,
     needs_cloud_resolve: bool,
+    instance_is_sleeping: bool,
 }
 
 async fn resolve_cloud_target(
     http: &reqwest::Client,
     pending: &PendingTarget,
-    ev_tx: &std::sync::mpsc::Sender<TransportEvent>,
-    on_wake: &Arc<dyn Fn() + Send + Sync>,
-) -> Result<RemoteEndpoint, String> {
+    emitter: &Emitter,
+) -> Result<(RemoteEndpoint, String, bool), String> {
     if !pending.needs_cloud_resolve || !pending.endpoint.should_probe_cloud_auth() {
-        return Ok(pending.endpoint.clone());
+        return Ok((
+            pending.endpoint.clone(),
+            pending.display_name.clone(),
+            pending.instance_is_sleeping,
+        ));
     }
 
     let origin = &pending.endpoint.origin;
+    let host = pending.endpoint.display_host.clone();
+    let t0 = Instant::now();
+    emitter.emit(TransportEvent::State(ConnectionState::Discovering(
+        host.clone(),
+    )));
+
     let Some(discovery) = discover_cloud_auth(http, origin).await? else {
-        // Direct browsish-server without Bouncer OAuth.
-        return Ok(pending.endpoint.clone());
+        tracing::info!(%host, ms = t0.elapsed().as_millis(), "direct browsish-server (no OAuth)");
+        return Ok((pending.endpoint.clone(), host, false));
     };
 
     // 1. Try existing stored session (refreshing proactively if near expiry or on 401).
@@ -161,6 +230,9 @@ async fn resolve_cloud_target(
     let mut inst_list = None;
 
     if let Some(mut sess) = pending.stored_session.clone() {
+        emitter.emit(TransportEvent::State(ConnectionState::LoadingInstances(
+            host.clone(),
+        )));
         if sess.expires_at_unix <= now_unix_secs().saturating_add(60) {
             if let Ok(refreshed) = refresh_session(http, &sess).await {
                 sess = refreshed;
@@ -187,23 +259,33 @@ async fn resolve_cloud_target(
     let mut session = match active_session {
         Some(s) => s,
         None => {
-            emit(
-                ev_tx,
-                on_wake,
-                TransportEvent::State(ConnectionState::Authenticating(
-                    pending.endpoint.display_host.clone(),
-                )),
-            );
-            sign_in_interactive(http, origin, &discovery, open_system_browser).await?
+            emitter.emit(TransportEvent::State(ConnectionState::Authenticating(
+                host.clone(),
+            )));
+            let t_auth = Instant::now();
+            let sess = sign_in_interactive(http, origin, &discovery, open_system_browser).await?;
+            tracing::info!(%host, ms = t_auth.elapsed().as_millis(), "Bouncer OAuth sign-in complete");
+            emitter.emit(TransportEvent::BringToFront);
+            emitter.emit(TransportEvent::State(ConnectionState::LoadingInstances(
+                host.clone(),
+            )));
+            sess
         }
     };
 
+    let t_list = Instant::now();
     let mut list = match inst_list {
         Some(l) => l,
         None => list_instances(http, origin, &session.access_token)
             .await
             .map_err(|e| format!("failed to list cloud instances: {e}"))?,
     };
+    tracing::info!(
+        %host,
+        instances = list.instances.len(),
+        ms = t_list.elapsed().as_millis(),
+        "fetched cloud instances"
+    );
 
     // 3. Pick preferred/selected instance, or create one automatically if account has none.
     let chosen = if let Some(inst) = pick_preferred_instance(
@@ -215,6 +297,10 @@ async fn resolve_cloud_target(
     ) {
         inst.clone()
     } else {
+        emitter.emit(TransportEvent::State(ConnectionState::WakingInstance {
+            name: "default browser".to_owned(),
+            host: host.clone(),
+        }));
         let created = create_instance(http, origin, &session.access_token, None, true)
             .await
             .map_err(|e| format!("failed to create default cloud browser: {e}"))?;
@@ -222,31 +308,86 @@ async fn resolve_cloud_target(
         created
     };
 
+    let display_name = if chosen.label.trim().is_empty() {
+        chosen.slug.clone()
+    } else {
+        chosen.label.clone()
+    };
+    let is_sleeping = !chosen.running;
     session.last_instance_slug = Some(chosen.slug.clone());
-    emit(
-        ev_tx,
-        on_wake,
-        TransportEvent::CloudReady {
-            session,
-            instances: list.instances,
-            active_slug: chosen.slug.clone(),
-        },
-    );
 
-    RemoteEndpoint::parse(&chosen.read_write_url)
+    let other_running: Vec<String> = list
+        .instances
+        .iter()
+        .filter(|i| i.running && i.slug != chosen.slug)
+        .map(|i| i.slug.clone())
+        .collect();
+    if !other_running.is_empty() {
+        let http_bg = http.clone();
+        let origin_bg = origin.to_owned();
+        let token_bg = session.access_token.clone();
+        let emitter_bg = emitter.clone();
+        tokio::spawn(async move {
+            for slug in other_running {
+                if let Ok(remote_tabs) =
+                    get_instance_tabs(&http_bg, &origin_bg, &token_bg, &slug).await
+                {
+                    let tabs = remote_tabs
+                        .into_iter()
+                        .map(|t| TabInfo {
+                            tab_id: t.tab_id,
+                            kind: TabKind::Tab,
+                            title: t.title,
+                            url: t.url,
+                            is_loading: t.is_loading,
+                            favicon_url: String::new(),
+                            extension_id: String::new(),
+                        })
+                        .collect();
+                    emitter_bg.emit(TransportEvent::CloudInstanceTabs { slug, tabs });
+                }
+            }
+        });
+    }
+
+    emitter.emit(TransportEvent::CloudReady {
+        session,
+        instances: list.instances,
+        active_slug: chosen.slug.clone(),
+    });
+
+    let ep = RemoteEndpoint::parse(&chosen.read_write_url)?;
+    Ok((ep, display_name, is_sleeping))
 }
 
 async fn transport_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<TransportCmd>,
     ev_tx: std::sync::mpsc::Sender<TransportEvent>,
+    wake_flag: Arc<AtomicBool>,
     on_wake: Arc<dyn Fn() + Send + Sync>,
     initial_viewport: (f32, f32, f32),
 ) {
+    let emitter = Emitter {
+        ev_tx,
+        wake_flag,
+        on_wake,
+    };
     let http = build_http_client();
     let mut viewport = initial_viewport;
     let mut target: Option<PendingTarget> = None;
     let mut pending_initial_url: Option<String> = None;
+    let mut pending_initial_tab_id: Option<u32> = None;
     let mut backoff_ms: u64 = 500;
+
+    let spawn_favicon_fetch = |http: &reqwest::Client, emitter: &Emitter, url: String| {
+        let http_c = http.clone();
+        let em_c = emitter.clone();
+        tokio::spawn(async move {
+            if let Some(bytes) = fetch_favicon_bytes(&http_c, &url).await {
+                em_c.emit(TransportEvent::FaviconLoaded { url, bytes });
+            }
+        });
+    };
 
     loop {
         let Some(pending) = target.take() else {
@@ -254,26 +395,34 @@ async fn transport_loop(
                 Some(TransportCmd::Connect {
                     endpoint,
                     initial_url,
+                    initial_tab_id,
                     stored_session,
                     preferred_instance_slug,
                 }) => {
+                    let display_name = endpoint.display_host.clone();
                     target = Some(PendingTarget {
                         endpoint,
+                        display_name,
                         stored_session,
                         preferred_instance_slug,
                         needs_cloud_resolve: true,
+                        instance_is_sleeping: false,
                     });
                     pending_initial_url = initial_url;
+                    pending_initial_tab_id = initial_tab_id;
                     backoff_ms = 500;
                 }
+                Some(TransportCmd::FetchFavicon(url)) => {
+                    spawn_favicon_fetch(&http, &emitter, url);
+                }
                 Some(TransportCmd::CreateCloudInstance { mut session, label }) => {
-                    emit(
-                        &ev_tx,
-                        &on_wake,
-                        TransportEvent::State(ConnectionState::Connecting(
-                            "creating cloud browser".to_owned(),
-                        )),
-                    );
+                    let name = label
+                        .clone()
+                        .unwrap_or_else(|| "new browser".to_owned());
+                    emitter.emit(TransportEvent::State(ConnectionState::WakingInstance {
+                        name,
+                        host: session.origin.clone(),
+                    }));
                     if session.expires_at_unix <= now_unix_secs().saturating_add(60) {
                         if let Ok(refreshed) = refresh_session(&http, &session).await {
                             session = refreshed;
@@ -289,41 +438,37 @@ async fn transport_loop(
                     .await
                     {
                         Ok(created) => {
-                            let instances = list_instances(
-                                &http,
-                                &session.origin,
-                                &session.access_token,
-                            )
-                            .await
-                            .map(|l| l.instances)
-                            .unwrap_or_else(|_| vec![created.clone()]);
+                            let instances =
+                                list_instances(&http, &session.origin, &session.access_token)
+                                    .await
+                                    .map(|l| l.instances)
+                                    .unwrap_or_else(|_| vec![created.clone()]);
+                            let display_name = if created.label.trim().is_empty() {
+                                created.slug.clone()
+                            } else {
+                                created.label.clone()
+                            };
                             session.last_instance_slug = Some(created.slug.clone());
-                            emit(
-                                &ev_tx,
-                                &on_wake,
-                                TransportEvent::CloudReady {
-                                    session: session.clone(),
-                                    instances,
-                                    active_slug: created.slug.clone(),
-                                },
-                            );
+                            emitter.emit(TransportEvent::CloudReady {
+                                session: session.clone(),
+                                instances,
+                                active_slug: created.slug.clone(),
+                            });
                             if let Ok(ep) = RemoteEndpoint::parse(&created.read_write_url) {
                                 target = Some(PendingTarget {
                                     endpoint: ep,
+                                    display_name,
                                     stored_session: Some(session),
                                     preferred_instance_slug: Some(created.slug),
                                     needs_cloud_resolve: false,
+                                    instance_is_sleeping: !created.running,
                                 });
                             }
                         }
                         Err(err) => {
-                            emit(
-                                &ev_tx,
-                                &on_wake,
-                                TransportEvent::State(ConnectionState::Error(format!(
-                                    "Could not create cloud browser: {err}"
-                                ))),
-                            );
+                            emitter.emit(TransportEvent::State(ConnectionState::Error(format!(
+                                "Could not create cloud browser: {err}"
+                            ))));
                         }
                     }
                 }
@@ -336,41 +481,100 @@ async fn transport_loop(
             continue;
         };
 
-        emit(
-            &ev_tx,
-            &on_wake,
-            TransportEvent::State(ConnectionState::Connecting(
-                pending.endpoint.display_host.clone(),
-            )),
-        );
+        // Run cloud auth / instance discovery while ignoring benign input/viewport events so
+        // moving the mouse or resizing the window NEVER cancels sign-in or discovery!
+        let resolved = {
+            let resolve_fut = resolve_cloud_target(&http, &pending, &emitter);
+            tokio::pin!(resolve_fut);
+            let mut outcome = None;
+            loop {
+                tokio::select! {
+                    res = &mut resolve_fut => {
+                        outcome = Some(res);
+                        break;
+                    }
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(TransportCmd::UpdateViewport { w, h, dpr }) => {
+                                viewport = (w.max(1.0), h.max(1.0), dpr.max(1.0));
+                            }
+                            Some(TransportCmd::Send(_)) => {
+                                // Ignore pointer/scroll/key events before connected.
+                            }
+                            Some(TransportCmd::FetchFavicon(url)) => {
+                                spawn_favicon_fetch(&http, &emitter, url);
+                            }
+                            Some(TransportCmd::Connect {
+                                endpoint: next,
+                                initial_url,
+                                initial_tab_id,
+                                stored_session,
+                                preferred_instance_slug,
+                            }) => {
+                                let display_name = next.display_host.clone();
+                                target = Some(PendingTarget {
+                                    endpoint: next,
+                                    display_name,
+                                    stored_session,
+                                    preferred_instance_slug,
+                                    needs_cloud_resolve: true,
+                                    instance_is_sleeping: false,
+                                });
+                                pending_initial_url = initial_url;
+                                pending_initial_tab_id = initial_tab_id;
+                                backoff_ms = 500;
+                                break;
+                            }
+                            Some(TransportCmd::Disconnect) => {
+                                emitter.emit(TransportEvent::State(ConnectionState::Disconnected));
+                                break;
+                            }
+                            Some(TransportCmd::CreateCloudInstance { .. }) => {}
+                            None => return,
+                        }
+                    }
+                }
+            }
+            outcome
+        };
 
-        let resolved_endpoint = match resolve_cloud_target(&http, &pending, &ev_tx, &on_wake).await {
-            Ok(ep) => ep,
+        let Some(resolved) = resolved else {
+            continue;
+        };
+
+        let (resolved_endpoint, display_name, is_sleeping) = match resolved {
+            Ok(v) => v,
             Err(err) => {
-                emit(
-                    &ev_tx,
-                    &on_wake,
-                    TransportEvent::State(ConnectionState::Error(err)),
-                );
+                emitter.emit(TransportEvent::State(ConnectionState::Error(err)));
                 continue;
             }
         };
 
-        let mut active_target = PendingTarget {
+        let active_target = PendingTarget {
             endpoint: resolved_endpoint.clone(),
+            display_name: display_name.clone(),
             stored_session: pending.stored_session,
             preferred_instance_slug: pending.preferred_instance_slug,
             needs_cloud_resolve: false,
+            instance_is_sleeping: false,
         };
+
+        if is_sleeping {
+            emitter.emit(TransportEvent::State(ConnectionState::WakingInstance {
+                name: display_name.clone(),
+                host: resolved_endpoint.display_host.clone(),
+            }));
+        } else {
+            emitter.emit(TransportEvent::State(ConnectionState::Connecting {
+                name: display_name.clone(),
+                host: resolved_endpoint.display_host.clone(),
+            }));
+        }
 
         let req = match build_ws_request(&resolved_endpoint) {
             Ok(r) => r,
             Err(err) => {
-                emit(
-                    &ev_tx,
-                    &on_wake,
-                    TransportEvent::State(ConnectionState::Error(err)),
-                );
+                emitter.emit(TransportEvent::State(ConnectionState::Error(err)));
                 continue;
             }
         };
@@ -379,52 +583,77 @@ async fn transport_loop(
         ws_cfg.max_message_size = Some(64 * 1024 * 1024);
         ws_cfg.max_frame_size = Some(64 * 1024 * 1024);
 
-        let connect_fut = tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false);
-        let ws_result = tokio::select! {
-            res = connect_fut => Some(res),
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(TransportCmd::Connect {
-                        endpoint: next,
-                        initial_url,
-                        stored_session,
-                        preferred_instance_slug,
-                    }) => {
-                        target = Some(PendingTarget {
-                            endpoint: next,
-                            stored_session,
-                            preferred_instance_slug,
-                            needs_cloud_resolve: true,
-                        });
-                        pending_initial_url = initial_url;
-                        backoff_ms = 500;
+        // Pin connect_fut inside a loop so pointer/scroll/resize events NEVER abort an
+        // in-flight TLS/WebSocket handshake or Cloudflare container cold boot!
+        let t_ws = Instant::now();
+        let ws_result = {
+            let connect_fut = tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false);
+            tokio::pin!(connect_fut);
+            let mut outcome = None;
+            loop {
+                tokio::select! {
+                    res = &mut connect_fut => {
+                        outcome = Some(res);
+                        break;
                     }
-                    Some(TransportCmd::CreateCloudInstance { session, label }) => {
-                        if let Ok(created) = create_instance(&http, &session.origin, &session.access_token, label.as_deref(), true).await {
-                            if let Ok(ep) = RemoteEndpoint::parse(&created.read_write_url) {
-                                target = Some(PendingTarget {
-                                    endpoint: ep,
-                                    stored_session: Some(session),
-                                    preferred_instance_slug: Some(created.slug),
-                                    needs_cloud_resolve: false,
-                                });
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(TransportCmd::UpdateViewport { w, h, dpr }) => {
+                                viewport = (w.max(1.0), h.max(1.0), dpr.max(1.0));
                             }
+                            Some(TransportCmd::Send(_)) => {
+                                // Ignore input while WS handshake / container wake is in flight.
+                            }
+                            Some(TransportCmd::FetchFavicon(url)) => {
+                                spawn_favicon_fetch(&http, &emitter, url);
+                            }
+                            Some(TransportCmd::Connect {
+                                endpoint: next,
+                                initial_url,
+                                initial_tab_id,
+                                stored_session,
+                                preferred_instance_slug,
+                            }) => {
+                                let name = next.display_host.clone();
+                                target = Some(PendingTarget {
+                                    endpoint: next,
+                                    display_name: name,
+                                    stored_session,
+                                    preferred_instance_slug,
+                                    needs_cloud_resolve: true,
+                                    instance_is_sleeping: false,
+                                });
+                                pending_initial_url = initial_url;
+                                pending_initial_tab_id = initial_tab_id;
+                                backoff_ms = 500;
+                                break;
+                            }
+                            Some(TransportCmd::CreateCloudInstance { session, label }) => {
+                                if let Ok(created) = create_instance(&http, &session.origin, &session.access_token, label.as_deref(), true).await {
+                                    if let Ok(ep) = RemoteEndpoint::parse(&created.read_write_url) {
+                                        let name = if created.label.trim().is_empty() { created.slug.clone() } else { created.label.clone() };
+                                        target = Some(PendingTarget {
+                                            endpoint: ep,
+                                            display_name: name,
+                                            stored_session: Some(session),
+                                            preferred_instance_slug: Some(created.slug),
+                                            needs_cloud_resolve: false,
+                                            instance_is_sleeping: !created.running,
+                                        });
+                                    }
+                                }
+                                break;
+                            }
+                            Some(TransportCmd::Disconnect) => {
+                                emitter.emit(TransportEvent::State(ConnectionState::Disconnected));
+                                break;
+                            }
+                            None => return,
                         }
                     }
-                    Some(TransportCmd::Disconnect) => {
-                        emit(&ev_tx, &on_wake, TransportEvent::State(ConnectionState::Disconnected));
-                    }
-                    Some(TransportCmd::UpdateViewport { w, h, dpr }) => {
-                        viewport = (w.max(1.0), h.max(1.0), dpr.max(1.0));
-                        target = Some(active_target.clone());
-                    }
-                    Some(TransportCmd::Send(_)) => {
-                        target = Some(active_target.clone());
-                    }
-                    None => return,
                 }
-                None
             }
+            outcome
         };
 
         let Some(ws_result) = ws_result else {
@@ -432,7 +661,14 @@ async fn transport_loop(
         };
 
         let ws_stream = match ws_result {
-            Ok((stream, _resp)) => stream,
+            Ok((stream, _resp)) => {
+                tracing::info!(
+                    name = %display_name,
+                    ms = t_ws.elapsed().as_millis(),
+                    "WebSocket connected"
+                );
+                stream
+            }
             Err(err) => {
                 let fatal = matches!(
                     &err,
@@ -440,32 +676,24 @@ async fn transport_loop(
                 );
                 let reason = format!("{err}");
                 if fatal {
-                    emit(
-                        &ev_tx,
-                        &on_wake,
-                        TransportEvent::State(ConnectionState::Error(format!(
-                            "Unauthorized or invalid link: {reason}"
-                        ))),
-                    );
+                    emitter.emit(TransportEvent::State(ConnectionState::Error(format!(
+                        "Unauthorized or invalid link: {reason}"
+                    ))));
                     continue;
                 }
-                emit(
-                    &ev_tx,
-                    &on_wake,
-                    TransportEvent::State(ConnectionState::Reconnecting {
-                        host: resolved_endpoint.display_host.clone(),
-                        reason,
-                    }),
-                );
+                emitter.emit(TransportEvent::State(ConnectionState::Reconnecting {
+                    name: display_name.clone(),
+                    reason,
+                }));
                 target = Some(active_target);
                 if !wait_or_handle_cmd(
                     &mut cmd_rx,
                     &mut target,
                     &mut pending_initial_url,
+                    &mut pending_initial_tab_id,
                     &mut viewport,
                     &mut backoff_ms,
-                    &ev_tx,
-                    &on_wake,
+                    &emitter,
                 )
                 .await
                 {
@@ -488,18 +716,20 @@ async fn transport_loop(
             .send(Message::Binary(encode_client_message(&hello).into()))
             .await
         {
-            emit(
-                &ev_tx,
-                &on_wake,
-                TransportEvent::State(ConnectionState::Reconnecting {
-                    host: resolved_endpoint.display_host.clone(),
-                    reason: format!("hello failed: {err}"),
-                }),
-            );
+            emitter.emit(TransportEvent::State(ConnectionState::Reconnecting {
+                name: display_name.clone(),
+                reason: format!("hello failed: {err}"),
+            }));
             target = Some(active_target);
             continue;
         }
 
+        if let Some(tab_id) = pending_initial_tab_id.take() {
+            let sel = ClientMessage::TabSelect { tab_id };
+            let _ = sink
+                .send(Message::Binary(encode_client_message(&sel).into()))
+                .await;
+        }
         if let Some(url) = pending_initial_url.take() {
             let nav = ClientMessage::Navigate { url };
             let _ = sink
@@ -507,14 +737,14 @@ async fn transport_loop(
                 .await;
         }
 
-        emit(
-            &ev_tx,
-            &on_wake,
-            TransportEvent::State(ConnectionState::Connected(
-                resolved_endpoint.display_host.clone(),
-            )),
-        );
+        emitter.emit(TransportEvent::State(
+            ConnectionState::WaitingForFirstFrame {
+                name: display_name.clone(),
+                host: resolved_endpoint.display_host.clone(),
+            },
+        ));
 
+        let mut got_first_scene = false;
         let mut fatal_close = false;
         let mut disconnect_reason = String::new();
         let mut switched_target = false;
@@ -526,7 +756,21 @@ async fn transport_loop(
                         Some(Ok(Message::Binary(data))) => {
                             let wire_bytes = data.len();
                             match decode_server_message(&data) {
-                                Ok(msg) => emit(&ev_tx, &on_wake, TransportEvent::Message { msg, wire_bytes }),
+                                Ok(msg) => {
+                                    if !got_first_scene && matches!(msg, ServerMessage::SceneFrame { .. }) {
+                                        got_first_scene = true;
+                                        tracing::info!(
+                                            name = %display_name,
+                                            ms = t_ws.elapsed().as_millis(),
+                                            "first SceneFrame received"
+                                        );
+                                        emitter.emit(TransportEvent::State(ConnectionState::Connected {
+                                            name: display_name.clone(),
+                                            host: resolved_endpoint.display_host.clone(),
+                                        }));
+                                    }
+                                    emitter.emit(TransportEvent::Message { msg, wire_bytes });
+                                }
                                 Err(err) => tracing::warn!(%err, wire_bytes, "failed to decode BVS frame"),
                             }
                         }
@@ -579,33 +823,39 @@ async fn transport_loop(
                                 break;
                             }
                         }
+                        Some(TransportCmd::FetchFavicon(url)) => {
+                            spawn_favicon_fetch(&http, &emitter, url);
+                        }
                         Some(TransportCmd::Connect {
                             endpoint: next,
                             initial_url,
+                            initial_tab_id,
                             stored_session,
                             preferred_instance_slug,
                         }) => {
                             let _ = sink.send(Message::Close(None)).await;
+                            let name = next.display_host.clone();
                             target = Some(PendingTarget {
                                 endpoint: next,
+                                display_name: name,
                                 stored_session,
                                 preferred_instance_slug,
                                 needs_cloud_resolve: true,
+                                instance_is_sleeping: false,
                             });
                             pending_initial_url = initial_url;
+                            pending_initial_tab_id = initial_tab_id;
                             backoff_ms = 500;
                             switched_target = true;
                             break;
                         }
                         Some(TransportCmd::CreateCloudInstance { mut session, label }) => {
                             let _ = sink.send(Message::Close(None)).await;
-                            emit(
-                                &ev_tx,
-                                &on_wake,
-                                TransportEvent::State(ConnectionState::Connecting(
-                                    "creating cloud browser".to_owned(),
-                                )),
-                            );
+                            let name = label.clone().unwrap_or_else(|| "new browser".to_owned());
+                            emitter.emit(TransportEvent::State(ConnectionState::WakingInstance {
+                                name,
+                                host: session.origin.clone(),
+                            }));
                             if session.expires_at_unix <= now_unix_secs().saturating_add(60) {
                                 if let Ok(refreshed) = refresh_session(&http, &session).await {
                                     session = refreshed;
@@ -617,33 +867,28 @@ async fn transport_loop(
                                         .await
                                         .map(|l| l.instances)
                                         .unwrap_or_else(|_| vec![created.clone()]);
+                                    let cname = if created.label.trim().is_empty() { created.slug.clone() } else { created.label.clone() };
                                     session.last_instance_slug = Some(created.slug.clone());
-                                    emit(
-                                        &ev_tx,
-                                        &on_wake,
-                                        TransportEvent::CloudReady {
-                                            session: session.clone(),
-                                            instances,
-                                            active_slug: created.slug.clone(),
-                                        },
-                                    );
+                                    emitter.emit(TransportEvent::CloudReady {
+                                        session: session.clone(),
+                                        instances,
+                                        active_slug: created.slug.clone(),
+                                    });
                                     if let Ok(ep) = RemoteEndpoint::parse(&created.read_write_url) {
                                         target = Some(PendingTarget {
                                             endpoint: ep,
+                                            display_name: cname,
                                             stored_session: Some(session),
                                             preferred_instance_slug: Some(created.slug),
                                             needs_cloud_resolve: false,
+                                            instance_is_sleeping: !created.running,
                                         });
                                     }
                                 }
                                 Err(err) => {
-                                    emit(
-                                        &ev_tx,
-                                        &on_wake,
-                                        TransportEvent::State(ConnectionState::Error(format!(
-                                            "Could not create cloud browser: {err}"
-                                        ))),
-                                    );
+                                    emitter.emit(TransportEvent::State(ConnectionState::Error(format!(
+                                        "Could not create cloud browser: {err}"
+                                    ))));
                                 }
                             }
                             switched_target = true;
@@ -652,7 +897,7 @@ async fn transport_loop(
                         Some(TransportCmd::Disconnect) => {
                             let _ = sink.send(Message::Close(None)).await;
                             switched_target = true;
-                            emit(&ev_tx, &on_wake, TransportEvent::State(ConnectionState::Disconnected));
+                            emitter.emit(TransportEvent::State(ConnectionState::Disconnected));
                             break;
                         }
                         None => {
@@ -668,32 +913,24 @@ async fn transport_loop(
             continue;
         }
         if fatal_close {
-            emit(
-                &ev_tx,
-                &on_wake,
-                TransportEvent::State(ConnectionState::Error(disconnect_reason)),
-            );
+            emitter.emit(TransportEvent::State(ConnectionState::Error(
+                disconnect_reason,
+            )));
             continue;
         }
-        emit(
-            &ev_tx,
-            &on_wake,
-            TransportEvent::State(ConnectionState::Reconnecting {
-                host: resolved_endpoint.display_host.clone(),
-                reason: disconnect_reason,
-            }),
-        );
-        // Re-resolve if we came from a cloud session (e.g. token rotated), else reconnect directly.
-        active_target.needs_cloud_resolve = false;
+        emitter.emit(TransportEvent::State(ConnectionState::Reconnecting {
+            name: display_name.clone(),
+            reason: disconnect_reason,
+        }));
         target = Some(active_target);
         if !wait_or_handle_cmd(
             &mut cmd_rx,
             &mut target,
             &mut pending_initial_url,
+            &mut pending_initial_tab_id,
             &mut viewport,
             &mut backoff_ms,
-            &ev_tx,
-            &on_wake,
+            &emitter,
         )
         .await
         {
@@ -706,10 +943,10 @@ async fn wait_or_handle_cmd(
     cmd_rx: &mut mpsc::UnboundedReceiver<TransportCmd>,
     target: &mut Option<PendingTarget>,
     pending_initial_url: &mut Option<String>,
+    pending_initial_tab_id: &mut Option<u32>,
     viewport: &mut (f32, f32, f32),
     backoff_ms: &mut u64,
-    ev_tx: &std::sync::mpsc::Sender<TransportEvent>,
-    on_wake: &Arc<dyn Fn() + Send + Sync>,
+    emitter: &Emitter,
 ) -> bool {
     let delay = Duration::from_millis(*backoff_ms);
     *backoff_ms = (*backoff_ms * 2).min(5000);
@@ -723,28 +960,35 @@ async fn wait_or_handle_cmd(
                     Some(TransportCmd::Connect {
                         endpoint,
                         initial_url,
+                        initial_tab_id,
                         stored_session,
                         preferred_instance_slug,
                     }) => {
+                        let name = endpoint.display_host.clone();
                         *target = Some(PendingTarget {
                             endpoint,
+                            display_name: name,
                             stored_session,
                             preferred_instance_slug,
                             needs_cloud_resolve: true,
+                            instance_is_sleeping: false,
                         });
                         *pending_initial_url = initial_url;
+                        *pending_initial_tab_id = initial_tab_id;
                         *backoff_ms = 500;
                         return true;
                     }
                     Some(TransportCmd::Disconnect) => {
                         *target = None;
-                        emit(ev_tx, on_wake, TransportEvent::State(ConnectionState::Disconnected));
+                        emitter.emit(TransportEvent::State(ConnectionState::Disconnected));
                         return true;
                     }
                     Some(TransportCmd::UpdateViewport { w, h, dpr }) => {
                         *viewport = (w.max(1.0), h.max(1.0), dpr.max(1.0));
                     }
-                    Some(TransportCmd::Send(_)) | Some(TransportCmd::CreateCloudInstance { .. }) => {}
+                    Some(TransportCmd::Send(_))
+                    | Some(TransportCmd::CreateCloudInstance { .. })
+                    | Some(TransportCmd::FetchFavicon(_)) => {}
                     None => return false,
                 }
             }
@@ -768,9 +1012,4 @@ fn build_ws_request(
         HeaderValue::from_static("browsish-desktop/0.1 (macOS)"),
     );
     Ok(req)
-}
-
-#[allow(dead_code)]
-fn _keep_cloud_ref() {
-    let _ = cloud::now_unix_secs;
 }

@@ -1,5 +1,6 @@
 pub mod cloud;
 pub mod config;
+pub mod favicon;
 pub mod keycodes;
 pub mod renderer;
 pub mod scroll;

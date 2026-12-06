@@ -543,6 +543,43 @@ pub async fn create_instance(
         .map_err(|e| CloudApiError::Other(format!("invalid create_instance payload: {e}")))
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct CloudRemoteTab {
+    pub tab_id: u32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub is_loading: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstanceStatusPayload {
+    #[serde(default)]
+    tabs: Vec<CloudRemoteTab>,
+}
+
+pub async fn get_instance_tabs(
+    client: &Client,
+    origin: &str,
+    access_token: &str,
+    slug: &str,
+) -> Result<Vec<CloudRemoteTab>, CloudApiError> {
+    let text = call_mcp_tool(
+        client,
+        origin,
+        access_token,
+        "browsish_get_instance_status",
+        serde_json::json!({ "instance": slug }),
+    )
+    .await?;
+    let payload: InstanceStatusPayload = serde_json::from_str(&text)
+        .map_err(|e| CloudApiError::Other(format!("invalid instance status payload: {e}")))?;
+    Ok(payload.tabs)
+}
+
 pub fn pick_preferred_instance<'a>(
     list: &'a CloudInstanceList,
     preferred_slug: Option<&str>,

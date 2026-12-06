@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bvs_producer_synth::SyntheticProducer;
@@ -94,8 +94,10 @@ fn transport_and_skia_renderer_roundtrip_over_websocket() {
 
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_c = Arc::clone(&wakes);
+    let wake_flag = Arc::new(AtomicBool::new(false));
     let (handle, rx) = TransportHandle::spawn(
         (960.0, 640.0, 2.0),
+        Arc::clone(&wake_flag),
         Arc::new(move || {
             wakes_c.fetch_add(1, Ordering::Relaxed);
         }),
@@ -103,14 +105,17 @@ fn transport_and_skia_renderer_roundtrip_over_websocket() {
 
     // Connect using a capability-style path to verify path preservation too.
     let ep = RemoteEndpoint::parse(&format!("http://{addr}/i/rw.test.sig")).unwrap();
-    handle.connect(ep, None, None, None);
+    handle.connect(ep, None, None, None, None);
 
     let mut renderer = BvsRenderer::new();
     let mut connected = false;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
+        wake_flag.store(false, Ordering::Release);
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(TransportEvent::State(ConnectionState::Connected(_))) => connected = true,
+            Ok(TransportEvent::State(
+                ConnectionState::Connected { .. } | ConnectionState::WaitingForFirstFrame { .. },
+            )) => connected = true,
             Ok(TransportEvent::Message { msg, wire_bytes }) => {
                 renderer.handle_message(msg, wire_bytes);
                 if renderer.latest_scene.is_some() && renderer.stats().pictures_cached > 0 {
@@ -314,6 +319,81 @@ fn cloud_oauth_pkce_and_mcp_instance_discovery_roundtrip() {
 
         server.await.unwrap();
     });
+}
+
+#[test]
+fn pointer_and_resize_events_during_slow_connect_never_cancel_handshake() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_srv = Arc::clone(&accept_count);
+    let (addr, server_task) = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+            // Simulate a slow container wake before completing WS upgrade.
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut sink, mut stream) = ws.split();
+            let first = stream.next().await.unwrap().unwrap();
+            assert!(matches!(first, Message::Binary(_)));
+            let ack = ServerMessage::HelloAck {
+                session_id: "slow-wake".to_owned(),
+                server_time_us: 1,
+                capabilities: 0,
+            };
+            sink.send(Message::Binary(encode_server_message(&ack).into()))
+                .await
+                .unwrap();
+        });
+        (addr, task)
+    });
+
+    let wake_flag = Arc::new(AtomicBool::new(false));
+    let (handle, rx) = TransportHandle::spawn(
+        (960.0, 640.0, 2.0),
+        Arc::clone(&wake_flag),
+        Arc::new(|| {}),
+    );
+    let ep = RemoteEndpoint::parse(&format!("http://{addr}/i/rw.slow.sig")).unwrap();
+    handle.connect(ep, None, None, None, None);
+
+    // Spam pointer moves & viewport resizes while the handshake is sleeping 350ms.
+    for i in 0..25 {
+        handle.send(ClientMessage::PointerEvent {
+            seq: i,
+            kind: PointerKind::Move,
+            button: 0,
+            x: i as f32 * 5.0,
+            y: 100.0,
+            modifiers: 0,
+        });
+        handle.update_viewport(1000.0 + i as f32, 700.0, 2.0);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut got_hello_ack = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        wake_flag.store(false, Ordering::Release);
+        if let Ok(TransportEvent::Message {
+            msg: ServerMessage::HelloAck { .. },
+            ..
+        }) = rx.recv_timeout(Duration::from_millis(100))
+        {
+            got_hello_ack = true;
+            break;
+        }
+    }
+    assert!(got_hello_ack, "handshake was interrupted by input events");
+    assert_eq!(
+        accept_count.load(Ordering::SeqCst),
+        1,
+        "server should only have received 1 connection attempt"
+    );
+    rt.block_on(async { server_task.await.unwrap() });
+    handle.disconnect();
 }
 
 #[cfg(target_os = "macos")]

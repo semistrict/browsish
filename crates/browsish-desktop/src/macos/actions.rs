@@ -138,10 +138,25 @@ define_class!(
             with_app(|app| app.close_active_tab());
         }
 
-        #[unsafe(method(onTabClicked:))]
-        fn on_tab_clicked(&self, sender: &NSButton) {
+        #[unsafe(method(onToggleSidebar:))]
+        fn on_toggle_sidebar(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.toggle_sidebar());
+        }
+
+        #[unsafe(method(onSidebarTabClicked:))]
+        fn on_sidebar_tab_clicked(&self, sender: &NSButton) {
+            let idx = sender.tag();
+            if idx >= 0 {
+                with_app(|app| app.select_sidebar_tab(idx as usize));
+            }
+        }
+
+        #[unsafe(method(onCloseTabByTag:))]
+        fn on_close_tab_by_tag(&self, sender: &NSButton) {
             let tab_id = sender.tag() as u32;
-            with_app(|app| app.select_tab(tab_id));
+            if tab_id != 0 {
+                with_app(|app| app.close_tab(tab_id));
+            }
         }
 
         #[unsafe(method(onSelectTabByTag:))]
@@ -158,10 +173,10 @@ define_class!(
         }
 
         #[unsafe(method(onSelectCloudInstance:))]
-        fn on_select_cloud_instance(&self, sender: &NSMenuItem) {
-            let idx = sender.tag();
+        fn on_select_cloud_instance(&self, sender: &AnyObject) {
+            let idx: isize = unsafe { msg_send![sender, tag] };
             if idx >= 0 {
-                with_app(|app| app.switch_cloud_instance(idx as usize));
+                with_app(|app| app.switch_cloud_instance(idx as usize, None));
             }
         }
 

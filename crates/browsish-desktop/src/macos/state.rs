@@ -1,4 +1,7 @@
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bvs_proto::{
@@ -7,18 +10,24 @@ use bvs_proto::{
 };
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, sel};
+use objc2::{AnyThread, MainThreadMarker, sel};
 use objc2_app_kit::{
-    NSAlert, NSBezelStyle, NSButton, NSControlStateValueOff, NSControlStateValueOn, NSCursor,
-    NSEventModifierFlags, NSFont, NSLayoutConstraint, NSMenu, NSMenuItem, NSPasteboard,
-    NSPasteboardTypeString, NSStackView, NSTextField, NSTextFieldBezelStyle, NSView, NSWindow,
+    NSAlert, NSApplication, NSBezelStyle, NSButton, NSCellImagePosition, NSColor,
+    NSControlStateValueOff, NSControlStateValueOn, NSCursor, NSEventModifierFlags, NSFont, NSImage,
+    NSImageScaling, NSLayoutConstraint, NSLineBreakMode, NSMenu, NSMenuItem, NSPasteboard,
+    NSPasteboardTypeString, NSStackView, NSTextAlignment, NSTextField, NSTextFieldBezelStyle,
+    NSView, NSWindow,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::NSString;
-use skia_safe::{Color, Font as SkFont, FontMgr, Paint as SkPaint, RRect, Rect as SkRect};
+use objc2_foundation::{NSData, NSString};
+use skia_safe::{
+    Color, Font as SkFont, FontMgr, Paint as SkPaint, PaintStyle, PathBuilder, RRect,
+    Rect as SkRect,
+};
 
 use crate::cloud::CloudInstance;
 use crate::config::{DEFAULT_REMOTE_HOST, DesktopConfig, RemoteEndpoint, StoredCloudSession};
+use crate::favicon::{decode_data_url, resolve_favicon_url};
 use crate::macos::actions::BrowsishActionTarget;
 use crate::macos::metal::MetalSkiaContext;
 use crate::macos::metal_view::BrowsishMetalView;
@@ -26,6 +35,7 @@ use crate::renderer::BvsRenderer;
 use crate::transport::{ConnectionState, TransportEvent, TransportHandle};
 
 const SCROLL_WIRE_INTERVAL_MS: u128 = 33;
+pub const SIDEBAR_EXPANDED_WIDTH: f64 = 232.0;
 
 #[derive(Debug, Clone)]
 pub struct PendingScroll {
@@ -48,12 +58,20 @@ pub struct ContextMenuState {
     pub can_go_forward: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct SidebarTabTarget {
+    /// `Some(idx)` for a cloud browser in `cloud_instances`, `None` for direct/active browser.
+    pub cloud_instance_index: Option<usize>,
+    pub tab_id: u32,
+}
+
 pub struct AppState {
     pub mtm: MainThreadMarker,
     pub config: DesktopConfig,
     pub endpoint: Option<RemoteEndpoint>,
     pub transport: TransportHandle,
     pub transport_rx: std::sync::mpsc::Receiver<TransportEvent>,
+    pub wake_flag: Arc<AtomicBool>,
     pub renderer: BvsRenderer,
     pub metal: MetalSkiaContext,
 
@@ -64,8 +82,17 @@ pub struct AppState {
     pub fwd_btn: Retained<NSButton>,
     pub reload_btn: Retained<NSButton>,
     pub status_btn: Retained<NSButton>,
-    pub tab_strip_stack: Retained<NSStackView>,
-    pub tab_buttons: Vec<(u32, Retained<NSButton>)>,
+
+    // Collapsible left sidebar (grouped by browser with favicons)
+    pub sidebar_view: Retained<NSView>,
+    pub sidebar_sep: Retained<NSView>,
+    pub sidebar_width: Retained<NSLayoutConstraint>,
+    pub sidebar_stack: Retained<NSStackView>,
+    pub sidebar_rows: Vec<Retained<NSView>>,
+    pub sidebar_tab_targets: Vec<SidebarTabTarget>,
+    pub sidebar_open: bool,
+
+    // Find bar
     pub find_field: Retained<NSTextField>,
     pub find_count_label: Retained<NSTextField>,
     pub find_bar_height: Retained<NSLayoutConstraint>,
@@ -73,12 +100,23 @@ pub struct AppState {
     pub find_open: bool,
     pub action_target: Retained<BrowsishActionTarget>,
 
+    // Connection & cloud browser state
     pub conn_state: ConnectionState,
+    pub connect_started_at: Instant,
+    pub conn_state_since: Instant,
+    pub status_anim_ticks: u64,
     pub cloud_session: Option<StoredCloudSession>,
     pub cloud_instances: Vec<CloudInstance>,
     pub active_cloud_slug: Option<String>,
+    pub cloud_instance_tabs: HashMap<String, Vec<TabInfo>>,
+
+    // Active browser tabs & favicons
     pub tabs: Vec<TabInfo>,
     pub active_tab_id: u32,
+    pub favicon_cache: HashMap<String, Option<Retained<NSImage>>>,
+    pub favicon_in_flight: HashSet<String>,
+    pub default_globe_icon: Option<Retained<NSImage>>,
+
     pub current_url: String,
     pub current_title: String,
     pub can_go_back: bool,
@@ -120,13 +158,23 @@ impl AppState {
     pub fn make_hud_font() -> SkFont {
         let fm = FontMgr::new();
         let tf = fm
-            .match_family_style("Menlo", skia_safe::FontStyle::normal())
-            .or_else(|| fm.match_family_style("SF Mono", skia_safe::FontStyle::normal()))
+            .match_family_style("SF Pro Text", skia_safe::FontStyle::normal())
+            .or_else(|| fm.match_family_style("Helvetica Neue", skia_safe::FontStyle::normal()))
+            .or_else(|| fm.match_family_style("Menlo", skia_safe::FontStyle::normal()))
             .or_else(|| fm.legacy_make_typeface(None, skia_safe::FontStyle::normal()));
         match tf {
-            Some(tf) => SkFont::from_typeface(tf, 11.0),
+            Some(tf) => SkFont::from_typeface(tf, 12.0),
             None => SkFont::default(),
         }
+    }
+
+    pub fn make_default_globe_icon() -> Option<Retained<NSImage>> {
+        let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str("globe"),
+            Some(&NSString::from_str("Website")),
+        )?;
+        img.setSize(CGSize::new(15.0, 15.0));
+        Some(img)
     }
 
     pub fn next_seq(&mut self) -> u64 {
@@ -159,6 +207,9 @@ impl AppState {
     }
 
     pub fn drain_transport(&mut self) {
+        // Clear coalescing flag before draining so any events arriving mid-drain reschedule a wake.
+        self.wake_flag.store(false, Ordering::Release);
+
         let mut events = Vec::new();
         while let Ok(ev) = self.transport_rx.try_recv() {
             events.push(ev);
@@ -169,16 +220,36 @@ impl AppState {
 
         let mut popup_context_menu: Option<(f32, f32)> = None;
         let mut popup_select: Option<(Rect, i32)> = None;
+        let mut need_sidebar_rebuild = false;
+        let mut need_status_update = false;
 
         for ev in events {
             match ev {
+                TransportEvent::BringToFront => {
+                    let app = NSApplication::sharedApplication(self.mtm);
+                    #[allow(deprecated)]
+                    app.activateIgnoringOtherApps(true);
+                    self.window.makeKeyAndOrderFront(None);
+                }
                 TransportEvent::State(st) => {
-                    let was_connected = matches!(self.conn_state, ConnectionState::Connected(_));
+                    let was_connected = matches!(
+                        self.conn_state,
+                        ConnectionState::Connected { .. }
+                            | ConnectionState::WaitingForFirstFrame { .. }
+                    );
+                    if st != self.conn_state {
+                        self.conn_state_since = Instant::now();
+                    }
                     self.conn_state = st.clone();
-                    if matches!(st, ConnectionState::Connected(_)) && !was_connected {
+                    if matches!(
+                        st,
+                        ConnectionState::WaitingForFirstFrame { .. }
+                            | ConnectionState::Connected { .. }
+                    ) && !was_connected
+                    {
                         self.sync_viewport_if_changed();
                     }
-                    self.update_status_ui();
+                    need_status_update = true;
                     self.renderer.dirty = true;
                 }
                 TransportEvent::CloudReady {
@@ -190,100 +261,124 @@ impl AppState {
                     self.cloud_session = Some(session);
                     self.cloud_instances = instances;
                     self.active_cloud_slug = Some(active_slug);
-                    self.update_status_ui();
+                    need_status_update = true;
+                    need_sidebar_rebuild = true;
                 }
-                TransportEvent::Message { msg, wire_bytes } => {
-                    match msg {
-                        ServerMessage::HelloAck { .. } => {
-                            self.sync_viewport_if_changed();
+                TransportEvent::CloudInstanceTabs { slug, tabs } => {
+                    for t in &tabs {
+                        self.ensure_favicon_requested(&t.favicon_url, &t.url);
+                    }
+                    self.cloud_instance_tabs.insert(slug, tabs);
+                    need_sidebar_rebuild = true;
+                }
+                TransportEvent::FaviconLoaded { url, bytes } => {
+                    self.favicon_in_flight.remove(&url);
+                    let img = image_from_bytes(&bytes);
+                    self.favicon_cache.insert(url, img);
+                    need_sidebar_rebuild = true;
+                }
+                TransportEvent::Message { msg, wire_bytes } => match msg {
+                    ServerMessage::HelloAck { .. } => {
+                        self.sync_viewport_if_changed();
+                    }
+                    ServerMessage::PageMeta {
+                        url,
+                        title,
+                        cursor,
+                        can_go_back,
+                        can_go_forward,
+                        is_loading,
+                    } => {
+                        self.renderer.last_server_cursor = cursor;
+                        self.current_url = url;
+                        self.current_title = title;
+                        self.can_go_back = can_go_back;
+                        self.can_go_forward = can_go_forward;
+                        self.is_loading = is_loading;
+                        self.update_nav_ui();
+                        self.apply_cursor_at_last_pointer();
+                    }
+                    ServerMessage::TabList {
+                        active_tab_id,
+                        tabs,
+                    } => {
+                        let page_tabs: Vec<TabInfo> = tabs
+                            .into_iter()
+                            .filter(|t| t.kind == TabKind::Tab)
+                            .collect();
+                        if self.active_tab_id != active_tab_id {
+                            self.renderer.scroll.reset();
+                            self.pending_scroll = None;
                         }
-                        ServerMessage::PageMeta {
-                            url,
-                            title,
-                            cursor,
-                            can_go_back,
-                            can_go_forward,
-                            is_loading,
-                        } => {
-                            self.renderer.last_server_cursor = cursor;
-                            self.current_url = url;
-                            self.current_title = title;
-                            self.can_go_back = can_go_back;
-                            self.can_go_forward = can_go_forward;
-                            self.is_loading = is_loading;
-                            self.update_nav_ui();
-                            self.apply_cursor_at_last_pointer();
+                        for t in &page_tabs {
+                            self.ensure_favicon_requested(&t.favicon_url, &t.url);
                         }
-                        ServerMessage::TabList {
-                            active_tab_id,
-                            tabs,
-                        } => {
-                            let page_tabs: Vec<TabInfo> = tabs
-                                .into_iter()
-                                .filter(|t| t.kind == TabKind::Tab)
-                                .collect();
-                            if self.active_tab_id != active_tab_id {
-                                self.renderer.scroll.reset();
-                                self.pending_scroll = None;
-                            }
-                            self.active_tab_id = active_tab_id;
-                            self.tabs = page_tabs;
-                            self.rebuild_tab_strip();
+                        self.active_tab_id = active_tab_id;
+                        if let Some(slug) = &self.active_cloud_slug {
+                            self.cloud_instance_tabs
+                                .insert(slug.clone(), page_tabs.clone());
                         }
-                        ServerMessage::ClipboardCopy { text } => {
-                            write_clipboard(&text);
-                        }
-                        ServerMessage::FindResult {
-                            active_match,
-                            total_matches,
-                        } => {
-                            let label = if total_matches == 0 {
-                                "0 / 0".to_owned()
-                            } else {
-                                format!("{active_match} / {total_matches}")
-                            };
-                            self.find_count_label
-                                .setStringValue(&NSString::from_str(&label));
-                        }
-                        ServerMessage::ContextMenu {
-                            x,
-                            y,
+                        self.tabs = page_tabs;
+                        need_sidebar_rebuild = true;
+                    }
+                    ServerMessage::ClipboardCopy { text } => {
+                        write_clipboard(&text);
+                    }
+                    ServerMessage::FindResult {
+                        active_match,
+                        total_matches,
+                    } => {
+                        let label = if total_matches == 0 {
+                            "0 / 0".to_owned()
+                        } else {
+                            format!("{active_match} / {total_matches}")
+                        };
+                        self.find_count_label
+                            .setStringValue(&NSString::from_str(&label));
+                    }
+                    ServerMessage::ContextMenu {
+                        x,
+                        y,
+                        link_url,
+                        selection_text,
+                        is_editable,
+                        can_go_back,
+                        can_go_forward,
+                    } => {
+                        self.last_context_menu = Some(ContextMenuState {
                             link_url,
                             selection_text,
                             is_editable,
                             can_go_back,
                             can_go_forward,
-                        } => {
-                            self.last_context_menu = Some(ContextMenuState {
-                                link_url,
-                                selection_text,
-                                is_editable,
-                                can_go_back,
-                                can_go_forward,
-                            });
-                            popup_context_menu = Some((x, y));
-                        }
-                        ServerMessage::SelectPopup {
-                            rect,
-                            selected_index,
-                            options,
-                        } => {
-                            self.last_select_options = options;
-                            popup_select = Some((rect, selected_index));
-                        }
-                        other => {
-                            self.renderer.handle_message(other, wire_bytes);
-                        }
+                        });
+                        popup_context_menu = Some((x, y));
                     }
-                }
+                    ServerMessage::SelectPopup {
+                        rect,
+                        selected_index,
+                        options,
+                    } => {
+                        self.last_select_options = options;
+                        popup_select = Some((rect, selected_index));
+                    }
+                    other => {
+                        self.renderer.handle_message(other, wire_bytes);
+                    }
+                },
             }
         }
 
+        if need_status_update {
+            self.update_status_ui();
+        }
+        if need_sidebar_rebuild {
+            self.rebuild_sidebar();
+        }
         if self.renderer.dirty {
             self.render_now();
         }
 
-        // Present native menus after rendering and after we're done mutating transport state.
         if let Some((sx, sy)) = popup_context_menu {
             self.show_native_context_menu(sx, sy);
         }
@@ -295,7 +390,9 @@ impl AppState {
     pub fn tick(&mut self) {
         let now = Instant::now();
         if self.pending_scroll.is_some()
-            && now.saturating_duration_since(self.last_scroll_flush).as_millis()
+            && now
+                .saturating_duration_since(self.last_scroll_flush)
+                .as_millis()
                 >= SCROLL_WIRE_INTERVAL_MS
         {
             self.flush_pending_scroll();
@@ -304,6 +401,18 @@ impl AppState {
             self.renderer.dirty = true;
             self.apply_cursor_at_last_pointer();
         }
+
+        // Keep spinner & elapsed seconds smoothly animating while connecting/waking.
+        if self.renderer.latest_scene.is_none() && self.conn_state.is_busy() {
+            self.status_anim_ticks = self.status_anim_ticks.wrapping_add(1);
+            if self.status_anim_ticks % 2 == 0 {
+                self.renderer.dirty = true;
+            }
+            if self.status_anim_ticks % 30 == 0 {
+                self.update_status_ui();
+            }
+        }
+
         if self.renderer.dirty {
             self.render_now();
         }
@@ -313,6 +422,8 @@ impl AppState {
         let (view_w, view_h, dpr) = self.viewport_metrics();
         let show_hud = self.show_hud;
         let conn_state = self.conn_state.clone();
+        let elapsed_secs = self.connect_started_at.elapsed().as_secs_f32();
+        let stage_elapsed_secs = self.conn_state_since.elapsed().as_secs_f32();
         let hud_font = self.hud_font.clone();
         let renderer = &mut self.renderer;
 
@@ -320,7 +431,16 @@ impl AppState {
             renderer.composite(canvas, view_w, view_h, dpr);
 
             if renderer.latest_scene.is_none() {
-                draw_connection_banner(canvas, &hud_font, view_w, view_h, dpr, &conn_state);
+                draw_status_card(
+                    canvas,
+                    &hud_font,
+                    view_w,
+                    view_h,
+                    dpr,
+                    &conn_state,
+                    elapsed_secs,
+                    stage_elapsed_secs,
+                );
             }
             if show_hud {
                 let stats = renderer.stats();
@@ -329,9 +449,27 @@ impl AppState {
         });
     }
 
-    pub fn connect_remote(&mut self, raw_url: &str, initial_url: Option<String>) -> Result<(), String> {
+    pub fn toggle_sidebar(&mut self) {
+        self.set_sidebar_open(!self.sidebar_open);
+    }
+
+    pub fn set_sidebar_open(&mut self, open: bool) {
+        self.sidebar_open = open;
+        self.sidebar_view.setHidden(!open);
+        self.sidebar_sep.setHidden(!open);
+        self.sidebar_width
+            .setConstant(if open { SIDEBAR_EXPANDED_WIDTH } else { 0.0 });
+        self.window.layoutIfNeeded();
+        self.sync_viewport_if_changed();
+        self.render_now();
+    }
+
+    pub fn connect_remote(
+        &mut self,
+        raw_url: &str,
+        initial_url: Option<String>,
+    ) -> Result<(), String> {
         let ep = RemoteEndpoint::parse(raw_url)?;
-        // Save the host URL (for cloud hosts) or capability URL as last remote target.
         let save_str = if ep.should_probe_cloud_auth() {
             ep.origin.clone()
         } else {
@@ -344,27 +482,36 @@ impl AppState {
             .and_then(|s| s.last_instance_slug.clone());
         if !ep.should_probe_cloud_auth() {
             self.cloud_instances.clear();
+            self.cloud_instance_tabs.clear();
             self.active_cloud_slug = None;
         }
         self.endpoint = Some(ep.clone());
+        self.connect_started_at = Instant::now();
+        self.conn_state_since = Instant::now();
         self.renderer.reset_for_reconnect();
         self.pending_scroll = None;
         self.tabs.clear();
-        self.rebuild_tab_strip();
+        self.rebuild_sidebar();
         let (w, h, dpr) = self.viewport_metrics();
         self.last_viewport_sent = (w, h, dpr);
         self.transport.update_viewport(w, h, dpr);
         self.transport
-            .connect(ep, initial_url, stored_session, preferred_slug);
+            .connect(ep, initial_url, None, stored_session, preferred_slug);
         self.update_status_ui();
         self.render_now();
         Ok(())
     }
 
-    pub fn switch_cloud_instance(&mut self, index: usize) {
+    pub fn switch_cloud_instance(&mut self, index: usize, target_tab_id: Option<u32>) {
         let Some(inst) = self.cloud_instances.get(index).cloned() else {
             return;
         };
+        if self.active_cloud_slug.as_deref() == Some(inst.slug.as_str()) {
+            if let Some(tid) = target_tab_id {
+                self.select_tab(tid);
+            }
+            return;
+        }
         let Ok(ep) = RemoteEndpoint::parse(&inst.read_write_url) else {
             return;
         };
@@ -373,21 +520,35 @@ impl AppState {
             self.config.save_cloud_session(sess.clone());
         }
         self.active_cloud_slug = Some(inst.slug.clone());
+        self.connect_started_at = Instant::now();
+        self.conn_state_since = Instant::now();
         self.renderer.reset_for_reconnect();
         self.pending_scroll = None;
-        self.tabs.clear();
-        self.rebuild_tab_strip();
+        self.tabs = self
+            .cloud_instance_tabs
+            .get(&inst.slug)
+            .cloned()
+            .unwrap_or_default();
+        self.active_tab_id = target_tab_id.unwrap_or(0);
+        self.rebuild_sidebar();
         let (w, h, dpr) = self.viewport_metrics();
         self.last_viewport_sent = (w, h, dpr);
         self.transport.update_viewport(w, h, dpr);
-        self.transport
-            .connect(ep, None, self.cloud_session.clone(), Some(inst.slug));
+        self.transport.connect(
+            ep,
+            None,
+            target_tab_id,
+            self.cloud_session.clone(),
+            Some(inst.slug),
+        );
         self.update_status_ui();
         self.render_now();
     }
 
     pub fn prompt_create_cloud_instance(&mut self) {
         let Some(sess) = self.cloud_session.clone() else {
+            self.create_tab("");
+            self.focus_url_bar();
             return;
         };
         let alert = NSAlert::new(self.mtm);
@@ -407,9 +568,11 @@ impl AppState {
         if alert.runModal() == 1000 {
             let label = input.stringValue().to_string();
             let opt = (!label.trim().is_empty()).then_some(label);
+            self.connect_started_at = Instant::now();
+            self.conn_state_since = Instant::now();
             self.renderer.reset_for_reconnect();
             self.tabs.clear();
-            self.rebuild_tab_strip();
+            self.rebuild_sidebar();
             self.transport.create_cloud_instance(sess, opt);
             self.render_now();
         }
@@ -421,8 +584,18 @@ impl AppState {
             self.config.clear_cloud_session(&sess.origin);
         }
         self.cloud_instances.clear();
+        self.cloud_instance_tabs.clear();
         self.active_cloud_slug = None;
         self.disconnect_remote();
+        self.rebuild_sidebar();
+    }
+
+    pub fn disconnect_remote(&mut self) {
+        self.transport.disconnect();
+        self.conn_state = ConnectionState::Disconnected;
+        self.conn_state_since = Instant::now();
+        self.update_status_ui();
+        self.render_now();
     }
 
     pub fn show_status_menu_or_connect(&mut self) {
@@ -516,13 +689,6 @@ impl AppState {
         );
     }
 
-    pub fn disconnect_remote(&mut self) {
-        self.transport.disconnect();
-        self.conn_state = ConnectionState::Disconnected;
-        self.update_status_ui();
-        self.render_now();
-    }
-
     pub fn navigate_from_url_bar(&mut self) {
         let raw = self.url_field.stringValue().to_string();
         let trimmed = raw.trim();
@@ -543,15 +709,6 @@ impl AppState {
 
     pub fn focus_viewport(&mut self) {
         self.window.makeFirstResponder(Some(&self.metal_view));
-    }
-
-    pub fn is_viewport_focused(&self) -> bool {
-        let Some(first) = self.window.firstResponder() else {
-            return false;
-        };
-        let mv_ptr: *const NSView = &**self.metal_view;
-        let fr_ptr: *const objc2_app_kit::NSResponder = &*first;
-        (mv_ptr as *const AnyObject) == (fr_ptr as *const AnyObject)
     }
 
     pub fn set_find_open(&mut self, open: bool) {
@@ -580,6 +737,7 @@ impl AppState {
             });
             self.focus_viewport();
         }
+        self.window.layoutIfNeeded();
         self.sync_viewport_if_changed();
     }
 
@@ -602,13 +760,21 @@ impl AppState {
         modifiers: u8,
     ) {
         self.last_pointer_view = Some((vx, vy));
+        // Don't send pointer traffic before the WebSocket is live.
+        if !matches!(
+            self.conn_state,
+            ConnectionState::Connected { .. } | ConnectionState::WaitingForFirstFrame { .. }
+        ) {
+            return;
+        }
         let (sx, sy) = self.view_point_to_scene(vx, vy);
         let now = Instant::now();
 
         if kind == PointerKind::Move {
             self.apply_cursor_at_scene(sx, sy);
-            // Throttle hover mouse moves to ~120Hz.
-            if button == 0 && now.saturating_duration_since(self.last_move_sent) < Duration::from_millis(8) {
+            if button == 0
+                && now.saturating_duration_since(self.last_move_sent) < Duration::from_millis(8)
+            {
                 return;
             }
             self.last_move_sent = now;
@@ -631,6 +797,9 @@ impl AppState {
     }
 
     pub fn request_context_menu(&mut self, vx: f32, vy: f32) {
+        if !matches!(self.conn_state, ConnectionState::Connected { .. }) {
+            return;
+        }
         let (sx, sy) = self.view_point_to_scene(vx, vy);
         self.transport
             .send(ClientMessage::ContextMenuRequest { x: sx, y: sy });
@@ -638,6 +807,9 @@ impl AppState {
 
     pub fn handle_scroll(&mut self, vx: f32, vy: f32, delta_x: f32, delta_y: f32) {
         if delta_x.abs() < 0.01 && delta_y.abs() < 0.01 {
+            return;
+        }
+        if self.renderer.latest_scene.is_none() {
             return;
         }
         let (vw, vh, _) = self.viewport_metrics();
@@ -655,11 +827,9 @@ impl AppState {
                 .scroll
                 .apply_local_delta(scroll_id, scroll_dx, scroll_dy, seq, now);
 
-        // Immediately composite locally at 0ms RTT.
         self.renderer.dirty = true;
         self.render_now();
 
-        // Coalesce wire ScrollEvent at ~30Hz.
         if let Some(prev) = &self.pending_scroll {
             if prev.scroll_id != scroll_id {
                 self.flush_pending_scroll();
@@ -753,12 +923,22 @@ impl AppState {
         }
     }
 
+    pub fn select_sidebar_tab(&mut self, row_index: usize) {
+        let Some(target) = self.sidebar_tab_targets.get(row_index).cloned() else {
+            return;
+        };
+        match target.cloud_instance_index {
+            Some(inst_idx) => self.switch_cloud_instance(inst_idx, Some(target.tab_id)),
+            None => self.select_tab(target.tab_id),
+        }
+    }
+
     pub fn select_tab(&mut self, tab_id: u32) {
         self.active_tab_id = tab_id;
         self.renderer.scroll.reset();
         self.pending_scroll = None;
         self.transport.send(ClientMessage::TabSelect { tab_id });
-        self.rebuild_tab_strip();
+        self.rebuild_sidebar();
         self.focus_viewport();
     }
 
@@ -801,30 +981,24 @@ impl AppState {
     }
 
     pub fn update_status_ui(&self) {
-        let active_name = self.active_cloud_slug.as_deref().and_then(|slug| {
-            self.cloud_instances
-                .iter()
-                .find(|i| i.slug == slug)
-                .map(|i| {
-                    if i.label.trim().is_empty() {
-                        i.slug.as_str()
-                    } else {
-                        i.label.as_str()
-                    }
-                })
-        });
+        let elapsed = self.conn_state_since.elapsed().as_secs();
+        let suffix = if elapsed >= 2 {
+            format!(" {elapsed}s")
+        } else {
+            String::new()
+        };
         let label = match &self.conn_state {
             ConnectionState::Disconnected => "Connect…".to_owned(),
+            ConnectionState::Discovering(_) => format!("◌ Checking…{suffix}"),
             ConnectionState::Authenticating(_) => "Signing in…".to_owned(),
-            ConnectionState::Connecting(h) => {
-                format!("◌ {}", active_name.unwrap_or(h.as_str()))
+            ConnectionState::LoadingInstances(_) => format!("◌ Loading browsers…{suffix}"),
+            ConnectionState::WakingInstance { name, .. } => format!("◌ Waking {name}…{suffix}"),
+            ConnectionState::Connecting { name, .. } => format!("◌ Connecting {name}…{suffix}"),
+            ConnectionState::WaitingForFirstFrame { name, .. } => {
+                format!("◌ Loading {name}…{suffix}")
             }
-            ConnectionState::Connected(h) => {
-                format!("● {}", active_name.unwrap_or(h.as_str()))
-            }
-            ConnectionState::Reconnecting { host, .. } => {
-                format!("↻ {}", active_name.unwrap_or(host.as_str()))
-            }
+            ConnectionState::Connected { name, .. } => format!("● {name}"),
+            ConnectionState::Reconnecting { name, .. } => format!("↻ {name}…"),
             ConnectionState::Error(_) => "⚠ Remote…".to_owned(),
         };
         self.status_btn.setTitle(&NSString::from_str(&label));
@@ -834,7 +1008,6 @@ impl AppState {
         self.back_btn.setEnabled(self.can_go_back);
         self.fwd_btn.setEnabled(self.can_go_forward);
 
-        // Only update URL field when the user isn't actively editing it.
         let editing_url = self
             .window
             .firstResponder()
@@ -859,43 +1032,392 @@ impl AppState {
         self.window.setTitle(&NSString::from_str(&win_title));
     }
 
-    pub fn rebuild_tab_strip(&mut self) {
-        for (_, btn) in self.tab_buttons.drain(..) {
-            btn.removeFromSuperview();
+    fn ensure_favicon_requested(&mut self, favicon_url: &str, page_url: &str) {
+        let Some(url) = resolve_favicon_url(favicon_url, page_url) else {
+            return;
+        };
+        if self.favicon_cache.contains_key(&url) || self.favicon_in_flight.contains(&url) {
+            return;
         }
-        let target: &AnyObject = &self.action_target;
-        for tab in &self.tabs {
-            let title_text = if tab.title.trim().is_empty() {
-                if tab.url.is_empty() {
-                    "New Tab".to_owned()
+        if url.starts_with("data:") {
+            let img = decode_data_url(&url).and_then(|b| image_from_bytes(&b));
+            self.favicon_cache.insert(url, img);
+            return;
+        }
+        self.favicon_in_flight.insert(url.clone());
+        self.transport.fetch_favicon(url);
+    }
+
+    fn favicon_for_tab(&self, tab: &TabInfo) -> Option<Retained<NSImage>> {
+        if let Some(url) = resolve_favicon_url(&tab.favicon_url, &tab.url) {
+            if let Some(Some(img)) = self.favicon_cache.get(&url) {
+                return Some(img.clone());
+            }
+        }
+        self.default_globe_icon.clone()
+    }
+
+    /// Rebuilds the vertical sidebar grouped by browser instance, with favicons and close buttons.
+    pub fn rebuild_sidebar(&mut self) {
+        for row in self.sidebar_rows.drain(..) {
+            row.removeFromSuperview();
+        }
+        self.sidebar_tab_targets.clear();
+
+        if !self.cloud_instances.is_empty() {
+            let instances = self.cloud_instances.clone();
+            let active_slug = self.active_cloud_slug.clone();
+            for (idx, inst) in instances.iter().enumerate() {
+                let is_active_browser = active_slug.as_deref() == Some(inst.slug.as_str());
+                let name = if inst.label.trim().is_empty() {
+                    inst.slug.as_str()
                 } else {
-                    tab.url.clone()
+                    inst.label.as_str()
+                };
+                let dot = if is_active_browser || inst.running {
+                    "●"
+                } else {
+                    "○"
+                };
+                let header = self.make_browser_group_header(
+                    &format!("{dot} {name}"),
+                    Some(idx),
+                    is_active_browser,
+                );
+                self.add_sidebar_row(header);
+
+                let group_tabs: Vec<TabInfo> = if is_active_browser {
+                    self.tabs.clone()
+                } else {
+                    self.cloud_instance_tabs
+                        .get(&inst.slug)
+                        .cloned()
+                        .unwrap_or_default()
+                };
+
+                if group_tabs.is_empty() {
+                    let hint = if is_active_browser {
+                        if self.conn_state.is_busy() {
+                            "Loading tabs…"
+                        } else {
+                            "No open tabs"
+                        }
+                    } else if inst.running {
+                        "Running · click to switch"
+                    } else {
+                        "Sleeping · click to wake"
+                    };
+                    let hint_row = self.make_sidebar_hint_row(hint);
+                    self.add_sidebar_row(hint_row);
+                } else {
+                    for tab in &group_tabs {
+                        let is_selected = is_active_browser && tab.tab_id == self.active_tab_id;
+                        let target_idx = self.sidebar_tab_targets.len();
+                        self.sidebar_tab_targets.push(SidebarTabTarget {
+                            cloud_instance_index: Some(idx),
+                            tab_id: tab.tab_id,
+                        });
+                        let row = self.make_sidebar_tab_row(
+                            tab,
+                            target_idx,
+                            is_selected,
+                            is_active_browser,
+                        );
+                        self.add_sidebar_row(row);
+                    }
+                }
+            }
+        } else {
+            // Direct / local / standalone capability URL: single browser group.
+            let host_label = self
+                .endpoint
+                .as_ref()
+                .map(|e| e.display_host.as_str())
+                .unwrap_or("Browser");
+            let dot = if matches!(self.conn_state, ConnectionState::Connected { .. }) {
+                "●"
+            } else {
+                "○"
+            };
+            let header = self.make_browser_group_header(&format!("{dot} {host_label}"), None, true);
+            self.add_sidebar_row(header);
+
+            for tab in self.tabs.clone() {
+                let is_selected = tab.tab_id == self.active_tab_id;
+                let target_idx = self.sidebar_tab_targets.len();
+                self.sidebar_tab_targets.push(SidebarTabTarget {
+                    cloud_instance_index: None,
+                    tab_id: tab.tab_id,
+                });
+                let row = self.make_sidebar_tab_row(&tab, target_idx, is_selected, true);
+                self.add_sidebar_row(row);
+            }
+        }
+    }
+
+    fn add_sidebar_row(&mut self, row: Retained<NSView>) {
+        self.sidebar_stack.addArrangedSubview(&row);
+        row.widthAnchor()
+            .constraintEqualToAnchor(&self.sidebar_stack.widthAnchor())
+            .setActive(true);
+        self.sidebar_rows.push(row);
+    }
+
+    fn make_browser_group_header(
+        &self,
+        title: &str,
+        cloud_index: Option<usize>,
+        is_active: bool,
+    ) -> Retained<NSView> {
+        let row = NSView::initWithFrame(
+            self.mtm.alloc(),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(212.0, 26.0)),
+        );
+        row.setTranslatesAutoresizingMaskIntoConstraints(false);
+        row.heightAnchor()
+            .constraintEqualToConstant(26.0)
+            .setActive(true);
+
+        let target: &AnyObject = &self.action_target;
+        let btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str(title),
+                cloud_index.map(|_| target),
+                cloud_index.map(|_| sel!(onSelectCloudInstance:)),
+                self.mtm,
+            )
+        };
+        if let Some(idx) = cloud_index {
+            btn.setTag(idx as isize);
+        }
+        btn.setBordered(false);
+        btn.setAlignment(NSTextAlignment::Left);
+        btn.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        let font = if is_active {
+            NSFont::boldSystemFontOfSize(12.0)
+        } else {
+            NSFont::systemFontOfSize(12.0)
+        };
+        btn.setFont(Some(&font));
+        btn.setTranslatesAutoresizingMaskIntoConstraints(false);
+        row.addSubview(&btn);
+
+        btn.leadingAnchor()
+            .constraintEqualToAnchor_constant(&row.leadingAnchor(), 4.0)
+            .setActive(true);
+        btn.centerYAnchor()
+            .constraintEqualToAnchor(&row.centerYAnchor())
+            .setActive(true);
+
+        if is_active {
+            let plus_btn = if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("plus"),
+                Some(&NSString::from_str("New Tab")),
+            ) {
+                unsafe {
+                    NSButton::buttonWithImage_target_action(
+                        &img,
+                        Some(target),
+                        Some(sel!(onNewTab:)),
+                        self.mtm,
+                    )
                 }
             } else {
-                tab.title.clone()
+                unsafe {
+                    NSButton::buttonWithTitle_target_action(
+                        &NSString::from_str("+"),
+                        Some(target),
+                        Some(sel!(onNewTab:)),
+                        self.mtm,
+                    )
+                }
             };
-            let prefix = if tab.is_loading { "◌ " } else { "" };
-            let clipped: String = title_text.chars().take(24).collect();
-            let label = format!("{prefix}{clipped}");
-            let btn = unsafe {
-                NSButton::buttonWithTitle_target_action(
-                    &NSString::from_str(&label),
-                    Some(target),
-                    Some(sel!(onTabClicked:)),
-                    self.mtm,
-                )
-            };
-            btn.setTag(tab.tab_id as isize);
-            btn.setBezelStyle(NSBezelStyle::AccessoryBarAction);
-            btn.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-            btn.setState(if tab.tab_id == self.active_tab_id {
-                NSControlStateValueOn
-            } else {
-                NSControlStateValueOff
-            });
-            self.tab_strip_stack.addArrangedSubview(&btn);
-            self.tab_buttons.push((tab.tab_id, btn));
+            plus_btn.setBordered(false);
+            plus_btn.setTranslatesAutoresizingMaskIntoConstraints(false);
+            row.addSubview(&plus_btn);
+
+            plus_btn
+                .trailingAnchor()
+                .constraintEqualToAnchor_constant(&row.trailingAnchor(), -4.0)
+                .setActive(true);
+            plus_btn
+                .centerYAnchor()
+                .constraintEqualToAnchor(&row.centerYAnchor())
+                .setActive(true);
+            plus_btn
+                .widthAnchor()
+                .constraintEqualToConstant(22.0)
+                .setActive(true);
+            btn.trailingAnchor()
+                .constraintEqualToAnchor_constant(&plus_btn.leadingAnchor(), -4.0)
+                .setActive(true);
+        } else {
+            btn.trailingAnchor()
+                .constraintEqualToAnchor_constant(&row.trailingAnchor(), -6.0)
+                .setActive(true);
         }
+
+        row
+    }
+
+    fn make_sidebar_hint_row(&self, text: &str) -> Retained<NSView> {
+        let row = NSView::initWithFrame(
+            self.mtm.alloc(),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(212.0, 22.0)),
+        );
+        row.setTranslatesAutoresizingMaskIntoConstraints(false);
+        row.heightAnchor()
+            .constraintEqualToConstant(22.0)
+            .setActive(true);
+
+        let label = NSTextField::initWithFrame(
+            self.mtm.alloc(),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(190.0, 18.0)),
+        );
+        label.setEditable(false);
+        label.setBordered(false);
+        label.setDrawsBackground(false);
+        label.setStringValue(&NSString::from_str(text));
+        label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        label.setTranslatesAutoresizingMaskIntoConstraints(false);
+        row.addSubview(&label);
+
+        label
+            .leadingAnchor()
+            .constraintEqualToAnchor_constant(&row.leadingAnchor(), 22.0)
+            .setActive(true);
+        label
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&row.trailingAnchor(), -6.0)
+            .setActive(true);
+        label
+            .centerYAnchor()
+            .constraintEqualToAnchor(&row.centerYAnchor())
+            .setActive(true);
+        row
+    }
+
+    fn make_sidebar_tab_row(
+        &self,
+        tab: &TabInfo,
+        target_index: usize,
+        is_selected: bool,
+        can_close: bool,
+    ) -> Retained<NSView> {
+        let row = NSView::initWithFrame(
+            self.mtm.alloc(),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(212.0, 28.0)),
+        );
+        row.setTranslatesAutoresizingMaskIntoConstraints(false);
+        row.heightAnchor()
+            .constraintEqualToConstant(28.0)
+            .setActive(true);
+
+        let title_text = if tab.title.trim().is_empty() {
+            if tab.url.is_empty() {
+                "New Tab".to_owned()
+            } else {
+                tab.url.clone()
+            }
+        } else {
+            tab.title.clone()
+        };
+        let label = if tab.is_loading {
+            format!(" {title_text} …")
+        } else {
+            format!(" {title_text}")
+        };
+
+        let target: &AnyObject = &self.action_target;
+        let btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str(&label),
+                Some(target),
+                Some(sel!(onSidebarTabClicked:)),
+                self.mtm,
+            )
+        };
+        btn.setTag(target_index as isize);
+        if let Some(icon) = self.favicon_for_tab(tab) {
+            btn.setImage(Some(&icon));
+            btn.setImagePosition(NSCellImagePosition::ImageLeft);
+            btn.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+        }
+        btn.setAlignment(NSTextAlignment::Left);
+        btn.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        btn.setBezelStyle(NSBezelStyle::AccessoryBarAction);
+        btn.setBordered(is_selected);
+        btn.setState(if is_selected {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        btn.setFont(Some(&NSFont::systemFontOfSize(12.5)));
+        btn.setTranslatesAutoresizingMaskIntoConstraints(false);
+        row.addSubview(&btn);
+
+        btn.leadingAnchor()
+            .constraintEqualToAnchor_constant(&row.leadingAnchor(), 12.0)
+            .setActive(true);
+        btn.topAnchor()
+            .constraintEqualToAnchor_constant(&row.topAnchor(), 1.0)
+            .setActive(true);
+        btn.bottomAnchor()
+            .constraintEqualToAnchor_constant(&row.bottomAnchor(), -1.0)
+            .setActive(true);
+
+        if can_close {
+            let close_btn = if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("xmark"),
+                Some(&NSString::from_str("Close Tab")),
+            ) {
+                img.setSize(CGSize::new(10.0, 10.0));
+                unsafe {
+                    NSButton::buttonWithImage_target_action(
+                        &img,
+                        Some(target),
+                        Some(sel!(onCloseTabByTag:)),
+                        self.mtm,
+                    )
+                }
+            } else {
+                unsafe {
+                    NSButton::buttonWithTitle_target_action(
+                        &NSString::from_str("×"),
+                        Some(target),
+                        Some(sel!(onCloseTabByTag:)),
+                        self.mtm,
+                    )
+                }
+            };
+            close_btn.setTag(tab.tab_id as isize);
+            close_btn.setBordered(false);
+            close_btn.setTranslatesAutoresizingMaskIntoConstraints(false);
+            row.addSubview(&close_btn);
+
+            close_btn
+                .trailingAnchor()
+                .constraintEqualToAnchor_constant(&row.trailingAnchor(), -4.0)
+                .setActive(true);
+            close_btn
+                .centerYAnchor()
+                .constraintEqualToAnchor(&row.centerYAnchor())
+                .setActive(true);
+            close_btn
+                .widthAnchor()
+                .constraintEqualToConstant(20.0)
+                .setActive(true);
+            btn.trailingAnchor()
+                .constraintEqualToAnchor_constant(&close_btn.leadingAnchor(), -2.0)
+                .setActive(true);
+        } else {
+            btn.trailingAnchor()
+                .constraintEqualToAnchor_constant(&row.trailingAnchor(), -6.0)
+                .setActive(true);
+        }
+
+        row
     }
 
     pub fn prompt_connect_remote(&mut self) {
@@ -923,12 +1445,11 @@ impl AppState {
         input.setStringValue(&NSString::from_str(prefill));
         alert.setAccessoryView(Some(&input));
 
-        // NSAlertFirstButtonReturn == 1000
-        let resp = alert.runModal();
-        if resp == 1000 {
+        if alert.runModal() == 1000 {
             let entered = input.stringValue().to_string();
             if let Err(err) = self.connect_remote(&entered, None) {
                 self.conn_state = ConnectionState::Error(err);
+                self.conn_state_since = Instant::now();
                 self.update_status_ui();
                 self.render_now();
             }
@@ -1032,6 +1553,16 @@ impl AppState {
     }
 }
 
+fn image_from_bytes(bytes: &[u8]) -> Option<Retained<NSImage>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let data = NSData::with_bytes(bytes);
+    let img = NSImage::initWithData(NSImage::alloc(), &data)?;
+    img.setSize(CGSize::new(16.0, 16.0));
+    Some(img)
+}
+
 pub fn normalize_omnibox_input(raw: &str) -> String {
     let s = raw.trim();
     if s.contains("://")
@@ -1048,7 +1579,6 @@ pub fn normalize_omnibox_input(raw: &str) -> String {
         }
         return format!("https://{s}");
     }
-    // Search query fallback
     let encoded: String = url::form_urlencoded::byte_serialize(s.as_bytes()).collect();
     format!("https://www.google.com/search?q={encoded}")
 }
@@ -1101,40 +1631,184 @@ fn cursor_for_kind(kind: CursorKind) -> Retained<NSCursor> {
     }
 }
 
-fn draw_connection_banner(
+#[allow(clippy::too_many_arguments)]
+fn draw_status_card(
     canvas: &skia_safe::Canvas,
     font: &SkFont,
     view_w: f32,
     view_h: f32,
     dpr: f32,
     state: &ConnectionState,
+    total_elapsed: f32,
+    stage_elapsed: f32,
 ) {
     canvas.save();
     canvas.scale((dpr, dpr));
-    let msg = match state {
-        ConnectionState::Disconnected => {
-            "Not connected — press ⌘K or click Connect… to connect to browsish.semistrict.com"
-                .to_owned()
-        }
-        ConnectionState::Authenticating(h) => {
-            format!("Finish signing in to {h} in your browser…")
-        }
-        ConnectionState::Connecting(h) => format!("Connecting to {h}…"),
-        ConnectionState::Connected(h) => format!("Connected to {h} — waiting for first frame…"),
-        ConnectionState::Reconnecting { host, reason } => {
-            format!("Reconnecting to {host}… ({reason})")
-        }
-        ConnectionState::Error(err) => format!("Connection error: {err} (press ⌘K to change URL)"),
+
+    let (headline, detail, step_idx, is_err) = match state {
+        ConnectionState::Disconnected => (
+            "Not connected".to_owned(),
+            "Press ⌘K or click Connect… to open browsish.semistrict.com".to_owned(),
+            0usize,
+            false,
+        ),
+        ConnectionState::Discovering(h) => (
+            format!("Connecting to {h}…"),
+            format!("Checking endpoint · {stage_elapsed:.1}s"),
+            0,
+            false,
+        ),
+        ConnectionState::Authenticating(h) => (
+            "Finish signing in in your browser".to_owned(),
+            format!("Waiting for {h} sign-in callback · {stage_elapsed:.0}s"),
+            0,
+            false,
+        ),
+        ConnectionState::LoadingInstances(h) => (
+            "Loading your cloud browsers…".to_owned(),
+            format!("Fetching instances from {h} · {stage_elapsed:.1}s"),
+            1,
+            false,
+        ),
+        ConnectionState::WakingInstance { name, host } => (
+            format!("Waking cloud browser '{name}'…"),
+            format!("Booting Chrome container on {host} · {stage_elapsed:.1}s"),
+            2,
+            false,
+        ),
+        ConnectionState::Connecting { name, host } => (
+            format!("Connecting to '{name}'…"),
+            format!("Opening vector stream on {host} · {stage_elapsed:.1}s"),
+            2,
+            false,
+        ),
+        ConnectionState::WaitingForFirstFrame { name, host } => (
+            format!("Loading '{name}'…"),
+            format!("Waiting for first vector frame from {host} · {stage_elapsed:.1}s"),
+            3,
+            false,
+        ),
+        ConnectionState::Connected { name, host } => (
+            format!("Connected to '{name}'"),
+            format!("{host} · {total_elapsed:.1}s"),
+            4,
+            false,
+        ),
+        ConnectionState::Reconnecting { name, reason } => (
+            format!("Reconnecting to '{name}'…"),
+            format!("{reason} · {stage_elapsed:.1}s"),
+            2,
+            false,
+        ),
+        ConnectionState::Error(err) => (
+            "Connection error".to_owned(),
+            format!("{err}  (press ⌘K to reconnect)"),
+            0,
+            true,
+        ),
     };
-    let mut big_font = font.clone();
-    big_font.set_size(14.0);
-    let mut paint = SkPaint::default();
-    paint.set_anti_alias(true);
-    paint.set_color(Color::from_argb(0xff, 0xc8, 0xd0, 0xe0));
-    let (width, _) = big_font.measure_str(&msg, Some(&paint));
-    let x = ((view_w - width) * 0.5).max(24.0);
-    let y = (view_h * 0.5).max(40.0);
-    canvas.draw_str(&msg, (x, y), &big_font, &paint);
+
+    let card_w = 420.0_f32.min((view_w - 40.0).max(260.0));
+    let card_h = 200.0_f32;
+    let cx = (view_w - card_w) * 0.5;
+    let cy = (view_h - card_h) * 0.5;
+    let card_rect = SkRect::from_xywh(cx, cy, card_w, card_h);
+
+    let mut card_bg = SkPaint::default();
+    card_bg.set_anti_alias(true);
+    card_bg.set_color(Color::from_argb(0xf0, 0x18, 0x1b, 0x24));
+    canvas.draw_rrect(RRect::new_rect_xy(card_rect, 12.0, 12.0), &card_bg);
+
+    let mut border = SkPaint::default();
+    border.set_anti_alias(true);
+    border.set_style(PaintStyle::Stroke);
+    border.set_stroke_width(1.0);
+    border.set_color(if is_err {
+        Color::from_argb(0xaa, 0xf8, 0x71, 0x71)
+    } else {
+        Color::from_argb(0x44, 0x94, 0xa3, 0xb8)
+    });
+    canvas.draw_rrect(RRect::new_rect_xy(card_rect, 12.0, 12.0), &border);
+
+    // Animated spinner arc when busy
+    if state.is_busy() {
+        let spin_cx = cx + 30.0;
+        let spin_cy = cy + 34.0;
+        let r = 9.0;
+        let mut track = SkPaint::default();
+        track.set_anti_alias(true);
+        track.set_style(PaintStyle::Stroke);
+        track.set_stroke_width(2.2);
+        track.set_color(Color::from_argb(0x33, 0x94, 0xa3, 0xb8));
+        canvas.draw_circle((spin_cx, spin_cy), r, &track);
+
+        let mut arc_paint = SkPaint::default();
+        arc_paint.set_anti_alias(true);
+        arc_paint.set_style(PaintStyle::Stroke);
+        arc_paint.set_stroke_width(2.4);
+        arc_paint.set_color(Color::from_argb(0xff, 0x38, 0xbd, 0xf8));
+        let start_deg = (total_elapsed * 320.0) % 360.0;
+        let oval = SkRect::from_xywh(spin_cx - r, spin_cy - r, r * 2.0, r * 2.0);
+        let mut pb = PathBuilder::new();
+        pb.add_arc(oval, start_deg, 110.0);
+        canvas.draw_path(&pb.detach(), &arc_paint);
+    }
+
+    let mut title_font = font.clone();
+    title_font.set_size(14.5);
+    let mut title_paint = SkPaint::default();
+    title_paint.set_anti_alias(true);
+    title_paint.set_color(if is_err {
+        Color::from_argb(0xff, 0xfc, 0xa5, 0xa5)
+    } else {
+        Color::from_argb(0xff, 0xf1, 0xf5, 0xf9)
+    });
+    let text_x = if state.is_busy() { cx + 50.0 } else { cx + 22.0 };
+    canvas.draw_str(&headline, (text_x, cy + 39.0), &title_font, &title_paint);
+
+    let mut sub_font = font.clone();
+    sub_font.set_size(11.5);
+    let mut sub_paint = SkPaint::default();
+    sub_paint.set_anti_alias(true);
+    sub_paint.set_color(Color::from_argb(0xff, 0x94, 0xa3, 0xb8));
+    let clipped_detail: String = detail.chars().take(60).collect();
+    canvas.draw_str(&clipped_detail, (cx + 22.0, cy + 62.0), &sub_font, &sub_paint);
+
+    // 4-step live checklist
+    let steps = [
+        "Authenticate with cloud host",
+        "Load cloud browser instances",
+        "Wake container & open BVS stream",
+        "Render first vector frame",
+    ];
+    let mut step_font = font.clone();
+    step_font.set_size(12.0);
+    for (i, label) in steps.iter().enumerate() {
+        let y = cy + 96.0 + (i as f32) * 23.0;
+        let (glyph, col) = if is_err && i == step_idx {
+            ("✕", Color::from_argb(0xff, 0xf8, 0x71, 0x71))
+        } else if i < step_idx {
+            ("✓", Color::from_argb(0xff, 0x4a, 0xde, 0x80))
+        } else if i == step_idx && state.is_busy() {
+            ("●", Color::from_argb(0xff, 0x38, 0xbd, 0xf8))
+        } else {
+            ("○", Color::from_argb(0xff, 0x47, 0x55, 0x69))
+        };
+        let mut p = SkPaint::default();
+        p.set_anti_alias(true);
+        p.set_color(col);
+        canvas.draw_str(glyph, (cx + 24.0, y), &step_font, &p);
+
+        let mut lp = SkPaint::default();
+        lp.set_anti_alias(true);
+        lp.set_color(if i <= step_idx {
+            Color::from_argb(0xff, 0xe2, 0xe8, 0xf0)
+        } else {
+            Color::from_argb(0xff, 0x64, 0x74, 0x8b)
+        });
+        canvas.draw_str(label, (cx + 46.0, y), &step_font, &lp);
+    }
+
     canvas.restore();
 }
 
@@ -1158,9 +1832,12 @@ fn draw_hud_overlay(
             "cache     {}f / {}i / {}dl",
             stats.fonts_cached, stats.images_cached, stats.pictures_cached
         ),
-        format!("wire      {:.1} KB total", stats.wire_bytes_total as f64 / 1024.0),
+        format!(
+            "wire      {:.1} KB total",
+            stats.wire_bytes_total as f64 / 1024.0
+        ),
     ];
-    let box_rect = SkRect::from_xywh(12.0, 12.0, 310.0, 20.0 + lines.len() as f32 * 16.0);
+    let box_rect = SkRect::from_xywh(12.0, 12.0, 320.0, 20.0 + lines.len() as f32 * 16.0);
     let mut bg = SkPaint::default();
     bg.set_anti_alias(true);
     bg.set_color(Color::from_argb(0xcc, 0x0b, 0x0e, 0x14));

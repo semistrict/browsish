@@ -172,6 +172,15 @@ pub fn build_main_menu(
     let view_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("View"));
     view_menu.addItem(&make_item(
         mtm,
+        "Toggle Sidebar",
+        Some(sel!(onToggleSidebar:)),
+        "\\",
+        Some(target_obj),
+        None,
+    ));
+    view_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    view_menu.addItem(&make_item(
+        mtm,
         "Reload This Page",
         Some(sel!(onReload:)),
         "r",
