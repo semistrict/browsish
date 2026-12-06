@@ -46,6 +46,35 @@ if mount -o loop "$img" /mnt/probe 2>/tmp/mount.err; then
 else fail "mount -o loop xfs" "$(cat /tmp/mount.err)"; fi
 rm -f "$img"
 
+section network
+# What Tailscale's kernel networking (tun) mode needs: CAP_NET_ADMIN, /dev/net/tun, a tun device,
+# routes and policy rules. Browsish's exit-node egress depends on it (container/browsish-ctl).
+cap=$(awk '/^CapEff/ {print $2}' /proc/self/status)
+if (( (16#$cap >> 12) & 1 )); then pass "CAP_NET_ADMIN"; else fail "CAP_NET_ADMIN" "CapEff=$cap"; fi
+ls -l /dev/net/tun 2>&1
+if [ ! -c /dev/net/tun ]; then
+  mkdir -p /dev/net && mknod /dev/net/tun c 10 200 2>/tmp/mknod.err \
+    && pass "mknod /dev/net/tun" || fail "mknod /dev/net/tun" "$(cat /tmp/mknod.err)"
+fi
+if [ -c /dev/net/tun ] && exec 4<>/dev/net/tun; then pass "open /dev/net/tun"; exec 4>&-
+else fail "open /dev/net/tun" "missing or not openable"; fi
+if ip tuntap add mode tun dev probetun0 2>/tmp/tun.err; then
+  pass "create tun device"
+  ip addr add 100.64.0.2/32 dev probetun0 2>/tmp/addr.err && ip link set probetun0 up 2>>/tmp/addr.err \
+    && pass "configure tun device" || fail "configure tun device" "$(cat /tmp/addr.err)"
+  ip route add 100.100.100.100/32 dev probetun0 table 52 2>/tmp/route.err \
+    && pass "route in table 52" || fail "route in table 52" "$(cat /tmp/route.err)"
+  ip rule add pref 5270 table 52 2>/tmp/rule.err \
+    && pass "policy rule" || fail "policy rule" "$(cat /tmp/rule.err)"
+  ip rule del pref 5270 2>/dev/null
+  ip tuntap del mode tun dev probetun0
+else fail "create tun device" "$(cat /tmp/tun.err)"; fi
+ip -br link 2>&1 | head
+ip route 2>&1 | head -5
+cat /proc/sys/net/ipv4/ip_forward 2>/dev/null | sed 's/^/ip_forward=/'
+grep -E '^(nameserver|search|options)' /etc/resolv.conf 2>&1
+ip rule 2>&1 | head
+
 section cladefsd
 cladefsd --version 2>&1 | head -2
 mkdir -p /run/cladefs/disks

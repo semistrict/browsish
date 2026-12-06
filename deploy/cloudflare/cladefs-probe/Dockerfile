@@ -3,6 +3,7 @@ FROM --platform=linux/amd64 debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    iproute2 \
     procps \
     util-linux \
     xfsprogs \
