@@ -1,0 +1,24 @@
+# List "Google Chrome" in the User-Agent client hints brand list
+#
+# A Chromium-branded build reports only "Chromium" (plus a GREASE brand) in
+# navigator.userAgentData and the Sec-CH-UA headers, which bot detectors read
+# as an automation build such as Chrome for Testing. Add "Google Chrome" the
+# way a branded build does, so the shuffled list matches real Chrome's.
+
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+index afd1e4c4d2..f48c1bd2b4 100644
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -164,6 +164,12 @@ const blink::UserAgentBrandList GetUserAgentBrandList(
+   std::optional<std::string> brand;
+ #if !BUILDFLAG(CHROMIUM_BRANDING)
+   brand = version_info::GetProductName();
++#else
++  // Browsish: a Chromium build lists only "Chromium", which bot detectors
++  // read as an automation build (Chrome for Testing, Playwright's Chromium).
++  // List "Google Chrome" as a branded build does; the shuffle below orders it
++  // exactly as real Chrome would.
++  brand = "Google Chrome";
+ #endif
+ 
+   std::string brand_version =
