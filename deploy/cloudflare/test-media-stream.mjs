@@ -9,6 +9,7 @@ const MSG_CONFIGURE_EXTERNAL_VIDEO = 0x14;
 const MSG_PRESENT_EXTERNAL_TEXTURE = 0x15;
 
 const MEDIA_FLAG_KEYFRAME = 1 << 2;
+const MEDIA_FLAG_PASSTHROUGH = 1 << 3;
 const MEDIA_FLAG_DISCARDABLE = 1 << 4;
 
 function makeEnvelope(msgType, metaByte, surfaceIdLo, payloadExtraLen = 32) {
@@ -81,7 +82,7 @@ function parseFrames(chunks) {
   const audio = makeEnvelope(MSG_AUDIO_CHUNK, 0, 1, 40);
 
   // Send in small arbitrary TCP-like slices to also verify frame reassembly across chunk boundaries.
-  const burst = [cfg, kf, l2, l1, l2, l0, l2, l1, l2, audio, l0, l2, l1, l2];
+  const burst = [cfg, kf, l2, l1, l2, l0, l2, l1, l2, audio, l0, l2, l0, l1, l2];
   const allWire = burst.map(frameWithLen);
   const totalBytes = allWire.reduce((a, b) => a + b.byteLength, 0);
   const flat = new Uint8Array(totalBytes);
@@ -143,7 +144,7 @@ function parseFrames(chunks) {
   const kf2 = makeEnvelope(MSG_UPDATE_EXTERNAL_TEXTURE, MEDIA_FLAG_KEYFRAME, 2, 64);
   const d5 = makeEnvelope(MSG_UPDATE_EXTERNAL_TEXTURE, 0, 2, 64);
 
-  for (const env of [kf1, d1, d2, d3, d4, p1, p2, kf2, d5]) {
+  for (const env of [kf1, d1, d2, d3, d4, d1, d2, d3, p1, p2, kf2, d5]) {
     upstreamCtrl.enqueue(frameWithLen(env));
   }
   upstreamCtrl.close();
@@ -164,6 +165,59 @@ function parseFrames(chunks) {
   const texFrames = outFrames.filter((f) => f.msgType === MSG_UPDATE_EXTERNAL_TEXTURE);
   assert.ok(texFrames.length >= 1, "at least final keyframe delivered");
   assert.ok((texFrames[texFrames.length - 2]?.meta & MEDIA_FLAG_KEYFRAME) !== 0 || (texFrames[texFrames.length - 1]?.meta & MEDIA_FLAG_KEYFRAME) !== 0, "recovery starts on keyframe");
+}
+
+// Test 3: Passthrough GOP replay burst (> hardQueueFrames) is NOT dropped or keyframe-gated.
+{
+  let upstreamCtrl;
+  const upstream = new ReadableStream({
+    start(c) {
+      upstreamCtrl = c;
+    },
+  });
+
+  let finalStats = null;
+  const adapted = createAdaptiveMediaStream(upstream, {
+    softQueueFrames: 12,
+    medQueueFrames: 24,
+    hardQueueFrames: 48,
+    onStats: (s) => {
+      finalStats = s;
+    },
+  });
+
+  const cfg = makeEnvelope(MSG_CONFIGURE_EXTERNAL_VIDEO, 0, 3, 16);
+  upstreamCtrl.enqueue(frameWithLen(cfg));
+  const kf = makeEnvelope(
+    MSG_UPDATE_EXTERNAL_TEXTURE,
+    MEDIA_FLAG_KEYFRAME | MEDIA_FLAG_PASSTHROUGH,
+    3,
+    256,
+  );
+  upstreamCtrl.enqueue(frameWithLen(kf));
+  // 100 delta frames + interleaved audio (exceeds default hardQueueFrames = 48).
+  for (let i = 0; i < 100; i++) {
+    upstreamCtrl.enqueue(
+      frameWithLen(makeEnvelope(MSG_UPDATE_EXTERNAL_TEXTURE, MEDIA_FLAG_PASSTHROUGH, 3, 256)),
+    );
+    upstreamCtrl.enqueue(frameWithLen(makeEnvelope(MSG_AUDIO_CHUNK, 0, 3, 40)));
+  }
+  upstreamCtrl.close();
+
+  await new Promise((r) => setTimeout(r, 10));
+
+  const reader = adapted.getReader();
+  const outChunks = [];
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    outChunks.push(value);
+  }
+
+  const outFrames = parseFrames(outChunks);
+  const texFrames = outFrames.filter((f) => f.msgType === MSG_UPDATE_EXTERNAL_TEXTURE);
+  assert.equal(texFrames.length, 101, "all 101 passthrough GOP frames delivered intact");
+  assert.equal(finalStats?.droppedDelta ?? -1, 0, "no passthrough deltas dropped on GOP burst");
 }
 
 console.log("test-media-stream: all assertions passed");

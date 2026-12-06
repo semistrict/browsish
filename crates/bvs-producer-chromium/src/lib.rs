@@ -842,24 +842,19 @@ impl ChromiumSession {
             .attach_filtered(tx, known, SubscriberFilter::MediaOnly)
     }
 
-    /// Feeds the viewer's measured last-mile throughput into Chromium's network
-    /// throttler when the user is on a constrained connection (< 8 Mbps), so
-    /// MSE ABR players (YouTube/Twitch/Vimeo) naturally select a sustainable
-    /// rendition instead of pulling 4K60 on a slow link.
+    /// Feeds the viewer's explicitly constrained last-mile bandwidth (< 5 Mbps)
+    /// into Chromium's network throttler so MSE ABR players avoid 4K on cellular
+    /// links while never choking normal broadband connections.
     pub fn apply_last_mile_kbps(&self, last_mile_kbps: u32) {
-        let desired = if last_mile_kbps > 0 && last_mile_kbps < 8_000 {
-            // Quantize to 250 kbps buckets (min 350 kbps) to avoid CDP churn.
-            ((last_mile_kbps.max(350) + 125) / 250) * 250
+        let desired = if last_mile_kbps > 0 && last_mile_kbps < 5_000 {
+            // Floor at 1500 kbps so page JS/UI/video navigation stays snappy.
+            ((last_mile_kbps.max(1_500) + 250) / 500) * 500
         } else {
             0
         } as u64;
 
         let prev = self.last_throttled_kbps.load(Ordering::Relaxed);
         if desired == prev {
-            return;
-        }
-        // Hysteresis before releasing throttling once active.
-        if desired == 0 && prev > 0 && last_mile_kbps > 0 && last_mile_kbps < 9_500 {
             return;
         }
         self.last_throttled_kbps.store(desired, Ordering::Relaxed);
@@ -869,9 +864,7 @@ impl ChromiumSession {
             let download_bps: f64 = if desired == 0 {
                 -1.0
             } else {
-                // Allow a small 15% headroom above measured media throughput so ABR
-                // can ramp smoothly without starving page assets.
-                (desired as f64) * 125.0 * 1.15
+                (desired as f64) * 125.0 * 1.25
             };
             let _ = cdp
                 .call(

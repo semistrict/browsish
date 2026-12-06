@@ -34,7 +34,7 @@ std::string FormatWebCodecsString(const VideoDecoderConfig& config,
     case VideoCodec::kH264: {
       *out_tex_codec = kTexH264;
       *out_codec_bit = kBrowsishCodecBitH264;
-      *out_reorder_depth = 6;
+      *out_reorder_depth = 3;
       // Extract exact avc1.PPCCLL from avcC box when present.
       const auto& extra = config.extra_data();
       if (extra.size() >= 4 && extra[0] == 1) {
@@ -64,7 +64,7 @@ std::string FormatWebCodecsString(const VideoDecoderConfig& config,
     case VideoCodec::kVP9: {
       *out_tex_codec = kTexVp9;
       *out_codec_bit = kBrowsishCodecBitVp9;
-      *out_reorder_depth = 4;
+      *out_reorder_depth = 0;
       int profile = 0;
       int bit_depth = 8;
       switch (config.profile()) {
@@ -95,7 +95,7 @@ std::string FormatWebCodecsString(const VideoDecoderConfig& config,
     case VideoCodec::kAV1: {
       *out_tex_codec = kTexAv1;
       *out_codec_bit = kBrowsishCodecBitAv1;
-      *out_reorder_depth = 6;
+      *out_reorder_depth = 0;
       int profile = 0;
       int bit_depth = 8;
       switch (config.profile()) {
@@ -150,7 +150,9 @@ bool BrowsishPassthroughVideoDecoder::NeedsBitstreamConversion() const {
 }
 
 int BrowsishPassthroughVideoDecoder::GetMaxDecodeRequests() const {
-  return 8;
+  // Keep decode-ahead tight (2–3 frames) so the client's hardware VideoDecoder
+  // frame pool never saturates waiting on PresentExternalTexture.
+  return 2;
 }
 
 void BrowsishPassthroughVideoDecoder::Initialize(

@@ -691,16 +691,26 @@ export class BrowsishRenderer {
     const entry = this.videoDecoders.get(surfaceId);
     if (!entry || entry.pendingFrames.length === 0) return false;
 
-    // Pick the newest frame whose timestamp <= targetPtsUs + 4ms slack.
+    // Pick the newest frame whose timestamp <= targetPtsUs + 8ms slack.
     let chosenIdx = -1;
     for (let i = 0; i < entry.pendingFrames.length; i++) {
-      if (entry.pendingFrames[i].timestamp <= targetPtsUs + 4000) {
+      if (entry.pendingFrames[i].timestamp <= targetPtsUs + 8000) {
         chosenIdx = i;
       } else {
         break;
       }
     }
-    if (chosenIdx < 0) return false;
+    // If decode ran ahead (e.g. initial GOP replay) and all queued frames are
+    // slightly newer than targetPtsUs, display the earliest frame instead of
+    // freezing on a timestamp that already rotated out.
+    if (chosenIdx < 0) {
+      const leadUs = entry.pendingFrames[0].timestamp - targetPtsUs;
+      if (leadUs > 0 && leadUs <= 250_000) {
+        chosenIdx = 0;
+      } else {
+        return false;
+      }
+    }
 
     for (let i = 0; i < chosenIdx; i++) {
       entry.pendingFrames[i].close();
@@ -754,8 +764,18 @@ export class BrowsishRenderer {
           insertAt -= 1;
         }
         entry.pendingFrames.splice(insertAt, 0, frame);
-        while (entry.pendingFrames.length > 16) {
-          entry.pendingFrames.shift()?.close();
+        // Keep the open VideoFrame ring small (<= 6 frames) so macOS/Chrome
+        // hardware VideoDecoder surface pools never stall waiting for close().
+        while (entry.pendingFrames.length > 6) {
+          const evicted = entry.pendingFrames.shift();
+          if (!evicted) break;
+          if (entry.wantedPtsUs !== null && evicted.timestamp <= entry.wantedPtsUs + 8000) {
+            entry.hasPresented = true;
+            this.displayDecodedVideoFrame(surfaceId, evicted);
+            entry.wantedPtsUs = null;
+          } else {
+            evicted.close();
+          }
         }
         if (entry.wantedPtsUs !== null) {
           if (this.presentQueuedFrame(surfaceId, entry.wantedPtsUs)) {

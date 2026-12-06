@@ -20,6 +20,7 @@ const MSG_PRESENT_EXTERNAL_TEXTURE = 0x15;
 
 const MEDIA_FLAG_TEMPORAL_MASK = 0x03;
 const MEDIA_FLAG_KEYFRAME = 1 << 2;
+const MEDIA_FLAG_PASSTHROUGH = 1 << 3;
 const MEDIA_FLAG_DISCARDABLE = 1 << 4;
 
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
@@ -29,9 +30,11 @@ export interface AdaptiveMediaOptions {
   softQueueFrames?: number;
   medQueueFrames?: number;
   hardQueueFrames?: number;
+  passthroughHardFrames?: number;
   softQueueBytes?: number;
   medQueueBytes?: number;
   hardQueueBytes?: number;
+  passthroughHardBytes?: number;
   onStats?: (stats: AdaptiveMediaStats) => void;
 }
 
@@ -63,9 +66,11 @@ export function createAdaptiveMediaStream(
   const softFrames = opts.softQueueFrames ?? 12;
   const medFrames = opts.medQueueFrames ?? 24;
   const hardFrames = opts.hardQueueFrames ?? 48;
+  const passthroughHardFrames = opts.passthroughHardFrames ?? 300;
   const softBytes = opts.softQueueBytes ?? 256 * 1024;
   const medBytes = opts.medQueueBytes ?? 512 * 1024;
   const hardBytes = opts.hardQueueBytes ?? 1024 * 1024;
+  const passthroughHardBytes = opts.passthroughHardBytes ?? 8 * 1024 * 1024;
 
   const stats: AdaptiveMediaStats = {
     forwardedFrames: 0,
@@ -77,6 +82,8 @@ export function createAdaptiveMediaStream(
 
   const queue: QueuedFrame[] = [];
   let queuedBytes = 0;
+  let queuedVideoFrames = 0;
+  let queuedVideoBytes = 0;
   let queuedAudio = 0;
   // Per-surface keyframe gating after severe congestion so we never feed broken deltas.
   const awaitingKeyframe = new Set<string>();
@@ -90,6 +97,10 @@ export function createAdaptiveMediaStream(
     if (!removed) return;
     queuedBytes -= removed.wire.byteLength;
     if (removed.msgType === MSG_AUDIO_CHUNK) queuedAudio -= 1;
+    if (removed.msgType === MSG_UPDATE_EXTERNAL_TEXTURE) {
+      queuedVideoFrames -= 1;
+      queuedVideoBytes -= removed.wire.byteLength;
+    }
   };
 
   const flushDownstream = () => {
@@ -98,6 +109,10 @@ export function createAdaptiveMediaStream(
       const next = queue.shift()!;
       queuedBytes -= next.wire.byteLength;
       if (next.msgType === MSG_AUDIO_CHUNK) queuedAudio -= 1;
+      if (next.msgType === MSG_UPDATE_EXTERNAL_TEXTURE) {
+        queuedVideoFrames -= 1;
+        queuedVideoBytes -= next.wire.byteLength;
+      }
       try {
         downstreamCtrl.enqueue(next.wire);
         stats.forwardedFrames += 1;
@@ -181,6 +196,7 @@ export function createAdaptiveMediaStream(
     if (msgType === MSG_UPDATE_EXTERNAL_TEXTURE) {
       const temporalLayer = mediaFlags & MEDIA_FLAG_TEMPORAL_MASK;
       const isKeyframe = (mediaFlags & MEDIA_FLAG_KEYFRAME) !== 0;
+      const isPassthrough = (mediaFlags & MEDIA_FLAG_PASSTHROUGH) !== 0;
       const isDiscardable = (mediaFlags & MEDIA_FLAG_DISCARDABLE) !== 0;
       const gateKey = surfaceKey ?? "default";
 
@@ -192,13 +208,20 @@ export function createAdaptiveMediaStream(
         awaitingKeyframe.delete(gateKey);
       }
 
-      const hardCongested = queue.length >= hardFrames || queuedBytes >= hardBytes;
-      const medCongested = queue.length >= medFrames || queuedBytes >= medBytes;
-      const softCongested = queue.length >= softFrames || queuedBytes >= softBytes;
+      // Passthrough MSE streams (e.g. YouTube AV1/VP9) have 5-10s GOPs, so only
+      // trigger keyframe-gating under extreme backlog; never drop mid-GOP on a
+      // normal GOP replay burst or transient jitter.
+      const effHardFrames = isPassthrough ? passthroughHardFrames : hardFrames;
+      const effHardBytes = isPassthrough ? passthroughHardBytes : hardBytes;
+      const hardCongested =
+        queuedVideoFrames >= effHardFrames || queuedVideoBytes >= effHardBytes;
+      const medCongested =
+        queuedVideoFrames >= medFrames || queuedVideoBytes >= medBytes;
+      const softCongested =
+        queuedVideoFrames >= softFrames || queuedVideoBytes >= softBytes;
 
       if (hardCongested) {
         if (isKeyframe) {
-          // Evict stale queued video frames for this surface so the fresh keyframe plays now.
           for (let i = queue.length - 1; i >= 0; i--) {
             if (
               queue[i].msgType === MSG_UPDATE_EXTERNAL_TEXTURE &&
@@ -209,7 +232,6 @@ export function createAdaptiveMediaStream(
             }
           }
         } else {
-          // Drop non-keyframes and gate until the next keyframe so decoder state stays clean.
           awaitingKeyframe.add(gateKey);
           stats.droppedDelta += 1;
           return;
@@ -226,6 +248,10 @@ export function createAdaptiveMediaStream(
 
     queue.push({ wire, msgType, mediaFlags, surfaceIdKey: surfaceKey });
     queuedBytes += wire.byteLength;
+    if (msgType === MSG_UPDATE_EXTERNAL_TEXTURE) {
+      queuedVideoFrames += 1;
+      queuedVideoBytes += wire.byteLength;
+    }
     flushDownstream();
   };
 
@@ -299,6 +325,8 @@ export function createAdaptiveMediaStream(
         closed = true;
         queue.length = 0;
         queuedBytes = 0;
+        queuedVideoFrames = 0;
+        queuedVideoBytes = 0;
         opts.onStats?.(stats);
         void reader?.cancel().catch(() => {});
       },

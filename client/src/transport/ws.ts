@@ -32,11 +32,6 @@ export class BvsWebSocket {
   private reconnectTimer: number | null = null;
   private closed = false;
   private netSim: NetworkSimulator;
-  // EWMA throughput estimator over active media bursts (kbps; 0 = unmeasured / fast).
-  private burstBytes = 0;
-  private burstStartMs = 0;
-  private lastChunkMs = 0;
-  private estimatedKbps = 0;
 
   constructor(url: string, initialNetProfile: string, cb: TransportCallbacks) {
     this.url = url;
@@ -77,43 +72,22 @@ export class BvsWebSocket {
   }
 
   getLastMileKbps(): number {
-    // Respect browser Network Information API hint when explicitly constrained (e.g. mobile/LTE).
+    // Only report a bandwidth cap when the browser's Network Information API
+    // explicitly indicates a constrained link (e.g. cellular/slow Wi-Fi < 5 Mbps).
+    // Never infer link capacity from passive media-stream byte rate, which only
+    // reflects the video's own encoded bitrate and creates a throttle death spiral.
     const nav = (globalThis as unknown as { navigator?: { connection?: { downlink?: number } } })
       .navigator;
     const downlinkMbps = nav?.connection?.downlink;
-    const navKbps =
+    if (
       typeof downlinkMbps === "number" &&
       Number.isFinite(downlinkMbps) &&
       downlinkMbps > 0 &&
-      downlinkMbps < 10
-        ? Math.round(downlinkMbps * 1000)
-        : 0;
-    if (this.estimatedKbps > 0 && navKbps > 0) {
-      return Math.min(this.estimatedKbps, navKbps);
+      downlinkMbps < 5
+    ) {
+      return Math.max(1500, Math.round(downlinkMbps * 1000));
     }
-    return this.estimatedKbps || navKbps;
-  }
-
-  private recordMediaBytes(byteLength: number): void {
-    const now = performance.now();
-    if (this.burstStartMs === 0 || now - this.lastChunkMs > 600) {
-      this.burstStartMs = now;
-      this.burstBytes = byteLength;
-      this.lastChunkMs = now;
-      return;
-    }
-    this.burstBytes += byteLength;
-    this.lastChunkMs = now;
-    const elapsedMs = now - this.burstStartMs;
-    if (elapsedMs >= 1000 && this.burstBytes >= 32 * 1024) {
-      const sampleKbps = (this.burstBytes * 8) / elapsedMs;
-      this.estimatedKbps =
-        this.estimatedKbps === 0
-          ? Math.round(sampleKbps)
-          : Math.round(this.estimatedKbps * 0.7 + sampleKbps * 0.3);
-      this.burstStartMs = now;
-      this.burstBytes = 0;
-    }
+    return 0;
   }
 
   private stopMediaStream(): void {
@@ -159,7 +133,6 @@ export class BvsWebSocket {
             const { value, done } = await reader.read();
             if (done) break;
             if (!value || value.byteLength === 0) continue;
-            this.recordMediaBytes(value.byteLength);
 
             if (stash.byteLength === 0) {
               stash = value;
