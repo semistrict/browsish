@@ -71,16 +71,17 @@ ADD --checksum=sha256:776c4d8294326225b1dc6a7d62aa974fad714ede48ffec09c6256d1b31
 ADD --checksum=sha256:597832d4cbf887ac72e6ef67dbbca16015edf7192b706331b95e2b289b01f02a \
   https://github.com/semistrict/cladefs/releases/download/cladefs-e3415b68/cladefsctl-linux-amd64 \
   /usr/local/bin/cladefsctl
-COPY container/entrypoint.sh /usr/local/bin/browsish-entrypoint
-COPY container/browsish-ctl /usr/local/bin/browsish-ctl
-COPY container/browsish-volume /usr/local/bin/browsish-volume
 
-RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-exitd /usr/local/bin/browsish-nm-bridge /usr/local/bin/browsish-entrypoint /usr/local/bin/browsish-ctl /usr/local/bin/browsish-volume /usr/local/bin/cladefsd /usr/local/bin/cladefsctl /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/ffmpeg /usr/local/bin/node \
+RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-exitd /usr/local/bin/browsish-nm-bridge /usr/local/bin/cladefsd /usr/local/bin/cladefsctl /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/ffmpeg /usr/local/bin/node \
   && ln -sf /opt/browsish/chrome /usr/local/bin/browsish \
   && mkdir -p /usr/local/lib/browsish-nm \
   && for h in com.semistrict.browsish.webauthn com.apple.passwordmanager com.1password.1password com.8bit.bitwarden org.keepassxc.keepassxc_browser; do \
        ln -sf /usr/local/bin/browsish-nm-bridge "/usr/local/lib/browsish-nm/$h"; \
      done
+
+COPY --chmod=0755 container/entrypoint.sh /usr/local/bin/browsish-entrypoint
+COPY --chmod=0755 container/browsish-ctl /usr/local/bin/browsish-ctl
+COPY --chmod=0755 container/browsish-volume /usr/local/bin/browsish-volume
 
 EXPOSE 4747 4748 4749
 

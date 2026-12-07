@@ -120,6 +120,10 @@ cmd_create() {
   printf '%s\n' "$cell"
 }
 
+now_ms() {
+  date +%s%3N
+}
+
 cmd_attach() {
   local cell="${1:?attach CELL CAPACITY_BYTES [format] [ready]}"
   local capacity="${2:?attach CELL CAPACITY_BYTES [format] [ready]}"
@@ -132,7 +136,10 @@ cmd_attach() {
       *) die "unknown attach option: $arg" ;;
     esac
   done
+  local t0 t1 t2 t3 t4 t5
+  t0="$(now_ms)"
   cmd_daemon
+  t1="$(now_ms)"
   if mountpoint -q "$DATA_DIR"; then
     die "$DATA_DIR is mounted already"
   fi
@@ -141,6 +148,7 @@ cmd_attach() {
   if [ ! -f "$image" ]; then
     ctl take --kind disk "$capacity" "$cell" "$CLADEFSD_TOKEN"
   fi
+  t2="$(now_ms)"
   [ -f "$image" ] || die "cell $cell has no $image"
   printf '%s\n' "$cell" > "$CELL_FILE"
   if [ -n "$format" ]; then
@@ -149,13 +157,24 @@ cmd_attach() {
     ctl sync "$cell"
   fi
   mkdir -p "$DATA_DIR"
-  mount -o loop,noatime "$image" "$DATA_DIR"
+  # Keep a read-only FD open across mount so cladefsd opens the cell once instead of closing and
+  # re-taking it between losetup and mount(2); -t xfs skips libblkid probing across the 32 GiB file.
+  exec 8<"$image"
+  t3="$(now_ms)"
+  local mount_rc=0
+  mount -t xfs -o loop,noatime "$image" "$DATA_DIR" || mount_rc=$?
+  exec 8<&-
+  [ "$mount_rc" -eq 0 ] || exit "$mount_rc"
+  t4="$(now_ms)"
   mkdir -p "$DATA_DIR/profile" "$DATA_DIR/tailscale"
   chown browsish:browsish "$DATA_DIR/profile"
   if [ -n "$ready" ]; then
     mkdir -p /run/browsish
     touch /run/browsish/migration_ready
   fi
+  t5="$(now_ms)"
+  printf 'daemon=%dms take=%dms open=%dms mount=%dms post=%dms\n' \
+    "$((t1 - t0))" "$((t2 - t1))" "$((t3 - t2))" "$((t4 - t3))" "$((t5 - t4))"
 }
 
 # The bytes the cell's written extents hold, queried in O(1) from cladefsd rather than walking

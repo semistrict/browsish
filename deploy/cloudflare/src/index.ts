@@ -2993,7 +2993,7 @@ export class BrowsishContainer extends DurableObject<Env> {
    */
   private async attachProfileVolume(
     bootEnv: Record<string, string>,
-  ): Promise<{ freshProfile: boolean }> {
+  ): Promise<{ freshProfile: boolean; timing: string }> {
     const volume = new ProfileVolume(this.requireContainer(), bootEnv);
     let cell = this.getVolumeCell();
     if (!cell) {
@@ -3007,14 +3007,14 @@ export class BrowsishContainer extends DurableObject<Env> {
     }
     const format = this.getState("volume_needs_format") === "1";
     if (format) {
-      await volume.attach(cell, true);
+      const timing = await volume.attach(cell, true);
       this.deleteState("volume_needs_format");
       this.recordVolumeCheckpoint(await volume.sync());
       await this.signalMigrationReady();
-      return { freshProfile: true };
+      return { freshProfile: true, timing };
     }
-    await volume.attach(cell, false, { release: true });
-    return { freshProfile: false };
+    const timing = await volume.attach(cell, false, { release: true });
+    return { freshProfile: false, timing };
   }
 
   /**
@@ -3152,7 +3152,7 @@ export class BrowsishContainer extends DurableObject<Env> {
 
   private async waitForContainerShell(): Promise<void> {
     const container = this.requireContainer();
-    const deadline = Date.now() + 30_000;
+    const deadline = Date.now() + 120_000;
     let lastError: unknown;
 
     while (Date.now() < deadline) {
@@ -3613,14 +3613,15 @@ export class BrowsishContainer extends DurableObject<Env> {
                 await this.waitForContainerShell();
                 const tShell = Date.now();
                 this.setBootProgress("profile", "Mounting saved profile volume…");
-                ({ freshProfile } = await this.attachProfileVolume(volumeEnv));
+                const attached = await this.attachProfileVolume(volumeEnv);
+                freshProfile = attached.freshProfile;
                 const tAttach = Date.now();
                 this.setBootProgress("launching", "Starting Chromium and vector renderer…");
                 await this.waitForHealthz();
                 const tReady = Date.now();
                 console.log(
                   `[${instanceId}] Cold boot ready in ${tReady - tStart}ms ` +
-                    `(shell=${tShell - tStart}ms, attach=${tAttach - tShell}ms, launch=${tReady - tAttach}ms, fresh=${freshProfile})`,
+                    `(shell=${tShell - tStart}ms, attach=${tAttach - tShell}ms [${attached.timing}], launch=${tReady - tAttach}ms, fresh=${freshProfile})`,
                 );
                 return;
               } catch (err) {

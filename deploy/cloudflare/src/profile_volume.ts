@@ -115,15 +115,16 @@ export class ProfileVolume {
     cell: string,
     format: boolean,
     { release = false }: { release?: boolean } = {},
-  ): Promise<void> {
+  ): Promise<string> {
     checkCell(cell);
-    await this.run([
+    const out = await this.run([
       "attach",
       cell,
       String(PROFILE_VOLUME_CAPACITY_BYTES),
       ...(format ? ["format"] : []),
       ...(release ? ["ready"] : []),
     ]);
+    return out.trim();
   }
 
   /** Flushes /data and returns once every commit of the cell is in R2; the bytes it uses. */
