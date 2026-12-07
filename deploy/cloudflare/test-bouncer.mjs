@@ -15,6 +15,7 @@ import {
 } from "@bouncer/client";
 import { bouncerClientFor, mcpBearerResource, resolveBouncerConfig } from "./src/bouncer.ts";
 import {
+  friendlyAuthError,
   renderBootingPage,
   renderLoginPage,
   renderQuotaExceededPage,
@@ -46,9 +47,11 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     waitlistMode: "bouncer",
     admins: [],
     offlineAccess: true,
+    nativeClients: true,
     web: {
       basePath: "/auth",
       errorPath: "/",
+      deviceLogin: true,
       protectedResource: {
         resource: `${ORIGIN}/mcp`,
         scopesSupported: ["openid", "offline_access"],
@@ -273,6 +276,94 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   assert.match(cookieHeader(logout), /__Host-bouncer_session=(;|$)/);
 }
 
+// 2b. Device sign-in for the desktop app: the web view polls, the user approves in their own
+// browser, and the approving poll sets the session cookie in the polling page's jar
+{
+  const bouncer = new FakeBouncer();
+  const client = new BouncerClient({
+    ...resolveBouncerConfig(envWith(), ORIGIN),
+    fetch: bouncer.fetch,
+    cache: createBouncerClientCache(),
+  });
+  const nowSec = Math.floor(Date.now() / 1000);
+  bouncer.onDeviceAuthorization = (form) => {
+    assert.equal(form.get("client_id"), ORIGIN);
+    assert.equal(form.get("scope"), "openid offline_access");
+    return Response.json({
+      device_code: "dc_secret",
+      user_code: "ABCD-EFGH",
+      verification_uri: "https://bouncer.semistrict.com/device",
+      verification_uri_complete: "https://bouncer.semistrict.com/device?code=ABCD-EFGH",
+      expires_in: 600,
+      interval: 5,
+    });
+  };
+  let approved = false;
+  bouncer.onToken = (form) => {
+    // The device grant is a native client's: PKCE-free and assertion-free, by client_id alone
+    assert.equal(form.get("client_id"), ORIGIN);
+    assert.equal(form.get("client_assertion"), null);
+    assert.equal(form.get("grant_type"), "urn:ietf:params:oauth:grant-type:device_code");
+    assert.equal(form.get("device_code"), "dc_secret");
+    if (!approved) return Response.json({ error: "authorization_pending" }, { status: 400 });
+    return Response.json({
+      access_token: "at_device",
+      id_token: bouncer.signIdToken({
+        aud: ORIGIN,
+        sub: "usr_device1",
+        iat: nowSec,
+        exp: nowSec + 3600,
+        app_role: "member",
+        role: "member",
+        roles: ["member"],
+        waitlisted: false,
+      }),
+      refresh_token: "rt_device",
+      expires_in: 3600,
+    });
+  };
+  const ownPage = { "Content-Type": "application/json", Origin: ORIGIN };
+
+  const start = await client.handleRequest(
+    new Request(`${ORIGIN}/auth/device/start`, { method: "POST", headers: ownPage, body: "{}" }),
+  );
+  assert.equal(start.status, 200);
+  const device = await start.json();
+  assert.equal(device.user_code, "ABCD-EFGH");
+  assert.equal(device.verification_uri_complete, "https://bouncer.semistrict.com/device?code=ABCD-EFGH");
+  assert.equal(device.interval, 5);
+  assert.ok(!JSON.stringify(device).includes("dc_secret"), "the device code stays sealed");
+
+  const poll = (headers) =>
+    client.handleRequest(
+      new Request(`${ORIGIN}/auth/device/poll`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ device_token: device.device_token, interval: device.interval }),
+      }),
+    );
+  const pending = await poll(ownPage);
+  assert.deepEqual(await pending.json(), { status: "pending", interval: 5, slow_down: false });
+  assert.deepEqual(pending.headers.getSetCookie(), []);
+
+  approved = true;
+  // Another site cannot poll a session cookie into this origin
+  const forged = await poll({ "Content-Type": "application/json", Origin: "https://evil.example.com" });
+  assert.equal(forged.status, 403);
+
+  const done = await poll(ownPage);
+  assert.equal(done.status, 200);
+  const doneBody = await done.json();
+  assert.equal(doneBody.status, "approved");
+  assert.equal(doneBody.user.sub, "usr_device1");
+  const cookie = done.headers
+    .getSetCookie()
+    .find((c) => c.startsWith("__Host-bouncer_session="))
+    .split(";")[0];
+  const session = await client.getSession(new Request(`${ORIGIN}/`, { headers: { cookie } }));
+  assert.equal(session.user.sub, "usr_device1");
+}
+
 // 3. ML-DSA-65 (IETF JOSE AKP) ID Token verification (valid, tampered, wrong aud/exp/iat, key rotation, rejects ES256)
 {
   const key1 = generateMlDsa65KeyPair("key_1");
@@ -456,6 +547,18 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   assert.ok(loginHtml.includes("Sign in with bouncer.semistrict.com"));
   assert.ok(!loginHtml.includes("<script>alert"));
   assert.ok(loginHtml.includes("&lt;script&gt;"));
+  // The desktop app's device sign-in: driven by the bridge, carrying return_to, escaped
+  assert.ok(loginHtml.includes("__BROWSISH_NATIVE__"));
+  assert.ok(loginHtml.includes("/auth/device/start"));
+  assert.ok(loginHtml.includes('data-return-to="/"'));
+  const returnHtml = await renderLoginPage({
+    issuerHost: "bouncer.semistrict.com",
+    waitlist: false,
+    returnTo: 'https://browsish.example.com/i/b/?x="><script>',
+  }).text();
+  assert.ok(returnHtml.includes('data-return-to="https://browsish.example.com/i/b/?x=&quot;&gt;&lt;script&gt;"'));
+  assert.equal(friendlyAuthError("expired_token"), "The sign-in code expired before it was approved. Please sign in again.");
+  assert.equal(friendlyAuthError(null), null);
 
   const session = {
     sub: "usr_1234567890abcdef",
@@ -527,6 +630,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     name: "Browsish",
     waitlist: true,
     admins: ["admin@acme.com"],
+    native_clients: true,
   });
 
   // Other paths fall through to browsish's own routing

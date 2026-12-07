@@ -58,6 +58,8 @@ export class FakeBouncer {
     this.requests = [];
     /** `(form: URLSearchParams) => Response` for `POST /oauth/token`. */
     this.onToken = () => Response.json({ error: "unsupported_grant_type" }, { status: 400 });
+    /** `(form: URLSearchParams) => Response` for `POST /oauth/device_authorization` (RFC 8628). */
+    this.onDeviceAuthorization = () => Response.json({ error: "unauthorized_client" }, { status: 400 });
     this.revoked = [];
     /** The app's bouncer.json; set it to let the app get app tokens (client_credentials). */
     this.appDocument = null;
@@ -122,6 +124,9 @@ export class FakeBouncer {
           ? { active: true, token_type: "Bearer", ...claims }
           : { active: false },
       );
+    }
+    if (url === `${this.issuer}/oauth/device_authorization` && method === "POST") {
+      return this.onDeviceAuthorization(form);
     }
     if (url === `${this.issuer}/oauth/revoke` && method === "POST") {
       this.revoked.push(form.get("token"));

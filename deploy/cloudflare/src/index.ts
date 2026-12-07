@@ -43,6 +43,7 @@ import {
   renderServiceWorker,
 } from "./pwa";
 import {
+  friendlyAuthError,
   renderBootingPage,
   renderLoginPage,
   renderQuotaExceededPage,
@@ -5085,27 +5086,6 @@ async function frameBytes(data: unknown): Promise<Uint8Array | null> {
     return new Uint8Array(await (data as Blob).arrayBuffer());
   }
   return null;
-}
-
-/** Login-page copy for the `bouncer_error` code a failed sign-in lands with. */
-function friendlyAuthError(code: string | null): string | null {
-  if (!code) return null;
-  switch (code) {
-    case "access_denied":
-      return "Access was denied by Bouncer. If this deployment is waitlist-gated, ask an administrator for approval.";
-    case "waitlist_pending":
-      return "Your account is currently on the waitlist awaiting administrator approval.";
-    case "temporarily_unavailable":
-      return "Could not reach Bouncer to sign in. Please try again shortly.";
-    case "invalid_state":
-      return "Your sign-in expired or was started in another browser. Please sign in again.";
-    case "session_ended":
-      return "Your session is no longer active. Please sign in again.";
-    case "invalid_client":
-      return "Bouncer could not verify this deployment's identity. Please try again shortly.";
-    default:
-      return "Sign-in did not complete. Please try again.";
-  }
 }
 
 function appendSetCookie(res: Response, setCookie: readonly string[]): Response {

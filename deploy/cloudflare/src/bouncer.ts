@@ -94,9 +94,13 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
     waitlistMode,
     admins: parseList(env.BOUNCER_ADMINS),
     offlineAccess: true,
+    // The desktop app signs its web view in with a device code approved in the user's own browser
+    // (see DEVICE_SIGN_IN_SCRIPT in ui.ts); Bouncer allows device login only for native clients.
+    nativeClients: true,
     web: {
       basePath: AUTH_BASE_PATH,
       errorPath: SIGN_IN_ERROR_PATH,
+      deviceLogin: true,
       ...(privateApp
         ? {}
         : {

@@ -115,10 +115,12 @@ objc2-app-kit = { version = "0.3", features = [
     "NSViewController",
     "NSVisualEffectView",
     "NSWindow",
+    "NSWorkspace",
 ] }
 objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
 objc2-foundation = { version = "0.3", features = [
     "NSArray",
+    "NSBundle",
     "NSData",
     "NSDictionary",
     "NSError",

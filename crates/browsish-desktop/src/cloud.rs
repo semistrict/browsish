@@ -210,11 +210,16 @@ pub async fn discover_cloud_auth(
     }))
 }
 
+/// Opens `url` in the user's own browser. When Browsish itself is the default browser, `open` would
+/// hand the URL straight back to this app (as a remote tab), so it goes to Safari instead.
 pub fn open_system_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg(url)
+        let mut open = std::process::Command::new("open");
+        if default_browser_is_this_app(url) {
+            open.args(["-b", "com.apple.Safari"]);
+        }
+        open.arg(url)
             .spawn()
             .map_err(|e| format!("failed to open system browser: {e}"))?;
         Ok(())
@@ -224,6 +229,21 @@ pub fn open_system_browser(url: &str) -> Result<(), String> {
         let _ = url;
         Err("system browser launch only implemented on macOS".to_owned())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn default_browser_is_this_app(url: &str) -> bool {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSBundle, NSString, NSURL};
+
+    let Some(target) = NSURL::URLWithString(&NSString::from_str(url)) else {
+        return false;
+    };
+    let Some(handler) = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&target) else {
+        return false;
+    };
+    let path = |u: &NSURL| u.path().map(|p| p.to_string().trim_end_matches('/').to_owned());
+    path(&handler).is_some() && path(&handler) == path(&NSBundle::mainBundle().bundleURL())
 }
 
 /// Interactive OAuth 2.1 + PKCE + Dynamic Client Registration login flow over a loopback callback.

@@ -175,6 +175,195 @@ const BOUNCER_SHIELD_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill
   <path d="M12 13V16"/>
 </svg>`;
 
+/** Shell of the centered single-card pages (sign-in, app sign-in, waitlist, trial limit). */
+function renderCardPage(params: {
+  title: string;
+  maxWidth: number;
+  styles: string;
+  body: string;
+  status?: number;
+}): Response {
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="referrer" content="same-origin" />
+  <title>browsish — ${escapeHtml(params.title)}</title>
+  <style>
+    ${SHARED_STYLES}
+    body {
+      display: grid;
+      place-items: center;
+      padding: 24px 16px;
+    }
+    .card {
+      width: 100%;
+      max-width: ${params.maxWidth}px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.5);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    ${params.styles}
+  </style>
+</head>
+<body>
+  <main class="card">
+    ${params.body}
+  </main>
+</body>
+</html>`;
+  return new Response(html, {
+    status: params.status ?? 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "same-origin",
+    },
+  });
+}
+
+/** Login-page copy for the `bouncer_error` code a failed sign-in lands with. */
+export function friendlyAuthError(code: string | null): string | null {
+  if (!code) return null;
+  switch (code) {
+    case "access_denied":
+      return "Access was denied by Bouncer. If this deployment is waitlist-gated, ask an administrator for approval.";
+    case "waitlist_pending":
+      return "Your account is currently on the waitlist awaiting administrator approval.";
+    case "temporarily_unavailable":
+      return "Could not reach Bouncer to sign in. Please try again shortly.";
+    case "invalid_state":
+      return "Your sign-in expired or was started in another browser. Please sign in again.";
+    case "expired_token":
+      return "The sign-in code expired before it was approved. Please sign in again.";
+    case "session_ended":
+      return "Your session is no longer active. Please sign in again.";
+    case "invalid_client":
+      return "Bouncer could not verify this deployment's identity. Please try again shortly.";
+    default:
+      return "Sign-in did not complete. Please try again.";
+  }
+}
+
+/**
+ * Sign-in from the Browsish desktop app (whose bridge offers `openExternal`): the web view has a
+ * cookie jar of its own, so instead of signing in to Bouncer again inside it, the app signs in
+ * with a device code (the SDK's `deviceLogin` routes). The user approves the code in their
+ * default browser, already signed in to Bouncer there, while this page polls; the approving poll
+ * sets the session cookie in the app's own jar. Elsewhere the link stays the ordinary redirect
+ * sign-in. A refusal lands on this page's `bouncer_error` banner like any failed sign-in.
+ */
+const DEVICE_SIGN_IN_SCRIPT = `
+(() => {
+  const native = window.__BROWSISH_NATIVE__;
+  if (!native || typeof native.openExternal !== "function") return;
+  const $ = (id) => document.getElementById(id);
+  const signIn = $("signin");
+  const start = $("signin-start");
+  const panel = $("device-signin");
+  const status = $("device-status");
+  const code = $("device-code");
+  const returnTo = signIn.dataset.returnTo || "/";
+  let attempt = 0;
+  let verificationUrl = null;
+
+  $("signin-hint").textContent = "Opens in your default browser, where you may already be signed in.";
+  $("download-app").hidden = true;
+  signIn.addEventListener("click", (event) => {
+    event.preventDefault();
+    signInWithDeviceCode();
+  });
+  $("device-reopen").addEventListener("click", () => {
+    if (verificationUrl) native.openExternal(verificationUrl);
+  });
+  $("device-cancel").addEventListener("click", () => {
+    attempt++;
+    show(false);
+  });
+
+  function show(signingIn) {
+    start.hidden = signingIn;
+    panel.hidden = !signingIn;
+  }
+  function landing() {
+    try {
+      const url = new URL(returnTo, location.origin);
+      return url.origin === location.origin ? url.href : "/";
+    } catch {
+      return "/";
+    }
+  }
+  function fail(error) {
+    location.replace("/?" + new URLSearchParams({ bouncer_error: error || "device_login_failed", return_to: returnTo }));
+  }
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const post = (path, body) =>
+    fetch(path, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  async function signInWithDeviceCode() {
+    const mine = ++attempt;
+    verificationUrl = null;
+    code.textContent = "";
+    status.textContent = "Starting sign-in…";
+    show(true);
+    let device;
+    try {
+      const res = await post("/auth/device/start", {});
+      if (!res.ok) throw new Error("device/start " + res.status);
+      device = await res.json();
+    } catch {
+      if (mine === attempt) fail("temporarily_unavailable");
+      return;
+    }
+    if (mine !== attempt) return;
+    verificationUrl = device.verification_uri_complete;
+    code.textContent = device.user_code;
+    status.textContent = "Approve this code in the browser tab that opened.";
+    native.openExternal(verificationUrl);
+
+    let interval = device.interval;
+    const deadline = Date.now() + device.expires_in * 1000;
+    while (mine === attempt) {
+      if (Date.now() > deadline) return fail("expired_token");
+      await sleep(interval * 1000);
+      if (mine !== attempt) return;
+      let res;
+      let body;
+      try {
+        res = await post("/auth/device/poll", { device_token: device.device_token, interval });
+        body = await res.json();
+      } catch {
+        continue;
+      }
+      if (mine !== attempt) return;
+      if (body.status === "pending") {
+        interval = body.interval || interval;
+      } else if (body.status === "approved") {
+        if (typeof native.focusApp === "function") native.focusApp();
+        location.replace(landing());
+        return;
+      } else if (res.status < 500) {
+        return fail(body.error);
+      }
+    }
+  }
+})();
+`;
+
 export function renderLoginPage(params: {
   issuerHost: string;
   waitlist: boolean;
@@ -196,35 +385,10 @@ export function renderLoginPage(params: {
       ? `<p class="hint">Open access via ${escapeHtml(params.issuerHost)} — new accounts include ${limitMins} free browser minutes.</p>`
       : `<p class="hint">Passwordless email magic-link authentication via ${escapeHtml(params.issuerHost)}.</p>`;
 
-  const html = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="referrer" content="same-origin" />
-  <title>browsish — sign in</title>
-  <style>
-    ${SHARED_STYLES}
-    body {
-      display: grid;
-      place-items: center;
-      padding: 24px 16px;
-    }
-    .card {
-      width: 100%;
-      max-width: 410px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 28px;
-      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.5);
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      margin-bottom: 18px;
-    }
+  return renderCardPage({
+    title: "sign in",
+    maxWidth: 410,
+    styles: `
     .brand-title {
       font-size: 20px;
       font-weight: 700;
@@ -247,6 +411,7 @@ export function renderLoginPage(params: {
       height: 42px;
       font-size: 14px;
     }
+    [hidden] { display: none !important; }
     .hint {
       margin: 16px 0 0;
       font-size: 12px;
@@ -254,11 +419,33 @@ export function renderLoginPage(params: {
       line-height: 1.5;
       text-align: center;
     }
-  </style>
-</head>
-<body>
-  <main class="card">
-    <div class="brand">
+    .signin-hint:empty { display: none; }
+    .signin-hint { margin: 8px 0 0; }
+    .device-status {
+      margin: 0 0 12px;
+      font-size: 13.5px;
+      color: var(--text);
+      text-align: center;
+    }
+    .device-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-align: center;
+      padding: 14px 0;
+      border: 1px dashed var(--border-strong);
+      border-radius: 10px;
+      background: var(--surface-2);
+      min-height: 62px;
+    }
+    .device-actions {
+      display: flex;
+      gap: 10px;
+      margin-top: 14px;
+    }
+    .device-actions > * { flex: 1; }`,
+    body: `<div class="brand">
       <div class="logo-mark">${LOGO_SVG}</div>
       <div>
         <h1 class="brand-title">browsish</h1>
@@ -267,26 +454,28 @@ export function renderLoginPage(params: {
     </div>
     <p class="desc">Sign in to open your persistent remote browser.</p>
     ${errHtml}
-    <a class="btn btn-primary cta" href="${escapeHtml(loginHref)}">
-      ${BOUNCER_SHIELD_SVG}
-      Sign in with ${escapeHtml(params.issuerHost)}
-    </a>
-    <a class="btn cta" style="margin-top:10px;" href="${MACOS_DOWNLOAD_URL}">
+    <div id="signin-start">
+      <a id="signin" class="btn btn-primary cta" href="${escapeHtml(loginHref)}" data-return-to="${escapeHtml(params.returnTo ?? "/")}">
+        ${BOUNCER_SHIELD_SVG}
+        Sign in with ${escapeHtml(params.issuerHost)}
+      </a>
+      <p id="signin-hint" class="hint signin-hint"></p>
+    </div>
+    <section id="device-signin" class="device" hidden>
+      <p id="device-status" class="device-status" role="status"></p>
+      <div id="device-code" class="device-code" aria-label="Sign-in code"></div>
+      <p class="hint">Check that the browser shows this same code before you approve.</p>
+      <div class="device-actions">
+        <button id="device-reopen" class="btn" type="button">Open browser again</button>
+        <button id="device-cancel" class="btn" type="button">Cancel</button>
+      </div>
+    </section>
+    <a id="download-app" class="btn cta" style="margin-top:10px;" href="${MACOS_DOWNLOAD_URL}">
       ${APPLE_ICON_SVG}
       Download Browsish for macOS
     </a>
     ${waitlistNote}
-  </main>
-</body>
-</html>`;
-
-  return new Response(html, {
-    status: 200,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-      "Referrer-Policy": "same-origin",
-    },
+    <script>${DEVICE_SIGN_IN_SCRIPT}</script>`,
   });
 }
 
@@ -299,35 +488,10 @@ export function renderWaitlistPage(params: {
       ? `${params.session.sub.slice(0, 14)}…`
       : params.session.sub;
 
-  const html = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="referrer" content="same-origin" />
-  <title>browsish — waitlist</title>
-  <style>
-    ${SHARED_STYLES}
-    body {
-      display: grid;
-      place-items: center;
-      padding: 24px 16px;
-    }
-    .card {
-      width: 100%;
-      max-width: 430px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 28px;
-      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.5);
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      margin-bottom: 18px;
-    }
+  return renderCardPage({
+    title: "waitlist",
+    maxWidth: 430,
+    styles: `
     h1 {
       margin: 0;
       font-size: 19px;
@@ -350,12 +514,8 @@ export function renderWaitlistPage(params: {
       gap: 10px;
       margin-top: 20px;
     }
-    .actions > * { flex: 1; }
-  </style>
-</head>
-<body>
-  <main class="card">
-    <div class="brand">
+    .actions > * { flex: 1; }`,
+    body: `<div class="brand">
       <div class="logo-mark">${LOGO_SVG}</div>
       <h1>You’re on the waitlist</h1>
     </div>
@@ -366,47 +526,17 @@ export function renderWaitlistPage(params: {
       <form method="POST" action="/auth/logout" style="margin:0;display:flex;">
         <button class="btn" type="submit" style="width:100%;">Sign out</button>
       </form>
-    </div>
-  </main>
-</body>
-</html>`;
-
-  return new Response(html, {
-    status: 200,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-      "Referrer-Policy": "same-origin",
-    },
+    </div>`,
   });
 }
 
-
 export function renderQuotaExceededPage(quota: UserQuotaSummary): Response {
   const limitMins = Math.max(1, Math.round((quota.limitMs ?? 600_000) / 60_000));
-  const html = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="referrer" content="same-origin" />
-  <title>browsish — trial limit reached</title>
-  <style>
-    ${SHARED_STYLES}
-    body {
-      display: grid;
-      place-items: center;
-      padding: 24px 16px;
-    }
-    .card {
-      width: 100%;
-      max-width: 440px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 28px;
-      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.5);
-    }
+  return renderCardPage({
+    title: "trial limit reached",
+    maxWidth: 440,
+    status: 403,
+    styles: `
     .title {
       margin: 0 0 10px;
       font-size: 19px;
@@ -423,12 +553,8 @@ export function renderQuotaExceededPage(quota: UserQuotaSummary): Response {
       display: flex;
       gap: 10px;
       flex-wrap: wrap;
-    }
-  </style>
-</head>
-<body>
-  <main class="card">
-    <h1 class="title">Free trial limit reached</h1>
+    }`,
+    body: `<h1 class="title">Free trial limit reached</h1>
     <p class="desc">
       This account has used its ${limitMins} free cloud browser minutes. Your saved profile stays intact if your account is upgraded, or you can self-host Browsish anytime from GitHub.
     </p>
@@ -437,17 +563,7 @@ export function renderQuotaExceededPage(quota: UserQuotaSummary): Response {
         <button class="btn btn-primary" type="submit">Sign out</button>
       </form>
       <a class="btn" href="https://github.com/semistrict/browsish" target="_blank" rel="noopener noreferrer">Self-host on GitHub ↗</a>
-    </div>
-  </main>
-</body>
-</html>`;
-  return new Response(html, {
-    status: 403,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-      "Referrer-Policy": "same-origin",
-    },
+    </div>`,
   });
 }
 

@@ -106,6 +106,7 @@ Authentication & dashboard endpoints:
 - `GET /` — Bouncer sign-in screen, waitlist status screen, or per-user instance dashboard
 - `GET /auth/login?return_to=<path>` — starts PKCE S256 OIDC authorization against Bouncer
 - `GET /auth/callback` — redeems the code with PKCE + a signed client assertion, verifies the ML-DSA-65 `id_token`, sets the sealed `__Host-bouncer_session` cookie and lands on `return_to` (a failed sign-in lands on the login page `/` with `?bouncer_error=<code>&return_to=<url>`)
+- `POST /auth/device/start`, `POST /auth/device/poll` — device-code sign-in (the SDK's `deviceLogin`, which needs `nativeClients` in the sealed policy). The macOS app's login page uses it: it opens the code's Bouncer approval page in the user's default browser (already signed in to Bouncer there) through the native bridge's `openExternal`, and polls from the app's web view, whose approving poll sets the session cookie in the app's own cookie jar. Polls that set a cookie must come from this origin's own pages.
 - `GET|POST /auth/logout` — revokes the refresh token, clears the session cookie, and signs out of Bouncer via its `/oauth/logout`
 - `GET /auth/session` — the signed-in user as JSON (`401 { user: null }` when signed out)
 - `GET /api/instances`, `POST /api/instances`, `PATCH /api/instances/:slug`, `POST /api/instances/:slug/open`, `POST /api/instances/:slug/sleep`, `DELETE /api/instances/:slug` — per-user browser management

@@ -156,6 +156,14 @@ const NATIVE_BRIDGE_JS: &str = r#"
     writeClipboard(text) {
       post({ type: "clipboard.write", text: String(text ?? "") });
     },
+    /** Opens an http(s) URL in the user's own browser (e.g. to approve a sign-in there). */
+    openExternal(url) {
+      post({ type: "app.openExternal", url: String(url ?? "") });
+    },
+    /** Brings the app back in front of the browser it sent the user to. */
+    focusApp() {
+      post({ type: "app.focus" });
+    },
 
     _handleNativePaste(text) {
       if (typeof text !== "string" || !text.length) return;
@@ -575,6 +583,14 @@ impl HostState {
         self.window.makeKeyAndOrderFront(None);
     }
 
+    fn bring_to_front(&self) {
+        if let Some(mtm) = MainThreadMarker::new() {
+            #[allow(deprecated)]
+            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+        }
+        self.window.makeKeyAndOrderFront(None);
+    }
+
     fn handle_native_paste(&self) {
         let Some(text) = read_macos_clipboard_text() else {
             return;
@@ -684,6 +700,12 @@ impl HostState {
             "window.zoom" => {
                 self.window.performZoom(None);
             }
+            "app.openExternal" => {
+                if let Some(url) = msg.get("url").and_then(|v| v.as_str()) {
+                    open_external_url(url);
+                }
+            }
+            "app.focus" => self.bring_to_front(),
             "clipboard.paste" => {
                 self.handle_native_paste();
             }
@@ -1888,6 +1910,19 @@ define_class!(
         }
     }
 );
+
+/// Opens a page's `openExternal` request in the user's browser: http(s) only, never a scheme that
+/// would launch some other app on the page's say-so.
+fn open_external_url(raw: &str) {
+    match url::Url::parse(raw) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => {
+            if let Err(err) = open_system_browser(url.as_str()) {
+                warn!(%err, "failed to open external URL");
+            }
+        }
+        _ => warn!(url = raw, "refusing to open non-http(s) external URL"),
+    }
+}
 
 fn read_macos_clipboard_text() -> Option<String> {
     let pb = NSPasteboard::generalPasteboard();
