@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -19,22 +18,6 @@ use tokio::process::Command;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tower_http::services::ServeDir;
 
-fn resolve_single_binary() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("BROWSISH_SINGLE_BINARY") {
-        let pb = PathBuf::from(p);
-        if pb.exists() {
-            return Some(pb);
-        }
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.parent()?.parent()?;
-    let candidates = [
-        workspace_root.join("vendor/chromium/src/out/Browsish/browsish"),
-        workspace_root.join("vendor/chromium/src/out/BrowsishSingle/browsish"),
-        PathBuf::from("/Users/ramon/src/browsish/vendor/chromium/src/out/Browsish/browsish"),
-    ];
-    candidates.into_iter().find(|p| p.exists())
-}
 
 async fn cdp_call(
     ws_tx: &mut futures_util::stream::SplitSink<
@@ -71,20 +54,14 @@ async fn cdp_call(
 ///    against ground-truth Chromium rasterized frames at every predicted scroll offset.
 #[tokio::test]
 async fn nested_tables_and_sticky_headers_scroll_in_lockstep_without_ghosts() {
-    let Some(bin) = resolve_single_binary() else {
+    let Some(bin) = browsish_fidelity::testenv::resolve_single_binary() else {
         eprintln!(
             "skipping nested_table_and_sticky_scroll: set BROWSISH_SINGLE_BINARY or build local Chromium"
         );
         return;
     };
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let fixtures_dir = manifest_dir
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("tests/fidelity/fixtures");
+    let fixtures_dir = browsish_fidelity::testenv::workspace_root().join("tests/fidelity/fixtures");
 
     let fixture_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fixture_port = fixture_listener.local_addr().unwrap().port();

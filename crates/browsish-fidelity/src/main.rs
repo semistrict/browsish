@@ -121,6 +121,11 @@ struct Args {
     #[arg(long, default_value_t = 800)]
     height: u32,
 
+    /// Device pixel ratio every backend renders at (and the Chromium reference is captured
+    /// at). Real desktop clients run at 2 on Retina; DPR 1 hides resampling bugs.
+    #[arg(long, default_value_t = 1.0)]
+    dpr: f32,
+
     /// Additional live URLs to evaluate (repeatable).
     #[arg(long = "url")]
     urls: Vec<String>,
@@ -140,6 +145,32 @@ struct Args {
     /// Optional minimum SSIM threshold; exits non-zero if any target falls below.
     #[arg(long)]
     min_ssim: Option<f64>,
+}
+
+/// The CSS viewport plus the device pixel ratio every backend renders it at.
+#[derive(Debug, Clone, Copy)]
+struct Viewport {
+    width: u32,
+    height: u32,
+    dpr: f32,
+}
+
+impl Viewport {
+    fn from_args(args: &Args) -> Self {
+        Self {
+            width: args.width,
+            height: args.height,
+            dpr: args.dpr,
+        }
+    }
+
+    fn px_width(self) -> u32 {
+        (self.width as f32 * self.dpr).round() as u32
+    }
+
+    fn px_height(self) -> u32 {
+        (self.height as f32 * self.dpr).round() as u32
+    }
 }
 
 struct CdpClient {
@@ -259,6 +290,98 @@ fn resolve_server_bin(override_path: Option<PathBuf>) -> PathBuf {
         }
     }
     PathBuf::from("target/debug/browsish-server")
+}
+
+/// Chromium's own rasterization of the current viewport, at `viewport.dpr` device pixels per
+/// CSS pixel. DPR 1 uses the server's `/api/reference.png`; any other DPR asks Chromium (over
+/// the server's CDP proxy) to re-rasterize the visible viewport at that scale, because a
+/// DPR-1 screenshot upscaled would itself be blurry and hide exactly the HiDPI bugs we hunt.
+async fn capture_reference_png(server_port: u16, viewport: Viewport) -> Result<Vec<u8>, String> {
+    if (viewport.dpr - 1.0).abs() < 1e-6 {
+        let (status, bytes) = http_get_bytes(server_port, "/api/reference.png").await?;
+        if status != 200 {
+            return Err(format!(
+                "/api/reference.png returned HTTP {status}: {}",
+                String::from_utf8_lossy(&bytes)
+            ));
+        }
+        return Ok(bytes);
+    }
+    let cdp = CdpClient::connect(&format!("ws://127.0.0.1:{server_port}/api/cdp")).await?;
+    let metrics = cdp.call("Page.getLayoutMetrics", json!({})).await?;
+    let vv = metrics
+        .get("cssVisualViewport")
+        .ok_or("Page.getLayoutMetrics returned no cssVisualViewport")?;
+    let num = |k: &str| vv.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    let shot = cdp
+        .call(
+            "Page.captureScreenshot",
+            json!({
+                "format": "png",
+                "captureBeyondViewport": false,
+                "clip": {
+                    "x": num("pageX"),
+                    "y": num("pageY"),
+                    "width": viewport.width,
+                    "height": viewport.height,
+                    "scale": viewport.dpr,
+                },
+            }),
+        )
+        .await?;
+    let b64 = shot
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or("Page.captureScreenshot returned no data")?;
+    base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("reference base64 decode failed: {e}"))
+}
+
+/// The Wasm backend must run the client built from this checkout. Without `--client-dir` the
+/// single binary serves the client embedded at link time, and a `client/dist` older than
+/// `client/src` silently measures last week's renderer, so refuse both.
+fn ensure_client_dist_fresh(client_dir: &Path) -> Result<(), String> {
+    let index = client_dir.join("index.html");
+    let built = std::fs::metadata(&index)
+        .and_then(|m| m.modified())
+        .map_err(|_| {
+            format!(
+                "built web client not found at {} (run `pnpm build` in client/)",
+                index.display()
+            )
+        })?;
+    let Some(src_dir) = client_dir.parent().map(|p| p.join("src")) else {
+        return Ok(());
+    };
+    if let Some((newest, path)) = newest_file(&src_dir)
+        && newest > built
+    {
+        return Err(format!(
+            "{} is stale: {} changed after it was built (run `pnpm build` in client/)",
+            client_dir.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn newest_file(dir: &Path) -> Option<(SystemTime, PathBuf)> {
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let candidate = if path.is_dir() {
+            newest_file(&path)
+        } else {
+            entry.metadata().and_then(|m| m.modified()).ok().map(|t| (t, path))
+        };
+        if let Some(c) = candidate
+            && newest.as_ref().is_none_or(|n| c.0 > n.0)
+        {
+            newest = Some(c);
+        }
+    }
+    newest
 }
 
 async fn free_port() -> u16 {
@@ -542,8 +665,7 @@ impl Drop for ProcessGroupChild {
 async fn spawn_headless_chrome(
     chrome_bin: &Path,
     cdp_port: u16,
-    width: u32,
-    height: u32,
+    viewport: Viewport,
     initial_url: &str,
     profile_dir: &Path,
 ) -> Result<ProcessGroupChild, String> {
@@ -556,7 +678,8 @@ async fn spawn_headless_chrome(
         .arg("--disable-backgrounding-occluded-windows")
         .arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg(format!("--remote-debugging-port={cdp_port}"))
-        .arg(format!("--window-size={width},{height}"))
+        .arg(format!("--window-size={},{}", viewport.width, viewport.height))
+        .arg(format!("--force-device-scale-factor={}", viewport.dpr))
         .arg(initial_url)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -596,11 +719,12 @@ struct NativeClient {
     renderer: BvsRenderer,
     is_loading: bool,
     target: HeadlessRenderTarget,
+    dpr: f32,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl NativeClient {
-    async fn connect(server_port: u16, width: u32, height: u32) -> Result<Self, String> {
+    async fn connect(server_port: u16, viewport: Viewport) -> Result<Self, String> {
         let ws_url = format!("ws://127.0.0.1:{server_port}/ws");
         let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
             .await
@@ -637,9 +761,9 @@ impl NativeClient {
         });
 
         tx.send(ClientMessage::ClientHello {
-            viewport_w: width as f32,
-            viewport_h: height as f32,
-            dpr: 1.0,
+            viewport_w: viewport.width as f32,
+            viewport_h: viewport.height as f32,
+            dpr: viewport.dpr,
             client_name: "browsish-fidelity-native".into(),
         })
         .map_err(|_| "failed to send ClientHello".to_string())?;
@@ -648,13 +772,14 @@ impl NativeClient {
             .await
             .map_err(|_| "timed out waiting for native HelloAck".to_string())?;
 
-        let target = HeadlessRenderTarget::new(width, height)?;
+        let target = HeadlessRenderTarget::new(viewport.px_width(), viewport.px_height())?;
         let mut client = Self {
             tx,
             rx,
             renderer: BvsRenderer::new(),
             is_loading: false,
             target,
+            dpr: viewport.dpr,
             _tasks: vec![writer, reader],
         };
         client.drain();
@@ -721,7 +846,7 @@ impl NativeClient {
                 );
             }
         }
-        self.target.render_png(&mut self.renderer, 1.0)
+        self.target.render_png(&mut self.renderer, self.dpr)
     }
 }
 
@@ -739,8 +864,7 @@ impl FidelityDriver {
         backend: SingleBackend,
         chrome_bin: &Path,
         server_port: u16,
-        width: u32,
-        height: u32,
+        viewport: Viewport,
     ) -> Result<Self, String> {
         match backend {
             SingleBackend::Wasm => {
@@ -753,12 +877,14 @@ impl FidelityDriver {
                     std::env::temp_dir().join(format!("browsish-fidelity-chrome-{stamp}"));
                 let profile_guard = TempDirGuard(profile_dir.clone());
 
-                let client_url = format!("http://127.0.0.1:{server_port}/?bare=1&dpr=1&sw=1");
+                let client_url = format!(
+                    "http://127.0.0.1:{server_port}/?bare=1&dpr={}&sw=1",
+                    viewport.dpr
+                );
                 let chrome_child = spawn_headless_chrome(
                     chrome_bin,
                     cdp_port,
-                    width,
-                    height,
+                    viewport,
                     &client_url,
                     &profile_dir,
                 )
@@ -769,9 +895,9 @@ impl FidelityDriver {
                 cdp.call(
                     "Emulation.setDeviceMetricsOverride",
                     json!({
-                        "width": width,
-                        "height": height,
-                        "deviceScaleFactor": 1,
+                        "width": viewport.width,
+                        "height": viewport.height,
+                        "deviceScaleFactor": viewport.dpr,
                         "mobile": false,
                     }),
                 )
@@ -803,7 +929,7 @@ impl FidelityDriver {
                 })
             }
             SingleBackend::Native => {
-                let client = NativeClient::connect(server_port, width, height).await?;
+                let client = NativeClient::connect(server_port, viewport).await?;
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 Ok(Self::Native(client))
             }
@@ -894,8 +1020,8 @@ async fn run_backend_suite(
     server_port: u16,
     targets: &[(String, String)],
 ) -> Result<(Vec<Value>, f64, bool), String> {
-    let mut driver =
-        FidelityDriver::connect(backend, chrome_bin, server_port, args.width, args.height).await?;
+    let viewport = Viewport::from_args(args);
+    let mut driver = FidelityDriver::connect(backend, chrome_bin, server_port, viewport).await?;
 
     println!(
         "\n=== Backend: {} ===\n{:<28} {:>7} {:>6} {:>7} {:>7} {:>7} {:>9} {:>12}  Diff PNG",
@@ -952,14 +1078,13 @@ async fn run_backend_suite(
                 failed_threshold = true;
             }
         }
-        let (status, ref_png_bytes) = http_get_bytes(server_port, "/api/reference.png").await?;
-        if status != 200 {
-            driver.shutdown().await;
-            return Err(format!(
-                "{name}: /api/reference.png returned HTTP {status}: {}",
-                String::from_utf8_lossy(&ref_png_bytes)
-            ));
-        }
+        let ref_png_bytes = match capture_reference_png(server_port, viewport).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                driver.shutdown().await;
+                return Err(format!("{name}: {err}"));
+            }
+        };
 
         let after = driver.snapshot().await;
         let delta_kb = (after.wire_bytes_total.saturating_sub(before.wire_bytes_total) as f64)
@@ -1068,14 +1193,11 @@ async fn run(args: Args) -> Result<(), String> {
                 sb.display()
             ));
         }
-        if needs_wasm && !args.client_dir.exists() {
-            return Err(format!(
-                "client dist dir not found at {}",
-                args.client_dir.display()
-            ));
-        }
         sb
     };
+    if needs_wasm {
+        ensure_client_dist_fresh(&args.client_dir)?;
+    }
 
     std::fs::create_dir_all(&args.out_dir)
         .map_err(|e| format!("create out dir failed: {e}"))?;
@@ -1181,6 +1303,7 @@ async fn run(args: Args) -> Result<(), String> {
     let report_path = args.out_dir.join("report.json");
     let report_json = json!({
         "viewport": [args.width, args.height],
+        "dpr": args.dpr,
         "backends": backends.iter().map(|b| b.as_str()).collect::<Vec<_>>(),
         "mean_ssim": (overall_ssim * 10000.0).round() / 10000.0,
         "by_backend": per_backend_summary,

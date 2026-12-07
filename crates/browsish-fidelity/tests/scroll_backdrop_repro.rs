@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -15,22 +14,6 @@ use tokio::process::Command;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tower_http::services::ServeDir;
 
-fn resolve_single_binary() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("BROWSISH_SINGLE_BINARY") {
-        let pb = PathBuf::from(p);
-        if pb.exists() {
-            return Some(pb);
-        }
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.parent()?.parent()?;
-    let candidates = [
-        workspace_root.join("vendor/chromium/src/out/Browsish/browsish"),
-        workspace_root.join("vendor/chromium/src/out/BrowsishSingle/browsish"),
-        PathBuf::from("/Users/ramon/src/browsish/vendor/chromium/src/out/Browsish/browsish"),
-    ];
-    candidates.into_iter().find(|p| p.exists())
-}
 
 fn decode_png_rgba(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -55,20 +38,14 @@ fn decode_png_rgba(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
 /// and hover-promoted cards during rapid scrolling.
 #[tokio::test]
 async fn sticky_backdrop_fixed_bg_and_hover_scroll_have_no_artifacts() {
-    let Some(bin) = resolve_single_binary() else {
+    let Some(bin) = browsish_fidelity::testenv::resolve_single_binary() else {
         eprintln!(
             "skipping scroll_backdrop_repro: set BROWSISH_SINGLE_BINARY or build local Chromium"
         );
         return;
     };
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let fixtures_dir = manifest_dir
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("tests/fidelity/fixtures");
+    let fixtures_dir = browsish_fidelity::testenv::workspace_root().join("tests/fidelity/fixtures");
 
     // 1. Serve offline local fixtures over 127.0.0.1.
     let fixture_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1,0 +1,9 @@
+# The browsish-fidelity integration tests each boot the in-process Chromium single binary
+# (and the fixture suite also a headless Chrome for the Wasm client). Run concurrently they
+# starve each other's settle windows and capture mid-frame, so they share one slot.
+[test-groups]
+chromium-e2e = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(browsish-fidelity) & kind(test)'
+test-group = 'chromium-e2e'

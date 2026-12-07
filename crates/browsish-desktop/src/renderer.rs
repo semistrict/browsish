@@ -2620,6 +2620,17 @@ mod tests {
 
     #[test]
     fn backdrop_blur_clips_strictly_to_local_bounds_without_bleeding() {
+        assert_backdrop_blur_confined_to_header(1.0);
+    }
+
+    /// Retina: the desktop window composites at its backing scale factor, so the backdrop
+    /// layer bounds go through a scaled CTM.
+    #[test]
+    fn backdrop_blur_clips_strictly_to_local_bounds_at_hidpi() {
+        assert_backdrop_blur_confined_to_header(2.0);
+    }
+
+    fn assert_backdrop_blur_confined_to_header(dpr: f32) {
         let mut renderer = BvsRenderer::new();
         renderer.handle_message(
             ServerMessage::SceneFrame {
@@ -2687,35 +2698,42 @@ mod tests {
             0,
         );
 
-        let mut surface = skia_safe::surfaces::raster_n32_premul((200, 200)).unwrap();
-        renderer.composite(surface.canvas(), 200.0, 200.0, 1.0);
+        let side = (200.0 * dpr).round() as i32;
+        let mut surface = skia_safe::surfaces::raster_n32_premul((side, side)).unwrap();
+        renderer.composite(surface.canvas(), 200.0, 200.0, dpr);
         let img = surface.image_snapshot();
         let info = ImageInfo::new(
-            (200, 200),
+            (side, side),
             ColorType::RGBA8888,
             AlphaType::Unpremul,
             Some(ColorSpace::new_srgb()),
         );
-        let mut pixels = vec![0u8; 200 * 200 * 4];
-        assert!(img.read_pixels(&info, &mut pixels, 200 * 4, (0, 0), skia_safe::image::CachingHint::Disallow));
-        let px = |x: usize, y: usize| -> (u8, u8, u8) {
-            let i = (y * 200 + x) * 4;
+        let row = side as usize * 4;
+        let mut pixels = vec![0u8; row * side as usize];
+        assert!(img.read_pixels(&info, &mut pixels, row, (0, 0), skia_safe::image::CachingHint::Disallow));
+        // Samples the device pixel under CSS point (x, y).
+        let px = |x: f32, y: f32| -> (u8, u8, u8) {
+            let (dx, dy) = ((x * dpr) as usize, (y * dpr) as usize);
+            let i = dy * row + dx * 4;
             (pixels[i], pixels[i + 1], pixels[i + 2])
         };
 
         // Inside the 60px header near the x=50 seam, red and white must blur together.
-        let inside = px(53, 30);
+        let inside = px(53.0, 30.0);
         assert!(
             inside.1 > 40 && inside.1 < 230,
             "expected blurred pixel inside header near x=50 seam, got {inside:?}"
         );
 
         // Just below the 60px header (y=62), there must be ZERO blur bleed on either side of x=50.
-        assert_eq!(px(48, 62), (255, 0, 0), "blur bled below header onto red side");
-        assert_eq!(px(52, 62), (255, 255, 255), "blur bled below header onto white side");
+        assert_eq!(px(48.0, 62.0), (255, 0, 0), "blur bled below header onto red side");
+        assert_eq!(px(52.0, 62.0), (255, 255, 255), "blur bled below header onto white side");
+        // Far below the header too: the whole page must not be blurred.
+        assert_eq!(px(49.5, 180.0), (255, 0, 0), "blur bled far below header onto red side");
+        assert_eq!(px(50.5, 180.0), (255, 255, 255), "blur bled far below header onto white side");
 
         // Badge drawn on top of the header remains completely crisp black.
-        assert_eq!(px(140, 30), (0, 0, 0), "header child badge should remain crisp");
+        assert_eq!(px(140.0, 30.0), (0, 0, 0), "header child badge should remain crisp");
     }
 
     #[test]
