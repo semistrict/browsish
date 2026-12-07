@@ -6653,7 +6653,7 @@ export default {
           ? `<link rel="manifest" href="${basePath}manifest.webmanifest" />\n` +
             `<link rel="apple-touch-icon" sizes="180x180" href="${basePath}icon-180.png" />\n`
           : "") +
-        `<style>@media (max-width: 768px), (pointer: coarse) { #app { padding-top: env(safe-area-inset-top, 0px); } }</style>\n`;
+        `<style>@media (max-width: 600px), (pointer: coarse) and (max-height: 520px) { #app { padding-top: env(safe-area-inset-top, 0px); } }</style>\n`;
       const hasDashboard = hasDashboardForInstance;
       let trackedRecord: UserInstanceRecord | null = null;
       if (hasDashboard && activeSessionForInstance) {
