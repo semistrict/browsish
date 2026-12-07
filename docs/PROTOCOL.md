@@ -77,3 +77,7 @@ Every `SceneFrame` carries `ack_input_seq` plus the server's authoritative `scro
 | `/ws/surface?tab=<id>` | One extension popup or side panel, at the size Chrome gives it. Takes input (pointer, scroll, keys, paste, accessibility actions); viewport, navigation and tab messages are ignored. Read-only links get a read-only stream. | `4010 browsish:surface-closed` when the surface closes (or is not open) |
 
 Clients do not reconnect after either close code.
+
+On the Cloudflare deployment, every browser WebSocket (viewers, `/api/events`, CDP) can also close with `4011 browsish:asleep`: the browser was put to sleep for lack of use (see "Idle shutdown" in [DEPLOY.md](DEPLOY.md)). Reconnecting would wake it, so clients stay disconnected, say the browser is asleep, and reconnect only when the user wakes it.
+
+`GET /api/activity` reports what that decision rests on: `active_clients` (connected viewers and CDP clients), `last_activity_ms` (anything at all, a viewer's own frames included) and `last_input_ms` (someone using the browser: any client message but `ClientHello`, `ViewportResize` and `MediaFeedback`, a CDP command, a mutating `/api` request other than `POST /api/environment`, or a tab playing audio).

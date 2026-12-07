@@ -55,6 +55,12 @@ sudo systemctl enable --now browsish-server
 
 `deploy/cloudflare/` deploys the Linux `browsish-chrome` runtime bundle on Cloudflare Containers using the `durable_object` scheduling policy, OpenID Connect login via [bouncer.semistrict.com](https://bouncer.semistrict.com), HS256 JWT capability URLs, one SQLite Durable Object (`BrowsishContainer`) per browser profile instance, one SQLite Durable Object (`BrowsishUser`) per authenticated user, cladefs profile volume persistence in R2, account-wide Tailscale exit nodes, iOS Home Screen PWA & Web Push, and automatic idle shutdown.
 
+- **Idle shutdown (`src/idle_policy.ts`):** a running browser goes to sleep (profile saved to R2, container stopped) when either holds, checked on every 2-minute alarm:
+  - nobody is connected and nothing has happened for 10 minutes;
+  - nobody has used it for 30 minutes (no key, click, scroll, navigation, CDP or MCP command, and no tab playing audio), even with viewers connected. Their connections close with `4011 browsish:asleep`; the page shows "went to sleep" and wakes the browser on a click. A tab left open in the background no longer holds a container all day.
+  - The web client also disconnects a tab hidden for 2 minutes, and the macOS app disconnects its views after 2 minutes out of the foreground. The app's exit-node tunnel and device bridge connect only while its view is connected; they never wake or hold a browser (the Worker answers them `503 asleep` while it sleeps).
+  - Containers run a custom size, 4 vCPU / 6 GiB / 20 GB (`INSTANCE` in `src/index.ts`): CPU is billed as used, memory as provisioned, and browsers use about 1 GiB (4.1 GiB at most seen as of December 2026).
+
 - **Bouncer Login & Instance Dashboard (`/`):**
   - Visiting `/` signs users in with passwordless email magic-link OIDC + PKCE S256 via `https://bouncer.semistrict.com` (zero app registration, Post-Quantum ML-DSA-65 JWKS verification, rotating refresh token sealed inside the session cookie). Sign-in routes, sessions, `bouncer.json`, the MCP resource metadata and `/mcp` bearer checks all come from the `@bouncer/client` web layer (`handleRequest`, `getSession`, `verifyBearerRequest`).
   - Signed-in users get an isolated per-user browser dashboard at `/` to create, open, share (read-only), sleep, and remove their own browser instances.
@@ -121,7 +127,7 @@ MCP server endpoints (OAuth 2.1 + real `@playwright/mcp` tools):
   - Extension development tools (`browsish_extension_*`, `browsish_prompts`, `browsish_prompt_resolve`, `browsish_notifications`, `browsish_notification_action`): load/reload unpacked extensions, real toolbar clicks, popup/side panel/options selection for the browser tools, commands, context menus, site access, service worker control and logs. See [EXTENSIONS.md](EXTENSIONS.md); the same tools run locally via `container/mcp/stdio.mjs`.
 
 Per-instance control endpoints (under `/i/<token>/`):
-- `GET /_browsish/status` — active container state, connected clients, idle timer, stored snapshot
+- `GET /_browsish/status` — active container state, connected clients, idle timers (`idleMs`, and `inputIdleMs` since the last input), stored snapshot
 - `POST /_browsish/snapshot` (`rw` only) — capture an immediate live checkpoint snapshot
 - `POST /_browsish/sleep` (`rw` only) — cleanly quiesce Chromium, snapshot, and stop the container immediately
 - `GET /_browsish/tailscale/status`, `POST /_browsish/tailscale/connect`, `POST /_browsish/tailscale/exit-node`, `GET /_browsish/tailscale/ip`, `POST /_browsish/tailscale/disconnect` (`rw` only) — attach the browser container to a Tailscale tailnet and route browsing through a residential exit node. `tailscaled` runs in kernel networking mode (a `tailscale0` device): policy rules on Chrome's user send only Chrome's traffic (TCP, QUIC, DNS, WebRTC) through the exit node, so sites see a Linux kernel's TCP/IP stack, while cladefs' R2 traffic and the Worker's connections keep the container's own route (`container/browsish-ctl`)
