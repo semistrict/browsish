@@ -2,6 +2,7 @@
 // for Browsish Cloudflare Workers.
 
 import type { BouncerUser } from "@bouncer/client";
+import { DESKTOP_APP_RETURN_URI } from "./bouncer.ts";
 import type { UserQuotaSummary } from "./quota.ts";
 
 function escapeHtml(raw: string): string {
@@ -259,8 +260,9 @@ export function friendlyAuthError(code: string | null): string | null {
  * cookie jar of its own, so instead of signing in to Bouncer again inside it, the app signs in
  * with a device code (the SDK's `deviceLogin` routes). The user approves the code in their
  * default browser, already signed in to Bouncer there, while this page polls; the approving poll
- * sets the session cookie in the app's own jar. Elsewhere the link stays the ordinary redirect
- * sign-in. A refusal lands on this page's `bouncer_error` banner like any failed sign-in.
+ * sets the session cookie in the app's own jar, and Bouncer's approval page links back to the
+ * app (`DESKTOP_APP_RETURN_URI`). Elsewhere the link stays the ordinary redirect sign-in. A
+ * refusal lands on this page's `bouncer_error` banner like any failed sign-in.
  */
 const DEVICE_SIGN_IN_SCRIPT = `
 (() => {
@@ -322,7 +324,10 @@ const DEVICE_SIGN_IN_SCRIPT = `
     show(true);
     let device;
     try {
-      const res = await post("/auth/device/start", {});
+      const res = await post("/auth/device/start", {
+        return_uri: ${JSON.stringify(DESKTOP_APP_RETURN_URI)},
+        device_name: "Browsish for macOS",
+      });
       if (!res.ok) throw new Error("device/start " + res.status);
       device = await res.json();
     } catch {

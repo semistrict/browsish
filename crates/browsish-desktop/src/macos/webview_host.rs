@@ -568,6 +568,8 @@ impl HostState {
         self.eval_js(&script);
     }
 
+    /// URLs macOS hands the app: web links open as remote tabs; the app's own scheme (e.g. Bouncer's
+    /// "Return to Browsish" after a sign-in approved in the user's browser) only brings it back.
     fn open_external_urls(&mut self, urls: &[String]) {
         for raw in urls {
             let trimmed = raw.trim();
@@ -580,7 +582,7 @@ impl HostState {
                 });
             }
         }
-        self.window.makeKeyAndOrderFront(None);
+        self.bring_to_front();
     }
 
     fn bring_to_front(&self) {

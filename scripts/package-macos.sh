@@ -138,6 +138,16 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
                 <string>https</string>
             </array>
         </dict>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>Browsish app link</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>browsish</string>
+            </array>
+        </dict>
     </array>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>

@@ -48,6 +48,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     admins: [],
     offlineAccess: true,
     nativeClients: true,
+    deviceReturnUris: ["browsish://signed-in"],
     web: {
       basePath: "/auth",
       errorPath: "/",
@@ -289,6 +290,8 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   bouncer.onDeviceAuthorization = (form) => {
     assert.equal(form.get("client_id"), ORIGIN);
     assert.equal(form.get("scope"), "openid offline_access");
+    assert.equal(form.get("return_uri"), "browsish://signed-in");
+    assert.equal(form.get("device_name"), "Browsish for macOS");
     return Response.json({
       device_code: "dc_secret",
       user_code: "ABCD-EFGH",
@@ -325,7 +328,11 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   const ownPage = { "Content-Type": "application/json", Origin: ORIGIN };
 
   const start = await client.handleRequest(
-    new Request(`${ORIGIN}/auth/device/start`, { method: "POST", headers: ownPage, body: "{}" }),
+    new Request(`${ORIGIN}/auth/device/start`, {
+      method: "POST",
+      headers: ownPage,
+      body: JSON.stringify({ return_uri: "browsish://signed-in", device_name: "Browsish for macOS" }),
+    }),
   );
   assert.equal(start.status, 200);
   const device = await start.json();
@@ -550,6 +557,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   // The desktop app's device sign-in: driven by the bridge, carrying return_to, escaped
   assert.ok(loginHtml.includes("__BROWSISH_NATIVE__"));
   assert.ok(loginHtml.includes("/auth/device/start"));
+  assert.ok(loginHtml.includes('return_uri: "browsish://signed-in"'));
   assert.ok(loginHtml.includes('data-return-to="/"'));
   const returnHtml = await renderLoginPage({
     issuerHost: "bouncer.semistrict.com",
@@ -631,6 +639,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     waitlist: true,
     admins: ["admin@acme.com"],
     native_clients: true,
+    device_return_uris: ["browsish://signed-in"],
   });
 
   // Other paths fall through to browsish's own routing

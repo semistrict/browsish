@@ -30,6 +30,11 @@ export const MCP_RESOURCE_PATH = "/mcp";
 export const APP_NAME = "Browsish";
 /** The SDK web layer's route prefix (its default `web.basePath`). */
 const AUTH_BASE_PATH = "/auth";
+/**
+ * Where Bouncer's device approval page links back to after the desktop app's sign-in (its
+ * "Return to Browsish" button): the macOS app's URL scheme, declared in the sealed policy.
+ */
+export const DESKTOP_APP_RETURN_URI = "browsish://signed-in";
 /** Where a failed sign-in lands (with `bouncer_error` and `return_to`): the login page. */
 const SIGN_IN_ERROR_PATH = "/";
 
@@ -97,6 +102,7 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
     // The desktop app signs its web view in with a device code approved in the user's own browser
     // (see DEVICE_SIGN_IN_SCRIPT in ui.ts); Bouncer allows device login only for native clients.
     nativeClients: true,
+    deviceReturnUris: [DESKTOP_APP_RETURN_URI],
     web: {
       basePath: AUTH_BASE_PATH,
       errorPath: SIGN_IN_ERROR_PATH,
