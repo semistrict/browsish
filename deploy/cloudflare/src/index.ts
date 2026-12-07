@@ -3036,9 +3036,13 @@ export class BrowsishContainer extends DurableObject<Env> {
     return await this.quiesceAndSnapshotAndDestroy(instanceId, reason);
   }
 
-  /** Whether the browser is asleep and may only be woken on purpose. */
+  /**
+   * Whether the browser is asleep, or going to sleep, and may only be woken on purpose. It holds
+   * from the moment it is put to sleep, while its container is still shutting down: a page
+   * reconnecting in those seconds must not be queued up to boot it again once it stops.
+   */
   private isAsleepUntilWoken(): boolean {
-    return this.getState("asleep_until_woken") === "1" && !this.requireContainer().running;
+    return this.getState("asleep_until_woken") === "1";
   }
 
   /**
