@@ -7,6 +7,11 @@ import { NetworkSimulator, type NetProfile, type NetSimStats } from "./netsim";
 export const WS_CLOSE_SELF_NESTED = 4009;
 /** The extension popup or side panel a surface connection showed has closed. */
 export const WS_CLOSE_SURFACE_CLOSED = 4010;
+/**
+ * The browser was put to sleep for lack of use (deploy/cloudflare/src/idle_policy.ts):
+ * reconnecting would wake it, so stay closed until the viewer is woken on purpose.
+ */
+export const WS_CLOSE_ASLEEP = 4011;
 /** Close codes after which reconnecting cannot help. */
 const FATAL_CLOSE_CODES = new Set([WS_CLOSE_SELF_NESTED, WS_CLOSE_SURFACE_CLOSED]);
 
@@ -16,6 +21,8 @@ export interface TransportCallbacks {
   onOpen: () => void;
   onClose: () => void;
   onFatalClose?: (code: number, reason: string) => void;
+  /** The server put the browser to sleep (`WS_CLOSE_ASLEEP`); the transport stays closed. */
+  onAsleep?: () => void;
   onMessage: (msg: ServerMessage, byteLength: number, decodeMs: number) => void;
 }
 
@@ -206,6 +213,11 @@ export class BvsWebSocket {
       if (FATAL_CLOSE_CODES.has(ev.code)) {
         this.closed = true;
         this.cb.onFatalClose?.(ev.code, ev.reason);
+        return;
+      }
+      if (ev.code === WS_CLOSE_ASLEEP) {
+        this.closed = true;
+        this.cb.onAsleep?.();
         return;
       }
       this.cb.onClose();

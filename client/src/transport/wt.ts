@@ -266,6 +266,11 @@ export class BvsAutoTransport implements BvsTransport {
         this.fatalClosed = true;
         this.cb.onFatalClose?.(code, reason);
       },
+      // The connection closed itself: it is paused until `setPaused(false)` opens a new one.
+      onAsleep: () => {
+        this.paused = true;
+        this.cb.onAsleep?.();
+      },
     };
   }
 

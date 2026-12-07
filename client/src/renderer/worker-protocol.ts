@@ -32,6 +32,11 @@ export type RemoteViewEvent =
   | { type: "status"; connected: boolean; transport: TransportKind }
   /** The server closed the connection for good (see `FATAL_CLOSE_CODES`). */
   | { type: "fatalClose"; code: number; reason: string }
+  /**
+   * The browser was put to sleep for lack of use. The connection stays closed until resumed
+   * (`setPaused(false)`), which wakes it.
+   */
+  | { type: "asleep" }
   | {
       type: "pageMeta";
       url: string;

@@ -4,6 +4,7 @@ pub mod config;
 pub mod exit_node;
 pub mod extensions;
 pub mod favicon;
+pub mod foreground;
 pub mod keycodes;
 pub mod renderer;
 pub mod scroll;

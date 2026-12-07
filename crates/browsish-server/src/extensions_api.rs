@@ -198,7 +198,6 @@ async fn get_extension(
 /// Installs a packed extension from the Chrome Web Store (`store_id_or_url`) or a `.crx`
 /// (`crx_base64` + `filename`, or a local `crx_path`).
 async fn install_extension(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResult {
-    state.touch_activity();
     require_chrome(&state)?;
     let parsed = parse_json(&body)?;
     let stage_dir = state.chrome_bridge.extension_stage_dir();
@@ -304,7 +303,6 @@ async fn load_unpacked(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
-    state.touch_activity();
     require_chrome(&state)?;
     let (parsed, zip) = parse_upload(&headers, &body)?;
     let (dir, staged) = if let Some(zip) = zip {
@@ -351,7 +349,6 @@ async fn reload_extension(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
-    state.touch_activity();
     let (_, zip) = parse_upload(&headers, &body)?;
     if let Some(zip) = zip {
         let current = call_host(&state, json!({ "cmd": "get_extension", "id": id })).await?;
@@ -374,7 +371,6 @@ async fn reload_extension(
 }
 
 async fn set_enabled(state: &AppState, id: &str, enabled: bool) -> ApiResult {
-    state.touch_activity();
     let cmd = json!({ "cmd": "set_extension_enabled", "id": id, "enabled": enabled });
     let reply = call_host(state, cmd).await?;
     emit_changed(state, if enabled { "enabled" } else { "disabled" }, id, None);
@@ -393,7 +389,6 @@ async fn uninstall_extension(
     AxumPath(id): AxumPath<String>,
     State(state): State<Arc<AppState>>,
 ) -> ApiResult {
-    state.touch_activity();
     let reply = call_host(&state, json!({ "cmd": "uninstall_extension", "id": id })).await?;
     emit_changed(&state, "uninstalled", &id, None);
     ok(reply)
@@ -422,7 +417,6 @@ async fn click_action(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> ApiResult {
-    state.touch_activity();
     let parsed = parse_json(&body)?;
     let tab_id = page_tab_id(&state, &parsed)?;
     let cmd = with_tab(json!({ "cmd": "click_extension_action", "id": id }), tab_id);
@@ -463,7 +457,6 @@ async fn run_command(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> ApiResult {
-    state.touch_activity();
     let parsed = parse_json(&body)?;
     let cmd = with_tab(
         json!({ "cmd": "run_extension_command", "id": id, "command": command }),
@@ -483,7 +476,6 @@ async fn context_menu(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> ApiResult {
-    state.touch_activity();
     let parsed = parse_json(&body)?;
     let mut cmd = json!({
         "cmd": "extension_context_menu",
@@ -537,7 +529,6 @@ async fn open_options(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> ApiResult {
-    state.touch_activity();
     let parsed = parse_json(&body)?;
     if parsed.get("mode").and_then(Value::as_str) == Some("chrome") {
         return ok(call_host(&state, json!({ "cmd": "open_extension_options", "id": id })).await?);
@@ -577,7 +568,6 @@ async fn service_worker_op(
     if op != "start" && op != "stop" {
         return Err(error(StatusCode::BAD_REQUEST, "op must be start or stop"));
     }
-    state.touch_activity();
     ok(call_host(&state, json!({ "cmd": "extension_service_worker", "id": id, "op": op })).await?)
 }
 

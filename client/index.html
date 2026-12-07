@@ -1641,6 +1641,12 @@
       #wake-overlay.open {
         display: flex;
       }
+      #wake-overlay.asleep {
+        cursor: pointer;
+      }
+      #wake-overlay.asleep .wake-spinner {
+        display: none;
+      }
       .wake-card {
         display: flex;
         align-items: center;
@@ -1909,6 +1915,7 @@
           <div class="wake-card">
             <span class="wake-spinner"></span>
             <span class="wake-msg">Waking your cloud browser…</span>
+            <button class="wake-btn drawer-btn primary" type="button" hidden>Wake</button>
           </div>
         </div>
         <div id="hud" class="hidden" aria-hidden="true">connecting…</div>

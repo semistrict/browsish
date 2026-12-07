@@ -66,6 +66,9 @@ pub(crate) async fn drive_surface_session(
                 }
                 match decode_client_message(&data) {
                     Ok(msg) => {
+                        if msg.is_user_input() {
+                            state.activity.record_input();
+                        }
                         if let Some(input) = surface_input(msg) {
                             session.handle_client_message(input);
                         }

@@ -83,6 +83,14 @@ import {
   type ProfileVolumeEnv,
 } from "./profile_volume";
 import { createAdaptiveMediaStream } from "./media_stream";
+import {
+  IDLE_SHUTDOWN_MS,
+  INPUT_IDLE_SHUTDOWN_MS,
+  idleVerdict,
+  type ActivityReading,
+  WS_CLOSE_ASLEEP,
+  WS_CLOSE_ASLEEP_REASON,
+} from "./idle_policy";
 
 export { BrowsishUser };
 
@@ -96,11 +104,16 @@ export interface Env extends BouncerEnv, ProfileVolumeEnv {
 
 type AccessMode = "r" | "rw";
 
-const INSTANCE_TYPE = "standard-4" as const;
+/**
+ * Every browser container's size. CPU is billed only as used, so it keeps standard-4's 4 vCPU for
+ * boots and heavy pages; memory is billed as provisioned, and browsers use about 1 GiB (4.1 GiB at
+ * most seen), so 6 GiB rather than standard-4's 12. Disk stays at 20 GB: the profile volume's
+ * local cladefs cache lives there, and disk costs little.
+ */
+const INSTANCE = { vcpu: 4, memoryMib: 6 * 1024, diskMb: 20_000 } as const satisfies ContainerStartResources;
 const BROWSISH_PORT = 4747;
 const BROWSISH_MCP_PORT = 4748;
 const BROWSISH_EXIT_NODE_PORT = 4749;
-const IDLE_SHUTDOWN_MS = 10 * 60 * 1000;
 const CONTAINER_SAFETY_INACTIVITY_MS = 15 * 60 * 1000;
 const ALARM_INTERVAL_MS = 2 * 60 * 1000;
 const READY_TIMEOUT_MS = 45_000;
@@ -196,6 +209,8 @@ interface ContainerActivity {
   active_clients: number;
   last_activity_ms: number;
   idle_ms: number;
+  /** When someone last used the browser; absent on images from before it was tracked. */
+  last_input_ms?: number;
 }
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -2719,6 +2734,8 @@ export class BrowsishContainer extends DurableObject<Env> {
   private mcpStartingPromise: Promise<void> | null = null;
   private vapidInitPromise: Promise<VapidKeys> | null = null;
   private readonly rwViewports = new RwViewportTracker<WebSocket>();
+  /** The client end of every browser WebSocket proxied now (viewers, events, CDP). */
+  private readonly clientSockets = new Set<WebSocket>();
   private bootProgress: {
     stage: string;
     detail: string;
@@ -2941,6 +2958,24 @@ export class BrowsishContainer extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM runtime_state WHERE key = ?", key);
   }
 
+  /** Something happened to the browser, not necessarily anyone using it (see idle_policy.ts). */
+  private touchActivity(): void {
+    this.setState("last_activity_ms", String(Date.now()));
+  }
+
+  /**
+   * Someone, a person or an agent, used the browser through the Worker (opened, woke or updated
+   * it, called an MCP tool, recorded it). Use from inside it (viewer input, CDP) the container
+   * reports itself.
+   */
+  private recordInput(): void {
+    const now = String(Date.now());
+    this.ctx.storage.transactionSync(() => {
+      this.setState("last_activity_ms", now);
+      this.setState("last_input_ms", now);
+    });
+  }
+
   /**
    * The cladefs cell holding this instance's profile volume, once it has one. An instance with
    * one boots onto it from then on, and its running container (if any) has it at /data.
@@ -3045,7 +3080,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     const bootEnv = profileVolumeBootEnv(this.env, this.nextVolumeToken());
     container.start({
       image: this.getCurrentImageRef(),
-      instance: INSTANCE_TYPE,
+      instance: INSTANCE,
       enableInternet: true,
       entrypoint: ["sleep", "infinity"],
       env: bootEnv,
@@ -3277,6 +3312,26 @@ export class BrowsishContainer extends DurableObject<Env> {
 
     this.mcpStartingPromise = startTask;
     await startTask;
+  }
+
+  /**
+   * The browser's activity for idle_policy.ts: the container's clocks merged with the Worker's
+   * own (what happened through it), the newer of each kept.
+   */
+  private readActivity(activity: ContainerActivity | null): ActivityReading {
+    const storedActivity = Number(this.getState("last_activity_ms") ?? "0");
+    const lastActivityMs = Math.max(storedActivity, activity?.last_activity_ms ?? 0);
+    if (lastActivityMs > storedActivity) {
+      this.setState("last_activity_ms", String(lastActivityMs));
+    }
+    const storedInput = Number(this.getState("last_input_ms") ?? "0");
+    const containerInput = activity?.last_input_ms;
+    const lastInputMs =
+      typeof containerInput === "number" ? Math.max(storedInput, containerInput) : null;
+    if (lastInputMs !== null && lastInputMs > storedInput) {
+      this.setState("last_input_ms", String(lastInputMs));
+    }
+    return { activeClients: activity?.active_clients ?? 0, lastActivityMs, lastInputMs };
   }
 
   private async queryActivity(): Promise<ContainerActivity | null> {
@@ -3606,7 +3661,7 @@ export class BrowsishContainer extends DurableObject<Env> {
                 this.setBootProgress("starting", "Booting cloud container…");
                 container.start({
                   image: targetImage,
-                  instance: INSTANCE_TYPE,
+                  instance: INSTANCE,
                   enableInternet: true,
                   env: bootEnv,
                 });
@@ -3645,10 +3700,9 @@ export class BrowsishContainer extends DurableObject<Env> {
 
           await startOnLatestImage();
 
-          const now = Date.now();
           this.setState("active_image_ref", targetImage);
-          this.setState("last_activity_ms", String(now));
-          this.setState("last_checkpoint_ms", String(now));
+          this.recordInput();
+          this.setState("last_checkpoint_ms", String(Date.now()));
           // A new profile booted with the account's Tailscale settings (boot env); an existing one
           // keeps its own until applyAccountTailscaleIfNeeded brings it up to date.
           if (freshProfile && accountTs && accountTs.version > 0) {
@@ -3696,6 +3750,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
+    this.clientSockets.add(server);
     const rwClientId = trackRwViewport ? this.rwViewports.register(upstream) : null;
     let rwReleased = false;
 
@@ -3709,6 +3764,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     };
 
     const releaseRwClient = () => {
+      this.clientSockets.delete(server);
       if (rwClientId === null || rwReleased) return;
       rwReleased = true;
       restoreViewport(this.rwViewports.unregister(rwClientId));
@@ -3807,6 +3863,34 @@ export class BrowsishContainer extends DurableObject<Env> {
   }
 
   /**
+   * Tells every connected client the browser is going to sleep, so viewers show that and wait
+   * for a click to wake it instead of reconnecting (which would wake it straight away).
+   */
+  private closeClientsAsleep(): void {
+    for (const socket of this.clientSockets) {
+      try {
+        socket.close(WS_CLOSE_ASLEEP, WS_CLOSE_ASLEEP_REASON);
+      } catch {
+        // already closed
+      }
+    }
+    this.clientSockets.clear();
+  }
+
+  /**
+   * The desktop app's exit-node tunnel and device bridge serve a running browser; they never
+   * start one (a viewer does) nor keep one awake. While the browser sleeps they get this, and
+   * retry once a viewer has woken it.
+   */
+  private desktopAccessoryAsleepResponse(): Response | null {
+    if (this.isWarmAndReady()) return null;
+    return Response.json(
+      { error: "asleep", message: "The browser is asleep; open it to wake it." },
+      { status: 503, headers: { "Cache-Control": "no-store", "Retry-After": "30" } },
+    );
+  }
+
+  /**
    * Transparently proxies the desktop app's local exit-node WebSocket tunnel to
    * `browsish-exitd` on container port 4749 (read-write links only).
    */
@@ -3834,20 +3918,11 @@ export class BrowsishContainer extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
-    let lastActivityTouch = Date.now();
-    const touchActivity = () => {
-      const now = Date.now();
-      if (now - lastActivityTouch > 30_000) {
-        lastActivityTouch = now;
-        this.setState("last_activity_ms", String(now));
-      }
-    };
 
     const safeCloseCode = (code: number): number =>
       code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
 
     upstream.addEventListener("message", (event) => {
-      touchActivity();
       try {
         server.send(event.data);
       } catch {
@@ -3870,7 +3945,6 @@ export class BrowsishContainer extends DurableObject<Env> {
     });
 
     server.addEventListener("message", (event) => {
-      touchActivity();
       try {
         upstream.send(event.data);
       } catch {
@@ -3943,25 +4017,21 @@ export class BrowsishContainer extends DurableObject<Env> {
           }
         }
       }
-      const storedActivity = Number(this.getState("last_activity_ms") ?? "0");
-      const activity = await this.queryActivity();
-
-      const activeClients = activity?.active_clients ?? 0;
-      const lastActivityMs = Math.max(
-        storedActivity,
-        activity?.last_activity_ms ?? 0,
-      );
-      if (lastActivityMs > storedActivity) {
-        this.setState("last_activity_ms", String(lastActivityMs));
-      }
-
-      const idleMs = Math.max(0, now - lastActivityMs);
-
-      if (activeClients === 0 && idleMs >= IDLE_SHUTDOWN_MS) {
-        console.log(
-          `[${instanceId}] Idle for ${Math.round(idleMs / 1000)}s with 0 clients; snapshotting and shutting down`,
-        );
-        await this.quiesceAndSnapshotAndDestroy(instanceId, "idle");
+      const reading = this.readActivity(await this.queryActivity());
+      const verdict = idleVerdict(now, reading);
+      if (verdict.sleep) {
+        const quietS = Math.round(verdict.quietMs / 1000);
+        if (verdict.rule === "idle") {
+          console.log(
+            `[${instanceId}] Idle for ${quietS}s with 0 clients; snapshotting and shutting down`,
+          );
+        } else {
+          console.log(
+            `[${instanceId}] No input for ${quietS}s with ${reading.activeClients} client(s) connected; putting to sleep`,
+          );
+          this.closeClientsAsleep();
+        }
+        await this.quiesceAndSnapshotAndDestroy(instanceId, verdict.rule);
         return;
       }
 
@@ -4131,10 +4201,8 @@ export class BrowsishContainer extends DurableObject<Env> {
           { status: 403 },
         );
       }
-
-      await this.ensureRunning(instanceId, startUrl, publicOrigin);
-      this.setState("last_activity_ms", String(Date.now()));
-      await this.ensureAlarmScheduled();
+      const asleep = this.desktopAccessoryAsleepResponse();
+      if (asleep) return asleep;
 
       if (url.pathname === "/_browsish/exit-node/status" && request.method === "GET") {
         try {
@@ -4194,10 +4262,8 @@ export class BrowsishContainer extends DurableObject<Env> {
           { status: 403 },
         );
       }
-
-      await this.ensureRunning(instanceId, startUrl, publicOrigin);
-      this.setState("last_activity_ms", String(Date.now()));
-      await this.ensureAlarmScheduled();
+      const asleep = this.desktopAccessoryAsleepResponse();
+      if (asleep) return asleep;
 
       if (url.pathname === "/_browsish/bridge/status" && request.method === "GET") {
         try {
@@ -4268,7 +4334,13 @@ export class BrowsishContainer extends DurableObject<Env> {
       }
 
       await this.ensureRunning(instanceId, startUrl, publicOrigin);
-      this.setState("last_activity_ms", String(Date.now()));
+      // Reading Tailscale's state (the settings panel polls it while you log in) is not using the
+      // browser; changing it is.
+      if (request.method === "GET") {
+        this.touchActivity();
+      } else {
+        this.recordInput();
+      }
       await this.ensureAlarmScheduled();
 
       if (url.pathname === "/_browsish/tailscale/status" && request.method === "GET") {
@@ -4382,11 +4454,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         !this.startingPromise &&
         this.getState("volume_stopping") !== "1";
       const activity = canQueryActivity ? await this.queryActivity() : null;
-      const storedActivity = Number(this.getState("last_activity_ms") ?? "0");
-      const lastActivityMs = Math.max(
-        storedActivity,
-        activity?.last_activity_ms ?? 0,
-      );
+      const reading = this.readActivity(activity);
       const activeImageRef = this.getState("active_image_ref");
       const currentImageRef = this.getCurrentImageRef();
       const snapshot = this.getEffectiveStoredSnapshot();
@@ -4397,8 +4465,9 @@ export class BrowsishContainer extends DurableObject<Env> {
       return Response.json({
         instanceId,
         mode,
-        instanceType: INSTANCE_TYPE,
+        instance: INSTANCE,
         idleShutdownMs: IDLE_SHUTDOWN_MS,
+        inputIdleShutdownMs: INPUT_IDLE_SHUTDOWN_MS,
         running: container.running,
         ready: this.isWarmAndReady(),
         bootProgress: this.bootProgress,
@@ -4408,7 +4477,11 @@ export class BrowsishContainer extends DurableObject<Env> {
         activeImageRef,
         currentImageRef,
         activity,
-        idleMs: container.running ? Math.max(0, Date.now() - lastActivityMs) : null,
+        idleMs: container.running ? Math.max(0, Date.now() - reading.lastActivityMs) : null,
+        inputIdleMs:
+          container.running && reading.lastInputMs !== null
+            ? Math.max(0, Date.now() - reading.lastInputMs)
+            : null,
         snapshot,
       });
     }
@@ -4431,7 +4504,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         );
       }
       this.setBootProgress("ready", "Browser ready!");
-      this.setState("last_activity_ms", String(Date.now()));
+      this.recordInput();
       await this.ensureAlarmScheduled();
       return Response.json({ ok: true, ready: true });
     }
@@ -4500,7 +4573,7 @@ export class BrowsishContainer extends DurableObject<Env> {
           console.warn(`[${instanceId}] Account Tailscale sync after update failed:`, err),
         );
       }
-      this.setState("last_activity_ms", String(Date.now()));
+      this.recordInput();
       await this.ensureAlarmScheduled();
       return Response.json({ ok: true, updated: true, activeImageRef: currentImage });
     }
@@ -4538,7 +4611,7 @@ export class BrowsishContainer extends DurableObject<Env> {
             typeof body.publicOrigin === "string" ? body.publicOrigin : null,
             version > 0 ? { version, authKey, exitNode } : null,
           );
-          this.setState("last_activity_ms", String(Date.now()));
+          this.recordInput();
           await this.ensureAlarmScheduled();
         } catch (err) {
           return Response.json(
@@ -4634,7 +4707,7 @@ export class BrowsishContainer extends DurableObject<Env> {
           console.warn(`[${instanceId}] Account Tailscale sync failed:`, err),
         );
       }
-      this.setState("last_activity_ms", String(Date.now()));
+      this.recordInput();
       await this.ensureAlarmScheduled();
       return Response.json({ ok: true });
     }
@@ -4659,7 +4732,7 @@ export class BrowsishContainer extends DurableObject<Env> {
           console.warn(`[${instanceId}] Account Tailscale sync failed:`, err),
         );
       }
-      this.setState("last_activity_ms", String(Date.now()));
+      this.recordInput();
       await this.ensureAlarmScheduled();
       await this.ensureMcpBridgeRunning();
 
@@ -4670,7 +4743,7 @@ export class BrowsishContainer extends DurableObject<Env> {
           headers: { "Content-Type": "application/json" },
           body: rawBody,
         });
-      this.setState("last_activity_ms", String(Date.now()));
+      this.recordInput();
       const text = await bridgeRes.text();
       return new Response(text, {
         status: bridgeRes.status,
@@ -4701,7 +4774,7 @@ export class BrowsishContainer extends DurableObject<Env> {
           console.warn(`[${instanceId}] Account Tailscale sync failed:`, err),
         );
       }
-      this.setState("last_activity_ms", String(Date.now()));
+      this.recordInput();
       await this.ensureAlarmScheduled();
       await this.ensureMcpBridgeRunning();
 
@@ -4824,7 +4897,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         .then((r) => r.body?.cancel())
         .catch(() => {});
 
-      this.setState("last_activity_ms", String(Date.now()));
+      this.recordInput();
       return Response.json({
         ok: true,
         recordingId: recId,
@@ -4880,6 +4953,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         this.deleteState("active_image_ref");
         this.deleteState("last_checkpoint_ms");
         this.deleteState("last_activity_ms");
+        this.deleteState("last_input_ms");
         this.deleteState("start_url");
         this.deleteState("ts_synced_version");
         await this.ctx.storage.deleteAlarm();
@@ -4953,7 +5027,7 @@ export class BrowsishContainer extends DurableObject<Env> {
               );
             }
             this.setBootProgress("ready", "Browser ready!");
-            this.setState("last_activity_ms", String(Date.now()));
+            this.recordInput();
             await this.ensureAlarmScheduled();
           })
           .catch((err) => {
@@ -4979,7 +5053,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         console.warn(`[${instanceId}] Account Tailscale sync failed:`, err),
       );
     }
-    this.setState("last_activity_ms", String(Date.now()));
+    this.touchActivity();
     await this.ensureAlarmScheduled();
 
     // Record explicit viewport resizes sent via POST /api/viewport (e.g. "Fit window to device").

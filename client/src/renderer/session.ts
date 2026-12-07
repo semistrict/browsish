@@ -143,6 +143,11 @@ export class RemoteSession implements RemoteViewCommands {
           this.emit({ type: "status", connected: false, transport: this.transport.kind() });
         },
         onFatalClose: (code, reason) => this.emit({ type: "fatalClose", code, reason }),
+        onAsleep: () => {
+          this.connected = false;
+          this.emit({ type: "status", connected: false, transport: this.transport.kind() });
+          this.emit({ type: "asleep" });
+        },
         onMessage: (msg, byteLen, decodeMs) => {
           this.renderer.recordWireBytes(byteLen, decodeMs);
           this.renderer.handleMessage(msg);

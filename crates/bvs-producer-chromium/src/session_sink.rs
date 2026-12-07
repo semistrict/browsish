@@ -113,6 +113,8 @@ pub struct SessionSink {
     state: Mutex<(SessionSnapshot, Vec<ActiveSubscriber>)>,
     on_meta_change: Option<mpsc::UnboundedSender<()>>,
     last_scroll_ms: AtomicU64,
+    /// When the tab last streamed audio (epoch ms, 0 if never).
+    last_audio_ms: AtomicU64,
     /// The size, in CSS pixels, the tab last rendered at.
     rendered_viewport: watch::Sender<(u32, u32)>,
 }
@@ -123,6 +125,7 @@ impl SessionSink {
             state: Mutex::new((SessionSnapshot::default(), Vec::new())),
             on_meta_change,
             last_scroll_ms: AtomicU64::new(0),
+            last_audio_ms: AtomicU64::new(0),
             rendered_viewport: watch::Sender::new((0, 0)),
         }
     }
@@ -145,6 +148,17 @@ impl SessionSink {
     pub fn note_scroll_activity(&self) {
         self.last_scroll_ms
             .store(now_epoch_ms(), Ordering::Relaxed);
+    }
+
+    /// Records that the tab streamed audio just now: someone may be listening, which is use
+    /// of the browser even when nobody touches it.
+    pub fn note_audio(&self) {
+        self.last_audio_ms.store(now_epoch_ms(), Ordering::Relaxed);
+    }
+
+    /// When the tab last streamed audio (epoch ms), or 0 if it never has.
+    pub fn last_audio_ms(&self) -> u64 {
+        self.last_audio_ms.load(Ordering::Relaxed)
     }
 
     /// Attaches a WebSocket client to this session and enqueues only the resources

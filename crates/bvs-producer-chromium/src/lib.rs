@@ -944,6 +944,11 @@ impl ChromiumSession {
         self.mobile_emulation.load(Ordering::Relaxed)
     }
 
+    /// When this tab last played audio (epoch ms), or 0 if it never has.
+    pub fn last_audio_ms(&self) -> u64 {
+        self.sink.last_audio_ms()
+    }
+
     pub fn set_color_scheme(&self, scheme: &str) {
         let value = match scheme {
             "dark" => "dark",
@@ -3009,6 +3014,9 @@ fn process_bvs_envelope(
             sink.emit_scene(frame);
         }
     } else {
+        if msg_type == MSG_AUDIO_CHUNK {
+            sink.note_audio();
+        }
         sink.emit_transient(frame);
     }
 }

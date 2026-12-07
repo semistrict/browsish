@@ -997,3 +997,66 @@ pub enum ClientMessage {
         request_keyframe_surface_id: u64,
     },
 }
+
+impl ClientMessage {
+    /// Whether this message is something a person (or agent) did to the browser, as opposed to
+    /// what a connected viewer sends on its own: its hello, its window size, its media feedback.
+    /// A viewer left open sends only the latter, so only the former shows the browser is in use.
+    pub fn is_user_input(&self) -> bool {
+        !matches!(
+            self,
+            Self::ClientHello { .. } | Self::ViewportResize { .. } | Self::MediaFeedback { .. }
+        )
+    }
+}
+
+#[cfg(test)]
+mod client_message_tests {
+    use super::*;
+
+    #[test]
+    fn only_deliberate_messages_are_user_input() {
+        let passive = [
+            ClientMessage::ClientHello {
+                viewport_w: 800.0,
+                viewport_h: 600.0,
+                dpr: 2.0,
+                client_name: "test".into(),
+            },
+            ClientMessage::ViewportResize { viewport_w: 800.0, viewport_h: 600.0, dpr: 2.0 },
+            ClientMessage::MediaFeedback {
+                last_mile_kbps: 0,
+                supported_codecs: 0,
+                request_keyframe_surface_id: 0,
+            },
+        ];
+        for msg in &passive {
+            assert!(!msg.is_user_input(), "{msg:?} is sent by an idle viewer");
+        }
+        let deliberate = [
+            ClientMessage::Navigate { url: "https://example.com".into() },
+            ClientMessage::KeyEvent {
+                seq: 1,
+                kind: KeyKind::Down,
+                modifiers: 0,
+                code: "KeyA".into(),
+                key: "a".into(),
+                text: "a".into(),
+            },
+            ClientMessage::ScrollEvent {
+                seq: 1,
+                scroll_id: 0,
+                x: 0.0,
+                y: 0.0,
+                delta_x: 0.0,
+                delta_y: 10.0,
+                predicted_x: 0.0,
+                predicted_y: 0.0,
+            },
+            ClientMessage::TabSelect { tab_id: 2 },
+        ];
+        for msg in &deliberate {
+            assert!(msg.is_user_input(), "{msg:?} is user input");
+        }
+    }
+}

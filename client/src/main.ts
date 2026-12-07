@@ -1,6 +1,7 @@
 import { A11yOverlay } from "./a11y/overlay";
 import { BvsAudioPlayer } from "./audio/player";
 import { BackgroundPause } from "./background_pause";
+import { PauseGate } from "./pause_gate";
 import { ChromeUiController } from "./chrome_ui";
 import {
   CURSOR_CSS,
@@ -1331,6 +1332,17 @@ async function boot() {
     bareMode,
   );
 
+  // The viewer (stream, events, extension surfaces) disconnects while hidden a while or once
+  // the browser fell asleep, and connects again when neither holds.
+  const viewerPause = new PauseGate((paused) => {
+    backend.setPaused(paused);
+    chromeUi?.setPaused(paused);
+  });
+  const onAsleep = () => {
+    viewerPause.set("asleep", true);
+    chromeUi?.showAsleep(() => viewerPause.set("asleep", false));
+  };
+
   const onRemoteEvent = (ev: RemoteViewEvent) => {
     switch (ev.type) {
       case "status":
@@ -1338,6 +1350,9 @@ async function boot() {
         break;
       case "fatalClose":
         if (ev.code === WS_CLOSE_SELF_NESTED) onSelfNested();
+        break;
+      case "asleep":
+        onAsleep();
         break;
       case "pageMeta":
         onPageMeta(ev);
@@ -1410,10 +1425,7 @@ async function boot() {
     isAudible: () => audioPlayer.isAudible(),
     setTimer: (fn, ms) => window.setTimeout(fn, ms),
     clearTimer: (handle) => window.clearTimeout(handle as number),
-    setPaused: (paused) => {
-      backend.setPaused(paused);
-      chromeUi?.setPaused(paused);
-    },
+    setPaused: (paused) => viewerPause.set("hidden", paused),
   });
   document.addEventListener("visibilitychange", () => backgroundPause.visibilityChanged());
 

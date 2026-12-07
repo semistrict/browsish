@@ -278,8 +278,16 @@ impl DeviceBridgeHandle {
         Self { cmd_tx, snapshot }
     }
 
+    /// Points the bridge at `ws_url` (or turns it off); the same target again changes nothing,
+    /// so a live session is not torn down by being configured twice.
     pub fn configure(&self, ws_url: Option<String>) {
-        let _ = self.cmd_tx.send(BridgeConfigCmd { ws_url });
+        self.cmd_tx.send_if_modified(|cmd| {
+            if cmd.ws_url == ws_url {
+                return false;
+            }
+            cmd.ws_url = ws_url;
+            true
+        });
     }
 
     pub fn snapshot(&self) -> DeviceBridgeSnapshot {

@@ -2,6 +2,8 @@ import type { TabInfo } from "./bvs/types";
 import type { RemoteView, RemoteViewEvent } from "./remote_view";
 import { ExtensionSurfaces } from "./surfaces";
 import { createTabIconElement } from "./tab_sidebar";
+import { WS_CLOSE_ASLEEP } from "./transport/ws";
+import { WakeOverlay } from "./wake_overlay";
 import { zipPickedFolder } from "./zip";
 
 export interface PromptRecord {
@@ -218,7 +220,7 @@ export class ChromeUiController {
   private mobileInboxDot: HTMLElement | null;
   private mobileBackBtn: HTMLButtonElement | null;
   private mobileFwdBtn: HTMLButtonElement | null;
-  private wakeOverlay: HTMLElement | null;
+  private readonly wakeOverlay: WakeOverlay;
 
   constructor(cb: ChromeUiCallbacks, bareMode: boolean) {
     this.cb = cb;
@@ -245,7 +247,7 @@ export class ChromeUiController {
     this.mobileInboxDot = document.getElementById("mobile-inbox-dot");
     this.mobileBackBtn = document.getElementById("m-btn-back") as HTMLButtonElement | null;
     this.mobileFwdBtn = document.getElementById("m-btn-fwd") as HTMLButtonElement | null;
-    this.wakeOverlay = document.getElementById("wake-overlay");
+    this.wakeOverlay = new WakeOverlay(document.getElementById("wake-overlay"));
     this.surfaces = this.createSurfaces();
 
     if (bareMode) return;
@@ -584,9 +586,10 @@ export class ChromeUiController {
           // ignore malformed event
         }
       });
-      ws.addEventListener("close", () => {
+      ws.addEventListener("close", (ev) => {
         if (this.eventsWs === ws) this.eventsWs = null;
-        if (this.paused) return;
+        // Reconnecting to a browser put to sleep would wake it; the viewer wakes it instead.
+        if (this.paused || ev.code === WS_CLOSE_ASLEEP) return;
         if (this.eventsReconnectTimer !== null) window.clearTimeout(this.eventsReconnectTimer);
         this.eventsReconnectTimer = window.setTimeout(() => this.connectEventsWs(), 2500);
       });
@@ -711,14 +714,18 @@ export class ChromeUiController {
     if (justConnected && !this.isReadOnly) {
       this.setupEnvironmentPropagation();
     }
-    if (!this.wakeOverlay) return;
     if (connected) {
-      this.wakeOverlay.classList.remove("open");
+      this.wakeOverlay.hide();
     } else if (!this.isReadOnly && (label.includes("reconnect") || label.includes("waking"))) {
-      const msgEl = this.wakeOverlay.querySelector(".wake-msg");
-      if (msgEl) msgEl.textContent = label.includes("reconnect") ? "Waking your cloud browser…" : label;
-      this.wakeOverlay.classList.add("open");
+      this.wakeOverlay.showWaking(
+        label.includes("reconnect") ? "Waking your cloud browser…" : label,
+      );
     }
+  }
+
+  /** The browser fell asleep for lack of use: say so until someone wakes it (`onWake`). */
+  public showAsleep(onWake: () => void): void {
+    this.wakeOverlay.showAsleep(onWake);
   }
 
   public onMetaUpdate(

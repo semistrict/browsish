@@ -1,3 +1,4 @@
+mod activity;
 mod chrome_api;
 mod environment;
 mod extensions_api;
@@ -9,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, OsString, c_char, c_int};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +18,7 @@ use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, Request as AxumRequest, State};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
@@ -40,6 +40,9 @@ use tokio::sync::{mpsc, watch};
 use tower_http::services::ServeDir;
 use tracing_subscriber::EnvFilter;
 use wt::WtInfo;
+
+use activity::Activity;
+pub(crate) use activity::now_epoch_ms;
 
 mod embedded_client {
     include!(concat!(env!("OUT_DIR"), "/embedded_client.rs"));
@@ -342,38 +345,11 @@ pub struct AppState {
     chrome_bridge: Arc<ChromeBridge>,
     tab_list_watch: watch::Sender<u64>,
     wt_info: Option<WtInfo>,
-    active_clients: Arc<AtomicUsize>,
-    last_activity_ms: Arc<AtomicU64>,
+    activity: Arc<Activity>,
     environment: Arc<Mutex<OwnedEnvironment>>,
     /// The shared headless display of the in-process browser's windows.
     display: Arc<BrowserDisplay>,
     auth_token: Option<String>,
-}
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-struct ActiveClientGuard {
-    state: Arc<AppState>,
-}
-
-impl ActiveClientGuard {
-    fn enter(state: Arc<AppState>) -> Self {
-        state.active_clients.fetch_add(1, Ordering::AcqRel);
-        state.touch_activity();
-        Self { state }
-    }
-}
-
-impl Drop for ActiveClientGuard {
-    fn drop(&mut self) {
-        self.state.active_clients.fetch_sub(1, Ordering::AcqRel);
-        self.state.touch_activity();
-    }
 }
 
 impl AppState {
@@ -456,8 +432,14 @@ impl AppState {
         }
     }
 
-    fn touch_activity(&self) {
-        self.last_activity_ms.store(now_epoch_ms(), Ordering::Relaxed);
+    /// When any open tab last played audio (epoch ms), or 0.
+    fn last_audio_ms(&self) -> u64 {
+        let pool = self.tab_pool.lock().unwrap();
+        pool.tabs
+            .iter()
+            .map(|t| t.session.last_audio_ms())
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -822,8 +804,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         chrome_bridge,
         tab_list_watch,
         wt_info: wt_listener.as_ref().map(|l| l.info.clone()),
-        active_clients: Arc::new(AtomicUsize::new(0)),
-        last_activity_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
+        activity: Arc::new(Activity::new()),
         environment: Arc::new(Mutex::new(OwnedEnvironment::default())),
         display: BrowserDisplay::new(),
         auth_token: args
@@ -982,6 +963,10 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         )
         .merge(extensions_api::routes())
         .with_state(Arc::clone(&state))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            input_activity_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             origin_and_auth_middleware,
@@ -1146,6 +1131,26 @@ pub(crate) fn check_wt_origin_and_auth(
     Ok(())
 }
 
+/// Requests that change the browser are someone (or an agent) using it, for the idle policy
+/// (activity.rs). Reads are not, nor what a viewer sends on its own as it connects: its
+/// environment (color scheme, timezone).
+async fn input_activity_middleware(
+    State(state): State<Arc<AppState>>,
+    req: AxumRequest,
+    next: Next,
+) -> axum::response::Response {
+    if is_user_input_request(req.method(), req.uri().path()) {
+        state.activity.record_input();
+    }
+    next.run(req).await
+}
+
+fn is_user_input_request(method: &Method, path: &str) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && path.starts_with("/api/")
+        && path != "/api/environment"
+}
+
 async fn origin_and_auth_middleware(
     State(state): State<Arc<AppState>>,
     req: AxumRequest,
@@ -1202,15 +1207,7 @@ async fn origin_and_auth_middleware(
 }
 
 async fn activity_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let active_clients = state.active_clients.load(Ordering::Acquire);
-    let last_activity_ms = state.last_activity_ms.load(Ordering::Relaxed);
-    let now = now_epoch_ms();
-    let idle_ms = now.saturating_sub(last_activity_ms);
-    let body = json!({
-        "active_clients": active_clients,
-        "last_activity_ms": last_activity_ms,
-        "idle_ms": idle_ms,
-    });
+    let body = state.activity.report(state.last_audio_ms());
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
@@ -1416,7 +1413,6 @@ async fn tab_emulation_handler(
     State(state): State<Arc<AppState>>,
     body: String,
 ) -> impl IntoResponse {
-    state.touch_activity();
     let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
     let mobile = parsed
         .get("mobile")
@@ -1473,7 +1469,6 @@ async fn resolve_prompt_handler(
     State(state): State<Arc<AppState>>,
     body: String,
 ) -> impl IntoResponse {
-    state.touch_activity();
     let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
         return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" }));
     };
@@ -1597,7 +1592,6 @@ async fn test_notification_handler(
     State(state): State<Arc<AppState>>,
     body: String,
 ) -> impl IntoResponse {
-    state.touch_activity();
     let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
     let title = parsed
         .get("title")
@@ -1625,7 +1619,6 @@ async fn click_notification_handler(
     State(state): State<Arc<AppState>>,
     body: String,
 ) -> impl IntoResponse {
-    state.touch_activity();
     // Synthetic notifications (POST /api/notifications/test) exist only in Browsish.
     if state.chrome_bridge.has_chrome_host() && !chrome_api::is_synthetic_notification_id(&id) {
         let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
@@ -1664,7 +1657,6 @@ async fn dismiss_notification_handler(
     AxumPath(id): AxumPath<String>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    state.touch_activity();
     if state.chrome_bridge.has_chrome_host() {
         let _ = state
             .chrome_bridge
@@ -1715,7 +1707,6 @@ async fn set_permission_handler(
     State(state): State<Arc<AppState>>,
     body: String,
 ) -> impl IntoResponse {
-    state.touch_activity();
     let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
         return json_resp(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" }));
     };
@@ -2386,7 +2377,7 @@ async fn handle_cdp_ws_socket(
     state: Arc<AppState>,
     session: Arc<ChromiumSession>,
 ) {
-    let _active_guard = ActiveClientGuard::enter(Arc::clone(&state));
+    let _client = state.activity.enter_client();
     let mut proxy = session.open_cdp_proxy();
     let (mut ws_tx, mut ws_rx) = socket.split();
 
@@ -2395,7 +2386,8 @@ async fn handle_cdp_ws_socket(
             incoming = ws_rx.next() => {
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
-                        state.touch_activity();
+                        // An agent driving the browser over CDP is using it.
+                        state.activity.record_input();
                         if let Err(err) = proxy.send_raw(&txt) {
                             let err_payload = json!({
                                 "error": { "code": -32600, "message": err.to_string() }
@@ -2741,7 +2733,7 @@ async fn handle_ws_socket(
                 };
                 match frame {
                     Message::Binary(data) => {
-                        state.touch_activity();
+                        state.activity.touch();
                         if inbound_tx.send(data.to_vec()).await.is_err() {
                             break;
                         }
@@ -2783,7 +2775,7 @@ async fn drive_viewer(
     viewer: Viewer,
     read_only: bool,
 ) -> SessionExit {
-    let _active_guard = ActiveClientGuard::enter(Arc::clone(&state));
+    let _client = state.activity.enter_client();
     let chromium = matches!(
         state.backend,
         ProducerBackend::InProcess(_) | ProducerBackend::ExternalChromium(_)
@@ -2913,6 +2905,9 @@ async fn drive_chromium_session(
                     Ok(msg) => {
                         if read_only && !matches!(msg, ClientMessage::ClientHello { .. }) {
                             continue;
+                        }
+                        if msg.is_user_input() {
+                            state.activity.record_input();
                         }
                         match msg {
                         ClientMessage::ClientHello { viewport_w, viewport_h, dpr, client_name } => {
@@ -3382,6 +3377,19 @@ async fn drive_synthetic_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_requests_that_change_the_browser_are_input() {
+        assert!(is_user_input_request(&Method::POST, "/api/tabs"));
+        assert!(is_user_input_request(&Method::DELETE, "/api/tabs/3"));
+        assert!(is_user_input_request(&Method::PUT, "/api/permissions"));
+        assert!(is_user_input_request(&Method::POST, "/api/extensions/abc/action"));
+        assert!(!is_user_input_request(&Method::GET, "/api/tabs"));
+        assert!(!is_user_input_request(&Method::GET, "/api/activity"));
+        // Sent by every viewer as it connects, whether or not anyone is there.
+        assert!(!is_user_input_request(&Method::POST, "/api/environment"));
+        assert!(!is_user_input_request(&Method::POST, "/healthz"));
+    }
 
     #[test]
     fn origin_authority_normalization_matches_same_origin() {

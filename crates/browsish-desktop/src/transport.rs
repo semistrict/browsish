@@ -26,6 +26,9 @@ use crate::extensions::{
 use crate::favicon::fetch_favicon_bytes;
 
 pub const WS_CLOSE_SELF_NESTED: u16 = 4009;
+/// The browser was put to sleep for lack of use (deploy/cloudflare/src/idle_policy.ts):
+/// reconnecting would wake it, so the transport waits for a deliberate `connect`.
+pub const WS_CLOSE_ASLEEP: u16 = 4011;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -38,6 +41,8 @@ pub enum ConnectionState {
     WaitingForFirstFrame { name: String, host: String },
     Connected { name: String, host: String },
     Reconnecting { name: String, reason: String },
+    /// The browser fell asleep for lack of use; nothing reconnects until the next `connect`.
+    Asleep { name: String },
     Error(String),
 }
 
@@ -975,6 +980,7 @@ async fn transport_loop(
 
         let mut got_first_scene = false;
         let mut fatal_close = false;
+        let mut asleep = false;
         let mut disconnect_reason = String::new();
         let mut switched_target = false;
         let first_frame_deadline = tokio::time::sleep(Duration::from_secs(15));
@@ -1033,6 +1039,9 @@ async fn transport_loop(
                                 if u16::from(cf.code) == WS_CLOSE_SELF_NESTED {
                                     fatal_close = true;
                                     disconnect_reason = "Blocked: self-nested browsish session".to_owned();
+                                } else if u16::from(cf.code) == WS_CLOSE_ASLEEP {
+                                    asleep = true;
+                                    disconnect_reason = "browser asleep".to_owned();
                                 } else {
                                     disconnect_reason = format!("closed ({}): {}", cf.code, cf.reason);
                                 }
@@ -1183,6 +1192,13 @@ async fn transport_loop(
             emitter.emit(TransportEvent::State(ConnectionState::Error(
                 disconnect_reason,
             )));
+            continue;
+        }
+        if asleep {
+            surfaces.clear();
+            emitter.emit(TransportEvent::State(ConnectionState::Asleep {
+                name: display_name.clone(),
+            }));
             continue;
         }
         emitter.emit(TransportEvent::State(ConnectionState::Reconnecting {

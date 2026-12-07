@@ -37,6 +37,7 @@ use crate::bridge::{DeviceBridgeHandle, DeviceBridgeState, bridge_ws_url_for_bas
 use crate::cloud::open_system_browser;
 use crate::config::{DEFAULT_REMOTE_HOST, DesktopConfig, RemoteEndpoint};
 use crate::exit_node::{ExitNodeHandle, ExitNodeState, exit_node_ws_url_for_base};
+use crate::foreground::{ForegroundPause, Transition};
 use crate::macos::metal::MetalSkiaContext;
 use crate::renderer::BvsRenderer;
 use crate::transport::{ConnectionState, TransportEvent, TransportHandle, WS_CLOSE_SELF_NESTED};
@@ -412,7 +413,25 @@ struct NativeViewSession {
     rect: ViewRect,
     dpr: f32,
     last_used_at: Instant,
+    /// Its browser fell asleep for lack of use; it stays disconnected until the page wakes it.
+    asleep: bool,
+    /// Disconnected because the app sat in the background (see foreground.rs).
+    background_paused: bool,
 }
+
+impl NativeViewSession {
+    /// Connects to its browser again, waking it if it sleeps.
+    fn reconnect(&mut self) {
+        self.asleep = false;
+        self.background_paused = false;
+        if let Ok(ep) = RemoteEndpoint::parse(&self.ws_url) {
+            self.transport.connect(ep, None, false, None, None, None, None);
+        }
+    }
+}
+
+/// How recently the browser must have played audio to count as being listened to.
+const AUDIBLE_WINDOW: Duration = Duration::from_secs(5);
 
 struct HostState {
     config: DesktopConfig,
@@ -428,6 +447,9 @@ struct HostState {
     last_bridge_json: String,
     active_view: Option<NativeViewSession>,
     parked_views: HashMap<String, NativeViewSession>,
+    foreground: ForegroundPause,
+    /// When the view on screen last played audio.
+    last_audio_at: Option<Instant>,
 }
 
 thread_local! {
@@ -456,10 +478,46 @@ fn make_wake_callback(wake_flag: Arc<AtomicBool>) -> Arc<dyn Fn() + Send + Sync>
 
 impl HostState {
     fn drain_all(&mut self) {
+        self.update_foreground();
         self.drain_active_view();
         self.drain_parked_views();
         self.sync_exit_node_to_js(false);
         self.sync_device_bridge_to_js(false);
+    }
+
+    /// Applies foreground.rs: disconnects every view once the app has sat in the background a
+    /// while, and reconnects the one on screen when the app comes back to the front.
+    fn update_foreground(&mut self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let foreground = NSApplication::sharedApplication(mtm).isActive();
+        let now = Instant::now();
+        let audible = self
+            .last_audio_at
+            .is_some_and(|t| now.duration_since(t) < AUDIBLE_WINDOW);
+        match self.foreground.update(foreground, audible, now) {
+            Some(Transition::Pause) => {
+                info!("app in the background; disconnecting its views");
+                for view in self.active_view.iter_mut().chain(self.parked_views.values_mut()) {
+                    if !view.asleep && !view.background_paused {
+                        view.transport.disconnect();
+                        view.background_paused = true;
+                    }
+                }
+                self.sync_exit_node_target();
+            }
+            Some(Transition::Resume) => {
+                info!("app in the foreground again; reconnecting its view");
+                if let Some(view) = self.active_view.as_mut() {
+                    if view.background_paused {
+                        view.reconnect();
+                    }
+                }
+                self.sync_exit_node_target();
+            }
+            None => {}
+        }
     }
 
     fn eval_js(&self, script: &str) {
@@ -501,10 +559,18 @@ impl HostState {
     }
 
     fn sync_exit_node_target(&mut self) {
+        // The tunnel and the bridge serve a browser in use: off while the app sits in the
+        // background or its view is not connected (its browser asleep, say), so that neither
+        // keeps a browser awake nor wakes one.
+        let live = !self.foreground.paused()
+            && self.active_view.as_ref().is_some_and(|v| v.connected);
+        let live_base = if live {
+            self.active_exit_base_url.clone()
+        } else {
+            None
+        };
         let target = if self.config.exit_node_enabled {
-            self.active_exit_base_url
-                .as_deref()
-                .and_then(exit_node_ws_url_for_base)
+            live_base.as_deref().and_then(exit_node_ws_url_for_base)
         } else {
             None
         };
@@ -515,11 +581,7 @@ impl HostState {
         let bridge_target = std::env::var("BROWSISH_BRIDGE_WS")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                self.active_exit_base_url
-                    .as_deref()
-                    .and_then(bridge_ws_url_for_base)
-            });
+            .or_else(|| live_base.as_deref().and_then(bridge_ws_url_for_base));
         self.device_bridge.configure(bridge_target);
         self.sync_device_bridge_to_js(true);
     }
@@ -892,6 +954,13 @@ impl HostState {
                     &json!({ "type": "sceneViewport", "viewportW": sw, "viewportH": sh }),
                 );
             }
+            let resumed = self.active_view.as_mut().expect("just resumed");
+            if resumed.asleep {
+                self.dispatch_view_event(view_id, &json!({ "type": "asleep" }));
+            } else if resumed.background_paused && !self.foreground.paused() {
+                resumed.reconnect();
+            }
+            self.sync_exit_node_target();
             if parked_rect.visible {
                 self.apply_metal_frame(parked_rect, true);
             }
@@ -939,6 +1008,8 @@ impl HostState {
             rect: ViewRect::default(),
             dpr,
             last_used_at: now,
+            asleep: false,
+            background_paused: false,
         });
     }
 
@@ -1228,12 +1299,10 @@ impl HostState {
                 self.render_active(false);
             }
             "setPaused" => {
-                let paused = arg_bool(0);
-                if paused {
+                if arg_bool(0) {
                     view.transport.disconnect();
-                } else if let Ok(ep) = RemoteEndpoint::parse(&view.ws_url) {
-                    view.transport
-                        .connect(ep, None, false, None, None, None, None);
+                } else {
+                    view.reconnect();
                 }
             }
             "cancelFling" | "setNetProfile" | "resetBench" => {}
@@ -1244,6 +1313,7 @@ impl HostState {
     fn drain_active_view(&mut self) {
         let mut outgoing_events: Vec<(u32, Value)> = Vec::new();
         let mut need_render = false;
+        let mut connection_changed = false;
 
         if let Some(view) = self.active_view.as_mut() {
             view.wake_flag.store(false, Ordering::Release);
@@ -1259,6 +1329,7 @@ impl HostState {
                         );
                         if now_connected != view.connected {
                             view.connected = now_connected;
+                            connection_changed = true;
                             outgoing_events.push((
                                 view_id,
                                 json!({
@@ -1267,6 +1338,10 @@ impl HostState {
                                     "transport": "ws",
                                 }),
                             ));
+                        }
+                        if matches!(st, ConnectionState::Asleep { .. }) {
+                            view.asleep = true;
+                            outgoing_events.push((view_id, json!({ "type": "asleep" })));
                         }
                         if let ConnectionState::Error(msg) = &st {
                             if msg.contains("self-nested") {
@@ -1309,6 +1384,9 @@ impl HostState {
                             }
                         }
 
+                        if matches!(msg, ServerMessage::AudioChunk { .. }) {
+                            self.last_audio_at = Some(Instant::now());
+                        }
                         if let Some(js_ev) = server_msg_to_js_event(&msg) {
                             if matches!(msg, ServerMessage::PageMeta { .. }) {
                                 view.last_page_meta_event = Some(js_ev.clone());
@@ -1397,6 +1475,9 @@ impl HostState {
         for (vid, ev) in outgoing_events {
             self.dispatch_view_event(vid, &ev);
         }
+        if connection_changed {
+            self.sync_exit_node_target();
+        }
         if need_render {
             self.render_active(false);
         }
@@ -1413,6 +1494,9 @@ impl HostState {
                             ConnectionState::Connected { .. }
                                 | ConnectionState::WaitingForFirstFrame { .. }
                         );
+                        if matches!(st, ConnectionState::Asleep { .. }) {
+                            view.asleep = true;
+                        }
                     }
                     TransportEvent::Message { msg, wire_bytes } => {
                         if let ServerMessage::ClipboardCopy { text } = &msg {
@@ -2188,6 +2272,8 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
             last_bridge_json: String::new(),
             active_view: None,
             parked_views: HashMap::new(),
+            foreground: ForegroundPause::new(),
+            last_audio_at: None,
         });
     });
 
