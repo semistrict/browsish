@@ -53,13 +53,9 @@ def stop_proc(proc: subprocess.Popen, timeout: float = 5.0) -> None:
         except ProcessLookupError:
             pgid = None
     if proc.poll() is None:
-        if pgid is not None:
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-        else:
-            proc.terminate()
+        # Signal only the leader first so Chromium's browser process can flush
+        # the Network Service cookie DB cleanly before its children exit.
+        proc.terminate()
         try:
             proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
