@@ -784,6 +784,8 @@ pub fn render_triptych_frame_rgb(
 }
 
 /// Writes a vertical stack PNG of the selected frames' triptychs (e.g. top-N worst frames).
+/// Supports frames of varying dimensions (e.g. mid-recording viewport resizes) by using the
+/// maximum width across selected frames and copying row-by-row.
 pub fn write_contact_sheet_png(
     path: &Path,
     frames: &[(u32, u32, Vec<u8>)],
@@ -791,19 +793,32 @@ pub fn write_contact_sheet_png(
     if frames.is_empty() {
         return Ok(());
     }
-    let w = frames[0].0 as usize;
+    let w = frames.iter().map(|(fw, _, _)| *fw as usize).max().unwrap_or(0);
+    if w == 0 {
+        return Ok(());
+    }
     let gap = 4usize;
     let total_h: usize = frames.iter().map(|(_, h, _)| *h as usize).sum::<usize>()
         + gap * frames.len().saturating_sub(1);
     let mut rgb = vec![15u8; w * total_h * 3];
     let mut y_cursor = 0usize;
     for (idx, (fw, fh, data)) in frames.iter().enumerate() {
-        if *fw as usize != w {
-            continue;
-        }
+        let fw = *fw as usize;
         let h = *fh as usize;
-        let dst_off = y_cursor * w * 3;
-        rgb[dst_off..dst_off + w * h * 3].copy_from_slice(data);
+        let expected = fw * h * 3;
+        if data.len() < expected {
+            return Err(format!(
+                "contact sheet frame {idx} RGB buffer too small: got {}, need {expected}",
+                data.len()
+            ));
+        }
+        let copy_row_bytes = fw.min(w) * 3;
+        for y in 0..h {
+            let src_off = y * fw * 3;
+            let dst_off = (y_cursor + y) * w * 3;
+            rgb[dst_off..dst_off + copy_row_bytes]
+                .copy_from_slice(&data[src_off..src_off + copy_row_bytes]);
+        }
         y_cursor += h;
         if idx + 1 < frames.len() {
             y_cursor += gap;

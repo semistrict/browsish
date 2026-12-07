@@ -117,9 +117,9 @@ enum Cmd {
         #[arg(long, default_value_t = 400.0)]
         cursor_y: f32,
 
-        /// Simulated round-trip network latency in ms on the BVS WebSocket (e.g. 0, 40, 80).
-        #[arg(long, default_value_t = 40)]
-        rtt_ms: u64,
+        /// Simulated round-trip network latency in ms on the BVS WebSocket (default: 40 for native, 0 for wasm).
+        #[arg(long)]
+        rtt_ms: Option<u64>,
 
         /// Client-to-server scroll wire coalescing interval in ms (matches ScrollWireCoalescer).
         #[arg(long, default_value_t = 33)]
@@ -746,7 +746,7 @@ async fn run_capture(
     start_y: f32,
     cursor_x: f32,
     cursor_y: f32,
-    rtt_ms: u64,
+    rtt_ms_opt: Option<u64>,
     wire_coalesce_ms: u64,
     settle_ms: u64,
     pre_eval: Option<String>,
@@ -756,6 +756,23 @@ async fn run_capture(
     min_ssim: Option<f64>,
     max_tile_diff32: Option<f64>,
 ) -> Result<(), String> {
+    let rtt_ms = match backend {
+        BackendArg::Native => rtt_ms_opt.unwrap_or(40),
+        BackendArg::Wasm => {
+            let eff = rtt_ms_opt.unwrap_or(0);
+            if eff > 0 {
+                return Err(format!(
+                    "--rtt-ms {eff} is not supported with --backend wasm (use --backend native for RTT simulation, or omit --rtt-ms / pass --rtt-ms 0)"
+                ));
+            }
+            if wire_coalesce_ms != 33 {
+                return Err(format!(
+                    "--wire-coalesce-ms {wire_coalesce_ms} is not supported with --backend wasm (Wasm uses the fixed 33ms ScrollWireCoalescer; pass --wire-coalesce-ms 33)"
+                ));
+            }
+            eff
+        }
+    };
     let server_bin = resolve_single_binary(single_binary)?;
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("create out_dir failed: {e}"))?;
 
@@ -842,16 +859,6 @@ async fn run_capture(
             .await?
         }
         BackendArg::Wasm => {
-            if rtt_ms > 0 {
-                return Err(format!(
-                    "--rtt-ms {rtt_ms} is not supported with --backend wasm (use --backend native for RTT simulation, or pass --rtt-ms 0)"
-                ));
-            }
-            if wire_coalesce_ms != 33 {
-                return Err(format!(
-                    "--wire-coalesce-ms {wire_coalesce_ms} is not supported with --backend wasm (Wasm uses the fixed 33ms ScrollWireCoalescer; pass --wire-coalesce-ms 33)"
-                ));
-            }
             let chrome = chrome_bin.unwrap_or_else(default_chrome_bin);
             record_wasm_session(
                 &chrome,
@@ -1364,7 +1371,14 @@ async fn record_wasm_session(
     Ok(recorded)
 }
 
-fn load_png_dir(dir: &Path) -> Result<Vec<Arc<RgbaImage>>, String> {
+fn is_harness_frame_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("frame_").and_then(|s| s.strip_suffix(".png")) else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn load_png_dir(dir: &Path) -> Result<Vec<(String, Arc<RgbaImage>)>, String> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|e| format!("read dir {} failed: {e}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -1373,9 +1387,14 @@ fn load_png_dir(dir: &Path) -> Result<Vec<Arc<RgbaImage>>, String> {
     paths.sort();
     let mut imgs = Vec::with_capacity(paths.len());
     for p in paths {
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned();
         let bytes =
             std::fs::read(&p).map_err(|e| format!("read {} failed: {e}", p.display()))?;
-        imgs.push(Arc::new(RgbaImage::decode_png(&bytes)?));
+        imgs.push((name, Arc::new(RgbaImage::decode_png(&bytes)?)));
     }
     Ok(imgs)
 }
@@ -1388,7 +1407,8 @@ fn prepare_clean_png_dir(dir: &Path) -> Result<(), String> {
         .flatten()
     {
         let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) == Some("png") {
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if is_harness_frame_name(fname) {
             std::fs::remove_file(&p)
                 .map_err(|e| format!("remove stale {} failed: {e}", p.display()))?;
         }
@@ -1397,19 +1417,49 @@ fn prepare_clean_png_dir(dir: &Path) -> Result<(), String> {
 }
 
 fn extract_video_to_pngs(video: &Path, dst_dir: &Path) -> Result<(), String> {
-    prepare_clean_png_dir(dst_dir)?;
+    if !video.is_file() {
+        return Err(format!("input video does not exist: {}", video.display()));
+    }
+    let stage = dst_dir.with_file_name(format!(
+        "{}_tmp_{}",
+        dst_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("extract"),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage)
+        .map_err(|e| format!("create {} failed: {e}", stage.display()))?;
     let status = std::process::Command::new("ffmpeg")
         .arg("-y")
         .arg("-loglevel")
         .arg("error")
         .arg("-i")
         .arg(video)
-        .arg(dst_dir.join("frame_%05d.png"))
+        .arg(stage.join("frame_%05d.png"))
         .status()
-        .map_err(|e| format!("ffmpeg decode failed: {e}"))?;
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&stage);
+            format!("ffmpeg decode failed: {e}")
+        })?;
     if !status.success() {
+        let _ = std::fs::remove_dir_all(&stage);
         return Err(format!("ffmpeg failed extracting {}", video.display()));
     }
+    prepare_clean_png_dir(dst_dir)?;
+    for entry in std::fs::read_dir(&stage)
+        .map_err(|e| format!("read {} failed: {e}", stage.display()))?
+        .flatten()
+    {
+        let src = entry.path();
+        if let Some(name) = src.file_name() {
+            let dst = dst_dir.join(name);
+            std::fs::rename(&src, &dst)
+                .map_err(|e| format!("move {} -> {} failed: {e}", src.display(), dst.display()))?;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&stage);
     Ok(())
 }
 
@@ -1428,11 +1478,14 @@ fn run_compare(
 ) -> Result<(), String> {
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("create out_dir failed: {e}"))?;
 
+    let pid = std::process::id();
+    let mut temp_dirs: Vec<PathBuf> = Vec::new();
     let resolved_ref_dir = match (ref_dir, ref_video) {
         (Some(d), _) => d,
         (None, Some(v)) => {
-            let d = out_dir.join("_extracted_ref");
+            let d = out_dir.join(format!("_extracted_ref_{pid}"));
             extract_video_to_pngs(&v, &d)?;
+            temp_dirs.push(d.clone());
             d
         }
         (None, None) => return Err("provide --ref-dir or --ref-video".into()),
@@ -1440,29 +1493,39 @@ fn run_compare(
     let resolved_cand_dir = match (cand_dir, cand_video) {
         (Some(d), _) => d,
         (None, Some(v)) => {
-            let d = out_dir.join("_extracted_cand");
+            let d = out_dir.join(format!("_extracted_cand_{pid}"));
             extract_video_to_pngs(&v, &d)?;
+            temp_dirs.push(d.clone());
             d
         }
         (None, None) => return Err("provide --cand-dir or --cand-video".into()),
     };
 
-    let ref_frames = load_png_dir(&resolved_ref_dir)?;
-    let cand_frames = load_png_dir(&resolved_cand_dir)?;
-    if ref_frames.is_empty() || cand_frames.is_empty() {
+    let ref_entries = load_png_dir(&resolved_ref_dir)?;
+    let cand_entries = load_png_dir(&resolved_cand_dir)?;
+    if ref_entries.is_empty() || cand_entries.is_empty() {
         return Err(format!(
             "no PNG frames found to compare (ref={}, cand={})",
-            ref_frames.len(),
-            cand_frames.len()
+            ref_entries.len(),
+            cand_entries.len()
         ));
     }
-    if ref_frames.len() != cand_frames.len() {
+    if ref_entries.len() != cand_entries.len() {
         return Err(format!(
             "incomplete recording pair: ref has {} frames, cand has {} frames",
-            ref_frames.len(),
-            cand_frames.len()
+            ref_entries.len(),
+            cand_entries.len()
         ));
     }
+    for (i, ((rname, _), (cname, _))) in ref_entries.iter().zip(cand_entries.iter()).enumerate() {
+        if rname != cname {
+            return Err(format!(
+                "mismatched frame identity at index {i}: ref has '{rname}', cand has '{cname}'"
+            ));
+        }
+    }
+    let ref_frames: Vec<Arc<RgbaImage>> = ref_entries.into_iter().map(|(_, img)| img).collect();
+    let cand_frames: Vec<Arc<RgbaImage>> = cand_entries.into_iter().map(|(_, img)| img).collect();
     let n = ref_frames.len();
 
     let mut analyses = Vec::with_capacity(n);
@@ -1501,7 +1564,7 @@ fn run_compare(
         "cand_dir": resolved_cand_dir.display().to_string(),
         "fps": fps,
     });
-    emit_outputs_and_check(
+    let res = emit_outputs_and_check(
         &out_dir,
         &ref_frames[..n],
         &cand_refs,
@@ -1512,7 +1575,11 @@ fn run_compare(
         extra_meta,
         min_ssim,
         max_tile_diff32,
-    )
+    );
+    for d in temp_dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1531,9 +1598,9 @@ fn emit_outputs_and_check(
     let summary = summarize_video(analyses);
 
     // Build all triptych RGB frames for MP4 + pick top-5 worst frames for contact sheet.
-    let mut video_rgb_frames: Vec<Vec<u8>> = Vec::with_capacity(analyses.len());
-    let mut out_w = 0u32;
-    let mut out_h = 0u32;
+    let mut video_rgb_frames: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(analyses.len());
+    let mut max_w = 0u32;
+    let mut max_h = 0u32;
 
     for i in 0..analyses.len() {
         let (w, h, rgb) = render_triptych_frame_rgb(
@@ -1542,9 +1609,9 @@ fn emit_outputs_and_check(
             &analyses[i],
             panel_scale,
         );
-        out_w = w;
-        out_h = h;
-        video_rgb_frames.push(rgb);
+        max_w = max_w.max(w);
+        max_h = max_h.max(h);
+        video_rgb_frames.push((w, h, rgb));
     }
 
     // Select up to 5 most severe distinct frames (spaced by >= 4 frames when possible).
@@ -1576,7 +1643,7 @@ fn emit_outputs_and_check(
     }
     let contact_frames: Vec<(u32, u32, Vec<u8>)> = selected
         .iter()
-        .map(|&idx| (out_w, out_h, video_rgb_frames[idx].clone()))
+        .map(|&idx| video_rgb_frames[idx].clone())
         .collect();
     let worst_png = out_dir.join("worst_frames.png");
     write_contact_sheet_png(&worst_png, &contact_frames)?;
@@ -1584,13 +1651,34 @@ fn emit_outputs_and_check(
     let mut mp4_path = None;
     let mut slowmo_path = None;
     if !no_video && !video_rgb_frames.is_empty() {
+        let normalized_frames: Vec<Vec<u8>> = video_rgb_frames
+            .iter()
+            .map(|(w, h, rgb)| {
+                if *w == max_w && *h == max_h {
+                    rgb.clone()
+                } else {
+                    let mw = max_w as usize;
+                    let mh = max_h as usize;
+                    let fw = *w as usize;
+                    let fh = *h as usize;
+                    let mut out = vec![15u8; mw * mh * 3];
+                    let row_bytes = fw.min(mw) * 3;
+                    for y in 0..fh.min(mh) {
+                        let s = y * fw * 3;
+                        let d = y * mw * 3;
+                        out[d..d + row_bytes].copy_from_slice(&rgb[s..s + row_bytes]);
+                    }
+                    out
+                }
+            })
+            .collect();
         let p_rt = out_dir.join("comparison.mp4");
-        encode_mp4_from_rgb_frames(&p_rt, out_w, out_h, fps, &video_rgb_frames)?;
+        encode_mp4_from_rgb_frames(&p_rt, max_w, max_h, fps, &normalized_frames)?;
         mp4_path = Some(p_rt.display().to_string());
 
         let p_slow = out_dir.join("comparison_slowmo.mp4");
         let slow_fps = (fps / 5).max(8);
-        encode_mp4_from_rgb_frames(&p_slow, out_w, out_h, slow_fps, &video_rgb_frames)?;
+        encode_mp4_from_rgb_frames(&p_slow, max_w, max_h, slow_fps, &normalized_frames)?;
         slowmo_path = Some(p_slow.display().to_string());
     }
 

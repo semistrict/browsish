@@ -160,17 +160,23 @@ impl OopifComposer {
             } else {
                 inherited_scroll_id
             };
-            // Express the iframe's clip in `eff_scroll_id`'s unscrolled space when at depth == 0
-            // so the iframe clip scrolls cleanly alongside the iframe during optimistic root scroll.
-            let eff_clip_scroll_id = if depth == 0 {
-                layer.scroll_id
-            } else {
-                inherited_clip_scroll_id
-            };
             let eff_sticky = if depth == 0 {
                 layer.sticky
             } else {
                 inherited_sticky
+            };
+            // Express the iframe's clip in `eff_scroll_id`'s unscrolled space when non-sticky
+            // so the iframe clip scrolls cleanly alongside the iframe during optimistic root scroll.
+            // When the root iframe itself is sticky, clients subtract scroll from `clip_rect`
+            // without applying sticky displacement, so emit its viewport clip in screen space
+            // (`clip_scroll_id = 0`) at its captured sticky position instead of clipping it away.
+            let root_sticky_iframe = depth == 0 && eff_sticky.is_some();
+            let eff_clip_scroll_id = if root_sticky_iframe {
+                0
+            } else if depth == 0 {
+                layer.scroll_id
+            } else {
+                inherited_clip_scroll_id
             };
 
             let mut local_xform = layer.transform;
@@ -182,7 +188,13 @@ impl OopifComposer {
             }
             let combined_xform = mat_mul(outer_xform, local_xform);
 
-            let mut iframe_clip = map_rect(combined_xform, dst_rect);
+            let mut iframe_clip = if root_sticky_iframe {
+                let (sx, sy) = cumulative_scroll(current_scrolls, layer.scroll_id);
+                let (stx, sty) = child_sticky_offset(current_scrolls, eff_sticky);
+                offset_rect(map_rect(combined_xform, dst_rect), -(sx - stx), -(sy - sty))
+            } else {
+                map_rect(combined_xform, dst_rect)
+            };
             if let Some(lc) = layer.clip_rect {
                 let mapped_lc = if depth == 0 {
                     // Convert `lc` from `layer.clip_scroll_id` unscrolled space into `eff_clip_scroll_id` space.
@@ -676,5 +688,89 @@ mod tests {
         assert_eq!(layers[0].clip_rect, Some(Rect::new(110.0, 90.0, 390.0, 170.0)));
         // Sticky header: iframe (100, 40) + (0, 0) = (100, 40)
         assert_eq!(layers[1].transform, [1.0, 0.0, 100.0, 0.0, 1.0, 40.0]);
+    }
+
+    #[test]
+    fn sticky_root_iframe_keeps_visible_viewport_clip_at_sticky_position() {
+        let mut composer = OopifComposer::default();
+        let root_tok = 0x30;
+        let child_tok = 0x40;
+
+        composer.update_scene(
+            child_tok,
+            1,
+            300.0,
+            60.0,
+            1.0,
+            0xFFFF_0000,
+            vec![],
+            vec![LayerQuad {
+                layer_id: 21,
+                scroll_id: 0,
+                clip_scroll_id: 0,
+                opacity: 1.0,
+                transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                clip_rect: None,
+                kind: LayerQuadKind::SolidColor {
+                    rect: Rect::xywh(0.0, 0.0, 300.0, 60.0),
+                    color: 0xFF00_FF00,
+                },
+                blend_mode: BlendMode::SrcOver,
+                filter_blur_sigma: 0.0,
+                backdrop_blur_sigma: 0.0,
+                sticky: None,
+            }],
+        );
+
+        // 60px-high iframe at normal top=100, top:0 sticky across [100..500], document scrolled to y=200.
+        // Screen position is y=0..60 (`100 - 200 + (200 - 100) = 0`), so viewport clip MUST be y=0..60!
+        composer.update_scene(
+            root_tok,
+            1,
+            800.0,
+            600.0,
+            1.0,
+            0xFFFF_FFFF,
+            vec![ScrollNode {
+                scroll_id: 1,
+                parent_scroll_id: 0,
+                viewport_rect: Rect::xywh(0.0, 0.0, 800.0, 600.0),
+                content_w: 800.0,
+                content_h: 2000.0,
+                scroll_x: 0.0,
+                scroll_y: 200.0,
+            }],
+            vec![LayerQuad {
+                layer_id: 1,
+                scroll_id: 1,
+                clip_scroll_id: 0,
+                opacity: 1.0,
+                transform: [1.0, 0.0, 0.0, 0.0, 1.0, 100.0],
+                clip_rect: None,
+                kind: LayerQuadKind::ExternalTexture {
+                    surface_id: child_tok,
+                    dst_rect: Rect::xywh(0.0, 0.0, 300.0, 60.0),
+                },
+                blend_mode: BlendMode::SrcOver,
+                filter_blur_sigma: 0.0,
+                backdrop_blur_sigma: 0.0,
+                sticky: Some(bvs_proto::StickyConstraint {
+                    scroll_id: 1,
+                    start_x: 0.0,
+                    end_x: 0.0,
+                    start_y: 100.0,
+                    end_y: 500.0,
+                }),
+            }],
+        );
+
+        let ServerMessage::SceneFrame { layers, .. } = composer.compose(1).unwrap() else {
+            panic!("expected SceneFrame");
+        };
+        assert_eq!(layers.len(), 2);
+        for l in &layers {
+            assert_eq!(l.clip_scroll_id, 0);
+            assert_eq!(l.clip_rect, Some(Rect::new(0.0, 0.0, 300.0, 60.0)));
+        }
     }
 }
