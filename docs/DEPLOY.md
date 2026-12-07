@@ -58,6 +58,7 @@ sudo systemctl enable --now browsish-server
 - **Idle shutdown (`src/idle_policy.ts`):** a running browser goes to sleep (profile saved to R2, container stopped) when either holds, checked on every 2-minute alarm:
   - nobody is connected and nothing has happened for 10 minutes;
   - nobody has used it for 30 minutes (no key, click, scroll, navigation, CDP or MCP command, and no tab playing audio), even with viewers connected. Their connections close with `4011 browsish:asleep`; the page shows "went to sleep" and wakes the browser on a click. A tab left open in the background no longer holds a container all day.
+  - A browser put to sleep this way, or with `POST /_browsish/sleep`, stays asleep until woken on purpose: its page opened or reloaded, Wake (`POST /_browsish/boot`), the dashboard, or an agent. What a page sends on its own (viewer and events sockets reconnecting, settings reads) gets `4011` or `503 asleep` instead of starting it, so tabs opened before clients understood `4011` cannot keep waking it.
   - The web client also disconnects a tab hidden for 2 minutes, and the macOS app disconnects its views after 2 minutes out of the foreground. The app's exit-node tunnel and device bridge connect only while its view is connected; they never wake or hold a browser (the Worker answers them `503 asleep` while it sleeps).
   - Containers run a custom size, 4 vCPU / 6 GiB / 20 GB (`INSTANCE` in `src/index.ts`): CPU is billed as used, memory as provisioned, and browsers use about 1 GiB (4.1 GiB at most seen as of December 2026).
 

@@ -213,6 +213,23 @@ interface ContainerActivity {
   last_input_ms?: number;
 }
 
+/**
+ * What a sleeping browser answers a request that may not wake it (see idle_policy.ts): a
+ * WebSocket closed with WS_CLOSE_ASLEEP, anything else a 503.
+ */
+function asleepResponse(isWsUpgrade: boolean): Response {
+  if (isWsUpgrade) {
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    server.close(WS_CLOSE_ASLEEP, WS_CLOSE_ASLEEP_REASON);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  return Response.json(
+    { error: "asleep", message: "The browser is asleep; open it to wake it." },
+    { status: 503, headers: { "Cache-Control": "no-store" } },
+  );
+}
+
 function toBase64Url(bytes: Uint8Array): string {
   let binary = "";
   for (let i = 0; i < bytes.byteLength; i++) {
@@ -615,6 +632,39 @@ function buildInjectedClientSnippet(params: {
     }
     return origFetch(input, init);
   };
+
+  // A browser put to sleep stays asleep until woken on purpose (idle_policy.ts). The client's
+  // Wake on the "went to sleep" overlay only reconnects, which alone would be told it still
+  // sleeps: start the browser first (POST _browsish/boot returns once it is up), then hand the
+  // client its click back.
+  (() => {
+    let replaying = false;
+    const wakeFirst = (ev) => {
+      if (replaying) {
+        replaying = false;
+        return;
+      }
+      const overlay = document.getElementById("wake-overlay");
+      if (!overlay || !overlay.classList.contains("asleep")) return;
+      if (ev.type === "click" && !overlay.contains(ev.target)) return;
+      if (ev.type === "keydown" && ev.key !== "Enter" && ev.key !== " ") return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      overlay.classList.remove("asleep");
+      const msg = overlay.querySelector(".wake-msg");
+      if (msg) msg.textContent = "Waking your cloud browser…";
+      const button = overlay.querySelector(".wake-btn");
+      if (button) button.hidden = true;
+      origFetch(CFG.basePath + "_browsish/boot", { method: "POST" })
+        .catch(() => {})
+        .finally(() => {
+          replaying = true;
+          overlay.click();
+        });
+    };
+    document.addEventListener("click", wakeFirst, true);
+    document.addEventListener("keydown", wakeFirst, true);
+  })();
 
   // Rewrite download anchor clicks (/api/downloads/...) to stay under /i/<token>/
   const origCreate = document.createElement.bind(document);
@@ -2977,6 +3027,21 @@ export class BrowsishContainer extends DurableObject<Env> {
   }
 
   /**
+   * Puts the browser to sleep until someone wakes it on purpose (idle_policy.ts): its clients
+   * are told so, and only an explicit wake starts it again.
+   */
+  private async sleepUntilWoken(instanceId: string, reason: string): Promise<SnapshotRecord | null> {
+    this.setState("asleep_until_woken", "1");
+    this.closeClientsAsleep();
+    return await this.quiesceAndSnapshotAndDestroy(instanceId, reason);
+  }
+
+  /** Whether the browser is asleep and may only be woken on purpose. */
+  private isAsleepUntilWoken(): boolean {
+    return this.getState("asleep_until_woken") === "1" && !this.requireContainer().running;
+  }
+
+  /**
    * The cladefs cell holding this instance's profile volume, once it has one. An instance with
    * one boots onto it from then on, and its running container (if any) has it at /data.
    */
@@ -3538,6 +3603,9 @@ export class BrowsishContainer extends DurableObject<Env> {
     publicOrigin: string | null = null,
     accountTs?: { version: number; authKey: string; exitNode: string } | null,
   ): Promise<void> {
+    // Every caller wakes the browser on purpose: what a page sends on its own stops at the
+    // asleep gate in fetchInner while it sleeps.
+    this.deleteState("asleep_until_woken");
     const container = this.requireContainer();
     const currentImage = this.getCurrentImageRef();
 
@@ -4025,13 +4093,13 @@ export class BrowsishContainer extends DurableObject<Env> {
           console.log(
             `[${instanceId}] Idle for ${quietS}s with 0 clients; snapshotting and shutting down`,
           );
+          await this.quiesceAndSnapshotAndDestroy(instanceId, verdict.rule);
         } else {
           console.log(
             `[${instanceId}] No input for ${quietS}s with ${reading.activeClients} client(s) connected; putting to sleep`,
           );
-          this.closeClientsAsleep();
+          await this.sleepUntilWoken(instanceId, verdict.rule);
         }
-        await this.quiesceAndSnapshotAndDestroy(instanceId, verdict.rule);
         return;
       }
 
@@ -4333,9 +4401,12 @@ export class BrowsishContainer extends DurableObject<Env> {
         }
       }
 
-      await this.ensureRunning(instanceId, startUrl, publicOrigin);
       // Reading Tailscale's state (the settings panel polls it while you log in) is not using the
-      // browser; changing it is.
+      // browser, nor reason to wake it; changing it is.
+      if (request.method === "GET" && this.isAsleepUntilWoken()) {
+        return asleepResponse(false);
+      }
+      await this.ensureRunning(instanceId, startUrl, publicOrigin);
       if (request.method === "GET") {
         this.touchActivity();
       } else {
@@ -4535,7 +4606,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         if (!container.running) {
           return Response.json({ ok: true, alreadyStopped: true });
         }
-        const row = await this.quiesceAndSnapshotAndDestroy(instanceId, "manual-sleep");
+        const row = await this.sleepUntilWoken(instanceId, "manual-sleep");
         return Response.json({ ok: true, snapshot: row });
       });
     }
@@ -5044,6 +5115,12 @@ export class BrowsishContainer extends DurableObject<Env> {
       const bootHeaders = new Headers(bootRes.headers);
       bootHeaders.set("X-Browsish-Boot-Page", "1");
       return new Response(bootRes.body, { status: bootRes.status, headers: bootHeaders });
+    }
+
+    // Requests a page sends on its own (a viewer reconnecting, its events socket, its settings)
+    // do not wake a browser put to sleep; opening the page above, or Wake, does.
+    if (this.isAsleepUntilWoken()) {
+      return asleepResponse(isWsUpgrade);
     }
 
     // Automatically start (or restore / migrate) the container for this instance.

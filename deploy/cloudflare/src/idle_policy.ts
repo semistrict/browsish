@@ -19,6 +19,12 @@ export const IDLE_SHUTDOWN_MS = 10 * 60 * 1000;
 /** How long a browser stays up with no input, whoever is connected. */
 export const INPUT_IDLE_SHUTDOWN_MS = 30 * 60 * 1000;
 
+// A browser put to sleep, by the inactive rule or on request, stays asleep until someone wakes
+// it on purpose: opens or reloads its page, presses Wake (which calls /_browsish/boot), opens it
+// from the dashboard, or an agent uses it. A viewer reconnecting on its own does not, nor does
+// anything else a page sends unasked; tabs opened before clients understood WS_CLOSE_ASLEEP
+// reconnect within seconds, and would otherwise keep their browser up all day.
+
 /** WebSocket close code telling a viewer the browser fell asleep: show it, don't reconnect. */
 export const WS_CLOSE_ASLEEP = 4011;
 export const WS_CLOSE_ASLEEP_REASON = "browsish:asleep";
