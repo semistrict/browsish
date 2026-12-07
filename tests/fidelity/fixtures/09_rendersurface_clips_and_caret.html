@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>08 Non-Origin RenderSurface Clips, Modals, and Text Caret</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1280px;
+    height: 800px;
+    overflow: hidden;
+    background: #0d0d0d;
+    color: #ffffff;
+    font-family: Arial, sans-serif;
+  }
+
+  /* Subtle background stripes so backdrop-filter blur has visible detail behind it. */
+  .bg-grid {
+    position: fixed;
+    inset: 0;
+    background:
+      repeating-linear-gradient(
+        90deg,
+        #10131a 0px,
+        #10131a 32px,
+        #161b26 32px,
+        #161b26 64px
+      );
+  }
+
+  /* 1. Centered modal inside a non-origin RenderSurface (backdrop-filter + transform +
+     overflow: hidden composited inner content).
+     Mirrors ChatGPT's login modal centered via CSS transform inside a RenderSurface. */
+  .modal-surface {
+    position: fixed;
+    left: 0;
+    top: 0;
+    transform: translate3d(440px, 140px, 0);
+    will-change: transform;
+    width: 400px;
+    height: 340px;
+    opacity: 0.995;
+    backdrop-filter: blur(8px);
+    background: #303030;
+    border-radius: 20px;
+    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.5);
+  }
+  .modal-scroll {
+    width: 400px;
+    height: 340px;
+    overflow: hidden;
+    padding: 36px 40px;
+  }
+  .modal-inner {
+    will-change: transform;
+  }
+  .modal-title {
+    font-size: 28px;
+    font-weight: 700;
+    text-align: center;
+    color: #ffffff;
+    margin-bottom: 24px;
+  }
+  .modal-sub {
+    font-size: 15px;
+    color: #d0d0d0;
+    text-align: center;
+    margin-bottom: 36px;
+  }
+  .modal-cta {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 52px;
+    border-radius: 26px;
+    background: #ffffff;
+    color: #111111;
+    font-size: 16px;
+    font-weight: 700;
+  }
+
+  /* 2. Bottom-anchored backdrop-filter composer pill with focused contenteditable caret
+     inside an overflow-clipped inner wrapper (matches ChatGPT's conversation composer). */
+  .composer {
+    position: fixed;
+    left: 0;
+    top: 0;
+    transform: translate3d(360px, 700px, 0);
+    will-change: transform;
+    width: 560px;
+    height: 64px;
+    background: rgba(48, 48, 48, 0.88);
+    backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 32px;
+    display: flex;
+    align-items: center;
+    padding: 0 28px;
+  }
+  .editor-wrap {
+    flex: 1;
+    height: 32px;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+  }
+  #editor {
+    flex: 1;
+    height: 28px;
+    overflow: auto;
+    color: #ffffff;
+    caret-color: #ffffff;
+    font: 18px/28px Arial, sans-serif;
+    white-space: pre;
+    outline: none;
+  }
+
+  /* 3. Offset RenderSurface with overflow: hidden clipping a composited child that overflows. */
+  .clip-card-surface {
+    position: fixed;
+    left: 0;
+    top: 0;
+    transform: translate(60px, 180px);
+    width: 260px;
+    height: 180px;
+    opacity: 0.98;
+    backdrop-filter: blur(4px);
+    background: #1f2430;
+    overflow: hidden;
+  }
+  .clip-card-child {
+    will-change: transform;
+    padding: 20px;
+  }
+  .inside-green {
+    width: 200px;
+    height: 60px;
+    background: #22c55e;
+  }
+  .overflow-red {
+    margin-top: 140px;
+    width: 200px;
+    height: 80px;
+    background: #ef4444;
+  }
+
+  /* 4. Completely clipped-out composited + backdrop-filter descendant (empty screen clip). */
+  .occluded-host {
+    position: fixed;
+    left: 60px;
+    top: 500px;
+    width: 180px;
+    height: 80px;
+    overflow: hidden;
+    background: #1b1f2a;
+  }
+  .occluded-child {
+    position: relative;
+    top: 140px;
+    width: 160px;
+    height: 60px;
+    background: #ff00ff;
+    backdrop-filter: blur(8px);
+    will-change: transform;
+  }
+
+  /* 5. Single-axis overflow-x: clip (vertical axis is unbounded ~33M px in Blink ClipNode). */
+  .one-axis-clip {
+    position: fixed;
+    left: 940px;
+    top: 180px;
+    width: 140px;
+    height: 140px;
+    overflow-x: clip;
+    overflow-y: visible;
+    background: #1f2430;
+  }
+  .one-axis-child {
+    will-change: transform;
+    display: flex;
+    width: 260px;
+    height: 80px;
+    margin-top: 20px;
+  }
+  .one-axis-green {
+    width: 120px;
+    height: 80px;
+    background: #22c55e;
+    flex-shrink: 0;
+  }
+  .one-axis-red {
+    width: 140px;
+    height: 80px;
+    background: #ef4444;
+    flex-shrink: 0;
+  }
+
+  /* 6. Ancestor EffectNode with filter: blur(8px) wrapping a composited child with its own
+     EffectNode (opacity < 1 + will-change: transform). */
+  .ancestor-blur-host {
+    position: fixed;
+    left: 940px;
+    top: 400px;
+    width: 180px;
+    height: 100px;
+    filter: blur(8px);
+  }
+  .nested-effect-child {
+    width: 140px;
+    height: 60px;
+    margin: 20px;
+    background: #38bdf8;
+    opacity: 0.95;
+    will-change: transform;
+  }
+</style>
+</head>
+<body>
+  <div class="bg-grid"></div>
+
+  <div class="modal-surface" role="dialog" aria-label="Sign in">
+    <div class="modal-scroll">
+      <div class="modal-inner">
+        <div class="modal-title">Log in or sign up</div>
+        <div class="modal-sub">Verify modal content inside a non-origin RenderSurface.</div>
+        <div class="modal-cta">Continue</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="clip-card-surface">
+    <div class="clip-card-child">
+      <div class="inside-green"></div>
+      <div class="overflow-red"></div>
+    </div>
+  </div>
+
+  <div class="occluded-host">
+    <div class="occluded-child"></div>
+  </div>
+
+  <div class="one-axis-clip">
+    <div class="one-axis-child">
+      <div class="one-axis-green"></div>
+      <div class="one-axis-red"></div>
+    </div>
+  </div>
+
+  <div class="ancestor-blur-host">
+    <div class="nested-effect-child"></div>
+  </div>
+
+  <div class="composer">
+    <div class="editor-wrap">
+      <div id="editor" contenteditable="true" spellcheck="false">hello</div>
+    </div>
+  </div>
+
+  <script>
+    window.addEventListener("load", () => {
+      const ed = document.getElementById("editor");
+      ed.focus();
+      const range = document.createRange();
+      range.selectNodeContents(ed);
+      range.collapse(false);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    });
+  </script>
+</body>
+</html>

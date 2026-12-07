@@ -507,7 +507,11 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
       const cc::ClipNode& cn = clip_tree.Node(cid);
       cid = cn.parent_id;
       if (!cn.AppliesLocalClip()) continue;
-      if (cn.clip.width() >= 1e5f || cn.clip.height() >= 1e5f) continue;
+      // Only skip fully unbounded clips (both axes infinite). Single-axis clips
+      // like `overflow-x: clip; overflow-y: visible` have one finite axis and one
+      // ~33M px Blink LayoutUnit sentinel axis — clamp the unbounded axis instead
+      // of dropping the finite clip.
+      if (cn.clip.width() >= 1e5f && cn.clip.height() >= 1e5f) continue;
 
       // Find which scroll node this clip's transform scrolls with.
       uint32_t c_sid = 0;
@@ -531,7 +535,15 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
         continue;
       }
 
-      gfx::RectF scr = cn.clip;
+      constexpr float kMaxClipCoord = 1e5f;
+      const float cl = std::clamp(cn.clip.x(), -kMaxClipCoord, kMaxClipCoord);
+      const float ct = std::clamp(cn.clip.y(), -kMaxClipCoord, kMaxClipCoord);
+      const float cr_x =
+          std::clamp(cn.clip.right(), -kMaxClipCoord, kMaxClipCoord);
+      const float cb =
+          std::clamp(cn.clip.bottom(), -kMaxClipCoord, kMaxClipCoord);
+      gfx::RectF scr(cl, ct, std::max(0.0f, cr_x - cl),
+                     std::max(0.0f, cb - ct));
       if (cn.transform_id > 0 &&
           cn.transform_id < static_cast<int>(transform_tree.size())) {
         scr = transform_tree.ToScreen(cn.transform_id).MapRect(scr);
@@ -561,6 +573,31 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
     }
 
     if (clips_by_scroll.empty()) return;
+
+    // For non-scrolling layers, all ancestor clips apply in fixed screen space
+    // for this frame; intersect every bucket in screen coordinates so neither
+    // fixed nor scrolled container clips are dropped.
+    if (q.scroll_id == 0 && clips_by_scroll.size() > 1) {
+      bool has_acc = false;
+      gfx::RectF acc;
+      for (const auto& [sid, rect] : clips_by_scroll) {
+        gfx::RectF screen_r = rect;
+        if (sid != 0) {
+          auto [csx, csy] = cum_srv_offset(sid);
+          screen_r.Offset(-csx, -csy);
+        }
+        if (!has_acc) {
+          acc = screen_r;
+          has_acc = true;
+        } else {
+          acc.Intersect(screen_r);
+        }
+      }
+      q.clip_scroll_id = 0;
+      q.has_clip = true;
+      q.clip_rect = Rect{acc.x(), acc.y(), acc.right(), acc.bottom()};
+      return;
+    }
 
     // Prefer a clip attached to the layer's scroll chain (so it moves with the
     // layer during optimistic scroll); fall back to fixed (c_sid == 0) clip.
@@ -611,21 +648,36 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
       if (!eff.is_drawn || eff.screen_space_opacity <= 0.0f) {
         continue;
       }
-      // Skip Chromium's internal RenderPass mask layers (e.g. rounded-corner
-      // overflow:hidden dropdown masks with SkBlendMode::kDstIn). Drawing a
-      // kDstIn mask onto the flattened root canvas multiplies everything
-      // outside the mask rect by alpha=0 (wiping the page black/transparent).
-      if (eff.blend_mode == SkBlendMode::kDstIn ||
-          eff.blend_mode == SkBlendMode::kDstOut ||
-          eff.blend_mode == SkBlendMode::kClear) {
-        continue;
-      }
       opacity = eff.screen_space_opacity;
-      blend_mode = BvsSkCanvas::MapBlendMode(eff.blend_mode);
-      for (const cc::FilterOperation& fop : eff.filters.operations()) {
-        if (fop.type() == cc::FilterOperation::BLUR && fop.amount() > 0.0f) {
-          filter_blur = std::max(filter_blur, fop.amount());
+      // Walk the full EffectNode ancestor chain so nested composited layers
+      // inside a RenderPass mask (kDstIn/kDstOut/kClear), ancestor CSS blur
+      // filter, or ancestor mix-blend-mode inherit those effects instead of
+      // only inspecting the leaf node.
+      bool skip_destructive_mask = false;
+      int cur_eff_idx = eff_idx;
+      while (cur_eff_idx > 0 &&
+             cur_eff_idx < static_cast<int>(effect_tree.size())) {
+        const cc::EffectNode& cur_eff = effect_tree.Node(cur_eff_idx);
+        if (cur_eff.blend_mode == SkBlendMode::kDstIn ||
+            cur_eff.blend_mode == SkBlendMode::kDstOut ||
+            cur_eff.blend_mode == SkBlendMode::kClear) {
+          skip_destructive_mask = true;
+          break;
         }
+        if (blend_mode == 0 && cur_eff.blend_mode != SkBlendMode::kSrcOver) {
+          blend_mode = BvsSkCanvas::MapBlendMode(cur_eff.blend_mode);
+        }
+        for (const cc::FilterOperation& fop : cur_eff.filters.operations()) {
+          if (fop.type() == cc::FilterOperation::BLUR && fop.amount() > 0.0f) {
+            filter_blur = filter_blur > 0.0f
+                              ? std::hypot(filter_blur, fop.amount())
+                              : fop.amount();
+          }
+        }
+        cur_eff_idx = cur_eff.parent_id;
+      }
+      if (skip_destructive_mask) {
+        continue;
       }
     }
     if (opacity <= 0.0f) continue;
@@ -711,6 +763,11 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
         bq.transform[5] = static_cast<float>(bd_xform.rc(1, 3)) * inv_dpr;
         apply_scroll_decomposition(bq, bd_xform_id);
         apply_layer_clip(bq, bd_eff.clip_id);
+        if (bq.has_clip && bq.clip_scroll_id == 0 &&
+            (bq.clip_rect.right <= bq.clip_rect.left ||
+             bq.clip_rect.bottom <= bq.clip_rect.top)) {
+          continue;
+        }
         bq.kind = 1;
         bq.solid_rect = bf_local;
         bq.solid_color = 0x00000000u;

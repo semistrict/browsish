@@ -1,3 +1,4 @@
+mod invariants;
 mod metrics;
 
 use std::collections::HashMap;
@@ -23,6 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tower_http::services::ServeDir;
 
+use crate::invariants::{SceneInvariantViolation, validate_cached_scene};
 use crate::metrics::{RgbaImage, compare, write_triptych_png};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -865,6 +867,18 @@ impl FidelityDriver {
         }
     }
 
+    fn scene_violations(&self) -> Vec<SceneInvariantViolation> {
+        match self {
+            Self::Wasm { .. } => Vec::new(),
+            Self::Native(native) => native
+                .renderer
+                .latest_scene
+                .as_ref()
+                .map(validate_cached_scene)
+                .unwrap_or_default(),
+        }
+    }
+
     async fn shutdown(&mut self) {
         if let Self::Wasm { chrome_child, .. } = self {
             chrome_child.shutdown().await;
@@ -929,6 +943,15 @@ async fn run_backend_suite(
         }
 
         let cand_png_bytes = driver.capture_png(name).await?;
+        let violations = driver.scene_violations();
+        if !violations.is_empty() {
+            for v in &violations {
+                eprintln!("[invariant violation] {name} layer {}: {}", v.layer_id, v.message);
+            }
+            if args.min_ssim.is_some() {
+                failed_threshold = true;
+            }
+        }
         let (status, ref_png_bytes) = http_get_bytes(server_port, "/api/reference.png").await?;
         if status != 200 {
             driver.shutdown().await;
@@ -994,6 +1017,7 @@ async fn run_backend_suite(
             "fonts_cached": after.fonts_cached,
             "images_cached": after.images_cached,
             "display_lists_cached": after.pictures_cached,
+            "invariant_violations": violations.iter().map(|v| format!("layer {}: {}", v.layer_id, v.message)).collect::<Vec<_>>(),
             "triptych_png": triptych_path.display().to_string(),
         }));
     }
