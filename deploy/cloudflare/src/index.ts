@@ -2614,14 +2614,16 @@ function buildInjectedClientSnippet(params: {
       if (CFG.mode === "rw") {
         const desktopTsBtn = document.getElementById("browsish-ts-btn");
         const tsLabel = desktopTsBtn ? desktopTsBtn.textContent || "Tailnet" : "Tailnet";
-        addMobileBtn(tsLabel, { full: !CFG.hasDashboard }, () => {
+        addMobileBtn(tsLabel, { full: !CFG.hasDashboard }, (e) => {
+          e.stopPropagation();
           closeMobileDrawer();
           window.dispatchEvent(new CustomEvent("browsish:open-tailnet"));
         });
       }
 
       if (CFG.hasDashboard && CFG.account) {
-        addMobileBtn("MCP server", {}, () => {
+        addMobileBtn("MCP server", {}, (e) => {
+          e.stopPropagation();
           closeMobileDrawer();
           const mcpPop = document.getElementById("browsish-mcp-popover");
           if (mcpPop) mcpPop.classList.add("open");
