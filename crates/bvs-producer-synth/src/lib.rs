@@ -547,6 +547,7 @@ impl SyntheticProducer {
                     blend_mode: BlendMode::SrcOver,
                     filter_blur_sigma: 0.0,
                     backdrop_blur_sigma: 0.0,
+                    sticky: None,
                 },
                 LayerQuad {
                     layer_id: LAYER_HEADER,
@@ -561,6 +562,7 @@ impl SyntheticProducer {
                     blend_mode: BlendMode::SrcOver,
                     filter_blur_sigma: 0.0,
                     backdrop_blur_sigma: 0.0,
+                    sticky: None,
                 },
                 LayerQuad {
                     layer_id: LAYER_PULSE,
@@ -575,6 +577,7 @@ impl SyntheticProducer {
                     blend_mode: BlendMode::SrcOver,
                     filter_blur_sigma: 0.0,
                     backdrop_blur_sigma: 0.0,
+                    sticky: None,
                 },
             ],
         });

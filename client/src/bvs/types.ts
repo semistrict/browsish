@@ -146,6 +146,14 @@ export type LayerQuadKind =
   | { kind: "SolidColor"; rect: Rect; color: number }
   | { kind: "ExternalTexture"; surfaceId: bigint; dstRect: Rect };
 
+export interface StickyConstraint {
+  scrollId: number;
+  startX: number;
+  endX: number;
+  startY: number;
+  endY: number;
+}
+
 export interface LayerQuad {
   layerId: number;
   scrollId: number;
@@ -157,6 +165,7 @@ export interface LayerQuad {
   blendMode: number;
   filterBlurSigma: number;
   backdropBlurSigma: number;
+  sticky?: StickyConstraint;
 }
 
 export interface SelectOptionItem {

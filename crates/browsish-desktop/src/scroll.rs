@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use bvs_proto::ScrollNode;
+use bvs_proto::{Rect, ScrollNode, StickyConstraint};
 
 #[derive(Debug, Clone)]
 struct ScrollState {
@@ -82,16 +82,19 @@ impl ScrollPredictor {
 
     pub fn hit_test(&self, x: f32, y: f32) -> Option<u32> {
         let mut matched = None;
-        for id in &self.order {
-            if let Some(st) = self.states.get(id) {
-                if st.node.viewport_rect.contains(x, y) {
-                    matched = Some(st.node.scroll_id);
-                }
+        for &id in &self.order {
+            if let Some(vp) = self.get_screen_viewport_rect(id)
+                && vp.contains(x, y)
+            {
+                matched = Some(id);
             }
         }
         matched
     }
 
+    /// Applies `(delta_x, delta_y)` starting at `scroll_id` with independent-axis scroll
+    /// chaining up the `parent_scroll_id` hierarchy (so vertical scrolling over a
+    /// horizontally-scrollable nested container like a GitHub table smoothly scrolls the page).
     pub fn apply_local_delta(
         &mut self,
         scroll_id: u32,
@@ -100,26 +103,104 @@ impl ScrollPredictor {
         seq: u64,
         now: Instant,
     ) -> (f32, f32, bool) {
-        let Some(st) = self.states.get_mut(&scroll_id) else {
-            return (0.0, 0.0, false);
-        };
-        let max_x = (st.node.content_w - st.node.viewport_rect.width()).max(0.0);
-        let max_y = (st.node.content_h - st.node.viewport_rect.height()).max(0.0);
-        let next_x = (st.predicted_x + delta_x).clamp(0.0, max_x);
-        let next_y = (st.predicted_y + delta_y).clamp(0.0, max_y);
-        let changed = (next_x - st.predicted_x).abs() > f32::EPSILON
-            || (next_y - st.predicted_y).abs() > f32::EPSILON;
-        st.predicted_x = next_x;
-        st.predicted_y = next_y;
-        st.last_local_seq = seq;
-        st.last_local_at = Some(now);
-        (next_x, next_y, changed)
+        let mut rem_x = delta_x;
+        let mut rem_y = delta_y;
+        let mut cur = scroll_id;
+        let mut any_changed = false;
+        let mut primary_pos = self.get_offset(scroll_id);
+        let mut depth = 0usize;
+
+        while cur != 0 && depth < 16 {
+            if rem_x.abs() <= f32::EPSILON && rem_y.abs() <= f32::EPSILON {
+                break;
+            }
+            depth += 1;
+            let Some(st) = self.states.get_mut(&cur) else {
+                break;
+            };
+            let max_x = (st.node.content_w - st.node.viewport_rect.width()).max(0.0);
+            let max_y = (st.node.content_h - st.node.viewport_rect.height()).max(0.0);
+            let next_x = (st.predicted_x + rem_x).clamp(0.0, max_x);
+            let next_y = (st.predicted_y + rem_y).clamp(0.0, max_y);
+            let used_x = next_x - st.predicted_x;
+            let used_y = next_y - st.predicted_y;
+            if used_x.abs() > f32::EPSILON || used_y.abs() > f32::EPSILON {
+                st.predicted_x = next_x;
+                st.predicted_y = next_y;
+                st.last_local_seq = seq;
+                st.last_local_at = Some(now);
+                if !any_changed {
+                    primary_pos = (next_x, next_y);
+                }
+                any_changed = true;
+                rem_x -= used_x;
+                rem_y -= used_y;
+            }
+            let parent = st.node.parent_scroll_id;
+            if parent == cur {
+                break;
+            }
+            cur = parent;
+        }
+        (primary_pos.0, primary_pos.1, any_changed)
     }
 
     pub fn get_offset(&self, scroll_id: u32) -> (f32, f32) {
         self.states
             .get(&scroll_id)
             .map_or((0.0, 0.0), |st| (st.predicted_x, st.predicted_y))
+    }
+
+    /// Cumulative predicted scroll offset summing `scroll_id` and all of its ancestors.
+    pub fn get_cumulative_offset(&self, scroll_id: u32) -> (f32, f32) {
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        let mut cur = scroll_id;
+        let mut depth = 0usize;
+        while cur != 0 && depth < 16 {
+            depth += 1;
+            let Some(st) = self.states.get(&cur) else {
+                break;
+            };
+            sx += st.predicted_x;
+            sy += st.predicted_y;
+            let parent = st.node.parent_scroll_id;
+            if parent == cur {
+                break;
+            }
+            cur = parent;
+        }
+        (sx, sy)
+    }
+
+    /// Returns a scroll container's current screen-space viewport rect by subtracting its
+    /// ancestor chain's cumulative predicted scroll offset from `node.viewport_rect`.
+    pub fn get_screen_viewport_rect(&self, scroll_id: u32) -> Option<Rect> {
+        let st = self.states.get(&scroll_id)?;
+        let (px, py) = if st.node.parent_scroll_id != 0 {
+            self.get_cumulative_offset(st.node.parent_scroll_id)
+        } else {
+            (0.0, 0.0)
+        };
+        let r = st.node.viewport_rect;
+        Some(Rect::new(r.left - px, r.top - py, r.right - px, r.bottom - py))
+    }
+
+    /// Evaluates a layer's client-side `position: sticky` offset at its scroll container's
+    /// current predicted scroll position.
+    pub fn sticky_offset(&self, sticky: StickyConstraint) -> (f32, f32) {
+        let (px, py) = self.get_offset(sticky.scroll_id);
+        let sx = if sticky.end_x > sticky.start_x {
+            (px - sticky.start_x).clamp(0.0, sticky.end_x - sticky.start_x)
+        } else {
+            0.0
+        };
+        let sy = if sticky.end_y > sticky.start_y {
+            (py - sticky.start_y).clamp(0.0, sticky.end_y - sticky.start_y)
+        } else {
+            0.0
+        };
+        (sx, sy)
     }
 
     pub fn get_node(&self, scroll_id: u32) -> Option<&ScrollNode> {
@@ -285,5 +366,83 @@ mod tests {
         // After 120ms quiescence, reconciles to authoritative server scroll.
         assert!(pred.reconcile_if_quiet(t0 + Duration::from_millis(150)));
         assert_eq!(pred.get_offset(1), (0.0, 240.0));
+    }
+
+    #[test]
+    fn nested_horizontal_table_chains_vertical_scroll_and_tracks_parent_viewport() {
+        let mut pred = ScrollPredictor::default();
+        let t0 = Instant::now();
+        let root = ScrollNode {
+            scroll_id: 3,
+            parent_scroll_id: 0,
+            viewport_rect: Rect::xywh(0.0, 0.0, 640.0, 800.0),
+            content_w: 640.0,
+            content_h: 4000.0,
+            scroll_x: 0.0,
+            scroll_y: 300.0,
+        };
+        let table = ScrollNode {
+            scroll_id: 6,
+            parent_scroll_id: 3,
+            // Document-space (parent-unscrolled) rect at y = 700..820 -> screen y = 400..520
+            viewport_rect: Rect::new(32.0, 700.0, 608.0, 820.0),
+            content_w: 900.0,
+            content_h: 120.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        pred.sync_from_server(&[root, table], 0, t0);
+
+        assert_eq!(
+            pred.get_screen_viewport_rect(6),
+            Some(Rect::new(32.0, 400.0, 608.0, 520.0))
+        );
+        assert_eq!(pred.hit_test(320.0, 450.0), Some(6));
+
+        // Vertical scroll while pointer is over horizontal-only table chains up to root (3).
+        let (_, _, changed) = pred.apply_local_delta(6, 0.0, 80.0, 1, t0);
+        assert!(changed);
+        assert_eq!(pred.get_offset(6), (0.0, 0.0));
+        assert_eq!(pred.get_offset(3), (0.0, 380.0));
+        assert_eq!(pred.get_cumulative_offset(6), (0.0, 380.0));
+        assert_eq!(
+            pred.get_screen_viewport_rect(6),
+            Some(Rect::new(32.0, 320.0, 608.0, 440.0))
+        );
+
+        // Diagonal trackpad wheel scrolls table horizontally and page vertically together.
+        let (_, _, diag_changed) = pred.apply_local_delta(6, 25.0, 40.0, 2, t0);
+        assert!(diag_changed);
+        assert_eq!(pred.get_cumulative_offset(6), (25.0, 420.0));
+    }
+
+    #[test]
+    fn sticky_offset_clamps_smoothly_across_thresholds() {
+        let mut pred = ScrollPredictor::default();
+        let t0 = Instant::now();
+        let root = ScrollNode {
+            scroll_id: 3,
+            parent_scroll_id: 0,
+            viewport_rect: Rect::xywh(0.0, 0.0, 1280.0, 800.0),
+            content_w: 1280.0,
+            content_h: 4000.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        pred.sync_from_server(&[root], 0, t0);
+        let st = StickyConstraint {
+            scroll_id: 3,
+            start_x: 0.0,
+            end_x: 0.0,
+            start_y: 200.0,
+            end_y: 1200.0,
+        };
+        assert_eq!(pred.sticky_offset(st), (0.0, 0.0));
+        pred.apply_local_delta(3, 0.0, 150.0, 1, t0);
+        assert_eq!(pred.sticky_offset(st), (0.0, 0.0));
+        pred.apply_local_delta(3, 0.0, 200.0, 2, t0); // y = 350
+        assert_eq!(pred.sticky_offset(st), (0.0, 150.0));
+        pred.apply_local_delta(3, 0.0, 1050.0, 3, t0); // y = 1400
+        assert_eq!(pred.sticky_offset(st), (0.0, 1000.0));
     }
 }

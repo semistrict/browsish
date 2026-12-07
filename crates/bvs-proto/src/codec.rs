@@ -1274,6 +1274,21 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
                 w.f32(l.filter_blur_sigma);
                 w.f32(l.backdrop_blur_sigma);
             }
+            // Optional backward-compatible trailing sticky constraint table.
+            let sticky_count = layers.iter().filter(|l| l.sticky.is_some()).count();
+            if sticky_count > 0 {
+                w.u16(sticky_count as u16);
+                for (idx, l) in layers.iter().enumerate() {
+                    if let Some(st) = l.sticky {
+                        w.u16(idx as u16);
+                        w.u32(st.scroll_id);
+                        w.f32(st.start_x);
+                        w.f32(st.end_x);
+                        w.f32(st.start_y);
+                        w.f32(st.end_y);
+                    }
+                }
+            }
             MSG_SCENE_FRAME
         }
         ServerMessage::PageMeta {
@@ -1689,7 +1704,25 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                     blend_mode,
                     filter_blur_sigma,
                     backdrop_blur_sigma,
+                    sticky: None,
                 });
+            }
+            if r.remaining() >= 2 {
+                let sticky_count = r.u16()? as usize;
+                let _ = r.checked_cap(sticky_count, 22)?;
+                for _ in 0..sticky_count {
+                    let layer_idx = r.u16()? as usize;
+                    let st = StickyConstraint {
+                        scroll_id: r.u32()?,
+                        start_x: r.f32()?,
+                        end_x: r.f32()?,
+                        start_y: r.f32()?,
+                        end_y: r.f32()?,
+                    };
+                    if let Some(layer) = layers.get_mut(layer_idx) {
+                        layer.sticky = Some(st);
+                    }
+                }
             }
             Ok(ServerMessage::SceneFrame {
                 frame_seq,
@@ -2705,6 +2738,13 @@ mod tests {
                 blend_mode: BlendMode::SrcOver,
                 filter_blur_sigma: 0.0,
                 backdrop_blur_sigma: 0.0,
+                sticky: Some(StickyConstraint {
+                    scroll_id: 1,
+                    start_x: 0.0,
+                    end_x: 0.0,
+                    start_y: 120.0,
+                    end_y: 2400.0,
+                }),
             }],
         };
         let encoded_scene = encode_server_message(&scene);

@@ -461,6 +461,22 @@ pub enum LayerQuadKind {
     ExternalTexture { surface_id: u64, dst_rect: Rect },
 }
 
+/// Client-side piecewise-linear sticky clamp range for `position: sticky` layers.
+///
+/// For any axis with `end > start`, the client evaluates
+/// `sticky_offset(p) = (p - start).clamp(0.0, end - start)` against `scroll_id`'s
+/// local predicted scroll offset `p`. The server subtracts `sticky_offset(srv_p)`
+/// when decomposing `LayerQuad::transform`, so top/bottom/left/right sticky
+/// clamping all share one exact formula with zero snap when crossing thresholds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StickyConstraint {
+    pub scroll_id: u32,
+    pub start_x: f32,
+    pub end_x: f32,
+    pub start_y: f32,
+    pub end_y: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayerQuad {
     pub layer_id: u32,
@@ -473,6 +489,7 @@ pub struct LayerQuad {
     pub blend_mode: BlendMode,
     pub filter_blur_sigma: f32,
     pub backdrop_blur_sigma: f32,
+    pub sticky: Option<StickyConstraint>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

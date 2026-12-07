@@ -81,10 +81,34 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
       static_cast<uint32_t>(tree.background_color().toSkColor());
 
   // Extract real scrollable nodes from cc::ScrollTree so the client can run
-  // 120fps optimistic local scroll (APZ) on cached SkPicture layers.
+  // 120fps optimistic local scroll (APZ) on cached SkPicture layers, preserving
+  // the full nested scroll hierarchy (`parent_scroll_id`) so overflow-auto
+  // tables, code blocks, and carousels scroll in 1:1 lockstep with the page.
   const cc::ScrollTree& scroll_tree = tree.property_trees()->scroll_tree();
+  const cc::ClipTree& clip_tree = tree.property_trees()->clip_tree();
+  const cc::EffectTree& effect_tree = tree.property_trees()->effect_tree();
+  const cc::TransformTree& transform_tree =
+      tree.property_trees()->transform_tree();
+
   std::vector<ScrollNodeData> scroll_nodes;
   std::unordered_map<int, ScrollNodeData> scroll_by_id;
+  std::unordered_map<int, uint32_t> xform_to_scroll_id;
+
+  auto cum_srv_offset = [&](uint32_t sid) -> std::pair<float, float> {
+    float sx = 0.0f;
+    float sy = 0.0f;
+    uint32_t cur = sid;
+    for (int depth = 0; cur != 0 && depth < 16; ++depth) {
+      auto it = scroll_by_id.find(static_cast<int>(cur));
+      if (it == scroll_by_id.end()) break;
+      sx += it->second.scroll_x;
+      sy += it->second.scroll_y;
+      uint32_t parent = it->second.parent_scroll_id;
+      if (parent == cur) break;
+      cur = parent;
+    }
+    return {sx, sy};
+  };
 
   for (const cc::ScrollNode& snode : scroll_tree.nodes()) {
     if (snode.id <= 0) continue;
@@ -102,6 +126,25 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
       continue;
     }
 
+    // Find the nearest emitted ancestor ScrollNode that this container actually
+    // scrolls with in TransformTree (not separated by position:fixed / sticky).
+    uint32_t parent_sid = 0;
+    if (!snode.scrolls_inner_viewport && !snode.scrolls_outer_viewport) {
+      int tid = transform_tree.Node(snode.transform_id).parent_id;
+      while (tid > 0 && tid < static_cast<int>(transform_tree.size())) {
+        const cc::TransformNode& tn = transform_tree.Node(tid);
+        if (tn.sticky_position_constraint_id != cc::kInvalidPropertyNodeId) {
+          break;
+        }
+        auto xit = xform_to_scroll_id.find(tid);
+        if (xit != xform_to_scroll_id.end()) {
+          parent_sid = xit->second;
+          break;
+        }
+        tid = tn.parent_id;
+      }
+    }
+
     const gfx::PointF offset =
         scroll_tree.current_scroll_offset(snode.element_id);
     gfx::RectF vp_rect;
@@ -117,11 +160,17 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
       vp_rect = s_xform.MapRect(vp_rect);
       vp_rect.Scale(inv_dpr);
       vp_rect.Offset(offset.x(), offset.y());
+      // Express nested container's viewport_rect in parent-unscrolled space so
+      // clients subtract cum_pred(parent_scroll_id) to track it at 120fps.
+      if (parent_sid != 0) {
+        auto [psx, psy] = cum_srv_offset(parent_sid);
+        vp_rect.Offset(psx, psy);
+      }
     }
 
     ScrollNodeData data;
     data.scroll_id = static_cast<uint32_t>(snode.id);
-    data.parent_scroll_id = 0;
+    data.parent_scroll_id = parent_sid;
     data.viewport_rect =
         Rect{vp_rect.x(), vp_rect.y(), vp_rect.right(), vp_rect.bottom()};
     data.content_w = static_cast<float>(content.width());
@@ -130,6 +179,7 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
     data.scroll_y = offset.y();
     scroll_nodes.push_back(data);
     scroll_by_id[snode.id] = data;
+    xform_to_scroll_id[snode.transform_id] = data.scroll_id;
   }
 
   // Fallback root scroll node if page isn't scrollable yet so hit-tests stay valid.
@@ -145,78 +195,320 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
     scroll_nodes.push_back(root);
   }
 
-  auto find_scroll_ancestor = [&](int scroll_idx) -> const ScrollNodeData* {
-    int cur = scroll_idx;
-    while (cur > 0 && cur < static_cast<int>(scroll_tree.size())) {
-      auto it = scroll_by_id.find(cur);
-      if (it != scroll_by_id.end()) {
-        return &it->second;
-      }
-      cur = scroll_tree.Node(cur).parent_id;
-    }
-    return nullptr;
-  };
-
-  const cc::ClipTree& clip_tree = tree.property_trees()->clip_tree();
-  const cc::EffectTree& effect_tree = tree.property_trees()->effect_tree();
-  const cc::TransformTree& transform_tree =
-      tree.property_trees()->transform_tree();
   const gfx::RectF dl_prebuffer(-vp_w, -vp_h * 1.5f, vp_w * 3.0f, vp_h * 4.0f);
 
-  auto apply_scroll_decomposition = [&](LayerQuadData& q, int layer_scroll_idx,
-                                        int start_xform_id) {
-    const ScrollNodeData* sdata = find_scroll_ancestor(layer_scroll_idx);
-    if (!sdata) return;
-    const int scroll_xform_id =
-        scroll_tree.Node(static_cast<int>(sdata->scroll_id)).transform_id;
-    bool scrolls_visually = false;
-    bool sticky_pinned = false;
+  auto sticky_fn = [](float p, float a, float b) -> float {
+    return (b > a) ? std::clamp(p - a, 0.0f, b - a) : 0.0f;
+  };
+
+  auto chain_matches_traversed = [&](uint32_t sid,
+                                     const std::unordered_set<uint32_t>& seen) {
+    uint32_t cur = sid;
+    for (int depth = 0; cur != 0 && depth < 16; ++depth) {
+      if (!seen.count(cur)) return false;
+      auto it = scroll_by_id.find(static_cast<int>(cur));
+      if (it == scroll_by_id.end()) return false;
+      uint32_t parent = it->second.parent_scroll_id;
+      if (parent == cur) break;
+      cur = parent;
+    }
+    return true;
+  };
+
+  auto apply_scroll_decomposition = [&](LayerQuadData& q, int start_xform_id) {
+    std::vector<uint32_t> traversed_scrolls;
+    std::unordered_set<uint32_t> traversed_set;
+    std::vector<int> sticky_tids;
+    std::vector<uint32_t> sticky_scroll_above;
+
     int tid = start_xform_id;
     while (tid > 0 && tid < static_cast<int>(transform_tree.size())) {
-      if (tid == scroll_xform_id) {
-        scrolls_visually = true;
-        break;
-      }
-      const cc::TransformNode& tnode = transform_tree.Node(tid);
-      if (tnode.sticky_position_constraint_id != cc::kInvalidPropertyNodeId) {
-        if (const cc::StickyPositionNodeData* sp =
-                transform_tree.GetStickyPositionData(tid)) {
-          const auto& c = sp->constraints;
-          const bool has_room_below =
-              c.scroll_container_relative_containing_block_rect.bottom() >
-              sdata->scroll_y + c.top_offset +
-                  c.scroll_container_relative_sticky_box_rect.height() + 1.0f;
-          const bool top_stuck =
-              c.is_anchored_top && has_room_below &&
-              (std::abs(sp->total_sticky_box_sticky_offset.y()) > 0.5f ||
-               c.scroll_container_relative_sticky_box_rect.y() <=
-                   c.top_offset + 1.0f);
-          const bool scrolls_y =
-              sdata->content_h >
-              (sdata->viewport_rect.bottom - sdata->viewport_rect.top) + 1.0f;
-          const bool scrolls_x =
-              sdata->content_w >
-              (sdata->viewport_rect.right - sdata->viewport_rect.left) + 1.0f;
-          const bool y_stuck =
-              top_stuck ||
-              (!c.is_anchored_top &&
-               std::abs(sp->total_sticky_box_sticky_offset.y()) > 0.5f);
-          const bool x_stuck =
-              std::abs(sp->total_sticky_box_sticky_offset.x()) > 0.5f;
-          if ((!scrolls_y || y_stuck) && (!scrolls_x || x_stuck) &&
-              (y_stuck || x_stuck)) {
-            sticky_pinned = true;
-            break;
+      auto xit = xform_to_scroll_id.find(tid);
+      if (xit != xform_to_scroll_id.end()) {
+        traversed_scrolls.push_back(xit->second);
+        traversed_set.insert(xit->second);
+        for (size_t i = 0; i < sticky_scroll_above.size(); ++i) {
+          if (sticky_scroll_above[i] == 0) {
+            sticky_scroll_above[i] = xit->second;
           }
         }
       }
+      const cc::TransformNode& tnode = transform_tree.Node(tid);
+      if (tnode.sticky_position_constraint_id != cc::kInvalidPropertyNodeId &&
+          transform_tree.GetStickyPositionData(tid) != nullptr) {
+        sticky_tids.push_back(tid);
+        sticky_scroll_above.push_back(0);
+      }
       tid = tnode.parent_id;
     }
-    if (scrolls_visually && !sticky_pinned) {
-      q.scroll_id = sdata->scroll_id;
-      q.clip_scroll_id = sdata->scroll_id;
-      q.transform[2] += sdata->scroll_x;
-      q.transform[5] += sdata->scroll_y;
+
+    if (traversed_scrolls.empty()) return;
+
+    // Pick the innermost traversed scroll node whose parent_scroll_id chain
+    // lies wholly within `traversed_set`.
+    uint32_t chosen_sid = 0;
+    for (uint32_t sid : traversed_scrolls) {
+      if (chain_matches_traversed(sid, traversed_set)) {
+        chosen_sid = sid;
+        break;
+      }
+    }
+    if (chosen_sid == 0) return;
+
+    if (sticky_tids.empty()) {
+      auto [csx, csy] = cum_srv_offset(chosen_sid);
+      q.scroll_id = chosen_sid;
+      q.transform[2] += csx;
+      q.transform[5] += csy;
+      return;
+    }
+
+    // Single sticky constraint: emit exact piecewise-linear transition range
+    // [start, end] so the client evaluates sticky clamping locally at 120fps
+    // across engage and disengage thresholds without detaching or snapping.
+    if (sticky_tids.size() == 1 && sticky_scroll_above[0] != 0) {
+      const uint32_t st_sid = sticky_scroll_above[0];
+      const cc::StickyPositionNodeData* sp =
+          transform_tree.GetStickyPositionData(sticky_tids[0]);
+      auto sit = scroll_by_id.find(static_cast<int>(st_sid));
+      if (sp && sit != scroll_by_id.end()) {
+        const auto& c = sp->constraints;
+        const ScrollNodeData& sdata = sit->second;
+        const auto& sbox = c.scroll_container_relative_sticky_box_rect;
+        const auto& cbox = c.scroll_container_relative_containing_block_rect;
+
+        float ax = 0.0f, bx = 0.0f;
+        float ay = 0.0f, by = 0.0f;
+        if (c.is_anchored_left) {
+          float avail = cbox.right() - sbox.right();
+          if (avail > 0.5f) {
+            ax = sbox.x() - c.constraint_box_rect.x() - c.left_offset;
+            bx = ax + avail;
+          }
+        } else if (c.is_anchored_right) {
+          float avail = cbox.x() - sbox.x();
+          if (avail < -0.5f) {
+            bx = sbox.right() + c.right_offset - c.constraint_box_rect.right();
+            ax = bx + avail;
+          }
+        }
+        if (c.is_anchored_top) {
+          float avail = cbox.bottom() - sbox.bottom();
+          if (avail > 0.5f) {
+            ay = sbox.y() - c.constraint_box_rect.y() - c.top_offset;
+            by = ay + avail;
+          }
+        } else if (c.is_anchored_bottom) {
+          float avail = cbox.y() - sbox.y();
+          if (avail < -0.5f) {
+            by = sbox.bottom() + c.bottom_offset - c.constraint_box_rect.bottom();
+            ay = by + avail;
+          }
+        }
+
+        const float max_x = std::max(
+            0.0f, sdata.content_w - (sdata.viewport_rect.right - sdata.viewport_rect.left));
+        const float max_y = std::max(
+            0.0f, sdata.content_h - (sdata.viewport_rect.bottom - sdata.viewport_rect.top));
+        const bool always_pinned_x =
+            max_x <= 1.0f || (bx > ax && ax <= 0.5f && bx >= max_x - 0.5f);
+        const bool always_pinned_y =
+            max_y <= 1.0f || (by > ay && ay <= 0.5f && by >= max_y - 0.5f);
+
+        // If sticky spans the entire scroll range on every scrollable axis and
+        // has no parent scroll above st_sid, it is permanently viewport-pinned.
+        if (chosen_sid == st_sid && sdata.parent_scroll_id == 0 &&
+            always_pinned_x && always_pinned_y && (bx > ax || by > ay)) {
+          return;
+        }
+
+        if (bx > ax || by > ay) {
+          auto [csx, csy] = cum_srv_offset(chosen_sid);
+          const float cur_st_x = sticky_fn(sdata.scroll_x, ax, bx);
+          const float cur_st_y = sticky_fn(sdata.scroll_y, ay, by);
+          q.scroll_id = chosen_sid;
+          q.transform[2] += csx - cur_st_x;
+          q.transform[5] += csy - cur_st_y;
+          q.has_sticky = true;
+          q.sticky_scroll_id = st_sid;
+          q.sticky_start_x = ax;
+          q.sticky_end_x = bx;
+          q.sticky_start_y = ay;
+          q.sticky_end_y = by;
+          return;
+        }
+      }
+    }
+
+    // Fallback for nested sticky-inside-sticky chains: pin if currently stuck.
+    bool sticky_pinned = false;
+    for (size_t i = 0; i < sticky_tids.size(); ++i) {
+      const cc::StickyPositionNodeData* sp =
+          transform_tree.GetStickyPositionData(sticky_tids[i]);
+      auto sit = scroll_by_id.find(static_cast<int>(sticky_scroll_above[i]));
+      if (!sp || sit == scroll_by_id.end()) continue;
+      const auto& c = sp->constraints;
+      const ScrollNodeData& sdata = sit->second;
+      const bool has_room_below =
+          c.scroll_container_relative_containing_block_rect.bottom() >
+          sdata.scroll_y + c.top_offset +
+              c.scroll_container_relative_sticky_box_rect.height() + 1.0f;
+      const bool top_stuck =
+          c.is_anchored_top && has_room_below &&
+          (std::abs(sp->total_sticky_box_sticky_offset.y()) > 0.5f ||
+           c.scroll_container_relative_sticky_box_rect.y() <=
+               c.top_offset + 1.0f);
+      const bool scrolls_y =
+          sdata.content_h >
+          (sdata.viewport_rect.bottom - sdata.viewport_rect.top) + 1.0f;
+      const bool scrolls_x =
+          sdata.content_w >
+          (sdata.viewport_rect.right - sdata.viewport_rect.left) + 1.0f;
+      const bool y_stuck =
+          top_stuck ||
+          (!c.is_anchored_top &&
+           std::abs(sp->total_sticky_box_sticky_offset.y()) > 0.5f);
+      const bool x_stuck =
+          std::abs(sp->total_sticky_box_sticky_offset.x()) > 0.5f;
+      if ((!scrolls_y || y_stuck) && (!scrolls_x || x_stuck) &&
+          (y_stuck || x_stuck)) {
+        sticky_pinned = true;
+        break;
+      }
+    }
+    if (!sticky_pinned) {
+      auto [csx, csy] = cum_srv_offset(chosen_sid);
+      q.scroll_id = chosen_sid;
+      q.transform[2] += csx;
+      q.transform[5] += csy;
+    }
+  };
+
+  // Extracts non-viewport, non-ScrollNode extra clips from cc::ClipTree in
+  // their own scroll container's unscrolled coordinate space so optimistic
+  // scrolling never clips nested tables or overflow:hidden boxes against a
+  // stale server screen rect (nor crushes offscreen layers to [0,0,0,0]).
+  auto apply_layer_clip = [&](LayerQuadData& q, int clip_idx) {
+    q.clip_scroll_id = 0;
+    q.has_clip = false;
+    if (clip_idx <= 1 || clip_idx >= static_cast<int>(clip_tree.size())) {
+      return;
+    }
+
+    auto matches_layer_scroll_node_box = [&](uint32_t c_sid,
+                                             const gfx::RectF& unscr) -> bool {
+      uint32_t cur = q.scroll_id;
+      for (int depth = 0; cur != 0 && depth < 16; ++depth) {
+        auto it = scroll_by_id.find(static_cast<int>(cur));
+        if (it == scroll_by_id.end()) break;
+        if (it->second.parent_scroll_id == c_sid) {
+          const Rect& vp = it->second.viewport_rect;
+          if (std::abs(unscr.x() - vp.left) <= 1.5f &&
+              std::abs(unscr.y() - vp.top) <= 1.5f &&
+              std::abs(unscr.right() - vp.right) <= 1.5f &&
+              std::abs(unscr.bottom() - vp.bottom) <= 1.5f) {
+            return true;
+          }
+        }
+        uint32_t parent = it->second.parent_scroll_id;
+        if (parent == cur) break;
+        cur = parent;
+      }
+      return false;
+    };
+
+    std::unordered_map<uint32_t, gfx::RectF> clips_by_scroll;
+    int cid = clip_idx;
+    while (cid > 1 && cid < static_cast<int>(clip_tree.size())) {
+      const cc::ClipNode& cn = clip_tree.Node(cid);
+      cid = cn.parent_id;
+      if (!cn.AppliesLocalClip()) continue;
+      if (cn.clip.width() >= 1e5f || cn.clip.height() >= 1e5f) continue;
+
+      // Find which scroll node this clip's transform scrolls with.
+      uint32_t c_sid = 0;
+      bool clip_is_sticky = false;
+      int tid = cn.transform_id;
+      while (tid > 0 && tid < static_cast<int>(transform_tree.size())) {
+        const cc::TransformNode& tn = transform_tree.Node(tid);
+        if (tn.sticky_position_constraint_id != cc::kInvalidPropertyNodeId) {
+          clip_is_sticky = true;
+          break;
+        }
+        auto xit = xform_to_scroll_id.find(tid);
+        if (xit != xform_to_scroll_id.end()) {
+          c_sid = xit->second;
+          break;
+        }
+        tid = tn.parent_id;
+      }
+      if (clip_is_sticky && q.scroll_id != 0) {
+        // Clip lives inside a sticky subtree; do not freeze it in screen space.
+        continue;
+      }
+
+      gfx::RectF scr = cn.clip;
+      if (cn.transform_id > 0 &&
+          cn.transform_id < static_cast<int>(transform_tree.size())) {
+        scr = transform_tree.ToScreen(cn.transform_id).MapRect(scr);
+      }
+      scr.Scale(inv_dpr);
+
+      // Ignore root viewport-sized fixed clips (canvas already clips viewport).
+      if (c_sid == 0 && scr.x() <= 0.5f && scr.y() <= 0.5f &&
+          scr.right() >= vp_w - 0.5f && scr.bottom() >= vp_h - 0.5f) {
+        continue;
+      }
+
+      if (c_sid != 0) {
+        auto [csx, csy] = cum_srv_offset(c_sid);
+        scr.Offset(csx, csy);
+      }
+      if (matches_layer_scroll_node_box(c_sid, scr)) {
+        continue;
+      }
+
+      auto it = clips_by_scroll.find(c_sid);
+      if (it == clips_by_scroll.end()) {
+        clips_by_scroll[c_sid] = scr;
+      } else {
+        it->second.Intersect(scr);
+      }
+    }
+
+    if (clips_by_scroll.empty()) return;
+
+    // Prefer a clip attached to the layer's scroll chain (so it moves with the
+    // layer during optimistic scroll); fall back to fixed (c_sid == 0) clip.
+    uint32_t chosen_clip_sid = 0;
+    bool found = false;
+    uint32_t cur = q.scroll_id;
+    for (int depth = 0; cur != 0 && depth < 16; ++depth) {
+      if (clips_by_scroll.count(cur)) {
+        chosen_clip_sid = cur;
+        found = true;
+        break;
+      }
+      auto it = scroll_by_id.find(static_cast<int>(cur));
+      if (it == scroll_by_id.end()) break;
+      uint32_t parent = it->second.parent_scroll_id;
+      if (parent == cur) break;
+      cur = parent;
+    }
+    if (!found) {
+      if (clips_by_scroll.count(0)) {
+        chosen_clip_sid = 0;
+        found = true;
+      } else {
+        chosen_clip_sid = clips_by_scroll.begin()->first;
+        found = true;
+      }
+    }
+    if (found) {
+      const gfx::RectF& cr = clips_by_scroll.at(chosen_clip_sid);
+      q.clip_scroll_id = chosen_clip_sid;
+      q.has_clip = true;
+      q.clip_rect = Rect{cr.x(), cr.y(), cr.right(), cr.bottom()};
     }
   };
 
@@ -333,23 +625,8 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
         bq.transform[3] = static_cast<float>(bd_xform.rc(1, 0)) * inv_dpr;
         bq.transform[4] = static_cast<float>(bd_xform.rc(1, 1)) * inv_dpr;
         bq.transform[5] = static_cast<float>(bd_xform.rc(1, 3)) * inv_dpr;
-        apply_scroll_decomposition(bq, layer->scroll_tree_index(), bd_xform_id);
-
-        if (bd_eff.clip_id > 1 &&
-            bd_eff.clip_id < static_cast<int>(clip_tree.size())) {
-          const gfx::RectF& cr =
-              clip_tree.Node(bd_eff.clip_id)
-                  .cached_accumulated_rect_in_screen_space;
-          if (!cr.IsEmpty() && cr.width() < 1e6f && cr.height() < 1e6f) {
-            bq.has_clip = true;
-            bq.clip_rect = Rect{
-                cr.x() * inv_dpr,
-                cr.y() * inv_dpr,
-                cr.right() * inv_dpr,
-                cr.bottom() * inv_dpr,
-            };
-          }
-        }
+        apply_scroll_decomposition(bq, bd_xform_id);
+        apply_layer_clip(bq, bd_eff.clip_id);
         bq.kind = 1;
         bq.solid_rect = bf_local;
         bq.solid_color = 0x00000000u;
@@ -374,19 +651,8 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
 
     // Decompose the scroll offset out of ScreenSpaceTransform so the client can
     // translate this cached SkPicture locally at 120fps on wheel/touch input.
-    apply_scroll_decomposition(q, layer->scroll_tree_index(),
-                               layer->transform_tree_index());
-
-    if (layer->is_clipped()) {
-      const gfx::Rect cr = layer->clip_rect();
-      q.has_clip = true;
-      q.clip_rect = Rect{
-          static_cast<float>(cr.x()) * inv_dpr,
-          static_cast<float>(cr.y()) * inv_dpr,
-          static_cast<float>(cr.right()) * inv_dpr,
-          static_cast<float>(cr.bottom()) * inv_dpr,
-      };
-    }
+    apply_scroll_decomposition(q, layer->transform_tree_index());
+    apply_layer_clip(q, layer->clip_tree_index());
 
     const cc::mojom::LayerType type = layer->GetLayerType();
     if (type == cc::mojom::LayerType::kPicture) {

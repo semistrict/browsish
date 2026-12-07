@@ -1281,9 +1281,14 @@ export class BrowsishRenderer {
       let offX = 0;
       let offY = 0;
       if (layer.scrollId !== 0) {
-        const off = this.scroll.getOffset(layer.scrollId);
+        const off = this.scroll.getCumulativeOffset(layer.scrollId);
         offX = off.x;
         offY = off.y;
+      }
+      if (layer.sticky) {
+        const st = this.scroll.stickyOffset(layer.sticky);
+        offX -= st.x;
+        offY -= st.y;
       }
 
       // Skip drawing DisplayList layers whose scrolled screen-space bounds lie
@@ -1314,17 +1319,45 @@ export class BrowsishRenderer {
 
       canvas.save();
 
-      if (layer.clipScrollId !== 0) {
-        const sNode = this.scroll.getNode(layer.clipScrollId);
-        if (sNode) {
-          canvas.clipRect(sNode.viewportRect, ck.ClipOp.Intersect, false);
+      // Clip by every ancestor ScrollNode's dynamically-positioned viewport rect.
+      if (layer.scrollId !== 0) {
+        let cur = layer.scrollId;
+        let depth = 0;
+        while (cur !== 0 && depth < 16) {
+          depth += 1;
+          const vp = this.scroll.getScreenViewportRect(cur);
+          if (vp) {
+            canvas.clipRect(vp, ck.ClipOp.Intersect, false);
+          }
+          const node = this.scroll.getNode(cur);
+          const parent = node ? node.parentScrollId : 0;
+          if (parent === cur) break;
+          cur = parent;
+        }
+      } else if (layer.clipScrollId !== 0 && !layer.clipRect) {
+        const vp = this.scroll.getScreenViewportRect(layer.clipScrollId);
+        if (vp) {
+          canvas.clipRect(vp, ck.ClipOp.Intersect, false);
         }
       }
       if (layer.clipRect) {
-        canvas.clipRect(layer.clipRect, ck.ClipOp.Intersect, true);
+        const coff =
+          layer.clipScrollId !== 0
+            ? this.scroll.getCumulativeOffset(layer.clipScrollId)
+            : { x: 0, y: 0 };
+        canvas.clipRect(
+          [
+            layer.clipRect[0] - coff.x,
+            layer.clipRect[1] - coff.y,
+            layer.clipRect[2] - coff.x,
+            layer.clipRect[3] - coff.y,
+          ],
+          ck.ClipOp.Intersect,
+          true,
+        );
       }
 
-      if (layer.scrollId !== 0) {
+      if (offX !== 0 || offY !== 0) {
         canvas.translate(-offX, -offY);
       }
       canvas.concat([sx, kx, tx, ky, sy, ty, 0, 0, 1]);

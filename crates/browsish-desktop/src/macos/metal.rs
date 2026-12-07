@@ -221,4 +221,27 @@ impl HeadlessMetalSurface {
             })?;
         Ok(data.as_bytes().to_vec())
     }
+
+    pub fn render_and_read_rgba<F>(&mut self, draw: F) -> Result<Vec<u8>, String>
+    where
+        F: FnOnce(&Canvas),
+    {
+        draw(self.surface.canvas());
+        let _ = self.direct_context.flush_submit_and_sync_cpu();
+        let info = ImageInfo::new(
+            (self.px_w, self.px_h),
+            ColorType::RGBA8888,
+            AlphaType::Unpremul,
+            Some(ColorSpace::new_srgb()),
+        );
+        let row_bytes = (self.px_w as usize) * 4;
+        let mut rgba = vec![0u8; row_bytes * (self.px_h as usize)];
+        if !self.surface.read_pixels(&info, &mut rgba, row_bytes, (0, 0)) {
+            return Err(format!(
+                "failed to read RGBA pixels from Metal surface ({}x{})",
+                self.px_w, self.px_h
+            ));
+        }
+        Ok(rgba)
+    }
 }

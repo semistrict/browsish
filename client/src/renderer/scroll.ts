@@ -1,4 +1,4 @@
-import type { ScrollNode } from "../bvs/types";
+import type { Rect, ScrollNode, StickyConstraint } from "../bvs/types";
 
 interface ScrollState {
   node: ScrollNode;
@@ -78,11 +78,12 @@ export class ScrollPredictor {
   }
 
   hitTest(x: number, y: number): number | null {
-    // Walk in reverse insertion order (innermost scroll containers last)
+    // Walk in insertion order so innermost scroll containers win, testing against
+    // dynamically ancestor-scrolled screen viewport rects.
     let matched: number | null = null;
     for (const st of this.states.values()) {
-      const [l, t, r, b] = st.node.viewportRect;
-      if (x >= l && x <= r && y >= t && y <= b) {
+      const vp = this.getScreenViewportRect(st.node.scrollId);
+      if (vp && x >= vp[0] && x <= vp[2] && y >= vp[1] && y <= vp[3]) {
         matched = st.node.scrollId;
       }
     }
@@ -95,25 +96,91 @@ export class ScrollPredictor {
     deltaY: number,
     seq: bigint,
   ): { x: number; y: number; changed: boolean } {
-    const st = this.states.get(scrollId);
-    if (!st) return { x: 0, y: 0, changed: false };
-    const [l, t, r, b] = st.node.viewportRect;
-    const maxX = Math.max(0, st.node.contentW - (r - l));
-    const maxY = Math.max(0, st.node.contentH - (b - t));
-    const nextX = Math.min(maxX, Math.max(0, st.predictedX + deltaX));
-    const nextY = Math.min(maxY, Math.max(0, st.predictedY + deltaY));
-    const changed = nextX !== st.predictedX || nextY !== st.predictedY;
-    st.predictedX = nextX;
-    st.predictedY = nextY;
-    st.lastLocalSeq = seq;
-    st.lastLocalTimeMs = performance.now();
-    return { x: nextX, y: nextY, changed };
+    let remX = deltaX;
+    let remY = deltaY;
+    let cur = scrollId;
+    let anyChanged = false;
+    let primary = this.getOffset(scrollId);
+    const now = performance.now();
+    let depth = 0;
+
+    while (cur !== 0 && depth < 16) {
+      if (Math.abs(remX) <= 1e-6 && Math.abs(remY) <= 1e-6) break;
+      depth += 1;
+      const st = this.states.get(cur);
+      if (!st) break;
+      const [l, t, r, b] = st.node.viewportRect;
+      const maxX = Math.max(0, st.node.contentW - (r - l));
+      const maxY = Math.max(0, st.node.contentH - (b - t));
+      const nextX = Math.min(maxX, Math.max(0, st.predictedX + remX));
+      const nextY = Math.min(maxY, Math.max(0, st.predictedY + remY));
+      const usedX = nextX - st.predictedX;
+      const usedY = nextY - st.predictedY;
+      if (Math.abs(usedX) > 1e-6 || Math.abs(usedY) > 1e-6) {
+        st.predictedX = nextX;
+        st.predictedY = nextY;
+        st.lastLocalSeq = seq;
+        st.lastLocalTimeMs = now;
+        if (!anyChanged) {
+          primary = { x: nextX, y: nextY };
+        }
+        anyChanged = true;
+        remX -= usedX;
+        remY -= usedY;
+      }
+      const parent = st.node.parentScrollId;
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return { x: primary.x, y: primary.y, changed: anyChanged };
   }
 
   getOffset(scrollId: number): { x: number; y: number } {
     const st = this.states.get(scrollId);
     if (!st) return { x: 0, y: 0 };
     return { x: st.predictedX, y: st.predictedY };
+  }
+
+  getCumulativeOffset(scrollId: number): { x: number; y: number } {
+    let sx = 0;
+    let sy = 0;
+    let cur = scrollId;
+    let depth = 0;
+    while (cur !== 0 && depth < 16) {
+      depth += 1;
+      const st = this.states.get(cur);
+      if (!st) break;
+      sx += st.predictedX;
+      sy += st.predictedY;
+      const parent = st.node.parentScrollId;
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return { x: sx, y: sy };
+  }
+
+  getScreenViewportRect(scrollId: number): Rect | null {
+    const st = this.states.get(scrollId);
+    if (!st) return null;
+    const p =
+      st.node.parentScrollId !== 0
+        ? this.getCumulativeOffset(st.node.parentScrollId)
+        : { x: 0, y: 0 };
+    const [l, t, r, b] = st.node.viewportRect;
+    return [l - p.x, t - p.y, r - p.x, b - p.y];
+  }
+
+  stickyOffset(sticky: StickyConstraint): { x: number; y: number } {
+    const off = this.getOffset(sticky.scrollId);
+    const sx =
+      sticky.endX > sticky.startX
+        ? Math.min(sticky.endX - sticky.startX, Math.max(0, off.x - sticky.startX))
+        : 0;
+    const sy =
+      sticky.endY > sticky.startY
+        ? Math.min(sticky.endY - sticky.startY, Math.max(0, off.y - sticky.startY))
+        : 0;
+    return { x: sx, y: sy };
   }
 
   getNode(scrollId: number): ScrollNode | undefined {

@@ -484,6 +484,22 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
           backdropBlurSigma,
         };
       }
+      if (p.remaining() >= 2) {
+        const stickyCount = p.u16();
+        for (let i = 0; i < stickyCount && p.remaining() >= 22; i++) {
+          const layerIdx = p.u16();
+          const st = {
+            scrollId: p.u32(),
+            startX: p.f32(),
+            endX: p.f32(),
+            startY: p.f32(),
+            endY: p.f32(),
+          };
+          if (layerIdx < layers.length) {
+            layers[layerIdx].sticky = st;
+          }
+        }
+      }
       return {
         kind: "SceneFrame",
         frameSeq,

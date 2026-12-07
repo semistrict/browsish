@@ -131,6 +131,12 @@ struct LayerQuadData {
   uint8_t blend_mode = 0;
   float filter_blur_sigma = 0.0f;
   float backdrop_blur_sigma = 0.0f;
+  bool has_sticky = false;
+  uint32_t sticky_scroll_id = 0;
+  float sticky_start_x = 0.0f;
+  float sticky_end_x = 0.0f;
+  float sticky_start_y = 0.0f;
+  float sticky_end_y = 0.0f;
 };
 
 struct FontAxisData {

@@ -768,11 +768,16 @@ impl BvsRenderer {
             }
 
             let [sx, kx, tx, ky, sy, ty] = layer.transform;
-            let (off_x, off_y) = if layer.scroll_id != 0 {
-                self.scroll.get_offset(layer.scroll_id)
+            let (mut off_x, mut off_y) = if layer.scroll_id != 0 {
+                self.scroll.get_cumulative_offset(layer.scroll_id)
             } else {
                 (0.0, 0.0)
             };
+            if let Some(st) = layer.sticky {
+                let (st_x, st_y) = self.scroll.sticky_offset(st);
+                off_x -= st_x;
+                off_y -= st_y;
+            }
 
             let axis_aligned = kx == 0.0 && ky == 0.0 && sx > 0.0 && sy > 0.0;
 
@@ -798,16 +803,45 @@ impl BvsRenderer {
 
             canvas.save();
 
-            if layer.clip_scroll_id != 0 {
-                if let Some(snode) = self.scroll.get_node(layer.clip_scroll_id) {
-                    canvas.clip_rect(to_sk_rect(snode.viewport_rect), ClipOp::Intersect, false);
+            // Clip by every ancestor ScrollNode's dynamically-positioned container rect.
+            if layer.scroll_id != 0 {
+                let mut cur = layer.scroll_id;
+                let mut depth = 0usize;
+                while cur != 0 && depth < 16 {
+                    depth += 1;
+                    if let Some(vp) = self.scroll.get_screen_viewport_rect(cur) {
+                        canvas.clip_rect(to_sk_rect(vp), ClipOp::Intersect, false);
+                    }
+                    let parent = self
+                        .scroll
+                        .get_node(cur)
+                        .map_or(0, |n| n.parent_scroll_id);
+                    if parent == cur {
+                        break;
+                    }
+                    cur = parent;
+                }
+            } else if layer.clip_scroll_id != 0 && layer.clip_rect.is_none() {
+                if let Some(vp) = self.scroll.get_screen_viewport_rect(layer.clip_scroll_id) {
+                    canvas.clip_rect(to_sk_rect(vp), ClipOp::Intersect, false);
                 }
             }
             if let Some(clip) = layer.clip_rect {
-                canvas.clip_rect(to_sk_rect(clip), ClipOp::Intersect, true);
+                let (cx, cy) = if layer.clip_scroll_id != 0 {
+                    self.scroll.get_cumulative_offset(layer.clip_scroll_id)
+                } else {
+                    (0.0, 0.0)
+                };
+                let shifted = Rect::new(
+                    clip.left - cx,
+                    clip.top - cy,
+                    clip.right - cx,
+                    clip.bottom - cy,
+                );
+                canvas.clip_rect(to_sk_rect(shifted), ClipOp::Intersect, true);
             }
 
-            if layer.scroll_id != 0 {
+            if off_x != 0.0 || off_y != 0.0 {
                 canvas.translate((-off_x, -off_y));
             }
             if !is_identity_matrix(layer.transform) {
@@ -2528,6 +2562,35 @@ impl HeadlessRenderTarget {
             Ok(data.as_bytes().to_vec())
         }
     }
+
+    pub fn render_rgba(&mut self, renderer: &mut BvsRenderer, dpr: f32) -> Result<Vec<u8>, String> {
+        let w = self.width as f32 / dpr.max(1.0);
+        let h = self.height as f32 / dpr.max(1.0);
+        #[cfg(target_os = "macos")]
+        {
+            self.metal
+                .render_and_read_rgba(|canvas| renderer.composite(canvas, w, h, dpr))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            renderer.composite(self.raster.canvas(), w, h, dpr);
+            let info = ImageInfo::new(
+                (self.width as i32, self.height as i32),
+                ColorType::RGBA8888,
+                AlphaType::Unpremul,
+                Some(ColorSpace::new_srgb()),
+            );
+            let row_bytes = (self.width as usize) * 4;
+            let mut rgba = vec![0u8; row_bytes * (self.height as usize)];
+            if !self
+                .raster
+                .read_pixels(&info, &mut rgba, row_bytes, (0, 0))
+            {
+                return Err("failed to read RGBA pixels from raster surface".to_owned());
+            }
+            Ok(rgba)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2583,6 +2646,7 @@ mod tests {
                         blend_mode: BlendMode::SrcOver,
                         filter_blur_sigma: 0.0,
                         backdrop_blur_sigma: 0.0,
+                        sticky: None,
                     },
                     // Dedicated transparent backdrop-blur quad for a 60px sticky header (no clip_rect!).
                     LayerQuad {
@@ -2599,6 +2663,7 @@ mod tests {
                         blend_mode: BlendMode::SrcOver,
                         filter_blur_sigma: 0.0,
                         backdrop_blur_sigma: 10.0,
+                        sticky: None,
                     },
                     // Crisp black badge inside the header drawn after the backdrop-blur quad.
                     LayerQuad {
@@ -2615,6 +2680,7 @@ mod tests {
                         blend_mode: BlendMode::SrcOver,
                         filter_blur_sigma: 0.0,
                         backdrop_blur_sigma: 0.0,
+                        sticky: None,
                     },
                 ],
             },
@@ -2650,5 +2716,118 @@ mod tests {
 
         // Badge drawn on top of the header remains completely crisp black.
         assert_eq!(px(140, 30), (0, 0, 0), "header child badge should remain crisp");
+    }
+
+    #[test]
+    fn nested_table_and_sticky_header_move_in_lockstep_during_optimistic_scroll() {
+        let mut renderer = BvsRenderer::new();
+        let root_scroll = ScrollNode {
+            scroll_id: 3,
+            parent_scroll_id: 0,
+            viewport_rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+            content_w: 200.0,
+            content_h: 1000.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        let table_scroll = ScrollNode {
+            scroll_id: 6,
+            parent_scroll_id: 3,
+            // Document-space container rect y = 120..160
+            viewport_rect: Rect::new(20.0, 120.0, 180.0, 160.0),
+            content_w: 360.0,
+            content_h: 40.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        renderer.handle_message(
+            ServerMessage::SceneFrame {
+                frame_seq: 1,
+                ack_input_seq: 0,
+                viewport_w: 200.0,
+                viewport_h: 200.0,
+                dpr: 1.0,
+                clear_color: 0xffff_ffff,
+                scroll_nodes: vec![root_scroll, table_scroll],
+                layers: vec![
+                    // Nested horizontally-scrollable blue table at doc y = 120..160
+                    LayerQuad {
+                        layer_id: 10,
+                        scroll_id: 6,
+                        clip_scroll_id: 0,
+                        opacity: 1.0,
+                        transform: [1.0, 0.0, 20.0, 0.0, 1.0, 120.0],
+                        clip_rect: None,
+                        kind: LayerQuadKind::SolidColor {
+                            rect: Rect::new(0.0, 0.0, 360.0, 40.0),
+                            color: 0xff00_00ff,
+                        },
+                        blend_mode: BlendMode::SrcOver,
+                        filter_blur_sigma: 0.0,
+                        backdrop_blur_sigma: 0.0,
+                        sticky: None,
+                    },
+                    // Red sticky header starting at doc y = 40, sticks to top at scrollY >= 40
+                    LayerQuad {
+                        layer_id: 11,
+                        scroll_id: 3,
+                        clip_scroll_id: 0,
+                        opacity: 1.0,
+                        transform: [1.0, 0.0, 0.0, 0.0, 1.0, 40.0],
+                        clip_rect: None,
+                        kind: LayerQuadKind::SolidColor {
+                            rect: Rect::new(0.0, 0.0, 200.0, 20.0),
+                            color: 0xffff_0000,
+                        },
+                        blend_mode: BlendMode::SrcOver,
+                        filter_blur_sigma: 0.0,
+                        backdrop_blur_sigma: 0.0,
+                        sticky: Some(bvs_proto::StickyConstraint {
+                            scroll_id: 3,
+                            start_x: 0.0,
+                            end_x: 0.0,
+                            start_y: 40.0,
+                            end_y: 500.0,
+                        }),
+                    },
+                ],
+            },
+            0,
+        );
+
+        // Optimistically scroll page down by 70px without any server SceneFrame update!
+        renderer
+            .scroll
+            .apply_local_delta(6, 0.0, 70.0, 1, Instant::now());
+
+        let mut surface = skia_safe::surfaces::raster_n32_premul((200, 200)).unwrap();
+        renderer.composite(surface.canvas(), 200.0, 200.0, 1.0);
+        let img = surface.image_snapshot();
+        let info = ImageInfo::new(
+            (200, 200),
+            ColorType::RGBA8888,
+            AlphaType::Unpremul,
+            Some(ColorSpace::new_srgb()),
+        );
+        let mut pixels = vec![0u8; 200 * 200 * 4];
+        assert!(img.read_pixels(
+            &info,
+            &mut pixels,
+            200 * 4,
+            (0, 0),
+            skia_safe::image::CachingHint::Disallow
+        ));
+        let px = |x: usize, y: usize| -> (u8, u8, u8) {
+            let i = (y * 200 + x) * 4;
+            (pixels[i], pixels[i + 1], pixels[i + 2])
+        };
+
+        // Sticky header must have engaged at y = 0..20!
+        assert_eq!(px(100, 10), (255, 0, 0), "sticky header should stick at top y=0..20");
+        // Blue table must have moved up by 70px to y = 50..90 (NOT frozen at y = 120..160!),
+        // and stayed clipped horizontally to x = 20..180.
+        assert_eq!(px(100, 70), (0, 0, 255), "nested table should scroll up with parent to y=50..90");
+        assert_eq!(px(190, 70), (255, 255, 255), "nested table must stay clipped to x<=180");
+        assert_eq!(px(100, 140), (255, 255, 255), "no ghost table left behind at old y=140");
     }
 }

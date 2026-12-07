@@ -1,0 +1,83 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { ScrollPredictor } from "../src/renderer/scroll.ts";
+
+test("nested horizontal table tracks parent scroll and chains vertical wheel deltas", () => {
+  const pred = new ScrollPredictor();
+  pred.syncFromServer(
+    [
+      {
+        scrollId: 3,
+        parentScrollId: 0,
+        viewportRect: [0, 0, 640, 800],
+        contentW: 640,
+        contentH: 4000,
+        scrollX: 0,
+        scrollY: 300,
+      },
+      {
+        scrollId: 6,
+        parentScrollId: 3,
+        // Document-space (parent-unscrolled) container rect at y = 700..820
+        viewportRect: [32, 700, 608, 820],
+        contentW: 900,
+        contentH: 120,
+        scrollX: 0,
+        scrollY: 0,
+      },
+    ],
+    0n,
+  );
+
+  // At scrollY = 300, the table sits on screen at y = 400..520.
+  assert.deepEqual(pred.getScreenViewportRect(6), [32, 400, 608, 520]);
+  assert.equal(pred.hitTest(320, 450), 6);
+
+  // Vertical wheel over the horizontally-scrollable table must chain up to parent doc (scrollId=3).
+  const res = pred.applyLocalDelta(6, 0, 80, 1n);
+  assert.equal(res.changed, true);
+  assert.deepEqual(pred.getOffset(6), { x: 0, y: 0 });
+  assert.deepEqual(pred.getOffset(3), { x: 0, y: 380 });
+  assert.deepEqual(pred.getCumulativeOffset(6), { x: 0, y: 380 });
+  assert.deepEqual(pred.getScreenViewportRect(6), [32, 320, 608, 440]);
+
+  // Diagonal trackpad wheel (dx=25, dy=40) scrolls table horizontally and page vertically.
+  const diag = pred.applyLocalDelta(6, 25, 40, 2n);
+  assert.equal(diag.changed, true);
+  assert.deepEqual(pred.getOffset(6), { x: 25, y: 0 });
+  assert.deepEqual(pred.getOffset(3), { x: 0, y: 420 });
+  assert.deepEqual(pred.getCumulativeOffset(6), { x: 25, y: 420 });
+});
+
+test("stickyOffset clamps cleanly across engage, pinned, and disengage thresholds", () => {
+  const pred = new ScrollPredictor();
+  pred.syncFromServer(
+    [
+      {
+        scrollId: 3,
+        parentScrollId: 0,
+        viewportRect: [0, 0, 1280, 800],
+        contentW: 1280,
+        contentH: 4000,
+        scrollX: 0,
+        scrollY: 0,
+      },
+    ],
+    0n,
+  );
+  const sticky = { scrollId: 3, startX: 0, endX: 0, startY: 200, endY: 1200 };
+
+  assert.deepEqual(pred.stickyOffset(sticky), { x: 0, y: 0 });
+
+  pred.applyLocalDelta(3, 0, 150, 1n);
+  assert.deepEqual(pred.stickyOffset(sticky), { x: 0, y: 0 });
+
+  // Cross stick threshold (y = 200 -> 350): sticky offset grows 1:1 with scroll.
+  pred.applyLocalDelta(3, 0, 200, 2n);
+  assert.deepEqual(pred.stickyOffset(sticky), { x: 0, y: 150 });
+
+  // Cross disengage threshold (y = 1400 > 1200): clamps at endY - startY = 1000.
+  pred.applyLocalDelta(3, 0, 1050, 3n);
+  assert.deepEqual(pred.stickyOffset(sticky), { x: 0, y: 1000 });
+});

@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nested Overflow Tables and Sticky Headers Scroll Fixture</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    background: #ffffff;
+    color: #1f2328;
+    line-height: 1.5;
+  }
+  .repo-banner {
+    height: 180px;
+    background: #f6f8fa;
+    border-bottom: 1px solid #d0d7de;
+    padding: 24px 32px;
+  }
+  .repo-banner h1 { font-size: 24px; margin-bottom: 8px; }
+  .layout {
+    display: flex;
+    align-items: flex-start;
+    max-width: 1200px;
+    margin: 0 auto;
+  }
+  .sidebar {
+    width: 240px;
+    flex: 0 0 240px;
+    position: sticky;
+    top: 0;
+    padding: 16px;
+    background: #f6f8fa;
+    border-right: 1px solid #d0d7de;
+    min-height: 520px;
+  }
+  .sidebar li { list-style: none; padding: 6px 8px; border-radius: 6px; font-size: 13px; }
+  .sidebar li.active { background: #ddf4ff; font-weight: 600; }
+  .main {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 0 24px 120px;
+  }
+  .sticky-bar {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    background: #f6f8fa;
+    border: 1px solid #d0d7de;
+    border-radius: 6px;
+    padding: 10px 16px;
+    margin: 16px 0;
+    font-weight: 600;
+    font-size: 14px;
+  }
+  h2 {
+    margin: 28px 0 12px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid #d8dee4;
+    font-size: 20px;
+  }
+  p { margin: 12px 0; font-size: 14px; }
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid #d0d7de;
+    border-radius: 6px;
+    margin: 16px 0;
+    background: #ffffff;
+  }
+  table {
+    border-collapse: collapse;
+    width: max-content;
+    min-width: 1120px;
+    font-size: 13px;
+  }
+  th, td {
+    border: 1px solid #d0d7de;
+    padding: 8px 14px;
+    text-align: left;
+    white-space: nowrap;
+  }
+  th { background: #f6f8fa; font-weight: 600; }
+  tr:nth-child(even) td { background: #f6f8fa; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: #eff1f3;
+    padding: 2px 5px;
+    border-radius: 4px;
+    font-size: 12px;
+  }
+</style>
+</head>
+<body>
+  <div class="repo-banner">
+    <h1>open-mt7601u-fw / QUALIFICATION.md</h1>
+    <p>Deterministic regression fixture with delayed-engage sticky sidebar, sticky file bar, and horizontally overflowing markdown tables.</p>
+  </div>
+  <div class="layout">
+    <aside class="sidebar">
+      <ul>
+        <li>include/</li>
+        <li>linux/</li>
+        <li>src/</li>
+        <li>toolchain/</li>
+        <li>LOGGING.md</li>
+        <li class="active">QUALIFICATION.md</li>
+        <li>README.md</li>
+      </ul>
+    </aside>
+    <main class="main">
+      <div class="sticky-bar">Preview &nbsp;|&nbsp; Code &nbsp;|&nbsp; Blame &nbsp;&nbsp;—&nbsp;&nbsp; 120 lines · 6.8 KB</div>
+      <h2>Qualification Status</h2>
+      <p>The standalone source and offline checks are available. Both candidate images carried live 2.4 GHz WPA2-PSK/CCMP traffic on the same phone hotspot.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Image</th><th>SHA-256 Digest</th><th>Build Flags</th><th>Size</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr><td>Quiet</td><td><code>f151450eec3ce751d381ec3d333aa38e520944e4bce38855e2eb9d56ba494e08</code></td><td><code>-Os -flto</code></td><td>35,824 B</td><td>Passed</td></tr>
+            <tr><td>Verbose</td><td><code>e1fc97a63a06392d1a3d17b604e5e6778c5ad98f8bacaa5a8c841b4ca7676cf6</code></td><td><code>-O2 -DVERBOSE</code></td><td>39,104 B</td><td>Passed</td></tr>
+            <tr><td>Diag</td><td><code>75c8c29951ca674daacc38a9a13b3b91a173a5fc181a5a4d94b791a451fe1b01</code></td><td><code>-O2 -DRINGLOG</code></td><td>40,448 B</td><td>Passed</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <h2>Live Linux Results</h2>
+      <p>Each candidate needs three clean cold starts with scan, association, DHCP, and 35 seconds each of bidirectional TCP and UDP traffic.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Profile</th><th>TCP Upload / Download</th><th>UDP Upload / Download</th><th>Hardware Verification Notes</th><th>Kernel</th></tr></thead>
+          <tbody>
+            <tr><td>Quiet</td><td>4.43 / 4.89 Mbps</td><td>4.99 / 4.98 Mbps</td><td>Passed traffic flows, supplicant reconnect, interface cycling, and 20 recovery pings.</td><td>6.8.0-45</td></tr>
+            <tr><td>Verbose</td><td>4.53 / 4.90 Mbps</td><td>4.75 / 4.97 Mbps</td><td>Passed traffic flows, USB reset re-enumeration, and 20 recovery pings with clean ring log.</td><td>6.8.0-45</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <h2>EEPROM &amp; Calibration Matrix</h2>
+      <p>Both dump modes read 32 blocks. The 256-byte save matched the mapped physical blocks and all 16 logical blocks in the firmware's separate boot snapshot.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Register</th><th>Offset</th><th>Reset Value</th><th>Calibrated Value</th><th>Field Description</th></tr></thead>
+          <tbody>
+            <tr><td><code>SYS_CTRL</code></td><td><code>0x0400</code></td><td><code>0x00000000</code></td><td><code>0x00000003</code></td><td>System clock gate and MCU soft-reset control register</td></tr>
+            <tr><td><code>MAC_CSR0</code></td><td><code>0x1000</code></td><td><code>0x76010500</code></td><td><code>0x76010500</code></td><td>ASIC revision and chip ID identification word</td></tr>
+            <tr><td><code>BBP_CSR</code></td><td><code>0x101C</code></td><td><code>0x00000000</code></td><td><code>0x000100A4</code></td><td>Baseband processor indirect read/write command register</td></tr>
+            <tr><td><code>RF_CSR</code></td><td><code>0x0508</code></td><td><code>0x00000000</code></td><td><code>0x00000042</code></td><td>RF synthesizer SPI control and channel bank selector</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div style="height: 1200px; padding-top: 24px;">
+        <h2>Trailing Evidence Section</h2>
+        <p>Extra vertical scroll travel to ensure nested tables pass completely through the viewport during scroll tests.</p>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

@@ -211,6 +211,7 @@ impl OopifComposer {
                     blend_mode: layer.blend_mode,
                     filter_blur_sigma: layer.filter_blur_sigma,
                     backdrop_blur_sigma: 0.0,
+                    sticky: layer.sticky,
                 });
             }
 
@@ -275,6 +276,7 @@ impl OopifComposer {
             },
             filter_blur_sigma: layer.filter_blur_sigma,
             backdrop_blur_sigma: layer.backdrop_blur_sigma,
+            sticky: None,
         });
     }
 }
@@ -365,6 +367,7 @@ mod tests {
                 blend_mode: BlendMode::SrcOver,
                 filter_blur_sigma: 0.0,
                 backdrop_blur_sigma: 0.0,
+                sticky: None,
             }],
         );
 
@@ -391,6 +394,7 @@ mod tests {
                     blend_mode: BlendMode::SrcOver,
                     filter_blur_sigma: 0.0,
                     backdrop_blur_sigma: 0.0,
+                    sticky: None,
                 },
                 LayerQuad {
                     layer_id: 2,
@@ -406,6 +410,7 @@ mod tests {
                     blend_mode: BlendMode::SrcOver,
                     filter_blur_sigma: 0.0,
                     backdrop_blur_sigma: 0.0,
+                    sticky: None,
                 },
                 LayerQuad {
                     layer_id: 3,
@@ -421,6 +426,7 @@ mod tests {
                     blend_mode: BlendMode::SrcOver,
                     filter_blur_sigma: 0.0,
                     backdrop_blur_sigma: 0.0,
+                    sticky: None,
                 },
             ],
         );

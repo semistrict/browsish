@@ -1244,6 +1244,23 @@ void BvsClient::SendSceneFrame(uint64_t frame_seq,
     w.F32(l.filter_blur_sigma);
     w.F32(l.backdrop_blur_sigma);
   }
+  uint16_t sticky_count = 0;
+  for (const auto& l : layers) {
+    if (l.has_sticky) ++sticky_count;
+  }
+  if (sticky_count > 0) {
+    w.U16(sticky_count);
+    for (size_t i = 0; i < layers.size(); ++i) {
+      const auto& l = layers[i];
+      if (!l.has_sticky) continue;
+      w.U16(static_cast<uint16_t>(i));
+      w.U32(l.sticky_scroll_id);
+      w.F32(l.sticky_start_x);
+      w.F32(l.sticky_end_x);
+      w.F32(l.sticky_start_y);
+      w.F32(l.sticky_end_y);
+    }
+  }
 
   SendEnvelopeLocked(kMsgSceneFrame, w.data());
 }
@@ -1304,6 +1321,23 @@ void BvsClient::SendRendererScene(
     w.U8(l.blend_mode);
     w.F32(l.filter_blur_sigma);
     w.F32(l.backdrop_blur_sigma);
+  }
+  uint16_t sticky_count = 0;
+  for (const auto& l : layers) {
+    if (l.has_sticky) ++sticky_count;
+  }
+  if (sticky_count > 0) {
+    w.U16(sticky_count);
+    for (size_t i = 0; i < layers.size(); ++i) {
+      const auto& l = layers[i];
+      if (!l.has_sticky) continue;
+      w.U16(static_cast<uint16_t>(i));
+      w.U32(l.sticky_scroll_id);
+      w.F32(l.sticky_start_x);
+      w.F32(l.sticky_end_x);
+      w.F32(l.sticky_start_y);
+      w.F32(l.sticky_end_y);
+    }
   }
 
   // Deduplicate identical RendererScene frames (skipping frame_seq at bytes 8..16)
