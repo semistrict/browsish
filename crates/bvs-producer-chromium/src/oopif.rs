@@ -77,6 +77,7 @@ impl OopifComposer {
             self.emit_layer(
                 layer,
                 [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
                 None,
                 1.0,
                 0,
@@ -135,6 +136,7 @@ impl OopifComposer {
         &self,
         layer: &LayerQuad,
         outer_xform: Matrix2d,
+        outer_clip_xform: Matrix2d,
         outer_clip: Option<Rect>,
         outer_opacity: f32,
         inherited_scroll_id: u32,
@@ -165,13 +167,24 @@ impl OopifComposer {
             } else {
                 inherited_sticky
             };
-            // Express the iframe's clip in `eff_scroll_id`'s unscrolled space when non-sticky
-            // so the iframe clip scrolls cleanly alongside the iframe during optimistic root scroll.
-            // When the root iframe itself is sticky, clients subtract scroll from `clip_rect`
-            // without applying sticky displacement, so emit its viewport clip in screen space
-            // (`clip_scroll_id = 0`) at its captured sticky position instead of clipping it away.
-            let root_sticky_iframe = depth == 0 && eff_sticky.is_some();
-            let eff_clip_scroll_id = if root_sticky_iframe {
+            // Express the iframe's clip in `eff_scroll_id`'s unscrolled space when non-sticky or
+            // not yet pinned so both iframe and descendant clips track 120fps optimistic scroll.
+            // Only when a root sticky iframe is actively displaced by sticky (`|st| > 0.5`),
+            // switch both the iframe clip and descendant clip transform to screen space
+            // (`clip_scroll_id = 0`) so iframe and descendant clips remain in one consistent space.
+            let (root_sx, root_sy) = if depth == 0 {
+                cumulative_scroll(current_scrolls, layer.scroll_id)
+            } else {
+                (0.0, 0.0)
+            };
+            let (root_stx, root_sty) = if depth == 0 {
+                child_sticky_offset(current_scrolls, eff_sticky)
+            } else {
+                (0.0, 0.0)
+            };
+            let root_pinned_sticky_iframe =
+                depth == 0 && (root_stx.abs() > 0.5 || root_sty.abs() > 0.5);
+            let eff_clip_scroll_id = if root_pinned_sticky_iframe {
                 0
             } else if depth == 0 {
                 layer.scroll_id
@@ -187,14 +200,13 @@ impl OopifComposer {
                 local_xform[5] -= sy - sty;
             }
             let combined_xform = mat_mul(outer_xform, local_xform);
+            let mut combined_clip_xform = mat_mul(outer_clip_xform, local_xform);
+            if root_pinned_sticky_iframe {
+                combined_clip_xform[2] -= root_sx - root_stx;
+                combined_clip_xform[5] -= root_sy - root_sty;
+            }
 
-            let mut iframe_clip = if root_sticky_iframe {
-                let (sx, sy) = cumulative_scroll(current_scrolls, layer.scroll_id);
-                let (stx, sty) = child_sticky_offset(current_scrolls, eff_sticky);
-                offset_rect(map_rect(combined_xform, dst_rect), -(sx - stx), -(sy - sty))
-            } else {
-                map_rect(combined_xform, dst_rect)
-            };
+            let mut iframe_clip = map_rect(combined_clip_xform, dst_rect);
             if let Some(lc) = layer.clip_rect {
                 let mapped_lc = if depth == 0 {
                     // Convert `lc` from `layer.clip_scroll_id` unscrolled space into `eff_clip_scroll_id` space.
@@ -203,14 +215,14 @@ impl OopifComposer {
                     offset_rect(lc, esx - csx, esy - csy)
                 } else {
                     let (csx, csy) = cumulative_scroll(current_scrolls, layer.clip_scroll_id);
-                    map_rect(outer_xform, offset_rect(lc, -csx, -csy))
+                    map_rect(outer_clip_xform, offset_rect(lc, -csx, -csy))
                 };
                 iframe_clip = intersect_rect(iframe_clip, mapped_lc);
             }
             if depth > 0
                 && let Some(vp_clip) = ancestor_viewport_clip(current_scrolls, layer.scroll_id)
             {
-                iframe_clip = intersect_rect(iframe_clip, map_rect(outer_xform, vp_clip));
+                iframe_clip = intersect_rect(iframe_clip, map_rect(outer_clip_xform, vp_clip));
             }
             if let Some(oc) = outer_clip {
                 iframe_clip = intersect_rect(iframe_clip, oc);
@@ -247,6 +259,7 @@ impl OopifComposer {
                 self.emit_layer(
                     cl,
                     combined_xform,
+                    combined_clip_xform,
                     Some(iframe_clip),
                     eff_opacity,
                     eff_scroll_id,
@@ -277,7 +290,7 @@ impl OopifComposer {
 
         let mut eff_clip = outer_clip;
         if let Some(vp_clip) = ancestor_viewport_clip(current_scrolls, layer.scroll_id) {
-            let mapped = map_rect(outer_xform, vp_clip);
+            let mapped = map_rect(outer_clip_xform, vp_clip);
             eff_clip = Some(match eff_clip {
                 Some(oc) => intersect_rect(oc, mapped),
                 None => mapped,
@@ -285,7 +298,7 @@ impl OopifComposer {
         }
         if let Some(lc) = layer.clip_rect {
             let (csx, csy) = cumulative_scroll(current_scrolls, layer.clip_scroll_id);
-            let mapped = map_rect(outer_xform, offset_rect(lc, -csx, -csy));
+            let mapped = map_rect(outer_clip_xform, offset_rect(lc, -csx, -csy));
             eff_clip = Some(match eff_clip {
                 Some(oc) => intersect_rect(oc, mapped),
                 None => mapped,
@@ -710,7 +723,7 @@ mod tests {
                 clip_scroll_id: 0,
                 opacity: 1.0,
                 transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-                clip_rect: None,
+                clip_rect: Some(Rect::new(0.0, 0.0, 300.0, 40.0)),
                 kind: LayerQuadKind::SolidColor {
                     rect: Rect::xywh(0.0, 0.0, 300.0, 60.0),
                     color: 0xFF00_FF00,
@@ -722,11 +735,61 @@ mod tests {
             }],
         );
 
-        // 60px-high iframe at normal top=100, top:0 sticky across [100..500], document scrolled to y=200.
-        // Screen position is y=0..60 (`100 - 200 + (200 - 100) = 0`), so viewport clip MUST be y=0..60!
+        // Case 1: Unpinned sticky iframe (scroll_y=50 < start_y=100): keeps document-space clips
+        // for both iframe and clipped child so they move cleanly during optimistic scroll.
         composer.update_scene(
             root_tok,
             1,
+            800.0,
+            600.0,
+            1.0,
+            0xFFFF_FFFF,
+            vec![ScrollNode {
+                scroll_id: 1,
+                parent_scroll_id: 0,
+                viewport_rect: Rect::xywh(0.0, 0.0, 800.0, 600.0),
+                content_w: 800.0,
+                content_h: 2000.0,
+                scroll_x: 0.0,
+                scroll_y: 50.0,
+            }],
+            vec![LayerQuad {
+                layer_id: 1,
+                scroll_id: 1,
+                clip_scroll_id: 0,
+                opacity: 1.0,
+                transform: [1.0, 0.0, 0.0, 0.0, 1.0, 100.0],
+                clip_rect: None,
+                kind: LayerQuadKind::ExternalTexture {
+                    surface_id: child_tok,
+                    dst_rect: Rect::xywh(0.0, 0.0, 300.0, 60.0),
+                },
+                blend_mode: BlendMode::SrcOver,
+                filter_blur_sigma: 0.0,
+                backdrop_blur_sigma: 0.0,
+                sticky: Some(bvs_proto::StickyConstraint {
+                    scroll_id: 1,
+                    start_x: 0.0,
+                    end_x: 0.0,
+                    start_y: 100.0,
+                    end_y: 500.0,
+                }),
+            }],
+        );
+        let ServerMessage::SceneFrame { layers, .. } = composer.compose(1).unwrap() else {
+            panic!("expected SceneFrame");
+        };
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers[0].clip_scroll_id, 1);
+        assert_eq!(layers[0].clip_rect, Some(Rect::new(0.0, 100.0, 300.0, 160.0)));
+        assert_eq!(layers[1].clip_scroll_id, 1);
+        assert_eq!(layers[1].clip_rect, Some(Rect::new(0.0, 100.0, 300.0, 140.0)));
+
+        // Case 2: Pinned sticky iframe (scroll_y=200 inside [100..500]): both iframe and clipped
+        // child switch consistently to screen-space clips [0..60] and [0..40].
+        composer.update_scene(
+            root_tok,
+            2,
             800.0,
             600.0,
             1.0,
@@ -764,13 +827,13 @@ mod tests {
             }],
         );
 
-        let ServerMessage::SceneFrame { layers, .. } = composer.compose(1).unwrap() else {
+        let ServerMessage::SceneFrame { layers, .. } = composer.compose(2).unwrap() else {
             panic!("expected SceneFrame");
         };
         assert_eq!(layers.len(), 2);
-        for l in &layers {
-            assert_eq!(l.clip_scroll_id, 0);
-            assert_eq!(l.clip_rect, Some(Rect::new(0.0, 0.0, 300.0, 60.0)));
-        }
+        assert_eq!(layers[0].clip_scroll_id, 0);
+        assert_eq!(layers[0].clip_rect, Some(Rect::new(0.0, 0.0, 300.0, 60.0)));
+        assert_eq!(layers[1].clip_scroll_id, 0);
+        assert_eq!(layers[1].clip_rect, Some(Rect::new(0.0, 0.0, 300.0, 40.0)));
     }
 }

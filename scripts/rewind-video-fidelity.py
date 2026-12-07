@@ -37,11 +37,9 @@ import argparse
 import asyncio
 import base64
 import os
-import re
-import struct
 import subprocess
 import sys
-import zlib
+import tempfile
 from pathlib import Path
 
 EV_SYN = 0x00
@@ -56,6 +54,133 @@ LABWC_RC = """<?xml version="1.0"?>
     <windowRule identifier="*"><action name="Maximize"/></windowRule>
   </windowRules>
 </labwc_config>
+"""
+
+CDP_WAIT_READY_PY = r"""#!/usr/bin/env python3
+import base64, hashlib, json, os, socket, struct, sys, time, urllib.parse, urllib.request
+
+EXPECTED = os.environ["EXPECTED_URL_SUBSTR"]
+REQUIRE_BROWSISH = os.environ.get("REQUIRE_BROWSISH_SCENE", "0") == "1"
+FIXTURE_NAME = os.environ.get("FIXTURE_NAME", "")
+CHROME_PID = int(os.environ["CHROME_PID"])
+
+def ws_eval(ws_url: str, expr: str):
+    u = urllib.parse.urlparse(ws_url)
+    host = u.hostname or "127.0.0.1"
+    port = u.port or 9222
+    path = u.path + (f"?{u.query}" if u.query else "")
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    s = socket.create_connection((host, port), timeout=5)
+    try:
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        s.sendall(req.encode("ascii"))
+        hdr = b""
+        while b"\r\n\r\n" not in hdr:
+            chunk = s.recv(4096)
+            if not chunk:
+                raise RuntimeError("ws handshake closed")
+            hdr += chunk
+        if b" 101 " not in hdr.split(b"\r\n", 1)[0]:
+            raise RuntimeError(f"ws handshake failed: {hdr[:80]!r}")
+        buf = bytearray(hdr.split(b"\r\n\r\n", 1)[1])
+
+        payload = json.dumps({
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {"expression": expr, "returnByValue": True},
+        }).encode("utf-8")
+        mask = os.urandom(4)
+        frame = bytearray([0x81])
+        n = len(payload)
+        if n < 126:
+            frame.append(0x80 | n)
+        elif n < 65536:
+            frame.append(0x80 | 126)
+            frame.extend(struct.pack("!H", n))
+        else:
+            frame.append(0x80 | 127)
+            frame.extend(struct.pack("!Q", n))
+        frame.extend(mask)
+        frame.extend(bytes(b ^ mask[i & 3] for i, b in enumerate(payload)))
+        s.sendall(frame)
+
+        def read_exact(k: int) -> bytes:
+            while len(buf) < k:
+                c = s.recv(4096)
+                if not c:
+                    raise RuntimeError("ws eof")
+                buf.extend(c)
+            out = bytes(buf[:k])
+            del buf[:k]
+            return out
+
+        for _ in range(32):
+            b0, b1 = read_exact(2)
+            ln = b1 & 0x7F
+            if ln == 126:
+                ln = struct.unpack("!H", read_exact(2))[0]
+            elif ln == 127:
+                ln = struct.unpack("!Q", read_exact(8))[0]
+            mkey = read_exact(4) if (b1 & 0x80) else None
+            data = read_exact(ln)
+            if mkey:
+                data = bytes(b ^ mkey[i & 3] for i, b in enumerate(data))
+            if (b0 & 0x0F) == 1:
+                msg = json.loads(data.decode("utf-8"))
+                if msg.get("id") == 1:
+                    return msg.get("result", {}).get("result", {}).get("value")
+    finally:
+        s.close()
+    return None
+
+expr = (
+    "(() => { const b = window.__browsish; if (!b || !b.getState) return null; "
+    "const st = b.getState(); return { connected: !!st.connected, frameSeq: Number(st.frameSeq || 0), "
+    "layers: Number(st.lastSceneLayers || 0), url: String(st.url || '') }; })()"
+    if REQUIRE_BROWSISH
+    else "({ ready: document.readyState === 'complete', href: String(location.href || '') })"
+)
+
+for _ in range(200):
+    try:
+        os.kill(CHROME_PID, 0)
+    except OSError:
+        print("chromium exited prematurely", file=sys.stderr)
+        sys.exit(1)
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:9222/json/list", timeout=2) as resp:
+            targets = json.loads(resp.read().decode("utf-8"))
+        for t in targets:
+            if t.get("type") != "page":
+                continue
+            url = str(t.get("url") or "")
+            if "chrome-error://" in url or EXPECTED not in url:
+                continue
+            ws = t.get("webSocketDebuggerUrl")
+            if not ws:
+                continue
+            val = ws_eval(ws, expr)
+            if not isinstance(val, dict):
+                continue
+            if REQUIRE_BROWSISH:
+                if val.get("connected") and val.get("frameSeq", 0) > 0 and val.get("layers", 0) > 0 and FIXTURE_NAME in str(val.get("url", "")):
+                    sys.exit(0)
+            else:
+                if val.get("ready") and EXPECTED in str(val.get("href", "")):
+                    sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(0.25)
+
+print(f"timed out waiting for presented fixture scene (expected={EXPECTED}, fixture={FIXTURE_NAME})", file=sys.stderr)
+sys.exit(1)
 """
 
 DESKTOP_START_SH = r"""#!/bin/sh
@@ -91,42 +216,13 @@ CHROMIUM="$(command -v chromium || command -v google-chrome || find /nix/store -
   --remote-debugging-port=9222 \
   --window-size="${DISPLAY_W},${DISPLAY_H}" \
   "${TARGET_URL}" >/tmp/chrome.log 2>&1 &
-CHROME_PID=$!
+export CHROME_PID=$!
 
-# Verify Chromium stays alive and navigates a real page target (never chrome-error/about:blank).
-# For the browsish client node (REQUIRE_BROWSISH_SCENE=1), also confirm the remote browsish
-# server has a live tab loaded before signaling ready.
-LOADED=0
-for i in $(seq 1 160); do
-  if ! kill -0 "$CHROME_PID" 2>/dev/null; then
-    echo "chromium exited prematurely" >&2
-    cat /tmp/chrome.log >&2 || true
-    exit 1
-  fi
-  TARGETS="$(curl -fsS http://127.0.0.1:9222/json/list 2>/dev/null || true)"
-  case "$TARGETS" in
-    *"\"type\": \"page\""*"${EXPECTED_URL_SUBSTR}"*|*"\"type\":\"page\""*"${EXPECTED_URL_SUBSTR}"*)
-      case "$TARGETS" in
-        *"chrome-error://"*) ;;
-        *)
-          if [ "${REQUIRE_BROWSISH_SCENE:-0}" = "1" ]; then
-            SRV_TARGETS="$(curl -fsS http://10.0.0.2:4747/api/tabs 2>/dev/null || true)"
-            case "$SRV_TARGETS" in
-              *"${FIXTURE_NAME}"*) LOADED=1; break ;;
-            esac
-          else
-            LOADED=1
-            break
-          fi
-          ;;
-      esac
-      ;;
-  esac
-  sleep 0.25
-done
-[ "$LOADED" = "1" ] || { echo "chromium never loaded ${EXPECTED_URL_SUBSTR}" >&2; cat /tmp/chrome.log >&2 || true; exit 1; }
+# Verify via CDP Runtime.evaluate that the page actually loaded (and for the browsish
+# viewer, that it connected and presented a real BVS scene for the expected fixture).
+python3 /build/cdp_wait_ready.py || { cat /tmp/chrome.log >&2 || true; exit 1; }
 
-sleep 1.0
+sleep 0.5
 kill -0 "$CHROME_PID" 2>/dev/null || { echo "chromium exited right after load" >&2; exit 1; }
 curl -fsS -X POST http://rewind/signal/ready >/dev/null 2>&1 || true
 curl -fsS http://rewind/barrier/done >/dev/null 2>&1 || true
@@ -153,68 +249,6 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-_HARNESS_FRAME_RE = re.compile(r"^frame_\d+\.png$")
-
-
-def _png_is_uniform_solid(png_path: Path) -> bool:
-    """Returns True if an uncompressed RGB/RGBA PNG has only a single uniform pixel color."""
-    data = png_path.read_bytes()
-    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return True
-    pos = 8
-    width = height = bit_depth = color_type = 0
-    idat = bytearray()
-    while pos + 8 <= len(data):
-        length, ctype = struct.unpack(">I4s", data[pos : pos + 8])
-        chunk = data[pos + 8 : pos + 8 + length]
-        pos += 12 + length
-        if ctype == b"IHDR" and len(chunk) >= 13:
-            width, height, bit_depth, color_type = struct.unpack(">IIBB", chunk[:10])
-        elif ctype == b"IDAT":
-            idat.extend(chunk)
-        elif ctype == b"IEND":
-            break
-    if width == 0 or height == 0 or bit_depth != 8 or color_type not in (2, 6):
-        return False
-    bpp = 3 if color_type == 2 else 4
-    raw = zlib.decompress(bytes(idat))
-    stride = width * bpp
-    if len(raw) < height * (stride + 1):
-        return False
-    prev = bytearray(stride)
-    first_px: bytes | None = None
-    for y in range(height):
-        row_start = y * (stride + 1)
-        filt = raw[row_start]
-        cur = bytearray(raw[row_start + 1 : row_start + 1 + stride])
-        if filt == 1:
-            for i in range(bpp, stride):
-                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
-        elif filt == 2:
-            for i in range(stride):
-                cur[i] = (cur[i] + prev[i]) & 0xFF
-        elif filt == 3:
-            for i in range(stride):
-                left = cur[i - bpp] if i >= bpp else 0
-                cur[i] = (cur[i] + ((left + prev[i]) >> 1)) & 0xFF
-        elif filt == 4:
-            for i in range(stride):
-                a = cur[i - bpp] if i >= bpp else 0
-                b = prev[i]
-                c = prev[i - bpp] if i >= bpp else 0
-                p = a + b - c
-                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
-                cur[i] = (cur[i] + pr) & 0xFF
-        if first_px is None:
-            first_px = bytes(cur[:bpp])
-        for x in range(0, stride, bpp * 8):
-            if bytes(cur[x : x + bpp]) != first_px:
-                return False
-        prev = cur
-    return True
-
-
 async def run_cluster(args: argparse.Namespace) -> None:
     sdk_dir = os.environ.get("REWIND_SDK", "/Users/ramon/src/rewindvm/sdk/python")
     if sdk_dir not in sys.path:
@@ -224,8 +258,9 @@ async def run_cluster(args: argparse.Namespace) -> None:
     fixture_path = Path(args.fixture).resolve()
     fixture_b64 = base64.b64encode(fixture_path.read_bytes()).decode("ascii")
     out_dir = Path(args.out).resolve()
-    # Keep each run's frames in a fresh run-owned directory so pre-existing PNGs in out_dir are never touched.
-    run_frames_root = out_dir / f"run_{os.getpid()}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Exclusively create a fresh run-owned directory so pre-existing PNGs in out_dir are never touched.
+    run_frames_root = Path(tempfile.mkdtemp(prefix="run_", dir=out_dir))
     ref_dir = run_frames_root / "ref"
     cand_dir = run_frames_root / "cand"
 
@@ -236,6 +271,7 @@ async def run_cluster(args: argparse.Namespace) -> None:
         "nixpkgs#dejavu_fonts",
         "nixpkgs#fontconfig",
         "nixpkgs#curl",
+        "nixpkgs#python3",
     ]
     desktop_root = {"root": args.desktop_erofs} if args.desktop_erofs else {"packages": desktop_pkgs}
     server_root = {"root": args.browsish_erofs} if args.browsish_erofs else desktop_root
@@ -296,6 +332,7 @@ async def run_cluster(args: argparse.Namespace) -> None:
             ],
             files={
                 "/build/desktop_start.sh": DESKTOP_START_SH,
+                "/build/cdp_wait_ready.py": CDP_WAIT_READY_PY,
                 "/build/labwc-rc.xml": LABWC_RC,
             },
             **desktop_root,
@@ -320,6 +357,7 @@ async def run_cluster(args: argparse.Namespace) -> None:
             ],
             files={
                 "/build/desktop_start.sh": DESKTOP_START_SH,
+                "/build/cdp_wait_ready.py": CDP_WAIT_READY_PY,
                 "/build/labwc-rc.xml": LABWC_RC,
             },
             **desktop_root,
@@ -330,12 +368,8 @@ async def run_cluster(args: argparse.Namespace) -> None:
         await client.wait_signal("ready", timeout_ms=120_000)
         await c.advance(ms=2500)
 
-        # Clean only harness-owned frame_NNNN.png files right before capturing this run's frames.
-        for d in (ref_dir, cand_dir):
-            d.mkdir(parents=True, exist_ok=True)
-            for stale in d.iterdir():
-                if stale.is_file() and _HARNESS_FRAME_RE.match(stale.name):
-                    stale.unlink()
+        ref_dir.mkdir(parents=True, exist_ok=True)
+        cand_dir.mkdir(parents=True, exist_ok=True)
 
         # Position pointer identically at viewport center on both nodes.
         cx, cy = args.width // 2, args.height // 2
@@ -360,12 +394,10 @@ async def run_cluster(args: argparse.Namespace) -> None:
         await ref.release("done")
         await client.release("done")
 
-        # Verify both desktops actually painted non-blank content, and when wheel scrolling
-        # was active with non-zero notches, verify at least one intermediate frame changed.
+        # When wheel scrolling was active with non-zero notches, verify at least one intermediate
+        # frame changed on both desktops (valid single-color first viewports are still allowed).
         ref_paths = [ref_dir / f"frame_{i:04d}.png" for i in range(args.frames)]
         cand_paths = [cand_dir / f"frame_{i:04d}.png" for i in range(args.frames)]
-        ref_rendered = not _png_is_uniform_solid(ref_paths[0])
-        cand_rendered = not _png_is_uniform_solid(cand_paths[0])
         if active > 0 and args.wheel_notches != 0:
             ref_b0 = ref_paths[0].read_bytes()
             cand_b0 = cand_paths[0].read_bytes()
@@ -393,16 +425,12 @@ async def run_cluster(args: argparse.Namespace) -> None:
             cmd.extend(["--max-tile-diff32", str(args.max_tile_diff32)])
         proc = subprocess.run(cmd)
 
-        passed = ref_rendered and cand_rendered and scroll_observed and proc.returncode == 0
+        passed = scroll_observed and proc.returncode == 0
         run = await c.finish(verdict="passed" if passed else "failed")
         print(
             f"Recorded deterministic RewindVM cluster run: {run['id']} (verdict={'passed' if passed else 'failed'})",
             flush=True,
         )
-        if not (ref_rendered and cand_rendered):
-            raise RuntimeError(
-                f"Uniform blank desktop frame detected (ref_rendered={ref_rendered}, cand_rendered={cand_rendered})"
-            )
         if not scroll_observed:
             raise RuntimeError(
                 "No visual scroll change observed across frames on ref or client desktop"

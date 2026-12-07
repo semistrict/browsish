@@ -1416,50 +1416,82 @@ fn prepare_clean_png_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_video_to_pngs(video: &Path, dst_dir: &Path) -> Result<(), String> {
+fn create_exclusive_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("create {} failed: {e}", parent.display()))?;
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for attempt in 0u32..1024 {
+        let candidate = parent.join(format!("{prefix}_{pid}_{nanos}_{attempt}"));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "create exclusive temp dir {} failed: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "exhausted attempts creating exclusive temp dir under {}",
+        parent.display()
+    ))
+}
+
+fn extract_video_to_exclusive_dir(video: &Path, parent: &Path, prefix: &str) -> Result<PathBuf, String> {
     if !video.is_file() {
         return Err(format!("input video does not exist: {}", video.display()));
     }
-    let stage = dst_dir.with_file_name(format!(
-        "{}_tmp_{}",
-        dst_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("extract"),
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&stage);
-    std::fs::create_dir_all(&stage)
-        .map_err(|e| format!("create {} failed: {e}", stage.display()))?;
+    let dir = create_exclusive_temp_dir(parent, prefix)?;
     let status = std::process::Command::new("ffmpeg")
         .arg("-y")
         .arg("-loglevel")
         .arg("error")
         .arg("-i")
         .arg(video)
-        .arg(stage.join("frame_%05d.png"))
+        .arg(dir.join("frame_%05d.png"))
         .status()
         .map_err(|e| {
-            let _ = std::fs::remove_dir_all(&stage);
+            let _ = std::fs::remove_dir_all(&dir);
             format!("ffmpeg decode failed: {e}")
         })?;
     if !status.success() {
-        let _ = std::fs::remove_dir_all(&stage);
+        let _ = std::fs::remove_dir_all(&dir);
         return Err(format!("ffmpeg failed extracting {}", video.display()));
     }
-    prepare_clean_png_dir(dst_dir)?;
-    for entry in std::fs::read_dir(&stage)
-        .map_err(|e| format!("read {} failed: {e}", stage.display()))?
-        .flatten()
-    {
-        let src = entry.path();
-        if let Some(name) = src.file_name() {
-            let dst = dst_dir.join(name);
-            std::fs::rename(&src, &dst)
-                .map_err(|e| format!("move {} -> {} failed: {e}", src.display(), dst.display()))?;
+    Ok(dir)
+}
+
+fn parse_numbered_frame_index(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("frame_")?.strip_suffix(".png")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u64>().ok()
+}
+
+fn validate_contiguous_numbered_dir(entries: &[(String, Arc<RgbaImage>)], label: &str) -> Result<(), String> {
+    let nums: Vec<Option<u64>> = entries
+        .iter()
+        .map(|(name, _)| parse_numbered_frame_index(name))
+        .collect();
+    if nums.iter().all(Option::is_some) && nums.len() >= 2 {
+        let first = nums[0].unwrap();
+        for (i, n) in nums.iter().enumerate() {
+            let expected = first + (i as u64);
+            let got = n.unwrap();
+            if got != expected {
+                return Err(format!(
+                    "gap in numbered {label} frames at index {i}: expected frame index {expected}, got '{}'",
+                    entries[i].0
+                ));
+            }
         }
     }
-    let _ = std::fs::remove_dir_all(&stage);
     Ok(())
 }
 
@@ -1478,14 +1510,14 @@ fn run_compare(
 ) -> Result<(), String> {
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("create out_dir failed: {e}"))?;
 
-    let pid = std::process::id();
-    let mut temp_dirs: Vec<PathBuf> = Vec::new();
+    let mut owned_temp_dirs: Vec<PathBuf> = Vec::new();
+    let ref_is_dir = ref_dir.is_some();
+    let cand_is_dir = cand_dir.is_some();
     let resolved_ref_dir = match (ref_dir, ref_video) {
         (Some(d), _) => d,
         (None, Some(v)) => {
-            let d = out_dir.join(format!("_extracted_ref_{pid}"));
-            extract_video_to_pngs(&v, &d)?;
-            temp_dirs.push(d.clone());
+            let d = extract_video_to_exclusive_dir(&v, &out_dir, "_extracted_ref")?;
+            owned_temp_dirs.push(d.clone());
             d
         }
         (None, None) => return Err("provide --ref-dir or --ref-video".into()),
@@ -1493,90 +1525,122 @@ fn run_compare(
     let resolved_cand_dir = match (cand_dir, cand_video) {
         (Some(d), _) => d,
         (None, Some(v)) => {
-            let d = out_dir.join(format!("_extracted_cand_{pid}"));
-            extract_video_to_pngs(&v, &d)?;
-            temp_dirs.push(d.clone());
+            let d = match extract_video_to_exclusive_dir(&v, &out_dir, "_extracted_cand") {
+                Ok(d) => d,
+                Err(e) => {
+                    for td in owned_temp_dirs {
+                        let _ = std::fs::remove_dir_all(td);
+                    }
+                    return Err(e);
+                }
+            };
+            owned_temp_dirs.push(d.clone());
             d
         }
-        (None, None) => return Err("provide --cand-dir or --cand-video".into()),
+        (None, None) => {
+            for td in owned_temp_dirs {
+                let _ = std::fs::remove_dir_all(td);
+            }
+            return Err("provide --cand-dir or --cand-video".into());
+        }
     };
 
-    let ref_entries = load_png_dir(&resolved_ref_dir)?;
-    let cand_entries = load_png_dir(&resolved_cand_dir)?;
-    if ref_entries.is_empty() || cand_entries.is_empty() {
-        return Err(format!(
-            "no PNG frames found to compare (ref={}, cand={})",
-            ref_entries.len(),
-            cand_entries.len()
-        ));
-    }
-    if ref_entries.len() != cand_entries.len() {
-        return Err(format!(
-            "incomplete recording pair: ref has {} frames, cand has {} frames",
-            ref_entries.len(),
-            cand_entries.len()
-        ));
-    }
-    for (i, ((rname, _), (cname, _))) in ref_entries.iter().zip(cand_entries.iter()).enumerate() {
-        if rname != cname {
+    let res = (|| -> Result<(), String> {
+        let ref_entries = load_png_dir(&resolved_ref_dir)?;
+        let cand_entries = load_png_dir(&resolved_cand_dir)?;
+        if ref_entries.is_empty() || cand_entries.is_empty() {
             return Err(format!(
-                "mismatched frame identity at index {i}: ref has '{rname}', cand has '{cname}'"
+                "no PNG frames found to compare (ref={}, cand={})",
+                ref_entries.len(),
+                cand_entries.len()
             ));
         }
-    }
-    let ref_frames: Vec<Arc<RgbaImage>> = ref_entries.into_iter().map(|(_, img)| img).collect();
-    let cand_frames: Vec<Arc<RgbaImage>> = cand_entries.into_iter().map(|(_, img)| img).collect();
-    let n = ref_frames.len();
+        if ref_entries.len() != cand_entries.len() {
+            return Err(format!(
+                "incomplete recording pair: ref has {} frames, cand has {} frames",
+                ref_entries.len(),
+                cand_entries.len()
+            ));
+        }
+        if ref_is_dir {
+            validate_contiguous_numbered_dir(&ref_entries, "ref")?;
+        }
+        if cand_is_dir {
+            validate_contiguous_numbered_dir(&cand_entries, "cand")?;
+        }
+        if ref_is_dir && cand_is_dir {
+            for (i, ((rname, _), (cname, _))) in
+                ref_entries.iter().zip(cand_entries.iter()).enumerate()
+            {
+                if rname != cname {
+                    return Err(format!(
+                        "mismatched frame identity at index {i}: ref has '{rname}', cand has '{cname}'"
+                    ));
+                }
+            }
+        }
+        let ref_frames: Vec<Arc<RgbaImage>> =
+            ref_entries.into_iter().map(|(_, img)| img).collect();
+        let cand_frames: Vec<Arc<RgbaImage>> =
+            cand_entries.into_iter().map(|(_, img)| img).collect();
+        let n = ref_frames.len();
 
-    let mut analyses = Vec::with_capacity(n);
-    let mut cum_y = 0.0f32;
-    let dt_ms = 1000.0 / (fps.max(1) as f64);
-    for i in 0..n {
-        let prev = if i > 0 {
-            let est_dy = estimate_vertical_shift(&ref_frames[i - 1], &ref_frames[i], 0).unwrap_or(0);
-            let prev_y = cum_y;
-            cum_y += est_dy as f32;
-            Some((ref_frames[i - 1].as_ref(), cand_frames[i - 1].as_ref(), 0.0f32, prev_y))
-        } else {
-            None
-        };
-        let a = analyze_frame(
-            i,
-            (i as f64) * dt_ms,
-            0.0,
-            cum_y,
-            0.0,
-            cum_y,
-            i as u64,
-            0,
-            &ref_frames[i],
-            &cand_frames[i],
-            prev,
-            None,
-        )?;
-        analyses.push(a);
-    }
+        let mut analyses = Vec::with_capacity(n);
+        let mut cum_y = 0.0f32;
+        let dt_ms = 1000.0 / (fps.max(1) as f64);
+        for i in 0..n {
+            let prev = if i > 0 {
+                let est_dy =
+                    estimate_vertical_shift(&ref_frames[i - 1], &ref_frames[i], 0).unwrap_or(0);
+                let prev_y = cum_y;
+                cum_y += est_dy as f32;
+                Some((
+                    ref_frames[i - 1].as_ref(),
+                    cand_frames[i - 1].as_ref(),
+                    0.0f32,
+                    prev_y,
+                ))
+            } else {
+                None
+            };
+            let a = analyze_frame(
+                i,
+                (i as f64) * dt_ms,
+                0.0,
+                cum_y,
+                0.0,
+                cum_y,
+                i as u64,
+                0,
+                &ref_frames[i],
+                &cand_frames[i],
+                prev,
+                None,
+            )?;
+            analyses.push(a);
+        }
 
-    let cand_refs: Vec<&RgbaImage> = cand_frames[..n].iter().map(Arc::as_ref).collect();
-    let extra_meta = json!({
-        "mode": "compare",
-        "ref_dir": resolved_ref_dir.display().to_string(),
-        "cand_dir": resolved_cand_dir.display().to_string(),
-        "fps": fps,
-    });
-    let res = emit_outputs_and_check(
-        &out_dir,
-        &ref_frames[..n],
-        &cand_refs,
-        &analyses,
-        fps,
-        panel_scale,
-        no_video,
-        extra_meta,
-        min_ssim,
-        max_tile_diff32,
-    );
-    for d in temp_dirs {
+        let cand_refs: Vec<&RgbaImage> = cand_frames[..n].iter().map(Arc::as_ref).collect();
+        let extra_meta = json!({
+            "mode": "compare",
+            "ref_dir": resolved_ref_dir.display().to_string(),
+            "cand_dir": resolved_cand_dir.display().to_string(),
+            "fps": fps,
+        });
+        emit_outputs_and_check(
+            &out_dir,
+            &ref_frames[..n],
+            &cand_refs,
+            &analyses,
+            fps,
+            panel_scale,
+            no_video,
+            extra_meta,
+            min_ssim,
+            max_tile_diff32,
+        )
+    })();
+    for d in owned_temp_dirs {
         let _ = std::fs::remove_dir_all(d);
     }
     res
