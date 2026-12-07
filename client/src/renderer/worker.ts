@@ -35,7 +35,8 @@ function handle(msg: MainToWorkerMsg, session: RemoteSession): void {
       break;
     case "capturePng": {
       const png = session.capturePng();
-      post({ type: "pngCaptured", reqId: msg.reqId, png }, png ? [png.buffer] : undefined);
+      const stats = session.stats();
+      post({ type: "pngCaptured", reqId: msg.reqId, png, stats }, png ? [png.buffer] : undefined);
       break;
     }
   }

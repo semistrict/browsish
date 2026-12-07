@@ -17,6 +17,7 @@ export interface RemoteView extends RemoteViewCommands {
   /** Starts a kinetic fling; false when there is nothing to scroll. */
   fling(x: number, y: number, vx: number, vy: number): boolean;
   capturePng(): Promise<Uint8Array | null>;
+  captureFrame(): Promise<{ png: Uint8Array | null; stats: RemoteViewStats | null }>;
   latestStats(): RemoteViewStats | null;
   /** Closes the connection for good and frees the renderer. */
   dispose(): void;
@@ -123,7 +124,9 @@ function createNativeMetalView(
       stats = {
         render: raw.render as RemoteViewStats["render"],
         net: raw.net as RemoteViewStats["net"],
+        localScrollX: Number(raw.localScrollX ?? 0),
         localScrollY: Number(raw.localScrollY ?? 0),
+        serverScrollX: Number(raw.serverScrollX ?? 0),
         serverScrollY: Number(raw.serverScrollY ?? 0),
       };
       return;
@@ -188,6 +191,7 @@ function createNativeMetalView(
       return true;
     },
     capturePng: async () => null,
+    captureFrame: async () => ({ png: null, stats }),
     latestStats: () => stats,
     dispose: () => {
       if (disposed) return;
@@ -211,7 +215,10 @@ function createWorkerView(
   const worker = new Worker(new URL("./renderer/worker.ts", import.meta.url), { type: "module" });
   let stats: RemoteViewStats | null = null;
   let nextCaptureId = 1;
-  const pendingCaptures = new Map<number, (png: Uint8Array | null) => void>();
+  const pendingCaptures = new Map<
+    number,
+    (res: { png: Uint8Array | null; stats: RemoteViewStats | null }) => void
+  >();
   const send = (msg: MainToWorkerMsg, transfer?: Transferable[]) => {
     if (transfer) worker.postMessage(msg, transfer);
     else worker.postMessage(msg);
@@ -224,19 +231,30 @@ function createWorkerView(
         stats = {
           render: msg.render,
           net: msg.net,
+          localScrollX: msg.localScrollX,
           localScrollY: msg.localScrollY,
+          serverScrollX: msg.serverScrollX,
           serverScrollY: msg.serverScrollY,
         };
         break;
-      case "pngCaptured":
-        pendingCaptures.get(msg.reqId)?.(msg.png);
+      case "pngCaptured": {
+        if (msg.stats) stats = msg.stats;
+        pendingCaptures.get(msg.reqId)?.({ png: msg.png, stats: msg.stats ?? stats });
         pendingCaptures.delete(msg.reqId);
         break;
+      }
       default:
         onEvent(msg);
     }
   });
   send({ type: "init", canvas: offscreen, config }, [offscreen]);
+
+  const captureFrame = (): Promise<{ png: Uint8Array | null; stats: RemoteViewStats | null }> =>
+    new Promise((resolve) => {
+      const reqId = nextCaptureId++;
+      pendingCaptures.set(reqId, resolve);
+      send({ type: "capturePng", reqId });
+    });
 
   return {
     ...forwardCommands((name, args) => send({ type: "command", name, args } as MainToWorkerMsg)),
@@ -244,16 +262,12 @@ function createWorkerView(
       send({ type: "fling", x, y, vx, vy });
       return true;
     },
-    capturePng: () =>
-      new Promise((resolve) => {
-        const reqId = nextCaptureId++;
-        pendingCaptures.set(reqId, resolve);
-        send({ type: "capturePng", reqId });
-      }),
+    capturePng: async () => (await captureFrame()).png,
+    captureFrame,
     latestStats: () => stats,
     dispose: () => {
       worker.terminate();
-      for (const resolve of pendingCaptures.values()) resolve(null);
+      for (const resolve of pendingCaptures.values()) resolve({ png: null, stats });
       pendingCaptures.clear();
     },
   };
@@ -264,6 +278,11 @@ function mainThreadView(session: RemoteSession): RemoteView {
     ...forwardCommands((name, args) => (session[name] as (...a: unknown[]) => void).apply(session, args)),
     fling: (x, y, vx, vy) => session.fling(x, y, vx, vy),
     capturePng: async () => session.capturePng(),
+    captureFrame: async () => {
+      const png = session.capturePng();
+      const stats = session.stats();
+      return { png, stats };
+    },
     latestStats: () => session.stats(),
     dispose: () => session.dispose(),
   };

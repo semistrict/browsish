@@ -67,10 +67,10 @@ impl OopifComposer {
         let mut visited = HashSet::new();
         visited.insert(root_token);
 
-        let root_scrolls: HashMap<u32, (f32, f32)> = root
+        let root_scrolls: HashMap<u32, ScrollNode> = root
             .scroll_nodes
             .iter()
-            .map(|s| (s.scroll_id, (s.scroll_x, s.scroll_y)))
+            .map(|s| (s.scroll_id, *s))
             .collect();
 
         for layer in &root.layers {
@@ -81,6 +81,7 @@ impl OopifComposer {
                 1.0,
                 0,
                 0,
+                None,
                 &root_scrolls,
                 &mut visited,
                 0,
@@ -138,7 +139,8 @@ impl OopifComposer {
         outer_opacity: f32,
         inherited_scroll_id: u32,
         inherited_clip_scroll_id: u32,
-        current_scrolls: &HashMap<u32, (f32, f32)>,
+        inherited_sticky: Option<bvs_proto::StickyConstraint>,
+        current_scrolls: &HashMap<u32, ScrollNode>,
         visited: &mut HashSet<u64>,
         depth: usize,
         out: &mut Vec<LayerQuad>,
@@ -158,37 +160,45 @@ impl OopifComposer {
             } else {
                 inherited_scroll_id
             };
+            // Express the iframe's clip in `eff_scroll_id`'s unscrolled space when at depth == 0
+            // so the iframe clip scrolls cleanly alongside the iframe during optimistic root scroll.
             let eff_clip_scroll_id = if depth == 0 {
-                layer.clip_scroll_id
+                layer.scroll_id
             } else {
                 inherited_clip_scroll_id
             };
+            let eff_sticky = if depth == 0 {
+                layer.sticky
+            } else {
+                inherited_sticky
+            };
 
             let mut local_xform = layer.transform;
-            if depth > 0
-                && let Some(&(sx, sy)) = current_scrolls.get(&layer.scroll_id)
-            {
-                local_xform[2] -= sx;
-                local_xform[5] -= sy;
+            if depth > 0 {
+                let (sx, sy) = cumulative_scroll(current_scrolls, layer.scroll_id);
+                let (stx, sty) = child_sticky_offset(current_scrolls, layer.sticky);
+                local_xform[2] -= sx - stx;
+                local_xform[5] -= sy - sty;
             }
             let combined_xform = mat_mul(outer_xform, local_xform);
 
-            // Compute iframe viewport clip (accounting for current root scroll offset when depth == 0).
-            let mut clip_xform = combined_xform;
-            if depth == 0
-                && let Some(&(sx, sy)) = current_scrolls.get(&layer.scroll_id)
-            {
-                clip_xform[2] -= sx;
-                clip_xform[5] -= sy;
-            }
-            let mut iframe_clip = map_rect(clip_xform, dst_rect);
+            let mut iframe_clip = map_rect(combined_xform, dst_rect);
             if let Some(lc) = layer.clip_rect {
                 let mapped_lc = if depth == 0 {
-                    lc
+                    // Convert `lc` from `layer.clip_scroll_id` unscrolled space into `eff_clip_scroll_id` space.
+                    let (csx, csy) = cumulative_scroll(current_scrolls, layer.clip_scroll_id);
+                    let (esx, esy) = cumulative_scroll(current_scrolls, eff_clip_scroll_id);
+                    offset_rect(lc, esx - csx, esy - csy)
                 } else {
-                    map_rect(outer_xform, lc)
+                    let (csx, csy) = cumulative_scroll(current_scrolls, layer.clip_scroll_id);
+                    map_rect(outer_xform, offset_rect(lc, -csx, -csy))
                 };
                 iframe_clip = intersect_rect(iframe_clip, mapped_lc);
+            }
+            if depth > 0
+                && let Some(vp_clip) = ancestor_viewport_clip(current_scrolls, layer.scroll_id)
+            {
+                iframe_clip = intersect_rect(iframe_clip, map_rect(outer_xform, vp_clip));
             }
             if let Some(oc) = outer_clip {
                 iframe_clip = intersect_rect(iframe_clip, oc);
@@ -211,14 +221,14 @@ impl OopifComposer {
                     blend_mode: layer.blend_mode,
                     filter_blur_sigma: layer.filter_blur_sigma,
                     backdrop_blur_sigma: 0.0,
-                    sticky: layer.sticky,
+                    sticky: eff_sticky,
                 });
             }
 
-            let child_scrolls: HashMap<u32, (f32, f32)> = child
+            let child_scrolls: HashMap<u32, ScrollNode> = child
                 .scroll_nodes
                 .iter()
-                .map(|s| (s.scroll_id, (s.scroll_x, s.scroll_y)))
+                .map(|s| (s.scroll_id, *s))
                 .collect();
 
             for cl in &child.layers {
@@ -229,6 +239,7 @@ impl OopifComposer {
                     eff_opacity,
                     eff_scroll_id,
                     eff_clip_scroll_id,
+                    eff_sticky,
                     &child_scrolls,
                     visited,
                     depth + 1,
@@ -246,15 +257,23 @@ impl OopifComposer {
         }
 
         let mut local_xform = layer.transform;
-        if let Some(&(sx, sy)) = current_scrolls.get(&layer.scroll_id) {
-            local_xform[2] -= sx;
-            local_xform[5] -= sy;
-        }
+        let (sx, sy) = cumulative_scroll(current_scrolls, layer.scroll_id);
+        let (stx, sty) = child_sticky_offset(current_scrolls, layer.sticky);
+        local_xform[2] -= sx - stx;
+        local_xform[5] -= sy - sty;
         let combined_xform = mat_mul(outer_xform, local_xform);
 
         let mut eff_clip = outer_clip;
+        if let Some(vp_clip) = ancestor_viewport_clip(current_scrolls, layer.scroll_id) {
+            let mapped = map_rect(outer_xform, vp_clip);
+            eff_clip = Some(match eff_clip {
+                Some(oc) => intersect_rect(oc, mapped),
+                None => mapped,
+            });
+        }
         if let Some(lc) = layer.clip_rect {
-            let mapped = map_rect(outer_xform, lc);
+            let (csx, csy) = cumulative_scroll(current_scrolls, layer.clip_scroll_id);
+            let mapped = map_rect(outer_xform, offset_rect(lc, -csx, -csy));
             eff_clip = Some(match eff_clip {
                 Some(oc) => intersect_rect(oc, mapped),
                 None => mapped,
@@ -276,9 +295,85 @@ impl OopifComposer {
             },
             filter_blur_sigma: layer.filter_blur_sigma,
             backdrop_blur_sigma: layer.backdrop_blur_sigma,
-            sticky: None,
+            sticky: inherited_sticky,
         });
     }
+}
+
+fn cumulative_scroll(scrolls: &HashMap<u32, ScrollNode>, scroll_id: u32) -> (f32, f32) {
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    let mut cur = scroll_id;
+    for _ in 0..16 {
+        if cur == 0 {
+            break;
+        }
+        let Some(node) = scrolls.get(&cur) else {
+            break;
+        };
+        sx += node.scroll_x;
+        sy += node.scroll_y;
+        if node.parent_scroll_id == cur {
+            break;
+        }
+        cur = node.parent_scroll_id;
+    }
+    (sx, sy)
+}
+
+fn child_sticky_offset(
+    scrolls: &HashMap<u32, ScrollNode>,
+    sticky: Option<bvs_proto::StickyConstraint>,
+) -> (f32, f32) {
+    let Some(st) = sticky else {
+        return (0.0, 0.0);
+    };
+    let (px, py) = scrolls
+        .get(&st.scroll_id)
+        .map_or((0.0, 0.0), |n| (n.scroll_x, n.scroll_y));
+    let sx = if st.end_x > st.start_x {
+        (px - st.start_x).clamp(0.0, st.end_x - st.start_x)
+    } else {
+        0.0
+    };
+    let sy = if st.end_y > st.start_y {
+        (py - st.start_y).clamp(0.0, st.end_y - st.start_y)
+    } else {
+        0.0
+    };
+    (sx, sy)
+}
+
+fn ancestor_viewport_clip(scrolls: &HashMap<u32, ScrollNode>, scroll_id: u32) -> Option<Rect> {
+    let mut cur = scroll_id;
+    let mut clip: Option<Rect> = None;
+    for _ in 0..16 {
+        if cur == 0 {
+            break;
+        }
+        let Some(node) = scrolls.get(&cur) else {
+            break;
+        };
+        let (px, py) = if node.parent_scroll_id != 0 {
+            cumulative_scroll(scrolls, node.parent_scroll_id)
+        } else {
+            (0.0, 0.0)
+        };
+        let vp = offset_rect(node.viewport_rect, -px, -py);
+        clip = Some(match clip {
+            Some(c) => intersect_rect(c, vp),
+            None => vp,
+        });
+        if node.parent_scroll_id == cur {
+            break;
+        }
+        cur = node.parent_scroll_id;
+    }
+    clip
+}
+
+fn offset_rect(r: Rect, dx: f32, dy: f32) -> Rect {
+    Rect::new(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy)
 }
 
 fn mat_mul(a: Matrix2d, b: Matrix2d) -> Matrix2d {
@@ -465,5 +560,121 @@ mod tests {
             layers[3].kind,
             LayerQuadKind::ExternalTexture { surface_id, .. } if surface_id == video_surf
         ));
+    }
+
+    #[test]
+    fn composes_child_nested_scroll_sticky_and_container_space_clip() {
+        let mut composer = OopifComposer::default();
+        let root_tok = 0x10;
+        let child_tok = 0x20;
+
+        // Child iframe scrolled vertically by 150px, containing a nested table scrolled horizontally
+        // by 20px, plus a sticky header pinned between y=50..500 (so at scrollY=150, sticky=+100).
+        composer.update_scene(
+            child_tok,
+            1,
+            300.0,
+            200.0,
+            1.0,
+            0x0000_0000,
+            vec![
+                ScrollNode {
+                    scroll_id: 1,
+                    parent_scroll_id: 0,
+                    viewport_rect: Rect::xywh(0.0, 0.0, 300.0, 200.0),
+                    content_w: 300.0,
+                    content_h: 1000.0,
+                    scroll_x: 0.0,
+                    scroll_y: 150.0,
+                },
+                ScrollNode {
+                    scroll_id: 2,
+                    parent_scroll_id: 1,
+                    viewport_rect: Rect::new(10.0, 200.0, 290.0, 280.0),
+                    content_w: 600.0,
+                    content_h: 80.0,
+                    scroll_x: 20.0,
+                    scroll_y: 0.0,
+                },
+            ],
+            vec![
+                // Nested table layer in child unscrolled space at (10, 200) -> screen (10-20, 200-150) = (-10, 50)
+                LayerQuad {
+                    layer_id: 11,
+                    scroll_id: 2,
+                    clip_scroll_id: 1,
+                    opacity: 1.0,
+                    transform: [1.0, 0.0, 10.0, 0.0, 1.0, 200.0],
+                    clip_rect: Some(Rect::new(0.0, 180.0, 300.0, 300.0)),
+                    kind: LayerQuadKind::SolidColor {
+                        rect: Rect::xywh(0.0, 0.0, 600.0, 80.0),
+                        color: 0xFF00_FF00,
+                    },
+                    blend_mode: BlendMode::SrcOver,
+                    filter_blur_sigma: 0.0,
+                    backdrop_blur_sigma: 0.0,
+                    sticky: None,
+                },
+                // Sticky header inside child at unscrolled y=50, sticky [50..500] -> screen y = 50 - 150 + 100 = 0
+                LayerQuad {
+                    layer_id: 12,
+                    scroll_id: 1,
+                    clip_scroll_id: 0,
+                    opacity: 1.0,
+                    transform: [1.0, 0.0, 0.0, 0.0, 1.0, 50.0],
+                    clip_rect: None,
+                    kind: LayerQuadKind::SolidColor {
+                        rect: Rect::xywh(0.0, 0.0, 300.0, 30.0),
+                        color: 0xFF00_00FF,
+                    },
+                    blend_mode: BlendMode::SrcOver,
+                    filter_blur_sigma: 0.0,
+                    backdrop_blur_sigma: 0.0,
+                    sticky: Some(bvs_proto::StickyConstraint {
+                        scroll_id: 1,
+                        start_x: 0.0,
+                        end_x: 0.0,
+                        start_y: 50.0,
+                        end_y: 500.0,
+                    }),
+                },
+            ],
+        );
+
+        composer.update_scene(
+            root_tok,
+            1,
+            800.0,
+            600.0,
+            1.0,
+            0xFFFF_FFFF,
+            vec![],
+            vec![LayerQuad {
+                layer_id: 1,
+                scroll_id: 0,
+                clip_scroll_id: 0,
+                opacity: 1.0,
+                transform: [1.0, 0.0, 100.0, 0.0, 1.0, 40.0],
+                clip_rect: None,
+                kind: LayerQuadKind::ExternalTexture {
+                    surface_id: child_tok,
+                    dst_rect: Rect::xywh(0.0, 0.0, 300.0, 200.0),
+                },
+                blend_mode: BlendMode::SrcOver,
+                filter_blur_sigma: 0.0,
+                backdrop_blur_sigma: 0.0,
+                sticky: None,
+            }],
+        );
+
+        let ServerMessage::SceneFrame { layers, .. } = composer.compose(1).unwrap() else {
+            panic!("expected SceneFrame");
+        };
+        assert_eq!(layers.len(), 2);
+        // Nested table: iframe (100, 40) + (-10, 50) = (90, 90); clip intersected with table viewport (110, 90..170)
+        assert_eq!(layers[0].transform, [1.0, 0.0, 90.0, 0.0, 1.0, 90.0]);
+        assert_eq!(layers[0].clip_rect, Some(Rect::new(110.0, 90.0, 390.0, 170.0)));
+        // Sticky header: iframe (100, 40) + (0, 0) = (100, 40)
+        assert_eq!(layers[1].transform, [1.0, 0.0, 100.0, 0.0, 1.0, 40.0]);
     }
 }

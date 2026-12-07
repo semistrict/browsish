@@ -1486,6 +1486,19 @@ async function boot() {
       const png = await backend.capturePng();
       return png ? uint8ToBase64(png) : "";
     },
+    captureFrameSnapshot: async () => {
+      const { png, stats } = await backend.captureFrame();
+      const s = stats?.render;
+      return {
+        pngBase64: png ? uint8ToBase64(png) : "",
+        scrollX: stats?.localScrollX ?? localScrollX,
+        scrollY: stats?.localScrollY ?? localScrollY,
+        serverScrollX: stats?.serverScrollX ?? 0,
+        serverScrollY: stats?.serverScrollY ?? 0,
+        frameSeq: Number(s?.frameSeq ?? 0n),
+        lastSceneLayers: s?.lastSceneLayers ?? 0,
+      };
+    },
     getState: () => {
       const latest = backend.latestStats();
       const s = latest?.render;
@@ -1514,10 +1527,10 @@ async function boot() {
         lastFileChooser,
         lastDownload,
         frameSeq: Number(s?.frameSeq ?? 0n),
-        scrollX: localScrollX,
-        scrollY: localScrollY,
-        serverScrollX: 0,
-        serverScrollY: latest?.serverScrollY ?? localScrollY,
+        scrollX: latest?.localScrollX ?? localScrollX,
+        scrollY: latest?.localScrollY ?? localScrollY,
+        serverScrollX: latest?.serverScrollX ?? 0,
+        serverScrollY: latest?.serverScrollY ?? 0,
         wireBytesTotal: s?.wireBytesTotal ?? 0,
         fontsCached: s?.fontsCached ?? 0,
         imagesCached: s?.imagesCached ?? 0,

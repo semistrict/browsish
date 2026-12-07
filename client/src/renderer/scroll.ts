@@ -79,10 +79,10 @@ export class ScrollPredictor {
 
   hitTest(x: number, y: number): number | null {
     // Walk in insertion order so innermost scroll containers win, testing against
-    // dynamically ancestor-scrolled screen viewport rects.
+    // dynamically ancestor-scrolled and ancestor-clipped screen viewport rects.
     let matched: number | null = null;
     for (const st of this.states.values()) {
-      const vp = this.getScreenViewportRect(st.node.scrollId);
+      const vp = this.getClippedScreenViewportRect(st.node.scrollId);
       if (vp && x >= vp[0] && x <= vp[2] && y >= vp[1] && y <= vp[3]) {
         matched = st.node.scrollId;
       }
@@ -168,6 +168,33 @@ export class ScrollPredictor {
         : { x: 0, y: 0 };
     const [l, t, r, b] = st.node.viewportRect;
     return [l - p.x, t - p.y, r - p.x, b - p.y];
+  }
+
+  /**
+   * Returns a scroll container's visible screen-space viewport rect intersected with every
+   * ancestor ScrollNode's screen-space viewport rect, or null if completely clipped out.
+   */
+  getClippedScreenViewportRect(scrollId: number): Rect | null {
+    const base = this.getScreenViewportRect(scrollId);
+    if (!base) return null;
+    let [l, t, r, b] = base;
+    let cur = this.states.get(scrollId)?.node.parentScrollId ?? 0;
+    let depth = 0;
+    while (cur !== 0 && depth < 16) {
+      depth += 1;
+      const anc = this.getScreenViewportRect(cur);
+      if (!anc) break;
+      l = Math.max(l, anc[0]);
+      t = Math.max(t, anc[1]);
+      r = Math.min(r, anc[2]);
+      b = Math.min(b, anc[3]);
+      if (r <= l || b <= t) return null;
+      const parent = this.states.get(cur)?.node.parentScrollId ?? 0;
+      if (parent === cur) break;
+      cur = parent;
+    }
+    if (r <= l || b <= t) return null;
+    return [l, t, r, b];
   }
 
   stickyOffset(sticky: StickyConstraint): { x: number; y: number } {

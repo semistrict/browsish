@@ -676,7 +676,6 @@ impl RttNativeClient {
     }
 
     fn render_rgba_image(&mut self, width: u32, height: u32) -> Result<RgbaImage, String> {
-        self.drain();
         let rgba = self.target.render_rgba(&mut self.renderer, 1.0)?;
         Ok(RgbaImage {
             width,
@@ -843,6 +842,16 @@ async fn run_capture(
             .await?
         }
         BackendArg::Wasm => {
+            if rtt_ms > 0 {
+                return Err(format!(
+                    "--rtt-ms {rtt_ms} is not supported with --backend wasm (use --backend native for RTT simulation, or pass --rtt-ms 0)"
+                ));
+            }
+            if wire_coalesce_ms != 33 {
+                return Err(format!(
+                    "--wire-coalesce-ms {wire_coalesce_ms} is not supported with --backend wasm (Wasm uses the fixed 33ms ScrollWireCoalescer; pass --wire-coalesce-ms 33)"
+                ));
+            }
             let chrome = chrome_bin.unwrap_or_else(default_chrome_bin);
             record_wasm_session(
                 &chrome,
@@ -909,10 +918,8 @@ async fn run_capture(
     let mut ref_frames: Vec<Arc<RgbaImage>> = Vec::with_capacity(recorded.len());
 
     if save_frames {
-        std::fs::create_dir_all(out_dir.join("ref"))
-            .map_err(|e| format!("create ref dir: {e}"))?;
-        std::fs::create_dir_all(out_dir.join("cand"))
-            .map_err(|e| format!("create cand dir: {e}"))?;
+        prepare_clean_png_dir(&out_dir.join("ref"))?;
+        prepare_clean_png_dir(&out_dir.join("cand"))?;
     }
 
     for (i, rec) in recorded.iter().enumerate() {
@@ -1309,22 +1316,33 @@ async fn record_wasm_session(
                 .await;
         }
 
-        let st = cdp
-            .eval("window.__browsish.getState()", false)
-            .await
-            .unwrap_or(Value::Null);
-        let pred_x = st.get("scrollX").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-        let pred_y = st.get("scrollY").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-        let srv_x = st.get("serverScrollX").and_then(Value::as_f64).unwrap_or(pred_x as f64) as f32;
-        let srv_y = st.get("serverScrollY").and_then(Value::as_f64).unwrap_or(pred_y as f64) as f32;
-        let frame_seq = st.get("frameSeq").and_then(Value::as_u64).unwrap_or(0);
-        let layer_count = st.get("lastSceneLayers").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let cand_b64 = cdp
-            .eval("window.__browsish.capturePngBase64()", true)
+        // Sample PNG pixels and scroll/scene metadata atomically in one JS call so no WS
+        // frame can arrive between reading scroll offsets and rendering the canvas PNG.
+        let snap = cdp
+            .eval("window.__browsish.captureFrameSnapshot()", true)
             .await?;
+        let pred_x = snap.get("scrollX").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let pred_y = snap.get("scrollY").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let srv_x = snap
+            .get("serverScrollX")
+            .and_then(Value::as_f64)
+            .unwrap_or(pred_x as f64) as f32;
+        let srv_y = snap
+            .get("serverScrollY")
+            .and_then(Value::as_f64)
+            .unwrap_or(pred_y as f64) as f32;
+        let frame_seq = snap.get("frameSeq").and_then(Value::as_u64).unwrap_or(0);
+        let layer_count = snap
+            .get("lastSceneLayers")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let cand_b64 = snap
+            .get("pngBase64")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let png_bytes = base64::engine::general_purpose::STANDARD
-            .decode(cand_b64.as_str().unwrap_or(""))
-            .map_err(|e| format!("wasm capturePngBase64 decode failed: {e}"))?;
+            .decode(cand_b64)
+            .map_err(|e| format!("wasm captureFrameSnapshot PNG decode failed: {e}"))?;
         let rgba = RgbaImage::decode_png(&png_bytes)?;
 
         recorded.push(RecordedClientFrame {
@@ -1362,9 +1380,24 @@ fn load_png_dir(dir: &Path) -> Result<Vec<Arc<RgbaImage>>, String> {
     Ok(imgs)
 }
 
+fn prepare_clean_png_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("create {} failed: {e}", dir.display()))?;
+    for entry in std::fs::read_dir(dir)
+        .map_err(|e| format!("read {} failed: {e}", dir.display()))?
+        .flatten()
+    {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("png") {
+            std::fs::remove_file(&p)
+                .map_err(|e| format!("remove stale {} failed: {e}", p.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn extract_video_to_pngs(video: &Path, dst_dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dst_dir)
-        .map_err(|e| format!("create {} failed: {e}", dst_dir.display()))?;
+    prepare_clean_png_dir(dst_dir)?;
     let status = std::process::Command::new("ffmpeg")
         .arg("-y")
         .arg("-loglevel")
@@ -1416,10 +1449,21 @@ fn run_compare(
 
     let ref_frames = load_png_dir(&resolved_ref_dir)?;
     let cand_frames = load_png_dir(&resolved_cand_dir)?;
-    let n = ref_frames.len().min(cand_frames.len());
-    if n == 0 {
-        return Err("no PNG frames found to compare".into());
+    if ref_frames.is_empty() || cand_frames.is_empty() {
+        return Err(format!(
+            "no PNG frames found to compare (ref={}, cand={})",
+            ref_frames.len(),
+            cand_frames.len()
+        ));
     }
+    if ref_frames.len() != cand_frames.len() {
+        return Err(format!(
+            "incomplete recording pair: ref has {} frames, cand has {} frames",
+            ref_frames.len(),
+            cand_frames.len()
+        ));
+    }
+    let n = ref_frames.len();
 
     let mut analyses = Vec::with_capacity(n);
     let mut cum_y = 0.0f32;

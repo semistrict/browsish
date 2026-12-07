@@ -266,86 +266,163 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
     // Single sticky constraint: emit exact piecewise-linear transition range
     // [start, end] so the client evaluates sticky clamping locally at 120fps
     // across engage and disengage thresholds without detaching or snapping.
-    if (sticky_tids.size() == 1 && sticky_scroll_above[0] != 0) {
-      const uint32_t st_sid = sticky_scroll_above[0];
+    if (sticky_tids.size() == 1) {
       const cc::StickyPositionNodeData* sp =
           transform_tree.GetStickyPositionData(sticky_tids[0]);
-      auto sit = scroll_by_id.find(static_cast<int>(st_sid));
-      if (sp && sit != scroll_by_id.end()) {
+      if (sp) {
         const auto& c = sp->constraints;
-        const ScrollNodeData& sdata = sit->second;
-        const auto& sbox = c.scroll_container_relative_sticky_box_rect;
-        const auto& cbox = c.scroll_container_relative_containing_block_rect;
-
-        float ax = 0.0f, bx = 0.0f;
-        float ay = 0.0f, by = 0.0f;
-        if (c.is_anchored_left) {
-          float avail = cbox.right() - sbox.right();
-          if (avail > 0.5f) {
-            ax = sbox.x() - c.constraint_box_rect.x() - c.left_offset;
-            bx = ax + avail;
-          }
-        } else if (c.is_anchored_right) {
-          float avail = cbox.x() - sbox.x();
-          if (avail < -0.5f) {
-            bx = sbox.right() + c.right_offset - c.constraint_box_rect.right();
-            ax = bx + avail;
-          }
+        const uint32_t x_anc =
+            (sp->x_scroll_ancestor > 0 &&
+             scroll_by_id.count(sp->x_scroll_ancestor))
+                ? static_cast<uint32_t>(sp->x_scroll_ancestor)
+                : 0;
+        const uint32_t y_anc =
+            (sp->y_scroll_ancestor > 0 &&
+             scroll_by_id.count(sp->y_scroll_ancestor))
+                ? static_cast<uint32_t>(sp->y_scroll_ancestor)
+                : 0;
+        const bool want_x = c.is_anchored_left || c.is_anchored_right;
+        const bool want_y = c.is_anchored_top || c.is_anchored_bottom;
+        uint32_t st_sid = 0;
+        if (want_y && y_anc != 0) {
+          st_sid = y_anc;
+        } else if (want_x && x_anc != 0) {
+          st_sid = x_anc;
+        } else {
+          st_sid = sticky_scroll_above[0];
         }
-        if (c.is_anchored_top) {
-          float avail = cbox.bottom() - sbox.bottom();
-          if (avail > 0.5f) {
-            ay = sbox.y() - c.constraint_box_rect.y() - c.top_offset;
-            by = ay + avail;
+        const bool same_axis_ancestors =
+            !(want_x && want_y && x_anc != 0 && y_anc != 0 && x_anc != y_anc);
+        auto sit = scroll_by_id.find(static_cast<int>(st_sid));
+        if (st_sid != 0 && same_axis_ancestors && sit != scroll_by_id.end() &&
+            chain_matches_traversed(st_sid, traversed_set)) {
+          const ScrollNodeData& sdata = sit->second;
+          const auto& sbox = c.scroll_container_relative_sticky_box_rect;
+          const auto& cbox = c.scroll_container_relative_containing_block_rect;
+
+          auto pick_axis_range = [](float cur_scroll, float cur_offset,
+                                    bool has_start_edge, float start_a,
+                                    float start_b, bool has_end_edge,
+                                    float end_a, float end_b, float& out_a,
+                                    float& out_b) {
+            const bool valid_start = has_start_edge && start_b > start_a + 0.5f;
+            const bool valid_end = has_end_edge && end_b > end_a + 0.5f;
+            if (valid_start && valid_end) {
+              if (end_b >= start_a - 0.5f) {
+                out_a = std::min(end_a, start_a);
+                out_b = std::max(end_b, start_b);
+              } else if (cur_offset < -0.5f || cur_scroll <= end_b + 0.5f) {
+                out_a = end_a;
+                out_b = end_b;
+              } else {
+                out_a = start_a;
+                out_b = start_b;
+              }
+            } else if (valid_start) {
+              out_a = start_a;
+              out_b = start_b;
+            } else if (valid_end) {
+              out_a = end_a;
+              out_b = end_b;
+            }
+          };
+
+          float ax = 0.0f, bx = 0.0f;
+          float ay = 0.0f, by = 0.0f;
+          if (want_x && (x_anc == 0 || x_anc == st_sid)) {
+            float la = 0.0f, lb = 0.0f, ra = 0.0f, rb = 0.0f;
+            if (c.is_anchored_left) {
+              float avail = cbox.right() - sbox.right();
+              if (avail > 0.5f) {
+                la = sbox.x() - c.constraint_box_rect.x() - c.left_offset;
+                lb = la + avail;
+              }
+            }
+            if (c.is_anchored_right) {
+              float avail = cbox.x() - sbox.x();
+              if (avail < -0.5f) {
+                rb = sbox.right() + c.right_offset - c.constraint_box_rect.right();
+                ra = rb + avail;
+              }
+            }
+            pick_axis_range(sdata.scroll_x, sp->total_sticky_box_sticky_offset.x(),
+                            c.is_anchored_left, la, lb, c.is_anchored_right, ra,
+                            rb, ax, bx);
           }
-        } else if (c.is_anchored_bottom) {
-          float avail = cbox.y() - sbox.y();
-          if (avail < -0.5f) {
-            by = sbox.bottom() + c.bottom_offset - c.constraint_box_rect.bottom();
-            ay = by + avail;
+          if (want_y && (y_anc == 0 || y_anc == st_sid)) {
+            float ta = 0.0f, tb = 0.0f, ba = 0.0f, bb = 0.0f;
+            if (c.is_anchored_top) {
+              float avail = cbox.bottom() - sbox.bottom();
+              if (avail > 0.5f) {
+                ta = sbox.y() - c.constraint_box_rect.y() - c.top_offset;
+                tb = ta + avail;
+              }
+            }
+            if (c.is_anchored_bottom) {
+              float avail = cbox.y() - sbox.y();
+              if (avail < -0.5f) {
+                bb = sbox.bottom() + c.bottom_offset - c.constraint_box_rect.bottom();
+                ba = bb + avail;
+              }
+            }
+            pick_axis_range(sdata.scroll_y, sp->total_sticky_box_sticky_offset.y(),
+                            c.is_anchored_top, ta, tb, c.is_anchored_bottom, ba,
+                            bb, ay, by);
           }
-        }
 
-        const float max_x = std::max(
-            0.0f, sdata.content_w - (sdata.viewport_rect.right - sdata.viewport_rect.left));
-        const float max_y = std::max(
-            0.0f, sdata.content_h - (sdata.viewport_rect.bottom - sdata.viewport_rect.top));
-        const bool always_pinned_x =
-            max_x <= 1.0f || (bx > ax && ax <= 0.5f && bx >= max_x - 0.5f);
-        const bool always_pinned_y =
-            max_y <= 1.0f || (by > ay && ay <= 0.5f && by >= max_y - 0.5f);
+          const float max_x = std::max(
+              0.0f, sdata.content_w - (sdata.viewport_rect.right - sdata.viewport_rect.left));
+          const float max_y = std::max(
+              0.0f, sdata.content_h - (sdata.viewport_rect.bottom - sdata.viewport_rect.top));
+          const bool always_pinned_x =
+              max_x <= 1.0f || (bx > ax && ax <= 0.5f && bx >= max_x - 0.5f);
+          const bool always_pinned_y =
+              max_y <= 1.0f || (by > ay && ay <= 0.5f && by >= max_y - 0.5f);
 
-        // If sticky spans the entire scroll range on every scrollable axis and
-        // has no parent scroll above st_sid, it is permanently viewport-pinned.
-        if (chosen_sid == st_sid && sdata.parent_scroll_id == 0 &&
-            always_pinned_x && always_pinned_y && (bx > ax || by > ay)) {
-          return;
-        }
+          // If sticky spans the entire scroll range on every scrollable axis and
+          // has no parent scroll above st_sid, it is permanently viewport-pinned.
+          if (chosen_sid == st_sid && sdata.parent_scroll_id == 0 &&
+              always_pinned_x && always_pinned_y && (bx > ax || by > ay)) {
+            return;
+          }
 
-        if (bx > ax || by > ay) {
-          auto [csx, csy] = cum_srv_offset(chosen_sid);
-          const float cur_st_x = sticky_fn(sdata.scroll_x, ax, bx);
-          const float cur_st_y = sticky_fn(sdata.scroll_y, ay, by);
-          q.scroll_id = chosen_sid;
-          q.transform[2] += csx - cur_st_x;
-          q.transform[5] += csy - cur_st_y;
-          q.has_sticky = true;
-          q.sticky_scroll_id = st_sid;
-          q.sticky_start_x = ax;
-          q.sticky_end_x = bx;
-          q.sticky_start_y = ay;
-          q.sticky_end_y = by;
-          return;
+          if (bx > ax || by > ay) {
+            auto [csx, csy] = cum_srv_offset(chosen_sid);
+            const float cur_st_x = sticky_fn(sdata.scroll_x, ax, bx);
+            const float cur_st_y = sticky_fn(sdata.scroll_y, ay, by);
+            q.scroll_id = chosen_sid;
+            q.transform[2] += csx - cur_st_x;
+            q.transform[5] += csy - cur_st_y;
+            q.has_sticky = true;
+            q.sticky_scroll_id = st_sid;
+            q.sticky_start_x = ax;
+            q.sticky_end_x = bx;
+            q.sticky_start_y = ay;
+            q.sticky_end_y = by;
+            return;
+          }
         }
       }
     }
 
-    // Fallback for nested sticky-inside-sticky chains: pin if currently stuck.
+    // Fallback for nested sticky-inside-sticky or cross-axis chains: if a sticky
+    // ancestor is currently stuck against `st_sid`, attach to `st_sid`'s outer
+    // parent scroll node (instead of pinning to viewport 0) so sticky elements
+    // inside scrolling panels still move when the outer document scrolls.
     bool sticky_pinned = false;
+    uint32_t pinned_outer_sid = 0;
     for (size_t i = 0; i < sticky_tids.size(); ++i) {
       const cc::StickyPositionNodeData* sp =
           transform_tree.GetStickyPositionData(sticky_tids[i]);
-      auto sit = scroll_by_id.find(static_cast<int>(sticky_scroll_above[i]));
+      uint32_t st_sid = sticky_scroll_above[i];
+      if (sp) {
+        if (sp->y_scroll_ancestor > 0 && scroll_by_id.count(sp->y_scroll_ancestor)) {
+          st_sid = static_cast<uint32_t>(sp->y_scroll_ancestor);
+        } else if (sp->x_scroll_ancestor > 0 && scroll_by_id.count(sp->x_scroll_ancestor)) {
+          st_sid = static_cast<uint32_t>(sp->x_scroll_ancestor);
+        }
+      }
+      auto sit = scroll_by_id.find(static_cast<int>(st_sid));
       if (!sp || sit == scroll_by_id.end()) continue;
       const auto& c = sp->constraints;
       const ScrollNodeData& sdata = sit->second;
@@ -373,12 +450,19 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
       if ((!scrolls_y || y_stuck) && (!scrolls_x || x_stuck) &&
           (y_stuck || x_stuck)) {
         sticky_pinned = true;
-        break;
+        pinned_outer_sid = sdata.parent_scroll_id;
+        // Keep walking outward: if an outer sticky is also stuck, its parent_scroll_id wins.
       }
     }
     if (!sticky_pinned) {
       auto [csx, csy] = cum_srv_offset(chosen_sid);
       q.scroll_id = chosen_sid;
+      q.transform[2] += csx;
+      q.transform[5] += csy;
+    } else if (pinned_outer_sid != 0 &&
+               chain_matches_traversed(pinned_outer_sid, traversed_set)) {
+      auto [csx, csy] = cum_srv_offset(pinned_outer_sid);
+      q.scroll_id = pinned_outer_sid;
       q.transform[2] += csx;
       q.transform[5] += csy;
     }

@@ -439,11 +439,13 @@ export class RemoteSession implements RemoteViewCommands {
   }
 
   stats(): RemoteViewStats {
-    const sc = this.renderer.scroll.primaryScrollOffsets();
+    const sc = this.renderer.scroll.documentScrollOffsets();
     return {
       render: this.renderer.getStats(),
       net: this.transport.getNetStats(),
+      localScrollX: Math.round(sc.localX),
       localScrollY: Math.round(sc.localY),
+      serverScrollX: Math.round(sc.serverX),
       serverScrollY: Math.round(sc.serverY),
     };
   }

@@ -81,3 +81,44 @@ test("stickyOffset clamps cleanly across engage, pinned, and disengage threshold
   pred.applyLocalDelta(3, 0, 1050, 3n);
   assert.deepEqual(pred.stickyOffset(sticky), { x: 0, y: 1000 });
 });
+
+test("hitTest intersects ancestor viewports so clipped descendants cannot steal wheel events", () => {
+  const pred = new ScrollPredictor();
+  pred.syncFromServer(
+    [
+      {
+        scrollId: 1,
+        parentScrollId: 0,
+        viewportRect: [0, 0, 800, 600],
+        contentW: 800,
+        contentH: 2000,
+        scrollX: 0,
+        scrollY: 0,
+      },
+      {
+        scrollId: 2,
+        parentScrollId: 1,
+        viewportRect: [20, 50, 400, 150],
+        contentW: 380,
+        contentH: 800,
+        scrollX: 0,
+        scrollY: 0,
+      },
+      {
+        scrollId: 3,
+        parentScrollId: 2,
+        viewportRect: [30, 170, 390, 250],
+        contentW: 900,
+        contentH: 80,
+        scrollX: 0,
+        scrollY: 0,
+      },
+    ],
+    0n,
+  );
+  assert.equal(pred.getClippedScreenViewportRect(3), null);
+  assert.equal(pred.hitTest(100, 200), 1);
+
+  pred.applyLocalDelta(2, 0, 100, 1n);
+  assert.equal(pred.hitTest(100, 100), 3);
+});

@@ -83,7 +83,7 @@ impl ScrollPredictor {
     pub fn hit_test(&self, x: f32, y: f32) -> Option<u32> {
         let mut matched = None;
         for &id in &self.order {
-            if let Some(vp) = self.get_screen_viewport_rect(id)
+            if let Some(vp) = self.get_clipped_screen_viewport_rect(id)
                 && vp.contains(x, y)
             {
                 matched = Some(id);
@@ -186,6 +186,42 @@ impl ScrollPredictor {
         Some(Rect::new(r.left - px, r.top - py, r.right - px, r.bottom - py))
     }
 
+    /// Returns a scroll container's visible screen-space viewport rect intersected with every
+    /// ancestor `ScrollNode`'s screen-space viewport rect (returns `None` if fully clipped out).
+    pub fn get_clipped_screen_viewport_rect(&self, scroll_id: u32) -> Option<Rect> {
+        let mut rect = self.get_screen_viewport_rect(scroll_id)?;
+        let mut cur = self.states.get(&scroll_id)?.node.parent_scroll_id;
+        let mut depth = 0usize;
+        while cur != 0 && depth < 16 {
+            depth += 1;
+            let Some(anc) = self.get_screen_viewport_rect(cur) else {
+                break;
+            };
+            rect = Rect::new(
+                rect.left.max(anc.left),
+                rect.top.max(anc.top),
+                rect.right.min(anc.right),
+                rect.bottom.min(anc.bottom),
+            );
+            if rect.right <= rect.left || rect.bottom <= rect.top {
+                return None;
+            }
+            let Some(st) = self.states.get(&cur) else {
+                break;
+            };
+            let parent = st.node.parent_scroll_id;
+            if parent == cur {
+                break;
+            }
+            cur = parent;
+        }
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            None
+        } else {
+            Some(rect)
+        }
+    }
+
     /// Evaluates a layer's client-side `position: sticky` offset at its scroll container's
     /// current predicted scroll position.
     pub fn sticky_offset(&self, sticky: StickyConstraint) -> (f32, f32) {
@@ -207,7 +243,7 @@ impl ScrollPredictor {
         self.states.get(&scroll_id).map(|st| &st.node)
     }
 
-    pub fn document_scroll_offsets(&self) -> (f32, f32) {
+    fn document_scroll_state(&self) -> Option<&ScrollState> {
         let mut best: Option<(&ScrollState, f32)> = None;
         for st in self.states.values() {
             let area = st.node.viewport_rect.width().max(0.0) * st.node.viewport_rect.height().max(0.0);
@@ -223,7 +259,17 @@ impl ScrollPredictor {
                 best = Some((st, area));
             }
         }
-        best.map_or((0.0, 0.0), |(st, _)| (st.predicted_x, st.predicted_y))
+        best.map(|(st, _)| st)
+    }
+
+    pub fn document_scroll_offsets(&self) -> (f32, f32) {
+        self.document_scroll_state()
+            .map_or((0.0, 0.0), |st| (st.predicted_x, st.predicted_y))
+    }
+
+    pub fn document_server_scroll_offsets(&self) -> (f32, f32) {
+        self.document_scroll_state()
+            .map_or((0.0, 0.0), |st| (st.node.scroll_x, st.node.scroll_y))
     }
 }
 
@@ -444,5 +490,46 @@ mod tests {
         assert_eq!(pred.sticky_offset(st), (0.0, 150.0));
         pred.apply_local_delta(3, 0.0, 1050.0, 3, t0); // y = 1400
         assert_eq!(pred.sticky_offset(st), (0.0, 1000.0));
+    }
+
+    #[test]
+    fn hit_test_ignores_descendant_scrolled_outside_ancestor_viewport() {
+        let mut pred = ScrollPredictor::default();
+        let t0 = Instant::now();
+        let doc = ScrollNode {
+            scroll_id: 1,
+            parent_scroll_id: 0,
+            viewport_rect: Rect::xywh(0.0, 0.0, 800.0, 600.0),
+            content_w: 800.0,
+            content_h: 2000.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        let panel = ScrollNode {
+            scroll_id: 2,
+            parent_scroll_id: 1,
+            viewport_rect: Rect::new(20.0, 50.0, 400.0, 150.0),
+            content_w: 380.0,
+            content_h: 800.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        let child = ScrollNode {
+            scroll_id: 3,
+            parent_scroll_id: 2,
+            // Positioned below panel's visible bottom (y=170..250 vs panel y=50..150).
+            viewport_rect: Rect::new(30.0, 170.0, 390.0, 250.0),
+            content_w: 900.0,
+            content_h: 80.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        pred.sync_from_server(&[doc, panel, child], 0, t0);
+        // Pointer at y=200 is outside panel (50..150), so invisible child (3) must NOT win.
+        assert_eq!(pred.hit_test(100.0, 200.0), Some(1));
+        assert_eq!(pred.get_clipped_screen_viewport_rect(3), None);
+        // Once panel scrolls down 100px, child moves to y=70..150 (inside panel) and CAN be hit.
+        pred.apply_local_delta(2, 0.0, 100.0, 1, t0);
+        assert_eq!(pred.hit_test(100.0, 100.0), Some(3));
     }
 }

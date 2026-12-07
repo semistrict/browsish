@@ -238,6 +238,8 @@ async fn nested_tables_and_sticky_headers_scroll_in_lockstep_without_ghosts() {
 
     let mut samples: Vec<(usize, f32, f32, RgbaImage)> = Vec::new();
     let mut expected_y = 0.0f32;
+    let mut pending_dy = 0.0f32;
+    let mut saw_optimistic_lead = false;
     for step in 0..24 {
         let now = Instant::now();
         let dy = 24.0f32;
@@ -248,15 +250,13 @@ async fn nested_tables_and_sticky_headers_scroll_in_lockstep_without_ghosts() {
             "vertical scroll stalled at step {step} when pointer hit scroll_id={sid}!"
         );
         expected_y += dy;
-        let (_, pred_y) = renderer.scroll.document_scroll_offsets();
-        assert!(
-            (pred_y - expected_y).abs() < 1.0,
-            "document scroll prediction diverged: expected {expected_y}, got {pred_y}"
-        );
+        pending_dy += dy;
         seq += 1;
 
-        // Only send a coalesced wheel event to server every 4th step so client leads by ~72-96px!
-        if step % 4 == 0 {
+        // Accumulate 4 local scroll steps BEFORE sending a coalesced wheel event so the
+        // client genuinely leads the server by ~24..96px instead of sending ahead of input.
+        if (step + 1) % 4 == 0 {
+            let (_, flush_pred_y) = renderer.scroll.document_scroll_offsets();
             let _ = ws_tx
                 .send(WsMsg::Binary(
                     encode_client_message(&ClientMessage::ScrollEvent {
@@ -265,16 +265,17 @@ async fn nested_tables_and_sticky_headers_scroll_in_lockstep_without_ghosts() {
                         x: 540.0,
                         y: 420.0,
                         delta_x: 0.0,
-                        delta_y: dy * 4.0,
+                        delta_y: pending_dy,
                         predicted_x: 0.0,
-                        predicted_y: pred_y,
+                        predicted_y: flush_pred_y,
                     })
                     .into(),
                 ))
                 .await;
+            pending_dy = 0.0;
             seq += 1;
         }
-        // Drain any arrived server frames without blocking.
+        // Drain any arrived server frames FIRST, then atomically sample pred_y, srv_y, and pixels.
         while let Ok(Some(Ok(WsMsg::Binary(data)))) =
             tokio::time::timeout(Duration::from_millis(5), ws_rx.next()).await
         {
@@ -283,11 +284,15 @@ async fn nested_tables_and_sticky_headers_scroll_in_lockstep_without_ghosts() {
             }
         }
 
-        let srv_y = renderer
-            .latest_scene
-            .as_ref()
-            .and_then(|s| s.scroll_nodes.iter().find(|n| n.parent_scroll_id == 0))
-            .map_or(0.0, |n| n.scroll_y);
+        let (_, pred_y) = renderer.scroll.document_scroll_offsets();
+        assert!(
+            (pred_y - expected_y).abs() < 1.0,
+            "document scroll prediction diverged: expected {expected_y}, got {pred_y}"
+        );
+        let (_, srv_y) = renderer.scroll.document_server_scroll_offsets();
+        if pred_y - srv_y >= 20.0 {
+            saw_optimistic_lead = true;
+        }
 
         if step % 3 == 0 {
             let rgba = target.render_rgba(&mut renderer, 1.0).unwrap();
@@ -303,9 +308,15 @@ async fn nested_tables_and_sticky_headers_scroll_in_lockstep_without_ghosts() {
             ));
         }
     }
+    assert!(
+        saw_optimistic_lead,
+        "expected client scroll prediction to lead server during coalesced wheel steps"
+    );
 
-    // 3. Compare every captured optimistic frame against ground-truth Chromium rasterization
+    // 3. Let any in-flight Blink wheel animation from the final coalesced ScrollEvent settle,
+    //    then compare every captured optimistic frame against ground-truth Chromium rasterization
     //    at the exact predicted scroll offset via `/api/cdp`.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let (cdp_ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{srv_port}/api/cdp"))
         .await
         .expect("connect /api/cdp");
@@ -319,7 +330,7 @@ async fn nested_tables_and_sticky_headers_scroll_in_lockstep_without_ghosts() {
             let js = format!(
                 "new Promise(r => {{ window.scrollTo({{ left: 0, top: {py}, behavior: 'instant' }}); requestAnimationFrame(() => requestAnimationFrame(() => r(window.scrollY))); }})"
             );
-            let _ = cdp_call(
+            let actual_y = cdp_call(
                 &mut cdp_tx,
                 &mut cdp_rx,
                 cdp_id,
@@ -328,6 +339,14 @@ async fn nested_tables_and_sticky_headers_scroll_in_lockstep_without_ghosts() {
             )
             .await;
             cdp_id += 1;
+            let got_y = actual_y
+                .pointer("/result/value")
+                .and_then(Value::as_f64)
+                .unwrap_or(-1.0);
+            assert!(
+                (got_y - (py as f64)).abs() <= 1.0,
+                "CDP reference scrollTo({py}) settled at {got_y}"
+            );
             let shot = cdp_call(
                 &mut cdp_tx,
                 &mut cdp_rx,

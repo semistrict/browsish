@@ -1020,6 +1020,19 @@ impl HostState {
                 p.pred_y = pred_y;
             }
             _ => {
+                if let Some(prev) = view.pending_scroll.take() {
+                    view.last_scroll_flush = now;
+                    view.transport.send(ClientMessage::ScrollEvent {
+                        seq: prev.seq,
+                        scroll_id: prev.scroll_id,
+                        x: prev.x,
+                        y: prev.y,
+                        delta_x: prev.delta_x,
+                        delta_y: prev.delta_y,
+                        predicted_x: prev.pred_x,
+                        predicted_y: prev.pred_y,
+                    });
+                }
                 view.pending_scroll = Some(PendingScroll {
                     seq,
                     scroll_id,
@@ -1322,6 +1335,7 @@ impl HostState {
                 view.last_stats_push = now;
                 let st = view.renderer.stats();
                 let (local_x, local_y) = view.renderer.scroll.document_scroll_offsets();
+                let (server_x, server_y) = view.renderer.scroll.document_server_scroll_offsets();
                 outgoing_events.push((
                     view_id,
                     json!({
@@ -1347,8 +1361,10 @@ impl HostState {
                                 "downlinkKbps": 0,
                             },
                         },
+                        "localScrollX": local_x.round() as i64,
                         "localScrollY": local_y.round() as i64,
-                        "serverScrollY": local_x.round() as i64,
+                        "serverScrollX": server_x.round() as i64,
+                        "serverScrollY": server_y.round() as i64,
                     }),
                 ));
             }

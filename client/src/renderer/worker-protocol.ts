@@ -82,7 +82,9 @@ export type RemoteViewEvent =
 export interface RemoteViewStats {
   render: RenderStats;
   net: NetSimStats;
+  localScrollX: number;
   localScrollY: number;
+  serverScrollX: number;
   serverScrollY: number;
 }
 
@@ -127,4 +129,4 @@ export type MainToWorkerMsg =
 export type WorkerToMainMsg =
   | RemoteViewEvent
   | ({ type: "stats" } & RemoteViewStats)
-  | { type: "pngCaptured"; reqId: number; png: Uint8Array | null };
+  | { type: "pngCaptured"; reqId: number; png: Uint8Array | null; stats?: RemoteViewStats };

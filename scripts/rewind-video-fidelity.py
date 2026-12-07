@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -68,14 +70,49 @@ for i in $(seq 1 80); do
   if [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then break; fi
   sleep 0.05
 done
+[ -S "$XDG_RUNTIME_DIR/wayland-0" ] || { echo "labwc wayland socket failed to start" >&2; exit 1; }
 export WAYLAND_DISPLAY=wayland-0
+
+# Wait for the target HTTP endpoint to answer before launching Chromium.
+for i in $(seq 1 120); do
+  if curl -fsS -o /dev/null "${READY_HTTP_URL}"; then break; fi
+  sleep 0.25
+done
+curl -fsS -o /dev/null "${READY_HTTP_URL}" || { echo "target endpoint ${READY_HTTP_URL} unreachable" >&2; exit 1; }
+
 CHROMIUM="$(command -v chromium || command -v google-chrome || find /nix/store -maxdepth 4 -name chrome -type f 2>/dev/null | head -n 1)"
+[ -n "$CHROMIUM" ] || { echo "chromium binary not found" >&2; exit 1; }
 "$CHROMIUM" \
   --ozone-platform=wayland --no-sandbox --disable-gpu --incognito --kiosk \
   --no-first-run --no-default-browser-check \
+  --remote-debugging-port=9222 \
   --window-size="${DISPLAY_W},${DISPLAY_H}" \
   "${TARGET_URL}" >/tmp/chrome.log 2>&1 &
+CHROME_PID=$!
+
+# Verify Chromium stays alive and navigates a real page target (never chrome-error/about:blank).
+LOADED=0
+for i in $(seq 1 160); do
+  if ! kill -0 "$CHROME_PID" 2>/dev/null; then
+    echo "chromium exited prematurely" >&2
+    cat /tmp/chrome.log >&2 || true
+    exit 1
+  fi
+  TARGETS="$(curl -fsS http://127.0.0.1:9222/json/list 2>/dev/null || true)"
+  case "$TARGETS" in
+    *"\"type\": \"page\""*"${EXPECTED_URL_SUBSTR}"*|*"\"type\":\"page\""*"${EXPECTED_URL_SUBSTR}"*)
+      case "$TARGETS" in
+        *"chrome-error://"*) ;;
+        *) LOADED=1; break ;;
+      esac
+      ;;
+  esac
+  sleep 0.25
+done
+[ "$LOADED" = "1" ] || { echo "chromium never loaded ${EXPECTED_URL_SUBSTR}" >&2; cat /tmp/chrome.log >&2 || true; exit 1; }
+
 sleep 1.0
+kill -0 "$CHROME_PID" 2>/dev/null || { echo "chromium exited right after load" >&2; exit 1; }
 curl -fsS -X POST http://rewind/signal/ready >/dev/null 2>&1 || true
 curl -fsS http://rewind/barrier/done >/dev/null 2>&1 || true
 """
@@ -108,12 +145,14 @@ async def run_cluster(args: argparse.Namespace) -> None:
     from rewind import Cluster  # type: ignore
 
     fixture_path = Path(args.fixture).resolve()
-    fixture_bytes = fixture_path.read_bytes()
+    fixture_b64 = base64.b64encode(fixture_path.read_bytes()).decode("ascii")
     out_dir = Path(args.out).resolve()
     ref_dir = out_dir / "ref"
     cand_dir = out_dir / "cand"
-    ref_dir.mkdir(parents=True, exist_ok=True)
-    cand_dir.mkdir(parents=True, exist_ok=True)
+    for d in (ref_dir, cand_dir):
+        d.mkdir(parents=True, exist_ok=True)
+        for stale in d.glob("*.png"):
+            stale.unlink()
 
     desktop_pkgs = [
         "nixpkgs#playwright-driver.browsers-chromium",
@@ -128,6 +167,7 @@ async def run_cluster(args: argparse.Namespace) -> None:
 
     fixture_url = f"http://10.0.0.1:8080/{fixture_path.name}"
     client_url = "http://10.0.0.2:4747/?bare=1&dpr=1&sw=1"
+    fixture_dest = shlex.quote(f"/build/site/{fixture_path.name}")
 
     async with Cluster(
         f"browsish-video-fidelity-{fixture_path.stem}",
@@ -140,11 +180,15 @@ async def run_cluster(args: argparse.Namespace) -> None:
     ) as c:
         c.add_node(
             "fixture",
-            ["/bin/sh", "-c", "cd /build/site && python3 -m http.server 8080 --bind 0.0.0.0"],
+            [
+                "/bin/sh",
+                "-c",
+                f"mkdir -p /build/site && python3 -c 'import base64,pathlib; pathlib.Path({fixture_dest}).write_bytes(base64.b64decode(pathlib.Path(\"/build/fixture.b64\").read_text()))' && cd /build/site && python3 -m http.server 8080 --bind 0.0.0.0",
+            ],
             ip="10.0.0.1",
             role="service",
             mem_mib=256,
-            files={f"/build/site/{fixture_path.name}": fixture_bytes},
+            files={"/build/fixture.b64": fixture_b64},
             packages=["nixpkgs#python3"] if not args.desktop_erofs else None,
             **({"root": args.desktop_erofs} if args.desktop_erofs else {}),
         )
@@ -169,6 +213,8 @@ async def run_cluster(args: argparse.Namespace) -> None:
                 f"DISPLAY_W={args.width}",
                 f"DISPLAY_H={args.height}",
                 f"TARGET_URL={fixture_url}",
+                f"READY_HTTP_URL={fixture_url}",
+                f"EXPECTED_URL_SUBSTR={fixture_path.name}",
             ],
             files={
                 "/build/desktop_start.sh": DESKTOP_START_SH,
@@ -189,6 +235,8 @@ async def run_cluster(args: argparse.Namespace) -> None:
                 f"DISPLAY_W={args.width}",
                 f"DISPLAY_H={args.height}",
                 f"TARGET_URL={client_url}",
+                "READY_HTTP_URL=http://10.0.0.2:4747/",
+                "EXPECTED_URL_SUBSTR=10.0.0.2:4747",
             ],
             files={
                 "/build/desktop_start.sh": DESKTOP_START_SH,
@@ -224,26 +272,44 @@ async def run_cluster(args: argparse.Namespace) -> None:
 
         await ref.release("done")
         await client.release("done")
-        run = await c.finish(verdict="passed")
-        print(f"Recorded deterministic RewindVM cluster run: {run['id']}", flush=True)
 
-    cmd = [
-        args.video_fidelity_bin,
-        "compare",
-        "--ref-dir",
-        str(ref_dir),
-        "--cand-dir",
-        str(cand_dir),
-        "--out-dir",
-        str(out_dir),
-        "--fps",
-        str(args.fps),
-    ]
-    if args.min_ssim is not None:
-        cmd.extend(["--min-ssim", str(args.min_ssim)])
-    if args.max_tile_diff32 is not None:
-        cmd.extend(["--max-tile-diff32", str(args.max_tile_diff32)])
-    subprocess.run(cmd, check=True)
+        # Verify both recordings actually changed during scrolling (guards against identical blank/crash frames).
+        ref_first = (ref_dir / "frame_0000.png").read_bytes()
+        ref_last = (ref_dir / f"frame_{args.frames - 1:04d}.png").read_bytes()
+        cand_first = (cand_dir / "frame_0000.png").read_bytes()
+        cand_last = (cand_dir / f"frame_{args.frames - 1:04d}.png").read_bytes()
+        scroll_observed = (active == 0) or (ref_first != ref_last and cand_first != cand_last)
+
+        cmd = [
+            args.video_fidelity_bin,
+            "compare",
+            "--ref-dir",
+            str(ref_dir),
+            "--cand-dir",
+            str(cand_dir),
+            "--out-dir",
+            str(out_dir),
+            "--fps",
+            str(args.fps),
+        ]
+        if args.min_ssim is not None:
+            cmd.extend(["--min-ssim", str(args.min_ssim)])
+        if args.max_tile_diff32 is not None:
+            cmd.extend(["--max-tile-diff32", str(args.max_tile_diff32)])
+        proc = subprocess.run(cmd)
+
+        passed = scroll_observed and proc.returncode == 0
+        run = await c.finish(verdict="passed" if passed else "failed")
+        print(
+            f"Recorded deterministic RewindVM cluster run: {run['id']} (verdict={'passed' if passed else 'failed'})",
+            flush=True,
+        )
+        if not scroll_observed:
+            raise RuntimeError(
+                "No visual scroll change observed on ref or client desktop; refusing to accept blank/stuck frames"
+            )
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, cmd)
 
 
 if __name__ == "__main__":

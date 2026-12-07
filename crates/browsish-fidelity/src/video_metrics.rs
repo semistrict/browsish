@@ -301,35 +301,46 @@ pub fn analyze_temporal(
     let raw_w = curr_ref.width.min(curr_cand.width) as i32;
     let w = if raw_w > 160 { raw_w - 16 } else { raw_w };
     let h = curr_ref.height.min(curr_cand.height) as i32;
+    let prev_raw_w = prev_ref.width.min(prev_cand.width) as i32;
+    let prev_w = if prev_raw_w > 160 { prev_raw_w - 16 } else { prev_raw_w };
+    let prev_h = prev_ref.height.min(prev_cand.height) as i32;
 
     // Overlapping interior where both (x, y) in curr and (x + dx, y + dy) in prev are in bounds.
-    let x0 = (0.max(-expected_dx)) as usize;
-    let x1 = (w.min(w - expected_dx)) as usize;
-    let y0 = (0.max(-expected_dy)) as usize;
-    let y1 = (h.min(h - expected_dy)) as usize;
+    // Compute in signed i32 first so displacements larger than the viewport yield an empty range
+    // instead of wrapping a negative endpoint to usize::MAX.
+    let x0_i = 0i32.max(-expected_dx);
+    let x1_i = w.min(prev_w.saturating_sub(expected_dx));
+    let y0_i = 0i32.max(-expected_dy);
+    let y1_i = h.min(prev_h.saturating_sub(expected_dy));
 
     let mut excess_px = 0u64;
     let mut excess_sum = 0u64;
     let mut total_px = 0u64;
 
     let ts = 32usize;
-    let tile_cols = (w as usize).div_ceil(ts);
-    let tile_rows = (h as usize).div_ceil(ts);
+    let tile_cols = (w.max(0) as usize).div_ceil(ts);
+    let tile_rows = (h.max(0) as usize).div_ceil(ts);
     let mut tile_bad = vec![0u32; tile_cols * tile_rows];
     let mut tile_tot = vec![0u32; tile_cols * tile_rows];
 
-    if x1 > x0 && y1 > y0 {
+    if x1_i > x0_i && y1_i > y0_i {
+        let x0 = x0_i as usize;
+        let x1 = x1_i as usize;
+        let y0 = y0_i as usize;
+        let y1 = y1_i as usize;
         let r_stride = curr_ref.width as usize * 4;
+        let pr_stride = prev_ref.width as usize * 4;
         let c_stride = curr_cand.width as usize * 4;
+        let pc_stride = prev_cand.width as usize * 4;
         for y in y0..y1 {
             let py = (y as i32 + expected_dy) as usize;
             let tr = y / ts;
             for x in x0..x1 {
                 let px = (x as i32 + expected_dx) as usize;
                 let ri = y * r_stride + x * 4;
-                let pri = py * r_stride + px * 4;
+                let pri = py * pr_stride + px * 4;
                 let ci = y * c_stride + x * 4;
-                let pci = py * c_stride + px * 4;
+                let pci = py * pc_stride + px * 4;
 
                 let ref_d = curr_ref.rgba[ri]
                     .abs_diff(prev_ref.rgba[pri])
@@ -1092,5 +1103,17 @@ mod tests {
         assert!(!a.is_artifact);
         assert_eq!(a.temporal.excess_temporal_pct, 0.0);
         assert_eq!(a.stale_scroll_ghost_pct, 0.0);
+    }
+
+    #[test]
+    fn analyze_temporal_handles_large_displacement_and_frame_resize_without_panicking() {
+        let small = make_striped_page(100, 100, 0, None);
+        let large = make_striped_page(220, 220, 40, None);
+        // Frame resize between prev (100x100) and curr (220x220).
+        let resized = analyze_temporal(&small, &large, &small, &large, 0, 0);
+        assert_eq!(resized.excess_temporal_pct, 0.0);
+        // Scroll displacement larger than viewport height (negative overlap endpoint).
+        let huge_step = analyze_temporal(&large, &large, &large, &large, 0, 500);
+        assert_eq!(huge_step.excess_temporal_pct, 0.0);
     }
 }
