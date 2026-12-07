@@ -167,7 +167,15 @@ async function boot() {
   let sidebarCollapsed = !bareMode && resolveInitialSidebarCollapsed(params, savedSidebarCollapsed);
   let sidebarAnimating = false;
   let sidebarSettleTimer: number | null = null;
+  let canvasWidthResetTimer: number | null = null;
   let onSidebarSettled = () => {};
+  let applyPreFetchResize = (_w: number, _h: number, _dpr: number) => {};
+
+  const readCssPx = (prop: string, fallback: number): number => {
+    const raw = getComputedStyle(document.documentElement).getPropertyValue(prop);
+    const n = Number.parseFloat(raw);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+  };
 
   const updateSidebarToggleUi = () => {
     if (!btnSidebarToggle) return;
@@ -192,8 +200,17 @@ async function boot() {
     }
     if (!sidebarAnimating) return;
     sidebarAnimating = false;
-    canvas.style.width = "";
     onSidebarSettled();
+    // Keep width: auto for a couple frames while the OffscreenCanvas worker commits the
+    // final resized buffer so CSS width and buffer width stay locked 1:1 with zero squish.
+    if (canvasWidthResetTimer !== null) window.clearTimeout(canvasWidthResetTimer);
+    canvasWidthResetTimer = window.setTimeout(() => {
+      canvasWidthResetTimer = null;
+      if (!sidebarAnimating) {
+        canvas.style.width = "";
+        refreshViewportMetrics();
+      }
+    }, 80);
   };
 
   const setSidebarCollapsed = (collapsed: boolean, persist = true) => {
@@ -213,16 +230,40 @@ async function boot() {
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const animate = !bareMode && !reducedMotion && tabBar.offsetParent !== null;
     if (animate) {
+      if (canvasWidthResetTimer !== null) {
+        window.clearTimeout(canvasWidthResetTimer);
+        canvasWidthResetTimer = null;
+      }
       sidebarAnimating = true;
-      if (!document.documentElement.classList.contains("browsish-native-metal")) {
-        canvas.style.width = `${currentViewport().w}px`;
+      const isNativeMetal = document.documentElement.classList.contains("browsish-native-metal");
+      if (!isNativeMetal) {
+        // width: auto locks the canvas's CSS aspect ratio atomically to its backing pixel
+        // buffer across OffscreenCanvas resizes, preventing even a 1-frame stretch/squish.
+        canvas.style.width = "auto";
+        const curSidebarW = tabBar.getBoundingClientRect().width;
+        const targetSidebarW = sidebarCollapsed
+          ? readCssPx("--sidebar-collapsed-width", 53)
+          : readCssPx("--sidebar-width", 224);
+        const vp = refreshViewportMetrics();
+        const targetViewportW = Math.max(1, Math.round(vp.w + (curSidebarW - targetSidebarW)));
+        if (targetViewportW > vp.w) {
+          // Collapsing (viewport growing): pre-resize the canvas and remote Chromium to
+          // the final wider width immediately at t=0 so the reflowed page is revealed
+          // smoothly as the sidebar slides shut, with zero dark void and zero end-pop.
+          applyPreFetchResize(targetViewportW, vp.h, vp.dpr);
+        }
       }
       if (sidebarSettleTimer !== null) window.clearTimeout(sidebarSettleTimer);
       sidebarSettleTimer = window.setTimeout(finishSidebarTransition, 280);
     }
     tabBar.classList.toggle("collapsed", sidebarCollapsed);
     if (!animate) {
-      finishSidebarTransition();
+      if (canvasWidthResetTimer !== null) {
+        window.clearTimeout(canvasWidthResetTimer);
+        canvasWidthResetTimer = null;
+      }
+      canvas.style.width = "";
+      sidebarAnimating = false;
       onSidebarSettled();
     }
   };
@@ -1023,10 +1064,19 @@ async function boot() {
     viewPointToScene(viewZoom.getState(), currentSceneFit(), x, y);
   const pageToView = (x: number, y: number) =>
     scenePointToView(viewZoom.getState(), currentSceneFit(), x, y);
-  const onSceneViewport = (w: number, h: number) => {
+  const onSceneViewport = (w: number, h: number, clearColor?: number) => {
     if (w > 0 && h > 0) {
       sceneViewportW = w;
       sceneViewportH = h;
+    }
+    if (
+      typeof clearColor === "number" &&
+      !document.documentElement.classList.contains("browsish-native-metal")
+    ) {
+      const r = (clearColor >>> 16) & 0xff;
+      const g = (clearColor >>> 8) & 0xff;
+      const b = clearColor & 0xff;
+      wrap.style.backgroundColor = `rgb(${r}, ${g}, ${b})`;
     }
   };
   const syncViewZoom = (state: ViewZoomState, originX = 0, originY = 0) => {
@@ -1326,7 +1376,7 @@ async function boot() {
         onScrollSync(ev.localX, ev.localY);
         break;
       case "sceneViewport":
-        onSceneViewport(ev.viewportW, ev.viewportH);
+        onSceneViewport(ev.viewportW, ev.viewportH, ev.clearColor);
         break;
       case "error":
         hud.textContent = `Worker error: ${ev.message}`;
@@ -1569,6 +1619,15 @@ async function boot() {
   };
 
   onSidebarSettled = () => syncViewportResize(false);
+  applyPreFetchResize = (w: number, h: number, dpr: number) => {
+    if (w <= 0 || h <= 0) return;
+    lastAppliedW = w;
+    lastAppliedH = h;
+    lastAppliedDpr = dpr;
+    lastOrientationLandscape = w >= h;
+    viewZoom.setViewport(w, h);
+    backend?.resize(w, h, dpr);
+  };
 
   const ro = new ResizeObserver(() => {
     if (sidebarAnimating) return;

@@ -74,8 +74,8 @@ export type RemoteViewEvent =
       canGoForward: boolean;
     }
   | { type: "scrollSync"; localX: number; localY: number }
-  /** The remote scene's CSS size changed (the tab's viewport, or a popup's own size). */
-  | { type: "sceneViewport"; viewportW: number; viewportH: number }
+  /** The remote scene's CSS size (or page clear color) changed. */
+  | { type: "sceneViewport"; viewportW: number; viewportH: number; clearColor?: number }
   /** The render worker failed. */
   | { type: "error"; message: string };
 

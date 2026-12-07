@@ -2,6 +2,7 @@ import CanvasKitInit, {
   type Canvas,
   type CanvasKit,
   type Font as SkFont,
+  type GrDirectContext,
   type Image as SkImage,
   type Paint as SkPaint,
   type SkPicture,
@@ -152,11 +153,15 @@ export class BrowsishRenderer {
   private ck: CanvasKit;
   private canvasEl: RenderCanvas;
   private surface: Surface;
+  private grContext: GrDirectContext | null;
   private mode: RenderMode;
   private backend: "WebGL2" | "Software";
   private useNativeImageDecode: boolean;
   private forceSoftware: boolean;
   private dpr = 1;
+  private pendingResizeUntilMs = 0;
+  private pendingResizeW = 0;
+  private pendingResizeH = 0;
 
   private typefaces = new Map<bigint, Typeface>();
   private fallbackTypeface: Typeface | null = null;
@@ -241,6 +246,7 @@ export class BrowsishRenderer {
     ck: CanvasKit,
     canvasEl: RenderCanvas,
     surface: Surface,
+    grContext: GrDirectContext | null,
     mode: RenderMode,
     backend: "WebGL2" | "Software",
     useNativeImageDecode: boolean,
@@ -249,6 +255,7 @@ export class BrowsishRenderer {
     this.ck = ck;
     this.canvasEl = canvasEl;
     this.surface = surface;
+    this.grContext = grContext;
     this.mode = mode;
     this.backend = backend;
     this.useNativeImageDecode = useNativeImageDecode;
@@ -266,11 +273,17 @@ export class BrowsishRenderer {
     const ck = await CanvasKitInit({
       locateFile: () => wasmUrl,
     });
-    const { surface, backend } = BrowsishRenderer.makeSurface(ck, canvasEl, forceSoftware);
+    const { surface, backend, grContext } = BrowsishRenderer.makeSurface(
+      ck,
+      canvasEl,
+      forceSoftware,
+      null,
+    );
     return new BrowsishRenderer(
       ck,
       canvasEl,
       surface,
+      grContext,
       mode,
       backend,
       useNativeImageDecode,
@@ -282,32 +295,68 @@ export class BrowsishRenderer {
     ck: CanvasKit,
     canvasEl: RenderCanvas,
     forceSoftware = false,
-  ): { surface: Surface; backend: "WebGL2" | "Software" } {
+    existingGrContext: GrDirectContext | null = null,
+  ): { surface: Surface; backend: "WebGL2" | "Software"; grContext: GrDirectContext | null } {
     if (!forceSoftware) {
+      const w = Math.max(1, canvasEl.width);
+      const h = Math.max(1, canvasEl.height);
+      if (existingGrContext) {
+        try {
+          const reused = ck.MakeOnScreenGLSurface(existingGrContext, w, h, ck.ColorSpace.SRGB);
+          if (reused) {
+            return { surface: reused, backend: "WebGL2", grContext: existingGrContext };
+          }
+        } catch {
+          // fall through to recreate context
+        }
+      }
       // Opaque WebGL2 backbuffer (alpha: 0) avoids full-screen RGBA alpha blending
       // in Safari/WebKit's compositor at 3x DPR (2.78M pixels/frame on iPhone).
+      let grContext: GrDirectContext | null = null;
       let glSurface: Surface | null = null;
       try {
-        glSurface = ck.MakeWebGLCanvasSurface(canvasEl, ck.ColorSpace.SRGB, { alpha: 0 });
+        const glHandle =
+          ck.GetWebGLContext(canvasEl, { alpha: 0 }) || ck.GetWebGLContext(canvasEl);
+        if (glHandle && glHandle > 0) {
+          grContext = ck.MakeWebGLContext(glHandle);
+          if (grContext) {
+            glSurface = ck.MakeOnScreenGLSurface(grContext, w, h, ck.ColorSpace.SRGB);
+          }
+        }
       } catch {
         glSurface = null;
       }
       if (!glSurface) {
+        if (grContext) {
+          try {
+            grContext.delete();
+          } catch {
+            // ignore
+          }
+          grContext = null;
+        }
         try {
-          glSurface = ck.MakeWebGLCanvasSurface(canvasEl);
+          glSurface = ck.MakeWebGLCanvasSurface(canvasEl, ck.ColorSpace.SRGB, { alpha: 0 });
         } catch {
           glSurface = null;
         }
+        if (!glSurface) {
+          try {
+            glSurface = ck.MakeWebGLCanvasSurface(canvasEl);
+          } catch {
+            glSurface = null;
+          }
+        }
       }
       if (glSurface) {
-        return { surface: glSurface, backend: "WebGL2" };
+        return { surface: glSurface, backend: "WebGL2", grContext };
       }
     }
     const swSurface = ck.MakeSWCanvasSurface(canvasEl);
     if (!swSurface) {
       throw new Error("CanvasKit failed to create WebGL2 or Software canvas surface");
     }
-    return { surface: swSurface, backend: "Software" };
+    return { surface: swSurface, backend: "Software", grContext: null };
   }
 
   resize(cssWidth: number, cssHeight: number, dpr: number): void {
@@ -315,19 +364,42 @@ export class BrowsishRenderer {
     this.cssWidth = Math.max(1, cssWidth);
     this.cssHeight = Math.max(1, cssHeight);
     this.viewZoom.setViewport(this.cssWidth, this.cssHeight);
+    // Keep the existing scene pinned 1:1 at top-left on the page's clearColor while
+    // waiting for the remote browser to reflow, avoiding pillarbox/scale jumps.
+    this.pendingResizeUntilMs = performance.now() + 900;
+    this.pendingResizeW = this.cssWidth;
+    this.pendingResizeH = this.cssHeight;
     const pxW = Math.max(1, Math.round(this.cssWidth * this.dpr));
     const pxH = Math.max(1, Math.round(this.cssHeight * this.dpr));
-    if (this.canvasEl.width === pxW && this.canvasEl.height === pxH) {
-      this.dirty = true;
-      return;
+    if (this.canvasEl.width !== pxW || this.canvasEl.height !== pxH) {
+      this.canvasEl.width = pxW;
+      this.canvasEl.height = pxH;
+      this.surface.delete();
+      const next = BrowsishRenderer.makeSurface(
+        this.ck,
+        this.canvasEl,
+        this.forceSoftware,
+        this.grContext,
+      );
+      this.surface = next.surface;
+      this.backend = next.backend;
+      if (this.grContext && this.grContext !== next.grContext) {
+        try {
+          this.grContext.delete();
+        } catch {
+          // ignore
+        }
+      }
+      this.grContext = next.grContext;
     }
-    this.canvasEl.width = pxW;
-    this.canvasEl.height = pxH;
-    this.surface.delete();
-    const next = BrowsishRenderer.makeSurface(this.ck, this.canvasEl, this.forceSoftware);
-    this.surface = next.surface;
-    this.backend = next.backend;
-    this.dirty = true;
+    // Synchronously composite into the freshly resized backbuffer before returning so
+    // OffscreenCanvas/WebGL never commits an unrendered black frame.
+    if (this.latestScene) {
+      this.dirty = false;
+      this.composite(this.latestScene);
+    } else {
+      this.dirty = true;
+    }
   }
 
   setViewZoom(
@@ -1029,6 +1101,10 @@ export class BrowsishRenderer {
     this.scratchPaint.delete();
     for (const t of this.typefaces.values()) t.delete();
     this.surface.delete();
+    if (this.grContext) {
+      this.grContext.delete();
+      this.grContext = null;
+    }
   }
 
   private storePicture(id: bigint, pic: SkPicture): void {
@@ -1154,7 +1230,20 @@ export class BrowsishRenderer {
     const pxPerCssX = cssW > 0 ? this.canvasEl.width / cssW : this.dpr;
     const pxPerCssY = cssH > 0 ? this.canvasEl.height / cssH : this.dpr;
     const zoom = this.viewZoom.getState();
-    const fit = computeSceneFit(cssW, cssH, scene.viewportW, scene.viewportH);
+    const awaitingResizeMatch =
+      performance.now() < this.pendingResizeUntilMs &&
+      Math.abs(cssW - this.pendingResizeW) <= 1 &&
+      Math.abs(cssH - this.pendingResizeH) <= 1;
+    if (
+      awaitingResizeMatch &&
+      Math.abs(scene.viewportW - cssW) <= 1 &&
+      Math.abs(scene.viewportH - cssH) <= 1
+    ) {
+      this.pendingResizeUntilMs = 0;
+    }
+    const fit = awaitingResizeMatch
+      ? { scale: 1, offsetX: 0, offsetY: 0, letterboxed: false }
+      : computeSceneFit(cssW, cssH, scene.viewportW, scene.viewportH);
 
     canvas.save();
     if (zoom.scale < 1 || fit.letterboxed) {

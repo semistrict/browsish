@@ -78,6 +78,7 @@ export class RemoteSession implements RemoteViewCommands {
   private lastActiveTabId = 0;
   private lastSceneW = 0;
   private lastSceneH = 0;
+  private lastSceneClearColor = -1;
   private lastScrollSync = { x: Number.NaN, y: Number.NaN, atMs: 0 };
   private supportedVideoCodecs =
     MEDIA_CODEC_BIT_H264 | MEDIA_CODEC_BIT_VP8 | MEDIA_CODEC_BIT_VP9 | MEDIA_CODEC_BIT_AV1;
@@ -282,11 +283,19 @@ export class RemoteSession implements RemoteViewCommands {
         if (
           msg.viewportW > 0 &&
           msg.viewportH > 0 &&
-          (msg.viewportW !== this.lastSceneW || msg.viewportH !== this.lastSceneH)
+          (msg.viewportW !== this.lastSceneW ||
+            msg.viewportH !== this.lastSceneH ||
+            msg.clearColor !== this.lastSceneClearColor)
         ) {
           this.lastSceneW = msg.viewportW;
           this.lastSceneH = msg.viewportH;
-          this.emit({ type: "sceneViewport", viewportW: msg.viewportW, viewportH: msg.viewportH });
+          this.lastSceneClearColor = msg.clearColor;
+          this.emit({
+            type: "sceneViewport",
+            viewportW: msg.viewportW,
+            viewportH: msg.viewportH,
+            clearColor: msg.clearColor,
+          });
         }
         this.syncScroll(false);
         break;
