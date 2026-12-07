@@ -1368,6 +1368,9 @@ export class BrowsishRenderer {
           } else if (layer.payload.kind === "ExternalTexture") {
             layerBounds = layer.payload.dstRect;
           }
+          if (layerBounds) {
+            canvas.clipRect(layerBounds, ck.ClipOp.Intersect, true);
+          }
         }
         canvas.saveLayer(lp, layerBounds ?? null, backdropFilter);
         backdropFilter?.delete();

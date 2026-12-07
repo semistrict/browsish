@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "base/unguessable_token.h"
@@ -19,6 +20,7 @@
 #include "cc/paint/display_item_list.h"
 #include "cc/paint/filter_operation.h"
 #include "cc/raster/raster_source.h"
+#include "cc/trees/clip_node.h"
 #include "cc/trees/effect_node.h"
 #include "cc/trees/layer_tree_impl.h"
 #include "cc/trees/property_tree.h"
@@ -155,10 +157,70 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
     return nullptr;
   };
 
+  const cc::ClipTree& clip_tree = tree.property_trees()->clip_tree();
   const cc::EffectTree& effect_tree = tree.property_trees()->effect_tree();
   const cc::TransformTree& transform_tree =
       tree.property_trees()->transform_tree();
   const gfx::RectF dl_prebuffer(-vp_w, -vp_h * 1.5f, vp_w * 3.0f, vp_h * 4.0f);
+
+  auto apply_scroll_decomposition = [&](LayerQuadData& q, int layer_scroll_idx,
+                                        int start_xform_id) {
+    const ScrollNodeData* sdata = find_scroll_ancestor(layer_scroll_idx);
+    if (!sdata) return;
+    const int scroll_xform_id =
+        scroll_tree.Node(static_cast<int>(sdata->scroll_id)).transform_id;
+    bool scrolls_visually = false;
+    bool sticky_pinned = false;
+    int tid = start_xform_id;
+    while (tid > 0 && tid < static_cast<int>(transform_tree.size())) {
+      if (tid == scroll_xform_id) {
+        scrolls_visually = true;
+        break;
+      }
+      const cc::TransformNode& tnode = transform_tree.Node(tid);
+      if (tnode.sticky_position_constraint_id != cc::kInvalidPropertyNodeId) {
+        if (const cc::StickyPositionNodeData* sp =
+                transform_tree.GetStickyPositionData(tid)) {
+          const auto& c = sp->constraints;
+          const bool has_room_below =
+              c.scroll_container_relative_containing_block_rect.bottom() >
+              sdata->scroll_y + c.top_offset +
+                  c.scroll_container_relative_sticky_box_rect.height() + 1.0f;
+          const bool top_stuck =
+              c.is_anchored_top && has_room_below &&
+              (std::abs(sp->total_sticky_box_sticky_offset.y()) > 0.5f ||
+               c.scroll_container_relative_sticky_box_rect.y() <=
+                   c.top_offset + 1.0f);
+          const bool scrolls_y =
+              sdata->content_h >
+              (sdata->viewport_rect.bottom - sdata->viewport_rect.top) + 1.0f;
+          const bool scrolls_x =
+              sdata->content_w >
+              (sdata->viewport_rect.right - sdata->viewport_rect.left) + 1.0f;
+          const bool y_stuck =
+              top_stuck ||
+              (!c.is_anchored_top &&
+               std::abs(sp->total_sticky_box_sticky_offset.y()) > 0.5f);
+          const bool x_stuck =
+              std::abs(sp->total_sticky_box_sticky_offset.x()) > 0.5f;
+          if ((!scrolls_y || y_stuck) && (!scrolls_x || x_stuck) &&
+              (y_stuck || x_stuck)) {
+            sticky_pinned = true;
+            break;
+          }
+        }
+      }
+      tid = tnode.parent_id;
+    }
+    if (scrolls_visually && !sticky_pinned) {
+      q.scroll_id = sdata->scroll_id;
+      q.clip_scroll_id = sdata->scroll_id;
+      q.transform[2] += sdata->scroll_x;
+      q.transform[5] += sdata->scroll_y;
+    }
+  };
+
+  std::unordered_set<int> emitted_backdrop_effects;
   std::vector<LayerQuadData> quads;
   for (const cc::LayerImpl* layer : tree) {
     if (!layer || !layer->draws_content()) continue;
@@ -166,7 +228,6 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
     float opacity = layer->Opacity();
     uint8_t blend_mode = 0;
     float filter_blur = 0.0f;
-    float backdrop_blur = 0.0f;
 
     const int eff_idx = layer->effect_tree_index();
     if (eff_idx >= 0 && eff_idx < static_cast<int>(effect_tree.size())) {
@@ -190,11 +251,6 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
           filter_blur = std::max(filter_blur, fop.amount());
         }
       }
-      for (const cc::FilterOperation& fop : eff.backdrop_filters.operations()) {
-        if (fop.type() == cc::FilterOperation::BLUR && fop.amount() > 0.0f) {
-          backdrop_blur = std::max(backdrop_blur, fop.amount());
-        }
-      }
     }
     if (opacity <= 0.0f) continue;
 
@@ -202,6 +258,105 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
     if (bounds.IsEmpty()) continue;
 
     const gfx::Transform s_xform = layer->ScreenSpaceTransform();
+
+    // Backdrop filters belong to the EffectNode's RenderSurface, not to each
+    // individual PictureLayerImpl inside it. When an animated descendant splits
+    // a backdrop-filter container (e.g. a sticky header with an animated SVG
+    // logo) into multiple layers sharing the same EffectNode, emit a single
+    // transparent backdrop-blur quad in the EffectNode's own transform space
+    // right before the first layer of that effect subtree.
+    if (eff_idx > 0 && eff_idx < static_cast<int>(effect_tree.size())) {
+      std::vector<int> pending_bd_effects;
+      int cur = eff_idx;
+      while (cur > 0 && cur < static_cast<int>(effect_tree.size())) {
+        if (emitted_backdrop_effects.count(cur)) break;
+        const cc::EffectNode& cur_eff = effect_tree.Node(cur);
+        float bd_blur = 0.0f;
+        for (const cc::FilterOperation& fop :
+             cur_eff.backdrop_filters.operations()) {
+          if (fop.type() == cc::FilterOperation::BLUR && fop.amount() > 0.0f) {
+            bd_blur = std::max(bd_blur, fop.amount());
+          }
+        }
+        if (bd_blur > 0.0f && cur_eff.is_drawn &&
+            cur_eff.screen_space_opacity > 0.0f) {
+          pending_bd_effects.push_back(cur);
+        }
+        cur = cur_eff.parent_id;
+      }
+      // Emit outermost-to-innermost so nested backdrop filters stack properly.
+      for (auto it = pending_bd_effects.rbegin();
+           it != pending_bd_effects.rend(); ++it) {
+        const int bd_id = *it;
+        emitted_backdrop_effects.insert(bd_id);
+        const cc::EffectNode& bd_eff = effect_tree.Node(bd_id);
+        float bd_blur = 0.0f;
+        for (const cc::FilterOperation& fop :
+             bd_eff.backdrop_filters.operations()) {
+          if (fop.type() == cc::FilterOperation::BLUR && fop.amount() > 0.0f) {
+            bd_blur = std::max(bd_blur, fop.amount());
+          }
+        }
+        if (bd_blur <= 0.0f) continue;
+
+        bool has_eff_bounds = false;
+        Rect bf_local{0.0f, 0.0f, static_cast<float>(bounds.width()),
+                      static_cast<float>(bounds.height())};
+        if (bd_eff.backdrop_filter_bounds.has_value()) {
+          const SkRect b = bd_eff.backdrop_filter_bounds->getBounds();
+          if (!b.isEmpty()) {
+            bf_local = Rect{b.left(), b.top(), b.right(), b.bottom()};
+            has_eff_bounds = true;
+          }
+        }
+
+        const bool use_eff_xform =
+            has_eff_bounds && bd_eff.transform_id > 0 &&
+            bd_eff.transform_id < static_cast<int>(transform_tree.size());
+        const gfx::Transform bd_xform =
+            use_eff_xform ? transform_tree.ToScreen(bd_eff.transform_id)
+                          : s_xform;
+        const int bd_xform_id =
+            use_eff_xform ? bd_eff.transform_id : layer->transform_tree_index();
+
+        LayerQuadData bq;
+        bq.layer_id = 0x80000000u | static_cast<uint32_t>(bd_id);
+        bq.scroll_id = 0;
+        bq.clip_scroll_id = 0;
+        bq.opacity = bd_eff.screen_space_opacity;
+        bq.blend_mode = 0;
+        bq.filter_blur_sigma = 0.0f;
+        bq.backdrop_blur_sigma = bd_blur;
+        bq.transform[0] = static_cast<float>(bd_xform.rc(0, 0)) * inv_dpr;
+        bq.transform[1] = static_cast<float>(bd_xform.rc(0, 1)) * inv_dpr;
+        bq.transform[2] = static_cast<float>(bd_xform.rc(0, 3)) * inv_dpr;
+        bq.transform[3] = static_cast<float>(bd_xform.rc(1, 0)) * inv_dpr;
+        bq.transform[4] = static_cast<float>(bd_xform.rc(1, 1)) * inv_dpr;
+        bq.transform[5] = static_cast<float>(bd_xform.rc(1, 3)) * inv_dpr;
+        apply_scroll_decomposition(bq, layer->scroll_tree_index(), bd_xform_id);
+
+        if (bd_eff.clip_id > 1 &&
+            bd_eff.clip_id < static_cast<int>(clip_tree.size())) {
+          const gfx::RectF& cr =
+              clip_tree.Node(bd_eff.clip_id)
+                  .cached_accumulated_rect_in_screen_space;
+          if (!cr.IsEmpty() && cr.width() < 1e6f && cr.height() < 1e6f) {
+            bq.has_clip = true;
+            bq.clip_rect = Rect{
+                cr.x() * inv_dpr,
+                cr.y() * inv_dpr,
+                cr.right() * inv_dpr,
+                cr.bottom() * inv_dpr,
+            };
+          }
+        }
+        bq.kind = 1;
+        bq.solid_rect = bf_local;
+        bq.solid_color = 0x00000000u;
+        quads.push_back(bq);
+      }
+    }
+
     LayerQuadData q;
     q.layer_id = static_cast<uint32_t>(layer->id());
     q.scroll_id = 0;
@@ -209,7 +364,7 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
     q.opacity = opacity;
     q.blend_mode = blend_mode;
     q.filter_blur_sigma = filter_blur;
-    q.backdrop_blur_sigma = backdrop_blur;
+    q.backdrop_blur_sigma = 0.0f;
     q.transform[0] = static_cast<float>(s_xform.rc(0, 0)) * inv_dpr;
     q.transform[1] = static_cast<float>(s_xform.rc(0, 1)) * inv_dpr;
     q.transform[2] = static_cast<float>(s_xform.rc(0, 3)) * inv_dpr;
@@ -219,66 +374,8 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
 
     // Decompose the scroll offset out of ScreenSpaceTransform so the client can
     // translate this cached SkPicture locally at 120fps on wheel/touch input.
-    // Verify that this layer's transform node actually descends from the scroll
-    // node's transform_id (excluding `position: fixed` layers, which share the
-    // viewport's scroll_tree_index for wheel routing but stay fixed visually)
-    // and is not currently pinned by a CSS `position: sticky` ancestor.
-    if (const ScrollNodeData* sdata =
-            find_scroll_ancestor(layer->scroll_tree_index())) {
-      const int scroll_xform_id =
-          scroll_tree.Node(static_cast<int>(sdata->scroll_id)).transform_id;
-      bool scrolls_visually = false;
-      bool sticky_pinned = false;
-      int tid = layer->transform_tree_index();
-      while (tid > 0 &&
-             tid < static_cast<int>(transform_tree.size())) {
-        if (tid == scroll_xform_id) {
-          scrolls_visually = true;
-          break;
-        }
-        const cc::TransformNode& tnode = transform_tree.Node(tid);
-        if (tnode.sticky_position_constraint_id !=
-            cc::kInvalidPropertyNodeId) {
-          if (const cc::StickyPositionNodeData* sp =
-                  transform_tree.GetStickyPositionData(tid)) {
-            const auto& c = sp->constraints;
-            const bool has_room_below =
-                c.scroll_container_relative_containing_block_rect.bottom() >
-                sdata->scroll_y + c.top_offset +
-                    c.scroll_container_relative_sticky_box_rect.height() + 1.0f;
-            const bool top_stuck =
-                c.is_anchored_top && has_room_below &&
-                (std::abs(sp->total_sticky_box_sticky_offset.y()) > 0.5f ||
-                 c.scroll_container_relative_sticky_box_rect.y() <=
-                     c.top_offset + 1.0f);
-            const bool scrolls_y =
-                sdata->content_h >
-                (sdata->viewport_rect.bottom - sdata->viewport_rect.top) + 1.0f;
-            const bool scrolls_x =
-                sdata->content_w >
-                (sdata->viewport_rect.right - sdata->viewport_rect.left) + 1.0f;
-            const bool y_stuck =
-                top_stuck ||
-                (!c.is_anchored_top &&
-                 std::abs(sp->total_sticky_box_sticky_offset.y()) > 0.5f);
-            const bool x_stuck =
-                std::abs(sp->total_sticky_box_sticky_offset.x()) > 0.5f;
-            if ((!scrolls_y || y_stuck) && (!scrolls_x || x_stuck) &&
-                (y_stuck || x_stuck)) {
-              sticky_pinned = true;
-              break;
-            }
-          }
-        }
-        tid = tnode.parent_id;
-      }
-      if (scrolls_visually && !sticky_pinned) {
-        q.scroll_id = sdata->scroll_id;
-        q.clip_scroll_id = sdata->scroll_id;
-        q.transform[2] += sdata->scroll_x;
-        q.transform[5] += sdata->scroll_y;
-      }
-    }
+    apply_scroll_decomposition(q, layer->scroll_tree_index(),
+                               layer->transform_tree_index());
 
     if (layer->is_clipped()) {
       const gfx::Rect cr = layer->clip_rect();
@@ -289,33 +386,6 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
           static_cast<float>(cr.right()) * inv_dpr,
           static_cast<float>(cr.bottom()) * inv_dpr,
       };
-    }
-
-    if (backdrop_blur > 0.0f) {
-      gfx::RectF bf_local(0.0f, 0.0f, static_cast<float>(bounds.width()),
-                          static_cast<float>(bounds.height()));
-      if (eff_idx >= 0 && eff_idx < static_cast<int>(effect_tree.size())) {
-        const cc::EffectNode& eff = effect_tree.Node(eff_idx);
-        if (eff.backdrop_filter_bounds.has_value()) {
-          const SkRect b = eff.backdrop_filter_bounds->getBounds();
-          if (!b.isEmpty()) {
-            bf_local = gfx::RectF(b.left(), b.top(), b.width(), b.height());
-          }
-        }
-      }
-      gfx::RectF bf_screen = s_xform.MapRect(bf_local);
-      bf_screen.Scale(inv_dpr);
-      Rect bf_clip{bf_screen.x(), bf_screen.y(), bf_screen.right(),
-                   bf_screen.bottom()};
-      if (q.has_clip) {
-        q.clip_rect.left = std::max(q.clip_rect.left, bf_clip.left);
-        q.clip_rect.top = std::max(q.clip_rect.top, bf_clip.top);
-        q.clip_rect.right = std::min(q.clip_rect.right, bf_clip.right);
-        q.clip_rect.bottom = std::min(q.clip_rect.bottom, bf_clip.bottom);
-      } else {
-        q.has_clip = true;
-        q.clip_rect = bf_clip;
-      }
     }
 
     const cc::mojom::LayerType type = layer->GetLayerType();

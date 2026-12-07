@@ -860,6 +860,12 @@ impl BvsRenderer {
                 };
                 let mut rec = SaveLayerRec::default().paint(&lp);
                 if let Some(ref b) = bounds {
+                    // Strictly clip backdrop-filtered layers to their local bounds so
+                    // Skia never bleeds blurred pixels outside the element (including
+                    // while scrolling optimistically).
+                    if layer.backdrop_blur_sigma > 0.0 {
+                        canvas.clip_rect(*b, ClipOp::Intersect, true);
+                    }
                     rec = rec.bounds(b);
                 }
                 if let Some(ref bf) = backdrop {
@@ -2547,5 +2553,102 @@ mod tests {
             .encode(None, skia_safe::EncodedImageFormat::PNG, Some(100))
             .unwrap();
         assert!(data.len() > 2000, "rendered PNG unexpectedly tiny: {}", data.len());
+    }
+
+    #[test]
+    fn backdrop_blur_clips_strictly_to_local_bounds_without_bleeding() {
+        let mut renderer = BvsRenderer::new();
+        renderer.handle_message(
+            ServerMessage::SceneFrame {
+                frame_seq: 1,
+                ack_input_seq: 0,
+                viewport_w: 200.0,
+                viewport_h: 200.0,
+                dpr: 1.0,
+                clear_color: 0xffff_ffff,
+                scroll_nodes: vec![],
+                layers: vec![
+                    // Left half pure red, right half pure white.
+                    LayerQuad {
+                        layer_id: 1,
+                        kind: LayerQuadKind::SolidColor {
+                            rect: Rect::new(0.0, 0.0, 50.0, 200.0),
+                            color: 0xffff_0000,
+                        },
+                        transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                        scroll_id: 0,
+                        clip_scroll_id: 0,
+                        clip_rect: None,
+                        opacity: 1.0,
+                        blend_mode: BlendMode::SrcOver,
+                        filter_blur_sigma: 0.0,
+                        backdrop_blur_sigma: 0.0,
+                    },
+                    // Dedicated transparent backdrop-blur quad for a 60px sticky header (no clip_rect!).
+                    LayerQuad {
+                        layer_id: 0x8000_0001,
+                        kind: LayerQuadKind::SolidColor {
+                            rect: Rect::new(0.0, 0.0, 200.0, 60.0),
+                            color: 0x0000_0000,
+                        },
+                        transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                        scroll_id: 0,
+                        clip_scroll_id: 0,
+                        clip_rect: None,
+                        opacity: 1.0,
+                        blend_mode: BlendMode::SrcOver,
+                        filter_blur_sigma: 0.0,
+                        backdrop_blur_sigma: 10.0,
+                    },
+                    // Crisp black badge inside the header drawn after the backdrop-blur quad.
+                    LayerQuad {
+                        layer_id: 2,
+                        kind: LayerQuadKind::SolidColor {
+                            rect: Rect::new(120.0, 15.0, 160.0, 45.0),
+                            color: 0xff00_0000,
+                        },
+                        transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                        scroll_id: 0,
+                        clip_scroll_id: 0,
+                        clip_rect: None,
+                        opacity: 1.0,
+                        blend_mode: BlendMode::SrcOver,
+                        filter_blur_sigma: 0.0,
+                        backdrop_blur_sigma: 0.0,
+                    },
+                ],
+            },
+            0,
+        );
+
+        let mut surface = skia_safe::surfaces::raster_n32_premul((200, 200)).unwrap();
+        renderer.composite(surface.canvas(), 200.0, 200.0, 1.0);
+        let img = surface.image_snapshot();
+        let info = ImageInfo::new(
+            (200, 200),
+            ColorType::RGBA8888,
+            AlphaType::Unpremul,
+            Some(ColorSpace::new_srgb()),
+        );
+        let mut pixels = vec![0u8; 200 * 200 * 4];
+        assert!(img.read_pixels(&info, &mut pixels, 200 * 4, (0, 0), skia_safe::image::CachingHint::Disallow));
+        let px = |x: usize, y: usize| -> (u8, u8, u8) {
+            let i = (y * 200 + x) * 4;
+            (pixels[i], pixels[i + 1], pixels[i + 2])
+        };
+
+        // Inside the 60px header near the x=50 seam, red and white must blur together.
+        let inside = px(53, 30);
+        assert!(
+            inside.1 > 40 && inside.1 < 230,
+            "expected blurred pixel inside header near x=50 seam, got {inside:?}"
+        );
+
+        // Just below the 60px header (y=62), there must be ZERO blur bleed on either side of x=50.
+        assert_eq!(px(48, 62), (255, 0, 0), "blur bled below header onto red side");
+        assert_eq!(px(52, 62), (255, 255, 255), "blur bled below header onto white side");
+
+        // Badge drawn on top of the header remains completely crisp black.
+        assert_eq!(px(140, 30), (0, 0, 0), "header child badge should remain crisp");
     }
 }

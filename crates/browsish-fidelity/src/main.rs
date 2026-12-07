@@ -693,6 +693,32 @@ impl NativeClient {
 
     fn capture_png(&mut self) -> Result<Vec<u8>, String> {
         self.drain();
+        if std::env::var_os("BROWSISH_DUMP_SCENE").is_some()
+            && let Some(scene) = &self.renderer.latest_scene
+        {
+            eprintln!(
+                "=== Scene seq={} vp={}x{} dpr={} clear=0x{:08x} scrolls={} layers={} ===",
+                scene.frame_seq,
+                scene.viewport_w,
+                scene.viewport_h,
+                scene.dpr,
+                scene.clear_color,
+                scene.scroll_nodes.len(),
+                scene.layers.len()
+            );
+            for s in &scene.scroll_nodes {
+                eprintln!(
+                    "  SCROLL id={} parent={} vp={:?} content={}x{} off=({},{})",
+                    s.scroll_id, s.parent_scroll_id, s.viewport_rect, s.content_w, s.content_h, s.scroll_x, s.scroll_y
+                );
+            }
+            for (i, l) in scene.layers.iter().enumerate() {
+                eprintln!(
+                    "  L[{i}] id={} kind={:?} scroll={} clip_scroll={} clip={:?} xform={:?} op={} blend={:?} blur={} bd_blur={}",
+                    l.layer_id, l.kind, l.scroll_id, l.clip_scroll_id, l.clip_rect, l.transform, l.opacity, l.blend_mode, l.filter_blur_sigma, l.backdrop_blur_sigma
+                );
+            }
+        }
         self.target.render_png(&mut self.renderer, 1.0)
     }
 }

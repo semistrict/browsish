@@ -180,6 +180,8 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
       "${START_ARGS[@]}" \
       --hide-scrollbars \
       --disable-smooth-scrolling \
+      --disable-lcd-text \
+      --enable-prefer-compositing-to-lcd-text \
       "${SANDBOX_ARGS[@]}" &
   CHILD_PID=$!
   printf '%s\n' "$CHILD_PID" > "$PID_FILE"

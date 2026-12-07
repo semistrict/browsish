@@ -88,7 +88,7 @@ index ac59e8b..3a65f23 100644
  #include "chrome/common/buildflags.h"
  #include "chrome/common/chrome_result_codes.h"
  #include "chrome/common/chrome_switches.h"
-@@ -161,9 +172,200 @@ int ChromeMain(int argc, const char** argv) {
+@@ -161,9 +172,202 @@ int ChromeMain(int argc, const char** argv) {
      base::debug::DumpWithoutCrashing();
    }
    base::CommandLine::Init(0, nullptr);
@@ -224,6 +224,8 @@ index ac59e8b..3a65f23 100644
 +    browsish_ch_args.emplace_back("--headless=new");
 +    browsish_ch_args.emplace_back("--hide-scrollbars");
 +    browsish_ch_args.emplace_back("--disable-smooth-scrolling");
++    browsish_ch_args.emplace_back("--disable-lcd-text");
++    browsish_ch_args.emplace_back("--enable-prefer-compositing-to-lcd-text");
 +    browsish_ch_args.emplace_back("--no-first-run");
 +    browsish_ch_args.emplace_back("--no-default-browser-check");
 +    browsish_ch_args.emplace_back("--no-startup-window");

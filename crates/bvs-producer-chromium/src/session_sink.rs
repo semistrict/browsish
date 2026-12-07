@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bvs_proto::{content_id, is_media_message};
+use bvs_proto::{LayerQuad, LayerQuadKind, content_id, is_media_message};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 
@@ -89,10 +89,22 @@ struct SessionSnapshot {
     /// Latest `PresentExternalTexture` frame per surface so late-joining viewers display immediately.
     external_texture_presents: HashMap<u64, Vec<u8>>,
     gop_clock: u64,
+    last_scene_topology: Option<Vec<(u32, u8, u64)>>,
     latest_scene: Option<Vec<u8>>,
     latest_meta: Option<Vec<u8>>,
     latest_cursor_regions: Option<Vec<u8>>,
     latest_a11y: Option<Vec<u8>>,
+}
+
+pub fn scene_layer_topology(layers: &[LayerQuad]) -> Vec<(u32, u8, u64)> {
+    layers
+        .iter()
+        .map(|l| match l.kind {
+            LayerQuadKind::DisplayList { display_list_id } => (l.layer_id, 0, display_list_id),
+            LayerQuadKind::SolidColor { .. } => (l.layer_id, 1, 0),
+            LayerQuadKind::ExternalTexture { surface_id, .. } => (l.layer_id, 2, surface_id),
+        })
+        .collect()
 }
 
 /// Retains the latest resource snapshot of a live Chromium tab and fans out
@@ -588,6 +600,43 @@ impl SessionSink {
         });
     }
 
+    /// Emits a `SceneFrame` together with its ordered layer topology.
+    ///
+    /// Whenever the set or order of composited layers changes (for example a CSS
+    /// `:hover` filter or `transition: transform` promoting a card or arrow out of
+    /// the main scrolling `DisplayList` and demoting it back in), any deferred
+    /// `DisplayList` updates are flushed *before* the `SceneFrame` is queued. This
+    /// prevents torn frames where a demoted element vanishes or a promoted element
+    /// double-draws against a stale parent `DisplayList`.
+    pub fn emit_scene_with_topology(&self, frame: Vec<u8>, topology: Vec<(u32, u8, u64)>) {
+        let now = now_epoch_ms();
+        let mut guard = self.state.lock().unwrap();
+        let (snap, subs) = &mut *guard;
+        let topology_changed = snap
+            .last_scene_topology
+            .as_ref()
+            .is_some_and(|prev| prev != &topology);
+        if topology_changed && !snap.deferred_dls.is_empty() {
+            let mut deferred_ids: Vec<u64> = snap.deferred_dls.drain().map(|(id, _)| id).collect();
+            // Flush PictureShader child DLs (>= 0x5000...) before outer layer DLs (0x4000...).
+            deferred_ids.sort_by_key(|&id| std::cmp::Reverse(id));
+            for dl_id in deferred_ids {
+                if let Some((hash, dl_frame)) = snap.display_lists.get(&dl_id).cloned() {
+                    snap.dl_last_sent_ms.insert(dl_id, now);
+                    Self::fanout_display_list(subs, dl_id, hash, &dl_frame);
+                }
+            }
+        }
+        snap.last_scene_topology = Some(topology);
+        snap.latest_scene = Some(frame.clone());
+        subs.retain(|s| {
+            if !s.filter.wants_ui() {
+                return !s.tx.is_closed();
+            }
+            send_droppable(&s.tx, frame.clone())
+        });
+    }
+
     pub fn emit_meta(&self, frame: Vec<u8>) {
         self.emit_meta_silent(frame);
         if let Some(notify) = &self.on_meta_change {
@@ -835,5 +884,59 @@ mod tests {
                 b"pres-99".to_vec()
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn scene_topology_change_flushes_deferred_display_lists_before_scene() {
+        let sink = Arc::new(SessionSink::new(None));
+        let known = Arc::new(Mutex::new(ClientKnownResources::default()));
+        let (tx, mut rx) = mpsc::channel(64);
+        sink.attach(tx, known);
+
+        let main_dl = 0x4000_0000_0000_0007;
+        let hover_dl = 0x4000_0000_0000_0063;
+        let shader_dl = 0x5000_0000_0000_0001;
+
+        // Initial steady-state frame with only the main scrolling layer.
+        sink.emit_display_list_paced(main_dl, b"main-full".to_vec());
+        sink.emit_scene_with_topology(b"scene-0".to_vec(), vec![(7, 0, main_dl)]);
+        assert_eq!(rx.try_recv().unwrap(), b"main-full");
+        assert_eq!(rx.try_recv().unwrap(), b"scene-0");
+
+        // User starts scrolling; an in-place repaint with unchanged topology stays paced.
+        sink.note_scroll_activity();
+        sink.emit_display_list_paced(main_dl, b"main-tick".to_vec());
+        sink.emit_scene_with_topology(b"scene-1".to_vec(), vec![(7, 0, main_dl)]);
+        assert_eq!(rx.try_recv().unwrap(), b"scene-1");
+        assert!(rx.try_recv().is_err());
+
+        // Cursor scrolls onto a card with `:hover { filter: brightness(0.97) }`:
+        // Chromium carves the card out of `main_dl`, emits new `hover_dl`, and updates topology.
+        sink.emit_display_list_paced(shader_dl, b"shader-v1".to_vec());
+        assert_eq!(rx.try_recv().unwrap(), b"shader-v1");
+        sink.emit_display_list_paced(shader_dl, b"shader-v2".to_vec()); // deferred update
+        sink.emit_display_list_paced(main_dl, b"main-carved".to_vec()); // deferred update
+        sink.emit_display_list_paced(hover_dl, b"hover-card".to_vec()); // brand-new -> immediate
+        assert_eq!(rx.try_recv().unwrap(), b"hover-card");
+        sink.emit_scene_with_topology(
+            b"scene-2-promoted".to_vec(),
+            vec![(7, 0, main_dl), (99, 0, hover_dl)],
+        );
+
+        // Deferred child shader + carved main DL must flush strictly before the promoted SceneFrame.
+        assert_eq!(rx.try_recv().unwrap(), b"shader-v2");
+        assert_eq!(rx.try_recv().unwrap(), b"main-carved");
+        assert_eq!(rx.try_recv().unwrap(), b"scene-2-promoted");
+        assert!(rx.try_recv().is_err());
+
+        // Cursor scrolls off the card: Chromium restores the card into `main_dl` and drops `hover_dl`.
+        sink.emit_display_list_paced(main_dl, b"main-restored".to_vec()); // would defer 180ms!
+        assert!(rx.try_recv().is_err());
+        sink.emit_scene_with_topology(b"scene-3-demoted".to_vec(), vec![(7, 0, main_dl)]);
+
+        // Restored main DL must flush strictly before the demoted SceneFrame so the card never vanishes.
+        assert_eq!(rx.try_recv().unwrap(), b"main-restored");
+        assert_eq!(rx.try_recv().unwrap(), b"scene-3-demoted");
+        assert!(rx.try_recv().is_err());
     }
 }

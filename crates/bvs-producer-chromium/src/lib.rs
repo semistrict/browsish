@@ -436,6 +436,8 @@ impl ChromiumSession {
             .arg("--enable-unsafe-swiftshader")
             .arg("--disable-dev-shm-usage")
             .arg("--disable-audio-output")
+            .arg("--disable-lcd-text")
+            .arg("--enable-prefer-compositing-to-lcd-text")
             .arg(format!("--remote-debugging-port={cdp_port}"))
             .arg(format!("--window-size={w},{h}"));
         if std::env::var("BROWSISH_NO_SANDBOX").as_deref() == Ok("1") {
@@ -2699,6 +2701,7 @@ fn process_bvs_envelope(
     let raw_envelope = &envelope[..10 + payload_len];
     let mut payload = envelope[10..10 + payload_len].to_vec();
 
+    let mut scene_topology_opt: Option<Vec<(u32, u8, u64)>> = None;
     match msg_type {
         MSG_INTERNAL_NATIVE_CURSOR => {
             if let Some(&raw) = payload.first()
@@ -2825,6 +2828,7 @@ fn process_bvs_envelope(
                     return;
                 }
                 sink.note_rendered_viewport(viewport_w, viewport_h);
+                scene_topology_opt = Some(crate::session_sink::scene_layer_topology(&layers));
             }
         }
         MSG_RENDERER_SCENE => {
@@ -2872,15 +2876,24 @@ fn process_bvs_envelope(
                         c.compose(ack)
                     };
                     if let Some(scene_msg) = composed {
-                        if let ServerMessage::SceneFrame {
+                        let topology = if let ServerMessage::SceneFrame {
                             viewport_w,
                             viewport_h,
+                            layers,
                             ..
                         } = &scene_msg
                         {
                             sink.note_rendered_viewport(*viewport_w, *viewport_h);
+                            Some(crate::session_sink::scene_layer_topology(layers))
+                        } else {
+                            None
+                        };
+                        let encoded = encode_server_message(&scene_msg);
+                        if let Some(topology) = topology {
+                            sink.emit_scene_with_topology(encoded, topology);
+                        } else {
+                            sink.emit_scene(encoded);
                         }
-                        sink.emit_scene(encode_server_message(&scene_msg));
                     }
                 }
                 Ok(_) => {}
@@ -2990,7 +3003,11 @@ fn process_bvs_envelope(
     } else if let Some((surface_id, codec, is_keyframe)) = ext_tex_meta {
         sink.emit_external_texture(surface_id, codec, is_keyframe, frame);
     } else if msg_type == MSG_SCENE_FRAME {
-        sink.emit_scene(frame);
+        if let Some(topology) = scene_topology_opt {
+            sink.emit_scene_with_topology(frame, topology);
+        } else {
+            sink.emit_scene(frame);
+        }
     } else {
         sink.emit_transient(frame);
     }
