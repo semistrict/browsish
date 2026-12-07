@@ -28,6 +28,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import socket
 import socketserver
 import subprocess
@@ -42,6 +43,39 @@ def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def stop_proc(proc: subprocess.Popen, timeout: float = 5.0) -> None:
+    pgid = None
+    if os.name == "posix":
+        try:
+            pgid = os.getpgid(proc.pid)
+        except ProcessLookupError:
+            pgid = None
+    if proc.poll() is None:
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.terminate()
+        try:
+            proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                proc.kill()
+            proc.communicate()
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def default_chrome_bin() -> str | None:
@@ -264,6 +298,7 @@ def main() -> int:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            start_new_session=True,
         )
         wait_healthz(http_port)
         return proc
@@ -462,6 +497,7 @@ def main() -> int:
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    start_new_session=True,
                 )
                 try:
                     ws_url = None
@@ -519,12 +555,7 @@ def main() -> int:
                     assert len(cres["wsState"]["tabs"]) == 3, f"expected persistent 3 tabs after WS reconnect: {cres['wsState']}"
                     print("[PASS] 6. Live Chrome client: HTTP/3 WebTransport + ?transport=ws persistent tab reconnect")
                 finally:
-                    cproc.terminate()
-                    try:
-                        cproc.communicate(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        cproc.kill()
-                        cproc.communicate()
+                    stop_proc(cproc, timeout=3)
                     shutil.rmtree(cprof, ignore_errors=True)
 
             # 7. Real Chromium VP8 compressed <video> + Opus 48kHz audio loopback (wire + WebCodecs)
@@ -635,6 +666,7 @@ def main() -> int:
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    start_new_session=True,
                 )
                 try:
                     ws_url2 = None
@@ -691,12 +723,7 @@ def main() -> int:
                     assert mst["lastExternalVideoCodec"] == 5 and mst["externalVideoFramesDecoded"] >= 3, f"VP8 WebCodecs decode failed: {mst}"
                     assert mst["audio"]["lastCodec"] == 1 and mst["audio"]["lastSampleRate"] == 48000 and mst["audio"]["opusDecodedFrames"] >= 3, f"Opus WebCodecs decode failed: {mst}"
                 finally:
-                    cproc2.terminate()
-                    try:
-                        cproc2.communicate(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        cproc2.kill()
-                        cproc2.communicate()
+                    stop_proc(cproc2, timeout=3)
                     shutil.rmtree(cprof2, ignore_errors=True)
             print(f"[PASS] 7. Real VP8 video ({len(mres['vp8'])} frames, kf={mres['vp8'][0]['len']}B) + Opus 48kHz audio ({len(mres['opus'])} pkts) decoded via WebCodecs over H3")
 
@@ -857,12 +884,7 @@ def main() -> int:
             assert 0x14 in sres["mediaTypes"] and 0x0b in sres["mediaTypes"] and 0x15 in sres["mediaTypes"], f"expected video config+packets+presents on /media-stream: {sres}"
             print(f"[PASS] 7c. Split media lane verified (UI WS={sres['wsTypes']}, /media-stream={sres['mediaTypes']})")
         finally:
-            p1.terminate()
-            try:
-                p1.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                p1.kill()
-                p1.communicate()
+            stop_proc(p1, timeout=5)
 
         # 7. Restart with same --user-data-dir and verify cookies + localStorage persisted!
         http2, wt2 = free_port(), free_port()
@@ -897,12 +919,7 @@ def main() -> int:
             assert "Persist:persisted-ok|CK:yes" in title2, f"profile did not persist: {title2!r}"
             print("[PASS] 8. --user-data-dir persistence verified across full process restart")
         finally:
-            p2.terminate()
-            try:
-                p2.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                p2.kill()
-                p2.communicate()
+            stop_proc(p2, timeout=5)
 
         print("\nALL E2E SINGLE-BINARY REGRESSION CHECKS PASSED!")
         return 0

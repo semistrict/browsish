@@ -36,6 +36,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import socket
 import socketserver
 import struct
@@ -113,15 +114,43 @@ def wait_cdp_ws_url(cdp_port: int, timeout: float = 15.0) -> str:
 
 
 def stop_proc(proc: subprocess.Popen) -> str:
+    pgid = None
+    if os.name == "posix":
+        try:
+            pgid = os.getpgid(proc.pid)
+        except ProcessLookupError:
+            pgid = None
     if proc.poll() is None:
-        proc.terminate()
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.terminate()
         try:
             out, _ = proc.communicate(timeout=5)
-            return out or ""
         except subprocess.TimeoutExpired:
-            proc.kill()
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                proc.kill()
             out, _ = proc.communicate(timeout=5)
-            return out or ""
+        # Reap any lingering grandchildren in the process group if the leader died first.
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        return out or ""
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
     out, _ = proc.communicate()
     return out or ""
 
@@ -285,6 +314,7 @@ def run_nested_distinct_test(
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
         ws_url = wait_cdp_ws_url(cdp_port)
 
@@ -512,6 +542,7 @@ def run_self_nesting_and_restore_test(chrome_bin: str, launch_browsish) -> None:
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
         ws_url = wait_cdp_ws_url(cdp_port)
 
@@ -678,7 +709,12 @@ def main() -> int:
             if args.client_dir:
                 cmd += ["--client-dir", os.path.abspath(args.client_dir)]
             return subprocess.Popen(
-                cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                cmd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                start_new_session=True,
             )
     else:
         bin_path = os.path.abspath(args.bin)
@@ -699,7 +735,12 @@ def main() -> int:
             if args.client_dir:
                 cmd += ["--client-dir", os.path.abspath(args.client_dir)]
             return subprocess.Popen(
-                cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                cmd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                start_new_session=True,
             )
 
     if not args.self_nesting_only:

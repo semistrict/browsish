@@ -58,15 +58,36 @@ export async function startBrowsish({ bin, port, cdpPort, startUrl = "about:blan
       "--remote-debugging-address=127.0.0.1",
       "--no-sandbox",
     ],
-    { stdio: ["ignore", "inherit", "inherit"] },
+    { stdio: ["ignore", "inherit", "inherit"], detached: process.platform !== "win32" },
   );
   const exited = new Promise((r) => proc.once("exit", r));
+  const killGroup = (sig) => {
+    if (process.platform !== "win32" && proc.pid) {
+      try {
+        process.kill(-proc.pid, sig);
+        return;
+      } catch {
+        // Group may already be gone; fall through to direct kill.
+      }
+    }
+    try {
+      proc.kill(sig);
+    } catch {}
+  };
   let stopping;
   // Idempotent: a second call waits for the same exit.
   const stop = () =>
     (stopping ??= (async () => {
-      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGTERM");
-      await exited;
+      if (proc.exitCode === null && proc.signalCode === null) {
+        killGroup("SIGTERM");
+        const timer = setTimeout(() => killGroup("SIGKILL"), 5_000);
+        try {
+          await exited;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      killGroup("SIGKILL");
       if (ownProfile) {
         // Chrome's helper processes may still be flushing the profile briefly.
         await fs.rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });

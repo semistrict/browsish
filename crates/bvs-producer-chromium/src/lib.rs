@@ -200,9 +200,9 @@ impl Drop for CdpProxyHandle {
 /// - Out-of-process (`spawn` / `spawn_with_args`): child `headless_shell`, localhost CDP WebSocket, `AF_UNIX` BVS socket
 /// - In-process (`from_in_process`): shared `HeadlessBrowser`, in-process `DevToolsAgentHost`, sandbox-safe Mojo `BrowsishBvsSink`
 pub struct ChromiumSession {
-    child: Option<Child>,
-    socket_path: Option<PathBuf>,
-    on_close: Option<Box<dyn FnOnce() + Send + Sync>>,
+    child: Mutex<Option<Child>>,
+    socket_path: Mutex<Option<PathBuf>>,
+    on_close: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
     sink: Arc<SessionSink>,
     font_subsetter: Arc<Mutex<FontSubsetter>>,
     cdp: Cdp,
@@ -229,7 +229,7 @@ pub struct ChromiumSession {
     open_tab_tx: Option<mpsc::UnboundedSender<(String, bool)>>,
     ui_event_tx: Arc<Mutex<Option<(u32, mpsc::UnboundedSender<Value>)>>>,
     download_dir: PathBuf,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 const MIN_VIEWPORT_W: u32 = 200;
@@ -447,6 +447,21 @@ impl ChromiumSession {
         if std::env::var("BROWSISH_OFFLINE").as_deref() == Ok("1") {
             cmd.arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost");
         }
+        #[cfg(target_os = "linux")]
+        {
+            let parent_pid = unsafe { libc::getpid() };
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(0);
+                    }
+                    Ok(())
+                });
+            }
+        }
         let child = cmd
             .arg(initial_url)
             .stdout(Stdio::null())
@@ -582,9 +597,9 @@ impl ChromiumSession {
         });
 
         let session = Self {
-            child: Some(child),
-            socket_path: Some(socket_path),
-            on_close: None,
+            child: Mutex::new(Some(child)),
+            socket_path: Mutex::new(Some(socket_path)),
+            on_close: Mutex::new(None),
             sink,
             font_subsetter,
             cdp,
@@ -604,13 +619,13 @@ impl ChromiumSession {
             open_tab_tx,
             ui_event_tx,
             download_dir,
-            tasks: vec![
+            tasks: Mutex::new(vec![
                 unix_task,
                 writer_task,
                 reader_task,
                 a11y_task,
                 cursor_regions_task,
-            ],
+            ]),
         };
 
         session.init_cdp_session(Some((w, h)));
@@ -733,9 +748,9 @@ impl ChromiumSession {
         });
 
         let session = Self {
-            child: None,
-            socket_path: None,
-            on_close: Some(Box::new(on_close)),
+            child: Mutex::new(None),
+            socket_path: Mutex::new(None),
+            on_close: Mutex::new(Some(Box::new(on_close))),
             sink,
             font_subsetter,
             cdp,
@@ -755,13 +770,13 @@ impl ChromiumSession {
             open_tab_tx,
             ui_event_tx,
             download_dir,
-            tasks: vec![
+            tasks: Mutex::new(vec![
                 writer_task,
                 reader_task,
                 bvs_task,
                 a11y_task,
                 cursor_regions_task,
-            ],
+            ]),
         };
 
         (session, InProcessTabHandle { bvs_tx, cdp_in_tx })
@@ -1988,22 +2003,64 @@ impl ChromiumSession {
     pub fn font_diagnostics(&self) -> Vec<Value> {
         self.font_subsetter.lock().unwrap().diagnostics()
     }
+
+    /// Cleanly shuts down the tab session, terminating any external `headless_shell`
+    /// child with `SIGTERM` (so Chromium tears down its GPU/network/renderer children)
+    /// before escalating to `SIGKILL`. Idempotent and safe to call before `Drop`.
+    pub async fn shutdown(&self) {
+        let tasks: Vec<_> = self.tasks.lock().unwrap().drain(..).collect();
+        for task in tasks {
+            task.abort();
+        }
+        let child = self.child.lock().unwrap().take();
+        if let Some(mut child) = child {
+            terminate_child_gracefully(&mut child, Duration::from_secs(2)).await;
+        }
+        if let Some(path) = self.socket_path.lock().unwrap().take() {
+            let _ = std::fs::remove_file(path);
+        }
+        let on_close = self.on_close.lock().unwrap().take();
+        if let Some(on_close) = on_close {
+            on_close();
+        }
+    }
+
+    /// Synchronous best-effort teardown used by `Drop`.
+    pub fn shutdown_now(&self) {
+        let tasks: Vec<_> = self.tasks.lock().unwrap().drain(..).collect();
+        for task in tasks {
+            task.abort();
+        }
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            let _ = child.start_kill();
+        }
+        if let Some(path) = self.socket_path.lock().unwrap().take() {
+            let _ = std::fs::remove_file(path);
+        }
+        let on_close = self.on_close.lock().unwrap().take();
+        if let Some(on_close) = on_close {
+            on_close();
+        }
+    }
+}
+
+async fn terminate_child_gracefully(child: &mut Child, grace: Duration) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if tokio::time::timeout(grace, child.wait()).await.is_ok() {
+            return;
+        }
+    }
+    let _ = child.kill().await;
 }
 
 impl Drop for ChromiumSession {
     fn drop(&mut self) {
-        for task in self.tasks.drain(..) {
-            task.abort();
-        }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
-        }
-        if let Some(path) = self.socket_path.take() {
-            let _ = std::fs::remove_file(path);
-        }
-        if let Some(on_close) = self.on_close.take() {
-            on_close();
-        }
+        self.shutdown_now();
     }
 }
 

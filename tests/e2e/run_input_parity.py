@@ -30,6 +30,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import socket
 import socketserver
 import struct
@@ -40,6 +41,42 @@ import threading
 import time
 import urllib.request
 import zlib
+
+
+def stop_proc(proc: subprocess.Popen, timeout: float = 4.0) -> None:
+    pgid = None
+    if os.name == "posix":
+        try:
+            pgid = os.getpgid(proc.pid)
+        except ProcessLookupError:
+            pgid = None
+    if proc.poll() is None:
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.terminate()
+        try:
+            proc.communicate(timeout=timeout)
+        except Exception:
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                proc.kill()
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def png_pixel_rgb(png_path: str, px: int, py: int) -> tuple[int, int, int]:
@@ -245,6 +282,7 @@ def main() -> int:
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
         try:
             ws_url = wait_cdp_ws(cdp_port)
@@ -409,11 +447,7 @@ def main() -> int:
                 res["selections"] = [r["sel"] for r in reports.get(tag, [])]
             return res
         finally:
-            cproc.terminate()
-            try:
-                cproc.communicate(timeout=3)
-            except Exception:
-                cproc.kill()
+            stop_proc(cproc, timeout=3)
             shutil.rmtree(prof, ignore_errors=True)
 
     b_http, b_wt = free_port(), free_port()
@@ -491,6 +525,7 @@ def main() -> int:
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
         try:
             wait_healthz(b_http2)
@@ -527,6 +562,7 @@ def main() -> int:
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                start_new_session=True,
             )
             try:
                 tab_ws = wait_cdp_ws(tab_cdp)
@@ -696,18 +732,10 @@ def main() -> int:
                 assert abs(zc["pt"]["x"] - 200.0) < 0.5 and abs(zc["pt"]["y"] - 150.0) < 0.5, f"Zoom origin anchor drifted: {zc}"
                 print("[PASS] 2b. 4G LTE (80ms / 2M) H3: 5/5 tab switches + '+' new tab + HUD toggle + right-click context menu + pinch-zoom all passed!")
             finally:
-                tab_cproc.terminate()
-                try:
-                    tab_cproc.communicate(timeout=3)
-                except Exception:
-                    tab_cproc.kill()
+                stop_proc(tab_cproc, timeout=3)
                 shutil.rmtree(tab_prof, ignore_errors=True)
         finally:
-            bproc2.terminate()
-            try:
-                bproc2.communicate(timeout=4)
-            except Exception:
-                bproc2.kill()
+            stop_proc(bproc2, timeout=4)
 
         # D. Verify surrounding background next to composited kDstIn masked card is white (not black!)
         bg_rgb = png_pixel_rgb("/tmp/parity_mask_browsish_direct.png", 600, 400)
@@ -717,11 +745,7 @@ def main() -> int:
         print("\nALL CHROME-VS-BROWSISH INPUT & CURSOR PARITY CHECKS PASSED!")
         return 0
     finally:
-        bproc.terminate()
-        try:
-            bproc.communicate(timeout=4)
-        except Exception:
-            bproc.kill()
+        stop_proc(bproc, timeout=4)
         srv_main.shutdown()
         srv_child.shutdown()
 

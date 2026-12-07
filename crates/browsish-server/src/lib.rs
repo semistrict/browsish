@@ -185,6 +185,7 @@ struct TabPool {
     next_rw_client_id: u64,
     /// Active read-write clients' viewports, ordered by most recently updated.
     rw_clients: Vec<(u64, (f32, f32, f32))>,
+    shutting_down: bool,
 }
 
 impl Default for TabPool {
@@ -199,11 +200,19 @@ impl Default for TabPool {
             last_viewport: (1280.0, 800.0, 1.0),
             next_rw_client_id: 1,
             rw_clients: Vec::new(),
+            shutting_down: false,
         }
     }
 }
 
 impl TabPool {
+    fn drain_for_shutdown(&mut self) -> Vec<Arc<ChromiumSession>> {
+        self.shutting_down = true;
+        self.active_tab_id = 0;
+        self.focused_tab_id = 0;
+        self.devtools_ids.clear();
+        self.tabs.drain(..).map(|t| t.session).collect()
+    }
     fn alloc_rw_client_id(&mut self) -> u64 {
         let id = self.next_rw_client_id;
         self.next_rw_client_id += 1;
@@ -572,7 +581,11 @@ where
         .build()
         .expect("failed to build tokio runtime");
 
-    rt.block_on(run_server(args, backend))
+    let rc = rt.block_on(run_server(args, backend, true));
+    // Cancel any remaining in-flight tasks (e.g. an in-progress Chromium spawn) so their
+    // `kill_on_drop` children are terminated before the process exits.
+    rt.shutdown_timeout(Duration::from_secs(2));
+    rc
 }
 
 /// C-ABI entrypoint invoked by Chromium's browser process (`browsish_main.cc`)
@@ -611,7 +624,7 @@ pub unsafe extern "C" fn browsish_inproc_start(
                 .enable_all()
                 .build()
                 .expect("failed to build tokio runtime");
-            let rc = rt.block_on(run_server(args, backend));
+            let rc = rt.block_on(run_server(args, backend, false));
             if rc != 0 {
                 (host.shutdown_browser)();
             }
@@ -718,19 +731,50 @@ fn init_tracing() {
         .try_init();
 }
 
-async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = match signal(SignalKind::terminate()) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                tracing::warn!(%err, "failed to install SIGTERM handler");
+                None
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "SIGINT",
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => "SIGTERM",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
+    }
+}
+
+async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) -> i32 {
     let (meta_notify_tx, mut meta_notify_rx) = mpsc::unbounded_channel::<()>();
     let (open_tab_tx, mut open_tab_rx) = mpsc::unbounded_channel::<(String, bool)>();
     let (tab_list_watch, _) = watch::channel(0u64);
+    let mut bg_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     let watch_tx = tab_list_watch.clone();
-    tokio::spawn(async move {
+    bg_tasks.push(tokio::spawn(async move {
         while meta_notify_rx.recv().await.is_some() {
             while meta_notify_rx.try_recv().is_ok() {}
             let next = watch_tx.borrow().wrapping_add(1);
             let _ = watch_tx.send(next);
         }
-    });
+    }));
 
     let wt_listener = if let Some(wt_addr) = args.wt_listen {
         match wt::bind_webtransport(wt_addr, args.wt_cert, args.wt_key, &args.wt_sans).await {
@@ -753,19 +797,19 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
     let (host_ev_tx, mut host_ev_rx) = mpsc::unbounded_channel::<String>();
     *inproc_host_event_sink().lock().unwrap() = Some(host_ev_tx);
     let host_ev_bridge = Arc::clone(&chrome_bridge);
-    tokio::spawn(async move {
+    bg_tasks.push(tokio::spawn(async move {
         while let Some(raw) = host_ev_rx.recv().await {
             host_ev_bridge.ingest_host_json(&raw);
         }
-    });
+    }));
 
     let (ui_event_tx, mut ui_event_rx) = mpsc::unbounded_channel::<Value>();
     let ui_ev_bridge = Arc::clone(&chrome_bridge);
-    tokio::spawn(async move {
+    bg_tasks.push(tokio::spawn(async move {
         while let Some(ev) = ui_event_rx.recv().await {
             ui_ev_bridge.ingest_ui_event(ev);
         }
-    });
+    }));
 
     let state = Arc::new(AppState {
         backend,
@@ -792,7 +836,7 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
     let (tab_closed_tx, mut tab_closed_rx) = mpsc::unbounded_channel::<u64>();
     *inproc_tab_closed_sink().lock().unwrap() = Some(tab_closed_tx);
     let tab_closed_state = Arc::clone(&state);
-    tokio::spawn(async move {
+    bg_tasks.push(tokio::spawn(async move {
         while let Some(raw_id) = tab_closed_rx.recv().await {
             let id = raw_id as u32;
             let removed = {
@@ -811,36 +855,48 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
                     tab_closed_state.activate_chrome_tab(next_active_id);
                 }
                 tab_closed_state.bump_tab_list();
-                drop(removed);
+                let session = removed.session;
+                tokio::spawn(async move {
+                    session.shutdown().await;
+                });
             }
         }
-    });
+    }));
 
     // Adopt tabs, popups, side panels and offscreen documents that Chrome creates itself,
     // and show the favicons the browser downloads.
     let (tab_event_tx, mut tab_event_rx) = mpsc::unbounded_channel::<Value>();
     state.chrome_bridge.set_tab_event_sink(tab_event_tx);
     let tab_event_state = Arc::clone(&state);
-    tokio::spawn(async move {
+    bg_tasks.push(tokio::spawn(async move {
         while let Some(event) = tab_event_rx.recv().await {
             targets::handle_tab_event(&tab_event_state, &event).await;
         }
-    });
+    }));
 
     // Handle Cmd+Click / middle-click / target=_blank / window.open() tab requests from Chromium tabs.
     let open_tab_state = Arc::clone(&state);
-    tokio::spawn(async move {
+    bg_tasks.push(tokio::spawn(async move {
         while let Some((raw_url, activate)) = open_tab_rx.recv().await {
             let target_url = normalize_url(&raw_url);
             let vp = open_tab_state.tab_pool.lock().unwrap().last_viewport;
             match open_tab_session(&open_tab_state, &target_url, vp.0, vp.1, vp.2).await {
                 Ok((tab_id, session)) => {
-                    {
+                    let pushed = {
                         let mut pool = open_tab_state.tab_pool.lock().unwrap();
-                        pool.tabs.push(TabEntry::tab(tab_id, session));
-                        if activate || pool.active_tab_id == 0 {
-                            pool.active_tab_id = tab_id;
+                        if pool.shutting_down {
+                            false
+                        } else {
+                            pool.tabs.push(TabEntry::tab(tab_id, Arc::clone(&session)));
+                            if activate || pool.active_tab_id == 0 {
+                                pool.active_tab_id = tab_id;
+                            }
+                            true
                         }
+                    };
+                    if !pushed {
+                        session.shutdown().await;
+                        break;
                     }
                     tracing::info!(tab_id, %target_url, activate, "opened tab from page link/window.open");
                     open_tab_state.bump_tab_list();
@@ -850,13 +906,13 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
                 }
             }
         }
-    });
+    }));
 
     if let Some(listener) = wt_listener {
         let wt_state = Arc::clone(&state);
-        tokio::spawn(async move {
+        bg_tasks.push(tokio::spawn(async move {
             wt::serve_webtransport(listener, wt_state).await;
-        });
+        }));
     }
 
     match &state.backend {
@@ -956,7 +1012,28 @@ async fn run_server(args: Args, backend: ProducerBackend) -> i32 {
     };
     tracing::info!(addr = %args.listen, "browsish-server listening");
 
-    if let Err(err) = axum::serve(listener, app).await {
+    let serve_result = if handle_signals {
+        tokio::select! {
+            res = axum::serve(listener, app) => Some(res),
+            sig = shutdown_signal() => {
+                tracing::info!(signal = sig, "received shutdown signal; tearing down browsish-server");
+                None
+            }
+        }
+    } else {
+        Some(axum::serve(listener, app).await)
+    };
+
+    for task in bg_tasks {
+        task.abort();
+    }
+    let sessions = state.tab_pool.lock().unwrap().drain_for_shutdown();
+    if !sessions.is_empty() {
+        tracing::info!(tabs = sessions.len(), "shutting down Chromium tab sessions");
+        futures_util::future::join_all(sessions.iter().map(|s| s.shutdown())).await;
+    }
+
+    if let Some(Err(err)) = serve_result {
         tracing::error!(%err, "server error");
         return 1;
     }
@@ -2086,11 +2163,23 @@ async fn create_tab(
         Ok((tab_id, session)) => {
             let active_id = {
                 let mut pool = state.tab_pool.lock().unwrap();
-                pool.tabs.push(TabEntry::tab(tab_id, session));
-                if pool.active_tab_id == 0 {
-                    pool.active_tab_id = tab_id;
+                if pool.shutting_down {
+                    None
+                } else {
+                    pool.tabs.push(TabEntry::tab(tab_id, Arc::clone(&session)));
+                    if pool.active_tab_id == 0 {
+                        pool.active_tab_id = tab_id;
+                    }
+                    Some(pool.active_tab_id)
                 }
-                pool.active_tab_id
+            };
+            let Some(active_id) = active_id else {
+                session.shutdown().await;
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    json!({ "error": "server is shutting down" }).to_string(),
+                );
             };
             state.activate_chrome_tab(active_id);
             state.bump_tab_list();
@@ -2119,6 +2208,7 @@ async fn delete_tab(
     if removed.was_active {
         state.activate_chrome_tab(removed.next_active.as_ref().map_or(0, |(id, _)| *id));
     }
+    removed.session.shutdown().await;
     drop(removed);
     state.bump_tab_list();
     json_resp(StatusCode::OK, json!({ "closed": id }))
@@ -2454,7 +2544,13 @@ async fn open_tab_session(
     viewport_h: f32,
     dpr: f32,
 ) -> Result<(u32, Arc<ChromiumSession>), ChromiumError> {
-    let tab_id = state.tab_pool.lock().unwrap().alloc_tab_id();
+    let tab_id = {
+        let mut pool = state.tab_pool.lock().unwrap();
+        if pool.shutting_down {
+            return Err(ChromiumError::Cdp("server is shutting down".into()));
+        }
+        pool.alloc_tab_id()
+    };
     match &state.backend {
         ProducerBackend::InProcess(host) => {
             let host = *host;
@@ -2514,6 +2610,10 @@ async fn open_tab_session(
                 Some(Arc::clone(&state.downloads)),
             )
             .await?;
+            if state.tab_pool.lock().unwrap().shutting_down {
+                session.shutdown().await;
+                return Err(ChromiumError::Cdp("server is shutting down".into()));
+            }
             session.set_ui_event_tx(tab_id, state.ui_event_tx.clone());
             state.apply_environment(&session);
             Ok((tab_id, Arc::new(session)))
@@ -2896,10 +2996,20 @@ async fn drive_chromium_session(
                                     dpr,
                                 ).await {
                                     Ok((tab_id, s)) => {
-                                        let mut pool = state.tab_pool.lock().unwrap();
-                                        pool.tabs.push(TabEntry::tab(tab_id, Arc::clone(&s)));
-                                        pool.active_tab_id = tab_id;
-                                        drop(pool);
+                                        let pushed = {
+                                            let mut pool = state.tab_pool.lock().unwrap();
+                                            if pool.shutting_down {
+                                                false
+                                            } else {
+                                                pool.tabs.push(TabEntry::tab(tab_id, Arc::clone(&s)));
+                                                pool.active_tab_id = tab_id;
+                                                true
+                                            }
+                                        };
+                                        if !pushed {
+                                            s.shutdown().await;
+                                            break;
+                                        }
                                         state.bump_tab_list();
                                         (tab_id, s)
                                     }
@@ -2960,10 +3070,19 @@ async fn drive_chromium_session(
                                     if let Some((_, prev, sub_id)) = active.take() {
                                         prev.detach_if(sub_id);
                                     }
-                                    {
+                                    let pushed = {
                                         let mut pool = state.tab_pool.lock().unwrap();
-                                        pool.tabs.push(TabEntry::tab(tab_id, Arc::clone(&s)));
-                                        pool.active_tab_id = tab_id;
+                                        if pool.shutting_down {
+                                            false
+                                        } else {
+                                            pool.tabs.push(TabEntry::tab(tab_id, Arc::clone(&s)));
+                                            pool.active_tab_id = tab_id;
+                                            true
+                                        }
+                                    };
+                                    if !pushed {
+                                        s.shutdown().await;
+                                        break;
                                     }
                                     state.bump_tab_list();
                                     send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
@@ -3056,10 +3175,19 @@ async fn drive_chromium_session(
                                         viewport.1,
                                         viewport.2,
                                     ).await {
-                                        {
+                                        let pushed = {
                                             let mut pool = state.tab_pool.lock().unwrap();
-                                            pool.tabs.push(TabEntry::tab(new_id, Arc::clone(&fresh)));
-                                            pool.active_tab_id = new_id;
+                                            if pool.shutting_down {
+                                                false
+                                            } else {
+                                                pool.tabs.push(TabEntry::tab(new_id, Arc::clone(&fresh)));
+                                                pool.active_tab_id = new_id;
+                                                true
+                                            }
+                                        };
+                                        if !pushed {
+                                            fresh.shutdown().await;
+                                            break;
                                         }
                                         state.bump_tab_list();
                                         send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
@@ -3077,7 +3205,9 @@ async fn drive_chromium_session(
                                     state.bump_tab_list();
                                     send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
                                 }
-                                drop(closed_session);
+                                tokio::spawn(async move {
+                                    closed_session.shutdown().await;
+                                });
                             }
                         }
                         ClientMessage::MediaFeedback {

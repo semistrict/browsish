@@ -488,6 +488,55 @@ impl Drop for TempDirGuard {
     }
 }
 
+struct ProcessGroupChild {
+    child: Option<Child>,
+}
+
+impl ProcessGroupChild {
+    fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        cmd.process_group(0);
+        cmd.kill_on_drop(true);
+        Ok(Self {
+            child: Some(cmd.spawn()?),
+        })
+    }
+
+    async fn shutdown(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            let pgid = -(pid as libc::pid_t);
+            let _ = unsafe { libc::kill(pgid, libc::SIGTERM) };
+            let waited = tokio::time::timeout(Duration::from_secs(3), child.wait())
+                .await
+                .is_ok();
+            let _ = unsafe { libc::kill(pgid, libc::SIGKILL) };
+            if waited {
+                return;
+            }
+        }
+        let _ = child.kill().await;
+    }
+}
+
+impl Drop for ProcessGroupChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+            }
+            let _ = child.start_kill();
+        }
+    }
+}
+
 async fn spawn_headless_chrome(
     chrome_bin: &Path,
     cdp_port: u16,
@@ -495,7 +544,7 @@ async fn spawn_headless_chrome(
     height: u32,
     initial_url: &str,
     profile_dir: &Path,
-) -> Result<Child, String> {
+) -> Result<ProcessGroupChild, String> {
     let mut cmd = Command::new(chrome_bin);
     cmd.arg("--headless=new")
         .arg("--no-first-run")
@@ -508,8 +557,7 @@ async fn spawn_headless_chrome(
         .arg(format!("--window-size={width},{height}"))
         .arg(initial_url)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .stderr(Stdio::null());
     #[cfg(not(target_os = "macos"))]
     {
         cmd.arg("--no-sandbox")
@@ -517,7 +565,7 @@ async fn spawn_headless_chrome(
             .arg("--use-angle=swiftshader")
             .arg("--enable-unsafe-swiftshader");
     }
-    cmd.spawn()
+    ProcessGroupChild::spawn(&mut cmd)
         .map_err(|e| format!("failed to launch Chrome at {}: {e}", chrome_bin.display()))
 }
 
@@ -652,7 +700,7 @@ impl NativeClient {
 enum FidelityDriver {
     Wasm {
         cdp: CdpClient,
-        chrome_child: Child,
+        chrome_child: ProcessGroupChild,
         _profile_guard: TempDirGuard,
     },
     Native(NativeClient),
@@ -791,9 +839,9 @@ impl FidelityDriver {
         }
     }
 
-    fn shutdown(&mut self) {
+    async fn shutdown(&mut self) {
         if let Self::Wasm { chrome_child, .. } = self {
-            let _ = chrome_child.start_kill();
+            chrome_child.shutdown().await;
         }
     }
 }
@@ -857,7 +905,7 @@ async fn run_backend_suite(
         let cand_png_bytes = driver.capture_png(name).await?;
         let (status, ref_png_bytes) = http_get_bytes(server_port, "/api/reference.png").await?;
         if status != 200 {
-            driver.shutdown();
+            driver.shutdown().await;
             return Err(format!(
                 "{name}: /api/reference.png returned HTTP {status}: {}",
                 String::from_utf8_lossy(&ref_png_bytes)
@@ -924,7 +972,7 @@ async fn run_backend_suite(
         }));
     }
 
-    driver.shutdown();
+    driver.shutdown().await;
 
     let avg_ssim = reports
         .iter()
@@ -1038,11 +1086,8 @@ async fn run(args: Args) -> Result<(), String> {
     } else if args.client_dir.exists() {
         server_cmd.arg("--client-dir").arg(&args.client_dir);
     }
-    let mut server_child = server_cmd
-        .stdout(Stdio::null())
-        .stderr(server_stderr)
-        .kill_on_drop(true)
-        .spawn()
+    server_cmd.stdout(Stdio::null()).stderr(server_stderr);
+    let mut server_child = ProcessGroupChild::spawn(&mut server_cmd)
         .map_err(|e| format!("failed to launch browsish server: {e}"))?;
 
     let mut ready = false;
@@ -1098,7 +1143,7 @@ async fn run(args: Args) -> Result<(), String> {
     .map_err(|e| format!("write report.json failed: {e}"))?;
     println!("Saved JSON report to {}", report_path.display());
 
-    let _ = server_child.start_kill();
+    server_child.shutdown().await;
 
     if any_failed {
         return Err(format!(
