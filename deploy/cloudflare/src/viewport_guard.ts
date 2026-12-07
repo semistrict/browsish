@@ -165,6 +165,64 @@ function isConstantStepShrinkCascade(history: ShrinkSample[]): boolean {
   return Math.abs(d1 - d2) <= 4 && Math.abs(d2 - d3) <= 4;
 }
 
+export const RESIZE_SUGGESTION_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes
+
+export interface StoredViewportState {
+  w: number;
+  h: number;
+  dpr: number;
+  lastSizeChangeAt: number;
+}
+
+/**
+ * Returns true when two viewports differ enough to represent a different device class
+ * (e.g. phone vs desktop, portrait vs landscape, or a major width/height jump) rather
+ * than minor chrome/scrollbar/safe-area jitter.
+ */
+export function isSignificantlyDifferentViewport(
+  a: Pick<ViewportMetrics, "w" | "h">,
+  b: Pick<ViewportMetrics, "w" | "h">,
+): boolean {
+  const aw = Math.max(1, Math.round(a.w));
+  const ah = Math.max(1, Math.round(a.h));
+  const bw = Math.max(1, Math.round(b.w));
+  const bh = Math.max(1, Math.round(b.h));
+
+  const dw = Math.abs(aw - bw);
+  const dh = Math.abs(ah - bh);
+  const aLandscape = aw >= ah;
+  const bLandscape = bw >= bh;
+  if (aLandscape !== bLandscape && (dw >= 150 || dh >= 150)) {
+    return true;
+  }
+
+  const wRatio = Math.max(aw, bw) / Math.min(aw, bw);
+  const hRatio = Math.max(ah, bh) / Math.min(ah, bh);
+  if (wRatio >= 1.35 && dw >= 180) return true;
+  if (hRatio >= 1.35 && dh >= 180) return true;
+  return false;
+}
+
+/**
+ * Decides whether to show a gentle bottom resize suggestion when a user visits on a
+ * device whose viewport is very different from the browser's current viewport.
+ * Enforces a cooldown (default 10 minutes) since the last significant size change so
+ * bouncing back and forth between phone and desktop doesn't nag.
+ */
+export function shouldSuggestDeviceResize(params: {
+  currentBrowserVp: StoredViewportState | null | undefined;
+  deviceVp: Pick<ViewportMetrics, "w" | "h">;
+  nowMs?: number;
+  cooldownMs?: number;
+}): boolean {
+  const { currentBrowserVp, deviceVp } = params;
+  if (!currentBrowserVp) return false;
+  if (!isSignificantlyDifferentViewport(currentBrowserVp, deviceVp)) return false;
+  const nowMs = params.nowMs ?? Date.now();
+  const cooldownMs = params.cooldownMs ?? RESIZE_SUGGESTION_COOLDOWN_MS;
+  return nowMs - currentBrowserVp.lastSizeChangeAt >= cooldownMs;
+}
+
 /**
  * Edge shim for pre-fix container client bundles: honors `globalThis.__browsishForceSW`
  * inside `BrowsishRenderer.makeSurface` so nested Browsish instances running on SwiftShader

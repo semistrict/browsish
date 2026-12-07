@@ -15,6 +15,7 @@ import {
 } from "@bouncer/client";
 import { bouncerClientFor, mcpBearerResource, resolveBouncerConfig } from "./src/bouncer.ts";
 import {
+  renderBootingPage,
   renderLoginPage,
   renderQuotaExceededPage,
   renderWaitlistPage,
@@ -466,6 +467,18 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     waitlisted: false,
     username: "ramon",
   };
+  const bootHtml = await renderBootingPage({
+    basePath: "/i/tok/",
+    initialStage: "starting",
+    initialDetail: "Starting your cloud Chromium container…",
+    snapshotSizeBytes: 5 * 1024 * 1024,
+    needsUpgrade: true,
+  }).text();
+  assert.ok(bootHtml.includes("5.0 MB profile"));
+  assert.ok(bootHtml.includes("Updating image"));
+  assert.ok(bootHtml.includes("_browsish/boot"));
+  assert.ok(bootHtml.includes("_browsish/status"));
+
   const quotaHtml = await renderQuotaExceededPage({
     tier: "trial",
     limitMs: 600_000,

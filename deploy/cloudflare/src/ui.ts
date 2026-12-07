@@ -451,3 +451,350 @@ export function renderQuotaExceededPage(quota: UserQuotaSummary): Response {
   });
 }
 
+export function renderBootingPage(params: {
+  basePath: string;
+  initialStage: string;
+  initialDetail: string;
+  snapshotSizeBytes?: number;
+  needsUpgrade?: boolean;
+}): Response {
+  const cfgJson = JSON.stringify({
+    basePath: params.basePath,
+    initialStage: params.initialStage,
+    initialDetail: params.initialDetail,
+    snapshotSizeBytes: params.snapshotSizeBytes ?? 0,
+    needsUpgrade: Boolean(params.needsUpgrade),
+  }).replace(/</g, "\\u003c");
+
+  const sizeBadge =
+    params.snapshotSizeBytes && params.snapshotSizeBytes > 0
+      ? `<span class="pill">${escapeHtml(
+          params.snapshotSizeBytes < 1024 * 1024
+            ? `${Math.round(params.snapshotSizeBytes / 1024)} KB profile`
+            : `${(params.snapshotSizeBytes / (1024 * 1024)).toFixed(1)} MB profile`,
+        )}</span>`
+      : "";
+  const upgradeBadge = params.needsUpgrade
+    ? `<span class="pill pill-admin">Updating image</span>`
+    : "";
+
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>browsish — starting browser…</title>
+  <style>
+    ${SHARED_STYLES}
+    body {
+      display: grid;
+      place-items: center;
+      padding: 24px 16px;
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 26px;
+      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.55);
+    }
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .badges {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .status-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 13px 14px;
+      border-radius: 10px;
+      background: #060a12;
+      border: 1px solid var(--border);
+      margin-bottom: 16px;
+    }
+    .spinner {
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      border: 2.5px solid rgba(56, 189, 248, 0.22);
+      border-top-color: var(--accent);
+      animation: boot-spin 0.75s linear infinite;
+      flex-shrink: 0;
+    }
+    .spinner.done {
+      border-color: var(--green);
+      animation: none;
+    }
+    .spinner.err {
+      border-color: var(--red);
+      animation: none;
+    }
+    @keyframes boot-spin {
+      to { transform: rotate(360deg); }
+    }
+    .status-text {
+      min-width: 0;
+      flex: 1;
+    }
+    .status-title {
+      margin: 0 0 2px;
+      font-size: 14px;
+      font-weight: 650;
+      color: var(--text);
+    }
+    .status-detail {
+      margin: 0;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+    .elapsed {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      color: var(--dim);
+      flex-shrink: 0;
+    }
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+    .step {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 11px;
+      color: var(--dim);
+    }
+    .step-bar {
+      height: 3px;
+      border-radius: 999px;
+      background: var(--border);
+      transition: background 0.2s ease;
+    }
+    .step.active { color: var(--accent); font-weight: 600; }
+    .step.active .step-bar { background: var(--accent); }
+    .step.done { color: var(--green); }
+    .step.done .step-bar { background: var(--green); }
+    .hint {
+      margin: 0;
+      font-size: 12px;
+      color: var(--dim);
+      line-height: 1.45;
+    }
+    .err-box {
+      display: none;
+      margin-top: 14px;
+    }
+    .err-box.show {
+      display: block;
+    }
+    .err-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 10px;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="head">
+      <div class="brand">
+        <div class="logo-mark">${LOGO_SVG}</div>
+        <h1>browsish</h1>
+      </div>
+      <div class="badges">${upgradeBadge}${sizeBadge}</div>
+    </div>
+
+    <div class="status-row" role="status" aria-live="polite">
+      <span id="boot-spinner" class="spinner" aria-hidden="true"></span>
+      <div class="status-text">
+        <p id="boot-title" class="status-title">Waking your browser…</p>
+        <p id="boot-detail" class="status-detail">${escapeHtml(params.initialDetail)}</p>
+      </div>
+      <span id="boot-elapsed" class="elapsed">0s</span>
+    </div>
+
+    <div class="steps" aria-hidden="true">
+      <div class="step" data-step="starting"><div class="step-bar"></div><span>Container</span></div>
+      <div class="step" data-step="profile"><div class="step-bar"></div><span>Profile</span></div>
+      <div class="step" data-step="launching"><div class="step-bar"></div><span>Chromium</span></div>
+      <div class="step" data-step="ready"><div class="step-bar"></div><span>Ready</span></div>
+    </div>
+
+    <p class="hint">Your cloud browser sleeps when idle to save resources. You’ll connect automatically as soon as Chromium is ready.</p>
+
+    <div id="err-box" class="err-box">
+      <div id="err-msg" class="banner banner-error" style="margin-bottom:0;"></div>
+      <div class="err-actions">
+        <button id="retry-btn" class="btn btn-primary btn-sm" type="button">Retry</button>
+      </div>
+    </div>
+  </main>
+
+  <script>
+  (() => {
+    const CFG = ${cfgJson};
+    const STAGE_ORDER = ["checking", "starting", "profile", "launching", "tailscale", "ready"];
+    const STAGE_TITLES = {
+      checking: "Waking your browser…",
+      starting: "Starting cloud container…",
+      profile: "Mounting saved profile…",
+      launching: "Launching Chromium…",
+      tailscale: "Connecting to Tailscale…",
+      ready: "Browser ready!",
+    };
+
+    const spinnerEl = document.getElementById("boot-spinner");
+    const titleEl = document.getElementById("boot-title");
+    const detailEl = document.getElementById("boot-detail");
+    const elapsedEl = document.getElementById("boot-elapsed");
+    const errBox = document.getElementById("err-box");
+    const errMsg = document.getElementById("err-msg");
+    const retryBtn = document.getElementById("retry-btn");
+    const stepEls = Array.from(document.querySelectorAll(".step"));
+
+    const startedAt = Date.now();
+    let stopped = false;
+    let pollTimer = null;
+
+    function renderStage(stage, detail) {
+      const s = STAGE_TITLES[stage] ? stage : "starting";
+      titleEl.textContent = STAGE_TITLES[s];
+      if (detail) detailEl.textContent = detail;
+      const idx = STAGE_ORDER.indexOf(s);
+      for (const el of stepEls) {
+        const stepKey = el.getAttribute("data-step");
+        const stepIdx = STAGE_ORDER.indexOf(stepKey);
+        el.classList.remove("active", "done");
+        if (s === "ready" || idx > stepIdx) {
+          el.classList.add("done");
+        } else if (idx === stepIdx || (s === "tailscale" && stepKey === "launching") || (s === "checking" && stepKey === "starting")) {
+          el.classList.add("active");
+        }
+      }
+      if (s === "ready") {
+        spinnerEl.className = "spinner done";
+      }
+    }
+
+    function showError(msg) {
+      stopped = true;
+      if (pollTimer) clearInterval(pollTimer);
+      spinnerEl.className = "spinner err";
+      titleEl.textContent = "Could not start browser";
+      errMsg.textContent = msg;
+      errBox.classList.add("show");
+    }
+
+    const elapsedTimer = setInterval(() => {
+      if (stopped) {
+        clearInterval(elapsedTimer);
+        return;
+      }
+      elapsedEl.textContent = Math.floor((Date.now() - startedAt) / 1000) + "s";
+    }, 500);
+
+    async function pollStatus() {
+      if (stopped) return;
+      try {
+        const res = await fetch(CFG.basePath + "_browsish/status", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.ready) {
+          stopped = true;
+          clearInterval(pollTimer);
+          clearInterval(elapsedTimer);
+          renderStage("ready", "Connecting to your browser…");
+          location.reload();
+          return;
+        }
+        if (data.bootProgress) {
+          if (data.bootProgress.error) {
+            showError(data.bootProgress.error);
+            return;
+          }
+          renderStage(data.bootProgress.stage, data.bootProgress.detail);
+        }
+      } catch {}
+    }
+
+    async function triggerBoot() {
+      try {
+        const res = await fetch(CFG.basePath + "_browsish/boot", { method: "POST" });
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (data.ready) {
+            stopped = true;
+            clearInterval(pollTimer);
+            clearInterval(elapsedTimer);
+            renderStage("ready", "Connecting to your browser…");
+            location.reload();
+            return;
+          }
+        } else {
+          const data = await res.json().catch(() => ({}));
+          if (data && data.error === "quota_exceeded") {
+            location.reload();
+            return;
+          }
+          showError((data && data.error) || ("Boot failed (HTTP " + res.status + ")"));
+        }
+      } catch (err) {
+        if (!stopped) {
+          showError("Network error while starting browser: " + (err && err.message ? err.message : String(err)));
+        }
+      }
+    }
+
+    retryBtn.addEventListener("click", () => {
+      stopped = false;
+      errBox.classList.remove("show");
+      spinnerEl.className = "spinner";
+      renderStage("starting", "Retrying browser startup…");
+      pollTimer = setInterval(pollStatus, 500);
+      void triggerBoot();
+    });
+
+    renderStage(CFG.initialStage, CFG.initialDetail);
+    pollTimer = setInterval(pollStatus, 500);
+    void triggerBoot();
+  })();
+  </script>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}
+

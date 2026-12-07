@@ -2,11 +2,15 @@ import { DurableObject } from "cloudflare:workers";
 import { shimKeyEvent } from "./key_event_shim.ts";
 import {
   encodeViewportResizeFrame,
+  isSignificantlyDifferentViewport,
   parseViewportFrame,
+  RESIZE_SUGGESTION_COOLDOWN_MS,
   RwViewportTracker,
   shimSoftwareCanvasFallback,
   WS_CLOSE_SELF_NESTED,
   WS_CLOSE_SELF_NESTED_REASON,
+  type StoredViewportState,
+  type ViewportMetrics,
 } from "./viewport_guard.ts";
 import {
   computeUserInstancePrefix,
@@ -39,6 +43,7 @@ import {
   renderServiceWorker,
 } from "./pwa";
 import {
+  renderBootingPage,
   renderLoginPage,
   renderQuotaExceededPage,
   renderWaitlistPage,
@@ -568,6 +573,8 @@ function buildInjectedClientSnippet(params: {
     trialExhausted: boolean;
   } | null;
   needsUpgrade?: boolean;
+  browserViewport?: StoredViewportState | null;
+  resizeCooldownMs?: number;
 }): string {
   const cfgJson = JSON.stringify(params).replace(/</g, "\\u003c");
   return `<script>
@@ -1255,6 +1262,112 @@ function buildInjectedClientSnippet(params: {
         margin-top: 10px;
         display: flex;
         gap: 8px;
+      }
+      #browsish-resize-notice {
+        position: fixed;
+        left: 50%;
+        bottom: 18px;
+        transform: translateX(-50%);
+        z-index: 99998;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        max-width: calc(100vw - 24px);
+        padding: 8px 10px 8px 14px;
+        border-radius: 999px;
+        background: rgba(13, 20, 36, 0.94);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        border: 1px solid rgba(56, 189, 248, 0.4);
+        box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+        color: #e2e8f0;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+        font-size: 12.5px;
+      }
+      #browsish-resize-notice .brn-text {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #browsish-resize-notice .brn-btn {
+        height: 26px;
+        padding: 0 11px;
+        border-radius: 999px;
+        border: 1px solid #38bdf8;
+        background: #0284c7;
+        color: #fff;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      #browsish-resize-notice .brn-btn:hover {
+        background: #0369a1;
+      }
+      #browsish-resize-notice .brn-close {
+        width: 24px;
+        height: 24px;
+        border-radius: 50%;
+        border: none;
+        background: transparent;
+        color: #94a3b8;
+        font-size: 15px;
+        line-height: 1;
+        cursor: pointer;
+        flex-shrink: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      #browsish-resize-notice .brn-close:hover {
+        background: rgba(148, 163, 184, 0.16);
+        color: #f8fafc;
+      }
+      @media (max-width: 600px), (pointer: coarse) and (max-height: 520px) {
+        #browsish-resize-notice {
+          bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+          font-size: 12px;
+          padding: 7px 8px 7px 12px;
+        }
+      }
+      .browsish-mobile-cloud-card {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .browsish-mobile-cloud-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+      }
+      .browsish-mobile-cloud-btn {
+        height: 34px;
+        padding: 0 10px;
+        border-radius: 8px;
+        border: 1px solid #334155;
+        background: #111827;
+        color: #e2e8f0;
+        font-family: inherit;
+        font-size: 12.5px;
+        font-weight: 600;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        text-decoration: none;
+      }
+      .browsish-mobile-cloud-btn.full {
+        grid-column: 1 / -1;
+      }
+      .browsish-mobile-cloud-btn.primary {
+        background: #0284c7;
+        border-color: #38bdf8;
+        color: #fff;
+      }
+      .browsish-mobile-cloud-btn.danger {
+        border-color: rgba(248, 113, 113, 0.4);
+        color: #fca5a5;
       }
     \`;
     document.head.appendChild(style);
@@ -2422,6 +2535,192 @@ function buildInjectedClientSnippet(params: {
       chrome.appendChild(group);
     }
 
+    // Mirror cloud & account controls into the mobile Chrome drawer (#browsish-drawer-body)
+    // because mobile mode hides #chrome and opens #browsish-drawer instead of #browsish-chrome-menu.
+    const drawerBody = document.getElementById("browsish-drawer-body");
+    const closeMobileDrawer = () => {
+      const closeBtn = document.getElementById("browsish-drawer-close");
+      if (closeBtn) closeBtn.click();
+    };
+    const mountMobileDrawerCloudCard = () => {
+      if (!drawerBody) return;
+      const activeTab = document.querySelector(".drawer-tab-btn.active");
+      if (!activeTab || activeTab.getAttribute("data-tab") !== "browser") return;
+      if (document.getElementById("browsish-mobile-cloud-card")) return;
+
+      const card = document.createElement("div");
+      card.id = "browsish-mobile-cloud-card";
+      card.className = "drawer-card browsish-mobile-cloud-card";
+
+      if (CFG.hasDashboard && CFG.account) {
+        const hdr = document.createElement("div");
+        hdr.className = "browsish-acct-row";
+        hdr.style.padding = "0";
+        const idSpan = document.createElement("span");
+        idSpan.className = "browsish-acct-id";
+        idSpan.textContent = CFG.account.identity;
+        hdr.appendChild(idSpan);
+        const pills = document.createElement("span");
+        pills.className = "browsish-acct-pills";
+        if (CFG.account.isAdmin) {
+          const p = document.createElement("span");
+          p.className = "browsish-pill";
+          p.textContent = "admin";
+          pills.appendChild(p);
+        }
+        if (CFG.account.trialLabel) {
+          const p = document.createElement("span");
+          p.className = "browsish-pill" + (CFG.account.trialExhausted ? " warn" : "");
+          p.textContent = CFG.account.trialLabel;
+          pills.appendChild(p);
+        }
+        if (pills.childNodes.length > 0) hdr.appendChild(pills);
+        card.appendChild(hdr);
+      }
+
+      const grid = document.createElement("div");
+      grid.className = "browsish-mobile-cloud-grid";
+      const addMobileBtn = (label, opts, onClick) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className =
+          "browsish-mobile-cloud-btn" +
+          (opts && opts.full ? " full" : "") +
+          (opts && opts.primary ? " primary" : "") +
+          (opts && opts.danger ? " danger" : "");
+        b.textContent = label;
+        b.addEventListener("click", onClick);
+        grid.appendChild(b);
+        return b;
+      };
+
+      const desktopUpdateBtn = document.getElementById("browsish-update-btn");
+      if (desktopUpdateBtn && desktopUpdateBtn.style.display !== "none") {
+        addMobileBtn("↑ Update browser to latest", { full: true, primary: true }, () => {
+          closeMobileDrawer();
+          desktopUpdateBtn.click();
+        });
+      }
+
+      const mReadBtn = addMobileBtn("Share read", {}, () => {
+        copyWithFeedback(mReadBtn, CFG.readUrl, "Share read");
+      });
+      if (CFG.mode === "rw" && CFG.readWriteUrl) {
+        const mWriteBtn = addMobileBtn("Share write", {}, () => {
+          copyWithFeedback(mWriteBtn, CFG.readWriteUrl, "Share write");
+        });
+      }
+
+      if (CFG.mode === "rw") {
+        const desktopTsBtn = document.getElementById("browsish-ts-btn");
+        const tsLabel = desktopTsBtn ? desktopTsBtn.textContent || "Tailnet" : "Tailnet";
+        addMobileBtn(tsLabel, { full: !CFG.hasDashboard }, () => {
+          closeMobileDrawer();
+          window.dispatchEvent(new CustomEvent("browsish:open-tailnet"));
+        });
+      }
+
+      if (CFG.hasDashboard && CFG.account) {
+        addMobileBtn("MCP server", {}, () => {
+          closeMobileDrawer();
+          const mcpPop = document.getElementById("browsish-mcp-popover");
+          if (mcpPop) mcpPop.classList.add("open");
+        });
+        if (CFG.mode === "rw") {
+          addMobileBtn("Sleep browser", {}, () => {
+            closeMobileDrawer();
+            const btns = Array.from(group.querySelectorAll("button"));
+            const sleepBtn = btns.find((b) => /sleep/i.test(b.textContent || ""));
+            if (sleepBtn) sleepBtn.click();
+          });
+          addMobileBtn("Reset data dir", { danger: true }, () => {
+            closeMobileDrawer();
+            const btns = Array.from(group.querySelectorAll("button"));
+            const resetBtn = btns.find((b) => /reset data dir/i.test(b.textContent || ""));
+            if (resetBtn) resetBtn.click();
+          });
+        }
+        addMobileBtn("Sign out", { full: true }, () => {
+          closeMobileDrawer();
+          const form = document.createElement("form");
+          form.method = "POST";
+          form.action = "/auth/logout";
+          document.body.appendChild(form);
+          form.submit();
+        });
+      }
+
+      card.appendChild(grid);
+      drawerBody.insertBefore(card, drawerBody.firstChild);
+    };
+
+    if (drawerBody) {
+      const obs = new MutationObserver(() => mountMobileDrawerCloudCard());
+      obs.observe(drawerBody, { childList: true });
+      const mMenuBtn = document.getElementById("m-btn-menu");
+      if (mMenuBtn) {
+        mMenuBtn.addEventListener("click", () => {
+          setTimeout(mountMobileDrawerCloudCard, 0);
+        });
+      }
+    }
+
+    // Floating bottom resize suggestion when opening on a significantly different device size
+    // (e.g. phone <-> desktop), guarded by a 10-minute anti-bounce cooldown.
+    if (CFG.mode === "rw" && CFG.browserViewport) {
+      const isVeryDifferent = (a, b) => {
+        const aw = Math.max(1, Math.round(a.w));
+        const ah = Math.max(1, Math.round(a.h));
+        const bw = Math.max(1, Math.round(b.w));
+        const bh = Math.max(1, Math.round(b.h));
+        const dw = Math.abs(aw - bw);
+        const dh = Math.abs(ah - bh);
+        if ((aw >= ah) !== (bw >= bh) && (dw >= 150 || dh >= 150)) return true;
+        if (Math.max(aw, bw) / Math.min(aw, bw) >= 1.35 && dw >= 180) return true;
+        if (Math.max(ah, bh) / Math.min(ah, bh) >= 1.35 && dh >= 180) return true;
+        return false;
+      };
+      setTimeout(() => {
+        if (document.getElementById("browsish-resize-notice")) return;
+        const bv = CFG.browserViewport;
+        const cooldownMs = CFG.resizeCooldownMs || 600000;
+        if (!bv || Date.now() - bv.lastSizeChangeAt < cooldownMs) return;
+        const stage = document.getElementById("stage") || document.getElementById("surface-wrap");
+        const rect = stage ? stage.getBoundingClientRect() : null;
+        const devW = Math.round((rect && rect.width > 0 ? rect.width : window.innerWidth) || 0);
+        const devH = Math.round((rect && rect.height > 0 ? rect.height : window.innerHeight) || 0);
+        if (devW < 100 || devH < 100) return;
+        if (!isVeryDifferent(bv, { w: devW, h: devH })) return;
+
+        const notice = document.createElement("div");
+        notice.id = "browsish-resize-notice";
+        notice.setAttribute("role", "status");
+        const text = document.createElement("span");
+        text.className = "brn-text";
+        text.textContent =
+          "Browser is " + Math.round(bv.w) + "×" + Math.round(bv.h) + " · Resize to this device?";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "brn-btn";
+        btn.textContent = "Resize";
+        btn.addEventListener("click", () => {
+          notice.remove();
+          const fitBtn = document.getElementById("btn-fit-device");
+          if (fitBtn) {
+            fitBtn.click();
+          }
+        });
+        const close = document.createElement("button");
+        close.type = "button";
+        close.className = "brn-close";
+        close.textContent = "×";
+        close.setAttribute("aria-label", "Dismiss resize suggestion");
+        close.addEventListener("click", () => notice.remove());
+        notice.append(text, btn, close);
+        document.body.appendChild(notice);
+      }, 1200);
+    }
+
     const displayName = CFG.instanceLabel || CFG.instanceId;
     document.title = "browsish — " + displayName + (CFG.mode === "r" ? " (read-only)" : "");
   }
@@ -2455,6 +2754,95 @@ export class BrowsishContainer extends DurableObject<Env> {
   private mcpStartingPromise: Promise<void> | null = null;
   private vapidInitPromise: Promise<VapidKeys> | null = null;
   private readonly rwViewports = new RwViewportTracker<WebSocket>();
+  private bootProgress: {
+    stage: string;
+    detail: string;
+    startedAt: number;
+    error: string | null;
+  } | null = null;
+
+  private setBootProgress(stage: string, detail: string, error: string | null = null): void {
+    this.bootProgress = {
+      stage,
+      detail,
+      startedAt: this.bootProgress?.startedAt ?? Date.now(),
+      error,
+    };
+  }
+
+  private isWarmAndReady(): boolean {
+    const container = this.ctx.container;
+    if (!container?.running) return false;
+    if (this.startingPromise) return false;
+    if (this.getState("volume_stopping") === "1") return false;
+    const activeImage = this.getState("active_image_ref");
+    return Boolean(activeImage);
+  }
+
+  private getStoredViewportState(): StoredViewportState | null {
+    const raw = this.getState("last_viewport_state");
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as Partial<StoredViewportState>;
+      if (
+        typeof parsed.w === "number" &&
+        typeof parsed.h === "number" &&
+        typeof parsed.lastSizeChangeAt === "number" &&
+        Number.isFinite(parsed.w) &&
+        Number.isFinite(parsed.h) &&
+        parsed.w > 0 &&
+        parsed.h > 0
+      ) {
+        return {
+          w: Math.round(parsed.w),
+          h: Math.round(parsed.h),
+          dpr: typeof parsed.dpr === "number" && parsed.dpr > 0 ? parsed.dpr : 1,
+          lastSizeChangeAt: parsed.lastSizeChangeAt,
+        };
+      }
+    } catch {}
+    return null;
+  }
+
+  private recordViewportState(vp: ViewportMetrics, explicitResize: boolean): void {
+    const now = Date.now();
+    const w = Math.round(vp.w);
+    const h = Math.round(vp.h);
+    const dpr = vp.dpr > 0 ? vp.dpr : 1;
+    if (w < 100 || h < 100) return;
+    const prev = this.getStoredViewportState();
+    if (!prev) {
+      this.setState(
+        "last_viewport_state",
+        JSON.stringify({ w, h, dpr, lastSizeChangeAt: now } satisfies StoredViewportState),
+      );
+      return;
+    }
+    const diff = isSignificantlyDifferentViewport(prev, { w, h });
+    if (explicitResize) {
+      this.setState(
+        "last_viewport_state",
+        JSON.stringify({
+          w,
+          h,
+          dpr,
+          lastSizeChangeAt: diff ? now : prev.lastSizeChangeAt,
+        } satisfies StoredViewportState),
+      );
+      return;
+    }
+    if (!diff) {
+      this.setState(
+        "last_viewport_state",
+        JSON.stringify({
+          w,
+          h,
+          dpr,
+          lastSizeChangeAt: prev.lastSizeChangeAt,
+        } satisfies StoredViewportState),
+      );
+    }
+  }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -3464,144 +3852,171 @@ export class BrowsishContainer extends DurableObject<Env> {
     // Check trial quota BEFORE starting a container.
     await this.enforceAndStartOwnerLease(instanceId);
 
+    this.bootProgress = {
+      stage: "starting",
+      detail: "Starting cloud container…",
+      startedAt: Date.now(),
+      error: null,
+    };
+
     const startTask = this.exclusive(async () => {
-      const targetImage = this.getCurrentImageRef();
-      const activeImage = this.getState("active_image_ref");
-      this.setState("instance_id", instanceId);
-      const effectiveStartUrl = startUrl ?? this.getState("start_url");
-      if (startUrl && !this.getState("start_url")) {
-        this.setState("start_url", startUrl);
-      }
-      if (publicOrigin) {
-        this.setState("public_origin", publicOrigin);
-      }
-      const effectiveOrigin = publicOrigin ?? this.getState("public_origin");
-      const envMap: Record<string, string> = {};
-      if (effectiveStartUrl) {
-        envMap.BROWSISH_START_URL = effectiveStartUrl;
-      }
-      if (effectiveOrigin && this.env.SHARED_SECRET) {
-        envMap.BROWSISH_NOTIFY_WEBHOOK = `${effectiveOrigin}/_browsish/internal/notify/${encodeURIComponent(instanceId)}`;
-        envMap.BROWSISH_NOTIFY_SECRET = await computeNotifySecret(
-          this.env.SHARED_SECRET,
-          instanceId,
-        );
-      }
-      if (accountTs && accountTs.authKey) {
-        envMap.BROWSISH_TS_AUTHKEY = accountTs.authKey;
-        envMap.BROWSISH_TS_HOSTNAME = sanitizeTailscaleHostname(instanceId);
-        if (accountTs.exitNode) {
-          envMap.BROWSISH_TS_EXIT_NODE = accountTs.exitNode;
+      try {
+        const targetImage = this.getCurrentImageRef();
+        const activeImage = this.getState("active_image_ref");
+        this.setState("instance_id", instanceId);
+        const effectiveStartUrl = startUrl ?? this.getState("start_url");
+        if (startUrl && !this.getState("start_url")) {
+          this.setState("start_url", startUrl);
         }
-      }
-      const containerEnv = Object.keys(envMap).length > 0 ? envMap : undefined;
+        if (publicOrigin) {
+          this.setState("public_origin", publicOrigin);
+        }
+        const effectiveOrigin = publicOrigin ?? this.getState("public_origin");
+        const envMap: Record<string, string> = {};
+        if (effectiveStartUrl) {
+          envMap.BROWSISH_START_URL = effectiveStartUrl;
+        }
+        if (effectiveOrigin && this.env.SHARED_SECRET) {
+          envMap.BROWSISH_NOTIFY_WEBHOOK = `${effectiveOrigin}/_browsish/internal/notify/${encodeURIComponent(instanceId)}`;
+          envMap.BROWSISH_NOTIFY_SECRET = await computeNotifySecret(
+            this.env.SHARED_SECRET,
+            instanceId,
+          );
+        }
+        if (accountTs && accountTs.authKey) {
+          envMap.BROWSISH_TS_AUTHKEY = accountTs.authKey;
+          envMap.BROWSISH_TS_HOSTNAME = sanitizeTailscaleHostname(instanceId);
+          if (accountTs.exitNode) {
+            envMap.BROWSISH_TS_EXIT_NODE = accountTs.exitNode;
+          }
+        }
+        const containerEnv = Object.keys(envMap).length > 0 ? envMap : undefined;
 
-      // A stop whose volume upload failed left Chrome quiesced: finish it, then boot afresh.
-      if (container.running && this.getState("volume_stopping") === "1") {
-        await this.quiesceAndSnapshotAndDestroy(instanceId, "pending");
-      }
+        // A stop whose volume upload failed left Chrome quiesced: finish it, then boot afresh.
+        if (container.running && this.getState("volume_stopping") === "1") {
+          this.setBootProgress("profile", "Finishing previous profile save…");
+          await this.quiesceAndSnapshotAndDestroy(instanceId, "pending");
+        }
 
-      if (container.running && activeImage === targetImage) {
-        await this.waitForHealthz();
-        return;
-      }
-
-      // If running an older image and idle, flush `/data` to R2 and stop so the
-      // unified boot path below starts straight onto the latest image.
-      if (container.running && activeImage && activeImage !== targetImage) {
-        const activity = await this.queryActivity();
-        if (!activity || activity.active_clients === 0) {
-          await this.quiesceAndSnapshotAndDestroy(instanceId, "pre-upgrade");
-        } else {
+        if (container.running && activeImage === targetImage) {
+          this.setBootProgress("launching", "Checking Chromium health…");
           await this.waitForHealthz();
+          this.setBootProgress("ready", "Browser ready!");
           return;
         }
-      } else if (container.running && !activeImage) {
-        if (this.getVolumeCell()) {
-          // Its volume may hold commits R2 has not: upload them before letting it go.
-          await this.quiesceAndSnapshotAndDestroy(instanceId, "reset");
-        } else {
-          await this.destroyAndWait("Resetting container with unknown image state");
-        }
-      }
 
-      if (!container.running) {
-        // No container left to finish a pending stop in: what it had not uploaded is gone.
-        this.deleteState("volume_stopping");
-        // A start cut short must not look like a running browser to the fast path: the image is
-        // recorded again once this boot passes its health check.
-        this.deleteState("active_image_ref");
-        let archive = this.getProfileArchive();
-        if (!archive) {
-          const legacySnap = this.getSnapshot();
-          if (legacySnap) {
-            archive = await this.migrateLegacySnapshotToR2(instanceId, legacySnap);
+        // If running an older image and idle, flush `/data` to R2 and stop so the
+        // unified boot path below starts straight onto the latest image.
+        if (container.running && activeImage && activeImage !== targetImage) {
+          const activity = await this.queryActivity();
+          if (!activity || activity.active_clients === 0) {
+            this.setBootProgress("profile", "Saving profile before upgrading image…");
+            await this.quiesceAndSnapshotAndDestroy(instanceId, "pre-upgrade");
+          } else {
+            this.setBootProgress("launching", "Connecting to running browser…");
+            await this.waitForHealthz();
+            this.setBootProgress("ready", "Browser ready!");
+            return;
+          }
+        } else if (container.running && !activeImage) {
+          if (this.getVolumeCell()) {
+            // Its volume may hold commits R2 has not: upload them before letting it go.
+            this.setBootProgress("profile", "Saving profile volume before restart…");
+            await this.quiesceAndSnapshotAndDestroy(instanceId, "reset");
+          } else {
+            await this.destroyAndWait("Resetting container with unknown image state");
           }
         }
 
-        // The profile volume: an instance on one keeps it; others move onto one when enabled.
-        const useVolume =
-          this.getVolumeCell() !== null || profileVolumeWantedFor(this.env, instanceId);
-        const waitForMigration = useVolume || Boolean(archive);
-        // A profile new to this boot: no archive and, on a volume, nothing on it before.
-        let freshProfile = !archive;
-
-        const startOnLatestImage = async () => {
-          for (let attempt = 0; attempt < 3; attempt++) {
-            // Every start is a placement of its own: one that got as far as taking the cell must
-            // not share its token with the next.
-            const volumeEnv = useVolume
-              ? profileVolumeBootEnv(this.env, this.nextVolumeToken())
-              : {};
-            const bootEnv: Record<string, string> | undefined = waitForMigration
-              ? { ...(containerEnv ?? {}), ...volumeEnv, BROWSISH_WAIT_FOR_MIGRATION: "1" }
-              : containerEnv;
-            try {
-              container.start({
-                image: targetImage,
-                instance: INSTANCE_TYPE,
-                enableInternet: true,
-                env: bootEnv,
-              });
-              await container.setInactivityTimeout(CONTAINER_SAFETY_INACTIVITY_MS);
-              if (useVolume) {
-                await this.waitForContainerShell();
-                ({ freshProfile } = await this.attachProfileVolume(archive, volumeEnv));
-              } else if (archive) {
-                await this.waitForContainerShell();
-                await this.restoreDataFromR2(archive);
-              }
-              await this.waitForHealthz();
-              return;
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              console.error(
-                `[${instanceId}] startOnLatestImage attempt ${attempt} failed (running=${container.running}, hasArchive=${Boolean(archive)}): ${msg}`,
-              );
-              if (container.running) {
-                await this.destroyAndWait("Failed container startup").catch(() => {});
-              }
-              if (attempt < 2 && msg.includes("not been started")) {
-                await scheduler.wait(500 * (attempt + 1));
-                continue;
-              }
-              throw err;
+        if (!container.running) {
+          // No container left to finish a pending stop in: what it had not uploaded is gone.
+          this.deleteState("volume_stopping");
+          // A start cut short must not look like a running browser to the fast path: the image is
+          // recorded again once this boot passes its health check.
+          this.deleteState("active_image_ref");
+          let archive = this.getProfileArchive();
+          if (!archive) {
+            const legacySnap = this.getSnapshot();
+            if (legacySnap) {
+              this.setBootProgress("profile", "Migrating saved profile to R2…");
+              archive = await this.migrateLegacySnapshotToR2(instanceId, legacySnap);
             }
           }
-        };
 
-        await startOnLatestImage();
+          // The profile volume: an instance on one keeps it; others move onto one when enabled.
+          const useVolume =
+            this.getVolumeCell() !== null || profileVolumeWantedFor(this.env, instanceId);
+          const waitForMigration = useVolume || Boolean(archive);
+          // A profile new to this boot: no archive and, on a volume, nothing on it before.
+          let freshProfile = !archive;
 
-        const now = Date.now();
-        this.setState("active_image_ref", targetImage);
-        this.setState("last_activity_ms", String(now));
-        this.setState("last_checkpoint_ms", String(now));
-        // A new profile booted with the account's Tailscale settings (boot env); an existing one
-        // keeps its own until applyAccountTailscaleIfNeeded brings it up to date.
-        if (freshProfile && accountTs && accountTs.version > 0) {
-          this.setState("ts_synced_version", String(accountTs.version));
+          const startOnLatestImage = async () => {
+            for (let attempt = 0; attempt < 3; attempt++) {
+              // Every start is a placement of its own: one that got as far as taking the cell must
+              // not share its token with the next.
+              const volumeEnv = useVolume
+                ? profileVolumeBootEnv(this.env, this.nextVolumeToken())
+                : {};
+              const bootEnv: Record<string, string> | undefined = waitForMigration
+                ? { ...(containerEnv ?? {}), ...volumeEnv, BROWSISH_WAIT_FOR_MIGRATION: "1" }
+                : containerEnv;
+              try {
+                this.setBootProgress("starting", "Booting cloud container…");
+                container.start({
+                  image: targetImage,
+                  instance: INSTANCE_TYPE,
+                  enableInternet: true,
+                  env: bootEnv,
+                });
+                await container.setInactivityTimeout(CONTAINER_SAFETY_INACTIVITY_MS);
+                if (useVolume) {
+                  this.setBootProgress("profile", "Mounting saved profile volume…");
+                  await this.waitForContainerShell();
+                  ({ freshProfile } = await this.attachProfileVolume(archive, volumeEnv));
+                } else if (archive) {
+                  this.setBootProgress("profile", "Restoring saved browser profile…");
+                  await this.waitForContainerShell();
+                  await this.restoreDataFromR2(archive);
+                }
+                this.setBootProgress("launching", "Starting Chromium and vector renderer…");
+                await this.waitForHealthz();
+                return;
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                console.error(
+                  `[${instanceId}] startOnLatestImage attempt ${attempt} failed (running=${container.running}, hasArchive=${Boolean(archive)}): ${msg}`,
+                );
+                if (container.running) {
+                  await this.destroyAndWait("Failed container startup").catch(() => {});
+                }
+                if (attempt < 2 && msg.includes("not been started")) {
+                  this.setBootProgress("starting", "Retrying container startup…");
+                  await scheduler.wait(500 * (attempt + 1));
+                  continue;
+                }
+                throw err;
+              }
+            }
+          };
+
+          await startOnLatestImage();
+
+          const now = Date.now();
+          this.setState("active_image_ref", targetImage);
+          this.setState("last_activity_ms", String(now));
+          this.setState("last_checkpoint_ms", String(now));
+          // A new profile booted with the account's Tailscale settings (boot env); an existing one
+          // keeps its own until applyAccountTailscaleIfNeeded brings it up to date.
+          if (freshProfile && accountTs && accountTs.version > 0) {
+            this.setState("ts_synced_version", String(accountTs.version));
+          }
+          await this.ensureAlarmScheduled();
         }
-        await this.ensureAlarmScheduled();
+        this.setBootProgress("ready", "Browser ready!");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.setBootProgress("starting", "Startup failed", msg);
+        throw err;
       }
     });
 
@@ -3711,6 +4126,8 @@ export class BrowsishContainer extends DurableObject<Env> {
               }
               return;
             }
+            // Track the browser's viewport state for cross-device resize suggestions.
+            this.recordViewportState(vp, out[3] === 0x81);
           }
         }
         try {
@@ -4350,6 +4767,9 @@ export class BrowsishContainer extends DurableObject<Env> {
         instanceType: INSTANCE_TYPE,
         idleShutdownMs: IDLE_SHUTDOWN_MS,
         running: container.running,
+        ready: this.isWarmAndReady(),
+        bootProgress: this.bootProgress,
+        viewport: this.getStoredViewportState(),
         needsUpgrade,
         profileStorage,
         activeImageRef,
@@ -4358,6 +4778,29 @@ export class BrowsishContainer extends DurableObject<Env> {
         idleMs: container.running ? Math.max(0, Date.now() - lastActivityMs) : null,
         snapshot,
       });
+    }
+
+    if (url.pathname === "/_browsish/boot" && request.method === "POST") {
+      const rawTsVersion = Number(request.headers.get(TRUSTED_TS_VERSION_HEADER) ?? "0");
+      const accountTs =
+        mode === "rw" && Number.isFinite(rawTsVersion) && rawTsVersion > 0
+          ? {
+              version: rawTsVersion,
+              authKey: request.headers.get(TRUSTED_TS_AUTHKEY_HEADER) ?? "",
+              exitNode: request.headers.get(TRUSTED_TS_EXIT_NODE_HEADER) ?? "",
+            }
+          : null;
+      await this.ensureRunning(instanceId, startUrl, publicOrigin, accountTs);
+      if (accountTs) {
+        this.setBootProgress("tailscale", "Connecting to Tailscale…");
+        await this.applyAccountTailscaleIfNeeded(instanceId, accountTs).catch((err) =>
+          console.warn(`[${instanceId}] Account Tailscale sync failed:`, err),
+        );
+      }
+      this.setBootProgress("ready", "Browser ready!");
+      this.setState("last_activity_ms", String(Date.now()));
+      await this.ensureAlarmScheduled();
+      return Response.json({ ok: true, ready: true });
     }
 
     if (url.pathname === "/_browsish/snapshot" && request.method === "POST") {
@@ -4851,6 +5294,61 @@ export class BrowsishContainer extends DurableObject<Env> {
           }
         : null;
 
+    // On a cold browser visit (`GET /` expecting HTML), return an instant boot status page
+    // while booting the container in the background so the user sees live progress instead of
+    // a blank hanging tab.
+    const acceptHeader = request.headers.get("accept") ?? "";
+    if (
+      !isWsUpgrade &&
+      request.method === "GET" &&
+      url.pathname === "/" &&
+      acceptHeader.includes("text/html") &&
+      url.searchParams.get("boot") !== "direct" &&
+      !this.isWarmAndReady()
+    ) {
+      // Fail fast with the quota page if this trial account is already exhausted.
+      await this.enforceAndStartOwnerLease(instanceId);
+      const snapshot = this.getEffectiveStoredSnapshot();
+      const basePath = request.headers.get(TRUSTED_BASE_PATH_HEADER) ?? "/";
+      const currentImageRef = this.getCurrentImageRef();
+      const activeImageRef = this.getState("active_image_ref");
+      const needsUpgrade = Boolean(activeImageRef && activeImageRef !== currentImageRef);
+      const initialStage = this.bootProgress?.stage ?? "starting";
+      const initialDetail =
+        this.bootProgress?.detail ??
+        (snapshot && snapshot.size_bytes > 0
+          ? "Starting container and preparing your saved profile…"
+          : "Starting your cloud Chromium container…");
+      // Kick off container startup immediately in the background.
+      this.ctx.waitUntil(
+        this.ensureRunning(instanceId, startUrl, publicOrigin, accountTs)
+          .then(async () => {
+            if (accountTs) {
+              this.setBootProgress("tailscale", "Connecting to Tailscale…");
+              await this.applyAccountTailscaleIfNeeded(instanceId, accountTs).catch((err) =>
+                console.warn(`[${instanceId}] Account Tailscale sync failed:`, err),
+              );
+            }
+            this.setBootProgress("ready", "Browser ready!");
+            this.setState("last_activity_ms", String(Date.now()));
+            await this.ensureAlarmScheduled();
+          })
+          .catch((err) => {
+            console.warn(`[${instanceId}] Background cold boot failed:`, err);
+          }),
+      );
+      const bootRes = renderBootingPage({
+        basePath,
+        initialStage,
+        initialDetail,
+        snapshotSizeBytes: snapshot?.size_bytes ?? 0,
+        needsUpgrade,
+      });
+      const bootHeaders = new Headers(bootRes.headers);
+      bootHeaders.set("X-Browsish-Boot-Page", "1");
+      return new Response(bootRes.body, { status: bootRes.status, headers: bootHeaders });
+    }
+
     // Automatically start (or restore / migrate) the container for this instance.
     await this.ensureRunning(instanceId, startUrl, publicOrigin, accountTs);
     if (accountTs) {
@@ -4860,6 +5358,28 @@ export class BrowsishContainer extends DurableObject<Env> {
     }
     this.setState("last_activity_ms", String(Date.now()));
     await this.ensureAlarmScheduled();
+
+    // Record explicit viewport resizes sent via POST /api/viewport (e.g. "Fit window to device").
+    if (mode === "rw" && request.method === "POST" && url.pathname === "/api/viewport") {
+      try {
+        const cloned = request.clone();
+        const body = (await cloned.json()) as {
+          width?: unknown;
+          height?: unknown;
+          dpr?: unknown;
+        };
+        if (typeof body.width === "number" && typeof body.height === "number") {
+          this.recordViewportState(
+            {
+              w: body.width,
+              h: body.height,
+              dpr: typeof body.dpr === "number" && body.dpr > 0 ? body.dpr : 1,
+            },
+            true,
+          );
+        }
+      } catch {}
+    }
 
     const forwardUrl = new URL(request.url);
     forwardUrl.protocol = "http:";
@@ -5000,6 +5520,7 @@ async function fetchContainerStatus(
   needsUpgrade: boolean;
   snapshotSizeBytes: number;
   activeClients: number;
+  viewport: StoredViewportState | null;
 }> {
   try {
     const stub = env.BROWSISH.getByName(instanceId);
@@ -5013,13 +5534,14 @@ async function fetchContainerStatus(
     const res = await stub.fetch(req);
     if (!res.ok) {
       await res.body?.cancel();
-      return { running: false, needsUpgrade: false, snapshotSizeBytes: 0, activeClients: 0 };
+      return { running: false, needsUpgrade: false, snapshotSizeBytes: 0, activeClients: 0, viewport: null };
     }
     const data = (await res.json()) as {
       running?: boolean;
       needsUpgrade?: boolean;
       snapshot?: { size_bytes?: number } | null;
       activity?: { active_clients?: number } | null;
+      viewport?: StoredViewportState | null;
     };
     return {
       running: Boolean(data.running),
@@ -5030,9 +5552,10 @@ async function fetchContainerStatus(
         typeof data.activity?.active_clients === "number"
           ? data.activity.active_clients
           : 0,
+      viewport: data.viewport ?? null,
     };
   } catch {
-    return { running: false, needsUpgrade: false, snapshotSizeBytes: 0, activeClients: 0 };
+    return { running: false, needsUpgrade: false, snapshotSizeBytes: 0, activeClients: 0, viewport: null };
   }
 }
 
@@ -6684,7 +7207,7 @@ export default {
       mode === "rw" &&
       hasDashboardForInstance &&
       activeSessionForInstance &&
-      (innerPath === "/" || innerPath === "/ws")
+      (innerPath === "/" || innerPath === "/ws" || innerPath === "/_browsish/boot")
     ) {
       const [acctTs, ownedBySession] = await Promise.all([
         env.BROWSISH_USERS.getByName(activeSessionForInstance.sub)
@@ -6709,6 +7232,14 @@ export default {
     // Preserve WebSocket 101 upgrades untouched.
     if (res.status === 101) {
       return res;
+    }
+
+    // Pass cold-boot status page through directly without injecting the browser chrome snippet.
+    if (res.headers.get("x-browsish-boot-page") === "1") {
+      const headers = new Headers(res.headers);
+      headers.delete("x-browsish-boot-page");
+      for (const cookie of instanceSessionCookies) headers.append("Set-Cookie", cookie);
+      return new Response(res.body, { status: res.status, headers });
     }
 
     // Wrap the dedicated HTTP/3 media stream in the Edge Worker's adaptive backpressure
@@ -6755,6 +7286,7 @@ export default {
         trialExhausted: boolean;
       } | null = null;
       let needsUpgrade = false;
+      let browserViewport: StoredViewportState | null = null;
       if (hasDashboard && activeSessionForInstance) {
         const userStub = env.BROWSISH_USERS.getByName(activeSessionForInstance.sub);
         const [rec, quota, status] = await Promise.all([
@@ -6770,6 +7302,7 @@ export default {
         ]);
         trackedRecord = rec;
         needsUpgrade = Boolean(status?.needsUpgrade);
+        browserViewport = status?.viewport ?? null;
         const identity =
           activeSessionForInstance.username ||
           activeSessionForInstance.name ||
@@ -6801,6 +7334,8 @@ export default {
         hasDashboard,
         account: accountInfo,
         needsUpgrade,
+        browserViewport,
+        resizeCooldownMs: RESIZE_SUGGESTION_COOLDOWN_MS,
       });
       const injectedHtml = html.replace(
         /(<script\b[^>]*\bsrc="\.\/assets\/index-[^"?]+\.js)(")/,

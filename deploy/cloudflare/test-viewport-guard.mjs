@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   encodeViewportResizeFrame,
+  isSignificantlyDifferentViewport,
   parseViewportFrame,
+  RESIZE_SUGGESTION_COOLDOWN_MS,
   RwViewportTracker,
   shimSoftwareCanvasFallback,
+  shouldSuggestDeviceResize,
 } from "./src/viewport_guard.ts";
 
 function buildClientHello(w, h, dpr, name = "test") {
@@ -113,4 +116,67 @@ test("shimSoftwareCanvasFallback patches pre-fix makeSurface and skips already-u
   assert.equal(shimSoftwareCanvasFallback(patched), patched);
   const nativeBundle = "class R{static makeSurface(t,i,forceSoftware){return null}}";
   assert.equal(shimSoftwareCanvasFallback(nativeBundle), nativeBundle);
+});
+
+test("isSignificantlyDifferentViewport distinguishes phone vs desktop but ignores minor jitter", () => {
+  assert.equal(
+    isSignificantlyDifferentViewport({ w: 1440, h: 900 }, { w: 390, h: 844 }),
+    true,
+  );
+  assert.equal(
+    isSignificantlyDifferentViewport({ w: 390, h: 844 }, { w: 1440, h: 900 }),
+    true,
+  );
+  assert.equal(
+    isSignificantlyDifferentViewport({ w: 1440, h: 900 }, { w: 1380, h: 860 }),
+    false,
+  );
+  assert.equal(
+    isSignificantlyDifferentViewport({ w: 390, h: 844 }, { w: 393, h: 780 }),
+    false,
+  );
+});
+
+test("shouldSuggestDeviceResize enforces 10-minute anti-bounce cooldown", () => {
+  const t0 = 1_700_000_000_000;
+  const desktop = { w: 1440, h: 900, dpr: 2, lastSizeChangeAt: t0 };
+  const phone = { w: 390, h: 844 };
+
+  // Within 10 minutes of last resize: do NOT nag while bouncing between devices.
+  assert.equal(
+    shouldSuggestDeviceResize({
+      currentBrowserVp: desktop,
+      deviceVp: phone,
+      nowMs: t0 + 5 * 60 * 1000,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldSuggestDeviceResize({
+      currentBrowserVp: desktop,
+      deviceVp: phone,
+      nowMs: t0 + RESIZE_SUGGESTION_COOLDOWN_MS - 1,
+    }),
+    false,
+  );
+
+  // At or after 10 minutes: suggest resizing to the current device.
+  assert.equal(
+    shouldSuggestDeviceResize({
+      currentBrowserVp: desktop,
+      deviceVp: phone,
+      nowMs: t0 + RESIZE_SUGGESTION_COOLDOWN_MS,
+    }),
+    true,
+  );
+
+  // Same-size device never triggers even after cooldown.
+  assert.equal(
+    shouldSuggestDeviceResize({
+      currentBrowserVp: desktop,
+      deviceVp: { w: 1400, h: 880 },
+      nowMs: t0 + 20 * 60 * 1000,
+    }),
+    false,
+  );
 });
