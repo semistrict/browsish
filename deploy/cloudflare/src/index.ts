@@ -39,14 +39,13 @@ import {
   renderServiceWorker,
 } from "./pwa";
 import {
-  renderDashboardPage,
   renderLoginPage,
   renderQuotaExceededPage,
   renderWaitlistPage,
-  type DashboardInitialInstance,
 } from "./ui";
 import {
   TRIAL_ALARM_INTERVAL_MS,
+  formatRemainingDuration,
   isPrivilegedQuotaUser,
   parseNewUserLimitMinutes,
   type UserQuotaSummary,
@@ -549,6 +548,9 @@ async function streamToR2(
   }
 }
 
+const MACOS_DOWNLOAD_URL =
+  "https://github.com/semistrict/browsish/releases/latest/download/Browsish-macOS-arm64.dmg";
+
 function buildInjectedClientSnippet(params: {
   basePath: string;
   mode: AccessMode;
@@ -557,6 +559,15 @@ function buildInjectedClientSnippet(params: {
   readUrl: string;
   readWriteUrl: string | null;
   hasDashboard?: boolean;
+  account?: {
+    identity: string;
+    isAdmin: boolean;
+    issuerHost: string;
+    mcpUrl: string;
+    trialLabel: string | null;
+    trialExhausted: boolean;
+  } | null;
+  needsUpgrade?: boolean;
 }): string {
   const cfgJson = JSON.stringify(params).replace(/</g, "\\u003c");
   return `<script>
@@ -920,7 +931,8 @@ function buildInjectedClientSnippet(params: {
         background: rgba(34, 197, 94, 0.12);
       }
       #browsish-ts-popover,
-      #browsish-exit-popover {
+      #browsish-exit-popover,
+      #browsish-mcp-popover {
         position: fixed;
         top: 76px;
         right: 12px;
@@ -939,7 +951,8 @@ function buildInjectedClientSnippet(params: {
         z-index: 99999;
       }
       #browsish-ts-popover.open,
-      #browsish-exit-popover.open {
+      #browsish-exit-popover.open,
+      #browsish-mcp-popover.open {
         display: flex;
       }
       #browsish-exit-popover .bts-hdr {
@@ -973,7 +986,8 @@ function buildInjectedClientSnippet(params: {
       }
       @media (max-width: 768px), (pointer: coarse) {
         #browsish-ts-popover,
-        #browsish-exit-popover {
+        #browsish-exit-popover,
+        #browsish-mcp-popover {
           top: auto;
           bottom: calc(62px + env(safe-area-inset-bottom, 0px));
           right: 10px;
@@ -1169,6 +1183,79 @@ function buildInjectedClientSnippet(params: {
       .browsish-share-group.in-menu .browsish-share-row .browsish-share-btn:hover {
         border-color: #38bdf8;
       }
+      .browsish-acct-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 4px 9px 6px;
+        font-size: 11.5px;
+        color: #94a3b8;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      .browsish-acct-id {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+      .browsish-acct-pills {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+      .browsish-pill {
+        display: inline-flex;
+        align-items: center;
+        height: 18px;
+        padding: 0 6px;
+        border-radius: 999px;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+        font-size: 10px;
+        font-weight: 600;
+        border: 1px solid rgba(56, 189, 248, 0.4);
+        background: rgba(56, 189, 248, 0.12);
+        color: #7dd3fc;
+      }
+      .browsish-pill.warn {
+        border-color: rgba(248, 113, 113, 0.4);
+        background: rgba(248, 113, 113, 0.14);
+        color: #fca5a5;
+      }
+      .browsish-menu-sep {
+        height: 1px;
+        background: rgba(51, 65, 85, 0.55);
+        margin: 4px 6px;
+      }
+      .browsish-share-group.in-menu .browsish-share-btn.update-avail {
+        background: rgba(2, 132, 199, 0.22);
+        border: 1px solid rgba(56, 189, 248, 0.45);
+        color: #7dd3fc;
+        font-weight: 600;
+        margin: 2px 6px 4px;
+        width: calc(100% - 12px);
+      }
+      .browsish-share-group.in-menu .browsish-share-btn.update-avail:hover {
+        background: rgba(2, 132, 199, 0.35);
+        color: #f0f9ff;
+      }
+      .browsish-share-group.in-menu a.browsish-share-btn {
+        text-decoration: none;
+        box-sizing: border-box;
+      }
+      .browsish-share-group.in-menu .browsish-share-btn.danger {
+        color: #fca5a5;
+      }
+      .browsish-share-group.in-menu .browsish-share-btn.danger:hover {
+        background: rgba(239, 68, 68, 0.14);
+        color: #fecaca;
+      }
+      .bsw-overlay-actions {
+        margin-top: 10px;
+        display: flex;
+        gap: 8px;
+      }
     \`;
     document.head.appendChild(style);
 
@@ -1185,6 +1272,168 @@ function buildInjectedClientSnippet(params: {
       badge.textContent = "view only";
       badge.title = "Read-only link for instance " + CFG.instanceId;
       group.appendChild(badge);
+    }
+
+    if (CFG.hasDashboard && CFG.account && menuCloudSlot) {
+      const acctRow = document.createElement("div");
+      acctRow.className = "browsish-acct-row";
+      const acctId = document.createElement("span");
+      acctId.className = "browsish-acct-id";
+      acctId.textContent = CFG.account.identity;
+      acctId.title = "Signed in via " + CFG.account.issuerHost;
+      acctRow.appendChild(acctId);
+      const pills = document.createElement("span");
+      pills.className = "browsish-acct-pills";
+      if (CFG.account.isAdmin) {
+        const p = document.createElement("span");
+        p.className = "browsish-pill";
+        p.textContent = "admin";
+        pills.appendChild(p);
+      }
+      if (CFG.account.trialLabel) {
+        const p = document.createElement("span");
+        p.className = "browsish-pill" + (CFG.account.trialExhausted ? " warn" : "");
+        p.textContent = CFG.account.trialLabel;
+        pills.appendChild(p);
+      }
+      if (pills.childNodes.length > 0) {
+        acctRow.appendChild(pills);
+      }
+      group.appendChild(acctRow);
+    }
+
+    let showSwitchLoading = () => {};
+    let showOverlayMessage = () => {};
+    let hideSwitchLoading = () => {};
+    let overlaySub = null;
+
+    if (CFG.hasDashboard) {
+      const overlay = document.createElement("div");
+      overlay.id = "browsish-switch-overlay";
+      overlay.setAttribute("role", "status");
+      overlay.setAttribute("aria-live", "polite");
+      overlay.innerHTML =
+        '<div class="bsw-overlay-card">' +
+        '<span class="bsw-spinner bsw-overlay-spinner" aria-hidden="true"></span>' +
+        '<div><p class="bsw-overlay-title"></p><p class="bsw-overlay-sub"></p><div class="bsw-overlay-actions"></div></div>' +
+        '</div>';
+      document.body.appendChild(overlay);
+      const overlaySpinner = overlay.querySelector(".bsw-overlay-spinner");
+      const overlayTitle = overlay.querySelector(".bsw-overlay-title");
+      overlaySub = overlay.querySelector(".bsw-overlay-sub");
+      const overlayActions = overlay.querySelector(".bsw-overlay-actions");
+
+      let switchTimer = null;
+      showSwitchLoading = (msg, sub) => {
+        if (switchTimer) clearInterval(switchTimer);
+        const startedAt = Date.now();
+        if (overlaySpinner) overlaySpinner.style.display = "";
+        if (overlayActions) overlayActions.textContent = "";
+        if (overlayTitle) overlayTitle.textContent = msg;
+        if (overlaySub) overlaySub.textContent = sub;
+        overlay.classList.add("show");
+        switchTimer = setInterval(() => {
+          const secs = Math.floor((Date.now() - startedAt) / 1000);
+          if (secs >= 3 && overlaySub) {
+            overlaySub.textContent = sub + " (" + secs + "s)";
+          }
+        }, 1000);
+      };
+      showOverlayMessage = (msg, sub, actionLabel, onAction) => {
+        if (switchTimer) {
+          clearInterval(switchTimer);
+          switchTimer = null;
+        }
+        if (overlaySpinner) overlaySpinner.style.display = "none";
+        if (overlayTitle) overlayTitle.textContent = msg;
+        if (overlaySub) overlaySub.textContent = sub;
+        if (overlayActions) {
+          overlayActions.textContent = "";
+          if (actionLabel && onAction) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "bts-btn bts-btn-primary";
+            btn.textContent = actionLabel;
+            btn.addEventListener("click", onAction);
+            overlayActions.appendChild(btn);
+          }
+        }
+        overlay.classList.add("show");
+      };
+      hideSwitchLoading = () => {
+        if (switchTimer) {
+          clearInterval(switchTimer);
+          switchTimer = null;
+        }
+        overlay.classList.remove("show");
+      };
+      window.addEventListener("pageshow", () => {
+        hideSwitchLoading();
+      });
+    }
+
+    if (CFG.hasDashboard && CFG.mode === "rw") {
+      const btnUpdate = document.createElement("button");
+      btnUpdate.id = "browsish-update-btn";
+      btnUpdate.type = "button";
+      btnUpdate.className = "browsish-share-btn update-avail";
+      btnUpdate.textContent = "↑ Update browser to latest";
+      btnUpdate.title = "Save your profile and restart onto the latest browser image";
+      btnUpdate.style.display = CFG.needsUpgrade ? "" : "none";
+      btnUpdate.addEventListener("click", async () => {
+        closeChromeMenu();
+        btnUpdate.disabled = true;
+        showSwitchLoading(
+          "Updating browser…",
+          "Saving your profile and booting the latest version…",
+        );
+        try {
+          const res = await origFetch("/api/browser/update", { method: "POST" });
+          if (res.status === 401) {
+            location.href = "/auth/login";
+            return;
+          }
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            hideSwitchLoading();
+            btnUpdate.disabled = false;
+            window.alert(data.error || "Failed to update browser");
+            return;
+          }
+          if (overlaySub) overlaySub.textContent = "Reconnecting to updated browser…";
+          location.reload();
+        } catch (err) {
+          hideSwitchLoading();
+          btnUpdate.disabled = false;
+          window.alert("Update failed: " + (err && err.message ? err.message : String(err)));
+        }
+      });
+      group.appendChild(btnUpdate);
+
+      let checkingUpdate = false;
+      const checkForUpdate = async () => {
+        if (checkingUpdate) return;
+        checkingUpdate = true;
+        try {
+          const res = await origFetch(CFG.basePath + "_browsish/status", { cache: "no-store" });
+          if (res.ok) {
+            const data = await res.json();
+            btnUpdate.style.display = data && data.needsUpgrade ? "" : "none";
+          }
+        } catch {}
+        finally {
+          checkingUpdate = false;
+        }
+      };
+      const chromeMenuBtn = document.getElementById("btn-menu");
+      if (chromeMenuBtn) {
+        chromeMenuBtn.addEventListener("click", () => {
+          void checkForUpdate();
+        });
+      }
+      setInterval(() => {
+        if (document.visibilityState === "visible") void checkForUpdate();
+      }, 5 * 60 * 1000);
     }
 
     const shareRow = menuCloudSlot ? document.createElement("div") : group;
@@ -1211,102 +1460,6 @@ function buildInjectedClientSnippet(params: {
     }
     if (menuCloudSlot) {
       group.appendChild(shareRow);
-    }
-
-    if (CFG.hasDashboard) {
-      const overlay = document.createElement("div");
-      overlay.id = "browsish-switch-overlay";
-      overlay.setAttribute("role", "status");
-      overlay.setAttribute("aria-live", "polite");
-      overlay.innerHTML =
-        '<div class="bsw-overlay-card">' +
-        '<span class="bsw-spinner bsw-overlay-spinner" aria-hidden="true"></span>' +
-        '<div><p class="bsw-overlay-title"></p><p class="bsw-overlay-sub"></p></div>' +
-        '</div>';
-      document.body.appendChild(overlay);
-      const overlayTitle = overlay.querySelector(".bsw-overlay-title");
-      const overlaySub = overlay.querySelector(".bsw-overlay-sub");
-
-      let switchTimer = null;
-      function showSwitchLoading(msg, sub) {
-        if (switchTimer) clearInterval(switchTimer);
-        const startedAt = Date.now();
-        if (overlayTitle) overlayTitle.textContent = msg;
-        if (overlaySub) overlaySub.textContent = sub;
-        overlay.classList.add("show");
-        switchTimer = setInterval(() => {
-          const secs = Math.floor((Date.now() - startedAt) / 1000);
-          if (secs >= 3 && overlaySub) {
-            overlaySub.textContent = sub + " (" + secs + "s)";
-          }
-        }, 1000);
-      }
-      function hideSwitchLoading() {
-        if (switchTimer) {
-          clearInterval(switchTimer);
-          switchTimer = null;
-        }
-        overlay.classList.remove("show");
-      }
-      window.addEventListener("pageshow", () => {
-        hideSwitchLoading();
-      });
-
-      const btnDash = document.createElement("button");
-      btnDash.type = "button";
-      btnDash.className = "browsish-share-btn";
-      btnDash.textContent = menuCloudSlot ? "Dashboard" : "dashboard";
-      btnDash.title = "Open Browsish dashboard";
-      btnDash.addEventListener("click", () => {
-        closeChromeMenu();
-        location.href = "/";
-      });
-      group.appendChild(btnDash);
-
-      if (CFG.mode === "rw") {
-        const btnReset = document.createElement("button");
-        btnReset.type = "button";
-        btnReset.className = "browsish-share-btn";
-        btnReset.style.color = "#fca5a5";
-        btnReset.textContent = menuCloudSlot ? "Reset data dir" : "reset data dir";
-        btnReset.title = "Wipe saved cookies, logins, extensions, history, and tabs";
-        btnReset.addEventListener("click", async () => {
-          closeChromeMenu();
-          if (
-            !window.confirm(
-              "Reset your browser data directory? This stops the browser and permanently clears cookies, logins, extensions, history, and open tabs.",
-            )
-          ) {
-            return;
-          }
-          btnReset.disabled = true;
-          showSwitchLoading(
-            "Resetting data directory…",
-            "Stopping browser and clearing saved profile…",
-          );
-          try {
-            const res = await origFetch("/api/browser/reset", { method: "POST" });
-            if (res.status === 401) {
-              location.href = "/auth/login";
-              return;
-            }
-            if (!res.ok) {
-              const data = await res.json().catch(() => ({}));
-              hideSwitchLoading();
-              btnReset.disabled = false;
-              window.alert(data.error || "Failed to reset browser data directory");
-              return;
-            }
-            if (overlaySub) overlaySub.textContent = "Starting fresh browser…";
-            location.reload();
-          } catch (err) {
-            hideSwitchLoading();
-            btnReset.disabled = false;
-            window.alert("Reset failed: " + (err && err.message ? err.message : String(err)));
-          }
-        });
-        group.appendChild(btnReset);
-      }
     }
 
     if (CFG.mode === "rw") {
@@ -2060,6 +2213,204 @@ function buildInjectedClientSnippet(params: {
             exitPop.classList.remove("open");
           }
         });
+      }
+      if (CFG.hasDashboard && CFG.account) {
+        const mcpBtn = document.createElement("button");
+        mcpBtn.type = "button";
+        mcpBtn.className = "browsish-share-btn";
+        mcpBtn.textContent = menuCloudSlot ? "MCP server" : "mcp";
+        mcpBtn.title = "Connect an MCP client (Claude Code, Cursor, T3 Code)";
+        group.appendChild(mcpBtn);
+
+        const mcpPop = document.createElement("div");
+        mcpPop.id = "browsish-mcp-popover";
+        mcpPop.setAttribute("role", "dialog");
+        mcpPop.setAttribute("aria-label", "MCP Server integration");
+
+        const mcpHead = document.createElement("div");
+        mcpHead.className = "bsw-head";
+        const mcpTitle = document.createElement("span");
+        mcpTitle.className = "bsw-title";
+        mcpTitle.textContent = "MCP Server";
+        const mcpClose = document.createElement("button");
+        mcpClose.type = "button";
+        mcpClose.className = "bts-btn bts-btn-sm";
+        mcpClose.textContent = "×";
+        mcpClose.setAttribute("aria-label", "Close MCP panel");
+        mcpClose.addEventListener("click", () => mcpPop.classList.remove("open"));
+        mcpHead.append(mcpTitle, mcpClose);
+
+        const mcpBody = document.createElement("div");
+        mcpBody.className = "bts-body";
+        const mcpDesc = document.createElement("p");
+        mcpDesc.className = "bts-desc";
+        mcpDesc.textContent =
+          "Connect any Streamable HTTP MCP client (Claude Code, Cursor, T3 Code, etc.) via OAuth 2.1 (" +
+          CFG.account.issuerHost +
+          ") to automate this browser, capture screenshots, and record video.";
+        const mcpCard = document.createElement("div");
+        mcpCard.className = "bts-card";
+        const mcpUrlRow = document.createElement("div");
+        mcpUrlRow.className = "bts-kv";
+        const mcpK = document.createElement("span");
+        mcpK.className = "bts-k";
+        mcpK.textContent = "Endpoint";
+        const mcpV = document.createElement("span");
+        mcpV.className = "bts-v";
+        mcpV.textContent = CFG.account.mcpUrl;
+        mcpUrlRow.append(mcpK, mcpV);
+        mcpCard.appendChild(mcpUrlRow);
+
+        const mcpActions = document.createElement("div");
+        mcpActions.className = "bts-row";
+        const btnCopyMcpUrl = document.createElement("button");
+        btnCopyMcpUrl.type = "button";
+        btnCopyMcpUrl.className = "bts-btn bts-btn-sm";
+        btnCopyMcpUrl.style.flex = "1";
+        btnCopyMcpUrl.textContent = "Copy URL";
+        btnCopyMcpUrl.addEventListener("click", () =>
+          copyWithFeedback(btnCopyMcpUrl, CFG.account.mcpUrl, "Copy URL"),
+        );
+        const btnCopyClaude = document.createElement("button");
+        btnCopyClaude.type = "button";
+        btnCopyClaude.className = "bts-btn bts-btn-sm";
+        btnCopyClaude.style.flex = "1";
+        btnCopyClaude.textContent = "Copy Claude CLI";
+        btnCopyClaude.addEventListener("click", () =>
+          copyWithFeedback(
+            btnCopyClaude,
+            "claude mcp add --transport http browsish " + CFG.account.mcpUrl,
+            "Copy Claude CLI",
+          ),
+        );
+        mcpActions.append(btnCopyMcpUrl, btnCopyClaude);
+        mcpBody.append(mcpDesc, mcpCard, mcpActions);
+        mcpPop.append(mcpHead, mcpBody);
+        document.body.appendChild(mcpPop);
+
+        mcpBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          closeChromeMenu();
+          mcpPop.classList.toggle("open");
+        });
+        document.addEventListener("click", (e) => {
+          if (!mcpPop.classList.contains("open")) return;
+          const t = e.target;
+          if (t instanceof Node && !mcpPop.contains(t) && !mcpBtn.contains(t)) {
+            mcpPop.classList.remove("open");
+          }
+        });
+        document.addEventListener("keydown", (e) => {
+          if (e.key === "Escape" && mcpPop.classList.contains("open")) {
+            mcpPop.classList.remove("open");
+          }
+        });
+
+        const macLink = document.createElement("a");
+        macLink.className = "browsish-share-btn";
+        macLink.href = ${JSON.stringify(MACOS_DOWNLOAD_URL)};
+        macLink.textContent = menuCloudSlot ? "Download macOS App" : "macOS app";
+        macLink.title = "Download native macOS Metal app (Apple Silicon)";
+        macLink.addEventListener("click", () => closeChromeMenu());
+        group.appendChild(macLink);
+
+        if (menuCloudSlot) {
+          const sep = document.createElement("div");
+          sep.className = "browsish-menu-sep";
+          group.appendChild(sep);
+        }
+
+        const btnSleep = document.createElement("button");
+        btnSleep.type = "button";
+        btnSleep.className = "browsish-share-btn";
+        btnSleep.textContent = menuCloudSlot ? "Sleep browser" : "sleep";
+        btnSleep.title = "Save profile and stop container to save resources";
+        btnSleep.addEventListener("click", async () => {
+          closeChromeMenu();
+          btnSleep.disabled = true;
+          showSwitchLoading("Putting browser to sleep…", "Saving your profile and stopping container…");
+          try {
+            const res = await origFetch("/api/browser/sleep", { method: "POST" });
+            if (res.status === 401) {
+              location.href = "/auth/login";
+              return;
+            }
+            if (!res.ok) {
+              const data = await res.json().catch(() => ({}));
+              hideSwitchLoading();
+              btnSleep.disabled = false;
+              window.alert(data.error || "Failed to sleep browser");
+              return;
+            }
+            showOverlayMessage(
+              "Browser is sleeping",
+              "Your profile has been saved. Wake it whenever you're ready.",
+              "Wake browser",
+              () => location.reload(),
+            );
+          } catch (err) {
+            hideSwitchLoading();
+            btnSleep.disabled = false;
+            window.alert("Sleep failed: " + (err && err.message ? err.message : String(err)));
+          }
+        });
+        group.appendChild(btnSleep);
+
+        const btnReset = document.createElement("button");
+        btnReset.type = "button";
+        btnReset.className = "browsish-share-btn danger";
+        btnReset.textContent = menuCloudSlot ? "Reset data dir" : "reset data dir";
+        btnReset.title = "Wipe saved cookies, logins, extensions, history, and tabs";
+        btnReset.addEventListener("click", async () => {
+          closeChromeMenu();
+          if (
+            !window.confirm(
+              "Reset your browser data directory? This stops the browser and permanently clears cookies, logins, extensions, history, and open tabs.",
+            )
+          ) {
+            return;
+          }
+          btnReset.disabled = true;
+          showSwitchLoading(
+            "Resetting data directory…",
+            "Stopping browser and clearing saved profile…",
+          );
+          try {
+            const res = await origFetch("/api/browser/reset", { method: "POST" });
+            if (res.status === 401) {
+              location.href = "/auth/login";
+              return;
+            }
+            if (!res.ok) {
+              const data = await res.json().catch(() => ({}));
+              hideSwitchLoading();
+              btnReset.disabled = false;
+              window.alert(data.error || "Failed to reset browser data directory");
+              return;
+            }
+            if (overlaySub) overlaySub.textContent = "Starting fresh browser…";
+            location.reload();
+          } catch (err) {
+            hideSwitchLoading();
+            btnReset.disabled = false;
+            window.alert("Reset failed: " + (err && err.message ? err.message : String(err)));
+          }
+        });
+        group.appendChild(btnReset);
+
+        const btnSignOut = document.createElement("button");
+        btnSignOut.type = "button";
+        btnSignOut.className = "browsish-share-btn";
+        btnSignOut.textContent = menuCloudSlot ? "Sign out" : "sign out";
+        btnSignOut.addEventListener("click", () => {
+          closeChromeMenu();
+          const form = document.createElement("form");
+          form.method = "POST";
+          form.action = "/auth/logout";
+          document.body.appendChild(form);
+          form.submit();
+        });
+        group.appendChild(btnSignOut);
       }
     }
 
@@ -4040,6 +4391,44 @@ export class BrowsishContainer extends DurableObject<Env> {
       });
     }
 
+    if (url.pathname === "/_browsish/internal/update" && request.method === "POST") {
+      if (mode !== "rw") {
+        return new Response("Forbidden\n", { status: 403 });
+      }
+      const rawTsVersion = Number(request.headers.get(TRUSTED_TS_VERSION_HEADER) ?? "0");
+      const accountTs =
+        Number.isFinite(rawTsVersion) && rawTsVersion > 0
+          ? {
+              version: rawTsVersion,
+              authKey: request.headers.get(TRUSTED_TS_AUTHKEY_HEADER) ?? "",
+              exitNode: request.headers.get(TRUSTED_TS_EXIT_NODE_HEADER) ?? "",
+            }
+          : null;
+      const currentImage = this.getCurrentImageRef();
+      const stoppedOld = await this.exclusive(async () => {
+        const container = this.requireContainer();
+        if (container.running && this.getState("active_image_ref") === currentImage) {
+          return false;
+        }
+        if (container.running) {
+          await this.quiesceAndSnapshotAndDestroy(instanceId, "manual-update");
+        }
+        return true;
+      });
+      if (!stoppedOld) {
+        return Response.json({ ok: true, updated: false, alreadyCurrent: true });
+      }
+      await this.ensureRunning(instanceId, startUrl, publicOrigin, accountTs);
+      if (accountTs) {
+        await this.applyAccountTailscaleIfNeeded(instanceId, accountTs).catch((err) =>
+          console.warn(`[${instanceId}] Account Tailscale sync after update failed:`, err),
+        );
+      }
+      this.setState("last_activity_ms", String(Date.now()));
+      await this.ensureAlarmScheduled();
+      return Response.json({ ok: true, updated: true, activeImageRef: currentImage });
+    }
+
     if (url.pathname === "/_browsish/internal/tailscale/sync" && request.method === "POST") {
       if (mode !== "rw") {
         return new Response("Forbidden\n", { status: 403 });
@@ -5572,7 +5961,7 @@ export default {
       });
     }
 
-    // --- Landing / Sign-in / Waitlist / Dashboard ---
+    // --- Landing / Sign-in / Waitlist / Direct redirect to user's single browser ---
     if (url.pathname === "/" && request.method === "GET") {
       const resolved = await bouncer.getSession(request);
       if (!resolved.user) {
@@ -5598,37 +5987,34 @@ export default {
       }
       const userStub = env.BROWSISH_USERS.getByName(resolved.user.sub);
       const quota = await ensureUserQuota(env, resolved.user);
-      const [ensured, tailscale] = await Promise.all([
-        userStub.ensureBrowser({ userSub: resolved.user.sub }),
-        userStub.getTailscaleConfig(),
-      ]);
-      let initialBrowser: DashboardInitialInstance | null = null;
-      if (ensured.ok) {
-        if (ensured.created) {
-          await bindInstanceOwner(env, ensured.instance.instance_id, resolved.user.sub);
-        }
-        const record = ensured.instance;
-        const urls = await buildInstanceUrls(env.SHARED_SECRET, url.origin, record);
-        initialBrowser = {
-          slug: record.slug,
-          instanceId: record.instance_id,
-          label: record.label,
-          startUrl: record.start_url,
-          createdAt: record.created_at,
-          lastOpenedAt: record.last_opened_at,
-          owned: true,
-          readWriteUrl: urls.readWriteUrl,
-          readUrl: urls.readUrl,
-        };
+      if (quota.tier === "trial" && quota.exhausted) {
+        return appendSetCookie(
+          renderQuotaExceededPage(quota),
+          resolved.setCookie,
+        );
       }
+      const ensured = await userStub.ensureBrowser({ userSub: resolved.user.sub });
+      if (!ensured.ok) {
+        return appendSetCookie(
+          quota.tier === "trial" && quota.exhausted
+            ? renderQuotaExceededPage(quota)
+            : new Response(ensured.error + "\n", { status: ensured.status }),
+          resolved.setCookie,
+        );
+      }
+      if (ensured.created) {
+        await bindInstanceOwner(env, ensured.instance.instance_id, resolved.user.sub);
+      }
+      await userStub.touchBrowser(resolved.user.sub).catch(() => null);
+      const urls = await buildInstanceUrls(env.SHARED_SECRET, url.origin, ensured.instance);
       return appendSetCookie(
-        renderDashboardPage({
-          session: resolved.user,
-          issuerHost,
-          origin: url.origin,
-          initialBrowser,
-          tailscale,
-          quota,
+        new Response(null, {
+          status: 302,
+          headers: {
+            Location: urls.readWriteUrl,
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+          },
         }),
         resolved.setCookie,
       );
@@ -6086,6 +6472,40 @@ export default {
         return appendSetCookie(sleepRes, resolved.setCookie);
       }
 
+      if (url.pathname === "/api/browser/update" && request.method === "POST") {
+        const ensured = await userStub.ensureBrowser({ userSub: resolved.user.sub });
+        if (!ensured.ok) {
+          return appendSetCookie(
+            Response.json({ error: ensured.error }, { status: ensured.status }),
+            resolved.setCookie,
+          );
+        }
+        const record = ensured.instance;
+        const acctTs = await userStub.getTailscaleInternalConfig().catch(() => null);
+        const tsHeaders: Record<string, string> =
+          acctTs && acctTs.version > 0
+            ? {
+                [TRUSTED_TS_VERSION_HEADER]: String(acctTs.version),
+                [TRUSTED_TS_AUTHKEY_HEADER]: acctTs.authKey,
+                [TRUSTED_TS_EXIT_NODE_HEADER]: acctTs.exitNode,
+              }
+            : {};
+        const containerStub = env.BROWSISH.getByName(record.instance_id);
+        const updateRes = await containerStub.fetch(
+          new Request("http://container/_browsish/internal/update", {
+            method: "POST",
+            headers: {
+              [TRUSTED_INSTANCE_HEADER]: record.instance_id,
+              [TRUSTED_MODE_HEADER]: "rw",
+              [TRUSTED_ORIGIN_HEADER]: url.origin,
+              ...(record.start_url ? { [TRUSTED_START_URL_HEADER]: record.start_url } : {}),
+              ...tsHeaders,
+            },
+          }),
+        );
+        return appendSetCookie(updateRes, resolved.setCookie);
+      }
+
       if (url.pathname === "/api/browser/reset" && request.method === "POST") {
         const record = await userStub.getBrowser(resolved.user.sub);
         if (!record) {
@@ -6326,17 +6746,50 @@ export default {
         `<style>@media (max-width: 600px), (pointer: coarse) and (max-height: 520px) { #app { padding-top: env(safe-area-inset-top, 0px); } }</style>\n`;
       const hasDashboard = hasDashboardForInstance;
       let trackedRecord: UserInstanceRecord | null = null;
+      let accountInfo: {
+        identity: string;
+        isAdmin: boolean;
+        issuerHost: string;
+        mcpUrl: string;
+        trialLabel: string | null;
+        trialExhausted: boolean;
+      } | null = null;
+      let needsUpgrade = false;
       if (hasDashboard && activeSessionForInstance) {
         const userStub = env.BROWSISH_USERS.getByName(activeSessionForInstance.sub);
-        if (mode === "rw") {
-          trackedRecord = await userStub
-            .recordBrowserVisit({ userSub: activeSessionForInstance.sub, instanceId })
-            .catch(() => null);
-        } else {
-          trackedRecord = await userStub
-            .getInstanceById(instanceId)
-            .catch(() => null);
-        }
+        const [rec, quota, status] = await Promise.all([
+          mode === "rw"
+            ? userStub
+                .recordBrowserVisit({ userSub: activeSessionForInstance.sub, instanceId })
+                .catch(() => null)
+            : userStub.getInstanceById(instanceId).catch(() => null),
+          ensureUserQuota(env, activeSessionForInstance).catch(() => null),
+          mode === "rw"
+            ? fetchContainerStatus(env, instanceId).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        trackedRecord = rec;
+        needsUpgrade = Boolean(status?.needsUpgrade);
+        const identity =
+          activeSessionForInstance.username ||
+          activeSessionForInstance.name ||
+          (activeSessionForInstance.sub.length > 18
+            ? `${activeSessionForInstance.sub.slice(0, 14)}…`
+            : activeSessionForInstance.sub);
+        const trialLabel =
+          quota && quota.tier === "trial"
+            ? quota.exhausted
+              ? `Trial ended`
+              : `${formatRemainingDuration(quota.remainingMs ?? 0)} left`
+            : null;
+        accountInfo = {
+          identity,
+          isAdmin: Boolean(activeSessionForInstance.isAdmin),
+          issuerHost,
+          mcpUrl: `${origin.replace(/\/+$/, "")}/mcp`,
+          trialLabel,
+          trialExhausted: Boolean(quota && quota.tier === "trial" && quota.exhausted),
+        };
       }
       const snippet = buildInjectedClientSnippet({
         basePath,
@@ -6346,6 +6799,8 @@ export default {
         readUrl,
         readWriteUrl,
         hasDashboard,
+        account: accountInfo,
+        needsUpgrade,
       });
       const injectedHtml = html.replace(
         /(<script\b[^>]*\bsrc="\.\/assets\/index-[^"?]+\.js)(")/,

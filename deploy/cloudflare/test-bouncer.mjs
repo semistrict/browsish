@@ -15,8 +15,8 @@ import {
 } from "@bouncer/client";
 import { bouncerClientFor, mcpBearerResource, resolveBouncerConfig } from "./src/bouncer.ts";
 import {
-  renderDashboardPage,
   renderLoginPage,
+  renderQuotaExceededPage,
   renderWaitlistPage,
 } from "./src/ui.ts";
 import {
@@ -466,29 +466,15 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     waitlisted: false,
     username: "ramon",
   };
-  const dashHtml = await renderDashboardPage({
-    session,
-    issuerHost: "bouncer.semistrict.com",
-    initialBrowser: {
-      slug: "default",
-      instanceId: "u-1234567890-browser",
-      label: "Browser </script><script>evil()</script>",
-      startUrl: null,
-      createdAt: 1_800_000_000_000,
-      lastOpenedAt: 1_800_000_000_000,
-      owned: true,
-      readWriteUrl: "https://browsish.example.com/i/rw-tok/",
-      readUrl: "https://browsish.example.com/i/r-tok/",
-    },
+  const quotaHtml = await renderQuotaExceededPage({
+    tier: "trial",
+    limitMs: 600_000,
+    usedMs: 600_000,
+    remainingMs: 0,
+    exhausted: true,
   }).text();
-  assert.ok(dashHtml.includes("pill-admin"));
-  assert.ok(dashHtml.includes("ramon"));
-  assert.ok(dashHtml.includes("/auth/logout"));
-  assert.ok(dashHtml.includes("Reset data dir"));
-  assert.ok(!dashHtml.includes("+ New browser"));
-  assert.ok(dashHtml.includes("entering-overlay"));
-  assert.ok(dashHtml.includes("u-1234567890-browser"));
-  assert.ok(!dashHtml.includes("</script><script>evil()"));
+  assert.ok(quotaHtml.includes("Free trial limit reached"));
+  assert.ok(quotaHtml.includes("/auth/logout"));
 
   const waitHtml = await renderWaitlistPage({
     session: { ...session, waitlisted: true, isAdmin: false },
