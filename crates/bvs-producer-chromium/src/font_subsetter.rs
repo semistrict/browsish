@@ -31,6 +31,7 @@ fn session_font_id(session_salt: u64, ttc_index: u32, axes: &[FontAxis], raw_dat
 /// colliding in a shared client typeface cache.
 pub struct FontSubsetter {
     session_salt: u64,
+    strict_invariants: bool,
     /// Maps `(conn_id, raw_font_id)` from each renderer process to the session's
     /// canonical content-addressed `font_id`. Scoping by `conn_id` prevents
     /// cross-origin OOPIF renderer processes (whose `SkTypeface::uniqueID()`
@@ -58,8 +59,15 @@ struct FontEntry {
 
 impl FontSubsetter {
     pub fn new() -> Self {
+        let strict_invariants = std::env::var_os("BROWSISH_STRICT_INVARIANTS").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        Self::with_strict_invariants(strict_invariants)
+    }
+
+    fn with_strict_invariants(strict_invariants: bool) -> Self {
         Self {
             session_salt: NEXT_FONT_SUBSETTER_SALT.fetch_add(1, Ordering::Relaxed),
+            strict_invariants,
             alias_to_canonical: HashMap::new(),
             fonts: HashMap::new(),
         }
@@ -75,8 +83,31 @@ impl FontSubsetter {
         raw_data: Vec<u8>,
     ) {
         let canonical_id = session_font_id(self.session_salt, ttc_index, &axes, &raw_data);
-        self.alias_to_canonical
-            .insert((conn_id, raw_font_id), canonical_id);
+        if let Some(prev_canonical) = self
+            .alias_to_canonical
+            .insert((conn_id, raw_font_id), canonical_id)
+            && prev_canonical != canonical_id
+        {
+            let prev_family = self
+                .fonts
+                .get(&prev_canonical)
+                .map(|e| e.family_hint.as_str())
+                .unwrap_or("<unknown>");
+            tracing::error!(
+                conn_id,
+                raw_font_id = format!("0x{raw_font_id:016x}"),
+                prev_canonical = format!("0x{prev_canonical:016x}"),
+                prev_family,
+                canonical_id = format!("0x{canonical_id:016x}"),
+                family = %family_hint,
+                "font alias collision: (conn_id, raw_font_id) overwritten with a different typeface"
+            );
+            assert!(
+                !self.strict_invariants,
+                "font alias collision for conn_id={conn_id} raw_font_id=0x{raw_font_id:016x}: \
+                 {prev_family} (0x{prev_canonical:016x}) overwritten by {family_hint} (0x{canonical_id:016x})"
+            );
+        }
         self.fonts.entry(canonical_id).or_insert_with(|| FontEntry {
             ttc_index,
             family_hint,
@@ -111,11 +142,24 @@ impl FontSubsetter {
                 font_id, glyphs, ..
             } = op
             {
-                let canonical = self
-                    .alias_to_canonical
-                    .get(&(conn_id, *font_id))
-                    .copied()
-                    .unwrap_or(*font_id);
+                let canonical = match self.alias_to_canonical.get(&(conn_id, *font_id)).copied() {
+                    Some(id) => id,
+                    None => {
+                        if *font_id != 0 && !self.fonts.contains_key(font_id) {
+                            tracing::error!(
+                                conn_id,
+                                raw_font_id = format!("0x{:016x}", *font_id),
+                                "DrawGlyphs references unregistered font_id"
+                            );
+                            assert!(
+                                !self.strict_invariants,
+                                "DrawGlyphs references unregistered font_id=0x{:016x} on conn_id={conn_id}",
+                                *font_id
+                            );
+                        }
+                        *font_id
+                    }
+                };
                 *font_id = canonical;
                 if !referenced_glyphs.contains_key(&canonical) {
                     referenced_order.push(canonical);
@@ -211,12 +255,17 @@ impl FontSubsetter {
                             data: entry.raw_data.clone(),
                         });
                     } else {
-                        tracing::warn!(
+                        tracing::error!(
                             font_id,
                             family = %entry.family_hint,
                             ttc = entry.ttc_index,
                             ?err,
                             "incremental font subsetting failed; retaining prior subset"
+                        );
+                        assert!(
+                            !self.strict_invariants,
+                            "incremental font subsetting failed for font_id=0x{font_id:016x} ({}): {err:?}",
+                            entry.family_hint
                         );
                     }
                 }
@@ -552,5 +601,30 @@ mod tests {
         } else {
             assert_eq!(g2, &[1, 3]);
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "font alias collision")]
+    fn strict_mode_panics_on_same_conn_font_alias_collision() {
+        let mut sub = FontSubsetter::with_strict_invariants(true);
+        let shared_raw_id = 0xF000_0001_0000_0005;
+        sub.register_font(0, shared_raw_id, 0, "IBM Plex Sans".into(), vec![], b"font-a".to_vec());
+        sub.register_font(0, shared_raw_id, 0, "JetBrains Mono".into(), vec![], b"font-b".to_vec());
+    }
+
+    #[test]
+    #[should_panic(expected = "unregistered font_id")]
+    fn strict_mode_panics_on_unregistered_font_id() {
+        let mut sub = FontSubsetter::with_strict_invariants(true);
+        let mut ops = vec![PaintOp::DrawGlyphs {
+            font_id: 0xF000_0001_0000_0099,
+            size: 14.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            glyphs: vec![1, 2],
+            positions: vec![0.0, 0.0, 8.0, 0.0],
+            paint: Paint::fill(0xFF00_0000),
+        }];
+        let _ = sub.process_display_list(1, &mut ops);
     }
 }

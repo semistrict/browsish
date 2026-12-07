@@ -212,14 +212,14 @@ def main() -> int:
                 self.wfile.write(html)
                 return
             if self.path == "/bg":
-                html = b"<!doctype html><html><head><title>BG Tab</title></head><body><h1>Background</h1></body></html>"
+                html = b"<!doctype html><html><head><title>BG Tab</title></head><body style='font-family:serif;'><h1>Background</h1></body></html>"
             elif self.path == "/blank":
-                html = b"<!doctype html><html><head><title>Blank Tab</title></head><body><h1>Foreground</h1></body></html>"
+                html = b"<!doctype html><html><head><title>Blank Tab</title></head><body style='font-family:serif;'><h1>Foreground</h1></body></html>"
             else:
                 html = f"""<!doctype html><html><head>
                 <title>E2E Home</title>
                 <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-                </head><body style="margin:0;padding:12px;font-family:sans-serif;background:#f8fafc;">
+                </head><body style="margin:0;padding:12px;font-family:serif;background:#f8fafc;">
                   <h1>Browsish E2E browsish BROWSISH</h1>
                   <a id="lbg" href="/bg" style="position:fixed;left:20px;top:60px;width:160px;height:28px;display:block;background:#2563eb;color:#fff;">BG Link</a>
                   <a id="lblank" href="/blank" target="_blank" style="position:fixed;left:200px;top:60px;width:160px;height:28px;display:block;background:#10b981;color:#fff;">Blank Link</a>
@@ -265,7 +265,7 @@ def main() -> int:
             pass
 
         def do_GET(self):
-            html = b"<!doctype html><html><body style='background:#1e293b;color:#38bdf8;font-family:sans-serif;padding:8px;'><h2>OOPIF Child</h2></body></html>"
+            html = b"<!doctype html><html><body style='background:#1e293b;color:#38bdf8;font-family:monospace;padding:8px;'><h2>OOPIF Child</h2></body></html>"
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
@@ -280,6 +280,7 @@ def main() -> int:
     profile_dir = tempfile.mkdtemp(prefix="browsish-e2e-profile-")
     env = os.environ.copy()
     env["BROWSISH_OFFLINE"] = "1"
+    env["BROWSISH_STRICT_INVARIANTS"] = "1"
 
     def start_browsish(http_port: int, wt_port: int) -> subprocess.Popen:
         proc = subprocess.Popen(
@@ -318,9 +319,135 @@ def main() -> int:
 
             # 2-9. Full protocol + interaction E2E via Node WebSocket client
             node_e2e = f"""
+            const zlib = require("node:zlib");
             const ws = new WebSocket("ws://127.0.0.1:{http1}/ws");
             ws.binaryType = "arraybuffer";
             const dec = new TextDecoder(), enc = new TextEncoder();
+            const MAC_NAMES = [
+              ".notdef",".null","nonmarkingreturn","space","exclam","quotedbl","numbersign","dollar","percent","ampersand",
+              "quotesingle","parenleft","parenright","asterisk","plus","comma","hyphen","period","slash",
+              "zero","one","two","three","four","five","six","seven","eight","nine","colon","semicolon",
+              "less","equal","greater","question","at",
+              "A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z",
+              "bracketleft","backslash","bracketright","asciicircum","underscore","grave",
+              "a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q","r","s","t","u","v","w","x","y","z"
+            ];
+            const NAME_TO_CHAR = {{ space: " ", zero: "0", one: "1", two: "2", three: "3", four: "4", five: "5", six: "6", seven: "7", eight: "8", nine: "9", hyphen: "-", period: ".", comma: ",", colon: ":" }};
+            function parseSfntMeta(buf) {{
+              if (buf.length < 12) return {{ numGlyphs: 0, glyphNames: [] }};
+              const nt = buf.readUInt16BE(4);
+              const tables = {{}};
+              for (let i = 0; i < nt; i++) {{
+                const off = 12 + i * 16;
+                if (off + 16 > buf.length) break;
+                const tag = buf.subarray(off, off + 4).toString("ascii");
+                tables[tag] = {{ off: buf.readUInt32BE(off + 8), len: buf.readUInt32BE(off + 12) }};
+              }}
+              const numGlyphs = tables.maxp && tables.maxp.off + 6 <= buf.length ? buf.readUInt16BE(tables.maxp.off + 4) : 0;
+              const glyphNames = [];
+              if (tables.post && tables.post.off + 34 <= buf.length && buf.readUInt32BE(tables.post.off) === 0x00020000) {{
+                const base = tables.post.off;
+                const end = Math.min(buf.length, base + tables.post.len);
+                const ng = buf.readUInt16BE(base + 32);
+                const idxs = [];
+                for (let i = 0; i < ng && base + 34 + i * 2 + 2 <= end; i++) idxs.push(buf.readUInt16BE(base + 34 + i * 2));
+                let p = base + 34 + ng * 2;
+                const pstrs = [];
+                while (p < end) {{
+                  const l = buf[p++];
+                  if (p + l > end) break;
+                  pstrs.push(buf.subarray(p, p + l).toString("latin1"));
+                  p += l;
+                }}
+                for (const idx of idxs) {{
+                  if (idx < MAC_NAMES.length) glyphNames.push(MAC_NAMES[idx]);
+                  else if (idx >= 258 && idx - 258 < pstrs.length) glyphNames.push(pstrs[idx - 258]);
+                  else glyphNames.push("?" + idx);
+                }}
+              }}
+              return {{ numGlyphs, glyphNames }};
+            }}
+            function decodeGlyphText(gids, glyphNames) {{
+              let out = "";
+              for (const g of gids) {{
+                const nm = glyphNames[g] || "";
+                if (nm.length === 1) out += nm;
+                else if (NAME_TO_CHAR[nm] !== undefined) out += NAME_TO_CHAR[nm];
+                else if (nm === "fi") out += "fi";
+                else if (nm === "fl") out += "fl";
+              }}
+              return out;
+            }}
+            function extractDisplayListRuns(payload, fonts, fontErrors) {{
+              let p = 0;
+              const u8 = () => payload[p++];
+              const u16 = () => {{ const v = payload.readUInt16LE(p); p += 2; return v; }};
+              const u32 = () => {{ const v = payload.readUInt32LE(p); p += 4; return v; }};
+              const u64 = () => {{ const v = payload.readBigUInt64LE(p); p += 8; return v; }};
+              const skip = (n) => {{ p += n; }};
+              const grad = () => {{ u8(); skip(24); const n = u8(); skip(n * 8); }};
+              const paint = () => {{
+                const flags = u8(); u32();
+                if (flags & 1) skip(4);
+                u8();
+                if (flags & 4) {{
+                  const k = u8();
+                  if (k === 0) {{ skip(16); grad(); }}
+                  else if (k === 1) {{ skip(12); grad(); }}
+                  else if (k === 2) {{ skip(24); grad(); }}
+                  else if (k === 3) {{ skip(16); grad(); }}
+                  else if (k === 4) skip(34);
+                  else if (k === 5) skip(50);
+                }}
+                if (flags & 8) skip(4);
+                if (flags & 16) {{ skip(4); const n = u8(); skip(n * 4); }}
+              }};
+              const path = () => {{ const vc = u32(); skip(vc); const pc = u32(); skip(pc * 4); }};
+              u64(); skip(16);
+              const opCount = u32(); u32();
+              const runs = [];
+              for (let i = 0; i < opCount; i++) {{
+                const tag = u8();
+                switch (tag) {{
+                  case 0x01: case 0x02: break;
+                  case 0x03: skip(22); break;
+                  case 0x04: case 0x05: skip(8); break;
+                  case 0x06: skip(24); break;
+                  case 0x07: skip(17); break;
+                  case 0x08: skip(25); break;
+                  case 0x09: path(); u8(); break;
+                  case 0x10: skip(16); paint(); break;
+                  case 0x11: skip(24); paint(); break;
+                  case 0x12: skip(12); paint(); break;
+                  case 0x13: skip(16); paint(); break;
+                  case 0x14: path(); u8(); paint(); break;
+                  case 0x15: skip(42); break;
+                  case 0x16: {{
+                    const fid = u64().toString(16);
+                    skip(12); paint();
+                    const cnt = u16();
+                    const gids = [];
+                    for (let g = 0; g < cnt; g++) gids.push(u16());
+                    skip(cnt * 8);
+                    const meta = fonts.get(fid);
+                    if (!meta) {{
+                      fontErrors.push("missing font 0x" + fid);
+                    }} else {{
+                      for (const g of gids) {{
+                        if (g >= meta.numGlyphs) fontErrors.push("oob gid " + g + ">=" + meta.numGlyphs + " font=" + meta.family);
+                      }}
+                      runs.push({{ family: meta.family, text: decodeGlyphText(gids, meta.glyphNames) }});
+                    }}
+                    break;
+                  }}
+                  case 0x17: u64(); skip(12); paint(); {{ const n = u16(); skip(n); }} break;
+                  case 0x18: skip(48); paint(); break;
+                  case 0x19: skip(16); paint(); break;
+                  default: fontErrors.push("unknown op 0x" + tag.toString(16)); return runs;
+                }}
+              }}
+              return runs;
+            }}
             function sendMsg(type, payload) {{
               const f = new Uint8Array(10 + payload.length);
               const h = new DataView(f.buffer);
@@ -353,20 +480,41 @@ def main() -> int:
               const p = new Uint8Array(4); new DataView(p.buffer).setUint32(0, idx >>> 0, true);
               sendMsg(0x8d, p);
             }}
-            const st = {{ seen: {{}}, find: [], selectPopup: null, fileChooser: null, download: null, uploadStatus: 0 }};
+            const stFonts = new Map();
+            const st = {{ seen: {{}}, find: [], selectPopup: null, fileChooser: null, download: null, uploadStatus: 0, fontErrors: [], decodedRuns: [] }};
             ws.onmessage = (ev) => {{
-              const buf = new Uint8Array(ev.data);
-              const t = buf[3];
+              const raw = Buffer.from(ev.data);
+              const t = raw[3];
+              const flags = raw[4];
+              const pLen = raw.readUInt32LE(6);
               st.seen[t] = (st.seen[t] || 0) + 1;
-              const dv = new DataView(buf.buffer, buf.byteOffset + 10);
-              if (t === 0x0e) st.find.push([dv.getUint32(0, true), dv.getUint32(4, true)]);
+              let payload = raw.subarray(10, 10 + pLen);
+              if (flags & 1) payload = zlib.zstdDecompressSync(payload);
+              const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+              if (t === 0x02) {{
+                let o = 0;
+                const fid = payload.readBigUInt64LE(o).toString(16); o += 8;
+                o += 4; // ttcIndex
+                const famL = payload.readUInt16LE(o); o += 2;
+                const family = payload.subarray(o, o + famL).toString("utf8"); o += famL;
+                const axisCnt = payload.readUInt16LE(o); o += 2 + axisCnt * 8;
+                const dataLen = payload.readUInt32LE(o); o += 4;
+                const sfnt = payload.subarray(o, o + dataLen);
+                const meta = parseSfntMeta(sfnt);
+                stFonts.set(fid, {{ family, ...meta }});
+              }} else if (t === 0x04) {{
+                const runs = extractDisplayListRuns(payload, stFonts, st.fontErrors);
+                for (const r of runs) {{
+                  if (r.text) st.decodedRuns.push(r);
+                }}
+              }} else if (t === 0x0e) st.find.push([dv.getUint32(0, true), dv.getUint32(4, true)]);
               else if (t === 0x0f) st.selectPopup = [dv.getInt32(16, true), dv.getUint16(20, true)];
               else if (t === 0x10) st.fileChooser = [dv.getUint32(0, true), dv.getUint8(4) !== 0];
               else if (t === 0x11) {{
                 let o = 0; const idL = dv.getUint16(o, true); o += 2;
-                const id = dec.decode(buf.subarray(10 + o, 10 + o + idL)); o += idL;
+                const id = dec.decode(payload.subarray(o, o + idL)); o += idL;
                 const fnL = dv.getUint16(o, true); o += 2;
-                const fn = dec.decode(buf.subarray(10 + o, 10 + o + fnL)); o += fnL;
+                const fn = dec.decode(payload.subarray(o, o + fnL)); o += fnL;
                 st.download = {{ id, fn, size: Number(dv.getBigUint64(o, true)) }};
               }}
             }};
@@ -375,6 +523,12 @@ def main() -> int:
               for (let i = 0; i < 60 && !(st.seen[6] && st.seen[10] && st.seen[11] && (st.seen[4] || 0) >= 2); i++) {{
                 await new Promise(r => setTimeout(r, 100));
               }}
+              await new Promise(r => setTimeout(r, 300));
+
+              // Trigger a main-frame repaint AFTER the cross-origin OOPIF has registered its
+              // distinct monospace font, verifying the main frame's serif font alias was not
+              // clobbered by PID-namespace or conn_id collisions.
+              sendPtr(1, 1, 0, 40, 270, 0); sendPtr(2, 2, 0, 40, 270, 0);
               await new Promise(r => setTimeout(r, 300));
 
               // Find-in-page
@@ -386,13 +540,13 @@ def main() -> int:
               await new Promise(r => setTimeout(r, 200));
 
               // Select popup
-              sendPtr(1, 1, 0, 80, 125, 0); sendPtr(2, 2, 0, 80, 125, 0);
+              sendPtr(3, 1, 0, 80, 125, 0); sendPtr(4, 2, 0, 80, 125, 0);
               for (let i = 0; i < 30 && !st.selectPopup; i++) await new Promise(r => setTimeout(r, 100));
               sendSel(2);
               await new Promise(r => setTimeout(r, 300));
 
               // File upload chooser
-              sendPtr(3, 1, 0, 260, 125, 0); sendPtr(4, 2, 0, 260, 125, 0);
+              sendPtr(5, 1, 0, 260, 125, 0); sendPtr(6, 2, 0, 260, 125, 0);
               for (let i = 0; i < 30 && !st.fileChooser; i++) await new Promise(r => setTimeout(r, 100));
               if (st.fileChooser) {{
                 const resp = await fetch("http://127.0.0.1:{http1}/api/upload", {{
@@ -409,15 +563,15 @@ def main() -> int:
               await new Promise(r => setTimeout(r, 400));
 
               // File download
-              sendPtr(5, 1, 0, 460, 125, 0); sendPtr(6, 2, 0, 460, 125, 0);
+              sendPtr(7, 1, 0, 460, 125, 0); sendPtr(8, 2, 0, 460, 125, 0);
               for (let i = 0; i < 40 && !st.download; i++) await new Promise(r => setTimeout(r, 100));
 
               // Ctrl+Click -> background tab (/bg): the Linux open-in-background gesture, which
               // full Chrome handles natively and headless Browsish emulates on press. Then click
               // target=_blank -> foreground tab (/blank).
-              sendPtr(7, 1, 0, 80, 74, 2); sendPtr(8, 2, 0, 80, 74, 2);
+              sendPtr(9, 1, 0, 80, 74, 2); sendPtr(10, 2, 0, 80, 74, 2);
               await new Promise(r => setTimeout(r, 600));
-              sendPtr(9, 1, 0, 260, 74, 0); sendPtr(10, 2, 0, 260, 74, 0);
+              sendPtr(11, 1, 0, 260, 74, 0); sendPtr(12, 2, 0, 260, 74, 0);
               await new Promise(r => setTimeout(r, 800));
 
               console.log(JSON.stringify(st));
@@ -433,7 +587,21 @@ def main() -> int:
             assert st["seen"].get("11", 0) >= 1, f"missing ExternalTexture: {st['seen']}"
             assert st["seen"].get("10", 0) >= 1, f"missing AccessibilityTree: {st['seen']}"
             assert st["seen"].get("12", 0) == 0, f"silent page must emit 0 AudioChunks: {st['seen']}"
-            print("[PASS] 2. OOPIF vector compositing + <canvas> ExternalTexture + AXTree + silent audio=0")
+            assert not st["fontErrors"], f"font/glyph integrity errors: {st['fontErrors'][:10]}"
+            decoded_runs = st["decodedRuns"]
+            assert any(
+                "Browsish E2E browsish BROWSISH" in r["text"] and "Serif" in r["family"]
+                for r in decoded_runs
+            ), f"main frame serif heading missing or rendered with wrong font: {decoded_runs[:20]}"
+            assert any(
+                "clicked" in r["text"] and "Serif" in r["family"]
+                for r in decoded_runs
+            ), f"post-OOPIF repainted main-frame text missing or rendered with wrong font: {decoded_runs[-20:]}"
+            assert any(
+                "OOPIF Child" in r["text"] and "Mono" in r["family"]
+                for r in decoded_runs
+            ), f"OOPIF monospace text missing or rendered with wrong font: {decoded_runs[:20]}"
+            print("[PASS] 2. OOPIF vector compositing + distinct-font glyph integrity + <canvas> ExternalTexture + AXTree + silent audio=0")
 
             assert st["find"] == [[1, 3], [2, 3], [0, 0]], f"bad find: {st['find']}"
             assert st["selectPopup"] == [0, 3] and callbacks.get("/sel") == "gamma"
@@ -452,7 +620,19 @@ def main() -> int:
             assert "/bg" in tabs["tabs"][1]["url"]
             assert "/blank" in tabs["tabs"][2]["url"]
             assert tabs["active_tab_id"] == tabs["tabs"][2]["tab_id"]
-            print("[PASS] 4. Multi-tab TabPool + Ctrl+Click bg tab + target=_blank fg tab + favicons")
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{http1}/api/tabs/{tabs['tabs'][0]['tab_id']}/fonts", timeout=2
+            ) as r:
+                tab1_fonts = json.loads(r.read().decode())["fonts"]
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{http1}/api/tabs/{tabs['tabs'][2]['tab_id']}/fonts", timeout=2
+            ) as r:
+                tab3_fonts = json.loads(r.read().decode())["fonts"]
+            tab1_ids = {f["font_id"] for f in tab1_fonts if f["sent_glyph_count"] > 0}
+            tab3_ids = {f["font_id"] for f in tab3_fonts if f["sent_glyph_count"] > 0}
+            assert tab1_ids and tab3_ids, f"expected active fonts on both tabs: {tab1_fonts} vs {tab3_fonts}"
+            assert tab1_ids.isdisjoint(tab3_ids), f"cross-tab canonical font_id collision: {tab1_ids & tab3_ids}"
+            print("[PASS] 4. Multi-tab TabPool + cross-tab font ID isolation + Ctrl+Click bg tab + target=_blank fg tab + favicons")
 
             # Verify sandboxed renderer processes (no --no-sandbox!) across descendant tree (Linux uses zygote)
             ps_out = subprocess.check_output(["ps", "-axo", "pid,ppid,args"], text=True)
