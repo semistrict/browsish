@@ -19,12 +19,7 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
-      "properties": {
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
-        }
-      },
+      "properties": {},
       "additionalProperties": false
     },
     "annotations": {
@@ -48,10 +43,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "height": {
           "type": "number",
           "description": "Height of the browser window"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -92,10 +83,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "filename": {
           "description": "File name to save the console messages to. Relative file names are resolved against the workspace root. If not provided, messages are returned as text.",
           "type": "string"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -121,10 +108,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "promptText": {
           "description": "The text of the prompt in case of a prompt dialog.",
           "type": "string"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -220,10 +203,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
               "type": "null"
             }
           ]
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -257,10 +236,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "filename": {
           "description": "File name to save the result to. Relative file names are resolved against the workspace root. If not provided, result is returned as text.",
           "type": "string"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -288,10 +263,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
           "items": {
             "type": "string"
           }
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -334,10 +305,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
           "additionalProperties": {
             "type": "string"
           }
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -374,10 +341,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "filename": {
           "description": "Save results to a file instead of returning them in the response. Relative file names are resolved against the workspace root.",
           "type": "string"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -438,10 +401,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
             "additionalProperties": false
           },
           "description": "Fields to fill in"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -466,10 +425,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "key": {
           "type": "string",
           "description": "Name of the key to press or a character to generate, such as `ArrowLeft` or `a`"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -510,10 +465,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "slowly": {
           "description": "Whether to type one character at a time. Useful for triggering key handlers in the page. By default entire text is filled in at once.",
           "type": "boolean"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -543,10 +494,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "y": {
           "type": "number",
           "description": "Y coordinate"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -593,10 +540,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "delay": {
           "description": "Time to wait between mouse down and mouse up in milliseconds, defaults to 0",
           "type": "number"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -634,10 +577,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "endY": {
           "type": "number",
           "description": "End Y coordinate"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -670,10 +609,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
             "right",
             "middle"
           ]
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -700,10 +635,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
             "right",
             "middle"
           ]
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -731,10 +662,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
           "default": 0,
           "description": "Y delta",
           "type": "number"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -756,10 +683,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "url": {
           "type": "string",
           "description": "The URL to navigate to"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -780,12 +703,7 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
-      "properties": {
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
-        }
-      },
+      "properties": {},
       "additionalProperties": false
     },
     "annotations": {
@@ -818,10 +736,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "filename": {
           "description": "File name to save the network requests to. Relative file names are resolved against the workspace root. If not provided, requests are returned as text.",
           "type": "string"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -859,10 +773,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "filename": {
           "description": "File name to save the result to. Relative file names are resolved against the workspace root. If not provided, output is returned as text.",
           "type": "string"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -891,10 +801,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "filename": {
           "description": "Load code from the specified file. Relative file names are resolved against the workspace root. If both code and filename are provided, code will be ignored.",
           "type": "string"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -946,10 +852,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
             "css",
             "device"
           ]
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -983,10 +885,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "boxes": {
           "description": "Include each element's bounding box as [box=x,y,width,height] in the snapshot. Coordinates are viewport-relative, in CSS pixels (Element.getBoundingClientRect)",
           "type": "boolean"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -1039,10 +937,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
               "Shift"
             ]
           }
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1079,10 +973,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "endTarget": {
           "type": "string",
           "description": "Exact target element reference from the page snapshot, or a unique element selector"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1112,10 +1002,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "target": {
           "type": "string",
           "description": "Exact target element reference from the page snapshot, or a unique element selector"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1151,10 +1037,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
             "type": "string"
           },
           "description": "Array of values to select in the dropdown. This can be a single value or multiple values."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1198,10 +1080,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "isolatedContext": {
           "description": "Name of an isolated browser context to create the new tab in, used for new. Tabs in the same isolated context share cookies and storage, tabs in different contexts are fully isolated. If omitted or \"default\", the tab is created in the default context.",
           "type": "string"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1234,10 +1112,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "textGone": {
           "description": "The text to wait for to disappear",
           "type": "string"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -1259,10 +1133,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "tab_id": {
           "type": "number",
           "description": "Browsish tab id the interaction applies to. Defaults to the active browser tab."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -1288,10 +1158,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "tab_id": {
           "type": "number",
           "description": "Browsish tab id the interaction applies to. Defaults to the active browser tab."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1324,10 +1190,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "name": {
           "type": "string",
           "description": "Stable slot name for uploads; defaults to the manifest name."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -1357,10 +1219,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "zip_base64": {
           "type": "string",
           "description": "New build as a base64 zip (uploaded extensions only)."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1393,10 +1251,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "select_popup": {
           "type": "boolean",
           "description": "Make the opened popup the current tab for browser_* tools (default true)."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1417,12 +1271,7 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
-      "properties": {
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
-        }
-      },
+      "properties": {},
       "additionalProperties": false
     },
     "annotations": {
@@ -1445,10 +1294,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         "pinned": {
           "type": "boolean"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1482,10 +1327,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "tab_id": {
           "type": "number",
           "description": "Browsish tab id the interaction applies to. Defaults to the active browser tab."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1543,10 +1384,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "tab_id": {
           "type": "number",
           "description": "Browsish tab id the interaction applies to. Defaults to the active browser tab."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1583,10 +1420,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "tab_id": {
           "type": "number",
           "description": "Browsish tab id the interaction applies to. Defaults to the active browser tab."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1620,10 +1453,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "select": {
           "type": "boolean",
           "description": "Select the opened side panel for browser_* tools (default true)."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1655,10 +1484,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
             "tab",
             "chrome"
           ]
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1683,10 +1508,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "extension_id": {
           "type": "string",
           "description": "Only this extension (optional)."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -1721,10 +1542,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
             "offscreen_document",
             "tab"
           ]
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -1749,10 +1566,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         "expression": {
           "type": "string"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1791,10 +1604,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "expression": {
           "type": "string",
           "description": "JavaScript expression for action=evaluate (promises are awaited)."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1851,10 +1660,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "clear": {
           "type": "boolean",
           "description": "Clear the stored log after reading."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1885,10 +1690,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
             "dismissed"
           ],
           "description": "Filter by state (default pending)."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -1922,10 +1723,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "prompt_text": {
           "type": "string",
           "description": "Text for window.prompt() dialogs."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -1947,12 +1744,7 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
-      "properties": {
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
-        }
-      },
+      "properties": {},
       "additionalProperties": false
     },
     "annotations": {
@@ -1982,10 +1774,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "button_index": {
           "type": "number",
           "description": "Button to click (action=click)."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -2016,10 +1804,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         "filename": {
           "type": "string"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "additionalProperties": false
@@ -2044,10 +1828,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         "enabled": {
           "type": "boolean"
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [
@@ -2073,10 +1853,6 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "extension_id": {
           "type": "string",
           "description": "Extension ID (32 chars a-p), as returned by browsish_extension_list or browsish_extension_load_unpacked."
-        },
-        "instance": {
-          "type": "string",
-          "description": "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance."
         }
       },
       "required": [

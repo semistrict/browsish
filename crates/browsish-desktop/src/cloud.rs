@@ -501,6 +501,57 @@ async fn call_mcp_tool(
     Ok(text)
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudBrowserStatus {
+    pub browser: CloudInstance,
+    #[serde(default)]
+    pub tabs: Vec<CloudRemoteTab>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudBrowserResetResult {
+    pub browser: CloudInstance,
+    #[serde(default)]
+    pub reset: bool,
+}
+
+pub async fn get_browser(
+    client: &Client,
+    origin: &str,
+    access_token: &str,
+    wake: bool,
+) -> Result<CloudBrowserStatus, CloudApiError> {
+    let text = call_mcp_tool(
+        client,
+        origin,
+        access_token,
+        "browsish_get_browser",
+        serde_json::json!({ "wake": wake }),
+    )
+    .await?;
+    serde_json::from_str(&text)
+        .map_err(|e| CloudApiError::Other(format!("invalid get_browser payload: {e}")))
+}
+
+pub async fn reset_browser(
+    client: &Client,
+    origin: &str,
+    access_token: &str,
+) -> Result<CloudBrowserResetResult, CloudApiError> {
+    let text = call_mcp_tool(
+        client,
+        origin,
+        access_token,
+        "browsish_reset_browser",
+        serde_json::json!({}),
+    )
+    .await?;
+    serde_json::from_str(&text)
+        .map_err(|e| CloudApiError::Other(format!("invalid reset_browser payload: {e}")))
+}
+
 pub async fn list_instances(
     client: &Client,
     origin: &str,

@@ -1,7 +1,6 @@
 // Per-user trial browser-minute quota helpers (pure, unit-tested).
 
 export const DEFAULT_NEW_USER_LIMIT_MINUTES = 10;
-export const MAX_TRIAL_INSTANCES_PER_USER = 3;
 export const MAX_LEASE_GAP_MS = 5 * 60 * 1000;
 export const TRIAL_ALARM_INTERVAL_MS = 30 * 1000;
 

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bvs_proto::{
-    ClientMessage, ServerMessage, TabInfo, TabKind, decode_server_message, encode_client_message,
+    ClientMessage, ServerMessage, TabInfo, decode_server_message, encode_client_message,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -15,8 +15,8 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crate::cloud::{
     CloudApiError, CloudInstance, build_http_client, create_instance, discover_cloud_auth,
-    get_instance_tabs, list_instances, now_unix_secs, open_system_browser, pick_preferred_instance,
-    refresh_session, sign_in_interactive,
+    get_browser, list_instances, now_unix_secs, open_system_browser, refresh_session,
+    sign_in_interactive,
 };
 use crate::config::{RemoteEndpoint, StoredCloudSession};
 use crate::extensions::{
@@ -324,7 +324,7 @@ async fn resolve_cloud_target(
 
     // 1. Try existing stored session (refreshing proactively if near expiry or on 401).
     let mut active_session: Option<StoredCloudSession> = None;
-    let mut inst_list = None;
+    let mut browser_status = None;
 
     if let Some(mut sess) = pending.stored_session.clone() {
         emitter.emit(TransportEvent::State(ConnectionState::LoadingInstances(
@@ -335,16 +335,16 @@ async fn resolve_cloud_target(
                 sess = refreshed;
             }
         }
-        match list_instances(http, origin, &sess.access_token).await {
-            Ok(list) => {
+        match get_browser(http, origin, &sess.access_token, false).await {
+            Ok(status) => {
                 active_session = Some(sess);
-                inst_list = Some(list);
+                browser_status = Some(status);
             }
             Err(CloudApiError::Unauthorized) => {
                 if let Ok(refreshed) = refresh_session(http, &sess).await {
-                    if let Ok(list) = list_instances(http, origin, &refreshed.access_token).await {
+                    if let Ok(status) = get_browser(http, origin, &refreshed.access_token, false).await {
                         active_session = Some(refreshed);
-                        inst_list = Some(list);
+                        browser_status = Some(status);
                     }
                 }
             }
@@ -371,85 +371,31 @@ async fn resolve_cloud_target(
     };
 
     let t_list = Instant::now();
-    let mut list = match inst_list {
-        Some(l) => l,
-        None => list_instances(http, origin, &session.access_token)
+    let status = match browser_status {
+        Some(s) => s,
+        None => get_browser(http, origin, &session.access_token, false)
             .await
-            .map_err(|e| format!("failed to list cloud instances: {e}"))?,
+            .map_err(|e| format!("failed to fetch cloud browser: {e}"))?,
     };
+    let chosen = status.browser;
     tracing::info!(
         %host,
-        instances = list.instances.len(),
+        instance_id = %chosen.instance_id,
         ms = t_list.elapsed().as_millis(),
-        "fetched cloud instances"
+        "fetched cloud browser"
     );
 
-    // 3. Pick preferred/selected instance, or create one automatically if account has none.
-    let chosen = if let Some(inst) = pick_preferred_instance(
-        &list,
-        pending
-            .preferred_instance_slug
-            .as_deref()
-            .or(session.last_instance_slug.as_deref()),
-    ) {
-        inst.clone()
-    } else {
-        emitter.emit(TransportEvent::State(ConnectionState::WakingInstance {
-            name: "default browser".to_owned(),
-            host: host.clone(),
-        }));
-        let created = create_instance(http, origin, &session.access_token, None, true)
-            .await
-            .map_err(|e| format!("failed to create default cloud browser: {e}"))?;
-        list.instances.push(created.clone());
-        created
-    };
-
     let display_name = if chosen.label.trim().is_empty() {
-        chosen.slug.clone()
+        "Browser".to_owned()
     } else {
         chosen.label.clone()
     };
     let is_sleeping = !chosen.running;
     session.last_instance_slug = Some(chosen.slug.clone());
 
-    let other_running: Vec<String> = list
-        .instances
-        .iter()
-        .filter(|i| i.running && i.slug != chosen.slug)
-        .map(|i| i.slug.clone())
-        .collect();
-    if !other_running.is_empty() {
-        let http_bg = http.clone();
-        let origin_bg = origin.to_owned();
-        let token_bg = session.access_token.clone();
-        let emitter_bg = emitter.clone();
-        tokio::spawn(async move {
-            for slug in other_running {
-                if let Ok(remote_tabs) =
-                    get_instance_tabs(&http_bg, &origin_bg, &token_bg, &slug).await
-                {
-                    let tabs = remote_tabs
-                        .into_iter()
-                        .map(|t| TabInfo {
-                            tab_id: t.tab_id,
-                            kind: TabKind::Tab,
-                            title: t.title,
-                            url: t.url,
-                            is_loading: t.is_loading,
-                            favicon_url: String::new(),
-                            extension_id: String::new(),
-                        })
-                        .collect();
-                    emitter_bg.emit(TransportEvent::CloudInstanceTabs { slug, tabs });
-                }
-            }
-        });
-    }
-
     emitter.emit(TransportEvent::CloudReady {
         session,
-        instances: list.instances,
+        instances: vec![chosen.clone()],
         active_slug: chosen.slug.clone(),
     });
 

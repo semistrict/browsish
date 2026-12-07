@@ -22,105 +22,30 @@ export const MCP_SERVER_INFO = {
 } as const;
 
 export const MCP_INSTRUCTIONS = [
-  "Browsish provides persistent cloud Chromium browser instances with full Playwright MCP automation, screenshot capture, R2 video recording, and account-wide Tailscale exit-node routing.",
-  "Use browsish_list_instances, browsish_create_instance, browsish_select_instance, browsish_rename_instance, browsish_get_instance_status, browsish_snapshot_instance, browsish_sleep_instance, and browsish_delete_instance to manage the user's browser instances.",
+  "Browsish provides each user a single persistent cloud Chromium browser with full Playwright MCP automation, screenshot capture, R2 video recording, and Tailscale exit-node routing.",
+  "Use browsish_get_browser, browsish_snapshot_browser, browsish_sleep_browser, and browsish_reset_browser to inspect, checkpoint, sleep, or reset the browser's data directory.",
   "Use browsish_start_video_recording and browsish_stop_video_recording to record browser activity as MP4/WebM directly to R2, and browsish_list_recordings, browsish_get_recording_url, and browsish_delete_recording to retrieve signed download URLs or manage saved recordings later.",
-  "Use browsish_tailscale_status, browsish_tailscale_configure, and browsish_tailscale_disconnect to configure account-wide Tailscale and residential exit nodes across all of the user's browsers.",
-  "Use the Playwright browser_* tools (e.g. browser_navigate, browser_snapshot, browser_click, browser_type, browser_take_screenshot, browser_tabs) to automate the currently selected browser instance (or pass the optional `instance` parameter with a slug or instanceId to target a specific browser directly).",
-  "If the user has no browser instances yet, calling any Playwright browser_* tool automatically creates and boots a default browser instance.",
+  "Use browsish_tailscale_status, browsish_tailscale_configure, and browsish_tailscale_disconnect to configure Tailscale and residential exit nodes for your browser.",
+  "Use the Playwright browser_* tools (e.g. browser_navigate, browser_snapshot, browser_click, browser_type, browser_take_screenshot, browser_tabs) to automate your persistent cloud browser directly.",
 ].join(" ");
 
 export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = [
   {
-    name: "browsish_list_instances",
+    name: "browsish_get_browser",
     description:
-      "List all of the authenticated user's persistent Browsish browser instances, including running status, share URLs, and which instance is currently selected for Playwright tools.",
-    inputSchema: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "List browser instances",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "browsish_create_instance",
-    description:
-      "Create a new persistent cloud Chromium browser instance for the authenticated user. Optionally select it as the active MCP browser and/or boot it immediately.",
+      "Inspect the authenticated user's persistent Browsish browser, including running state, open tabs (when running), active viewer count, saved profile size, and read/write + read-only URLs.",
     inputSchema: {
       type: "object",
       properties: {
-        label: {
-          type: "string",
-          description: "Optional human-readable name for the browser instance (e.g. 'Work', 'Research').",
-        },
-        start_url: {
-          type: "string",
-          description: "Optional initial http:// or https:// URL to open when the browser first boots.",
-        },
-        select: {
-          type: "boolean",
-          description: "Whether to select this new instance as the active browser for Playwright tools (default: true).",
-        },
         wake: {
           type: "boolean",
-          description: "Whether to boot the container immediately instead of waiting for the first browser tool call (default: false).",
+          description: "Whether to boot the container immediately if it is sleeping (default: false).",
         },
       },
       additionalProperties: false,
     },
     annotations: {
-      title: "Create browser instance",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "browsish_select_instance",
-    description:
-      "Select which of the user's browser instances subsequent Playwright browser_* tools will control.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        instance: {
-          type: "string",
-          description: "The slug (e.g. 'browser-1') or instanceId of the browser instance to select.",
-        },
-      },
-      required: ["instance"],
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Select active browser instance",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "browsish_get_instance_status",
-    description:
-      "Inspect detailed status for a browser instance, including running state, open tabs (when running), active viewer count, saved profile size, and read/write + read-only URLs.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        instance: {
-          type: "string",
-          description: "Optional browser slug or instanceId. Omit to inspect the currently selected browser instance.",
-        },
-      },
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Get browser instance status",
+      title: "Get browser status",
       readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: true,
@@ -128,43 +53,12 @@ export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
-    name: "browsish_rename_instance",
-    description: "Rename one of the user's browser instances.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        instance: {
-          type: "string",
-          description: "The slug or instanceId of the browser instance to rename.",
-        },
-        label: {
-          type: "string",
-          description: "New display name for the browser instance (1-48 characters).",
-        },
-      },
-      required: ["instance", "label"],
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Rename browser instance",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "browsish_snapshot_instance",
+    name: "browsish_snapshot_browser",
     description:
       "Capture an immediate live profile checkpoint (cookies, tabs, storage) to R2 without stopping the running browser container.",
     inputSchema: {
       type: "object",
-      properties: {
-        instance: {
-          type: "string",
-          description: "Optional browser slug or instanceId. Omit to snapshot the currently selected browser instance.",
-        },
-      },
+      properties: {},
       additionalProperties: false,
     },
     annotations: {
@@ -176,21 +70,16 @@ export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
-    name: "browsish_sleep_instance",
+    name: "browsish_sleep_browser",
     description:
       "Cleanly quiesce Chromium, save the browser profile to R2, and stop the container immediately to save resources.",
     inputSchema: {
       type: "object",
-      properties: {
-        instance: {
-          type: "string",
-          description: "Optional browser slug or instanceId. Omit to sleep the currently selected browser instance.",
-        },
-      },
+      properties: {},
       additionalProperties: false,
     },
     annotations: {
-      title: "Sleep browser instance",
+      title: "Sleep browser",
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: true,
@@ -198,25 +87,19 @@ export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
-    name: "browsish_delete_instance",
+    name: "browsish_reset_browser",
     description:
-      "Permanently delete a browser instance from the user's account, stopping its container and deleting its saved profile if owned by the user.",
+      "Stop the browser container and permanently wipe its saved data directory (cookies, logins, localStorage, extensions, history, and open tabs) so the next start begins with a fresh Chromium profile.",
     inputSchema: {
       type: "object",
-      properties: {
-        instance: {
-          type: "string",
-          description: "The slug or instanceId of the browser instance to delete.",
-        },
-      },
-      required: ["instance"],
+      properties: {},
       additionalProperties: false,
     },
     annotations: {
-      title: "Delete browser instance",
+      title: "Reset browser data directory",
       readOnlyHint: false,
       destructiveHint: true,
-      idempotentHint: false,
+      idempotentHint: true,
       openWorldHint: false,
     },
   },
@@ -227,10 +110,6 @@ export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        instance: {
-          type: "string",
-          description: "Optional browser slug or instanceId. Omit to record the currently selected browser instance.",
-        },
         format: {
           type: "string",
           enum: ["mp4", "webm"],
@@ -270,14 +149,10 @@ export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "browsish_stop_video_recording",
     description:
-      "Stop the active video recording on a browser instance, finalize encoding, upload the video to R2, and return its recordingId and time-limited signed download URL.",
+      "Stop the active video recording on the browser, finalize encoding, upload the video to R2, and return its recordingId and time-limited signed download URL.",
     inputSchema: {
       type: "object",
       properties: {
-        instance: {
-          type: "string",
-          description: "Optional browser slug or instanceId. Omit to stop recording on the currently selected browser instance.",
-        },
         recording_id: {
           type: "string",
           description: "Optional recordingId returned by browsish_start_video_recording to verify which recording is stopped.",
@@ -398,7 +273,7 @@ export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "browsish_tailscale_configure",
     description:
-      "Configure or update account-wide Tailscale across all of the user's Browsish browsers using a reusable/ephemeral Tailscale auth key (tskey-auth-...) and/or select an exit node (or pass empty string '' for direct Cloudflare egress).",
+      "Configure or update Tailscale for the user's Browsish browser using a reusable/ephemeral Tailscale auth key (tskey-auth-...) and/or select an exit node (or pass empty string '' for direct Cloudflare egress).",
     inputSchema: {
       type: "object",
       properties: {
@@ -412,7 +287,7 @@ export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = [
         },
         wake_if_needed: {
           type: "boolean",
-          description: "If true and no browser is currently running, wake the selected browser (creating one if needed) so Tailscale connects and discovers available exit nodes immediately (default: false).",
+          description: "If true and the browser is currently sleeping, wake it so Tailscale connects and discovers available exit nodes immediately (default: false).",
         },
       },
       additionalProperties: false,
@@ -428,7 +303,7 @@ export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "browsish_tailscale_disconnect",
     description:
-      "Disconnect account-wide Tailscale, clear the saved auth key, and switch all running browsers back to direct egress.",
+      "Disconnect Tailscale, clear the saved auth key, and switch the browser back to direct egress.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -492,41 +367,26 @@ export interface McpRecordingSummary {
 }
 
 export interface McpBackend {
-  listInstances(): Promise<{
-    selectedSlug: string | null;
-    instances: McpInstanceSummary[];
-  }>;
-  createInstance(params: {
-    label?: string | null;
-    startUrl?: string | null;
-    select?: boolean;
-    wake?: boolean;
-  }): Promise<McpInstanceSummary>;
-  selectInstance(identifier: string): Promise<McpInstanceSummary>;
-  getInstanceStatus(identifier?: string | null): Promise<{
-    instance: McpInstanceSummary;
+  getBrowserStatus(params?: { wake?: boolean }): Promise<{
+    browser: McpInstanceSummary;
     idleMs: number | null;
     tabs: Array<{ tab_id: number; title: string; url: string; is_loading?: boolean }>;
     activeTabId: number;
   }>;
-  renameInstance(identifier: string, label: string): Promise<McpInstanceSummary>;
-  snapshotInstance(identifier?: string | null): Promise<{
-    instance: McpInstanceSummary;
+  snapshotBrowser(): Promise<{
+    browser: McpInstanceSummary;
     snapshot: { snapshot_id: string; size_bytes: number; updated_at: number };
   }>;
-  sleepInstance(identifier?: string | null): Promise<{
-    instance: McpInstanceSummary;
+  sleepBrowser(): Promise<{
+    browser: McpInstanceSummary;
     alreadyStopped?: boolean;
     snapshot?: { snapshot_id: string; size_bytes: number; updated_at: number } | null;
   }>;
-  deleteInstance(identifier: string): Promise<{
-    slug: string;
-    instanceId: string;
-    label: string;
-    destroyed: boolean;
+  resetBrowser(): Promise<{
+    browser: McpInstanceSummary;
+    reset: boolean;
   }>;
   startVideoRecording(params: {
-    instance?: string | null;
     format?: "mp4" | "webm";
     fps?: number;
     quality?: number;
@@ -547,7 +407,6 @@ export interface McpBackend {
     targetTitle: string;
   }>;
   stopVideoRecording(params: {
-    instance?: string | null;
     recordingId?: string | null;
     expiresInSeconds?: number;
   }): Promise<{
@@ -590,7 +449,6 @@ export interface McpBackend {
   }): Promise<Record<string, unknown>>;
   disconnectTailscale(): Promise<Record<string, unknown>>;
   callContainerTool(params: {
-    instance?: string | null;
     name: string;
     arguments: Record<string, unknown>;
   }): Promise<{
@@ -682,78 +540,63 @@ async function executeToolCall(
 
   try {
     switch (name) {
-      case "browsish_list_instances": {
-        const res = await backend.listInstances();
-        return textResult(res);
-      }
-
-      case "browsish_create_instance": {
-        const label = optionalString(args, "label");
-        const startUrl = optionalString(args, "start_url");
-        const select = typeof args.select === "boolean" ? args.select : true;
+      case "browsish_get_browser": {
         const wake = typeof args.wake === "boolean" ? args.wake : false;
-        const created = await backend.createInstance({ label, startUrl, select, wake });
-        return textResult(created);
-      }
-
-      case "browsish_select_instance": {
-        const instance = optionalString(args, "instance");
-        if (!instance) {
-          return textResult("Missing required argument: instance", true);
-        }
-        const selected = await backend.selectInstance(instance);
-        return textResult(selected);
-      }
-
-      case "browsish_get_instance_status": {
-        const instance = optionalString(args, "instance");
-        const status = await backend.getInstanceStatus(instance);
+        const status = await backend.getBrowserStatus({ wake });
         return textResult(status);
       }
 
-      case "browsish_rename_instance": {
-        const instance = optionalString(args, "instance");
-        const label = optionalString(args, "label");
-        if (!instance) {
-          return textResult("Missing required argument: instance", true);
-        }
-        if (!label) {
-          return textResult("Missing required argument: label", true);
-        }
-        const renamed = await backend.renameInstance(instance, label);
-        return textResult(renamed);
-      }
-
+      case "browsish_snapshot_browser":
       case "browsish_snapshot_instance": {
-        const instance = optionalString(args, "instance");
-        const res = await backend.snapshotInstance(instance);
+        const res = await backend.snapshotBrowser();
         return textResult(res);
       }
 
+      case "browsish_sleep_browser":
       case "browsish_sleep_instance": {
-        const instance = optionalString(args, "instance");
-        const res = await backend.sleepInstance(instance);
+        const res = await backend.sleepBrowser();
         return textResult(res);
       }
 
-      case "browsish_delete_instance": {
-        const instance = optionalString(args, "instance");
-        if (!instance) {
-          return textResult("Missing required argument: instance", true);
-        }
-        const res = await backend.deleteInstance(instance);
+      case "browsish_reset_browser": {
+        const res = await backend.resetBrowser();
         return textResult(res);
+      }
+
+      // Legacy aliases for older desktop app binaries that still query multi-instance tool names.
+      case "browsish_list_instances": {
+        const status = await backend.getBrowserStatus({ wake: false });
+        return textResult({
+          selectedSlug: status.browser.slug,
+          selectedInstanceId: status.browser.instanceId,
+          instances: [status.browser],
+        });
+      }
+
+      case "browsish_create_instance": {
+        const wake = typeof args.wake === "boolean" ? args.wake : false;
+        const status = await backend.getBrowserStatus({ wake });
+        return textResult(status.browser);
+      }
+
+      case "browsish_get_instance_status": {
+        const status = await backend.getBrowserStatus({ wake: false });
+        return textResult({
+          instance: status.browser,
+          browser: status.browser,
+          idleMs: status.idleMs,
+          tabs: status.tabs,
+          activeTabId: status.activeTabId,
+        });
       }
 
       case "browsish_start_video_recording": {
-        const instance = optionalString(args, "instance");
         const format =
           args.format === "webm" ? "webm" : args.format === "mp4" || args.format === undefined ? "mp4" : null;
         if (!format) {
           return textResult("Invalid format: expected 'mp4' or 'webm'", true);
         }
         const res = await backend.startVideoRecording({
-          instance,
           format,
           fps: optionalNumber(args, "fps"),
           quality: optionalNumber(args, "quality"),
@@ -765,11 +608,9 @@ async function executeToolCall(
       }
 
       case "browsish_stop_video_recording": {
-        const instance = optionalString(args, "instance");
         const recordingId = optionalString(args, "recording_id");
         const expiresInSeconds = optionalNumber(args, "expires_in_seconds");
         const res = await backend.stopVideoRecording({
-          instance,
           recordingId,
           expiresInSeconds,
         });
@@ -833,12 +674,10 @@ async function executeToolCall(
         if (!CONTAINER_TOOL_NAMES.has(name)) {
           return textResult(`Unknown tool: ${name}`, true);
         }
-        const targetInstance = optionalString(args, "instance");
         const forwardedArgs: Record<string, unknown> = { ...args };
         delete forwardedArgs.instance;
 
         const { result } = await backend.callContainerTool({
-          instance: targetInstance,
           name,
           arguments: forwardedArgs,
         });

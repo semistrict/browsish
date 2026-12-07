@@ -1,14 +1,13 @@
 // Per-user SQLite Durable Object (one per Bouncer `sub`) managing a user's
-// browser instances, recordings, MCP selection and account-wide Tailscale config.
+// single persistent browser, recordings, quota, and Tailscale config.
 // Bouncer sessions themselves live in the SDK's sealed session cookie.
 
 import { DurableObject } from "cloudflare:workers";
 import {
-  generateUserInstanceId,
-  normalizeInstanceSlug,
+  computeDefaultUserInstanceId,
+  computeUserInstancePrefix,
 } from "./auth.ts";
 import {
-  MAX_TRIAL_INSTANCES_PER_USER,
   computeBillableDeltaMs,
   resolveInitialQuotaTier,
   summarizeQuota,
@@ -18,7 +17,7 @@ import {
 } from "./quota.ts";
 import type { TailscaleExitNode } from "./tailscale.ts";
 
-export const MAX_INSTANCES_PER_USER = 20;
+export const MAX_INSTANCES_PER_USER = 1;
 
 export type UserInstanceRecord = {
   slug: string;
@@ -133,26 +132,16 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
     this.ctx.storage.sql.exec("DELETE FROM auth_state WHERE key = ?", key);
   }
 
-  async listInstances(): Promise<UserInstanceRecord[]> {
-    return this.ctx.storage.sql
+  async getBrowser(userSub: string): Promise<UserInstanceRecord | null> {
+    const prefix = await computeUserInstancePrefix(userSub);
+    const rows = this.ctx.storage.sql
       .exec<UserInstanceRecord>(
         `SELECT slug, instance_id, label, start_url, created_at, last_opened_at
          FROM user_instances
          ORDER BY last_opened_at DESC, created_at DESC`,
       )
       .toArray();
-  }
-
-  async getInstance(slug: string): Promise<UserInstanceRecord | null> {
-    const rows = this.ctx.storage.sql
-      .exec<UserInstanceRecord>(
-        `SELECT slug, instance_id, label, start_url, created_at, last_opened_at
-         FROM user_instances
-         WHERE slug = ?`,
-        slug,
-      )
-      .toArray();
-    return rows.length > 0 ? rows[0] : null;
+    return rows.find((r) => r.instance_id.startsWith(prefix)) ?? null;
   }
 
   async getInstanceById(instanceId: string): Promise<UserInstanceRecord | null> {
@@ -165,39 +154,6 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
       )
       .toArray();
     return rows.length > 0 ? rows[0] : null;
-  }
-
-  async resolveInstance(identifier: string): Promise<UserInstanceRecord | null> {
-    const trimmed = identifier.trim();
-    if (!trimmed) return null;
-    const bySlug = await this.getInstance(trimmed);
-    if (bySlug) return bySlug;
-    return this.getInstanceById(trimmed);
-  }
-
-  async getMcpSelectedSlug(): Promise<string | null> {
-    return this.getAuthValue("mcp_selected_slug");
-  }
-
-  async setMcpSelectedSlug(slug: string | null): Promise<void> {
-    if (slug && slug.trim()) {
-      this.setAuthValue("mcp_selected_slug", slug.trim());
-    } else {
-      this.deleteAuthValue("mcp_selected_slug");
-    }
-  }
-
-  private allocateUniqueSlug(
-    existingSlugs: Set<string>,
-    baseSlug: string,
-  ): string {
-    let slug = baseSlug;
-    let suffix = 2;
-    while (existingSlugs.has(slug)) {
-      const tag = `-${suffix++}`;
-      slug = `${baseSlug.slice(0, 32 - tag.length)}${tag}`;
-    }
-    return slug;
   }
 
   private listActiveLeases(): ActiveLeaseRow[] {
@@ -366,13 +322,17 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
     return this.getQuotaSummary(nowMs);
   }
 
-  async createInstance(params: {
+  async ensureBrowser(params: {
     userSub: string;
-    label?: string | null;
     startUrl?: string | null;
   }): Promise<
-    { ok: true; instance: UserInstanceRecord } | { ok: false; error: string; status: number }
+    { ok: true; instance: UserInstanceRecord; created: boolean } | { ok: false; error: string; status: number }
   > {
+    const existing = await this.getBrowser(params.userSub);
+    if (existing) {
+      return { ok: true, instance: existing, created: false };
+    }
+
     const quota = await this.getQuotaSummary();
     if (quota.tier === "trial" && quota.exhausted) {
       const mins = Math.round((quota.limitMs ?? 600_000) / 60_000);
@@ -382,41 +342,13 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
         status: 403,
       };
     }
-    const existing = await this.listInstances();
-    const maxInstances =
-      quota.tier === "trial" ? MAX_TRIAL_INSTANCES_PER_USER : MAX_INSTANCES_PER_USER;
-    if (existing.length >= maxInstances) {
-      return {
-        ok: false,
-        error: `Maximum of ${maxInstances} browsers reached. Remove an existing browser first.`,
-        status: 400,
-      };
-    }
 
-    const existingSlugs = new Set(existing.map((r) => r.slug));
-    const rawLabel = (params.label ?? "").trim().slice(0, 48);
-    let slug: string;
-    let label: string;
-
-    if (rawLabel) {
-      const baseSlug = normalizeInstanceSlug(rawLabel) || "browser";
-      slug = this.allocateUniqueSlug(existingSlugs, baseSlug);
-      label = rawLabel;
-    } else {
-      let num = 1;
-      while (existingSlugs.has(`browser-${num}`)) {
-        num++;
-      }
-      slug = `browser-${num}`;
-      label = `Browser ${num}`;
-    }
-
-    const instanceId = await generateUserInstanceId(params.userSub, slug);
+    const instanceId = await computeDefaultUserInstanceId(params.userSub);
     const now = Date.now();
     const record: UserInstanceRecord = {
-      slug,
+      slug: "default",
       instance_id: instanceId,
-      label,
+      label: "Browser",
       start_url: params.startUrl ?? null,
       created_at: now,
       last_opened_at: now,
@@ -424,7 +356,12 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
 
     this.ctx.storage.sql.exec(
       `INSERT INTO user_instances (slug, instance_id, label, start_url, created_at, last_opened_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(slug) DO UPDATE SET
+         instance_id = excluded.instance_id,
+         label = excluded.label,
+         start_url = excluded.start_url,
+         last_opened_at = excluded.last_opened_at`,
       record.slug,
       record.instance_id,
       record.label,
@@ -433,100 +370,36 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
       record.last_opened_at,
     );
 
-    return { ok: true, instance: record };
+    return { ok: true, instance: record, created: true };
   }
 
-  async recordVisitedInstance(params: {
-    instanceId: string;
-    startUrl?: string | null;
-  }): Promise<UserInstanceRecord | null> {
+  async touchBrowser(userSub: string): Promise<UserInstanceRecord | null> {
+    const existing = await this.getBrowser(userSub);
+    if (!existing) return null;
     const now = Date.now();
-    const existing = await this.getInstanceById(params.instanceId);
-    if (existing) {
-      this.ctx.storage.sql.exec(
-        "UPDATE user_instances SET last_opened_at = ? WHERE instance_id = ?",
-        now,
-        params.instanceId,
-      );
-      return { ...existing, last_opened_at: now };
-    }
+    this.ctx.storage.sql.exec(
+      "UPDATE user_instances SET last_opened_at = ? WHERE instance_id = ?",
+      now,
+      existing.instance_id,
+    );
+    return { ...existing, last_opened_at: now };
+  }
 
-    const all = await this.listInstances();
-    if (all.length >= MAX_INSTANCES_PER_USER) {
+  async recordBrowserVisit(params: {
+    userSub: string;
+    instanceId: string;
+  }): Promise<UserInstanceRecord | null> {
+    const primary = await this.getBrowser(params.userSub);
+    if (!primary || primary.instance_id !== params.instanceId) {
       return null;
     }
-
-    const existingSlugs = new Set(all.map((r) => r.slug));
-    // Derive a friendly display name from either u-<10hex>-<slug>-<6hex> or a raw instanceId.
-    const scopedMatch = /^u-[0-9a-f]{10}-(.+)-[0-9a-f]{6}$/.exec(params.instanceId);
-    const derivedRaw = scopedMatch ? scopedMatch[1] : params.instanceId;
-    const baseSlug = normalizeInstanceSlug(derivedRaw) || "browser";
-    const slug = this.allocateUniqueSlug(existingSlugs, baseSlug);
-    const label = derivedRaw.slice(0, 48) || slug;
-
-    const record: UserInstanceRecord = {
-      slug,
-      instance_id: params.instanceId,
-      label,
-      start_url: params.startUrl ?? null,
-      created_at: now,
-      last_opened_at: now,
-    };
-
-    this.ctx.storage.sql.exec(
-      `INSERT INTO user_instances (slug, instance_id, label, start_url, created_at, last_opened_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      record.slug,
-      record.instance_id,
-      record.label,
-      record.start_url,
-      record.created_at,
-      record.last_opened_at,
-    );
-
-    return record;
-  }
-
-  async renameInstance(
-    slug: string,
-    rawLabel: string,
-  ): Promise<
-    { ok: true; instance: UserInstanceRecord } | { ok: false; error: string; status: number }
-  > {
-    const label = rawLabel.trim().slice(0, 48);
-    if (!label) {
-      return { ok: false, error: "Browser name cannot be empty", status: 400 };
-    }
-    const existing = await this.getInstance(slug);
-    if (!existing) {
-      return { ok: false, error: "Browser not found", status: 404 };
-    }
-    this.ctx.storage.sql.exec(
-      "UPDATE user_instances SET label = ? WHERE slug = ?",
-      label,
-      slug,
-    );
-    return { ok: true, instance: { ...existing, label } };
-  }
-
-  async touchInstance(slug: string): Promise<UserInstanceRecord | null> {
     const now = Date.now();
     this.ctx.storage.sql.exec(
-      "UPDATE user_instances SET last_opened_at = ? WHERE slug = ?",
+      "UPDATE user_instances SET last_opened_at = ? WHERE instance_id = ?",
       now,
-      slug,
+      primary.instance_id,
     );
-    return this.getInstance(slug);
-  }
-
-  async deleteInstance(slug: string): Promise<UserInstanceRecord | null> {
-    const existing = await this.getInstance(slug);
-    if (!existing) return null;
-    this.ctx.storage.sql.exec("DELETE FROM user_instances WHERE slug = ?", slug);
-    if (this.getAuthValue("mcp_selected_slug") === slug) {
-      this.deleteAuthValue("mcp_selected_slug");
-    }
-    return existing;
+    return { ...primary, last_opened_at: now };
   }
 
   private readAccountTailscale(): AccountTailscaleInternalConfig {

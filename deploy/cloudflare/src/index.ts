@@ -1214,50 +1214,6 @@ function buildInjectedClientSnippet(params: {
     }
 
     if (CFG.hasDashboard) {
-      const popover = document.createElement("div");
-      popover.id = "browsish-switcher-popover";
-      popover.setAttribute("role", "dialog");
-      popover.setAttribute("aria-label", "Your browsers");
-
-      const head = document.createElement("div");
-      head.className = "bsw-head";
-      const title = document.createElement("span");
-      title.className = "bsw-title";
-      title.textContent = "Your browsers";
-      const newBtn = document.createElement("button");
-      newBtn.type = "button";
-      newBtn.className = "bsw-new-btn";
-      newBtn.textContent = "+ New";
-      head.appendChild(title);
-      head.appendChild(newBtn);
-
-      const list = document.createElement("div");
-      list.className = "bsw-list";
-
-      const foot = document.createElement("div");
-      foot.className = "bsw-foot";
-      const allLink = document.createElement("a");
-      allLink.href = "/";
-      allLink.textContent = "Manage all browsers →";
-      foot.appendChild(allLink);
-      if (CFG.mode === "rw") {
-        const mTsBtn = document.createElement("button");
-        mTsBtn.type = "button";
-        mTsBtn.className = "bts-btn bts-btn-sm";
-        mTsBtn.textContent = "Tailnet";
-        mTsBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          popover.classList.remove("open");
-          window.dispatchEvent(new CustomEvent("browsish:open-tailnet"));
-        });
-        foot.appendChild(mTsBtn);
-      }
-
-      popover.appendChild(head);
-      popover.appendChild(list);
-      popover.appendChild(foot);
-      document.body.appendChild(popover);
-
       const overlay = document.createElement("div");
       overlay.id = "browsish-switch-overlay";
       overlay.setAttribute("role", "status");
@@ -1294,167 +1250,63 @@ function buildInjectedClientSnippet(params: {
       }
       window.addEventListener("pageshow", () => {
         hideSwitchLoading();
-        newBtn.disabled = false;
-        newBtn.textContent = "+ New";
       });
-
-      let loadingList = false;
-      async function refreshSwitcherList() {
-        if (loadingList) return;
-        loadingList = true;
-        list.innerHTML = '<div class="bsw-msg">Loading…</div>';
-        try {
-          const res = await origFetch("/api/instances", { cache: "no-store" });
-          if (res.status === 401) {
-            location.href = "/auth/login";
-            return;
-          }
-          const data = await res.json();
-          const items = Array.isArray(data.instances) ? data.instances : [];
-          list.textContent = "";
-          if (!items.length) {
-            list.innerHTML = '<div class="bsw-msg">No saved browsers yet.</div>';
-            return;
-          }
-          for (const item of items) {
-            const isCurrent = item.instanceId === CFG.instanceId;
-            const a = document.createElement("a");
-            a.className = "bsw-item" + (isCurrent ? " current" : "");
-            a.href = item.readWriteUrl;
-            const left = document.createElement("span");
-            left.className = "bsw-item-left";
-            const dot = document.createElement("span");
-            dot.className = "bsw-dot" + (item.running ? " running" : "");
-            const name = document.createElement("span");
-            name.className = "bsw-name";
-            name.textContent = item.label || item.slug;
-            left.appendChild(dot);
-            left.appendChild(name);
-            a.appendChild(left);
-            const tag = document.createElement("span");
-            tag.className = "bsw-tag";
-            if (isCurrent) {
-              tag.textContent = "current";
-              a.appendChild(tag);
-            }
-            a.addEventListener("click", (e) => {
-              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                return;
-              }
-              if (isCurrent) {
-                e.preventDefault();
-                popover.classList.remove("open");
-                return;
-              }
-              dot.className = "bsw-spinner";
-              popover.classList.remove("open");
-              const labelText = item.label || item.slug;
-              const isUpgrade = Boolean(item.needsUpgrade);
-              showSwitchLoading(
-                (isUpgrade ? "Upgrading " : item.running ? "Opening " : "Waking ") + labelText + "…",
-                isUpgrade
-                  ? "Migrating saved profile to latest image (one-time)…"
-                  : item.running
-                    ? "Connecting to your running browser…"
-                    : "Starting container and restoring saved session…",
-              );
-            });
-            list.appendChild(a);
-          }
-        } catch {
-          list.innerHTML = '<div class="bsw-msg">Could not load browsers.</div>';
-        } finally {
-          loadingList = false;
-        }
-      }
-
-      newBtn.addEventListener("click", async () => {
-        newBtn.disabled = true;
-        newBtn.textContent = "Starting…";
-        popover.classList.remove("open");
-        showSwitchLoading(
-          "Starting new browser…",
-          "Provisioning your cloud Chromium instance…",
-        );
-        try {
-          const res = await origFetch("/api/instances", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: "{}",
-          });
-          if (res.status === 401) {
-            location.href = "/auth/login";
-            return;
-          }
-          const data = await res.json();
-          if (res.ok && data.readWriteUrl) {
-            if (overlaySub) overlaySub.textContent = "Booting Chromium and connecting…";
-            location.href = data.readWriteUrl;
-            return;
-          }
-          hideSwitchLoading();
-          newBtn.disabled = false;
-          newBtn.textContent = "+ New";
-        } catch {
-          hideSwitchLoading();
-          newBtn.disabled = false;
-          newBtn.textContent = "+ New";
-        }
-      });
-
-      function togglePopover(e) {
-        if (e) e.stopPropagation();
-        closeChromeMenu();
-        const willOpen = !popover.classList.contains("open");
-        popover.classList.toggle("open", willOpen);
-        if (willOpen) {
-          refreshSwitcherList();
-        }
-      }
 
       const btnDash = document.createElement("button");
       btnDash.type = "button";
       btnDash.className = "browsish-share-btn";
-      btnDash.textContent = menuCloudSlot ? "Browsers ▾" : "browsers ▾";
-      btnDash.title = "Switch browser or start a new one";
-      btnDash.addEventListener("click", togglePopover);
+      btnDash.textContent = menuCloudSlot ? "Dashboard" : "dashboard";
+      btnDash.title = "Open Browsish dashboard";
+      btnDash.addEventListener("click", () => {
+        closeChromeMenu();
+        location.href = "/";
+      });
       group.appendChild(btnDash);
 
-      const mobileBar = document.getElementById("mobile-bar");
-      const mobileMenuBtn = document.getElementById("m-btn-menu");
-      if (mobileBar && !document.getElementById("m-btn-browsers")) {
-        const mBtn = document.createElement("button");
-        mBtn.id = "m-btn-browsers";
-        mBtn.type = "button";
-        mBtn.className = "m-btn";
-        mBtn.setAttribute("aria-label", "Switch or start browser");
-        mBtn.title = "Your browsers";
-        mBtn.innerHTML = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><path d="M11.5 9v5M9 11.5h5"/></svg>';
-        mBtn.addEventListener("click", togglePopover);
-        if (mobileMenuBtn && mobileMenuBtn.parentNode === mobileBar) {
-          mobileBar.insertBefore(mBtn, mobileMenuBtn);
-        } else {
-          mobileBar.appendChild(mBtn);
-        }
+      if (CFG.mode === "rw") {
+        const btnReset = document.createElement("button");
+        btnReset.type = "button";
+        btnReset.className = "browsish-share-btn";
+        btnReset.style.color = "#fca5a5";
+        btnReset.textContent = menuCloudSlot ? "Reset data dir" : "reset data dir";
+        btnReset.title = "Wipe saved cookies, logins, extensions, history, and tabs";
+        btnReset.addEventListener("click", async () => {
+          closeChromeMenu();
+          if (
+            !window.confirm(
+              "Reset your browser data directory? This stops the browser and permanently clears cookies, logins, extensions, history, and open tabs.",
+            )
+          ) {
+            return;
+          }
+          btnReset.disabled = true;
+          showSwitchLoading(
+            "Resetting data directory…",
+            "Stopping browser and clearing saved profile…",
+          );
+          try {
+            const res = await origFetch("/api/browser/reset", { method: "POST" });
+            if (res.status === 401) {
+              location.href = "/auth/login";
+              return;
+            }
+            if (!res.ok) {
+              const data = await res.json().catch(() => ({}));
+              hideSwitchLoading();
+              btnReset.disabled = false;
+              window.alert(data.error || "Failed to reset browser data directory");
+              return;
+            }
+            if (overlaySub) overlaySub.textContent = "Starting fresh browser…";
+            location.reload();
+          } catch (err) {
+            hideSwitchLoading();
+            btnReset.disabled = false;
+            window.alert("Reset failed: " + (err && err.message ? err.message : String(err)));
+          }
+        });
+        group.appendChild(btnReset);
       }
-
-      document.addEventListener("click", (e) => {
-        if (!popover.classList.contains("open")) return;
-        const target = e.target;
-        if (
-          target instanceof Node &&
-          !popover.contains(target) &&
-          target !== btnDash &&
-          !(target instanceof Element && target.closest("#m-btn-browsers"))
-        ) {
-          popover.classList.remove("open");
-        }
-      });
-      document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape" && popover.classList.contains("open")) {
-          popover.classList.remove("open");
-        }
-      });
     }
 
     if (CFG.mode === "rw") {
@@ -1475,7 +1327,7 @@ function buildInjectedClientSnippet(params: {
       tsHead.className = "bsw-head";
       const tsTitle = document.createElement("span");
       tsTitle.className = "bsw-title";
-      tsTitle.textContent = CFG.hasDashboard ? "Account Tailnet (all browsers)" : "Tailscale Exit Node";
+      tsTitle.textContent = "Tailscale Exit Node";
       const tsClose = document.createElement("button");
       tsClose.type = "button";
       tsClose.className = "bts-btn bts-btn-sm";
@@ -4557,8 +4409,9 @@ export class BrowsishContainer extends DurableObject<Env> {
           }
         }
         if (container.running) {
-          await this.destroyAndWait("Instance removed by user");
+          await this.destroyAndWait("Browser data directory reset by user");
         }
+        await this.endOwnerQuotaLease(instanceId);
         const archive = this.getProfileArchive();
         if (archive) {
           try {
@@ -4927,12 +4780,10 @@ function createUserMcpBackend(
 
   const enrichRecord = async (
     record: UserInstanceRecord,
-    selectedSlug: string | null,
   ): Promise<McpInstanceSummary> => {
-    const [status, urls, owned] = await Promise.all([
+    const [status, urls] = await Promise.all([
       fetchContainerDetailedStatus(env, record.instance_id),
       buildInstanceUrls(env.SHARED_SECRET, origin, record),
-      isOwnedUserInstanceId(userSub, record.instance_id),
     ]);
     return {
       slug: record.slug,
@@ -4941,8 +4792,8 @@ function createUserMcpBackend(
       startUrl: record.start_url,
       createdAt: record.created_at,
       lastOpenedAt: record.last_opened_at,
-      owned,
-      selected: selectedSlug === record.slug,
+      owned: true,
+      selected: true,
       running: status.running,
       needsUpgrade: status.needsUpgrade,
       snapshotSizeBytes: status.snapshotSizeBytes,
@@ -4962,42 +4813,15 @@ function createUserMcpBackend(
     };
   };
 
-  const resolveRecord = async (
-    identifier: string | null | undefined,
-    autoCreate: boolean,
-  ): Promise<UserInstanceRecord> => {
-    if (identifier && identifier.trim()) {
-      const found = await userStub.resolveInstance(identifier);
-      if (!found) {
-        throw new Error(
-          `Browser instance "${identifier}" not found. Call browsish_list_instances to see available instances.`,
-        );
-      }
-      return found;
+  const ensureBrowserRecord = async (): Promise<UserInstanceRecord> => {
+    const ensured = await userStub.ensureBrowser({ userSub });
+    if (!ensured.ok) {
+      throw new Error(ensured.error);
     }
-
-    const selectedSlug = await userStub.getMcpSelectedSlug();
-    if (selectedSlug) {
-      const selected = await userStub.getInstance(selectedSlug);
-      if (selected) return selected;
+    if (ensured.created) {
+      await bindInstanceOwner(env, ensured.instance.instance_id, userSub);
     }
-
-    const all = await userStub.listInstances();
-    if (all.length > 0) {
-      await userStub.setMcpSelectedSlug(all[0].slug);
-      return all[0];
-    }
-
-    if (!autoCreate) {
-      throw new Error("No browser instances exist yet. Call browsish_create_instance first.");
-    }
-
-    const created = await userStub.createInstance({ userSub });
-    if (!created.ok) {
-      throw new Error(created.error);
-    }
-    await userStub.setMcpSelectedSlug(created.instance.slug);
-    return created.instance;
+    return ensured.instance;
   };
 
   const toRecordingSummary = (rec: UserRecordingRecord): McpRecordingSummary => ({
@@ -5043,54 +4867,20 @@ function createUserMcpBackend(
   };
 
   return {
-    async listInstances() {
-      const [records, selectedSlug] = await Promise.all([
-        userStub.listInstances(),
-        userStub.getMcpSelectedSlug(),
-      ]);
-      const effectiveSelected =
-        selectedSlug && records.some((r) => r.slug === selectedSlug)
-          ? selectedSlug
-          : records[0]?.slug ?? null;
-      const instances = await Promise.all(
-        records.map((r) => enrichRecord(r, effectiveSelected)),
-      );
-      return { selectedSlug: effectiveSelected, instances };
-    },
-
-    async createInstance(params) {
-      let validatedStartUrl: string | null = null;
-      if (params.startUrl) {
-        validatedStartUrl = sanitizeStartUrl(params.startUrl);
-        if (!validatedStartUrl) {
-          throw new Error("start_url must be a valid http:// or https:// URL");
-        }
-      }
-      const created = await userStub.createInstance({
-        userSub,
-        label: params.label ?? null,
-        startUrl: validatedStartUrl,
-      });
-      if (!created.ok) {
-        throw new Error(created.error);
-      }
-      await bindInstanceOwner(env, created.instance.instance_id, userSub);
-      const shouldSelect = params.select !== false;
-      if (shouldSelect) {
-        await userStub.setMcpSelectedSlug(created.instance.slug);
-      }
-      if (params.wake) {
+    async getBrowserStatus(params) {
+      const record = await ensureBrowserRecord();
+      if (params?.wake) {
         const tsHeaders = await buildAccountTsHeaders();
-        const stub = env.BROWSISH.getByName(created.instance.instance_id);
+        const stub = env.BROWSISH.getByName(record.instance_id);
         const wakeRes = await stub.fetch(
           new Request("http://container/_browsish/internal/wake", {
             method: "POST",
             headers: {
-              [TRUSTED_INSTANCE_HEADER]: created.instance.instance_id,
+              [TRUSTED_INSTANCE_HEADER]: record.instance_id,
               [TRUSTED_MODE_HEADER]: "rw",
               [TRUSTED_ORIGIN_HEADER]: origin,
-              ...(created.instance.start_url
-                ? { [TRUSTED_START_URL_HEADER]: created.instance.start_url }
+              ...(record.start_url
+                ? { [TRUSTED_START_URL_HEADER]: record.start_url }
                 : {}),
               ...tsHeaders,
             },
@@ -5102,26 +4892,10 @@ function createUserMcpBackend(
         }
         await wakeRes.body?.cancel();
       }
-      const selectedSlug = shouldSelect
-        ? created.instance.slug
-        : await userStub.getMcpSelectedSlug();
-      return enrichRecord(created.instance, selectedSlug);
-    },
 
-    async selectInstance(identifier) {
-      const found = await resolveRecord(identifier, false);
-      await userStub.setMcpSelectedSlug(found.slug);
-      await userStub.touchInstance(found.slug);
-      return enrichRecord(found, found.slug);
-    },
-
-    async getInstanceStatus(identifier) {
-      const record = await resolveRecord(identifier, false);
-      const [selectedSlug, detail, urls, owned, tabsRes] = await Promise.all([
-        userStub.getMcpSelectedSlug(),
+      const [detail, urls, tabsRes] = await Promise.all([
         fetchContainerDetailedStatus(env, record.instance_id),
         buildInstanceUrls(env.SHARED_SECRET, origin, record),
-        isOwnedUserInstanceId(userSub, record.instance_id),
         env.BROWSISH.getByName(record.instance_id)
           .fetch(
             new Request("http://container/_browsish/internal/tabs", {
@@ -5140,15 +4914,15 @@ function createUserMcpBackend(
         tabs?: Array<{ tab_id: number; title: string; url: string; is_loading?: boolean }>;
       } | null;
       return {
-        instance: {
+        browser: {
           slug: record.slug,
           instanceId: record.instance_id,
           label: record.label,
           startUrl: record.start_url,
           createdAt: record.created_at,
           lastOpenedAt: record.last_opened_at,
-          owned,
-          selected: selectedSlug === record.slug,
+          owned: true,
+          selected: true,
           running: detail.running,
           needsUpgrade: detail.needsUpgrade,
           snapshotSizeBytes: detail.snapshotSizeBytes,
@@ -5163,18 +4937,8 @@ function createUserMcpBackend(
       };
     },
 
-    async renameInstance(identifier, label) {
-      const record = await resolveRecord(identifier, false);
-      const renamed = await userStub.renameInstance(record.slug, label);
-      if (!renamed.ok) {
-        throw new Error(renamed.error);
-      }
-      const selectedSlug = await userStub.getMcpSelectedSlug();
-      return enrichRecord(renamed.instance, selectedSlug);
-    },
-
-    async snapshotInstance(identifier) {
-      const record = await resolveRecord(identifier, false);
+    async snapshotBrowser() {
+      const record = await ensureBrowserRecord();
       const stub = env.BROWSISH.getByName(record.instance_id);
       const res = await stub.fetch(
         new Request("http://container/_browsish/snapshot", {
@@ -5193,15 +4957,14 @@ function createUserMcpBackend(
       if (!res.ok || !data.snapshot) {
         throw new Error(data.error || `Snapshot failed (${res.status})`);
       }
-      const selectedSlug = await userStub.getMcpSelectedSlug();
       return {
-        instance: await enrichRecord(record, selectedSlug),
+        browser: await enrichRecord(record),
         snapshot: data.snapshot,
       };
     },
 
-    async sleepInstance(identifier) {
-      const record = await resolveRecord(identifier, false);
+    async sleepBrowser() {
+      const record = await ensureBrowserRecord();
       const stub = env.BROWSISH.getByName(record.instance_id);
       const res = await stub.fetch(
         new Request("http://container/_browsish/sleep", {
@@ -5221,34 +4984,28 @@ function createUserMcpBackend(
       if (!res.ok) {
         throw new Error(data.error || `Sleep failed (${res.status})`);
       }
-      const selectedSlug = await userStub.getMcpSelectedSlug();
       return {
-        instance: await enrichRecord(record, selectedSlug),
+        browser: await enrichRecord(record),
         alreadyStopped: Boolean(data.alreadyStopped),
         snapshot: data.snapshot ?? null,
       };
     },
 
-    async deleteInstance(identifier) {
-      const record = await resolveRecord(identifier, false);
-      const owned = await isOwnedUserInstanceId(userSub, record.instance_id);
-      if (owned) {
-        await destroyInstance(env, record.instance_id);
-      }
-      await userStub.deleteInstance(record.slug);
+    async resetBrowser() {
+      const record = await ensureBrowserRecord();
+      await destroyInstance(env, record.instance_id);
+      await bindInstanceOwner(env, record.instance_id, userSub);
       return {
-        slug: record.slug,
-        instanceId: record.instance_id,
-        label: record.label,
-        destroyed: owned,
+        browser: await enrichRecord(record),
+        reset: true,
       };
     },
 
     async startVideoRecording(params) {
-      const record = await resolveRecord(params.instance, true);
+      const record = await ensureBrowserRecord();
       const [tsHeaders] = await Promise.all([
         buildAccountTsHeaders(),
-        userStub.touchInstance(record.slug).catch(() => null),
+        userStub.touchBrowser(userSub).catch(() => null),
       ]);
       const recordingId = `rec_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
       const stub = env.BROWSISH.getByName(record.instance_id);
@@ -5308,7 +5065,7 @@ function createUserMcpBackend(
     },
 
     async stopVideoRecording(params) {
-      const record = await resolveRecord(params.instance, false);
+      const record = await ensureBrowserRecord();
       const userPrefix = (await computeUserInstancePrefix(userSub)).replace(/-$/, "");
       const stub = env.BROWSISH.getByName(record.instance_id);
       const res = await stub.fetch(
@@ -5368,27 +5125,32 @@ function createUserMcpBackend(
 
     async listRecordings(params) {
       const limit = Math.max(1, Math.min(200, Math.round(params.limit ?? 20)));
-      const [saved, instances] = await Promise.all([
+      const [saved, browser] = await Promise.all([
         userStub.listRecordings(limit),
-        userStub.listInstances(),
+        userStub.getBrowser(userSub),
       ]);
-      const activeChecks = await Promise.all(
-        instances.map(async (inst) => {
-          try {
-            const stub = env.BROWSISH.getByName(inst.instance_id);
-            const res = await stub.fetch(
-              new Request("http://container/_browsish/internal/recording/status", {
-                method: "GET",
-                headers: {
-                  [TRUSTED_INSTANCE_HEADER]: inst.instance_id,
-                  [TRUSTED_MODE_HEADER]: "r",
-                },
-              }),
-            );
-            if (!res.ok) {
-              await res.body?.cancel();
-              return null;
-            }
+      const activeRecordings: Array<{
+        instanceSlug: string;
+        instanceId: string;
+        recordingId: string;
+        format: string;
+        fps: number;
+        elapsedMs: number;
+        framesWritten: number;
+      }> = [];
+      if (browser) {
+        try {
+          const stub = env.BROWSISH.getByName(browser.instance_id);
+          const res = await stub.fetch(
+            new Request("http://container/_browsish/internal/recording/status", {
+              method: "GET",
+              headers: {
+                [TRUSTED_INSTANCE_HEADER]: browser.instance_id,
+                [TRUSTED_MODE_HEADER]: "r",
+              },
+            }),
+          );
+          if (res.ok) {
             const data = (await res.json()) as {
               active?: boolean;
               recording?: {
@@ -5399,26 +5161,25 @@ function createUserMcpBackend(
                 framesWritten: number;
               };
             };
-            if (!data.active || !data.recording) return null;
-            return {
-              instanceSlug: inst.slug,
-              instanceId: inst.instance_id,
-              recordingId: data.recording.recordingId,
-              format: data.recording.format,
-              fps: data.recording.fps,
-              elapsedMs: data.recording.elapsedMs,
-              framesWritten: data.recording.framesWritten,
-            };
-          } catch {
-            return null;
+            if (data.active && data.recording) {
+              activeRecordings.push({
+                instanceSlug: browser.slug,
+                instanceId: browser.instance_id,
+                recordingId: data.recording.recordingId,
+                format: data.recording.format,
+                fps: data.recording.fps,
+                elapsedMs: data.recording.elapsedMs,
+                framesWritten: data.recording.framesWritten,
+              });
+            }
+          } else {
+            await res.body?.cancel();
           }
-        }),
-      );
+        } catch {}
+      }
       return {
         recordings: saved.map(toRecordingSummary),
-        activeRecordings: activeChecks.filter(
-          (item): item is NonNullable<typeof item> => item !== null,
-        ),
+        activeRecordings,
       };
     },
 
@@ -5457,29 +5218,25 @@ function createUserMcpBackend(
     },
 
     async getTailscaleStatus(params) {
-      const [publicCfg, internalCfg, records] = await Promise.all([
+      const [publicCfg, internalCfg, browser] = await Promise.all([
         userStub.getTailscaleConfig(),
         userStub.getTailscaleInternalConfig(),
-        userStub.listInstances(),
+        userStub.getBrowser(userSub),
       ]);
-      const statuses = await Promise.all(
-        records.map(async (r) => ({
-          record: r,
-          status: await fetchContainerStatus(env, r.instance_id),
-        })),
-      );
-      const runningRecords = statuses
-        .filter((s) => s.status.running && !s.status.needsUpgrade)
-        .map((s) => s.record);
+      const browserRunning = browser
+        ? await fetchContainerStatus(env, browser.instance_id).then(
+            (st) => st.running && !st.needsUpgrade,
+          )
+        : false;
 
       let latestPublic = publicCfg;
       let liveSummary: TailscaleSummary | null = null;
       let egressIp: string | null = null;
 
-      if (internalCfg.configured && runningRecords.length > 0) {
+      if (internalCfg.configured && browser && browserRunning) {
         const synced = await syncAccountTailscaleToRunningInstances(
           env,
-          [runningRecords[0]],
+          [browser],
           internalCfg,
         );
         if (synced.summary && synced.summary.backendState === "Running") {
@@ -5492,15 +5249,14 @@ function createUserMcpBackend(
         }
       }
 
-      if (params.checkEgressIp && !egressIp && runningRecords.length > 0) {
-        const rec = runningRecords[0];
-        const stub = env.BROWSISH.getByName(rec.instance_id);
+      if (params.checkEgressIp && !egressIp && browser && browserRunning) {
+        const stub = env.BROWSISH.getByName(browser.instance_id);
         const ipRes = await stub
           .fetch(
             new Request("http://container/_browsish/tailscale/ip", {
               method: "GET",
               headers: {
-                [TRUSTED_INSTANCE_HEADER]: rec.instance_id,
+                [TRUSTED_INSTANCE_HEADER]: browser.instance_id,
                 [TRUSTED_MODE_HEADER]: "rw",
               },
             }),
@@ -5514,7 +5270,7 @@ function createUserMcpBackend(
 
       return {
         ...latestPublic,
-        runningBrowsers: runningRecords.length,
+        runningBrowsers: browserRunning ? 1 : 0,
         backendState:
           liveSummary?.backendState ??
           (latestPublic.configured ? "Configured" : "Disconnected"),
@@ -5545,40 +5301,37 @@ function createUserMcpBackend(
         ...(params.exitNode !== undefined ? { exitNode: exitCheck.value } : {}),
       });
       const updatedInternal = await userStub.getTailscaleInternalConfig();
-      let records = await userStub.listInstances();
+      let browser = await userStub.getBrowser(userSub);
 
       if (params.wakeIfNeeded) {
-        const statuses = await Promise.all(
-          records.map(async (r) => ({
-            record: r,
-            status: await fetchContainerStatus(env, r.instance_id),
-          })),
-        );
-        const anyRunning = statuses.some((s) => s.status.running && !s.status.needsUpgrade);
-        if (!anyRunning) {
-          const target = await resolveRecord(null, true);
+        const isRunning = browser
+          ? await fetchContainerStatus(env, browser.instance_id).then(
+              (st) => st.running && !st.needsUpgrade,
+            )
+          : false;
+        if (!isRunning) {
+          browser = await ensureBrowserRecord();
           const tsHeaders = await buildAccountTsHeaders();
-          const stub = env.BROWSISH.getByName(target.instance_id);
+          const stub = env.BROWSISH.getByName(browser.instance_id);
           const wakeRes = await stub.fetch(
             new Request("http://container/_browsish/internal/wake", {
               method: "POST",
               headers: {
-                [TRUSTED_INSTANCE_HEADER]: target.instance_id,
+                [TRUSTED_INSTANCE_HEADER]: browser.instance_id,
                 [TRUSTED_MODE_HEADER]: "rw",
                 [TRUSTED_ORIGIN_HEADER]: origin,
-                ...(target.start_url ? { [TRUSTED_START_URL_HEADER]: target.start_url } : {}),
+                ...(browser.start_url ? { [TRUSTED_START_URL_HEADER]: browser.start_url } : {}),
                 ...tsHeaders,
               },
             }),
           );
           await wakeRes.body?.cancel();
-          records = await userStub.listInstances();
         }
       }
 
       const synced = await syncAccountTailscaleToRunningInstances(
         env,
-        records,
+        browser ? [browser] : [],
         updatedInternal,
       );
       let latestPublic = await userStub.getTailscaleConfig();
@@ -5603,10 +5356,10 @@ function createUserMcpBackend(
     async disconnectTailscale() {
       await userStub.clearTailscaleConfig();
       const clearedInternal = await userStub.getTailscaleInternalConfig();
-      const records = await userStub.listInstances();
+      const browser = await userStub.getBrowser(userSub);
       const synced = await syncAccountTailscaleToRunningInstances(
         env,
-        records,
+        browser ? [browser] : [],
         clearedInternal,
       );
       const latestPublic = await userStub.getTailscaleConfig();
@@ -5619,10 +5372,10 @@ function createUserMcpBackend(
     },
 
     async callContainerTool(params) {
-      const record = await resolveRecord(params.instance, true);
+      const record = await ensureBrowserRecord();
       const [tsHeaders] = await Promise.all([
         buildAccountTsHeaders(),
-        userStub.touchInstance(record.slug).catch(() => null),
+        userStub.touchBrowser(userSub).catch(() => null),
       ]);
 
       const stub = env.BROWSISH.getByName(record.instance_id);
@@ -5845,35 +5598,35 @@ export default {
       }
       const userStub = env.BROWSISH_USERS.getByName(resolved.user.sub);
       const quota = await ensureUserQuota(env, resolved.user);
-      const [records, tailscale] = await Promise.all([
-        userStub.listInstances(),
+      const [ensured, tailscale] = await Promise.all([
+        userStub.ensureBrowser({ userSub: resolved.user.sub }),
         userStub.getTailscaleConfig(),
       ]);
-      const initialInstances: DashboardInitialInstance[] = await Promise.all(
-        records.map(async (record) => {
-          const [urls, owned] = await Promise.all([
-            buildInstanceUrls(env.SHARED_SECRET, url.origin, record),
-            isOwnedUserInstanceId(resolved.user!.sub, record.instance_id),
-          ]);
-          return {
-            slug: record.slug,
-            instanceId: record.instance_id,
-            label: record.label,
-            startUrl: record.start_url,
-            createdAt: record.created_at,
-            lastOpenedAt: record.last_opened_at,
-            owned,
-            readWriteUrl: urls.readWriteUrl,
-            readUrl: urls.readUrl,
-          };
-        }),
-      );
+      let initialBrowser: DashboardInitialInstance | null = null;
+      if (ensured.ok) {
+        if (ensured.created) {
+          await bindInstanceOwner(env, ensured.instance.instance_id, resolved.user.sub);
+        }
+        const record = ensured.instance;
+        const urls = await buildInstanceUrls(env.SHARED_SECRET, url.origin, record);
+        initialBrowser = {
+          slug: record.slug,
+          instanceId: record.instance_id,
+          label: record.label,
+          startUrl: record.start_url,
+          createdAt: record.created_at,
+          lastOpenedAt: record.last_opened_at,
+          owned: true,
+          readWriteUrl: urls.readWriteUrl,
+          readUrl: urls.readUrl,
+        };
+      }
       return appendSetCookie(
         renderDashboardPage({
           session: resolved.user,
           issuerHost,
           origin: url.origin,
-          initialInstances,
+          initialBrowser,
           tailscale,
           quota,
         }),
@@ -5881,7 +5634,7 @@ export default {
       );
     }
 
-    // --- Account-wide Tailscale settings API (applies across ALL user browsers) ---
+    // --- Tailscale settings API (applies to the user's browser) ---
     if (url.pathname === "/api/tailscale" || url.pathname === "/api/tailscale/ip") {
       const resolved = await bouncer.getSession(request);
       if (!resolved.user) {
@@ -5916,11 +5669,21 @@ export default {
       if (url.pathname === "/api/tailscale" && request.method === "GET") {
         const wake =
           url.searchParams.get("wake") === "1" || url.searchParams.get("wake") === "true";
-        const [publicCfg, internalCfg, records] = await Promise.all([
+        const [publicCfg, internalCfg, existingBrowser] = await Promise.all([
           userStub.getTailscaleConfig(),
           userStub.getTailscaleInternalConfig(),
-          userStub.listInstances(),
+          userStub.getBrowser(resolved.user.sub),
         ]);
+        let browser = existingBrowser;
+        if (!browser && wake) {
+          const ensured = await userStub.ensureBrowser({ userSub: resolved.user.sub });
+          if (ensured.ok) {
+            browser = ensured.instance;
+            if (ensured.created) {
+              await bindInstanceOwner(env, browser.instance_id, resolved.user.sub);
+            }
+          }
+        }
 
         let latestPublic: AccountTailscalePublicConfig = publicCfg;
         let runningCount = 0;
@@ -5928,27 +5691,18 @@ export default {
         let egressIp: string | null = null;
         let syncWarning: string | null = null;
 
-        // Check if any browser is running to grab live tailnet/exit-node list.
-        // When explicitly requested with ?wake=1 (e.g. "Refresh exit nodes"), wake one
-        // sleeping browser if none are running so the user can discover exit nodes.
-        const statuses = await Promise.all(
-          records.map(async (r) => ({
-            record: r,
-            status: await fetchContainerStatus(env, r.instance_id),
-          })),
-        );
-        const runningRecords = statuses
-          .filter((s) => s.status.running && !s.status.needsUpgrade)
-          .map((s) => s.record);
-        runningCount = runningRecords.length;
+        const isRunning = browser
+          ? await fetchContainerStatus(env, browser.instance_id).then(
+              (s) => s.running && !s.needsUpgrade,
+            )
+          : false;
+        runningCount = isRunning ? 1 : 0;
 
-        const targetRecord =
-          runningRecords[0] ?? (wake && records.length > 0 ? records[0] : null);
-        if (internalCfg.configured && targetRecord) {
-          const shouldWake = runningRecords.length === 0 && wake;
+        if (internalCfg.configured && browser && (isRunning || wake)) {
+          const shouldWake = !isRunning && wake;
           const synced = await syncAccountTailscaleToRunningInstances(
             env,
-            [targetRecord],
+            [browser],
             internalCfg,
             shouldWake ? { wake: true, publicOrigin: url.origin } : undefined,
           );
@@ -5973,7 +5727,7 @@ export default {
             {
               ...latestPublic,
               runningBrowsers: runningCount,
-              totalBrowsers: records.length,
+              totalBrowsers: browser ? 1 : 0,
               backendState:
                 liveSummary?.backendState ??
                 (latestPublic.configured ? "Configured" : "Disconnected"),
@@ -5990,40 +5744,50 @@ export default {
       if (url.pathname === "/api/tailscale/ip" && request.method === "GET") {
         const wake =
           url.searchParams.get("wake") === "1" || url.searchParams.get("wake") === "true";
-        const [publicCfg, internalCfg, records] = await Promise.all([
+        const [publicCfg, internalCfg, existingBrowser] = await Promise.all([
           userStub.getTailscaleConfig(),
           userStub.getTailscaleInternalConfig(),
-          userStub.listInstances(),
+          userStub.getBrowser(resolved.user.sub),
         ]);
+        let browser = existingBrowser;
+        if (!browser && wake) {
+          const ensured = await userStub.ensureBrowser({ userSub: resolved.user.sub });
+          if (ensured.ok) {
+            browser = ensured.instance;
+            if (ensured.created) {
+              await bindInstanceOwner(env, browser.instance_id, resolved.user.sub);
+            }
+          }
+        }
         let ip: string | null = null;
         let warning: string | null = null;
         let checkedRunning = false;
-        for (const rec of records) {
-          const st = await fetchContainerStatus(env, rec.instance_id);
-          if (!st.running || st.needsUpgrade) continue;
-          checkedRunning = true;
-          const stub = env.BROWSISH.getByName(rec.instance_id);
-          const res = await stub
-            .fetch(
-              new Request("http://container/_browsish/tailscale/ip", {
-                method: "GET",
-                headers: {
-                  [TRUSTED_INSTANCE_HEADER]: rec.instance_id,
-                  [TRUSTED_MODE_HEADER]: "rw",
-                },
-              }),
-            )
-            .catch(() => null);
-          if (res && res.ok) {
-            const data = (await res.json().catch(() => ({}))) as { ip?: string | null };
-            ip = data.ip ?? null;
-            break;
+        if (browser) {
+          const st = await fetchContainerStatus(env, browser.instance_id);
+          if (st.running && !st.needsUpgrade) {
+            checkedRunning = true;
+            const stub = env.BROWSISH.getByName(browser.instance_id);
+            const res = await stub
+              .fetch(
+                new Request("http://container/_browsish/tailscale/ip", {
+                  method: "GET",
+                  headers: {
+                    [TRUSTED_INSTANCE_HEADER]: browser.instance_id,
+                    [TRUSTED_MODE_HEADER]: "rw",
+                  },
+                }),
+              )
+              .catch(() => null);
+            if (res && res.ok) {
+              const data = (await res.json().catch(() => ({}))) as { ip?: string | null };
+              ip = data.ip ?? null;
+            }
           }
         }
-        if (!checkedRunning && wake && records.length > 0 && internalCfg.configured) {
+        if (!checkedRunning && wake && browser && internalCfg.configured) {
           const synced = await syncAccountTailscaleToRunningInstances(
             env,
-            [records[0]],
+            [browser],
             internalCfg,
             { wake: true, publicOrigin: url.origin },
           );
@@ -6092,17 +5856,27 @@ export default {
           ...(body.exitNode !== undefined ? { exitNode: exitCheck.value } : {}),
         });
         const updatedInternal = await userStub.getTailscaleInternalConfig();
-        const records = await userStub.listInstances();
+        let browser = await userStub.getBrowser(resolved.user.sub);
+        if (!browser) {
+          const ensured = await userStub.ensureBrowser({ userSub: resolved.user.sub });
+          if (ensured.ok) {
+            browser = ensured.instance;
+            if (ensured.created) {
+              await bindInstanceOwner(env, browser.instance_id, resolved.user.sub);
+            }
+          }
+        }
+        const records = browser ? [browser] : [];
 
         let synced = await syncAccountTailscaleToRunningInstances(
           env,
           records,
           updatedInternal,
         );
-        if (updatedInternal.configured && synced.syncedCount === 0 && records.length > 0) {
+        if (updatedInternal.configured && synced.syncedCount === 0 && browser) {
           synced = await syncAccountTailscaleToRunningInstances(
             env,
-            [records[0]],
+            [browser],
             updatedInternal,
             { wake: true, publicOrigin: url.origin },
           );
@@ -6120,7 +5894,7 @@ export default {
             {
               ...latestPublic,
               runningBrowsers: synced.syncedCount,
-              totalBrowsers: records.length,
+              totalBrowsers: browser ? 1 : 0,
               syncedRunning: synced.syncedCount,
               backendState:
                 synced.summary?.backendState ??
@@ -6138,10 +5912,10 @@ export default {
       if (url.pathname === "/api/tailscale" && request.method === "DELETE") {
         await userStub.clearTailscaleConfig();
         const clearedInternal = await userStub.getTailscaleInternalConfig();
-        const records = await userStub.listInstances();
+        const browser = await userStub.getBrowser(resolved.user.sub);
         const synced = await syncAccountTailscaleToRunningInstances(
           env,
-          records,
+          browser ? [browser] : [],
           clearedInternal,
         );
         const latestPublic = await userStub.getTailscaleConfig();
@@ -6165,8 +5939,12 @@ export default {
       );
     }
 
-    // --- Authenticated per-user instance management API ---
-    if (url.pathname === "/api/instances" || url.pathname.startsWith("/api/instances/")) {
+    // --- Authenticated single-browser API (/api/browser + legacy GET /api/instances) ---
+    if (
+      url.pathname === "/api/browser" ||
+      url.pathname.startsWith("/api/browser/") ||
+      url.pathname === "/api/instances"
+    ) {
       const resolved = await bouncer.getSession(request);
       if (!resolved.user) {
         return appendSetCookie(
@@ -6198,257 +5976,149 @@ export default {
       const userStub = env.BROWSISH_USERS.getByName(resolved.user.sub);
       const userQuota = await ensureUserQuota(env, resolved.user);
 
+      const loadEnrichedBrowser = async () => {
+        const ensured = await userStub.ensureBrowser({ userSub: resolved.user!.sub });
+        if (!ensured.ok) {
+          return null;
+        }
+        if (ensured.created) {
+          await bindInstanceOwner(env, ensured.instance.instance_id, resolved.user!.sub);
+        }
+        const record = ensured.instance;
+        const [status, urls] = await Promise.all([
+          fetchContainerStatus(env, record.instance_id),
+          buildInstanceUrls(env.SHARED_SECRET, url.origin, record),
+        ]);
+        return {
+          slug: record.slug,
+          instanceId: record.instance_id,
+          label: record.label,
+          startUrl: record.start_url,
+          createdAt: record.created_at,
+          lastOpenedAt: record.last_opened_at,
+          owned: true,
+          running: status.running,
+          needsUpgrade: status.needsUpgrade,
+          snapshotSizeBytes: status.snapshotSizeBytes,
+          activeClients: status.activeClients,
+          readWriteUrl: urls.readWriteUrl,
+          readUrl: urls.readUrl,
+        };
+      };
+
+      if (url.pathname === "/api/browser" && request.method === "GET") {
+        const browser = await loadEnrichedBrowser();
+        return appendSetCookie(
+          Response.json(
+            { browser, quota: userQuota },
+            {
+              headers: {
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+              },
+            },
+          ),
+          resolved.setCookie,
+        );
+      }
+
       if (url.pathname === "/api/instances" && request.method === "GET") {
-        const records = await userStub.listInstances();
-        const enriched = await Promise.all(
-          records.map(async (record) => {
-            const [status, urls, owned] = await Promise.all([
-              fetchContainerStatus(env, record.instance_id),
-              buildInstanceUrls(env.SHARED_SECRET, url.origin, record),
-              isOwnedUserInstanceId(resolved.user!.sub, record.instance_id),
-            ]);
-            return {
-              slug: record.slug,
-              instanceId: record.instance_id,
-              label: record.label,
-              startUrl: record.start_url,
-              createdAt: record.created_at,
-              lastOpenedAt: record.last_opened_at,
-              owned,
-              running: status.running,
-              needsUpgrade: status.needsUpgrade,
-              snapshotSizeBytes: status.snapshotSizeBytes,
-              activeClients: status.activeClients,
-              readWriteUrl: urls.readWriteUrl,
-              readUrl: urls.readUrl,
-            };
+        const browser = await loadEnrichedBrowser();
+        return appendSetCookie(
+          Response.json(
+            { instances: browser ? [browser] : [], quota: userQuota },
+            {
+              headers: {
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+              },
+            },
+          ),
+          resolved.setCookie,
+        );
+      }
+
+      if (url.pathname === "/api/browser/open" && request.method === "POST") {
+        const ensured = await userStub.ensureBrowser({ userSub: resolved.user.sub });
+        if (!ensured.ok) {
+          return appendSetCookie(
+            Response.json({ error: ensured.error }, { status: ensured.status }),
+            resolved.setCookie,
+          );
+        }
+        if (ensured.created) {
+          await bindInstanceOwner(env, ensured.instance.instance_id, resolved.user.sub);
+        }
+        const updated = (await userStub.touchBrowser(resolved.user.sub)) ?? ensured.instance;
+        const urls = await buildInstanceUrls(env.SHARED_SECRET, url.origin, updated);
+        return appendSetCookie(
+          Response.json(
+            { ok: true, readWriteUrl: urls.readWriteUrl, readUrl: urls.readUrl },
+            {
+              headers: {
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+              },
+            },
+          ),
+          resolved.setCookie,
+        );
+      }
+
+      if (url.pathname === "/api/browser/sleep" && request.method === "POST") {
+        const record = await userStub.getBrowser(resolved.user.sub);
+        if (!record) {
+          return appendSetCookie(
+            Response.json({ error: "Browser not found" }, { status: 404 }),
+            resolved.setCookie,
+          );
+        }
+        const containerStub = env.BROWSISH.getByName(record.instance_id);
+        const sleepRes = await containerStub.fetch(
+          new Request("http://container/_browsish/sleep", {
+            method: "POST",
+            headers: {
+              [TRUSTED_INSTANCE_HEADER]: record.instance_id,
+              [TRUSTED_MODE_HEADER]: "rw",
+            },
           }),
         );
-        return appendSetCookie(
-          Response.json(
-            { instances: enriched, quota: userQuota },
-            {
-              headers: {
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-              },
-            },
-          ),
-          resolved.setCookie,
-        );
+        return appendSetCookie(sleepRes, resolved.setCookie);
       }
 
-      if (url.pathname === "/api/instances" && request.method === "POST") {
-        let body: { label?: unknown; startUrl?: unknown } = {};
-        const rawBody = await request.text();
-        if (rawBody.trim()) {
-          try {
-            body = JSON.parse(rawBody) as { label?: unknown; startUrl?: unknown };
-          } catch {
-            return appendSetCookie(
-              Response.json({ error: "Invalid JSON body" }, { status: 400 }),
-              resolved.setCookie,
-            );
-          }
-        }
-        const rawStartUrl =
-          typeof body.startUrl === "string" ? body.startUrl.trim() : "";
-        let validatedStartUrl: string | null = null;
-        if (rawStartUrl) {
-          validatedStartUrl = sanitizeStartUrl(rawStartUrl);
-          if (!validatedStartUrl) {
-            return appendSetCookie(
-              Response.json(
-                { error: "Start URL must be a valid http:// or https:// URL" },
-                { status: 400 },
-              ),
-              resolved.setCookie,
-            );
-          }
-        }
-        const label = typeof body.label === "string" ? body.label : null;
-        const created = await userStub.createInstance({
-          userSub: resolved.user.sub,
-          label,
-          startUrl: validatedStartUrl,
-        });
-        if (!created.ok) {
+      if (url.pathname === "/api/browser/reset" && request.method === "POST") {
+        const record = await userStub.getBrowser(resolved.user.sub);
+        if (!record) {
           return appendSetCookie(
-            Response.json({ error: created.error }, { status: created.status }),
+            Response.json({ ok: true, reset: true }),
             resolved.setCookie,
           );
         }
-        await bindInstanceOwner(env, created.instance.instance_id, resolved.user.sub);
-        const urls = await buildInstanceUrls(
-          env.SHARED_SECRET,
-          url.origin,
-          created.instance,
-        );
-        return appendSetCookie(
-          Response.json(
-            {
-              instance: {
-                slug: created.instance.slug,
-                instanceId: created.instance.instance_id,
-                label: created.instance.label,
-                startUrl: created.instance.start_url,
-                createdAt: created.instance.created_at,
-                lastOpenedAt: created.instance.last_opened_at,
-                owned: true,
-              },
-              readWriteUrl: urls.readWriteUrl,
-              readUrl: urls.readUrl,
-            },
-            {
-              status: 201,
-              headers: {
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-              },
-            },
-          ),
-          resolved.setCookie,
-        );
-      }
-
-      const instActionMatch = /^\/api\/instances\/([^/]+)(?:\/(open|sleep))?$/.exec(
-        url.pathname,
-      );
-      if (instActionMatch) {
-        let slug: string;
         try {
-          slug = decodeURIComponent(instActionMatch[1]);
-        } catch {
-          return appendSetCookie(
-            Response.json({ error: "Invalid instance slug" }, { status: 400 }),
-            resolved.setCookie,
-          );
-        }
-        const action = instActionMatch[2] ?? "";
-
-        if (action === "open" && request.method === "POST") {
-          const updated = await userStub.touchInstance(slug);
-          if (!updated) {
-            return appendSetCookie(
-              Response.json({ error: "Instance not found" }, { status: 404 }),
-              resolved.setCookie,
-            );
-          }
-          const urls = await buildInstanceUrls(env.SHARED_SECRET, url.origin, updated);
+          await destroyInstance(env, record.instance_id);
+          await bindInstanceOwner(env, record.instance_id, resolved.user.sub);
+        } catch (err) {
+          console.error(err);
           return appendSetCookie(
             Response.json(
-              { ok: true, readWriteUrl: urls.readWriteUrl, readUrl: urls.readUrl },
-              {
-                headers: {
-                  "Cache-Control": "no-store",
-                  "Referrer-Policy": "no-referrer",
-                },
-              },
+              { error: err instanceof Error ? err.message : String(err) },
+              { status: 502 },
             ),
             resolved.setCookie,
           );
         }
-
-        if (action === "sleep" && request.method === "POST") {
-          const record = await userStub.getInstance(slug);
-          if (!record) {
-            return appendSetCookie(
-              Response.json({ error: "Instance not found" }, { status: 404 }),
-              resolved.setCookie,
-            );
-          }
-          const containerStub = env.BROWSISH.getByName(record.instance_id);
-          const sleepRes = await containerStub.fetch(
-            new Request("http://container/_browsish/sleep", {
-              method: "POST",
+        return appendSetCookie(
+          Response.json(
+            { ok: true, reset: true },
+            {
               headers: {
-                [TRUSTED_INSTANCE_HEADER]: record.instance_id,
-                [TRUSTED_MODE_HEADER]: "rw",
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
               },
-            }),
-          );
-          return appendSetCookie(sleepRes, resolved.setCookie);
-        }
-
-        if (!action && request.method === "PATCH") {
-          let body: { label?: unknown };
-          try {
-            body = (await request.json()) as { label?: unknown };
-          } catch {
-            return appendSetCookie(
-              Response.json({ error: "Invalid JSON body" }, { status: 400 }),
-              resolved.setCookie,
-            );
-          }
-          if (typeof body.label !== "string") {
-            return appendSetCookie(
-              Response.json({ error: "Browser name is required" }, { status: 400 }),
-              resolved.setCookie,
-            );
-          }
-          const renamed = await userStub.renameInstance(slug, body.label);
-          if (!renamed.ok) {
-            return appendSetCookie(
-              Response.json({ error: renamed.error }, { status: renamed.status }),
-              resolved.setCookie,
-            );
-          }
-          return appendSetCookie(
-            Response.json(
-              {
-                ok: true,
-                instance: {
-                  slug: renamed.instance.slug,
-                  instanceId: renamed.instance.instance_id,
-                  label: renamed.instance.label,
-                  startUrl: renamed.instance.start_url,
-                  createdAt: renamed.instance.created_at,
-                  lastOpenedAt: renamed.instance.last_opened_at,
-                },
-              },
-              {
-                headers: {
-                  "Cache-Control": "no-store",
-                  "Referrer-Policy": "no-referrer",
-                },
-              },
-            ),
-            resolved.setCookie,
-          );
-        }
-
-        if (!action && request.method === "DELETE") {
-          const record = await userStub.getInstance(slug);
-          if (!record) {
-            return appendSetCookie(
-              Response.json({ error: "Instance not found" }, { status: 404 }),
-              resolved.setCookie,
-            );
-          }
-          const owned = await isOwnedUserInstanceId(
-            resolved.user.sub,
-            record.instance_id,
-          );
-          if (owned) {
-            try {
-              await destroyInstance(env, record.instance_id);
-            } catch (err) {
-              console.error(err);
-              return appendSetCookie(
-                Response.json(
-                  { error: err instanceof Error ? err.message : String(err) },
-                  { status: 502 },
-                ),
-                resolved.setCookie,
-              );
-            }
-          }
-          await userStub.deleteInstance(slug);
-          return appendSetCookie(
-            Response.json({ ok: true, destroyed: owned }),
-            resolved.setCookie,
-          );
-        }
+            },
+          ),
+          resolved.setCookie,
+        );
       }
 
       return appendSetCookie(
@@ -6660,7 +6330,7 @@ export default {
         const userStub = env.BROWSISH_USERS.getByName(activeSessionForInstance.sub);
         if (mode === "rw") {
           trackedRecord = await userStub
-            .recordVisitedInstance({ instanceId, startUrl })
+            .recordBrowserVisit({ userSub: activeSessionForInstance.sub, instanceId })
             .catch(() => null);
         } else {
           trackedRecord = await userStub

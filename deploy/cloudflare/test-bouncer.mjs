@@ -85,7 +85,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
 {
   const unkeyed = bouncerClientFor({}, ORIGIN);
   assert.equal(unkeyed.issuer, "https://bouncer.semistrict.com");
-  for (const path of ["/", "/i/tok/", "/api/instances", "/mcp", "/manifest.webmanifest"]) {
+  for (const path of ["/", "/i/tok/", "/api/browser", "/api/instances", "/mcp", "/manifest.webmanifest"]) {
     assert.equal(await unkeyed.handleRequest(new Request(`${ORIGIN}${path}`)), null, path);
   }
   for (const path of ["/auth/login", "/.well-known/bouncer.json"]) {
@@ -469,26 +469,25 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   const dashHtml = await renderDashboardPage({
     session,
     issuerHost: "bouncer.semistrict.com",
-    initialInstances: [
-      {
-        slug: "browser-1",
-        instanceId: "u-1234567890-browser-1-abcdef",
-        label: "Browser </script><script>evil()</script>",
-        startUrl: null,
-        createdAt: 1_800_000_000_000,
-        lastOpenedAt: 1_800_000_000_000,
-        owned: true,
-        readWriteUrl: "https://browsish.example.com/i/rw-tok/",
-        readUrl: "https://browsish.example.com/i/r-tok/",
-      },
-    ],
+    initialBrowser: {
+      slug: "default",
+      instanceId: "u-1234567890-browser",
+      label: "Browser </script><script>evil()</script>",
+      startUrl: null,
+      createdAt: 1_800_000_000_000,
+      lastOpenedAt: 1_800_000_000_000,
+      owned: true,
+      readWriteUrl: "https://browsish.example.com/i/rw-tok/",
+      readUrl: "https://browsish.example.com/i/r-tok/",
+    },
   }).text();
   assert.ok(dashHtml.includes("pill-admin"));
   assert.ok(dashHtml.includes("ramon"));
   assert.ok(dashHtml.includes("/auth/logout"));
-  assert.ok(dashHtml.includes("+ New browser"));
+  assert.ok(dashHtml.includes("Reset data dir"));
+  assert.ok(!dashHtml.includes("+ New browser"));
   assert.ok(dashHtml.includes("entering-overlay"));
-  assert.ok(dashHtml.includes("browser-1"));
+  assert.ok(dashHtml.includes("u-1234567890-browser"));
   assert.ok(!dashHtml.includes("</script><script>evil()"));
 
   const waitHtml = await renderWaitlistPage({

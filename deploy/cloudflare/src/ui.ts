@@ -266,7 +266,7 @@ export function renderLoginPage(params: {
         <p class="brand-sub">Vector-streamed cloud Chromium</p>
       </div>
     </div>
-    <p class="desc">Sign in to launch and manage your persistent remote browser instances.</p>
+    <p class="desc">Sign in to open your persistent remote browser.</p>
     ${errHtml}
     <a class="btn btn-primary cta" href="${escapeHtml(loginHref)}">
       ${BOUNCER_SHIELD_SVG}
@@ -469,7 +469,7 @@ export function renderDashboardPage(params: {
   session: BouncerUser;
   issuerHost: string;
   origin?: string;
-  initialInstances?: DashboardInitialInstance[];
+  initialBrowser?: DashboardInitialInstance | null;
   tailscale?: AccountTailscalePublicConfig;
   quota?: UserQuotaSummary;
 }): Response {
@@ -499,7 +499,7 @@ export function renderDashboardPage(params: {
 
   const mcpUrl = params.origin ? `${params.origin.replace(/\/+$/, "")}/mcp` : "/mcp";
   const mcpUrlJson = JSON.stringify(mcpUrl).replace(/</g, "\\u003c");
-  const initialJson = JSON.stringify(params.initialInstances ?? []).replace(
+  const initialJson = JSON.stringify(params.initialBrowser ?? null).replace(
     /</g,
     "\\u003c",
   );
@@ -521,7 +521,7 @@ export function renderDashboardPage(params: {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="referrer" content="same-origin" />
-  <title>browsish — your browsers</title>
+  <title>browsish — your browser</title>
   <style>
     ${SHARED_STYLES}
     .page {
@@ -964,24 +964,21 @@ export function renderDashboardPage(params: {
 
     <div class="toolbar">
       <div class="toolbar-left">
-        <h2>Your browsers</h2>
-        <span id="browser-count" class="pill">0</span>
+        <h2>Your browser</h2>
       </div>
       <div class="toolbar-actions">
-        <button id="new-browser-btn" class="btn btn-primary" type="button">+ New browser</button>
         <button id="mcp-toggle-btn" class="btn btn-sm" type="button" aria-expanded="false" aria-controls="mcp-panel">MCP</button>
         <button id="ts-toggle-btn" class="btn btn-sm" type="button" aria-expanded="false" aria-controls="ts-panel">Tailnet</button>
-        <button id="custom-toggle-btn" class="btn btn-sm" type="button" aria-expanded="false" aria-controls="custom-panel">Custom…</button>
         <button id="refresh-btn" class="btn btn-sm" type="button" title="Refresh status">Refresh</button>
       </div>
     </div>
 
     <section id="mcp-panel" class="ts-panel" aria-label="MCP Server integration">
       <div class="ts-panel-head">
-        <h3>MCP Server (Playwright + Browser Management)</h3>
+        <h3>MCP Server (Playwright + Browser Control)</h3>
         <span class="pill pill-admin">OAuth 2.1 via ${escapeHtml(params.issuerHost)}</span>
       </div>
-      <p class="ts-desc">Connect any Streamable HTTP MCP client (Claude Code, Cursor, T3 Code, etc.) to manage your Browsish instances, run real Playwright MCP tools, and capture screenshots.</p>
+      <p class="ts-desc">Connect any Streamable HTTP MCP client (Claude Code, Cursor, T3 Code, etc.) to control your Browsish browser, run Playwright MCP tools, record video, and capture screenshots.</p>
       <div class="ts-summary">
         <span id="mcp-endpoint-text" class="ts-mono">${escapeHtml(mcpUrl)}</span>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -991,26 +988,12 @@ export function renderDashboardPage(params: {
       </div>
     </section>
 
-    <section id="ts-panel" class="ts-panel" aria-label="Account Tailscale settings">
+    <section id="ts-panel" class="ts-panel" aria-label="Tailscale settings">
       <div class="ts-panel-head">
-        <h3>Account Tailscale Exit Node (applies to all your browsers)</h3>
+        <h3>Tailscale Exit Node</h3>
         <span id="ts-status-pill" class="pill">Not configured</span>
       </div>
       <div id="ts-panel-body"></div>
-    </section>
-
-    <section id="custom-panel" class="custom-panel" aria-label="Custom browser launch options">
-      <form id="create-form" class="launch-form">
-        <div class="field">
-          <label for="inst-name">Name (optional)</label>
-          <input id="inst-name" name="label" type="text" maxlength="48" placeholder="work, research, personal…" autocomplete="off" />
-        </div>
-        <div class="field">
-          <label for="inst-url">Start URL (optional)</label>
-          <input id="inst-url" name="startUrl" type="url" maxlength="2048" placeholder="https://news.ycombinator.com" autocomplete="off" />
-        </div>
-        <button id="create-btn" class="btn btn-primary" type="submit">Create &amp; enter</button>
-      </form>
     </section>
 
     <section>
@@ -1030,13 +1013,11 @@ export function renderDashboardPage(params: {
 
   <script>
   (() => {
-    const INITIAL_INSTANCES = ${initialJson};
+    const INITIAL_BROWSER = ${initialJson};
     const INITIAL_TAILSCALE = ${initialTailscaleJson};
     const MCP_URL = ${mcpUrlJson} === "/mcp" ? (location.origin + "/mcp") : ${mcpUrlJson};
     const listEl = document.getElementById("instance-list");
-    const countEl = document.getElementById("browser-count");
     const feedbackEl = document.getElementById("feedback");
-    const newBrowserBtn = document.getElementById("new-browser-btn");
     const mcpToggleBtn = document.getElementById("mcp-toggle-btn");
     const mcpPanel = document.getElementById("mcp-panel");
     const mcpEndpointText = document.getElementById("mcp-endpoint-text");
@@ -1046,21 +1027,14 @@ export function renderDashboardPage(params: {
     const tsPanel = document.getElementById("ts-panel");
     const tsPanelBody = document.getElementById("ts-panel-body");
     const tsStatusPill = document.getElementById("ts-status-pill");
-    const customToggleBtn = document.getElementById("custom-toggle-btn");
-    const customPanel = document.getElementById("custom-panel");
-    const createForm = document.getElementById("create-form");
-    const createBtn = document.getElementById("create-btn");
     const refreshBtn = document.getElementById("refresh-btn");
     const enteringOverlay = document.getElementById("entering-overlay");
     const enteringTitle = document.getElementById("entering-title");
     const enteringSub = document.getElementById("entering-sub");
 
-    let creating = false;
-    let navigating = false;
     let enteringTimer = null;
 
     function showEntering(title, sub) {
-      navigating = true;
       if (enteringTimer) clearInterval(enteringTimer);
       const startedAt = Date.now();
       enteringTitle.textContent = title;
@@ -1075,7 +1049,6 @@ export function renderDashboardPage(params: {
       }, 1000);
     }
     function hideEntering() {
-      navigating = false;
       if (enteringTimer) {
         clearInterval(enteringTimer);
         enteringTimer = null;
@@ -1092,6 +1065,10 @@ export function renderDashboardPage(params: {
     function showError(msg) {
       feedbackEl.textContent = msg;
       feedbackEl.className = "banner banner-error show";
+    }
+    function showInfo(msg) {
+      feedbackEl.textContent = msg;
+      feedbackEl.className = "banner banner-info show";
     }
     function clearError() {
       feedbackEl.textContent = "";
@@ -1126,281 +1103,197 @@ export function renderDashboardPage(params: {
       window.prompt("Copy link:", url);
     }
 
-    async function createInstance(label, startUrl, triggerBtn) {
-      if (creating) return;
-      creating = true;
-      clearError();
-      const origText = triggerBtn ? triggerBtn.textContent : "";
-      newBrowserBtn.disabled = true;
-      createBtn.disabled = true;
-      if (triggerBtn) triggerBtn.textContent = "Starting…";
-      showEntering(
-        label ? "Starting " + label + "…" : "Starting new browser…",
-        "Provisioning your cloud Chromium instance…",
-      );
-      try {
-        const res = await fetch("/api/instances", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ label: label || "", startUrl: startUrl || "" }),
-        });
-        if (res.status === 401) {
-          location.href = "/auth/login";
-          return;
-        }
-        const data = await res.json();
-        if (!res.ok) {
-          hideEntering();
-          showError(data.error || "Failed to start browser");
-          return;
-        }
-        if (data.readWriteUrl) {
-          enteringSub.textContent = "Booting Chromium and connecting…";
-          location.href = data.readWriteUrl;
-          return;
-        }
-        hideEntering();
-        await loadInstances();
-      } catch (err) {
-        hideEntering();
-        showError("Request failed: " + (err && err.message ? err.message : String(err)));
-      } finally {
-        creating = false;
-        if (!navigating) {
-          newBrowserBtn.disabled = false;
-          createBtn.disabled = false;
-          if (triggerBtn) triggerBtn.textContent = origText;
-        }
-      }
-    }
-
-    function renderInstances(items, hydrated) {
-      countEl.textContent = String(items.length);
+    function renderBrowser(item, hydrated) {
       listEl.textContent = "";
-      if (!items.length) {
+      if (!item) {
         const empty = document.createElement("div");
         empty.className = "empty";
         const p = document.createElement("p");
-        p.textContent = "You haven’t started a browser yet.";
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "btn btn-primary";
-        btn.textContent = "+ Start your first browser";
-        btn.addEventListener("click", () => createInstance("", "", btn));
+        p.textContent = "Your cloud browser is currently unavailable.";
         empty.appendChild(p);
-        empty.appendChild(btn);
         listEl.appendChild(empty);
         return;
       }
 
-      for (const item of items) {
-        const row = document.createElement("div");
-        row.className = "inst-row";
+      const row = document.createElement("div");
+      row.className = "inst-row";
 
-        const enterLink = document.createElement("a");
-        enterLink.className = "inst-enter";
-        enterLink.href = item.readWriteUrl;
-        enterLink.addEventListener("click", (e) => {
-          fetch("/api/instances/" + encodeURIComponent(item.slug) + "/open", {
-            method: "POST",
-            keepalive: true,
-          }).catch(() => {});
-          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-            return;
-          }
-          row.classList.add("entering");
-          const isUpgrade = Boolean(item.needsUpgrade);
-          enterHint.innerHTML =
-            '<span class="spinner" aria-hidden="true"></span>' +
-            (isUpgrade ? "Upgrading…" : item.running ? "Opening…" : "Waking…");
-          showEntering(
-            (isUpgrade ? "Upgrading " : item.running ? "Opening " : "Waking ") + item.label + "…",
-            isUpgrade
-              ? "Migrating saved profile to latest image (one-time)…"
-              : item.running
-                ? "Connecting to your running browser…"
-                : "Starting container and restoring saved session…",
-          );
-        });
-
-        const main = document.createElement("div");
-        main.className = "inst-main";
-
-        const top = document.createElement("div");
-        top.className = "inst-top";
-
-        const label = document.createElement("span");
-        label.className = "inst-label";
-        label.textContent = item.label;
-        top.appendChild(label);
-
-        const pill = document.createElement("span");
-        if (!hydrated && item.running === undefined) {
-          pill.className = "pill";
-          pill.textContent = "Checking…";
-        } else if (item.running) {
-          pill.className = "pill pill-running";
-          const clients = item.activeClients > 0 ? " · " + item.activeClients + " live" : "";
-          pill.innerHTML = '<span class="dot"></span>Running' + clients;
-        } else if (item.snapshotSizeBytes > 0) {
-          pill.className = "pill pill-sleeping";
-          pill.innerHTML = '<span class="dot"></span>Sleeping';
-        } else {
-          pill.className = "pill";
-          pill.textContent = "Ready";
+      const enterLink = document.createElement("a");
+      enterLink.className = "inst-enter";
+      enterLink.href = item.readWriteUrl;
+      enterLink.addEventListener("click", (e) => {
+        fetch("/api/browser/open", {
+          method: "POST",
+          keepalive: true,
+        }).catch(() => {});
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+          return;
         }
-        top.appendChild(pill);
-        main.appendChild(top);
+        row.classList.add("entering");
+        const isUpgrade = Boolean(item.needsUpgrade);
+        enterHint.innerHTML =
+          '<span class="spinner" aria-hidden="true"></span>' +
+          (isUpgrade ? "Upgrading…" : item.running ? "Opening…" : "Waking…");
+        showEntering(
+          isUpgrade ? "Upgrading browser…" : item.running ? "Opening browser…" : "Waking browser…",
+          isUpgrade
+            ? "Migrating saved profile to latest image (one-time)…"
+            : item.running
+              ? "Connecting to your running browser…"
+              : "Starting container and restoring saved session…",
+        );
+      });
 
-        const metaParts = [];
-        if (item.startUrl) metaParts.push(item.startUrl);
-        const snapText = formatBytes(item.snapshotSizeBytes);
-        if (snapText) metaParts.push(snapText);
-        const openedText = formatRelative(item.lastOpenedAt);
-        if (openedText) metaParts.push("opened " + openedText);
-        if (!metaParts.length) metaParts.push(item.slug);
+      const main = document.createElement("div");
+      main.className = "inst-main";
 
-        const meta = document.createElement("div");
-        meta.className = "inst-meta";
-        meta.textContent = metaParts.join(" · ");
-        main.appendChild(meta);
+      const top = document.createElement("div");
+      top.className = "inst-top";
 
-        enterLink.appendChild(main);
+      const label = document.createElement("span");
+      label.className = "inst-label";
+      label.textContent = "Cloud Browser";
+      top.appendChild(label);
 
-        const enterHint = document.createElement("span");
-        enterHint.className = "inst-enter-hint";
-        enterHint.textContent = "Enter →";
-        enterLink.appendChild(enterHint);
-
-        const actions = document.createElement("div");
-        actions.className = "inst-actions";
-
-        const renameBtn = document.createElement("button");
-        renameBtn.type = "button";
-        renameBtn.className = "btn btn-sm";
-        renameBtn.textContent = "Rename";
-        renameBtn.addEventListener("click", async (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          const next = window.prompt("Rename browser:", item.label);
-          if (next === null) return;
-          const trimmed = next.trim();
-          if (!trimmed || trimmed === item.label) return;
-          clearError();
-          renameBtn.disabled = true;
-          try {
-            const res = await fetch("/api/instances/" + encodeURIComponent(item.slug), {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ label: trimmed }),
-            });
-            if (!res.ok) {
-              const body = await res.json().catch(() => ({}));
-              showError(body.error || "Failed to rename browser");
-            }
-            await loadInstances();
-          } catch (err) {
-            showError("Rename failed: " + (err && err.message ? err.message : String(err)));
-            renameBtn.disabled = false;
-          }
-        });
-        actions.appendChild(renameBtn);
-
-        const shareBtn = document.createElement("button");
-        shareBtn.type = "button";
-        shareBtn.className = "btn btn-sm";
-        shareBtn.textContent = "Share";
-        shareBtn.title = "Copy read-only share link";
-        shareBtn.addEventListener("click", (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          copyLink(shareBtn, item.readUrl, "Share");
-        });
-        actions.appendChild(shareBtn);
-
-        if (item.running) {
-          const sleepBtn = document.createElement("button");
-          sleepBtn.type = "button";
-          sleepBtn.className = "btn btn-sm";
-          sleepBtn.textContent = "Sleep";
-          sleepBtn.addEventListener("click", async (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            clearError();
-            sleepBtn.disabled = true;
-            sleepBtn.textContent = "Sleeping…";
-            try {
-              const res = await fetch("/api/instances/" + encodeURIComponent(item.slug) + "/sleep", {
-                method: "POST",
-              });
-              if (!res.ok) {
-                const body = await res.json().catch(() => ({}));
-                showError(body.error || "Failed to sleep browser");
-              }
-              await loadInstances();
-            } catch (err) {
-              showError("Sleep failed: " + (err && err.message ? err.message : String(err)));
-              sleepBtn.disabled = false;
-              sleepBtn.textContent = "Sleep";
-            }
-          });
-          actions.appendChild(sleepBtn);
-        }
-
-        const isOwned = item.owned !== false;
-        const rmBtn = document.createElement("button");
-        rmBtn.type = "button";
-        rmBtn.className = "btn btn-sm btn-danger";
-        rmBtn.textContent = isOwned ? "Remove" : "Forget";
-        rmBtn.addEventListener("click", async (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          const promptMsg = isOwned
-            ? 'Remove "' + item.label + '"? Its saved browser profile will be deleted.'
-            : 'Remove "' + item.label + '" from your list? (This shared link will not be destroyed.)';
-          if (!window.confirm(promptMsg)) {
-            return;
-          }
-          clearError();
-          rmBtn.disabled = true;
-          try {
-            const res = await fetch("/api/instances/" + encodeURIComponent(item.slug), {
-              method: "DELETE",
-            });
-            if (!res.ok) {
-              const body = await res.json().catch(() => ({}));
-              showError(body.error || "Failed to remove browser");
-            }
-            await loadInstances();
-          } catch (err) {
-            showError("Remove failed: " + (err && err.message ? err.message : String(err)));
-            rmBtn.disabled = false;
-          }
-        });
-        actions.appendChild(rmBtn);
-
-        row.appendChild(enterLink);
-        row.appendChild(actions);
-        listEl.appendChild(row);
+      const pill = document.createElement("span");
+      if (!hydrated && item.running === undefined) {
+        pill.className = "pill";
+        pill.textContent = "Checking…";
+      } else if (item.running) {
+        pill.className = "pill pill-running";
+        const clients = item.activeClients > 0 ? " · " + item.activeClients + " live" : "";
+        pill.innerHTML = '<span class="dot"></span>Running' + clients;
+      } else if (item.snapshotSizeBytes > 0) {
+        pill.className = "pill pill-sleeping";
+        pill.innerHTML = '<span class="dot"></span>Sleeping';
+      } else {
+        pill.className = "pill";
+        pill.textContent = "Ready";
       }
+      top.appendChild(pill);
+      main.appendChild(top);
+
+      const metaParts = [];
+      const snapText = formatBytes(item.snapshotSizeBytes);
+      if (snapText) metaParts.push(snapText);
+      const openedText = formatRelative(item.lastOpenedAt);
+      if (openedText) metaParts.push("opened " + openedText);
+      if (!metaParts.length) metaParts.push("Fresh data directory");
+
+      const meta = document.createElement("div");
+      meta.className = "inst-meta";
+      meta.textContent = metaParts.join(" · ");
+      main.appendChild(meta);
+
+      enterLink.appendChild(main);
+
+      const enterHint = document.createElement("span");
+      enterHint.className = "inst-enter-hint";
+      enterHint.textContent = "Enter →";
+      enterLink.appendChild(enterHint);
+
+      const actions = document.createElement("div");
+      actions.className = "inst-actions";
+
+      const shareBtn = document.createElement("button");
+      shareBtn.type = "button";
+      shareBtn.className = "btn btn-sm";
+      shareBtn.textContent = "Share";
+      shareBtn.title = "Copy read-only share link";
+      shareBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        copyLink(shareBtn, item.readUrl, "Share");
+      });
+      actions.appendChild(shareBtn);
+
+      if (item.running) {
+        const sleepBtn = document.createElement("button");
+        sleepBtn.type = "button";
+        sleepBtn.className = "btn btn-sm";
+        sleepBtn.textContent = "Sleep";
+        sleepBtn.addEventListener("click", async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          clearError();
+          sleepBtn.disabled = true;
+          sleepBtn.textContent = "Sleeping…";
+          try {
+            const res = await fetch("/api/browser/sleep", {
+              method: "POST",
+            });
+            if (!res.ok) {
+              const body = await res.json().catch(() => ({}));
+              showError(body.error || "Failed to sleep browser");
+            }
+            await loadBrowser();
+          } catch (err) {
+            showError("Sleep failed: " + (err && err.message ? err.message : String(err)));
+            sleepBtn.disabled = false;
+            sleepBtn.textContent = "Sleep";
+          }
+        });
+        actions.appendChild(sleepBtn);
+      }
+
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "btn btn-sm btn-danger";
+      resetBtn.textContent = "Reset data dir";
+      resetBtn.title = "Wipe cookies, logins, extensions, history, and tabs";
+      resetBtn.addEventListener("click", async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (
+          !window.confirm(
+            "Reset your browser data directory? This stops your browser and permanently deletes saved cookies, logins, extensions, history, and open tabs.",
+          )
+        ) {
+          return;
+        }
+        clearError();
+        resetBtn.disabled = true;
+        resetBtn.textContent = "Resetting…";
+        try {
+          const res = await fetch("/api/browser/reset", {
+            method: "POST",
+          });
+          if (!res.ok) {
+            const body = await res.json().catch(() => ({}));
+            showError(body.error || "Failed to reset browser data directory");
+          } else {
+            showInfo("Browser data directory reset. Your next launch will start fresh.");
+          }
+          await loadBrowser();
+        } catch (err) {
+          showError("Reset failed: " + (err && err.message ? err.message : String(err)));
+          resetBtn.disabled = false;
+          resetBtn.textContent = "Reset data dir";
+        }
+      });
+      actions.appendChild(resetBtn);
+
+      row.appendChild(enterLink);
+      row.appendChild(actions);
+      listEl.appendChild(row);
     }
 
-    async function loadInstances() {
+    async function loadBrowser() {
       refreshBtn.disabled = true;
       try {
-        const res = await fetch("/api/instances", { cache: "no-store" });
+        const res = await fetch("/api/browser", { cache: "no-store" });
         if (res.status === 401) {
           location.href = "/auth/login";
           return;
         }
         const data = await res.json();
         if (!res.ok) {
-          showError(data.error || "Failed to load browsers");
+          showError(data.error || "Failed to load browser");
           return;
         }
-        renderInstances(Array.isArray(data.instances) ? data.instances : [], true);
+        renderBrowser(data.browser || null, true);
       } catch (err) {
-        showError("Failed to load browsers: " + (err && err.message ? err.message : String(err)));
+        showError("Failed to load browser: " + (err && err.message ? err.message : String(err)));
       } finally {
         refreshBtn.disabled = false;
       }
@@ -1446,7 +1339,7 @@ export function renderDashboardPage(params: {
         if (data.warning) showError("Tailscale sync note: " + data.warning);
         updateTsChrome();
         if (wake && data.runningBrowsers > 0) {
-          loadInstances();
+          loadBrowser();
         }
       } catch (err) {
         if (wake) {
@@ -1480,7 +1373,7 @@ export function renderDashboardPage(params: {
         if (data.warning) showError("Tailscale sync note: " + data.warning);
         updateTsChrome();
         if (data.syncedRunning > 0) {
-          loadInstances();
+          loadBrowser();
         }
       } catch (err) {
         showError("Tailscale request failed: " + (err && err.message ? err.message : String(err)));
@@ -1491,7 +1384,7 @@ export function renderDashboardPage(params: {
     }
 
     async function disconnectTailscaleAccount() {
-      if (!window.confirm("Disconnect Tailscale for your account? All browsers will return to direct egress.")) {
+      if (!window.confirm("Disconnect Tailscale? Your browser will return to direct egress.")) {
         return;
       }
       clearError();
@@ -1541,7 +1434,7 @@ export function renderDashboardPage(params: {
       const desc = document.createElement("p");
       desc.className = "ts-desc";
       desc.innerHTML =
-        'Set up once for your account — every browser you start or open automatically joins your tailnet and uses your residential exit node. Create a <strong>Reusable + Ephemeral</strong> auth key in <a href="https://login.tailscale.com/admin/settings/keys" target="_blank" rel="noopener noreferrer">Tailscale Admin → Keys ↗</a>.';
+        'Connect your browser to your tailnet and route traffic through a residential exit node. Create a <strong>Reusable + Ephemeral</strong> auth key in <a href="https://login.tailscale.com/admin/settings/keys" target="_blank" rel="noopener noreferrer">Tailscale Admin → Keys ↗</a>.';
       tsPanelBody.appendChild(desc);
 
       if (!tsCfg || !tsCfg.configured) {
@@ -1647,9 +1540,7 @@ export function renderDashboardPage(params: {
       }
       const runningNote =
         !nodes.length && !tsCfg.runningBrowsers
-          ? tsCfg.totalBrowsers === 0
-            ? ' <strong>Note:</strong> Create a browser first so Browsish can join your tailnet and list exit nodes.'
-            : ' <strong>Note:</strong> Click <strong>Refresh exit nodes</strong> below to wake a browser and discover your tailnet’s exit nodes.'
+          ? ' <strong>Note:</strong> Click <strong>Refresh exit nodes</strong> below to wake your browser and discover your tailnet’s exit nodes.'
           : "";
       guide.innerHTML =
         '<summary>How to add a residential exit node</summary>' +
@@ -1665,7 +1556,7 @@ export function renderDashboardPage(params: {
       customExitForm.innerHTML =
         '<div class="field"><label for="ts-custom-exit">Custom exit node (IP or MagicDNS name)</label><input id="ts-custom-exit" type="text" placeholder="apple-tv or 100.x.y.z" autocomplete="off" /></div>' +
         '<div class="field"><label for="ts-rotate-key">Replace auth key (optional)</label><input id="ts-rotate-key" type="password" placeholder="tskey-auth-…" autocomplete="off" /></div>' +
-        '<button class="btn btn-primary" type="submit"' + (tsBusy ? " disabled" : "") + '>' + (tsBusy ? "Applying…" : "Apply to all") + '</button>';
+        '<button class="btn btn-primary" type="submit"' + (tsBusy ? " disabled" : "") + '>' + (tsBusy ? "Applying…" : "Apply") + '</button>';
       customExitForm.querySelector("#ts-custom-exit").value = tsCfg.exitNode || "";
       customExitForm.addEventListener("submit", (e) => {
         e.preventDefault();
@@ -1724,40 +1615,17 @@ export function renderDashboardPage(params: {
       }
     });
 
-    newBrowserBtn.addEventListener("click", () => {
-      createInstance("", "", newBrowserBtn);
-    });
-
-    customToggleBtn.addEventListener("click", () => {
-      const open = customPanel.classList.toggle("open");
-      customToggleBtn.setAttribute("aria-expanded", String(open));
-      if (open) {
-        document.getElementById("inst-name").focus();
-      }
-    });
-
-    createForm.addEventListener("submit", (e) => {
-      e.preventDefault();
-      const label = document.getElementById("inst-name").value.trim();
-      const startUrl = document.getElementById("inst-url").value.trim();
-      createInstance(label, startUrl, createBtn);
-    });
-
-    refreshBtn.addEventListener("click", () => loadInstances());
+    refreshBtn.addEventListener("click", () => loadBrowser());
     window.addEventListener("pageshow", (e) => {
       hideEntering();
-      newBrowserBtn.disabled = false;
-      createBtn.disabled = false;
-      newBrowserBtn.textContent = "+ New browser";
-      createBtn.textContent = "Create & enter";
-      if (e.persisted) loadInstances();
+      if (e.persisted) loadBrowser();
     });
 
-    // Render server-supplied list immediately for instant 1-click enter,
+    // Render server-supplied browser immediately for instant 1-click enter,
     // then hydrate live running/sleeping status in the background.
     updateTsChrome();
-    renderInstances(INITIAL_INSTANCES, false);
-    loadInstances();
+    renderBrowser(INITIAL_BROWSER, false);
+    loadBrowser();
   })();
   </script>
 </body>

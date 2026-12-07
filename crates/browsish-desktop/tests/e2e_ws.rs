@@ -173,8 +173,7 @@ fn transport_and_skia_renderer_roundtrip_over_websocket() {
 #[test]
 fn cloud_oauth_pkce_and_mcp_instance_discovery_roundtrip() {
     use browsish_desktop::cloud::{
-        build_http_client, create_instance, discover_cloud_auth, list_instances,
-        sign_in_interactive,
+        build_http_client, discover_cloud_auth, get_browser, reset_browser, sign_in_interactive,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -222,14 +221,17 @@ fn cloud_oauth_pkce_and_mcp_instance_discovery_roundtrip() {
                             req.contains("authorization: Bearer tok-access-1")
                                 || req.contains("Authorization: Bearer tok-access-1")
                         );
-                        if req.contains("browsish_create_instance") {
+                        if req.contains("browsish_reset_browser") {
                             let inner = serde_json::json!({
-                                "slug": "browser-2",
-                                "instanceId": "u-inst-2",
-                                "label": "Work",
-                                "running": true,
-                                "selected": true,
-                                "readWriteUrl": format!("{origin_srv}/i/rw.u-inst-2.sig/")
+                                "browser": {
+                                    "slug": "default",
+                                    "instanceId": "u-inst-1",
+                                    "label": "Browser",
+                                    "running": false,
+                                    "selected": true,
+                                    "readWriteUrl": format!("{origin_srv}/i/rw.u-inst-1.sig/")
+                                },
+                                "reset": true
                             })
                             .to_string();
                             (
@@ -243,15 +245,15 @@ fn cloud_oauth_pkce_and_mcp_instance_discovery_roundtrip() {
                             )
                         } else {
                             let inner = serde_json::json!({
-                                "selectedInstanceId": "u-inst-1",
-                                "instances": [{
-                                    "slug": "browser-1",
+                                "browser": {
+                                    "slug": "default",
                                     "instanceId": "u-inst-1",
-                                    "label": "Personal",
+                                    "label": "Browser",
                                     "running": true,
                                     "selected": true,
                                     "readWriteUrl": format!("{origin_srv}/i/rw.u-inst-1.sig/")
-                                }]
+                                },
+                                "tabs": []
                             })
                             .to_string();
                             (
@@ -305,17 +307,17 @@ fn cloud_oauth_pkce_and_mcp_instance_discovery_roundtrip() {
         assert_eq!(session.access_token, "tok-access-1");
         assert_eq!(session.refresh_token.as_deref(), Some("tok-refresh-1"));
 
-        let list = list_instances(&http, &origin, &session.access_token)
+        let status = get_browser(&http, &origin, &session.access_token, false)
             .await
             .unwrap();
-        assert_eq!(list.instances.len(), 1);
-        assert_eq!(list.instances[0].slug, "browser-1");
+        assert_eq!(status.browser.slug, "default");
+        assert_eq!(status.browser.running, true);
 
-        let created = create_instance(&http, &origin, &session.access_token, Some("Work"), true)
+        let reset = reset_browser(&http, &origin, &session.access_token)
             .await
             .unwrap();
-        assert_eq!(created.slug, "browser-2");
-        assert_eq!(created.label, "Work");
+        assert!(reset.reset);
+        assert_eq!(reset.browser.running, false);
 
         server.await.unwrap();
     });

@@ -33,13 +33,6 @@ const normalized = [...tools, ...EXTENSION_TOOLS].map((tool) => {
   if (!schema.properties || typeof schema.properties !== "object") {
     schema.properties = {};
   }
-  // Allow targeting a specific Browsish instance on any container tool call.
-  // The Worker strips `instance` before forwarding arguments to the container bridge.
-  schema.properties.instance = {
-    type: "string",
-    description:
-      "Optional Browsish browser instance slug or ID to target. Omit to use the currently selected browser instance.",
-  };
   // If a required property has a schema default (e.g. browser_take_screenshot.scale),
   // keep it optional for LLM callers and apply the default in the container bridge.
   if (Array.isArray(schema.required)) {

@@ -334,114 +334,80 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
     BROWSISH_INSTANCE_TOOLS.length + CONTAINER_MCP_TOOLS.length,
   );
 
-  // Every container tool should accept an optional `instance` parameter.
+  // Single-browser architecture: container tools do not expose an `instance` parameter.
   for (const tool of CONTAINER_MCP_TOOLS) {
-    assert.ok(
+    assert.equal(
       tool.inputSchema?.properties?.instance,
-      `tool ${tool.name} exposes optional instance property`,
+      undefined,
+      `tool ${tool.name} does not expose instance property`,
     );
   }
 }
 
-// 4. Streamable HTTP MCP protocol + instance management + Playwright forwarding & screenshots
+// 4. Streamable HTTP MCP protocol + single-browser management + Playwright forwarding & screenshots
 {
-  const instances = new Map();
-  let selectedSlug = null;
+  const browser = {
+    slug: "default",
+    instanceId: "u-abcde12345-browser",
+    label: "Browser",
+    startUrl: null,
+    createdAt: 1_800_000_000_000,
+    lastOpenedAt: 1_800_000_000_000,
+    running: false,
+    snapshotSizeBytes: 0,
+  };
   const playwrightCalls = [];
 
-  const mkSummary = (inst) => ({
-    slug: inst.slug,
-    instanceId: inst.instanceId,
-    label: inst.label,
-    startUrl: inst.startUrl,
-    createdAt: inst.createdAt,
-    lastOpenedAt: inst.lastOpenedAt,
+  const mkSummary = () => ({
+    slug: browser.slug,
+    instanceId: browser.instanceId,
+    label: browser.label,
+    startUrl: browser.startUrl,
+    createdAt: browser.createdAt,
+    lastOpenedAt: browser.lastOpenedAt,
     owned: true,
-    selected: selectedSlug === inst.slug,
-    running: inst.running,
+    selected: true,
+    running: browser.running,
     needsUpgrade: false,
-    snapshotSizeBytes: inst.snapshotSizeBytes,
+    snapshotSizeBytes: browser.snapshotSizeBytes,
     activeClients: 0,
-    readWriteUrl: `https://browsish.example.com/i/rw.${inst.instanceId}/`,
-    readUrl: `https://browsish.example.com/i/r.${inst.instanceId}/`,
+    readWriteUrl: `https://browsish.example.com/i/rw.${browser.instanceId}/`,
+    readUrl: `https://browsish.example.com/i/r.${browser.instanceId}/`,
   });
 
   const mockBackend = {
-    async listInstances() {
+    async getBrowserStatus(params) {
+      if (params?.wake) browser.running = true;
       return {
-        selectedSlug,
-        instances: Array.from(instances.values()).map(mkSummary),
-      };
-    },
-    async createInstance(params) {
-      const slug = (params.label || `browser-${instances.size + 1}`)
-        .toLowerCase()
-        .replace(/[^a-z0-9-]+/g, "-");
-      const rec = {
-        slug,
-        instanceId: `u-abcde12345-${slug}-112233`,
-        label: params.label || slug,
-        startUrl: params.startUrl ?? null,
-        createdAt: 1_800_000_000_000,
-        lastOpenedAt: 1_800_000_000_000,
-        running: Boolean(params.wake),
-        snapshotSizeBytes: 0,
-      };
-      instances.set(slug, rec);
-      if (params.select !== false) selectedSlug = slug;
-      return mkSummary(rec);
-    },
-    async selectInstance(identifier) {
-      const rec = instances.get(identifier);
-      if (!rec) throw new Error(`Not found: ${identifier}`);
-      selectedSlug = rec.slug;
-      return mkSummary(rec);
-    },
-    async getInstanceStatus(identifier) {
-      const rec = instances.get(identifier || selectedSlug);
-      if (!rec) throw new Error("No instance");
-      return {
-        instance: mkSummary(rec),
-        idleMs: rec.running ? 1200 : null,
-        activeTabId: rec.running ? 1 : 0,
-        tabs: rec.running
+        browser: mkSummary(),
+        idleMs: browser.running ? 1200 : null,
+        activeTabId: browser.running ? 1 : 0,
+        tabs: browser.running
           ? [{ tab_id: 1, title: "Example Domain", url: "https://example.com/" }]
           : [],
       };
     },
-    async renameInstance(identifier, label) {
-      const rec = instances.get(identifier);
-      if (!rec) throw new Error("Not found");
-      rec.label = label;
-      return mkSummary(rec);
-    },
-    async snapshotInstance(identifier) {
-      const rec = instances.get(identifier || selectedSlug);
-      if (!rec) throw new Error("Not found");
-      rec.snapshotSizeBytes = 4096;
+    async snapshotBrowser() {
+      browser.snapshotSizeBytes = 4096;
       return {
-        instance: mkSummary(rec),
+        browser: mkSummary(),
         snapshot: { snapshot_id: "profiles/test.tar.gz", size_bytes: 4096, updated_at: 1_800_000_001_000 },
       };
     },
-    async sleepInstance(identifier) {
-      const rec = instances.get(identifier || selectedSlug);
-      if (!rec) throw new Error("Not found");
-      rec.running = false;
-      return { instance: mkSummary(rec), alreadyStopped: false, snapshot: null };
+    async sleepBrowser() {
+      browser.running = false;
+      return { browser: mkSummary(), alreadyStopped: false, snapshot: null };
     },
-    async deleteInstance(identifier) {
-      const rec = instances.get(identifier);
-      if (!rec) throw new Error("Not found");
-      instances.delete(identifier);
-      if (selectedSlug === identifier) selectedSlug = null;
-      return { slug: rec.slug, instanceId: rec.instanceId, label: rec.label, destroyed: true };
+    async resetBrowser() {
+      browser.running = false;
+      browser.snapshotSizeBytes = 0;
+      return { browser: mkSummary(), reset: true };
     },
     async startVideoRecording(params) {
       return {
         recordingId: "rec_test_1",
-        instanceSlug: params.instance || selectedSlug || "work",
-        instanceId: "u-abcde12345-work-112233",
+        instanceSlug: browser.slug,
+        instanceId: browser.instanceId,
         format: params.format || "mp4",
         contentType: params.format === "webm" ? "video/webm" : "video/mp4",
         fps: params.fps || 15,
@@ -456,9 +422,9 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
       return {
         recording: {
           recordingId: params.recordingId || "rec_test_1",
-          instanceId: "u-abcde12345-work-112233",
-          instanceSlug: params.instance || selectedSlug || "work",
-          instanceLabel: "Work Primary",
+          instanceId: browser.instanceId,
+          instanceSlug: browser.slug,
+          instanceLabel: browser.label,
           format: "mp4",
           contentType: "video/mp4",
           sizeBytes: 123456,
@@ -477,9 +443,9 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
         recordings: [
           {
             recordingId: "rec_test_1",
-            instanceId: "u-abcde12345-work-112233",
-            instanceSlug: "work",
-            instanceLabel: "Work Primary",
+            instanceId: browser.instanceId,
+            instanceSlug: browser.slug,
+            instanceLabel: browser.label,
             format: "mp4",
             contentType: "video/mp4",
             sizeBytes: 123456,
@@ -495,9 +461,9 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
       return {
         recording: {
           recordingId: params.recordingId,
-          instanceId: "u-abcde12345-work-112233",
-          instanceSlug: "work",
-          instanceLabel: "Work Primary",
+          instanceId: browser.instanceId,
+          instanceSlug: browser.slug,
+          instanceLabel: browser.label,
           format: "mp4",
           contentType: "video/mp4",
           sizeBytes: 123456,
@@ -547,8 +513,8 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
       playwrightCalls.push(params);
       if (params.name === "browser_take_screenshot") {
         return {
-          instanceSlug: params.instance || selectedSlug || "browser-1",
-          instanceLabel: "Work",
+          instanceSlug: browser.slug,
+          instanceLabel: browser.label,
           result: {
             content: [
               { type: "text", text: "Took screenshot" },
@@ -558,8 +524,8 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
         };
       }
       return {
-        instanceSlug: params.instance || selectedSlug || "browser-1",
-        instanceLabel: "Work",
+        instanceSlug: browser.slug,
+        instanceLabel: browser.label,
         result: {
           content: [{ type: "text", text: `Ran ${params.name}` }],
         },
@@ -623,39 +589,33 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
   const list = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
   assert.equal(list.json.result.tools.length, ALL_MCP_TOOLS.length);
 
-  // create, rename, status, snapshot, sleep, select, list, delete
-  const created = await rpc({
+  // get_browser (with wake), legacy list_instances compat, Playwright forwarding, snapshot, sleep, reset
+  const status = await rpc({
     jsonrpc: "2.0",
     id: 3,
     method: "tools/call",
     params: {
-      name: "browsish_create_instance",
-      arguments: { label: "Work", start_url: "https://example.com", wake: true },
+      name: "browsish_get_browser",
+      arguments: { wake: true },
     },
   });
-  assert.equal(created.json.result.isError, undefined);
-  const createdObj = JSON.parse(created.json.result.content[0].text);
-  assert.equal(createdObj.slug, "work");
-  assert.equal(createdObj.selected, true);
-  assert.equal(createdObj.running, true);
+  assert.equal(status.json.result.isError, undefined);
+  const statusObj = JSON.parse(status.json.result.content[0].text);
+  assert.equal(statusObj.browser.slug, "default");
+  assert.equal(statusObj.browser.running, true);
+  assert.equal(statusObj.tabs.length, 1);
 
-  const renamed = await rpc({
+  const legacyList = await rpc({
     jsonrpc: "2.0",
     id: 4,
     method: "tools/call",
-    params: { name: "browsish_rename_instance", arguments: { instance: "work", label: "Work Primary" } },
+    params: { name: "browsish_list_instances", arguments: {} },
   });
-  assert.equal(JSON.parse(renamed.json.result.content[0].text).label, "Work Primary");
+  const legacyListObj = JSON.parse(legacyList.json.result.content[0].text);
+  assert.equal(legacyListObj.instances.length, 1);
+  assert.equal(legacyListObj.instances[0].slug, "default");
 
-  const status = await rpc({
-    jsonrpc: "2.0",
-    id: 5,
-    method: "tools/call",
-    params: { name: "browsish_get_instance_status", arguments: {} },
-  });
-  assert.equal(JSON.parse(status.json.result.content[0].text).tabs.length, 1);
-
-  // Playwright tool call strips `instance` before forwarding & preserves image screenshot block!
+  // Playwright tool call strips any legacy `instance` arg before forwarding & preserves image screenshot block!
   const nav = await rpc({
     jsonrpc: "2.0",
     id: 6,
@@ -666,7 +626,6 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
     },
   });
   assert.equal(nav.json.result.content[0].text, "Ran browser_navigate");
-  assert.equal(playwrightCalls[0].instance, "work");
   assert.deepEqual(playwrightCalls[0].arguments, { url: "https://example.org" });
 
   const shot = await rpc({
@@ -686,7 +645,7 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
     jsonrpc: "2.0",
     id: 8,
     method: "tools/call",
-    params: { name: "browsish_snapshot_instance", arguments: {} },
+    params: { name: "browsish_snapshot_browser", arguments: {} },
   });
   assert.equal(JSON.parse(snap.json.result.content[0].text).snapshot.size_bytes, 4096);
 
@@ -694,17 +653,19 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
     jsonrpc: "2.0",
     id: 9,
     method: "tools/call",
-    params: { name: "browsish_sleep_instance", arguments: {} },
+    params: { name: "browsish_sleep_browser", arguments: {} },
   });
-  assert.equal(JSON.parse(slept.json.result.content[0].text).instance.running, false);
+  assert.equal(JSON.parse(slept.json.result.content[0].text).browser.running, false);
 
-  const deleted = await rpc({
+  const reset = await rpc({
     jsonrpc: "2.0",
     id: 10,
     method: "tools/call",
-    params: { name: "browsish_delete_instance", arguments: { instance: "work" } },
+    params: { name: "browsish_reset_browser", arguments: {} },
   });
-  assert.equal(JSON.parse(deleted.json.result.content[0].text).destroyed, true);
+  const resetObj = JSON.parse(reset.json.result.content[0].text);
+  assert.equal(resetObj.reset, true);
+  assert.equal(resetObj.browser.snapshotSizeBytes, 0);
 
   // Error paths
   const unknownMethod = await rpc({ jsonrpc: "2.0", id: 11, method: "nope/method" });

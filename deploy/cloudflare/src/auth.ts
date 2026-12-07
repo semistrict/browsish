@@ -187,6 +187,11 @@ export async function computeUserInstancePrefix(userSub: string): Promise<string
   return `u-${userHex}-`;
 }
 
+export async function computeDefaultUserInstanceId(userSub: string): Promise<string> {
+  const prefix = await computeUserInstancePrefix(userSub);
+  return `${prefix}browser`;
+}
+
 export async function isOwnedUserInstanceId(
   userSub: string,
   instanceId: string,
