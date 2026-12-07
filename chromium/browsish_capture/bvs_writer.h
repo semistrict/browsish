@@ -213,6 +213,11 @@ class ByteWriter {
 // Fast 64-bit FNV-1a hash for content-addressed resource IDs and local dedup keys.
 CC_EXPORT uint64_t HashBytes64(const uint8_t* data, size_t len);
 
+// Per-process random non-zero 28-bit namespace for process-local Skia/cc IDs.
+// Avoids `::getpid()` collisions inside sandboxed Linux PID namespaces (where
+// every renderer process observes PID 1).
+CC_EXPORT uint64_t ProcessNamespace28();
+
 // Optional in-process/Mojo envelope sink registered by HeadlessContentRendererClient.
 // When set, BvsClient streams complete BVS v1 envelopes through this callback
 // (sandbox-safe, no filesystem socket required) keyed by `layer_tree_id`.

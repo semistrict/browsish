@@ -634,6 +634,7 @@ pub unsafe extern "C" fn browsish_inproc_start(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn browsish_inproc_on_bvs_envelope(
     tab_id: u64,
+    conn_id: u64,
     data: *const u8,
     len: usize,
 ) {
@@ -643,7 +644,7 @@ pub unsafe extern "C" fn browsish_inproc_on_bvs_envelope(
     let slice = unsafe { std::slice::from_raw_parts(data, len) };
     let handle = inproc_tab_handles().lock().unwrap().get(&tab_id).cloned();
     if let Some(handle) = handle {
-        handle.push_bvs_envelope(slice);
+        handle.push_bvs_envelope(conn_id, slice);
     }
 }
 

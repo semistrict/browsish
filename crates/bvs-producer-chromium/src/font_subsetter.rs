@@ -1,26 +1,48 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bvs_proto::{FontAxis, PaintOp, ServerMessage, font_content_id};
 use subsetter::{GlyphRemapper, Tag, subset_with_variations};
+
+static NEXT_FONT_SUBSETTER_SALT: AtomicU64 = AtomicU64::new(1);
+
+fn session_font_id(session_salt: u64, ttc_index: u32, axes: &[FontAxis], raw_data: &[u8]) -> u64 {
+    let base = font_content_id(ttc_index, axes, raw_data);
+    let mut x = base ^ session_salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    if x == 0 { 1 } else { x }
+}
 
 /// Per-session dynamic font subsetter, content deduplicator, and `.ttc` face extractor.
 ///
 /// Chromium emits full SFNT/TTC streams per `SkTypeface::uniqueID()` (Blink often
 /// creates many `SkTypeface` handles pointing to the exact same font file).
 /// We deduplicate faces by content hash `(ttc_index, axes, raw_bytes)` into a
-/// canonical `font_id`, retain the raw bytes, and lazily emit minimal single-face,
-/// variation-instantiated subsets containing only the glyphs actually referenced
-/// by `DefineDisplayList` ops. Because `GlyphRemapper` assigns IDs monotonically
-/// (never renumbering previously emitted glyphs), earlier cached display lists on
-/// the client remain valid whenever new glyphs are added later.
-#[derive(Default)]
+/// session-scoped canonical `font_id`, retain the raw bytes, and lazily emit minimal
+/// single-face, variation-instantiated subsets containing only the glyphs actually
+/// referenced by `DefineDisplayList` ops. Because `GlyphRemapper` assigns IDs
+/// monotonically (never renumbering previously emitted glyphs), earlier cached display
+/// lists on the client remain valid whenever new glyphs are added later, and salting
+/// canonical IDs per session prevents distinct tabs' independent remappers from
+/// colliding in a shared client typeface cache.
 pub struct FontSubsetter {
+    session_salt: u64,
     /// Maps `(conn_id, raw_font_id)` from each renderer process to the session's
     /// canonical content-addressed `font_id`. Scoping by `conn_id` prevents
     /// cross-origin OOPIF renderer processes (whose `SkTypeface::uniqueID()`
     /// counters each start at 1) from overwriting each other's font aliases.
     alias_to_canonical: HashMap<(u64, u64), u64>,
     fonts: HashMap<u64, FontEntry>,
+}
+
+impl Default for FontSubsetter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 struct FontEntry {
@@ -36,7 +58,11 @@ struct FontEntry {
 
 impl FontSubsetter {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            session_salt: NEXT_FONT_SUBSETTER_SALT.fetch_add(1, Ordering::Relaxed),
+            alias_to_canonical: HashMap::new(),
+            fonts: HashMap::new(),
+        }
     }
 
     pub fn register_font(
@@ -48,7 +74,7 @@ impl FontSubsetter {
         axes: Vec<FontAxis>,
         raw_data: Vec<u8>,
     ) {
-        let canonical_id = font_content_id(ttc_index, &axes, &raw_data);
+        let canonical_id = session_font_id(self.session_salt, ttc_index, &axes, &raw_data);
         self.alias_to_canonical
             .insert((conn_id, raw_font_id), canonical_id);
         self.fonts.entry(canonical_id).or_insert_with(|| FontEntry {
@@ -206,9 +232,7 @@ impl FontSubsetter {
                 && !entry.fallback_raw
             {
                 for gid in glyphs.iter_mut() {
-                    if let Some(remapped) = entry.remapper.get(*gid) {
-                        *gid = remapped;
-                    }
+                    *gid = entry.remapper.get(*gid).unwrap_or(0);
                 }
             }
         }
@@ -282,7 +306,7 @@ mod tests {
         let mut sub = FontSubsetter::new();
         sub.register_font(1, 42, 0, "TestSans".into(), vec![], raw.clone());
         sub.register_font(1, 43, 0, "TestSans".into(), vec![], raw.clone());
-        let expected_canonical = font_content_id(0, &[], &raw);
+        let expected_canonical = session_font_id(sub.session_salt, 0, &[], &raw);
 
         let mut ops1 = vec![PaintOp::DrawGlyphs {
             font_id: 42,
@@ -415,8 +439,8 @@ mod tests {
         sub.register_font(1, shared_raw_id, 0, "Serif".into(), vec![], raw_main.clone());
         sub.register_font(2, shared_raw_id, 0, "Emoji".into(), vec![], raw_oopif.clone());
 
-        let expected_main = font_content_id(0, &[], &raw_main);
-        let expected_oopif = font_content_id(0, &[], &raw_oopif);
+        let expected_main = session_font_id(sub.session_salt, 0, &[], &raw_main);
+        let expected_oopif = session_font_id(sub.session_salt, 0, &[], &raw_oopif);
         assert_ne!(expected_main, expected_oopif);
 
         let mut ops_main = vec![PaintOp::DrawGlyphs {
@@ -441,5 +465,92 @@ mod tests {
         };
         assert_eq!(*fid_main, expected_main);
         assert_eq!(*fid_oopif, expected_oopif);
+    }
+
+    #[test]
+    fn distinct_tabs_do_not_collide_on_identical_font_bytes() {
+        let Some(raw) = load_test_font() else {
+            return;
+        };
+        let mut tab1 = FontSubsetter::new();
+        let mut tab2 = FontSubsetter::new();
+        tab1.register_font(1, 100, 0, "TestSans".into(), vec![], raw.clone());
+        tab2.register_font(1, 100, 0, "TestSans".into(), vec![], raw);
+
+        let mut ops1 = vec![PaintOp::DrawGlyphs {
+            font_id: 100,
+            size: 14.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            glyphs: vec![36, 37],
+            positions: vec![0.0, 0.0, 8.0, 0.0],
+            paint: Paint::fill(0xFF00_0000),
+        }];
+        let mut ops2 = vec![PaintOp::DrawGlyphs {
+            font_id: 100,
+            size: 14.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            glyphs: vec![40, 41],
+            positions: vec![0.0, 0.0, 8.0, 0.0],
+            paint: Paint::fill(0xFF00_0000),
+        }];
+
+        let u1 = tab1.process_display_list(1, &mut ops1);
+        let u2 = tab2.process_display_list(1, &mut ops2);
+        assert_eq!(u1.len(), 1);
+        assert_eq!(u2.len(), 1);
+        let PaintOp::DrawGlyphs { font_id: fid1, glyphs: g1, .. } = &ops1[0] else {
+            unreachable!()
+        };
+        let PaintOp::DrawGlyphs { font_id: fid2, glyphs: g2, .. } = &ops2[0] else {
+            unreachable!()
+        };
+        // Both tabs assign subset GIDs [1, 2] to different glyphs, so their font IDs must differ.
+        assert_eq!(g1, &[1, 2]);
+        assert_eq!(g2, &[1, 2]);
+        assert_ne!(fid1, fid2);
+    }
+
+    #[test]
+    fn failed_incremental_subset_maps_missing_glyph_to_notdef() {
+        let Some(raw) = load_test_font() else {
+            return;
+        };
+        let mut sub = FontSubsetter::new();
+        sub.register_font(1, 55, 0, "TestSans".into(), vec![], raw);
+
+        let mut ops1 = vec![PaintOp::DrawGlyphs {
+            font_id: 55,
+            size: 14.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            glyphs: vec![36, 37],
+            positions: vec![0.0, 0.0, 8.0, 0.0],
+            paint: Paint::fill(0xFF00_0000),
+        }];
+        let u1 = sub.process_display_list(1, &mut ops1);
+        assert_eq!(u1.len(), 1);
+
+        // Request an out-of-range glyph alongside an existing one; if subsetting fails,
+        // the unmapped glyph must become 0 (.notdef) instead of leaking a raw GID.
+        let mut ops2 = vec![PaintOp::DrawGlyphs {
+            font_id: 55,
+            size: 14.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            glyphs: vec![36, u16::MAX],
+            positions: vec![0.0, 0.0, 8.0, 0.0],
+            paint: Paint::fill(0xFF00_0000),
+        }];
+        let u2 = sub.process_display_list(1, &mut ops2);
+        let PaintOp::DrawGlyphs { glyphs: g2, .. } = &ops2[0] else {
+            unreachable!()
+        };
+        if u2.is_empty() {
+            assert_eq!(g2, &[1, 0]);
+        } else {
+            assert_eq!(g2, &[1, 3]);
+        }
     }
 }

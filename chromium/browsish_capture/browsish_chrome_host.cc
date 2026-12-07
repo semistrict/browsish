@@ -1080,7 +1080,10 @@ void BrowsishChromeHost::OnTargetConsoleMessage(
 void BrowsishChromeHost::SendEnvelope(mojo_base::BigBuffer envelope) {
   if (!rust_callbacks_.on_bvs_envelope || envelope.size() == 0) return;
   const uint64_t tab_id = bvs_receivers_.current_context();
-  rust_callbacks_.on_bvs_envelope(tab_id, envelope.data(), envelope.size());
+  const uint64_t conn_id =
+      static_cast<uint64_t>(bvs_receivers_.current_receiver()) + 1;
+  rust_callbacks_.on_bvs_envelope(tab_id, conn_id, envelope.data(),
+                                  envelope.size());
 }
 
 void BrowsishChromeHost::RegisterMediaControl(
@@ -1148,7 +1151,7 @@ void BrowsishChromeHost::OnCursorChanged(content::WebContents* wc,
   env[8] = 0;
   env[9] = 0;
   env[10] = bvs_cursor;
-  rust_callbacks_.on_bvs_envelope(tab_id, env, sizeof(env));
+  rust_callbacks_.on_bvs_envelope(tab_id, 0, env, sizeof(env));
 }
 
 void BrowsishChromeHost::OnNotificationDisplayed(

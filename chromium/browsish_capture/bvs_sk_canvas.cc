@@ -4,8 +4,6 @@
 
 #include "cc/browsish/bvs_sk_canvas.h"
 
-#include <unistd.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -306,10 +304,8 @@ void BvsSkCanvas::WritePaint(const SkPaint& paint) {
         BvsSkCanvas child_canvas(pw, ph, *client_, depth_ + 1);
         pic->playback(&child_canvas);
         if (child_canvas.op_count() > 0) {
-          static const uint64_t kPidNs =
-              (static_cast<uint64_t>(::getpid()) & 0x0FFFFFFFULL) << 32;
           const uint64_t child_dl_id =
-              0x5000000000000000ULL | kPidNs |
+              0x5000000000000000ULL | (ProcessNamespace28() << 32) |
               static_cast<uint64_t>(pic->uniqueID());
           client_->SendDefineDisplayList(
               child_dl_id, ToRect(tile), child_canvas.op_count(),
@@ -533,10 +529,8 @@ void BvsSkCanvas::WritePathData(const SkPath& path) {
 
 uint64_t BvsSkCanvas::EnsureFontSent(SkTypeface* typeface) {
   if (!typeface) return 0;
-  static const uint64_t kPidNs =
-      (static_cast<uint64_t>(::getpid()) & 0x0FFFFFFFULL) << 32;
   uint64_t font_id =
-      0xF000000000000000ULL | kPidNs |
+      0xF000000000000000ULL | (ProcessNamespace28() << 32) |
       static_cast<uint64_t>(typeface->uniqueID());
   if (client_->HasFont(font_id)) {
     return font_id;

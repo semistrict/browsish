@@ -5,7 +5,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -64,8 +63,7 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
   uint64_t self_token =
       EmbedTokenId(tree.local_surface_id_from_parent().embed_token());
   if (self_token == 0) {
-    self_token =
-        0xC000000000000000ULL | (static_cast<uint64_t>(::getpid()) & 0x0FFFFFFFULL);
+    self_token = 0xC000000000000000ULL | ProcessNamespace28();
   }
   const uint64_t id_ns = (self_token & 0x0FFFFFFFULL) << 32;
 

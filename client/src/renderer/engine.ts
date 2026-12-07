@@ -425,8 +425,9 @@ export class BrowsishRenderer {
   }
 
   private getCachedFont(fontId: bigint, size: number): SkFont {
-    const tf = this.typefaces.get(fontId) ?? this.fallbackTypeface;
-    const key = `${tf ? fontId : -1n}:${Math.round(size * 100)}`;
+    const resolved = this.typefaces.get(fontId);
+    const tf = resolved ?? this.fallbackTypeface;
+    const key = `${resolved ? fontId : -1n}:${Math.round(size * 100)}`;
     const existing = this.fontCache.get(key);
     if (existing) return existing;
     if (this.fontCache.size > 256) {

@@ -129,13 +129,13 @@ impl Default for PointerState {
 /// messages into a `ChromiumSession`.
 #[derive(Clone)]
 pub struct InProcessTabHandle {
-    bvs_tx: mpsc::UnboundedSender<Vec<u8>>,
+    bvs_tx: mpsc::UnboundedSender<(u64, Vec<u8>)>,
     cdp_in_tx: mpsc::UnboundedSender<String>,
 }
 
 impl InProcessTabHandle {
-    pub fn push_bvs_envelope(&self, envelope: &[u8]) {
-        let _ = self.bvs_tx.send(envelope.to_vec());
+    pub fn push_bvs_envelope(&self, conn_id: u64, envelope: &[u8]) {
+        let _ = self.bvs_tx.send((conn_id, envelope.to_vec()));
     }
 
     pub fn push_cdp_message(&self, json: &str) {
@@ -703,7 +703,7 @@ impl ChromiumSession {
             }
         });
 
-        let (bvs_tx, mut bvs_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (bvs_tx, mut bvs_rx) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
         let bvs_sink = Arc::clone(&sink);
         let bvs_ack = Arc::clone(&acked_input_seq);
         let bvs_fonts = Arc::clone(&font_subsetter);
@@ -712,11 +712,11 @@ impl ChromiumSession {
         let bvs_cursor_regions_tx = cursor_regions_tx;
         let bvs_task = tokio::spawn(async move {
             let mut last_scene_regions_trigger = Instant::now() - Duration::from_secs(1);
-            while let Some(envelope) = bvs_rx.recv().await {
+            while let Some((conn_id, envelope)) = bvs_rx.recv().await {
                 let msg_type = envelope.get(3).copied().unwrap_or(0);
                 process_bvs_envelope(
                     &envelope,
-                    0,
+                    conn_id,
                     &bvs_sink,
                     &bvs_ack,
                     &bvs_fonts,

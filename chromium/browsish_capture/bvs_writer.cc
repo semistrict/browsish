@@ -532,6 +532,23 @@ uint64_t HashBytes64(const uint8_t* data, size_t len) {
   return h;
 }
 
+uint64_t ProcessNamespace28() {
+  static const uint64_t kNs = []() {
+    const base::UnguessableToken tok = base::UnguessableToken::Create();
+    uint64_t h = tok.GetHighForSerialization() ^
+                 (tok.GetLowForSerialization() * 0x9E3779B97F4A7C15ULL) ^
+                 static_cast<uint64_t>(::getpid());
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    uint64_t ns = h & 0x0FFFFFFFULL;
+    return ns != 0 ? ns : 1ULL;
+  }();
+  return kNs;
+}
+
 BvsClient& BvsClient::Get() {
   static auto* client = new BvsClient(0);
   return *client;

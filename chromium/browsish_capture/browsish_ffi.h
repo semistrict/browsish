@@ -27,7 +27,10 @@ typedef struct BrowsishHostCallbacks {
 // Callbacks provided by the embedded Rust server to Chromium's browser host.
 // All callbacks must be non-blocking (enqueue onto an async channel and return).
 typedef struct BrowsishRustCallbacks {
-  void (*on_bvs_envelope)(uint64_t tab_id, const uint8_t* data, size_t len);
+  void (*on_bvs_envelope)(uint64_t tab_id,
+                          uint64_t conn_id,
+                          const uint8_t* data,
+                          size_t len);
   void (*on_cdp_message)(uint64_t tab_id, const char* json, size_t len);
   void (*on_tab_closed)(uint64_t tab_id);
   void (*on_host_event)(const char* json, size_t len);
@@ -38,6 +41,7 @@ int browsish_inproc_start(int argc,
                           const char** argv,
                           const BrowsishHostCallbacks* host);
 void browsish_inproc_on_bvs_envelope(uint64_t tab_id,
+                                     uint64_t conn_id,
                                      const uint8_t* data,
                                      size_t len);
 void browsish_inproc_on_cdp_message(uint64_t tab_id,
