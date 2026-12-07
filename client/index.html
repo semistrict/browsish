@@ -21,6 +21,10 @@
         --text: #e2e8f0;
         --muted: #64748b;
         --accent: #38bdf8;
+        --sidebar-width: 224px;
+        --sidebar-collapsed-width: 53px;
+        --sidebar-pad-x: 8px;
+        --sidebar-transition: 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
       }
       * {
         box-sizing: border-box;
@@ -46,78 +50,196 @@
         padding-bottom: env(safe-area-inset-bottom, 0px);
       }
       #tab-bar {
-        min-height: calc(34px + env(safe-area-inset-top, 0px));
+        width: var(--sidebar-width);
         display: flex;
-        align-items: flex-end;
-        gap: 4px;
-        padding: calc(4px + env(safe-area-inset-top, 0px)) 10px 0;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px var(--sidebar-pad-x);
         background: #080d18;
-        border-bottom: 1px solid var(--border);
+        border-right: 1px solid var(--border);
         user-select: none;
         flex-shrink: 0;
-        overflow-x: auto;
-        scrollbar-width: none;
+        overflow: hidden;
+        transition: width var(--sidebar-transition);
+        will-change: width;
       }
-      #tab-bar::-webkit-scrollbar {
-        display: none;
+      #tab-bar.collapsed {
+        width: var(--sidebar-collapsed-width);
       }
-      #tab-list {
-        display: flex;
-        align-items: flex-end;
-        gap: 4px;
-        height: 100%;
-        min-width: 0;
-      }
-      .tab-item {
-        height: 29px;
-        max-width: 210px;
-        min-width: 92px;
+      .sidebar-top {
+        flex-shrink: 0;
         display: flex;
         align-items: center;
-        gap: 6px;
-        padding: 0 8px 0 10px;
-        border-radius: 7px 7px 0 0;
-        border: 1px solid transparent;
-        border-bottom: none;
-        background: #0b1220;
+      }
+      #btn-new-tab {
+        width: 100%;
+        height: 34px;
+        padding: 0 8px;
+        border: 1px solid rgba(148, 163, 184, 0.14);
+        background: rgba(17, 24, 39, 0.72);
+        color: #cbd5e1;
+        border-radius: 8px;
+        cursor: pointer;
+        font-size: 12.5px;
+        font-weight: 500;
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        overflow: hidden;
+        white-space: nowrap;
+        flex-shrink: 0;
+        transition:
+          background 0.14s ease,
+          border-color 0.14s ease,
+          color 0.14s ease,
+          gap var(--sidebar-transition);
+      }
+      #btn-new-tab:hover {
+        background: #111b2e;
+        border-color: rgba(56, 189, 248, 0.45);
+        color: #f8fafc;
+      }
+      .new-tab-icon {
+        width: 18px;
+        height: 18px;
+        display: grid;
+        place-items: center;
+        flex-shrink: 0;
         color: #94a3b8;
-        font-size: 12px;
+        transition: color 0.14s ease;
+      }
+      #btn-new-tab:hover .new-tab-icon {
+        color: var(--accent);
+      }
+      .new-tab-label {
+        flex: 1;
+        min-width: 0;
+        text-align: left;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        opacity: 1;
+        transform: translateX(0);
+        transition:
+          opacity 150ms ease,
+          transform var(--sidebar-transition);
+      }
+      #tab-bar.collapsed #btn-new-tab {
+        gap: 0;
+      }
+      #tab-bar.collapsed .new-tab-label {
+        opacity: 0;
+        transform: translateX(-6px);
+        pointer-events: none;
+      }
+      #tab-list {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        overflow-y: auto;
+        overflow-x: hidden;
+        scrollbar-width: thin;
+        scrollbar-color: rgba(100, 116, 139, 0.35) transparent;
+        padding-bottom: 4px;
+      }
+      #tab-list::-webkit-scrollbar {
+        width: 4px;
+      }
+      #tab-list::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      #tab-list::-webkit-scrollbar-thumb {
+        background: rgba(100, 116, 139, 0.32);
+        border-radius: 999px;
+      }
+      .tab-item {
+        position: relative;
+        height: 34px;
+        width: 100%;
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        padding: 0 7px 0 8px;
+        border-radius: 8px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: #94a3b8;
+        font-size: 12.5px;
         cursor: pointer;
         flex-shrink: 0;
-        transition: background 0.1s ease, color 0.1s ease;
+        overflow: hidden;
+        transition:
+          background 0.14s ease,
+          border-color 0.14s ease,
+          color 0.14s ease,
+          padding var(--sidebar-transition),
+          gap var(--sidebar-transition);
+      }
+      .tab-item::before {
+        content: "";
+        position: absolute;
+        left: 0;
+        top: 50%;
+        width: 3px;
+        height: 16px;
+        border-radius: 0 3px 3px 0;
+        background: var(--accent);
+        opacity: 0;
+        transform: translateY(-50%) scaleY(0.4);
+        transition:
+          opacity 160ms ease,
+          transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
       }
       .tab-item:hover {
-        background: #111b2e;
-        color: #cbd5e1;
+        background: rgba(148, 163, 184, 0.09);
+        color: #e2e8f0;
       }
       .tab-item.active {
-        background: var(--chrome);
-        color: var(--text);
-        border-color: var(--border);
-        box-shadow: inset 0 2px 0 var(--accent);
+        background: #131e33;
+        color: #f8fafc;
+        border-color: rgba(56, 189, 248, 0.22);
       }
-      .tab-dot {
-        width: 6px;
-        height: 6px;
-        border-radius: 50%;
-        background: #334155;
+      .tab-item.active::before {
+        opacity: 1;
+        transform: translateY(-50%) scaleY(1);
+      }
+      .tab-item:focus-visible {
+        outline: 1.5px solid var(--accent);
+        outline-offset: -1.5px;
+      }
+      .tab-icon-slot {
+        width: 18px;
+        height: 18px;
+        display: grid;
+        place-items: center;
         flex-shrink: 0;
       }
       .tab-favicon {
-        width: 14px;
-        height: 14px;
+        width: 16px;
+        height: 16px;
         border-radius: 3px;
         object-fit: contain;
-        flex-shrink: 0;
+        display: block;
       }
-      .tab-item.active .tab-dot {
-        background: var(--accent);
+      .tab-fallback-icon {
+        width: 15px;
+        height: 15px;
+        color: #64748b;
+        display: block;
+        transition: color 0.14s ease;
       }
-      .tab-item.loading .tab-dot {
-        width: 12px;
-        height: 12px;
-        background: transparent;
-        border: 2px solid rgba(56, 189, 248, 0.25);
+      .tab-item:hover .tab-fallback-icon {
+        color: #94a3b8;
+      }
+      .tab-item.active .tab-fallback-icon {
+        color: var(--accent);
+      }
+      .tab-spinner {
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        border: 2px solid rgba(56, 189, 248, 0.24);
         border-top-color: var(--accent);
         animation: tabSpin 0.7s linear infinite;
       }
@@ -126,59 +248,92 @@
       }
       .tab-title {
         flex: 1;
+        min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+        opacity: 1;
+        transform: translateX(0);
+        transition:
+          opacity 150ms ease,
+          transform var(--sidebar-transition);
       }
       .tab-close {
-        width: 16px;
-        height: 16px;
+        width: 20px;
+        height: 20px;
         border: none;
         background: transparent;
         color: #64748b;
-        border-radius: 4px;
+        border-radius: 5px;
         cursor: pointer;
-        font-size: 12px;
+        font-size: 14px;
         line-height: 1;
         display: grid;
         place-items: center;
         padding: 0;
         flex-shrink: 0;
+        opacity: 0;
+        transition:
+          opacity 0.12s ease,
+          background 0.12s ease,
+          color 0.12s ease,
+          width var(--sidebar-transition);
+      }
+      .tab-item:hover .tab-close,
+      .tab-item.active .tab-close,
+      .tab-item:focus-within .tab-close {
+        opacity: 1;
       }
       .tab-close:hover {
-        background: #1e293b;
+        background: rgba(148, 163, 184, 0.2);
         color: #f8fafc;
       }
-      #btn-new-tab {
-        width: 24px;
-        height: 24px;
-        margin-bottom: 3px;
-        border: 1px solid var(--border);
-        background: #111827;
-        color: var(--text);
-        border-radius: 6px;
-        cursor: pointer;
-        font-size: 15px;
-        line-height: 1;
-        display: grid;
-        place-items: center;
-        flex-shrink: 0;
+      #tab-bar.collapsed .tab-item {
+        gap: 0;
+        padding-right: 8px;
       }
-      #btn-new-tab:hover {
-        border-color: var(--accent);
-        color: var(--accent);
+      #tab-bar.collapsed .tab-title {
+        opacity: 0;
+        transform: translateX(-6px);
+        pointer-events: none;
+      }
+      #tab-bar.collapsed .tab-close {
+        opacity: 0;
+        width: 0;
+        overflow: hidden;
+        pointer-events: none;
+      }
+      #btn-sidebar-toggle .sidebar-icon-pane {
+        opacity: 0.34;
+        transition: opacity 180ms ease;
+      }
+      #btn-sidebar-toggle[aria-expanded="false"] .sidebar-icon-pane {
+        opacity: 0.06;
       }
       #chrome {
         position: relative;
-        height: 44px;
+        min-height: calc(44px + env(safe-area-inset-top, 0px));
         display: flex;
         align-items: center;
         gap: 8px;
-        padding: 0 12px;
+        padding: env(safe-area-inset-top, 0px) 12px 0;
         background: var(--chrome);
         border-bottom: 1px solid var(--border);
         user-select: none;
         flex-shrink: 0;
+      }
+      html.browsish-native-macos #app #chrome {
+        padding-left: 78px;
+      }
+      html.browsish-native-macos #app #tab-bar {
+        padding-left: var(--sidebar-pad-x) !important;
+        padding-top: 8px !important;
+        padding-bottom: 8px !important;
+        min-height: 0 !important;
+        align-items: stretch !important;
+      }
+      html.browsish-native-macos #app #tab-bar .tab-item {
+        height: 34px;
       }
       #load-bar {
         position: absolute;
@@ -259,7 +414,7 @@
       }
       #browsish-chrome-menu {
         position: fixed;
-        top: 84px;
+        top: 50px;
         right: 10px;
         width: 296px;
         max-height: calc(100vh - 96px);
@@ -1439,6 +1594,13 @@
         justify-content: space-between;
         gap: 6px;
       }
+      .tab-sheet-card-left {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+        flex: 1;
+      }
       .tab-sheet-card-title {
         font-size: 13px;
         font-weight: 600;
@@ -1506,35 +1668,50 @@
       body.browsish-readonly #ext-strip {
         display: none;
       }
+      @media (prefers-reduced-motion: reduce) {
+        #tab-bar,
+        #btn-new-tab,
+        .new-tab-label,
+        .tab-item,
+        .tab-item::before,
+        .tab-title,
+        .tab-close,
+        #btn-sidebar-toggle .sidebar-icon-pane {
+          transition-duration: 0.01ms !important;
+        }
+      }
       @media (max-width: 768px), (pointer: coarse) {
+        :root {
+          --sidebar-width: 204px;
+          --sidebar-collapsed-width: 55px;
+        }
         #tab-bar {
-          min-height: calc(44px + env(safe-area-inset-top, 0px));
-          gap: 6px;
-          padding: calc(6px + env(safe-area-inset-top, 0px)) 8px 0;
+          padding: 8px var(--sidebar-pad-x);
           -webkit-overflow-scrolling: touch;
         }
         .tab-item {
-          height: 38px;
-          min-width: 108px;
-          max-width: 200px;
-          padding: 0 8px 0 12px;
+          height: 40px;
+          padding: 0 8px 0 9px;
           font-size: 13px;
+        }
+        #tab-bar.collapsed .tab-item {
+          padding-right: 9px;
         }
         .tab-close {
           width: 28px;
           height: 28px;
           font-size: 16px;
+          opacity: 0.78;
         }
         #btn-new-tab {
-          width: 38px;
-          height: 38px;
-          margin-bottom: 2px;
-          font-size: 20px;
+          height: 40px;
+          padding: 0 9px;
+          font-size: 13px;
         }
         #chrome {
-          height: 50px;
+          min-height: calc(50px + env(safe-area-inset-top, 0px));
           gap: 6px;
-          padding: 0 8px;
+          padding: env(safe-area-inset-top, 0px) 8px 0;
         }
         .nav-btn {
           width: 38px;
@@ -1622,11 +1799,22 @@
   </head>
   <body>
     <div id="app">
-      <nav id="tab-bar" aria-label="Browser tabs">
-        <div id="tab-list" role="tablist"></div>
-        <button id="btn-new-tab" title="New tab (Alt+T)" aria-label="New tab">+</button>
-      </nav>
       <header id="chrome">
+        <button
+          id="btn-sidebar-toggle"
+          class="nav-btn"
+          type="button"
+          title="Collapse sidebar (Alt+S)"
+          aria-label="Toggle tab sidebar"
+          aria-controls="tab-bar"
+          aria-expanded="true"
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="1.75" y="2.5" width="12.5" height="11" rx="2.25" stroke="currentColor" stroke-width="1.35" />
+            <rect class="sidebar-icon-pane" x="2.5" y="3.25" width="3.5" height="9.5" rx="1.25" fill="currentColor" />
+            <line x1="6.25" y1="2.75" x2="6.25" y2="13.25" stroke="currentColor" stroke-width="1.25" />
+          </svg>
+        </button>
         <button id="btn-back" class="nav-btn" title="Back" aria-label="Back" disabled>&#8592;</button>
         <button id="btn-fwd" class="nav-btn" title="Forward" aria-label="Forward" disabled>&#8594;</button>
         <button id="btn-reload" class="nav-btn" title="Reload" aria-label="Reload"><span>&#8635;</span></button>
@@ -1677,6 +1865,19 @@
         </div>
       </div>
       <div id="content-row">
+      <nav id="tab-bar" class="vertical-sidebar" aria-label="Browser tabs">
+        <div class="sidebar-top">
+          <button id="btn-new-tab" type="button" title="New tab (Alt+T)" aria-label="New tab">
+            <span class="new-tab-icon" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+                <path d="M7 2.5V11.5M2.5 7H11.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+              </svg>
+            </span>
+            <span class="new-tab-label">New Tab</span>
+          </button>
+        </div>
+        <div id="tab-list" role="tablist" aria-orientation="vertical"></div>
+      </nav>
       <main id="viewport-wrap">
         <canvas id="surface" tabindex="0" role="presentation"></canvas>
         <input

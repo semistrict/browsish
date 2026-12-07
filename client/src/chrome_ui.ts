@@ -1,6 +1,7 @@
 import type { TabInfo } from "./bvs/types";
 import type { RemoteView, RemoteViewEvent } from "./remote_view";
 import { ExtensionSurfaces } from "./surfaces";
+import { createTabIconElement } from "./tab_sidebar";
 import { zipPickedFolder } from "./zip";
 
 export interface PromptRecord {
@@ -1967,9 +1968,15 @@ export class ChromeUiController {
 
       const hdr = document.createElement("div");
       hdr.className = "tab-sheet-card-hdr";
+      const left = document.createElement("div");
+      left.className = "tab-sheet-card-left";
+      const iconSlot = document.createElement("span");
+      iconSlot.className = "tab-icon-slot";
+      iconSlot.appendChild(createTabIconElement(tab.isLoading, tab.faviconUrl));
       const title = document.createElement("span");
       title.className = "tab-sheet-card-title";
       title.textContent = tab.title || displayHost(tab.url);
+      left.append(iconSlot, title);
 
       const close = document.createElement("button");
       close.type = "button";
@@ -1979,7 +1986,7 @@ export class ChromeUiController {
         e.stopPropagation();
         this.cb.tabClose(tab.tabId);
       });
-      hdr.append(title, close);
+      hdr.append(left, close);
 
       const urlEl = document.createElement("div");
       urlEl.className = "tab-sheet-card-url";

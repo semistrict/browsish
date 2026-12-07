@@ -718,7 +718,7 @@ function buildInjectedClientSnippet(params: {
       }
       #browsish-switcher-popover {
         position: fixed;
-        top: 76px;
+        top: 50px;
         right: 12px;
         width: 280px;
         max-width: calc(100vw - 24px);

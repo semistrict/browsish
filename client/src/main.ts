@@ -22,6 +22,12 @@ import {
 import { ClickCounter, keyText, modifiersFromEvent, REMOTE_EDIT_CODES, wireButton } from "./input";
 import { createRemoteView, type RemoteView, type RemoteViewEvent } from "./remote_view";
 import { NET_PROFILES } from "./transport/netsim";
+import {
+  createTabIconElement,
+  formatTabTooltip,
+  resolveInitialSidebarCollapsed,
+  SIDEBAR_STORAGE_KEY,
+} from "./tab_sidebar";
 import { WS_CLOSE_SELF_NESTED } from "./transport/ws";
 import type { TransportKind, WtInfo } from "./transport/wt";
 
@@ -59,6 +65,7 @@ async function boot() {
   const tabBar = document.getElementById("tab-bar") as HTMLElement;
   const tabListEl = document.getElementById("tab-list") as HTMLElement;
   const btnNewTab = document.getElementById("btn-new-tab") as HTMLButtonElement;
+  const btnSidebarToggle = document.getElementById("btn-sidebar-toggle") as HTMLButtonElement | null;
   const chrome = document.getElementById("chrome") as HTMLElement;
   const hud = document.getElementById("hud") as HTMLElement;
   const statusPill = document.getElementById("status-pill") as HTMLElement;
@@ -150,6 +157,86 @@ async function boot() {
     hud.style.display = "none";
     a11yRoot.style.display = "none";
   }
+
+  let savedSidebarCollapsed: string | null = null;
+  try {
+    savedSidebarCollapsed = localStorage.getItem(SIDEBAR_STORAGE_KEY);
+  } catch {
+    // ignore storage restrictions
+  }
+  let sidebarCollapsed = !bareMode && resolveInitialSidebarCollapsed(params, savedSidebarCollapsed);
+  let sidebarAnimating = false;
+  let sidebarSettleTimer: number | null = null;
+  let onSidebarSettled = () => {};
+
+  const updateSidebarToggleUi = () => {
+    if (!btnSidebarToggle) return;
+    btnSidebarToggle.setAttribute("aria-expanded", sidebarCollapsed ? "false" : "true");
+    btnSidebarToggle.title = sidebarCollapsed
+      ? "Expand sidebar (Alt+S)"
+      : "Collapse sidebar (Alt+S)";
+  };
+
+  if (!bareMode) {
+    tabBar.style.transition = "none";
+    tabBar.classList.toggle("collapsed", sidebarCollapsed);
+    updateSidebarToggleUi();
+    void tabBar.offsetWidth;
+    tabBar.style.transition = "";
+  }
+
+  const finishSidebarTransition = () => {
+    if (sidebarSettleTimer !== null) {
+      window.clearTimeout(sidebarSettleTimer);
+      sidebarSettleTimer = null;
+    }
+    if (!sidebarAnimating) return;
+    sidebarAnimating = false;
+    canvas.style.width = "";
+    onSidebarSettled();
+  };
+
+  const setSidebarCollapsed = (collapsed: boolean, persist = true) => {
+    const next = !bareMode && collapsed;
+    if (next === sidebarCollapsed) return;
+    sidebarCollapsed = next;
+    updateSidebarToggleUi();
+    if (persist) {
+      try {
+        localStorage.setItem(SIDEBAR_STORAGE_KEY, sidebarCollapsed ? "1" : "0");
+      } catch {
+        // ignore storage restrictions
+      }
+    }
+    const reducedMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const animate = !bareMode && !reducedMotion && tabBar.offsetParent !== null;
+    if (animate) {
+      sidebarAnimating = true;
+      if (!document.documentElement.classList.contains("browsish-native-metal")) {
+        canvas.style.width = `${currentViewport().w}px`;
+      }
+      if (sidebarSettleTimer !== null) window.clearTimeout(sidebarSettleTimer);
+      sidebarSettleTimer = window.setTimeout(finishSidebarTransition, 280);
+    }
+    tabBar.classList.toggle("collapsed", sidebarCollapsed);
+    if (!animate) {
+      finishSidebarTransition();
+      onSidebarSettled();
+    }
+  };
+
+  tabBar.addEventListener("transitionend", (e) => {
+    if (e.target === tabBar && e.propertyName === "width") {
+      finishSidebarTransition();
+    }
+  });
+  btnSidebarToggle?.addEventListener("click", (e) => {
+    e.preventDefault();
+    setSidebarCollapsed(!sidebarCollapsed);
+    canvas.focus({ preventScroll: true });
+  });
 
   const HUD_STORAGE_KEY = "browsish.hud";
   const hudParam = params.get("hud");
@@ -963,7 +1050,7 @@ async function boot() {
     number,
     {
       item: HTMLDivElement;
-      iconSlot: HTMLElement;
+      iconSlot: HTMLSpanElement;
       titleEl: HTMLSpanElement;
       faviconUrl: string;
       isLoading: boolean;
@@ -1006,28 +1093,8 @@ async function boot() {
     canvas.focus();
   };
 
-  const createTabIcon = (
-    isLoading: boolean,
-    faviconUrl: string,
-    onFallback?: (el: HTMLElement) => void,
-  ): HTMLElement => {
-    if (!isLoading && faviconUrl) {
-      const img = document.createElement("img");
-      img.className = "tab-favicon";
-      img.src = faviconUrl;
-      img.alt = "";
-      img.decoding = "async";
-      img.addEventListener("error", () => {
-        const fallback = document.createElement("span");
-        fallback.className = "tab-dot";
-        img.replaceWith(fallback);
-        onFallback?.(fallback);
-      });
-      return img;
-    }
-    const dot = document.createElement("span");
-    dot.className = "tab-dot";
-    return dot;
+  const setTabIconSlot = (slot: HTMLSpanElement, isLoading: boolean, faviconUrl: string) => {
+    slot.replaceChildren(createTabIconElement(isLoading, faviconUrl));
   };
 
   const renderTabBar = (nextActiveId: number, targets: TabInfo[]) => {
@@ -1110,32 +1177,27 @@ async function boot() {
           }
         });
 
+        const iconSlot = document.createElement("span");
+        iconSlot.className = "tab-icon-slot";
+        setTabIconSlot(iconSlot, tab.isLoading, tab.faviconUrl);
+
         entry = {
           item,
-          iconSlot: document.createElement("span"),
+          iconSlot,
           titleEl,
           faviconUrl: tab.faviconUrl,
           isLoading: tab.isLoading,
         };
-        const createdEntry = entry;
-        createdEntry.iconSlot = createTabIcon(tab.isLoading, tab.faviconUrl, (fb) => {
-          createdEntry.iconSlot = fb;
-        });
 
-        item.append(createdEntry.iconSlot, titleEl, closeBtn);
-        tabElements.set(tab.tabId, createdEntry);
+        item.append(iconSlot, titleEl, closeBtn);
+        tabElements.set(tab.tabId, entry);
       } else {
         const nextTitle = tab.title || tab.url || "New Tab";
         if (entry.titleEl.textContent !== nextTitle) {
           entry.titleEl.textContent = nextTitle;
         }
         if (entry.isLoading !== tab.isLoading || entry.faviconUrl !== tab.faviconUrl) {
-          const existingEntry = entry;
-          const nextIcon = createTabIcon(tab.isLoading, tab.faviconUrl, (fb) => {
-            existingEntry.iconSlot = fb;
-          });
-          entry.iconSlot.replaceWith(nextIcon);
-          entry.iconSlot = nextIcon;
+          setTabIconSlot(entry.iconSlot, tab.isLoading, tab.faviconUrl);
           entry.faviconUrl = tab.faviconUrl;
           entry.isLoading = tab.isLoading;
         }
@@ -1144,8 +1206,11 @@ async function boot() {
       entry.item.classList.toggle("active", isAct);
       entry.item.setAttribute("aria-selected", isAct ? "true" : "false");
       entry.item.classList.toggle("loading", tab.isLoading);
-      const tooltip = tab.url || tab.title;
+      const tooltip = formatTabTooltip(tab.title, tab.url);
       if (entry.item.title !== tooltip) entry.item.title = tooltip;
+      if (isAct && displayActiveId !== prevActiveId) {
+        entry.item.scrollIntoView({ block: "nearest" });
+      }
     }
 
     for (const [id, entry] of tabElements.entries()) {
@@ -1351,6 +1416,8 @@ async function boot() {
       pendingTabSelectId = null;
       backend.tabClose(tabId);
     },
+    setSidebarCollapsed: (collapsed: boolean) => setSidebarCollapsed(collapsed),
+    toggleSidebar: () => setSidebarCollapsed(!sidebarCollapsed),
     findInPage: (query: string, forward = true, next = false) =>
       backend.findInPage(query, forward, next),
     selectOption: (index: number) => {
@@ -1384,6 +1451,7 @@ async function boot() {
         zoomPanX: z.panX,
         zoomPanY: z.panY,
         isLoading: isPageLoading,
+        sidebarCollapsed,
         activeTabId,
         tabs: currentTabs,
         a11yNodeCount: a11y.nodeCount,
@@ -1500,7 +1568,10 @@ async function boot() {
     }
   };
 
+  onSidebarSettled = () => syncViewportResize(false);
+
   const ro = new ResizeObserver(() => {
+    if (sidebarAnimating) return;
     syncViewportResize(false);
   });
   ro.observe(wrap);
@@ -2161,6 +2232,11 @@ async function boot() {
       if (e.code === "KeyH" && !bareMode) {
         e.preventDefault();
         setHudVisible(!hudVisible);
+        return;
+      }
+      if (e.code === "KeyS" && !bareMode) {
+        e.preventDefault();
+        setSidebarCollapsed(!sidebarCollapsed);
         return;
       }
       if (e.code.startsWith("Digit")) {

@@ -348,9 +348,11 @@ def run_nested_distinct_test(
           // Let layout stabilize for 1s to confirm no shrink loop occurs.
           await new Promise(r => setTimeout(r, 1000));
 
-          const outerChromeH = state?.wrap?.y || 78;
-          const innerChromeH = 78; // #tab-bar (34) + #chrome (44)
-          const btnX = 150;
+          const outerSidebarW = state?.wrap?.x ?? 224;
+          const outerChromeH = state?.wrap?.y || 44;
+          const innerSidebarW = 224; // #tab-bar expanded vertical sidebar
+          const innerChromeH = 44; // #chrome
+          const btnX = outerSidebarW + innerSidebarW + 150;
           const btnY = outerChromeH + innerChromeH + 122;
 
           const beforeShot = await send("Page.captureScreenshot", {{ format: "png" }});

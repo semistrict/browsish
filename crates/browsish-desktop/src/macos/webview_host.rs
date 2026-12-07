@@ -240,7 +240,7 @@ const NATIVE_BRIDGE_JS: &str = r#"
       const style = document.createElement("style");
       style.id = "browsish-native-macos-style";
       style.textContent = `
-        html.browsish-native-macos #tab-bar {
+        html.browsish-native-macos #tab-bar:not(.vertical-sidebar) {
           padding-left: 78px !important;
           min-height: 38px !important;
           padding-top: 6px !important;
@@ -249,8 +249,14 @@ const NATIVE_BRIDGE_JS: &str = r#"
           -webkit-user-select: none;
           user-select: none;
         }
-        html.browsish-native-macos #tab-bar .tab-item {
+        html.browsish-native-macos #tab-bar:not(.vertical-sidebar) .tab-item {
           height: 30px;
+        }
+        html.browsish-native-macos.browsish-has-vertical-tabs #chrome {
+          padding-left: 78px !important;
+          min-height: 44px !important;
+          -webkit-user-select: none;
+          user-select: none;
         }
         html.browsish-native-macos:not(.browsish-has-tabbar) .page {
           padding-top: 42px !important;
@@ -264,8 +270,11 @@ const NATIVE_BRIDGE_JS: &str = r#"
     }
 
     const syncHasTabbar = () => {
-      const hasTabBar = !!document.getElementById("tab-bar");
+      const tabBarEl = document.getElementById("tab-bar");
+      const hasTabBar = !!tabBarEl;
+      const hasVerticalTabs = !!(tabBarEl && tabBarEl.classList.contains("vertical-sidebar"));
       document.documentElement.classList.toggle("browsish-has-tabbar", hasTabBar);
+      document.documentElement.classList.toggle("browsish-has-vertical-tabs", hasVerticalTabs);
       const hudEl = document.getElementById("hud");
       if (hudEl && /canvaskit/i.test(hudEl.textContent || "")) {
         hudEl.textContent = "connecting Metal…";
@@ -301,13 +310,19 @@ const NATIVE_BRIDGE_JS: &str = r#"
       return !!el.closest("button, a, input, select, textarea, label, [role='button'], [role='tab'], .tab-item, .tab-close");
     };
 
+    const inWindowDragZone = (target, clientY) => {
+      const tabBar = document.getElementById("tab-bar");
+      const chromeBar = document.getElementById("chrome");
+      const inTabBar = tabBar && target instanceof Node && tabBar.contains(target);
+      const inChromeBar = chromeBar && target instanceof Node && chromeBar.contains(target);
+      const inTopStrip = !tabBar && !chromeBar && clientY <= 38;
+      return !!(inTabBar || inChromeBar || inTopStrip);
+    };
+
     window.addEventListener("mousedown", (e) => {
       if (e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
       if (isInteractive(e.target)) return;
-      const tabBar = document.getElementById("tab-bar");
-      const inTabBar = tabBar && e.target instanceof Node && tabBar.contains(e.target);
-      const inTopStrip = !tabBar && e.clientY <= 38;
-      if (inTabBar || inTopStrip) {
+      if (inWindowDragZone(e.target, e.clientY)) {
         e.preventDefault();
         window.__BROWSISH_NATIVE__.startWindowDrag();
       }
@@ -315,10 +330,7 @@ const NATIVE_BRIDGE_JS: &str = r#"
 
     window.addEventListener("dblclick", (e) => {
       if (isInteractive(e.target)) return;
-      const tabBar = document.getElementById("tab-bar");
-      const inTabBar = tabBar && e.target instanceof Node && tabBar.contains(e.target);
-      const inTopStrip = !tabBar && e.clientY <= 38;
-      if (inTabBar || inTopStrip) {
+      if (inWindowDragZone(e.target, e.clientY)) {
         e.preventDefault();
         window.__BROWSISH_NATIVE__.toggleWindowZoom();
       }
