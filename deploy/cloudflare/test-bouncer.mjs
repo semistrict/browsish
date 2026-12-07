@@ -43,7 +43,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     originKey: { seed: originKey.seed },
     redirectUri: `${ORIGIN}/auth/callback`,
     name: "Browsish",
-    waitlist: true,
+    waitlist: false,
     waitlistMode: "bouncer",
     admins: [],
     offlineAccess: true,
@@ -65,7 +65,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     envWith({
       BOUNCER_ORIGIN_SEED: ` ${originKey.seed}\n`,
       BOUNCER_ISSUER: "https://auth.example.org/",
-      BOUNCER_WAITLIST: "false",
+      BOUNCER_WAITLIST: "true",
       BOUNCER_WAITLIST_MODE: "app",
       BOUNCER_ADMINS: "Alice@Acme.com, bob@acme.com; alice@acme.com",
     }),
@@ -73,7 +73,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   );
   assert.equal(custom.issuer, "https://auth.example.org");
   assert.deepEqual(custom.originKey, { seed: originKey.seed });
-  assert.equal(custom.waitlist, false);
+  assert.equal(custom.waitlist, true);
   assert.equal(custom.waitlistMode, "app");
   assert.deepEqual(custom.admins, ["alice@acme.com", "bob@acme.com"]);
   // Local dev: Bouncer cannot reach localhost, so it is a private app with no /mcp resource URL
@@ -636,7 +636,6 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   assert.deepEqual(await bouncer.openPolicy(doc), {
     v: 1,
     name: "Browsish",
-    waitlist: true,
     admins: ["admin@acme.com"],
     native_clients: true,
     device_return_uris: ["browsish://signed-in"],

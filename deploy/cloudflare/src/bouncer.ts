@@ -95,7 +95,7 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
     ...(seed ? { originKey: { seed } } : {}),
     redirectUri: `${normalizedOrigin}${AUTH_BASE_PATH}/callback`,
     name: APP_NAME,
-    waitlist: parseBooleanDefault(env.BOUNCER_WAITLIST, true),
+    waitlist: parseBooleanDefault(env.BOUNCER_WAITLIST, false),
     waitlistMode,
     admins: parseList(env.BOUNCER_ADMINS),
     offlineAccess: true,

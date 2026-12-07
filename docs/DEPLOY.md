@@ -65,8 +65,8 @@ sudo systemctl enable --now browsish-server
 - **Bouncer Login & Instance Dashboard (`/`):**
   - Visiting `/` signs users in with passwordless email magic-link OIDC + PKCE S256 via `https://bouncer.semistrict.com` (zero app registration, Post-Quantum ML-DSA-65 JWKS verification, rotating refresh token sealed inside the session cookie). Sign-in routes, sessions, `bouncer.json`, the MCP resource metadata and `/mcp` bearer checks all come from the `@bouncer/client` web layer (`handleRequest`, `getSession`, `verifyBearerRequest`).
   - Signed-in users get an isolated per-user browser dashboard at `/` to create, open, share (read-only), sleep, and remove their own browser instances.
-  - Access policy is configured via deploy-time environment variables (waitlist-gated by default). The Worker seals it to Bouncer inside `/.well-known/bouncer.json`, so only Bouncer can read it (admins included):
-    - `BOUNCER_WAITLIST` — `"true"` (default) or `"false"` for open login
+  - Access policy is configured via deploy-time environment variables (open login by default). The Worker seals it to Bouncer inside `/.well-known/bouncer.json`, so only Bouncer can read it (admins included):
+    - `BOUNCER_WAITLIST` — `"false"` (default, open login) or `"true"` for invite-only waitlist
     - `BOUNCER_ADMINS` — comma-separated admin email addresses (admins bypass the waitlist and manage approvals in Bouncer)
     - Skipping the waitlist without an admin's approval is not configured here: it is managed in Bouncer's global waitlist bypass (emails and email domains, shared by every app), which Bouncer's superadmin keeps in Bouncer's console.
     - `BOUNCER_WAITLIST_MODE` — `"bouncer"` (default, hosted Bouncer waitlist screen) or `"app"` (renders browsish's built-in waitlist status page)
@@ -103,7 +103,7 @@ cd deploy/cloudflare
 pnpm install
 CLOUDFLARE_ACCOUNT_ID=<your-account-id> \
   BROWSISH_DOMAIN=browsish.example.com \
-  BOUNCER_WAITLIST=true \
+  BOUNCER_WAITLIST=false \
   BOUNCER_ADMINS=you@example.com \
   pnpm exec cf deploy --secrets-file secrets.json
 ```
