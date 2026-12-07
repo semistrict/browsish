@@ -79,7 +79,6 @@ import {
 import {
   ProfileVolume,
   profileVolumeBootEnv,
-  profileVolumeWantedFor,
   type ProfileVolumeEnv,
 } from "./profile_volume";
 import { createAdaptiveMediaStream } from "./media_stream";
@@ -103,7 +102,6 @@ const BROWSISH_EXIT_NODE_PORT = 4749;
 const IDLE_SHUTDOWN_MS = 10 * 60 * 1000;
 const CONTAINER_SAFETY_INACTIVITY_MS = 15 * 60 * 1000;
 const ALARM_INTERVAL_MS = 2 * 60 * 1000;
-const LIVE_CHECKPOINT_INTERVAL_MS = 10 * 60 * 1000;
 const READY_TIMEOUT_MS = 45_000;
 const R2_MULTIPART_CHUNK_BYTES = 6 * 1024 * 1024; // >= 5 MiB R2 minimum part size
 
@@ -192,31 +190,6 @@ type SnapshotRecord = {
   size_bytes: number;
   updated_at: number;
 };
-
-type ProfileArchiveRecord = {
-  r2_key: string;
-  size_bytes: number;
-  updated_at: number;
-};
-
-const PROFILE_TAR_EXCLUDES = [
-  '--exclude="profile/*/Cache"',
-  '--exclude="profile/*/Code Cache"',
-  '--exclude="profile/*/GPUCache"',
-  '--exclude="profile/*/DawnGraphiteCache"',
-  '--exclude="profile/*/DawnWebGPUCache"',
-  '--exclude="profile/*/Service Worker/CacheStorage"',
-  '--exclude="profile/*/Service Worker/ScriptCache"',
-  '--exclude="profile/GrShaderCache"',
-  '--exclude="profile/GraphiteDawnCache"',
-  '--exclude="profile/ShaderCache"',
-  '--exclude="profile/component_crx_cache"',
-  '--exclude="profile/Crash Reports"',
-  '--exclude="profile/BrowserMetrics*"',
-  '--exclude="profile/SingletonLock"',
-  '--exclude="profile/SingletonSocket"',
-  '--exclude="profile/SingletonCookie"',
-].join(" ");
 
 interface ContainerActivity {
   active_clients: number;
@@ -2738,17 +2711,6 @@ function buildInjectedClientSnippet(params: {
 
 const MAX_PUSH_SUBSCRIPTIONS = 16;
 
-function isPermanentSnapshotMissingError(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return (
-    msg.includes("not found") ||
-    msg.includes("no such snapshot") ||
-    msg.includes("does not exist") ||
-    msg.includes("expired") ||
-    msg.includes("404")
-  );
-}
-
 export class BrowsishContainer extends DurableObject<Env> {
   private queue: Promise<unknown> = Promise.resolve();
   private exclusiveDepth = 0;
@@ -2864,19 +2826,6 @@ export class BrowsishContainer extends DurableObject<Env> {
 
   private initSchema(): void {
     this.ctx.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS instance_snapshot (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        snapshot_id TEXT NOT NULL,
-        image_ref TEXT NOT NULL,
-        size_bytes INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS profile_archive (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        r2_key TEXT NOT NULL,
-        size_bytes INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
       CREATE TABLE IF NOT EXISTS runtime_state (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -2991,46 +2940,6 @@ export class BrowsishContainer extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM runtime_state WHERE key = ?", key);
   }
 
-  private getSnapshot(): SnapshotRecord | null {
-    const rows = this.ctx.storage.sql
-      .exec<SnapshotRecord>(
-        "SELECT snapshot_id, image_ref, size_bytes, updated_at FROM instance_snapshot WHERE id = 1",
-      )
-      .toArray();
-    return rows.length > 0 ? rows[0] : null;
-  }
-
-  private clearSnapshot(): void {
-    this.ctx.storage.sql.exec("DELETE FROM instance_snapshot WHERE id = 1");
-  }
-
-  private getProfileArchive(): ProfileArchiveRecord | null {
-    const rows = this.ctx.storage.sql
-      .exec<ProfileArchiveRecord>(
-        "SELECT r2_key, size_bytes, updated_at FROM profile_archive WHERE id = 1",
-      )
-      .toArray();
-    return rows.length > 0 ? rows[0] : null;
-  }
-
-  private saveProfileArchive(row: ProfileArchiveRecord): void {
-    this.ctx.storage.sql.exec(
-      `INSERT INTO profile_archive (id, r2_key, size_bytes, updated_at)
-       VALUES (1, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         r2_key = excluded.r2_key,
-         size_bytes = excluded.size_bytes,
-         updated_at = excluded.updated_at`,
-      row.r2_key,
-      row.size_bytes,
-      row.updated_at,
-    );
-  }
-
-  private clearProfileArchive(): void {
-    this.ctx.storage.sql.exec("DELETE FROM profile_archive WHERE id = 1");
-  }
-
   /**
    * The cladefs cell holding this instance's profile volume, once it has one. An instance with
    * one boots onto it from then on, and its running container (if any) has it at /data.
@@ -3072,21 +2981,17 @@ export class BrowsishContainer extends DurableObject<Env> {
 
   /**
    * Mounts the profile volume in the just-started container (waiting at migration_ready), creating
-   * it on the instance's first boot onto a volume, and only then releases the container to start
+   * and formatting it on the instance's first boot, and only then releases the container to start
    * Chrome. Every step is recorded once done, so a boot cut short anywhere is taken up by the next:
    *
    * 1. `volume_cell`: the cell, once R2 has it (a new one is created and recorded before anything
    *    is written to it, so it is never lost track of), with `volume_needs_format`;
    * 2. `volume_needs_format` cleared: its XFS filesystem made, in R2. Nothing else is ever
-   *    formatted;
-   * 3. `volume_seeded`: the profile moved in from the R2 archive (if any), once R2 has it. Only
-   *    then does Chrome start, so an import never runs again over a profile Chrome changed.
+   *    formatted.
    *
-   * The migrated archive is deleted afterwards, and again by later boots until R2 confirms it.
-   * Returns whether the profile is new (no archive, nothing on the volume before).
+   * Returns whether the profile is new (freshly formatted volume).
    */
   private async attachProfileVolume(
-    archive: ProfileArchiveRecord | null,
     bootEnv: Record<string, string>,
   ): Promise<{ freshProfile: boolean }> {
     const volume = new ProfileVolume(this.requireContainer(), bootEnv);
@@ -3100,37 +3005,16 @@ export class BrowsishContainer extends DurableObject<Env> {
         this.setState("volume_needs_format", "1");
       });
     }
-    const seeded = this.getState("volume_seeded") === "1";
     const format = this.getState("volume_needs_format") === "1";
-    await volume.attach(cell, format);
     if (format) {
+      await volume.attach(cell, true);
       this.deleteState("volume_needs_format");
-    }
-
-    let freshProfile = false;
-    if (!seeded) {
-      if (archive) {
-        await this.restoreDataFromR2(archive, { release: false });
-      }
       this.recordVolumeCheckpoint(await volume.sync());
-      this.setState("volume_seeded", "1");
-      freshProfile = !archive;
+      await this.signalMigrationReady();
+      return { freshProfile: true };
     }
-    await this.signalMigrationReady();
-    if (archive) {
-      await this.dropMigratedArchive(archive);
-    }
-    return { freshProfile };
-  }
-
-  /** Deletes the R2 archive a seeded volume holds, forgetting it only once R2 confirms. */
-  private async dropMigratedArchive(archive: ProfileArchiveRecord): Promise<void> {
-    try {
-      await this.env.PROFILE_MIGRATIONS.delete(archive.r2_key);
-      this.clearProfileArchive();
-    } catch (err) {
-      console.warn(`Failed to delete migrated R2 profile archive ${archive.r2_key}; next boot retries:`, err);
-    }
+    await volume.attach(cell, false, { release: true });
+    return { freshProfile: false };
   }
 
   /**
@@ -3187,19 +3071,7 @@ export class BrowsishContainer extends DurableObject<Env> {
 
   private getEffectiveStoredSnapshot(): SnapshotRecord | null {
     const cell = this.getVolumeCell();
-    if (cell) {
-      return this.volumeSnapshotRecord(cell);
-    }
-    const archive = this.getProfileArchive();
-    if (archive) {
-      return {
-        snapshot_id: archive.r2_key,
-        image_ref: "r2-profile",
-        size_bytes: archive.size_bytes,
-        updated_at: archive.updated_at,
-      };
-    }
-    return this.getSnapshot();
+    return cell ? this.volumeSnapshotRecord(cell) : null;
   }
 
   private requireContainer(): Container {
@@ -3443,188 +3315,6 @@ export class BrowsishContainer extends DurableObject<Env> {
     await scheduler.wait(350);
   }
 
-  /**
-   * Streams cache-excluded `/data/profile` (+ `/data/tailscale`) from the running
-   * container into a versioned R2 object, atomically updating `profile_archive`
-   * before deleting the previous R2 object so profiles are 100% decoupled from
-   * container images.
-   */
-  private async exportDataToR2(
-    instanceId: string,
-    options: { allowFileChanged?: boolean } = {},
-  ): Promise<ProfileArchiveRecord | null> {
-    const container = this.requireContainer();
-    const prev = this.getProfileArchive();
-    const r2Key = `profiles/${sanitizeLabel(instanceId)}/${Date.now()}-${crypto.randomUUID()}.tar.gz`;
-    const liveFlags = options.allowFileChanged
-      ? "--ignore-failed-read --warning=no-file-changed"
-      : "";
-
-    const exportProc = await container.exec(
-      [
-        "sh",
-        "-c",
-        `DIRS=""; if [ -d /data/profile ] && [ -n "$(ls -A /data/profile 2>/dev/null)" ]; then DIRS="$DIRS profile"; fi; if [ -d /data/tailscale ] && [ -n "$(ls -A /data/tailscale 2>/dev/null)" ]; then DIRS="$DIRS tailscale"; fi; if [ -n "$DIRS" ]; then tar ${liveFlags} ${PROFILE_TAR_EXCLUDES} -I "gzip -1" -cf - -C /data $DIRS; fi`,
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-
-    const stderrPromise = exportProc.stderr
-      ? new Response(exportProc.stderr).text()
-      : Promise.resolve("");
-
-    let uploadedBytes = 0;
-    try {
-      if (exportProc.stdout) {
-        uploadedBytes = await streamToR2(
-          this.env.PROFILE_MIGRATIONS,
-          r2Key,
-          exportProc.stdout,
-        );
-      }
-
-      const [exportExit, exportErr] = await Promise.all([
-        exportProc.exitCode,
-        stderrPromise,
-      ]);
-
-      // GNU tar returns 1 when files change mid-read during a live checkpoint.
-      const exitOk =
-        exportExit === 0 || (Boolean(options.allowFileChanged) && exportExit === 1);
-      if (!exitOk) {
-        if (uploadedBytes > 0) {
-          await this.env.PROFILE_MIGRATIONS.delete(r2Key).catch(() => {});
-        }
-        throw new Error(
-          `Profile archive export failed (exit ${exportExit}): ${exportErr.slice(0, 300)}`,
-        );
-      }
-
-      if (uploadedBytes === 0) {
-        return prev;
-      }
-
-      const row: ProfileArchiveRecord = {
-        r2_key: r2Key,
-        size_bytes: uploadedBytes,
-        updated_at: Date.now(),
-      };
-      this.saveProfileArchive(row);
-      this.clearSnapshot();
-      this.setState("last_checkpoint_ms", String(row.updated_at));
-
-      if (prev && prev.r2_key !== r2Key) {
-        await this.env.PROFILE_MIGRATIONS.delete(prev.r2_key).catch((err) =>
-          console.warn("Failed to delete superseded R2 profile archive:", err),
-        );
-      }
-
-      return row;
-    } catch (err) {
-      if (uploadedBytes > 0) {
-        await this.env.PROFILE_MIGRATIONS.delete(r2Key).catch(() => {});
-      }
-      throw err;
-    }
-  }
-
-  /**
-   * Extracts the R2 archive onto /data, then releases the container (migration_ready) unless
-   * `release` is false: a profile volume's migration releases it only once the volume holds the
-   * profile in R2.
-   */
-  private async restoreDataFromR2(
-    archive: ProfileArchiveRecord,
-    { release = true }: { release?: boolean } = {},
-  ): Promise<void> {
-    const container = this.requireContainer();
-    const obj = await this.env.PROFILE_MIGRATIONS.get(archive.r2_key);
-    if (!obj || !obj.body) {
-      console.warn(
-        `R2 profile archive ${archive.r2_key} missing; starting with an empty profile`,
-      );
-      this.clearProfileArchive();
-      if (release) {
-        await this.signalMigrationReady();
-      }
-      return;
-    }
-
-    const releaseCmd = release ? " && touch /run/browsish/migration_ready" : "";
-    const importProc = await container.exec(
-      [
-        "sh",
-        "-c",
-        `mkdir -p /data/profile /data/tailscale /run/browsish && tar -xzf - -C /data && rm -f /data/profile/SingletonLock /data/profile/SingletonSocket /data/profile/SingletonCookie${releaseCmd}`,
-      ],
-      { stdin: "pipe", stdout: "ignore", stderr: "pipe" },
-    );
-    const importStderrPromise = importProc.stderr
-      ? new Response(importProc.stderr).text()
-      : Promise.resolve("");
-
-    await obj.body.pipeTo(importProc.stdin!);
-
-    const [importExit, importErr] = await Promise.all([
-      importProc.exitCode,
-      importStderrPromise,
-    ]);
-    if (importExit !== 0) {
-      throw new Error(
-        `Profile archive restore failed (exit ${importExit}): ${importErr.slice(0, 300)}`,
-      );
-    }
-  }
-
-  /**
-   * One-time extraction of a legacy Cloudflare Container Snapshot into decoupled
-   * R2 profile storage. Once extracted, the legacy snapshot record is removed and
-   * all future wakes/upgrades boot directly onto the latest container image.
-   */
-  private async migrateLegacySnapshotToR2(
-    instanceId: string,
-    legacy: SnapshotRecord,
-  ): Promise<ProfileArchiveRecord | null> {
-    const container = this.requireContainer();
-    console.log(
-      `Extracting legacy container snapshot ${legacy.snapshot_id} for ${instanceId} to decoupled R2 profile`,
-    );
-
-    try {
-      container.start({
-        containerSnapshot: { id: legacy.snapshot_id },
-        entrypoint: ["sleep", "infinity"],
-        instance: INSTANCE_TYPE,
-        enableInternet: false,
-      });
-      await this.waitForContainerShell();
-    } catch (err) {
-      if (container.running) {
-        await this.destroyAndWait("Failed legacy snapshot extract start").catch(() => {});
-      }
-      if (isPermanentSnapshotMissingError(err)) {
-        console.warn(
-          `Legacy snapshot ${legacy.snapshot_id} permanently missing; starting fresh:`,
-          err,
-        );
-        this.clearSnapshot();
-        return null;
-      }
-      throw err;
-    }
-
-    try {
-      const archive = await this.exportDataToR2(instanceId, { allowFileChanged: false });
-      await this.destroyAndWait("Completed legacy snapshot extraction to R2");
-      return archive;
-    } catch (err) {
-      if (container.running) {
-        await this.destroyAndWait("Failed legacy snapshot export").catch(() => {});
-      }
-      throw err;
-    }
-  }
-
   private async quiesceAndSnapshotAndDestroy(
     instanceId: string,
     reason: string,
@@ -3647,39 +3337,10 @@ export class BrowsishContainer extends DurableObject<Env> {
       }
     }
 
-    try {
-      const proc = await container.exec(["/usr/local/bin/browsish-ctl", "quiesce"]);
-      const out = await proc.output();
-      if (out.exitCode !== 0) {
-        const stderr = new TextDecoder().decode(out.stderr);
-        throw new Error(`browsish-ctl quiesce exited ${out.exitCode}: ${stderr}`);
-      }
-    } catch (err) {
-      await container.exec(["/usr/local/bin/browsish-ctl", "resume"]).catch(() => {});
-      throw new Error("Refusing to archive/destroy container after quiesce failure", {
-        cause: err,
-      });
-    }
-
-    let archive: ProfileArchiveRecord | null;
-    try {
-      archive = await this.exportDataToR2(instanceId, { allowFileChanged: false });
-    } catch (err) {
-      await container.exec(["/usr/local/bin/browsish-ctl", "resume"]).catch(() => {});
-      throw err;
-    }
-
-    await this.destroyAndWait(`Stopped after ${reason} R2 profile save`);
+    await this.destroyAndWait(`Stopped container without volume (${reason})`);
     this.deleteState("active_image_ref");
     await this.endOwnerQuotaLease(instanceId);
-    return archive
-      ? {
-          snapshot_id: archive.r2_key,
-          image_ref: "r2-profile",
-          size_bytes: archive.size_bytes,
-          updated_at: archive.updated_at,
-        }
-      : null;
+    return null;
   }
 
   /**
@@ -3731,7 +3392,7 @@ export class BrowsishContainer extends DurableObject<Env> {
   }
 
   private async takeLiveSnapshot(
-    instanceId: string,
+    _instanceId: string,
     _reason: string,
   ): Promise<SnapshotRecord> {
     const container = this.requireContainer();
@@ -3739,20 +3400,11 @@ export class BrowsishContainer extends DurableObject<Env> {
       throw new Error("Container is not running");
     }
     const volumeCell = this.getVolumeCell();
-    if (volumeCell) {
-      this.recordVolumeCheckpoint(await new ProfileVolume(container).sync());
-      return this.volumeSnapshotRecord(volumeCell);
+    if (!volumeCell) {
+      throw new Error("Profile volume is not attached");
     }
-    const archive = await this.exportDataToR2(instanceId, { allowFileChanged: true });
-    if (!archive) {
-      throw new Error("Profile directory is empty");
-    }
-    return {
-      snapshot_id: archive.r2_key,
-      image_ref: "r2-profile",
-      size_bytes: archive.size_bytes,
-      updated_at: archive.updated_at,
-    };
+    this.recordVolumeCheckpoint(await new ProfileVolume(container).sync());
+    return this.volumeSnapshotRecord(volumeCell);
   }
 
   private async readTailscaleFailureReason(): Promise<string> {
@@ -3936,33 +3588,20 @@ export class BrowsishContainer extends DurableObject<Env> {
           // A start cut short must not look like a running browser to the fast path: the image is
           // recorded again once this boot passes its health check.
           this.deleteState("active_image_ref");
-          let archive = this.getProfileArchive();
-          if (!archive) {
-            const legacySnap = this.getSnapshot();
-            if (legacySnap) {
-              this.setBootProgress("profile", "Migrating saved profile to R2…");
-              archive = await this.migrateLegacySnapshotToR2(instanceId, legacySnap);
-            }
-          }
-
-          // The profile volume: an instance on one keeps it; others move onto one when enabled.
-          const useVolume =
-            this.getVolumeCell() !== null || profileVolumeWantedFor(this.env, instanceId);
-          const waitForMigration = useVolume || Boolean(archive);
-          // A profile new to this boot: no archive and, on a volume, nothing on it before.
-          let freshProfile = !archive;
+          let freshProfile = false;
 
           const startOnLatestImage = async () => {
             for (let attempt = 0; attempt < 3; attempt++) {
               // Every start is a placement of its own: one that got as far as taking the cell must
               // not share its token with the next.
-              const volumeEnv = useVolume
-                ? profileVolumeBootEnv(this.env, this.nextVolumeToken())
-                : {};
-              const bootEnv: Record<string, string> | undefined = waitForMigration
-                ? { ...(containerEnv ?? {}), ...volumeEnv, BROWSISH_WAIT_FOR_MIGRATION: "1" }
-                : containerEnv;
+              const volumeEnv = profileVolumeBootEnv(this.env, this.nextVolumeToken());
+              const bootEnv: Record<string, string> = {
+                ...(containerEnv ?? {}),
+                ...volumeEnv,
+                BROWSISH_WAIT_FOR_MIGRATION: "1",
+              };
               try {
+                const tStart = Date.now();
                 this.setBootProgress("starting", "Booting cloud container…");
                 container.start({
                   image: targetImage,
@@ -3971,22 +3610,23 @@ export class BrowsishContainer extends DurableObject<Env> {
                   env: bootEnv,
                 });
                 await container.setInactivityTimeout(CONTAINER_SAFETY_INACTIVITY_MS);
-                if (useVolume) {
-                  this.setBootProgress("profile", "Mounting saved profile volume…");
-                  await this.waitForContainerShell();
-                  ({ freshProfile } = await this.attachProfileVolume(archive, volumeEnv));
-                } else if (archive) {
-                  this.setBootProgress("profile", "Restoring saved browser profile…");
-                  await this.waitForContainerShell();
-                  await this.restoreDataFromR2(archive);
-                }
+                await this.waitForContainerShell();
+                const tShell = Date.now();
+                this.setBootProgress("profile", "Mounting saved profile volume…");
+                ({ freshProfile } = await this.attachProfileVolume(volumeEnv));
+                const tAttach = Date.now();
                 this.setBootProgress("launching", "Starting Chromium and vector renderer…");
                 await this.waitForHealthz();
+                const tReady = Date.now();
+                console.log(
+                  `[${instanceId}] Cold boot ready in ${tReady - tStart}ms ` +
+                    `(shell=${tShell - tStart}ms, attach=${tAttach - tShell}ms, launch=${tReady - tAttach}ms, fresh=${freshProfile})`,
+                );
                 return;
               } catch (err) {
                 const msg = err instanceof Error ? err.message : String(err);
                 console.error(
-                  `[${instanceId}] startOnLatestImage attempt ${attempt} failed (running=${container.running}, hasArchive=${Boolean(archive)}): ${msg}`,
+                  `[${instanceId}] startOnLatestImage attempt ${attempt} failed (running=${container.running}): ${msg}`,
                 );
                 if (container.running) {
                   await this.destroyAndWait("Failed container startup").catch(() => {});
@@ -4329,10 +3969,7 @@ export class BrowsishContainer extends DurableObject<Env> {
 
       const lastCheckpointMs = Number(this.getState("last_checkpoint_ms") ?? "0");
       // A volume's checkpoint uploads only what changed since the last one: take it every alarm.
-      const checkpointIntervalMs = this.getVolumeCell()
-        ? ALARM_INTERVAL_MS
-        : LIVE_CHECKPOINT_INTERVAL_MS;
-      if (now - lastCheckpointMs >= checkpointIntervalMs) {
+      if (now - lastCheckpointMs >= ALARM_INTERVAL_MS) {
         try {
           await this.takeLiveSnapshot(instanceId, "checkpoint");
         } catch (err) {
@@ -4738,7 +4375,11 @@ export class BrowsishContainer extends DurableObject<Env> {
     // Control endpoints (read-only allowed for GET /_browsish/status only).
     if (url.pathname === "/_browsish/status" && request.method === "GET") {
       const container = this.requireContainer();
-      const activity = container.running ? await this.queryActivity() : null;
+      const canQueryActivity =
+        container.running &&
+        !this.startingPromise &&
+        this.getState("volume_stopping") !== "1";
+      const activity = canQueryActivity ? await this.queryActivity() : null;
       const storedActivity = Number(this.getState("last_activity_ms") ?? "0");
       const lastActivityMs = Math.max(
         storedActivity,
@@ -4746,22 +4387,10 @@ export class BrowsishContainer extends DurableObject<Env> {
       );
       const activeImageRef = this.getState("active_image_ref");
       const currentImageRef = this.getCurrentImageRef();
-      const profileArchive = this.getProfileArchive();
-      const legacySnapshot = this.getSnapshot();
       const snapshot = this.getEffectiveStoredSnapshot();
-      const profileStorage = this.getVolumeCell()
-        ? "cladefs-volume"
-        : profileArchive
-          ? "r2"
-          : legacySnapshot
-            ? "legacy-snapshot"
-            : "none";
+      const profileStorage = this.getVolumeCell() ? "cladefs-volume" : "none";
       const needsUpgrade = Boolean(
-        (container.running && activeImageRef && activeImageRef !== currentImageRef) ||
-          (!container.running &&
-            !profileArchive &&
-            legacySnapshot &&
-            legacySnapshot.image_ref !== currentImageRef),
+        container.running && activeImageRef && activeImageRef !== currentImageRef,
       );
       return Response.json({
         instanceId,
@@ -5246,16 +4875,6 @@ export class BrowsishContainer extends DurableObject<Env> {
           await this.destroyAndWait("Browser data directory reset by user");
         }
         await this.endOwnerQuotaLease(instanceId);
-        const archive = this.getProfileArchive();
-        if (archive) {
-          try {
-            await this.env.PROFILE_MIGRATIONS.delete(archive.r2_key);
-          } catch (err) {
-            return failed(`R2 profile archive ${archive.r2_key}`, err);
-          }
-          this.clearProfileArchive();
-        }
-        this.clearSnapshot();
         this.deleteState("active_image_ref");
         this.deleteState("last_checkpoint_ms");
         this.deleteState("last_activity_ms");

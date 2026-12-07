@@ -20,11 +20,9 @@ export interface ProfileVolumeEnv {
   CLADEFS_AWS_SECRET_ACCESS_KEY?: string;
   /** 64 hex digits: wraps every cell's keys; R2 never holds it. */
   CLADEFS_MASTER_KEY?: string;
-  /** Instances that move onto a volume at their next start: IDs, comma-separated, or `*`. */
-  BROWSISH_PROFILE_VOLUME_INSTANCES?: string;
 }
 
-type Configured = Required<Omit<ProfileVolumeEnv, "BROWSISH_PROFILE_VOLUME_INSTANCES">>;
+type Configured = Required<ProfileVolumeEnv>;
 
 function configured(env: ProfileVolumeEnv): Configured | null {
   const {
@@ -50,16 +48,6 @@ function configured(env: ProfileVolumeEnv): Configured | null {
     CLADEFS_AWS_SECRET_ACCESS_KEY,
     CLADEFS_MASTER_KEY,
   };
-}
-
-/** Whether an instance with no volume yet should get one at its next start. */
-export function profileVolumeWantedFor(env: ProfileVolumeEnv, instanceId: string): boolean {
-  if (!configured(env)) return false;
-  const list = (env.BROWSISH_PROFILE_VOLUME_INSTANCES ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return list.includes("*") || list.includes(instanceId);
 }
 
 /** The container environment of a boot whose volume is taken with placement token `token`. */
@@ -120,15 +108,21 @@ export class ProfileVolume {
 
   /**
    * Takes `cell` onto the container and mounts it at /data. With `format`, it first makes the
-   * cell's XFS filesystem, in R2 once this returns.
+   * cell's XFS filesystem, in R2 once this returns. With `release`, it also signals
+   * `/run/browsish/migration_ready` in the same exec so the entrypoint launches Chrome at once.
    */
-  async attach(cell: string, format: boolean): Promise<void> {
+  async attach(
+    cell: string,
+    format: boolean,
+    { release = false }: { release?: boolean } = {},
+  ): Promise<void> {
     checkCell(cell);
     await this.run([
       "attach",
       cell,
       String(PROFILE_VOLUME_CAPACITY_BYTES),
       ...(format ? ["format"] : []),
+      ...(release ? ["ready"] : []),
     ]);
   }
 

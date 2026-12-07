@@ -18,9 +18,10 @@
 #   daemon             start cladefsd (once, whoever asks first) and wait until it serves
 #   create CAPACITY_BYTES
 #                      make a new cell and wait until R2 has it; prints TENANT/CELL
-#   attach CELL CAPACITY_BYTES [format]
+#   attach CELL CAPACITY_BYTES [format] [ready]
 #                      take the cell onto this host (unless it is here already), make its XFS
-#                      filesystem and wait until R2 has it (format), and mount it at /data
+#                      filesystem and wait until R2 has it (format), mount it at /data, and
+#                      optionally signal /run/browsish/migration_ready (ready)
 #   sync               flush /data and wait until every commit is in R2; prints the bytes used
 #   detach             unmount /data and wait until every commit is in R2 (printing the bytes
 #                      used, when it unmounts); again after a failure, it finishes the upload;
@@ -120,9 +121,17 @@ cmd_create() {
 }
 
 cmd_attach() {
-  local cell="${1:?attach CELL CAPACITY_BYTES [format]}"
-  local capacity="${2:?attach CELL CAPACITY_BYTES [format]}"
-  local format="${3:-}"
+  local cell="${1:?attach CELL CAPACITY_BYTES [format] [ready]}"
+  local capacity="${2:?attach CELL CAPACITY_BYTES [format] [ready]}"
+  shift 2
+  local format="" ready="" arg
+  for arg in "$@"; do
+    case "$arg" in
+      format) format=1 ;;
+      ready) ready=1 ;;
+      *) die "unknown attach option: $arg" ;;
+    esac
+  done
   cmd_daemon
   if mountpoint -q "$DATA_DIR"; then
     die "$DATA_DIR is mounted already"
@@ -134,7 +143,7 @@ cmd_attach() {
   fi
   [ -f "$image" ] || die "cell $cell has no $image"
   printf '%s\n' "$cell" > "$CELL_FILE"
-  if [ "$format" = format ]; then
+  if [ -n "$format" ]; then
     # -f: a format cut short before (the Durable Object records only a finished one) is redone.
     mkfs.xfs -f -q -L browsish "$image"
     ctl sync "$cell"
@@ -143,34 +152,48 @@ cmd_attach() {
   mount -o loop,noatime "$image" "$DATA_DIR"
   mkdir -p "$DATA_DIR/profile" "$DATA_DIR/tailscale"
   chown browsish:browsish "$DATA_DIR/profile"
+  if [ -n "$ready" ]; then
+    mkdir -p /run/browsish
+    touch /run/browsish/migration_ready
+  fi
 }
 
-# The bytes the profile's files take on the volume, for the Worker to show ("N MB saved"):
-# du, not df, which counts XFS's own metadata and log (some 650 MB of a fresh 32 GiB filesystem).
+# The bytes the cell's written extents hold, queried in O(1) from cladefsd rather than walking
+# the mounted XFS tree with du (which pulls cold metadata blocks from R2) or df (which counts
+# XFS's pre-reserved log and metadata).
 used_bytes() {
-  du -sx --block-size=1 "$DATA_DIR" | cut -f1
+  local cell="${1:?}"
+  ctl stat --json "$cell" | sed -n 's/.*[{,[:space:]]"used":[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1
 }
 
 cmd_sync() {
   [ -f "$CELL_FILE" ] || die "no volume attached"
+  local cell
+  cell="$(cat "$CELL_FILE")"
   # syncfs commits XFS's journal and data through the loop device into the cell (fsync, local);
   # cladefsctl sync then waits until every commit of the cell is in the bucket.
   sync -f "$DATA_DIR"
-  ctl sync "$(cat "$CELL_FILE")"
-  used_bytes
+  ctl sync "$cell"
+  used_bytes "$cell"
 }
 
 cmd_detach() {
+  local unmounted=0
   if mountpoint -q "$DATA_DIR"; then
     [ -f "$CELL_FILE" ] || die "$DATA_DIR is mounted but no cell is recorded"
-    used_bytes
     # A loop device made by mount -o loop autoclears on umount: the kernel lets go of
     # volume.img, and FUSE's last release commits the cell and closes it.
     umount "$DATA_DIR"
+    unmounted=1
   fi
   # Nothing attached, nothing uploading: detached already.
   [ -f "$CELL_FILE" ] || return 0
-  ctl sync "$(cat "$CELL_FILE")"
+  local cell
+  cell="$(cat "$CELL_FILE")"
+  ctl sync "$cell"
+  if [ "$unmounted" -eq 1 ]; then
+    used_bytes "$cell"
+  fi
   rm -f "$CELL_FILE"
 }
 

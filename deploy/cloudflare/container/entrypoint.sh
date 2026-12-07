@@ -26,18 +26,12 @@ if [ "${BROWSISH_VOLUME:-}" = "cladefs" ]; then
     CLADEFS_BUCKET_URL CLADEFSD_TOKEN
 fi
 
-# When started for an in-place profile migration, wait until the Worker finishes
-# extracting /data/profile (+ /data/tailscale) and signals migration_ready. A volume boot waits
-# for as long as it takes: without the volume at /data, Chrome would start an empty profile on
+# Wait until the Worker finishes attaching the profile volume at /data and signals
+# migration_ready. Without the volume at /data, Chrome would start an empty profile on
 # the image's disk (the Worker destroys a container whose start fails).
 if [ "${BROWSISH_WAIT_FOR_MIGRATION:-0}" = "1" ]; then
-  waited=0
   until [ -f "$MIGRATION_READY_FILE" ]; do
-    if [ "${BROWSISH_VOLUME:-}" != "cladefs" ] && [ "$waited" -ge 600 ]; then
-      break
-    fi
-    sleep 0.1
-    waited=$((waited + 1))
+    sleep 0.05
   done
   rm -f "$MIGRATION_READY_FILE"
 fi
@@ -161,7 +155,9 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
     fi
   fi
 
-  chown -R browsish:browsish "$PROFILE_DIR" /home/browsish
+  # XFS persists uid/gid natively on the cladefs volume and Chrome runs as browsish:browsish,
+  # so avoid a recursive chown -R walk across a cold FUSE mount before launch.
+  chown browsish:browsish "$PROFILE_DIR" /home/browsish
 
   setpriv --reuid=browsish --regid=browsish --init-groups -- \
     env HOME=/home/browsish \

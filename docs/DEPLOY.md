@@ -53,7 +53,7 @@ sudo systemctl enable --now browsish-server
 
 ## 4. Cloudflare Containers (`deploy/cloudflare/`)
 
-`deploy/cloudflare/` deploys the Linux `browsish-chrome` runtime bundle on Cloudflare Containers using the `durable_object` scheduling policy, OpenID Connect login via [bouncer.semistrict.com](https://bouncer.semistrict.com), HS256 JWT capability URLs, one SQLite Durable Object (`BrowsishContainer`) per browser profile instance, one SQLite Durable Object (`BrowsishUser`) per authenticated user, decoupled R2 profile persistence (`/data/profile` + `/data/tailscale` streamed to versioned cache-excluded `.tar.gz` objects in R2 so profiles never couple to container image digests or expire after 30 days, with automatic one-time extraction of any legacy Container Snapshots), account-wide Tailscale exit nodes, iOS Home Screen PWA & Web Push, and automatic idle shutdown.
+`deploy/cloudflare/` deploys the Linux `browsish-chrome` runtime bundle on Cloudflare Containers using the `durable_object` scheduling policy, OpenID Connect login via [bouncer.semistrict.com](https://bouncer.semistrict.com), HS256 JWT capability URLs, one SQLite Durable Object (`BrowsishContainer`) per browser profile instance, one SQLite Durable Object (`BrowsishUser`) per authenticated user, cladefs profile volume persistence in R2, account-wide Tailscale exit nodes, iOS Home Screen PWA & Web Push, and automatic idle shutdown.
 
 - **Bouncer Login & Instance Dashboard (`/`):**
   - Visiting `/` signs users in with passwordless email magic-link OIDC + PKCE S256 via `https://bouncer.semistrict.com` (zero app registration, Post-Quantum ML-DSA-65 JWKS verification, rotating refresh token sealed inside the session cookie). Sign-in routes, sessions, `bouncer.json`, the MCP resource metadata and `/mcp` bearer checks all come from the `@bouncer/client` web layer (`handleRequest`, `getSession`, `verifyBearerRequest`).
@@ -65,11 +65,10 @@ sudo systemctl enable --now browsish-server
     - `BOUNCER_WAITLIST_MODE` — `"bouncer"` (default, hosted Bouncer waitlist screen) or `"app"` (renders browsish's built-in waitlist status page)
     - `BOUNCER_ISSUER` — defaults to `https://bouncer.semistrict.com`
   - Origin key (required): the `BOUNCER_ORIGIN_SEED` secret (`bqs_...`) is this deployment's ML-DSA-65 identity. Its public key is published in `/.well-known/bouncer.json`, it signs the RFC 7523 client assertion on every Bouncer token request (code exchange, refresh), and the session cookie is sealed under keys derived from it (rotating it signs everyone out). Generate one with `pnpm run origin-key` and keep it in `secrets.json` (production) or `.dev.vars` (local); never commit it. While it is unset, sign-in and the dashboard fail but signed instance URLs keep working.
-- **Profile volumes (cladefs):** an instance listed in `BROWSISH_PROFILE_VOLUME_INSTANCES` (IDs, comma-separated, or `*`) moves at its next start from the `.tar.gz` archive to a volume, and stays on it from then on. A volume is an XFS filesystem on a [cladefs](https://github.com/semistrict/cladefs) disk cell, mounted at `/data` (`container/browsish-volume`, `src/profile_volume.ts`).
-  - The container runs `cladefsd` against the `cladefs/` prefix of the same R2 bucket, over R2's S3 API. `cladefsd` shows the cell through FUSE as `volume.img`, which is loop-mounted at `/data`.
+- **Profile volumes (cladefs):** every browser instance stores `/data` on an XFS filesystem backed by a [cladefs](https://github.com/semistrict/cladefs) disk cell in R2 (`container/browsish-volume`, `src/profile_volume.ts`).
+  - The container runs `cladefsd` against the `cladefs/` prefix of the R2 bucket over R2's S3 API. `cladefsd` shows the cell through FUSE as `volume.img`, which is loop-mounted at `/data`.
   - Commits upload to R2 within about a second. Checkpoints (every alarm) and idle stops wait until everything is in R2. So the container image stays disposable: every start boots the latest image, which takes the cell over where the last container left it.
   - Each boot takes the cell with a placement token greater than every earlier boot's, kept in the Durable Object. A container that was cut off can never write the cell again.
-  - The first boot onto a volume extracts the instance's archive onto it, then deletes the archive once the volume has it in R2.
   - Secrets: `CLADEFS_AWS_ACCESS_KEY_ID` / `CLADEFS_AWS_SECRET_ACCESS_KEY` (an R2 API token scoped to the bucket: the token's ID, and the SHA-256 of its value) and `CLADEFS_MASTER_KEY` (64 hex digits, `openssl rand -hex 32`), which wraps every cell's keys. R2 never holds it, so losing it loses every volume.
   - `CLOUDFLARE_ACCOUNT_ID` must be set at deploy, for the bucket's S3 endpoint.
   - `deploy/cloudflare/cladefs-probe/` is a separate Worker that checks the hosted container (kernel, FUSE, loop + XFS) and runs a volume round trip across two containers (`GET /roundtrip`).
@@ -99,7 +98,6 @@ CLOUDFLARE_ACCOUNT_ID=<your-account-id> \
   BROWSISH_DOMAIN=browsish.example.com \
   BOUNCER_WAITLIST=true \
   BOUNCER_ADMINS=you@example.com \
-  BROWSISH_PROFILE_VOLUME_INSTANCES='*' \
   pnpm exec cf deploy --secrets-file secrets.json
 ```
 
