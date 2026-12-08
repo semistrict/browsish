@@ -1,7 +1,7 @@
 // Dynamic per-JWT iOS Home Screen PWA assets (manifest, caching Service Worker,
 // and crisp PNG app icons) served directly at the Cloudflare Worker edge.
 
-/** `startUrl` is where a Home Screen launch opens: the link page, with its device grant. */
+/** `startUrl` is where a Home Screen launch opens: the link page, with the app's own device grant. */
 export function renderManifest(basePath: string, instanceId: string, startUrl: string): string {
   const shortLabel =
     instanceId.length <= 12 ? `Browsish ${instanceId}` : "Browsish";

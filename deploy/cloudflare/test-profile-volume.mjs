@@ -6,7 +6,7 @@
 //
 // RW_URL is the instance's read/write link (mint.mjs), freshly minted: a link opens on a new device
 // only for 10 minutes, so for a later --expect run mint a new one (mint.mjs <instance-id> --write).
-// The run keeps the link's device grant cookie, so it outlasts the window.
+// The run makes itself a device of the link and keeps its cookies, so it outlasts the window.
 // Without --expect it sets a new marker, sleeps the instance, wakes it and checks the marker;
 // with --expect MARKER it only wakes the instance and checks MARKER (set by an earlier run, e.g.
 // before a migration). It prints the marker it set. --keep leaves the instance running at the end
@@ -24,15 +24,33 @@ if (!base || !base.endsWith("/")) {
 
 const MARKER_HOST = "https://httpbin.org";
 
-// The link's device grant (see src/capability_link.ts), kept from the first response.
-let grantCookie = null;
+// The link's credentials (src/device_grants.ts): its access token and device grant cookies.
+const cookies = new Map();
+
+async function request(path, init) {
+  const headers = new Headers(init?.headers);
+  if (cookies.size) headers.set("cookie", [...cookies].map(([n, v]) => `${n}=${v}`).join("; "));
+  const res = await fetch(base + path, { ...init, headers });
+  for (const c of res.headers.getSetCookie()) {
+    const [, name, value] = /^(browsish_(?:access|grant))=([^;]*)/.exec(c) ?? [];
+    if (name) cookies.set(name, value);
+  }
+  return res;
+}
+
+/** Trades the device grant for a fresh access token (the first call makes this run a device). */
+async function refreshAccess() {
+  const res = await request("token", { method: "POST" });
+  if (!res.ok) throw new Error(`refresh: HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+}
 
 async function json(path, init) {
-  const headers = new Headers(init?.headers);
-  if (grantCookie) headers.set("cookie", grantCookie);
-  const res = await fetch(base + path, { ...init, headers });
-  const grant = res.headers.getSetCookie().find((c) => c.startsWith("browsish_grant="));
-  if (grant) grantCookie = grant.split(";")[0];
+  let res = await request(path, init);
+  if (res.status === 403 && cookies.has("browsish_grant")) {
+    await res.body?.cancel();
+    await refreshAccess();
+    res = await request(path, init);
+  }
   const text = await res.text();
   if (!res.ok) throw new Error(`${init?.method ?? "GET"} ${path}: HTTP ${res.status}: ${text.slice(0, 300)}`);
   return JSON.parse(text);
@@ -105,6 +123,7 @@ async function readMarker() {
 
 const want = (m) => `cladefs=${m} | ${m}`;
 
+await refreshAccess();
 let w = await wake();
 console.log(`woke in ${w.ms} ms (${w.storage})`);
 let marker = expected;

@@ -27,10 +27,6 @@ import { base64UrlEncode, type BouncerClient, type BouncerUser } from "@bouncer/
 import {
   type AccessMode,
   type Capability,
-  admitLink,
-  DEVICE_GRANT_PARAM,
-  deviceGrant,
-  grantedStartUrl,
   INSTANCE_ID_RE,
   LINK_TTL_SEC,
   mintLinkUrl,
@@ -38,8 +34,23 @@ import {
   TAB_KEY_RE,
   tabLinkReaches,
   verifyLinkToken,
-  withoutDeviceGrants,
 } from "./capability_link.ts";
+import {
+  ACCESS_REFRESH_LEAD_SEC,
+  ACCESS_TOKEN_PARAM,
+  type Admission,
+  admitLink,
+  carriesDeviceCookies,
+  DEVICE_GRANT_PARAM,
+  type DeviceGrantBackend,
+  DeviceGrantStore,
+  type GrantState,
+  homeScreenStartUrl,
+  type PresentedBy,
+  type RefreshOutcome,
+  TOKEN_PATH,
+  withoutDeviceCredentials,
+} from "./device_grants.ts";
 import {
   bouncerClientFor,
   handleBouncerRequest,
@@ -451,6 +462,11 @@ function buildInjectedClientSnippet(params: {
   /** The page is a tab link's: it shows one tab. */
   tabLink: boolean;
   linkTtlMinutes: number;
+  /** Where the page refreshes this device's access to the link (device_grants.ts TOKEN_PATH). */
+  tokenPath: string;
+  /** Seconds until the device's access token runs out; null when it is not a device. */
+  accessExpiresIn: number | null;
+  accessRefreshLeadSec: number;
   hasDashboard?: boolean;
   account?: {
     identity: string;
@@ -471,6 +487,41 @@ function buildInjectedClientSnippet(params: {
   // The browser's own controls (update, sleep, reset, Tailnet, viewport) belong to its own
   // read/write viewers, never a tab link's.
   const ownsBrowserControls = CFG.mode === "rw" && !CFG.tabLink;
+
+  // Keep this device's access to the link live (device_grants.ts): refresh a while before the
+  // access token runs out, so reconnections, and the desktop app's own connections (which carry
+  // the web view's access cookie), always have a live one. Checked every minute, and on waking:
+  // timers stall while a machine sleeps or a phone parks the page.
+  if (CFG.accessExpiresIn !== null) {
+    // Relative to this machine's clock, which need not agree with the Worker's.
+    let accessExpiresAt = Date.now() + CFG.accessExpiresIn * 1000;
+    let refreshing = false;
+    let lost = false;
+    const refreshAccess = async () => {
+      if (refreshing || lost) return;
+      if (Date.now() < accessExpiresAt - CFG.accessRefreshLeadSec * 1000) return;
+      refreshing = true;
+      try {
+        const res = await fetch(CFG.tokenPath, { method: "POST", credentials: "same-origin", cache: "no-store" });
+        if (res.ok) {
+          accessExpiresAt = Date.now() + (await res.json()).expires_in * 1000;
+        } else if (res.status === 401) {
+          // The device lost the link. Once its access runs out, reloading shows why.
+          lost = true;
+          setTimeout(() => location.reload(), Math.max(0, accessExpiresAt - Date.now()) + 1000);
+        }
+      } catch {
+        // Offline: the next check tries again.
+      } finally {
+        refreshing = false;
+      }
+    };
+    setInterval(refreshAccess, 60 * 1000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) void refreshAccess(); });
+    addEventListener("online", () => void refreshAccess());
+    addEventListener("pageshow", () => void refreshAccess());
+    void refreshAccess();
+  }
 
   // Detect software WebGL (e.g. SwiftShader when nested inside another Browsish container).
   // Staying on MainThread + CanvasKit Software 2D canvas allows the outer Browsish capturer
@@ -2836,8 +2887,12 @@ export class BrowsishContainer extends DurableObject<Env> {
     }
   }
 
+  /** The device grants of this browser's links (device_grants.ts). */
+  private readonly deviceGrants: DeviceGrantStore;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.deviceGrants = new DeviceGrantStore(ctx.storage.sql);
     void ctx.blockConcurrencyWhile(async () => {
       this.initSchema();
       const container = this.ctx.container;
@@ -2850,6 +2905,31 @@ export class BrowsishContainer extends DurableObject<Env> {
         await this.ensureAlarmScheduled();
       }
     });
+  }
+
+  // The Worker's DeviceGrantBackend (deviceGrantBackend): the store, on this object's clock.
+
+  async issueDeviceGrant(linkKey: string): Promise<GrantState> {
+    return this.deviceGrants.issue(linkKey, Math.floor(Date.now() / 1000));
+  }
+
+  async refreshDeviceGrant(
+    linkKey: string,
+    family: string,
+    generation: number,
+    presentedBy: PresentedBy,
+  ): Promise<RefreshOutcome> {
+    return this.deviceGrants.refresh(
+      linkKey,
+      family,
+      generation,
+      presentedBy,
+      Math.floor(Date.now() / 1000),
+    );
+  }
+
+  async homeScreenDeviceGrant(linkKey: string, parent: string): Promise<GrantState | null> {
+    return this.deviceGrants.homeScreenGrant(linkKey, parent, Math.floor(Date.now() / 1000));
   }
 
   private initSchema(): void {
@@ -6165,8 +6245,7 @@ function createUserMcpBackend(
 
 /**
  * Serves /i/<token>/...: a capability link (see capability_link.ts). A link opens within its
- * window, on a device that opened it in time, or for its browser's signed-in owner; every device
- * it opens on gets a grant to keep it, renewed on each page load.
+ * window, on its devices (device_grants.ts), or for its browser's signed-in owner.
  */
 async function serveCapabilityLink(
   request: Request,
@@ -6244,24 +6323,67 @@ async function serveCapabilityLink(
     : false;
 
   const isPageLoad = innerPath === "/";
+  const isTokenRequest = innerPath === TOKEN_PATH;
+  if (isTokenRequest && request.method !== "POST") {
+    return new Response("Method Not Allowed\n", {
+      status: 405,
+      headers: { Allow: "POST", "Referrer-Policy": "no-referrer" },
+    });
+  }
+  // Another site's page may not refresh this browser's credentials (curl and agents send no Origin).
+  const origin = request.headers.get("origin");
+  if (isTokenRequest && origin !== null && origin !== url.origin) {
+    return new Response("Forbidden\n", { status: 403, headers: { "Referrer-Policy": "no-referrer" } });
+  }
+  const fetchSite = request.headers.get("sec-fetch-site");
   // Anything loading the page but a web browser (curl, scripts, agents) gets agent_guide.ts's text.
   const agentPageLoad =
     isPageLoad && request.method === "GET" && !isBrowserNavigation(request.headers);
-  const offeredGrant = url.searchParams.get(DEVICE_GRANT_PARAM);
-  const admission = await admitLink(env.SHARED_SECRET, token, link, {
-    cookieHeader: request.headers.get("cookie"),
-    offeredGrant,
-    ownedBySession,
-    renewGrant: isPageLoad,
-    secure: url.protocol === "https:",
-  });
-  if (!admission) {
+  const admission = await admitLink(
+    {
+      secret: env.SHARED_SECRET,
+      token,
+      link,
+      grants: deviceGrantBackend(env, link.instanceId),
+    },
+    {
+      kind: isTokenRequest ? "token" : isPageLoad && request.method === "GET" ? "page" : "other",
+      cookieHeader: request.headers.get("cookie"),
+      accessParam: url.searchParams.get(ACCESS_TOKEN_PARAM),
+      grantParam: url.searchParams.get(DEVICE_GRANT_PARAM),
+      bodyGrant: isTokenRequest ? await readBodyGrant(request) : null,
+      directLaunch: fetchSite !== "cross-site" && fetchSite !== "same-site",
+      ownedBySession,
+      secure: url.protocol === "https:",
+    },
+  );
+  setCookies.push(...admission.setCookies);
+
+  if (isTokenRequest) {
+    const fromCookies = carriesDeviceCookies(request.headers.get("cookie"));
+    return appendSetCookie(deviceTokenResponse(admission, fromCookies), setCookies);
+  }
+
+  if (!admission.admitted && admission.unavailable) {
+    return appendSetCookie(
+      new Response("The link's devices cannot be checked right now. Try again shortly.\n", {
+        status: 503,
+        headers: {
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+          "Retry-After": "5",
+        },
+      }),
+      setCookies,
+    );
+  }
+  if (!admission.admitted) {
     return appendSetCookie(
       agentPageLoad
-        ? new Response(renderExpiredLinkText(LINK_TTL_SEC / 60), {
-            status: 403,
-            headers: agentTextHeaders(),
-          })
+        ? new Response(
+            renderExpiredLinkText({ origin: url.origin, token, ttlMinutes: LINK_TTL_SEC / 60 }),
+            { status: 403, headers: agentTextHeaders() },
+          )
         : isPageLoad
         ? renderExpiredLinkPage({ ttlMinutes: LINK_TTL_SEC / 60, linkPath: `/i/${token}/` })
         : new Response("This link has expired\n", {
@@ -6271,7 +6393,6 @@ async function serveCapabilityLink(
       setCookies,
     );
   }
-  if (admission.grantCookie) setCookies.push(admission.grantCookie);
 
   if (agentPageLoad) {
     const guide = renderAgentGuide({
@@ -6280,14 +6401,15 @@ async function serveCapabilityLink(
       instanceId: link.instanceId,
       mode: link.mode,
       tab: link.tab,
-      grant: await deviceGrant(env.SHARED_SECRET, token),
       opensUntil: link.opensUntil,
+      tokens: admission.tokens,
+      isDevice: admission.device !== null,
     });
     return appendSetCookie(new Response(guide, { headers: agentTextHeaders() }), setCookies);
   }
 
-  // A Home Screen launch: keep the grant as a cookie and drop it from the address.
-  if (isPageLoad && offeredGrant !== null) {
+  // A Home Screen launch: its grant now lives in cookies, so drop it from the address.
+  if (isPageLoad && url.searchParams.has(DEVICE_GRANT_PARAM)) {
     const cleanUrl = new URL(url);
     cleanUrl.searchParams.delete(DEVICE_GRANT_PARAM);
     return appendSetCookie(
@@ -6303,18 +6425,104 @@ async function serveCapabilityLink(
     );
   }
 
-  const res = await serveInstance({
-    request,
-    env,
-    url,
-    token,
-    link,
-    innerPath,
-    session,
-    ownedBySession,
-    issuerHost,
-  });
+  // The response carries the device's new credentials, whatever becomes of the request: its
+  // grant was just replaced, and a device left with the old one loses the link.
+  let res: Response;
+  try {
+    res = await serveInstance({
+      request,
+      env,
+      url,
+      token,
+      link,
+      innerPath,
+      session,
+      ownedBySession,
+      issuerHost,
+      homeScreenParent: admission.holdsGrant ? admission.device : null,
+      accessExpiresAt: admission.accessExpiresAt,
+    });
+  } catch (err) {
+    console.error(`[${link.instanceId}] Could not serve a link request:`, err);
+    res = new Response("The browser could not be reached. Try again shortly.\n", {
+      status: 502,
+      headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
+    });
+  }
   return appendSetCookie(res, setCookies);
+}
+
+/** A browser's device grants (device_grants.ts), in its Durable Object. */
+function deviceGrantBackend(env: Env, instanceId: string): DeviceGrantBackend {
+  const browser = () => env.BROWSISH.getByName(instanceId);
+  return {
+    issue: (key) => browser().issueDeviceGrant(key),
+    refresh: (key, family, generation, presentedBy) =>
+      browser().refreshDeviceGrant(key, family, generation, presentedBy),
+    homeScreenGrant: (key, parent) => browser().homeScreenDeviceGrant(key, parent),
+  };
+}
+
+/** The device grant in a TOKEN_PATH request's body (`refresh_token`, as a form or JSON). */
+async function readBodyGrant(request: Request): Promise<string | null> {
+  const type = request.headers.get("content-type") ?? "";
+  try {
+    if (type.includes("application/json")) {
+      const body = (await request.json()) as { refresh_token?: unknown } | null;
+      return typeof body?.refresh_token === "string" ? body.refresh_token : null;
+    }
+    if (type.includes("application/x-www-form-urlencoded") || type.includes("multipart/form-data")) {
+      const value = (await request.formData()).get("refresh_token");
+      return typeof value === "string" ? value : null;
+    }
+  } catch {
+    // A malformed body carries no grant.
+  }
+  return null;
+}
+
+/**
+ * TOKEN_PATH's answer, OAuth style. The tokens go in the body for an agent that sent its grant in
+ * the body, or a client becoming a device with no cookies of the link yet. A cookie client (a
+ * browser page, curl with a jar) has them in its cookies, out of reach of scripts.
+ */
+function deviceTokenResponse(admission: Admission, fromCookies: boolean): Response {
+  const headers = { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" };
+  if (!admission.admitted && admission.unavailable) {
+    return Response.json(
+      { error: "temporarily_unavailable", error_description: "Try again shortly." },
+      { status: 503, headers: { ...headers, "Retry-After": "5" } },
+    );
+  }
+  if (!admission.admitted) {
+    return Response.json(
+      {
+        error: "invalid_grant",
+        error_description:
+          "This client holds no live device grant for the link: it expired, was revoked, or was " +
+          "never issued. Ask whoever shared the link for a new one.",
+      },
+      { status: 401, headers },
+    );
+  }
+  if (!admission.tokens) {
+    return Response.json(
+      { error: "temporarily_unavailable", error_description: "Try again shortly." },
+      { status: 503, headers: { ...headers, "Retry-After": "5" } },
+    );
+  }
+  const { tokens, source } = admission;
+  const now = Math.floor(Date.now() / 1000);
+  const inBody = source === "body" || (source !== "cookie" && !fromCookies);
+  return Response.json(
+    {
+      ...(inBody ? { access_token: tokens.access } : {}),
+      expires_in: tokens.accessExpiresAt - now,
+      ...(inBody ? { refresh_token: tokens.grant } : {}),
+      refresh_token_expires_in: tokens.grantExpiresAt - now,
+    },
+    { headers },
+  );
 }
 
 /** Answers a request under an opened link: edge-served PWA files, or the browser's own DO. */
@@ -6329,6 +6537,10 @@ async function serveInstance(params: {
   session: BouncerUser | null;
   ownedBySession: boolean;
   issuerHost: string;
+  /** The link's device making the request, when it holds its grant (Admitted.holdsGrant). */
+  homeScreenParent: string | null;
+  /** When the device's access token runs out (Unix seconds), if known. */
+  accessExpiresAt: number | null;
 }): Promise<Response> {
   const { request, env, url, token, innerPath, session, ownedBySession, issuerHost } = params;
   const { mode, instanceId, startUrl, tab } = params.link;
@@ -6385,7 +6597,12 @@ async function serveInstance(params: {
         headers: { "Referrer-Policy": "no-referrer" },
       });
     }
-    const startUrl = await grantedStartUrl(env.SHARED_SECRET, token);
+    const startUrl = await homeScreenStartUrl(
+      env.SHARED_SECRET,
+      token,
+      deviceGrantBackend(env, instanceId),
+      params.homeScreenParent,
+    );
     return new Response(renderManifest(basePath, instanceId, startUrl), {
       status: 200,
       headers: {
@@ -6412,10 +6629,11 @@ async function serveInstance(params: {
       },
     });
   }
-  // Forward stripped path to the instance's own Durable Object, without the grant.
+  // Forward stripped path to the instance's own Durable Object, without the link's credentials.
   const innerUrl = new URL(request.url);
   innerUrl.pathname = innerPath;
   innerUrl.searchParams.delete(DEVICE_GRANT_PARAM);
+  innerUrl.searchParams.delete(ACCESS_TOKEN_PARAM);
   const doRequest = new Request(innerUrl, request);
   doRequest.headers.set(TRUSTED_INSTANCE_HEADER, instanceId);
   doRequest.headers.set(TRUSTED_MODE_HEADER, mode);
@@ -6430,8 +6648,8 @@ async function serveInstance(params: {
   } else {
     doRequest.headers.delete(TRUSTED_TAB_HEADER);
   }
-  // The grant is a long-lived secret for the link that the browser never needs.
-  const forwardedCookies = withoutDeviceGrants(request.headers.get("cookie"));
+  // The link's credentials are the Worker's business; the browser never needs them.
+  const forwardedCookies = withoutDeviceCredentials(request.headers.get("cookie"));
   if (forwardedCookies) {
     doRequest.headers.set("cookie", forwardedCookies);
   } else {
@@ -6563,6 +6781,12 @@ async function serveInstance(params: {
       shareLinksPath: `${basePath}${SHARE_LINKS_PATH.slice(1)}`,
       tabLink: Boolean(tab),
       linkTtlMinutes: LINK_TTL_SEC / 60,
+      tokenPath: `${basePath}${TOKEN_PATH.slice(1)}`,
+      accessExpiresIn:
+        params.accessExpiresAt === null
+          ? null
+          : params.accessExpiresAt - Math.floor(Date.now() / 1000),
+      accessRefreshLeadSec: ACCESS_REFRESH_LEAD_SEC,
       hasDashboard: Boolean(session),
       account: accountInfo,
       needsUpgrade,

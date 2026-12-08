@@ -1,5 +1,5 @@
-//! Mirrors the web view's cookie store into [`link_grants::JAR`], so the app's own connections
-//! to a capability link carry the grant the web view got for it (see link_grants.rs).
+//! Mirrors the web view's cookie store into [`link_access::JAR`], so the app's own connections
+//! to a capability link carry the access token the web view holds for it (see link_access.rs).
 
 use std::ptr::NonNull;
 
@@ -10,7 +10,7 @@ use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_foundation::{NSArray, NSHTTPCookie, NSObject, NSObjectProtocol};
 use objc2_web_kit::{WKHTTPCookieStore, WKHTTPCookieStoreObserver};
 
-use crate::link_grants::{self, StoredCookie};
+use crate::link_access::{self, StoredCookie};
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -30,7 +30,7 @@ define_class!(
 /// Starts mirroring `cookie_store` for the rest of the process. The store does not retain its
 /// observers, so the mirror is leaked: it lives exactly as long as the app.
 pub fn start(cookie_store: &WKHTTPCookieStore, mtm: MainThreadMarker) {
-    link_grants::begin_mirroring();
+    link_access::begin_mirroring();
     let mirror: Retained<BrowsishCookieMirror> =
         unsafe { msg_send![super(mtm.alloc::<BrowsishCookieMirror>().set_ivars(())), init] };
     unsafe { cookie_store.addObserver(ProtocolObject::from_ref(&*mirror)) };
@@ -41,7 +41,7 @@ pub fn start(cookie_store: &WKHTTPCookieStore, mtm: MainThreadMarker) {
 fn refresh(cookie_store: &WKHTTPCookieStore) {
     let on_cookies = RcBlock::new(|cookies: NonNull<NSArray<NSHTTPCookie>>| {
         let cookies = unsafe { cookies.as_ref() };
-        link_grants::JAR.replace_all(cookies.iter().map(|c| StoredCookie {
+        link_access::JAR.replace_all(cookies.iter().map(|c| StoredCookie {
             name: c.name().to_string(),
             value: c.value().to_string(),
             domain: c.domain().to_string(),

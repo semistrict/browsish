@@ -1,14 +1,10 @@
 // Capability links: /i/<token>/ URLs that open one browser read-only ("r") or read/write ("rw").
 //
 // A link is a bearer secret that gets pasted into chats and lands in histories, so it opens a
-// browser only for LINK_TTL_SEC after it is minted. A device that opens it in time gets a device
-// grant, an HttpOnly cookie scoped to the link's path, which keeps the link working on that device
-// indefinitely. The same link opened anywhere else after the window is refused. A browser's
+// browser only for LINK_TTL_SEC after it is minted. A device that opens it in time becomes a
+// device of the link, which keeps it working there for as long as the device keeps using it (see
+// device_grants.ts). The same link opened anywhere else after the window is refused. A browser's
 // signed-in owner can open its links anywhere.
-//
-// Clients that cannot keep the cookie send the grant as ?device_grant= on any request under the
-// link instead: a Home Screen web app with a cookie jar of its own (iOS; the manifest's start URL
-// carries it), and CDP or other WebSocket clients an agent drives (see agent_guide.ts).
 //
 // A tab link (the Share buttons') reaches one tab, named by `<boot id>.<tab id>` (see
 // crates/browsish-server/src/tab_link.rs), and only the requests that tab needs (tabLinkReaches).
@@ -54,12 +50,6 @@ const JWT_HEADER_B64 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"; // {"alg":"HS256"
 export const TAB_KEY_RE = /^[0-9a-f]{16}\.[1-9][0-9]{0,9}$/;
 const TAB_MODES = { r: "tr", rw: "trw" } as const;
 type TokenMode = AccessMode | (typeof TAB_MODES)[AccessMode];
-
-const DEVICE_GRANT_COOKIE = "browsish_grant";
-export const DEVICE_GRANT_PARAM = "device_grant";
-const DEVICE_GRANT_DOMAIN = "browsish:device-grant:v1:";
-/** Browsers cap cookie lifetimes at 400 days; every page load renews the grant. */
-const DEVICE_GRANT_MAX_AGE_SEC = 400 * 24 * 60 * 60;
 
 function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);
@@ -203,95 +193,4 @@ export function tabLinkReaches(method: string, innerPath: string): boolean {
     innerPath === "/_browsish/share-links" ||
     /^\/assets\/[A-Za-z0-9._-]+$/.test(innerPath)
   );
-}
-
-/** The device grant of the link `token`: what a device keeps to go on opening it. */
-export async function deviceGrant(secret: string, token: string): Promise<string> {
-  return base64UrlEncode(await hmacSha256(secret, `${DEVICE_GRANT_DOMAIN}${token}`));
-}
-
-/** The Set-Cookie value that lets this device keep opening the link `token`. */
-async function deviceGrantCookie(
-  secret: string,
-  token: string,
-  secure: boolean,
-): Promise<string> {
-  const attributes = [
-    `${DEVICE_GRANT_COOKIE}=${await deviceGrant(secret, token)}`,
-    // Without a trailing slash the path matches /i/<token> and everything under /i/<token>/.
-    // Browsers ignore a Path over 1024 bytes (a token with a very long start URL) and fall back
-    // to the default path, which for the page load at /i/<token>/ is the same /i/<token>.
-    `Path=/i/${token}`,
-    `Max-Age=${DEVICE_GRANT_MAX_AGE_SEC}`,
-    "HttpOnly",
-    // Lax, so the grant still comes along when the link is clicked from another site.
-    "SameSite=Lax",
-  ];
-  if (secure) attributes.push("Secure");
-  return attributes.join("; ");
-}
-
-async function isDeviceGrant(secret: string, token: string, values: string[]): Promise<boolean> {
-  if (values.length === 0) return false;
-  const expected = await deviceGrant(secret, token);
-  for (const value of values) {
-    if (await constantTimeEqual(value, expected)) return true;
-  }
-  return false;
-}
-
-function cookiePairs(cookieHeader: string | null): string[] {
-  return (cookieHeader ?? "").split(";").map((pair) => pair.trim()).filter(Boolean);
-}
-
-/** A request's Cookie header without device grants, for forwarding past the Worker. */
-export function withoutDeviceGrants(cookieHeader: string | null): string | null {
-  const kept = cookiePairs(cookieHeader).filter((p) => !p.startsWith(`${DEVICE_GRANT_COOKIE}=`));
-  return kept.length > 0 ? kept.join("; ") : null;
-}
-
-/** The Home Screen start URL for the link `token`: it carries the device's grant. */
-export async function grantedStartUrl(secret: string, token: string): Promise<string> {
-  const grant = await deviceGrant(secret, token);
-  return `/i/${token}/?${DEVICE_GRANT_PARAM}=${encodeURIComponent(grant)}`;
-}
-
-export interface LinkRequest {
-  cookieHeader: string | null;
-  /** The request's ?device_grant=, from a client that cannot keep the cookie. */
-  offeredGrant: string | null;
-  /** The signed-in user owns the link's browser. */
-  ownedBySession: boolean;
-  /** A page load, which renews the grant. */
-  renewGrant: boolean;
-  secure: boolean;
-}
-
-/**
- * Decides whether a request under the link `token` opens: within the link's window, on a device
- * holding its grant, or for its browser's owner. Returns null when it does not open, otherwise
- * the Set-Cookie value granting this device the link (null when the device holds it already and
- * nothing renews it).
- */
-export async function admitLink(
-  secret: string,
-  token: string,
-  link: VerifiedLink,
-  request: LinkRequest,
-): Promise<{ grantCookie: string | null } | null> {
-  const prefix = `${DEVICE_GRANT_COOKIE}=`;
-  const cookieGrants = cookiePairs(request.cookieHeader)
-    .filter((pair) => pair.startsWith(prefix))
-    .map((pair) => pair.slice(prefix.length));
-  const holdsCookie = await isDeviceGrant(secret, token, cookieGrants);
-  const granted =
-    holdsCookie ||
-    (request.offeredGrant !== null && (await isDeviceGrant(secret, token, [request.offeredGrant])));
-  if (link.expired && !granted && !request.ownedBySession) return null;
-  return {
-    grantCookie:
-      holdsCookie && !request.renewGrant
-        ? null
-        : await deviceGrantCookie(secret, token, request.secure),
-  };
 }

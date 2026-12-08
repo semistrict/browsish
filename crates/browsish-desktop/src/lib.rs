@@ -6,7 +6,7 @@ pub mod extensions;
 pub mod favicon;
 pub mod foreground;
 pub mod keycodes;
-pub mod link_grants;
+pub mod link_access;
 pub mod renderer;
 pub mod scroll;
 pub mod transport;

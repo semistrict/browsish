@@ -3,14 +3,11 @@ import { createHmac } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
 import {
-  admitLink,
-  grantedStartUrl,
   LINK_TTL_SEC,
   mintLinkToken,
   tabLinkReaches,
   UNEXPIRING_LINKS_OPEN_UNTIL_SEC,
   verifyLinkToken,
-  withoutDeviceGrants,
 } from "./src/capability_link.ts";
 
 const SECRET = "test-shared-secret";
@@ -23,7 +20,6 @@ const hs256 = (payload) => {
   const input = `${b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }))}.${b64url(JSON.stringify(payload))}`;
   return `${input}.${createHmac("sha256", SECRET).update(input).digest("base64url")}`;
 };
-const grantFrom = (setCookie) => setCookie.split(";")[0];
 
 test("a link opens for its first ten minutes, then verifies as expired", async () => {
   const token = await mintLinkToken(SECRET, CAP, NOW);
@@ -140,73 +136,6 @@ test("a malformed expiry or start URL is refused", async () => {
     await verifyLinkToken(SECRET, hs256({ m: "rw", i: CAP.instanceId, u: "javascript:alert(1)" }), NOW),
     null,
   );
-});
-
-const visit = (over = {}) => ({
-  cookieHeader: null,
-  offeredGrant: null,
-  ownedBySession: false,
-  renewGrant: false,
-  secure: true,
-  ...over,
-});
-
-test("a device that opens a link in time keeps it after the window, and only that link", async () => {
-  const token = await mintLinkToken(SECRET, CAP, NOW);
-  const other = await mintLinkToken(SECRET, { ...CAP, mode: "r" }, NOW);
-  const fresh = await verifyLinkToken(SECRET, token, NOW);
-  const expired = await verifyLinkToken(SECRET, token, NOW + LINK_TTL_SEC + 1);
-  const otherExpired = await verifyLinkToken(SECRET, other, NOW + LINK_TTL_SEC + 1);
-
-  const first = await admitLink(SECRET, token, fresh, visit({ renewGrant: true }));
-  assert.match(first.grantCookie, new RegExp(`^browsish_grant=[^;]+; Path=/i/${token.replace(/\./g, "\\.")}; Max-Age=34560000; HttpOnly; SameSite=Lax; Secure$`));
-  const cookie = `bouncer_session=abc; ${grantFrom(first.grantCookie)}`;
-
-  assert.equal(await admitLink(SECRET, token, expired, visit()), null);
-  assert.deepEqual(await admitLink(SECRET, token, expired, visit({ cookieHeader: cookie })), {
-    grantCookie: null,
-  });
-  assert.match(
-    (await admitLink(SECRET, token, expired, visit({ cookieHeader: cookie, renewGrant: true }))).grantCookie,
-    /^browsish_grant=/,
-  );
-  assert.equal(await admitLink(SECRET, other, otherExpired, visit({ cookieHeader: cookie })), null);
-  assert.equal(await admitLink("another-secret", token, expired, visit({ cookieHeader: cookie })), null);
-  assert.equal(
-    await admitLink(SECRET, token, expired, visit({ cookieHeader: "browsish_grant=forged" })),
-    null,
-  );
-  assert.doesNotMatch(
-    (await admitLink(SECRET, token, fresh, visit({ secure: false }))).grantCookie,
-    /Secure/,
-  );
-});
-
-test("the browser's signed-in owner opens its expired links and gets a grant", async () => {
-  const token = await mintLinkToken(SECRET, CAP, NOW);
-  const expired = await verifyLinkToken(SECRET, token, NOW + LINK_TTL_SEC + 1);
-  const admitted = await admitLink(SECRET, token, expired, visit({ ownedBySession: true }));
-  assert.match(admitted.grantCookie, /^browsish_grant=/);
-});
-
-test("a Home Screen launch carries the grant in its start URL", async () => {
-  const token = await mintLinkToken(SECRET, CAP, NOW);
-  const other = await mintLinkToken(SECRET, { ...CAP, mode: "r" }, NOW);
-  const expired = await verifyLinkToken(SECRET, token, NOW + LINK_TTL_SEC + 1);
-  const startUrl = new URL(await grantedStartUrl(SECRET, token), "https://browsish.test");
-  assert.equal(startUrl.pathname, `/i/${token}/`);
-  const offeredGrant = startUrl.searchParams.get("device_grant");
-  const admitted = await admitLink(SECRET, token, expired, visit({ offeredGrant, renewGrant: true }));
-  assert.match(admitted.grantCookie, /^browsish_grant=/);
-
-  const otherGrant = new URL(await grantedStartUrl(SECRET, other), "https://x").searchParams.get("device_grant");
-  assert.equal(await admitLink(SECRET, token, expired, visit({ offeredGrant: otherGrant })), null);
-});
-
-test("grants are stripped before a request reaches the browser", () => {
-  assert.equal(withoutDeviceGrants("a=1; browsish_grant=x; b=2"), "a=1; b=2");
-  assert.equal(withoutDeviceGrants("browsish_grant=x"), null);
-  assert.equal(withoutDeviceGrants(null), null);
 });
 
 test("mint.mjs mints links the Worker accepts, opening for ten minutes", async () => {

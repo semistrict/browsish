@@ -763,7 +763,8 @@ async fn transport_loop(
             }));
         }
 
-        crate::link_grants::mirrored().await;
+        crate::link_access::mirrored().await;
+        let access_seen = crate::link_access::generation();
         let req = match build_ws_request(&resolved_endpoint) {
             Ok(r) => r,
             Err(err) => {
@@ -874,16 +875,22 @@ async fn transport_loop(
                 stream
             }
             Ok(Err(err)) => {
-                let fatal = matches!(
+                let refused = matches!(
                     &err,
                     WsError::Http(resp) if resp.status().as_u16() == 401 || resp.status().as_u16() == 403
                 );
                 let reason = format!("{err}");
-                if fatal {
+                // A device of the link is refused when its access token has run out (hourly); the
+                // web view's page refreshes it, and the mirror brings the new one. Anything else
+                // refused holds no access to the link.
+                if refused && !crate::link_access::holds_access_for(&resolved_endpoint.ws_url) {
                     emitter.emit(TransportEvent::State(ConnectionState::Error(format!(
                         "Unauthorized or invalid link: {reason}"
                     ))));
                     continue;
+                }
+                if refused {
+                    crate::link_access::changed_since(access_seen, Duration::from_secs(15)).await;
                 }
                 emitter.emit(TransportEvent::State(ConnectionState::Reconnecting {
                     name: display_name.clone(),
@@ -1300,6 +1307,6 @@ fn build_ws_request(
         "User-Agent",
         HeaderValue::from_static("browsish-desktop/0.1 (macOS)"),
     );
-    crate::link_grants::attach_to(&mut req);
+    crate::link_access::attach_to(&mut req);
     Ok(req)
 }

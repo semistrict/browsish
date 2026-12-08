@@ -94,12 +94,15 @@ policy force-installs (it needs access to the Web Store).
 
 The browser runs in a container, so upload the build as a zip. Use a signed instance URL
 (`deploy/cloudflare/mint.mjs`) or the dashboard link as `$B` (e.g. `https://browsish.example.com/i/<token>`).
-A link opens on a new device only for 10 minutes, then keeps working where it was opened in time,
-so give curl a cookie jar: the first call stores the link's device grant and later calls send it.
-(`curl "$B/"` prints a guide with the grant to save and the CDP endpoint for agent-browser.)
+A link opens on a new device only for 10 minutes, then keeps working on the devices that opened
+it in time. Make curl one with a cookie jar: `POST $B/token` stores the link's access
+token (good for an hour) and device grant (a refresh token) in the jar, and the same call trades
+the grant for fresh ones whenever the access token has run out. (`curl "$B/"` prints a guide to
+both, and the CDP endpoint for agent-browser.)
 
 ```sh
 J=~/.browsish-cookies
+curl -s -c $J -b $J -X POST "$B/token"   # again whenever calls answer 403
 (cd dist && zip -qr - .) | curl -s -c $J -b $J "$B/api/extensions/unpacked?name=my-ext" \
   -H 'Content-Type: application/zip' --data-binary @-
 # after a rebuild: replace the files and reload, same id

@@ -598,7 +598,7 @@ export function renderTabClosedPage(): Response {
   return response;
 }
 
-/** What a capability link answers once its opening window has passed on a device without a grant. */
+/** What a capability link answers, once its opening window has passed, a browser that is not its device. */
 export function renderExpiredLinkPage(params: { ttlMinutes: number; linkPath: string }): Response {
   const response = renderCardPage({
     title: "link expired",
@@ -624,7 +624,7 @@ export function renderExpiredLinkPage(params: { ttlMinutes: number; linkPath: st
     }`,
     body: `<h1 class="title">This link has expired</h1>
     <p class="desc">
-      A browsish link opens on a new device only within ${params.ttlMinutes} minutes of being shared. It keeps working on the devices that opened it in time.
+      A browsish link opens on a new device only within ${params.ttlMinutes} minutes of being shared. It keeps working on the devices that opened it in time, for as long as they keep using it.
     </p>
     <p class="desc">Ask whoever shared it for a new link. If this is your browser, sign in to open it.</p>
     <div class="actions">
@@ -907,6 +907,13 @@ export function renderBootingPage(params: {
       if (stopped) return;
       try {
         const res = await fetch(CFG.basePath + "_browsish/status", { cache: "no-store" });
+        // Refused: this device's access token ran out while the page waited (a machine asleep).
+        // Reloading refreshes it, or shows why the link no longer opens.
+        if (res.status === 403) {
+          stopped = true;
+          location.reload();
+          return;
+        }
         if (!res.ok) return;
         const data = await res.json();
         if (data.ready) {

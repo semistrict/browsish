@@ -398,7 +398,7 @@ async fn run_single_bridge_session(
         Ok(req) => req,
         Err(err) => return SessionOutcome::Error(format!("invalid URL: {err}")),
     };
-    crate::link_grants::attach_to(&mut req);
+    crate::link_access::attach_to(&mut req);
     let connect_res = tokio::select! {
         res = tokio_tungstenite::connect_async(req) => res,
         changed = cmd_rx.changed() => {
