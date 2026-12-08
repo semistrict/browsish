@@ -3,6 +3,7 @@ mod chrome_api;
 mod environment;
 mod extensions_api;
 mod surfaces;
+mod tab_link;
 mod targets;
 mod wt;
 
@@ -165,6 +166,19 @@ impl TabEntry {
             extension_id: None,
         }
     }
+
+    fn info(&self) -> TabInfo {
+        let (title, url, is_loading, favicon_url) = self.session.tab_summary();
+        TabInfo {
+            tab_id: self.tab_id,
+            kind: self.kind,
+            title,
+            url,
+            is_loading,
+            favicon_url,
+            extension_id: self.extension_id.clone().unwrap_or_default(),
+        }
+    }
 }
 
 /// A tab removed from the pool, and the tab that became active instead.
@@ -188,6 +202,8 @@ struct TabPool {
     next_rw_client_id: u64,
     /// Active read-write clients' viewports, ordered by most recently updated.
     rw_clients: Vec<(u64, (f32, f32, f32))>,
+    /// Tabs that tab links watch (see [`tab_link`]).
+    tab_link_watchers: HashMap<u32, tab_link::Watchers>,
     shutting_down: bool,
 }
 
@@ -203,6 +219,7 @@ impl Default for TabPool {
             last_viewport: (1280.0, 800.0, 1.0),
             next_rw_client_id: 1,
             rw_clients: Vec::new(),
+            tab_link_watchers: HashMap::new(),
             shutting_down: false,
         }
     }
@@ -313,21 +330,19 @@ impl TabPool {
     fn tab_list_message(&self) -> ServerMessage {
         ServerMessage::TabList {
             active_tab_id: self.active_tab_id,
+            tabs: self.tabs.iter().map(TabEntry::info).collect(),
+        }
+    }
+
+    /// The tab list a tab link's viewer gets: its own tab, as the active one.
+    fn single_tab_list_message(&self, tab_id: u32) -> ServerMessage {
+        ServerMessage::TabList {
+            active_tab_id: tab_id,
             tabs: self
                 .tabs
                 .iter()
-                .map(|t| {
-                    let (title, url, is_loading, favicon_url) = t.session.tab_summary();
-                    TabInfo {
-                        tab_id: t.tab_id,
-                        kind: t.kind,
-                        title,
-                        url,
-                        is_loading,
-                        favicon_url,
-                        extension_id: t.extension_id.clone().unwrap_or_default(),
-                    }
-                })
+                .filter(|t| t.tab_id == tab_id)
+                .map(TabEntry::info)
                 .collect(),
         }
     }
@@ -350,6 +365,8 @@ pub struct AppState {
     /// The shared headless display of the in-process browser's windows.
     display: Arc<BrowserDisplay>,
     auth_token: Option<String>,
+    /// Names this browser start, so tab links name one tab for good (see [`tab_link`]).
+    boot_id: String,
 }
 
 impl AppState {
@@ -811,6 +828,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
             .auth_token
             .or_else(|| std::env::var("BROWSISH_AUTH_TOKEN").ok())
             .filter(|t| !t.is_empty()),
+        boot_id: tab_link::new_boot_id(),
     });
 
     // Clean up tabs closed externally by Chromium (e.g. window.close() or renderer crash).
@@ -966,6 +984,10 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             input_activity_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            tab_link::guard_middleware,
         ))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -1967,9 +1989,14 @@ async fn ws_handler(
     let media_split = params
         .get("media_split")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let viewer = Viewer::Page {
-        requested_tab: params.get("tab").and_then(|v| v.parse::<u32>().ok()),
-        media_split,
+    let viewer = match tab_link::tab_scope(&headers, &state.boot_id) {
+        tab_link::TabScope::Browser => Viewer::Page {
+            requested_tab: params.get("tab").and_then(|v| v.parse::<u32>().ok()),
+            media_split,
+        },
+        tab_link::TabScope::Tab(tab_id) => Viewer::Tab { tab_id, media_split },
+        // No tab has id 0: the viewer learns its tab has closed.
+        tab_link::TabScope::Gone => Viewer::Tab { tab_id: 0, media_split },
     };
     let read_only = is_read_only(&headers);
     ws.on_upgrade(move |socket| handle_ws_socket(socket, state, viewer, read_only))
@@ -1980,10 +2007,12 @@ async fn ws_handler(
 /// `UpdateExternalTexture`, `PresentExternalTexture`, `AudioChunk`) off the main BVS
 /// WebSocket so slow last-mile links never head-of-line block vector UI or input.
 async fn media_stream_handler(
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let requested_tab = params.get("tab").and_then(|v| v.parse::<u32>().ok());
+    let scope = tab_link::tab_scope(&headers, &state.boot_id);
     let (wire_tx, wire_rx) = mpsc::channel::<Vec<u8>>(128);
 
     tokio::spawn(async move {
@@ -1992,10 +2021,16 @@ async fn media_stream_handler(
         let mut active: Option<(u32, Arc<ChromiumSession>, u64)> = None;
 
         let pick_target = |state: &AppState| -> Option<(u32, Arc<ChromiumSession>)> {
-            let pool = state.tab_pool.lock().unwrap();
-            requested_tab
-                .and_then(|tid| pool.session_by_id(tid).map(|s| (tid, s)))
-                .or_else(|| pool.active_session())
+            match scope {
+                tab_link::TabScope::Browser => {
+                    let pool = state.tab_pool.lock().unwrap();
+                    requested_tab
+                        .and_then(|tid| pool.session_by_id(tid).map(|s| (tid, s)))
+                        .or_else(|| pool.active_session())
+                }
+                tab_link::TabScope::Tab(tab_id) => tab_link::tab_session(state, tab_id),
+                tab_link::TabScope::Gone => None,
+            }
         };
 
         if let Some((tid, sess)) = pick_target(&state) {
@@ -2117,7 +2152,12 @@ async fn list_tabs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
-        json!({ "active_tab_id": active_tab_id, "tabs": items }).to_string(),
+        json!({
+            "active_tab_id": active_tab_id,
+            "boot_id": state.boot_id,
+            "tabs": items,
+        })
+        .to_string(),
     )
 }
 
@@ -2625,6 +2665,8 @@ enum SessionExit {
     SelfNested,
     /// The popup or side panel a surface viewer showed has closed.
     SurfaceClosed,
+    /// The tab a tab link showed has closed (or belonged to an earlier browser start).
+    TabClosed,
 }
 
 impl SessionExit {
@@ -2636,6 +2678,10 @@ impl SessionExit {
             Self::SurfaceClosed => (
                 surfaces::WS_CLOSE_SURFACE_CLOSED,
                 surfaces::WS_CLOSE_SURFACE_CLOSED_REASON,
+            ),
+            Self::TabClosed => (
+                tab_link::WS_CLOSE_TAB_CLOSED,
+                tab_link::WS_CLOSE_TAB_CLOSED_REASON,
             ),
         };
         Some(CloseFrame {
@@ -2657,6 +2703,8 @@ enum Viewer {
     /// One extension popup or side panel, which the client draws over or beside the
     /// page (see [`surfaces`]).
     Surface { tab_id: u32 },
+    /// One tab only, for a tab link (see [`tab_link`]).
+    Tab { tab_id: u32, media_split: bool },
 }
 
 fn hello_ack(session_id: &str) -> ServerMessage {
@@ -2801,6 +2849,19 @@ async fn drive_viewer(
             drive_synthetic_session(session_id, inbound_rx, outbound_tx, read_only).await;
             SessionExit::Normal
         }
+        Viewer::Tab { tab_id, media_split } if chromium => {
+            tab_link::drive_tab_session(
+                session_id,
+                inbound_rx,
+                outbound_tx,
+                state,
+                tab_id,
+                read_only,
+                media_split,
+            )
+            .await
+        }
+        Viewer::Tab { .. } => SessionExit::TabClosed,
         Viewer::Surface { tab_id } => {
             surfaces::drive_surface_session(
                 session_id,
@@ -2911,27 +2972,15 @@ async fn drive_chromium_session(
                         }
                         match msg {
                         ClientMessage::ClientHello { viewport_w, viewport_h, dpr, client_name } => {
-                            if let Some(token) = parse_client_token(&client_name) {
-                                let open_sessions: Vec<Arc<ChromiumSession>> = {
-                                    let pool = state.tab_pool.lock().unwrap();
-                                    pool.tabs.iter().map(|t| Arc::clone(&t.session)).collect()
-                                };
-                                if !open_sessions.is_empty() {
-                                    let checks = futures_util::future::join_all(
-                                        open_sessions.iter().map(|s| s.has_client_token(token)),
-                                    )
-                                    .await;
-                                    if checks.into_iter().any(|matched| matched) {
-                                        tracing::warn!(
-                                            %session_id,
-                                            "rejecting self-nested browsish client to prevent viewport/frame feedback loop"
-                                        );
-                                        if let Some((_, prev, sub_id)) = active.take() {
-                                            prev.detach_if(sub_id);
-                                        }
-                                        return SessionExit::SelfNested;
-                                    }
+                            if is_self_nested(&state, &client_name).await {
+                                tracing::warn!(
+                                    %session_id,
+                                    "rejecting self-nested browsish client to prevent viewport/frame feedback loop"
+                                );
+                                if let Some((_, prev, sub_id)) = active.take() {
+                                    prev.detach_if(sub_id);
                                 }
+                                return SessionExit::SelfNested;
                             }
                             hello_received = true;
                             if read_only {
@@ -3260,6 +3309,21 @@ async fn drive_chromium_session(
         }
     }
     SessionExit::Normal
+}
+
+/// Whether a client's hello shows it runs inside one of this browser's own tabs.
+async fn is_self_nested(state: &AppState, client_name: &str) -> bool {
+    let Some(token) = parse_client_token(client_name) else {
+        return false;
+    };
+    let open_sessions: Vec<Arc<ChromiumSession>> = {
+        let pool = state.tab_pool.lock().unwrap();
+        pool.tabs.iter().map(|t| Arc::clone(&t.session)).collect()
+    };
+    futures_util::future::join_all(open_sessions.iter().map(|s| s.has_client_token(token)))
+        .await
+        .into_iter()
+        .any(|matched| matched)
 }
 
 async fn send_batch_to_chan(

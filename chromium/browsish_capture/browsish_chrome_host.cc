@@ -55,6 +55,7 @@
 #include "components/permissions/resolvers/permission_prompt_options.h"
 #include "components/prefs/pref_service.h"
 #include "components/tabs/public/tab_interface.h"
+#include "ui/gfx/geometry/size.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/browsish_cursor_hook.h"
 #include "content/public/browser/devtools_agent_host.h"
@@ -711,7 +712,15 @@ void BrowsishChromeHost::OnTabStripModelChanged(
       continue;
     }
     const bool activate = tab_strip_model->GetActiveWebContents() == wc;
-    AdoptWebContents(wc, TargetKind::kTab, std::string(), activate);
+    // The tab it was opened from, so Browsish can keep a tab a tab link shares
+    // from pulling the browser's own viewers onto the tabs it opens.
+    tabs::TabInterface* opener =
+        tab_strip_model->GetOpenerOfTabAt(inserted.index);
+    std::optional<uint64_t> opener_tab_id;
+    if (opener) {
+      opener_tab_id = TargetIdForWebContents(opener->GetContents());
+    }
+    AdoptTarget(wc, TargetKind::kTab, std::string(), activate, opener_tab_id);
   }
 }
 
@@ -719,6 +728,14 @@ void BrowsishChromeHost::AdoptWebContents(content::WebContents* wc,
                                           TargetKind kind,
                                           const std::string& extension_id,
                                           bool activate) {
+  AdoptTarget(wc, kind, extension_id, activate, std::nullopt);
+}
+
+void BrowsishChromeHost::AdoptTarget(content::WebContents* wc,
+                                     TargetKind kind,
+                                     const std::string& extension_id,
+                                     bool activate,
+                                     std::optional<uint64_t> opener_tab_id) {
   if (!wc || wc_to_tab_id_.contains(wc) || !rust_callbacks_.on_host_event) {
     return;
   }
@@ -739,6 +756,9 @@ void BrowsishChromeHost::AdoptWebContents(content::WebContents* wc,
   ev.Set("kind", TargetKindName(kind));
   ev.Set("url", wc->GetVisibleURL().spec());
   ev.Set("activate", activate);
+  if (opener_tab_id) {
+    ev.Set("opener_tab_id", static_cast<double>(*opener_tab_id));
+  }
   if (!extension_id.empty()) {
     ev.Set("extension_id", extension_id);
   }
@@ -1244,6 +1264,29 @@ void BrowsishChromeHost::SendHostCmdOnUIThread(std::string json) {
       if (it != tabs_.end() && it->second.web_contents &&
           it->second.kind == TargetKind::kTab) {
         ActivateTab(it->second.web_contents.get());
+      }
+    }
+    if (!req_id.empty()) {
+      base::DictValue ok;
+      ok.Set("ok", true);
+      ReplyHostCmd(req_id, std::move(ok));
+    }
+  } else if (*cmd == "keep_tab_visible") {
+    // A tab link's viewer watches a tab the browser may not show: count it as
+    // captured, so it keeps rendering in the background.
+    std::optional<double> tid = parsed->FindDouble("tab_id");
+    const bool keep = parsed->FindBool("keep").value_or(false);
+    if (tid && *tid > 0) {
+      auto it = tabs_.find(static_cast<uint64_t>(*tid));
+      if (it != tabs_.end() && it->second.web_contents) {
+        if (!keep) {
+          it->second.visible_hold.RunAndReset();
+        } else if (!it->second.visible_hold) {
+          it->second.visible_hold =
+              it->second.web_contents->IncrementCapturerCount(
+                  gfx::Size(), /*stay_hidden=*/false, /*stay_awake=*/true,
+                  /*is_activity=*/false);
+        }
       }
     }
     if (!req_id.empty()) {

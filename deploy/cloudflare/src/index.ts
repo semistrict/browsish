@@ -34,6 +34,8 @@ import {
   LINK_TTL_SEC,
   mintLinkUrl,
   sanitizeStartUrl,
+  TAB_KEY_RE,
+  tabLinkReaches,
   verifyLinkToken,
   withoutDeviceGrants,
 } from "./capability_link.ts";
@@ -61,6 +63,7 @@ import {
   renderBootingPage,
   renderExpiredLinkPage,
   renderLoginPage,
+  renderTabClosedPage,
   renderQuotaExceededPage,
   renderWaitlistPage,
 } from "./ui";
@@ -141,6 +144,8 @@ const TRUSTED_TS_VERSION_HEADER = "x-browsish-ts-version";
 const TRUSTED_TS_AUTHKEY_HEADER = "x-browsish-ts-authkey";
 const TRUSTED_TS_EXIT_NODE_HEADER = "x-browsish-ts-exit-node";
 const TRUSTED_OWNER_SUB_HEADER = "x-browsish-owner-sub";
+/** A tab link's tab (`<boot id>.<tab id>`); the container reads it too (tab_link.rs). */
+const TRUSTED_TAB_HEADER = "x-browsish-tab";
 
 class QuotaExceededError extends Error {
   readonly quota: UserQuotaSummary;
@@ -218,6 +223,35 @@ interface ContainerActivity {
   idle_ms: number;
   /** When someone last used the browser; absent on images from before it was tracked. */
   last_input_ms?: number;
+}
+
+/** Marks a DO page (booting, tab closed) that gets no browser chrome snippet. */
+const STANDALONE_PAGE_HEADER = "x-browsish-standalone-page";
+
+/** The tab a tab link showed has closed: tab_link.rs's WS_CLOSE_TAB_CLOSED. */
+const WS_CLOSE_TAB_CLOSED = 4012;
+const WS_CLOSE_TAB_CLOSED_REASON = "browsish:tab-closed";
+
+/**
+ * What a tab link answers once its tab is gone: a WebSocket closed with WS_CLOSE_TAB_CLOSED, the
+ * page a notice, anything else a 410.
+ */
+function tabClosedResponse(request: Request, isWsUpgrade: boolean): Response {
+  if (isWsUpgrade) {
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    server.close(WS_CLOSE_TAB_CLOSED, WS_CLOSE_TAB_CLOSED_REASON);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  if (new URL(request.url).pathname === "/" && request.method === "GET") {
+    const page = renderTabClosedPage();
+    page.headers.set(STANDALONE_PAGE_HEADER, "1");
+    return page;
+  }
+  return Response.json(
+    { error: "tab_closed", message: "The tab this link shows has closed." },
+    { status: 410, headers: { "Cache-Control": "no-store" } },
+  );
 }
 
 /**
@@ -391,6 +425,8 @@ function buildInjectedClientSnippet(params: {
   instanceLabel?: string | null;
   /** Where the Share buttons mint fresh links (see SHARE_LINKS_PATH). */
   shareLinksPath: string;
+  /** The page is a tab link's: it shows one tab. */
+  tabLink: boolean;
   linkTtlMinutes: number;
   hasDashboard?: boolean;
   account?: {
@@ -409,6 +445,9 @@ function buildInjectedClientSnippet(params: {
   return `<script>
 (() => {
   const CFG = ${cfgJson};
+  // The browser's own controls (update, sleep, reset, Tailnet, viewport) belong to its own
+  // read/write viewers, never a tab link's.
+  const ownsBrowserControls = CFG.mode === "rw" && !CFG.tabLink;
 
   // Detect software WebGL (e.g. SwiftShader when nested inside another Browsish container).
   // Staying on MainThread + CanvasKit Software 2D canvas allows the outer Browsish capturer
@@ -527,7 +566,7 @@ function buildInjectedClientSnippet(params: {
     const fallback = () => {
       textPromise.then(
         (value) => window.prompt("Copy link:", value),
-        () => window.alert("Could not create a link. Try again."),
+        (err) => window.alert((err && err.message) || "Could not create a link. Try again."),
       );
     };
     const clipboard = navigator.clipboard;
@@ -544,21 +583,23 @@ function buildInjectedClientSnippet(params: {
   }
 
   // Links open on a new device only for CFG.linkTtlMinutes, so each Share click mints a fresh one.
+  // The tab the page shows (the client keeps it on body[data-tab-id]).
   function freshShareLink(which) {
-    return fetch(CFG.shareLinksPath, { cache: "no-store" })
-      .then((res) => {
-        if (!res.ok) throw new Error("share links: HTTP " + res.status);
-        return res.json();
-      })
-      .then((links) => {
-        if (typeof links[which] !== "string") throw new Error("share links: no " + which);
-        return links[which];
-      });
+    const shown = document.body.dataset.tabId;
+    const query = shown ? "?tab=" + encodeURIComponent(shown) : "";
+    return fetch(CFG.shareLinksPath + query, { cache: "no-store" })
+      .then((res) =>
+        res.json().catch(() => ({})).then((body) => {
+          if (!res.ok) throw new Error(body.message || "Could not create a link. Try again.");
+          if (typeof body[which] !== "string") throw new Error("Could not create a link. Try again.");
+          return body[which];
+        }),
+      );
   }
 
   function shareLinkTitle(kind) {
-    return "Copy a " + kind + " link to " + (CFG.instanceLabel || CFG.instanceId) +
-      " (opens on a new device for " + CFG.linkTtlMinutes + " minutes)";
+    return "Copy a " + kind + " link to this tab (opens on a new device for " +
+      CFG.linkTtlMinutes + " minutes)";
   }
 
   function mountShareUi() {
@@ -626,6 +667,14 @@ function buildInjectedClientSnippet(params: {
       body.browsish-readonly #url-input {
         opacity: 0.75;
         pointer-events: none;
+      }
+      /* A tab link shows one tab: nothing browser-wide. */
+      body.browsish-tablink #btn-new-tab,
+      body.browsish-tablink .tab-close,
+      body.browsish-tablink #btn-inbox,
+      body.browsish-tablink #btn-extensions,
+      body.browsish-tablink #ext-strip {
+        display: none;
       }
       #browsish-switcher-popover {
         position: fixed;
@@ -1271,6 +1320,9 @@ function buildInjectedClientSnippet(params: {
     const group = document.createElement("div");
     group.className = menuCloudSlot ? "browsish-share-group in-menu" : "browsish-share-group";
 
+    if (CFG.tabLink) {
+      document.body.classList.add("browsish-tablink");
+    }
     if (CFG.mode === "r") {
       document.body.classList.add("browsish-readonly");
       const badge = document.createElement("span");
@@ -1378,7 +1430,7 @@ function buildInjectedClientSnippet(params: {
       });
     }
 
-    if (CFG.hasDashboard && CFG.mode === "rw") {
+    if (CFG.hasDashboard && ownsBrowserControls) {
       const btnUpdate = document.createElement("button");
       btnUpdate.id = "browsish-update-btn";
       btnUpdate.type = "button";
@@ -1468,7 +1520,7 @@ function buildInjectedClientSnippet(params: {
       group.appendChild(shareRow);
     }
 
-    if (CFG.mode === "rw") {
+    if (ownsBrowserControls) {
       const tsBtn = document.createElement("button");
       tsBtn.id = "browsish-ts-btn";
       tsBtn.type = "button";
@@ -2326,83 +2378,86 @@ function buildInjectedClientSnippet(params: {
           group.appendChild(sep);
         }
 
-        const btnSleep = document.createElement("button");
-        btnSleep.type = "button";
-        btnSleep.className = "browsish-share-btn";
-        btnSleep.textContent = menuCloudSlot ? "Sleep browser" : "sleep";
-        btnSleep.title = "Save profile and stop container to save resources";
-        btnSleep.addEventListener("click", async () => {
-          closeChromeMenu();
-          btnSleep.disabled = true;
-          showSwitchLoading("Putting browser to sleep…", "Saving your profile and stopping container…");
-          try {
-            const res = await origFetch("/api/browser/sleep", { method: "POST" });
-            if (res.status === 401) {
-              location.href = "/auth/login";
-              return;
-            }
-            if (!res.ok) {
-              const data = await res.json().catch(() => ({}));
+        // Sleep and reset act on the signed-in user's own browser: a shared tab's page leaves them out.
+        if (ownsBrowserControls) {
+          const btnSleep = document.createElement("button");
+          btnSleep.type = "button";
+          btnSleep.className = "browsish-share-btn";
+          btnSleep.textContent = menuCloudSlot ? "Sleep browser" : "sleep";
+          btnSleep.title = "Save profile and stop container to save resources";
+          btnSleep.addEventListener("click", async () => {
+            closeChromeMenu();
+            btnSleep.disabled = true;
+            showSwitchLoading("Putting browser to sleep…", "Saving your profile and stopping container…");
+            try {
+              const res = await origFetch("/api/browser/sleep", { method: "POST" });
+              if (res.status === 401) {
+                location.href = "/auth/login";
+                return;
+              }
+              if (!res.ok) {
+                const data = await res.json().catch(() => ({}));
+                hideSwitchLoading();
+                btnSleep.disabled = false;
+                window.alert(data.error || "Failed to sleep browser");
+                return;
+              }
+              showOverlayMessage(
+                "Browser is sleeping",
+                "Your profile has been saved. Wake it whenever you're ready.",
+                "Wake browser",
+                () => location.reload(),
+              );
+            } catch (err) {
               hideSwitchLoading();
               btnSleep.disabled = false;
-              window.alert(data.error || "Failed to sleep browser");
-              return;
+              window.alert("Sleep failed: " + (err && err.message ? err.message : String(err)));
             }
-            showOverlayMessage(
-              "Browser is sleeping",
-              "Your profile has been saved. Wake it whenever you're ready.",
-              "Wake browser",
-              () => location.reload(),
-            );
-          } catch (err) {
-            hideSwitchLoading();
-            btnSleep.disabled = false;
-            window.alert("Sleep failed: " + (err && err.message ? err.message : String(err)));
-          }
-        });
-        group.appendChild(btnSleep);
+          });
+          group.appendChild(btnSleep);
 
-        const btnReset = document.createElement("button");
-        btnReset.type = "button";
-        btnReset.className = "browsish-share-btn danger";
-        btnReset.textContent = menuCloudSlot ? "Reset data dir" : "reset data dir";
-        btnReset.title = "Wipe saved cookies, logins, extensions, history, and tabs";
-        btnReset.addEventListener("click", async () => {
-          closeChromeMenu();
-          if (
-            !window.confirm(
-              "Reset your browser data directory? This stops the browser and permanently clears cookies, logins, extensions, history, and open tabs.",
-            )
-          ) {
-            return;
-          }
-          btnReset.disabled = true;
-          showSwitchLoading(
-            "Resetting data directory…",
-            "Stopping browser and clearing saved profile…",
-          );
-          try {
-            const res = await origFetch("/api/browser/reset", { method: "POST" });
-            if (res.status === 401) {
-              location.href = "/auth/login";
+          const btnReset = document.createElement("button");
+          btnReset.type = "button";
+          btnReset.className = "browsish-share-btn danger";
+          btnReset.textContent = menuCloudSlot ? "Reset data dir" : "reset data dir";
+          btnReset.title = "Wipe saved cookies, logins, extensions, history, and tabs";
+          btnReset.addEventListener("click", async () => {
+            closeChromeMenu();
+            if (
+              !window.confirm(
+                "Reset your browser data directory? This stops the browser and permanently clears cookies, logins, extensions, history, and open tabs.",
+              )
+            ) {
               return;
             }
-            if (!res.ok) {
-              const data = await res.json().catch(() => ({}));
+            btnReset.disabled = true;
+            showSwitchLoading(
+              "Resetting data directory…",
+              "Stopping browser and clearing saved profile…",
+            );
+            try {
+              const res = await origFetch("/api/browser/reset", { method: "POST" });
+              if (res.status === 401) {
+                location.href = "/auth/login";
+                return;
+              }
+              if (!res.ok) {
+                const data = await res.json().catch(() => ({}));
+                hideSwitchLoading();
+                btnReset.disabled = false;
+                window.alert(data.error || "Failed to reset browser data directory");
+                return;
+              }
+              if (overlaySub) overlaySub.textContent = "Starting fresh browser…";
+              location.reload();
+            } catch (err) {
               hideSwitchLoading();
               btnReset.disabled = false;
-              window.alert(data.error || "Failed to reset browser data directory");
-              return;
+              window.alert("Reset failed: " + (err && err.message ? err.message : String(err)));
             }
-            if (overlaySub) overlaySub.textContent = "Starting fresh browser…";
-            location.reload();
-          } catch (err) {
-            hideSwitchLoading();
-            btnReset.disabled = false;
-            window.alert("Reset failed: " + (err && err.message ? err.message : String(err)));
-          }
-        });
-        group.appendChild(btnReset);
+          });
+          group.appendChild(btnReset);
+        }
 
         const btnSignOut = document.createElement("button");
         btnSignOut.type = "button";
@@ -2504,7 +2559,7 @@ function buildInjectedClientSnippet(params: {
         });
       }
 
-      if (CFG.mode === "rw") {
+      if (ownsBrowserControls) {
         const desktopTsBtn = document.getElementById("browsish-ts-btn");
         const tsLabel = desktopTsBtn ? desktopTsBtn.textContent || "Tailnet" : "Tailnet";
         addMobileBtn(tsLabel, { full: !CFG.hasDashboard }, (e) => {
@@ -2521,7 +2576,7 @@ function buildInjectedClientSnippet(params: {
           const mcpPop = document.getElementById("browsish-mcp-popover");
           if (mcpPop) mcpPop.classList.add("open");
         });
-        if (CFG.mode === "rw") {
+        if (ownsBrowserControls) {
           addMobileBtn("Sleep browser", {}, () => {
             closeMobileDrawer();
             const btns = Array.from(group.querySelectorAll("button"));
@@ -2562,7 +2617,7 @@ function buildInjectedClientSnippet(params: {
 
     // Floating bottom resize suggestion when opening on a significantly different device size
     // (e.g. phone <-> desktop), guarded by a 10-minute anti-bounce cooldown.
-    if (CFG.mode === "rw" && CFG.browserViewport) {
+    if (ownsBrowserControls && CFG.browserViewport) {
       const isVeryDifferent = (a, b) => {
         const aw = Math.max(1, Math.round(a.w));
         const ah = Math.max(1, Math.round(a.h));
@@ -2654,6 +2709,34 @@ export class BrowsishContainer extends DurableObject<Env> {
       startedAt: this.bootProgress?.startedAt ?? Date.now(),
       error,
     };
+  }
+
+  /**
+   * Whether the browser start a tab link's `tab` key names is the one running. Tabs do not
+   * survive the browser stopping, so a tab link never starts, wakes or upgrades it; a start
+   * already under way (a cold boot, an upgrade, a live snapshot) is waited out first. A container
+   * that reports no boot id predates tab links and would show the whole browser, so it never
+   * serves one.
+   */
+  private async isUpForTabLink(tab: string): Promise<boolean> {
+    await this.startingPromise?.catch(() => {});
+    const container = this.ctx.container;
+    if (
+      !container?.running ||
+      !this.getState("active_image_ref") ||
+      this.getState("volume_stopping") === "1"
+    ) {
+      return false;
+    }
+    try {
+      const res = await container
+        .getTcpPort(BROWSISH_PORT)
+        .fetch("http://container/api/tabs", { signal: AbortSignal.timeout(3000) });
+      const data = res.ok ? ((await res.json()) as { boot_id?: unknown }) : null;
+      return typeof data?.boot_id === "string" && tab.startsWith(`${data.boot_id}.`);
+    } catch {
+      return false;
+    }
   }
 
   private isWarmAndReady(): boolean {
@@ -3997,13 +4080,15 @@ export class BrowsishContainer extends DurableObject<Env> {
     const publicOrigin = request.headers.get(TRUSTED_ORIGIN_HEADER);
     const basePath = request.headers.get(TRUSTED_BASE_PATH_HEADER);
     const ownerSubHeader = request.headers.get(TRUSTED_OWNER_SUB_HEADER);
+    const tab = request.headers.get(TRUSTED_TAB_HEADER);
     if (!instanceId || (mode !== "r" && mode !== "rw")) {
       return new Response("Forbidden\n", { status: 403 });
     }
     if (ownerSubHeader && mode === "rw") {
       this.setState("owner_sub", ownerSubHeader);
     }
-    if (basePath && mode === "rw") {
+    // Where notifications open: the browser's own read/write link, never a tab link.
+    if (basePath && mode === "rw" && !tab) {
       this.setState("rw_base_path", basePath);
     }
 
@@ -4590,8 +4675,9 @@ export class BrowsishContainer extends DurableObject<Env> {
 
     if (url.pathname === "/_browsish/internal/tabs" && request.method === "GET") {
       const container = this.requireContainer();
+      const empty = { running: container.running, active_tab_id: 0, boot_id: null, tabs: [] };
       if (!container.running) {
-        return Response.json({ running: false, active_tab_id: 0, tabs: [] });
+        return Response.json(empty);
       }
       try {
         const res = await container
@@ -4601,19 +4687,22 @@ export class BrowsishContainer extends DurableObject<Env> {
           });
         if (!res.ok) {
           await res.body?.cancel();
-          return Response.json({ running: true, active_tab_id: 0, tabs: [] });
+          return Response.json(empty);
         }
         const data = (await res.json()) as {
           active_tab_id?: number;
+          boot_id?: string;
           tabs?: Array<{ tab_id: number; title: string; url: string; is_loading?: boolean }>;
         };
         return Response.json({
           running: true,
           active_tab_id: typeof data.active_tab_id === "number" ? data.active_tab_id : 0,
+          // Images from before tab links do not report it.
+          boot_id: typeof data.boot_id === "string" ? data.boot_id : null,
           tabs: Array.isArray(data.tabs) ? data.tabs : [],
         });
       } catch {
-        return Response.json({ running: true, active_tab_id: 0, tabs: [] });
+        return Response.json(empty);
       }
     }
 
@@ -4902,6 +4991,9 @@ export class BrowsishContainer extends DurableObject<Env> {
 
     const isWsUpgrade =
       request.headers.get("upgrade")?.toLowerCase() === "websocket";
+    if (tab && !(await this.isUpForTabLink(tab))) {
+      return tabClosedResponse(request, isWsUpgrade);
+    }
     // Read-only links may stream the page and the extension popups and side panels
     // drawn with it (`/ws/surface`); readOnlyFilter drops their input.
     if (isWsUpgrade && mode === "r" && url.pathname !== "/ws" && url.pathname !== "/ws/surface") {
@@ -4930,6 +5022,7 @@ export class BrowsishContainer extends DurableObject<Env> {
       url.pathname === "/" &&
       acceptHeader.includes("text/html") &&
       url.searchParams.get("boot") !== "direct" &&
+      !tab &&
       !this.isWarmAndReady()
     ) {
       // Fail fast with the quota page if this trial account is already exhausted.
@@ -4971,7 +5064,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         needsUpgrade,
       });
       const bootHeaders = new Headers(bootRes.headers);
-      bootHeaders.set("X-Browsish-Boot-Page", "1");
+      bootHeaders.set(STANDALONE_PAGE_HEADER, "1");
       return new Response(bootRes.body, { status: bootRes.status, headers: bootHeaders });
     }
 
@@ -4981,8 +5074,11 @@ export class BrowsishContainer extends DurableObject<Env> {
       return asleepResponse(isWsUpgrade);
     }
 
-    // Automatically start (or restore / migrate) the container for this instance.
-    await this.ensureRunning(instanceId, startUrl, publicOrigin, accountTs);
+    // Automatically start (or restore / migrate) the container for this instance. A tab link
+    // found it up above, and must not restart it onto a new image: that would close its tab.
+    if (!tab) {
+      await this.ensureRunning(instanceId, startUrl, publicOrigin, accountTs);
+    }
     if (accountTs) {
       await this.applyAccountTailscaleIfNeeded(instanceId, accountTs).catch((err) =>
         console.warn(`[${instanceId}] Account Tailscale sync failed:`, err),
@@ -5031,15 +5127,20 @@ export class BrowsishContainer extends DurableObject<Env> {
     forwarded.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
     forwarded.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
     forwarded.headers.delete(TRUSTED_OWNER_SUB_HEADER);
+    forwarded.headers.delete(TRUSTED_TAB_HEADER);
     if (mode === "r") {
       forwarded.headers.set("x-browsish-readonly", "1");
+    }
+    if (tab) {
+      forwarded.headers.set(TRUSTED_TAB_HEADER, tab);
     }
 
     if (isWsUpgrade) {
       return this.proxyWebSocket(
         forwarded,
         mode === "r" ? readOnlyFilter() : readWriteFilter(),
-        mode === "rw" && url.pathname === "/ws",
+        // The browser's remembered viewport is its own viewers', not a tab link's.
+        mode === "rw" && url.pathname === "/ws" && !tab,
       );
     }
 
@@ -5116,12 +5217,47 @@ async function buildInstanceUrls(
   origin: string,
   record: UserInstanceRecord,
 ): Promise<{ readWriteUrl: string; readUrl: string }> {
-  const target = { instanceId: record.instance_id, startUrl: record.start_url };
+  // The owner's own links (dashboard, MCP, desktop app) reach the whole browser.
+  const target = { instanceId: record.instance_id, startUrl: record.start_url, tab: null };
   const [readWriteUrl, readUrl] = await Promise.all([
     mintLinkUrl(secret, origin, { ...target, mode: "rw" }),
     mintLinkUrl(secret, origin, { ...target, mode: "r" }),
   ]);
   return { readWriteUrl, readUrl };
+}
+
+/**
+ * The tab key (`<boot id>.<tab id>`) a Share click links to: `shownTab`, else the tab the browser
+ * shows. Without one, `error` says why, for the Share button to show.
+ */
+async function tabKeyToShare(
+  env: Env,
+  instanceId: string,
+  shownTab: number | null,
+): Promise<{ key: string; error: null } | { key: null; error: string }> {
+  const res = await env.BROWSISH.getByName(instanceId)
+    .fetch(
+      new Request("http://container/_browsish/internal/tabs", {
+        headers: { [TRUSTED_INSTANCE_HEADER]: instanceId, [TRUSTED_MODE_HEADER]: "r" },
+      }),
+    )
+    .catch(() => null);
+  const tabs = res?.ok
+    ? ((await res.json()) as { running?: boolean; active_tab_id?: number; boot_id?: string | null })
+    : null;
+  if (!tabs?.running) {
+    return { key: null, error: "This browser is asleep. Open it, then share a tab." };
+  }
+  if (!tabs.boot_id) {
+    return {
+      key: null,
+      error: "Sharing a tab needs the latest browser version. Use Update in the menu, then share again.",
+    };
+  }
+  const key = `${tabs.boot_id}.${shownTab ?? tabs.active_tab_id ?? 0}`;
+  return TAB_KEY_RE.test(key)
+    ? { key, error: null }
+    : { key: null, error: "There is no tab to share yet." };
 }
 
 async function fetchContainerStatus(
@@ -6074,7 +6210,7 @@ async function serveInstance(params: {
   issuerHost: string;
 }): Promise<Response> {
   const { request, env, url, token, innerPath, session, ownedBySession, issuerHost } = params;
-  const { mode, instanceId, startUrl } = params.link;
+  const { mode, instanceId, startUrl, tab } = params.link;
   const basePath = `/i/${token}/`;
 
   // Block internal DO control routes from ever being reached via capability URLs.
@@ -6084,11 +6220,30 @@ async function serveInstance(params: {
       headers: { "Referrer-Policy": "no-referrer" },
     });
   }
+  if (tab && !tabLinkReaches(request.method, innerPath)) {
+    return new Response("A tab link shows its tab only\n", {
+      status: 403,
+      headers: { "Referrer-Policy": "no-referrer" },
+    });
+  }
 
   // Fresh links for the Share buttons, minted per click: a link copied from the page would have
-  // expired by the time a page open for a while shares it.
+  // expired by the time a page open for a while shares it. Shared links reach one tab: a tab
+  // link's own, else the tab the browser shows.
   if (innerPath === SHARE_LINKS_PATH && request.method === "GET") {
-    const target = { instanceId, startUrl };
+    // A whole-browser viewer names the tab it shows (?tab=); it may reach any tab anyway.
+    const shown = url.searchParams.get("tab");
+    const found = tab
+      ? { key: tab, error: null }
+      : await tabKeyToShare(env, instanceId, shown && /^[1-9][0-9]{0,9}$/.test(shown) ? Number(shown) : null);
+    if (!found.key) {
+      return Response.json(
+        { error: "no_tab", message: found.error },
+        { status: 409, headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } },
+      );
+    }
+    const sharedTab = found.key;
+    const target = { instanceId, startUrl, tab: sharedTab };
     const [readUrl, readWriteUrl] = await Promise.all([
       mintLinkUrl(env.SHARED_SECRET, url.origin, { ...target, mode: "r" }),
       mode === "rw"
@@ -6148,6 +6303,11 @@ async function serveInstance(params: {
   doRequest.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
   doRequest.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
   doRequest.headers.delete(TRUSTED_OWNER_SUB_HEADER);
+  if (tab) {
+    doRequest.headers.set(TRUSTED_TAB_HEADER, tab);
+  } else {
+    doRequest.headers.delete(TRUSTED_TAB_HEADER);
+  }
   // The grant is a long-lived secret for the link that the browser never needs.
   const forwardedCookies = withoutDeviceGrants(request.headers.get("cookie"));
   if (forwardedCookies) {
@@ -6168,6 +6328,7 @@ async function serveInstance(params: {
   // config so every browser automatically inherits it without per-browser setup.
   if (
     mode === "rw" &&
+    !tab &&
     session &&
     (innerPath === "/" || innerPath === "/ws" || innerPath === "/_browsish/boot")
   ) {
@@ -6193,10 +6354,10 @@ async function serveInstance(params: {
     return res;
   }
 
-  // Pass cold-boot status page through directly without injecting the browser chrome snippet.
-  if (res.headers.get("x-browsish-boot-page") === "1") {
+  // Pass the boot and tab-closed pages through without injecting the browser chrome snippet.
+  if (res.headers.get(STANDALONE_PAGE_HEADER) === "1") {
     const headers = new Headers(res.headers);
-    headers.delete("x-browsish-boot-page");
+    headers.delete(STANDALONE_PAGE_HEADER);
     return new Response(res.body, { status: res.status, headers });
   }
 
@@ -6220,7 +6381,7 @@ async function serveInstance(params: {
     const origin = url.origin;
     const html = await res.text();
     const pwaHeadTags =
-      (mode === "rw"
+      (mode === "rw" && !tab
         ? `<link rel="manifest" href="${basePath}manifest.webmanifest" crossorigin="use-credentials" />\n` +
           `<link rel="apple-touch-icon" sizes="180x180" href="${basePath}icon-180.png" />\n`
         : "") +
@@ -6239,7 +6400,8 @@ async function serveInstance(params: {
     if (session) {
       const userStub = env.BROWSISH_USERS.getByName(session.sub);
       const [rec, quota, status] = await Promise.all([
-        mode === "rw"
+        // A shared tab does not add the browser to a visitor's list.
+        mode === "rw" && !tab
           ? userStub
               .recordBrowserVisit({ userSub: session.sub, instanceId })
               .catch(() => null)
@@ -6277,6 +6439,7 @@ async function serveInstance(params: {
       instanceId,
       instanceLabel: trackedRecord?.label ?? null,
       shareLinksPath: `${basePath}${SHARE_LINKS_PATH.slice(1)}`,
+      tabLink: Boolean(tab),
       linkTtlMinutes: LINK_TTL_SEC / 60,
       hasDashboard: Boolean(session),
       account: accountInfo,

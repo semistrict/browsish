@@ -12,8 +12,14 @@ export const WS_CLOSE_SURFACE_CLOSED = 4010;
  * reconnecting would wake it, so stay closed until the viewer is woken on purpose.
  */
 export const WS_CLOSE_ASLEEP = 4011;
+/** The tab a tab link showed has closed (crates/browsish-server/src/tab_link.rs). */
+export const WS_CLOSE_TAB_CLOSED = 4012;
 /** Close codes after which reconnecting cannot help. */
-const FATAL_CLOSE_CODES = new Set([WS_CLOSE_SELF_NESTED, WS_CLOSE_SURFACE_CLOSED]);
+const FATAL_CLOSE_CODES = new Set([
+  WS_CLOSE_SELF_NESTED,
+  WS_CLOSE_SURFACE_CLOSED,
+  WS_CLOSE_TAB_CLOSED,
+]);
 
 const MAX_MEDIA_FRAME_BYTES = 16 * 1024 * 1024;
 

@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
@@ -141,6 +142,13 @@ class BrowsishChromeHost final
       content::WebContents* web_contents) override;
 
  private:
+  // AdoptWebContents, recording the tab a page opened the target from.
+  void AdoptTarget(content::WebContents* web_contents,
+                   TargetKind kind,
+                   const std::string& extension_id,
+                   bool activate,
+                   std::optional<uint64_t> opener_tab_id);
+
   class TabDevToolsClient;
   class TabPermissionObserver;
   class TargetContentsObserver;
@@ -161,6 +169,8 @@ class BrowsishChromeHost final
     std::unique_ptr<TabPermissionObserver> perm_observer;
     std::unique_ptr<TargetContentsObserver> contents_observer;
     uint8_t last_cursor = 0;
+    // Held while a tab link watches the tab (`keep_tab_visible`).
+    base::ScopedClosureRunner visible_hold;
   };
 
   // A BvsSink bind from a frame whose WebContents is not (yet) an attached

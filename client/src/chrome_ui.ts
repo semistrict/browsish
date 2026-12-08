@@ -173,6 +173,8 @@ function localEnvironment(): { color_scheme: "dark" | "light"; timezone?: string
 export class ChromeUiController {
   private cb: ChromeUiCallbacks;
   private isReadOnly = false;
+  /** A tab link's page (the injected snippet marks it): it shows one tab, nothing browser-wide. */
+  private isTabLink = false;
   private fullChrome = false;
   private mobileMode = false;
   /** True once this client owns the remote browser's color scheme and timezone. */
@@ -224,7 +226,7 @@ export class ChromeUiController {
 
   constructor(cb: ChromeUiCallbacks, bareMode: boolean) {
     this.cb = cb;
-    this.isReadOnly = document.body.classList.contains("browsish-readonly");
+    this.readLinkClasses();
 
     this.promptBar = document.getElementById("prompt-bar");
     this.jsDialogBackdrop = document.getElementById("js-dialog-backdrop");
@@ -468,9 +470,20 @@ export class ChromeUiController {
     }
   }
 
-  private async initBackendState(): Promise<void> {
-    // Re-check read-only class in case injected script ran after DOMContentLoaded.
+  private readLinkClasses(): void {
     this.isReadOnly = document.body.classList.contains("browsish-readonly");
+    this.isTabLink = document.body.classList.contains("browsish-tablink");
+  }
+
+  /**
+   * Whether this viewer uses the browser-wide panels (extensions, notifications, permissions,
+   * events, the shared environment and viewport): a read-write link to the whole browser.
+   */
+  private get reachesBrowser(): boolean {
+    return !this.isReadOnly && !this.isTabLink;
+  }
+
+  private async readCapabilities(): Promise<void> {
     try {
       const res = await fetch(apiPath("/api/capabilities"));
       if (res.ok) {
@@ -487,7 +500,14 @@ export class ChromeUiController {
     } catch {
       // ignore
     }
-    if (!this.isReadOnly) {
+  }
+
+  private async initBackendState(): Promise<void> {
+    // Re-check the link's classes in case the injected script ran after DOMContentLoaded.
+    this.readLinkClasses();
+    // The browser's capabilities include its unread notifications, which a tab link never sees.
+    if (!this.isTabLink) await this.readCapabilities();
+    if (this.reachesBrowser) {
       this.connectEventsWs();
       void this.refreshExtensions();
       this.setupEnvironmentPropagation();
@@ -499,12 +519,12 @@ export class ChromeUiController {
    * The first read-write client claims the environment; it then keeps it current.
    */
   private setupEnvironmentPropagation(): void {
-    if (this.isReadOnly) return;
+    if (!this.reachesBrowser) return;
     void this.syncEnvironment(true);
     if (this.environmentListenersBound) return;
     this.environmentListenersBound = true;
     const resync = () => {
-      if (!this.isReadOnly && this.ownsEnvironment) {
+      if (this.reachesBrowser && this.ownsEnvironment) {
         void this.syncEnvironment(false);
       }
     };
@@ -519,7 +539,7 @@ export class ChromeUiController {
   }
 
   private async syncEnvironment(initial: boolean): Promise<void> {
-    if (this.isReadOnly) return;
+    if (!this.reachesBrowser) return;
     try {
       const res = await fetch(apiPath("/api/environment"), {
         method: "POST",
@@ -538,7 +558,7 @@ export class ChromeUiController {
   }
 
   public async fitToCurrentDevice(): Promise<void> {
-    if (this.isReadOnly) return;
+    if (!this.reachesBrowser) return;
     const vp = this.cb.applyLocalResize();
     this.ownsEnvironment = true;
     try {
@@ -573,7 +593,7 @@ export class ChromeUiController {
   }
 
   private connectEventsWs(): void {
-    if (this.isReadOnly || this.paused) return;
+    if (!this.reachesBrowser || this.paused) return;
     if (this.eventsWs && this.eventsWs.readyState <= WebSocket.OPEN) return;
     try {
       const ws = new WebSocket(wsEventsUrl());
@@ -711,7 +731,7 @@ export class ChromeUiController {
   public setConnectionState(connected: boolean, label: string): void {
     const justConnected = connected && !this.wasConnected;
     this.wasConnected = connected;
-    if (justConnected && !this.isReadOnly) {
+    if (justConnected && this.reachesBrowser) {
       this.setupEnvironmentPropagation();
     }
     if (connected) {
@@ -990,7 +1010,7 @@ export class ChromeUiController {
   }
 
   public async refreshExtensions(): Promise<void> {
-    if (this.isReadOnly) return;
+    if (!this.reachesBrowser) return;
     try {
       const res = await fetch(apiPath("/api/extensions"));
       if (!res.ok) return;
@@ -1086,7 +1106,7 @@ export class ChromeUiController {
   }
 
   private async refreshPermissions(): Promise<void> {
-    if (this.isReadOnly) return;
+    if (!this.reachesBrowser) return;
     try {
       const res = await fetch(apiPath("/api/permissions"));
       if (!res.ok) return;
@@ -1101,7 +1121,7 @@ export class ChromeUiController {
   }
 
   private async refreshNotifications(): Promise<void> {
-    if (this.isReadOnly) return;
+    if (!this.reachesBrowser) return;
     try {
       const res = await fetch(apiPath("/api/notifications"));
       if (!res.ok) return;
@@ -1804,7 +1824,7 @@ export class ChromeUiController {
       grid.append(b);
     };
 
-    if (!this.isReadOnly) {
+    if (this.reachesBrowser) {
       const vp = this.cb.getViewport();
       addAction(
         `Resize to This Device (${Math.round(vp.w)}×${Math.round(vp.h)})`,
@@ -1817,7 +1837,8 @@ export class ChromeUiController {
       );
     }
 
-    addAction(
+    // Emulation is a tab API a tab link does not reach.
+    if (!this.isTabLink) addAction(
       this.mobileMode ? "Mobile Site (On)" : "Request Mobile Site",
       async () => {
         this.mobileMode = !this.mobileMode;
@@ -1892,13 +1913,14 @@ export class ChromeUiController {
       cGrid.append(b);
     }
     chromeCard.append(h2, cGrid);
-    body.append(chromeCard);
+    // The browser's own pages are browser-wide; a tab link's server refuses them anyway.
+    if (!this.isTabLink) body.append(chromeCard);
 
     // iOS Home Screen Install Guide
     const isStandalone =
       window.matchMedia("(display-mode: standalone)").matches ||
       (navigator as unknown as { standalone?: boolean }).standalone === true;
-    if (!isStandalone) {
+    if (!isStandalone && !this.isTabLink) {
       const pwaCard = document.createElement("div");
       pwaCard.className = "drawer-card";
       pwaCard.innerHTML =

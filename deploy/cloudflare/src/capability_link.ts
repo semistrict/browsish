@@ -9,8 +9,13 @@
 // A Home Screen web app can have a cookie jar of its own (iOS), so the manifest's start URL
 // carries the grant as ?device_grant=, which the first launch turns into the cookie.
 //
-// Tokens are HS256 JWTs ({m, i, u?, exp}) signed with SHARED_SECRET; mint.mjs mints the same
-// format offline. Legacy v1 tokens (<r|rw>.<instanceId>.<sig>) still verify.
+// A tab link (the Share buttons') reaches one tab, named by `<boot id>.<tab id>` (see
+// crates/browsish-server/src/tab_link.rs), and only the requests that tab needs (tabLinkReaches).
+//
+// Tokens are HS256 JWTs ({m, i, u?, t?, exp}) signed with SHARED_SECRET; mint.mjs mints the same
+// format offline. A tab link's mode is "tr" or "trw" rather than "r" or "rw", so a Worker from
+// before tab links refuses it instead of opening the whole browser. Legacy v1 tokens
+// (<r|rw>.<instanceId>.<sig>) still verify.
 
 import { base64UrlEncode, decodeBase64UrlJson } from "@bouncer/client";
 import { constantTimeEqual, hmacSha256 } from "./auth.ts";
@@ -21,6 +26,8 @@ export interface Capability {
   mode: AccessMode;
   instanceId: string;
   startUrl: string | null;
+  /** The one tab a tab link reaches (`<boot id>.<tab id>`); null for the whole browser. */
+  tab: string | null;
 }
 
 export interface VerifiedLink extends Capability {
@@ -41,6 +48,9 @@ const LEGACY_TOKEN_RE = /^(r|rw)\.([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})\.([A-Za-z0-9
 const JWT_TOKEN_RE = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/;
 const LEGACY_SIG_BYTES = 16; // 128-bit truncated HMAC-SHA256
 const JWT_HEADER_B64 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"; // {"alg":"HS256","typ":"JWT"}
+export const TAB_KEY_RE = /^[0-9a-f]{16}\.[1-9][0-9]{0,9}$/;
+const TAB_MODES = { r: "tr", rw: "trw" } as const;
+type TokenMode = AccessMode | (typeof TAB_MODES)[AccessMode];
 
 const DEVICE_GRANT_COOKIE = "browsish_grant";
 export const DEVICE_GRANT_PARAM = "device_grant";
@@ -77,12 +87,13 @@ export async function mintLinkToken(
   cap: Capability,
   nowSec: number = nowSeconds(),
 ): Promise<string> {
-  const payload: { m: AccessMode; i: string; u?: string; exp: number } = {
-    m: cap.mode,
+  const payload: { m: TokenMode; i: string; u?: string; t?: string; exp: number } = {
+    m: cap.tab ? TAB_MODES[cap.mode] : cap.mode,
     i: cap.instanceId,
     exp: nowSec + LINK_TTL_SEC,
   };
   if (cap.startUrl) payload.u = cap.startUrl;
+  if (cap.tab) payload.t = cap.tab;
   const payloadB64 = base64UrlEncode(new TextEncoder().encode(JSON.stringify(payload)));
   const signingInput = `${JWT_HEADER_B64}.${payloadB64}`;
   return `${signingInput}.${await jwtSignature(secret, signingInput)}`;
@@ -122,6 +133,7 @@ export async function verifyLinkToken(
       mode: mode as AccessMode,
       instanceId,
       startUrl: null,
+      tab: null,
       expired: nowSec > UNEXPIRING_LINKS_OPEN_UNTIL_SEC,
     };
   }
@@ -133,7 +145,7 @@ export async function verifyLinkToken(
   if (!(await constantTimeEqual(suppliedSig, expectedSig))) return null;
 
   let header: { alg?: unknown };
-  let payload: { m?: unknown; i?: unknown; u?: unknown; exp?: unknown };
+  let payload: { m?: unknown; i?: unknown; u?: unknown; t?: unknown; exp?: unknown };
   try {
     header = decodeBase64UrlJson(headerB64);
     payload = decodeBase64UrlJson(payloadB64);
@@ -141,7 +153,9 @@ export async function verifyLinkToken(
     return null;
   }
   if (header?.alg !== "HS256" || !payload) return null;
-  if (payload.m !== "r" && payload.m !== "rw") return null;
+  const tabLink = payload.m === "tr" || payload.m === "trw";
+  if (!tabLink && payload.m !== "r" && payload.m !== "rw") return null;
+  const mode: AccessMode = payload.m === "rw" || payload.m === "trw" ? "rw" : "r";
   if (typeof payload.i !== "string" || !INSTANCE_ID_RE.test(payload.i)) return null;
 
   let opensUntil = UNEXPIRING_LINKS_OPEN_UNTIL_SEC;
@@ -156,7 +170,28 @@ export async function verifyLinkToken(
     if (!startUrl) return null;
   }
 
-  return { mode: payload.m, instanceId: payload.i, startUrl, expired: nowSec > opensUntil };
+  // A tab link names its tab; a whole-browser link names none.
+  if (tabLink !== (payload.t !== undefined)) return null;
+  if (tabLink && (typeof payload.t !== "string" || !TAB_KEY_RE.test(payload.t))) return null;
+  const tab = tabLink ? (payload.t as string) : null;
+
+  return { mode, instanceId: payload.i, startUrl, tab, expired: nowSec > opensUntil };
+}
+
+/**
+ * Whether a tab link may make this request (under its link): the page and its built files, its
+ * stream and media, and fresh Share links, nothing else. Everything browser-wide stays out of
+ * reach: the tab list and other tabs, extensions, notifications, prompts and uploads, downloads,
+ * DevTools, the exit node and device bridge, the browser's controls and Home Screen install.
+ */
+export function tabLinkReaches(method: string, innerPath: string): boolean {
+  if (innerPath === "/ws" || innerPath === "/media-stream") return true;
+  if (method !== "GET" && method !== "HEAD") return false;
+  return (
+    innerPath === "/" ||
+    innerPath === "/_browsish/share-links" ||
+    /^\/assets\/[A-Za-z0-9._-]+$/.test(innerPath)
+  );
 }
 
 async function deviceGrantValue(secret: string, token: string): Promise<string> {

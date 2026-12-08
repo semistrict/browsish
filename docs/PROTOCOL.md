@@ -75,8 +75,9 @@ Every `SceneFrame` carries `ack_input_seq` plus the server's authoritative `scro
 |---|---|---|
 | `/ws` (or WebTransport `/wt`) | The active browser tab (`?tab=<id>` picks one), following tab switches. Carries tab management, navigation and the viewport the page connections share. | `4009 browsish:self-nested` when the client is open inside one of the instance's own tabs |
 | `/ws/surface?tab=<id>` | One extension popup or side panel, at the size Chrome gives it. Takes input (pointer, scroll, keys, paste, accessibility actions); viewport, navigation and tab messages are ignored. Read-only links get a read-only stream. | `4010 browsish:surface-closed` when the surface closes (or is not open) |
+| `/ws` from a tab link (`x-browsish-tab: <boot id>.<tab id>`) | That one tab only, at the browser's own viewport: its tab list holds just that tab, and viewport, tab create/select/close and media feedback messages are ignored. A read/write tab link navigates to http(s) and about:blank only, and its input is dropped while the tab shows anything else. Surfaces and `/api/*` are refused. | `4012 browsish:tab-closed` when the tab closes, or names a tab of an earlier browser start |
 
-Clients do not reconnect after either close code.
+Clients do not reconnect after any of these close codes (`4011 browsish:asleep`, sent when the browser goes to sleep, also stops reconnecting until the viewer wakes it).
 
 On the Cloudflare deployment, every browser WebSocket (viewers, `/api/events`, CDP) can also close with `4011 browsish:asleep`: the browser was put to sleep for lack of use (see "Idle shutdown" in [DEPLOY.md](DEPLOY.md)). Reconnecting would wake it, so clients stay disconnected, say the browser is asleep, and reconnect only when the user wakes it.
 

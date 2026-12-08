@@ -1,0 +1,331 @@
+//! Tab links: capability links limited to one tab (see deploy/cloudflare/src/capability_link.ts).
+//!
+//! The edge marks a tab link's requests with `x-browsish-tab: <boot id>.<tab id>` (the boot id
+//! comes from `/api/tabs`) and lets through only what one tab needs: the page, its stream and
+//! its media. Tab ids restart at 1 with every browser start and tabs do not survive one, so the
+//! boot id makes the key name one tab for good: after a restart, or once the tab closes, the
+//! link reaches nothing.
+//!
+//! A tab link's viewer sees its tab only. It never gets the tab list, other tabs, extension
+//! surfaces or any `/api/*` route, and it leaves the browser as its own viewers have it: it
+//! never moves the active tab, never resizes the tab (it watches at the browser's size) and
+//! never sets the browser's media hints. While watched, the tab keeps rendering even when the
+//! browser shows another one.
+//!
+//! A read/write tab link drives its tab on web pages only: it navigates to http(s) and
+//! about:blank, its input is dropped while the tab shows anything else (chrome://, file://),
+//! and tabs the page opens while it is watched stay in the background (see `targets.rs`).
+
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Request as AxumRequest, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
+use axum::response::IntoResponse;
+use bvs_producer_chromium::{ChromiumSession, ClientKnownResources, SubscriberFilter};
+use bvs_proto::{ClientMessage, decode_client_message, encode_server_message};
+use serde_json::json;
+use tokio::sync::mpsc;
+
+use crate::{AppState, SessionExit, hello_ack, is_self_nested, normalize_url};
+
+pub(crate) const TAB_HEADER: &str = "x-browsish-tab";
+pub(crate) const WS_CLOSE_TAB_CLOSED: u16 = 4012;
+pub(crate) const WS_CLOSE_TAB_CLOSED_REASON: &str = "browsish:tab-closed";
+
+/// Names this browser start; see the module docs.
+pub(crate) fn new_boot_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{:016x}", nanos as u64)
+}
+
+/// What a request may reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabScope {
+    /// The whole browser: not a tab link.
+    Browser,
+    /// One open tab of this browser start (it may have closed since).
+    Tab(u32),
+    /// A tab of an earlier browser start, or a key that names no tab.
+    Gone,
+}
+
+/// The tab a request is limited to, from the edge's `x-browsish-tab` header.
+pub(crate) fn tab_scope(headers: &HeaderMap, boot_id: &str) -> TabScope {
+    let Some(key) = headers.get(TAB_HEADER) else {
+        return TabScope::Browser;
+    };
+    let Some((boot, tab)) = key.to_str().ok().and_then(|k| k.split_once('.')) else {
+        return TabScope::Gone;
+    };
+    match tab.parse::<u32>() {
+        Ok(tab_id) if boot == boot_id && tab_id != 0 => TabScope::Tab(tab_id),
+        _ => TabScope::Gone,
+    }
+}
+
+/// Refuses a tab link's requests to anything browser-wide: every `/api/*` route and the
+/// extension surfaces. The edge already lets through only what one tab needs; this keeps the
+/// container from depending on it.
+pub(crate) async fn guard_middleware(
+    State(state): State<Arc<AppState>>,
+    req: AxumRequest,
+    next: Next,
+) -> axum::response::Response {
+    let path = req.uri().path();
+    if (path.starts_with("/api/") || path.starts_with("/ws/"))
+        && tab_scope(req.headers(), &state.boot_id) != TabScope::Browser
+    {
+        return (StatusCode::FORBIDDEN, "a tab link shows its tab only").into_response();
+    }
+    next.run(req).await
+}
+
+/// Whether a read/write tab link may drive a tab showing `url`: a web page, not the browser's
+/// own pages or local files.
+fn is_web_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower == "about:blank"
+}
+
+/// Tab link viewers per tab: while a tab has any, it keeps rendering in the background; while
+/// it has read/write ones, tabs it opens do not take the browser's focus.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Watchers {
+    pub(crate) viewers: usize,
+    pub(crate) writers: usize,
+}
+
+/// One tab link viewer counted on its tab for as long as it lives.
+struct Watch {
+    state: Arc<AppState>,
+    tab_id: u32,
+    writer: bool,
+}
+
+impl Watch {
+    fn start(state: &Arc<AppState>, tab_id: u32, writer: bool) -> Self {
+        let first = {
+            let mut pool = state.tab_pool.lock().unwrap();
+            let w = pool.tab_link_watchers.entry(tab_id).or_default();
+            w.viewers += 1;
+            w.writers += usize::from(writer);
+            w.viewers == 1
+        };
+        if first {
+            keep_tab_visible(state, tab_id, true);
+        }
+        Self {
+            state: Arc::clone(state),
+            tab_id,
+            writer,
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let last = {
+            let mut pool = self.state.tab_pool.lock().unwrap();
+            let Some(w) = pool.tab_link_watchers.get_mut(&self.tab_id) else {
+                return;
+            };
+            w.viewers -= 1;
+            w.writers -= usize::from(self.writer);
+            let last = w.viewers == 0;
+            if last {
+                pool.tab_link_watchers.remove(&self.tab_id);
+            }
+            last
+        };
+        if last {
+            keep_tab_visible(&self.state, self.tab_id, false);
+        }
+    }
+}
+
+fn keep_tab_visible(state: &AppState, tab_id: u32, keep: bool) {
+    if state.chrome_bridge.has_chrome_host() {
+        state.chrome_bridge.send_fire_and_forget(json!({
+            "cmd": "keep_tab_visible",
+            "tab_id": tab_id,
+            "keep": keep,
+        }));
+    }
+}
+
+/// Drives a tab link's viewer of `tab_id` (0 for a tab that is gone) until it disconnects or
+/// the tab closes.
+pub(crate) async fn drive_tab_session(
+    session_id: &str,
+    mut inbound_rx: mpsc::Receiver<Vec<u8>>,
+    out_tx: mpsc::Sender<Vec<u8>>,
+    state: Arc<AppState>,
+    tab_id: u32,
+    read_only: bool,
+    media_split: bool,
+) -> SessionExit {
+    if out_tx
+        .send(encode_server_message(&hello_ack(session_id)))
+        .await
+        .is_err()
+    {
+        return SessionExit::Normal;
+    }
+    // Subscribe before looking the tab up, so a close in between is not missed.
+    let mut tab_list_rx = state.tab_list_watch.subscribe();
+    let Some((_, session)) = tab_session(&state, tab_id) else {
+        return SessionExit::TabClosed;
+    };
+    let sub_filter = if media_split {
+        SubscriberFilter::UiOnly
+    } else {
+        SubscriberFilter::All
+    };
+    let known = Arc::new(Mutex::new(ClientKnownResources::default()));
+    let mut watching: Option<(Watch, u64)> = None;
+    let mut last_tab_list: Vec<u8> = Vec::new();
+
+    let send_tab_list = |last: &mut Vec<u8>| {
+        let msg = state.tab_pool.lock().unwrap().single_tab_list_message(tab_id);
+        let bytes = encode_server_message(&msg);
+        if bytes != *last {
+            *last = bytes.clone();
+            let _ = out_tx.try_send(bytes);
+        }
+    };
+
+    let exit = loop {
+        tokio::select! {
+            changed = tab_list_rx.changed() => {
+                if changed.is_err() {
+                    break SessionExit::Normal;
+                }
+                if tab_session(&state, tab_id).is_none_or(|(_, s)| !Arc::ptr_eq(&s, &session)) {
+                    break SessionExit::TabClosed;
+                }
+                if watching.is_some() {
+                    send_tab_list(&mut last_tab_list);
+                }
+            }
+            incoming = inbound_rx.recv() => {
+                let Some(data) = incoming else {
+                    break SessionExit::Normal;
+                };
+                let msg = match decode_client_message(&data) {
+                    Ok(msg) => msg,
+                    Err(err) => {
+                        tracing::warn!(%session_id, %err, "invalid BVS client message");
+                        continue;
+                    }
+                };
+                match msg {
+                    ClientMessage::ClientHello { client_name, .. } => {
+                        if is_self_nested(&state, &client_name).await {
+                            tracing::warn!(%session_id, "rejecting self-nested browsish client");
+                            break SessionExit::SelfNested;
+                        }
+                        if watching.is_none() {
+                            tracing::info!(%session_id, tab_id, read_only, "attaching tab link viewer");
+                            send_tab_list(&mut last_tab_list);
+                            let watch = Watch::start(&state, tab_id, !read_only);
+                            let sub_id =
+                                session.attach_filtered(out_tx.clone(), Arc::clone(&known), sub_filter);
+                            watching = Some((watch, sub_id));
+                        }
+                    }
+                    _ if read_only => {}
+                    // The browser's own viewers set the viewport, the tabs and the media hints.
+                    ClientMessage::ViewportResize { .. }
+                    | ClientMessage::TabCreate { .. }
+                    | ClientMessage::TabSelect { .. }
+                    | ClientMessage::TabClose { .. }
+                    | ClientMessage::MediaFeedback { .. } => {}
+                    ClientMessage::Navigate { url } => {
+                        let url = normalize_url(&url);
+                        if is_web_url(&url) {
+                            state.activity.record_input();
+                            session.handle_client_message(ClientMessage::Navigate { url });
+                        }
+                    }
+                    other => {
+                        if is_web_url(&session.meta_snapshot().url) {
+                            if other.is_user_input() {
+                                state.activity.record_input();
+                            }
+                            session.handle_client_message(other);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if let Some((_watch, sub_id)) = watching {
+        session.detach_if(sub_id);
+    }
+    exit
+}
+
+/// The session of `tab_id` while it is an open browser tab.
+pub(crate) fn tab_session(state: &AppState, tab_id: u32) -> Option<(u32, Arc<ChromiumSession>)> {
+    let pool = state.tab_pool.lock().unwrap();
+    pool.is_page_tab(tab_id)
+        .then(|| pool.session_by_id(tab_id).map(|s| (tab_id, s)))
+        .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(key: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(TAB_HEADER, key.parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn a_tab_key_reaches_its_tab_only_during_its_browser_start() {
+        let boot = "00000000000000ab";
+        assert_eq!(tab_scope(&HeaderMap::new(), boot), TabScope::Browser);
+        assert_eq!(tab_scope(&headers(&format!("{boot}.3")), boot), TabScope::Tab(3));
+        assert_eq!(tab_scope(&headers("00000000000000cd.3"), boot), TabScope::Gone);
+        for bad in ["", "3", "00000000000000ab.", "00000000000000ab.0", "00000000000000ab.x"] {
+            assert_eq!(tab_scope(&headers(bad), boot), TabScope::Gone, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn boot_ids_are_hex_and_differ_between_starts() {
+        let first = new_boot_id();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        assert_eq!(first.len(), 16);
+        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(first, new_boot_id());
+    }
+
+    #[test]
+    fn a_writer_drives_web_pages_only() {
+        for url in ["https://example.com/", "http://localhost:8080/x", "about:blank", "HTTPS://A.B"] {
+            assert!(is_web_url(url), "{url}");
+        }
+        for url in [
+            "chrome://settings",
+            "chrome://extensions",
+            "chrome-extension://abc/popup.html",
+            "file:///etc/passwd",
+            "devtools://devtools/bundled/inspector.html",
+            "view-source:https://example.com",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "about:settings",
+        ] {
+            assert!(!is_web_url(url), "{url}");
+        }
+    }
+}

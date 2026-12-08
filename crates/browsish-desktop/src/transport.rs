@@ -29,6 +29,8 @@ pub const WS_CLOSE_SELF_NESTED: u16 = 4009;
 /// The browser was put to sleep for lack of use (deploy/cloudflare/src/idle_policy.ts):
 /// reconnecting would wake it, so the transport waits for a deliberate `connect`.
 pub const WS_CLOSE_ASLEEP: u16 = 4011;
+/// The tab a tab link showed has closed (crates/browsish-server/src/tab_link.rs).
+pub const WS_CLOSE_TAB_CLOSED: u16 = 4012;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -1040,6 +1042,9 @@ async fn transport_loop(
                                 if u16::from(cf.code) == WS_CLOSE_SELF_NESTED {
                                     fatal_close = true;
                                     disconnect_reason = "Blocked: self-nested browsish session".to_owned();
+                                } else if u16::from(cf.code) == WS_CLOSE_TAB_CLOSED {
+                                    fatal_close = true;
+                                    disconnect_reason = "This tab has closed".to_owned();
                                 } else if u16::from(cf.code) == WS_CLOSE_ASLEEP {
                                     asleep = true;
                                     disconnect_reason = "browser asleep".to_owned();

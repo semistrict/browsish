@@ -29,7 +29,7 @@ import {
   resolveInitialSidebarCollapsed,
   SIDEBAR_STORAGE_KEY,
 } from "./tab_sidebar";
-import { WS_CLOSE_SELF_NESTED } from "./transport/ws";
+import { WS_CLOSE_SELF_NESTED, WS_CLOSE_TAB_CLOSED } from "./transport/ws";
 import type { TransportKind, WtInfo } from "./transport/wt";
 
 function wsEndpoint(): string {
@@ -454,42 +454,43 @@ async function boot() {
   let chromeUi: ChromeUiController | null = null;
   let currentTitle = "";
 
-  let selfNestedBlocked = false;
-  const onSelfNested = () => {
-    if (selfNestedBlocked) return;
-    selfNestedBlocked = true;
+  // A viewer that cannot go on (opened inside itself, or a tab link whose tab closed) stops and
+  // says why instead of reconnecting.
+  let viewerBlocked = false;
+  const blockViewer = (notice: { status: string; title: string; body: string; goBack: boolean }) => {
+    if (viewerBlocked) return;
+    viewerBlocked = true;
     isConnected = false;
-    statusPill.textContent = "blocked · self-nested";
+    statusPill.textContent = notice.status;
     statusPill.classList.remove("connected");
     chromeUi?.setConnectionState(false, statusPill.textContent);
     chromeUi?.setPaused(true);
 
-    const existing = document.getElementById("self-nested-notice");
-    if (existing) return;
-    const notice = document.createElement("div");
-    notice.id = "self-nested-notice";
-    notice.setAttribute("role", "alert");
-    notice.style.cssText =
+    const overlay = document.createElement("div");
+    overlay.id = "viewer-blocked-notice";
+    overlay.setAttribute("role", "alert");
+    overlay.style.cssText =
       "position:absolute;inset:0;z-index:20;display:grid;place-items:center;padding:24px;background:rgba(7,11,20,0.94);color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif;";
     const card = document.createElement("div");
     card.style.cssText =
       "max-width:440px;width:100%;background:#0d1424;border:1px solid #334155;border-radius:14px;padding:24px;box-shadow:0 20px 56px rgba(0,0,0,0.55);";
     const h = document.createElement("h2");
-    h.textContent = "This browser cannot be opened inside itself";
+    h.textContent = notice.title;
     h.style.cssText = "margin:0 0 10px;font-size:17px;font-weight:700;color:#f8fafc;";
     const p = document.createElement("p");
-    p.textContent =
-      "Opening the same Browsish instance inside one of its own tabs would shrink the viewport in a feedback loop and mirror frames infinitely. Open a different browser instance instead.";
+    p.textContent = notice.body;
     p.style.cssText = "margin:0 0 18px;font-size:13.5px;line-height:1.55;color:#94a3b8;";
     const row = document.createElement("div");
     row.style.cssText = "display:flex;gap:10px;flex-wrap:wrap;";
-    const backBtn = document.createElement("button");
-    backBtn.type = "button";
-    backBtn.textContent = "Go back";
-    backBtn.style.cssText =
-      "height:34px;padding:0 14px;border-radius:8px;border:1px solid #38bdf8;background:#0284c7;color:#fff;font-size:13px;font-weight:600;cursor:pointer;";
-    backBtn.addEventListener("click", () => history.back());
-    row.appendChild(backBtn);
+    if (notice.goBack) {
+      const backBtn = document.createElement("button");
+      backBtn.type = "button";
+      backBtn.textContent = "Go back";
+      backBtn.style.cssText =
+        "height:34px;padding:0 14px;border-radius:8px;border:1px solid #38bdf8;background:#0284c7;color:#fff;font-size:13px;font-weight:600;cursor:pointer;";
+      backBtn.addEventListener("click", () => history.back());
+      row.appendChild(backBtn);
+    }
     if (location.pathname.startsWith("/i/")) {
       const dashLink = document.createElement("a");
       dashLink.href = "/";
@@ -499,12 +500,27 @@ async function boot() {
       row.appendChild(dashLink);
     }
     card.append(h, p, row);
-    notice.appendChild(card);
-    wrap.appendChild(notice);
+    overlay.appendChild(card);
+    wrap.appendChild(overlay);
   };
+  const onSelfNested = () =>
+    blockViewer({
+      status: "blocked · self-nested",
+      title: "This browser cannot be opened inside itself",
+      body: "Opening the same Browsish instance inside one of its own tabs would shrink the viewport in a feedback loop and mirror frames infinitely. Open a different browser instance instead.",
+      goBack: true,
+    });
+  const onTabClosed = () =>
+    blockViewer({
+      status: "tab closed",
+      title: "This tab has closed",
+      body: "The link showed a single browser tab, and that tab is no longer open. Ask whoever shared it for a new link.",
+      goBack: false,
+    });
+  const isTabLink = () => document.body.classList.contains("browsish-tablink");
 
   const onStatus = (connected: boolean, transport: TransportKind = activeTransport) => {
-    if (selfNestedBlocked) return;
+    if (viewerBlocked) return;
     isConnected = connected;
     activeTransport = transport;
     if (connected) {
@@ -815,7 +831,8 @@ async function boot() {
     if (data.linkUrl && isSafeContextLink(data.linkUrl)) {
       const href = data.linkUrl;
       groups.push([
-        {
+        // A tab link's page shows one tab: it neither opens nor closes tabs.
+        ...(isTabLink() ? [] : [{
           label: "Open link in new tab",
           action: () => {
             pendingTabSelectId = null;
@@ -828,7 +845,7 @@ async function boot() {
             setLoadingUi(true, true);
             backend.tabCreate(href);
           },
-        },
+        }]),
         {
           label: "Copy link address",
           action: () => {
@@ -1149,6 +1166,8 @@ async function boot() {
   };
 
   const renderTabBar = (nextActiveId: number, targets: TabInfo[]) => {
+    // The injected Share buttons link to the tab the page shows.
+    document.body.dataset.tabId = String(nextActiveId);
     const prevActiveId = activeTabId;
     const tabs = targets.filter((t) => t.kind === "tab");
     currentTabs = tabs;
@@ -1195,6 +1214,7 @@ async function boot() {
         closeBtn.title = "Close tab";
         closeBtn.textContent = "×";
         const triggerClose = () => {
+          if (isTabLink()) return;
           pendingTabSelectId = null;
           backend.tabClose(tab.tabId);
         };
@@ -1292,9 +1312,13 @@ async function boot() {
       getCurrentTitle: () => currentTitle,
       navigate: (url) => backend?.navigate(url),
       navAction: (action) => backend?.navAction(action),
-      tabCreate: (url) => backend?.tabCreate(url ?? ""),
+      tabCreate: (url) => {
+        if (!isTabLink()) backend?.tabCreate(url ?? "");
+      },
       tabSelect: (tabId) => selectTabOptimistic(tabId),
-      tabClose: (tabId) => backend?.tabClose(tabId),
+      tabClose: (tabId) => {
+        if (!isTabLink()) backend?.tabClose(tabId);
+      },
       focusUrlBar: () => {
         urlInput.focus();
         urlInput.select();
@@ -1339,6 +1363,11 @@ async function boot() {
     chromeUi?.setPaused(paused);
   });
   const onAsleep = () => {
+    // A tab link's tab does not survive its browser going to sleep.
+    if (isTabLink()) {
+      onTabClosed();
+      return;
+    }
     viewerPause.set("asleep", true);
     chromeUi?.showAsleep(() => viewerPause.set("asleep", false));
   };
@@ -1350,6 +1379,7 @@ async function boot() {
         break;
       case "fatalClose":
         if (ev.code === WS_CLOSE_SELF_NESTED) onSelfNested();
+        if (ev.code === WS_CLOSE_TAB_CLOSED) onTabClosed();
         break;
       case "asleep":
         onAsleep();
@@ -1469,12 +1499,14 @@ async function boot() {
       backend.navigate(url);
     },
     tabCreate: (url = "") => {
+      if (isTabLink()) return;
       pendingTabSelectId = null;
       setLoadingUi(true, true);
       backend.tabCreate(url);
     },
     tabSelect: (tabId: number) => selectTabOptimistic(tabId),
     tabClose: (tabId: number) => {
+      if (isTabLink()) return;
       pendingTabSelectId = null;
       backend.tabClose(tabId);
     },
@@ -1674,6 +1706,7 @@ async function boot() {
 
   // Browser chrome controls
   const triggerNewTab = () => {
+    if (isTabLink()) return;
     closeContextMenu();
     pendingTabSelectId = null;
     cursorRegions = null;
@@ -2311,7 +2344,7 @@ async function boot() {
         triggerNewTab();
         return;
       }
-      if (e.code === "KeyW" && activeTabId !== 0) {
+      if (e.code === "KeyW" && activeTabId !== 0 && !isTabLink()) {
         e.preventDefault();
         pendingTabSelectId = null;
         backend.tabClose(activeTabId);

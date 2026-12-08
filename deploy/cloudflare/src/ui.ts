@@ -572,6 +572,32 @@ export function renderQuotaExceededPage(quota: UserQuotaSummary): Response {
   });
 }
 
+/** What a tab link answers once its tab has closed (or the browser stopped, closing it). */
+export function renderTabClosedPage(): Response {
+  const response = renderCardPage({
+    title: "tab closed",
+    maxWidth: 440,
+    status: 410,
+    styles: `
+    .title {
+      margin: 0 0 10px;
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .desc {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--muted);
+      line-height: 1.55;
+    }`,
+    body: `<h1 class="title">This tab has closed</h1>
+    <p class="desc">The link showed a single browser tab, and that tab is no longer open. Ask whoever shared it for a new link.</p>`,
+  });
+  response.headers.set("Referrer-Policy", "no-referrer");
+  return response;
+}
+
 /** What a capability link answers once its opening window has passed on a device without a grant. */
 export function renderExpiredLinkPage(params: { ttlMinutes: number; linkPath: string }): Response {
   const response = renderCardPage({

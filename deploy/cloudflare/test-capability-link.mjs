@@ -7,6 +7,7 @@ import {
   grantedStartUrl,
   LINK_TTL_SEC,
   mintLinkToken,
+  tabLinkReaches,
   UNEXPIRING_LINKS_OPEN_UNTIL_SEC,
   verifyLinkToken,
   withoutDeviceGrants,
@@ -14,7 +15,8 @@ import {
 
 const SECRET = "test-shared-secret";
 const NOW = 1_800_000_000;
-const CAP = { mode: "rw", instanceId: "u-0123456789-browser", startUrl: "https://example.com/" };
+const CAP = { mode: "rw", instanceId: "u-0123456789-browser", startUrl: "https://example.com/", tab: null };
+const TAB = "00000189abcdef01.7";
 
 const b64url = (buf) => Buffer.from(buf).toString("base64url");
 const hs256 = (payload) => {
@@ -49,8 +51,61 @@ test("a read-only link stays read-only", async () => {
     mode: "r",
     instanceId: CAP.instanceId,
     startUrl: null,
+    tab: null,
     expired: false,
   });
+});
+
+test("a tab link names its tab, and a malformed tab claim is refused", async () => {
+  const token = await mintLinkToken(SECRET, { ...CAP, tab: TAB }, NOW);
+  assert.deepEqual(await verifyLinkToken(SECRET, token, NOW), { ...CAP, tab: TAB, expired: false });
+  for (const t of ["7", "00000189abcdef01.0", "00000189abcdef01.x", "zz000189abcdef01.7", 7, undefined]) {
+    assert.equal(await verifyLinkToken(SECRET, hs256({ m: "tr", i: CAP.instanceId, t, exp: NOW + 60 }), NOW), null, String(t));
+  }
+  // A whole-browser mode with a tab claim is malformed, and a tab link's mode is one a Worker
+  // from before tab links refuses.
+  assert.equal(await verifyLinkToken(SECRET, hs256({ m: "r", i: CAP.instanceId, t: TAB, exp: NOW + 60 }), NOW), null);
+  const [, payload] = token.split(".");
+  assert.equal(JSON.parse(Buffer.from(payload, "base64url")).m, "trw");
+  const readOnly = await mintLinkToken(SECRET, { ...CAP, mode: "r", tab: TAB }, NOW);
+  assert.equal((await verifyLinkToken(SECRET, readOnly, NOW)).mode, "r");
+});
+
+test("a tab link reaches its tab's page, stream and media, and nothing browser-wide", () => {
+  for (const [method, path] of [
+    ["GET", "/"],
+    ["GET", "/assets/index-abc.js"],
+    ["GET", "/ws"],
+    ["GET", "/media-stream"],
+    ["GET", "/_browsish/share-links"],
+  ]) {
+    assert.equal(tabLinkReaches(method, path), true, `${method} ${path}`);
+  }
+  for (const [method, path] of [
+    ["GET", "/api/tabs"],
+    ["POST", "/api/tabs"],
+    ["GET", "/api/tabs/3/cdp"],
+    ["GET", "/api/cdp"],
+    ["GET", "/api/extensions"],
+    ["GET", "/api/events"],
+    ["GET", "/api/prompts"],
+    ["POST", "/api/upload"],
+    ["GET", "/api/downloads/1"],
+    ["GET", "/ws/surface"],
+    ["GET", "/_browsish/exit-node/ws"],
+    ["GET", "/_browsish/bridge/ws"],
+    ["POST", "/_browsish/boot"],
+    ["POST", "/_browsish/sleep"],
+    ["GET", "/manifest.webmanifest"],
+    ["GET", "/sw.js"],
+    ["POST", "/"],
+    ["GET", "/api/wt-info"],
+    ["GET", "/assets/../api/tabs"],
+    ["GET", "/new-container-route"],
+    ["GET", "/mcp"],
+  ]) {
+    assert.equal(tabLinkReaches(method, path), false, `${method} ${path}`);
+  }
 });
 
 test("links minted before expiry existed open until the cutoff", async () => {
@@ -70,6 +125,7 @@ test("links minted before expiry existed open until the cutoff", async () => {
     mode: "r",
     instanceId: CAP.instanceId,
     startUrl: null,
+    tab: null,
     expired: false,
   });
   assert.equal((await verifyLinkToken(SECRET, legacy, after)).expired, true);

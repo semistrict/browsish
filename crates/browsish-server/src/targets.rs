@@ -84,6 +84,10 @@ async fn adopt_chrome_target(state: &Arc<AppState>, event: &Value) {
         .unwrap_or(TabKind::Tab);
     let url = event.get("url").and_then(Value::as_str).unwrap_or("");
     let activate = event.get("activate").and_then(Value::as_bool).unwrap_or(false);
+    let opener_tab_id = event
+        .get("opener_tab_id")
+        .and_then(Value::as_u64)
+        .and_then(|id| u32::try_from(id).ok());
     let extension_id = event
         .get("extension_id")
         .and_then(Value::as_str)
@@ -141,8 +145,20 @@ async fn adopt_chrome_target(state: &Arc<AppState>, event: &Value) {
             kind,
             extension_id: extension_id.clone(),
         });
-        if kind == TabKind::Tab && (activate || pool.active_tab_id == 0) {
+        // A tab a read/write tab link's page opens stays in the background: the browser's own
+        // viewers follow the active tab, and the visitor sees only the tab it was given.
+        let opened_by_visitor = opener_tab_id
+            .and_then(|id| pool.tab_link_watchers.get(&id))
+            .is_some_and(|w| w.writers > 0);
+        if kind == TabKind::Tab && pool.active_tab_id == 0 {
             pool.active_tab_id = tab_id;
+        } else if kind == TabKind::Tab && activate && !opened_by_visitor {
+            pool.active_tab_id = tab_id;
+        } else if kind == TabKind::Tab && activate {
+            // Chrome already activated it in its own tab strip.
+            let keep = pool.active_tab_id;
+            drop(pool);
+            state.activate_chrome_tab(keep);
         }
     }
     tracing::info!(tab_id, kind = kind.as_str(), %url, activate, "adopted Chrome-created target");
