@@ -71,6 +71,7 @@ drain_secs = 120
 
 [bucket]
 url = "$CLADEFS_BUCKET_URL"
+defer_warm = true
 
 [memory]
 bytes = "512MiB"

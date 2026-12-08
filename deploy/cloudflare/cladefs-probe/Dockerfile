@@ -12,11 +12,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && useradd -r -u 1000 -g browsish -M -s /usr/sbin/nologin browsish
 
 # Pinned by scripts/update-cladefs.sh.
-ADD --checksum=sha256:0026a1eda12e8ebf21302d9d365767111d03cd50e8453e5b4b4ae21b8cec1ee6 \
-  https://github.com/semistrict/cladefs/releases/download/cladefs-8959fb04/cladefsd-linux-amd64 \
+ADD --checksum=sha256:4aaa980fe20352d55288ca35fd67e882c1ff49fe34742deef0ff24183e668465 \
+  https://github.com/semistrict/cladefs/releases/download/cladefs-9569084a/cladefsd-linux-amd64 \
   /usr/local/bin/cladefsd
-ADD --checksum=sha256:6be3e888445743b550e4ea03279e179245ef840a8d1e98a74b46f8058e431221 \
-  https://github.com/semistrict/cladefs/releases/download/cladefs-8959fb04/cladefsctl-linux-amd64 \
+ADD --checksum=sha256:aca458a9a14646dd01fffe7d6fe39984f22145e3b311a06424bffc60c046c1e3 \
+  https://github.com/semistrict/cladefs/releases/download/cladefs-9569084a/cladefsctl-linux-amd64 \
   /usr/local/bin/cladefsctl
 COPY cladefs-probe/probe.sh /usr/local/bin/cladefs-probe
 COPY container/browsish-volume /usr/local/bin/browsish-volume
