@@ -390,6 +390,7 @@ export interface MultiplayerPeer {
   tabId: number;
   viewportW: number;
   viewportH: number;
+  scrollY: number;
   cursorX: number;
   cursorY: number;
   cursorKind: number;

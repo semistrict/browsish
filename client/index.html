@@ -2055,7 +2055,62 @@
         margin-left: 0;
       }
       .mp-avatar-dot.self {
+        position: relative;
+        z-index: 2;
         box-shadow: 0 0 0 1px rgba(248, 250, 252, 0.85);
+      }
+      #mp-scrollbar {
+        position: absolute;
+        top: 4px;
+        bottom: 4px;
+        right: 4px;
+        width: 12px;
+        z-index: 13;
+        border-radius: 999px;
+        background: rgba(7, 11, 20, 0.42);
+        border: 1px solid rgba(148, 163, 184, 0.16);
+        backdrop-filter: blur(4px);
+        -webkit-backdrop-filter: blur(4px);
+        user-select: none;
+        touch-action: none;
+      }
+      #mp-scrollbar[hidden] {
+        display: none;
+      }
+      .mp-sb-peers {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+      }
+      .mp-sb-peer {
+        position: absolute;
+        left: 1px;
+        width: 4px;
+        border: 0;
+        padding: 0;
+        border-radius: 999px;
+        opacity: 0.88;
+        cursor: pointer;
+        pointer-events: auto;
+      }
+      .mp-sb-peer:hover {
+        opacity: 1;
+        width: 6px;
+      }
+      .mp-sb-thumb {
+        position: absolute;
+        right: 1px;
+        width: 6px;
+        border-radius: 999px;
+        background: rgba(226, 232, 240, 0.62);
+        cursor: grab;
+      }
+      .mp-sb-thumb:hover {
+        background: rgba(248, 250, 252, 0.85);
+      }
+      .mp-sb-thumb:active {
+        cursor: grabbing;
+        background: #38bdf8;
       }
       .mp-avatar-dot.active {
         transform: scale(1.1);

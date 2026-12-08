@@ -243,6 +243,8 @@ pub struct ChromiumSession {
 
 const MIN_VIEWPORT_W: u32 = 200;
 const MIN_VIEWPORT_H: u32 = 120;
+/// Maximum virtual viewport height (allows tall multiplayer independent-scroll canvases).
+const MAX_VIEWPORT_H: u32 = 16384;
 /// How long a tab's rendered size must hold before it counts as a layout change rather
 /// than a resize in progress.
 const VIEWPORT_SETTLE: Duration = Duration::from_millis(200);
@@ -254,7 +256,7 @@ fn clamp_viewport(viewport_w: f32, viewport_h: f32) -> (u32, u32) {
         1280
     };
     let h = if viewport_h.is_finite() {
-        (viewport_h.round() as u32).clamp(MIN_VIEWPORT_H, 4320)
+        (viewport_h.round() as u32).clamp(MIN_VIEWPORT_H, MAX_VIEWPORT_H)
     } else {
         800
     };
@@ -2064,7 +2066,8 @@ impl ChromiumSession {
             | ClientMessage::TabSelect { .. }
             | ClientMessage::TabClose { .. }
             | ClientMessage::MediaFeedback { .. }
-            | ClientMessage::PresenceUpdate { .. } => {}
+            | ClientMessage::PresenceUpdate { .. }
+            | ClientMessage::MultiplayerScroll { .. } => {}
         }
     }
 

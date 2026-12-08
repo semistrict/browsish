@@ -61,6 +61,42 @@ export function computeSceneFit(
   return { scale, offsetX, offsetY, letterboxed };
 }
 
+/**
+ * Multiplayer scene projection: fits the shared envelope width into the local viewport
+ * without ever squishing vertically when virtual Chrome grows tall for independent scrolling,
+ * and translates vertically by this viewer's independent `scrollY` offset in scene CSS px.
+ */
+export function computeMultiplayerSceneFit(
+  cssWidth: number,
+  cssHeight: number,
+  sceneWidth: number,
+  sceneHeight: number,
+  scrollY: number,
+): SceneFit {
+  if (
+    !Number.isFinite(cssWidth) ||
+    !Number.isFinite(cssHeight) ||
+    !Number.isFinite(sceneWidth) ||
+    !Number.isFinite(sceneHeight) ||
+    cssWidth <= 0 ||
+    cssHeight <= 0 ||
+    sceneWidth <= 0 ||
+    sceneHeight <= 0
+  ) {
+    return IDENTITY_FIT;
+  }
+
+  const rawScale = sceneWidth > cssWidth ? cssWidth / sceneWidth : 1;
+  const scale = Math.abs(rawScale - 1) <= 0.005 ? 1 : rawScale;
+  const drawnW = sceneWidth * scale;
+  const offsetX = Math.max(0, (cssWidth - drawnW) * 0.5);
+  const clampedScrollY = Number.isFinite(scrollY) ? Math.max(0, scrollY) : 0;
+  const offsetY = -clampedScrollY * scale;
+  const visibleBottomCss = (sceneHeight - clampedScrollY) * scale;
+  const letterboxed = offsetX > 0.5 || visibleBottomCss < cssHeight - 0.5;
+  return { scale, offsetX, offsetY, letterboxed };
+}
+
 export function viewPointToScene(
   zoom: ViewZoomState,
   fit: SceneFit,

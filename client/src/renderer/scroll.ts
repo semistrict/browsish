@@ -226,6 +226,23 @@ export class ScrollPredictor {
 
   /** Returns the root document viewport scroll offsets (ignores inner nested scrollers). */
   documentScrollOffsets(): { localX: number; localY: number; serverX: number; serverY: number } {
+    const best = this.rootScrollState();
+    if (!best) return { localX: 0, localY: 0, serverX: 0, serverY: 0 };
+    return {
+      localX: best.predictedX,
+      localY: best.predictedY,
+      serverX: best.node.scrollX,
+      serverY: best.node.scrollY,
+    };
+  }
+
+  /** Returns the root document's full scrollable content height in CSS pixels (0 if unknown). */
+  documentContentHeight(): number {
+    const best = this.rootScrollState();
+    return best && Number.isFinite(best.node.contentH) ? Math.max(0, best.node.contentH) : 0;
+  }
+
+  private rootScrollState(): ScrollState | null {
     let best: ScrollState | null = null;
     let bestArea = -1;
     for (const st of this.states.values()) {
@@ -238,13 +255,7 @@ export class ScrollPredictor {
         bestArea = area;
       }
     }
-    if (!best) return { localX: 0, localY: 0, serverX: 0, serverY: 0 };
-    return {
-      localX: best.predictedX,
-      localY: best.predictedY,
-      serverX: best.node.scrollX,
-      serverY: best.node.scrollY,
-    };
+    return best;
   }
 
   primaryScrollOffsets(): { localX: number; localY: number; serverX: number; serverY: number } {

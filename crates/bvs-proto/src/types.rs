@@ -766,6 +766,7 @@ pub struct MultiplayerPeer {
     pub tab_id: u32,
     pub viewport_w: f32,
     pub viewport_h: f32,
+    pub scroll_y: f32,
     pub cursor_x: f32,
     pub cursor_y: f32,
     pub cursor_kind: CursorKind,
@@ -1033,6 +1034,11 @@ pub enum ClientMessage {
         name: String,
         cursor_visible: u8,
     },
+    /// Updates this viewer's independent vertical scroll offset in multiplayer mode so the
+    /// server can extend the shared virtual Chrome viewport height to cover every viewer.
+    MultiplayerScroll {
+        scroll_y: f32,
+    },
 }
 
 impl ClientMessage {
@@ -1094,6 +1100,7 @@ mod client_message_tests {
                 predicted_y: 0.0,
             },
             ClientMessage::TabSelect { tab_id: 2 },
+            ClientMessage::MultiplayerScroll { scroll_y: 1200.0 },
         ];
         for msg in &deliberate {
             assert!(msg.is_user_input(), "{msg:?} is user input");

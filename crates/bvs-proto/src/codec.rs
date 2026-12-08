@@ -58,6 +58,7 @@ const MSG_SELECT_OPTION: u8 = 0x8D;
 const MSG_CONTEXT_MENU_REQ: u8 = 0x8E;
 const MSG_MEDIA_FEEDBACK: u8 = 0x8F;
 const MSG_PRESENCE_UPDATE: u8 = 0x90;
+const MSG_MULTIPLAYER_SCROLL: u8 = 0x91;
 
 const OP_SAVE: u8 = 0x01;
 const OP_RESTORE: u8 = 0x02;
@@ -1520,6 +1521,7 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
                 w.u32(p.tab_id);
                 w.f32(p.viewport_w);
                 w.f32(p.viewport_h);
+                w.f32(p.scroll_y);
                 w.f32(p.cursor_x);
                 w.f32(p.cursor_y);
                 w.u8(p.cursor_kind as u8);
@@ -1964,6 +1966,7 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                 let tab_id = r.u32()?;
                 let viewport_w = r.f32()?;
                 let viewport_h = r.f32()?;
+                let scroll_y = r.f32()?;
                 let cursor_x = r.f32()?;
                 let cursor_y = r.f32()?;
                 let cursor_raw = r.u8()?;
@@ -1979,6 +1982,7 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                     tab_id,
                     viewport_w,
                     viewport_h,
+                    scroll_y,
                     cursor_x,
                     cursor_y,
                     cursor_kind,
@@ -2630,6 +2634,10 @@ pub fn encode_client_message(msg: &ClientMessage) -> Vec<u8> {
             w.u8(*cursor_visible);
             MSG_PRESENCE_UPDATE
         }
+        ClientMessage::MultiplayerScroll { scroll_y } => {
+            w.f32(*scroll_y);
+            MSG_MULTIPLAYER_SCROLL
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -2730,6 +2738,9 @@ pub fn decode_client_message(frame: &[u8]) -> Result<ClientMessage, DecodeError>
         MSG_PRESENCE_UPDATE => Ok(ClientMessage::PresenceUpdate {
             name: r.str()?,
             cursor_visible: r.u8()?,
+        }),
+        MSG_MULTIPLAYER_SCROLL => Ok(ClientMessage::MultiplayerScroll {
+            scroll_y: r.f32()?,
         }),
         other => Err(DecodeError::UnknownMessageType(other)),
     }
@@ -3193,6 +3204,7 @@ mod tests {
                     tab_id: 1,
                     viewport_w: 1920.0,
                     viewport_h: 900.0,
+                    scroll_y: 0.0,
                     cursor_x: 412.5,
                     cursor_y: 220.0,
                     cursor_kind: CursorKind::Pointer,
@@ -3208,6 +3220,7 @@ mod tests {
                     tab_id: 1,
                     viewport_w: 1440.0,
                     viewport_h: 1080.0,
+                    scroll_y: 1640.5,
                     cursor_x: 800.0,
                     cursor_y: 600.0,
                     cursor_kind: CursorKind::Text,
@@ -3228,5 +3241,9 @@ mod tests {
         };
         let encoded_presence = encode_client_message(&presence);
         assert_eq!(decode_client_message(&encoded_presence).unwrap(), presence);
+
+        let mp_scroll = ClientMessage::MultiplayerScroll { scroll_y: 2450.25 };
+        let encoded_scroll = encode_client_message(&mp_scroll);
+        assert_eq!(decode_client_message(&encoded_scroll).unwrap(), mp_scroll);
     }
 }

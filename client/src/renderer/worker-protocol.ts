@@ -82,8 +82,14 @@ export type RemoteViewEvent =
       canGoForward: boolean;
     }
   | { type: "scrollSync"; localX: number; localY: number }
-  /** The remote scene's CSS size (or page clear color) changed. */
-  | { type: "sceneViewport"; viewportW: number; viewportH: number; clearColor?: number }
+  /** The remote scene's CSS size (or page clear color / document height) changed. */
+  | {
+      type: "sceneViewport";
+      viewportW: number;
+      viewportH: number;
+      contentH?: number;
+      clearColor?: number;
+    }
   /** Live multiplayer room roster, shared envelope viewport, and remote cursors. */
   | {
       type: "multiplayerState";
@@ -131,6 +137,8 @@ export interface RemoteViewCommands {
   presenceUpdate(name: string, cursorVisible: 0 | 1 | 2): void;
   /** Tells the renderer whether multiple active seats share the viewport. */
   setMultiplayerActive(active: boolean): void;
+  /** Sets this viewer's independent vertical scroll offset in multiplayer mode. */
+  setMultiplayerScroll(scrollY: number): void;
 }
 
 export type RemoteViewCommand = {

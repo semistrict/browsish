@@ -17,6 +17,7 @@ import {
   encodeFindInPage,
   encodeKeyEvent,
   encodeMediaFeedback,
+  encodeMultiplayerScroll,
   encodeNavAction,
   encodeNavigate,
   encodePointerEvent,
@@ -121,7 +122,12 @@ export class RemoteSession {
   private lastActiveTabId = 0;
   private lastSceneW = 0;
   private lastSceneH = 0;
+  private lastSceneContentH = 0;
   private lastSceneClearColor = -1;
+  private lastMpScrollSentY = -1;
+  private lastMpScrollSentAt = 0;
+  private mpScrollTimer: number | null = null;
+  private pendingMpScrollY: number | null = null;
   private lastScrollSync = { x: Number.NaN, y: Number.NaN, atMs: 0 };
   private supportedVideoCodecs =
     MEDIA_CODEC_BIT_H264 | MEDIA_CODEC_BIT_VP8 | MEDIA_CODEC_BIT_VP9 | MEDIA_CODEC_BIT_AV1;
@@ -392,6 +398,7 @@ export class RemoteSession {
     setPaused: (s, paused) => s.setPaused(paused),
     presenceUpdate: (s, name, visible) => s.presenceUpdate(name, visible),
     setMultiplayerActive: (s, active) => s.setMultiplayerActive(active),
+    setMultiplayerScroll: (s, scrollY) => s.setMultiplayerScroll(scrollY),
   };
 
   private onLink(event: LinkEvent): void {
@@ -525,30 +532,41 @@ export class RemoteSession {
           canGoForward: msg.canGoForward,
         });
         break;
-      case "SceneFrame":
+      case "SceneFrame": {
+        const docContentH = Math.round(
+          Math.max(msg.viewportH, this.renderer.scroll.documentContentHeight()),
+        );
         if (
           msg.viewportW > 0 &&
           msg.viewportH > 0 &&
           (msg.viewportW !== this.lastSceneW ||
             msg.viewportH !== this.lastSceneH ||
+            docContentH !== this.lastSceneContentH ||
             msg.clearColor !== this.lastSceneClearColor)
         ) {
           this.lastSceneW = msg.viewportW;
           this.lastSceneH = msg.viewportH;
+          this.lastSceneContentH = docContentH;
           this.lastSceneClearColor = msg.clearColor;
           this.emit({
             type: "sceneViewport",
             viewportW: msg.viewportW,
             viewportH: msg.viewportH,
+            contentH: docContentH,
             clearColor: msg.clearColor,
           });
         }
         this.syncScroll(false);
         break;
+      }
       case "MultiplayerState": {
+        const selfPeer = msg.peers.find((p) => p.peerId === msg.selfPeerId);
+        const selfTabId = selfPeer?.tabId ?? this.lastActiveTabId;
         let seated = 0;
         for (const p of msg.peers) {
-          if (p.seat !== SEAT_SPECTATOR) seated += 1;
+          if (p.seat === SEAT_SPECTATOR) continue;
+          if (selfTabId > 0 && p.tabId > 0 && p.tabId !== selfTabId) continue;
+          seated += 1;
         }
         this.renderer.setMultiplayerActive(seated > 1);
         this.emit({
@@ -584,6 +602,13 @@ export class RemoteSession {
     this.renderer.cancelFling();
     this.renderer.scroll.reset();
     this.renderer.resetViewZoom();
+    this.renderer.setMultiplayerScroll(0);
+    if (this.mpScrollTimer !== null) {
+      globalThis.clearTimeout(this.mpScrollTimer);
+      this.mpScrollTimer = null;
+    }
+    this.pendingMpScrollY = null;
+    this.lastMpScrollSentY = -1;
   }
 
   private resize(viewportW: number, viewportH: number, dpr: number): void {
@@ -707,6 +732,39 @@ export class RemoteSession {
     this.renderer.setMultiplayerActive(active);
   }
 
+  private setMultiplayerScroll(scrollY: number): void {
+    const clamped = Number.isFinite(scrollY) ? Math.max(0, scrollY) : 0;
+    this.renderer.setMultiplayerScroll(clamped);
+    if (!this.connected) return;
+    const now = this.host.now();
+    const jump = Math.abs(clamped - this.lastMpScrollSentY);
+    if (clamped <= 0.5 || jump >= 120 || now - this.lastMpScrollSentAt >= 24) {
+      if (this.mpScrollTimer !== null) {
+        globalThis.clearTimeout(this.mpScrollTimer);
+        this.mpScrollTimer = null;
+      }
+      this.pendingMpScrollY = null;
+      if (Math.abs(clamped - this.lastMpScrollSentY) > 0.25) {
+        this.lastMpScrollSentY = clamped;
+        this.lastMpScrollSentAt = now;
+        this.transport.send(encodeMultiplayerScroll(clamped));
+      }
+    } else {
+      this.pendingMpScrollY = clamped;
+      if (this.mpScrollTimer === null) {
+        this.mpScrollTimer = globalThis.setTimeout(() => {
+          this.mpScrollTimer = null;
+          const y = this.pendingMpScrollY;
+          this.pendingMpScrollY = null;
+          if (y !== null && this.connected && Math.abs(y - this.lastMpScrollSentY) > 0.25) {
+            this.lastMpScrollSentY = y;
+            this.lastMpScrollSentAt = this.host.now();
+            this.transport.send(encodeMultiplayerScroll(y));
+          }
+        }, 24) as unknown as number;
+      }
+    }
+  }
   stats(): RemoteViewStats {
     const sc = this.renderer.scroll.documentScrollOffsets();
     return {
@@ -725,6 +783,10 @@ export class RemoteSession {
     if (this.mediaFeedbackTimer !== null) {
       clearInterval(this.mediaFeedbackTimer);
       this.mediaFeedbackTimer = null;
+    }
+    if (this.mpScrollTimer !== null) {
+      globalThis.clearTimeout(this.mpScrollTimer);
+      this.mpScrollTimer = null;
     }
     this.transport.close();
     this.scrollCoalescer.reset();

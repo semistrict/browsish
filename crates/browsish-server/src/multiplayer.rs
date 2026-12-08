@@ -2,6 +2,7 @@
 //! (`max(w) × max(h)` across active seats), live remote cursors, click ripples, typing
 //! indicators, and graceful spectator overflow with automatic seat promotion.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,40 @@ pub const SPECTATOR_COLOR: u32 = 0xFF94_A3B8;
 const TYPING_INDICATOR_TTL: Duration = Duration::from_millis(1600);
 const CURSOR_BROADCAST_INTERVAL: Duration = Duration::from_millis(16);
 const MAX_DISPLAY_NAME_CHARS: usize = 28;
+/// Maximum height the shared virtual Chrome viewport can extend to when multiplayer viewers
+/// scroll independently down a long page.
+pub const MAX_VIRTUAL_VIEWPORT_H: f32 = 16384.0;
+const SCROLL_LOOKAHEAD_PX: f32 = 800.0;
+const SCROLL_GROW_TRIGGER_PX: f32 = 200.0;
+const SCROLL_STEP_PX: f32 = 400.0;
+const SCROLL_SHRINK_HYSTERESIS_PX: f32 = 800.0;
+
+fn clamp_scroll_y(scroll_y: f32) -> f32 {
+    if scroll_y.is_finite() {
+        scroll_y.clamp(0.0, MAX_VIRTUAL_VIEWPORT_H)
+    } else {
+        0.0
+    }
+}
+
+fn clamp_virtual_envelope(w: f32, h: f32, dpr: f32) -> (f32, f32, f32) {
+    let w = if w.is_finite() {
+        w.clamp(200.0, 7680.0)
+    } else {
+        1280.0
+    };
+    let h = if h.is_finite() {
+        h.clamp(120.0, MAX_VIRTUAL_VIEWPORT_H)
+    } else {
+        800.0
+    };
+    let dpr = if dpr.is_finite() {
+        dpr.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    (w, h, dpr)
+}
 
 fn clamp_viewport(w: f32, h: f32, dpr: f32) -> (f32, f32, f32) {
     let w = if w.is_finite() {
@@ -79,6 +114,7 @@ struct PeerEntry {
     /// When `Some(tid)`, this connection is a tab-link viewer scoped strictly to `tid`.
     tab_link_tab_id: Option<u32>,
     viewport: Option<(f32, f32, f32)>,
+    scroll_y: f32,
     cursor_x: f32,
     cursor_y: f32,
     cursor_visible: bool,
@@ -122,6 +158,7 @@ impl PeerEntry {
             tab_id: self.tab_id,
             viewport_w,
             viewport_h,
+            scroll_y: self.scroll_y,
             cursor_x: self.cursor_x,
             cursor_y: self.cursor_y,
             cursor_kind: self.cursor_kind,
@@ -138,6 +175,9 @@ struct HubInner {
     last_cursor_broadcast: Option<Instant>,
     /// Fallback viewport when no seated peer has reported one yet.
     fallback_viewport: (f32, f32, f32),
+    /// Per-tab scroll-extended virtual Chrome viewport height (with hysteresis to avoid
+    /// resize thrashing while scrolling). Key 0 is used before a tab id is assigned.
+    tab_virtual_heights: HashMap<u32, f32>,
 }
 
 impl Default for HubInner {
@@ -147,6 +187,7 @@ impl Default for HubInner {
             peers: Vec::new(),
             last_cursor_broadcast: None,
             fallback_viewport: (1280.0, 800.0, 1.0),
+            tab_virtual_heights: HashMap::new(),
         }
     }
 }
@@ -156,10 +197,23 @@ impl HubInner {
         (0..MAX_MULTIPLAYER_SEATS).find(|&s| !self.peers.iter().any(|p| p.seat == Some(s)))
     }
 
-    fn envelope_for_tab(&self, tab_id: Option<u32>) -> (f32, f32, f32) {
-        let mut envelope: Option<(f32, f32, f32)> = None;
-        let accumulate = |acc: &mut Option<(f32, f32, f32)>, vp: (f32, f32, f32)| {
-            *acc = Some(match *acc {
+    fn envelope_for_tab(&mut self, tab_id: Option<u32>) -> (f32, f32, f32) {
+        let key = tab_id.unwrap_or(0);
+        let mut base: Option<(f32, f32, f32)> = None;
+        let mut seated_count = 0usize;
+        let mut max_scroll_y = 0.0f32;
+        let mut max_reach_y = 0.0f32;
+
+        let accumulate = |base: &mut Option<(f32, f32, f32)>,
+                          seated_count: &mut usize,
+                          max_scroll_y: &mut f32,
+                          max_reach_y: &mut f32,
+                          vp: (f32, f32, f32),
+                          scroll_y: f32| {
+            *seated_count += 1;
+            *max_scroll_y = (*max_scroll_y).max(scroll_y);
+            *max_reach_y = (*max_reach_y).max(vp.1 + scroll_y);
+            *base = Some(match *base {
                 Some((w, h, dpr)) => (w.max(vp.0), h.max(vp.1), dpr.max(vp.2)),
                 None => vp,
             });
@@ -173,36 +227,87 @@ impl HubInner {
                     && p.tab_id == tid
                     && let Some(vp) = p.viewport
                 {
-                    accumulate(&mut envelope, vp);
+                    accumulate(
+                        &mut base,
+                        &mut seated_count,
+                        &mut max_scroll_y,
+                        &mut max_reach_y,
+                        vp,
+                        p.scroll_y,
+                    );
                 }
             }
         }
 
-        if envelope.is_none() {
+        if base.is_none() {
             for p in &self.peers {
                 if p.seat.is_some()
                     && p.tab_link_tab_id.is_none()
                     && let Some(vp) = p.viewport
                 {
-                    accumulate(&mut envelope, vp);
+                    accumulate(
+                        &mut base,
+                        &mut seated_count,
+                        &mut max_scroll_y,
+                        &mut max_reach_y,
+                        vp,
+                        p.scroll_y,
+                    );
                 }
             }
         }
 
-        if envelope.is_none() {
+        if base.is_none() {
             for p in &self.peers {
                 if p.seat.is_some()
                     && let Some(vp) = p.viewport
                 {
-                    accumulate(&mut envelope, vp);
+                    accumulate(
+                        &mut base,
+                        &mut seated_count,
+                        &mut max_scroll_y,
+                        &mut max_reach_y,
+                        vp,
+                        p.scroll_y,
+                    );
                 }
             }
         }
 
-        match envelope {
-            Some((w, h, dpr)) => clamp_viewport(w, h, dpr),
-            None => self.fallback_viewport,
+        let Some((base_w, base_h, base_dpr)) = base else {
+            self.tab_virtual_heights.remove(&key);
+            return self.fallback_viewport;
+        };
+
+        // In solo mode or when every active viewer on the tab is at the top of the page,
+        // keep virtual Chrome at the exact base envelope height.
+        if seated_count <= 1 || max_scroll_y <= 0.5 {
+            self.tab_virtual_heights.remove(&key);
+            return clamp_viewport(base_w, base_h, base_dpr);
         }
+
+        // Multiplayer independent scroll: extend virtual Chrome's height with a lookahead
+        // buffer rounded to SCROLL_STEP_PX increments, and shrink with hysteresis so small
+        // upward scroll adjustments don't thrash Chrome window resizes.
+        let target_raw = (max_reach_y + SCROLL_LOOKAHEAD_PX).min(MAX_VIRTUAL_VIEWPORT_H);
+        let stepped = ((target_raw / SCROLL_STEP_PX).ceil() * SCROLL_STEP_PX)
+            .clamp(base_h, MAX_VIRTUAL_VIEWPORT_H);
+
+        let next_h = match self.tab_virtual_heights.get(&key).copied() {
+            Some(prev_h) => {
+                let prev_clamped = prev_h.clamp(base_h, MAX_VIRTUAL_VIEWPORT_H);
+                if max_reach_y + SCROLL_GROW_TRIGGER_PX > prev_clamped {
+                    stepped.max(prev_clamped)
+                } else if prev_clamped > stepped + SCROLL_SHRINK_HYSTERESIS_PX {
+                    stepped
+                } else {
+                    prev_clamped
+                }
+            }
+            None => stepped,
+        };
+        self.tab_virtual_heights.insert(key, next_h);
+        clamp_virtual_envelope(base_w, next_h, base_dpr)
     }
 
     fn broadcast(&mut self, now: Instant) {
@@ -217,11 +322,24 @@ impl HubInner {
             .collect();
         wire_peers.sort_by_key(|(seat, id, _)| (seat.unwrap_or(SEAT_SPECTATOR), *id));
 
+        let recipient_tabs: Vec<(u32, Option<u32>, u32)> = self
+            .peers
+            .iter()
+            .map(|r| (r.peer_id, r.tab_link_tab_id, r.tab_id))
+            .collect();
+        let mut envelopes = HashMap::new();
+        for &(_, scoped_tab, tab_id) in &recipient_tabs {
+            let eff = scoped_tab.or((tab_id != 0).then_some(tab_id));
+            envelopes
+                .entry(eff)
+                .or_insert_with(|| self.envelope_for_tab(eff));
+        }
+
         for recipient in &self.peers {
             let scoped_tab = recipient.tab_link_tab_id;
-            let (shared_viewport_w, shared_viewport_h, _) = self.envelope_for_tab(
-                scoped_tab.or((recipient.tab_id != 0).then_some(recipient.tab_id)),
-            );
+            let eff = scoped_tab.or((recipient.tab_id != 0).then_some(recipient.tab_id));
+            let (shared_viewport_w, shared_viewport_h, _) =
+                envelopes.get(&eff).copied().unwrap_or(self.fallback_viewport);
             let peers: Vec<MultiplayerPeer> = wire_peers
                 .iter()
                 .filter(|(_, _, wp)| scoped_tab.is_none_or(|tid| wp.tab_id == tid))
@@ -288,6 +406,7 @@ impl MultiplayerHub {
             tab_id: tab_link_tab_id.unwrap_or(0),
             tab_link_tab_id,
             viewport: None,
+            scroll_y: 0.0,
             cursor_x: 0.0,
             cursor_y: 0.0,
             cursor_visible: false,
@@ -351,13 +470,102 @@ impl MultiplayerHub {
     pub fn set_tab(&self, peer_id: u32, tab_id: u32) -> (f32, f32, f32) {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
+        let mut prev_tab_id = 0u32;
         if let Some(p) = inner.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+            prev_tab_id = p.tab_id;
+            if p.tab_id != tab_id {
+                p.scroll_y = 0.0;
+            }
             p.tab_id = tab_id;
             p.cursor_visible = false;
+        }
+        if prev_tab_id != 0 && prev_tab_id != tab_id {
+            let _ = inner.envelope_for_tab(Some(prev_tab_id));
         }
         let envelope = inner.envelope_for_tab((tab_id != 0).then_some(tab_id));
         inner.broadcast(now);
         envelope
+    }
+
+    /// Updates `peer_id`'s independent vertical scroll offset in multiplayer mode.
+    /// Returns `Some(new_envelope)` when the shared virtual Chrome viewport size changed
+    /// (e.g., grew taller to cover a viewer scrolling further down, or shrank back).
+    pub fn set_scroll(
+        &self,
+        peer_id: u32,
+        scroll_y: f32,
+        tab_id: Option<u32>,
+    ) -> Option<(f32, f32, f32)> {
+        let now = Instant::now();
+        let next_scroll = clamp_scroll_y(scroll_y);
+        let mut inner = self.inner.lock().unwrap();
+        let effective_tab = tab_id.or_else(|| {
+            inner
+                .peers
+                .iter()
+                .find(|p| p.peer_id == peer_id)
+                .and_then(|p| (p.tab_id != 0).then_some(p.tab_id))
+        });
+        let prev_envelope = inner.envelope_for_tab(effective_tab);
+        let mut changed_scroll = false;
+        let is_seated;
+        if let Some(p) = inner.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+            if (p.scroll_y - next_scroll).abs() > 0.25 {
+                p.scroll_y = next_scroll;
+                changed_scroll = true;
+            }
+            is_seated = p.seat.is_some();
+        } else {
+            return None;
+        }
+        if !changed_scroll {
+            return None;
+        }
+        let next_envelope = inner.envelope_for_tab(effective_tab);
+        let envelope_changed = (next_envelope.0 - prev_envelope.0).abs() > 0.5
+            || (next_envelope.1 - prev_envelope.1).abs() > 0.5;
+        let due = inner
+            .last_cursor_broadcast
+            .is_none_or(|t| now.saturating_duration_since(t) >= CURSOR_BROADCAST_INTERVAL);
+        if envelope_changed || due || next_scroll <= 0.5 {
+            inner.last_cursor_broadcast = Some(now);
+            inner.broadcast(now);
+        }
+        if is_seated && envelope_changed {
+            Some(next_envelope)
+        } else {
+            None
+        }
+    }
+
+    /// Resets every peer's independent scroll offset on `tab_id` (e.g. after navigation)
+    /// and returns `Some(new_envelope)` if the tab's virtual viewport height shrank back.
+    pub fn reset_tab_scroll(&self, tab_id: Option<u32>) -> Option<(f32, f32, f32)> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        let prev_envelope = inner.envelope_for_tab(tab_id);
+        let mut any_reset = false;
+        for p in &mut inner.peers {
+            let on_tab = tab_id.is_none_or(|tid| tid == 0 || p.tab_id == tid);
+            if on_tab && p.scroll_y > 0.0 {
+                p.scroll_y = 0.0;
+                any_reset = true;
+            }
+        }
+        let key = tab_id.unwrap_or(0);
+        let removed_virtual = inner.tab_virtual_heights.remove(&key).is_some();
+        if !any_reset && !removed_virtual {
+            return None;
+        }
+        let next_envelope = inner.envelope_for_tab(tab_id);
+        inner.broadcast(now);
+        if (next_envelope.0 - prev_envelope.0).abs() > 0.5
+            || (next_envelope.1 - prev_envelope.1).abs() > 0.5
+        {
+            Some(next_envelope)
+        } else {
+            None
+        }
     }
 
     pub fn envelope_viewport(&self, tab_id: Option<u32>) -> (f32, f32, f32) {
@@ -689,5 +897,61 @@ mod tests {
         let p1_wire = peers.iter().find(|p| p.peer_id == p1.peer_id).unwrap();
         assert_eq!(p1_wire.name, "Ramon");
         assert_eq!(p1_wire.flags & PEER_FLAG_CURSOR_VISIBLE, 0);
+    }
+
+    #[test]
+    fn independent_scroll_grows_virtual_viewport_and_shrinks_back() {
+        let hub = MultiplayerHub::new();
+        let (tx1, mut rx1) = mpsc::channel(32);
+        let (tx2, mut rx2) = mpsc::channel(32);
+        let p1 = hub.join(tx1, false, None, Some("Alice"));
+        let p2 = hub.join(tx2, false, None, Some("Bob"));
+        assert_eq!(
+            hub.set_viewport(p1.peer_id, 1400.0, 820.0, 2.0, Some(1)),
+            (1400.0, 820.0, 2.0)
+        );
+        assert_eq!(
+            hub.set_viewport(p2.peer_id, 1280.0, 800.0, 2.0, Some(1)),
+            (1400.0, 820.0, 2.0)
+        );
+        let _ = drain_latest(&mut rx1);
+        let _ = drain_latest(&mut rx2);
+
+        // Bob scrolls down 300px while Alice stays at y=0 -> Chrome grows to cover 800+300+800 = 1900 -> 2000px.
+        let grown1 = hub.set_scroll(p2.peer_id, 300.0, Some(1)).unwrap();
+        assert_eq!(grown1, (1400.0, 2000.0, 2.0));
+
+        // Scrolling inside the lookahead buffer (300 -> 900; reach=1700, 1700+200<=2000) does NOT thrash Chrome.
+        assert_eq!(hub.set_scroll(p2.peer_id, 900.0, Some(1)), None);
+
+        // Scrolling deeper (2200px; reach=3000) grows Chrome further (3000+800 -> 4000px).
+        let grown2 = hub.set_scroll(p2.peer_id, 2200.0, Some(1)).unwrap();
+        assert_eq!(grown2, (1400.0, 4000.0, 2.0));
+
+        // Scrolling deeper still (4600px; reach=5400) grows Chrome past 4320px (5400+800 -> 6400px)!
+        let grown3 = hub.set_scroll(p2.peer_id, 4600.0, Some(1)).unwrap();
+        assert_eq!(grown3, (1400.0, 6400.0, 2.0));
+
+        // Alice receives Bob's updated scroll_y and the extended shared_viewport_h.
+        let Some(ServerMessage::MultiplayerState {
+            shared_viewport_h,
+            peers,
+            ..
+        }) = drain_latest(&mut rx1)
+        else {
+            panic!("expected MultiplayerState for Alice");
+        };
+        assert_eq!(shared_viewport_h, 6400.0);
+        let bob_wire = peers.iter().find(|p| p.peer_id == p2.peer_id).unwrap();
+        assert_eq!(bob_wire.scroll_y, 4600.0);
+
+        // Scrolling back to y=0 shrinks Chrome cleanly back to base height (820px).
+        let shrunk = hub.set_scroll(p2.peer_id, 0.0, Some(1)).unwrap();
+        assert_eq!(shrunk, (1400.0, 820.0, 2.0));
+
+        // Scroll down again, then disconnect Bob -> solo Alice shrinks cleanly back to 1400x820.
+        assert!(hub.set_scroll(p2.peer_id, 3000.0, Some(1)).is_some());
+        let left = hub.leave(p2.peer_id, Some(1));
+        assert_eq!(left.envelope_viewport, (1400.0, 820.0, 2.0));
     }
 }

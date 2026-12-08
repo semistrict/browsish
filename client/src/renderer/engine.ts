@@ -21,7 +21,7 @@ import {
   type KineticState,
   type ViewZoomState,
 } from "./touch";
-import { computeSceneFit } from "./viewport";
+import { computeMultiplayerSceneFit, computeSceneFit } from "./viewport";
 
 export type RenderMode = "MainThread" | "OffscreenWorker";
 export type RenderCanvas = HTMLCanvasElement | OffscreenCanvas;
@@ -49,6 +49,7 @@ export interface RendererState {
   /** Whether the next frame draws. */
   dirty: boolean;
   multiplayerActive: boolean;
+  mpScrollY: number;
 }
 
 /** One CanvasKit per JS realm: every renderer in it (page, popups, replays) shares it. */
@@ -201,6 +202,7 @@ export class BrowsishRenderer {
   private pendingResizeW = 0;
   private pendingResizeH = 0;
   private multiplayerActive = false;
+  private mpScrollY = 0;
 
   private typefaces = new Map<bigint, Typeface>();
   private fallbackTypeface: Typeface | null = null;
@@ -400,9 +402,24 @@ export class BrowsishRenderer {
   }
 
   setMultiplayerActive(active: boolean): void {
+    const changed = this.multiplayerActive !== active;
     this.multiplayerActive = active;
+    if (!active && this.mpScrollY !== 0) {
+      this.mpScrollY = 0;
+      this.dirty = true;
+    }
     if (active && this.pendingResizeUntilMs !== 0) {
       this.pendingResizeUntilMs = 0;
+      this.dirty = true;
+    } else if (changed) {
+      this.dirty = true;
+    }
+  }
+
+  setMultiplayerScroll(scrollY: number): void {
+    const next = Number.isFinite(scrollY) ? Math.max(0, scrollY) : 0;
+    if (Math.abs(next - this.mpScrollY) > 0.01) {
+      this.mpScrollY = next;
       this.dirty = true;
     }
   }
@@ -1309,6 +1326,7 @@ export class BrowsishRenderer {
       kineticLastTickMs: this.kineticLastTickMs,
       dirty: this.dirty,
       multiplayerActive: this.multiplayerActive,
+      mpScrollY: this.mpScrollY,
     };
   }
 
@@ -1329,6 +1347,7 @@ export class BrowsishRenderer {
   /** Restores a keyframe's state; what it held is on screen, drawn by the resize. */
   restoreState(state: RendererState): void {
     this.multiplayerActive = state.multiplayerActive;
+    this.mpScrollY = state.mpScrollY ?? 0;
     this.resize(state.cssWidth, state.cssHeight, state.dpr);
     this.pendingResizeUntilMs = state.pendingResizeUntilMs;
     this.pendingResizeW = state.pendingResizeW;
@@ -1366,7 +1385,13 @@ export class BrowsishRenderer {
     }
     const fit = awaitingResizeMatch
       ? { scale: 1, offsetX: 0, offsetY: 0, letterboxed: false }
-      : computeSceneFit(cssW, cssH, scene.viewportW, scene.viewportH);
+      : this.multiplayerActive
+        ? computeMultiplayerSceneFit(cssW, cssH, scene.viewportW, scene.viewportH, this.mpScrollY)
+        : computeSceneFit(cssW, cssH, scene.viewportW, scene.viewportH);
+    const visTop = this.multiplayerActive ? this.mpScrollY : 0;
+    const visBottom = this.multiplayerActive
+      ? this.mpScrollY + cssH / (fit.scale > 0 ? fit.scale : 1)
+      : scene.viewportH;
 
     canvas.save();
     if (zoom.scale < 1 || fit.letterboxed) {
@@ -1434,7 +1459,7 @@ export class BrowsishRenderer {
           const t = cr[1] * sy + ty - offY;
           const r = cr[2] * sx + tx - offX;
           const b = cr[3] * sy + ty - offY;
-          if (r < 0 || b < 0 || l > scene.viewportW || t > scene.viewportH) {
+          if (r < 0 || b < visTop || l > scene.viewportW || t > visBottom) {
             continue;
           }
         }

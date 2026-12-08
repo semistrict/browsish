@@ -8,6 +8,7 @@ import {
   CURSOR_REGION_EDITABLE,
   CURSOR_REGION_FIXED,
   CURSOR_REGION_PASS_THROUGH,
+  SEAT_SPECTATOR,
   type CursorRegion,
   type Rect,
   type SelectOptionItem,
@@ -15,6 +16,7 @@ import {
 } from "./bvs/types";
 import { TouchController, ViewZoomController, type ViewZoomState } from "./renderer/touch";
 import {
+  computeMultiplayerSceneFit,
   computeSceneFit,
   scenePointToView,
   viewPointToScene,
@@ -1084,21 +1086,53 @@ async function boot() {
 
   let backend: RemoteView;
   const initialVp = currentViewport();
+  const MAX_MP_VIRTUAL_HEIGHT = 16384;
   let sceneViewportW = initialVp.w;
   let sceneViewportH = initialVp.h;
+  let sceneContentH = initialVp.h;
+  let mpActive = false;
+  let mpScrollY = 0;
   const viewZoom = new ViewZoomController(initialVp.w, initialVp.h);
   const currentSceneFit = (): SceneFit => {
     const vp = currentViewport();
-    return computeSceneFit(vp.w, vp.h, sceneViewportW, sceneViewportH);
+    return mpActive
+      ? computeMultiplayerSceneFit(vp.w, vp.h, sceneViewportW, sceneViewportH, mpScrollY)
+      : computeSceneFit(vp.w, vp.h, sceneViewportW, sceneViewportH);
+  };
+  const computeMpScrollBounds = () => {
+    const vp = currentViewport();
+    const fit = computeMultiplayerSceneFit(vp.w, vp.h, sceneViewportW, sceneViewportH, 0);
+    const fitScale = fit.scale > 0 ? fit.scale : 1;
+    const visibleSceneH = vp.h / fitScale;
+    const docH = Math.min(MAX_MP_VIRTUAL_HEIGHT, Math.max(sceneContentH, sceneViewportH));
+    const maxScrollY = Math.max(0, docH - visibleSceneH);
+    return { fitScale, visibleSceneH, docH, maxScrollY };
+  };
+  const setLocalMpScroll = (nextY: number, forceSend = false) => {
+    const { maxScrollY, visibleSceneH, docH } = computeMpScrollBounds();
+    const clamped = mpActive && Number.isFinite(nextY) ? Math.max(0, Math.min(maxScrollY, nextY)) : 0;
+    const changed = Math.abs(clamped - mpScrollY) > 0.01;
+    mpScrollY = clamped;
+    if (changed || forceSend) {
+      backend?.setMultiplayerScroll(clamped);
+    }
+    multiplayer?.setScrollMetrics(mpActive, mpScrollY, maxScrollY, visibleSceneH, docH);
+    if (changed) {
+      multiplayer?.reposition();
+      if (!isCoarsePointer && lastPointerX >= 0 && lastPointerY >= 0 && !isPointerDragging) {
+        applyLocalCursor(lastPointerX, lastPointerY);
+      }
+    }
   };
   const viewToPage = (x: number, y: number) =>
     viewPointToScene(viewZoom.getState(), currentSceneFit(), x, y);
   const pageToView = (x: number, y: number) =>
     scenePointToView(viewZoom.getState(), currentSceneFit(), x, y);
-  const onSceneViewport = (w: number, h: number, clearColor?: number) => {
+  const onSceneViewport = (w: number, h: number, contentH?: number, clearColor?: number) => {
     if (w > 0 && h > 0) {
       sceneViewportW = w;
       sceneViewportH = h;
+      sceneContentH = Math.max(h, contentH ?? h);
     }
     if (
       typeof clearColor === "number" &&
@@ -1108,6 +1142,9 @@ async function boot() {
       const g = (clearColor >>> 8) & 0xff;
       const b = clearColor & 0xff;
       wrap.style.backgroundColor = `rgb(${r}, ${g}, ${b})`;
+    }
+    if (mpActive) {
+      setLocalMpScroll(mpScrollY);
     }
     multiplayer?.reposition();
   };
@@ -1155,6 +1192,7 @@ async function boot() {
     lastHitPassThrough = false;
     localScrollX = 0;
     localScrollY = 0;
+    if (mpScrollY > 0) setLocalMpScroll(0, true);
     resetClickTracking();
     resetViewZoomState();
     for (const [id, entry] of tabElements.entries()) {
@@ -1439,9 +1477,26 @@ async function boot() {
         onScrollSync(ev.localX, ev.localY);
         break;
       case "sceneViewport":
-        onSceneViewport(ev.viewportW, ev.viewportH, ev.clearColor);
+        onSceneViewport(ev.viewportW, ev.viewportH, ev.contentH, ev.clearColor);
         break;
-      case "multiplayerState":
+      case "multiplayerState": {
+        const selfPeer = ev.peers.find((p) => p.peerId === ev.selfPeerId);
+        const selfTabId = selfPeer?.tabId ?? activeTabId;
+        let seatedOnTab = 0;
+        for (const p of ev.peers) {
+          if (p.seat === SEAT_SPECTATOR) continue;
+          if (selfTabId > 0 && p.tabId > 0 && p.tabId !== selfTabId) continue;
+          seatedOnTab += 1;
+        }
+        const nextMpActive = seatedOnTab > 1;
+        if (nextMpActive !== mpActive) {
+          mpActive = nextMpActive;
+          if (!mpActive) {
+            setLocalMpScroll(0, true);
+          } else {
+            setLocalMpScroll(mpScrollY, false);
+          }
+        }
         multiplayer?.update({
           selfPeerId: ev.selfPeerId,
           maxSeats: ev.maxSeats,
@@ -1449,7 +1504,12 @@ async function boot() {
           sharedViewportH: ev.sharedViewportH,
           peers: ev.peers,
         });
+        if (mpActive) {
+          const b = computeMpScrollBounds();
+          multiplayer?.setScrollMetrics(mpActive, mpScrollY, b.maxScrollY, b.visibleSceneH, b.docH);
+        }
         break;
+      }
       case "error":
         hud.textContent = `Worker error: ${ev.message}`;
         diagnostics.add("error", "Render worker:", ev.message);
@@ -1536,6 +1596,7 @@ async function boot() {
         resetViewZoomState();
       },
       sendPresence: (name, cursorVisible) => backend.presenceUpdate(name, cursorVisible),
+      setLocalScrollY: (scrollY) => setLocalMpScroll(scrollY),
       isReadOnlyLink: () => document.body.classList.contains("browsish-readonly"),
       focusCanvas: () => canvas.focus({ preventScroll: true }),
     },
@@ -1589,6 +1650,11 @@ async function boot() {
       lastExternalVideoCodec: s?.lastExternalVideoCodec ?? -1,
       audio: audioPlayer.getStats(),
       multiplayer: multiplayer?.getSnapshot() ?? null,
+      mpActive,
+      mpScrollY,
+      sceneViewportW,
+      sceneViewportH,
+      sceneContentH,
     };
   };
 
@@ -1804,6 +1870,7 @@ async function boot() {
     lastHitPassThrough = false;
     localScrollX = 0;
     localScrollY = 0;
+    if (mpScrollY > 0) setLocalMpScroll(0, true);
     resetClickTracking();
     resetViewZoomState();
     setLoadingUi(true, true);
@@ -1846,19 +1913,23 @@ async function boot() {
     e.preventDefault();
     const target = urlInput.value.trim();
     if (!target) return;
+    if (mpScrollY > 0) setLocalMpScroll(0, true);
     setLoadingUi(true, true);
     backend.navigate(target);
     canvas.focus();
   });
   btnBack.addEventListener("click", () => {
+    if (mpScrollY > 0) setLocalMpScroll(0, true);
     setLoadingUi(true, true);
     backend.navAction(0);
   });
   btnFwd.addEventListener("click", () => {
+    if (mpScrollY > 0) setLocalMpScroll(0, true);
     setLoadingUi(true, true);
     backend.navAction(1);
   });
   btnReload.addEventListener("click", () => {
+    if (mpScrollY > 0) setLocalMpScroll(0, true);
     setLoadingUi(true, true);
     backend.navAction(2);
   });
@@ -1990,10 +2061,56 @@ async function boot() {
 
   // Unified scroll dispatch: when zoomed in (>1x), pan the crisp vector view first,
   // then overflow any remaining scroll delta into remote 120fps page scrolling.
+  // In multiplayer mode, vertical document scrolling pans this viewer's independent
+  // camera (`mpScrollY`) while the server extends virtual Chrome's viewport height.
+  let mpFlingRaf = 0;
+  const cancelMpFling = () => {
+    if (mpFlingRaf) {
+      cancelAnimationFrame(mpFlingRaf);
+      mpFlingRaf = 0;
+    }
+  };
+  const startMpFling = (vyPxPerMs: number): boolean => {
+    cancelMpFling();
+    const { fitScale, maxScrollY } = computeMpScrollBounds();
+    if (!mpActive || maxScrollY <= 0.5 || Math.abs(vyPxPerMs) < 0.05) return false;
+    let vy = vyPxPerMs / fitScale;
+    let lastT = performance.now();
+    const step = (now: number) => {
+      const dt = Math.min(48, Math.max(1, now - lastT));
+      lastT = now;
+      const prev = mpScrollY;
+      setLocalMpScroll(mpScrollY + vy * dt);
+      vy *= Math.pow(0.95, dt / 16.67);
+      if (Math.abs(vy) < 0.03 || Math.abs(mpScrollY - prev) < 0.05) {
+        mpFlingRaf = 0;
+        return;
+      }
+      mpFlingRaf = requestAnimationFrame(step);
+    };
+    mpFlingRaf = requestAnimationFrame(step);
+    return true;
+  };
   const handleScrollDelta = (rawX: number, rawY: number, deltaX: number, deltaY: number) => {
+    cancelMpFling();
     const fit = currentSceneFit();
     const fitScale = fit.scale > 0 ? fit.scale : 1;
     if (!viewZoom.isZoomed()) {
+      if (mpActive && Math.abs(deltaY) > 0.01) {
+        const { maxScrollY } = computeMpScrollBounds();
+        const unwindingSoloScroll = mpScrollY <= 0.5 && deltaY < 0 && localScrollY > 0.5;
+        if (maxScrollY > 0.5 && !unwindingSoloScroll) {
+          setLocalMpScroll(mpScrollY + deltaY / fitScale);
+          const pagePt = viewToPage(rawX, rawY);
+          lastPointerX = pagePt.x;
+          lastPointerY = pagePt.y;
+          const sx = deltaX / fitScale;
+          if (Math.abs(sx) > 0.01) {
+            backend.wheel(pagePt.x, pagePt.y, sx, 0);
+          }
+          return;
+        }
+      }
       const pagePt = viewToPage(rawX, rawY);
       lastPointerX = pagePt.x;
       lastPointerY = pagePt.y;
@@ -2009,6 +2126,21 @@ async function boot() {
     const { remDeltaX, remDeltaY, panned } = viewZoom.consumeScrollPan(deltaX, deltaY);
     if (panned) {
       syncViewZoom(viewZoom.getState(), rawX, rawY);
+    }
+    if (mpActive && Math.abs(remDeltaY) > 0.01) {
+      const { maxScrollY } = computeMpScrollBounds();
+      const unwindingSoloScroll = mpScrollY <= 0.5 && remDeltaY < 0 && localScrollY > 0.5;
+      if (maxScrollY > 0.5 && !unwindingSoloScroll) {
+        setLocalMpScroll(mpScrollY + remDeltaY / fitScale);
+        const pagePt = viewToPage(rawX, rawY);
+        lastPointerX = pagePt.x;
+        lastPointerY = pagePt.y;
+        const sx = remDeltaX / fitScale;
+        if (Math.abs(sx) > 0.01) {
+          backend.wheel(pagePt.x, pagePt.y, sx, 0);
+        }
+        return;
+      }
     }
     const pagePt = viewToPage(rawX, rawY);
     lastPointerX = pagePt.x;
@@ -2057,9 +2189,13 @@ async function boot() {
     },
     onFling: (rawX, rawY, vx, vy) => {
       if (viewZoom.isZoomed()) return false;
+      if (mpActive && computeMpScrollBounds().maxScrollY > 0.5) {
+        return startMpFling(vy);
+      }
       return backend.fling(rawX, rawY, vx, vy);
     },
     onCancelFling: () => {
+      cancelMpFling();
       backend.cancelFling();
     },
     onPinch: (scaleFactor, originX, originY, panDx, panDy) => {

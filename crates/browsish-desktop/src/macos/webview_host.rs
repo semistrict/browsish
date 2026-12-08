@@ -1313,6 +1313,11 @@ impl HostState {
                     cursor_visible,
                 });
             }
+            "setMultiplayerScroll" => {
+                let scroll_y = arg_f32(0).max(0.0);
+                view.transport
+                    .send(ClientMessage::MultiplayerScroll { scroll_y });
+            }
             "setMultiplayerActive" | "cancelFling" | "setNetProfile" | "resetBench" => {}
             _ => debug!(name, "unhandled native view command"),
         }
@@ -1759,6 +1764,7 @@ fn server_msg_to_js_event(msg: &ServerMessage) -> Option<Value> {
                         "tabId": p.tab_id,
                         "viewportW": p.viewport_w,
                         "viewportH": p.viewport_h,
+                        "scrollY": p.scroll_y,
                         "cursorX": p.cursor_x,
                         "cursorY": p.cursor_y,
                         "cursorKind": p.cursor_kind as u8,

@@ -713,6 +713,7 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
           tabId: p.u32(),
           viewportW: p.f32(),
           viewportH: p.f32(),
+          scrollY: p.f32(),
           cursorX: p.f32(),
           cursorY: p.f32(),
           cursorKind: p.u8(),
@@ -984,4 +985,10 @@ export function encodePresenceUpdate(name: string, cursorVisible: 0 | 1 | 2): Ui
   w.str(name);
   w.u8(cursorVisible);
   return w.wrap(0x90);
+}
+
+export function encodeMultiplayerScroll(scrollY: number): Uint8Array {
+  const w = new BinWriter();
+  w.f32(scrollY);
+  return w.wrap(0x91);
 }

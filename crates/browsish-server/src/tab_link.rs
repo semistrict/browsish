@@ -289,6 +289,22 @@ pub(crate) async fn drive_tab_session(
                     ClientMessage::PresenceUpdate { name, cursor_visible } => {
                         state.multiplayer.update_presence(peer_id, &name, cursor_visible);
                     }
+                    ClientMessage::MultiplayerScroll { scroll_y } => {
+                        if let Some(envelope) =
+                            state.multiplayer.set_scroll(peer_id, scroll_y, Some(tab_id))
+                            && can_control
+                            && is_web_url(&session.meta_snapshot().url)
+                        {
+                            session.handle_client_message_from(
+                                client_id,
+                                ClientMessage::ViewportResize {
+                                    viewport_w: envelope.0,
+                                    viewport_h: envelope.1,
+                                    dpr: envelope.2,
+                                },
+                            );
+                        }
+                    }
                     _ if !can_control => {}
                     // The browser's own viewers set the tabs and the media hints.
                     ClientMessage::TabCreate { .. }

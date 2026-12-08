@@ -1412,7 +1412,7 @@ async fn set_viewport_handler(
         .unwrap_or(1.0)
         .clamp(0.5, 4.0) as f32;
     let w = (width as f32).clamp(200.0, 7680.0);
-    let h = (height as f32).clamp(120.0, 4320.0);
+    let h = (height as f32).clamp(120.0, multiplayer::MAX_VIRTUAL_VIEWPORT_H);
 
     // "Resize to this device" also makes this device the environment's owner.
     let environment = ClientEnvironment::from_json(&parsed).unwrap_or_default();
@@ -2689,7 +2689,7 @@ async fn open_tab_session(
             let host = *host;
             let tab_id_u64 = u64::from(tab_id);
             let w = (viewport_w.round() as u32).clamp(200, 7680);
-            let h = (viewport_h.round() as u32).clamp(120, 4320);
+            let h = (viewport_h.round() as u32).clamp(120, multiplayer::MAX_VIRTUAL_VIEWPORT_H as u32);
 
             let send_cdp_cb = host.send_cdp;
             let close_tab_cb = host.close_tab;
@@ -3101,6 +3101,7 @@ async fn drive_chromium_session(
                                 ClientMessage::ClientHello { .. }
                                     | ClientMessage::ViewportResize { .. }
                                     | ClientMessage::PresenceUpdate { .. }
+                                    | ClientMessage::MultiplayerScroll { .. }
                             )
                         {
                             continue;
@@ -3244,6 +3245,18 @@ async fn drive_chromium_session(
                         }
                         ClientMessage::PresenceUpdate { name, cursor_visible } => {
                             state.multiplayer.update_presence(peer_id, &name, cursor_visible);
+                        }
+                        ClientMessage::MultiplayerScroll { scroll_y } => {
+                            let cur_tid = active.as_ref().map(|(tid, _, _)| *tid);
+                            if let Some(envelope) =
+                                state.multiplayer.set_scroll(peer_id, scroll_y, cur_tid)
+                                && can_control
+                            {
+                                state.tab_pool.lock().unwrap().last_viewport = envelope;
+                                if let Some((_, s, _)) = &active {
+                                    apply_envelope(&state, s, envelope);
+                                }
+                            }
                         }
                         ClientMessage::TabCreate { url } => {
                             let target_url = if url.trim().is_empty() {
@@ -3486,6 +3499,36 @@ async fn drive_chromium_session(
                                 );
                             }
                         }
+                        ClientMessage::Navigate { url } => {
+                            let cur_tid = active.as_ref().map(|(tid, _, _)| *tid);
+                            if let Some(envelope) = state.multiplayer.reset_tab_scroll(cur_tid) {
+                                state.tab_pool.lock().unwrap().last_viewport = envelope;
+                                if let Some((_, s, _)) = &active {
+                                    apply_envelope(&state, s, envelope);
+                                }
+                            }
+                            if let Some((_, s, _)) = &active {
+                                s.handle_client_message_from(
+                                    client_id,
+                                    ClientMessage::Navigate { url },
+                                );
+                            }
+                        }
+                        ClientMessage::NavAction { action } => {
+                            let cur_tid = active.as_ref().map(|(tid, _, _)| *tid);
+                            if let Some(envelope) = state.multiplayer.reset_tab_scroll(cur_tid) {
+                                state.tab_pool.lock().unwrap().last_viewport = envelope;
+                                if let Some((_, s, _)) = &active {
+                                    apply_envelope(&state, s, envelope);
+                                }
+                            }
+                            if let Some((_, s, _)) = &active {
+                                s.handle_client_message_from(
+                                    client_id,
+                                    ClientMessage::NavAction { action },
+                                );
+                            }
+                        }
                         other => {
                             if let Some((_, s, _)) = &active {
                                 s.handle_client_message_from(client_id, other);
@@ -3601,6 +3644,7 @@ async fn drive_synthetic_session(
                         ClientMessage::ClientHello { .. }
                             | ClientMessage::ViewportResize { .. }
                             | ClientMessage::PresenceUpdate { .. }
+                            | ClientMessage::MultiplayerScroll { .. }
                     )
                 {
                     continue;
@@ -3661,7 +3705,22 @@ async fn drive_synthetic_session(
                     } => {
                         state.multiplayer.update_presence(peer_id, &name, cursor_visible);
                     }
+                    ClientMessage::MultiplayerScroll { scroll_y } => {
+                        if let Some(envelope) =
+                            state.multiplayer.set_scroll(peer_id, scroll_y, Some(1))
+                            && can_control
+                        {
+                            let mut room = state.synthetic_room.lock().unwrap();
+                            let out = room.producer.resize(envelope.0, envelope.1, envelope.2);
+                            room.broadcast(&out);
+                        }
+                    }
                     ClientMessage::Navigate { url } => {
+                        if let Some(envelope) = state.multiplayer.reset_tab_scroll(Some(1)) {
+                            let mut room = state.synthetic_room.lock().unwrap();
+                            let out = room.producer.resize(envelope.0, envelope.1, envelope.2);
+                            room.broadcast(&out);
+                        }
                         let mut room = state.synthetic_room.lock().unwrap();
                         let out = room.producer.navigate(&url);
                         room.broadcast(&out);

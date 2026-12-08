@@ -69,13 +69,43 @@ impl BrowserDisplay {
             json!({ "windowId": window_id, "width": width, "height": height }),
         )
         .await?;
-        let bounds = cdp
+        let mut bounds = cdp
             .call("Browser.getWindowBounds", json!({ "windowId": window_id }))
             .await?;
-        let outer = (
+        let mut outer = (
             bounds_field(&bounds, "width")?,
             bounds_field(&bounds, "height")?,
         );
+
+        // If the headless display was smaller than a tall virtual viewport (e.g. multiplayer
+        // independent scroll extending height past 2160px), grow the screen first and retry
+        // sizing the window; if the WM still clamps it, return an error so the caller falls
+        // back to Emulation.setDeviceMetricsOverride.
+        if outer.1 < height {
+            let expanded = choose_screen(*screen, (outer.0.max(width), height + 160));
+            if *screen != Some(expanded) {
+                set_screen(cdp, expanded).await?;
+                *screen = Some(expanded);
+            }
+            cdp.call(
+                "Browser.setContentsSize",
+                json!({ "windowId": window_id, "width": width, "height": height }),
+            )
+            .await?;
+            bounds = cdp
+                .call("Browser.getWindowBounds", json!({ "windowId": window_id }))
+                .await?;
+            outer = (
+                bounds_field(&bounds, "width")?,
+                bounds_field(&bounds, "height")?,
+            );
+            if outer.1 < height {
+                return Err(ChromiumError::Cdp(format!(
+                    "window height {} clamped below requested viewport height {}",
+                    outer.1, height
+                )));
+            }
+        }
 
         let wanted = choose_screen(*screen, outer);
         if *screen != Some(wanted) {

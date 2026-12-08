@@ -362,6 +362,40 @@ fn four_player_multi_screen_multi_mouse_multi_input_and_spectator_promotion() {
         _ => None,
     });
 
+    // P2 scrolls down independently to y=2400 -> virtual Chrome SceneFrame extends past 4000px
+    // while P1 remains at scroll_y=0!
+    p2.send_msg(&ClientMessage::MultiplayerScroll { scroll_y: 2400.0 });
+    let tall_h = p1.wait_for(|m| match m {
+        ServerMessage::SceneFrame {
+            viewport_w,
+            viewport_h,
+            ..
+        } if (*viewport_w - 1440.0).abs() < 1.0 && *viewport_h >= 4000.0 => Some(*viewport_h),
+        _ => None,
+    });
+    assert!(tall_h >= 4000.0);
+
+    // P2 scrolls deeper still (y=4200) -> virtual Chrome grows even longer (>= 6000px)!
+    p2.send_msg(&ClientMessage::MultiplayerScroll { scroll_y: 4200.0 });
+    let taller_h = p1.wait_for(|m| match m {
+        ServerMessage::SceneFrame { viewport_h, .. } if *viewport_h > tall_h + 1000.0 => {
+            Some(*viewport_h)
+        }
+        _ => None,
+    });
+    assert!(taller_h >= 6000.0);
+
+    // P2 scrolls back to top -> virtual Chrome shrinks back to base envelope (1440x1080).
+    p2.send_msg(&ClientMessage::MultiplayerScroll { scroll_y: 0.0 });
+    p1.wait_for(|m| match m {
+        ServerMessage::SceneFrame {
+            viewport_w,
+            viewport_h,
+            ..
+        } if (*viewport_w - 1440.0).abs() < 1.0 && (*viewport_h - 1080.0).abs() < 1.0 => Some(()),
+        _ => None,
+    });
+
     drop(p4);
     drop(p2);
     drop(p1);

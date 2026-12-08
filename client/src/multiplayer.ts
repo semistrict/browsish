@@ -8,7 +8,7 @@ import {
   SEAT_SPECTATOR,
   type MultiplayerPeer,
 } from "./bvs/types.ts";
-import { computeSceneFit } from "./renderer/viewport.ts";
+import { computeMultiplayerSceneFit } from "./renderer/viewport.ts";
 
 export const MP_NAME_STORAGE_KEY = "browsish.mp.name";
 
@@ -51,7 +51,7 @@ export function computeOneToOneZoom(
   sceneW: number,
   sceneH: number,
 ): number {
-  const fit = computeSceneFit(localW, localH, sceneW, sceneH);
+  const fit = computeMultiplayerSceneFit(localW, localH, sceneW, sceneH, 0);
   if (fit.scale <= 0 || fit.scale >= 0.995) {
     return 1;
   }
@@ -81,6 +81,7 @@ export interface MultiplayerCallbacks {
   setZoom: (scale: number, originX?: number, originY?: number) => void;
   resetZoom: () => void;
   sendPresence: (name: string, cursorVisible: 0 | 1 | 2) => void;
+  setLocalScrollY: (scrollY: number) => void;
   isReadOnlyLink: () => boolean;
   focusCanvas: () => void;
 }
@@ -110,6 +111,9 @@ export class MultiplayerController {
   private readonly cursors = new Map<number, CursorVisual>();
   private readonly cursorLayer: HTMLDivElement;
   private readonly boundsLayer: HTMLDivElement;
+  private readonly scrollbarEl: HTMLDivElement;
+  private readonly scrollbarPeersEl: HTMLDivElement;
+  private readonly scrollbarThumbEl: HTMLDivElement;
   private readonly spectatorBanner: HTMLDivElement;
   private readonly pillBtn: HTMLButtonElement;
   private readonly popover: HTMLDivElement;
@@ -130,6 +134,11 @@ export class MultiplayerController {
   private popoverOpen = false;
   private animRafId = 0;
   private savedName = "";
+  private scrollActive = false;
+  private localScrollY = 0;
+  private maxScrollY = 0;
+  private visibleSceneH = 0;
+  private docContentH = 0;
 
   constructor(
     wrap: HTMLElement,
@@ -159,7 +168,17 @@ export class MultiplayerController {
     this.spectatorBanner.setAttribute("role", "status");
     this.spectatorBanner.hidden = true;
 
-    this.wrap.append(this.boundsLayer, this.cursorLayer, this.spectatorBanner);
+    this.scrollbarEl = document.createElement("div");
+    this.scrollbarEl.id = "mp-scrollbar";
+    this.scrollbarEl.hidden = true;
+    this.scrollbarPeersEl = document.createElement("div");
+    this.scrollbarPeersEl.className = "mp-sb-peers";
+    this.scrollbarThumbEl = document.createElement("div");
+    this.scrollbarThumbEl.className = "mp-sb-thumb";
+    this.scrollbarEl.append(this.scrollbarPeersEl, this.scrollbarThumbEl);
+    this.wireScrollbarInteraction();
+
+    this.wrap.append(this.boundsLayer, this.cursorLayer, this.scrollbarEl, this.spectatorBanner);
 
     this.pillBtn = document.createElement("button");
     this.pillBtn.id = "mp-pill";
@@ -286,12 +305,29 @@ export class MultiplayerController {
     this.snapshot = next;
     this.syncCursors();
     this.renderBounds();
+    this.renderScrollbar();
     this.renderChrome();
+  }
+
+  setScrollMetrics(
+    active: boolean,
+    localScrollY: number,
+    maxScrollY: number,
+    visibleSceneH: number,
+    docContentH: number,
+  ): void {
+    this.scrollActive = active;
+    this.localScrollY = localScrollY;
+    this.maxScrollY = maxScrollY;
+    this.visibleSceneH = visibleSceneH;
+    this.docContentH = docContentH;
+    this.renderScrollbar();
   }
 
   reposition(): void {
     this.applyCursorPositionsImmediate();
     this.renderBounds();
+    this.renderScrollbar();
     this.updateViewModeButton();
   }
 
@@ -302,9 +338,96 @@ export class MultiplayerController {
     }
     this.boundsLayer.remove();
     this.cursorLayer.remove();
+    this.scrollbarEl.remove();
     this.spectatorBanner.remove();
     this.pillBtn.remove();
     this.popover.remove();
+  }
+
+  private wireScrollbarInteraction(): void {
+    let dragging = false;
+    let dragOffsetY = 0;
+    const scrollFromClientY = (clientY: number, useThumbOffset: boolean) => {
+      if (!this.scrollActive || this.maxScrollY <= 0.5) return;
+      const trackRect = this.scrollbarEl.getBoundingClientRect();
+      const thumbH = this.scrollbarThumbEl.getBoundingClientRect().height || 28;
+      const usable = Math.max(1, trackRect.height - thumbH);
+      const top = useThumbOffset
+        ? clientY - trackRect.top - dragOffsetY
+        : clientY - trackRect.top - thumbH * 0.5;
+      const ratio = Math.max(0, Math.min(1, top / usable));
+      this.cb.setLocalScrollY(ratio * this.maxScrollY);
+    };
+    this.scrollbarEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      if ((e.target as HTMLElement)?.classList.contains("mp-sb-peer")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const thumbRect = this.scrollbarThumbEl.getBoundingClientRect();
+      const onThumb = e.target === this.scrollbarThumbEl;
+      dragging = true;
+      dragOffsetY = onThumb ? e.clientY - thumbRect.top : thumbRect.height * 0.5;
+      this.scrollbarEl.setPointerCapture(e.pointerId);
+      if (!onThumb) {
+        scrollFromClientY(e.clientY, false);
+      }
+    });
+    this.scrollbarEl.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      e.preventDefault();
+      scrollFromClientY(e.clientY, true);
+    });
+    const endDrag = (e: PointerEvent) => {
+      if (!dragging) return;
+      dragging = false;
+      try {
+        this.scrollbarEl.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    };
+    this.scrollbarEl.addEventListener("pointerup", endDrag);
+    this.scrollbarEl.addEventListener("pointercancel", endDrag);
+  }
+
+  private renderScrollbar(): void {
+    if (this.bareMode || !this.scrollActive || this.maxScrollY <= 1 || this.docContentH <= 1) {
+      this.scrollbarEl.hidden = true;
+      return;
+    }
+    this.scrollbarEl.hidden = false;
+    const trackH = this.scrollbarEl.clientHeight || this.cb.getLocalViewport().h - 8;
+    if (trackH <= 0) return;
+    const totalH = Math.max(this.docContentH, this.visibleSceneH + this.maxScrollY);
+    const thumbH = Math.max(28, Math.min(trackH, (this.visibleSceneH / totalH) * trackH));
+    const usable = Math.max(0, trackH - thumbH);
+    const ratio = this.maxScrollY > 0 ? Math.max(0, Math.min(1, this.localScrollY / this.maxScrollY)) : 0;
+    this.scrollbarThumbEl.style.height = `${thumbH.toFixed(1)}px`;
+    this.scrollbarThumbEl.style.transform = `translateY(${(ratio * usable).toFixed(1)}px)`;
+
+    this.scrollbarPeersEl.replaceChildren();
+    const st = this.snapshot;
+    if (!st) return;
+    const activeTabId = this.cb.getActiveTabId();
+    for (const p of st.peers) {
+      if (p.peerId === st.selfPeerId || p.seat === SEAT_SPECTATOR) continue;
+      if (activeTabId > 0 && p.tabId > 0 && p.tabId !== activeTabId) continue;
+      const top = Math.max(0, Math.min(trackH - 6, (p.scrollY / totalH) * trackH));
+      const h = Math.max(8, Math.min(trackH - top, ((p.viewportH || this.visibleSceneH) / totalH) * trackH));
+      const marker = document.createElement("button");
+      marker.type = "button";
+      marker.className = "mp-sb-peer";
+      marker.style.top = `${top.toFixed(1)}px`;
+      marker.style.height = `${h.toFixed(1)}px`;
+      marker.style.background = argbToCssHex(p.color);
+      marker.title = `${p.name} (y=${Math.round(p.scrollY)}) — click to jump`;
+      marker.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.cb.setLocalScrollY(p.scrollY);
+        this.cb.focusCanvas();
+      });
+      this.scrollbarPeersEl.appendChild(marker);
+    }
   }
 
   private setPopoverOpen(open: boolean): void {
@@ -481,9 +604,18 @@ export class MultiplayerController {
         p.viewportW > 0 && p.viewportH > 0
           ? `${Math.round(p.viewportW)}×${Math.round(p.viewportH)}`
           : "";
-      right.textContent = dims ? `${seatTag} · ${dims}` : seatTag;
+      const scrollTag = p.scrollY > 4 ? `y=${Math.round(p.scrollY)}` : "";
+      right.textContent = [seatTag, dims, scrollTag].filter(Boolean).join(" · ");
 
       row.append(left, right);
+      if (!isSelf && isSeated && this.scrollActive) {
+        row.style.cursor = "pointer";
+        row.title = `Jump to ${p.name}’s scroll position (y=${Math.round(p.scrollY)})`;
+        row.addEventListener("click", () => {
+          this.cb.setLocalScrollY(p.scrollY);
+          this.cb.focusCanvas();
+        });
+      }
       row.addEventListener("pointerenter", () => {
         this.hoveredPeerId = p.peerId;
         this.renderBounds();
@@ -510,8 +642,9 @@ export class MultiplayerController {
       if (activeTabId > 0 && p.tabId > 0 && p.tabId !== activeTabId) continue;
       if (!this.showBounds && this.hoveredPeerId !== p.peerId) continue;
 
-      const tl = this.cb.pageToView(0, 0);
-      const br = this.cb.pageToView(p.viewportW, p.viewportH);
+      const peerScrollY = Number.isFinite(p.scrollY) ? Math.max(0, p.scrollY) : 0;
+      const tl = this.cb.pageToView(0, peerScrollY);
+      const br = this.cb.pageToView(p.viewportW, peerScrollY + p.viewportH);
       const w = Math.max(0, br.x - tl.x);
       const h = Math.max(0, br.y - tl.y);
       if (w < 8 || h < 8) continue;
@@ -531,7 +664,8 @@ export class MultiplayerController {
       const tag = document.createElement("span");
       tag.className = "mp-screen-bound-tag";
       tag.style.background = color;
-      tag.textContent = `${p.name} · ${Math.round(p.viewportW)}×${Math.round(p.viewportH)}`;
+      const scrollSuffix = peerScrollY > 4 ? ` · y=${Math.round(peerScrollY)}` : "";
+      tag.textContent = `${p.name} · ${Math.round(p.viewportW)}×${Math.round(p.viewportH)}${scrollSuffix}`;
       box.appendChild(tag);
       this.boundsLayer.appendChild(box);
     }
