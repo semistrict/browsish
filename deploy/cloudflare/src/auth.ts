@@ -17,13 +17,23 @@ export interface RecordingDownloadPayload {
   exp: number;
 }
 
-async function importHmacKey(secret: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
+// One imported key per secret: a request under a link signs two or three messages.
+const hmacKeys = new Map<string, Promise<CryptoKey>>();
+
+export async function hmacSha256(secret: string, message: string): Promise<Uint8Array> {
+  let key = hmacKeys.get(secret);
+  if (!key) {
+    key = crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    hmacKeys.set(secret, key);
+  }
+  return new Uint8Array(
+    await crypto.subtle.sign("HMAC", await key, new TextEncoder().encode(message)),
   );
 }
 
@@ -56,14 +66,7 @@ async function signScopedPayload(
   const payloadB64 = base64UrlEncode(
     new TextEncoder().encode(JSON.stringify(payload)),
   );
-  const key = await importHmacKey(secret);
-  const sig = new Uint8Array(
-    await crypto.subtle.sign(
-      "HMAC",
-      key,
-      new TextEncoder().encode(`${domainPrefix}${payloadB64}`),
-    ),
-  );
+  const sig = await hmacSha256(secret, `${domainPrefix}${payloadB64}`);
   return `${payloadB64}.${base64UrlEncode(sig)}`;
 }
 
@@ -82,15 +85,9 @@ async function verifyScopedPayload<T extends { exp?: unknown }>(
   const suppliedSig = cookieValue.slice(dot + 1);
   if (!payloadB64 || !suppliedSig) return null;
 
-  const key = await importHmacKey(secret);
-  const expectedSigBytes = new Uint8Array(
-    await crypto.subtle.sign(
-      "HMAC",
-      key,
-      new TextEncoder().encode(`${domainPrefix}${payloadB64}`),
-    ),
+  const expectedSig = base64UrlEncode(
+    await hmacSha256(secret, `${domainPrefix}${payloadB64}`),
   );
-  const expectedSig = base64UrlEncode(expectedSigBytes);
   if (!(await constantTimeEqual(suppliedSig, expectedSig))) {
     return null;
   }

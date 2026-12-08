@@ -572,6 +572,43 @@ export function renderQuotaExceededPage(quota: UserQuotaSummary): Response {
   });
 }
 
+/** What a capability link answers once its opening window has passed on a device without a grant. */
+export function renderExpiredLinkPage(params: { ttlMinutes: number; linkPath: string }): Response {
+  const response = renderCardPage({
+    title: "link expired",
+    maxWidth: 440,
+    status: 403,
+    styles: `
+    .title {
+      margin: 0 0 10px;
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .desc {
+      margin: 0 0 14px;
+      font-size: 13.5px;
+      color: var(--muted);
+      line-height: 1.55;
+    }
+    .actions {
+      display: flex;
+      gap: 10px;
+      margin-top: 20px;
+    }`,
+    body: `<h1 class="title">This link has expired</h1>
+    <p class="desc">
+      A browsish link opens on a new device only within ${params.ttlMinutes} minutes of being shared. It keeps working on the devices that opened it in time.
+    </p>
+    <p class="desc">Ask whoever shared it for a new link. If this is your browser, sign in to open it.</p>
+    <div class="actions">
+      <a class="btn btn-primary" href="/?return_to=${encodeURIComponent(params.linkPath)}">Sign in</a>
+    </div>`,
+  });
+  response.headers.set("Referrer-Policy", "no-referrer");
+  return response;
+}
+
 export function renderBootingPage(params: {
   basePath: string;
   initialStage: string;

@@ -93,13 +93,16 @@ policy force-installs (it needs access to the Web Store).
 ## Remote (Cloudflare) sessions
 
 The browser runs in a container, so upload the build as a zip. Use a signed instance URL
-(`deploy/cloudflare/mint.mjs`) or the dashboard link as `$B` (e.g. `https://browsish.example.com/i/<token>`):
+(`deploy/cloudflare/mint.mjs`) or the dashboard link as `$B` (e.g. `https://browsish.example.com/i/<token>`).
+A link opens on a new device only for 10 minutes, then keeps working where it was opened in time,
+so give curl a cookie jar: the first call stores the link's device grant and later calls send it.
 
 ```sh
-(cd dist && zip -qr - .) | curl -s "$B/api/extensions/unpacked?name=my-ext" \
+J=~/.browsish-cookies
+(cd dist && zip -qr - .) | curl -s -c $J -b $J "$B/api/extensions/unpacked?name=my-ext" \
   -H 'Content-Type: application/zip' --data-binary @-
 # after a rebuild: replace the files and reload, same id
-(cd dist && zip -qr - .) | curl -s "$B/api/extensions/<id>/reload" \
+(cd dist && zip -qr - .) | curl -s -c $J -b $J "$B/api/extensions/<id>/reload" \
   -H 'Content-Type: application/zip' --data-binary @-
 ```
 

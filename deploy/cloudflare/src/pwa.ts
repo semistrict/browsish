@@ -1,7 +1,8 @@
 // Dynamic per-JWT iOS Home Screen PWA assets (manifest, caching Service Worker,
 // and crisp PNG app icons) served directly at the Cloudflare Worker edge.
 
-export function renderManifest(basePath: string, instanceId: string): string {
+/** `startUrl` is where a Home Screen launch opens: the link page, with its device grant. */
+export function renderManifest(basePath: string, instanceId: string, startUrl: string): string {
   const shortLabel =
     instanceId.length <= 12 ? `Browsish ${instanceId}` : "Browsish";
   return JSON.stringify(
@@ -10,7 +11,7 @@ export function renderManifest(basePath: string, instanceId: string): string {
       name: `Browsish — ${instanceId}`,
       short_name: shortLabel,
       description: "Cloud Chromium browser streamed in crisp vectors",
-      start_url: basePath,
+      start_url: startUrl,
       scope: basePath,
       display: "standalone",
       orientation: "any",

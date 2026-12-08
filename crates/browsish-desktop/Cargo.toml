@@ -125,6 +125,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSDictionary",
     "NSError",
     "NSGeometry",
+    "NSHTTPCookie",
     "NSKeyValueCoding",
     "NSNotification",
     "NSObject",
@@ -155,6 +156,8 @@ objc2-quartz-core = { version = "0.3", features = [
 objc2-web-kit = { version = "0.3", features = [
     "objc2-app-kit",
     "objc2-core-foundation",
+    "block2",
+    "WKHTTPCookieStore",
     "WKNavigation",
     "WKNavigationAction",
     "WKNavigationDelegate",

@@ -6,6 +6,9 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 
 const INSTANCE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+// Matches LINK_TTL_SEC in src/capability_link.ts: a link opens on a new device for 10 minutes and
+// keeps working on the devices that opened it in time.
+const LINK_TTL_SEC = 10 * 60;
 const JWT_HEADER_B64 = toBase64Url(
   Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })),
 );
@@ -15,7 +18,8 @@ function usage() {
 
 Offline HS256 JWT capability URL generator for browsish Cloudflare Containers.
 Signs a Durable Object instance ID (and optional start URL) locally using SHARED_SECRET —
-the secret is never sent over the network.
+the secret is never sent over the network. Each link opens on a new device for 10 minutes
+after minting, then keeps working on the devices that opened it in time.
 
 Examples:
   pnpm run mint
@@ -69,10 +73,9 @@ function normalizeStartUrl(raw) {
   return normalized;
 }
 
-function signJwt(secret, mode, instanceId, startUrl) {
-  const payload = startUrl
-    ? { m: mode, i: instanceId, u: startUrl }
-    : { m: mode, i: instanceId };
+function signJwt(secret, mode, instanceId, startUrl, exp) {
+  const payload = { m: mode, i: instanceId, exp };
+  if (startUrl) payload.u = startUrl;
   const payloadB64 = toBase64Url(Buffer.from(JSON.stringify(payload)));
   const signingInput = `${JWT_HEADER_B64}.${payloadB64}`;
   const sig = createHmac("sha256", secret).update(signingInput).digest();
@@ -162,8 +165,9 @@ if (!origin || !/^https?:\/\//i.test(origin)) {
   );
   process.exit(2);
 }
-const rwToken = signJwt(secret, "rw", instanceId, normalizedStartUrl);
-const rToken = signJwt(secret, "r", instanceId, normalizedStartUrl);
+const exp = Math.floor(Date.now() / 1000) + LINK_TTL_SEC;
+const rwToken = signJwt(secret, "rw", instanceId, normalizedStartUrl, exp);
+const rToken = signJwt(secret, "r", instanceId, normalizedStartUrl, exp);
 const readWriteUrl = `${origin}/i/${rwToken}/`;
 const readUrl = `${origin}/i/${rToken}/`;
 
@@ -195,6 +199,7 @@ if (asJson) {
   console.log(`read-only id:  ${rToken}`);
   console.log(`read/write:    ${readWriteUrl}`);
   console.log(`read-only:     ${readUrl}`);
+  console.log(`expires:       ${new Date(exp * 1000).toISOString()} (unless opened by then)`);
 }
 
 if (openBrowser) {

@@ -20,8 +20,8 @@ for (const size of [180, 192, 512]) {
 }
 
 // 2. Verify manifest & service worker
-const manifest = JSON.parse(renderManifest("/i/tok123/", "my-iphone"));
-assert.equal(manifest.start_url, "/i/tok123/");
+const manifest = JSON.parse(renderManifest("/i/tok123/", "my-iphone", "/i/tok123/?device_grant=g"));
+assert.equal(manifest.start_url, "/i/tok123/?device_grant=g");
 assert.equal(manifest.scope, "/i/tok123/");
 assert.equal(manifest.display, "standalone");
 assert.equal(manifest.icons.length, 2);

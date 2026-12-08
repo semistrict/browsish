@@ -4,10 +4,13 @@
 //
 //   node test-profile-volume.mjs RW_URL [--expect MARKER] [--keep]
 //
-// RW_URL is the instance's read/write link (mint.mjs). Without --expect it sets a new marker,
-// sleeps the instance, wakes it and checks the marker; with --expect MARKER it only wakes the
-// instance and checks MARKER (set by an earlier run, e.g. before a migration). It prints the
-// marker it set. --keep leaves the instance running at the end instead of asleep.
+// RW_URL is the instance's read/write link (mint.mjs), freshly minted: a link opens on a new device
+// only for 10 minutes, so for a later --expect run mint a new one (mint.mjs <instance-id> --write).
+// The run keeps the link's device grant cookie, so it outlasts the window.
+// Without --expect it sets a new marker, sleeps the instance, wakes it and checks the marker;
+// with --expect MARKER it only wakes the instance and checks MARKER (set by an earlier run, e.g.
+// before a migration). It prints the marker it set. --keep leaves the instance running at the end
+// instead of asleep.
 
 const args = process.argv.slice(2);
 const base = args.find((a) => a.startsWith("https://"));
@@ -21,8 +24,15 @@ if (!base || !base.endsWith("/")) {
 
 const MARKER_HOST = "https://httpbin.org";
 
+// The link's device grant (see src/capability_link.ts), kept from the first response.
+let grantCookie = null;
+
 async function json(path, init) {
-  const res = await fetch(base + path, init);
+  const headers = new Headers(init?.headers);
+  if (grantCookie) headers.set("cookie", grantCookie);
+  const res = await fetch(base + path, { ...init, headers });
+  const grant = res.headers.getSetCookie().find((c) => c.startsWith("browsish_grant="));
+  if (grant) grantCookie = grant.split(";")[0];
   const text = await res.text();
   if (!res.ok) throw new Error(`${init?.method ?? "GET"} ${path}: HTTP ${res.status}: ${text.slice(0, 300)}`);
   return JSON.parse(text);

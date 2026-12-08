@@ -2166,6 +2166,9 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     // 2. Transparent WKWebView (renders 100% of the shared web UI above Metal)
     let config = unsafe { WKWebViewConfiguration::new(mtm) };
     let data_store = unsafe { WKWebsiteDataStore::defaultDataStore(mtm) };
+    // The app's own connections to a link carry the grant the web view got for it.
+    let cookie_store = unsafe { data_store.httpCookieStore() };
+    super::cookie_mirror::start(&cookie_store, mtm);
     unsafe {
         config.setWebsiteDataStore(&data_store);
         config.setApplicationNameForUserAgent(Some(&NSString::from_str(

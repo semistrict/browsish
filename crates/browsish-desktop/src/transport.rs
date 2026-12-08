@@ -761,6 +761,7 @@ async fn transport_loop(
             }));
         }
 
+        crate::link_grants::mirrored().await;
         let req = match build_ws_request(&resolved_endpoint) {
             Ok(r) => r,
             Err(err) => {
@@ -1294,5 +1295,6 @@ fn build_ws_request(
         "User-Agent",
         HeaderValue::from_static("browsish-desktop/0.1 (macOS)"),
     );
+    crate::link_grants::attach_to(&mut req);
     Ok(req)
 }

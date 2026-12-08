@@ -33,7 +33,7 @@ export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "browsish_get_browser",
     description:
-      "Inspect the authenticated user's persistent Browsish browser, including running state, open tabs (when running), active viewer count, saved profile size, and read/write + read-only URLs.",
+      "Inspect the authenticated user's persistent Browsish browser, including running state, open tabs (when running), active viewer count, saved profile size, and fresh read/write + read-only URLs. A URL opens on a new device only within 10 minutes, then keeps working on the devices that opened it in time; call again for fresh ones.",
     inputSchema: {
       type: "object",
       properties: {

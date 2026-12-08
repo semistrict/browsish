@@ -76,8 +76,7 @@ pub async fn fetch_extensions(
     endpoint: &RemoteEndpoint,
 ) -> Result<Vec<ExtensionRecord>, String> {
     let url = endpoint.api_url("api/extensions");
-    let resp = client
-        .get(&url)
+    let resp = crate::link_grants::attach_to_http(client.get(&url), &url)
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
@@ -99,8 +98,7 @@ async fn post_ext_json(
     body: serde_json::Value,
 ) -> Result<(), String> {
     let url = endpoint.api_url(subpath);
-    let resp = client
-        .post(&url)
+    let resp = crate::link_grants::attach_to_http(client.post(&url), &url)
         .header("Origin", &endpoint.origin)
         .json(&body)
         .timeout(std::time::Duration::from_secs(15))
@@ -233,6 +231,7 @@ pub async fn run_surface_stream(
         "User-Agent",
         HeaderValue::from_static("Browsish/0.1 (macOS)"),
     );
+    crate::link_grants::attach_to(&mut req);
 
     let mut cfg = WebSocketConfig::default();
     cfg.max_message_size = Some(64 * 1024 * 1024);

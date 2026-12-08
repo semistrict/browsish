@@ -307,6 +307,7 @@ async fn run_single_exit_session(
     };
     req.headers_mut()
         .insert(USER_AGENT, HeaderValue::from_static(EXIT_USER_AGENT));
+    crate::link_grants::attach_to(&mut req);
 
     let mut ws_cfg = WebSocketConfig::default();
     ws_cfg.max_message_size = Some(4 * 1024 * 1024);

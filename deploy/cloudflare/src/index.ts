@@ -15,6 +15,7 @@ import {
 import {
   computeUserInstancePrefix,
   constantTimeEqual,
+  hmacSha256,
   isOwnedUserInstanceId,
   isSameOriginMutation,
   RECORDING_DOWNLOAD_DEFAULT_TTL_SEC,
@@ -22,7 +23,20 @@ import {
   signRecordingDownloadToken,
   verifyRecordingDownloadToken,
 } from "./auth";
-import type { BouncerUser } from "@bouncer/client";
+import { base64UrlEncode, type BouncerClient, type BouncerUser } from "@bouncer/client";
+import {
+  type AccessMode,
+  type Capability,
+  admitLink,
+  DEVICE_GRANT_PARAM,
+  grantedStartUrl,
+  INSTANCE_ID_RE,
+  LINK_TTL_SEC,
+  mintLinkUrl,
+  sanitizeStartUrl,
+  verifyLinkToken,
+  withoutDeviceGrants,
+} from "./capability_link.ts";
 import {
   bouncerClientFor,
   mcpBearerResource,
@@ -45,6 +59,7 @@ import {
 import {
   friendlyAuthError,
   renderBootingPage,
+  renderExpiredLinkPage,
   renderLoginPage,
   renderQuotaExceededPage,
   renderWaitlistPage,
@@ -101,8 +116,6 @@ export interface Env extends BouncerEnv, ProfileVolumeEnv {
   SHARED_SECRET: string;
   BROWSISH_NEW_USER_LIMIT_MINUTES?: string;
 }
-
-type AccessMode = "r" | "rw";
 
 /**
  * Every browser container's size. CPU is billed only as used, so it keeps standard-4's 4 vCPU for
@@ -192,12 +205,6 @@ async function bindInstanceOwner(
 const BVS_HEADER_LEN = 10;
 const BVS_MSG_CLIENT_HELLO = 0x80;
 
-const INSTANCE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
-const LEGACY_TOKEN_RE = /^(r|rw)\.([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})\.([A-Za-z0-9_-]{22})$/;
-const JWT_TOKEN_RE = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/;
-const SIG_BYTES = 16; // 128-bit truncated HMAC-SHA256 (legacy v1 tokens)
-const JWT_HEADER_B64 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"; // {"alg":"HS256","typ":"JWT"}
-
 type SnapshotRecord = {
   snapshot_id: string;
   image_ref: string;
@@ -228,186 +235,6 @@ function asleepResponse(isWsUpgrade: boolean): Response {
     { error: "asleep", message: "The browser is asleep; open it to wake it." },
     { status: 503, headers: { "Cache-Control": "no-store" } },
   );
-}
-
-function toBase64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function fromBase64UrlText(b64url: string): string | null {
-  try {
-    const padded =
-      b64url.replace(/-/g, "+").replace(/_/g, "/") +
-      "=".repeat((4 - (b64url.length % 4)) % 4);
-    const bin = atob(padded);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) {
-      bytes[i] = bin.charCodeAt(i);
-    }
-    return new TextDecoder().decode(bytes);
-  } catch {
-    return null;
-  }
-}
-
-function sanitizeStartUrl(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2048) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return null;
-    }
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-}
-
-async function importHmacKey(secret: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-}
-
-async function computeLegacySignature(
-  secret: string,
-  mode: AccessMode,
-  instanceId: string,
-): Promise<string> {
-  const key = await importHmacKey(secret);
-  const full = new Uint8Array(
-    await crypto.subtle.sign(
-      "HMAC",
-      key,
-      new TextEncoder().encode(`browsish:v1:${mode}:${instanceId}`),
-    ),
-  );
-  return toBase64Url(full.subarray(0, SIG_BYTES));
-}
-
-async function computeJwtSignature(
-  secret: string,
-  signingInput: string,
-): Promise<string> {
-  const key = await importHmacKey(secret);
-  const full = new Uint8Array(
-    await crypto.subtle.sign(
-      "HMAC",
-      key,
-      new TextEncoder().encode(signingInput),
-    ),
-  );
-  return toBase64Url(full);
-}
-
-async function signToken(
-  secret: string,
-  mode: AccessMode,
-  instanceId: string,
-  startUrl?: string | null,
-  exp?: number | null,
-): Promise<string> {
-  const payload: { m: AccessMode; i: string; u?: string; exp?: number } = {
-    m: mode,
-    i: instanceId,
-  };
-  if (startUrl) payload.u = startUrl;
-  if (typeof exp === "number" && Number.isFinite(exp)) payload.exp = exp;
-  const payloadB64 = toBase64Url(
-    new TextEncoder().encode(JSON.stringify(payload)),
-  );
-  const signingInput = `${JWT_HEADER_B64}.${payloadB64}`;
-  const sig = await computeJwtSignature(secret, signingInput);
-  return `${signingInput}.${sig}`;
-}
-
-async function verifyToken(
-  secret: string,
-  token: string,
-): Promise<{
-  mode: AccessMode;
-  instanceId: string;
-  startUrl: string | null;
-  exp: number | null;
-} | null> {
-  if (!secret) {
-    return null;
-  }
-
-  // 1. Backward-compatible legacy v1 capability token: <r|rw>.<instanceId>.<22-char-sig>
-  const legacyMatch = LEGACY_TOKEN_RE.exec(token);
-  if (legacyMatch) {
-    const mode = legacyMatch[1] as AccessMode;
-    const instanceId = legacyMatch[2];
-    const suppliedSig = legacyMatch[3];
-    const expectedSig = await computeLegacySignature(secret, mode, instanceId);
-    const ok = await constantTimeEqual(suppliedSig, expectedSig);
-    return ok ? { mode, instanceId, startUrl: null, exp: null } : null;
-  }
-
-  // 2. Standard HS256 JWT capability token: <header>.<payload>.<sig>
-  const jwtMatch = JWT_TOKEN_RE.exec(token);
-  if (!jwtMatch) {
-    return null;
-  }
-  const [, headerB64, payloadB64, suppliedSig] = jwtMatch;
-  const expectedSig = await computeJwtSignature(secret, `${headerB64}.${payloadB64}`);
-  if (!(await constantTimeEqual(suppliedSig, expectedSig))) {
-    return null;
-  }
-
-  const headerText = fromBase64UrlText(headerB64);
-  const payloadText = fromBase64UrlText(payloadB64);
-  if (!headerText || !payloadText) {
-    return null;
-  }
-
-  let headerObj: { alg?: unknown };
-  let payloadObj: { m?: unknown; i?: unknown; u?: unknown; exp?: unknown };
-  try {
-    headerObj = JSON.parse(headerText);
-    payloadObj = JSON.parse(payloadText);
-  } catch {
-    return null;
-  }
-
-  if (headerObj.alg !== "HS256") {
-    return null;
-  }
-  if (payloadObj.m !== "r" && payloadObj.m !== "rw") {
-    return null;
-  }
-  if (typeof payloadObj.i !== "string" || !INSTANCE_ID_RE.test(payloadObj.i)) {
-    return null;
-  }
-  if (typeof payloadObj.exp === "number" && Date.now() / 1000 > payloadObj.exp) {
-    return null;
-  }
-
-  let startUrl: string | null = null;
-  if (payloadObj.u !== undefined && payloadObj.u !== null) {
-    startUrl = sanitizeStartUrl(payloadObj.u);
-    if (!startUrl) {
-      return null;
-    }
-  }
-
-  return {
-    mode: payloadObj.m,
-    instanceId: payloadObj.i,
-    startUrl,
-    exp: typeof payloadObj.exp === "number" && Number.isFinite(payloadObj.exp) ? payloadObj.exp : null,
-  };
 }
 
 function isWriteOnlyDebugPath(pathname: string): boolean {
@@ -444,15 +271,7 @@ async function computeNotifySecret(
   sharedSecret: string,
   instanceId: string,
 ): Promise<string> {
-  const key = await importHmacKey(sharedSecret);
-  const full = new Uint8Array(
-    await crypto.subtle.sign(
-      "HMAC",
-      key,
-      new TextEncoder().encode(`browsish:notify:v1:${instanceId}`),
-    ),
-  );
-  return toBase64Url(full);
+  return base64UrlEncode(await hmacSha256(sharedSecret, `browsish:notify:v1:${instanceId}`));
 }
 
 /**
@@ -559,6 +378,9 @@ async function streamToR2(
   }
 }
 
+/** Under a link's base path: mints fresh links to its browser for the Share buttons. */
+const SHARE_LINKS_PATH = "/_browsish/share-links";
+
 const MACOS_DOWNLOAD_URL =
   "https://github.com/semistrict/browsish/releases/latest/download/Browsish-macOS-arm64.dmg";
 
@@ -567,8 +389,9 @@ function buildInjectedClientSnippet(params: {
   mode: AccessMode;
   instanceId: string;
   instanceLabel?: string | null;
-  readUrl: string;
-  readWriteUrl: string | null;
+  /** Where the Share buttons mint fresh links (see SHARE_LINKS_PATH). */
+  shareLinksPath: string;
+  linkTtlMinutes: number;
   hasDashboard?: boolean;
   account?: {
     identity: string;
@@ -689,6 +512,8 @@ function buildInjectedClientSnippet(params: {
     return el;
   };
 
+  // text may be a promise, such as a link minted on click. A ClipboardItem built from a promise
+  // keeps the click's permission to write while the text arrives, which Safari requires.
   function copyWithFeedback(btn, text, origLabel) {
     const done = () => {
       btn.textContent = "copied!";
@@ -698,13 +523,42 @@ function buildInjectedClientSnippet(params: {
         btn.classList.remove("browsish-share-copied");
       }, 1500);
     };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(done, () => {
-        window.prompt("Copy link:", text);
-      });
+    const textPromise = Promise.resolve(text);
+    const fallback = () => {
+      textPromise.then(
+        (value) => window.prompt("Copy link:", value),
+        () => window.alert("Could not create a link. Try again."),
+      );
+    };
+    const clipboard = navigator.clipboard;
+    if (clipboard && clipboard.write && typeof ClipboardItem === "function") {
+      const blob = textPromise.then((value) => new Blob([value], { type: "text/plain" }));
+      blob.catch(() => {}); // the fallback reports the failure
+      const item = new ClipboardItem({ "text/plain": blob });
+      clipboard.write([item]).then(done, fallback);
+    } else if (clipboard && clipboard.writeText) {
+      textPromise.then((value) => clipboard.writeText(value)).then(done, fallback);
     } else {
-      window.prompt("Copy link:", text);
+      fallback();
     }
+  }
+
+  // Links open on a new device only for CFG.linkTtlMinutes, so each Share click mints a fresh one.
+  function freshShareLink(which) {
+    return fetch(CFG.shareLinksPath, { cache: "no-store" })
+      .then((res) => {
+        if (!res.ok) throw new Error("share links: HTTP " + res.status);
+        return res.json();
+      })
+      .then((links) => {
+        if (typeof links[which] !== "string") throw new Error("share links: no " + which);
+        return links[which];
+      });
+  }
+
+  function shareLinkTitle(kind) {
+    return "Copy a " + kind + " link to " + (CFG.instanceLabel || CFG.instanceId) +
+      " (opens on a new device for " + CFG.linkTtlMinutes + " minutes)";
   }
 
   function mountShareUi() {
@@ -1597,17 +1451,17 @@ function buildInjectedClientSnippet(params: {
     btnRead.type = "button";
     btnRead.className = "browsish-share-btn";
     btnRead.textContent = menuCloudSlot ? "Share read" : "share read";
-    btnRead.title = "Copy read-only link for " + (CFG.instanceLabel || CFG.instanceId);
-    btnRead.addEventListener("click", () => copyWithFeedback(btnRead, CFG.readUrl, menuCloudSlot ? "Share read" : "share read"));
+    btnRead.title = shareLinkTitle("read-only");
+    btnRead.addEventListener("click", () => copyWithFeedback(btnRead, freshShareLink("readUrl"), menuCloudSlot ? "Share read" : "share read"));
     shareRow.appendChild(btnRead);
 
-    if (CFG.mode === "rw" && CFG.readWriteUrl) {
+    if (CFG.mode === "rw") {
       const btnWrite = document.createElement("button");
       btnWrite.type = "button";
       btnWrite.className = "browsish-share-btn write";
       btnWrite.textContent = menuCloudSlot ? "Share write" : "share write";
-      btnWrite.title = "Copy read/write link for " + (CFG.instanceLabel || CFG.instanceId);
-      btnWrite.addEventListener("click", () => copyWithFeedback(btnWrite, CFG.readWriteUrl, menuCloudSlot ? "Share write" : "share write"));
+      btnWrite.title = shareLinkTitle("read/write");
+      btnWrite.addEventListener("click", () => copyWithFeedback(btnWrite, freshShareLink("readWriteUrl"), menuCloudSlot ? "Share write" : "share write"));
       shareRow.appendChild(btnWrite);
     }
     if (menuCloudSlot) {
@@ -2642,11 +2496,11 @@ function buildInjectedClientSnippet(params: {
       }
 
       const mReadBtn = addMobileBtn("Share read", {}, () => {
-        copyWithFeedback(mReadBtn, CFG.readUrl, "Share read");
+        copyWithFeedback(mReadBtn, freshShareLink("readUrl"), "Share read");
       });
-      if (CFG.mode === "rw" && CFG.readWriteUrl) {
+      if (CFG.mode === "rw") {
         const mWriteBtn = addMobileBtn("Share write", {}, () => {
-          copyWithFeedback(mWriteBtn, CFG.readWriteUrl, "Share write");
+          copyWithFeedback(mWriteBtn, freshShareLink("readWriteUrl"), "Share write");
         });
       }
 
@@ -5247,6 +5101,9 @@ function appendSetCookie(res: Response, setCookie: readonly string[]): Response 
   if (setCookie.length === 0) return res;
   const headers = new Headers(res.headers);
   for (const cookie of setCookie) headers.append("Set-Cookie", cookie);
+  if (res.webSocket) {
+    return new Response(null, { status: 101, webSocket: res.webSocket, headers });
+  }
   return new Response(res.body, {
     status: res.status,
     statusText: res.statusText,
@@ -5259,14 +5116,12 @@ async function buildInstanceUrls(
   origin: string,
   record: UserInstanceRecord,
 ): Promise<{ readWriteUrl: string; readUrl: string }> {
-  const [rwToken, rToken] = await Promise.all([
-    signToken(secret, "rw", record.instance_id, record.start_url),
-    signToken(secret, "r", record.instance_id, record.start_url),
+  const target = { instanceId: record.instance_id, startUrl: record.start_url };
+  const [readWriteUrl, readUrl] = await Promise.all([
+    mintLinkUrl(secret, origin, { ...target, mode: "rw" }),
+    mintLinkUrl(secret, origin, { ...target, mode: "r" }),
   ]);
-  return {
-    readWriteUrl: `${origin}/i/${rwToken}/`,
-    readUrl: `${origin}/i/${rToken}/`,
-  };
+  return { readWriteUrl, readUrl };
 }
 
 async function fetchContainerStatus(
@@ -6084,6 +5939,397 @@ function createUserMcpBackend(
   };
 }
 
+/**
+ * Serves /i/<token>/...: a capability link (see capability_link.ts). A link opens within its
+ * window, on a device that opened it in time, or for its browser's signed-in owner; every device
+ * it opens on gets a grant to keep it, renewed on each page load.
+ */
+async function serveCapabilityLink(
+  request: Request,
+  env: Env,
+  url: URL,
+  bouncer: BouncerClient,
+  issuerHost: string,
+): Promise<Response> {
+  const rest = url.pathname.slice(3); // after "/i/"
+  const slash = rest.indexOf("/");
+  const token = slash === -1 ? rest : rest.slice(0, slash);
+  const link = await verifyLinkToken(env.SHARED_SECRET, token);
+  if (!link) {
+    return new Response("Invalid or unauthorized instance link\n", {
+      status: 403,
+      headers: { "Referrer-Policy": "no-referrer" },
+    });
+  }
+
+  // Redirect /i/<token> -> /i/<token>/ so relative ./assets/ and ./ws resolve properly.
+  if (slash === -1) {
+    const redirectUrl = new URL(request.url);
+    redirectUrl.pathname = `/i/${token}/`;
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: redirectUrl.toString(),
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  }
+  const innerPath = rest.slice(slash) || "/";
+
+  // The app icons are the same for every link, so they open without the link's window or grant:
+  // Home Screen and notifications fetch them outside the page.
+  const iconMatch = /^\/icon-(180|192|512)\.png$/.exec(innerPath);
+  if (iconMatch) {
+    const png = await renderAppIconPng(Number(iconMatch[1]));
+    return new Response(png, {
+      status: 200,
+      headers: {
+        "Content-Type": "image/png",
+        "Cache-Control": "public, max-age=604800, immutable",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  }
+
+  // The document load ("/") may refresh the Bouncer session, and its response carries the new
+  // cookie; other requests read the session without calling Bouncer. Bouncer trouble never breaks
+  // the browser itself.
+  const setCookies: string[] = [];
+  let session: BouncerUser | null = null;
+  try {
+    const resolved = await bouncer.getSession(request, { refresh: innerPath === "/" });
+    if (resolved.user && !resolved.user.waitlisted) session = resolved.user;
+    setCookies.push(...resolved.setCookie);
+  } catch (err) {
+    console.error("Could not read the Bouncer session for an instance request:", err);
+  }
+  const ownedBySession = session
+    ? await isOwnedUserInstanceId(session.sub, link.instanceId)
+    : false;
+
+  const isPageLoad = innerPath === "/";
+  const offeredGrant = isPageLoad ? url.searchParams.get(DEVICE_GRANT_PARAM) : null;
+  const admission = await admitLink(env.SHARED_SECRET, token, link, {
+    cookieHeader: request.headers.get("cookie"),
+    offeredGrant,
+    ownedBySession,
+    renewGrant: isPageLoad,
+    secure: url.protocol === "https:",
+  });
+  if (!admission) {
+    return appendSetCookie(
+      isPageLoad
+        ? renderExpiredLinkPage({ ttlMinutes: LINK_TTL_SEC / 60, linkPath: `/i/${token}/` })
+        : new Response("This link has expired\n", {
+            status: 403,
+            headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
+          }),
+      setCookies,
+    );
+  }
+  if (admission.grantCookie) setCookies.push(admission.grantCookie);
+
+  // A Home Screen launch: keep the grant as a cookie and drop it from the address.
+  if (offeredGrant !== null) {
+    const cleanUrl = new URL(url);
+    cleanUrl.searchParams.delete(DEVICE_GRANT_PARAM);
+    return appendSetCookie(
+      new Response(null, {
+        status: 302,
+        headers: {
+          Location: cleanUrl.toString(),
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        },
+      }),
+      setCookies,
+    );
+  }
+
+  const res = await serveInstance({
+    request,
+    env,
+    url,
+    token,
+    link,
+    innerPath,
+    session,
+    ownedBySession,
+    issuerHost,
+  });
+  return appendSetCookie(res, setCookies);
+}
+
+/** Answers a request under an opened link: edge-served PWA files, or the browser's own DO. */
+async function serveInstance(params: {
+  request: Request;
+  env: Env;
+  url: URL;
+  token: string;
+  link: Capability;
+  innerPath: string;
+  /** The signed-in (not waitlisted) Bouncer user, if any. */
+  session: BouncerUser | null;
+  ownedBySession: boolean;
+  issuerHost: string;
+}): Promise<Response> {
+  const { request, env, url, token, innerPath, session, ownedBySession, issuerHost } = params;
+  const { mode, instanceId, startUrl } = params.link;
+  const basePath = `/i/${token}/`;
+
+  // Block internal DO control routes from ever being reached via capability URLs.
+  if (innerPath.startsWith("/_browsish/internal/")) {
+    return new Response("Forbidden\n", {
+      status: 403,
+      headers: { "Referrer-Policy": "no-referrer" },
+    });
+  }
+
+  // Fresh links for the Share buttons, minted per click: a link copied from the page would have
+  // expired by the time a page open for a while shares it.
+  if (innerPath === SHARE_LINKS_PATH && request.method === "GET") {
+    const target = { instanceId, startUrl };
+    const [readUrl, readWriteUrl] = await Promise.all([
+      mintLinkUrl(env.SHARED_SECRET, url.origin, { ...target, mode: "r" }),
+      mode === "rw"
+        ? mintLinkUrl(env.SHARED_SECRET, url.origin, { ...target, mode: "rw" })
+        : Promise.resolve(null),
+    ]);
+    return Response.json(
+      { readUrl, readWriteUrl },
+      { headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } },
+    );
+  }
+
+  // Edge-served PWA assets (instant response without waking the container!)
+  if (innerPath === "/manifest.webmanifest") {
+    if (mode !== "rw") {
+      return new Response("Home Screen install requires a read-write link\n", {
+        status: 403,
+        headers: { "Referrer-Policy": "no-referrer" },
+      });
+    }
+    const startUrl = await grantedStartUrl(env.SHARED_SECRET, token);
+    return new Response(renderManifest(basePath, instanceId, startUrl), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/manifest+json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  }
+  if (innerPath === "/sw.js") {
+    if (mode !== "rw") {
+      return new Response("Service worker requires a read-write link\n", {
+        status: 403,
+        headers: { "Referrer-Policy": "no-referrer" },
+      });
+    }
+    return new Response(renderServiceWorker(basePath), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "no-cache",
+        "Service-Worker-Allowed": basePath,
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  }
+  // Forward stripped path to the instance's own Durable Object.
+  const innerUrl = new URL(request.url);
+  innerUrl.pathname = innerPath;
+  const doRequest = new Request(innerUrl, request);
+  doRequest.headers.set(TRUSTED_INSTANCE_HEADER, instanceId);
+  doRequest.headers.set(TRUSTED_MODE_HEADER, mode);
+  doRequest.headers.set(TRUSTED_ORIGIN_HEADER, url.origin);
+  doRequest.headers.set(TRUSTED_BASE_PATH_HEADER, basePath);
+  doRequest.headers.delete(TRUSTED_TS_VERSION_HEADER);
+  doRequest.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
+  doRequest.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
+  doRequest.headers.delete(TRUSTED_OWNER_SUB_HEADER);
+  // The grant is a long-lived secret for the link that the browser never needs.
+  const forwardedCookies = withoutDeviceGrants(request.headers.get("cookie"));
+  if (forwardedCookies) {
+    doRequest.headers.set("cookie", forwardedCookies);
+  } else {
+    doRequest.headers.delete("cookie");
+  }
+  if (startUrl) {
+    doRequest.headers.set(TRUSTED_START_URL_HEADER, startUrl);
+  } else {
+    doRequest.headers.delete(TRUSTED_START_URL_HEADER);
+  }
+  doRequest.headers.set("x-forwarded-proto", url.protocol.replace(/:$/, ""));
+  doRequest.headers.set("x-forwarded-host", url.host);
+  doRequest.headers.set("x-forwarded-prefix", `/i/${token}`);
+
+  // If a signed-in user opens a read-write browser, pass their account-wide Tailscale
+  // config so every browser automatically inherits it without per-browser setup.
+  if (
+    mode === "rw" &&
+    session &&
+    (innerPath === "/" || innerPath === "/ws" || innerPath === "/_browsish/boot")
+  ) {
+    const acctTs = await env.BROWSISH_USERS.getByName(session.sub)
+      .getTailscaleInternalConfig()
+      .catch(() => null);
+    if (ownedBySession) {
+      await ensureUserQuota(env, session).catch(() => {});
+      doRequest.headers.set(TRUSTED_OWNER_SUB_HEADER, session.sub);
+    }
+    if (acctTs && acctTs.version > 0) {
+      doRequest.headers.set(TRUSTED_TS_VERSION_HEADER, String(acctTs.version));
+      doRequest.headers.set(TRUSTED_TS_AUTHKEY_HEADER, acctTs.authKey);
+      doRequest.headers.set(TRUSTED_TS_EXIT_NODE_HEADER, acctTs.exitNode);
+    }
+  }
+
+  const stub = env.BROWSISH.getByName(instanceId);
+  const res = await stub.fetch(doRequest);
+
+  // Preserve WebSocket 101 upgrades untouched.
+  if (res.status === 101) {
+    return res;
+  }
+
+  // Pass cold-boot status page through directly without injecting the browser chrome snippet.
+  if (res.headers.get("x-browsish-boot-page") === "1") {
+    const headers = new Headers(res.headers);
+    headers.delete("x-browsish-boot-page");
+    return new Response(res.body, { status: res.status, headers });
+  }
+
+  // Wrap the dedicated HTTP/3 media stream in the Edge Worker's adaptive backpressure
+  // shedder right next to the user so slow last-mile links drop temporal layers cleanly
+  // without blocking the vector UI WebSocket.
+  if (innerPath === "/media-stream" && res.status === 200 && res.body) {
+    const headers = new Headers(res.headers);
+    headers.set("Content-Type", "application/octet-stream");
+    headers.set("Cache-Control", "no-store");
+    headers.set("X-Accel-Buffering", "no");
+    return new Response(createAdaptiveMediaStream(res.body), {
+      status: 200,
+      headers,
+    });
+  }
+
+  // Inject Share Read / Share Write controls + /api/ base-path shim into the main HTML page.
+  const contentType = res.headers.get("content-type") ?? "";
+  if (innerPath === "/" && contentType.includes("text/html")) {
+    const origin = url.origin;
+    const html = await res.text();
+    const pwaHeadTags =
+      (mode === "rw"
+        ? `<link rel="manifest" href="${basePath}manifest.webmanifest" crossorigin="use-credentials" />\n` +
+          `<link rel="apple-touch-icon" sizes="180x180" href="${basePath}icon-180.png" />\n`
+        : "") +
+      `<style>@media (max-width: 600px), (pointer: coarse) and (max-height: 520px) { #app { padding-top: env(safe-area-inset-top, 0px); } }</style>\n`;
+    let trackedRecord: UserInstanceRecord | null = null;
+    let accountInfo: {
+      identity: string;
+      isAdmin: boolean;
+      issuerHost: string;
+      mcpUrl: string;
+      trialLabel: string | null;
+      trialExhausted: boolean;
+    } | null = null;
+    let needsUpgrade = false;
+    let browserViewport: StoredViewportState | null = null;
+    if (session) {
+      const userStub = env.BROWSISH_USERS.getByName(session.sub);
+      const [rec, quota, status] = await Promise.all([
+        mode === "rw"
+          ? userStub
+              .recordBrowserVisit({ userSub: session.sub, instanceId })
+              .catch(() => null)
+          : userStub.getInstanceById(instanceId).catch(() => null),
+        ensureUserQuota(env, session).catch(() => null),
+        mode === "rw"
+          ? fetchContainerStatus(env, instanceId).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      trackedRecord = rec;
+      needsUpgrade = Boolean(status?.needsUpgrade);
+      browserViewport = status?.viewport ?? null;
+      const identity =
+        session.username ||
+        session.name ||
+        (session.sub.length > 18 ? `${session.sub.slice(0, 14)}…` : session.sub);
+      const trialLabel =
+        quota && quota.tier === "trial"
+          ? quota.exhausted
+            ? `Trial ended`
+            : `${formatRemainingDuration(quota.remainingMs ?? 0)} left`
+          : null;
+      accountInfo = {
+        identity,
+        isAdmin: Boolean(session.isAdmin),
+        issuerHost,
+        mcpUrl: `${origin.replace(/\/+$/, "")}/mcp`,
+        trialLabel,
+        trialExhausted: Boolean(quota && quota.tier === "trial" && quota.exhausted),
+      };
+    }
+    const snippet = buildInjectedClientSnippet({
+      basePath,
+      mode,
+      instanceId,
+      instanceLabel: trackedRecord?.label ?? null,
+      shareLinksPath: `${basePath}${SHARE_LINKS_PATH.slice(1)}`,
+      linkTtlMinutes: LINK_TTL_SEC / 60,
+      hasDashboard: Boolean(session),
+      account: accountInfo,
+      needsUpgrade,
+      browserViewport,
+      resizeCooldownMs: RESIZE_SUGGESTION_COOLDOWN_MS,
+    });
+    const injectedHtml = html.replace(
+      /(<script\b[^>]*\bsrc="\.\/assets\/index-[^"?]+\.js)(")/,
+      "$1?v=sw1$2",
+    );
+    const injected = injectedHtml.includes("</head>")
+      ? injectedHtml.replace("</head>", `${pwaHeadTags}${snippet}\n</head>`)
+      : `${pwaHeadTags}${snippet}\n${injectedHtml}`;
+
+    const headers = new Headers(res.headers);
+    headers.delete("content-length");
+    headers.set("Referrer-Policy", "no-referrer");
+    headers.set("Cache-Control", "no-store");
+    return new Response(injected, { status: res.status, headers });
+  }
+
+  if (
+    innerPath.startsWith("/assets/index-") &&
+    innerPath.endsWith(".js") &&
+    res.status === 200
+  ) {
+    const originalJs = await res.text();
+    const patchedJs = shimSoftwareCanvasFallback(originalJs);
+    const headers = new Headers(res.headers);
+    headers.set("Referrer-Policy", "no-referrer");
+    if (patchedJs !== originalJs) {
+      headers.delete("content-length");
+      headers.delete("etag");
+      headers.set("Cache-Control", "no-store");
+    }
+    return new Response(patchedJs, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
+  }
+
+  // Add no-referrer on all other responses under /i/<token>/ so capability URLs never leak.
+  const headers = new Headers(res.headers);
+  headers.set("Referrer-Policy", "no-referrer");
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -6827,8 +7073,6 @@ export default {
       );
     }
 
-    // Signed capability URL routing: /i/<r|rw>.<instanceId>.<sig>/...
-    // Instances can be opened from the Bouncer dashboard or minted offline via CLI.
     if (!url.pathname.startsWith("/i/")) {
       return new Response("Not found\n", {
         status: 404,
@@ -6838,306 +7082,6 @@ export default {
         },
       });
     }
-
-    const rest = url.pathname.slice(3); // after "/i/"
-    const slash = rest.indexOf("/");
-    const token = slash === -1 ? rest : rest.slice(0, slash);
-    const verified = await verifyToken(env.SHARED_SECRET, token);
-    if (!verified) {
-      return new Response("Invalid or unauthorized instance link\n", {
-        status: 403,
-        headers: { "Referrer-Policy": "no-referrer" },
-      });
-    }
-
-    // Redirect /i/<token> -> /i/<token>/ so relative ./assets/ and ./ws resolve properly.
-    if (slash === -1) {
-      const redirectUrl = new URL(request.url);
-      redirectUrl.pathname = `/i/${token}/`;
-      return new Response(null, {
-        status: 302,
-        headers: {
-          Location: redirectUrl.toString(),
-          "Referrer-Policy": "no-referrer",
-        },
-      });
-    }
-
-    const { mode, instanceId, startUrl } = verified;
-    const innerPath = rest.slice(slash) || "/";
-    const basePath = `/i/${token}/`;
-
-    // Block internal DO control routes from ever being reached via capability URLs.
-    if (innerPath.startsWith("/_browsish/internal/")) {
-      return new Response("Forbidden\n", {
-        status: 403,
-        headers: { "Referrer-Policy": "no-referrer" },
-      });
-    }
-
-    // Edge-served PWA assets (instant response without waking the container!)
-    if (innerPath === "/manifest.webmanifest") {
-      if (mode !== "rw") {
-        return new Response("Home Screen install requires a read-write link\n", {
-          status: 403,
-          headers: { "Referrer-Policy": "no-referrer" },
-        });
-      }
-      return new Response(renderManifest(basePath, instanceId), {
-        status: 200,
-        headers: {
-          "Content-Type": "application/manifest+json; charset=utf-8",
-          "Cache-Control": "no-store",
-          "Referrer-Policy": "no-referrer",
-        },
-      });
-    }
-    if (innerPath === "/sw.js") {
-      if (mode !== "rw") {
-        return new Response("Service worker requires a read-write link\n", {
-          status: 403,
-          headers: { "Referrer-Policy": "no-referrer" },
-        });
-      }
-      return new Response(renderServiceWorker(basePath), {
-        status: 200,
-        headers: {
-          "Content-Type": "application/javascript; charset=utf-8",
-          "Cache-Control": "no-cache",
-          "Service-Worker-Allowed": basePath,
-          "Referrer-Policy": "no-referrer",
-        },
-      });
-    }
-    const iconMatch = /^\/icon-(180|192|512)\.png$/.exec(innerPath);
-    if (iconMatch) {
-      const png = await renderAppIconPng(Number(iconMatch[1]));
-      return new Response(png, {
-        status: 200,
-        headers: {
-          "Content-Type": "image/png",
-          "Cache-Control": "public, max-age=604800, immutable",
-          "Referrer-Policy": "no-referrer",
-        },
-      });
-    }
-
-    // Forward stripped path to the instance's own Durable Object.
-    const innerUrl = new URL(request.url);
-    innerUrl.pathname = innerPath;
-    const doRequest = new Request(innerUrl, request);
-    doRequest.headers.set(TRUSTED_INSTANCE_HEADER, instanceId);
-    doRequest.headers.set(TRUSTED_MODE_HEADER, mode);
-    doRequest.headers.set(TRUSTED_ORIGIN_HEADER, url.origin);
-    doRequest.headers.set(TRUSTED_BASE_PATH_HEADER, basePath);
-    doRequest.headers.delete(TRUSTED_TS_VERSION_HEADER);
-    doRequest.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
-    doRequest.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
-    doRequest.headers.delete(TRUSTED_OWNER_SUB_HEADER);
-    if (startUrl) {
-      doRequest.headers.set(TRUSTED_START_URL_HEADER, startUrl);
-    } else {
-      doRequest.headers.delete(TRUSTED_START_URL_HEADER);
-    }
-    doRequest.headers.set("x-forwarded-proto", url.protocol.replace(/:$/, ""));
-    doRequest.headers.set("x-forwarded-host", url.host);
-    doRequest.headers.set("x-forwarded-prefix", `/i/${token}`);
-
-    // If a signed-in user opens a read-write browser, pass their account-wide Tailscale
-    // config so every browser automatically inherits it without per-browser setup.
-    // The document load ("/") may refresh the session, and its HTML response carries the new
-    // cookie; asset and WebSocket requests read it without calling Bouncer. Bouncer trouble never
-    // breaks the browser itself.
-    let activeSessionForInstance: BouncerUser | null = null;
-    let instanceSessionCookies: string[] = [];
-    try {
-      const session = await bouncer.getSession(request, { refresh: innerPath === "/" });
-      activeSessionForInstance = session.user;
-      instanceSessionCookies = session.setCookie;
-    } catch (err) {
-      console.error("Could not read the Bouncer session for an instance request:", err);
-    }
-    const hasDashboardForInstance = Boolean(
-      activeSessionForInstance && !activeSessionForInstance.waitlisted,
-    );
-    if (
-      mode === "rw" &&
-      hasDashboardForInstance &&
-      activeSessionForInstance &&
-      (innerPath === "/" || innerPath === "/ws" || innerPath === "/_browsish/boot")
-    ) {
-      const [acctTs, ownedBySession] = await Promise.all([
-        env.BROWSISH_USERS.getByName(activeSessionForInstance.sub)
-          .getTailscaleInternalConfig()
-          .catch(() => null),
-        isOwnedUserInstanceId(activeSessionForInstance.sub, instanceId),
-      ]);
-      if (ownedBySession) {
-        await ensureUserQuota(env, activeSessionForInstance).catch(() => {});
-        doRequest.headers.set(TRUSTED_OWNER_SUB_HEADER, activeSessionForInstance.sub);
-      }
-      if (acctTs && acctTs.version > 0) {
-        doRequest.headers.set(TRUSTED_TS_VERSION_HEADER, String(acctTs.version));
-        doRequest.headers.set(TRUSTED_TS_AUTHKEY_HEADER, acctTs.authKey);
-        doRequest.headers.set(TRUSTED_TS_EXIT_NODE_HEADER, acctTs.exitNode);
-      }
-    }
-
-    const stub = env.BROWSISH.getByName(instanceId);
-    const res = await stub.fetch(doRequest);
-
-    // Preserve WebSocket 101 upgrades untouched.
-    if (res.status === 101) {
-      return res;
-    }
-
-    // Pass cold-boot status page through directly without injecting the browser chrome snippet.
-    if (res.headers.get("x-browsish-boot-page") === "1") {
-      const headers = new Headers(res.headers);
-      headers.delete("x-browsish-boot-page");
-      for (const cookie of instanceSessionCookies) headers.append("Set-Cookie", cookie);
-      return new Response(res.body, { status: res.status, headers });
-    }
-
-    // Wrap the dedicated HTTP/3 media stream in the Edge Worker's adaptive backpressure
-    // shedder right next to the user so slow last-mile links drop temporal layers cleanly
-    // without blocking the vector UI WebSocket.
-    if (innerPath === "/media-stream" && res.status === 200 && res.body) {
-      const headers = new Headers(res.headers);
-      headers.set("Content-Type", "application/octet-stream");
-      headers.set("Cache-Control", "no-store");
-      headers.set("X-Accel-Buffering", "no");
-      return new Response(createAdaptiveMediaStream(res.body), {
-        status: 200,
-        headers,
-      });
-    }
-
-    // Inject Share Read / Share Write controls + /api/ base-path shim into the main HTML page.
-    const contentType = res.headers.get("content-type") ?? "";
-    if (innerPath === "/" && contentType.includes("text/html")) {
-      const origin = url.origin;
-      const rToken =
-        mode === "r"
-          ? token
-          : await signToken(env.SHARED_SECRET, "r", instanceId, startUrl, verified.exp);
-      const readUrl = `${origin}/i/${rToken}/`;
-      const readWriteUrl =
-        mode === "rw" ? `${origin}/i/${token}/` : null;
-
-      const html = await res.text();
-      const pwaHeadTags =
-        (mode === "rw"
-          ? `<link rel="manifest" href="${basePath}manifest.webmanifest" />\n` +
-            `<link rel="apple-touch-icon" sizes="180x180" href="${basePath}icon-180.png" />\n`
-          : "") +
-        `<style>@media (max-width: 600px), (pointer: coarse) and (max-height: 520px) { #app { padding-top: env(safe-area-inset-top, 0px); } }</style>\n`;
-      const hasDashboard = hasDashboardForInstance;
-      let trackedRecord: UserInstanceRecord | null = null;
-      let accountInfo: {
-        identity: string;
-        isAdmin: boolean;
-        issuerHost: string;
-        mcpUrl: string;
-        trialLabel: string | null;
-        trialExhausted: boolean;
-      } | null = null;
-      let needsUpgrade = false;
-      let browserViewport: StoredViewportState | null = null;
-      if (hasDashboard && activeSessionForInstance) {
-        const userStub = env.BROWSISH_USERS.getByName(activeSessionForInstance.sub);
-        const [rec, quota, status] = await Promise.all([
-          mode === "rw"
-            ? userStub
-                .recordBrowserVisit({ userSub: activeSessionForInstance.sub, instanceId })
-                .catch(() => null)
-            : userStub.getInstanceById(instanceId).catch(() => null),
-          ensureUserQuota(env, activeSessionForInstance).catch(() => null),
-          mode === "rw"
-            ? fetchContainerStatus(env, instanceId).catch(() => null)
-            : Promise.resolve(null),
-        ]);
-        trackedRecord = rec;
-        needsUpgrade = Boolean(status?.needsUpgrade);
-        browserViewport = status?.viewport ?? null;
-        const identity =
-          activeSessionForInstance.username ||
-          activeSessionForInstance.name ||
-          (activeSessionForInstance.sub.length > 18
-            ? `${activeSessionForInstance.sub.slice(0, 14)}…`
-            : activeSessionForInstance.sub);
-        const trialLabel =
-          quota && quota.tier === "trial"
-            ? quota.exhausted
-              ? `Trial ended`
-              : `${formatRemainingDuration(quota.remainingMs ?? 0)} left`
-            : null;
-        accountInfo = {
-          identity,
-          isAdmin: Boolean(activeSessionForInstance.isAdmin),
-          issuerHost,
-          mcpUrl: `${origin.replace(/\/+$/, "")}/mcp`,
-          trialLabel,
-          trialExhausted: Boolean(quota && quota.tier === "trial" && quota.exhausted),
-        };
-      }
-      const snippet = buildInjectedClientSnippet({
-        basePath,
-        mode,
-        instanceId,
-        instanceLabel: trackedRecord?.label ?? null,
-        readUrl,
-        readWriteUrl,
-        hasDashboard,
-        account: accountInfo,
-        needsUpgrade,
-        browserViewport,
-        resizeCooldownMs: RESIZE_SUGGESTION_COOLDOWN_MS,
-      });
-      const injectedHtml = html.replace(
-        /(<script\b[^>]*\bsrc="\.\/assets\/index-[^"?]+\.js)(")/,
-        "$1?v=sw1$2",
-      );
-      const injected = injectedHtml.includes("</head>")
-        ? injectedHtml.replace("</head>", `${pwaHeadTags}${snippet}\n</head>`)
-        : `${pwaHeadTags}${snippet}\n${injectedHtml}`;
-
-      const headers = new Headers(res.headers);
-      headers.delete("content-length");
-      headers.set("Referrer-Policy", "no-referrer");
-      headers.set("Cache-Control", "no-store");
-      for (const cookie of instanceSessionCookies) headers.append("Set-Cookie", cookie);
-      return new Response(injected, { status: res.status, headers });
-    }
-
-    if (
-      innerPath.startsWith("/assets/index-") &&
-      innerPath.endsWith(".js") &&
-      res.status === 200
-    ) {
-      const originalJs = await res.text();
-      const patchedJs = shimSoftwareCanvasFallback(originalJs);
-      const headers = new Headers(res.headers);
-      headers.set("Referrer-Policy", "no-referrer");
-      if (patchedJs !== originalJs) {
-        headers.delete("content-length");
-        headers.delete("etag");
-        headers.set("Cache-Control", "no-store");
-      }
-      return new Response(patchedJs, {
-        status: res.status,
-        statusText: res.statusText,
-        headers,
-      });
-    }
-
-    // Add no-referrer on all other responses under /i/<token>/ so capability URLs never leak.
-    const headers = new Headers(res.headers);
-    headers.set("Referrer-Policy", "no-referrer");
-    return new Response(res.body, {
-      status: res.status,
-      statusText: res.statusText,
-      headers,
-    });
+    return serveCapabilityLink(request, env, url, bouncer, issuerHost);
   },
 } satisfies ExportedHandler<Env>;

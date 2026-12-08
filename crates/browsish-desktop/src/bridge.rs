@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::{debug, info, warn};
 use url::Url;
 
@@ -393,8 +394,13 @@ async fn run_single_bridge_session(
     snapshot: &Arc<RwLock<DeviceBridgeSnapshot>>,
     on_change: &Arc<dyn Fn() + Send + Sync>,
 ) -> SessionOutcome {
+    let mut req = match ws_url.into_client_request() {
+        Ok(req) => req,
+        Err(err) => return SessionOutcome::Error(format!("invalid URL: {err}")),
+    };
+    crate::link_grants::attach_to(&mut req);
     let connect_res = tokio::select! {
-        res = tokio_tungstenite::connect_async(ws_url) => res,
+        res = tokio_tungstenite::connect_async(req) => res,
         changed = cmd_rx.changed() => {
             return if changed.is_ok() { SessionOutcome::ConfigChanged } else { SessionOutcome::Closed };
         }

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node ./test-pwa.mjs && node ./test-bouncer.mjs && node ./test-tailscale.mjs && node ./test-quota.mjs && node ./test-mcp.mjs && node ./test-key-event-shim.mjs && node --test ./test-viewport-guard.mjs && node --test ./test-idle-policy.mjs && node ./test-media-stream.mjs",
+    "test": "node --test ./test-capability-link.mjs && node ./test-pwa.mjs && node ./test-bouncer.mjs && node ./test-tailscale.mjs && node ./test-quota.mjs && node ./test-mcp.mjs && node ./test-key-event-shim.mjs && node --test ./test-viewport-guard.mjs && node --test ./test-idle-policy.mjs && node ./test-media-stream.mjs",
     "mint": "node ./mint.mjs",
     "deploy": "cf deploy",
     "origin-key": "node ./scripts/generate-origin-key.mjs"
