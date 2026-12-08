@@ -58,6 +58,9 @@ const worker = defineWorker({
     BrowsishUser: exports.durableObject({
       storage: "sqlite",
     }),
+    BrowsishLinks: exports.durableObject({
+      storage: "sqlite",
+    }),
   },
   env: {
     BROWSISH: bindings.durableObject({
@@ -67,6 +70,15 @@ const worker = defineWorker({
     BROWSISH_USERS: bindings.durableObject({
       worker: "browsish",
       exportName: "BrowsishUser",
+    }),
+    LINKS: bindings.durableObject({
+      worker: "browsish",
+      exportName: "BrowsishLinks",
+    }),
+    // Lookups of unknown short links and tokens per client address (src/lookup_guard.ts).
+    LOOKUP_LIMITER: bindings.rateLimit({
+      namespace: "7301",
+      simple: { limit: 100, period: 60 },
     }),
     PROFILE_MIGRATIONS: bindings.r2({
       name: profileBucket,

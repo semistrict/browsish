@@ -122,7 +122,9 @@ which answers
 
 With a cookie jar, \`curl -b jar -c jar -X POST "\${BROWSISH_LINK}${tokenPath}"\` refreshes the cookies in
 the jar instead (and the answer leaves the tokens out). A 401 means this device has lost the link
-(its grant expired or was revoked): ask whoever shared it for a new link.
+(its grant expired or was revoked): ask whoever shared it for a new link. A 429 means too many
+links or tokens the server does not know came from your address: check what you copied, and wait
+a minute.
 `;
 }
 

@@ -9,8 +9,10 @@
 // A tab link (the Share buttons') reaches one tab, named by `<boot id>.<tab id>` (see
 // crates/browsish-server/src/tab_link.rs), and only the requests that tab needs (tabLinkReaches).
 //
-// Tokens are HS256 JWTs ({m, i, u?, t?, exp}) signed with SHARED_SECRET; mint.mjs mints the same
-// format offline. A tab link's mode is "tr" or "trw" rather than "r" or "rw", so a Worker from
+// The Worker mints short links: /i/<12 characters>/, an ID naming a record in the link registry
+// (link_registry.ts), short enough for an agent to copy. Before those, and still from mint.mjs
+// (which mints offline, with no registry to write to), tokens are HS256 JWTs ({m, i, u?, t?,
+// exp}) signed with SHARED_SECRET; both kinds open the same way. A tab link's mode is "tr" or "trw" rather than "r" or "rw", so a Worker from
 // before tab links refuses it instead of opening the whole browser. Legacy v1 tokens
 // (<r|rw>.<instanceId>.<sig>) still verify.
 

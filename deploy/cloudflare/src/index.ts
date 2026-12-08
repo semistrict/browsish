@@ -29,7 +29,6 @@ import {
   type Capability,
   INSTANCE_ID_RE,
   LINK_TTL_SEC,
-  mintLinkUrl,
   sanitizeStartUrl,
   TAB_KEY_RE,
   tabLinkReaches,
@@ -44,13 +43,28 @@ import {
   DEVICE_GRANT_PARAM,
   type DeviceGrantBackend,
   DeviceGrantStore,
-  type GrantState,
+  type GrantRef,
   homeScreenStartUrl,
+  type IssuedDevice,
   type PresentedBy,
   type RefreshOutcome,
   TOKEN_PATH,
   withoutDeviceCredentials,
 } from "./device_grants.ts";
+import { BrowsishLinks } from "./link_registry_do.ts";
+import {
+  type LinkRegistry,
+  mintShortLinkUrl,
+  resolveShortLink,
+  SHORT_LINK_RE,
+  shardOfLink,
+} from "./link_registry.ts";
+import {
+  lookupSpender,
+  RateLimited,
+  type RateLimiter,
+  rateLimitedResponse,
+} from "./lookup_guard.ts";
 import {
   bouncerClientFor,
   handleBouncerRequest,
@@ -132,11 +146,15 @@ import {
   WS_CLOSE_ASLEEP_REASON,
 } from "./idle_policy";
 
-export { BrowsishUser };
+export { BrowsishLinks, BrowsishUser };
 
 export interface Env extends BouncerEnv, ProfileVolumeEnv {
   BROWSISH: DurableObjectNamespace<BrowsishContainer>;
   BROWSISH_USERS: DurableObjectNamespace<BrowsishUser>;
+  /** The link registry's shards (link_registry.ts). */
+  LINKS: DurableObjectNamespace<BrowsishLinks>;
+  /** The rate limit on unknown token lookups (lookup_guard.ts); absent in local tests. */
+  LOOKUP_LIMITER?: RateLimiter;
   PROFILE_MIGRATIONS: R2Bucket;
   SHARED_SECRET: string;
   BROWSISH_NEW_USER_LIMIT_MINUTES?: string;
@@ -2909,27 +2927,36 @@ export class BrowsishContainer extends DurableObject<Env> {
 
   // The Worker's DeviceGrantBackend (deviceGrantBackend): the store, on this object's clock.
 
-  async issueDeviceGrant(linkKey: string): Promise<GrantState> {
+  async issueDeviceGrant(linkKey: string): Promise<IssuedDevice> {
     return this.deviceGrants.issue(linkKey, Math.floor(Date.now() / 1000));
   }
 
   async refreshDeviceGrant(
     linkKey: string,
-    family: string,
-    generation: number,
+    presented: GrantRef,
     presentedBy: PresentedBy,
   ): Promise<RefreshOutcome> {
-    return this.deviceGrants.refresh(
-      linkKey,
-      family,
-      generation,
-      presentedBy,
-      Math.floor(Date.now() / 1000),
-    );
+    return this.deviceGrants.refresh(linkKey, presented, presentedBy, Math.floor(Date.now() / 1000));
   }
 
-  async homeScreenDeviceGrant(linkKey: string, parent: string): Promise<GrantState | null> {
-    return this.deviceGrants.homeScreenGrant(linkKey, parent, Math.floor(Date.now() / 1000));
+  async checkDeviceAccess(
+    linkKey: string,
+    access: string,
+  ): Promise<{ family: string; expiresAt: number } | null> {
+    return this.deviceGrants.checkAccess(linkKey, access, Math.floor(Date.now() / 1000));
+  }
+
+  async homeScreenDeviceGrant(
+    linkKey: string,
+    parent: string,
+    presentedGrants: string[],
+  ): Promise<string | null> {
+    return this.deviceGrants.homeScreenGrant(
+      linkKey,
+      parent,
+      presentedGrants,
+      Math.floor(Date.now() / 1000),
+    );
   }
 
   private initSchema(): void {
@@ -5381,17 +5408,28 @@ function appendSetCookie(res: Response, setCookie: readonly string[]): Response 
 }
 
 async function buildInstanceUrls(
-  secret: string,
+  env: Env,
   origin: string,
   record: UserInstanceRecord,
 ): Promise<{ readWriteUrl: string; readUrl: string }> {
   // The owner's own links (dashboard, MCP, desktop app) reach the whole browser.
   const target = { instanceId: record.instance_id, startUrl: record.start_url, tab: null };
+  const registry = linkRegistry(env);
   const [readWriteUrl, readUrl] = await Promise.all([
-    mintLinkUrl(secret, origin, { ...target, mode: "rw" }),
-    mintLinkUrl(secret, origin, { ...target, mode: "r" }),
+    mintShortLinkUrl(registry, origin, { ...target, mode: "rw" }),
+    mintShortLinkUrl(registry, origin, { ...target, mode: "r" }),
   ]);
   return { readWriteUrl, readUrl };
+}
+
+/** The link registry (link_registry.ts), in its shards' Durable Objects. */
+function linkRegistry(env: Env): LinkRegistry {
+  const shard = (name: string) => env.LINKS.getByName(name);
+  return {
+    mint: (name, cap) => shard(name).mint(name, cap),
+    get: (name, id) => shard(name).get(id),
+    markOpened: (name, id) => shard(name).markOpened(id),
+  };
 }
 
 /**
@@ -5611,7 +5649,7 @@ function createUserMcpBackend(
   ): Promise<McpInstanceSummary> => {
     const [status, urls] = await Promise.all([
       fetchContainerDetailedStatus(env, record.instance_id),
-      buildInstanceUrls(env.SHARED_SECRET, origin, record),
+      buildInstanceUrls(env, origin, record),
     ]);
     return {
       slug: record.slug,
@@ -5723,7 +5761,7 @@ function createUserMcpBackend(
 
       const [detail, urls, tabsRes] = await Promise.all([
         fetchContainerDetailedStatus(env, record.instance_id),
-        buildInstanceUrls(env.SHARED_SECRET, origin, record),
+        buildInstanceUrls(env, origin, record),
         env.BROWSISH.getByName(record.instance_id)
           .fetch(
             new Request("http://container/_browsish/internal/tabs", {
@@ -6250,6 +6288,23 @@ function createUserMcpBackend(
 async function serveCapabilityLink(
   request: Request,
   env: Env,
+  ctx: ExecutionContext,
+  url: URL,
+  bouncer: BouncerClient,
+  issuerHost: string,
+): Promise<Response> {
+  try {
+    return await openCapabilityLink(request, env, ctx, url, bouncer, issuerHost);
+  } catch (err) {
+    if (err instanceof RateLimited) return rateLimitedResponse();
+    throw err;
+  }
+}
+
+async function openCapabilityLink(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
   url: URL,
   bouncer: BouncerClient,
   issuerHost: string,
@@ -6257,7 +6312,11 @@ async function serveCapabilityLink(
   const rest = url.pathname.slice(3); // after "/i/"
   const slash = rest.indexOf("/");
   const token = slash === -1 ? rest : rest.slice(0, slash);
-  const link = await verifyLinkToken(env.SHARED_SECRET, token);
+  const spendLookup = lookupSpender(env.LOOKUP_LIMITER, request);
+  const shortLink = SHORT_LINK_RE.test(token);
+  const link = shortLink
+    ? await resolveShortLink(linkRegistry(env), token, spendLookup)
+    : await verifyLinkToken(env.SHARED_SECRET, token);
   if (!link) {
     return new Response("Invalid or unauthorized instance link\n", {
       status: 403,
@@ -6344,7 +6403,7 @@ async function serveCapabilityLink(
       secret: env.SHARED_SECRET,
       token,
       link,
-      grants: deviceGrantBackend(env, link.instanceId),
+      grants: deviceGrantBackend(env, link.instanceId, spendLookup),
     },
     {
       kind: isTokenRequest ? "token" : isPageLoad && request.method === "GET" ? "page" : "other",
@@ -6358,6 +6417,14 @@ async function serveCapabilityLink(
     },
   );
   setCookies.push(...admission.setCookies);
+  // The link made a device: keep its record once its window closes (link_registry.ts).
+  if (shortLink && admission.admitted && admission.source === "window" && admission.tokens) {
+    ctx.waitUntil(
+      linkRegistry(env)
+        .markOpened(shardOfLink(token), token)
+        .catch((err) => console.error("Could not mark a link opened:", err)),
+    );
+  }
 
   if (isTokenRequest) {
     const fromCookies = carriesDeviceCookies(request.headers.get("cookie"));
@@ -6439,7 +6506,7 @@ async function serveCapabilityLink(
       session,
       ownedBySession,
       issuerHost,
-      homeScreenParent: admission.holdsGrant ? admission.device : null,
+      device: admission.device,
       accessExpiresAt: admission.accessExpiresAt,
     });
   } catch (err) {
@@ -6453,15 +6520,45 @@ async function serveCapabilityLink(
 }
 
 /** A browser's device grants (device_grants.ts), in its Durable Object. */
-function deviceGrantBackend(env: Env, instanceId: string): DeviceGrantBackend {
+/**
+ * A browser's device grants (device_grants.ts), in its Durable Object. Access tokens it vouched
+ * for are cached for ACCESS_CACHE_MS (so a revoked device's last ones may work that much longer);
+ * any other access token or grant looked up costs `spendLookup` (lookup_guard.ts).
+ */
+function deviceGrantBackend(
+  env: Env,
+  instanceId: string,
+  spendLookup: () => Promise<void>,
+): DeviceGrantBackend {
   const browser = () => env.BROWSISH.getByName(instanceId);
   return {
     issue: (key) => browser().issueDeviceGrant(key),
-    refresh: (key, family, generation, presentedBy) =>
-      browser().refreshDeviceGrant(key, family, generation, presentedBy),
-    homeScreenGrant: (key, parent) => browser().homeScreenDeviceGrant(key, parent),
+    refresh: async (key, presented, presentedBy) => {
+      await spendLookup();
+      return browser().refreshDeviceGrant(key, presented, presentedBy);
+    },
+    checkAccess: async (key, access) => {
+      const cacheKey = `${key}:${access}`;
+      const cached = cachedAccess.get(cacheKey);
+      if (cached && cached.until > Date.now() && cached.expiresAt * 1000 > Date.now()) {
+        return { family: cached.family, expiresAt: cached.expiresAt };
+      }
+      await spendLookup();
+      const found = await browser().checkDeviceAccess(key, access);
+      if (found) {
+        if (cachedAccess.size >= MAX_CACHED_ACCESS) cachedAccess.clear();
+        cachedAccess.set(cacheKey, { ...found, until: Date.now() + ACCESS_CACHE_MS });
+      }
+      return found;
+    },
+    homeScreenGrant: (key, parent, presentedGrants) =>
+      browser().homeScreenDeviceGrant(key, parent, presentedGrants),
   };
 }
+
+const ACCESS_CACHE_MS = 60 * 1000;
+const MAX_CACHED_ACCESS = 4096;
+const cachedAccess = new Map<string, { family: string; expiresAt: number; until: number }>();
 
 /** The device grant in a TOKEN_PATH request's body (`refresh_token`, as a form or JSON). */
 async function readBodyGrant(request: Request): Promise<string | null> {
@@ -6537,8 +6634,8 @@ async function serveInstance(params: {
   session: BouncerUser | null;
   ownedBySession: boolean;
   issuerHost: string;
-  /** The link's device making the request, when it holds its grant (Admitted.holdsGrant). */
-  homeScreenParent: string | null;
+  /** The link's device making the request, if it is one. */
+  device: string | null;
   /** When the device's access token runs out (Unix seconds), if known. */
   accessExpiresAt: number | null;
 }): Promise<Response> {
@@ -6578,9 +6675,9 @@ async function serveInstance(params: {
     const sharedTab = found.key;
     const target = { instanceId, startUrl, tab: sharedTab };
     const [readUrl, readWriteUrl] = await Promise.all([
-      mintLinkUrl(env.SHARED_SECRET, url.origin, { ...target, mode: "r" }),
+      mintShortLinkUrl(linkRegistry(env), url.origin, { ...target, mode: "r" }),
       mode === "rw"
-        ? mintLinkUrl(env.SHARED_SECRET, url.origin, { ...target, mode: "rw" })
+        ? mintShortLinkUrl(linkRegistry(env), url.origin, { ...target, mode: "rw" })
         : Promise.resolve(null),
     ]);
     return Response.json(
@@ -6600,8 +6697,9 @@ async function serveInstance(params: {
     const startUrl = await homeScreenStartUrl(
       env.SHARED_SECRET,
       token,
-      deviceGrantBackend(env, instanceId),
-      params.homeScreenParent,
+      deviceGrantBackend(env, instanceId, async () => {}),
+      params.device,
+      request.headers.get("cookie"),
     );
     return new Response(renderManifest(basePath, instanceId, startUrl), {
       status: 200,
@@ -6840,7 +6938,7 @@ async function serveInstance(params: {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const bouncer = bouncerClientFor(env, url.origin);
     const issuerHost = new URL(bouncer.issuer).host;
@@ -7041,7 +7139,7 @@ export default {
         await bindInstanceOwner(env, ensured.instance.instance_id, resolved.user.sub);
       }
       await userStub.touchBrowser(resolved.user.sub).catch(() => null);
-      const urls = await buildInstanceUrls(env.SHARED_SECRET, url.origin, ensured.instance);
+      const urls = await buildInstanceUrls(env, url.origin, ensured.instance);
       return appendSetCookie(
         new Response(null, {
           status: 302,
@@ -7408,7 +7506,7 @@ export default {
         const record = ensured.instance;
         const [status, urls] = await Promise.all([
           fetchContainerStatus(env, record.instance_id),
-          buildInstanceUrls(env.SHARED_SECRET, url.origin, record),
+          buildInstanceUrls(env, url.origin, record),
         ]);
         return {
           slug: record.slug,
@@ -7471,7 +7569,7 @@ export default {
           await bindInstanceOwner(env, ensured.instance.instance_id, resolved.user.sub);
         }
         const updated = (await userStub.touchBrowser(resolved.user.sub)) ?? ensured.instance;
-        const urls = await buildInstanceUrls(env.SHARED_SECRET, url.origin, updated);
+        const urls = await buildInstanceUrls(env, url.origin, updated);
         return appendSetCookie(
           Response.json(
             { ok: true, readWriteUrl: urls.readWriteUrl, readUrl: urls.readUrl },
@@ -7591,6 +7689,6 @@ export default {
         },
       });
     }
-    return serveCapabilityLink(request, env, url, bouncer, issuerHost);
+    return serveCapabilityLink(request, env, ctx, url, bouncer, issuerHost);
   },
 } satisfies ExportedHandler<Env>;
