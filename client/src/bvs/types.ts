@@ -366,7 +366,37 @@ export type ServerMessage =
       surfaceId: bigint;
       configSeq: number;
       timestampUs: bigint;
+    }
+  | {
+      kind: "MultiplayerState";
+      selfPeerId: number;
+      maxSeats: number;
+      sharedViewportW: number;
+      sharedViewportH: number;
+      peers: MultiplayerPeer[];
     };
+
+export const MAX_MULTIPLAYER_SEATS = 4;
+export const SEAT_SPECTATOR = 0xff;
+export const PEER_FLAG_READ_ONLY = 1 << 0;
+export const PEER_FLAG_CURSOR_VISIBLE = 1 << 1;
+export const PEER_FLAG_TYPING = 1 << 2;
+
+export interface MultiplayerPeer {
+  peerId: number;
+  seat: number;
+  color: number;
+  name: string;
+  tabId: number;
+  viewportW: number;
+  viewportH: number;
+  cursorX: number;
+  cursorY: number;
+  cursorKind: number;
+  buttons: number;
+  flags: number;
+  clickSeq: number;
+}
 
 export const MEDIA_CODEC_BIT_H264 = 1 << 0;
 export const MEDIA_CODEC_BIT_VP8 = 1 << 1;

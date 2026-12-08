@@ -187,6 +187,8 @@ const TRUSTED_TS_EXIT_NODE_HEADER = "x-browsish-ts-exit-node";
 const TRUSTED_OWNER_SUB_HEADER = "x-browsish-owner-sub";
 /** A tab link's tab (`<boot id>.<tab id>`); the container reads it too (tab_link.rs). */
 const TRUSTED_TAB_HEADER = "x-browsish-tab";
+/** Signed-in viewer display name forwarded to multiplayer presence (stripped from untrusted clients). */
+const TRUSTED_VIEWER_NAME_HEADER = "x-browsish-viewer-name";
 
 class QuotaExceededError extends Error {
   readonly quota: UserQuotaSummary;
@@ -4030,8 +4032,8 @@ export class BrowsishContainer extends DurableObject<Env> {
               }
               return;
             }
-            // Track the browser's viewport state for cross-device resize suggestions.
-            this.recordViewportState(vp, out[3] === 0x81);
+            // Track the shared envelope viewport state for cross-device resize suggestions.
+            this.recordViewportState(this.rwViewports.envelopeViewport() ?? vp, out[3] === 0x81);
           }
         }
         try {
@@ -4276,6 +4278,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     const basePath = request.headers.get(TRUSTED_BASE_PATH_HEADER);
     const ownerSubHeader = request.headers.get(TRUSTED_OWNER_SUB_HEADER);
     const tab = request.headers.get(TRUSTED_TAB_HEADER);
+    const viewerName = request.headers.get(TRUSTED_VIEWER_NAME_HEADER);
     if (!instanceId || (mode !== "r" && mode !== "rw")) {
       return new Response("Forbidden\n", { status: 403 });
     }
@@ -5323,11 +5326,15 @@ export class BrowsishContainer extends DurableObject<Env> {
     forwarded.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
     forwarded.headers.delete(TRUSTED_OWNER_SUB_HEADER);
     forwarded.headers.delete(TRUSTED_TAB_HEADER);
+    forwarded.headers.delete(TRUSTED_VIEWER_NAME_HEADER);
     if (mode === "r") {
       forwarded.headers.set("x-browsish-readonly", "1");
     }
     if (tab) {
       forwarded.headers.set(TRUSTED_TAB_HEADER, tab);
+    }
+    if (viewerName) {
+      forwarded.headers.set(TRUSTED_VIEWER_NAME_HEADER, viewerName);
     }
 
     if (isWsUpgrade) {
@@ -6741,6 +6748,13 @@ async function serveInstance(params: {
   doRequest.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
   doRequest.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
   doRequest.headers.delete(TRUSTED_OWNER_SUB_HEADER);
+  doRequest.headers.delete(TRUSTED_VIEWER_NAME_HEADER);
+  if (session) {
+    const rawName = (session.name || session.username || "").trim().slice(0, 28);
+    if (rawName) {
+      doRequest.headers.set(TRUSTED_VIEWER_NAME_HEADER, rawName);
+    }
+  }
   if (tab) {
     doRequest.headers.set(TRUSTED_TAB_HEADER, tab);
   } else {

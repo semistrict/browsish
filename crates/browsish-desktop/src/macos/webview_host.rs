@@ -1305,7 +1305,15 @@ impl HostState {
                     view.reconnect();
                 }
             }
-            "cancelFling" | "setNetProfile" | "resetBench" => {}
+            "presenceUpdate" => {
+                let name = arg_str(0);
+                let cursor_visible = arg_u32(1).min(2) as u8;
+                view.transport.send(ClientMessage::PresenceUpdate {
+                    name,
+                    cursor_visible,
+                });
+            }
+            "setMultiplayerActive" | "cancelFling" | "setNetProfile" | "resetBench" => {}
             _ => debug!(name, "unhandled native view command"),
         }
     }
@@ -1733,6 +1741,42 @@ fn server_msg_to_js_event(msg: &ServerMessage) -> Option<Value> {
             "canGoBack": can_go_back,
             "canGoForward": can_go_forward,
         })),
+        ServerMessage::MultiplayerState {
+            self_peer_id,
+            max_seats,
+            shared_viewport_w,
+            shared_viewport_h,
+            peers,
+        } => {
+            let wire_peers: Vec<Value> = peers
+                .iter()
+                .map(|p| {
+                    json!({
+                        "peerId": p.peer_id,
+                        "seat": p.seat,
+                        "color": p.color,
+                        "name": p.name,
+                        "tabId": p.tab_id,
+                        "viewportW": p.viewport_w,
+                        "viewportH": p.viewport_h,
+                        "cursorX": p.cursor_x,
+                        "cursorY": p.cursor_y,
+                        "cursorKind": p.cursor_kind as u8,
+                        "buttons": p.buttons,
+                        "flags": p.flags,
+                        "clickSeq": p.click_seq,
+                    })
+                })
+                .collect();
+            Some(json!({
+                "type": "multiplayerState",
+                "selfPeerId": self_peer_id,
+                "maxSeats": max_seats,
+                "sharedViewportW": shared_viewport_w,
+                "sharedViewportH": shared_viewport_h,
+                "peers": wire_peers,
+            }))
+        }
         // Rendering-only messages stay 100% in native Rust + Metal GPU!
         ServerMessage::HelloAck { .. }
         | ServerMessage::DefineFont { .. }

@@ -27,6 +27,7 @@ All strings are UTF-8 encoded as `u16 byte_len` followed by `byte_len` bytes.
 | `0x06` | `SceneFrame` | Lightweight compositor tree (`frame_seq`, `ack_input_seq`, `ScrollNode[]`, `LayerQuad[]`) |
 | `0x07` | `PageMeta` | URL, title, cursor shape, navigation state |
 | `0x09` | `TabList` | Active tab id + targets (`tab_id u32`, `kind u8`, title, URL, loading, favicon, owning extension id). `kind`: 0 tab, 1 extension popup, 2 extension side panel, 3 offscreen document. The active target is always a tab; clients show only tabs in the tab strip and draw popups and side panels next to the page over their own connections (see below) |
+| `0x16` | `MultiplayerState` | Live multiplayer roster (up to 4 active seats + spectators), shared envelope viewport (`max(w) × max(h)`), and each peer's seat, color, display name, viewport, live cursor position/shape, buttons, typing flag, and click pulse sequence |
 
 ## PaintOp Opcodes (inside `DefineDisplayList`)
 
@@ -60,6 +61,7 @@ All strings are UTF-8 encoded as `u16 byte_len` followed by `byte_len` bytes.
 | `0x84` | `ScrollEvent` | Scroll delta + client's predicted scroll offset (`seq`, `scroll_id`, deltas, predicted) |
 | `0x85` | `KeyEvent` | Key down/up (`seq`, modifiers, code, key, text) |
 | `0x86` | `NavAction` | Back / Forward / Reload |
+| `0x90` | `PresenceUpdate` | Optional display name update and cursor visibility (`0` hidden, `1` visible, `2` unchanged) |
 
 ## Optimistic Local Scroll & Reconciliation
 

@@ -162,6 +162,7 @@ export class BrowsishRenderer {
   private pendingResizeUntilMs = 0;
   private pendingResizeW = 0;
   private pendingResizeH = 0;
+  private multiplayerActive = false;
 
   private typefaces = new Map<bigint, Typeface>();
   private fallbackTypeface: Typeface | null = null;
@@ -359,14 +360,24 @@ export class BrowsishRenderer {
     return { surface: swSurface, backend: "Software", grContext: null };
   }
 
+  setMultiplayerActive(active: boolean): void {
+    this.multiplayerActive = active;
+    if (active && this.pendingResizeUntilMs !== 0) {
+      this.pendingResizeUntilMs = 0;
+      this.dirty = true;
+    }
+  }
+
   resize(cssWidth: number, cssHeight: number, dpr: number): void {
     this.dpr = dpr || 1;
     this.cssWidth = Math.max(1, cssWidth);
     this.cssHeight = Math.max(1, cssHeight);
     this.viewZoom.setViewport(this.cssWidth, this.cssHeight);
     // Keep the existing scene pinned 1:1 at top-left on the page's clearColor while
-    // waiting for the remote browser to reflow, avoiding pillarbox/scale jumps.
-    this.pendingResizeUntilMs = performance.now() + 900;
+    // waiting for the remote browser to reflow, avoiding pillarbox/scale jumps in solo mode.
+    // In multiplayer, the shared envelope viewport may intentionally remain larger than this
+    // viewer, so fit immediately without stalling.
+    this.pendingResizeUntilMs = this.multiplayerActive ? 0 : performance.now() + 900;
     this.pendingResizeW = this.cssWidth;
     this.pendingResizeH = this.cssHeight;
     const pxW = Math.max(1, Math.round(this.cssWidth * this.dpr));

@@ -29,6 +29,7 @@ pub const MSG_CURSOR_REGIONS: u8 = 0x12;
 pub const MSG_CONTEXT_MENU: u8 = 0x13;
 pub const MSG_CONFIGURE_EXTERNAL_VIDEO: u8 = 0x14;
 pub const MSG_PRESENT_EXTERNAL_TEXTURE: u8 = 0x15;
+pub const MSG_MULTIPLAYER_STATE: u8 = 0x16;
 
 pub const fn is_media_message(msg_type: u8) -> bool {
     matches!(
@@ -56,6 +57,7 @@ const MSG_FIND_IN_PAGE: u8 = 0x8C;
 const MSG_SELECT_OPTION: u8 = 0x8D;
 const MSG_CONTEXT_MENU_REQ: u8 = 0x8E;
 const MSG_MEDIA_FEEDBACK: u8 = 0x8F;
+const MSG_PRESENCE_UPDATE: u8 = 0x90;
 
 const OP_SAVE: u8 = 0x01;
 const OP_RESTORE: u8 = 0x02;
@@ -1497,6 +1499,36 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             w.u64(*timestamp_us);
             MSG_PRESENT_EXTERNAL_TEXTURE
         }
+        ServerMessage::MultiplayerState {
+            self_peer_id,
+            max_seats,
+            shared_viewport_w,
+            shared_viewport_h,
+            peers,
+        } => {
+            w.u32(*self_peer_id);
+            w.u8(*max_seats);
+            w.f32(*shared_viewport_w);
+            w.f32(*shared_viewport_h);
+            let count = peers.len().min(u16::MAX as usize);
+            w.u16(count as u16);
+            for p in &peers[..count] {
+                w.u32(p.peer_id);
+                w.u8(p.seat);
+                w.u32(p.color);
+                w.str(&p.name);
+                w.u32(p.tab_id);
+                w.f32(p.viewport_w);
+                w.f32(p.viewport_h);
+                w.f32(p.cursor_x);
+                w.f32(p.cursor_y);
+                w.u8(p.cursor_kind as u8);
+                w.u8(p.buttons);
+                w.u8(p.flags);
+                w.u32(p.click_seq);
+            }
+            MSG_MULTIPLAYER_STATE
+        }
     };
     let meta = match msg {
         ServerMessage::UpdateExternalTexture { is_keyframe: true, .. } => MEDIA_FLAG_KEYFRAME,
@@ -1917,6 +1949,52 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
             config_seq: r.u32()?,
             timestamp_us: r.u64()?,
         }),
+        MSG_MULTIPLAYER_STATE => {
+            let self_peer_id = r.u32()?;
+            let max_seats = r.u8()?;
+            let shared_viewport_w = r.f32()?;
+            let shared_viewport_h = r.f32()?;
+            let count = r.u16()? as usize;
+            let mut peers = Vec::with_capacity(count.min(64));
+            for _ in 0..count {
+                let peer_id = r.u32()?;
+                let seat = r.u8()?;
+                let color = r.u32()?;
+                let name = r.str()?;
+                let tab_id = r.u32()?;
+                let viewport_w = r.f32()?;
+                let viewport_h = r.f32()?;
+                let cursor_x = r.f32()?;
+                let cursor_y = r.f32()?;
+                let cursor_raw = r.u8()?;
+                let cursor_kind = CursorKind::from_u8(cursor_raw).unwrap_or(CursorKind::Default);
+                let buttons = r.u8()?;
+                let flags = r.u8()?;
+                let click_seq = r.u32()?;
+                peers.push(MultiplayerPeer {
+                    peer_id,
+                    seat,
+                    color,
+                    name,
+                    tab_id,
+                    viewport_w,
+                    viewport_h,
+                    cursor_x,
+                    cursor_y,
+                    cursor_kind,
+                    buttons,
+                    flags,
+                    click_seq,
+                });
+            }
+            Ok(ServerMessage::MultiplayerState {
+                self_peer_id,
+                max_seats,
+                shared_viewport_w,
+                shared_viewport_h,
+                peers,
+            })
+        }
         other => Err(DecodeError::UnknownMessageType(other)),
     }
 }
@@ -2544,6 +2622,14 @@ pub fn encode_client_message(msg: &ClientMessage) -> Vec<u8> {
             w.u64(*request_keyframe_surface_id);
             MSG_MEDIA_FEEDBACK
         }
+        ClientMessage::PresenceUpdate {
+            name,
+            cursor_visible,
+        } => {
+            w.str(name);
+            w.u8(*cursor_visible);
+            MSG_PRESENCE_UPDATE
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -2640,6 +2726,10 @@ pub fn decode_client_message(frame: &[u8]) -> Result<ClientMessage, DecodeError>
             last_mile_kbps: r.u32()?,
             supported_codecs: r.u8()?,
             request_keyframe_surface_id: r.u64()?,
+        }),
+        MSG_PRESENCE_UPDATE => Ok(ClientMessage::PresenceUpdate {
+            name: r.str()?,
+            cursor_visible: r.u8()?,
         }),
         other => Err(DecodeError::UnknownMessageType(other)),
     }
@@ -3085,5 +3175,58 @@ mod tests {
         };
         let encoded_fb = encode_client_message(&fb);
         assert_eq!(decode_client_message(&encoded_fb).unwrap(), fb);
+    }
+
+    #[test]
+    fn roundtrip_multiplayer_state_and_presence_update() {
+        let state = ServerMessage::MultiplayerState {
+            self_peer_id: 2,
+            max_seats: MAX_MULTIPLAYER_SEATS,
+            shared_viewport_w: 1920.0,
+            shared_viewport_h: 1080.0,
+            peers: vec![
+                MultiplayerPeer {
+                    peer_id: 1,
+                    seat: 0,
+                    color: 0xFF38_BDF8,
+                    name: "Alice".to_string(),
+                    tab_id: 1,
+                    viewport_w: 1920.0,
+                    viewport_h: 900.0,
+                    cursor_x: 412.5,
+                    cursor_y: 220.0,
+                    cursor_kind: CursorKind::Pointer,
+                    buttons: 1,
+                    flags: PEER_FLAG_CURSOR_VISIBLE | PEER_FLAG_TYPING,
+                    click_seq: 7,
+                },
+                MultiplayerPeer {
+                    peer_id: 2,
+                    seat: 1,
+                    color: 0xFFFB_7185,
+                    name: "Bob".to_string(),
+                    tab_id: 1,
+                    viewport_w: 1440.0,
+                    viewport_h: 1080.0,
+                    cursor_x: 800.0,
+                    cursor_y: 600.0,
+                    cursor_kind: CursorKind::Text,
+                    buttons: 0,
+                    flags: PEER_FLAG_CURSOR_VISIBLE,
+                    click_seq: 3,
+                },
+            ],
+        };
+        let encoded = encode_server_message(&state);
+        assert_eq!(encoded[3], MSG_MULTIPLAYER_STATE);
+        assert!(!is_media_message(encoded[3]));
+        assert_eq!(decode_server_message(&encoded).unwrap(), state);
+
+        let presence = ClientMessage::PresenceUpdate {
+            name: "Alice".to_string(),
+            cursor_visible: 0,
+        };
+        let encoded_presence = encode_client_message(&presence);
+        assert_eq!(decode_client_message(&encoded_presence).unwrap(), presence);
     }
 }

@@ -3,7 +3,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bvs_proto::{LayerQuad, LayerQuadKind, content_id, is_media_message};
+use bvs_proto::{
+    LayerQuad, LayerQuadKind, ServerMessage, content_id, decode_server_message,
+    encode_server_message, is_media_message,
+};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 
@@ -67,6 +70,7 @@ impl SubscriberFilter {
 
 struct ActiveSubscriber {
     id: u64,
+    client_id: u64,
     tx: mpsc::Sender<Vec<u8>>,
     known: Arc<Mutex<ClientKnownResources>>,
     filter: SubscriberFilter,
@@ -94,6 +98,37 @@ struct SessionSnapshot {
     latest_meta: Option<Vec<u8>>,
     latest_cursor_regions: Option<Vec<u8>>,
     latest_a11y: Option<Vec<u8>>,
+    /// Per-client acknowledged scroll input sequence numbers so concurrent multiplayer
+    /// scrollers reconcile independently without clobbering each other's `ack_input_seq`.
+    client_scroll_acks: HashMap<u64, u64>,
+}
+
+/// Stamps `ack_input_seq` into an encoded BVS `SceneFrame` envelope for a specific client.
+fn stamp_scene_ack(frame: &[u8], ack: u64) -> Vec<u8> {
+    // Uncompressed SceneFrame envelope: [10-byte header][frame_seq:u64][ack_input_seq:u64]...
+    if frame.len() >= 26 && frame[3] == 0x06 && (frame[4] & 1) == 0 {
+        let mut out = frame.to_vec();
+        out[18..26].copy_from_slice(&ack.to_le_bytes());
+        return out;
+    }
+    if let Ok(mut msg) = decode_server_message(frame)
+        && let ServerMessage::SceneFrame { ack_input_seq, .. } = &mut msg
+    {
+        if *ack_input_seq == ack {
+            return frame.to_vec();
+        }
+        *ack_input_seq = ack;
+        return encode_server_message(&msg);
+    }
+    frame.to_vec()
+}
+
+fn scene_for_subscriber(snap: &SessionSnapshot, sub: &ActiveSubscriber, frame: &[u8]) -> Vec<u8> {
+    if sub.client_id == 0 {
+        return frame.to_vec();
+    }
+    let ack = snap.client_scroll_acks.get(&sub.client_id).copied().unwrap_or(0);
+    stamp_scene_ack(frame, ack)
 }
 
 pub fn scene_layer_topology(layers: &[LayerQuad]) -> Vec<(u32, u8, u64)> {
@@ -173,8 +208,36 @@ impl SessionSink {
         self.attach_filtered(tx, known, SubscriberFilter::All)
     }
 
+    pub fn note_client_scroll_ack(&self, client_id: u64, seq: u64) {
+        if client_id == 0 {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap();
+        let entry = guard.0.client_scroll_acks.entry(client_id).or_insert(0);
+        if seq > *entry {
+            *entry = seq;
+        }
+    }
+
+    pub fn clear_client_ack(&self, client_id: u64) {
+        if client_id == 0 {
+            return;
+        }
+        self.state.lock().unwrap().0.client_scroll_acks.remove(&client_id);
+    }
+
     pub fn attach_filtered(
         &self,
+        tx: mpsc::Sender<Vec<u8>>,
+        known: Arc<Mutex<ClientKnownResources>>,
+        filter: SubscriberFilter,
+    ) -> u64 {
+        self.attach_client(0, tx, known, filter)
+    }
+
+    pub fn attach_client(
+        &self,
+        client_id: u64,
         tx: mpsc::Sender<Vec<u8>>,
         known: Arc<Mutex<ClientKnownResources>>,
         filter: SubscriberFilter,
@@ -240,7 +303,13 @@ impl SessionSink {
 
         if filter.wants_ui() {
             if let Some(scene) = &snap.latest_scene {
-                let _ = send_droppable(&tx, scene.clone());
+                let frame = if client_id == 0 {
+                    scene.clone()
+                } else {
+                    let ack = snap.client_scroll_acks.get(&client_id).copied().unwrap_or(0);
+                    stamp_scene_ack(scene, ack)
+                };
+                let _ = send_droppable(&tx, frame);
             }
             if let Some(meta) = &snap.latest_meta {
                 let _ = send_droppable(&tx, meta.clone());
@@ -255,6 +324,7 @@ impl SessionSink {
 
         subs.push(ActiveSubscriber {
             id: sub_id,
+            client_id,
             tx,
             known: Arc::clone(&known),
             filter,
@@ -610,7 +680,7 @@ impl SessionSink {
             if !s.filter.wants_ui() {
                 return !s.tx.is_closed();
             }
-            send_droppable(&s.tx, frame.clone())
+            send_droppable(&s.tx, scene_for_subscriber(snap, s, &frame))
         });
     }
 
@@ -647,7 +717,7 @@ impl SessionSink {
             if !s.filter.wants_ui() {
                 return !s.tx.is_closed();
             }
-            send_droppable(&s.tx, frame.clone())
+            send_droppable(&s.tx, scene_for_subscriber(snap, s, &frame))
         });
     }
 
@@ -952,5 +1022,49 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), b"main-restored");
         assert_eq!(rx.try_recv().unwrap(), b"scene-3-demoted");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn per_client_scroll_acks_are_stamped_independently_in_scene_frames() {
+        let sink = SessionSink::new(None);
+        let (tx1, mut rx1) = mpsc::channel(16);
+        let (tx2, mut rx2) = mpsc::channel(16);
+        sink.attach_client(
+            1,
+            tx1,
+            Arc::new(Mutex::new(ClientKnownResources::default())),
+            SubscriberFilter::All,
+        );
+        sink.attach_client(
+            2,
+            tx2,
+            Arc::new(Mutex::new(ClientKnownResources::default())),
+            SubscriberFilter::All,
+        );
+        sink.note_client_scroll_ack(1, 42);
+        sink.note_client_scroll_ack(2, 7);
+
+        let scene = ServerMessage::SceneFrame {
+            frame_seq: 9,
+            ack_input_seq: 999,
+            viewport_w: 1920.0,
+            viewport_h: 1080.0,
+            dpr: 2.0,
+            clear_color: 0xFFFF_FFFF,
+            scroll_nodes: Vec::new(),
+            layers: Vec::new(),
+        };
+        sink.emit_scene(encode_server_message(&scene));
+
+        let m1 = decode_server_message(&rx1.try_recv().unwrap()).unwrap();
+        let m2 = decode_server_message(&rx2.try_recv().unwrap()).unwrap();
+        let ServerMessage::SceneFrame { ack_input_seq: a1, .. } = m1 else {
+            panic!("expected SceneFrame for client 1");
+        };
+        let ServerMessage::SceneFrame { ack_input_seq: a2, .. } = m2 else {
+            panic!("expected SceneFrame for client 2");
+        };
+        assert_eq!(a1, 42);
+        assert_eq!(a2, 7);
     }
 }

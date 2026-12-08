@@ -1,0 +1,693 @@
+//! Multiplayer room state: up to 4 active player seats, shared envelope viewport sizing
+//! (`max(w) × max(h)` across active seats), live remote cursors, click ripples, typing
+//! indicators, and graceful spectator overflow with automatic seat promotion.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use bvs_proto::{
+    CursorKind, MAX_MULTIPLAYER_SEATS, MultiplayerPeer, PEER_FLAG_CURSOR_VISIBLE,
+    PEER_FLAG_READ_ONLY, PEER_FLAG_TYPING, PointerKind, SEAT_SPECTATOR, ServerMessage,
+    encode_server_message,
+};
+use tokio::sync::mpsc;
+
+/// Distinct high-contrast ARGB8888 seat colors for Players 1..4.
+pub const SEAT_COLORS: [u32; 4] = [
+    0xFF38_BDF8, // P1: Sky Blue
+    0xFFFB_7185, // P2: Coral Rose
+    0xFF34_D399, // P3: Emerald
+    0xFFFB_BF24, // P4: Amber
+];
+
+pub const SPECTATOR_COLOR: u32 = 0xFF94_A3B8;
+
+const TYPING_INDICATOR_TTL: Duration = Duration::from_millis(1600);
+const CURSOR_BROADCAST_INTERVAL: Duration = Duration::from_millis(16);
+const MAX_DISPLAY_NAME_CHARS: usize = 28;
+
+fn clamp_viewport(w: f32, h: f32, dpr: f32) -> (f32, f32, f32) {
+    let w = if w.is_finite() {
+        w.clamp(200.0, 7680.0)
+    } else {
+        1280.0
+    };
+    let h = if h.is_finite() {
+        h.clamp(120.0, 4320.0)
+    } else {
+        800.0
+    };
+    let dpr = if dpr.is_finite() {
+        dpr.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    (w, h, dpr)
+}
+
+pub fn sanitize_display_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_DISPLAY_NAME_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn default_name_for_seat(seat: Option<u8>, read_only: bool) -> String {
+    match seat {
+        Some(s) => format!("Player {}", s + 1),
+        None if read_only => "Viewer".to_owned(),
+        None => "Spectator".to_owned(),
+    }
+}
+
+struct PeerEntry {
+    peer_id: u32,
+    seat: Option<u8>,
+    wants_seat: bool,
+    read_only: bool,
+    custom_name: bool,
+    name: String,
+    tab_id: u32,
+    /// When `Some(tid)`, this connection is a tab-link viewer scoped strictly to `tid`.
+    tab_link_tab_id: Option<u32>,
+    viewport: Option<(f32, f32, f32)>,
+    cursor_x: f32,
+    cursor_y: f32,
+    cursor_visible: bool,
+    cursor_kind: CursorKind,
+    buttons: u8,
+    click_seq: u32,
+    last_key_at: Option<Instant>,
+    tx: mpsc::Sender<Vec<u8>>,
+}
+
+impl PeerEntry {
+    fn color(&self) -> u32 {
+        match self.seat {
+            Some(s) => SEAT_COLORS[(s as usize) % SEAT_COLORS.len()],
+            None => SPECTATOR_COLOR,
+        }
+    }
+
+    fn is_typing(&self, now: Instant) -> bool {
+        self.last_key_at
+            .is_some_and(|t| now.saturating_duration_since(t) < TYPING_INDICATOR_TTL)
+    }
+
+    fn to_wire(&self, now: Instant) -> MultiplayerPeer {
+        let mut flags = 0u8;
+        if self.read_only || self.seat.is_none() {
+            flags |= PEER_FLAG_READ_ONLY;
+        }
+        if self.cursor_visible {
+            flags |= PEER_FLAG_CURSOR_VISIBLE;
+        }
+        if self.is_typing(now) {
+            flags |= PEER_FLAG_TYPING;
+        }
+        let (viewport_w, viewport_h) = self.viewport.map_or((0.0, 0.0), |(w, h, _)| (w, h));
+        MultiplayerPeer {
+            peer_id: self.peer_id,
+            seat: self.seat.unwrap_or(SEAT_SPECTATOR),
+            color: self.color(),
+            name: self.name.clone(),
+            tab_id: self.tab_id,
+            viewport_w,
+            viewport_h,
+            cursor_x: self.cursor_x,
+            cursor_y: self.cursor_y,
+            cursor_kind: self.cursor_kind,
+            buttons: self.buttons,
+            flags,
+            click_seq: self.click_seq,
+        }
+    }
+}
+
+struct HubInner {
+    next_peer_id: u32,
+    peers: Vec<PeerEntry>,
+    last_cursor_broadcast: Option<Instant>,
+    /// Fallback viewport when no seated peer has reported one yet.
+    fallback_viewport: (f32, f32, f32),
+}
+
+impl Default for HubInner {
+    fn default() -> Self {
+        Self {
+            next_peer_id: 1,
+            peers: Vec::new(),
+            last_cursor_broadcast: None,
+            fallback_viewport: (1280.0, 800.0, 1.0),
+        }
+    }
+}
+
+impl HubInner {
+    fn free_seat(&self) -> Option<u8> {
+        (0..MAX_MULTIPLAYER_SEATS).find(|&s| !self.peers.iter().any(|p| p.seat == Some(s)))
+    }
+
+    fn envelope_for_tab(&self, tab_id: Option<u32>) -> (f32, f32, f32) {
+        let mut envelope: Option<(f32, f32, f32)> = None;
+        let accumulate = |acc: &mut Option<(f32, f32, f32)>, vp: (f32, f32, f32)| {
+            *acc = Some(match *acc {
+                Some((w, h, dpr)) => (w.max(vp.0), h.max(vp.1), dpr.max(vp.2)),
+                None => vp,
+            });
+        };
+
+        if let Some(tid) = tab_id
+            && tid != 0
+        {
+            for p in &self.peers {
+                if p.seat.is_some()
+                    && p.tab_id == tid
+                    && let Some(vp) = p.viewport
+                {
+                    accumulate(&mut envelope, vp);
+                }
+            }
+        }
+
+        if envelope.is_none() {
+            for p in &self.peers {
+                if p.seat.is_some()
+                    && p.tab_link_tab_id.is_none()
+                    && let Some(vp) = p.viewport
+                {
+                    accumulate(&mut envelope, vp);
+                }
+            }
+        }
+
+        if envelope.is_none() {
+            for p in &self.peers {
+                if p.seat.is_some()
+                    && let Some(vp) = p.viewport
+                {
+                    accumulate(&mut envelope, vp);
+                }
+            }
+        }
+
+        match envelope {
+            Some((w, h, dpr)) => clamp_viewport(w, h, dpr),
+            None => self.fallback_viewport,
+        }
+    }
+
+    fn broadcast(&mut self, now: Instant) {
+        self.peers.retain(|p| !p.tx.is_closed());
+        if self.peers.is_empty() {
+            return;
+        }
+        let mut wire_peers: Vec<(Option<u8>, u32, MultiplayerPeer)> = self
+            .peers
+            .iter()
+            .map(|p| (p.seat, p.peer_id, p.to_wire(now)))
+            .collect();
+        wire_peers.sort_by_key(|(seat, id, _)| (seat.unwrap_or(SEAT_SPECTATOR), *id));
+
+        for recipient in &self.peers {
+            let scoped_tab = recipient.tab_link_tab_id;
+            let (shared_viewport_w, shared_viewport_h, _) = self.envelope_for_tab(
+                scoped_tab.or((recipient.tab_id != 0).then_some(recipient.tab_id)),
+            );
+            let peers: Vec<MultiplayerPeer> = wire_peers
+                .iter()
+                .filter(|(_, _, wp)| scoped_tab.is_none_or(|tid| wp.tab_id == tid))
+                .map(|(_, _, wp)| wp.clone())
+                .collect();
+            let msg = ServerMessage::MultiplayerState {
+                self_peer_id: recipient.peer_id,
+                max_seats: MAX_MULTIPLAYER_SEATS,
+                shared_viewport_w,
+                shared_viewport_h,
+                peers,
+            };
+            let _ = recipient.tx.try_send(encode_server_message(&msg));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinResult {
+    pub peer_id: u32,
+    pub seat: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeaveResult {
+    pub was_seated: bool,
+    pub promoted_peer_id: Option<u32>,
+    pub envelope_viewport: (f32, f32, f32),
+}
+
+#[derive(Default)]
+pub struct MultiplayerHub {
+    inner: Mutex<HubInner>,
+}
+
+impl MultiplayerHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn join(
+        &self,
+        tx: mpsc::Sender<Vec<u8>>,
+        read_only: bool,
+        tab_link_tab_id: Option<u32>,
+        preferred_name: Option<&str>,
+    ) -> JoinResult {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        inner.peers.retain(|p| !p.tx.is_closed());
+        let peer_id = inner.next_peer_id;
+        inner.next_peer_id = inner.next_peer_id.wrapping_add(1).max(1);
+        let seat = if read_only { None } else { inner.free_seat() };
+        let sanitized = preferred_name.and_then(sanitize_display_name);
+        let custom_name = sanitized.is_some();
+        let name = sanitized.unwrap_or_else(|| default_name_for_seat(seat, read_only));
+        inner.peers.push(PeerEntry {
+            peer_id,
+            seat,
+            wants_seat: !read_only,
+            read_only,
+            custom_name,
+            name,
+            tab_id: tab_link_tab_id.unwrap_or(0),
+            tab_link_tab_id,
+            viewport: None,
+            cursor_x: 0.0,
+            cursor_y: 0.0,
+            cursor_visible: false,
+            cursor_kind: CursorKind::Default,
+            buttons: 0,
+            click_seq: 0,
+            last_key_at: None,
+            tx,
+        });
+        inner.broadcast(now);
+        JoinResult { peer_id, seat }
+    }
+
+    /// Returns whether `peer_id` currently holds one of the active interactive seats (0..4).
+    pub fn can_control(&self, peer_id: u32) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .find(|p| p.peer_id == peer_id)
+            .is_some_and(|p| !p.read_only && p.seat.is_some())
+    }
+
+    pub fn set_fallback_viewport(&self, w: f32, h: f32, dpr: f32) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.fallback_viewport = clamp_viewport(w, h, dpr);
+    }
+
+    /// Updates `peer_id`'s reported viewport and returns the recomputed shared envelope viewport
+    /// (`max(w) × max(h)`) across active seats on `tab_id`.
+    pub fn set_viewport(
+        &self,
+        peer_id: u32,
+        w: f32,
+        h: f32,
+        dpr: f32,
+        tab_id: Option<u32>,
+    ) -> (f32, f32, f32) {
+        let now = Instant::now();
+        let vp = clamp_viewport(w, h, dpr);
+        let mut inner = self.inner.lock().unwrap();
+        let mut is_seated = false;
+        if let Some(p) = inner.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+            p.viewport = Some(vp);
+            if let Some(tid) = tab_id
+                && tid != 0
+            {
+                p.tab_id = tid;
+            }
+            is_seated = p.seat.is_some();
+        }
+        let envelope = inner.envelope_for_tab(tab_id);
+        if is_seated {
+            inner.fallback_viewport = envelope;
+        }
+        inner.broadcast(now);
+        envelope
+    }
+
+    pub fn set_tab(&self, peer_id: u32, tab_id: u32) -> (f32, f32, f32) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(p) = inner.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+            p.tab_id = tab_id;
+            p.cursor_visible = false;
+        }
+        let envelope = inner.envelope_for_tab((tab_id != 0).then_some(tab_id));
+        inner.broadcast(now);
+        envelope
+    }
+
+    pub fn envelope_viewport(&self, tab_id: Option<u32>) -> (f32, f32, f32) {
+        self.inner.lock().unwrap().envelope_for_tab(tab_id)
+    }
+
+    pub fn update_pointer(&self, peer_id: u32, kind: PointerKind, button: u8, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        let mut immediate = false;
+        if let Some(p) = inner.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+            if !p.cursor_visible {
+                immediate = true;
+            }
+            p.cursor_x = x;
+            p.cursor_y = y;
+            p.cursor_visible = true;
+            match kind {
+                PointerKind::Down => {
+                    let raw_btn = button & 0x0f;
+                    let mask = match raw_btn {
+                        0 => 1u8,
+                        1 => 4u8,
+                        2 => 2u8,
+                        _ => 0u8,
+                    };
+                    p.buttons |= mask;
+                    p.click_seq = p.click_seq.wrapping_add(1);
+                    immediate = true;
+                }
+                PointerKind::Up => {
+                    let raw_btn = button & 0x0f;
+                    let mask = match raw_btn {
+                        0 => 1u8,
+                        1 => 4u8,
+                        2 => 2u8,
+                        _ => 0u8,
+                    };
+                    p.buttons &= !mask;
+                    immediate = true;
+                }
+                PointerKind::Move => {
+                    if (button & 0x80) != 0 {
+                        let next_buttons = button & 0x07;
+                        if next_buttons != p.buttons {
+                            p.buttons = next_buttons;
+                            immediate = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            return;
+        }
+
+        let due = inner
+            .last_cursor_broadcast
+            .is_none_or(|t| now.saturating_duration_since(t) >= CURSOR_BROADCAST_INTERVAL);
+        if immediate || due {
+            inner.last_cursor_broadcast = Some(now);
+            inner.broadcast(now);
+        }
+    }
+
+    /// Marks `peer_id` as actively typing. Returns `true` if a delayed expiry broadcast
+    /// should be scheduled to clear the typing indicator after `TYPING_INDICATOR_TTL`.
+    pub fn note_typing(&self, peer_id: u32) -> bool {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        let Some(p) = inner.peers.iter_mut().find(|p| p.peer_id == peer_id) else {
+            return false;
+        };
+        let was_typing = p.is_typing(now);
+        p.last_key_at = Some(now);
+        if !was_typing {
+            inner.broadcast(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn flush_expired_typing(&self) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        let mut cleared = false;
+        for p in &mut inner.peers {
+            if let Some(t) = p.last_key_at
+                && now.saturating_duration_since(t) >= TYPING_INDICATOR_TTL
+            {
+                p.last_key_at = None;
+                cleared = true;
+            }
+        }
+        if cleared {
+            inner.broadcast(now);
+        }
+    }
+
+    pub fn update_presence(&self, peer_id: u32, name: &str, cursor_visible: u8) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        let mut changed = false;
+        if let Some(p) = inner.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+            if let Some(clean) = sanitize_display_name(name)
+                && p.name != clean
+            {
+                p.name = clean;
+                p.custom_name = true;
+                changed = true;
+            }
+            match cursor_visible {
+                0 if p.cursor_visible => {
+                    p.cursor_visible = false;
+                    changed = true;
+                }
+                1 if !p.cursor_visible => {
+                    p.cursor_visible = true;
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            inner.broadcast(now);
+        }
+    }
+
+    pub fn leave(&self, peer_id: u32, tab_id: Option<u32>) -> LeaveResult {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        let mut was_seated = false;
+        if let Some(pos) = inner.peers.iter().position(|p| p.peer_id == peer_id) {
+            let removed = inner.peers.remove(pos);
+            was_seated = removed.seat.is_some();
+        }
+        let mut promoted_peer_id = None;
+        if was_seated && let Some(free_seat) = inner.free_seat() {
+            if let Some(waiting) = inner
+                .peers
+                .iter_mut()
+                .find(|p| p.wants_seat && p.seat.is_none())
+            {
+                waiting.seat = Some(free_seat);
+                if !waiting.custom_name {
+                    waiting.name = default_name_for_seat(Some(free_seat), false);
+                }
+                promoted_peer_id = Some(waiting.peer_id);
+            }
+        }
+        let envelope_viewport = inner.envelope_for_tab(tab_id);
+        if inner.peers.iter().any(|p| p.seat.is_some()) {
+            inner.fallback_viewport = envelope_viewport;
+        }
+        inner.broadcast(now);
+        LeaveResult {
+            was_seated,
+            promoted_peer_id,
+            envelope_viewport,
+        }
+    }
+
+    pub fn active_seat_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .filter(|p| p.seat.is_some())
+            .count()
+    }
+}
+
+pub fn schedule_typing_expiry(hub: std::sync::Arc<MultiplayerHub>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(TYPING_INDICATOR_TTL + Duration::from_millis(80)).await;
+        hub.flush_expired_typing();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bvs_proto::decode_server_message;
+
+    fn drain_latest(rx: &mut mpsc::Receiver<Vec<u8>>) -> Option<ServerMessage> {
+        let mut last = None;
+        while let Ok(bytes) = rx.try_recv() {
+            last = Some(decode_server_message(&bytes).unwrap());
+        }
+        last
+    }
+
+    #[test]
+    fn envelope_viewport_spans_up_to_four_viewers_and_shrinks_on_leave() {
+        let hub = MultiplayerHub::new();
+        let (tx1, mut rx1) = mpsc::channel(32);
+        let (tx2, mut rx2) = mpsc::channel(32);
+        let (tx3, _rx3) = mpsc::channel(32);
+        let (tx4, _rx4) = mpsc::channel(32);
+        let (tx5, mut rx5) = mpsc::channel(32);
+
+        let p1 = hub.join(tx1, false, None, Some("Alice"));
+        let p2 = hub.join(tx2, false, None, Some("Bob"));
+        let p3 = hub.join(tx3, false, None, None);
+        let p4 = hub.join(tx4, false, None, None);
+        let p5 = hub.join(tx5, false, None, Some("Eve"));
+
+        assert_eq!(p1.seat, Some(0));
+        assert_eq!(p2.seat, Some(1));
+        assert_eq!(p3.seat, Some(2));
+        assert_eq!(p4.seat, Some(3));
+        // 5th interactive viewer waits as spectator until a seat opens.
+        assert_eq!(p5.seat, None);
+        assert!(!hub.can_control(p5.peer_id));
+
+        assert_eq!(
+            hub.set_viewport(p1.peer_id, 1440.0, 900.0, 2.0, Some(1)),
+            (1440.0, 900.0, 2.0)
+        );
+        // Second viewer is narrower but taller -> envelope takes max(w) x max(h).
+        assert_eq!(
+            hub.set_viewport(p2.peer_id, 1280.0, 1080.0, 1.0, Some(1)),
+            (1440.0, 1080.0, 2.0)
+        );
+        // Third viewer is wider -> expands width.
+        assert_eq!(
+            hub.set_viewport(p3.peer_id, 1920.0, 800.0, 1.0, Some(1)),
+            (1920.0, 1080.0, 2.0)
+        );
+        // Fourth viewer is phone-sized -> does NOT shrink desktop envelope!
+        assert_eq!(
+            hub.set_viewport(p4.peer_id, 390.0, 844.0, 3.0, Some(1)),
+            (1920.0, 1080.0, 3.0)
+        );
+        // 5th spectator's huge viewport is ignored while unseated.
+        assert_eq!(
+            hub.set_viewport(p5.peer_id, 2560.0, 1440.0, 2.0, Some(1)),
+            (1920.0, 1080.0, 3.0)
+        );
+
+        // When P3 leaves, P5 is auto-promoted into seat 2 and P5's viewport joins the envelope!
+        let left = hub.leave(p3.peer_id, Some(1));
+        assert!(left.was_seated);
+        assert_eq!(left.promoted_peer_id, Some(p5.peer_id));
+        assert!(hub.can_control(p5.peer_id));
+        assert_eq!(left.envelope_viewport, (2560.0, 1440.0, 3.0));
+
+        // When P5 leaves, envelope shrinks back to remaining seats (P1, P2, P4).
+        let left5 = hub.leave(p5.peer_id, Some(1));
+        assert_eq!(left5.envelope_viewport, (1440.0, 1080.0, 3.0));
+
+        // Latest broadcast to P1 and P2 contains accurate self_peer_id & shared viewport.
+        let Some(ServerMessage::MultiplayerState {
+            self_peer_id,
+            max_seats,
+            shared_viewport_w,
+            shared_viewport_h,
+            peers,
+        }) = drain_latest(&mut rx1)
+        else {
+            panic!("expected MultiplayerState for p1");
+        };
+        assert_eq!(self_peer_id, p1.peer_id);
+        assert_eq!(max_seats, 4);
+        assert_eq!((shared_viewport_w, shared_viewport_h), (1440.0, 1080.0));
+        assert_eq!(peers.len(), 3);
+        assert!(drain_latest(&mut rx2).is_some());
+        assert!(drain_latest(&mut rx5).is_some());
+    }
+
+    #[test]
+    fn tab_link_viewers_only_see_peers_on_their_tab() {
+        let hub = MultiplayerHub::new();
+        let (tx1, _rx1) = mpsc::channel(16);
+        let (tx2, _rx2) = mpsc::channel(16);
+        let (tx_tab, mut rx_tab) = mpsc::channel(16);
+
+        let p1 = hub.join(tx1, false, None, Some("Owner"));
+        let p2 = hub.join(tx2, false, None, Some("OtherTab"));
+        let p3 = hub.join(tx_tab, false, Some(2), Some("Guest"));
+
+        hub.set_viewport(p1.peer_id, 1440.0, 900.0, 2.0, Some(2));
+        hub.set_viewport(p2.peer_id, 1600.0, 900.0, 1.0, Some(5));
+        hub.set_viewport(p3.peer_id, 1280.0, 1024.0, 1.0, Some(2));
+
+        let Some(ServerMessage::MultiplayerState {
+            self_peer_id,
+            shared_viewport_w,
+            shared_viewport_h,
+            peers,
+            ..
+        }) = drain_latest(&mut rx_tab)
+        else {
+            panic!("expected MultiplayerState for tab link");
+        };
+        assert_eq!(self_peer_id, p3.peer_id);
+        assert_eq!((shared_viewport_w, shared_viewport_h), (1440.0, 1024.0));
+        assert_eq!(peers.len(), 2);
+        assert!(peers.iter().all(|p| p.tab_id == 2));
+    }
+
+    #[test]
+    fn pointer_clicks_increment_click_seq_and_hide_on_presence_update() {
+        let hub = MultiplayerHub::new();
+        let (tx1, mut rx1) = mpsc::channel(32);
+        let (tx2, mut rx2) = mpsc::channel(32);
+        let p1 = hub.join(tx1, false, None, None);
+        let _p2 = hub.join(tx2, false, None, None);
+        let _ = drain_latest(&mut rx1);
+        let _ = drain_latest(&mut rx2);
+
+        hub.update_pointer(p1.peer_id, PointerKind::Down, 0, 320.0, 180.0);
+        let Some(ServerMessage::MultiplayerState { peers, .. }) = drain_latest(&mut rx2) else {
+            panic!("expected cursor broadcast");
+        };
+        let p1_wire = peers.iter().find(|p| p.peer_id == p1.peer_id).unwrap();
+        assert_eq!(p1_wire.click_seq, 1);
+        assert_eq!(p1_wire.buttons, 1);
+        assert_ne!(p1_wire.flags & PEER_FLAG_CURSOR_VISIBLE, 0);
+
+        hub.update_presence(p1.peer_id, "Ramon", 0);
+        let Some(ServerMessage::MultiplayerState { peers, .. }) = drain_latest(&mut rx2) else {
+            panic!("expected presence broadcast");
+        };
+        let p1_wire = peers.iter().find(|p| p.peer_id == p1.peer_id).unwrap();
+        assert_eq!(p1_wire.name, "Ramon");
+        assert_eq!(p1_wire.flags & PEER_FLAG_CURSOR_VISIBLE, 0);
+    }
+}

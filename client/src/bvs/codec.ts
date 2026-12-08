@@ -14,7 +14,7 @@ import {
   type ServerMessage,
   type TabInfo,
   type TabKind,
-} from "./types";
+} from "./types.ts";
 
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
@@ -697,6 +697,39 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
         configSeq: p.u32(),
         timestampUs: p.u64(),
       };
+    case 0x16: {
+      const selfPeerId = p.u32();
+      const maxSeats = p.u8();
+      const sharedViewportW = p.f32();
+      const sharedViewportH = p.f32();
+      const count = p.u16();
+      const peers = [];
+      for (let i = 0; i < count; i++) {
+        peers.push({
+          peerId: p.u32(),
+          seat: p.u8(),
+          color: p.u32(),
+          name: p.str(),
+          tabId: p.u32(),
+          viewportW: p.f32(),
+          viewportH: p.f32(),
+          cursorX: p.f32(),
+          cursorY: p.f32(),
+          cursorKind: p.u8(),
+          buttons: p.u8(),
+          flags: p.u8(),
+          clickSeq: p.u32(),
+        });
+      }
+      return {
+        kind: "MultiplayerState",
+        selfPeerId,
+        maxSeats,
+        sharedViewportW,
+        sharedViewportH,
+        peers,
+      };
+    }
     default:
       throw new Error(`Unknown BVS server message 0x${msgType.toString(16)}`);
   }
@@ -944,4 +977,11 @@ export function encodeMediaFeedback(
   w.u8(supportedCodecs & 0xff);
   w.u64(requestKeyframeSurfaceId);
   return w.wrap(0x8f);
+}
+
+export function encodePresenceUpdate(name: string, cursorVisible: 0 | 1 | 2): Uint8Array {
+  const w = new BinWriter();
+  w.str(name);
+  w.u8(cursorVisible);
+  return w.wrap(0x90);
 }

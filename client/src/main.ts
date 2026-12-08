@@ -21,6 +21,7 @@ import {
   type SceneFit,
 } from "./renderer/viewport";
 import { ClickCounter, keyText, modifiersFromEvent, REMOTE_EDIT_CODES, wireButton } from "./input";
+import { MultiplayerController } from "./multiplayer";
 import { createRemoteView, type RemoteView, type RemoteViewEvent } from "./remote_view";
 import { NET_PROFILES } from "./transport/netsim";
 import {
@@ -452,6 +453,7 @@ async function boot() {
   };
 
   let chromeUi: ChromeUiController | null = null;
+  let multiplayer: MultiplayerController | null = null;
   let currentTitle = "";
 
   // A viewer that cannot go on (opened inside itself, or a tab link whose tab closed) stops and
@@ -528,6 +530,7 @@ async function boot() {
         transport === "WebTransport" ? "connected · H3" : "connected · WS";
       statusPill.classList.add("connected");
       chromeUi?.setConnectionState(true, statusPill.textContent);
+      multiplayer?.onConnected();
     } else {
       statusPill.textContent = "reconnecting…";
       statusPill.classList.remove("connected");
@@ -1096,9 +1099,11 @@ async function boot() {
       const b = clearColor & 0xff;
       wrap.style.backgroundColor = `rgb(${r}, ${g}, ${b})`;
     }
+    multiplayer?.reposition();
   };
   const syncViewZoom = (state: ViewZoomState, originX = 0, originY = 0) => {
     backend?.setViewZoom(state.scale, originX, originY, state.panX, state.panY);
+    multiplayer?.reposition();
   };
   let cancelTouchMomentum = () => {};
   const resetViewZoomState = () => {
@@ -1423,6 +1428,15 @@ async function boot() {
       case "sceneViewport":
         onSceneViewport(ev.viewportW, ev.viewportH, ev.clearColor);
         break;
+      case "multiplayerState":
+        multiplayer?.update({
+          selfPeerId: ev.selfPeerId,
+          maxSeats: ev.maxSeats,
+          sharedViewportW: ev.sharedViewportW,
+          sharedViewportH: ev.sharedViewportH,
+          peers: ev.peers,
+        });
+        break;
       case "error":
         hud.textContent = `Worker error: ${ev.message}`;
         break;
@@ -1491,6 +1505,30 @@ async function boot() {
     syncViewZoom(next, ox, oy);
     return next;
   };
+
+  multiplayer = new MultiplayerController(
+    wrap,
+    chrome,
+    {
+      pageToView: (x, y) => pageToView(x, y),
+      getLocalViewport: () => currentViewport(),
+      getActiveTabId: () => activeTabId,
+      getZoomScale: () => viewZoom.getState().scale,
+      setZoom: (scale, ox, oy) => {
+        setZoom(scale, ox, oy);
+      },
+      resetZoom: () => {
+        resetViewZoomState();
+      },
+      sendPresence: (name, cursorVisible) => backend.presenceUpdate(name, cursorVisible),
+      isReadOnlyLink: () => document.body.classList.contains("browsish-readonly"),
+      focusCanvas: () => canvas.focus({ preventScroll: true }),
+    },
+    bareMode,
+  );
+  if (isConnected) {
+    multiplayer.onConnected();
+  }
 
   (window as unknown as Record<string, unknown>).__browsish = {
     navigate: (url: string) => {
@@ -1585,6 +1623,7 @@ async function boot() {
         externalVideoFramesDecoded: s?.externalVideoFramesDecoded ?? 0,
         lastExternalVideoCodec: s?.lastExternalVideoCodec ?? -1,
         audio: audioPlayer.getStats(),
+        multiplayer: multiplayer?.getSnapshot() ?? null,
       };
     },
   };
@@ -1662,6 +1701,8 @@ async function boot() {
     backend.resize(vp.w, vp.h, vp.dpr);
     if (nextZoom.scale !== 1 || nextZoom.panX !== 0 || nextZoom.panY !== 0) {
       syncViewZoom(nextZoom, vp.w * 0.5, vp.h * 0.5);
+    } else {
+      multiplayer?.reposition();
     }
   };
 
@@ -2113,6 +2154,12 @@ async function boot() {
     const { x, y } = viewToPage(e.clientX - rect.left, e.clientY - rect.top);
     backend.pointer(2, 0, x, y, 0);
   });
+  canvas.addEventListener("pointerleave", (e) => {
+    if (e.pointerType === "touch") return;
+    if (!isPointerDragging) {
+      backend.presenceUpdate("", 0);
+    }
+  });
   canvas.addEventListener("dragstart", (e) => e.preventDefault());
   canvas.addEventListener("contextmenu", (e) => {
     e.preventDefault();
@@ -2121,9 +2168,8 @@ async function boot() {
     const rect = canvas.getBoundingClientRect();
     const rawX = e.clientX - rect.left;
     const rawY = e.clientY - rect.top;
-    const vp = currentViewport();
     const { x, y } = viewToPage(rawX, rawY);
-    if (x < 0 || y < 0 || x > vp.w || y > vp.h) {
+    if (x < 0 || y < 0 || x > sceneViewportW || y > sceneViewportH) {
       onContextMenu(
         {
           x,

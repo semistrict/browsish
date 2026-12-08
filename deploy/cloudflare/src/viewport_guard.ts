@@ -74,10 +74,12 @@ export interface ViewportUpdateOutcome<T> {
   restoreTarget: { vp: ViewportMetrics; handle: T } | null;
 }
 
+export const MAX_MULTIPLAYER_SEATS = 4;
+
 /**
- * Tracks active RW clients for one Browsish instance.
- * Insertion/update order reflects recency, so removing a client restores the most
- * recently active remaining client's viewport.
+ * Tracks active RW clients for one Browsish instance (up to 4 multiplayer seats).
+ * Computes the shared envelope viewport (`max(w) x max(h)`, `max(dpr)`) across seated
+ * clients and detects self-nested shrink-cascade loops.
  */
 export class RwViewportTracker<T> {
   private nextId = 1;
@@ -87,6 +89,26 @@ export class RwViewportTracker<T> {
     const id = this.nextId++;
     this.clients.set(id, { vp: null, handle, history: [] });
     return id;
+  }
+
+  /**
+   * Computes the shared envelope viewport large enough for all seated RW clients (up to
+   * `MAX_MULTIPLAYER_SEATS`), or null if no seated client has reported a viewport yet.
+   */
+  envelopeViewport(): ViewportMetrics | null {
+    let w = 0;
+    let h = 0;
+    let dpr = 0;
+    let count = 0;
+    for (const entry of this.clients.values()) {
+      if (count >= MAX_MULTIPLAYER_SEATS) break;
+      count += 1;
+      if (!entry.vp) continue;
+      w = Math.max(w, entry.vp.w);
+      h = Math.max(h, entry.vp.h);
+      dpr = Math.max(dpr, entry.vp.dpr);
+    }
+    return w > 0 && h > 0 ? { w, h, dpr: dpr > 0 ? dpr : 1 } : null;
   }
 
   /**
@@ -117,27 +139,24 @@ export class RwViewportTracker<T> {
       entry.history.length = 0;
     }
 
-    // Move updated client to the end (most recently active).
     entry.vp = vp;
-    this.clients.delete(clientId);
-    this.clients.set(clientId, entry);
     return { selfNestedLoop: false, restoreTarget: null };
   }
 
   /**
-   * Unregisters `clientId`. If at least one other RW client with a known viewport
-   * remains, returns the most recently active remaining client so its viewport can
-   * be restored on the container.
+   * Unregisters `clientId`. When exactly one RW client with a known viewport remains,
+   * returns it so pre-fix containers restore its full viewport without polluting multi-peer
+   * per-client state on multiplayer-aware containers.
    */
   unregister(clientId: number): { vp: ViewportMetrics; handle: T } | null {
     if (!this.clients.delete(clientId)) return null;
-    let fallback: { vp: ViewportMetrics; handle: T } | null = null;
+    const remainingWithVp: Array<{ vp: ViewportMetrics; handle: T }> = [];
     for (const entry of this.clients.values()) {
       if (entry.vp) {
-        fallback = { vp: entry.vp, handle: entry.handle };
+        remainingWithVp.push({ vp: entry.vp, handle: entry.handle });
       }
     }
-    return fallback;
+    return remainingWithVp.length === 1 ? remainingWithVp[0] : null;
   }
 
   private countOtherClientsWithViewport(excludeId: number): number {

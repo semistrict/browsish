@@ -160,6 +160,7 @@ fn keep_tab_visible(state: &AppState, tab_id: u32, keep: bool) {
 
 /// Drives a tab link's viewer of `tab_id` (0 for a tab that is gone) until it disconnects or
 /// the tab closes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn drive_tab_session(
     session_id: &str,
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
@@ -168,6 +169,7 @@ pub(crate) async fn drive_tab_session(
     tab_id: u32,
     read_only: bool,
     media_split: bool,
+    viewer_name: Option<String>,
 ) -> SessionExit {
     if out_tx
         .send(encode_server_message(&hello_ack(session_id)))
@@ -189,6 +191,11 @@ pub(crate) async fn drive_tab_session(
     let known = Arc::new(Mutex::new(ClientKnownResources::default()));
     let mut watching: Option<(Watch, u64)> = None;
     let mut last_tab_list: Vec<u8> = Vec::new();
+    let peer = state
+        .multiplayer
+        .join(out_tx.clone(), read_only, Some(tab_id), viewer_name.as_deref());
+    let peer_id = peer.peer_id;
+    let client_id = u64::from(peer_id);
 
     let send_tab_list = |last: &mut Vec<u8>| {
         let msg = state.tab_pool.lock().unwrap().single_tab_list_message(tab_id);
@@ -223,25 +230,68 @@ pub(crate) async fn drive_tab_session(
                         continue;
                     }
                 };
+                let can_control = state.multiplayer.can_control(peer_id);
                 match msg {
-                    ClientMessage::ClientHello { client_name, .. } => {
+                    ClientMessage::ClientHello { viewport_w, viewport_h, dpr, client_name } => {
                         if is_self_nested(&state, &client_name).await {
                             tracing::warn!(%session_id, "rejecting self-nested browsish client");
                             break SessionExit::SelfNested;
                         }
+                        let envelope = state.multiplayer.set_viewport(
+                            peer_id,
+                            viewport_w,
+                            viewport_h,
+                            dpr,
+                            Some(tab_id),
+                        );
+                        if can_control && is_web_url(&session.meta_snapshot().url) {
+                            session.handle_client_message_from(
+                                client_id,
+                                ClientMessage::ViewportResize {
+                                    viewport_w: envelope.0,
+                                    viewport_h: envelope.1,
+                                    dpr: envelope.2,
+                                },
+                            );
+                        }
                         if watching.is_none() {
-                            tracing::info!(%session_id, tab_id, read_only, "attaching tab link viewer");
+                            tracing::info!(%session_id, tab_id, read_only, peer_id, "attaching tab link viewer");
                             send_tab_list(&mut last_tab_list);
                             let watch = Watch::start(&state, tab_id, !read_only);
-                            let sub_id =
-                                session.attach_filtered(out_tx.clone(), Arc::clone(&known), sub_filter);
+                            let sub_id = session.attach_client(
+                                client_id,
+                                out_tx.clone(),
+                                Arc::clone(&known),
+                                sub_filter,
+                            );
                             watching = Some((watch, sub_id));
                         }
                     }
-                    _ if read_only => {}
-                    // The browser's own viewers set the viewport, the tabs and the media hints.
-                    ClientMessage::ViewportResize { .. }
-                    | ClientMessage::TabCreate { .. }
+                    ClientMessage::ViewportResize { viewport_w, viewport_h, dpr } => {
+                        let envelope = state.multiplayer.set_viewport(
+                            peer_id,
+                            viewport_w,
+                            viewport_h,
+                            dpr,
+                            Some(tab_id),
+                        );
+                        if can_control && is_web_url(&session.meta_snapshot().url) {
+                            session.handle_client_message_from(
+                                client_id,
+                                ClientMessage::ViewportResize {
+                                    viewport_w: envelope.0,
+                                    viewport_h: envelope.1,
+                                    dpr: envelope.2,
+                                },
+                            );
+                        }
+                    }
+                    ClientMessage::PresenceUpdate { name, cursor_visible } => {
+                        state.multiplayer.update_presence(peer_id, &name, cursor_visible);
+                    }
+                    _ if !can_control => {}
+                    // The browser's own viewers set the tabs and the media hints.
+                    ClientMessage::TabCreate { .. }
                     | ClientMessage::TabSelect { .. }
                     | ClientMessage::TabClose { .. }
                     | ClientMessage::MediaFeedback { .. } => {}
@@ -249,7 +299,41 @@ pub(crate) async fn drive_tab_session(
                         let url = normalize_url(&url);
                         if is_web_url(&url) {
                             state.activity.record_input();
-                            session.handle_client_message(ClientMessage::Navigate { url });
+                            session.handle_client_message_from(client_id, ClientMessage::Navigate { url });
+                        }
+                    }
+                    ClientMessage::PointerEvent { seq, kind, button, x, y, modifiers } => {
+                        state.multiplayer.update_pointer(peer_id, kind, button, x, y);
+                        if is_web_url(&session.meta_snapshot().url) {
+                            state.activity.record_input();
+                            session.handle_client_message_from(
+                                client_id,
+                                ClientMessage::PointerEvent { seq, kind, button, x, y, modifiers },
+                            );
+                        }
+                    }
+                    ClientMessage::KeyEvent { seq, kind, modifiers, code, key, text } => {
+                        if kind == bvs_proto::KeyKind::Down && state.multiplayer.note_typing(peer_id) {
+                            crate::multiplayer::schedule_typing_expiry(Arc::clone(&state.multiplayer));
+                        }
+                        if is_web_url(&session.meta_snapshot().url) {
+                            state.activity.record_input();
+                            session.handle_client_message_from(
+                                client_id,
+                                ClientMessage::KeyEvent { seq, kind, modifiers, code, key, text },
+                            );
+                        }
+                    }
+                    ClientMessage::ClipboardPaste { text } => {
+                        if !text.is_empty() && state.multiplayer.note_typing(peer_id) {
+                            crate::multiplayer::schedule_typing_expiry(Arc::clone(&state.multiplayer));
+                        }
+                        if is_web_url(&session.meta_snapshot().url) {
+                            state.activity.record_input();
+                            session.handle_client_message_from(
+                                client_id,
+                                ClientMessage::ClipboardPaste { text },
+                            );
                         }
                     }
                     other => {
@@ -257,7 +341,7 @@ pub(crate) async fn drive_tab_session(
                             if other.is_user_input() {
                                 state.activity.record_input();
                             }
-                            session.handle_client_message(other);
+                            session.handle_client_message_from(client_id, other);
                         }
                     }
                 }
@@ -266,7 +350,17 @@ pub(crate) async fn drive_tab_session(
     };
 
     if let Some((_watch, sub_id)) = watching {
+        session.release_client_input(client_id);
         session.detach_if(sub_id);
+    }
+    let left = state.multiplayer.leave(peer_id, Some(tab_id));
+    if left.was_seated && state.multiplayer.active_seat_count() > 0 {
+        let (w, h, dpr) = left.envelope_viewport;
+        session.handle_client_message(ClientMessage::ViewportResize {
+            viewport_w: w,
+            viewport_h: h,
+            dpr,
+        });
     }
     exit
 }

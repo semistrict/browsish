@@ -1,0 +1,677 @@
+// Multiplayer client controller: live interpolated remote cursors, click ripples,
+// typing badges, peer screen-bound outlines, Fit / 1:1 view toggle, and toolbar presence UI.
+
+import {
+  PEER_FLAG_CURSOR_VISIBLE,
+  PEER_FLAG_READ_ONLY,
+  PEER_FLAG_TYPING,
+  SEAT_SPECTATOR,
+  type MultiplayerPeer,
+} from "./bvs/types.ts";
+import { computeSceneFit } from "./renderer/viewport.ts";
+
+export const MP_NAME_STORAGE_KEY = "browsish.mp.name";
+
+export interface MultiplayerSnapshot {
+  selfPeerId: number;
+  maxSeats: number;
+  sharedViewportW: number;
+  sharedViewportH: number;
+  peers: MultiplayerPeer[];
+}
+
+export function argbToCssHex(argb: number): string {
+  const rgb = (argb >>> 0) & 0xffffff;
+  return `#${rgb.toString(16).padStart(6, "0")}`;
+}
+
+export function peerInitials(name: string, seat: number): string {
+  const clean = name.trim();
+  if (!clean) {
+    return seat === SEAT_SPECTATOR ? "V" : `P${seat + 1}`;
+  }
+  const parts = clean.split(/[\s._-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  if (/^player\s*\d+$/i.test(clean)) {
+    const num = clean.replace(/\D+/g, "");
+    return `P${num || seat + 1}`;
+  }
+  return clean.slice(0, 2).toUpperCase();
+}
+
+/**
+ * Returns the ViewZoom scale that displays the shared envelope scene at exact 1:1 native
+ * CSS pixels inside a smaller local viewport (1.0 when the local viewport already fits 1:1).
+ */
+export function computeOneToOneZoom(
+  localW: number,
+  localH: number,
+  sceneW: number,
+  sceneH: number,
+): number {
+  const fit = computeSceneFit(localW, localH, sceneW, sceneH);
+  if (fit.scale <= 0 || fit.scale >= 0.995) {
+    return 1;
+  }
+  return Math.min(5, Math.max(1, 1 / fit.scale));
+}
+
+/** Remote peers whose cursors should be drawn on the current tab. */
+export function visibleRemotePeers(
+  state: MultiplayerSnapshot | null,
+  activeTabId: number,
+): MultiplayerPeer[] {
+  if (!state) return [];
+  return state.peers.filter((p) => {
+    if (p.peerId === state.selfPeerId) return false;
+    if (p.seat === SEAT_SPECTATOR) return false;
+    if ((p.flags & PEER_FLAG_CURSOR_VISIBLE) === 0) return false;
+    if (activeTabId > 0 && p.tabId > 0 && p.tabId !== activeTabId) return false;
+    return Number.isFinite(p.cursorX) && Number.isFinite(p.cursorY);
+  });
+}
+
+export interface MultiplayerCallbacks {
+  pageToView: (x: number, y: number) => { x: number; y: number };
+  getLocalViewport: () => { w: number; h: number };
+  getActiveTabId: () => number;
+  getZoomScale: () => number;
+  setZoom: (scale: number, originX?: number, originY?: number) => void;
+  resetZoom: () => void;
+  sendPresence: (name: string, cursorVisible: 0 | 1 | 2) => void;
+  isReadOnlyLink: () => boolean;
+  focusCanvas: () => void;
+}
+
+interface CursorVisual {
+  root: HTMLDivElement;
+  svg: SVGSVGElement;
+  label: HTMLSpanElement;
+  typing: HTMLSpanElement;
+  ring: HTMLDivElement;
+  curX: number;
+  curY: number;
+  targetX: number;
+  targetY: number;
+  lastClickSeq: number;
+  color: string;
+  visible: boolean;
+}
+
+const CURSOR_ARROW_SVG = `<svg viewBox="0 0 22 22" width="20" height="20" aria-hidden="true">
+  <path d="M4.2 2.4L18.4 12.1L11.7 13.1L8.9 19.3L4.2 2.4Z"
+    fill="currentColor" stroke="#070b14" stroke-width="1.8" stroke-linejoin="round" />
+</svg>`;
+
+export class MultiplayerController {
+  private snapshot: MultiplayerSnapshot | null = null;
+  private readonly cursors = new Map<number, CursorVisual>();
+  private readonly cursorLayer: HTMLDivElement;
+  private readonly boundsLayer: HTMLDivElement;
+  private readonly spectatorBanner: HTMLDivElement;
+  private readonly pillBtn: HTMLButtonElement;
+  private readonly popover: HTMLDivElement;
+  private readonly nameInput: HTMLInputElement;
+  private readonly peerListEl: HTMLDivElement;
+  private readonly summaryEl: HTMLDivElement;
+  private readonly viewModeBtn: HTMLButtonElement;
+  private readonly toggleCursorsInput: HTMLInputElement;
+  private readonly toggleBoundsInput: HTMLInputElement;
+
+  private readonly wrap: HTMLElement;
+  private readonly cb: MultiplayerCallbacks;
+  private readonly bareMode: boolean;
+
+  private showCursors = true;
+  private showBounds = false;
+  private hoveredPeerId: number | null = null;
+  private popoverOpen = false;
+  private animRafId = 0;
+  private savedName = "";
+
+  constructor(
+    wrap: HTMLElement,
+    chromeHeader: HTMLElement | null,
+    cb: MultiplayerCallbacks,
+    bareMode: boolean,
+  ) {
+    this.wrap = wrap;
+    this.cb = cb;
+    this.bareMode = bareMode;
+    try {
+      this.savedName = (localStorage.getItem(MP_NAME_STORAGE_KEY) ?? "").trim().slice(0, 28);
+    } catch {
+      this.savedName = "";
+    }
+
+    this.boundsLayer = document.createElement("div");
+    this.boundsLayer.id = "mp-bounds-layer";
+    this.boundsLayer.setAttribute("aria-hidden", "true");
+
+    this.cursorLayer = document.createElement("div");
+    this.cursorLayer.id = "mp-cursor-layer";
+    this.cursorLayer.setAttribute("aria-hidden", "true");
+
+    this.spectatorBanner = document.createElement("div");
+    this.spectatorBanner.id = "mp-spectator-banner";
+    this.spectatorBanner.setAttribute("role", "status");
+    this.spectatorBanner.hidden = true;
+
+    this.wrap.append(this.boundsLayer, this.cursorLayer, this.spectatorBanner);
+
+    this.pillBtn = document.createElement("button");
+    this.pillBtn.id = "mp-pill";
+    this.pillBtn.type = "button";
+    this.pillBtn.hidden = true;
+    this.pillBtn.setAttribute("aria-haspopup", "dialog");
+    this.pillBtn.setAttribute("aria-expanded", "false");
+    this.pillBtn.title = "Multiplayer session";
+
+    this.popover = document.createElement("div");
+    this.popover.id = "mp-popover";
+    this.popover.setAttribute("role", "dialog");
+    this.popover.setAttribute("aria-label", "Multiplayer session");
+    this.popover.hidden = true;
+
+    const head = document.createElement("div");
+    head.className = "mp-pop-head";
+    this.summaryEl = document.createElement("div");
+    this.summaryEl.className = "mp-pop-summary";
+    this.viewModeBtn = document.createElement("button");
+    this.viewModeBtn.type = "button";
+    this.viewModeBtn.className = "mp-mode-btn";
+    this.viewModeBtn.hidden = true;
+    this.viewModeBtn.addEventListener("click", () => this.toggleFitOneToOne());
+    head.append(this.summaryEl, this.viewModeBtn);
+
+    this.peerListEl = document.createElement("div");
+    this.peerListEl.className = "mp-peer-list";
+
+    const nameRow = document.createElement("form");
+    nameRow.className = "mp-name-row";
+    const nameLabel = document.createElement("label");
+    nameLabel.textContent = "Your name";
+    nameLabel.htmlFor = "mp-name-input";
+    this.nameInput = document.createElement("input");
+    this.nameInput.id = "mp-name-input";
+    this.nameInput.type = "text";
+    this.nameInput.maxLength = 28;
+    this.nameInput.placeholder = "Display name…";
+    this.nameInput.value = this.savedName;
+    const nameSave = document.createElement("button");
+    nameSave.type = "submit";
+    nameSave.className = "mp-name-save";
+    nameSave.textContent = "Set";
+    nameRow.append(nameLabel, this.nameInput, nameSave);
+    nameRow.addEventListener("submit", (e) => {
+      e.preventDefault();
+      this.commitDisplayName();
+    });
+    this.nameInput.addEventListener("blur", () => this.commitDisplayName());
+
+    const toggles = document.createElement("div");
+    toggles.className = "mp-toggles";
+    const makeToggle = (labelText: string, initial: boolean, onChange: (v: boolean) => void) => {
+      const lbl = document.createElement("label");
+      lbl.className = "mp-toggle";
+      const inp = document.createElement("input");
+      inp.type = "checkbox";
+      inp.checked = initial;
+      inp.addEventListener("change", () => onChange(inp.checked));
+      const span = document.createElement("span");
+      span.textContent = labelText;
+      lbl.append(inp, span);
+      toggles.appendChild(lbl);
+      return inp;
+    };
+    this.toggleCursorsInput = makeToggle("Remote cursors", true, (v) => {
+      this.showCursors = v;
+      this.cursorLayer.style.display = v ? "" : "none";
+    });
+    this.toggleBoundsInput = makeToggle("Screen outlines", false, (v) => {
+      this.showBounds = v;
+      this.renderBounds();
+    });
+
+    this.popover.append(head, this.peerListEl, nameRow, toggles);
+
+    if (!this.bareMode && chromeHeader) {
+      const menuBtn = chromeHeader.querySelector("#btn-menu");
+      if (menuBtn) {
+        chromeHeader.insertBefore(this.pillBtn, menuBtn);
+      } else {
+        chromeHeader.appendChild(this.pillBtn);
+      }
+      document.body.appendChild(this.popover);
+    }
+
+    this.pillBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.setPopoverOpen(!this.popoverOpen);
+    });
+    window.addEventListener("pointerdown", (e) => {
+      if (
+        this.popoverOpen &&
+        !this.popover.contains(e.target as Node) &&
+        !this.pillBtn.contains(e.target as Node)
+      ) {
+        this.setPopoverOpen(false);
+      }
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && this.popoverOpen) {
+        this.setPopoverOpen(false);
+        this.cb.focusCanvas();
+      }
+    });
+  }
+
+  getSavedName(): string {
+    return this.savedName;
+  }
+
+  getSnapshot(): MultiplayerSnapshot | null {
+    return this.snapshot;
+  }
+
+  onConnected(): void {
+    if (this.savedName) {
+      this.cb.sendPresence(this.savedName, 2);
+    }
+  }
+
+  update(next: MultiplayerSnapshot): void {
+    this.snapshot = next;
+    this.syncCursors();
+    this.renderBounds();
+    this.renderChrome();
+  }
+
+  reposition(): void {
+    this.applyCursorPositionsImmediate();
+    this.renderBounds();
+    this.updateViewModeButton();
+  }
+
+  dispose(): void {
+    if (this.animRafId) {
+      cancelAnimationFrame(this.animRafId);
+      this.animRafId = 0;
+    }
+    this.boundsLayer.remove();
+    this.cursorLayer.remove();
+    this.spectatorBanner.remove();
+    this.pillBtn.remove();
+    this.popover.remove();
+  }
+
+  private setPopoverOpen(open: boolean): void {
+    this.popoverOpen = open;
+    this.popover.hidden = !open;
+    this.pillBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    this.pillBtn.classList.toggle("open", open);
+    if (!open && this.hoveredPeerId !== null) {
+      this.hoveredPeerId = null;
+      this.renderBounds();
+    }
+    if (open) {
+      const rect = this.pillBtn.getBoundingClientRect();
+      this.popover.style.top = `${Math.round(rect.bottom + 8)}px`;
+      this.popover.style.right = `${Math.max(10, Math.round(window.innerWidth - rect.right))}px`;
+      this.renderChrome();
+    }
+  }
+
+  private commitDisplayName(): void {
+    const clean = this.nameInput.value.trim().slice(0, 28);
+    if (clean === this.savedName) return;
+    this.savedName = clean;
+    try {
+      if (clean) localStorage.setItem(MP_NAME_STORAGE_KEY, clean);
+      else localStorage.removeItem(MP_NAME_STORAGE_KEY);
+    } catch {
+      // ignore storage restrictions
+    }
+    if (clean) {
+      this.cb.sendPresence(clean, 2);
+    }
+  }
+
+  private toggleFitOneToOne(): void {
+    if (!this.snapshot) return;
+    const local = this.cb.getLocalViewport();
+    const oneToOne = computeOneToOneZoom(
+      local.w,
+      local.h,
+      this.snapshot.sharedViewportW,
+      this.snapshot.sharedViewportH,
+    );
+    if (this.cb.getZoomScale() > 1.02 || oneToOne <= 1.02) {
+      this.cb.resetZoom();
+    } else {
+      this.cb.setZoom(oneToOne, 0, 0);
+    }
+    this.updateViewModeButton();
+    this.cb.focusCanvas();
+  }
+
+  private updateViewModeButton(): void {
+    if (!this.snapshot) {
+      this.viewModeBtn.hidden = true;
+      return;
+    }
+    const local = this.cb.getLocalViewport();
+    const oneToOne = computeOneToOneZoom(
+      local.w,
+      local.h,
+      this.snapshot.sharedViewportW,
+      this.snapshot.sharedViewportH,
+    );
+    if (oneToOne <= 1.02 && this.cb.getZoomScale() <= 1.02) {
+      this.viewModeBtn.hidden = true;
+      return;
+    }
+    this.viewModeBtn.hidden = false;
+    const zoomed = this.cb.getZoomScale() > 1.02;
+    this.viewModeBtn.textContent = zoomed ? "Fit screen" : "1:1 pan";
+    this.viewModeBtn.title = zoomed
+      ? "Scale the shared viewport to fit your window"
+      : "Zoom to native 1:1 pixels and pan around the shared viewport";
+  }
+
+  private renderChrome(): void {
+    const st = this.snapshot;
+    if (!st) {
+      this.pillBtn.hidden = true;
+      this.spectatorBanner.hidden = true;
+      return;
+    }
+    const seatedPeers = st.peers.filter((p) => p.seat !== SEAT_SPECTATOR);
+    const selfPeer = st.peers.find((p) => p.peerId === st.selfPeerId) ?? null;
+    const isOverflowSpectator =
+      selfPeer !== null &&
+      selfPeer.seat === SEAT_SPECTATOR &&
+      !this.cb.isReadOnlyLink() &&
+      seatedPeers.length >= st.maxSeats;
+
+    if (isOverflowSpectator && !this.bareMode) {
+      this.spectatorBanner.textContent = `Watching (${seatedPeers.length}/${st.maxSeats} players active) — you’ll get a seat automatically when one opens`;
+      this.spectatorBanner.hidden = false;
+    } else {
+      this.spectatorBanner.hidden = true;
+    }
+
+    const showPill = !this.bareMode && (st.peers.length > 1 || isOverflowSpectator);
+    this.pillBtn.hidden = !showPill;
+    if (!showPill) {
+      if (this.popoverOpen) this.setPopoverOpen(false);
+      return;
+    }
+
+    // Build compact avatar stack pill
+    this.pillBtn.replaceChildren();
+    const stack = document.createElement("span");
+    stack.className = "mp-avatar-stack";
+    for (const p of seatedPeers.slice(0, st.maxSeats)) {
+      const dot = document.createElement("span");
+      dot.className = "mp-avatar-dot";
+      dot.style.background = argbToCssHex(p.color);
+      if (p.peerId === st.selfPeerId) dot.classList.add("self");
+      if ((p.flags & PEER_FLAG_TYPING) !== 0 || p.buttons !== 0) dot.classList.add("active");
+      dot.textContent = peerInitials(p.name, p.seat);
+      stack.appendChild(dot);
+    }
+    const count = document.createElement("span");
+    count.className = "mp-pill-count";
+    count.textContent = `${seatedPeers.length}/${st.maxSeats}`;
+    this.pillBtn.append(stack, count);
+
+    const local = this.cb.getLocalViewport();
+    const sharedW = Math.round(st.sharedViewportW);
+    const sharedH = Math.round(st.sharedViewportH);
+    if (sharedW > local.w + 4 || sharedH > local.h + 4) {
+      const dim = document.createElement("span");
+      dim.className = "mp-pill-dims";
+      dim.textContent = `${sharedW}×${sharedH}`;
+      this.pillBtn.appendChild(dim);
+    }
+
+    if (!this.popoverOpen) return;
+
+    this.summaryEl.textContent = `Multiplayer · ${seatedPeers.length}/${st.maxSeats} seats · ${sharedW}×${sharedH}`;
+    this.updateViewModeButton();
+    this.toggleCursorsInput.checked = this.showCursors;
+    this.toggleBoundsInput.checked = this.showBounds;
+
+    this.peerListEl.replaceChildren();
+    for (const p of st.peers) {
+      const row = document.createElement("div");
+      row.className = "mp-peer-row";
+      const isSelf = p.peerId === st.selfPeerId;
+      const isSeated = p.seat !== SEAT_SPECTATOR;
+      const color = argbToCssHex(p.color);
+
+      const left = document.createElement("div");
+      left.className = "mp-peer-left";
+      const swatch = document.createElement("span");
+      swatch.className = "mp-peer-swatch";
+      swatch.style.background = color;
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "mp-peer-name";
+      nameSpan.textContent = isSelf ? `${p.name} (you)` : p.name;
+      left.append(swatch, nameSpan);
+
+      if ((p.flags & PEER_FLAG_TYPING) !== 0) {
+        const badge = document.createElement("span");
+        badge.className = "mp-peer-activity";
+        badge.textContent = "typing…";
+        left.appendChild(badge);
+      }
+
+      const right = document.createElement("div");
+      right.className = "mp-peer-meta";
+      const seatTag = isSeated
+        ? `P${p.seat + 1}`
+        : (p.flags & PEER_FLAG_READ_ONLY) !== 0
+          ? "Watching"
+          : "Waiting";
+      const dims =
+        p.viewportW > 0 && p.viewportH > 0
+          ? `${Math.round(p.viewportW)}×${Math.round(p.viewportH)}`
+          : "";
+      right.textContent = dims ? `${seatTag} · ${dims}` : seatTag;
+
+      row.append(left, right);
+      row.addEventListener("pointerenter", () => {
+        this.hoveredPeerId = p.peerId;
+        this.renderBounds();
+      });
+      row.addEventListener("pointerleave", () => {
+        if (this.hoveredPeerId === p.peerId) {
+          this.hoveredPeerId = null;
+          this.renderBounds();
+        }
+      });
+      this.peerListEl.appendChild(row);
+    }
+  }
+
+  private renderBounds(): void {
+    this.boundsLayer.replaceChildren();
+    const st = this.snapshot;
+    if (!st || st.peers.length < 2) return;
+    if (!this.showBounds && this.hoveredPeerId === null) return;
+
+    const activeTabId = this.cb.getActiveTabId();
+    for (const p of st.peers) {
+      if (p.seat === SEAT_SPECTATOR || p.viewportW <= 0 || p.viewportH <= 0) continue;
+      if (activeTabId > 0 && p.tabId > 0 && p.tabId !== activeTabId) continue;
+      if (!this.showBounds && this.hoveredPeerId !== p.peerId) continue;
+
+      const tl = this.cb.pageToView(0, 0);
+      const br = this.cb.pageToView(p.viewportW, p.viewportH);
+      const w = Math.max(0, br.x - tl.x);
+      const h = Math.max(0, br.y - tl.y);
+      if (w < 8 || h < 8) continue;
+
+      const box = document.createElement("div");
+      box.className = "mp-screen-bound";
+      const color = argbToCssHex(p.color);
+      box.style.left = `${tl.x}px`;
+      box.style.top = `${tl.y}px`;
+      box.style.width = `${w}px`;
+      box.style.height = `${h}px`;
+      box.style.borderColor = color;
+      if (this.hoveredPeerId === p.peerId) {
+        box.classList.add("highlighted");
+      }
+
+      const tag = document.createElement("span");
+      tag.className = "mp-screen-bound-tag";
+      tag.style.background = color;
+      tag.textContent = `${p.name} · ${Math.round(p.viewportW)}×${Math.round(p.viewportH)}`;
+      box.appendChild(tag);
+      this.boundsLayer.appendChild(box);
+    }
+  }
+
+  private syncCursors(): void {
+    const activeTabId = this.cb.getActiveTabId();
+    const visible = visibleRemotePeers(this.snapshot, activeTabId);
+    const keepIds = new Set<number>();
+    let needsAnim = false;
+
+    for (const p of visible) {
+      keepIds.add(p.peerId);
+      const color = argbToCssHex(p.color);
+      let vis = this.cursors.get(p.peerId);
+      if (!vis) {
+        const root = document.createElement("div");
+        root.className = "mp-cursor";
+        root.style.color = color;
+
+        const ring = document.createElement("div");
+        ring.className = "mp-cursor-ring";
+        ring.style.borderColor = color;
+
+        const svgWrap = document.createElement("span");
+        svgWrap.className = "mp-cursor-arrow";
+        svgWrap.innerHTML = CURSOR_ARROW_SVG;
+        const svg = svgWrap.firstElementChild as SVGSVGElement;
+
+        const pill = document.createElement("div");
+        pill.className = "mp-cursor-pill";
+        pill.style.background = color;
+        const label = document.createElement("span");
+        label.className = "mp-cursor-name";
+        const typing = document.createElement("span");
+        typing.className = "mp-cursor-typing";
+        typing.textContent = "•••";
+        pill.append(label, typing);
+
+        root.append(ring, svgWrap, pill);
+        this.cursorLayer.appendChild(root);
+
+        vis = {
+          root,
+          svg,
+          label,
+          typing,
+          ring,
+          curX: p.cursorX,
+          curY: p.cursorY,
+          targetX: p.cursorX,
+          targetY: p.cursorY,
+          lastClickSeq: p.clickSeq,
+          color,
+          visible: true,
+        };
+        this.cursors.set(p.peerId, vis);
+      } else {
+        if (vis.color !== color) {
+          vis.color = color;
+          vis.root.style.color = color;
+          vis.ring.style.borderColor = color;
+          const pill = vis.label.parentElement;
+          if (pill) pill.style.background = color;
+        }
+        if (p.clickSeq !== vis.lastClickSeq) {
+          vis.lastClickSeq = p.clickSeq;
+          this.spawnClickRipple(p.cursorX, p.cursorY, color);
+        }
+        vis.targetX = p.cursorX;
+        vis.targetY = p.cursorY;
+        if (Math.hypot(vis.targetX - vis.curX, vis.targetY - vis.curY) > 0.4) {
+          needsAnim = true;
+        }
+      }
+
+      if (vis.label.textContent !== p.name) {
+        vis.label.textContent = p.name;
+      }
+      vis.typing.hidden = (p.flags & PEER_FLAG_TYPING) === 0;
+      vis.root.classList.toggle("pressed", p.buttons !== 0);
+      this.positionCursor(vis);
+    }
+
+    for (const [id, vis] of this.cursors.entries()) {
+      if (!keepIds.has(id)) {
+        vis.root.remove();
+        this.cursors.delete(id);
+      }
+    }
+
+    if (needsAnim && !this.animRafId) {
+      this.scheduleAnimation();
+    }
+  }
+
+  private spawnClickRipple(sceneX: number, sceneY: number, color: string): void {
+    if (!this.showCursors) return;
+    const pt = this.cb.pageToView(sceneX, sceneY);
+    const ripple = document.createElement("div");
+    ripple.className = "mp-click-ripple";
+    ripple.style.left = `${pt.x}px`;
+    ripple.style.top = `${pt.y}px`;
+    ripple.style.borderColor = color;
+    this.cursorLayer.appendChild(ripple);
+    window.setTimeout(() => ripple.remove(), 480);
+  }
+
+  private positionCursor(vis: CursorVisual): void {
+    const pt = this.cb.pageToView(vis.curX, vis.curY);
+    vis.root.style.transform = `translate3d(${pt.x.toFixed(1)}px, ${pt.y.toFixed(1)}px, 0)`;
+  }
+
+  private applyCursorPositionsImmediate(): void {
+    for (const vis of this.cursors.values()) {
+      this.positionCursor(vis);
+    }
+  }
+
+  private scheduleAnimation(): void {
+    this.animRafId = requestAnimationFrame(() => {
+      this.animRafId = 0;
+      let more = false;
+      const alpha = 0.36;
+      for (const vis of this.cursors.values()) {
+        const dx = vis.targetX - vis.curX;
+        const dy = vis.targetY - vis.curY;
+        if (Math.abs(dx) < 0.35 && Math.abs(dy) < 0.35) {
+          vis.curX = vis.targetX;
+          vis.curY = vis.targetY;
+        } else {
+          vis.curX += dx * alpha;
+          vis.curY += dy * alpha;
+          more = true;
+        }
+        this.positionCursor(vis);
+      }
+      if (more) {
+        this.scheduleAnimation();
+      }
+    });
+  }
+}

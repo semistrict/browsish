@@ -104,21 +104,30 @@ impl PageMetaState {
     }
 }
 
-struct PointerState {
+#[derive(Default)]
+struct ClientInputState {
     pressed_buttons: u32,
+    last_pos: (f32, f32),
     last_down_at: Option<Instant>,
     last_down_pos: (f32, f32),
     click_count: u32,
+    /// Keys currently held down by this client: `code -> (key, modifiers)`.
+    held_keys: HashMap<String, (String, u8)>,
+}
+
+struct MultiClientInputState {
+    clients: HashMap<u64, ClientInputState>,
+    active_drag_client: Option<u64>,
+    last_pointer_client: Option<u64>,
     last_cursor_probe: Instant,
 }
 
-impl Default for PointerState {
+impl Default for MultiClientInputState {
     fn default() -> Self {
         Self {
-            pressed_buttons: 0,
-            last_down_at: None,
-            last_down_pos: (0.0, 0.0),
-            click_count: 1,
+            clients: HashMap::new(),
+            active_drag_client: None,
+            last_pointer_client: None,
             last_cursor_probe: Instant::now() - Duration::from_secs(1),
         }
     }
@@ -206,7 +215,7 @@ pub struct ChromiumSession {
     sink: Arc<SessionSink>,
     font_subsetter: Arc<Mutex<FontSubsetter>>,
     cdp: Cdp,
-    pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>>,
+    pending_scroll_acks: Arc<Mutex<HashMap<u64, (u64, u64)>>>,
     cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>>,
     meta_state: Arc<Mutex<PageMetaState>>,
     /// Viewport the client last asked for, in CSS pixels.
@@ -223,7 +232,7 @@ pub struct ChromiumSession {
     native_viewport: AtomicBool,
     mobile_emulation: Arc<AtomicBool>,
     has_native_cursor: bool,
-    pointer_state: Mutex<PointerState>,
+    input_state: Mutex<MultiClientInputState>,
     cursor_probe_in_flight: Arc<AtomicBool>,
     a11y_trigger_tx: mpsc::UnboundedSender<()>,
     open_tab_tx: Option<mpsc::UnboundedSender<(String, bool)>>,
@@ -472,7 +481,7 @@ impl ChromiumSession {
             .spawn()?;
 
         let acked_input_seq = Arc::new(AtomicU64::new(0));
-        let pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>> =
+        let pending_scroll_acks: Arc<Mutex<HashMap<u64, (u64, u64)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let font_subsetter = Arc::new(Mutex::new(FontSubsetter::new()));
         let oopif_composer = Arc::new(Mutex::new(OopifComposer::default()));
@@ -615,7 +624,7 @@ impl ChromiumSession {
             native_viewport: AtomicBool::new(false),
             mobile_emulation: Arc::new(AtomicBool::new(false)),
             has_native_cursor: false,
-            pointer_state: Mutex::new(PointerState::default()),
+            input_state: Mutex::new(MultiClientInputState::default()),
             cursor_probe_in_flight,
             a11y_trigger_tx,
             open_tab_tx,
@@ -655,7 +664,7 @@ impl ChromiumSession {
         C: FnOnce() + Send + Sync + 'static,
     {
         let acked_input_seq = Arc::new(AtomicU64::new(0));
-        let pending_scroll_acks: Arc<Mutex<HashMap<u64, u64>>> =
+        let pending_scroll_acks: Arc<Mutex<HashMap<u64, (u64, u64)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let font_subsetter = Arc::new(Mutex::new(FontSubsetter::new()));
         let oopif_composer = Arc::new(Mutex::new(OopifComposer::default()));
@@ -766,7 +775,7 @@ impl ChromiumSession {
             native_viewport: AtomicBool::new(false),
             mobile_emulation: Arc::new(AtomicBool::new(false)),
             has_native_cursor: true,
-            pointer_state: Mutex::new(PointerState::default()),
+            input_state: Mutex::new(MultiClientInputState::default()),
             cursor_probe_in_flight,
             a11y_trigger_tx,
             open_tab_tx,
@@ -851,6 +860,16 @@ impl ChromiumSession {
         filter: SubscriberFilter,
     ) -> u64 {
         self.sink.attach_filtered(tx, known, filter)
+    }
+
+    pub fn attach_client(
+        &self,
+        client_id: u64,
+        tx: mpsc::Sender<Vec<u8>>,
+        known: Arc<Mutex<ClientKnownResources>>,
+        filter: SubscriberFilter,
+    ) -> u64 {
+        self.sink.attach_client(client_id, tx, known, filter)
     }
 
     pub fn attach_media(&self, tx: mpsc::Sender<Vec<u8>>) -> u64 {
@@ -1097,6 +1116,66 @@ impl ChromiumSession {
     }
 
     pub fn handle_client_message(&self, msg: ClientMessage) {
+        self.handle_client_message_from(0, msg);
+    }
+
+    /// Releases any mouse buttons or keyboard keys still held by `client_id` (e.g. on disconnect
+    /// or seat loss) so a departing player never leaves stuck input in Chromium.
+    pub fn release_client_input(&self, client_id: u64) {
+        self.sink.clear_client_ack(client_id);
+        let removed = {
+            let mut st = self.input_state.lock().unwrap();
+            let removed = st.clients.remove(&client_id);
+            if st.active_drag_client == Some(client_id) {
+                st.active_drag_client = st
+                    .clients
+                    .iter()
+                    .find_map(|(&id, c)| (c.pressed_buttons != 0).then_some(id));
+            }
+            if st.last_pointer_client == Some(client_id) {
+                st.last_pointer_client = None;
+            }
+            removed
+        };
+        let Some(client) = removed else {
+            return;
+        };
+        let (x, y) = client.last_pos;
+        let mut remaining_buttons = client.pressed_buttons;
+        for (mask, btn_name) in [(1u32, "left"), (2u32, "right"), (4u32, "middle")] {
+            if (remaining_buttons & mask) != 0 {
+                remaining_buttons &= !mask;
+                self.send_cdp(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mouseReleased",
+                        "x": x,
+                        "y": y,
+                        "button": btn_name,
+                        "buttons": remaining_buttons,
+                        "clickCount": 1,
+                        "modifiers": 0,
+                    }),
+                );
+            }
+        }
+        for (code, (key, modifiers)) in client.held_keys {
+            let vk = virtual_key_code(&code, &key);
+            self.send_cdp(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyUp",
+                    "modifiers": cdp_modifiers(modifiers),
+                    "code": code,
+                    "key": key,
+                    "windowsVirtualKeyCode": vk,
+                    "nativeVirtualKeyCode": vk,
+                }),
+            );
+        }
+    }
+
+    pub fn handle_client_message_from(&self, client_id: u64, msg: ClientMessage) {
         match msg {
             ClientMessage::ClientHello {
                 viewport_w,
@@ -1239,60 +1318,120 @@ impl ChromiumSession {
                     2 => 2u32,
                     _ => 0u32,
                 };
-                let (buttons, click_count, should_probe_cursor) = {
-                    let mut ps = self.pointer_state.lock().unwrap();
-                    match kind {
-                        PointerKind::Down => {
-                            ps.pressed_buttons |= btn_mask;
-                            let now = Instant::now();
-                            if client_click_count > 0 {
-                                ps.click_count = client_click_count;
-                            } else {
-                                let dx = (x - ps.last_down_pos.0).abs();
-                                let dy = (y - ps.last_down_pos.1).abs();
-                                if ps
-                                    .last_down_at
-                                    .is_some_and(|t| {
-                                        now.duration_since(t) < Duration::from_millis(500)
-                                    })
-                                    && dx <= 6.0
-                                    && dy <= 6.0
-                                {
-                                    ps.click_count = (ps.click_count % 3) + 1;
+                let (buttons, click_count, should_probe_cursor, suppress_cdp, needs_pre_move) = {
+                    let mut st = self.input_state.lock().unwrap();
+                    let active_drag_other =
+                        st.active_drag_client.is_some_and(|other| other != client_id);
+                    let switched_client = st.last_pointer_client != Some(client_id);
+                    let mut next_drag_client = st.active_drag_client;
+                    let mut probe = false;
+                    let mut suppress = false;
+                    let mut pre_move = false;
+
+                    let (buttons, click_count) = {
+                        let ps = st.clients.entry(client_id).or_default();
+                        ps.last_pos = (x, y);
+                        match kind {
+                            PointerKind::Down => {
+                                ps.pressed_buttons |= btn_mask;
+                                let now = Instant::now();
+                                if client_click_count > 0 {
+                                    ps.click_count = client_click_count;
                                 } else {
-                                    ps.click_count = 1;
+                                    let dx = (x - ps.last_down_pos.0).abs();
+                                    let dy = (y - ps.last_down_pos.1).abs();
+                                    if ps
+                                        .last_down_at
+                                        .is_some_and(|t| {
+                                            now.duration_since(t) < Duration::from_millis(500)
+                                        })
+                                        && dx <= 6.0
+                                        && dy <= 6.0
+                                    {
+                                        ps.click_count = (ps.click_count % 3) + 1;
+                                    } else {
+                                        ps.click_count = 1;
+                                    }
                                 }
+                                ps.last_down_at = Some(now);
+                                ps.last_down_pos = (x, y);
+                                next_drag_client = Some(client_id);
+                                pre_move = switched_client;
+                                (ps.pressed_buttons, ps.click_count)
                             }
-                            ps.last_down_at = Some(now);
-                            ps.last_down_pos = (x, y);
-                            (ps.pressed_buttons, ps.click_count, false)
-                        }
-                        PointerKind::Up => {
-                            ps.pressed_buttons &= !btn_mask;
-                            let cc = if client_click_count > 0 {
-                                client_click_count
-                            } else {
-                                ps.click_count.max(1)
-                            };
-                            (ps.pressed_buttons, cc, false)
-                        }
-                        PointerKind::Move => {
-                            if (button & 0x80) != 0 {
-                                ps.pressed_buttons = (button & 0x07) as u32;
+                            PointerKind::Up => {
+                                ps.pressed_buttons &= !btn_mask;
+                                let cc = if client_click_count > 0 {
+                                    client_click_count
+                                } else {
+                                    ps.click_count.max(1)
+                                };
+                                if ps.pressed_buttons == 0 && next_drag_client == Some(client_id) {
+                                    next_drag_client = None;
+                                }
+                                (ps.pressed_buttons, cc)
                             }
+                            PointerKind::Move => {
+                                if (button & 0x80) != 0 {
+                                    ps.pressed_buttons = (button & 0x07) as u32;
+                                }
+                                if ps.pressed_buttons != 0 {
+                                    next_drag_client = Some(client_id);
+                                } else if next_drag_client == Some(client_id) {
+                                    next_drag_client = None;
+                                }
+                                // Do not let a second player's passive hover clobber or yank
+                                // another player's active drag / text selection in Chromium.
+                                if active_drag_other && ps.pressed_buttons == 0 {
+                                    suppress = true;
+                                }
+                                (ps.pressed_buttons, 0)
+                            }
+                        }
+                    };
+
+                    if next_drag_client.is_none() {
+                        next_drag_client = st
+                            .clients
+                            .iter()
+                            .find_map(|(&id, c)| (c.pressed_buttons != 0).then_some(id));
+                    }
+                    st.active_drag_client = next_drag_client;
+                    if !suppress {
+                        st.last_pointer_client = Some(client_id);
+                        if kind == PointerKind::Move && buttons == 0 {
                             let now = Instant::now();
-                            let probe = !self.has_native_cursor
-                                && ps.pressed_buttons == 0
-                                && now.duration_since(ps.last_cursor_probe)
+                            if !self.has_native_cursor
+                                && now.duration_since(st.last_cursor_probe)
                                     >= Duration::from_millis(65)
-                                && !self.cursor_probe_in_flight.load(Ordering::Relaxed);
-                            if probe {
-                                ps.last_cursor_probe = now;
+                                && !self.cursor_probe_in_flight.load(Ordering::Relaxed)
+                            {
+                                st.last_cursor_probe = now;
+                                probe = true;
                             }
-                            (ps.pressed_buttons, 0, probe)
                         }
                     }
+                    (buttons, click_count, probe, suppress, pre_move)
                 };
+
+                if suppress_cdp {
+                    return;
+                }
+
+                if needs_pre_move {
+                    self.send_cdp(
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseMoved",
+                            "x": x,
+                            "y": y,
+                            "button": "none",
+                            "buttons": 0,
+                            "clickCount": 0,
+                            "modifiers": cdp_modifiers(modifiers),
+                        }),
+                    );
+                }
 
                 let event_type = match kind {
                     PointerKind::Move => "mouseMoved",
@@ -1496,7 +1635,10 @@ impl ChromiumSession {
                         "deltaY": delta_y,
                     }),
                 );
-                self.pending_scroll_acks.lock().unwrap().insert(cdp_id, seq);
+                self.pending_scroll_acks
+                    .lock()
+                    .unwrap()
+                    .insert(cdp_id, (client_id, seq));
                 let _ = self.a11y_trigger_tx.send(());
             }
             ClientMessage::KeyEvent {
@@ -1563,6 +1705,18 @@ impl ChromiumSession {
                     return;
                 }
 
+                if !code.is_empty() {
+                    let mut st = self.input_state.lock().unwrap();
+                    let client = st.clients.entry(client_id).or_default();
+                    match kind {
+                        KeyKind::Down => {
+                            client.held_keys.insert(code.clone(), (key.clone(), modifiers));
+                        }
+                        KeyKind::Up => {
+                            client.held_keys.remove(&code);
+                        }
+                    }
+                }
                 let vk = virtual_key_code(&code, &key);
                 let event_type = match kind {
                     KeyKind::Down => {
@@ -1909,7 +2063,8 @@ impl ChromiumSession {
             ClientMessage::TabCreate { .. }
             | ClientMessage::TabSelect { .. }
             | ClientMessage::TabClose { .. }
-            | ClientMessage::MediaFeedback { .. } => {}
+            | ClientMessage::MediaFeedback { .. }
+            | ClientMessage::PresenceUpdate { .. } => {}
         }
     }
 
@@ -2365,7 +2520,7 @@ fn spawn_a11y_publisher(
 #[allow(clippy::too_many_arguments)]
 fn handle_cdp_incoming(
     txt: &str,
-    pending_scroll_acks: &Mutex<HashMap<u64, u64>>,
+    pending_scroll_acks: &Mutex<HashMap<u64, (u64, u64)>>,
     acked_input_seq: &AtomicU64,
     cdp_proxies: &Arc<Mutex<Vec<CdpProxySubscriber>>>,
     meta_state: &Arc<Mutex<PageMetaState>>,
@@ -2382,8 +2537,12 @@ fn handle_cdp_incoming(
         return;
     };
     if let Some(cdp_id) = val.get("id").and_then(Value::as_u64) {
-        if let Some(input_seq) = pending_scroll_acks.lock().unwrap().remove(&cdp_id) {
-            acked_input_seq.fetch_max(input_seq, Ordering::Relaxed);
+        if let Some((client_id, input_seq)) = pending_scroll_acks.lock().unwrap().remove(&cdp_id) {
+            if client_id == 0 {
+                acked_input_seq.fetch_max(input_seq, Ordering::Relaxed);
+            } else {
+                sink.note_client_scroll_ack(client_id, input_seq);
+            }
         }
         cdp.complete(cdp_id, &val);
         let mut proxies = cdp_proxies.lock().unwrap();
@@ -3163,5 +3322,87 @@ mod context_menu_tests {
         assert_eq!(landscape["screenOrientation"]["angle"], 90);
         assert_eq!(landscape["screenWidth"], 844);
         assert_eq!(landscape["screenHeight"], 330);
+    }
+
+    #[tokio::test]
+    async fn multi_client_drag_is_protected_from_other_hover_and_released_on_disconnect() {
+        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sent_cb = Arc::clone(&sent);
+        let (session, _handle) = ChromiumSession::from_in_process(
+            "about:blank",
+            BrowserDisplay::new(),
+            None,
+            None,
+            None,
+            move |raw| {
+                if let Ok(v) = serde_json::from_str::<Value>(raw) {
+                    sent_cb.lock().unwrap().push(v);
+                }
+            },
+            || {},
+        );
+
+        // Client 1 starts dragging and holds Shift.
+        session.handle_client_message_from(
+            1,
+            ClientMessage::PointerEvent {
+                seq: 1,
+                kind: PointerKind::Down,
+                button: 0,
+                x: 100.0,
+                y: 200.0,
+                modifiers: 0,
+            },
+        );
+        session.handle_client_message_from(
+            1,
+            ClientMessage::KeyEvent {
+                seq: 2,
+                kind: KeyKind::Down,
+                modifiers: 1,
+                code: "ShiftLeft".into(),
+                key: "Shift".into(),
+                text: String::new(),
+            },
+        );
+        // Client 2 passively hovers across the page while Client 1 drags: must NOT emit mouseMoved!
+        session.handle_client_message_from(
+            2,
+            ClientMessage::PointerEvent {
+                seq: 1,
+                kind: PointerKind::Move,
+                button: 0x80,
+                x: 600.0,
+                y: 400.0,
+                modifiers: 0,
+            },
+        );
+        // Client 1 disconnects without sending mouseUp/keyUp -> synthesized release!
+        session.release_client_input(1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let calls = sent.lock().unwrap();
+        let mouse_calls: Vec<&Value> = calls
+            .iter()
+            .filter(|v| v.get("method").and_then(Value::as_str) == Some("Input.dispatchMouseEvent"))
+            .collect();
+        // Client 2's hover at (600, 400) was suppressed while Client 1 held the mouse button.
+        assert!(
+            !mouse_calls.iter().any(|v| {
+                v.pointer("/params/x").and_then(Value::as_f64) == Some(600.0)
+                    && v.pointer("/params/y").and_then(Value::as_f64) == Some(400.0)
+            }),
+            "passive hover from client 2 should not disrupt client 1's active drag: {mouse_calls:?}"
+        );
+        // Client 1's disconnect released left mouse button at (100, 200) and ShiftLeft keyUp.
+        assert!(mouse_calls.iter().any(|v| {
+            v.pointer("/params/type").and_then(Value::as_str) == Some("mouseReleased")
+                && v.pointer("/params/x").and_then(Value::as_f64) == Some(100.0)
+        }));
+        assert!(calls.iter().any(|v| {
+            v.get("method").and_then(Value::as_str) == Some("Input.dispatchKeyEvent")
+                && v.pointer("/params/type").and_then(Value::as_str) == Some("keyUp")
+                && v.pointer("/params/code").and_then(Value::as_str) == Some("ShiftLeft")
+        }));
     }
 }

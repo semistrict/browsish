@@ -741,6 +741,37 @@ pub enum ServerMessage {
         config_seq: u32,
         timestamp_us: u64,
     },
+    MultiplayerState {
+        self_peer_id: u32,
+        max_seats: u8,
+        shared_viewport_w: f32,
+        shared_viewport_h: f32,
+        peers: Vec<MultiplayerPeer>,
+    },
+}
+
+pub const MAX_MULTIPLAYER_SEATS: u8 = 4;
+pub const SEAT_SPECTATOR: u8 = 0xFF;
+
+pub const PEER_FLAG_READ_ONLY: u8 = 1 << 0;
+pub const PEER_FLAG_CURSOR_VISIBLE: u8 = 1 << 1;
+pub const PEER_FLAG_TYPING: u8 = 1 << 2;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiplayerPeer {
+    pub peer_id: u32,
+    pub seat: u8,
+    pub color: u32,
+    pub name: String,
+    pub tab_id: u32,
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+    pub cursor_x: f32,
+    pub cursor_y: f32,
+    pub cursor_kind: CursorKind,
+    pub buttons: u8,
+    pub flags: u8,
+    pub click_seq: u32,
 }
 
 pub const MEDIA_FLAG_TEMPORAL_MASK: u8 = 0x03;
@@ -996,6 +1027,12 @@ pub enum ClientMessage {
         supported_codecs: u8,
         request_keyframe_surface_id: u64,
     },
+    /// Updates optional display name (empty = unchanged) and cursor visibility
+    /// (0 = hidden, 1 = visible, 2 = unchanged).
+    PresenceUpdate {
+        name: String,
+        cursor_visible: u8,
+    },
 }
 
 impl ClientMessage {
@@ -1005,7 +1042,10 @@ impl ClientMessage {
     pub fn is_user_input(&self) -> bool {
         !matches!(
             self,
-            Self::ClientHello { .. } | Self::ViewportResize { .. } | Self::MediaFeedback { .. }
+            Self::ClientHello { .. }
+                | Self::ViewportResize { .. }
+                | Self::MediaFeedback { .. }
+                | Self::PresenceUpdate { .. }
         )
     }
 }

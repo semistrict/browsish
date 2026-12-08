@@ -2,6 +2,7 @@ import type {
   A11yActionKind,
   AxNode,
   CursorRegion,
+  MultiplayerPeer,
   Rect,
   SelectOptionItem,
   TabInfo,
@@ -81,6 +82,15 @@ export type RemoteViewEvent =
   | { type: "scrollSync"; localX: number; localY: number }
   /** The remote scene's CSS size (or page clear color) changed. */
   | { type: "sceneViewport"; viewportW: number; viewportH: number; clearColor?: number }
+  /** Live multiplayer room roster, shared envelope viewport, and remote cursors. */
+  | {
+      type: "multiplayerState";
+      selfPeerId: number;
+      maxSeats: number;
+      sharedViewportW: number;
+      sharedViewportH: number;
+      peers: MultiplayerPeer[];
+    }
   /** The render worker failed. */
   | { type: "error"; message: string };
 
@@ -115,6 +125,10 @@ export interface RemoteViewCommands {
   resetBench(): void;
   /** Drops (true) or re-opens (false) the connection to the browser. */
   setPaused(paused: boolean): void;
+  /** Updates multiplayer display name (empty = unchanged) and cursor visibility (0 hide, 1 show, 2 unchanged). */
+  presenceUpdate(name: string, cursorVisible: 0 | 1 | 2): void;
+  /** Tells the renderer whether multiple active seats share the viewport. */
+  setMultiplayerActive(active: boolean): void;
 }
 
 export type RemoteViewCommand = {

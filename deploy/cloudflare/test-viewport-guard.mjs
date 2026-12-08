@@ -180,3 +180,26 @@ test("shouldSuggestDeviceResize enforces 10-minute anti-bounce cooldown", () => 
     false,
   );
 });
+
+test("RwViewportTracker computes shared envelope viewport across up to 4 seats", () => {
+  const tracker = new RwViewportTracker();
+  const p1 = tracker.register("ws-1");
+  const p2 = tracker.register("ws-2");
+  const p3 = tracker.register("ws-3");
+  const p4 = tracker.register("ws-4");
+  const p5 = tracker.register("ws-5");
+
+  tracker.recordViewport(p1, { w: 1440, h: 900, dpr: 2 }, 1000);
+  tracker.recordViewport(p2, { w: 1280, h: 1080, dpr: 1 }, 1100);
+  assert.deepEqual(tracker.envelopeViewport(), { w: 1440, h: 1080, dpr: 2 });
+
+  tracker.recordViewport(p3, { w: 1920, h: 800, dpr: 1 }, 1200);
+  tracker.recordViewport(p4, { w: 390, h: 844, dpr: 3 }, 1300);
+  // 5th client exceeds 4 seats and does not expand the envelope while unseated.
+  tracker.recordViewport(p5, { w: 3840, h: 2160, dpr: 2 }, 1400);
+  assert.deepEqual(tracker.envelopeViewport(), { w: 1920, h: 1080, dpr: 3 });
+
+  // When P3 leaves, P5 moves into the 4-seat window and joins the envelope.
+  assert.equal(tracker.unregister(p3), null);
+  assert.deepEqual(tracker.envelopeViewport(), { w: 3840, h: 2160, dpr: 3 });
+});

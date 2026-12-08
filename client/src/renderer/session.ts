@@ -14,6 +14,7 @@ import {
   encodeNavAction,
   encodeNavigate,
   encodePointerEvent,
+  encodePresenceUpdate,
   encodeScrollEvent,
   encodeSelectOption,
   encodeTabClose,
@@ -26,6 +27,7 @@ import {
   MEDIA_CODEC_BIT_H264,
   MEDIA_CODEC_BIT_VP8,
   MEDIA_CODEC_BIT_VP9,
+  SEAT_SPECTATOR,
   type A11yActionKind,
   type ServerMessage,
 } from "../bvs/types";
@@ -304,6 +306,22 @@ export class RemoteSession implements RemoteViewCommands {
         }
         this.syncScroll(false);
         break;
+      case "MultiplayerState": {
+        let seated = 0;
+        for (const p of msg.peers) {
+          if (p.seat !== SEAT_SPECTATOR) seated += 1;
+        }
+        this.renderer.setMultiplayerActive(seated > 1);
+        this.emit({
+          type: "multiplayerState",
+          selfPeerId: msg.selfPeerId,
+          maxSeats: msg.maxSeats,
+          sharedViewportW: msg.sharedViewportW,
+          sharedViewportH: msg.sharedViewportH,
+          peers: msg.peers,
+        });
+        break;
+      }
       default:
         break;
     }
@@ -437,6 +455,15 @@ export class RemoteSession implements RemoteViewCommands {
 
   setPaused(paused: boolean): void {
     this.transport.setPaused(paused);
+  }
+
+  presenceUpdate(name: string, cursorVisible: 0 | 1 | 2): void {
+    if (!this.connected) return;
+    this.transport.send(encodePresenceUpdate(name, cursorVisible));
+  }
+
+  setMultiplayerActive(active: boolean): void {
+    this.renderer.setMultiplayerActive(active);
   }
 
   capturePng(): Uint8Array | null {

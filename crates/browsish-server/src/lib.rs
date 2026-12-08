@@ -2,6 +2,7 @@ mod activity;
 mod chrome_api;
 mod environment;
 mod extensions_api;
+mod multiplayer;
 mod surfaces;
 mod tab_link;
 mod targets;
@@ -199,9 +200,6 @@ struct TabPool {
     focused_tab_id: u32,
     next_tab_id: u32,
     last_viewport: (f32, f32, f32),
-    next_rw_client_id: u64,
-    /// Active read-write clients' viewports, ordered by most recently updated.
-    rw_clients: Vec<(u64, (f32, f32, f32))>,
     /// Tabs that tab links watch (see [`tab_link`]).
     tab_link_watchers: HashMap<u32, tab_link::Watchers>,
     shutting_down: bool,
@@ -217,8 +215,6 @@ impl Default for TabPool {
             focused_tab_id: 0,
             next_tab_id: 1,
             last_viewport: (1280.0, 800.0, 1.0),
-            next_rw_client_id: 1,
-            rw_clients: Vec::new(),
             tab_link_watchers: HashMap::new(),
             shutting_down: false,
         }
@@ -232,30 +228,6 @@ impl TabPool {
         self.focused_tab_id = 0;
         self.devtools_ids.clear();
         self.tabs.drain(..).map(|t| t.session).collect()
-    }
-    fn alloc_rw_client_id(&mut self) -> u64 {
-        let id = self.next_rw_client_id;
-        self.next_rw_client_id += 1;
-        id
-    }
-
-    fn set_rw_client_viewport(&mut self, client_id: u64, viewport: (f32, f32, f32)) {
-        self.rw_clients.retain(|(id, _)| *id != client_id);
-        self.rw_clients.push((client_id, viewport));
-        self.last_viewport = viewport;
-    }
-
-    /// Removes `client_id` and returns the most recently active remaining RW client's
-    /// viewport (also updating `last_viewport`) so the active tab can restore its layout.
-    fn remove_rw_client(&mut self, client_id: u64) -> Option<(f32, f32, f32)> {
-        let before = self.rw_clients.len();
-        self.rw_clients.retain(|(id, _)| *id != client_id);
-        if self.rw_clients.len() == before {
-            return None;
-        }
-        let next = self.rw_clients.last().map(|(_, vp)| *vp)?;
-        self.last_viewport = next;
-        Some(next)
     }
 
     /// The session page viewers show: the active browser tab's, else the first tab's.
@@ -348,6 +320,118 @@ impl TabPool {
     }
 }
 
+struct SyntheticSubscriber {
+    peer_id: u32,
+    tx: mpsc::Sender<Vec<u8>>,
+    cache: ClientCache,
+    last_ack_seq: u64,
+}
+
+struct SyntheticRoom {
+    producer: SyntheticProducer,
+    subscribers: Vec<SyntheticSubscriber>,
+    tick_started: bool,
+}
+
+impl Default for SyntheticRoom {
+    fn default() -> Self {
+        Self {
+            producer: SyntheticProducer::new(1280.0, 800.0, 2.0),
+            subscribers: Vec::new(),
+            tick_started: false,
+        }
+    }
+}
+
+impl SyntheticRoom {
+    fn tab_list_msg() -> ServerMessage {
+        ServerMessage::TabList {
+            active_tab_id: 1,
+            tabs: vec![TabInfo {
+                tab_id: 1,
+                kind: TabKind::Tab,
+                title: "browsish://demo".to_owned(),
+                url: "browsish://demo".to_owned(),
+                is_loading: false,
+                favicon_url: String::new(),
+                extension_id: String::new(),
+            }],
+        }
+    }
+
+    fn send_msgs_to_sub(sub: &mut SyntheticSubscriber, msgs: &[ServerMessage]) -> bool {
+        for msg in msgs {
+            let patched;
+            let effective = if let ServerMessage::SceneFrame {
+                frame_seq,
+                viewport_w,
+                viewport_h,
+                dpr,
+                clear_color,
+                scroll_nodes,
+                layers,
+                ..
+            } = msg
+            {
+                patched = ServerMessage::SceneFrame {
+                    frame_seq: *frame_seq,
+                    ack_input_seq: sub.last_ack_seq,
+                    viewport_w: *viewport_w,
+                    viewport_h: *viewport_h,
+                    dpr: *dpr,
+                    clear_color: *clear_color,
+                    scroll_nodes: scroll_nodes.clone(),
+                    layers: layers.clone(),
+                };
+                &patched
+            } else {
+                msg
+            };
+            let bytes = encode_server_message(effective);
+            if !sub.cache.should_send(effective, &bytes) {
+                continue;
+            }
+            if sub.tx.try_send(bytes).is_err() && sub.tx.is_closed() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn attach(&mut self, peer_id: u32, tx: mpsc::Sender<Vec<u8>>) {
+        let mut msgs = self.producer.initial_sync();
+        msgs.push(Self::tab_list_msg());
+        let mut sub = SyntheticSubscriber {
+            peer_id,
+            tx,
+            cache: ClientCache::default(),
+            last_ack_seq: 0,
+        };
+        if Self::send_msgs_to_sub(&mut sub, &msgs) {
+            self.subscribers.retain(|s| s.peer_id != peer_id && !s.tx.is_closed());
+            self.subscribers.push(sub);
+        }
+    }
+
+    fn detach(&mut self, peer_id: u32) {
+        self.subscribers.retain(|s| s.peer_id != peer_id && !s.tx.is_closed());
+    }
+
+    fn broadcast(&mut self, msgs: &[ServerMessage]) {
+        if msgs.is_empty() {
+            return;
+        }
+        self.subscribers
+            .retain_mut(|sub| Self::send_msgs_to_sub(sub, msgs));
+    }
+
+    fn note_ack(&mut self, peer_id: u32, seq: u64) {
+        if let Some(sub) = self.subscribers.iter_mut().find(|s| s.peer_id == peer_id) {
+            sub.last_ack_seq = sub.last_ack_seq.max(seq);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     backend: ProducerBackend,
@@ -367,6 +451,8 @@ pub struct AppState {
     auth_token: Option<String>,
     /// Names this browser start, so tab links name one tab for good (see [`tab_link`]).
     boot_id: String,
+    multiplayer: Arc<multiplayer::MultiplayerHub>,
+    synthetic_room: Arc<Mutex<SyntheticRoom>>,
 }
 
 impl AppState {
@@ -829,6 +915,8 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
             .or_else(|| std::env::var("BROWSISH_AUTH_TOKEN").ok())
             .filter(|t| !t.is_empty()),
         boot_id: tab_link::new_boot_id(),
+        multiplayer: Arc::new(multiplayer::MultiplayerHub::new()),
+        synthetic_room: Arc::new(Mutex::new(SyntheticRoom::default())),
     });
 
     // Clean up tabs closed externally by Chromium (e.g. window.close() or renderer crash).
@@ -1263,6 +1351,9 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
             "pending_prompts": pending_prompts,
             "unread_notifications": unread_notifications,
             "environment": environment,
+            "multiplayer": true,
+            "max_seats": bvs_proto::MAX_MULTIPLAYER_SEATS,
+            "active_seats": state.multiplayer.active_seat_count(),
         }),
     )
 }
@@ -1327,6 +1418,7 @@ async fn set_viewport_handler(
     let environment = ClientEnvironment::from_json(&parsed).unwrap_or_default();
     state.update_environment(environment, false);
 
+    state.multiplayer.set_fallback_viewport(w, h, dpr);
     let sessions: Vec<Arc<ChromiumSession>> = {
         let mut pool = state.tab_pool.lock().unwrap();
         pool.last_viewport = (w, h, dpr);
@@ -1999,7 +2091,8 @@ async fn ws_handler(
         tab_link::TabScope::Gone => Viewer::Tab { tab_id: 0, media_split },
     };
     let read_only = is_read_only(&headers);
-    ws.on_upgrade(move |socket| handle_ws_socket(socket, state, viewer, read_only))
+    let viewer_name = viewer_name_from_headers(&headers);
+    ws.on_upgrade(move |socket| handle_ws_socket(socket, state, viewer, read_only, viewer_name))
 }
 
 /// `GET /media-stream`: dedicated HTTP/3-friendly streaming media lane carrying
@@ -2114,7 +2207,7 @@ async fn surface_ws_handler(
     };
     let read_only = is_read_only(&headers);
     ws.on_upgrade(move |socket| {
-        handle_ws_socket(socket, state, Viewer::Surface { tab_id }, read_only)
+        handle_ws_socket(socket, state, Viewer::Surface { tab_id }, read_only, None)
     })
 }
 
@@ -2124,6 +2217,14 @@ fn is_read_only(headers: &HeaderMap) -> bool {
         .get("x-browsish-readonly")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Optional display name supplied by the trusted edge proxy (e.g. signed-in user).
+fn viewer_name_from_headers(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-browsish-viewer-name")
+        .and_then(|v| v.to_str().ok())
+        .and_then(multiplayer::sanitize_display_name)
 }
 
 async fn list_tabs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -2737,6 +2838,7 @@ async fn handle_ws_socket(
     state: Arc<AppState>,
     viewer: Viewer,
     read_only: bool,
+    viewer_name: Option<String>,
 ) {
     let session_id = format!(
         "sess-{:x}",
@@ -2761,6 +2863,7 @@ async fn handle_ws_socket(
             driver_state,
             viewer,
             read_only,
+            viewer_name,
         )
         .await
     });
@@ -2812,7 +2915,7 @@ pub async fn drive_session(
         requested_tab: None,
         media_split: false,
     };
-    let _ = drive_viewer(session_id, inbound_rx, outbound_tx, state, page, false).await;
+    let _ = drive_viewer(session_id, inbound_rx, outbound_tx, state, page, false, None).await;
 }
 
 async fn drive_viewer(
@@ -2822,6 +2925,7 @@ async fn drive_viewer(
     state: Arc<AppState>,
     viewer: Viewer,
     read_only: bool,
+    viewer_name: Option<String>,
 ) -> SessionExit {
     let _client = state.activity.enter_client();
     let chromium = matches!(
@@ -2842,11 +2946,20 @@ async fn drive_viewer(
                 requested_tab,
                 read_only,
                 media_split,
+                viewer_name,
             )
             .await
         }
         Viewer::Page { .. } => {
-            drive_synthetic_session(session_id, inbound_rx, outbound_tx, read_only).await;
+            drive_synthetic_session(
+                session_id,
+                inbound_rx,
+                outbound_tx,
+                state,
+                read_only,
+                viewer_name,
+            )
+            .await;
             SessionExit::Normal
         }
         Viewer::Tab { tab_id, media_split } if chromium => {
@@ -2858,6 +2971,7 @@ async fn drive_viewer(
                 tab_id,
                 read_only,
                 media_split,
+                viewer_name,
             )
             .await
         }
@@ -2876,6 +2990,7 @@ async fn drive_viewer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_chromium_session(
     session_id: &str,
     start_url: String,
@@ -2885,6 +3000,7 @@ async fn drive_chromium_session(
     requested_tab: Option<u32>,
     read_only: bool,
     media_split: bool,
+    viewer_name: Option<String>,
 ) -> SessionExit {
     let sub_filter = if media_split {
         SubscriberFilter::UiOnly
@@ -2904,13 +3020,13 @@ async fn drive_chromium_session(
     let mut last_tab_list_bytes: Vec<u8> = Vec::new();
     let mut active: Option<(u32, Arc<ChromiumSession>, u64)> = None;
     let mut hello_received = false;
-    let mut viewport = (1280.0_f32, 800.0_f32, 1.0_f32);
     let mut last_media_kbps: u32 = 0;
-    let rw_client_id = if !read_only {
-        Some(state.tab_pool.lock().unwrap().alloc_rw_client_id())
-    } else {
-        None
-    };
+
+    let peer = state
+        .multiplayer
+        .join(out_tx.clone(), read_only, None, viewer_name.as_deref());
+    let peer_id = peer.peer_id;
+    let client_id = u64::from(peer_id);
 
     let send_tab_list = |state: &AppState,
                          out_tx: &mpsc::Sender<Vec<u8>>,
@@ -2924,10 +3040,22 @@ async fn drive_chromium_session(
         }
     };
 
-    loop {
+    let apply_envelope = |state: &AppState, session: &ChromiumSession, vp: (f32, f32, f32)| {
+        state.tab_pool.lock().unwrap().last_viewport = vp;
+        session.handle_client_message_from(
+            client_id,
+            ClientMessage::ViewportResize {
+                viewport_w: vp.0,
+                viewport_h: vp.1,
+                dpr: vp.2,
+            },
+        );
+    };
+
+    let exit = loop {
         tokio::select! {
             changed = tab_list_rx.changed() => {
-                if changed.is_ok() && (active.is_some() || (read_only && hello_received)) {
+                if changed.is_ok() && (active.is_some() || hello_received) {
                     // If a foreground tab was opened externally (e.g. target=_blank / window.open),
                     // or a read-only viewer was waiting for the first tab, smoothly attach to the active tab.
                     let maybe_switch = {
@@ -2937,18 +3065,20 @@ async fn drive_chromium_session(
                     };
                     if let Some((next_id, next_s)) = maybe_switch {
                         if let Some((_, prev, sub_id)) = active.take() {
+                            prev.release_client_input(client_id);
                             prev.detach_if(sub_id);
                         }
                         send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, false);
-                        if !read_only {
-                            next_s.handle_client_message(ClientMessage::ViewportResize {
-                                viewport_w: viewport.0,
-                                viewport_h: viewport.1,
-                                dpr: viewport.2,
-                            });
+                        let envelope = state.multiplayer.set_tab(peer_id, next_id);
+                        if state.multiplayer.can_control(peer_id) {
+                            apply_envelope(&state, &next_s, envelope);
                         }
-                        let sub_id =
-                            next_s.attach_filtered(out_tx.clone(), Arc::clone(&known), sub_filter);
+                        let sub_id = next_s.attach_client(
+                            client_id,
+                            out_tx.clone(),
+                            Arc::clone(&known),
+                            sub_filter,
+                        );
                         if last_media_kbps > 0 {
                             next_s.apply_last_mile_kbps(last_media_kbps);
                         }
@@ -2960,14 +3090,22 @@ async fn drive_chromium_session(
             }
             incoming = inbound_rx.recv() => {
                 let Some(data) = incoming else {
-                    break;
+                    break SessionExit::Normal;
                 };
                 match decode_client_message(&data) {
                     Ok(msg) => {
-                        if read_only && !matches!(msg, ClientMessage::ClientHello { .. }) {
+                        let can_control = state.multiplayer.can_control(peer_id);
+                        if !can_control
+                            && !matches!(
+                                msg,
+                                ClientMessage::ClientHello { .. }
+                                    | ClientMessage::ViewportResize { .. }
+                                    | ClientMessage::PresenceUpdate { .. }
+                            )
+                        {
                             continue;
                         }
-                        if msg.is_user_input() {
+                        if can_control && msg.is_user_input() {
                             state.activity.record_input();
                         }
                         match msg {
@@ -2977,13 +3115,10 @@ async fn drive_chromium_session(
                                     %session_id,
                                     "rejecting self-nested browsish client to prevent viewport/frame feedback loop"
                                 );
-                                if let Some((_, prev, sub_id)) = active.take() {
-                                    prev.detach_if(sub_id);
-                                }
-                                return SessionExit::SelfNested;
+                                break SessionExit::SelfNested;
                             }
                             hello_received = true;
-                            if read_only {
+                            if !can_control {
                                 let existing = {
                                     let pool = state.tab_pool.lock().unwrap();
                                     requested_tab
@@ -2991,12 +3126,16 @@ async fn drive_chromium_session(
                                         .or_else(|| pool.active_session())
                                 };
                                 if let Some((_, prev, sub_id)) = active.take() {
+                                    prev.release_client_input(client_id);
                                     prev.detach_if(sub_id);
                                 }
                                 send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
+                                let tid_opt = existing.as_ref().map(|(tid, _)| *tid);
+                                state.multiplayer.set_viewport(peer_id, viewport_w, viewport_h, dpr, tid_opt);
                                 if let Some((tid, s)) = existing {
-                                    tracing::info!(%session_id, tab_id = tid, "attaching read-only viewer without mutating viewport");
-                                    let sub_id = s.attach_filtered(
+                                    tracing::info!(%session_id, tab_id = tid, read_only, "attaching spectator viewer without mutating viewport");
+                                    let sub_id = s.attach_client(
+                                        client_id,
                                         out_tx.clone(),
                                         Arc::clone(&known),
                                         sub_filter,
@@ -3005,14 +3144,8 @@ async fn drive_chromium_session(
                                 }
                                 continue;
                             }
-                            viewport = (viewport_w, viewport_h, dpr);
                             let existing = {
                                 let mut pool = state.tab_pool.lock().unwrap();
-                                if let Some(cid) = rw_client_id {
-                                    pool.set_rw_client_viewport(cid, viewport);
-                                } else {
-                                    pool.last_viewport = viewport;
-                                }
                                 if let Some(tid) = requested_tab
                                     && pool.is_page_tab(tid)
                                     && let Some(s) = pool.session_by_id(tid)
@@ -3023,21 +3156,32 @@ async fn drive_chromium_session(
                                     pool.active_session()
                                 }
                             };
+                            let existing_tid = existing.as_ref().map(|(tid, _)| *tid);
+                            let envelope = state.multiplayer.set_viewport(
+                                peer_id,
+                                viewport_w,
+                                viewport_h,
+                                dpr,
+                                existing_tid,
+                            );
+                            state.tab_pool.lock().unwrap().last_viewport = envelope;
                             let (tab_id, session) = if let Some((tid, s)) = existing {
-                                tracing::info!(%session_id, tab_id = tid, "reattaching to persistent Chromium tab pool");
-                                s.handle_client_message(ClientMessage::ViewportResize {
-                                    viewport_w,
-                                    viewport_h,
-                                    dpr,
-                                });
+                                tracing::info!(
+                                    %session_id,
+                                    tab_id = tid,
+                                    shared_w = envelope.0,
+                                    shared_h = envelope.1,
+                                    "reattaching to persistent Chromium tab pool (multiplayer envelope)"
+                                );
+                                apply_envelope(&state, &s, envelope);
                                 (tid, s)
                             } else {
                                 match open_tab_session(
                                     &state,
                                     &start_url,
-                                    viewport_w,
-                                    viewport_h,
-                                    dpr,
+                                    envelope.0,
+                                    envelope.1,
+                                    envelope.2,
                                 ).await {
                                     Ok((tab_id, s)) => {
                                         let pushed = {
@@ -3052,22 +3196,25 @@ async fn drive_chromium_session(
                                         };
                                         if !pushed {
                                             s.shutdown().await;
-                                            break;
+                                            break SessionExit::Normal;
                                         }
+                                        state.multiplayer.set_tab(peer_id, tab_id);
                                         state.bump_tab_list();
                                         (tab_id, s)
                                     }
                                     Err(err) => {
                                         tracing::error!(%session_id, %err, "failed to launch initial Chromium tab");
-                                        break;
+                                        break SessionExit::Normal;
                                     }
                                 }
                             };
                             if let Some((_, prev, sub_id)) = active.take() {
+                                prev.release_client_input(client_id);
                                 prev.detach_if(sub_id);
                             }
                             send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
-                            let sub_id = session.attach_filtered(
+                            let sub_id = session.attach_client(
+                                client_id,
                                 out_tx.clone(),
                                 Arc::clone(&known),
                                 sub_filter,
@@ -3080,22 +3227,23 @@ async fn drive_chromium_session(
                             state.focus_active_tab();
                         }
                         ClientMessage::ViewportResize { viewport_w, viewport_h, dpr } => {
-                            viewport = (viewport_w, viewport_h, dpr);
-                            {
-                                let mut pool = state.tab_pool.lock().unwrap();
-                                if let Some(cid) = rw_client_id {
-                                    pool.set_rw_client_viewport(cid, viewport);
-                                } else {
-                                    pool.last_viewport = viewport;
+                            let cur_tid = active.as_ref().map(|(tid, _, _)| *tid);
+                            let envelope = state.multiplayer.set_viewport(
+                                peer_id,
+                                viewport_w,
+                                viewport_h,
+                                dpr,
+                                cur_tid,
+                            );
+                            if can_control {
+                                state.tab_pool.lock().unwrap().last_viewport = envelope;
+                                if let Some((_, s, _)) = &active {
+                                    apply_envelope(&state, s, envelope);
                                 }
                             }
-                            if let Some((_, s, _)) = &active {
-                                s.handle_client_message(ClientMessage::ViewportResize {
-                                    viewport_w,
-                                    viewport_h,
-                                    dpr,
-                                });
-                            }
+                        }
+                        ClientMessage::PresenceUpdate { name, cursor_visible } => {
+                            state.multiplayer.update_presence(peer_id, &name, cursor_visible);
                         }
                         ClientMessage::TabCreate { url } => {
                             let target_url = if url.trim().is_empty() {
@@ -3103,15 +3251,17 @@ async fn drive_chromium_session(
                             } else {
                                 normalize_url(&url)
                             };
+                            let envelope = state.multiplayer.envelope_viewport(None);
                             match open_tab_session(
                                 &state,
                                 &target_url,
-                                viewport.0,
-                                viewport.1,
-                                viewport.2,
+                                envelope.0,
+                                envelope.1,
+                                envelope.2,
                             ).await {
                                 Ok((tab_id, s)) => {
                                     if let Some((_, prev, sub_id)) = active.take() {
+                                        prev.release_client_input(client_id);
                                         prev.detach_if(sub_id);
                                     }
                                     let pushed = {
@@ -3126,11 +3276,13 @@ async fn drive_chromium_session(
                                     };
                                     if !pushed {
                                         s.shutdown().await;
-                                        break;
+                                        break SessionExit::Normal;
                                     }
+                                    state.multiplayer.set_tab(peer_id, tab_id);
                                     state.bump_tab_list();
                                     send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
-                                    let sub_id = s.attach_filtered(
+                                    let sub_id = s.attach_client(
+                                        client_id,
                                         out_tx.clone(),
                                         Arc::clone(&known),
                                         sub_filter,
@@ -3162,16 +3314,15 @@ async fn drive_chromium_session(
                             if let Some(s) = target {
                                 state.activate_chrome_tab(tab_id);
                                 if let Some((_, prev, sub_id)) = active.take() {
+                                    prev.release_client_input(client_id);
                                     prev.detach_if(sub_id);
                                 }
+                                let envelope = state.multiplayer.set_tab(peer_id, tab_id);
                                 state.bump_tab_list();
                                 send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
-                                s.handle_client_message(ClientMessage::ViewportResize {
-                                    viewport_w: viewport.0,
-                                    viewport_h: viewport.1,
-                                    dpr: viewport.2,
-                                });
-                                let sub_id = s.attach_filtered(
+                                apply_envelope(&state, &s, envelope);
+                                let sub_id = s.attach_client(
+                                    client_id,
                                     out_tx.clone(),
                                     Arc::clone(&known),
                                     sub_filter,
@@ -3192,18 +3343,17 @@ async fn drive_chromium_session(
                             if let Some(closed_session) = removed {
                                 if was_active {
                                     if let Some((_, prev, sub_id)) = active.take() {
+                                        prev.release_client_input(client_id);
                                         prev.detach_if(sub_id);
                                     }
                                     if let Some((next_id, next_s)) = next_active {
                                         state.activate_chrome_tab(next_id);
+                                        let envelope = state.multiplayer.set_tab(peer_id, next_id);
                                         state.bump_tab_list();
                                         send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
-                                        next_s.handle_client_message(ClientMessage::ViewportResize {
-                                            viewport_w: viewport.0,
-                                            viewport_h: viewport.1,
-                                            dpr: viewport.2,
-                                        });
-                                        let sub_id = next_s.attach_filtered(
+                                        apply_envelope(&state, &next_s, envelope);
+                                        let sub_id = next_s.attach_client(
+                                            client_id,
                                             out_tx.clone(),
                                             Arc::clone(&known),
                                             sub_filter,
@@ -3212,38 +3362,43 @@ async fn drive_chromium_session(
                                             next_s.apply_last_mile_kbps(last_media_kbps);
                                         }
                                         active = Some((next_id, next_s, sub_id));
-                                    } else if let Ok((new_id, fresh)) = open_tab_session(
-                                        &state,
-                                        &start_url,
-                                        viewport.0,
-                                        viewport.1,
-                                        viewport.2,
-                                    ).await {
-                                        let pushed = {
-                                            let mut pool = state.tab_pool.lock().unwrap();
-                                            if pool.shutting_down {
-                                                false
-                                            } else {
-                                                pool.tabs.push(TabEntry::tab(new_id, Arc::clone(&fresh)));
-                                                pool.active_tab_id = new_id;
-                                                true
+                                    } else {
+                                        let envelope = state.multiplayer.envelope_viewport(None);
+                                        if let Ok((new_id, fresh)) = open_tab_session(
+                                            &state,
+                                            &start_url,
+                                            envelope.0,
+                                            envelope.1,
+                                            envelope.2,
+                                        ).await {
+                                            let pushed = {
+                                                let mut pool = state.tab_pool.lock().unwrap();
+                                                if pool.shutting_down {
+                                                    false
+                                                } else {
+                                                    pool.tabs.push(TabEntry::tab(new_id, Arc::clone(&fresh)));
+                                                    pool.active_tab_id = new_id;
+                                                    true
+                                                }
+                                            };
+                                            if !pushed {
+                                                fresh.shutdown().await;
+                                                break SessionExit::Normal;
                                             }
-                                        };
-                                        if !pushed {
-                                            fresh.shutdown().await;
-                                            break;
+                                            state.multiplayer.set_tab(peer_id, new_id);
+                                            state.bump_tab_list();
+                                            send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
+                                            let sub_id = fresh.attach_client(
+                                                client_id,
+                                                out_tx.clone(),
+                                                Arc::clone(&known),
+                                                sub_filter,
+                                            );
+                                            if last_media_kbps > 0 {
+                                                fresh.apply_last_mile_kbps(last_media_kbps);
+                                            }
+                                            active = Some((new_id, fresh, sub_id));
                                         }
-                                        state.bump_tab_list();
-                                        send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, true);
-                                        let sub_id = fresh.attach_filtered(
-                                            out_tx.clone(),
-                                            Arc::clone(&known),
-                                            sub_filter,
-                                        );
-                                        if last_media_kbps > 0 {
-                                            fresh.apply_last_mile_kbps(last_media_kbps);
-                                        }
-                                        active = Some((new_id, fresh, sub_id));
                                     }
                                 } else {
                                     state.bump_tab_list();
@@ -3270,9 +3425,70 @@ async fn drive_chromium_session(
                                 s.apply_last_mile_kbps(last_mile_kbps);
                             }
                         }
+                        ClientMessage::PointerEvent {
+                            seq,
+                            kind,
+                            button,
+                            x,
+                            y,
+                            modifiers,
+                        } => {
+                            state.multiplayer.update_pointer(peer_id, kind, button, x, y);
+                            if let Some((_, s, _)) = &active {
+                                s.handle_client_message_from(
+                                    client_id,
+                                    ClientMessage::PointerEvent {
+                                        seq,
+                                        kind,
+                                        button,
+                                        x,
+                                        y,
+                                        modifiers,
+                                    },
+                                );
+                            }
+                        }
+                        ClientMessage::KeyEvent {
+                            seq,
+                            kind,
+                            modifiers,
+                            code,
+                            key,
+                            text,
+                        } => {
+                            if kind == bvs_proto::KeyKind::Down
+                                && state.multiplayer.note_typing(peer_id)
+                            {
+                                multiplayer::schedule_typing_expiry(Arc::clone(&state.multiplayer));
+                            }
+                            if let Some((_, s, _)) = &active {
+                                s.handle_client_message_from(
+                                    client_id,
+                                    ClientMessage::KeyEvent {
+                                        seq,
+                                        kind,
+                                        modifiers,
+                                        code,
+                                        key,
+                                        text,
+                                    },
+                                );
+                            }
+                        }
+                        ClientMessage::ClipboardPaste { text } => {
+                            if !text.is_empty() && state.multiplayer.note_typing(peer_id) {
+                                multiplayer::schedule_typing_expiry(Arc::clone(&state.multiplayer));
+                            }
+                            if let Some((_, s, _)) = &active {
+                                s.handle_client_message_from(
+                                    client_id,
+                                    ClientMessage::ClipboardPaste { text },
+                                );
+                            }
+                        }
                         other => {
                             if let Some((_, s, _)) = &active {
-                                s.handle_client_message(other);
+                                s.handle_client_message_from(client_id, other);
                             }
                         }
                     }
@@ -3283,23 +3499,27 @@ async fn drive_chromium_session(
                 }
             }
         }
-    }
+    };
 
+    let last_tab_id = active.as_ref().map(|(tid, _, _)| *tid);
     if let Some((_, s, sub_id)) = active.take() {
+        s.release_client_input(client_id);
         s.detach_if(sub_id);
     }
-    if let Some(cid) = rw_client_id {
-        let restore = {
+    let left = state.multiplayer.leave(peer_id, last_tab_id);
+    if left.was_seated && state.multiplayer.active_seat_count() > 0 {
+        let (w, h, dpr) = left.envelope_viewport;
+        let active_session = {
             let mut pool = state.tab_pool.lock().unwrap();
-            pool.remove_rw_client(cid)
-                .and_then(|vp| pool.active_session().map(|(_, s)| (vp, s)))
+            pool.last_viewport = (w, h, dpr);
+            pool.active_session().map(|(_, s)| s)
         };
-        if let Some(((w, h, dpr), s)) = restore {
+        if let Some(s) = active_session {
             tracing::info!(
                 %session_id,
                 viewport_w = w,
                 viewport_h = h,
-                "restoring viewport to remaining RW client after disconnect"
+                "resizing shared viewport to remaining multiplayer seats after disconnect"
             );
             s.handle_client_message(ClientMessage::ViewportResize {
                 viewport_w: w,
@@ -3308,7 +3528,7 @@ async fn drive_chromium_session(
             });
         }
     }
-    SessionExit::Normal
+    exit
 }
 
 /// Whether a client's hello shows it runs inside one of this browser's own tabs.
@@ -3326,115 +3546,211 @@ async fn is_self_nested(state: &AppState, client_name: &str) -> bool {
         .any(|matched| matched)
 }
 
-async fn send_batch_to_chan(
-    out_tx: &mpsc::Sender<Vec<u8>>,
-    cache: &mut ClientCache,
-    msgs: Vec<ServerMessage>,
-) -> bool {
-    for msg in msgs {
-        let bytes = encode_server_message(&msg);
-        if !cache.should_send(&msg, &bytes) {
-            continue;
-        }
-        if out_tx.send(bytes).await.is_err() {
-            return false;
-        }
-    }
-    true
-}
-
 async fn drive_synthetic_session(
     session_id: &str,
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
     out_tx: mpsc::Sender<Vec<u8>>,
+    state: Arc<AppState>,
     read_only: bool,
+    viewer_name: Option<String>,
 ) {
-    let mut cache = ClientCache::default();
-    let mut producer = SyntheticProducer::new(1280.0, 800.0, 2.0);
-    let mut initialized = false;
-
-    if !send_batch_to_chan(&out_tx, &mut cache, vec![hello_ack(session_id)]).await {
+    if out_tx
+        .send(encode_server_message(&hello_ack(session_id)))
+        .await
+        .is_err()
+    {
         return;
     }
 
-    let mut tick_interval = tokio::time::interval(Duration::from_millis(100));
-    tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Start one shared tick loop for the synthetic room so all multiplayer peers share one
+    // synchronized synthetic scene.
+    {
+        let mut room = state.synthetic_room.lock().unwrap();
+        if !room.tick_started {
+            room.tick_started = true;
+            let tick_room = Arc::clone(&state.synthetic_room);
+            tokio::spawn(async move {
+                let mut tick_interval = tokio::time::interval(Duration::from_millis(100));
+                tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick_interval.tick().await;
+                    let mut guard = tick_room.lock().unwrap();
+                    if guard.subscribers.is_empty() {
+                        continue;
+                    }
+                    let batch = guard.producer.tick();
+                    guard.broadcast(&batch);
+                }
+            });
+        }
+    }
 
-    loop {
-        tokio::select! {
-            _ = tick_interval.tick(), if initialized => {
-                let batch = producer.tick();
-                if !send_batch_to_chan(&out_tx, &mut cache, batch).await {
-                    break;
+    let peer = state
+        .multiplayer
+        .join(out_tx.clone(), read_only, None, viewer_name.as_deref());
+    let peer_id = peer.peer_id;
+    let mut attached = false;
+
+    while let Some(data) = inbound_rx.recv().await {
+        match decode_client_message(&data) {
+            Ok(msg) => {
+                let can_control = state.multiplayer.can_control(peer_id);
+                if !can_control
+                    && !matches!(
+                        msg,
+                        ClientMessage::ClientHello { .. }
+                            | ClientMessage::ViewportResize { .. }
+                            | ClientMessage::PresenceUpdate { .. }
+                    )
+                {
+                    continue;
+                }
+                match msg {
+                    ClientMessage::ClientHello {
+                        viewport_w,
+                        viewport_h,
+                        dpr,
+                        client_name,
+                    } => {
+                        tracing::info!(
+                            %session_id,
+                            %client_name,
+                            viewport_w,
+                            viewport_h,
+                            dpr,
+                            read_only,
+                            peer_id,
+                            "synthetic client hello"
+                        );
+                        let envelope = state.multiplayer.set_viewport(
+                            peer_id,
+                            viewport_w,
+                            viewport_h,
+                            dpr,
+                            Some(1),
+                        );
+                        let mut room = state.synthetic_room.lock().unwrap();
+                        if can_control {
+                            let resized = room.producer.resize(envelope.0, envelope.1, envelope.2);
+                            room.broadcast(&resized);
+                        }
+                        room.attach(peer_id, out_tx.clone());
+                        attached = true;
+                    }
+                    ClientMessage::ViewportResize {
+                        viewport_w,
+                        viewport_h,
+                        dpr,
+                    } => {
+                        let envelope = state.multiplayer.set_viewport(
+                            peer_id,
+                            viewport_w,
+                            viewport_h,
+                            dpr,
+                            Some(1),
+                        );
+                        if can_control {
+                            let mut room = state.synthetic_room.lock().unwrap();
+                            let out = room.producer.resize(envelope.0, envelope.1, envelope.2);
+                            room.broadcast(&out);
+                        }
+                    }
+                    ClientMessage::PresenceUpdate {
+                        name,
+                        cursor_visible,
+                    } => {
+                        state.multiplayer.update_presence(peer_id, &name, cursor_visible);
+                    }
+                    ClientMessage::Navigate { url } => {
+                        let mut room = state.synthetic_room.lock().unwrap();
+                        let out = room.producer.navigate(&url);
+                        room.broadcast(&out);
+                    }
+                    ClientMessage::PointerEvent {
+                        seq,
+                        kind,
+                        button,
+                        x,
+                        y,
+                        ..
+                    } => {
+                        state.multiplayer.update_pointer(peer_id, kind, button, x, y);
+                        let mut room = state.synthetic_room.lock().unwrap();
+                        room.note_ack(peer_id, seq);
+                        let out = room.producer.handle_pointer(seq, kind, button, x, y);
+                        room.broadcast(&out);
+                    }
+                    ClientMessage::ScrollEvent {
+                        seq,
+                        scroll_id,
+                        delta_y,
+                        predicted_y,
+                        ..
+                    } => {
+                        let mut room = state.synthetic_room.lock().unwrap();
+                        room.note_ack(peer_id, seq);
+                        let out = room
+                            .producer
+                            .handle_scroll(seq, scroll_id, delta_y, predicted_y);
+                        room.broadcast(&out);
+                    }
+                    ClientMessage::KeyEvent {
+                        seq,
+                        kind,
+                        key,
+                        text,
+                        ..
+                    } => {
+                        if kind == bvs_proto::KeyKind::Down
+                            && state.multiplayer.note_typing(peer_id)
+                        {
+                            multiplayer::schedule_typing_expiry(Arc::clone(&state.multiplayer));
+                        }
+                        let mut room = state.synthetic_room.lock().unwrap();
+                        room.note_ack(peer_id, seq);
+                        let out = room.producer.handle_key(seq, kind, &key, &text);
+                        room.broadcast(&out);
+                    }
+                    ClientMessage::NavAction { action } => {
+                        let mut room = state.synthetic_room.lock().unwrap();
+                        let out = room.producer.nav_action(action);
+                        room.broadcast(&out);
+                    }
+                    ClientMessage::ClipboardPaste { text } => {
+                        if !text.is_empty() && state.multiplayer.note_typing(peer_id) {
+                            multiplayer::schedule_typing_expiry(Arc::clone(&state.multiplayer));
+                        }
+                        let mut room = state.synthetic_room.lock().unwrap();
+                        let out = room
+                            .producer
+                            .handle_key(0, bvs_proto::KeyKind::Down, "", &text);
+                        room.broadcast(&out);
+                    }
+                    ClientMessage::TabCreate { .. }
+                    | ClientMessage::TabSelect { .. }
+                    | ClientMessage::TabClose { .. }
+                    | ClientMessage::A11yAction { .. }
+                    | ClientMessage::FindInPage { .. }
+                    | ClientMessage::SelectOption { .. }
+                    | ClientMessage::ContextMenuRequest { .. }
+                    | ClientMessage::MediaFeedback { .. } => {}
                 }
             }
-            incoming = inbound_rx.recv() => {
-                let Some(data) = incoming else {
-                    break;
-                };
-                match decode_client_message(&data) {
-                    Ok(msg) => {
-                        if read_only && !matches!(msg, ClientMessage::ClientHello { .. }) {
-                            continue;
-                        }
-                        let out = match msg {
-                            ClientMessage::ClientHello { viewport_w, viewport_h, dpr, client_name } => {
-                                tracing::info!(%session_id, %client_name, viewport_w, viewport_h, dpr, read_only, "client hello");
-                                if !read_only {
-                                    producer = SyntheticProducer::new(viewport_w, viewport_h, dpr);
-                                }
-                                initialized = true;
-                                let mut msgs = producer.initial_sync();
-                                msgs.push(ServerMessage::TabList {
-                                    active_tab_id: 1,
-                                    tabs: vec![TabInfo {
-                                        tab_id: 1,
-                                        kind: TabKind::Tab,
-                                        title: "browsish://demo".to_owned(),
-                                        url: "browsish://demo".to_owned(),
-                                        is_loading: false,
-                                        favicon_url: String::new(),
-                                        extension_id: String::new(),
-                                    }],
-                                });
-                                msgs
-                            }
-                            ClientMessage::ViewportResize { viewport_w, viewport_h, dpr } => {
-                                producer.resize(viewport_w, viewport_h, dpr)
-                            }
-                            ClientMessage::Navigate { url } => producer.navigate(&url),
-                            ClientMessage::PointerEvent { seq, kind, button, x, y, .. } => {
-                                producer.handle_pointer(seq, kind, button, x, y)
-                            }
-                            ClientMessage::ScrollEvent { seq, scroll_id, delta_y, predicted_y, .. } => {
-                                producer.handle_scroll(seq, scroll_id, delta_y, predicted_y)
-                            }
-                            ClientMessage::KeyEvent { seq, kind, key, text, .. } => {
-                                producer.handle_key(seq, kind, &key, &text)
-                            }
-                            ClientMessage::NavAction { action } => producer.nav_action(action),
-                            ClientMessage::ClipboardPaste { text } => {
-                                producer.handle_key(0, bvs_proto::KeyKind::Down, "", &text)
-                            }
-                            ClientMessage::TabCreate { .. }
-                            | ClientMessage::TabSelect { .. }
-                            | ClientMessage::TabClose { .. }
-                            | ClientMessage::A11yAction { .. }
-                            | ClientMessage::FindInPage { .. }
-                            | ClientMessage::SelectOption { .. }
-                            | ClientMessage::ContextMenuRequest { .. }
-                            | ClientMessage::MediaFeedback { .. } => Vec::new(),
-                        };
-                        if !send_batch_to_chan(&out_tx, &mut cache, out).await {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(%session_id, %err, "invalid BVS client message");
-                    }
-                }
+            Err(err) => {
+                tracing::warn!(%session_id, %err, "invalid BVS client message");
             }
         }
+    }
+
+    if attached {
+        state.synthetic_room.lock().unwrap().detach(peer_id);
+    }
+    let left = state.multiplayer.leave(peer_id, Some(1));
+    if left.was_seated && state.multiplayer.active_seat_count() > 0 {
+        let (w, h, dpr) = left.envelope_viewport;
+        let mut room = state.synthetic_room.lock().unwrap();
+        let out = room.producer.resize(w, h, dpr);
+        room.broadcast(&out);
     }
 }
 
@@ -3487,27 +3803,6 @@ mod tests {
         assert_eq!(parse_client_token("browsish-web-canvaskit"), None);
         assert_eq!(parse_client_token("client#short"), None);
         assert_eq!(parse_client_token("client#bad space token"), None);
-    }
-
-    #[test]
-    fn tab_pool_restores_remaining_rw_client_viewport_on_disconnect() {
-        let mut pool = TabPool::default();
-        let desktop = pool.alloc_rw_client_id();
-        let mobile = pool.alloc_rw_client_id();
-
-        pool.set_rw_client_viewport(desktop, (1440.0, 820.0, 2.0));
-        assert_eq!(pool.last_viewport, (1440.0, 820.0, 2.0));
-
-        pool.set_rw_client_viewport(mobile, (390.0, 640.0, 3.0));
-        assert_eq!(pool.last_viewport, (390.0, 640.0, 3.0));
-
-        // When the smaller client disconnects, desktop's viewport is restored.
-        assert_eq!(pool.remove_rw_client(mobile), Some((1440.0, 820.0, 2.0)));
-        assert_eq!(pool.last_viewport, (1440.0, 820.0, 2.0));
-
-        // Removing the last client returns None and preserves last_viewport.
-        assert_eq!(pool.remove_rw_client(desktop), None);
-        assert_eq!(pool.last_viewport, (1440.0, 820.0, 2.0));
     }
 
     fn test_session() -> Arc<ChromiumSession> {
