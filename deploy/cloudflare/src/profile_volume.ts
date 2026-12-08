@@ -50,8 +50,16 @@ function configured(env: ProfileVolumeEnv): Configured | null {
   };
 }
 
-/** The container environment of a boot whose volume is taken with placement token `token`. */
-export function profileVolumeBootEnv(env: ProfileVolumeEnv, token: number): Record<string, string> {
+/**
+ * The container environment of a boot whose volume is taken with placement token `token`.
+ * Passing an already-formatted `cell` lets the container entrypoint attach `/data` directly on
+ * boot without waiting for a Worker `exec` handshake.
+ */
+export function profileVolumeBootEnv(
+  env: ProfileVolumeEnv,
+  token: number,
+  cell?: string,
+): Record<string, string> {
   const c = configured(env);
   if (!c) {
     throw new Error("Profile volume is not configured (CLADEFS_* bindings missing)");
@@ -59,8 +67,17 @@ export function profileVolumeBootEnv(env: ProfileVolumeEnv, token: number): Reco
   if (!Number.isSafeInteger(token) || token < 1) {
     throw new Error(`Invalid cladefs placement token ${token}`);
   }
+  if (cell !== undefined) {
+    checkCell(cell);
+  }
   return {
     BROWSISH_VOLUME: "cladefs",
+    ...(cell
+      ? {
+          BROWSISH_VOLUME_CELL: cell,
+          BROWSISH_VOLUME_CAPACITY: String(PROFILE_VOLUME_CAPACITY_BYTES),
+        }
+      : {}),
     CLADEFS_BUCKET_URL: c.CLADEFS_BUCKET_URL,
     AWS_ENDPOINT: c.CLADEFS_S3_ENDPOINT,
     AWS_REGION: "auto",
@@ -144,6 +161,24 @@ export class ProfileVolume {
   async attached(): Promise<boolean> {
     const proc = await this.container.exec([VOLUME_CTL, "attached"]);
     return (await proc.exitCode) === 0;
+  }
+
+  /** Reads the attach phase timing written by `browsish-volume attach`, if available. */
+  async readAttachTiming(): Promise<string | null> {
+    try {
+      const proc = await this.container.exec(["cat", "/run/browsish/attach_timing"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, exitCode] = await Promise.all([
+        proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
+        proc.exitCode,
+      ]);
+      const timing = stdout.trim();
+      return exitCode === 0 && timing ? timing : null;
+    } catch {
+      return null;
+    }
   }
 
   /**

@@ -65,11 +65,11 @@ COPY container/webauthn-ext/ /opt/browsish/webauthn-ext/
 COPY container/native-messaging-hosts/ /etc/chromium/native-messaging-hosts/
 COPY container/policies/browsish-passwords.json /etc/chromium/policies/managed/browsish-passwords.json
 # The profile volume's cladefs (container/browsish-volume). Pinned by scripts/update-cladefs.sh.
-ADD --checksum=sha256:776c4d8294326225b1dc6a7d62aa974fad714ede48ffec09c6256d1b31121158 \
-  https://github.com/semistrict/cladefs/releases/download/cladefs-e3415b68/cladefsd-linux-amd64 \
+ADD --checksum=sha256:0026a1eda12e8ebf21302d9d365767111d03cd50e8453e5b4b4ae21b8cec1ee6 \
+  https://github.com/semistrict/cladefs/releases/download/cladefs-8959fb04/cladefsd-linux-amd64 \
   /usr/local/bin/cladefsd
-ADD --checksum=sha256:597832d4cbf887ac72e6ef67dbbca16015edf7192b706331b95e2b289b01f02a \
-  https://github.com/semistrict/cladefs/releases/download/cladefs-e3415b68/cladefsctl-linux-amd64 \
+ADD --checksum=sha256:6be3e888445743b550e4ea03279e179245ef840a8d1e98a74b46f8058e431221 \
+  https://github.com/semistrict/cladefs/releases/download/cladefs-8959fb04/cladefsctl-linux-amd64 \
   /usr/local/bin/cladefsctl
 
 RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-exitd /usr/local/bin/browsish-nm-bridge /usr/local/bin/cladefsd /usr/local/bin/cladefsctl /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/ffmpeg /usr/local/bin/node \

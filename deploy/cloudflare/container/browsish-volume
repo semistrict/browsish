@@ -99,13 +99,13 @@ cmd_daemon() {
       </dev/null >>"$CLADEFS_LOG" 2>&1 9>&- &
     printf '%s\n' "$!" > "$CLADEFS_PID_FILE"
   fi
-  for _ in $(seq 1 300); do
+  for _ in $(seq 1 1500); do
     if daemon_ready; then
       exec 9>&-
       return 0
     fi
     daemon_running || { tail -n 50 "$CLADEFS_LOG" >&2; die "cladefsd exited while starting"; }
-    sleep 0.1
+    sleep 0.02
   done
   tail -n 50 "$CLADEFS_LOG" >&2
   die "cladefsd did not become ready"
@@ -157,14 +157,8 @@ cmd_attach() {
     ctl sync "$cell"
   fi
   mkdir -p "$DATA_DIR"
-  # Keep a read-only FD open across mount so cladefsd opens the cell once instead of closing and
-  # re-taking it between losetup and mount(2); -t xfs skips libblkid probing across the 32 GiB file.
-  exec 8<"$image"
   t3="$(now_ms)"
-  local mount_rc=0
-  mount -t xfs -o loop,noatime "$image" "$DATA_DIR" || mount_rc=$?
-  exec 8<&-
-  [ "$mount_rc" -eq 0 ] || exit "$mount_rc"
+  mount -t xfs -o loop,noatime "$image" "$DATA_DIR"
   t4="$(now_ms)"
   mkdir -p "$DATA_DIR/profile" "$DATA_DIR/tailscale"
   chown browsish:browsish "$DATA_DIR/profile"
@@ -173,8 +167,12 @@ cmd_attach() {
     touch /run/browsish/migration_ready
   fi
   t5="$(now_ms)"
-  printf 'daemon=%dms take=%dms open=%dms mount=%dms post=%dms\n' \
-    "$((t1 - t0))" "$((t2 - t1))" "$((t3 - t2))" "$((t4 - t3))" "$((t5 - t4))"
+  local summary
+  summary="$(printf 'daemon=%dms take=%dms prep=%dms mount=%dms post=%dms' \
+    "$((t1 - t0))" "$((t2 - t1))" "$((t3 - t2))" "$((t4 - t3))" "$((t5 - t4))")"
+  mkdir -p /run/browsish
+  printf '%s\n' "$summary" > /run/browsish/attach_timing
+  printf '%s\n' "$summary"
 }
 
 # The bytes the cell's written extents hold, queried in O(1) from cladefsd rather than walking

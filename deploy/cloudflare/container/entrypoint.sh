@@ -17,21 +17,28 @@ chown -R browsish:browsish "$PROFILE_DIR" /home/browsish
 # Always clear quiesce marker on container boot (e.g. when restored from an idle snapshot).
 rm -f "$QUIESCE_FILE" "$PID_FILE"
 
-# With a cladefs profile volume, start its daemon now: the Worker attaches the volume at /data
-# (browsish-volume attach) before it signals migration_ready. The daemon keeps the bucket's
-# credentials and the master key; nothing started from here on (Chrome above all) gets them.
+# With a cladefs profile volume, attach an existing formatted cell directly here so Chrome launches
+# without a Worker exec/migration_ready round-trip; on first boot (no BROWSISH_VOLUME_CELL yet),
+# start cladefsd now and let the Worker create/format/attach before signaling migration_ready.
+# The daemon keeps the bucket's credentials and master key; nothing started from here on (Chrome
+# above all) gets them.
 if [ "${BROWSISH_VOLUME:-}" = "cladefs" ]; then
-  /usr/local/bin/browsish-volume daemon
+  if [ -n "${BROWSISH_VOLUME_CELL:-}" ]; then
+    ATTACH_TIMING="$(/usr/local/bin/browsish-volume attach "$BROWSISH_VOLUME_CELL" "${BROWSISH_VOLUME_CAPACITY:?}")"
+    echo "Profile volume attached: $ATTACH_TIMING" >&2
+  else
+    /usr/local/bin/browsish-volume daemon
+  fi
   unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_ENDPOINT AWS_REGION CLADEFS_MASTER_KEY \
-    CLADEFS_BUCKET_URL CLADEFSD_TOKEN
+    CLADEFS_BUCKET_URL CLADEFSD_TOKEN BROWSISH_VOLUME_CELL BROWSISH_VOLUME_CAPACITY
 fi
 
-# Wait until the Worker finishes attaching the profile volume at /data and signals
-# migration_ready. Without the volume at /data, Chrome would start an empty profile on
+# Wait until the Worker finishes creating/formatting/attaching the profile volume at /data and
+# signals migration_ready. Without the volume at /data, Chrome would start an empty profile on
 # the image's disk (the Worker destroys a container whose start fails).
 if [ "${BROWSISH_WAIT_FOR_MIGRATION:-0}" = "1" ]; then
   until [ -f "$MIGRATION_READY_FILE" ]; do
-    sleep 0.05
+    sleep 0.02
   done
   rm -f "$MIGRATION_READY_FILE"
 fi

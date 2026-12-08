@@ -142,6 +142,7 @@ const BROWSISH_EXIT_NODE_PORT = 4749;
 const CONTAINER_SAFETY_INACTIVITY_MS = 15 * 60 * 1000;
 const ALARM_INTERVAL_MS = 2 * 60 * 1000;
 const READY_TIMEOUT_MS = 45_000;
+const COLD_BOOT_READY_TIMEOUT_MS = 120_000;
 const R2_MULTIPART_CHUNK_BYTES = 6 * 1024 * 1024; // >= 5 MiB R2 minimum part size
 
 const TRUSTED_INSTANCE_HEADER = "x-browsish-instance";
@@ -3182,10 +3183,11 @@ export class BrowsishContainer extends DurableObject<Env> {
       .catch((err) => console.warn(`[${instanceId}] endLease failed:`, err));
   }
 
-  private async waitForHealthz(): Promise<void> {
+  private async waitForHealthz(timeoutMs = READY_TIMEOUT_MS): Promise<void> {
     const container = this.requireContainer();
     const port = container.getTcpPort(BROWSISH_PORT);
-    const deadline = Date.now() + READY_TIMEOUT_MS;
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
     let lastError: unknown;
 
     while (Date.now() < deadline) {
@@ -3204,7 +3206,7 @@ export class BrowsishContainer extends DurableObject<Env> {
       } catch (err) {
         lastError = err;
       }
-      await scheduler.wait(250);
+      await scheduler.wait(Date.now() - startedAt < 15_000 ? 100 : 250);
     }
 
     throw new Error("Timed out waiting for browsish on port 4747", {
@@ -3677,17 +3679,30 @@ export class BrowsishContainer extends DurableObject<Env> {
 
           const startOnLatestImage = async () => {
             for (let attempt = 0; attempt < 3; attempt++) {
+              const existingCell = this.getVolumeCell();
+              const directAttach = Boolean(
+                existingCell && this.getState("volume_needs_format") !== "1",
+              );
               // Every start is a placement of its own: one that got as far as taking the cell must
               // not share its token with the next.
-              const volumeEnv = profileVolumeBootEnv(this.env, this.nextVolumeToken());
+              const volumeEnv = profileVolumeBootEnv(
+                this.env,
+                this.nextVolumeToken(),
+                directAttach ? existingCell! : undefined,
+              );
               const bootEnv: Record<string, string> = {
                 ...(containerEnv ?? {}),
                 ...volumeEnv,
-                BROWSISH_WAIT_FOR_MIGRATION: "1",
+                ...(directAttach ? {} : { BROWSISH_WAIT_FOR_MIGRATION: "1" }),
               };
               try {
                 const tStart = Date.now();
-                this.setBootProgress("starting", "Booting cloud container…");
+                this.setBootProgress(
+                  "starting",
+                  directAttach
+                    ? "Booting cloud container & mounting saved profile…"
+                    : "Booting cloud container…",
+                );
                 container.start({
                   image: targetImage,
                   instance: INSTANCE,
@@ -3695,6 +3710,21 @@ export class BrowsishContainer extends DurableObject<Env> {
                   env: bootEnv,
                 });
                 await container.setInactivityTimeout(CONTAINER_SAFETY_INACTIVITY_MS);
+                if (directAttach) {
+                  await this.waitForHealthz(COLD_BOOT_READY_TIMEOUT_MS);
+                  const totalMs = Date.now() - tStart;
+                  freshProfile = false;
+                  const vol = new ProfileVolume(container);
+                  this.ctx.waitUntil(
+                    vol.readAttachTiming().then((timing) => {
+                      console.log(
+                        `[${instanceId}] Cold boot ready in ${totalMs}ms ` +
+                          `(direct_attach=true, attach=[${timing ?? "n/a"}], fresh=false)`,
+                      );
+                    }),
+                  );
+                  return;
+                }
                 await this.waitForContainerShell();
                 const tShell = Date.now();
                 this.setBootProgress("profile", "Mounting saved profile volume…");
