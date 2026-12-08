@@ -114,6 +114,18 @@ CLOUDFLARE_ACCOUNT_ID=<your-account-id> \
   pnpm exec cf deploy --secrets-file secrets.json
 ```
 
+**Client-only changes need no Chrome rebuild.** The container serves the web client from
+`/opt/browsish/client-dist` when it exists (`container/entrypoint.sh`), instead of the copy built
+into the bundle. Stage the live image's bundle (`docker create` the image `cf workers versions
+get latest --worker browsish` names, then `docker cp` its `/opt/browsish` to `bin/browsish-chrome`
+and its `/usr/local/bin/browsish-exitd` and `browsish-nm-bridge` to `bin/`), copy `client/dist` to
+`bin/browsish-chrome/client-dist`, and `cf deploy` without `BROWSISH_IMAGE_REF`. A bundle rebuilt
+later carries the client itself; its build output has no `client-dist`, so the override goes away.
+
+Problem reports (docs/RECORDING.md) live in the same R2 bucket and expire after 180 days through
+lifecycle rules on the `reports/` and `reports-index/` prefixes (`cf r2 buckets lifecycle`; an
+update replaces every rule, so keep the existing ones).
+
 Authentication & dashboard endpoints:
 - `GET /.well-known/bouncer.json` — this origin's ML-DSA-65 public key and its policy sealed to Bouncer (ML-KEM-768 + AES-256-GCM)
 - `GET /` — Bouncer sign-in screen, waitlist status screen, or per-user instance dashboard
