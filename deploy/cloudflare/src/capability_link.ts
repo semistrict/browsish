@@ -6,8 +6,9 @@
 // indefinitely. The same link opened anywhere else after the window is refused. A browser's
 // signed-in owner can open its links anywhere.
 //
-// A Home Screen web app can have a cookie jar of its own (iOS), so the manifest's start URL
-// carries the grant as ?device_grant=, which the first launch turns into the cookie.
+// Clients that cannot keep the cookie send the grant as ?device_grant= on any request under the
+// link instead: a Home Screen web app with a cookie jar of its own (iOS; the manifest's start URL
+// carries it), and CDP or other WebSocket clients an agent drives (see agent_guide.ts).
 //
 // A tab link (the Share buttons') reaches one tab, named by `<boot id>.<tab id>` (see
 // crates/browsish-server/src/tab_link.rs), and only the requests that tab needs (tabLinkReaches).
@@ -31,6 +32,8 @@ export interface Capability {
 }
 
 export interface VerifiedLink extends Capability {
+  /** When the link stops opening on devices without its grant (Unix seconds). */
+  opensUntil: number;
   /** Past its opening window: the link opens only on a device that holds its grant. */
   expired: boolean;
 }
@@ -134,6 +137,7 @@ export async function verifyLinkToken(
       instanceId,
       startUrl: null,
       tab: null,
+      opensUntil: UNEXPIRING_LINKS_OPEN_UNTIL_SEC,
       expired: nowSec > UNEXPIRING_LINKS_OPEN_UNTIL_SEC,
     };
   }
@@ -175,7 +179,14 @@ export async function verifyLinkToken(
   if (tabLink && (typeof payload.t !== "string" || !TAB_KEY_RE.test(payload.t))) return null;
   const tab = tabLink ? (payload.t as string) : null;
 
-  return { mode, instanceId: payload.i, startUrl, tab, expired: nowSec > opensUntil };
+  return {
+    mode,
+    instanceId: payload.i,
+    startUrl,
+    tab,
+    opensUntil,
+    expired: nowSec > opensUntil,
+  };
 }
 
 /**
@@ -194,7 +205,8 @@ export function tabLinkReaches(method: string, innerPath: string): boolean {
   );
 }
 
-async function deviceGrantValue(secret: string, token: string): Promise<string> {
+/** The device grant of the link `token`: what a device keeps to go on opening it. */
+export async function deviceGrant(secret: string, token: string): Promise<string> {
   return base64UrlEncode(await hmacSha256(secret, `${DEVICE_GRANT_DOMAIN}${token}`));
 }
 
@@ -205,7 +217,7 @@ async function deviceGrantCookie(
   secure: boolean,
 ): Promise<string> {
   const attributes = [
-    `${DEVICE_GRANT_COOKIE}=${await deviceGrantValue(secret, token)}`,
+    `${DEVICE_GRANT_COOKIE}=${await deviceGrant(secret, token)}`,
     // Without a trailing slash the path matches /i/<token> and everything under /i/<token>/.
     // Browsers ignore a Path over 1024 bytes (a token with a very long start URL) and fall back
     // to the default path, which for the page load at /i/<token>/ is the same /i/<token>.
@@ -221,7 +233,7 @@ async function deviceGrantCookie(
 
 async function isDeviceGrant(secret: string, token: string, values: string[]): Promise<boolean> {
   if (values.length === 0) return false;
-  const expected = await deviceGrantValue(secret, token);
+  const expected = await deviceGrant(secret, token);
   for (const value of values) {
     if (await constantTimeEqual(value, expected)) return true;
   }
@@ -240,13 +252,13 @@ export function withoutDeviceGrants(cookieHeader: string | null): string | null 
 
 /** The Home Screen start URL for the link `token`: it carries the device's grant. */
 export async function grantedStartUrl(secret: string, token: string): Promise<string> {
-  const grant = await deviceGrantValue(secret, token);
+  const grant = await deviceGrant(secret, token);
   return `/i/${token}/?${DEVICE_GRANT_PARAM}=${encodeURIComponent(grant)}`;
 }
 
 export interface LinkRequest {
   cookieHeader: string | null;
-  /** The ?device_grant= of a Home Screen launch. */
+  /** The request's ?device_grant=, from a client that cannot keep the cookie. */
   offeredGrant: string | null;
   /** The signed-in user owns the link's browser. */
   ownedBySession: boolean;

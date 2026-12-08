@@ -96,6 +96,7 @@ The browser runs in a container, so upload the build as a zip. Use a signed inst
 (`deploy/cloudflare/mint.mjs`) or the dashboard link as `$B` (e.g. `https://browsish.example.com/i/<token>`).
 A link opens on a new device only for 10 minutes, then keeps working where it was opened in time,
 so give curl a cookie jar: the first call stores the link's device grant and later calls send it.
+(`curl "$B/"` prints a guide with the grant to save and the CDP endpoint for agent-browser.)
 
 ```sh
 J=~/.browsish-cookies

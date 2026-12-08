@@ -27,10 +27,11 @@ const grantFrom = (setCookie) => setCookie.split(";")[0];
 
 test("a link opens for its first ten minutes, then verifies as expired", async () => {
   const token = await mintLinkToken(SECRET, CAP, NOW);
-  assert.deepEqual(await verifyLinkToken(SECRET, token, NOW), { ...CAP, expired: false });
+  assert.deepEqual(await verifyLinkToken(SECRET, token, NOW), { ...CAP, opensUntil: NOW + LINK_TTL_SEC, expired: false });
   assert.equal((await verifyLinkToken(SECRET, token, NOW + LINK_TTL_SEC)).expired, false);
   assert.deepEqual(await verifyLinkToken(SECRET, token, NOW + LINK_TTL_SEC + 1), {
     ...CAP,
+    opensUntil: NOW + LINK_TTL_SEC,
     expired: true,
   });
 });
@@ -52,13 +53,14 @@ test("a read-only link stays read-only", async () => {
     instanceId: CAP.instanceId,
     startUrl: null,
     tab: null,
+    opensUntil: NOW + LINK_TTL_SEC,
     expired: false,
   });
 });
 
 test("a tab link names its tab, and a malformed tab claim is refused", async () => {
   const token = await mintLinkToken(SECRET, { ...CAP, tab: TAB }, NOW);
-  assert.deepEqual(await verifyLinkToken(SECRET, token, NOW), { ...CAP, tab: TAB, expired: false });
+  assert.deepEqual(await verifyLinkToken(SECRET, token, NOW), { ...CAP, tab: TAB, opensUntil: NOW + LINK_TTL_SEC, expired: false });
   for (const t of ["7", "00000189abcdef01.0", "00000189abcdef01.x", "zz000189abcdef01.7", 7, undefined]) {
     assert.equal(await verifyLinkToken(SECRET, hs256({ m: "tr", i: CAP.instanceId, t, exp: NOW + 60 }), NOW), null, String(t));
   }
@@ -126,6 +128,7 @@ test("links minted before expiry existed open until the cutoff", async () => {
     instanceId: CAP.instanceId,
     startUrl: null,
     tab: null,
+    opensUntil: UNEXPIRING_LINKS_OPEN_UNTIL_SEC,
     expired: false,
   });
   assert.equal((await verifyLinkToken(SECRET, legacy, after)).expired, true);
@@ -214,7 +217,9 @@ test("mint.mjs mints links the Worker accepts, opening for ten minutes", async (
   );
   const minted = JSON.parse(out);
   const now = Math.floor(Date.now() / 1000);
-  assert.deepEqual(await verifyLinkToken(SECRET, minted.readWriteId, now), { ...CAP, expired: false });
+  const { opensUntil, ...verified } = await verifyLinkToken(SECRET, minted.readWriteId, now);
+  assert.deepEqual(verified, { ...CAP, expired: false });
+  assert.ok(Math.abs(opensUntil - (now + LINK_TTL_SEC)) <= 5);
   assert.equal((await verifyLinkToken(SECRET, minted.readId, now)).mode, "r");
   assert.equal((await verifyLinkToken(SECRET, minted.readWriteId, now + LINK_TTL_SEC + 5)).expired, true);
 });

@@ -29,6 +29,7 @@ import {
   type Capability,
   admitLink,
   DEVICE_GRANT_PARAM,
+  deviceGrant,
   grantedStartUrl,
   INSTANCE_ID_RE,
   LINK_TTL_SEC,
@@ -102,6 +103,13 @@ import {
   type ProfileVolumeEnv,
 } from "./profile_volume";
 import { createAdaptiveMediaStream } from "./media_stream";
+import {
+  isBrowserNavigation,
+  isLinkPreviewBot,
+  renderAgentGuide,
+  renderExpiredLinkText,
+  renderLinkPreview,
+} from "./agent_guide.ts";
 import {
   IDLE_SHUTDOWN_MS,
   INPUT_IDLE_SHUTDOWN_MS,
@@ -411,6 +419,17 @@ async function streamToR2(
   } finally {
     reader.releaseLock();
   }
+}
+
+/** Headers of agent_guide.ts's plain-text answers. */
+function agentTextHeaders(): HeadersInit {
+  return {
+    "Content-Type": "text/markdown; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Robots-Tag": "noindex, nofollow",
+    Vary: "Sec-Fetch-Mode, User-Agent",
+  };
 }
 
 /** Under a link's base path: mints fresh links to its browser for the Share buttons. */
@@ -6113,6 +6132,18 @@ async function serveCapabilityLink(
   }
   const innerPath = rest.slice(slash) || "/";
 
+  // Chat apps fetch links pasted into them: a preview card, never a grant or a browser boot.
+  if (innerPath === "/" && isLinkPreviewBot(request.headers.get("user-agent"))) {
+    return new Response(renderLinkPreview(), {
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+        "X-Robots-Tag": "noindex, nofollow",
+      },
+    });
+  }
+
   // The app icons are the same for every link, so they open without the link's window or grant:
   // Home Screen and notifications fetch them outside the page.
   const iconMatch = /^\/icon-(180|192|512)\.png$/.exec(innerPath);
@@ -6145,7 +6176,10 @@ async function serveCapabilityLink(
     : false;
 
   const isPageLoad = innerPath === "/";
-  const offeredGrant = isPageLoad ? url.searchParams.get(DEVICE_GRANT_PARAM) : null;
+  // Anything loading the page but a web browser (curl, scripts, agents) gets agent_guide.ts's text.
+  const agentPageLoad =
+    isPageLoad && request.method === "GET" && !isBrowserNavigation(request.headers);
+  const offeredGrant = url.searchParams.get(DEVICE_GRANT_PARAM);
   const admission = await admitLink(env.SHARED_SECRET, token, link, {
     cookieHeader: request.headers.get("cookie"),
     offeredGrant,
@@ -6155,7 +6189,12 @@ async function serveCapabilityLink(
   });
   if (!admission) {
     return appendSetCookie(
-      isPageLoad
+      agentPageLoad
+        ? new Response(renderExpiredLinkText(LINK_TTL_SEC / 60), {
+            status: 403,
+            headers: agentTextHeaders(),
+          })
+        : isPageLoad
         ? renderExpiredLinkPage({ ttlMinutes: LINK_TTL_SEC / 60, linkPath: `/i/${token}/` })
         : new Response("This link has expired\n", {
             status: 403,
@@ -6166,8 +6205,21 @@ async function serveCapabilityLink(
   }
   if (admission.grantCookie) setCookies.push(admission.grantCookie);
 
+  if (agentPageLoad) {
+    const guide = renderAgentGuide({
+      origin: url.origin,
+      token,
+      instanceId: link.instanceId,
+      mode: link.mode,
+      tab: link.tab,
+      grant: await deviceGrant(env.SHARED_SECRET, token),
+      opensUntil: link.opensUntil,
+    });
+    return appendSetCookie(new Response(guide, { headers: agentTextHeaders() }), setCookies);
+  }
+
   // A Home Screen launch: keep the grant as a cookie and drop it from the address.
-  if (offeredGrant !== null) {
+  if (isPageLoad && offeredGrant !== null) {
     const cleanUrl = new URL(url);
     cleanUrl.searchParams.delete(DEVICE_GRANT_PARAM);
     return appendSetCookie(
@@ -6292,9 +6344,10 @@ async function serveInstance(params: {
       },
     });
   }
-  // Forward stripped path to the instance's own Durable Object.
+  // Forward stripped path to the instance's own Durable Object, without the grant.
   const innerUrl = new URL(request.url);
   innerUrl.pathname = innerPath;
+  innerUrl.searchParams.delete(DEVICE_GRANT_PARAM);
   const doRequest = new Request(innerUrl, request);
   doRequest.headers.set(TRUSTED_INSTANCE_HEADER, instanceId);
   doRequest.headers.set(TRUSTED_MODE_HEADER, mode);
