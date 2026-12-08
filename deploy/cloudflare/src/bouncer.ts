@@ -23,11 +23,46 @@ export interface BouncerEnv {
   BOUNCER_ORIGIN_SEED?: string;
 }
 
+/**
+ * Bouncer per-app login & consent UI appearance schema (`BouncerClientConfig.appearance`).
+ * Defined locally until `@bouncer/client` (currently 0.16.0) exports it and serializes it
+ * into the sealed `/.well-known/bouncer.json` policy.
+ */
+export interface BouncerAppearanceColors {
+  background?: string;
+  card?: string;
+  primary?: string;
+  accent?: string;
+  border?: string;
+}
+
+export interface BouncerAppearanceFonts {
+  display?: string;
+  sans?: string;
+  mono?: string;
+}
+
+export interface BouncerAppearance {
+  style?: "brutal" | "clean" | "flat";
+  radius?: "none" | "sm" | "md" | "lg" | "full";
+  colorScheme?: "auto" | "light" | "dark";
+  backgroundStyle?: "solid" | "gradient" | "mesh";
+  fonts?: BouncerAppearanceFonts;
+  light?: BouncerAppearanceColors;
+  dark?: BouncerAppearanceColors;
+  iconUrl?: string;
+  backgroundImageUrl?: string;
+}
+
 /** Plain, structured-cloneable client config (what `BouncerClient.toConfig()` returns). */
-export type BouncerConfig = Omit<BouncerClientConfig, "fetch">;
+export type BouncerConfig = Omit<BouncerClientConfig, "fetch"> & {
+  appearance?: BouncerAppearance;
+};
 
 export const MCP_RESOURCE_PATH = "/mcp";
 export const APP_NAME = "Browsish";
+/** Public same-origin raster PNG served by the Worker (`renderAppIconPng(192)`). */
+export const APP_ICON_PATH = "/icon-192.png";
 /** The SDK web layer's route prefix (its default `web.basePath`). */
 const AUTH_BASE_PATH = "/auth";
 /**
@@ -77,6 +112,44 @@ function isPrivateOrigin(origin: URL): boolean {
 }
 
 /**
+ * Browsish brand theme for Bouncer's login and consent screens: matches `ui.ts` and
+ * `client/index.html` (deep-slate dark mode + cool-slate light counterpart, Sky-600/400
+ * accents, clean rounded cards, subtle gradient backdrop, Inter + JetBrains Mono, and
+ * Browsish's same-origin PNG icon for public origins).
+ */
+export function resolveBrowsishAppearance(
+  normalizedOrigin: string,
+  privateApp: boolean,
+): BouncerAppearance {
+  return {
+    style: "clean",
+    radius: "lg",
+    colorScheme: "auto",
+    backgroundStyle: "gradient",
+    fonts: {
+      display: "Inter",
+      sans: "Inter",
+      mono: "JetBrains Mono",
+    },
+    light: {
+      background: "#f8fafc",
+      card: "#ffffff",
+      primary: "#0284c7",
+      accent: "#0369a1",
+      border: "#cbd5e1",
+    },
+    dark: {
+      background: "#070b14",
+      card: "#0d1424",
+      primary: "#0284c7",
+      accent: "#38bdf8",
+      border: "#1e293b",
+    },
+    ...(privateApp ? {} : { iconUrl: `${normalizedOrigin}${APP_ICON_PATH}` }),
+  };
+}
+
+/**
  * The Bouncer client config for `origin`. Without `BOUNCER_ORIGIN_SEED` the client has no origin
  * key: the SDK then refuses every Bouncer route and session read loudly, while routes that need
  * no Bouncer (signed instance URLs) keep working.
@@ -95,6 +168,7 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
     ...(seed ? { originKey: { seed } } : {}),
     redirectUri: `${normalizedOrigin}${AUTH_BASE_PATH}/callback`,
     name: APP_NAME,
+    appearance: resolveBrowsishAppearance(normalizedOrigin, privateApp),
     waitlist: parseBooleanDefault(env.BOUNCER_WAITLIST, false),
     waitlistMode,
     admins: parseList(env.BOUNCER_ADMINS),

@@ -43,6 +43,32 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     originKey: { seed: originKey.seed },
     redirectUri: `${ORIGIN}/auth/callback`,
     name: "Browsish",
+    appearance: {
+      style: "clean",
+      radius: "lg",
+      colorScheme: "auto",
+      backgroundStyle: "gradient",
+      fonts: {
+        display: "Inter",
+        sans: "Inter",
+        mono: "JetBrains Mono",
+      },
+      light: {
+        background: "#f8fafc",
+        card: "#ffffff",
+        primary: "#0284c7",
+        accent: "#0369a1",
+        border: "#cbd5e1",
+      },
+      dark: {
+        background: "#070b14",
+        card: "#0d1424",
+        primary: "#0284c7",
+        accent: "#38bdf8",
+        border: "#1e293b",
+      },
+      iconUrl: `${ORIGIN}/icon-192.png`,
+    },
     waitlist: false,
     waitlistMode: "bouncer",
     admins: [],
@@ -60,6 +86,13 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
       },
     },
   });
+
+  // Every configured light/dark color must be a strict #rrggbb hex string
+  for (const mode of ["light", "dark"]) {
+    for (const [key, value] of Object.entries(defaults.appearance[mode])) {
+      assert.match(value, /^#[0-9a-f]{6}$/, `${mode}.${key}`);
+    }
+  }
 
   const custom = resolveBouncerConfig(
     envWith({
@@ -79,6 +112,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   // Local dev: Bouncer cannot reach localhost, so it is a private app with no /mcp resource URL
   assert.equal(custom.privateApp, true);
   assert.equal(custom.web.protectedResource, undefined);
+  assert.equal(custom.appearance?.iconUrl, undefined);
 
   // Without a seed the client has no origin key (the SDK refuses Bouncer routes, see 1b)
   for (const seed of [undefined, "", "  "]) {
