@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Browsish replay</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #070b14;
+        --chrome: #0d1424;
+        --border: #1e293b;
+        --text: #e2e8f0;
+        --muted: #64748b;
+        --accent: #38bdf8;
+        --bad: #f43f5e;
+        --good: #22c55e;
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: var(--bg);
+        color: var(--text);
+      }
+      body {
+        display: grid;
+        grid-template-rows: auto 1fr auto;
+        min-height: 0;
+      }
+      header,
+      footer {
+        background: var(--chrome);
+        border-color: var(--border);
+        border-style: solid;
+        border-width: 0;
+      }
+      header {
+        border-bottom-width: 1px;
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        padding: 8px 16px;
+        flex-wrap: wrap;
+      }
+      header h1 {
+        font-size: 14px;
+        margin: 0;
+        font-weight: 600;
+      }
+      .muted {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      #page {
+        font-size: 12px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        flex: 1 1 200px;
+        min-width: 0;
+      }
+      label.file {
+        font-size: 12px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 4px 10px;
+        cursor: pointer;
+      }
+      label.file input {
+        display: none;
+      }
+      main {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(260px, 380px);
+        min-height: 0;
+      }
+      #stage {
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        min-height: 0;
+        overflow: hidden;
+      }
+      #surface {
+        max-width: 100%;
+        max-height: 100%;
+        object-fit: contain;
+        background: #000;
+        box-shadow: 0 0 0 1px var(--border);
+      }
+      #empty {
+        position: absolute;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        color: var(--muted);
+        font-size: 14px;
+        padding: 16px;
+        text-align: center;
+      }
+      aside {
+        border-left: 1px solid var(--border);
+        overflow: auto;
+        padding: 12px 16px;
+        font-size: 12px;
+      }
+      aside h2 {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--muted);
+        margin: 12px 0 6px;
+      }
+      aside pre {
+        margin: 0;
+        white-space: pre-wrap;
+        word-break: break-word;
+        font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      #divergences {
+        color: var(--good);
+      }
+      #divergences.bad {
+        color: var(--bad);
+      }
+      footer {
+        border-top-width: 1px;
+        padding: 8px 16px 12px;
+      }
+      .controls {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        margin-bottom: 8px;
+        flex-wrap: wrap;
+      }
+      .controls button,
+      .controls select {
+        background: var(--bg);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 4px 10px;
+        font-size: 13px;
+        min-width: 36px;
+      }
+      #position {
+        font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: var(--muted);
+      }
+      #timeline {
+        display: block;
+        width: 100%;
+        cursor: col-resize;
+      }
+      @media (max-width: 720px) {
+        main {
+          grid-template-columns: 1fr;
+          grid-template-rows: minmax(240px, 1fr) auto;
+        }
+        aside {
+          border-left: 0;
+          border-top: 1px solid var(--border);
+          max-height: 40vh;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Browsish replay</h1>
+      <span id="meta" class="muted"></span>
+      <span id="page"></span>
+      <label class="file">Open recording…<input id="file" type="file" accept=".brec,.gz,application/octet-stream" /></label>
+    </header>
+    <main>
+      <section id="stage">
+        <canvas id="surface" width="1" height="1"></canvas>
+        <div id="empty">Open or drop a Browsish recording (.brec) to replay it.</div>
+      </section>
+      <aside>
+        <h2>Leading up to this frame</h2>
+        <pre id="entries"></pre>
+        <h2>Replay check</h2>
+        <pre id="divergences"></pre>
+      </aside>
+    </main>
+    <footer>
+      <div class="controls">
+        <button id="first" title="First frame">⏮</button>
+        <button id="prev" title="Previous frame (←)">◀</button>
+        <button id="play" title="Play / pause (space)">▶</button>
+        <button id="next" title="Next frame (→)">▶|</button>
+        <select id="speed" title="Playback speed">
+          <option value="0.1">0.1×</option>
+          <option value="0.25">0.25×</option>
+          <option value="0.5">0.5×</option>
+          <option value="1" selected>1×</option>
+        </select>
+        <span id="position"></span>
+      </div>
+      <canvas id="timeline"></canvas>
+    </footer>
+    <script type="module" src="./src/replay/main.ts"></script>
+  </body>
+</html>

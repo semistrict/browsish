@@ -12,13 +12,51 @@ import CanvasKitInit, {
 import wasmUrl from "canvaskit-wasm/bin/canvaskit.wasm?url";
 
 import type { Matrix2d, Paint, PaintOp, Rect, ServerMessage } from "../bvs/types";
+import type { FramePrint, RenderHost } from "./host";
 import { imageShaderMatrix, imageSourceRect, type ImageDimensions } from "./image_geometry";
-import { ScrollPredictor } from "./scroll";
-import { KineticScroller, ViewZoomController, type ViewZoomState } from "./touch";
+import { ScrollPredictor, type ScrollPredictorState } from "./scroll";
+import {
+  KineticScroller,
+  ViewZoomController,
+  type KineticState,
+  type ViewZoomState,
+} from "./touch";
 import { computeSceneFit } from "./viewport";
 
 export type RenderMode = "MainThread" | "OffscreenWorker";
 export type RenderCanvas = HTMLCanvasElement | OffscreenCanvas;
+
+/**
+ * The renderer's own state that its inputs do not rebuild: where the viewer scrolled and
+ * zoomed, a fling in flight, a resize awaiting the remote reflow. Together with the resources
+ * and scene it holds, it is what a replay must start from (see `recorder/`).
+ */
+export interface RendererState {
+  cssWidth: number;
+  cssHeight: number;
+  dpr: number;
+  pendingResizeUntilMs: number;
+  pendingResizeW: number;
+  pendingResizeH: number;
+  lastLocalScrollMs: number;
+  sceneFrameCounter: number;
+  scroll: ScrollPredictorState;
+  zoom: ViewZoomState;
+  kinetic: KineticState;
+  kineticAnchorX: number;
+  kineticAnchorY: number;
+  kineticLastTickMs: number;
+  /** Whether the next frame draws. */
+  dirty: boolean;
+  multiplayerActive: boolean;
+}
+
+/** One CanvasKit per JS realm: every renderer in it (page, popups, replays) shares it. */
+let canvasKit: Promise<CanvasKit> | null = null;
+function loadCanvasKit(): Promise<CanvasKit> {
+  canvasKit ??= CanvasKitInit({ locateFile: () => wasmUrl });
+  return canvasKit;
+}
 
 export interface RenderStats {
   mode: RenderMode;
@@ -241,9 +279,10 @@ export class BrowsishRenderer {
   private lastRenderRafMs = 0;
   private renderMaxGapMs = 0;
   private renderJankFrames = 0;
-  private rafId = 0;
+  private readonly stopFrames: () => void;
 
   private constructor(
+    private readonly host: RenderHost,
     ck: CanvasKit,
     canvasEl: RenderCanvas,
     surface: Surface,
@@ -262,18 +301,17 @@ export class BrowsishRenderer {
     this.useNativeImageDecode = useNativeImageDecode;
     this.forceSoftware = forceSoftware;
     this.scratchPaint = new ck.Paint();
-    this.startLoop();
+    this.stopFrames = host.frames((now) => this.frame(now));
   }
 
   static async create(
+    host: RenderHost,
     canvasEl: RenderCanvas,
     mode: RenderMode = "MainThread",
     useNativeImageDecode = false,
     forceSoftware = false,
   ): Promise<BrowsishRenderer> {
-    const ck = await CanvasKitInit({
-      locateFile: () => wasmUrl,
-    });
+    const ck = await loadCanvasKit();
     const { surface, backend, grContext } = BrowsishRenderer.makeSurface(
       ck,
       canvasEl,
@@ -281,6 +319,7 @@ export class BrowsishRenderer {
       null,
     );
     return new BrowsishRenderer(
+      host,
       ck,
       canvasEl,
       surface,
@@ -377,7 +416,7 @@ export class BrowsishRenderer {
     // waiting for the remote browser to reflow, avoiding pillarbox/scale jumps in solo mode.
     // In multiplayer, the shared envelope viewport may intentionally remain larger than this
     // viewer, so fit immediately without stalling.
-    this.pendingResizeUntilMs = this.multiplayerActive ? 0 : performance.now() + 900;
+    this.pendingResizeUntilMs = this.multiplayerActive ? 0 : this.host.now() + 900;
     this.pendingResizeW = this.cssWidth;
     this.pendingResizeH = this.cssHeight;
     const pxW = Math.max(1, Math.round(this.cssWidth * this.dpr));
@@ -466,7 +505,7 @@ export class BrowsishRenderer {
   }
 
   noteLocalScroll(): void {
-    this.lastLocalScrollMs = performance.now();
+    this.lastLocalScrollMs = this.host.now();
   }
 
   setKineticStepHandler(fn: (x: number, y: number, dx: number, dy: number) => void): void {
@@ -480,7 +519,7 @@ export class BrowsishRenderer {
   startFling(x: number, y: number, vxPxPerMs: number, vyPxPerMs: number): boolean {
     this.kineticAnchorX = x;
     this.kineticAnchorY = y;
-    this.kineticLastTickMs = performance.now();
+    this.kineticLastTickMs = this.host.now();
     const ok = this.kinetic.setVelocity(vxPxPerMs, vyPxPerMs);
     if (ok) {
       this.lastLocalScrollMs = this.kineticLastTickMs;
@@ -568,8 +607,9 @@ export class BrowsishRenderer {
           const imageId = msg.imageId;
           const mime = IMAGE_MIME[msg.encoding] ?? "image/png";
           const copy = new Uint8Array(msg.data);
-          createImageBitmap(new Blob([copy], { type: mime }))
-            .then((bitmap) => {
+          this.host.settle(
+            createImageBitmap(new Blob([copy], { type: mime })),
+            (bitmap) => {
               // The tuple also identifies the definition that started this decode.
               if (this.imageDeclaredDims.get(imageId) !== declaredDims) {
                 bitmap.close();
@@ -589,12 +629,13 @@ export class BrowsishRenderer {
               // Report only the synchronous JS/GPU-upload cost (decode ran off-thread!)
               void t0;
               this.recordImageDecodeMs(performance.now() - tUpload);
-            })
-            .catch(() => {
+            },
+            () => {
               if (this.imageDeclaredDims.get(imageId) === declaredDims) {
                 this.pendingImageDependents.delete(imageId);
               }
-            });
+            },
+          );
         } else {
           const t0 = performance.now();
           const img = this.ck.MakeImageFromEncoded(msg.data);
@@ -659,8 +700,8 @@ export class BrowsishRenderer {
       case "SceneFrame": {
         this.latestScene = msg;
         this.sceneFrameCounter += 1;
-        this.scroll.syncFromServer(msg.scrollNodes, msg.ackInputSeq);
-        const nowMs = performance.now();
+        const nowMs = this.host.now();
+        this.scroll.syncFromServer(msg.scrollNodes, msg.ackInputSeq, nowMs);
         // Touch active display lists in Map insertion order (LRU) so background tabs'
         // SkPictures are retained across tab switches without desyncing ClientKnownResources.
         for (const l of msg.layers) {
@@ -836,7 +877,7 @@ export class BrowsishRenderer {
     };
 
     const decoder = new VideoDecoder({
-      output: (frame) => {
+      output: this.host.callback(`video:${surfaceId}:output`, (frame: VideoFrame) => {
         if (!entry.passthrough) {
           this.displayDecodedVideoFrame(surfaceId, frame);
           return;
@@ -873,11 +914,11 @@ export class BrowsishRenderer {
             this.displayDecodedVideoFrame(surfaceId, first);
           }
         }
-      },
-      error: () => {
+      }),
+      error: this.host.callback(`video:${surfaceId}:error`, () => {
         entry.gotKeyframe = false;
         this.onKeyframeRequest?.(surfaceId);
-      },
+      }),
     });
 
     const cfg: VideoDecoderConfig = {
@@ -901,7 +942,7 @@ export class BrowsishRenderer {
     if (typeof VideoDecoder !== "function" || !msg.codecString) return;
     this.externalSurfaceLastSeenFrame.set(msg.surfaceId, {
       frameNo: this.sceneFrameCounter,
-      atMs: performance.now(),
+      atMs: this.host.now(),
     });
     this.openVideoDecoder(
       msg.surfaceId,
@@ -920,7 +961,7 @@ export class BrowsishRenderer {
     const surfaceId = msg.surfaceId;
     this.externalSurfaceLastSeenFrame.set(surfaceId, {
       frameNo: this.sceneFrameCounter,
-      atMs: performance.now(),
+      atMs: this.host.now(),
     });
     const entry = this.videoDecoders.get(surfaceId);
     if (!entry || !entry.passthrough) return;
@@ -936,7 +977,7 @@ export class BrowsishRenderer {
     const surfaceId = msg.surfaceId;
     this.externalSurfaceLastSeenFrame.set(surfaceId, {
       frameNo: this.sceneFrameCounter,
-      atMs: performance.now(),
+      atMs: this.host.now(),
     });
     this.externalVideoFramesReceived += 1;
     this.lastExternalVideoCodec = msg.codec;
@@ -967,8 +1008,9 @@ export class BrowsishRenderer {
         msg.codec === 1 ? "image/jpeg" : msg.codec === 2 ? "image/webp" : "image/png";
       if (typeof createImageBitmap === "function") {
         const copy = new Uint8Array(msg.data);
-        createImageBitmap(new Blob([copy], { type: mime }))
-          .then((bitmap) => {
+        this.host.settle(
+          createImageBitmap(new Blob([copy], { type: mime })),
+          (bitmap) => {
             const img =
               this.backend === "WebGL2"
                 ? this.ck.MakeLazyImageFromTextureSource(bitmap)
@@ -976,8 +1018,8 @@ export class BrowsishRenderer {
             if (this.backend !== "WebGL2") bitmap.close();
             this.setExternalTextureImage(surfaceId, img);
             this.externalVideoFramesDecoded += 1;
-          })
-          .catch(() => {});
+          },
+        );
       } else {
         this.setExternalTextureImage(surfaceId, this.ck.MakeImageFromEncoded(msg.data));
         this.externalVideoFramesDecoded += 1;
@@ -1072,12 +1114,23 @@ export class BrowsishRenderer {
     };
   }
 
+  /** Draws everything pending, then takes a PNG of it. */
   capturePng(): Uint8Array | null {
-    this.flushPendingDisplayLists(Infinity);
+    this.compilePending();
     if (this.latestScene) {
       this.dirty = false;
       this.composite(this.latestScene);
     }
+    return this.snapshotPng();
+  }
+
+  /** Compiles every display list waiting to be. */
+  compilePending(): void {
+    this.flushPendingDisplayLists(Infinity);
+  }
+
+  /** A PNG of what the surface shows, drawing nothing new. */
+  snapshotPng(): Uint8Array | null {
     const snap = this.surface.makeImageSnapshot();
     try {
       const encoded = snap.encodeToBytes(this.ck.ImageFormat.PNG, 100);
@@ -1088,7 +1141,7 @@ export class BrowsishRenderer {
   }
 
   destroy(): void {
-    globalThis.cancelAnimationFrame(this.rafId);
+    this.stopFrames();
     this.kinetic.cancel();
     for (const p of this.pictures.values()) p.delete();
     this.pictureCullRects.clear();
@@ -1126,7 +1179,6 @@ export class BrowsishRenderer {
 
   private flushPendingDisplayLists(budgetMs: number, onlyNew = false): boolean {
     if (this.pendingDisplayLists.size === 0) return false;
-    const start = performance.now();
     // Prioritize brand-new layers (not yet cached in `pictures`) before updating
     // already-cached layers (such as scroll-linked progress bars), and honor the
     // per-frame budget so scrolling never misses vsync.
@@ -1141,9 +1193,10 @@ export class BrowsishRenderer {
     }
     if (ordered.length === 0) return false;
 
+    const budget = this.host.budget(budgetMs);
     let compiled = 0;
     for (const id of ordered) {
-      if (compiled > 0 && performance.now() - start >= budgetMs) {
+      if (!budget.more(compiled)) {
         this.dirty = true;
         break;
       }
@@ -1163,73 +1216,132 @@ export class BrowsishRenderer {
       if (dt > this.peakCompileMs) this.peakCompileMs = dt;
       compiled += 1;
     }
+    budget.end(compiled);
     if (this.pendingDisplayLists.size > 0) {
       this.dirty = true;
     }
     return compiled > 0;
   }
 
-  private startLoop(): void {
-    const step = (now: number) => {
-      if (this.lastRenderRafMs > 0) {
-        const rafDt = now - this.lastRenderRafMs;
-        if (rafDt < 5000) {
-          this.renderRafDeltas.push(rafDt);
-          if (this.renderRafDeltas.length > 600) this.renderRafDeltas.shift();
-          if (rafDt > this.renderMaxGapMs) this.renderMaxGapMs = rafDt;
-          if (rafDt > 33.4) this.renderJankFrames += 1;
-        }
+  /** Draws one display frame at `now`; reports what it put on screen. */
+  private frame(now: number): FramePrint | null {
+    if (this.lastRenderRafMs > 0) {
+      const rafDt = now - this.lastRenderRafMs;
+      if (rafDt < 5000) {
+        this.renderRafDeltas.push(rafDt);
+        if (this.renderRafDeltas.length > 600) this.renderRafDeltas.shift();
+        if (rafDt > this.renderMaxGapMs) this.renderMaxGapMs = rafDt;
+        if (rafDt > 33.4) this.renderJankFrames += 1;
       }
-      this.lastRenderRafMs = now;
+    }
+    this.lastRenderRafMs = now;
 
-      if (now - this.lastWindowTime >= 1000) {
-        const dt = (now - this.lastWindowTime) / 1000;
-        this.fps = Math.round(this.framesInWindow / dt);
-        this.wireBytesPerSec = Math.round(this.wireBytesWindow / dt);
-        this.framesInWindow = 0;
-        this.wireBytesWindow = 0;
-        this.lastWindowTime = now;
+    if (now - this.lastWindowTime >= 1000) {
+      const dt = (now - this.lastWindowTime) / 1000;
+      this.fps = Math.round(this.framesInWindow / dt);
+      this.wireBytesPerSec = Math.round(this.wireBytesWindow / dt);
+      this.framesInWindow = 0;
+      this.wireBytesWindow = 0;
+      this.lastWindowTime = now;
+    }
+
+    // Phase-locked kinetic fling: advance inertial scroll inside the exact same
+    // frame as composite() so there is zero MainThread<->Worker phase beat.
+    if (this.kinetic.isActive()) {
+      const dt = Math.max(1, now - this.kineticLastTickMs);
+      this.kineticLastTickMs = now;
+      const res = this.kinetic.step(dt);
+      if (Math.abs(res.dx) > 1e-3 || Math.abs(res.dy) > 1e-3) {
+        this.lastLocalScrollMs = now;
+        this.onKineticStep?.(this.kineticAnchorX, this.kineticAnchorY, res.dx, res.dy);
       }
+    }
 
-      // Phase-locked kinetic fling: advance inertial scroll inside the exact same
-      // rAF tick as composite() so there is zero MainThread<->Worker phase beat.
-      if (this.kinetic.isActive()) {
-        const dt = Math.max(1, now - this.kineticLastTickMs);
-        this.kineticLastTickMs = now;
-        const res = this.kinetic.step(dt);
-        if (Math.abs(res.dx) > 1e-3 || Math.abs(res.dy) > 1e-3) {
-          this.lastLocalScrollMs = now;
-          this.onKineticStep?.(this.kineticAnchorX, this.kineticAnchorY, res.dx, res.dy);
-        }
-      }
+    const scrolling = this.kinetic.isActive() || now - this.lastLocalScrollMs < 100;
+    if (!scrolling && this.scroll.reconcileIfQuiet(now)) {
+      this.dirty = true;
+    }
 
-      const scrolling = this.kinetic.isActive() || now - this.lastLocalScrollMs < 100;
-      if (!scrolling && this.scroll.reconcileIfQuiet(now)) {
+    if (this.pendingDisplayLists.size > 0) {
+      // While actively scrolling, compile only brand-new layers before composite()
+      // so slow full-page recompiles never delay presenting the scrolled frame.
+      this.flushPendingDisplayLists(scrolling ? 4 : 6, scrolling);
+    }
+
+    let print: FramePrint | null = null;
+    if (this.dirty && this.latestScene) {
+      this.dirty = false;
+      this.composite(this.latestScene);
+      this.framesInWindow += 1;
+      const doc = this.scroll.documentScrollOffsets();
+      print = {
+        frameSeq: Number(this.latestScene.frameSeq),
+        scrollX: doc.localX,
+        scrollY: doc.localY,
+      };
+    }
+
+    // Drain updates to already-cached DisplayLists *after* presenting the frame.
+    if (scrolling && this.pendingDisplayLists.size > 0) {
+      if (this.flushPendingDisplayLists(3, false)) {
         this.dirty = true;
       }
+    }
+    return print;
+  }
 
-      if (this.pendingDisplayLists.size > 0) {
-        // While actively scrolling, compile only brand-new layers before composite()
-        // so slow full-page recompiles never delay presenting the scrolled frame.
-        this.flushPendingDisplayLists(scrolling ? 4 : 6, scrolling);
-      }
-
-      if (this.dirty && this.latestScene) {
-        this.dirty = false;
-        this.composite(this.latestScene);
-        this.framesInWindow += 1;
-      }
-
-      // Drain updates to already-cached DisplayLists *after* presenting the frame.
-      if (scrolling && this.pendingDisplayLists.size > 0) {
-        if (this.flushPendingDisplayLists(3, false)) {
-          this.dirty = true;
-        }
-      }
-
-      this.rafId = globalThis.requestAnimationFrame(step);
+  /** The state a replay restores after loading the resources and scene it starts from. */
+  captureState(): RendererState {
+    return {
+      cssWidth: this.cssWidth,
+      cssHeight: this.cssHeight,
+      dpr: this.dpr,
+      pendingResizeUntilMs: this.pendingResizeUntilMs,
+      pendingResizeW: this.pendingResizeW,
+      pendingResizeH: this.pendingResizeH,
+      lastLocalScrollMs: this.lastLocalScrollMs,
+      sceneFrameCounter: this.sceneFrameCounter,
+      scroll: this.scroll.captureState(),
+      zoom: this.viewZoom.getState(),
+      kinetic: this.kinetic.captureState(),
+      kineticAnchorX: this.kineticAnchorX,
+      kineticAnchorY: this.kineticAnchorY,
+      kineticLastTickMs: this.kineticLastTickMs,
+      dirty: this.dirty,
+      multiplayerActive: this.multiplayerActive,
     };
-    this.rafId = globalThis.requestAnimationFrame(step);
+  }
+
+  /** Whether nothing waits to be compiled. */
+  isSettled(): boolean {
+    return this.pendingDisplayLists.size === 0;
+  }
+
+  /** Waits until every video decoder has put out all it was given. */
+  async drainVideo(): Promise<void> {
+    await Promise.allSettled(
+      [...this.videoDecoders.values()].map((d) =>
+        d.decoder.state === "configured" ? d.decoder.flush() : Promise.resolve(),
+      ),
+    );
+  }
+
+  /** Restores a keyframe's state; what it held is on screen, drawn by the resize. */
+  restoreState(state: RendererState): void {
+    this.multiplayerActive = state.multiplayerActive;
+    this.resize(state.cssWidth, state.cssHeight, state.dpr);
+    this.pendingResizeUntilMs = state.pendingResizeUntilMs;
+    this.pendingResizeW = state.pendingResizeW;
+    this.pendingResizeH = state.pendingResizeH;
+    this.lastLocalScrollMs = state.lastLocalScrollMs;
+    this.sceneFrameCounter = state.sceneFrameCounter;
+    this.scroll.restoreState(state.scroll);
+    this.viewZoom.setState(state.zoom.scale, state.zoom.panX, state.zoom.panY);
+    this.kinetic.restoreState(state.kinetic);
+    this.kineticAnchorX = state.kineticAnchorX;
+    this.kineticAnchorY = state.kineticAnchorY;
+    this.kineticLastTickMs = state.kineticLastTickMs;
+    this.dirty = state.dirty;
   }
 
   private composite(scene: SceneFrameMsg): void {
@@ -1242,7 +1354,7 @@ export class BrowsishRenderer {
     const pxPerCssY = cssH > 0 ? this.canvasEl.height / cssH : this.dpr;
     const zoom = this.viewZoom.getState();
     const awaitingResizeMatch =
-      performance.now() < this.pendingResizeUntilMs &&
+      this.host.now() < this.pendingResizeUntilMs &&
       Math.abs(cssW - this.pendingResizeW) <= 1 &&
       Math.abs(cssH - this.pendingResizeH) <= 1;
     if (

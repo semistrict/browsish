@@ -9,17 +9,31 @@ import path from "node:path";
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** Polls `fn` until it returns something truthy, and returns that. */
+/**
+ * Polls `fn` until it returns something truthy, and returns that. A call that never settles
+ * (a frozen page's evaluate) counts against the deadline too.
+ */
 export async function waitFor(what, fn, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
   let last;
   for (;;) {
+    let timer;
     try {
-      const v = await fn();
+      const v = await Promise.race([
+        fn(),
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("no answer before the deadline")),
+            Math.max(0, deadline - Date.now()),
+          );
+        }),
+      ]);
       if (v) return v;
       last = v;
     } catch (err) {
       last = err;
+    } finally {
+      clearTimeout(timer);
     }
     if (Date.now() > deadline) {
       throw new Error(`timed out waiting for ${what}: ${last instanceof Error ? last.message : JSON.stringify(last)}`);
@@ -42,24 +56,14 @@ export function startFixtureServer() {
 }
 
 /**
- * Starts `bin` in Browsish mode with Chrome's DevTools port, on `profile` (kept on stop)
- * or a fresh profile (removed on stop).
+ * Spawns `bin` in a process group of its own; `stop()` ends the whole group (Chrome's helper
+ * processes too) and is idempotent: a second call waits for the same exit.
  */
-export async function startBrowsish({ bin, port, cdpPort, startUrl = "about:blank", profile }) {
-  const ownProfile = !profile;
-  profile ??= await fs.mkdtemp(path.join(os.tmpdir(), "browsish-e2e-profile-"));
-  const proc = spawn(
-    bin,
-    [
-      "--listen", `127.0.0.1:${port}`,
-      "--user-data-dir", profile,
-      "--start-url", startUrl,
-      `--remote-debugging-port=${cdpPort}`,
-      "--remote-debugging-address=127.0.0.1",
-      "--no-sandbox",
-    ],
-    { stdio: ["ignore", "inherit", "inherit"], detached: process.platform !== "win32" },
-  );
+export function spawnGroup(bin, args, { onStopped } = {}) {
+  const proc = spawn(bin, args, {
+    stdio: ["ignore", "inherit", "inherit"],
+    detached: process.platform !== "win32",
+  });
   const exited = new Promise((r) => proc.once("exit", r));
   const killGroup = (sig) => {
     if (process.platform !== "win32" && proc.pid) {
@@ -75,7 +79,6 @@ export async function startBrowsish({ bin, port, cdpPort, startUrl = "about:blan
     } catch {}
   };
   let stopping;
-  // Idempotent: a second call waits for the same exit.
   const stop = () =>
     (stopping ??= (async () => {
       if (proc.exitCode === null && proc.signalCode === null) {
@@ -88,11 +91,34 @@ export async function startBrowsish({ bin, port, cdpPort, startUrl = "about:blan
         }
       }
       killGroup("SIGKILL");
-      if (ownProfile) {
-        // Chrome's helper processes may still be flushing the profile briefly.
-        await fs.rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-      }
+      await onStopped?.();
     })());
+  return { proc, stop };
+}
+
+/**
+ * Starts `bin` in Browsish mode with Chrome's DevTools port, on `profile` (kept on stop)
+ * or a fresh profile (removed on stop).
+ */
+export async function startBrowsish({ bin, port, cdpPort, startUrl = "about:blank", profile }) {
+  const ownProfile = !profile;
+  profile ??= await fs.mkdtemp(path.join(os.tmpdir(), "browsish-e2e-profile-"));
+  const { stop } = spawnGroup(
+    bin,
+    [
+      "--listen", `127.0.0.1:${port}`,
+      "--user-data-dir", profile,
+      "--start-url", startUrl,
+      `--remote-debugging-port=${cdpPort}`,
+      "--remote-debugging-address=127.0.0.1",
+      "--no-sandbox",
+    ],
+    {
+      // Chrome's helper processes may still be flushing the profile briefly.
+      onStopped: () =>
+        ownProfile && fs.rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
+    },
+  );
   const base = `http://127.0.0.1:${port}`;
   try {
     await waitFor("browsish /healthz", async () => (await fetch(`${base}/healthz`)).ok, 40_000);
@@ -101,6 +127,84 @@ export async function startBrowsish({ bin, port, cdpPort, startUrl = "about:blan
     throw err;
   }
   return { base, cdp: `http://127.0.0.1:${cdpPort}`, stop };
+}
+
+/**
+ * Starts a headless Chrome (`bin`) with its DevTools port: WebGL runs on SwiftShader, so it
+ * renders the client without a GPU. Returns the DevTools HTTP endpoint.
+ */
+export async function startHeadlessChrome({ bin, cdpPort }) {
+  const profile = await fs.mkdtemp(path.join(os.tmpdir(), "browsish-e2e-chrome-"));
+  const { stop } = spawnGroup(
+    bin,
+    [
+      "--headless=new",
+      `--remote-debugging-port=${cdpPort}`,
+      "--remote-debugging-address=127.0.0.1",
+      `--user-data-dir=${profile}`,
+      "--no-sandbox",
+      "--no-first-run",
+      "--use-angle=swiftshader",
+      "--enable-unsafe-swiftshader",
+      "--window-size=1280,800",
+      "about:blank",
+    ],
+    { onStopped: () => fs.rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) },
+  );
+  const cdp = `http://127.0.0.1:${cdpPort}`;
+  try {
+    await waitFor("chrome DevTools", async () => (await fetch(`${cdp}/json/version`)).ok, 30_000);
+  } catch (err) {
+    await stop();
+    throw err;
+  }
+  return { cdp, stop };
+}
+
+/** A DevTools protocol connection to `wsUrl`. */
+export async function cdpConnect(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    ws.onerror = () => reject(new Error(`cannot open ${wsUrl}`));
+  });
+  let nextId = 1;
+  const pending = new Map();
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    const waiter = pending.get(msg.id);
+    if (!waiter) return;
+    pending.delete(msg.id);
+    if (msg.error) waiter.reject(new Error(`${waiter.method}: ${msg.error.message}`));
+    else waiter.resolve(msg.result);
+  };
+  ws.onclose = () => {
+    for (const waiter of pending.values()) waiter.reject(new Error(`${wsUrl} closed`));
+    pending.clear();
+  };
+  const send = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      pending.set(id, { resolve, reject, method });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+  /** Evaluates `expression` (awaiting a promise) and returns its value. */
+  const evaluate = async (expression) => {
+    const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+    if (r.exceptionDetails) {
+      throw new Error(`evaluate failed: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
+    }
+    return r.result.value;
+  };
+  return { send, evaluate, close: () => ws.close() };
+}
+
+/** Opens `url` in a new tab of the Chrome at `cdp` and connects to it. */
+export async function openTab(cdp, url) {
+  const res = await fetch(`${cdp}/json/new?${encodeURIComponent(url)}`, { method: "PUT" });
+  if (!res.ok) throw new Error(`opening ${url}: ${res.status}`);
+  const target = await res.json();
+  return cdpConnect(target.webSocketDebuggerUrl);
 }
 
 /** Calls the Browsish HTTP API and returns its JSON reply, failing on HTTP errors. */
@@ -117,26 +221,10 @@ export async function api(base, route, { method = "GET", body } = {}) {
 
 /** Evaluates `expression` in target `tabId` over Browsish's per-tab CDP endpoint. */
 export async function evaluateInTab(base, tabId, expression) {
-  const url = `${base.replace(/^http/, "ws")}/api/tabs/${tabId}/cdp`;
-  const ws = new WebSocket(url);
-  await new Promise((resolve, reject) => {
-    ws.onopen = resolve;
-    ws.onerror = () => reject(new Error(`cannot open ${url}`));
-  });
+  const tab = await cdpConnect(`${base.replace(/^http/, "ws")}/api/tabs/${tabId}/cdp`);
   try {
-    const reply = await new Promise((resolve, reject) => {
-      ws.onmessage = (ev) => {
-        const msg = JSON.parse(ev.data);
-        if (msg.id === 1) resolve(msg);
-      };
-      ws.onclose = () => reject(new Error(`${url} closed`));
-      ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, returnByValue: true, awaitPromise: true } }));
-    });
-    if (reply.error || reply.result?.exceptionDetails) {
-      throw new Error(`evaluate failed: ${JSON.stringify(reply.error ?? reply.result.exceptionDetails)}`);
-    }
-    return reply.result.result.value;
+    return await tab.evaluate(expression);
   } finally {
-    ws.close();
+    tab.close();
   }
 }

@@ -212,3 +212,34 @@ export async function generateUserInstanceId(
   // Format: u-<10 hex>-<slug up to 32>-<6 hex> -> max 52 chars, always matches INSTANCE_ID_RE
   return `${prefix}${safeSlug}-${randHex}`;
 }
+
+const REPORT_FILE_DOMAIN_PREFIX = "browsish:report-file:v1:";
+export const REPORT_FILE_TTL_SEC = 24 * 60 * 60;
+
+/** A link to one file of a problem report (reports.ts), for admins' agents and tools. */
+export interface ReportFilePayload {
+  reportId: string;
+  name: string;
+  exp: number;
+}
+
+export async function signReportFileToken(secret: string, payload: ReportFilePayload): Promise<string> {
+  return signScopedPayload(secret, REPORT_FILE_DOMAIN_PREFIX, payload);
+}
+
+export async function verifyReportFileToken(
+  secret: string,
+  token: string,
+  nowSec?: number,
+): Promise<ReportFilePayload | null> {
+  const parsed = await verifyScopedPayload<ReportFilePayload>(
+    secret,
+    REPORT_FILE_DOMAIN_PREFIX,
+    token,
+    nowSec,
+  );
+  if (!parsed || typeof parsed.reportId !== "string" || typeof parsed.name !== "string") {
+    return null;
+  }
+  return parsed;
+}

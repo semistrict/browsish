@@ -355,6 +355,13 @@ export interface KineticStepResult {
 /**
  * Exponential-friction inertial scroll physics (0.94 per 16ms frame, refresh-rate independent).
  */
+/** A fling's velocity (px/ms); zero when none is in flight. */
+export interface KineticState {
+  vx: number;
+  vy: number;
+  active: boolean;
+}
+
 export class KineticScroller {
   private vx = 0; // px/ms in scroll direction
   private vy = 0;
@@ -374,6 +381,16 @@ export class KineticScroller {
 
   isActive(): boolean {
     return this.active;
+  }
+
+  captureState(): KineticState {
+    return { vx: this.vx, vy: this.vy, active: this.active };
+  }
+
+  restoreState(state: KineticState): void {
+    this.vx = state.vx;
+    this.vy = state.vy;
+    this.active = state.active;
   }
 
   speedPxPerFrame(): number {

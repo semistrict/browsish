@@ -5,6 +5,15 @@ export default defineConfig({
   worker: {
     format: "es",
   },
+  build: {
+    rollupOptions: {
+      input: {
+        main: "index.html",
+        // Replays flight recordings from problem reports (docs/RECORDING.md).
+        replay: "replay.html",
+      },
+    },
+  },
   server: {
     port: 5173,
     proxy: {

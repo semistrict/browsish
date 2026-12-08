@@ -1,6 +1,6 @@
 import type { Rect, ScrollNode, StickyConstraint } from "../bvs/types";
 
-interface ScrollState {
+export interface ScrollState {
   node: ScrollNode;
   predictedX: number;
   predictedY: number;
@@ -14,6 +14,9 @@ interface ScrollState {
  * Applies wheel deltas immediately so cached SkPictures scroll at 0ms RTT,
  * then snaps/reconciles once the server acknowledges the input sequence.
  */
+/** Every scroller's predicted offsets, in hit-test order. */
+export type ScrollPredictorState = ScrollState[];
+
 export class ScrollPredictor {
   private states = new Map<number, ScrollState>();
 
@@ -22,8 +25,15 @@ export class ScrollPredictor {
     this.states.clear();
   }
 
-  syncFromServer(nodes: ScrollNode[], ackInputSeq: bigint): void {
-    const now = performance.now();
+  captureState(): ScrollPredictorState {
+    return [...this.states.values()].map((st) => ({ ...st }));
+  }
+
+  restoreState(state: ScrollPredictorState): void {
+    this.states = new Map(state.map((st) => [st.node.scrollId, { ...st }]));
+  }
+
+  syncFromServer(nodes: ScrollNode[], ackInputSeq: bigint, now: number): void {
     const active = new Set<number>();
     for (const node of nodes) {
       active.add(node.scrollId);
@@ -61,7 +71,7 @@ export class ScrollPredictor {
    * Applies any already-acknowledged server scroll offset once the 120ms local
    * quiescence window expires, even if no further SceneFrame arrives.
    */
-  reconcileIfQuiet(now = performance.now()): boolean {
+  reconcileIfQuiet(now: number): boolean {
     let adjusted = false;
     for (const st of this.states.values()) {
       if (
@@ -95,13 +105,13 @@ export class ScrollPredictor {
     deltaX: number,
     deltaY: number,
     seq: bigint,
+    now: number,
   ): { x: number; y: number; changed: boolean } {
     let remX = deltaX;
     let remY = deltaY;
     let cur = scrollId;
     let anyChanged = false;
     let primary = this.getOffset(scrollId);
-    const now = performance.now();
     let depth = 0;
 
     while (cur !== 0 && depth < 16) {

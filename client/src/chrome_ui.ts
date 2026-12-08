@@ -93,6 +93,8 @@ export interface ChromeUiCallbacks {
   tabClose: (tabId: number) => void;
   focusUrlBar: () => void;
   toggleHud: () => void;
+  /** Opens "Report a problem". */
+  reportProblem: () => void;
   getViewport: () => { w: number; h: number; dpr: number };
   applyLocalResize: () => { w: number; h: number; dpr: number };
   /** Connects `canvas` to an extension popup or side panel. */
@@ -1879,6 +1881,11 @@ export class ChromeUiController {
     addAction("Toggle Stats HUD", () => {
       this.cb.toggleHud();
       this.closeDrawer();
+    });
+
+    addAction("Report a Problem (Alt+B)", () => {
+      this.closeDrawer();
+      this.cb.reportProblem();
     });
 
     actionsCard.append(h1, grid);

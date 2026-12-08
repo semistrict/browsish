@@ -1,5 +1,3 @@
-import { decodeServerMessage } from "../bvs/codec";
-import type { ServerMessage } from "../bvs/types";
 import { appendMediaSplitParam, deriveMediaStreamUrl } from "./media_url";
 import { NetworkSimulator, type NetProfile, type NetSimStats } from "./netsim";
 
@@ -29,7 +27,8 @@ export interface TransportCallbacks {
   onFatalClose?: (code: number, reason: string) => void;
   /** The server put the browser to sleep (`WS_CLOSE_ASLEEP`); the transport stays closed. */
   onAsleep?: () => void;
-  onMessage: (msg: ServerMessage, byteLength: number, decodeMs: number) => void;
+  /** One BVS frame from the server, as received (see `RemoteSession` for decoding). */
+  onFrame: (frame: ArrayBuffer, wireBytes: number) => void;
 }
 
 export { deriveMediaStreamUrl };
@@ -53,16 +52,7 @@ export class BvsWebSocket {
     this.cb = cb;
     this.netSim = new NetworkSimulator(
       initialNetProfile,
-      (buf, bytes) => {
-        try {
-          const t0 = performance.now();
-          const msg = decodeServerMessage(buf);
-          const decodeMs = performance.now() - t0;
-          this.cb.onMessage(msg, bytes, decodeMs);
-        } catch (err) {
-          console.error("Failed to decode BVS frame:", err);
-        }
-      },
+      (buf, bytes) => this.cb.onFrame(buf, bytes),
       (buf) => {
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
           this.ws.send(buf);

@@ -1,0 +1,160 @@
+#!/usr/bin/env node
+// End-to-end test of the flight recorder and "Report a problem" (docs/RECORDING.md): a viewer
+// scrolls an animated synthetic page and its image-decoding torture page, exports the recording
+// of its last seconds, and the replay viewer runs it again with every frame drawing the scene and
+// scroll offset the live viewer drew, and the same pixels on every run. Then the viewer reports a
+// problem, which this server (no reports endpoint) hands back as a zip.
+//
+// Usage: node tests/e2e/test_flight_recorder.mjs --server target/debug/browsish-server \
+//          [--client-dir client/dist] [--chrome chrome] [--out /tmp/flight.brec]
+// (hotbed workspaces have Chrome for Testing as `chrome`: .hotbed/steps/050-headless-chrome.sh)
+
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import http from "node:http";
+import { parseArgs } from "node:util";
+
+import { openTab, sleep, spawnGroup, startHeadlessChrome, waitFor } from "./harness.mjs";
+
+const { values: opts } = parseArgs({
+  options: {
+    server: { type: "string" },
+    "client-dir": { type: "string", default: "client/dist" },
+    chrome: { type: "string", default: process.env.CHROME_BIN ?? "chrome" },
+    port: { type: "string", default: "4881" },
+    "cdp-port": { type: "string", default: "9351" },
+    out: { type: "string" },
+  },
+});
+assert.ok(opts.server, "pass --server (a browsish-server binary)");
+
+const base = `http://127.0.0.1:${opts.port}`;
+const server = spawnGroup(opts.server, [
+  "--synthetic",
+  "--client-dir", opts["client-dir"],
+  "--listen", `127.0.0.1:${opts.port}`,
+]);
+const stops = [server.stop];
+let recordingServer;
+
+try {
+  await waitFor("browsish-server", async () => (await fetch(`${base}/healthz`)).ok, 60_000);
+  const chrome = await startHeadlessChrome({ bin: opts.chrome, cdpPort: Number(opts["cdp-port"]) });
+  stops.push(chrome.stop);
+
+  const viewer = await openTab(chrome.cdp, `${base}/?hud=0`);
+  await viewer.send("Emulation.setDeviceMetricsOverride", {
+    width: 1280,
+    height: 800,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  const state = () => viewer.evaluate("window.__browsish?.getState?.() ?? null");
+  await waitFor("the viewer to draw", async () => {
+    const s = await state();
+    return s?.connected && s.frameSeq > 0;
+  }, 30_000);
+
+  /** Wheel events over the page, one per display frame. */
+  const scroll = async (deltaY, steps) => {
+    for (let i = 0; i < steps; i++) {
+      await viewer.send("Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x: 640,
+        y: 500,
+        deltaX: 0,
+        deltaY,
+      });
+      await sleep(16);
+    }
+  };
+
+  await scroll(60, 30);
+  await viewer.evaluate(`window.__browsish.navigate("browsish://torture")`);
+  await waitFor("the torture page", async () => (await state())?.url === "browsish://torture", 15_000);
+  await sleep(1_000); // image bursts decode asynchronously every 300 ms
+  await scroll(80, 40);
+  await scroll(-50, 20);
+  await sleep(500);
+
+  const exported = await viewer.evaluate("window.__browsish.exportRecordingBase64()");
+  assert.ok(exported.base64, `no recording: ${JSON.stringify(exported)}`);
+  const bytes = Buffer.from(exported.base64, "base64");
+  if (opts.out) await fs.writeFile(opts.out, bytes);
+  console.log(`recording: ${(bytes.length / 1024).toFixed(0)} KB${opts.out ? ` -> ${opts.out}` : ""}`);
+
+  // The replay viewer fetches it like a report's recording: by URL.
+  recordingServer = http.createServer((_req, res) => {
+    res.writeHead(200, {
+      "Content-Type": "application/octet-stream",
+      "Access-Control-Allow-Origin": "*",
+    });
+    res.end(bytes);
+  });
+  await new Promise((r) => recordingServer.listen(0, "127.0.0.1", r));
+  const recordingUrl = `http://127.0.0.1:${recordingServer.address().port}/flight.brec`;
+
+  const replay = await openTab(chrome.cdp, `${base}/replay.html`);
+  await waitFor("the replay viewer", () => replay.evaluate("!!window.__browsishReplay"), 15_000);
+  const info = await replay.evaluate(`window.__browsishReplay.load(${JSON.stringify(recordingUrl)})`);
+  console.log(`replaying ${info.frames} frames, ${info.entries} log entries, ${info.durationMs.toFixed(0)} ms`);
+  assert.ok(info.durationMs >= 3_000, "the recording covers the last seconds");
+
+  const frames = await replay.evaluate("window.__browsishReplay.frames()");
+  const drawn = frames.filter((f) => f.drew);
+  const scrollYs = new Set(drawn.map((f) => Math.round(f.drew.scrollY)));
+  const scenes = new Set(drawn.map((f) => f.drew.frameSeq));
+  assert.ok(drawn.length > 20, `frames drawn: ${drawn.length}`);
+  assert.ok(scrollYs.size > 10, `the scrolling is in the recording (${scrollYs.size} offsets)`);
+  assert.ok(scenes.size > 5, `the animation is in the recording (${scenes.size} scenes)`);
+
+  const divergences = await replay.evaluate("window.__browsishReplay.verify()");
+  assert.deepEqual(divergences, [], "every replayed frame drew what the live viewer drew");
+
+  // The same frame, reached twice (the second time by restarting from the keyframe), has
+  // the same pixels.
+  const mid = drawn[Math.floor(drawn.length / 2)].index;
+  const pngAt = async (n) => {
+    await replay.evaluate(`window.__browsishReplay.seekFrame(${n})`);
+    return (await replay.evaluate("window.__browsishReplay.frame()")).pngBase64;
+  };
+  const first = await pngAt(mid);
+  await pngAt(0);
+  const again = await pngAt(mid);
+  assert.ok(first.length > 1000, "the replay drew something");
+  assert.equal(again, first, "replaying a frame again draws the same pixels");
+
+  // "Report a problem" (Alt+B) captures the moment; a server without the reports endpoint (this
+  // one) offers the report as a zip of its files instead. The viewer's tab went to the background
+  // when the replay's opened: bring it back.
+  await viewer.send("Page.bringToFront");
+  await waitFor("the viewer to reconnect", async () => (await state())?.connected, 15_000);
+  await viewer.send("Input.dispatchKeyEvent", { type: "rawKeyDown", modifiers: 1, code: "KeyB", key: "b", windowsVirtualKeyCode: 66 });
+  await viewer.send("Input.dispatchKeyEvent", { type: "keyUp", modifiers: 1, code: "KeyB", key: "b", windowsVirtualKeyCode: 66 });
+  await waitFor("the report dialog", () =>
+    viewer.evaluate(`!!document.querySelector("#report-backdrop.open") &&
+      /Captured when you pressed Report, with the seconds before it/.test(document.querySelector("#report-dialog").textContent)`),
+  15_000);
+  await viewer.evaluate(`(() => {
+    document.querySelector("#report-dialog textarea").value = "the cards jitter while scrolling";
+    [...document.querySelectorAll("#report-dialog button")].find((b) => b.textContent === "Send").click();
+  })()`);
+  const wanted = ["report.json", "screenshot.png", "recording.brec.gz", "the cards jitter while scrolling"];
+  const zip = await waitFor("the report download", () =>
+    viewer.evaluate(`(async () => {
+      const link = document.querySelector("#report-dialog .report-status a[download]");
+      if (!link) return null;
+      const bytes = new Uint8Array(await (await fetch(link.href)).arrayBuffer());
+      // Stored (uncompressed) zip: names and report.json are plain bytes in it.
+      const text = new TextDecoder("latin1").decode(bytes);
+      return { size: bytes.length, missing: ${JSON.stringify(wanted)}.filter((w) => !text.includes(w)) };
+    })()`),
+  30_000);
+  assert.deepEqual(zip.missing, [], "the report zip holds its files and the note");
+  console.log(`report zip: ${(zip.size / 1024).toFixed(0)} KB`);
+
+  console.log("flight recorder e2e: OK");
+} finally {
+  recordingServer?.close();
+  for (const stop of stops.reverse()) await stop();
+}

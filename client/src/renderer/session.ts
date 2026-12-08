@@ -2,8 +2,14 @@
 // streams, or an extension popup or side panel shown next to it. Runs in the render
 // worker or, without OffscreenCanvas, on the main thread; either way it reports to the UI
 // through `RemoteViewEvent`s.
+//
+// Session and renderer form the render core: everything that changes them enters as a
+// `CoreInput` (`input()`), and they read time and async completions from a `RenderHost`.
+// A live session's host is a `FlightRecorder`, which keeps the last seconds replayable;
+// replay/ runs such a recording through a session again (see docs/RECORDING.md).
 
 import {
+  decodeServerMessage,
   encodeA11yAction,
   encodeClientHello,
   encodeClipboardPaste,
@@ -31,10 +37,17 @@ import {
   type A11yActionKind,
   type ServerMessage,
 } from "../bvs/types";
-import { BvsAutoTransport } from "../transport/wt";
+import { FlightRecorder } from "../recorder/flight_recorder";
+import { encodeRecording } from "../recorder/recording";
+import { NET_PROFILES, type NetSimStats } from "../transport/netsim";
+import type { TransportCallbacks } from "../transport/ws";
+import { BvsAutoTransport, type TransportKind } from "../transport/wt";
+import type { CoreInput, CoreState, LinkEvent } from "./core";
 import { BrowsishRenderer, type RenderCanvas, type RenderMode } from "./engine";
+import type { RenderHost } from "./host";
 import { ScrollWireCoalescer } from "./scroll";
 import type {
+  RecordingExport,
   RemoteSessionConfig,
   RemoteViewCommands,
   RemoteViewEvent,
@@ -42,6 +55,34 @@ import type {
 } from "./worker-protocol";
 
 export type RemoteViewEmit = (event: RemoteViewEvent, transfer?: Transferable[]) => void;
+
+/** What a session needs of its connection to the browser (`BvsAutoTransport` when live). */
+export interface SessionLink {
+  send(bytes: Uint8Array): void;
+  kind(): TransportKind;
+  getLastMileKbps(): number;
+  getNetStats(): NetSimStats;
+  setNetProfile(profileId: string): void;
+  setPaused(paused: boolean): void;
+  close(): void;
+}
+
+/** A link to nowhere, for a session replaying a recording. */
+const DETACHED_LINK: SessionLink = {
+  send: () => {},
+  kind: () => "WebSocket",
+  getLastMileKbps: () => 0,
+  getNetStats: () => ({
+    profile: NET_PROFILES[0],
+    rxQueuedBytes: 0,
+    rxQueuedFrames: 0,
+    rxQueueDrainMs: 0,
+    txQueuedBytes: 0,
+  }),
+  setNetProfile: () => {},
+  setPaused: () => {},
+  close: () => {},
+};
 
 async function probeSupportedVideoCodecs(): Promise<number> {
   if (typeof VideoDecoder !== "function" || typeof VideoDecoder.isConfigSupported !== "function") {
@@ -71,8 +112,8 @@ async function probeSupportedVideoCodecs(): Promise<number> {
   return mask;
 }
 
-export class RemoteSession implements RemoteViewCommands {
-  private readonly transport: BvsAutoTransport;
+export class RemoteSession {
+  private readonly transport: SessionLink;
   private readonly scrollCoalescer: ScrollWireCoalescer;
   private inputSeq = 0n;
   private viewport: { w: number; h: number; dpr: number };
@@ -90,8 +131,12 @@ export class RemoteSession implements RemoteViewCommands {
 
   private constructor(
     private readonly renderer: BrowsishRenderer,
+    private readonly host: RenderHost,
     private readonly config: RemoteSessionConfig,
     private readonly emit: RemoteViewEmit,
+    /** The live session's recorder; null when replaying. */
+    private readonly recorder: FlightRecorder | null,
+    link: (callbacks: TransportCallbacks) => SessionLink,
   ) {
     this.viewport = { w: config.viewportW, h: config.viewportH, dpr: config.dpr };
     this.initialRoute = config.initialRoute;
@@ -133,32 +178,21 @@ export class RemoteSession implements RemoteViewCommands {
         ),
       );
     });
-    this.transport = new BvsAutoTransport(
-      config.wsUrl,
-      config.wtUrl,
-      config.wtCertHashBase64,
-      config.netProfile,
-      {
-        onOpen: () => this.onOpen(),
-        onClose: () => {
-          this.connected = false;
-          this.emit({ type: "status", connected: false, transport: this.transport.kind() });
-        },
-        onFatalClose: (code, reason) => this.emit({ type: "fatalClose", code, reason }),
-        onAsleep: () => {
-          this.connected = false;
-          this.emit({ type: "status", connected: false, transport: this.transport.kind() });
-          this.emit({ type: "asleep" });
-        },
-        onMessage: (msg, byteLen, decodeMs) => {
-          this.renderer.recordWireBytes(byteLen, decodeMs);
-          this.renderer.handleMessage(msg);
-          this.onServerMessage(msg);
-        },
-      },
-    );
+    this.transport = link({
+      onOpen: () => this.take({ kind: "link", event: { type: "open" } }),
+      onClose: () => this.take({ kind: "link", event: { type: "close" } }),
+      onFatalClose: (code, reason) =>
+        this.take({ kind: "link", event: { type: "fatalClose", code, reason } }),
+      onAsleep: () => this.take({ kind: "link", event: { type: "asleep" } }),
+      onFrame: (frame, wireBytes) => this.receive(frame, wireBytes),
+    });
+    recorder?.attach({
+      state: () => this.captureState(),
+      settled: () => this.renderer.isSettled(),
+    });
   }
 
+  /** A live session: connects to the browser and records itself as it goes. */
   static async create(
     canvas: RenderCanvas,
     mode: RenderMode,
@@ -166,13 +200,218 @@ export class RemoteSession implements RemoteViewCommands {
     config: RemoteSessionConfig,
     emit: RemoteViewEmit,
   ): Promise<RemoteSession> {
+    const recorder = new FlightRecorder({ record: config.record });
     const renderer = await BrowsishRenderer.create(
+      recorder,
       canvas,
       mode,
       mode === "OffscreenWorker",
       forceSoftware,
     );
-    return new RemoteSession(renderer, config, emit);
+    return new RemoteSession(renderer, recorder, config, emit, recorder, (callbacks) =>
+      new BvsAutoTransport(
+        config.wsUrl,
+        config.wtUrl,
+        config.wtCertHashBase64,
+        config.netProfile,
+        callbacks,
+      ),
+    );
+  }
+
+  /** A session that replays a recording: it has no connection, and `host` plays time back. */
+  static async replaying(
+    canvas: RenderCanvas,
+    host: RenderHost,
+    options: { nativeImageDecode: boolean; forceSoftware: boolean },
+    emit: RemoteViewEmit,
+  ): Promise<RemoteSession> {
+    const renderer = await BrowsishRenderer.create(
+      host,
+      canvas,
+      "MainThread",
+      options.nativeImageDecode,
+      options.forceSoftware,
+    );
+    const config: RemoteSessionConfig = {
+      wsUrl: "",
+      wtUrl: null,
+      wtCertHashBase64: null,
+      netProfile: "direct",
+      initialRoute: null,
+      viewportW: Math.max(1, canvas.width),
+      viewportH: Math.max(1, canvas.height),
+      dpr: 1,
+      clientName: "browsish-replay",
+      scrollSyncIntervalMs: 0,
+      record: false,
+    };
+    return new RemoteSession(renderer, host, config, emit, null, () => DETACHED_LINK);
+  }
+
+  /**
+   * Takes an input from outside the core: a live session logs it, then applies it. False when
+   * a fling had nothing to scroll.
+   */
+  input(input: CoreInput): boolean {
+    return this.take(input);
+  }
+
+  /** A screenshot of what the renderer shows. */
+  capturePng(): Uint8Array | null {
+    this.recorder?.record({ kind: "capture" });
+    return this.renderer.capturePng();
+  }
+
+  /** A PNG of what the renderer shows, drawing nothing new: it leaves the core as it is. */
+  snapshotPng(): Uint8Array | null {
+    return this.renderer.snapshotPng();
+  }
+
+  /** Compiles every display list waiting to be, as a replay's keyframe needs. */
+  compilePending(): void {
+    this.renderer.compilePending();
+  }
+
+  /** Waits until the video decoders have put out all they were given (a replay's keyframe). */
+  drainVideo(): Promise<void> {
+    return this.renderer.drainVideo();
+  }
+
+  /** The recording of the last few seconds, encoded (see recorder/recording.ts). */
+  exportRecording(): RecordingExport {
+    const recorder = this.recorder;
+    if (!recorder) return { unavailable: "this session does not record" };
+    const unavailable = recorder.unavailable;
+    if (unavailable) return { unavailable };
+    const stats = this.renderer.getStats();
+    const recording = recorder.export({
+      mode: stats.mode,
+      backend: stats.backend,
+      nativeImageDecode: stats.mode === "OffscreenWorker",
+      forceSoftware: stats.backend === "Software",
+      userAgent: globalThis.navigator?.userAgent ?? "",
+    });
+    return { bytes: encodeRecording(recording) };
+  }
+
+  captureState(): CoreState {
+    return {
+      viewport: { ...this.viewport },
+      inputSeq: this.inputSeq,
+      lastActiveTabId: this.lastActiveTabId,
+      renderer: this.renderer.captureState(),
+    };
+  }
+
+  restoreState(state: CoreState): void {
+    this.viewport = { ...state.viewport };
+    this.inputSeq = state.inputSeq;
+    this.lastActiveTabId = state.lastActiveTabId;
+    this.renderer.restoreState(state.renderer);
+  }
+
+  private take(input: CoreInput, decoded?: ServerMessage): boolean {
+    this.recorder?.record(input, decoded);
+    return this.applyInput(input, decoded);
+  }
+
+  /** A frame from the transport: decoded once, then taken as an input. */
+  private receive(frame: ArrayBuffer, wireBytes: number): void {
+    const t0 = performance.now();
+    let msg: ServerMessage;
+    try {
+      msg = decodeServerMessage(frame);
+    } catch (err) {
+      console.error("Failed to decode BVS frame:", err);
+      return;
+    }
+    this.renderer.recordWireBytes(wireBytes, performance.now() - t0);
+    this.take({ kind: "server", frame }, msg);
+  }
+
+  private applyInput(input: CoreInput, decoded: ServerMessage | undefined): boolean {
+    switch (input.kind) {
+      case "server": {
+        let msg = decoded;
+        if (!msg) {
+          try {
+            msg = decodeServerMessage(input.frame);
+          } catch (err) {
+            console.error("Failed to decode BVS frame:", err);
+            return true;
+          }
+        }
+        this.renderer.handleMessage(msg);
+        this.onServerMessage(msg);
+        return true;
+      }
+      case "command": {
+        // A recording may come from anywhere: run only commands there are.
+        if (!Object.hasOwn(RemoteSession.COMMANDS, input.name)) {
+          console.warn(`Ignoring unknown command ${String(input.name)}`);
+          return true;
+        }
+        const run = RemoteSession.COMMANDS[input.name] as (s: RemoteSession, ...args: unknown[]) => void;
+        run(this, ...input.args);
+        return true;
+      }
+      case "fling":
+        return this.renderer.startFling(input.x, input.y, input.vx, input.vy);
+      case "capture":
+        this.renderer.capturePng();
+        return true;
+      case "link":
+        this.onLink(input.event);
+        return true;
+    }
+  }
+
+  /** Every viewer command, by name; the type makes the compiler check each one's arguments. */
+  private static readonly COMMANDS: {
+    [K in keyof RemoteViewCommands]: (s: RemoteSession, ...args: Parameters<RemoteViewCommands[K]>) => void;
+  } = {
+    resize: (s, w, h, dpr) => s.resize(w, h, dpr),
+    navigate: (s, url) => s.navigate(url),
+    navAction: (s, action) => s.navAction(action),
+    setNetProfile: (s, id) => s.setNetProfile(id),
+    pointer: (s, kind, button, x, y, mods) => s.pointer(kind, button, x, y, mods),
+    wheel: (s, x, y, dx, dy) => s.wheel(x, y, dx, dy),
+    cancelFling: (s) => s.cancelFling(),
+    key: (s, kind, mods, code, key, text) => s.key(kind, mods, code, key, text),
+    clipboardPaste: (s, text) => s.clipboardPaste(text),
+    tabCreate: (s, url) => s.tabCreate(url),
+    tabSelect: (s, tabId) => s.tabSelect(tabId),
+    tabClose: (s, tabId) => s.tabClose(tabId),
+    a11yAction: (s, node, action, value) => s.a11yAction(node, action, value),
+    findInPage: (s, query, forward, next) => s.findInPage(query, forward, next),
+    selectOption: (s, index) => s.selectOption(index),
+    requestContextMenu: (s, x, y) => s.requestContextMenu(x, y),
+    setViewZoom: (s, scale, ox, oy, px, py) => s.setViewZoom(scale, ox, oy, px, py),
+    resetBench: (s) => s.resetBench(),
+    setPaused: (s, paused) => s.setPaused(paused),
+    presenceUpdate: (s, name, visible) => s.presenceUpdate(name, visible),
+    setMultiplayerActive: (s, active) => s.setMultiplayerActive(active),
+  };
+
+  private onLink(event: LinkEvent): void {
+    switch (event.type) {
+      case "open":
+        this.onOpen();
+        break;
+      case "close":
+        this.connected = false;
+        this.emit({ type: "status", connected: false, transport: this.transport.kind() });
+        break;
+      case "fatalClose":
+        this.emit({ type: "fatalClose", code: event.code, reason: event.reason });
+        break;
+      case "asleep":
+        this.connected = false;
+        this.emit({ type: "status", connected: false, transport: this.transport.kind() });
+        this.emit({ type: "asleep" });
+        break;
+    }
   }
 
   private onOpen(): void {
@@ -334,7 +573,7 @@ export class RemoteSession implements RemoteViewCommands {
     const y = Math.round(sc.localY);
     const last = this.lastScrollSync;
     if (x === last.x && y === last.y) return;
-    const now = performance.now();
+    const now = this.host.now();
     if (!force && now - last.atMs < this.config.scrollSyncIntervalMs) return;
     this.lastScrollSync = { x, y, atMs: now };
     this.emit({ type: "scrollSync", localX: sc.localX, localY: sc.localY });
@@ -347,35 +586,41 @@ export class RemoteSession implements RemoteViewCommands {
     this.renderer.resetViewZoom();
   }
 
-  resize(viewportW: number, viewportH: number, dpr: number): void {
+  private resize(viewportW: number, viewportH: number, dpr: number): void {
     this.viewport = { w: viewportW, h: viewportH, dpr };
     this.renderer.resize(viewportW, viewportH, dpr);
     this.transport.send(encodeViewportResize(viewportW, viewportH, dpr));
   }
 
-  navigate(url: string): void {
+  private navigate(url: string): void {
     this.transport.send(encodeNavigate(url));
   }
 
-  navAction(action: 0 | 1 | 2): void {
+  private navAction(action: 0 | 1 | 2): void {
     this.transport.send(encodeNavAction(action));
   }
 
-  setNetProfile(profileId: string): void {
+  private setNetProfile(profileId: string): void {
     this.transport.setNetProfile(profileId);
   }
 
-  pointer(kind: 0 | 1 | 2, button: number, x: number, y: number, modifiers: number): void {
+  private pointer(kind: 0 | 1 | 2, button: number, x: number, y: number, modifiers: number): void {
     this.inputSeq += 1n;
     this.transport.send(encodePointerEvent(this.inputSeq, kind, button, x, y, modifiers));
   }
 
   /** Scrolls locally at once (optimistic prediction) and tells the server, coalesced. */
-  wheel(x: number, y: number, deltaX: number, deltaY: number): void {
+  private wheel(x: number, y: number, deltaX: number, deltaY: number): void {
     const scrollId = this.renderer.scroll.hitTest(x, y);
     if (scrollId === null) return;
     this.inputSeq += 1n;
-    const pred = this.renderer.scroll.applyLocalDelta(scrollId, deltaX, deltaY, this.inputSeq);
+    const pred = this.renderer.scroll.applyLocalDelta(
+      scrollId,
+      deltaX,
+      deltaY,
+      this.inputSeq,
+      this.host.now(),
+    );
     if (pred.changed) {
       this.renderer.noteLocalScroll();
       this.renderer.markDirty();
@@ -393,55 +638,51 @@ export class RemoteSession implements RemoteViewCommands {
     });
   }
 
-  fling(x: number, y: number, vx: number, vy: number): boolean {
-    return this.renderer.startFling(x, y, vx, vy);
-  }
-
-  cancelFling(): void {
+  private cancelFling(): void {
     this.renderer.cancelFling();
     this.syncScroll(true);
   }
 
-  key(kind: 0 | 1, modifiers: number, code: string, key: string, text: string): void {
+  private key(kind: 0 | 1, modifiers: number, code: string, key: string, text: string): void {
     this.inputSeq += 1n;
     this.transport.send(encodeKeyEvent(this.inputSeq, kind, modifiers, code, key, text));
   }
 
-  clipboardPaste(text: string): void {
+  private clipboardPaste(text: string): void {
     this.transport.send(encodeClipboardPaste(text));
   }
 
-  tabCreate(url: string): void {
+  private tabCreate(url: string): void {
     this.resetScrollState();
     this.transport.send(encodeTabCreate(url));
   }
 
-  tabSelect(tabId: number): void {
+  private tabSelect(tabId: number): void {
     this.resetScrollState();
     this.transport.send(encodeTabSelect(tabId));
   }
 
-  tabClose(tabId: number): void {
+  private tabClose(tabId: number): void {
     this.transport.send(encodeTabClose(tabId));
   }
 
-  a11yAction(backendDomNodeId: number, action: A11yActionKind, value: string): void {
+  private a11yAction(backendDomNodeId: number, action: A11yActionKind, value: string): void {
     this.transport.send(encodeA11yAction(backendDomNodeId, action, value));
   }
 
-  findInPage(query: string, forward: boolean, next: boolean): void {
+  private findInPage(query: string, forward: boolean, next: boolean): void {
     this.transport.send(encodeFindInPage(query, forward, next));
   }
 
-  selectOption(index: number): void {
+  private selectOption(index: number): void {
     this.transport.send(encodeSelectOption(index));
   }
 
-  requestContextMenu(x: number, y: number): void {
+  private requestContextMenu(x: number, y: number): void {
     this.transport.send(encodeContextMenuRequest(x, y));
   }
 
-  setViewZoom(scale: number, originX: number, originY: number, panX?: number, panY?: number): void {
+  private setViewZoom(scale: number, originX: number, originY: number, panX?: number, panY?: number): void {
     if (typeof panX === "number" && typeof panY === "number") {
       this.renderer.setViewZoomState(scale, panX, panY);
     } else {
@@ -449,25 +690,21 @@ export class RemoteSession implements RemoteViewCommands {
     }
   }
 
-  resetBench(): void {
+  private resetBench(): void {
     this.renderer.resetPeaks();
   }
 
-  setPaused(paused: boolean): void {
+  private setPaused(paused: boolean): void {
     this.transport.setPaused(paused);
   }
 
-  presenceUpdate(name: string, cursorVisible: 0 | 1 | 2): void {
+  private presenceUpdate(name: string, cursorVisible: 0 | 1 | 2): void {
     if (!this.connected) return;
     this.transport.send(encodePresenceUpdate(name, cursorVisible));
   }
 
-  setMultiplayerActive(active: boolean): void {
+  private setMultiplayerActive(active: boolean): void {
     this.renderer.setMultiplayerActive(active);
-  }
-
-  capturePng(): Uint8Array | null {
-    return this.renderer.capturePng();
   }
 
   stats(): RemoteViewStats {

@@ -1,0 +1,155 @@
+# Flight recordings and problem reports
+
+Every web viewer keeps a rolling, replayable recording of the last 5–10 seconds of its renderer.
+"Report a problem" sends it, with screenshots and diagnostics, to the deployment's admins, who
+replay it frame by frame.
+
+## The render core is deterministic
+
+The web client's render core is `RemoteSession` plus `BrowsishRenderer` (`client/src/renderer/`).
+What it draws depends only on:
+
+- its **inputs** (`CoreInput`, `renderer/core.ts`): server BVS frames as received, viewer
+  commands (scroll, resize, zoom, …), flings, screenshots, and connection events. All of them
+  enter through `RemoteSession.input()`;
+- the **display frames** it is asked to draw, and when;
+- the moments **asynchronous work** completes: image decodes (`createImageBitmap`), video decoder
+  output;
+- how many display lists each **time-budgeted** compile run gets through.
+
+The last three come from a `RenderHost` (`renderer/host.ts`), the core's only source of time:
+state-bearing code reads `host.now()` (the time of the input being handled), never
+`performance.now()`, which only measures durations for the stats HUD. Callbacks others call on
+their own schedule are named for what they serve (`video:<surface>:output`), so a replay matches
+their calls whatever path the core took to create them.
+
+## Recording (`client/src/recorder/`)
+
+A live session's host is a `FlightRecorder`. It runs the core on the real clock and logs, in
+order:
+
+| Entry | When |
+|---|---|
+| `input` | every `CoreInput`, with server frames by reference (no copy) |
+| `draw` | every display frame, with what it drew (`FramePrint`: scene `frameSeq`, document scroll) |
+| `async` | every asynchronous completion: a `settle` step by number, a callback by its name |
+
+Budgeted runs record how many items they completed on the entry they ran under.
+
+A recording must start mid-stream, after fonts, images and display lists arrived. `ResourceMirror`
+keeps, from the frames received, the frames that would rebuild what the viewer holds now (the
+same state the server keeps for viewers that attach late, `SessionSnapshot` in
+`crates/bvs-producer-chromium/src/session_sink.rs`). About every 5 s the recorder cuts a
+**keyframe**: the mirror's frames, the core's own state (`CoreState`: scroll prediction, zoom,
+fling, pending resize, whether the next frame draws, multiplayer fit), and the next async step
+number. It cuts it right after a display frame once the core has **settled** (no display list
+waiting to compile, no image decoding), so a replay starts from exactly that state; a core that
+never settles gets a keyframe marked unsettled after another 5 s, whose first replayed frames
+may differ. It keeps the two newest keyframes and the log since the older one, so an export
+covers 5–10 s.
+
+Cost: one small object per input, frame and completion, and references to frames the transport
+already received. It holds at most 64 MB, counting each frame once whether the mirror, a keyframe
+or the log holds it. Past that it drops its older keyframe; if one interval alone is too big it
+starts over; if the page's live resources alone pass half the limit it stops recording for that
+session. Only the page view records; extension popups and side panels do not.
+
+**Typed text is never recorded.** Commands that only send text to the browser (keys, paste,
+find, accessibility values, presence names) are logged with their text blanked: they change the
+core only by advancing its input sequence, which the blanked command still does.
+
+**Known limits of exactness.** Video playing across a keyframe: the keyframe's video frames are
+decoded again before the replay starts, and output the live decoder still had in flight at the
+keyframe is not reproduced. The core's record of when external surfaces were last seen and the
+order it would evict pictures past 4096 restart at the keyframe. Multiplayer's remote cursors are
+drawn by the page, not the core, and are not replayed.
+
+## File format (`recorder/recording.ts`)
+
+`.brec` files: `"BRC1"`, a JSON manifest (`Recording`: meta, keyframe, log), then the frames as
+blobs. In the manifest each ArrayBuffer is `{"$b": index}` and each bigint `{"$n": "digits"}`.
+Reports upload them gzipped (`.brec.gz`); the replay viewer accepts either.
+
+## Replaying (`client/src/replay/`, `client/replay.html`)
+
+`Replayer` builds a fresh core on a `ReplayHost`, applies the keyframe's frames, waits for their
+images and video to decode, compiles everything, restores the keyframe's state (which draws it),
+then runs the log: inputs in order, display frames at their recorded times with their recorded
+compile budgets, and each async completion only when the log reaches it (waiting for the real
+decode if needed). Each replayed frame's print is compared with the recorded one; a mismatch is a
+**divergence**: the code replayed does not do what the recorded code did. Seeking back restarts
+from the keyframe. Replayed commands are looked up in a fixed table: a recording can only run
+commands the core has.
+
+The viewer (`replay.html`, served with the client) shows the frame, a timeline (frames drawn,
+server messages by type, inputs, async completions, the document's scroll offset as a curve,
+divergences), and the log entries that led up to the current frame. Arrow keys step, space plays.
+
+Load a recording with `?src=<url>`, the file picker, or drag and drop. To replay a report's
+recording against code you are changing: `cd client && pnpm dev`, then open
+`http://localhost:5173/replay.html?src=<signed recording link>`.
+
+Scripts and agents drive it through `window.__browsishReplay`:
+
+| Call | Returns |
+|---|---|
+| `load(url)` | `{ frames, entries, durationMs }` |
+| `frames()` | every display frame as recorded: `{ index, t, drew: { frameSeq, scrollX, scrollY } \| null }` |
+| `seekFrame(n)` | the frame reached |
+| `frame()` | the current frame's recorded print and a PNG (base64) of what the replay drew |
+| `verify()` | replays everything and lists the divergences (`[]` when it replays exactly) |
+
+A recording replays on another machine, with another GPU; a bug that only shows on the
+reporter's GPU replays on their device (the same `replay.html`).
+
+## Problem reports
+
+**Viewer** (`client/src/report/`): "Report a problem" in the menu drawer's Chrome tab, or Alt+B.
+Opening it freezes the moment: it exports the recording, then takes a screenshot. The viewer adds
+a note and chooses whether to include what they saw (screenshot and recording, on by default)
+and a copy of the page (MHTML, off by default; only with what they saw). Device, connection and
+render stats and the page's recent warnings and errors (`diagnostics_log.ts`) always go. It is
+sent as `POST api/reports` (multipart: `report` JSON, `screenshot`, `recording`); a server without
+that endpoint (a local `browsish-server`) offers the report as a zip instead.
+
+**Cloudflare** (`deploy/cloudflare/src/report_intake.ts`, `reports.ts`): the stateless Worker
+takes the upload (it must state its length, 80 MB at most), so it never sits in the browser's
+Durable Object beside the live session. Any viewer may report, read-only and tab links too. The
+Durable Object first admits it, at most 10 an hour per browser, then adds the browser's side
+without starting a sleeping browser: the image it runs, and when it runs, the open tabs,
+Chromium's own screenshot of the viewer's tab (`reference.png`) and the page copy if asked, each
+read under a size cap into R2. A tab link's report sees only its own tab. Reports live in R2
+under `reports/<id>/` with a list index under `reports-index/`, and expire after 180 days (an R2
+lifecycle rule on the bucket). The viewer is told the report's reference, `R-<id>`.
+
+Comparing `screenshot.png` with `reference.png` splits bugs in two: when they differ, Browsish drew
+the page wrong; when they match, the page itself (or Chromium) did.
+
+**Admins** read reports at `/admin/reports` (list, filters, each report with both screenshots,
+details, downloads, and Resolve), or through the admin-only MCP tools on `/mcp`:
+
+- `browsish_list_reports` — newest first, open by default;
+- `browsish_get_report` — the report, both screenshots inline, and signed links (24 h) to every
+  file, the recording included. What the reporter wrote comes under `untrusted_viewer_content`:
+  anyone with a link can send a report, so agents treat it as data, never instructions;
+- `browsish_update_report` — resolve with a note, or reopen.
+
+"Replay the recording" on a report opens `replay.html` in the admin's own browser with the
+recording (starting that browser if it sleeps), so it replays with the client the admin's browser
+runs now. Report files download with `nosniff` and a sandbox policy; page copies only download.
+
+## Tests
+
+- `client/tests/recorder.test.mjs`: the file format, the mirror, the recorder's window, limits,
+  settled keyframes and blanked text, and that replaying a recorded toy core runs the same steps
+  at the same times.
+- `deploy/cloudflare/test-reports.mjs`: report ids, the hourly limit, uploads and intake, storage
+  and listing, signed file links, and the admin MCP tools.
+- `tests/e2e/test_flight_recorder.mjs`: a headless Chrome scrolls the synthetic server's animated
+  and image-decoding pages, exports a recording, and checks that the replay viewer replays every
+  frame exactly and with the same pixels each time; then it reports a problem through the dialog.
+
+```sh
+(cd client && pnpm run build) && cargo build -p browsish-server
+node tests/e2e/test_flight_recorder.mjs --server target/debug/browsish-server --chrome chrome
+```

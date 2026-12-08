@@ -1190,6 +1190,76 @@
         }
       }
 
+      /* "Report a problem" (src/report/report_dialog.ts) */
+      #report-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 80;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        background: rgba(2, 6, 23, 0.6);
+        backdrop-filter: blur(4px);
+      }
+      #report-backdrop.open {
+        display: flex;
+      }
+      #report-dialog {
+        width: min(460px, 100%);
+        max-height: 100%;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        background: #0b1220;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 16px;
+      }
+      #report-dialog textarea {
+        height: auto;
+        padding: 8px 10px;
+        resize: vertical;
+        font: inherit;
+        font-size: 13px;
+      }
+      .report-thumb {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+      }
+      .report-thumb img {
+        width: 120px;
+        max-height: 90px;
+        object-fit: contain;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: #000;
+      }
+      .report-option {
+        display: flex;
+        gap: 8px;
+        align-items: flex-start;
+        font-size: 13px;
+        line-height: 1.4;
+        cursor: pointer;
+      }
+      .report-option input {
+        margin-top: 3px;
+      }
+      .report-status {
+        font-size: 12px;
+        color: #94a3b8;
+        min-height: 1em;
+      }
+      .report-status a {
+        color: var(--accent);
+      }
+      .report-actions {
+        justify-content: flex-end;
+      }
+
       /* Slide-over drawer (Inbox / Extensions / Permissions / Browser) */
       #browsish-drawer-backdrop {
         position: fixed;

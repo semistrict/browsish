@@ -80,6 +80,24 @@ import {
   type McpRecordingSummary,
   type McpToolResult,
 } from "./mcp";
+import { downloadPreflight, serveR2Download, type SignedDownload } from "./r2_download.ts";
+import { reportTools } from "./mcp_reports.ts";
+import { readCapped, receiveReport } from "./report_intake.ts";
+import { ADMIN_REPORTS_PATH, renderReportDetail, renderReportList } from "./reports_admin.ts";
+import { REPORT_FILE_PATH, resolveReportFileLink } from "./report_links.ts";
+import {
+  admitReport,
+  getReport,
+  isReportFileName,
+  listReports,
+  parseReportRef,
+  reportedTabId,
+  reportFileKey,
+  REPORT_FILES,
+  setReportStatus,
+  type BrowserSide,
+  type ReportFileName,
+} from "./reports.ts";
 import {
   renderAppIconPng,
   renderManifest,
@@ -3248,6 +3266,98 @@ export class BrowsishContainer extends DurableObject<Env> {
     return cell ? this.volumeSnapshotRecord(cell) : null;
   }
 
+  /** Reserves a slot for a problem report under this browser's hourly limit (reports.ts). */
+  private admitReport(): boolean {
+    const admitted = admitReport(
+      JSON.parse(this.getState("report_times") ?? "[]") as number[],
+      Date.now(),
+    );
+    if (admitted.ok) this.setState("report_times", JSON.stringify(admitted.sent));
+    return admitted.ok;
+  }
+
+  /**
+   * A problem report's browser side: its state and tabs, and (when the browser runs and the
+   * viewer asked) Chromium's screenshot of the viewer's tab and a copy of the page, stored in R2
+   * by report id. A tab link's report sees only its own tab. Never starts the browser.
+   */
+  private async reportBrowserSide(
+    ask: { reportId: string; tabId: number | null; includeVisuals: boolean; includePage: boolean },
+    tab: string | null,
+  ): Promise<{
+    owner: string | null;
+    browser: BrowserSide;
+    files: Partial<Record<ReportFileName, { bytes: number }>>;
+  }> {
+    const missing: BrowserSide["missing"] = {};
+    const files: Partial<Record<ReportFileName, { bytes: number }>> = {};
+    const running = this.isWarmAndReady();
+    // A tab link reaches its own tab only, whatever the viewer says.
+    const tabId = tab ? Number(tab.slice(tab.indexOf(".") + 1)) || null : ask.tabId;
+    let tabs: unknown[] = [];
+    if (running) {
+      const port = this.requireContainer().getTcpPort(BROWSISH_PORT);
+      const fetchCapped = async (path: string, maxBytes: number): Promise<Uint8Array | string> => {
+        try {
+          const res = await port.fetch(`http://container${path}`, { signal: AbortSignal.timeout(15_000) });
+          if (!res.ok || !res.body) {
+            await res.body?.cancel();
+            return `the browser answered ${res.status}`;
+          }
+          return (await readCapped(res.body, maxBytes)) ?? `larger than ${maxBytes >> 20} MB`;
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
+      };
+      const listed = await fetchCapped("/api/tabs", 1 << 20);
+      if (typeof listed !== "string") {
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(listed)) as { tabs?: unknown };
+          tabs = Array.isArray(parsed.tabs) ? parsed.tabs : [];
+        } catch {}
+        if (tab) {
+          tabs = tabs.filter((t) => (t as { tab_id?: unknown })?.tab_id === tabId);
+        }
+      }
+      const tabPath = tabId ? `/api/tabs/${tabId}` : "/api";
+      const wanted: Array<[ReportFileName, boolean, string, number]> = [
+        ["reference.png", ask.includeVisuals, `${tabPath}/reference.png`, 16 << 20],
+        ["page.mhtml", ask.includePage, `${tabPath}/archive.mhtml`, 32 << 20],
+      ];
+      for (const [name, want, path, maxBytes] of wanted) {
+        if (!want) continue;
+        const got = await fetchCapped(path, maxBytes);
+        if (typeof got === "string") {
+          missing[name] = got;
+          continue;
+        }
+        await this.env.PROFILE_MIGRATIONS.put(reportFileKey(ask.reportId, name), got, {
+          httpMetadata: { contentType: REPORT_FILES[name].contentType },
+        });
+        files[name] = { bytes: got.byteLength };
+      }
+    } else {
+      if (ask.includeVisuals) missing["reference.png"] = "the browser was not running";
+      if (ask.includePage) missing["page.mhtml"] = "the browser was not running";
+    }
+    let currentImageRef: string | null = null;
+    try {
+      currentImageRef = this.getCurrentImageRef();
+    } catch {}
+    return {
+      owner: this.getState("owner_sub"),
+      browser: {
+        running,
+        activeImageRef: this.getState("active_image_ref"),
+        currentImageRef,
+        bootStage: this.bootProgress?.stage ?? null,
+        tabs,
+        missing,
+      },
+      files,
+    };
+  }
+
   private requireContainer(): Container {
     const container = this.ctx.container;
     if (!container) {
@@ -5177,6 +5287,18 @@ export class BrowsishContainer extends DurableObject<Env> {
       });
     }
 
+    // "Report a problem" (report_intake.ts): the Worker takes the upload and asks this browser
+    // to admit it and add its side. Any viewer may report, read-only and tab links too.
+    if (url.pathname === "/_browsish/internal/report-admit" && request.method === "POST") {
+      return this.admitReport()
+        ? Response.json({ ok: true })
+        : Response.json({ ok: false }, { status: 429 });
+    }
+    if (url.pathname === "/_browsish/internal/report-browser" && request.method === "POST") {
+      const ask = (await request.json()) as Parameters<BrowsishContainer["reportBrowserSide"]>[0];
+      return Response.json(await this.reportBrowserSide(ask, tab));
+    }
+
     // Enforce read-only on HTTP mutating routes and write-only debug/CDP/archive endpoints.
     if (mode === "r" && (request.method !== "GET" && request.method !== "HEAD")) {
       return new Response("Read-only link\n", { status: 403 });
@@ -5734,7 +5856,7 @@ function createUserMcpBackend(
     });
     const suffix = forceDownload ? "?download=1" : "";
     return {
-      downloadUrl: `${origin}/api/recordings/download/${token}${suffix}`,
+      downloadUrl: `${origin}${RECORDING_DOWNLOAD_PATH}${token}${suffix}`,
       expiresAt: expSec * 1000,
     };
   };
@@ -6734,6 +6856,41 @@ async function serveInstance(params: {
       },
     });
   }
+  // "Report a problem": taken here, in the stateless Worker (report_intake.ts).
+  if (innerPath === "/api/reports" && request.method === "POST") {
+    const stub = env.BROWSISH.getByName(instanceId);
+    const internal = (path: string, body?: unknown) =>
+      stub.fetch(
+        new Request(`http://container${path}`, {
+          method: "POST",
+          headers: {
+            [TRUSTED_INSTANCE_HEADER]: instanceId,
+            [TRUSTED_MODE_HEADER]: mode,
+            ...(tab ? { [TRUSTED_TAB_HEADER]: tab } : {}),
+            "Content-Type": "application/json",
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+      );
+    return receiveReport(request, {
+      bucket: env.PROFILE_MIGRATIONS,
+      instance: { instanceId, mode, tabLink: Boolean(tab) },
+      reporter: session?.sub ?? null,
+      admit: async () => (await internal("/_browsish/internal/report-admit")).ok,
+      browserSide: async (reportId, viewer) => {
+        const res = await internal("/_browsish/internal/report-browser", {
+          reportId,
+          tabId: reportedTabId(viewer),
+          includeVisuals: viewer.includeVisuals,
+          includePage: viewer.includePage,
+        });
+        if (!res.ok) throw new Error(`the browser's side of the report failed: ${res.status}`);
+        return res.json();
+      },
+      nowMs: Date.now(),
+    });
+  }
+
   // Forward stripped path to the instance's own Durable Object, without the link's credentials.
   const innerUrl = new URL(request.url);
   innerUrl.pathname = innerPath;
@@ -6951,6 +7108,132 @@ async function serveInstance(params: {
   });
 }
 
+/**
+ * /admin/reports: the problem report list, one report, its files, its status, and a replay of
+ * its recording in the admin's own browser (whose client serves replay.html). Admins only.
+ */
+async function serveAdminReports(
+  request: Request,
+  env: Env,
+  url: URL,
+  bouncer: BouncerClient,
+  issuerHost: string,
+): Promise<Response> {
+  const resolved = await bouncer.getSession(request);
+  const reply = (res: Response) => appendSetCookie(res, resolved.setCookie);
+  const user = resolved.user;
+  if (!user) {
+    return reply(
+      renderLoginPage({
+        issuerHost,
+        waitlist: bouncer.policy.waitlist === true,
+        newUserLimitMinutes: parseNewUserLimitMinutes(env.BROWSISH_NEW_USER_LIMIT_MINUTES),
+        errorMessage: null,
+        returnTo: url.pathname + url.search,
+      }),
+    );
+  }
+  if (!user.isAdmin) {
+    return reply(new Response("Problem reports are for admins\n", { status: 403 }));
+  }
+  const bucket = env.PROFILE_MIGRATIONS;
+  const rest = url.pathname.slice(ADMIN_REPORTS_PATH.length).split("/").filter(Boolean);
+
+  if (rest.length === 0 && request.method === "GET") {
+    const asked = url.searchParams.get("status");
+    const filter = asked === "resolved" || asked === "all" ? asked : "open";
+    const { reports, cursor } = await listReports(bucket, {
+      status: filter === "all" ? undefined : filter,
+      limit: 50,
+      cursor: url.searchParams.get("cursor") ?? undefined,
+    });
+    return reply(renderReportList({ reports, filter, nextCursor: cursor }));
+  }
+
+  const id = parseReportRef(rest[0] ?? "");
+  if (!id) return reply(new Response("Not found\n", { status: 404 }));
+  const base = `${ADMIN_REPORTS_PATH}/${id}`;
+
+  if (rest.length === 1 && request.method === "GET") {
+    const report = await getReport(bucket, id);
+    if (!report) return reply(new Response("No such report\n", { status: 404 }));
+    return reply(
+      renderReportDetail({
+        report,
+        fileHref: (name) => `${base}/files/${name}`,
+        replayHref: report.files["recording.brec.gz"] ? `${base}/replay` : null,
+      }),
+    );
+  }
+
+  if (rest.length === 3 && rest[1] === "files" && isReportFileName(rest[2])) {
+    const name = rest[2];
+    return reply(
+      await serveR2Download(request, bucket, {
+        key: reportFileKey(id, name),
+        contentType: REPORT_FILES[name].contentType,
+        filename: `${id}-${name}`,
+        attachment: name === "page.mhtml",
+      }),
+    );
+  }
+
+  if (rest.length === 2 && rest[1] === "status" && request.method === "POST") {
+    if (!isSameOriginMutation(request, url)) {
+      return reply(new Response("Cross-origin request rejected\n", { status: 403 }));
+    }
+    const form = await request.formData();
+    const status = form.get("status");
+    if (status !== "open" && status !== "resolved") {
+      return reply(new Response("Bad status\n", { status: 400 }));
+    }
+    const note = String(form.get("note") ?? "");
+    const updated = await setReportStatus(bucket, id, status, note, user.sub, new Date().toISOString());
+    if (!updated) return reply(new Response("No such report\n", { status: 404 }));
+    return reply(new Response(null, { status: 303, headers: { Location: base } }));
+  }
+
+  if (rest.length === 2 && rest[1] === "replay" && request.method === "GET") {
+    // It may start the admin's browser: only from this site's own pages, not a link elsewhere.
+    if (request.headers.get("sec-fetch-site") !== "same-origin") {
+      return reply(new Response(null, { status: 303, headers: { Location: base } }));
+    }
+    // The admin's own browser serves the replay viewer; it fetches the recording back from here.
+    const ensured = await env.BROWSISH_USERS.getByName(user.sub).ensureBrowser({ userSub: user.sub });
+    if (!ensured.ok) return reply(new Response(`${ensured.error}\n`, { status: ensured.status }));
+    if (ensured.created) await bindInstanceOwner(env, ensured.instance.instance_id, user.sub);
+    const urls = await buildInstanceUrls(env, url.origin, ensured.instance);
+    const viewer = new URL(urls.readWriteUrl);
+    viewer.pathname = `${viewer.pathname.replace(/\/?$/, "/")}replay.html`;
+    viewer.searchParams.set("src", `${base}/files/recording.brec.gz`);
+    return reply(
+      new Response(null, {
+        status: 302,
+        headers: { Location: viewer.toString(), "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
+      }),
+    );
+  }
+
+  return reply(new Response("Not found\n", { status: 404 }));
+}
+
+const RECORDING_DOWNLOAD_PATH = "/api/recordings/download/";
+
+/** The R2 object a signed download link's path names, or null when the link is not valid. */
+async function resolveSignedDownload(
+  secret: string,
+  pathname: string,
+): Promise<SignedDownload | null> {
+  if (pathname.startsWith(REPORT_FILE_PATH)) {
+    return resolveReportFileLink(secret, pathname.slice(REPORT_FILE_PATH.length));
+  }
+  const payload = await verifyRecordingDownloadToken(
+    secret,
+    pathname.slice(RECORDING_DOWNLOAD_PATH.length),
+  );
+  return payload && { key: payload.r2Key, contentType: payload.contentType, filename: payload.filename };
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -6977,94 +7260,28 @@ export default {
 
       await ensureUserQuota(env, auth.user);
       const backend = createUserMcpBackend(env, url.origin, auth.user.sub);
-      return handleMcpHttpRequest(request, { backend });
+      const extraTools = auth.user.isAdmin
+        ? reportTools({
+            bucket: env.PROFILE_MIGRATIONS,
+            secret: env.SHARED_SECRET,
+            origin: url.origin,
+            actor: auth.user.sub,
+          })
+        : undefined;
+      return handleMcpHttpRequest(request, { backend, extraTools });
     }
 
-    // --- Signed R2 video recording download / streaming endpoint ---
-    if (url.pathname.startsWith("/api/recordings/download/")) {
-      if (request.method === "OPTIONS") {
-        return new Response(null, {
-          status: 204,
-          headers: {
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-            "Access-Control-Allow-Headers": "Range",
-          },
-        });
-      }
-      if (request.method !== "GET" && request.method !== "HEAD") {
-        return new Response("Method not allowed\n", { status: 405 });
-      }
-      const token = url.pathname.slice("/api/recordings/download/".length);
-      const payload = await verifyRecordingDownloadToken(env.SHARED_SECRET, token);
-      if (!payload) {
-        return new Response("Invalid or expired recording download link\n", {
+    // --- Signed download links: video recordings, and problem report files for admin tools ---
+    if (url.pathname.startsWith(RECORDING_DOWNLOAD_PATH) || url.pathname.startsWith(REPORT_FILE_PATH)) {
+      if (request.method === "OPTIONS") return downloadPreflight();
+      const file = await resolveSignedDownload(env.SHARED_SECRET, url.pathname);
+      if (!file) {
+        return new Response("Invalid or expired download link\n", {
           status: 403,
-          headers: {
-            "Cache-Control": "no-store",
-            "Referrer-Policy": "no-referrer",
-          },
-        });
-      }
-
-      const disposition =
-        url.searchParams.get("download") === "1" ? "attachment" : "inline";
-      const safeFilename = payload.filename.replace(/["\\\r\n]/g, "_");
-      const baseHeaders = new Headers({
-        "Content-Type": payload.contentType,
-        "Content-Disposition": `${disposition}; filename="${safeFilename}"`,
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "private, max-age=300",
-        "Referrer-Policy": "no-referrer",
-        "Access-Control-Allow-Origin": "*",
-      });
-
-      if (request.method === "HEAD") {
-        const head = await env.PROFILE_MIGRATIONS.head(payload.r2Key);
-        if (!head) {
-          return new Response("Recording not found\n", {
-            status: 404,
-            headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
-          });
-        }
-        baseHeaders.set("Content-Length", String(head.size));
-        if (head.httpEtag) baseHeaders.set("ETag", head.httpEtag);
-        return new Response(null, { status: 200, headers: baseHeaders });
-      }
-
-      const hasRangeHeader = Boolean(request.headers.get("range"));
-      const obj = await env.PROFILE_MIGRATIONS.get(
-        payload.r2Key,
-        hasRangeHeader ? { range: request.headers } : undefined,
-      );
-      if (!obj || !obj.body) {
-        return new Response("Recording not found\n", {
-          status: 404,
           headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
         });
       }
-      if (obj.httpEtag) baseHeaders.set("ETag", obj.httpEtag);
-
-      if (hasRangeHeader && obj.range) {
-        const total = obj.size;
-        let start = 0;
-        let length = total;
-        if ("offset" in obj.range && typeof obj.range.offset === "number") {
-          start = obj.range.offset;
-          length =
-            typeof obj.range.length === "number" ? obj.range.length : Math.max(0, total - start);
-        } else if ("suffix" in obj.range && typeof obj.range.suffix === "number") {
-          length = Math.min(obj.range.suffix, total);
-          start = Math.max(0, total - length);
-        }
-        const end = length > 0 ? start + length - 1 : 0;
-        baseHeaders.set("Content-Range", `bytes ${start}-${end}/${total}`);
-        baseHeaders.set("Content-Length", String(length));
-        return new Response(obj.body, { status: 206, headers: baseHeaders });
-      }
-
-      baseHeaders.set("Content-Length", String(obj.size));
-      return new Response(obj.body, { status: 200, headers: baseHeaders });
+      return serveR2Download(request, env.PROFILE_MIGRATIONS, file);
     }
 
     // Internal container -> Durable Object notification webhook for Web Push delivery
@@ -7470,6 +7687,11 @@ export default {
         Response.json({ error: "Method not allowed" }, { status: 405 }),
         resolved.setCookie,
       );
+    }
+
+    // --- Problem reports for admins (reports_admin.ts) ---
+    if (url.pathname === ADMIN_REPORTS_PATH || url.pathname.startsWith(`${ADMIN_REPORTS_PATH}/`)) {
+      return serveAdminReports(request, env, url, bouncer, issuerHost);
     }
 
     // --- Authenticated single-browser API (/api/browser + legacy GET /api/instances) ---

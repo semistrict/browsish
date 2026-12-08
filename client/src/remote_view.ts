@@ -4,6 +4,7 @@
 import { RemoteSession } from "./renderer/session";
 import type {
   MainToWorkerMsg,
+  RecordingExport,
   RemoteSessionConfig,
   RemoteViewCommands,
   RemoteViewEvent,
@@ -11,13 +12,19 @@ import type {
   WorkerToMainMsg,
 } from "./renderer/worker-protocol";
 
-export type { RemoteViewEvent, RemoteViewStats } from "./renderer/worker-protocol";
+export type {
+  RecordingExport,
+  RemoteViewEvent,
+  RemoteViewStats,
+} from "./renderer/worker-protocol";
 
 export interface RemoteView extends RemoteViewCommands {
   /** Starts a kinetic fling; false when there is nothing to scroll. */
   fling(x: number, y: number, vx: number, vy: number): boolean;
   capturePng(): Promise<Uint8Array | null>;
   captureFrame(): Promise<{ png: Uint8Array | null; stats: RemoteViewStats | null }>;
+  /** The flight recording of the last few seconds (see recorder/). */
+  exportRecording(): Promise<RecordingExport>;
   latestStats(): RemoteViewStats | null;
   /** Closes the connection for good and frees the renderer. */
   dispose(): void;
@@ -192,6 +199,7 @@ function createNativeMetalView(
     },
     capturePng: async () => null,
     captureFrame: async () => ({ png: null, stats }),
+    exportRecording: async () => ({ unavailable: "the native desktop renderer does not record" }),
     latestStats: () => stats,
     dispose: () => {
       if (disposed) return;
@@ -214,11 +222,12 @@ function createWorkerView(
   const offscreen = canvas.transferControlToOffscreen();
   const worker = new Worker(new URL("./renderer/worker.ts", import.meta.url), { type: "module" });
   let stats: RemoteViewStats | null = null;
-  let nextCaptureId = 1;
+  let nextRequestId = 1;
   const pendingCaptures = new Map<
     number,
     (res: { png: Uint8Array | null; stats: RemoteViewStats | null }) => void
   >();
+  const pendingRecordings = new Map<number, (res: RecordingExport) => void>();
   const send = (msg: MainToWorkerMsg, transfer?: Transferable[]) => {
     if (transfer) worker.postMessage(msg, transfer);
     else worker.postMessage(msg);
@@ -243,6 +252,10 @@ function createWorkerView(
         pendingCaptures.delete(msg.reqId);
         break;
       }
+      case "recordingExported":
+        pendingRecordings.get(msg.reqId)?.(msg.recording);
+        pendingRecordings.delete(msg.reqId);
+        break;
       default:
         onEvent(msg);
     }
@@ -251,9 +264,15 @@ function createWorkerView(
 
   const captureFrame = (): Promise<{ png: Uint8Array | null; stats: RemoteViewStats | null }> =>
     new Promise((resolve) => {
-      const reqId = nextCaptureId++;
+      const reqId = nextRequestId++;
       pendingCaptures.set(reqId, resolve);
       send({ type: "capturePng", reqId });
+    });
+  const exportRecording = (): Promise<RecordingExport> =>
+    new Promise((resolve) => {
+      const reqId = nextRequestId++;
+      pendingRecordings.set(reqId, resolve);
+      send({ type: "exportRecording", reqId });
     });
 
   return {
@@ -264,25 +283,29 @@ function createWorkerView(
     },
     capturePng: async () => (await captureFrame()).png,
     captureFrame,
+    exportRecording,
     latestStats: () => stats,
     dispose: () => {
       worker.terminate();
       for (const resolve of pendingCaptures.values()) resolve({ png: null, stats });
       pendingCaptures.clear();
+      for (const resolve of pendingRecordings.values()) resolve({ unavailable: "view closed" });
+      pendingRecordings.clear();
     },
   };
 }
 
 function mainThreadView(session: RemoteSession): RemoteView {
   return {
-    ...forwardCommands((name, args) => (session[name] as (...a: unknown[]) => void).apply(session, args)),
-    fling: (x, y, vx, vy) => session.fling(x, y, vx, vy),
+    ...forwardCommands((name, args) => session.input({ kind: "command", name, args })),
+    fling: (x, y, vx, vy) => session.input({ kind: "fling", x, y, vx, vy }),
     capturePng: async () => session.capturePng(),
     captureFrame: async () => {
       const png = session.capturePng();
       const stats = session.stats();
       return { png, stats };
     },
+    exportRecording: async () => session.exportRecording(),
     latestStats: () => session.stats(),
     dispose: () => session.dispose(),
   };

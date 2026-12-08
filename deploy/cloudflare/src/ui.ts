@@ -5,7 +5,7 @@ import type { BouncerUser } from "@bouncer/client";
 import { DESKTOP_APP_RETURN_URI } from "./bouncer.ts";
 import type { UserQuotaSummary } from "./quota.ts";
 
-function escapeHtml(raw: string): string {
+export function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -14,7 +14,8 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, "&#39;");
 }
 
-const SHARED_STYLES = `
+/** Colors, buttons, pills and banners every server-rendered page shares. */
+export const SHARED_STYLES = `
   :root {
     color-scheme: dark;
     --bg: #070b14;

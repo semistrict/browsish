@@ -189,6 +189,8 @@ export async function verifyLinkToken(
  */
 export function tabLinkReaches(method: string, innerPath: string): boolean {
   if (innerPath === "/ws" || innerPath === "/media-stream") return true;
+  // "Report a problem" (reports.ts) works from any viewer.
+  if (method === "POST" && innerPath === "/api/reports") return true;
   if (method !== "GET" && method !== "HEAD") return false;
   return (
     innerPath === "/" ||

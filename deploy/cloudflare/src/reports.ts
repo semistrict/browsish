@@ -1,0 +1,308 @@
+// Problem reports: what a viewer sends with "Report a problem" (client/src/report/report.ts),
+// the browser's own side added here, kept in R2 for admins to read (reports_admin.ts and the
+// admin MCP tools).
+//
+// R2 layout (in the PROFILE_MIGRATIONS bucket):
+//   reports/<id>/report.json         StoredReport
+//   reports/<id>/<file>              the files in REPORT_FILES that the report has
+//   reports-index/<id>               empty; customMetadata is the report's ReportSummary,
+//                                    so one list call lists reports, newest first
+
+export const REPORT_FILES = {
+  "screenshot.png": { contentType: "image/png", from: "viewer" },
+  "recording.brec.gz": { contentType: "application/gzip", from: "viewer" },
+  "reference.png": { contentType: "image/png", from: "browser" },
+  "page.mhtml": { contentType: "multipart/related", from: "browser" },
+} as const;
+export type ReportFileName = keyof typeof REPORT_FILES;
+
+export function isReportFileName(name: string): name is ReportFileName {
+  return Object.hasOwn(REPORT_FILES, name);
+}
+
+/** The largest upload taken: a recording of a busy page runs to tens of MB (64 MB at most). */
+export const MAX_REPORT_UPLOAD_BYTES = 80 * 1024 * 1024;
+const MAX_REPORT_JSON_BYTES = 1024 * 1024;
+const MAX_NOTE_CHARS = 10_000;
+/** Reports a browser may send per hour. */
+export const REPORTS_PER_HOUR = 10;
+
+export type ReportStatus = "open" | "resolved";
+
+/** What the viewer sent as `report` (client/src/report/report.ts ReportBody), checked. */
+export interface ViewerReport {
+  note: string;
+  capturedAt: string;
+  includeVisuals: boolean;
+  includePage: boolean;
+  context: Record<string, unknown>;
+  errors: unknown[];
+  recordingUnavailable: string | null;
+}
+
+/** The browser's side of a report, as the Durable Object saw it. */
+export interface BrowserSide {
+  running: boolean;
+  activeImageRef: string | null;
+  currentImageRef: string | null;
+  bootStage: string | null;
+  tabs: unknown[];
+  /** Why a file the report asked for is missing. */
+  missing: Partial<Record<ReportFileName, string>>;
+}
+
+export interface StoredReport {
+  id: string;
+  reference: string;
+  createdAt: string;
+  status: ReportStatus;
+  resolution: { note: string; by: string; at: string } | null;
+  instance: { instanceId: string; mode: "r" | "rw"; tabLink: boolean };
+  owner: string | null;
+  /** The signed-in account that sent it; null when the viewer was not signed in. */
+  reporter: string | null;
+  viewer: ViewerReport;
+  browser: BrowserSide;
+  files: Partial<Record<ReportFileName, { bytes: number }>>;
+}
+
+/** One line of the report list (an index object's customMetadata: strings only). */
+export interface ReportSummary {
+  id: string;
+  reference: string;
+  createdAt: string;
+  status: ReportStatus;
+  note: string;
+  url: string;
+  owner: string;
+  files: string;
+}
+
+/** Where a report keeps file `name` (or its report.json). */
+export const reportFileKey = (id: string, name: string) => `reports/${id}/${name}`;
+const indexKey = (id: string) => `reports-index/${id}`;
+
+const ID_RE = /^[0-9a-z]{13}$/;
+export function isReportId(id: string): boolean {
+  return ID_RE.test(id);
+}
+
+/**
+ * A new report id: the time counted down from the year 3000 (base 36, so lexical order is
+ * newest first), then four random characters.
+ */
+export function newReportId(nowMs: number, random: () => number = Math.random): string {
+  const countdown = (32503680000000 - nowMs).toString(36).padStart(9, "0");
+  let tail = "";
+  for (let i = 0; i < 4; i++) tail += Math.floor(random() * 36).toString(36);
+  return countdown + tail;
+}
+
+/** What the viewer is told to quote: "R-" and the id. */
+export function reportReference(id: string): string {
+  return `R-${id.toUpperCase()}`;
+}
+
+/** The report id a reference or id names, or null. */
+export function parseReportRef(ref: string): string | null {
+  const id = ref.trim().replace(/^R-/i, "").toLowerCase();
+  return isReportId(id) ? id : null;
+}
+
+/** Admits a report within the hourly limit; `sent` are earlier reports' times (ms). */
+export function admitReport(sent: number[], nowMs: number): { ok: boolean; sent: number[] } {
+  const recent = sent.filter((t) => nowMs - t < 3_600_000);
+  if (recent.length >= REPORTS_PER_HOUR) return { ok: false, sent: recent };
+  return { ok: true, sent: [...recent, nowMs] };
+}
+
+export class ReportUploadError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** The viewer's report and files from a `POST api/reports` body. */
+export async function parseReportUpload(request: Request): Promise<{
+  viewer: ViewerReport;
+  files: Partial<Record<"screenshot.png" | "recording.brec.gz", Blob>>;
+}> {
+  const length = Number(request.headers.get("content-length") ?? "0");
+  if (length > MAX_REPORT_UPLOAD_BYTES) {
+    throw new ReportUploadError("The report is too large", 413);
+  }
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    throw new ReportUploadError("Expected multipart/form-data", 400);
+  }
+  const json = form.get("report");
+  if (!(json instanceof File) && typeof json !== "string") {
+    throw new ReportUploadError("Missing the report part", 400);
+  }
+  const text = typeof json === "string" ? json : await json.text();
+  if (text.length > MAX_REPORT_JSON_BYTES) throw new ReportUploadError("The report is too large", 413);
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    throw new ReportUploadError("The report is not JSON", 400);
+  }
+  const viewer: ViewerReport = {
+    note: typeof raw.note === "string" ? raw.note.slice(0, MAX_NOTE_CHARS) : "",
+    capturedAt: typeof raw.capturedAt === "string" ? raw.capturedAt.slice(0, 40) : "",
+    includeVisuals: raw.includeVisuals === true,
+    includePage: raw.includeVisuals === true && raw.includePage === true,
+    context: raw.context && typeof raw.context === "object" ? (raw.context as Record<string, unknown>) : {},
+    errors: Array.isArray(raw.errors) ? raw.errors.slice(-500) : [],
+    recordingUnavailable:
+      typeof raw.recordingUnavailable === "string" ? raw.recordingUnavailable.slice(0, 500) : null,
+  };
+  const files: Partial<Record<"screenshot.png" | "recording.brec.gz", Blob>> = {};
+  if (viewer.includeVisuals) {
+    for (const [field, name] of [
+      ["screenshot", "screenshot.png"],
+      ["recording", "recording.brec.gz"],
+    ] as const) {
+      const part = form.get(field);
+      if (part instanceof File) files[name] = part;
+    }
+  }
+  return { viewer, files };
+}
+
+/** The page the viewer showed, from its context, for the report list. */
+export function reportedUrl(viewer: ViewerReport): string {
+  const state = viewer.context.viewer as { url?: unknown } | undefined;
+  return typeof state?.url === "string" ? state.url : "";
+}
+
+/** The tab the viewer showed, if it said. */
+export function reportedTabId(viewer: ViewerReport): number | null {
+  const state = viewer.context.viewer as { activeTabId?: unknown } | undefined;
+  const id = state?.activeTabId;
+  return typeof id === "number" && Number.isInteger(id) && id > 0 ? id : null;
+}
+
+/** R2 keeps at most 2 KB of custom metadata per object; the note and page share what is left. */
+const SUMMARY_TEXT_BYTES = 1200;
+
+/** `text` cut to at most `bytes` bytes of UTF-8, at a character boundary. */
+export function clipUtf8(text: string, bytes: number): string {
+  const encoded = new TextEncoder().encode(text);
+  if (encoded.length <= bytes) return text;
+  return new TextDecoder().decode(encoded.subarray(0, bytes)).replace(/\uFFFD$/, "");
+}
+
+function summarize(report: StoredReport): ReportSummary {
+  return {
+    id: report.id,
+    reference: report.reference,
+    createdAt: report.createdAt,
+    status: report.status,
+    note: clipUtf8(report.viewer.note, SUMMARY_TEXT_BYTES / 2),
+    url: clipUtf8(reportedUrl(report.viewer), SUMMARY_TEXT_BYTES / 2),
+    owner: report.owner ?? "",
+    files: Object.keys(report.files).join(","),
+  };
+}
+
+async function writeIndex(bucket: R2Bucket, report: StoredReport): Promise<void> {
+  await bucket.put(indexKey(report.id), "", {
+    customMetadata: summarize(report) as unknown as Record<string, string>,
+  });
+}
+
+/**
+ * Stores a report and `files`; `stored` lists files already in place (the browser's own,
+ * which its Durable Object wrote).
+ */
+export async function storeReport(
+  bucket: R2Bucket,
+  report: Omit<StoredReport, "files">,
+  files: Partial<Record<ReportFileName, Blob>>,
+  alreadyStored: Partial<Record<ReportFileName, { bytes: number }>> = {},
+): Promise<StoredReport> {
+  const stored: StoredReport = { ...report, files: { ...alreadyStored } };
+  for (const [name, data] of Object.entries(files) as [ReportFileName, Blob][]) {
+    await bucket.put(reportFileKey(report.id, name), data, {
+      httpMetadata: { contentType: REPORT_FILES[name].contentType },
+    });
+    stored.files[name] = { bytes: data.size };
+  }
+  await bucket.put(reportFileKey(report.id, "report.json"), JSON.stringify(stored), {
+    httpMetadata: { contentType: "application/json" },
+  });
+  await writeIndex(bucket, stored);
+  return stored;
+}
+
+export async function getReport(bucket: R2Bucket, id: string): Promise<StoredReport | null> {
+  if (!isReportId(id)) return null;
+  const obj = await bucket.get(reportFileKey(id, "report.json"));
+  return obj ? ((await obj.json()) as StoredReport) : null;
+}
+
+export async function getReportFile(
+  bucket: R2Bucket,
+  id: string,
+  name: ReportFileName,
+  range?: Headers,
+): Promise<R2ObjectBody | null> {
+  if (!isReportId(id)) return null;
+  return bucket.get(reportFileKey(id, name), range ? { range } : undefined);
+}
+
+/**
+ * Reports newest first, optionally only those with `status`. `cursor` continues a listing:
+ * pass back the one a page returned (null: there are no more).
+ */
+export async function listReports(
+  bucket: R2Bucket,
+  options: { status?: ReportStatus; limit?: number; cursor?: string } = {},
+): Promise<{ reports: ReportSummary[]; cursor: string | null }> {
+  const asked = Number(options.limit ?? 50);
+  const limit = Number.isFinite(asked) ? Math.max(1, Math.min(Math.floor(asked), 200)) : 50;
+  const reports: ReportSummary[] = [];
+  let pageCursor: string | undefined;
+  for (;;) {
+    const page = await bucket.list({
+      prefix: "reports-index/",
+      limit: 1000,
+      include: ["customMetadata"],
+      ...(pageCursor ? { cursor: pageCursor } : options.cursor ? { startAfter: options.cursor } : {}),
+    });
+    for (const obj of page.objects) {
+      const meta = obj.customMetadata as unknown as ReportSummary | undefined;
+      if (!meta?.id) continue;
+      if (options.status && meta.status !== options.status) continue;
+      reports.push(meta);
+      if (reports.length === limit) return { reports, cursor: obj.key };
+    }
+    if (!page.truncated) return { reports, cursor: null };
+    pageCursor = page.cursor;
+  }
+}
+
+/** Opens or resolves a report. */
+export async function setReportStatus(
+  bucket: R2Bucket,
+  id: string,
+  status: ReportStatus,
+  note: string,
+  by: string,
+  nowIso: string,
+): Promise<StoredReport | null> {
+  const report = await getReport(bucket, id);
+  if (!report) return null;
+  report.status = status;
+  report.resolution = status === "resolved" ? { note: note.slice(0, MAX_NOTE_CHARS), by, at: nowIso } : null;
+  await bucket.put(reportFileKey(id, "report.json"), JSON.stringify(report), {
+    httpMetadata: { contentType: "application/json" },
+  });
+  await writeIndex(bucket, report);
+  return report;
+}

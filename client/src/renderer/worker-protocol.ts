@@ -26,6 +26,8 @@ export interface RemoteSessionConfig {
   clientName: string;
   /** Minimum interval between `scrollSync` events. */
   scrollSyncIntervalMs: number;
+  /** Keep a flight recording of the last seconds (recorder/): the page view does. */
+  record: boolean;
 }
 
 /** What a remote view tells the UI, whether it renders in a worker or on the main thread. */
@@ -139,13 +141,18 @@ export type RemoteViewCommand = {
   };
 }[keyof RemoteViewCommands];
 
+/** A view's flight recording of its last few seconds (see recorder/recording.ts). */
+export type RecordingExport = { bytes: Uint8Array } | { unavailable: string };
+
 export type MainToWorkerMsg =
   | { type: "init"; canvas: OffscreenCanvas; config: RemoteSessionConfig }
   | RemoteViewCommand
   | { type: "fling"; x: number; y: number; vx: number; vy: number }
-  | { type: "capturePng"; reqId: number };
+  | { type: "capturePng"; reqId: number }
+  | { type: "exportRecording"; reqId: number };
 
 export type WorkerToMainMsg =
   | RemoteViewEvent
   | ({ type: "stats" } & RemoteViewStats)
-  | { type: "pngCaptured"; reqId: number; png: Uint8Array | null; stats?: RemoteViewStats };
+  | { type: "pngCaptured"; reqId: number; png: Uint8Array | null; stats?: RemoteViewStats }
+  | { type: "recordingExported"; reqId: number; recording: RecordingExport };

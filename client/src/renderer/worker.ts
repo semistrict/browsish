@@ -25,18 +25,22 @@ function handle(msg: MainToWorkerMsg, session: RemoteSession): void {
   switch (msg.type) {
     case "init":
       break;
-    case "command": {
-      const command = session[msg.name] as (...args: unknown[]) => void;
-      command.apply(session, msg.args);
+    case "command":
+      session.input({ kind: "command", name: msg.name, args: msg.args });
       break;
-    }
     case "fling":
-      session.fling(msg.x, msg.y, msg.vx, msg.vy);
+      session.input({ kind: "fling", x: msg.x, y: msg.y, vx: msg.vx, vy: msg.vy });
       break;
     case "capturePng": {
       const png = session.capturePng();
       const stats = session.stats();
       post({ type: "pngCaptured", reqId: msg.reqId, png, stats }, png ? [png.buffer] : undefined);
+      break;
+    }
+    case "exportRecording": {
+      const recording = session.exportRecording();
+      const transfer = "bytes" in recording ? [recording.bytes.buffer] : undefined;
+      post({ type: "recordingExported", reqId: msg.reqId, recording }, transfer);
       break;
     }
   }

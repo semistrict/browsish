@@ -336,6 +336,18 @@ export interface McpToolResult {
   structuredContent?: Record<string, unknown>;
 }
 
+/** Tools only some callers get (admins: mcp_reports.ts), with their own handler. */
+export interface McpToolGroup {
+  tools: readonly McpToolDefinition[];
+  call(name: string, args: Record<string, unknown>): Promise<McpToolResult>;
+}
+
+/** What answers one caller's MCP requests. */
+export interface McpServer {
+  backend: McpBackend;
+  extraTools?: McpToolGroup;
+}
+
 export interface McpInstanceSummary {
   slug: string;
   instanceId: string;
@@ -532,13 +544,17 @@ function optionalNumber(obj: Record<string, unknown>, key: string): number | und
 }
 
 async function executeToolCall(
-  backend: McpBackend,
+  server: McpServer,
   name: string,
   rawArgs: unknown,
 ): Promise<McpToolResult> {
+  const { backend, extraTools } = server;
   const args = asObject(rawArgs);
 
   try {
+    if (extraTools?.tools.some((tool) => tool.name === name)) {
+      return await extraTools.call(name, args);
+    }
     switch (name) {
       case "browsish_get_browser": {
         const wake = typeof args.wake === "boolean" ? args.wake : false;
@@ -696,7 +712,7 @@ async function executeToolCall(
 
 async function handleSingleRpcMessage(
   msg: JsonRpcRequest,
-  backend: McpBackend,
+  server: McpServer,
 ): Promise<{ response: JsonRpcResponse | null; isInitialize: boolean }> {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     return {
@@ -752,7 +768,9 @@ async function handleSingleRpcMessage(
 
     case "tools/list": {
       return {
-        response: jsonRpcResult(id, { tools: ALL_MCP_TOOLS }),
+        response: jsonRpcResult(id, {
+          tools: [...ALL_MCP_TOOLS, ...(server.extraTools?.tools ?? [])],
+        }),
         isInitialize: false,
       };
     }
@@ -766,7 +784,7 @@ async function handleSingleRpcMessage(
           isInitialize: false,
         };
       }
-      const toolResult = await executeToolCall(backend, toolName, params.arguments);
+      const toolResult = await executeToolCall(server, toolName, params.arguments);
       return {
         response: jsonRpcResult(id, toolResult),
         isInitialize: false,
@@ -799,7 +817,7 @@ async function handleSingleRpcMessage(
 
 export async function handleMcpHttpRequest(
   request: Request,
-  options: { backend: McpBackend },
+  server: McpServer,
 ): Promise<Response> {
   const cors = mcpCorsHeaders();
 
@@ -871,7 +889,7 @@ export async function handleMcpHttpRequest(
     for (const item of parsed) {
       const { response, isInitialize } = await handleSingleRpcMessage(
         item as JsonRpcRequest,
-        options.backend,
+        server,
       );
       if (isInitialize && !responseSessionId) {
         responseSessionId = crypto.randomUUID();
@@ -902,7 +920,7 @@ export async function handleMcpHttpRequest(
 
   const { response, isInitialize } = await handleSingleRpcMessage(
     parsed as JsonRpcRequest,
-    options.backend,
+    server,
   );
   if (isInitialize && !responseSessionId) {
     responseSessionId = crypto.randomUUID();

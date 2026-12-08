@@ -23,6 +23,8 @@ import {
 import { ClickCounter, keyText, modifiersFromEvent, REMOTE_EDIT_CODES, wireButton } from "./input";
 import { MultiplayerController } from "./multiplayer";
 import { createRemoteView, type RemoteView, type RemoteViewEvent } from "./remote_view";
+import { diagnostics } from "./report/diagnostics_log";
+import { ReportDialog } from "./report/report_dialog";
 import { NET_PROFILES } from "./transport/netsim";
 import {
   createTabIconElement,
@@ -58,6 +60,8 @@ function uint8ToBase64(bytes: Uint8Array): string {
   }
   return btoa(binary);
 }
+
+diagnostics.install();
 
 async function boot() {
   const canvas = document.getElementById("surface") as HTMLCanvasElement;
@@ -99,23 +103,29 @@ async function boot() {
   const dprOverride = Number(params.get("dpr"));
   const forceMainThread = params.get("worker") === "0";
   const forceWorker = params.get("worker") === "1";
-  const detectSoftwareWebGL = (): boolean => {
+  /** The WebGL renderer's name, "no WebGL", or null when probing failed. */
+  const probeWebGlRenderer = (): string | null => {
     try {
       const probe = document.createElement("canvas");
       const gl = (probe.getContext("webgl2") ?? probe.getContext("webgl")) as
         | WebGLRenderingContext
         | null;
-      if (!gl) return true;
+      if (!gl) return "no WebGL";
       const dbg = gl.getExtension("WEBGL_debug_renderer_info");
       const renderer = String(
         (dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)) ?? "",
       );
       gl.getExtension("WEBGL_lose_context")?.loseContext();
-      return /swiftshader|llvmpipe|softpipe|mesa offscreen|basic render driver/i.test(renderer);
+      return renderer;
     } catch {
-      return false;
+      return null;
     }
   };
+  const webGlRenderer = probeWebGlRenderer();
+  const detectSoftwareWebGL = (): boolean =>
+    webGlRenderer === "no WebGL" ||
+    (webGlRenderer !== null &&
+      /swiftshader|llvmpipe|softpipe|mesa offscreen|basic render driver/i.test(webGlRenderer));
   // When running inside a software-GL environment (such as a headless Browsish container
   // using SwiftShader), prefer MainThread + CanvasKit Software 2D canvas so the outer
   // Browsish capturer can read pixels from a software TextureLayerImpl instead of an
@@ -1329,6 +1339,7 @@ async function boot() {
         urlInput.select();
       },
       toggleHud: () => btnHud.click(),
+      reportProblem: () => openReport(),
       getViewport: () => refreshViewportMetrics(),
       applyLocalResize: () => {
         const vp = refreshViewportMetrics();
@@ -1344,6 +1355,8 @@ async function boot() {
           {
             useWorker,
             forceSoftware,
+            // Reports record the page view only.
+            record: false,
             wsUrl: `${wsEndpoint()}/surface?tab=${tabId}`,
             wtUrl: null,
             wtCertHashBase64: null,
@@ -1439,6 +1452,7 @@ async function boot() {
         break;
       case "error":
         hud.textContent = `Worker error: ${ev.message}`;
+        diagnostics.add("error", "Render worker:", ev.message);
         break;
     }
   };
@@ -1448,6 +1462,7 @@ async function boot() {
       useWorker,
       forceSoftware,
       preferNativeMetal: true,
+      record: true,
       wsUrl: wsEndpoint(),
       wtUrl,
       wtCertHashBase64,
@@ -1530,6 +1545,103 @@ async function boot() {
     multiplayer.onConnected();
   }
 
+  /** The viewer's state: connection, page, tabs, zoom, scroll and render stats. */
+  const viewerState = () => {
+    const latest = backend.latestStats();
+    const s = latest?.render;
+    const a11y = a11yOverlay.getStats();
+    const z = viewZoom.getState();
+    return {
+      connected: isConnected,
+      transport: activeTransport,
+      url: currentUrl,
+      cursor: canvas.style.cursor || "default",
+      cursorRegionsCount: cursorRegions?.regions.length ?? 0,
+      zoomScale: z.scale,
+      zoomPanX: z.panX,
+      zoomPanY: z.panY,
+      isLoading: isPageLoading,
+      sidebarCollapsed,
+      activeTabId,
+      tabs: currentTabs,
+      a11yNodeCount: a11y.nodeCount,
+      a11yTreeSeq: a11y.treeSeq,
+      findResult: lastFindResult,
+      selectPopupOpen: selectPopup.classList.contains("open"),
+      selectOptionCount: selectPopup.querySelectorAll(".select-option").length,
+      contextMenuOpen: contextMenu.classList.contains("open"),
+      contextMenuItems: [...currentContextMenuItems],
+      lastFileChooser,
+      lastDownload,
+      frameSeq: Number(s?.frameSeq ?? 0n),
+      scrollX: localScrollX,
+      scrollY: localScrollY,
+      serverScrollX: latest?.serverScrollX ?? 0,
+      serverScrollY: latest?.serverScrollY ?? 0,
+      wireBytesTotal: s?.wireBytesTotal ?? 0,
+      fontsCached: s?.fontsCached ?? 0,
+      imagesCached: s?.imagesCached ?? 0,
+      picturesCached: s?.picturesCached ?? 0,
+      lastSceneLayers: s?.lastSceneLayers ?? 0,
+      externalTexturesCached: s?.externalTexturesCached ?? 0,
+      externalVideoFramesReceived: s?.externalVideoFramesReceived ?? 0,
+      externalVideoFramesDecoded: s?.externalVideoFramesDecoded ?? 0,
+      lastExternalVideoCodec: s?.lastExternalVideoCodec ?? -1,
+      audio: audioPlayer.getStats(),
+      multiplayer: multiplayer?.getSnapshot() ?? null,
+    };
+  };
+
+  /** Frame pacing and render cost, main thread and renderer. */
+  const benchSnapshot = () => {
+    const latest = backend.latestStats();
+    const s = latest?.render;
+    return {
+      mode: s?.mode ?? (useWorker ? "OffscreenWorker" : "MainThread"),
+      backend: s?.backend ?? "unknown",
+      samples: mainRafDeltas.length,
+      mainP50Ms: Number(percentile(mainRafDeltas, 50).toFixed(2)),
+      mainP95Ms: Number(percentile(mainRafDeltas, 95).toFixed(2)),
+      mainMaxMs: Number(mainMaxGapMs.toFixed(2)),
+      mainJankFrames,
+      renderP95Ms: Number((s?.renderP95Ms ?? 0).toFixed(2)),
+      renderMaxMs: Number((s?.renderMaxMs ?? 0).toFixed(2)),
+      renderJankFrames: s?.renderJankFrames ?? 0,
+      peakCompileMs: Number((s?.peakCompileMs ?? 0).toFixed(2)),
+      peakImageDecodeMs: Number((s?.peakImageDecodeMs ?? 0).toFixed(2)),
+      peakWireDecodeMs: Number((s?.peakWireDecodeMs ?? 0).toFixed(2)),
+      peakCompositeMs: Number((s?.peakCompositeMs ?? 0).toFixed(2)),
+      wireDecodeMs: Number((s?.lastWireDecodeMs ?? 0).toFixed(2)),
+      compositeMs: Number((s?.lastCompositeMs ?? 0).toFixed(2)),
+      fps: s?.fps ?? 0,
+      wireKBps: Number(((s?.wireBytesPerSec ?? 0) / 1024).toFixed(1)),
+    };
+  };
+
+  /** The device and how this viewer runs on it. */
+  const deviceInfo = () => ({
+    userAgent: navigator.userAgent,
+    language: navigator.language,
+    timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    screen: { w: screen.width, h: screen.height, dpr: window.devicePixelRatio },
+    webGlRenderer,
+    renderer: useWorker ? "worker" : forceSoftware ? "main thread, software" : "main thread",
+    standalone: window.matchMedia("(display-mode: standalone)").matches,
+    readOnly: document.body.classList.contains("browsish-readonly"),
+    tabLink: isTabLink(),
+  });
+
+  let reportDialog: ReportDialog | null = null;
+  const openReport = () => {
+    reportDialog ??= new ReportDialog({
+      exportRecording: () => backend.exportRecording(),
+      capturePng: () => backend.capturePng(),
+      context: () => ({ viewer: viewerState(), bench: benchSnapshot(), device: deviceInfo() }),
+      errors: () => diagnostics.recent(),
+    });
+    reportDialog.open();
+  };
+
   (window as unknown as Record<string, unknown>).__browsish = {
     navigate: (url: string) => {
       if (!url.trim()) return;
@@ -1568,6 +1680,11 @@ async function boot() {
       const png = await backend.capturePng();
       return png ? uint8ToBase64(png) : "";
     },
+    /** The flight recording of the last few seconds (docs/RECORDING.md). */
+    exportRecordingBase64: async () => {
+      const recording = await backend.exportRecording();
+      return "bytes" in recording ? { base64: uint8ToBase64(recording.bytes) } : recording;
+    },
     captureFrameSnapshot: async () => {
       const { png, stats } = await backend.captureFrame();
       const s = stats?.render;
@@ -1581,51 +1698,7 @@ async function boot() {
         lastSceneLayers: s?.lastSceneLayers ?? 0,
       };
     },
-    getState: () => {
-      const latest = backend.latestStats();
-      const s = latest?.render;
-      const a11y = a11yOverlay.getStats();
-      const z = viewZoom.getState();
-      return {
-        connected: isConnected,
-        transport: activeTransport,
-        url: currentUrl,
-        cursor: canvas.style.cursor || "default",
-        cursorRegionsCount: cursorRegions?.regions.length ?? 0,
-        zoomScale: z.scale,
-        zoomPanX: z.panX,
-        zoomPanY: z.panY,
-        isLoading: isPageLoading,
-        sidebarCollapsed,
-        activeTabId,
-        tabs: currentTabs,
-        a11yNodeCount: a11y.nodeCount,
-        a11yTreeSeq: a11y.treeSeq,
-        findResult: lastFindResult,
-        selectPopupOpen: selectPopup.classList.contains("open"),
-        selectOptionCount: selectPopup.querySelectorAll(".select-option").length,
-        contextMenuOpen: contextMenu.classList.contains("open"),
-        contextMenuItems: [...currentContextMenuItems],
-        lastFileChooser,
-        lastDownload,
-        frameSeq: Number(s?.frameSeq ?? 0n),
-        scrollX: localScrollX,
-        scrollY: localScrollY,
-        serverScrollX: latest?.serverScrollX ?? 0,
-        serverScrollY: latest?.serverScrollY ?? 0,
-        wireBytesTotal: s?.wireBytesTotal ?? 0,
-        fontsCached: s?.fontsCached ?? 0,
-        imagesCached: s?.imagesCached ?? 0,
-        picturesCached: s?.picturesCached ?? 0,
-        lastSceneLayers: s?.lastSceneLayers ?? 0,
-        externalTexturesCached: s?.externalTexturesCached ?? 0,
-        externalVideoFramesReceived: s?.externalVideoFramesReceived ?? 0,
-        externalVideoFramesDecoded: s?.externalVideoFramesDecoded ?? 0,
-        lastExternalVideoCodec: s?.lastExternalVideoCodec ?? -1,
-        audio: audioPlayer.getStats(),
-        multiplayer: multiplayer?.getSnapshot() ?? null,
-      };
-    },
+    getState: viewerState,
   };
 
   (window as unknown as Record<string, unknown>).__browsishBench = {
@@ -1636,30 +1709,7 @@ async function boot() {
       lastMainRaf = performance.now();
       backend.resetBench();
     },
-    snapshot: () => {
-      const latest = backend.latestStats();
-      const s = latest?.render;
-      return {
-        mode: s?.mode ?? (useWorker ? "OffscreenWorker" : "MainThread"),
-        backend: s?.backend ?? "unknown",
-        samples: mainRafDeltas.length,
-        mainP50Ms: Number(percentile(mainRafDeltas, 50).toFixed(2)),
-        mainP95Ms: Number(percentile(mainRafDeltas, 95).toFixed(2)),
-        mainMaxMs: Number(mainMaxGapMs.toFixed(2)),
-        mainJankFrames,
-        renderP95Ms: Number((s?.renderP95Ms ?? 0).toFixed(2)),
-        renderMaxMs: Number((s?.renderMaxMs ?? 0).toFixed(2)),
-        renderJankFrames: s?.renderJankFrames ?? 0,
-        peakCompileMs: Number((s?.peakCompileMs ?? 0).toFixed(2)),
-        peakImageDecodeMs: Number((s?.peakImageDecodeMs ?? 0).toFixed(2)),
-        peakWireDecodeMs: Number((s?.peakWireDecodeMs ?? 0).toFixed(2)),
-        peakCompositeMs: Number((s?.peakCompositeMs ?? 0).toFixed(2)),
-        wireDecodeMs: Number((s?.lastWireDecodeMs ?? 0).toFixed(2)),
-        compositeMs: Number((s?.lastCompositeMs ?? 0).toFixed(2)),
-        fps: s?.fps ?? 0,
-        wireKBps: Number(((s?.wireBytesPerSec ?? 0) / 1024).toFixed(1)),
-      };
-    },
+    snapshot: benchSnapshot,
   };
 
   // Viewport resize & mobile rotation sync (handles iOS Safari/PWA delayed safe-area & 100dvh settle)
@@ -2399,6 +2449,11 @@ async function boot() {
       if (e.code === "KeyH" && !bareMode) {
         e.preventDefault();
         setHudVisible(!hudVisible);
+        return;
+      }
+      if (e.code === "KeyB") {
+        e.preventDefault();
+        openReport();
         return;
       }
       if (e.code === "KeyS" && !bareMode) {

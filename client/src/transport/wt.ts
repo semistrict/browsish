@@ -1,4 +1,3 @@
-import { decodeServerMessage } from "../bvs/codec";
 import { NetworkSimulator, type NetProfile, type NetSimStats } from "./netsim";
 import { BvsWebSocket, type TransportCallbacks } from "./ws";
 
@@ -111,16 +110,7 @@ export class BvsWebTransport implements BvsTransport {
     this.onFallback = onFallback;
     this.netSim = new NetworkSimulator(
       initialNetProfile,
-      (buf, bytes) => {
-        try {
-          const t0 = performance.now();
-          const msg = decodeServerMessage(buf);
-          const decodeMs = performance.now() - t0;
-          this.cb.onMessage(msg, bytes, decodeMs);
-        } catch (err) {
-          console.error("Failed to decode BVS WT frame:", err);
-        }
-      },
+      (buf, bytes) => this.cb.onFrame(buf, bytes),
       (buf) => {
         if (!this.biWriter) return;
         const packet = new Uint8Array(4 + buf.byteLength);
