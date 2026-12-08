@@ -98,6 +98,8 @@ import {
   type VapidKeys,
 } from "./webpush";
 import {
+  computeDirectBootBreakdown,
+  healthzProbeSchedule,
   ProfileVolume,
   profileVolumeBootEnv,
   type ProfileVolumeEnv,
@@ -3183,30 +3185,52 @@ export class BrowsishContainer extends DurableObject<Env> {
       .catch((err) => console.warn(`[${instanceId}] endLease failed:`, err));
   }
 
-  private async waitForHealthz(timeoutMs = READY_TIMEOUT_MS): Promise<void> {
+  private async waitForHealthz(timeoutMs = READY_TIMEOUT_MS): Promise<{
+    attempts: number;
+    timeouts: number;
+    maxProbeMs: number;
+  }> {
     const container = this.requireContainer();
     const port = container.getTcpPort(BROWSISH_PORT);
     const startedAt = Date.now();
     const deadline = startedAt + timeoutMs;
     let lastError: unknown;
+    let attempts = 0;
+    let timeouts = 0;
+    let maxProbeMs = 0;
 
     while (Date.now() < deadline) {
       if (!container.running) {
         throw new Error("Container exited before becoming ready on port 4747");
       }
+      const { probeTimeoutMs, retryIntervalMs } = healthzProbeSchedule(Date.now() - startedAt);
+      const probeStart = Date.now();
+      attempts += 1;
       try {
         const res = await port.fetch("http://container/healthz", {
-          signal: AbortSignal.timeout(1500),
+          signal: AbortSignal.timeout(probeTimeoutMs),
         });
         await res.body?.cancel();
+        const probeMs = Date.now() - probeStart;
+        if (probeMs > maxProbeMs) maxProbeMs = probeMs;
         if (res.ok) {
-          return;
+          return { attempts, timeouts, maxProbeMs };
         }
         lastError = new Error(`Health check returned ${res.status}`);
       } catch (err) {
+        const probeMs = Date.now() - probeStart;
+        if (probeMs > maxProbeMs) maxProbeMs = probeMs;
+        const name = err instanceof Error ? err.name : "";
+        if (name === "TimeoutError" || name === "AbortError" || probeMs >= probeTimeoutMs - 10) {
+          timeouts += 1;
+        }
         lastError = err;
       }
-      await scheduler.wait(Date.now() - startedAt < 15_000 ? 100 : 250);
+      const probeElapsedMs = Date.now() - probeStart;
+      const waitMs = Math.max(0, retryIntervalMs - probeElapsedMs);
+      if (waitMs > 0) {
+        await scheduler.wait(waitMs);
+      }
     }
 
     throw new Error("Timed out waiting for browsish on port 4747", {
@@ -3711,17 +3735,31 @@ export class BrowsishContainer extends DurableObject<Env> {
                 });
                 await container.setInactivityTimeout(CONTAINER_SAFETY_INACTIVITY_MS);
                 if (directAttach) {
-                  await this.waitForHealthz(COLD_BOOT_READY_TIMEOUT_MS);
-                  const totalMs = Date.now() - tStart;
+                  const healthz = await this.waitForHealthz(COLD_BOOT_READY_TIMEOUT_MS);
+                  const tReady = Date.now();
+                  const totalMs = tReady - tStart;
                   freshProfile = false;
                   const vol = new ProfileVolume(container);
                   this.ctx.waitUntil(
-                    vol.readAttachTiming().then((timing) => {
+                    (async () => {
+                      const tExecStart = Date.now();
+                      const bootTiming = await vol.readBootTiming();
+                      const tExecMid = (tExecStart + Date.now()) / 2;
+                      const breakdown = bootTiming
+                        ? computeDirectBootBreakdown({
+                            totalMs,
+                            timing: bootTiming,
+                            execDelayMs: Math.max(0, tExecMid - tReady),
+                          })
+                        : null;
+                      const phases = breakdown
+                        ? `vm=${breakdown.vmBootMs}ms, attach=${breakdown.attachMs}ms [${bootTiming!.summary}], launch=${breakdown.launchMs}ms`
+                        : `attach=[${bootTiming?.summary ?? "n/a"}]`;
                       console.log(
                         `[${instanceId}] Cold boot ready in ${totalMs}ms ` +
-                          `(direct_attach=true, attach=[${timing ?? "n/a"}], fresh=false)`,
+                          `(direct_attach=true, ${phases}, healthz=[probes=${healthz.attempts} timeouts=${healthz.timeouts} max=${healthz.maxProbeMs}ms], fresh=false)`,
                       );
-                    }),
+                    })(),
                   );
                   return;
                 }
@@ -3732,11 +3770,11 @@ export class BrowsishContainer extends DurableObject<Env> {
                 freshProfile = attached.freshProfile;
                 const tAttach = Date.now();
                 this.setBootProgress("launching", "Starting Chromium and vector renderer…");
-                await this.waitForHealthz();
+                const healthz = await this.waitForHealthz();
                 const tReady = Date.now();
                 console.log(
                   `[${instanceId}] Cold boot ready in ${tReady - tStart}ms ` +
-                    `(shell=${tShell - tStart}ms, attach=${tAttach - tShell}ms [${attached.timing}], launch=${tReady - tAttach}ms, fresh=${freshProfile})`,
+                    `(shell=${tShell - tStart}ms, attach=${tAttach - tShell}ms [${attached.timing}], launch=${tReady - tAttach}ms, healthz=[probes=${healthz.attempts} timeouts=${healthz.timeouts} max=${healthz.maxProbeMs}ms], fresh=${freshProfile})`,
                 );
                 return;
               } catch (err) {

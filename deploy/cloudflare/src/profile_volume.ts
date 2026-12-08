@@ -102,16 +102,89 @@ function checkCell(cell: string): void {
   }
 }
 
+export interface DirectAttachTiming {
+  /** Raw `browsish-volume attach` summary (`daemon=… take=… prep=… mount=… post=…`). */
+  summary: string;
+  /** Sum of the recorded attach phases in ms, when parseable. */
+  attachMs: number | null;
+  /** Elapsed ms inside the container from `attach_timing` mtime until the read exec ran. */
+  sinceAttachMs: number | null;
+}
+
+export interface DirectBootBreakdown {
+  vmBootMs: number;
+  attachMs: number;
+  launchMs: number;
+}
+
+export interface HealthzProbeSchedule {
+  probeTimeoutMs: number;
+  retryIntervalMs: number;
+}
+
+const ATTACH_PHASE_RE = /\b[a-z_]+=(\d+)ms\b/g;
+
+/** Sums `key=Nms` phase timings printed by `browsish-volume attach`. */
+export function parseAttachTimingMs(summary: string): number | null {
+  let total = 0;
+  let matched = 0;
+  for (const match of summary.matchAll(ATTACH_PHASE_RE)) {
+    total += Number(match[1]);
+    matched += 1;
+  }
+  return matched > 0 ? total : null;
+}
+
+/**
+ * Splits a `directAttach` cold boot's total Worker-measured wall time into container VM boot,
+ * profile volume attach, and post-attach Chrome launch using container-relative timestamps
+ * (immune to Worker/container clock skew).
+ */
+export function computeDirectBootBreakdown({
+  totalMs,
+  timing,
+  execDelayMs,
+}: {
+  totalMs: number;
+  timing: DirectAttachTiming;
+  execDelayMs: number;
+}): DirectBootBreakdown | null {
+  if (timing.attachMs === null || timing.sinceAttachMs === null) {
+    return null;
+  }
+  const attachMs = Math.max(0, Math.round(timing.attachMs));
+  const nonAttachBudget = Math.max(0, Math.round(totalMs) - attachMs);
+  const rawLaunchMs = Math.max(0, Math.round(timing.sinceAttachMs - Math.max(0, execDelayMs)));
+  const launchMs = Math.min(rawLaunchMs, nonAttachBudget);
+  const vmBootMs = Math.max(0, nonAttachBudget - launchMs);
+  return { vmBootMs, attachMs, launchMs };
+}
+
+/**
+ * Per-attempt timeout and retry cadence for `/healthz` polling.
+ * Keeps individual probes short early in boot so a stalled pre-listen `port.fetch` never burns
+ * 1.5s after Chromium is already up, then widens once boot is taking longer (cold image pull).
+ */
+export function healthzProbeSchedule(elapsedMs: number): HealthzProbeSchedule {
+  if (elapsedMs < 15_000) {
+    return { probeTimeoutMs: 400, retryIntervalMs: 50 };
+  }
+  return { probeTimeoutMs: 1500, retryIntervalMs: 250 };
+}
+
 /**
  * The volume commands of a running container (container/browsish-volume). Commands that start
  * cladefsd or take a cell need the boot's environment (`profileVolumeBootEnv`), which exec'd
  * commands do not inherit from the container's start: pass it as `bootEnv`.
  */
 export class ProfileVolume {
-  constructor(
-    private readonly container: Container,
-    private readonly bootEnv?: Record<string, string>,
-  ) {}
+  private readonly container: Container;
+  private readonly bootEnv?: Record<string, string>;
+
+  constructor(container: Container, bootEnv?: Record<string, string>) {
+    this.container = container;
+    this.bootEnv = bootEnv;
+  }
 
   /** Makes a new cell, in R2 once this returns; its name, `TENANT/CELL`. */
   async create(): Promise<string> {
@@ -163,19 +236,43 @@ export class ProfileVolume {
     return (await proc.exitCode) === 0;
   }
 
-  /** Reads the attach phase timing written by `browsish-volume attach`, if available. */
-  async readAttachTiming(): Promise<string | null> {
+  /**
+   * Reads the attach phase timing written by `browsish-volume attach` along with how many ms have
+   * elapsed inside the container since `attach_timing` was written (for `vm` / `attach` / `launch`
+   * phase breakdown without clock-skew assumptions).
+   */
+  async readBootTiming(): Promise<DirectAttachTiming | null> {
     try {
-      const proc = await this.container.exec(["cat", "/run/browsish/attach_timing"], {
-        stdout: "pipe",
-        stderr: "pipe",
-      });
+      const proc = await this.container.exec(
+        [
+          "sh",
+          "-c",
+          'now_ms=$(date +%s%3N); timing=$(cat /run/browsish/attach_timing 2>/dev/null) || exit 1; mtime=$(stat -c %y /run/browsish/attach_timing 2>/dev/null) && mtime_ms=$(date -d "$mtime" +%s%3N 2>/dev/null) || mtime_ms=0; printf "%s\n%s\n%s\n" "$timing" "$now_ms" "$mtime_ms"',
+        ],
+        {
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
       const [stdout, exitCode] = await Promise.all([
         proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
         proc.exitCode,
       ]);
-      const timing = stdout.trim();
-      return exitCode === 0 && timing ? timing : null;
+      if (exitCode !== 0) return null;
+      const lines = stdout.trim().split("\n");
+      const summary = (lines[0] ?? "").trim();
+      if (!summary) return null;
+      const nowMs = Number(lines[1] ?? "0");
+      const mtimeMs = Number(lines[2] ?? "0");
+      const sinceAttachMs =
+        Number.isFinite(nowMs) && Number.isFinite(mtimeMs) && mtimeMs > 0 && nowMs >= mtimeMs
+          ? nowMs - mtimeMs
+          : null;
+      return {
+        summary,
+        attachMs: parseAttachTimingMs(summary),
+        sinceAttachMs,
+      };
     } catch {
       return null;
     }
