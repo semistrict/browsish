@@ -41,6 +41,7 @@ import {
 } from "./capability_link.ts";
 import {
   bouncerClientFor,
+  handleBouncerRequest,
   mcpBearerResource,
   MCP_RESOURCE_PATH,
   type BouncerEnv,
@@ -6500,7 +6501,7 @@ export default {
     const issuerHost = new URL(bouncer.issuer).host;
 
     // --- Bouncer: bouncer.json, /mcp protected resource metadata, /auth/* sign-in routes ---
-    const handled = await bouncer.handleRequest(request);
+    const handled = await handleBouncerRequest(bouncer, request);
     if (handled) return handled;
 
     // --- Streamable HTTP MCP endpoint (/mcp) authenticated via Bouncer ML-DSA-65 JWT access tokens ---

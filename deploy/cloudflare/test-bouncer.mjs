@@ -13,7 +13,12 @@ import {
   createBouncerClientCache,
   generateOriginKeyPair,
 } from "@bouncer/client";
-import { bouncerClientFor, mcpBearerResource, resolveBouncerConfig } from "./src/bouncer.ts";
+import {
+  bouncerClientFor,
+  handleBouncerRequest,
+  mcpBearerResource,
+  resolveBouncerConfig,
+} from "./src/bouncer.ts";
 import {
   friendlyAuthError,
   renderBootingPage,
@@ -176,7 +181,40 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     fetch: bouncer.fetch,
     cache: createBouncerClientCache(),
   });
-  const doc = await client.getWellKnownBouncerJson();
+  const wellKnownRes = await handleBouncerRequest(
+    client,
+    new Request(`${ORIGIN}${WELL_KNOWN_BOUNCER_PATH}`),
+  );
+  assert.equal(wellKnownRes.status, 200);
+  const doc = await wellKnownRes.json();
+  const openedPolicy = await bouncer.openPolicy(doc);
+  assert.equal(openedPolicy.name, "Browsish");
+  assert.deepEqual(openedPolicy.appearance, {
+    style: "clean",
+    radius: "lg",
+    color_scheme: "auto",
+    background_style: "gradient",
+    fonts: {
+      display: "Inter",
+      sans: "Inter",
+      mono: "JetBrains Mono",
+    },
+    light: {
+      background: "#f8fafc",
+      card: "#ffffff",
+      primary: "#0284c7",
+      accent: "#0369a1",
+      border: "#cbd5e1",
+    },
+    dark: {
+      background: "#070b14",
+      card: "#0d1424",
+      primary: "#0284c7",
+      accent: "#38bdf8",
+      border: "#1e293b",
+    },
+    icon_url: `${ORIGIN}/icon-192.png`,
+  });
   const cookieHeader = (res) => res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
   const tokenGrants = [];
   let nowSec = Math.floor(Date.now() / 1000);
