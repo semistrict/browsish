@@ -7947,9 +7947,29 @@ async function mintSshBrowserWsUrl(
     tab: null,
     site: null,
   });
-  const linkId = new URL(linkUrl).pathname.slice("/i/".length);
+  const linkId = new URL(linkUrl).pathname.slice("/i/".length).replace(/\/+$/, "");
+  await registry.markOpened(shardOfLink(linkId), linkId).catch(() => null);
   const key = await linkKey(env.SHARED_SECRET, linkId);
-  const issued = await env.BROWSISH.getByName(ensured.instance.instance_id).issueDeviceGrant(key);
+  const containerStub = env.BROWSISH.getByName(ensured.instance.instance_id);
+  const [issued] = await Promise.all([
+    containerStub.issueDeviceGrant(key),
+    containerStub
+      .fetch(
+        new Request("http://container/_browsish/internal/wake", {
+          method: "POST",
+          headers: {
+            [TRUSTED_INSTANCE_HEADER]: ensured.instance.instance_id,
+            [TRUSTED_MODE_HEADER]: "rw",
+            [TRUSTED_ORIGIN_HEADER]: origin,
+            ...(ensured.instance.start_url
+              ? { [TRUSTED_START_URL_HEADER]: ensured.instance.start_url }
+              : {}),
+          },
+        }),
+      )
+      .then((r) => r.body?.cancel())
+      .catch(() => null),
+  ]);
   const wsOrigin = origin.replace(/^http/, "ws");
   const wsUrl = `${wsOrigin}/i/${linkId}/ws?${ACCESS_TOKEN_PARAM}=${encodeURIComponent(issued.tokens.access)}&session=takeover`;
   return { ok: true, wsUrl };
