@@ -128,6 +128,7 @@ import {
   reportedTabId,
   reportFileKey,
   REPORT_FILES,
+  replayMarkParams,
   setReportStatus,
   type BrowserSide,
   type ReportFileName,
@@ -7892,6 +7893,11 @@ async function serveAdminReports(
     const viewer = new URL(urls.readWriteUrl);
     viewer.pathname = `${viewer.pathname.replace(/\/?$/, "/")}replay.html`;
     viewer.searchParams.set("src", `${base}/files/recording.brec.gz`);
+    // Open on the frame the viewer marked, with the region outlined.
+    const report = await getReport(bucket, id);
+    for (const [key, value] of Object.entries(replayMarkParams(report?.viewer.mark))) {
+      viewer.searchParams.set(key, value);
+    }
     return reply(
       new Response(null, {
         status: 302,

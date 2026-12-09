@@ -8,7 +8,9 @@
 
 import type { LogEntry, Recording } from "../recorder/recording";
 import type { CoreInput, CoreState } from "../renderer/core";
+import type { Rect } from "../bvs/types";
 import type { FramePrint } from "../renderer/host";
+import type { LayerPainters } from "../renderer/paint_probe";
 import { ReplayHost } from "./replay_host.ts";
 
 /** What a replay needs of the core it runs (`RemoteSession` in the viewer). */
@@ -18,6 +20,7 @@ export interface ReplayableCore {
   drainVideo(): Promise<void>;
   restoreState(state: CoreState): void;
   snapshotPng(): Uint8Array | null;
+  paintersIn(rect: Rect): LayerPainters[];
   dispose(): void;
 }
 
@@ -121,6 +124,11 @@ export class Replayer {
   /** A PNG of what the replay shows now. */
   snapshotPng(): Uint8Array | null {
     return this.session.snapshotPng();
+  }
+
+  /** What paints `rect` (CSS px of the recorded view) in the frame shown now. */
+  paintersIn(rect: Rect): LayerPainters[] {
+    return this.session.paintersIn(rect);
   }
 
   dispose(): void {

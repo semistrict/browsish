@@ -7,14 +7,17 @@ import test from "node:test";
 import { handleMcpHttpRequest } from "./src/mcp.ts";
 import { reportTools } from "./src/mcp_reports.ts";
 import { readCapped, receiveReport } from "./src/report_intake.ts";
+import { renderReportDetail } from "./src/reports_admin.ts";
 import { REPORT_FILE_PATH, reportFileUrl, resolveReportFileLink } from "./src/report_links.ts";
 import {
   admitReport,
   getReport,
   listReports,
   newReportId,
+  parseReportMark,
   parseReportRef,
   parseReportUpload,
+  replayMarkParams,
   REPORTS_PER_HOUR,
   reportReference,
   ReportUploadError,
@@ -145,6 +148,59 @@ test("an upload keeps the screenshot and recording only when the viewer included
   );
 });
 
+const MARK = {
+  frame: { drawIndex: 42, t: 3125.5, frameSeq: 977 },
+  shape: "ellipse",
+  rect: { x: 100, y: 200, w: 80, h: 40 },
+  viewport: { w: 1280, h: 800 },
+};
+
+test("a viewer's mark is kept when it is well formed, with its marked frame", async () => {
+  assert.deepEqual(parseReportMark(MARK), MARK);
+  assert.deepEqual(parseReportMark({ ...MARK, frame: null }), { ...MARK, frame: null });
+  for (const bad of [
+    null,
+    "box",
+    { ...MARK, shape: "star" },
+    { ...MARK, rect: { ...MARK.rect, w: Number.NaN } },
+    { ...MARK, rect: { ...MARK.rect, x: 5000 } },
+    { ...MARK, viewport: { w: 0, h: 800 } },
+    { ...MARK, frame: { drawIndex: 1.5, t: 0, frameSeq: 1 } },
+  ]) {
+    assert.equal(parseReportMark(bad), null, JSON.stringify(bad));
+  }
+
+  const files = { screenshot: new Uint8Array([1]), recording: new Uint8Array([2]), marked: new Uint8Array([3]) };
+  const marked = await parseReportUpload(upload({ includeVisuals: true, mark: MARK }, files));
+  assert.deepEqual(marked.viewer.mark, MARK);
+  assert.deepEqual(Object.keys(marked.files).sort(), ["marked.png", "recording.brec.gz", "screenshot.png"]);
+  const onScreenshot = await parseReportUpload(upload({ includeVisuals: true, mark: { ...MARK, frame: null } }, files));
+  assert.equal(onScreenshot.files["marked.png"], undefined, "a mark on the screenshot needs no marked frame");
+  const hidden = await parseReportUpload(upload({ includeVisuals: false, mark: MARK }, files));
+  assert.equal(hidden.viewer.mark, null, "no mark without what the viewer saw");
+
+  assert.deepEqual(replayMarkParams(MARK), { frame: "42", mark: "ellipse:100,200,80,40" });
+  assert.deepEqual(replayMarkParams({ ...MARK, frame: null }), {});
+});
+
+test("an admin's report page leads with the marked frame, the region outlined", async () => {
+  const id = newReportId(1_700_000_000_000, () => 0);
+  const report = {
+    ...reportOf(id, "flicker"),
+    viewer: { ...reportOf(id, "flicker").viewer, mark: MARK },
+    files: { "marked.png": { bytes: 3 }, "screenshot.png": { bytes: 3 }, "recording.brec.gz": { bytes: 3 } },
+  };
+  const html = await renderReportDetail({ report, fileHref: (n) => `/f/${n}`, replayHref: "/replay" }).text();
+  const lead = html.indexOf("What the viewer marked");
+  assert.ok(lead > 0 && lead < html.indexOf("What was on screen"), "the mark comes first");
+  assert.match(html, /<img src="\/f\/marked.png"[^>]*\/><svg viewBox="0 0 1280 800"[^>]*><ellipse class="mark-outline" cx="140" cy="220" rx="40" ry="20"/);
+  assert.match(html, /display frame 42 of the recording/);
+  assert.match(html, /Replay from the marked frame/);
+
+  const old = await renderReportDetail({ report: { ...reportOf(id, "old"), files: {} }, fileHref: (n) => n, replayHref: null }).text();
+  assert.ok(!old.includes("What the viewer marked"), "reports from before marks show as before");
+});
+
 test("stored reports list newest first, by status, a page at a time", async () => {
   const bucket = new FakeR2();
   const ids = [3, 2, 1].map((i) => newReportId(1_700_000_000_000 + i * 1000, () => 0));
@@ -191,10 +247,12 @@ test("admins' MCP tools list, read and resolve reports; others do not get them",
   const bucket = new FakeR2();
   const id = newReportId(1_700_000_000_000, () => 0);
   const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
-  await storeReport(bucket, reportOf(id, "the header jitters"), {
+  const base = reportOf(id, "the header jitters");
+  await storeReport(bucket, { ...base, viewer: { ...base.viewer, mark: MARK } }, {
     "screenshot.png": new Blob([png]),
     "reference.png": new Blob([png]),
     "recording.brec.gz": new Blob([new Uint8Array([1, 2, 3])]),
+    "marked.png": new Blob([png]),
   });
   const extraTools = reportTools({ bucket, secret: SECRET, origin: ORIGIN, actor: "admin-sub" });
   const rpc = async (server, method, params) => {
@@ -226,9 +284,16 @@ test("admins' MCP tools list, read and resolve reports; others do not get them",
   assert.equal(details.viewer, undefined);
   assert.equal(details.untrusted_viewer_content.note, "the header jitters");
   assert.ok(details.links["recording.brec.gz"].startsWith(`${ORIGIN}${REPORT_FILE_PATH}`));
+  assert.deepEqual(details.mark, MARK);
+  const replayQuery = new URLSearchParams(details.replay_query);
+  assert.equal(replayQuery.get("src"), details.links["recording.brec.gz"]);
+  assert.equal(replayQuery.get("frame"), "42");
+  assert.equal(replayQuery.get("mark"), "ellipse:100,200,80,40");
   const images = got.content.filter((c) => c.type === "image");
-  assert.equal(images.length, 2, "both screenshots inline");
+  assert.equal(images.length, 3, "the marked frame and both screenshots inline");
   assert.equal(images[0].data, Buffer.from(png).toString("base64"));
+  const captions = got.content.filter((c) => c.type === "text").slice(1).map((c) => c.text);
+  assert.match(captions[0], /^The frame the viewer marked as wrong: a 80×40 ellipse at \(100, 200\)/);
 
   const updated = await rpc({ backend, extraTools }, "tools/call", {
     name: "browsish_update_report",

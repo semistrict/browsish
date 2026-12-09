@@ -14,6 +14,15 @@ import wasmUrl from "canvaskit-wasm/bin/canvaskit.wasm?url";
 import type { Matrix2d, Paint, PaintOp, Rect, ServerMessage } from "../bvs/types";
 import type { FramePrint, RenderHost } from "./host";
 import { imageShaderMatrix, imageSourceRect, type ImageDimensions } from "./image_geometry";
+import {
+  describeOp,
+  mapRect,
+  opDraws,
+  opLocalBounds,
+  rectsIntersect,
+  type LayerPainters,
+  type OpPainter,
+} from "./paint_probe";
 import { ScrollPredictor, type ScrollPredictorState } from "./scroll";
 import {
   KineticScroller,
@@ -37,6 +46,19 @@ export interface FrameScrollSnapshot {
 }
 
 /** How a scene maps onto the canvas: its CSS size, the viewer's zoom, and how the scene fits. */
+/**
+ * Drawing one layer of a scene alone, to see what it paints (`paintersIn`): on a transparent
+ * canvas, without the layer's opacity or blending, and with `payload` drawing a display list
+ * layer's content in place of its picture.
+ */
+interface LayerProbe {
+  layer: number;
+  payload?: (canvas: Canvas) => void;
+}
+
+/** A display list operation run at most this many times to test whether it paints a region. */
+const MAX_PROBED_OPS = 600;
+
 interface CompositeCamera {
   cssW: number;
   cssH: number;
@@ -282,6 +304,8 @@ export class BrowsishRenderer {
   private kineticLastTickMs = 0;
   private onKineticStep: ((x: number, y: number, dx: number, dy: number) => void) | null = null;
   private onWillComposite: ((snap: FrameScrollSnapshot) => void) | null = null;
+  /** Each display list's operations, kept for `paintersIn` in replays; null live. */
+  private retainedOps: Map<bigint, PaintOp[]> | null = null;
 
   // Perf counters
   private wireBytesTotal = 0;
@@ -693,6 +717,7 @@ export class BrowsishRenderer {
           bounds: msg.bounds,
           ops: msg.ops,
         });
+        this.retainedOps?.set(msg.displayListId, msg.ops);
         this.dirty = true;
         break;
       }
@@ -724,6 +749,7 @@ export class BrowsishRenderer {
           this.pictures.delete(id);
           this.pictureCullRects.delete(id);
           this.pictureDependents.delete(id);
+          this.retainedOps?.delete(id);
         }
         break;
       }
@@ -1156,6 +1182,123 @@ export class BrowsishRenderer {
     };
   }
 
+  /** Keeps each display list's operations from now on, for `paintersIn` (replays only). */
+  retainDisplayListOps(): void {
+    this.retainedOps ??= new Map();
+  }
+
+  /**
+   * What paints `rect` (CSS px of the view) in the scene shown: the layers that put pixels
+   * there and, in display lists, the operations that changed them, in paint order. A lead on
+   * what drew something wrong. Slow (it draws each layer alone, and runs each operation that
+   * could reach the region one at a time, into an offscreen surface), and changes no state.
+   */
+  paintersIn(rect: Rect): LayerPainters[] {
+    const scene = this.latestScene;
+    if (!scene) return [];
+    const ck = this.ck;
+    const camera = this.compositeCamera(scene);
+    const W = this.canvasEl.width;
+    const H = this.canvasEl.height;
+    const pxX = camera.cssW > 0 ? W / camera.cssW : this.dpr;
+    const pxY = camera.cssH > 0 ? H / camera.cssH : this.dpr;
+    const l = Math.max(0, Math.floor(rect[0] * pxX));
+    const t = Math.max(0, Math.floor(rect[1] * pxY));
+    const r = Math.min(W, Math.ceil(rect[2] * pxX));
+    const b = Math.min(H, Math.ceil(rect[3] * pxY));
+    if (r <= l || b <= t) return [];
+    const device: Rect = [l, t, r, b];
+    const surface = this.surface.makeSurface({
+      width: W,
+      height: H,
+      colorType: ck.ColorType.RGBA_8888,
+      alphaType: ck.AlphaType.Premul,
+      colorSpace: ck.ColorSpace.SRGB,
+    });
+    if (!surface) return [];
+    const read = (): Uint8Array => {
+      surface.flush();
+      const snap = surface.makeImageSnapshot();
+      try {
+        const px = snap.readPixels(l, t, {
+          width: r - l,
+          height: b - t,
+          colorType: ck.ColorType.RGBA_8888,
+          alphaType: ck.AlphaType.Premul,
+          colorSpace: ck.ColorSpace.SRGB,
+        });
+        return px instanceof Uint8Array ? px : new Uint8Array(0);
+      } finally {
+        snap.delete();
+      }
+    };
+    const painted = (px: Uint8Array) => px.some((v, i) => i % 4 === 3 && v !== 0);
+    const same = (a: Uint8Array, c: Uint8Array) => a.length === c.length && a.every((v, i) => v === c[i]);
+    const toCss = (d: Rect): Rect => [d[0] / pxX, d[1] / pxY, d[2] / pxX, d[3] / pxY];
+
+    const found: LayerPainters[] = [];
+    try {
+      const canvas = surface.getCanvas();
+      for (const [index, layer] of scene.layers.entries()) {
+        this.drawScene(canvas, scene, camera, { layer: index });
+        if (!painted(read())) continue;
+        const payload = layer.payload;
+        const id =
+          payload.kind === "DisplayList"
+            ? String(payload.displayListId)
+            : payload.kind === "ExternalTexture"
+              ? String(payload.surfaceId)
+              : "";
+        const entry: LayerPainters = { layer: index, payload: payload.kind, id, ops: null, untested: 0 };
+        found.push(entry);
+        const ops = payload.kind === "DisplayList" ? this.retainedOps?.get(payload.displayListId) : undefined;
+        if (!ops) continue;
+        // Run the list's operations one at a time; an operation that could reach the region is
+        // tested by whether the region's pixels changed.
+        const hits: OpPainter[] = [];
+        let tested = 0;
+        this.drawScene(canvas, scene, camera, {
+          layer: index,
+          payload: (c) => {
+            let before = read();
+            for (const [i, op] of ops.entries()) {
+              if (op.kind === "SaveLayer") {
+                c.save(); // its alpha and blending do not change what it covers
+                continue;
+              }
+              if (!opDraws(op)) {
+                this.replayOp(c, op);
+                continue;
+              }
+              const local = opLocalBounds(op);
+              const where = local ? mapRect(c.getTotalMatrix(), local) : null;
+              if (where && !rectsIntersect(where, device)) {
+                this.replayOp(c, op);
+                continue;
+              }
+              if (tested >= MAX_PROBED_OPS) {
+                entry.untested += 1;
+                this.replayOp(c, op);
+                continue;
+              }
+              tested += 1;
+              this.replayOp(c, op);
+              const after = read();
+              if (!same(before, after)) {
+                hits.push({ index: i, kind: op.kind, bounds: where ? toCss(where) : null, what: describeOp(op) });
+              }
+              before = after;
+            }
+          },
+        });
+        entry.ops = hits;
+      }
+    } finally {
+      surface.delete();
+    }
+    return found;
+  }
+
   /** Compiles every display list waiting to be. */
   compilePending(): void {
     this.flushPendingDisplayLists(Infinity);
@@ -1469,7 +1612,12 @@ export class BrowsishRenderer {
   }
 
   /** Draws `scene` onto `canvas`, the size of this one, as `camera` places it. */
-  private drawScene(canvas: Canvas, scene: SceneFrameMsg, camera: CompositeCamera): void {
+  private drawScene(
+    canvas: Canvas,
+    scene: SceneFrameMsg,
+    camera: CompositeCamera,
+    probe: LayerProbe | null = null,
+  ): void {
     const ck = this.ck;
     const { cssW, cssH, zoom, fit } = camera;
     const pxPerCssX = cssW > 0 ? this.canvasEl.width / cssW : this.dpr;
@@ -1480,7 +1628,9 @@ export class BrowsishRenderer {
       : scene.viewportH;
 
     canvas.save();
-    if (zoom.scale < 1 || fit.letterboxed) {
+    if (probe) {
+      canvas.clear(ck.TRANSPARENT);
+    } else if (zoom.scale < 1 || fit.letterboxed) {
       canvas.clear(argbToColor4f(ck, 0xff070b14));
     } else {
       canvas.clear(argbToColor4f(ck, scene.clearColor));
@@ -1496,7 +1646,7 @@ export class BrowsishRenderer {
     if (fit.scale !== 1) {
       canvas.scale(fit.scale, fit.scale);
     }
-    if ((zoom.scale < 1 || fit.letterboxed) && scene.viewportW > 0 && scene.viewportH > 0) {
+    if (!probe && (zoom.scale < 1 || fit.letterboxed) && scene.viewportW > 0 && scene.viewportH > 0) {
       canvas.clipRect([0, 0, scene.viewportW, scene.viewportH], ck.ClipOp.Intersect, false);
       const bg = new ck.Paint();
       bg.setColor(argbToColor4f(ck, scene.clearColor));
@@ -1504,7 +1654,8 @@ export class BrowsishRenderer {
       bg.delete();
     }
 
-    for (const layer of scene.layers) {
+    for (const [index, layer] of scene.layers.entries()) {
+      if (probe && index !== probe.layer) continue;
       // Defense in depth: never apply destructive Porter-Duff mask blend modes
       // (Clear=5, DstIn=8, DstOut=10) directly onto the flattened root canvas.
       if (layer.blendMode === 5 || layer.blendMode === 8 || layer.blendMode === 10) {
@@ -1597,10 +1748,11 @@ export class BrowsishRenderer {
       canvas.concat([sx, kx, tx, ky, sy, ty, 0, 0, 1]);
 
       const needsLayer =
-        layer.opacity < 0.999 ||
+        !probe &&
+        (layer.opacity < 0.999 ||
         layer.blendMode !== 0 ||
         layer.filterBlurSigma > 0 ||
-        layer.backdropBlurSigma > 0;
+        layer.backdropBlurSigma > 0);
 
       if (needsLayer) {
         const lp = new ck.Paint();
@@ -1645,7 +1797,9 @@ export class BrowsishRenderer {
         lp.delete();
       }
 
-      if (layer.payload.kind === "DisplayList") {
+      if (layer.payload.kind === "DisplayList" && probe?.payload) {
+        probe.payload(canvas);
+      } else if (layer.payload.kind === "DisplayList") {
         const pic = this.pictures.get(layer.payload.displayListId);
         if (pic) {
           canvas.drawPicture(pic);

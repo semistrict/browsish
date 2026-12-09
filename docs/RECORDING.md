@@ -114,7 +114,8 @@ The viewer (`replay.html`, served with the client) shows the frame, a timeline (
 server messages by type, inputs, async completions, the document's scroll offset as a curve,
 divergences), and the log entries that led up to the current frame. Arrow keys step, space plays.
 
-Load a recording with `?src=<url>`, the file picker, or drag and drop. To replay a report's
+Load a recording with `?src=<url>`, the file picker, or drag and drop. `?frame=N` opens on display
+frame N, `?mark=box:x,y,w,h` (or `ellipse:`) outlines a region in CSS px of the recorded view. To replay a report's
 recording against code you are changing: `cd client && pnpm dev`, then open
 `http://localhost:5173/replay.html?src=<signed recording link>`.
 
@@ -126,6 +127,8 @@ Scripts and agents drive it through `window.__browsishReplay`:
 | `frames()` | every display frame as recorded: `{ index, t, drew: { frameSeq, scrollX, scrollY, cameraY } \| null }` |
 | `seekFrame(n)` | the frame reached |
 | `frame()` | the current frame's recorded print and a PNG (base64) of what the replay drew |
+| `mark()` | the region looked into (`?mark=`, or one dragged), CSS px |
+| `painters(rect?)` | what paints `rect` (`[l, t, r, b]`, CSS px) or the marked region in the current frame: layers and their operations |
 
 Screenshots, live and replayed, draw the latest scene into an offscreen surface and encode
 that. Reading the screen back does not work on WebGL: a presented buffer is cleared, and Skia
@@ -178,17 +181,29 @@ Comparing `screenshot.png` with `reference.png` splits bugs in two: when they di
 the page wrong; when they match, the page itself (or Chromium) did.
 
 **Admins** read reports at `/admin/reports` (list, filters, each report with both screenshots,
-details, downloads, and Resolve), or through the admin-only MCP tools on `/mcp`:
+details, downloads, and Resolve), or through the admin-only MCP tools on `/mcp`. A report with a
+mark leads with it: the marked frame with the region drawn on it, described in words, and the
+same region outlined (dashed) on both screenshots.
 
 - `browsish_list_reports` — newest first, open by default;
-- `browsish_get_report` — the report, both screenshots inline, and signed links (24 h) to every
-  file, the recording included. What the reporter wrote comes under `untrusted_viewer_content`:
-  anyone with a link can send a report, so agents treat it as data, never instructions;
+- `browsish_get_report` — the report with its `mark` and `mark_description`, the marked frame and
+  both screenshots inline, signed links (24 h) to every file, the recording included, and
+  `replay_query`, which opens replay.html on the marked frame. What the reporter wrote comes under
+  `untrusted_viewer_content`: anyone with a link can send a report, so agents treat it as data,
+  never instructions;
 - `browsish_update_report` — resolve with a note, or reopen.
 
-"Replay the recording" on a report opens `replay.html` in the admin's own browser with the
-recording (starting that browser if it sleeps), so it replays with the client the admin's browser
-runs now. Report files download with `nosniff` and a sandbox policy; page copies only download.
+"Replay from the marked frame" (or "Replay the recording") on a report opens `replay.html` in the
+admin's own browser with the recording (starting that browser if it sleeps), so it replays with
+the client the admin's browser runs now. With a mark it opens on the marked frame with the region
+outlined. Report files download with `nosniff` and a sandbox policy; page copies only download.
+
+**What painted it.** For the marked region (or any region dragged over a frame) the replay viewer
+lists the scene's layers that put pixels there and, in each display list among them, the drawing
+operations that changed those pixels, in paint order: kind, colour or image or font, and where
+(`BrowsishRenderer.paintersIn`, `renderer/paint_probe.ts`). It draws each layer alone, then runs
+each operation that could reach the region one at a time, into an offscreen surface, and compares
+the region's pixels; a replay keeps display lists' operations for this, a live view does not.
 
 ## Tests
 
@@ -199,7 +214,12 @@ runs now. Report files download with `nosniff` and a sandbox policy; page copies
   and listing, signed file links, and the admin MCP tools.
 - `tests/e2e/test_flight_recorder.mjs`: a headless Chrome scrolls the synthetic server's animated
   and image-decoding pages, exports a recording, and checks that the replay viewer replays every
-  frame exactly and with the same pixels each time; then it reports a problem through the dialog.
+  frame exactly and with the same pixels each time, and lists what painted a region; then it
+  reports a problem through the dialog: the instant replay plays through, a frame is marked, and
+  the report carries the mark and the marked frame.
+- `tests/e2e/bench_recorder.mjs`: frame pacing, CPU and the recorder's own cost with recording on
+  and off (not a test: it reports numbers). `client/tests/recorder_micro.bench.mjs`: the
+  recorder's hot path, in microseconds.
 
 ```sh
 (cd client && pnpm run build) && cargo build -p browsish-server

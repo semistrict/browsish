@@ -37,6 +37,7 @@ import {
   MEDIA_CODEC_BIT_VP9,
   SEAT_SPECTATOR,
   type A11yActionKind,
+  type Rect,
   type ServerMessage,
 } from "../bvs/types";
 import { FlightRecorder } from "../recorder/flight_recorder";
@@ -53,6 +54,7 @@ import {
   type RenderMode,
 } from "./engine";
 import type { RenderHost } from "./host";
+import type { LayerPainters } from "./paint_probe";
 import { ScrollWireCoalescer } from "./scroll";
 import type {
   RecordingExport,
@@ -265,6 +267,8 @@ export class RemoteSession {
       options.nativeImageDecode,
       options.forceSoftware,
     );
+    // A replay may be asked what painted a region (`paintersIn`).
+    renderer.retainDisplayListOps();
     const config: RemoteSessionConfig = {
       wsUrl: "",
       wtUrl: null,
@@ -298,6 +302,11 @@ export class RemoteSession {
   /** A PNG of the latest scene as the core would draw it now; it leaves the core as it is. */
   snapshotPng(): Uint8Array | null {
     return this.renderer.snapshotPng();
+  }
+
+  /** What paints `rect` (CSS px of the view) in the scene shown (a replay's diagnosis). */
+  paintersIn(rect: Rect): LayerPainters[] {
+    return this.renderer.paintersIn(rect);
   }
 
   /** Compiles every display list waiting to be, as a replay's keyframe needs. */

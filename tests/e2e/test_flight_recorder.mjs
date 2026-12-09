@@ -149,6 +149,13 @@ try {
   await assertShowsPage(replay, first, "the replayed frame");
   assert.equal(again, first, "replaying a frame again draws the same pixels");
 
+  // What painted a region of that frame: layers, and the drawing operations in them.
+  const painters = await replay.evaluate("window.__browsishReplay.painters([100, 100, 400, 300])");
+  const ops = painters.flatMap((p) => p.ops ?? []);
+  console.log(`painters: ${painters.length} layers, ${ops.length} operations, e.g. ${ops[0]?.what}`);
+  assert.ok(painters.length > 0 && ops.length > 0, `something paints the region: ${JSON.stringify(painters).slice(0, 400)}`);
+  assert.ok(ops.every((o) => o.bounds === null || (o.bounds[2] > 100 && o.bounds[0] < 400)), "the operations reach it");
+
   // "Report a problem" (Alt+B) captures the moment; a server without the reports endpoint (this
   // one) offers the report as a zip of its files instead. The viewer's tab went to the background
   // when the replay's opened: bring it back.

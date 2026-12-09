@@ -1,8 +1,9 @@
 // Admin pages for problem reports (reports.ts): /admin/reports lists them, /admin/reports/<id>
-// shows one with the viewer's and Chromium's screenshots side by side, its details, a link to
-// replay its recording, and a form to resolve it.
+// shows one: first the frame the viewer marked with the region they marked, then the viewer's
+// and Chromium's screenshots side by side (the region outlined on both), its details, a link
+// that replays its recording from the marked frame, and a form to resolve it.
 
-import type { ReportStatus, ReportSummary, StoredReport } from "./reports.ts";
+import type { ReportMark, ReportStatus, ReportSummary, StoredReport } from "./reports.ts";
 import { escapeHtml, SHARED_STYLES } from "./ui.ts";
 
 export const ADMIN_REPORTS_PATH = "/admin/reports";
@@ -29,6 +30,12 @@ const PAGE_STYLES = `
   figure { margin: 0; }
   figure img { width: 100%; border: 1px solid var(--border); border-radius: 8px; background: #000; }
   figcaption { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .marked { position: relative; display: block; }
+  .marked img { display: block; }
+  .marked svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .mark-outline { fill: rgba(244, 63, 94, 0.12); stroke: #f43f5e; stroke-width: 3; }
+  .mark-outline.dashed { fill: none; stroke-dasharray: 6 4; stroke-width: 2; }
+  .lead { max-width: 820px; }
   .missing { padding: 24px; border: 1px dashed var(--border); border-radius: 8px; color: var(--dim); font-size: 13px; }
   .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
   pre { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px;
@@ -105,6 +112,26 @@ export function renderReportList(params: {
   );
 }
 
+/** An SVG outlining `mark` over an image of its viewport (dashed: the same region elsewhere). */
+export function markOverlaySvg(mark: ReportMark, dashed = false): string {
+  const { rect, viewport } = mark;
+  const cls = `mark-outline${dashed ? " dashed" : ""}`;
+  const shape =
+    mark.shape === "ellipse"
+      ? `<ellipse class="${cls}" cx="${rect.x + rect.w / 2}" cy="${rect.y + rect.h / 2}" rx="${rect.w / 2}" ry="${rect.h / 2}" vector-effect="non-scaling-stroke" />`
+      : `<rect class="${cls}" x="${rect.x}" y="${rect.y}" width="${rect.w}" height="${rect.h}" rx="4" vector-effect="non-scaling-stroke" />`;
+  return `<svg viewBox="0 0 ${viewport.w} ${viewport.h}" preserveAspectRatio="none" aria-hidden="true">${shape}</svg>`;
+}
+
+/** Where a mark is, in words. */
+export function describeMark(mark: ReportMark): string {
+  const { rect } = mark;
+  const where = `a ${Math.round(rect.w)}×${Math.round(rect.h)} ${mark.shape === "ellipse" ? "ellipse" : "box"} at (${Math.round(rect.x)}, ${Math.round(rect.y)}) of the ${mark.viewport.w}×${mark.viewport.h} viewport`;
+  return mark.frame
+    ? `${where}, on display frame ${mark.frame.drawIndex} of the recording (${(mark.frame.t / 1000).toFixed(2)} s in, scene ${mark.frame.frameSeq})`
+    : `${where}, on the screenshot taken when Report was pressed`;
+}
+
 function json(value: unknown): string {
   return escapeHtml(JSON.stringify(value, null, 2));
 }
@@ -118,13 +145,25 @@ export function renderReportDetail(params: {
 }): Response {
   const { report, fileHref, replayHref } = params;
   const { viewer, browser } = report;
+  const mark = viewer.mark ?? null;
   const shot = (name: "screenshot.png" | "reference.png", caption: string) => {
     const missing = browser.missing[name];
+    // The marked region, outlined where it lies on this picture too.
+    const overlay = mark ? markOverlaySvg(mark, mark.frame !== null || name === "reference.png") : "";
     const body = report.files[name]
-      ? `<a href="${fileHref(name)}"><img src="${fileHref(name)}" alt="${escapeHtml(caption)}" /></a>`
+      ? `<a class="marked" href="${fileHref(name)}"><img src="${fileHref(name)}" alt="${escapeHtml(caption)}" />${overlay}</a>`
       : `<div class="missing">${escapeHtml(missing ? `Not captured: ${missing}` : "Not included")}</div>`;
     return `<figure><figcaption>${escapeHtml(caption)}</figcaption>${body}</figure>`;
   };
+  const markedName = mark?.frame ? "marked.png" : "screenshot.png";
+  const lead = mark
+    ? `<h2>What the viewer marked</h2>
+    <figure class="lead"><figcaption>${escapeHtml(describeMark(mark))}</figcaption>${
+      report.files[markedName]
+        ? `<a class="marked" href="${fileHref(markedName)}"><img src="${fileHref(markedName)}" alt="The marked frame" />${markOverlaySvg(mark)}</a>`
+        : `<div class="missing">The marked frame was not included.</div>`
+    }</figure>`
+    : "";
   const downloads = (["recording.brec.gz", "page.mhtml"] as const)
     .filter((name) => report.files[name])
     .map(
@@ -135,7 +174,9 @@ export function renderReportDetail(params: {
     )
     .join("");
   const replay = replayHref
-    ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(replayHref)}">Replay the recording</a>`
+    ? `<a class="btn btn-sm btn-primary" href="${escapeHtml(replayHref)}">${
+        mark?.frame ? "Replay from the marked frame" : "Replay the recording"
+      }</a>`
     : `<span class="sub">No recording${viewer.recordingUnavailable ? `: ${escapeHtml(viewer.recordingUnavailable)}` : ""}.</span>`;
   const resolution = report.resolution
     ? `<div class="banner banner-info">Resolved ${when(report.resolution.at)} by ${escapeHtml(report.resolution.by)}${
@@ -149,6 +190,7 @@ export function renderReportDetail(params: {
     <h1>${escapeHtml(report.reference)} ${statusPill(report.status)}</h1>
     <div class="sub">${when(report.createdAt)}</div>
     ${resolution}
+    ${lead}
     <h2>Note</h2>
     <div class="notebox">${viewer.note ? escapeHtml(viewer.note) : '<span class="sub">(no note)</span>'}</div>
     <h2>What was on screen</h2>

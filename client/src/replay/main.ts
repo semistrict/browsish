@@ -1,8 +1,14 @@
 // The replay viewer (replay.html): loads a flight recording (a file, a dropped file, or
 // `?src=<url>`), runs it through a fresh render core, and steps or plays it frame by frame.
+// `?frame=N` opens on display frame N and `?mark=shape:x,y,w,h` outlines the region a problem
+// report marked there (report/mark.ts); dragging over the frame marks another. For the marked
+// region it lists what painted it: the scene's layers and their drawing operations.
 // `window.__browsishReplay` drives it from scripts and agents (see docs/RECORDING.md).
 
+import type { Rect } from "../bvs/types";
 import { decodeRecording, gunzipIfNeeded, type Recording } from "../recorder/recording";
+import type { LayerPainters } from "../renderer/paint_probe";
+import { MarkLayer, parseMarkParam, type MarkRect } from "../report/mark";
 import { RemoteSession } from "../renderer/session";
 import type { RemoteViewEvent } from "../renderer/worker-protocol";
 import { describeEntry } from "./describe";
@@ -22,6 +28,23 @@ const divergencesEl = $("divergences");
 const emptyEl = $("empty");
 const playBtn = $<HTMLButtonElement>("play");
 const speedSel = $<HTMLSelectElement>("speed");
+const stageEl = $("stage");
+const paintersEl = $("painters");
+
+const query = new URLSearchParams(location.search);
+/** The frame a report marked, and where. */
+const reportMark = parseMarkParam(query.get("mark"));
+const markedFrame = query.has("frame") ? Number(query.get("frame")) : null;
+/** The region looked into: the report's, or one dragged over the frame. */
+let probeRect: MarkRect | null = reportMark?.rect ?? null;
+const marks = new MarkLayer({ w: 1, h: 1 }, {
+  start: () => stop(),
+  change: (rect) => {
+    probeRect = rect;
+    showPainters();
+  },
+});
+stageEl.append(marks.element);
 
 let replayer: Replayer | null = null;
 let timeline: Timeline | null = null;
@@ -49,6 +72,12 @@ async function load(bytes: Uint8Array): Promise<Recording> {
   timeline = new Timeline(timelineCanvas, recording, (t) => void seekTime(t));
   emptyEl.hidden = true;
   const { keyframe, log } = recording;
+  marks.setViewport(keyframe.state.viewport);
+  if (reportMark) {
+    marks.setShape(reportMark.shape);
+    marks.show(reportMark.rect);
+    probeRect = reportMark.rect;
+  }
   const spanMs = log.length > 0 ? log[log.length - 1].t - keyframe.t : 0;
   const vp = keyframe.state.viewport;
   metaEl.textContent =
@@ -59,7 +88,7 @@ async function load(bytes: Uint8Array): Promise<Recording> {
     metaEl.textContent += " · started while the page was still loading: its first frames may differ";
   }
   metaEl.title = meta.userAgent;
-  await seekDraw(0);
+  await seekDraw(markedFrame !== null && Number.isFinite(markedFrame) ? markedFrame : 0);
   return recording;
 }
 
@@ -115,11 +144,79 @@ function render(): void {
           .map((d) => `+${(log[d.entry].t - t0).toFixed(1)} ms: ${d.what}`)
           .join("\n");
   divergencesEl.classList.toggle("bad", divergences.length > 0);
+  placeMarks();
+  showPainters();
+}
+
+/** Lays the mark layer over the frame as drawn. */
+function placeMarks(): void {
+  const s = surface.getBoundingClientRect();
+  const st = stageEl.getBoundingClientRect();
+  Object.assign(marks.element.style, {
+    left: `${s.left - st.left}px`,
+    top: `${s.top - st.top}px`,
+    width: `${s.width}px`,
+    height: `${s.height}px`,
+  });
+}
+
+function asRect(m: MarkRect): Rect {
+  return [m.x, m.y, m.x + m.w, m.y + m.h];
+}
+
+/** What painted the region looked into, in the frame shown. */
+function painters(): LayerPainters[] | null {
+  return replayer && probeRect ? replayer.paintersIn(asRect(probeRect)) : null;
+}
+
+/** The last answer, by frame and region: working it out draws every layer again. */
+let paintersShown = "";
+
+function showPainters(): void {
+  if (!replayer || !probeRect) {
+    paintersEl.textContent = "Drag over the frame to see what painted a region.";
+    paintersShown = "";
+    return;
+  }
+  const n = replayer.drawIndex;
+  const key = `${n}|${probeRect.x},${probeRect.y},${probeRect.w},${probeRect.h}`;
+  if (key === paintersShown) return;
+  if (playing) {
+    paintersEl.textContent = "Pause to see what painted the region.";
+    paintersShown = "";
+    return;
+  }
+  paintersShown = key;
+  const note =
+    reportMark && markedFrame !== null && probeRect === reportMark.rect && n !== markedFrame
+      ? `(The report marked frame ${markedFrame + 1}; this is frame ${n + 1}.)\n`
+      : "";
+  const found = painters() ?? [];
+  if (found.length === 0) {
+    paintersEl.textContent = `${note}Nothing in the scene paints there: what shows is the page's background.`;
+    return;
+  }
+  const lines: string[] = [];
+  for (const p of found) {
+    const what = p.payload === "DisplayList" ? `display list ${p.id}` : p.payload === "ExternalTexture" ? `surface ${p.id}` : "solid color";
+    lines.push(`layer ${p.layer}: ${what}`);
+    if (p.ops === null) {
+      if (p.payload === "DisplayList") lines.push("  (operations not kept)");
+      continue;
+    }
+    for (const op of p.ops) {
+      const b = op.bounds ? ` [${op.bounds.map((v) => Math.round(v)).join(", ")}]` : "";
+      lines.push(`  #${op.index} ${op.what}${b}`);
+    }
+    if (p.untested > 0) lines.push(`  (${p.untested} more operations reach it, not tested)`);
+  }
+  paintersEl.textContent = note + lines.join("\n");
 }
 
 function stop(): void {
   playing = false;
   playBtn.textContent = "▶";
+  showPainters();
 }
 
 async function play(): Promise<void> {
@@ -160,7 +257,10 @@ document.addEventListener("keydown", (ev) => {
   else return;
   ev.preventDefault();
 });
-window.addEventListener("resize", () => timeline?.draw());
+window.addEventListener("resize", () => {
+  timeline?.draw();
+  placeMarks();
+});
 
 fileInput.addEventListener("change", async () => {
   const file = fileInput.files?.[0];
@@ -230,6 +330,11 @@ function toBase64(bytes: Uint8Array): string {
       pngBase64: png ? toBase64(png) : "",
     };
   },
+  /** The region looked into (the report's mark, or one dragged), in CSS px of the view. */
+  mark: () => probeRect,
+  /** What paints `rect` ([l, t, r, b], CSS px) or the marked region, in the frame shown. */
+  painters: (rect?: Rect) =>
+    replayer ? (rect ? replayer.paintersIn(rect) : painters()) : null,
   /** Replays the whole recording and lists where it differs from what was recorded. */
   verify: async () => {
     if (!replayer) return null;
@@ -242,7 +347,7 @@ function toBase64(bytes: Uint8Array): string {
     }));
   },
 };
-const src = new URLSearchParams(location.search).get("src");
+const src = query.get("src");
 if (src) {
   emptyEl.textContent = "Loading recording…";
   fetchRecording(src).then(load).catch(showError);

@@ -11,6 +11,7 @@
 export const REPORT_FILES = {
   "screenshot.png": { contentType: "image/png", from: "viewer" },
   "recording.brec.gz": { contentType: "application/gzip", from: "viewer" },
+  "marked.png": { contentType: "image/png", from: "viewer" },
   "reference.png": { contentType: "image/png", from: "browser" },
   "page.mhtml": { contentType: "multipart/related", from: "browser" },
 } as const;
@@ -18,6 +19,72 @@ export type ReportFileName = keyof typeof REPORT_FILES;
 
 export function isReportFileName(name: string): name is ReportFileName {
   return Object.hasOwn(REPORT_FILES, name);
+}
+
+/** The files a viewer uploads, by their form field. */
+const VIEWER_FILE_FIELDS = {
+  screenshot: "screenshot.png",
+  recording: "recording.brec.gz",
+  marked: "marked.png",
+} as const;
+export type ViewerFileName = (typeof VIEWER_FILE_FIELDS)[keyof typeof VIEWER_FILE_FIELDS];
+
+/**
+ * The frame and region the viewer marked as wrong in the replay of their recording
+ * (client/src/report/mark.ts): a rectangle in the CSS pixels of the recorded viewport, on the
+ * recording's display frame `frame.drawIndex` (marked.png), or on screenshot.png when `frame`
+ * is null.
+ */
+export interface ReportMark {
+  frame: { drawIndex: number; t: number; frameSeq: number } | null;
+  shape: "box" | "ellipse";
+  rect: { x: number; y: number; w: number; h: number };
+  viewport: { w: number; h: number };
+}
+
+const MAX_VIEWPORT_PX = 100_000;
+
+/**
+ * The replay viewer's query for a mark (client/replay.html): `frame`, the display frame to open
+ * on, and `mark`, `shape:x,y,w,h` to outline (client/src/report/mark.ts `parseMarkParam` reads it).
+ */
+export function replayMarkParams(mark: ReportMark | null | undefined): Record<string, string> {
+  if (!mark?.frame) return {};
+  const r = (n: number) => Math.round(n * 10) / 10;
+  const { x, y, w, h } = mark.rect;
+  return { frame: String(mark.frame.drawIndex), mark: `${mark.shape}:${r(x)},${r(y)},${r(w)},${r(h)}` };
+}
+
+/** A viewer's mark, checked: numbers in range, or null. */
+export function parseReportMark(raw: unknown): ReportMark | null {
+  if (!raw || typeof raw !== "object") return null;
+  const m = raw as Record<string, unknown>;
+  const num = (v: unknown, lo: number, hi: number) =>
+    typeof v === "number" && Number.isFinite(v) && v >= lo && v <= hi ? v : null;
+  const vp = m.viewport as Record<string, unknown> | undefined;
+  const w = num(vp?.w, 1, MAX_VIEWPORT_PX);
+  const h = num(vp?.h, 1, MAX_VIEWPORT_PX);
+  if (w === null || h === null) return null;
+  const r = m.rect as Record<string, unknown> | undefined;
+  const rect = { x: num(r?.x, 0, w), y: num(r?.y, 0, h), w: num(r?.w, 0, w), h: num(r?.h, 0, h) };
+  if (rect.x === null || rect.y === null || rect.w === null || rect.h === null) return null;
+  const shape = m.shape === "ellipse" ? "ellipse" : m.shape === "box" ? "box" : null;
+  if (!shape) return null;
+  let frame: ReportMark["frame"] = null;
+  if (m.frame !== null) {
+    const f = m.frame as Record<string, unknown> | undefined;
+    const drawIndex = num(f?.drawIndex, 0, 1e7);
+    const t = num(f?.t, 0, 1e7);
+    const frameSeq = num(f?.frameSeq, 0, Number.MAX_SAFE_INTEGER);
+    if (drawIndex === null || t === null || frameSeq === null || !Number.isInteger(drawIndex)) return null;
+    frame = { drawIndex, t, frameSeq };
+  }
+  return {
+    frame,
+    shape,
+    rect: rect as ReportMark["rect"],
+    viewport: { w, h },
+  };
 }
 
 /** The largest upload taken: a recording of a busy page runs to tens of MB (64 MB at most). */
@@ -38,6 +105,8 @@ export interface ViewerReport {
   context: Record<string, unknown>;
   errors: unknown[];
   recordingUnavailable: string | null;
+  /** What the viewer marked; absent in reports from before marks. */
+  mark?: ReportMark | null;
 }
 
 /** The browser's side of a report, as the Durable Object saw it. */
@@ -127,7 +196,7 @@ export class ReportUploadError extends Error {
 /** The viewer's report and files from a `POST api/reports` body. */
 export async function parseReportUpload(request: Request): Promise<{
   viewer: ViewerReport;
-  files: Partial<Record<"screenshot.png" | "recording.brec.gz", Blob>>;
+  files: Partial<Record<ViewerFileName, Blob>>;
 }> {
   const length = Number(request.headers.get("content-length") ?? "0");
   if (length > MAX_REPORT_UPLOAD_BYTES) {
@@ -160,13 +229,13 @@ export async function parseReportUpload(request: Request): Promise<{
     errors: Array.isArray(raw.errors) ? raw.errors.slice(-500) : [],
     recordingUnavailable:
       typeof raw.recordingUnavailable === "string" ? raw.recordingUnavailable.slice(0, 500) : null,
+    mark: raw.includeVisuals === true ? parseReportMark(raw.mark) : null,
   };
-  const files: Partial<Record<"screenshot.png" | "recording.brec.gz", Blob>> = {};
+  const files: Partial<Record<ViewerFileName, Blob>> = {};
   if (viewer.includeVisuals) {
-    for (const [field, name] of [
-      ["screenshot", "screenshot.png"],
-      ["recording", "recording.brec.gz"],
-    ] as const) {
+    for (const [field, name] of Object.entries(VIEWER_FILE_FIELDS) as [string, ViewerFileName][]) {
+      // A marked frame only comes with a mark on one.
+      if (name === "marked.png" && !viewer.mark?.frame) continue;
       const part = form.get(field);
       if (part instanceof File) files[name] = part;
     }
