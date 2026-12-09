@@ -682,14 +682,27 @@ SkCanvas::SaveLayerStrategy BvsSkCanvas::getSaveLayerStrategy(
     const SkImageFilter* f = rec.fPaint->getImageFilter();
     for (int depth = 0; f && depth < 4; ++depth) {
       const char* name = f->getTypeName();
-      if (name && std::string_view(name) == "SkBlurImageFilter") {
+      if (!name) break;
+      std::string_view sv(name);
+      if (sv == "SkBlurImageFilter") {
         SkRect fast = f->computeFastBounds(SkRect::MakeEmpty());
         if (fast.right() > 0.0f) {
           blur_sigma = fast.right() / 3.0f;
         }
         break;
       }
-      f = f->countInputs() > 0 ? f->getInput(0) : nullptr;
+      // Only unwrap single-input wrappers (e.g. SkCropImageFilter around a CSS
+      // `filter: blur()`). Never descend into multi-input graphs like
+      // SkMergeImageFilter / SkBlendImageFilter (CSS `filter: drop-shadow()`,
+      // used by Chrome DevTools' element-inspector tooltip), where the blur
+      // belongs only to the shadow branch while the foreground must stay sharp.
+      if (f->countInputs() == 1 &&
+          (sv == "SkCropImageFilter" || sv == "SkLocalMatrixImageFilter" ||
+           sv == "SkColorFilterImageFilter")) {
+        f = f->getInput(0);
+      } else {
+        break;
+      }
     }
   }
   ops_.U8(alpha);

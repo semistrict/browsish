@@ -86,8 +86,12 @@
   let activeSocket = null;
   let activeMessageListeners = new Set();
   let overlayReady = false;
-  let overlayEnableIds = new Set();
+  let domDocumentReady = false;
+  let overlaySessionId = undefined;
+  let overlayEnableIds = new Map();
+  let domGetDocIds = new Set();
   let pendingInspect = null;
+  let pendingInspectTimer = 0;
 
   const initialX = params.get("inspectX");
   const initialY = params.get("inspectY");
@@ -133,23 +137,34 @@
       const body = await res.json();
       const backendNodeId = body && typeof body.backendNodeId === "number" ? body.backendNodeId : 0;
       if (backendNodeId > 0) {
-        deliverSyntheticCdpEvent({
+        const evt = {
           method: "Overlay.inspectNodeRequested",
           params: { backendNodeId },
-        });
+        };
+        if (overlaySessionId) {
+          evt.sessionId = overlaySessionId;
+        }
+        deliverSyntheticCdpEvent(evt);
       }
     } catch (err) {
       console.warn("[browsish-devtools] node-at lookup failed:", err);
     }
   }
 
-  function flushPendingInspect() {
+  function schedulePendingInspect(delayMs) {
     if (!pendingInspect || !overlayReady || !activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
       return;
     }
-    const target = pendingInspect;
-    pendingInspect = null;
-    void inspectAtPoint(target.x, target.y);
+    if (pendingInspectTimer) clearTimeout(pendingInspectTimer);
+    pendingInspectTimer = setTimeout(() => {
+      pendingInspectTimer = 0;
+      if (!pendingInspect || !overlayReady || !activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      const target = pendingInspect;
+      pendingInspect = null;
+      void inspectAtPoint(target.x, target.y);
+    }, delayMs);
   }
 
   const NativeWebSocket = window.WebSocket;
@@ -166,7 +181,10 @@
       activeSocket = this;
       activeMessageListeners = new Set();
       overlayReady = false;
-      overlayEnableIds = new Set();
+      domDocumentReady = false;
+      overlaySessionId = undefined;
+      overlayEnableIds = new Map();
+      domGetDocIds = new Set();
       postToParent({
         type: "browsish.devtools.status",
         status: "connecting",
@@ -184,6 +202,7 @@
         if (activeSocket === this) {
           activeSocket = null;
           overlayReady = false;
+          domDocumentReady = false;
         }
         postToParent({
           type: "browsish.devtools.status",
@@ -196,11 +215,18 @@
 
       const origSend = this.send.bind(this);
       this.send = (data) => {
-        if (typeof data === "string" && data.indexOf("Overlay.enable") !== -1) {
+        if (
+          typeof data === "string" &&
+          (data.indexOf("Overlay.enable") !== -1 || data.indexOf("DOM.getDocument") !== -1)
+        ) {
           try {
             const parsed = JSON.parse(data);
-            if (parsed && parsed.method === "Overlay.enable" && parsed.id !== undefined) {
-              overlayEnableIds.add(parsed.id);
+            if (parsed && parsed.id !== undefined) {
+              if (parsed.method === "Overlay.enable") {
+                overlayEnableIds.set(parsed.id, parsed.sessionId);
+              } else if (parsed.method === "DOM.getDocument") {
+                domGetDocIds.add(parsed.id);
+              }
             }
           } catch {
             // Ignore malformed JSON.
@@ -216,12 +242,24 @@
       const inspectInbound = (ev) => {
         if (typeof ev.data !== "string") return false;
         if (shouldFilterEvent(ev.data)) return true;
-        if (overlayEnableIds.size > 0 && ev.data.indexOf('"id"') !== -1) {
+        if ((overlayEnableIds.size > 0 || domGetDocIds.size > 0) && ev.data.indexOf('"id"') !== -1) {
           try {
             const parsed = JSON.parse(ev.data);
-            if (parsed && overlayEnableIds.delete(parsed.id)) {
-              overlayReady = true;
-              setTimeout(flushPendingInspect, 40);
+            if (parsed && parsed.id !== undefined) {
+              if (overlayEnableIds.has(parsed.id)) {
+                overlaySessionId = overlayEnableIds.get(parsed.id);
+                overlayEnableIds.delete(parsed.id);
+                overlayReady = true;
+                // Wait for DOM.getDocument if not done yet (with a fallback timeout
+                // in case the panel isn't Elements) so ElementsPanel's initial <body>
+                // selection never overwrites our right-click Inspect target.
+                schedulePendingInspect(domDocumentReady ? 120 : 600);
+              } else if (domGetDocIds.delete(parsed.id)) {
+                domDocumentReady = true;
+                if (overlayReady) {
+                  schedulePendingInspect(120);
+                }
+              }
             }
           } catch {
             // Ignore parse errors.

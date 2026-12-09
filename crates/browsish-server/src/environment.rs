@@ -93,6 +93,10 @@ impl ClientEnvironment {
         })
     }
 
+    pub(crate) fn color_scheme_str(&self) -> Option<&'static str> {
+        self.color_scheme.map(ColorScheme::as_str)
+    }
+
     /// Applies the known fields to a tab.
     pub(crate) fn apply_to(&self, session: &ChromiumSession) {
         if let Some(scheme) = self.color_scheme {

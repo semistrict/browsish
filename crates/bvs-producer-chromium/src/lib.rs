@@ -2201,14 +2201,40 @@ impl ChromiumSession {
             .ok_or_else(|| ChromiumError::Cdp("Page.captureSnapshot missing data".into()))
     }
 
-    /// Resolves the DOM `backendNodeId` at CSS pixel `(x, y)` for DevTools "Inspect".
+    /// Resolves the DOM `backendNodeId` at viewport CSS pixel `(x, y)` for DevTools "Inspect".
     pub async fn node_at_location(&self, x: f64, y: f64) -> Result<u64, ChromiumError> {
+        // Blink's `DOM.getNodeForLocation` takes document coordinates (it calls
+        // `DocumentToFrame`, subtracting the scroll offset), whereas Browsish's
+        // context-menu coordinates are viewport-relative CSS pixels.
+        let (scroll_x, scroll_y) = match self
+            .cdp
+            .evaluate(json!({
+                "expression": "[window.scrollX || 0, window.scrollY || 0]",
+                "returnByValue": true,
+            }))
+            .await
+        {
+            Ok(val) => {
+                let sx = val
+                    .pointer("/result/value/0")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                let sy = val
+                    .pointer("/result/value/1")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                (sx, sy)
+            }
+            Err(_) => (0.0, 0.0),
+        };
         let res = self
             .cdp_call(
                 "DOM.getNodeForLocation",
                 json!({
-                    "x": x.round() as i32,
-                    "y": y.round() as i32,
+                    "x": (x + scroll_x).round() as i32,
+                    "y": (y + scroll_y).round() as i32,
                     "includeUserAgentShadowDOM": true,
                     "ignorePointerEventsNone": false,
                 }),

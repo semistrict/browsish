@@ -20,7 +20,7 @@ use axum::routing::{get, post};
 use bvs_producer_chromium::ChromiumSession;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
 
 use crate::{AppState, handle_cdp_ws_socket, json_resp};
@@ -322,7 +322,11 @@ async fn handle_devtools_ws(
                     port,
                     "browsish devtools isolated websocket proxy attached"
                 );
-                relay_isolated_devtools_ws(socket, upstream, state).await;
+                relay_isolated_devtools_ws(socket, upstream, Arc::clone(&state)).await;
+                // Closing an isolated DevTools session runs Chromium's EmulationHandler::Disable(),
+                // which clears emulated media (e.g. prefers-color-scheme: dark); re-apply Browsish's
+                // client environment so the page stays in the user's color scheme and timezone.
+                state.apply_environment(&session);
                 return;
             }
             Ok(Err(err)) => {
@@ -343,7 +347,60 @@ async fn handle_devtools_ws(
         }
     }
 
-    handle_cdp_ws_socket(socket, state, session).await;
+    handle_cdp_ws_socket(socket, Arc::clone(&state), Arc::clone(&session), true).await;
+    state.apply_environment(&session);
+}
+
+/// DevTools' `EmulationModel` sends `Emulation.setEmulatedMedia` on startup with
+/// `prefers-color-scheme: ""` (meaning "no DevTools override"). Because Browsish
+/// itself uses `Emulation.setEmulatedMedia` to mirror the user's dark/light mode
+/// onto headless Chromium, an empty value would reset the page to light mode.
+/// Preserve Browsish's active `color_scheme` whenever DevTools leaves
+/// `prefers-color-scheme` unset/empty, while still letting an explicit `"dark"`
+/// or `"light"` override chosen in DevTools' Rendering drawer win.
+pub(crate) fn preserve_environment_color_scheme(
+    raw: &str,
+    default_scheme: Option<&str>,
+) -> Option<String> {
+    let scheme = default_scheme?;
+    if !raw.contains("Emulation.setEmulatedMedia") {
+        return None;
+    }
+    let mut val: Value = serde_json::from_str(raw).ok()?;
+    if val.get("method").and_then(Value::as_str) != Some("Emulation.setEmulatedMedia") {
+        return None;
+    }
+    let obj = val.as_object_mut()?;
+    let params = obj
+        .entry("params")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()?;
+    let features = params
+        .entry("features")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()?;
+    let mut changed = false;
+    let mut found = false;
+    for feat in features.iter_mut() {
+        if feat.get("name").and_then(Value::as_str) == Some("prefers-color-scheme") {
+            found = true;
+            let cur = feat.get("value").and_then(Value::as_str).unwrap_or("");
+            if cur.is_empty() {
+                if let Some(map) = feat.as_object_mut() {
+                    map.insert("value".to_owned(), json!(scheme));
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !found {
+        features.push(json!({
+            "name": "prefers-color-scheme",
+            "value": scheme,
+        }));
+        changed = true;
+    }
+    changed.then(|| val.to_string())
 }
 
 async fn relay_isolated_devtools_ws<S>(
@@ -363,7 +420,18 @@ async fn relay_isolated_devtools_ws<S>(
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
                         state.activity.record_input();
-                        if up_tx.send(TungsteniteMsg::Text(txt.as_str().into())).await.is_err() {
+                        let default_scheme = state
+                            .environment
+                            .lock()
+                            .unwrap()
+                            .current()
+                            .color_scheme_str();
+                        let outbound = preserve_environment_color_scheme(
+                            txt.as_str(),
+                            default_scheme,
+                        );
+                        let payload = outbound.as_deref().unwrap_or(txt.as_str());
+                        if up_tx.send(TungsteniteMsg::Text(payload.into())).await.is_err() {
                             break;
                         }
                     }
@@ -613,5 +681,32 @@ mod tests {
         assert_eq!(assets.rev.as_deref(), Some("abc123def456"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preserves_environment_color_scheme_when_devtools_sends_empty_emulation() {
+        let empty = r#"{"id":7,"method":"Emulation.setEmulatedMedia","params":{"media":"","features":[{"name":"prefers-color-scheme","value":""},{"name":"prefers-reduced-motion","value":""}]}}"#;
+        let rewritten = preserve_environment_color_scheme(empty, Some("dark")).unwrap();
+        let parsed: Value = serde_json::from_str(&rewritten).unwrap();
+        assert_eq!(parsed["params"]["features"][0]["value"], "dark");
+        assert_eq!(parsed["params"]["features"][1]["value"], "");
+
+        // Missing prefers-color-scheme feature gets injected.
+        let missing = r#"{"id":8,"method":"Emulation.setEmulatedMedia","params":{"media":"print"}}"#;
+        let rewritten = preserve_environment_color_scheme(missing, Some("dark")).unwrap();
+        let parsed: Value = serde_json::from_str(&rewritten).unwrap();
+        assert_eq!(parsed["params"]["features"][0]["name"], "prefers-color-scheme");
+        assert_eq!(parsed["params"]["features"][0]["value"], "dark");
+
+        // Explicit user override in DevTools Rendering drawer is respected.
+        let explicit = r#"{"id":9,"method":"Emulation.setEmulatedMedia","params":{"media":"","features":[{"name":"prefers-color-scheme","value":"light"}]}}"#;
+        assert_eq!(preserve_environment_color_scheme(explicit, Some("dark")), None);
+
+        // Unrelated methods and unset environment are untouched.
+        assert_eq!(
+            preserve_environment_color_scheme(r#"{"id":10,"method":"DOM.enable"}"#, Some("dark")),
+            None
+        );
+        assert_eq!(preserve_environment_color_scheme(empty, None), None);
     }
 }

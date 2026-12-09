@@ -2665,7 +2665,7 @@ fn upgrade_cdp_ws(
         )
             .into_response();
     };
-    ws.on_upgrade(move |socket| handle_cdp_ws_socket(socket, state, session))
+    ws.on_upgrade(move |socket| handle_cdp_ws_socket(socket, state, session, false))
         .into_response()
 }
 
@@ -2673,6 +2673,7 @@ async fn handle_cdp_ws_socket(
     socket: WebSocket,
     state: Arc<AppState>,
     session: Arc<ChromiumSession>,
+    preserve_color_scheme: bool,
 ) {
     let _client = state.activity.enter_client();
     let mut proxy = session.open_cdp_proxy();
@@ -2685,7 +2686,22 @@ async fn handle_cdp_ws_socket(
                     Some(Ok(Message::Text(txt))) => {
                         // An agent driving the browser over CDP is using it.
                         state.activity.record_input();
-                        if let Err(err) = proxy.send_raw(&txt) {
+                        let rewritten = if preserve_color_scheme {
+                            let default_scheme = state
+                                .environment
+                                .lock()
+                                .unwrap()
+                                .current()
+                                .color_scheme_str();
+                            devtools::preserve_environment_color_scheme(
+                                txt.as_str(),
+                                default_scheme,
+                            )
+                        } else {
+                            None
+                        };
+                        let payload = rewritten.as_deref().unwrap_or(txt.as_str());
+                        if let Err(err) = proxy.send_raw(payload) {
                             let err_payload = json!({
                                 "error": { "code": -32600, "message": err.to_string() }
                             }).to_string();
