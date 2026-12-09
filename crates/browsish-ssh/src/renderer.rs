@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use bvs_proto::{
-    IDENTITY_MATRIX, ImageEncoding, LayerQuad, LayerQuadKind, Matrix2d, Paint, PaintOp,
+    AxNode, IDENTITY_MATRIX, ImageEncoding, LayerQuad, LayerQuadKind, Matrix2d, Paint, PaintOp,
     PaintShader, PathVerb, Rect, ScrollNode, ServerMessage, TabInfo, TextureCodec,
 };
 use unicode_width::UnicodeWidthChar;
@@ -273,6 +273,7 @@ pub struct TerminalRenderer {
     images: HashMap<u64, DecodedImage>,
     textures: HashMap<u64, DecodedImage>,
     display_lists: HashMap<u64, DisplayList>,
+    ax_nodes: Vec<AxNode>,
     last_scene: Option<SavedScene>,
     prev_cells: Vec<TermCell>,
     dirty: bool,
@@ -293,6 +294,7 @@ impl TerminalRenderer {
             images: HashMap::new(),
             textures: HashMap::new(),
             display_lists: HashMap::new(),
+            ax_nodes: Vec::new(),
             last_scene: None,
             prev_cells: Vec::new(),
             dirty: true,
@@ -486,6 +488,10 @@ impl TerminalRenderer {
             } => {
                 self.chrome.active_tab_id = active_tab_id;
                 self.chrome.tabs = tabs;
+                self.dirty = true;
+            }
+            ServerMessage::AccessibilityTree { nodes, .. } => {
+                self.ax_nodes = nodes;
                 self.dirty = true;
             }
             ServerMessage::UpdateExternalTexture {
@@ -870,6 +876,7 @@ impl TerminalRenderer {
             cell_y_per_css,
             pixels: vec![clear_rgb; sub_w * sub_h],
             text: vec![None; cols * vp_rows],
+            unmapped_glyph_runs: 0,
             fonts: &self.fonts,
             images: &self.images,
             textures: &self.textures,
@@ -937,6 +944,69 @@ impl TerminalRenderer {
                     if let Some(dl) = self.display_lists.get(&display_list_id) {
                         fb.replay_ops(&dl.ops, base_state);
                     }
+                }
+            }
+        }
+
+        // Tier 3 fallback: if a webfont stripped both `cmap` and `post` glyph names (e.g. post v3.0
+        // WOFF2 webfonts), fill unpopulated text regions from Chromium's AccessibilityTree bounds.
+        if !self.ax_nodes.is_empty() && fb.unmapped_glyph_runs > 0 {
+            let (root_sx, root_sy) = scene
+                .scroll_nodes
+                .first()
+                .map(|s| (s.scroll_x, s.scroll_y))
+                .unwrap_or((0.0, 0.0));
+            for node in &self.ax_nodes {
+                let Some(mut b) = node.bounds else { continue };
+                if b.width() < 2.0 || b.height() < 4.0 {
+                    continue;
+                }
+                let text = if !node.value.is_empty() && matches!(node.role.as_str(), "textField" | "searchBox" | "comboBox") {
+                    node.value.as_str()
+                } else if matches!(
+                    node.role.as_str(),
+                    "staticText" | "inlineTextBox" | "link" | "button" | "heading" | "tab" | "menuItem"
+                ) && !node.name.is_empty()
+                {
+                    node.name.as_str()
+                } else {
+                    continue;
+                };
+                b.left -= root_sx;
+                b.right -= root_sx;
+                b.top -= root_sy;
+                b.bottom -= root_sy;
+                if b.bottom < 0.0 || b.top > vp_h || b.right < 0.0 || b.left > vp_w {
+                    continue;
+                }
+                let row = (((b.top + b.bottom) * 0.5) * cell_y_per_css).floor() as isize;
+                if row < 0 || row as usize >= vp_rows {
+                    continue;
+                }
+                let start_col = (b.left * cell_x_per_css).floor().max(0.0) as usize;
+                let max_col = (b.right * cell_x_per_css).ceil().min(cols as f32) as usize;
+                // Only write into cells that weren't already rendered by exact glyph runs.
+                let r = row as usize;
+                let already_has_text = (start_col..max_col.min(cols))
+                    .any(|c| fb.text[r * cols + c].is_some());
+                if already_has_text {
+                    continue;
+                }
+                let bold = node.heading_level > 0 || node.role == "button";
+                let mut col = start_col;
+                for ch in text.chars() {
+                    if ch.is_control() || col >= cols || col >= max_col.max(start_col + 1) {
+                        break;
+                    }
+                    let bg_px = fb.pixels[(r * self.mode.sub_y()).min(sub_h - 1) * sub_w
+                        + (col * self.mode.sub_x()).min(sub_w - 1)];
+                    let fg = if bg_px.luma() >= 128 {
+                        Rgb { r: 20, g: 24, b: 32 }
+                    } else {
+                        Rgb { r: 238, g: 242, b: 248 }
+                    };
+                    fb.put_text_char(r, col, ch, fg, bold, false);
+                    col += ch.width().unwrap_or(1).max(1);
                 }
             }
         }
@@ -1128,6 +1198,7 @@ struct SubpixelCanvas<'a> {
     cell_y_per_css: f32,
     pixels: Vec<Rgb>,
     text: Vec<Option<TextOverlay>>,
+    unmapped_glyph_runs: usize,
     fonts: &'a HashMap<u64, FontCmap>,
     images: &'a HashMap<u64, DecodedImage>,
     textures: &'a HashMap<u64, DecodedImage>,
@@ -1579,8 +1650,13 @@ impl<'a> SubpixelCanvas<'a> {
     ) {
         let Some(clip) = state.clip else { return };
         let Some(cmap) = self.fonts.get(&font_id) else {
+            self.unmapped_glyph_runs += 1;
             return;
         };
+        if !cmap.has_mappings() {
+            self.unmapped_glyph_runs += 1;
+            return;
+        }
         let (fg, alpha) = self.effective_paint_color(paint, state);
         if alpha < 16 {
             return;
