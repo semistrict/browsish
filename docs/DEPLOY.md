@@ -137,6 +137,12 @@ the zone (`cf email-routing rules create`, action `worker`), which forwards it t
 `PRIVACY_FORWARD_TO`, a destination address verified in Email Routing, and bounces it when it
 cannot.
 
+**Session handoff.** The Loopin extension hands a browser session over through
+`/api/handoff/pubkey` and `/api/handoff/session` (`src/handoff.ts`), which answer CORS only for
+the published Loopin extension's origin. `HANDOFF_CORS_ORIGINS`, a comma-separated list of origins
+(such as a development build's `chrome-extension://…`), replaces that origin; it is public, so CI
+reads it from a GitHub repository variable, and every deploy sets it from the environment.
+
 Authentication & dashboard endpoints:
 - `GET /.well-known/bouncer.json` — this origin's ML-DSA-65 public key and its policy sealed to Bouncer (ML-KEM-768 + AES-256-GCM)
 - `GET /` — Bouncer sign-in screen, waitlist status screen, or per-user instance dashboard

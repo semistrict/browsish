@@ -126,6 +126,7 @@ jobs:
           PRIVACY_OPERATOR: ${{ secrets.PRIVACY_OPERATOR }}
           PRIVACY_EMAIL: ${{ secrets.PRIVACY_EMAIL }}
           PRIVACY_FORWARD_TO: ${{ secrets.PRIVACY_FORWARD_TO }}
+          HANDOFF_CORS_ORIGINS: ${{ vars.HANDOFF_CORS_ORIGINS }}
           DEPLOY_MESSAGE: "${{ github.event.head_commit.message || 'manual redeploy' }}"
         run: |
           set -euo pipefail
