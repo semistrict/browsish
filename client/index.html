@@ -706,7 +706,8 @@
       #browsish-chrome-menu-cloud:empty {
         display: none;
       }
-      #btn-menu {
+      #btn-menu,
+      #btn-report {
         position: relative;
         width: 30px;
         height: 30px;
@@ -714,8 +715,13 @@
         border: 1px solid transparent;
         background: transparent;
         color: #cbd5e1;
+        display: grid;
+        place-items: center;
+        flex-shrink: 0;
+        cursor: pointer;
       }
       #btn-menu:hover,
+      #btn-report:hover,
       #btn-menu.open {
         background: rgba(148, 163, 184, 0.14);
         border-color: rgba(148, 163, 184, 0.2);
@@ -1560,7 +1566,7 @@
         display: flex;
       }
       #report-dialog {
-        width: min(460px, 100%);
+        width: min(760px, 100%);
         max-height: 100%;
         overflow-y: auto;
         display: flex;
@@ -1571,6 +1577,10 @@
         border-radius: 12px;
         padding: 16px;
       }
+      /* Taller than the screen: the dialog scrolls; its parts keep their size. */
+      #report-dialog > * {
+        flex-shrink: 0;
+      }
       #report-dialog textarea {
         height: auto;
         padding: 8px 10px;
@@ -1578,18 +1588,108 @@
         font: inherit;
         font-size: 13px;
       }
-      .report-thumb {
+      .report-player {
         display: flex;
-        gap: 10px;
+        flex-direction: column;
+        gap: 8px;
+      }
+      /* The frame at the recorded viewport's aspect (--ar), as large as fits. */
+      .report-stage {
+        position: relative;
+        width: min(100%, calc(46vh * var(--ar, 1.6)));
+        aspect-ratio: var(--ar, 1.6);
+        margin: 0 auto;
+        background: #000;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        overflow: hidden;
+        touch-action: none;
+      }
+      .report-stage > canvas,
+      .report-stage > img,
+      .report-stage > svg {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+      }
+      .report-stage > img[hidden] {
+        display: none;
+      }
+      .mark-layer.drawable {
+        cursor: crosshair;
+      }
+      .mark-outline {
+        fill: rgba(244, 63, 94, 0.12);
+        stroke: #f43f5e;
+        stroke-width: 3;
+      }
+      .report-stage-msg {
+        position: absolute;
+        inset: auto 0 0 0;
+        padding: 6px 10px;
+        font-size: 12px;
+        color: #cbd5e1;
+        pointer-events: none;
+      }
+      .report-stage-msg:empty {
+        display: none;
+      }
+      .report-player-controls,
+      .report-mark-row {
+        display: flex;
+        gap: 8px;
         align-items: center;
       }
-      .report-thumb img {
-        width: 120px;
-        max-height: 90px;
-        object-fit: contain;
+      .report-player-controls[hidden] {
+        display: none;
+      }
+      .report-player-controls input[type="range"] {
+        flex: 1;
+        min-width: 0;
+        accent-color: var(--accent);
+      }
+      .report-time {
+        font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: #94a3b8;
+        min-width: 7ch;
+        text-align: right;
+      }
+      .report-tool {
+        min-width: 32px;
+        height: 28px;
+        padding: 0 8px;
         border: 1px solid var(--border);
         border-radius: 6px;
-        background: #000;
+        background: transparent;
+        color: inherit;
+        font-size: 14px;
+        cursor: pointer;
+        display: inline-grid;
+        place-items: center;
+      }
+      .report-tool[aria-pressed="true"] {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .report-mark-row {
+        flex-wrap: wrap;
+        font-size: 12px;
+        color: #94a3b8;
+      }
+      .report-mark-info {
+        flex: 1 1 200px;
+      }
+      .report-link {
+        border: 0;
+        background: none;
+        padding: 0;
+        color: var(--accent);
+        font: inherit;
+        cursor: pointer;
+      }
+      .report-link[hidden] {
+        display: none;
       }
       .report-option {
         display: flex;
@@ -1610,8 +1710,15 @@
       .report-status a {
         color: var(--accent);
       }
+      /* Send stays in reach however far the dialog scrolls. */
       .report-actions {
         justify-content: flex-end;
+        position: sticky;
+        bottom: -16px;
+        margin: 0 -16px -16px;
+        padding: 10px 16px 16px;
+        background: #0b1220;
+        border-top: 1px solid var(--border);
       }
 
       /* Slide-over drawer (Inbox / Extensions / Permissions / Browser) */
@@ -3381,6 +3488,13 @@
           <input id="url-input" type="text" value="browsish://demo" aria-label="Address bar" spellcheck="false" />
         </form>
         <div id="ext-strip" aria-label="Installed Chrome extensions"></div>
+        <button id="btn-report" type="button" title="Saw something wrong? Report it with a replay of the last few seconds (Alt+B)" aria-label="Report what you just saw">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M3.1 9.6A5.1 5.1 0 1 0 4.3 4.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            <path d="M4.6 1.9v2.8H1.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="8.2" cy="8.4" r="1.7" fill="currentColor" />
+          </svg>
+        </button>
         <button id="btn-menu" class="toolbar-icon-btn" type="button" title="Customize and control Browsish" aria-label="Browser menu" aria-haspopup="menu" aria-expanded="false">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
             <circle cx="8" cy="3.2" r="1.35" />
@@ -3521,6 +3635,13 @@
         <button id="m-btn-fwd" class="m-btn" type="button" aria-label="Forward" disabled>&#8594;</button>
         <button id="m-btn-url" type="button" aria-label="Address bar"><span id="mobile-url-label">browsish</span></button>
         <button id="m-btn-tabs" class="m-btn" type="button" aria-label="Tabs"><span id="mobile-tab-count">1</span></button>
+        <button id="m-btn-report" class="m-btn" type="button" aria-label="Report what you just saw (or tap with three fingers)">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M3.1 9.6A5.1 5.1 0 1 0 4.3 4.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            <path d="M4.6 1.9v2.8H1.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="8.2" cy="8.4" r="1.7" fill="currentColor" />
+          </svg>
+        </button>
         <button id="m-btn-menu" class="m-btn" type="button" aria-label="Menu">⋯<span id="mobile-inbox-dot"></span></button>
         <form id="m-url-form" role="search" novalidate>
           <div class="m-url-input-wrap">

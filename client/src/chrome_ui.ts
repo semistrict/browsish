@@ -1902,7 +1902,8 @@ export class ChromeUiController {
       this.closeDrawer();
     });
 
-    addAction("Report a Problem (Alt+B)", () => {
+    const coarse = window.matchMedia?.("(pointer: coarse)").matches;
+    addAction(`Report What You Just Saw (${coarse ? "three-finger tap" : "Alt+B"})`, () => {
       this.closeDrawer();
       this.cb.reportProblem();
     });

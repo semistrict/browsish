@@ -1,5 +1,10 @@
-// "Report a problem": captures the moment, asks the viewer what went wrong and what to include,
-// and sends the report (see report.ts). Styles: #report-backdrop in index.html.
+// "Report a problem": freezes the moment (the flight recording of the seconds before, and a
+// screenshot), plays those seconds back so the viewer can stop on the frame that looks wrong and
+// mark what is wrong in it, and sends the report (see report.ts). The note is optional: the mark
+// says what words would struggle to. Styles: #report-backdrop in index.html.
+//
+// Nothing here costs anything while browsing: the replay starts when the dialog opens, on a
+// canvas of its own, and is thrown away when it closes.
 
 import {
   captureReport,
@@ -9,6 +14,7 @@ import {
   type ReportChoices,
   type ReportSources,
 } from "./report";
+import { ReplayPlayer } from "./replay_player";
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -26,28 +32,30 @@ function formatMb(bytes: number): string {
 
 export class ReportDialog {
   private readonly backdrop: HTMLDivElement;
+  private readonly playerSlot: HTMLDivElement;
   private readonly note: HTMLTextAreaElement;
-  private readonly thumb: HTMLImageElement;
-  private readonly thumbCaption: HTMLDivElement;
+  private readonly captureInfo: HTMLDivElement;
   private readonly visuals: HTMLInputElement;
   private readonly page: HTMLInputElement;
   private readonly status: HTMLDivElement;
   private readonly send: HTMLButtonElement;
   private readonly cancel: HTMLButtonElement;
+  private readonly sources: ReportSources;
   private capture: Promise<ReportCapture> | null = null;
-  private thumbUrl: string | null = null;
+  private player: ReplayPlayer | null = null;
   private busy = false;
   /** After sending, the dialog only shows the outcome. */
   private done = false;
 
-  constructor(private readonly sources: ReportSources) {
+  constructor(sources: ReportSources) {
+    this.sources = sources;
+    this.playerSlot = el("div", { className: "report-player-slot" });
     this.note = el("textarea", {
       className: "drawer-input",
       placeholder: "What went wrong? (optional)",
-      rows: 4,
+      rows: 2,
     });
-    this.thumb = el("img", { alt: "What you saw" });
-    this.thumbCaption = el("div", { className: "drawer-card-sub" }, "Capturing what you see…");
+    this.captureInfo = el("div", { className: "drawer-card-sub" });
     this.visuals = el("input", { type: "checkbox", checked: true });
     this.page = el("input", { type: "checkbox", checked: false });
     this.status = el("div", { className: "report-status", role: "status" });
@@ -57,9 +65,9 @@ export class ReportDialog {
     const dialog = el(
       "div",
       { id: "report-dialog" },
-      el("div", { className: "drawer-card-title" }, "Report a problem"),
+      el("div", { className: "drawer-card-title" }, "Report what you saw"),
+      this.playerSlot,
       this.note,
-      el("div", { className: "report-thumb" }, this.thumb, this.thumbCaption),
       el(
         "label",
         { className: "report-option" },
@@ -76,6 +84,7 @@ export class ReportDialog {
         this.page,
         el("span", {}, "Include a copy of the page, so it can be reproduced offline"),
       ),
+      this.captureInfo,
       el(
         "div",
         { className: "drawer-card-sub" },
@@ -87,7 +96,7 @@ export class ReportDialog {
     );
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
-    dialog.setAttribute("aria-label", "Report a problem");
+    dialog.setAttribute("aria-label", "Report what you saw");
     this.backdrop = el("div", { id: "report-backdrop" }, dialog);
     document.body.append(this.backdrop);
 
@@ -100,7 +109,17 @@ export class ReportDialog {
     this.backdrop.addEventListener("keydown", (ev) => {
       // Keys typed here are the viewer's, not the remote page's.
       ev.stopPropagation();
-      if (ev.key === "Escape" && !this.busy) this.close();
+      if (ev.key === "Escape" && !this.busy) {
+        this.close();
+        return;
+      }
+      // Keys a focused control uses itself stay with it.
+      const t = ev.target;
+      const ownKeys =
+        t instanceof HTMLTextAreaElement ||
+        (t instanceof HTMLInputElement && t.type !== "checkbox") ||
+        ((t instanceof HTMLButtonElement || t instanceof HTMLInputElement) && ev.key === " ");
+      if (!ownKeys && !this.done && this.player?.handleKey(ev)) ev.preventDefault();
     });
   }
 
@@ -108,9 +127,13 @@ export class ReportDialog {
     return this.backdrop.classList.contains("open");
   }
 
-  /** Opens the dialog, capturing what the viewer sees right now. */
+  /** Opens the dialog, freezing what the viewer saw up to now. */
   open(): void {
     if (this.isOpen) return;
+    // The recording first: nothing after this moment enters it.
+    const capture = captureReport(this.sources);
+    this.capture = capture;
+
     this.done = false;
     this.note.value = "";
     this.note.disabled = false;
@@ -121,40 +144,30 @@ export class ReportDialog {
     this.status.textContent = "";
     this.send.textContent = "Send";
     this.cancel.textContent = "Cancel";
-    this.thumb.hidden = true;
-    this.thumbCaption.textContent = "Capturing what you see…";
+    this.captureInfo.textContent = "Capturing what you saw…";
     this.syncOptions();
+    const player = new ReplayPlayer();
+    this.player = player;
+    this.playerSlot.replaceChildren(player.element);
     this.backdrop.classList.add("open");
-    this.note.focus();
+    this.send.focus();
 
-    const capture = captureReport(this.sources);
-    this.capture = capture;
     void capture.then((c) => {
       if (this.capture !== capture) return;
-      this.showCapture(c);
+      this.captureInfo.textContent =
+        "bytes" in c.recording
+          ? `The ${formatMb(c.recording.bytes.byteLength)} recording covers the seconds before you pressed Report.`
+          : `No recording: ${c.recording.unavailable}.`;
+      void player.load("bytes" in c.recording ? c.recording.bytes : null, c.screenshot);
     });
   }
 
   close(): void {
     this.backdrop.classList.remove("open");
     this.capture = null;
-    if (this.thumbUrl) URL.revokeObjectURL(this.thumbUrl);
-    this.thumbUrl = null;
-  }
-
-  private showCapture(capture: ReportCapture): void {
-    if (capture.screenshot) {
-      if (this.thumbUrl) URL.revokeObjectURL(this.thumbUrl);
-      this.thumbUrl = URL.createObjectURL(
-        new Blob([new Uint8Array(capture.screenshot)], { type: "image/png" }),
-      );
-      this.thumb.src = this.thumbUrl;
-      this.thumb.hidden = false;
-    }
-    this.thumbCaption.textContent =
-      "bytes" in capture.recording
-        ? `Captured when you pressed Report, with the seconds before it (${formatMb(capture.recording.bytes.byteLength)}).`
-        : `Captured when you pressed Report. No recording: ${capture.recording.unavailable}.`;
+    this.player?.dispose();
+    this.player = null;
+    this.playerSlot.replaceChildren();
   }
 
   private syncOptions(): void {
@@ -162,9 +175,11 @@ export class ReportDialog {
     if (!this.visuals.checked) this.page.checked = false;
   }
 
-  private choices(): ReportChoices {
+  private async choices(): Promise<ReportChoices> {
+    const mark = this.visuals.checked ? (this.player?.mark ?? null) : null;
     return {
       note: this.note.value,
+      mark: mark ? { mark, png: await this.player!.markedPng() } : null,
       includeVisuals: this.visuals.checked,
       includePage: this.page.checked,
     };
@@ -190,7 +205,7 @@ export class ReportDialog {
     this.status.textContent = "Preparing…";
     try {
       const capture = await capturing;
-      const choices = this.choices();
+      const choices = await this.choices();
       const result = await submitReport(capture, choices, (share) => {
         this.status.textContent = `Sending… ${Math.round(share * 100)}%`;
       });

@@ -159,17 +159,75 @@ try {
   await waitFor("the recorder to start over", () =>
     viewer.evaluate("window.__browsish.exportRecordingBase64().then((r) => !!r.base64)"),
   15_000);
+  // A few seconds to report on: the animated page, scrolled.
+  await viewer.evaluate(`window.__browsish.navigate("browsish://demo")`);
+  await waitFor("the demo page", async () => (await state())?.url === "browsish://demo", 15_000);
+  await scroll(60, 40);
+  await scroll(-60, 40);
+  await sleep(1_000);
   await viewer.send("Input.dispatchKeyEvent", { type: "rawKeyDown", modifiers: 1, code: "KeyB", key: "b", windowsVirtualKeyCode: 66 });
   await viewer.send("Input.dispatchKeyEvent", { type: "keyUp", modifiers: 1, code: "KeyB", key: "b", windowsVirtualKeyCode: 66 });
   await waitFor("the report dialog", () =>
     viewer.evaluate(`!!document.querySelector("#report-backdrop.open") &&
-      /Captured when you pressed Report, with the seconds before it/.test(document.querySelector("#report-dialog").textContent)`),
+      /recording covers the seconds before you pressed Report/.test(document.querySelector("#report-dialog").textContent)`),
   15_000);
+  // The dialog plays those seconds back on a canvas of its own: wait for it to reach the end.
+  const player = () =>
+    viewer.evaluate(`(() => {
+      const slider = document.querySelector("#report-dialog input[type=range]");
+      const controls = document.querySelector(".report-player-controls");
+      return {
+        shown: !!slider && !controls.hidden,
+        value: Number(slider?.value),
+        max: Number(slider?.max),
+        message: document.querySelector(".report-stage-msg")?.textContent,
+        still: !document.querySelector(".report-still")?.hidden,
+      };
+    })()`);
+  let lastPlayer;
+  const played = await waitFor("the instant replay to play through", async () => {
+    const p = (lastPlayer = await player());
+    return p.shown && p.max >= 20 && p.value === p.max ? p : null;
+  }, 30_000).catch((err) => {
+    throw new Error(`${err.message}; the player: ${JSON.stringify(lastPlayer)}`);
+  });
+  console.log(`instant replay: ${played.max + 1} frames`);
+  // Scrub back to the middle and mark a region of that frame.
+  await viewer.evaluate(`(() => {
+    const slider = document.querySelector("#report-dialog input[type=range]");
+    slider.value = String(Math.floor(${played.max} / 2));
+    slider.dispatchEvent(new Event("input"));
+  })()`);
+  const stage = await viewer.evaluate(`(() => {
+    const r = document.querySelector(".report-stage .mark-layer").getBoundingClientRect();
+    return { x: r.left, y: r.top, w: r.width, h: r.height };
+  })()`);
+  const at = (fx, fy) => ({ x: stage.x + stage.w * fx, y: stage.y + stage.h * fy });
+  const from = at(0.25, 0.25);
+  const to = at(0.5, 0.5);
+  await viewer.send("Input.dispatchMouseEvent", { type: "mousePressed", ...from, button: "left", buttons: 1, clickCount: 1 });
+  for (let i = 1; i <= 5; i++) {
+    const x = from.x + ((to.x - from.x) * i) / 5;
+    const y = from.y + ((to.y - from.y) * i) / 5;
+    await viewer.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "left", buttons: 1 });
+  }
+  await viewer.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...to, button: "left", buttons: 0, clickCount: 1 });
+  await waitFor("the mark", () =>
+    viewer.evaluate(`/Marked the frame at/.test(document.querySelector(".report-mark-info").textContent)`),
+  5_000);
   await viewer.evaluate(`(() => {
     document.querySelector("#report-dialog textarea").value = "the cards jitter while scrolling";
     [...document.querySelectorAll("#report-dialog button")].find((b) => b.textContent === "Send").click();
   })()`);
-  const wanted = ["report.json", "screenshot.png", "recording.brec.gz", "the cards jitter while scrolling"];
+  const wanted = [
+    "report.json",
+    "screenshot.png",
+    "recording.brec.gz",
+    "marked.png",
+    "the cards jitter while scrolling",
+    '"shape": "box"',
+    '"drawIndex"',
+  ];
   const zip = await waitFor("the report download", () =>
     viewer.evaluate(`(async () => {
       const link = document.querySelector("#report-dialog .report-status a[download]");

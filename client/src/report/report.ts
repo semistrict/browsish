@@ -1,10 +1,13 @@
 // A problem report: what the viewer saw and how it was doing at the moment they pressed
-// "Report a problem", their note, and the flight recording of the seconds before.
+// "Report a problem", the flight recording of the seconds before, the frame and region they
+// marked in its replay, and their note.
 //
 // It goes to `POST api/reports` (deploy/cloudflare/src/reports.ts) as multipart/form-data:
 //   report     JSON (`ReportBody`)
 //   screenshot image/png, what the viewer drew            (only with `includeVisuals`)
 //   recording  gzip of a .brec flight recording            (only with `includeVisuals`)
+//   marked     image/png, the frame the viewer marked      (only with `includeVisuals` and a
+//              mark on a replayed frame; `mark` in the JSON says where)
 // The server adds its own side (Chromium's screenshot of the same tab, the page copy when
 // `includePage`, the browser's version and state). A server without the endpoint (a local
 // browsish-server) gets none: the viewer can download the report as a zip instead.
@@ -13,6 +16,7 @@ import { gzip } from "../recorder/recording";
 import type { RecordingExport } from "../renderer/worker-protocol";
 import { zipStore } from "../zip";
 import type { DiagnosticEntry } from "./diagnostics_log";
+import type { ReportMark } from "./mark";
 
 /** Where a report's parts come from. */
 export interface ReportSources {
@@ -34,6 +38,8 @@ export interface ReportCapture {
 
 export interface ReportChoices {
   note: string;
+  /** What the viewer marked, and a PNG of the replayed frame it is on (null: the screenshot). */
+  mark: { mark: ReportMark; png: Uint8Array | null } | null;
   /** Screenshot and recording: they show the page. */
   includeVisuals: boolean;
   /** Ask the server for an offline copy of the page (MHTML). */
@@ -51,6 +57,8 @@ export interface ReportBody {
   errors: DiagnosticEntry[];
   /** Why there is no recording, when there is none. */
   recordingUnavailable: string | null;
+  /** The frame and region the viewer marked as wrong, if they did. */
+  mark: ReportMark | null;
 }
 
 export type SubmitResult =
@@ -86,10 +94,11 @@ function reportBody(capture: ReportCapture, choices: ReportChoices): ReportBody 
     context: capture.context,
     errors: capture.errors,
     recordingUnavailable,
+    mark: choices.includeVisuals ? (choices.mark?.mark ?? null) : null,
   };
 }
 
-/** The report's files: report.json, and with visuals screenshot.png and recording.brec.gz. */
+/** The report's files: report.json, and with visuals screenshot.png, recording.brec.gz, marked.png. */
 async function reportFiles(
   capture: ReportCapture,
   choices: ReportChoices,
@@ -105,6 +114,9 @@ async function reportFiles(
     const gz = await gzip(capture.recording.bytes);
     files.push({ name: "recording.brec.gz", type: "application/gzip", data: new Uint8Array(gz) });
   }
+  if (choices.includeVisuals && choices.mark?.png) {
+    files.push({ name: "marked.png", type: "image/png", data: new Uint8Array(choices.mark.png) });
+  }
   return files;
 }
 
@@ -112,6 +124,7 @@ const FORM_FIELDS: Record<string, string> = {
   "report.json": "report",
   "screenshot.png": "screenshot",
   "recording.brec.gz": "recording",
+  "marked.png": "marked",
 };
 
 /** Sends the report; `onProgress` gets the share uploaded so far (0..1). */

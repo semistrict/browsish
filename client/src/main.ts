@@ -44,6 +44,7 @@ import { createRemoteView, type RemoteView, type RemoteViewEvent } from "./remot
 import { diagnostics } from "./report/diagnostics_log";
 import type { RecorderStats } from "./recorder/cost_meter";
 import { RECORDER_MAX_BYTES } from "./recorder/flight_recorder";
+import { onThreeFingerTap } from "./report/gesture";
 import { ReportDialog } from "./report/report_dialog";
 import { NET_PROFILES } from "./transport/netsim";
 import {
@@ -2632,6 +2633,10 @@ async function boot() {
     });
     reportDialog.open();
   };
+  // One obvious action: a toolbar button, Alt+B, and a three-finger tap on touch screens.
+  document.getElementById("btn-report")?.addEventListener("click", () => openReport());
+  document.getElementById("m-btn-report")?.addEventListener("click", () => openReport());
+  onThreeFingerTap(canvas, () => openReport());
 
   (window as unknown as Record<string, unknown>).__browsish = {
     navigate: (url: string) => {

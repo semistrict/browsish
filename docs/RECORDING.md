@@ -1,8 +1,10 @@
 # Flight recordings and problem reports
 
-Every web viewer keeps a rolling, replayable recording of the last 5–10 seconds of its renderer.
-"Report a problem" sends it, with screenshots and diagnostics, to the deployment's admins, who
-replay it frame by frame.
+Every web viewer keeps a rolling, replayable recording of the last 5–10 seconds of its renderer,
+like a dashcam: something odd flashes on screen, the viewer presses Report, and those seconds are
+already saved. The report dialog plays them back; the viewer stops on the frame that looks wrong
+and marks what is wrong in it. The report goes, with screenshots and diagnostics, to the
+deployment's admins, who land on the marked frame and can replay it frame by frame.
 
 ## The render core is deterministic
 
@@ -135,13 +137,32 @@ reporter's GPU replays on their device (the same `replay.html`).
 
 ## Problem reports
 
-**Viewer** (`client/src/report/`): "Report a problem" in the menu drawer's Chrome tab, or Alt+B.
-Opening it freezes the moment: it exports the recording, then takes a screenshot. The viewer adds
-a note and chooses whether to include what they saw (screenshot and recording, on by default)
-and a copy of the page (MHTML, off by default; only with what they saw). Device, connection and
-render stats and the page's recent warnings and errors (`diagnostics_log.ts`) always go. It is
-sent as `POST api/reports` (multipart: `report` JSON, `screenshot`, `recording`); a server without
-that endpoint (a local `browsish-server`) offers the report as a zip instead.
+**Viewer** (`client/src/report/`): one action, nothing to start beforehand. The toolbar's report
+button (an instant-replay icon, beside the menu; on phones, in the bottom bar), Alt+B, a
+three-finger tap on touch screens (`gesture.ts`), or "Report What You Just Saw" in the menu
+drawer. Pressing it freezes the moment: it exports the recording, then takes a screenshot.
+
+The dialog (`report_dialog.ts`) plays those seconds back at once (`replay_player.ts`): the
+recording runs through a fresh render core on a canvas of its own (`instant_replay.ts`), so the
+live view keeps rendering untouched, and nothing of it exists until Report is pressed. It plays
+once at the recording's pace, keeping a small WebP of each frame, so scrubbing back is instant;
+the frame the scrubber rests on is then drawn exactly by the core (backwards, by running it again
+from the keyframe). The viewer stops on the frame that looks wrong and drags a box or a circle
+around what is wrong (`mark.ts`; a tap marks a spot). The note is optional. Without a recording
+(the macOS app's native renderer, or a recorder that stopped) the dialog shows the screenshot,
+which can be marked the same way.
+
+The viewer chooses whether to include what they saw (screenshot, recording and mark, on by
+default) and a copy of the page (MHTML, off by default; only with what they saw). Device,
+connection and render stats and the page's recent warnings and errors (`diagnostics_log.ts`)
+always go. It is sent as `POST api/reports` (multipart: `report` JSON with `mark`, `screenshot`,
+`recording`, and `marked`, a full-size PNG of the marked frame); a server without that endpoint
+(a local `browsish-server`) offers the report as a zip instead.
+
+A mark is a rectangle in the recorded viewport's CSS pixels, the page's own coordinates: `{ frame:
+{ drawIndex, t, frameSeq } | null, shape: "box" | "ellipse", rect: { x, y, w, h }, viewport: { w,
+h } }`. `drawIndex` counts the recording's display frames (replay.html's `?frame=`); a null frame
+means the mark is on `screenshot.png`.
 
 **Cloudflare** (`deploy/cloudflare/src/report_intake.ts`, `reports.ts`): the stateless Worker
 takes the upload (it must state its length, 80 MB at most), so it never sits in the browser's
