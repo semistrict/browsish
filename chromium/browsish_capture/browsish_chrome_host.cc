@@ -38,6 +38,7 @@
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/waap/window_creation.h"
 #include "chrome/common/chrome_paths.h"
 #include "chrome/common/notifications/notification_operation.h"
 #include "chrome/common/pref_names.h"
@@ -666,7 +667,8 @@ BrowserWindowInterface* BrowsishChromeHost::EnsureBrowser(uint32_t width,
   BrowserWindowCreateParams params(profile_, /*from_user_gesture=*/true);
   params.initial_bounds =
       gfx::Rect(0, 0, static_cast<int>(width), static_cast<int>(height));
-  browser_ = CreateBrowserWindow(std::move(params));
+  browser_ = waap::CreateBrowserWindowAndRecordCreationSource(
+      std::move(params), waap::NewWindowCreationSource::kNewEmptyWindow);
   if (browser_ && browser_->GetWindow()) {
     browser_->GetWindow()->Show();
   }
@@ -710,7 +712,9 @@ BrowserWindowInterface* BrowsishChromeHost::EnsureBrowserForContext(
   BrowserWindowCreateParams params(target_profile, /*from_user_gesture=*/true);
   params.initial_bounds =
       gfx::Rect(0, 0, static_cast<int>(width), static_cast<int>(height));
-  BrowserWindowInterface* browser = CreateBrowserWindow(std::move(params));
+  BrowserWindowInterface* browser =
+      waap::CreateBrowserWindowAndRecordCreationSource(
+          std::move(params), waap::NewWindowCreationSource::kNewEmptyWindow);
   if (browser && browser->GetWindow()) {
     browser->GetWindow()->Show();
   }

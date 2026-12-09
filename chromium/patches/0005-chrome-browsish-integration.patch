@@ -306,10 +306,11 @@ index 6685f31..6974ab3 100644
      "chrome_content_browser_client.cc",
      "chrome_content_browser_client_binder_policies.cc",
      "chrome_content_browser_client_binder_policies.h",
-@@ -1134,6 +1138,7 @@ source_set("core") {
+@@ -1134,6 +1138,8 @@ source_set("core") {
      "//chrome/browser/google",
      "//chrome/browser/gpu",
      "//chrome/browser/headless",
++    "//chrome/browser/ui/waap:window_creation",
 +    "//headless:browsish_mojom",
      "//chrome/browser/hid",
      "//chrome/browser/history",
