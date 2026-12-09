@@ -65,6 +65,7 @@
 #include "content/public/browser/devtools_agent_host_client.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/reload_type.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
@@ -1710,19 +1711,28 @@ void BrowsishChromeHost::HandleSetTabSiteLock(const std::string& req_id,
   }
   const uint64_t tab_id = static_cast<uint64_t>(*tid);
   auto it = tabs_.find(tab_id);
-  if (it != tabs_.end() && it->second.web_contents) {
-    std::vector<std::string> sites;
-    if (const base::ListValue* list = cmd.FindList("sites")) {
-      sites.reserve(list->size());
-      for (const base::Value& item : *list) {
-        if (const std::string* s = item.GetIfString(); s && !s->empty()) {
-          sites.push_back(*s);
-        }
+  if (it == tabs_.end() || !it->second.web_contents) {
+    if (!req_id.empty()) {
+      ReplyHostError(req_id, "unknown tab_id");
+    }
+    return;
+  }
+  std::vector<std::string> sites;
+  if (const base::ListValue* list = cmd.FindList("sites")) {
+    sites.reserve(list->size());
+    for (const base::Value& item : *list) {
+      if (const std::string* s = item.GetIfString(); s && !s->empty()) {
+        sites.push_back(*s);
       }
     }
-    BrowsishSiteLock* lock =
-        BrowsishSiteLock::GetOrCreateForWebContents(it->second.web_contents.get());
-    if (!sites.empty()) {
+  }
+  std::optional<double> gen_val = cmd.FindDouble("gen");
+  const uint64_t gen =
+      (gen_val && *gen_val > 0) ? static_cast<uint64_t>(*gen_val) : 0;
+  BrowsishSiteLock* lock =
+      BrowsishSiteLock::GetOrCreateForWebContents(it->second.web_contents.get());
+  if (lock->SetLockedSites(std::move(sites), gen)) {
+    if (lock->IsLocked()) {
       lock->SetBlockedCallback(base::BindRepeating(
           [](uint64_t blocked_tab_id, const GURL& blocked_url,
              const std::vector<std::string>& locked_sites) {
@@ -1741,7 +1751,6 @@ void BrowsishChromeHost::HandleSetTabSiteLock(const std::string& req_id,
     } else {
       lock->SetBlockedCallback(BrowsishSiteLock::BlockedCallback());
     }
-    lock->SetLockedSites(std::move(sites));
   }
   if (!req_id.empty()) {
     base::DictValue ok;
@@ -1809,6 +1818,8 @@ void BrowsishChromeHost::HandleOwnerNavAction(const std::string& req_id,
       handles = wc->GetController().GoBack();
     } else if (*action == "forward" && wc->GetController().CanGoForward()) {
       handles = wc->GetController().GoForward();
+    } else if (*action == "reload") {
+      wc->GetController().Reload(content::ReloadType::NORMAL, true);
     }
     if (lock) {
       for (const base::WeakPtr<content::NavigationHandle>& nav : handles) {

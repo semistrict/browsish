@@ -57,10 +57,17 @@ class BrowsishSiteLock final
 
   ~BrowsishSiteLock() override;
 
-  void SetLockedSites(std::vector<std::string> sites);
+  // Applies a locked-site snapshot if `gen` is zero or >= `last_applied_gen_`.
+  // Returns true if the update was applied, false if ignored as stale.
+  bool SetLockedSites(std::vector<std::string> sites, uint64_t gen = 0);
   void SetBlockedCallback(BlockedCallback cb);
 
   bool IsLocked() const { return !locked_sites_.empty(); }
+  // True when a site lock is armed AND the tab's currently committed primary
+  // main-frame URL is admitted by the lock. When the owner navigates a locked
+  // tab off-site, guests are withheld (PageWithheld, all guest input dropped),
+  // so native enforcement suspends until the tab returns to an admitted host.
+  bool ShouldEnforceForCurrentPage() const;
   const std::vector<std::string>& locked_sites() const { return locked_sites_; }
 
   bool Admits(const GURL& url) const;
@@ -87,6 +94,7 @@ class BrowsishSiteLock final
   WEB_CONTENTS_USER_DATA_KEY_DECL();
 
   std::vector<std::string> locked_sites_;
+  uint64_t last_applied_gen_ = 0;
   int owner_nav_depth_ = 0;
   std::vector<int64_t> owner_allowed_nav_ids_;
   BlockedCallback on_blocked_;

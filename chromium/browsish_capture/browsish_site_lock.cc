@@ -7,6 +7,8 @@
 
 #include "base/logging.h"
 #include "base/strings/string_util.h"
+#include "content/public/browser/back_forward_cache.h"
+#include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/navigation_throttle.h"
 #include "content/public/browser/navigation_throttle_registry.h"
@@ -62,6 +64,17 @@ class BrowsishSiteLockThrottle final : public content::NavigationThrottle {
       return PROCEED;
     }
     if (lock->IsOwnerNavigationAllowed(handle.GetNavigationId())) {
+      return PROCEED;
+    }
+    // Enforce when the tab is currently on a locked host, OR when a navigation
+    // started on a locked host and is redirecting off-site (e.g. a withheld
+    // guest stepping Back to a locked URL that 302-redirects elsewhere). When
+    // the owner moved the tab off-site, guests are PageWithheld with input
+    // dropped, so the owner can freely browse off-site until returning.
+    const std::vector<GURL>& chain = handle.GetRedirectChain();
+    const bool started_on_locked_site =
+        chain.size() > 1 && lock->Admits(chain.front());
+    if (!lock->ShouldEnforceForCurrentPage() && !started_on_locked_site) {
       return PROCEED;
     }
     const GURL& url = handle.GetURL();
@@ -123,7 +136,14 @@ BrowsishSiteLock::BrowsishSiteLock(content::WebContents* contents)
 
 BrowsishSiteLock::~BrowsishSiteLock() = default;
 
-void BrowsishSiteLock::SetLockedSites(std::vector<std::string> sites) {
+bool BrowsishSiteLock::SetLockedSites(std::vector<std::string> sites,
+                                      uint64_t gen) {
+  if (gen != 0 && gen < last_applied_gen_) {
+    return false;
+  }
+  if (gen != 0) {
+    last_applied_gen_ = gen;
+  }
   locked_sites_.clear();
   locked_sites_.reserve(sites.size());
   for (const std::string& raw : sites) {
@@ -136,7 +156,19 @@ void BrowsishSiteLock::SetLockedSites(std::vector<std::string> sites) {
   }
   if (locked_sites_.empty()) {
     owner_allowed_nav_ids_.clear();
+  } else {
+    // Defense-in-depth: evict any BFCached history entries so history.go(-n)
+    // cannot activate an off-site page without running NavigationThrottles.
+    GetWebContents().GetController().GetBackForwardCache().Flush();
   }
+  return true;
+}
+
+bool BrowsishSiteLock::ShouldEnforceForCurrentPage() const {
+  if (!IsLocked()) {
+    return false;
+  }
+  return Admits(GetWebContents().GetLastCommittedURL());
 }
 
 void BrowsishSiteLock::SetBlockedCallback(BlockedCallback cb) {
@@ -214,7 +246,8 @@ bool BrowsishSiteLock::ShouldBlockWindowCreation(content::WebContents* opener,
     return false;
   }
   BrowsishSiteLock* lock = BrowsishSiteLock::FromWebContents(opener);
-  if (!lock || !lock->IsLocked()) {
+  if (!lock || !lock->ShouldEnforceForCurrentPage() ||
+      lock->owner_nav_depth_ > 0) {
     return false;
   }
   LOG(INFO) << "[browsish] site-lock blocked window creation to "
@@ -232,7 +265,7 @@ bool BrowsishSiteLock::ShouldBlockOpenURLFromTab(
     return false;
   }
   BrowsishSiteLock* lock = BrowsishSiteLock::FromWebContents(source);
-  if (!lock || !lock->IsLocked()) {
+  if (!lock || !lock->ShouldEnforceForCurrentPage()) {
     return false;
   }
   if (lock->owner_nav_depth_ > 0) {

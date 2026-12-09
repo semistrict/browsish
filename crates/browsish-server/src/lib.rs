@@ -210,6 +210,9 @@ struct TabPool {
     last_viewport: (f32, f32, f32),
     /// Tabs that tab links watch (see [`tab_link`]).
     tab_link_watchers: HashMap<u32, tab_link::Watchers>,
+    /// Monotonic generation stamped on every `set_tab_site_lock` command so
+    /// out-of-order updates (e.g. a stale `Watch::drop`) cannot overwrite a newer lock.
+    site_lock_gen: u64,
     shutting_down: bool,
 }
 
@@ -224,6 +227,7 @@ impl Default for TabPool {
             next_tab_id: 1,
             last_viewport: (1280.0, 800.0, 1.0),
             tab_link_watchers: HashMap::new(),
+            site_lock_gen: 0,
             shutting_down: false,
         }
     }
@@ -3817,7 +3821,7 @@ async fn drive_chromium_session(
                                 let owner_action = match action {
                                     bvs_proto::NavActionKind::Back => Some("back"),
                                     bvs_proto::NavActionKind::Forward => Some("forward"),
-                                    bvs_proto::NavActionKind::Reload => None,
+                                    bvs_proto::NavActionKind::Reload => Some("reload"),
                                 };
                                 if let Some(act) = owner_action
                                     && state.chrome_bridge.has_chrome_host()

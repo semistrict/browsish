@@ -23,6 +23,7 @@ assert.ok(opts.bin, "pass --bin");
 const MSG_PAGE_WITHHELD = 0x17;
 const CLIENT_HELLO = 0x80;
 const CLIENT_NAVIGATE = 0x82;
+const CLIENT_POINTER_EVENT = 0x83;
 const CLIENT_NAV_ACTION = 0x86;
 
 function bvsEnvelope(type, payload) {
@@ -54,6 +55,18 @@ function encodeNavigate(url) {
   new DataView(payload.buffer).setUint16(0, urlBytes.byteLength, true);
   payload.set(urlBytes, 2);
   return bvsEnvelope(CLIENT_NAVIGATE, payload);
+}
+
+function encodePointerEvent(seq, kind, button, x, y, modifiers = 0) {
+  const payload = new Uint8Array(19);
+  const dv = new DataView(payload.buffer);
+  dv.setBigUint64(0, BigInt(seq), true);
+  payload[8] = kind;
+  payload[9] = button;
+  dv.setFloat32(10, x, true);
+  dv.setFloat32(14, y, true);
+  payload[18] = modifiers;
+  return bvsEnvelope(CLIENT_POINTER_EVENT, payload);
 }
 
 function encodeNavAction(action) {
@@ -164,11 +177,15 @@ async function openWs(baseUrl, path, headers = {}) {
 
 // Local test server reachable at BOTH http://127.0.0.1:<p> (locked host) and http://localhost:<p> (off-site host).
 let otherHits = 0;
+let ownerPage2Hits = 0;
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, `http://${req.headers.host}`);
   const host = (req.headers.host || "").split(":")[0];
   if (host === "localhost" && u.pathname.startsWith("/evil")) {
     otherHits++;
+  }
+  if (host === "localhost" && u.pathname === "/owner-page2") {
+    ownerPage2Hits++;
   }
   const port = server.address().port;
   const evilUrl = `http://localhost:${port}/evil`;
@@ -177,12 +194,28 @@ const server = http.createServer((req, res) => {
     res.end();
     return;
   }
+  if (u.pathname === "/owner-page") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><html><head><title>Owner Page</title></head><body>
+      <h1>Owner Page</h1>
+      <a id="owner-next" href="http://localhost:${port}/owner-page2" style="display:inline-block;padding:20px;">Owner Next</a>
+    </body></html>`);
+    return;
+  }
+  if (u.pathname === "/owner-page2") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><html><head><title>Owner Page 2</title></head><body>
+      <h1>Owner Page 2</h1>
+      <a id="owner-blank" href="http://localhost:${port}/owner-popup" target="_blank" rel="noopener" style="display:inline-block;padding:20px;">Owner Blank</a>
+    </body></html>`);
+    return;
+  }
   if (u.pathname === "/home") {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(`<!doctype html><html><head><title>Home</title></head><body>
       <h1>Home</h1>
       <a id="same-site" href="http://127.0.0.1:${port}/page2">Same Site</a>
-      <a id="off-site" href="${evilUrl}">Off Site</a>
+      <a id="off-site" href="${evilUrl}" style="display:inline-block;padding:20px;">Off Site</a>
       <a id="bounce" href="http://127.0.0.1:${port}/bounce">Bounce</a>
       <a id="blank-noopener" href="${evilUrl}" target="_blank" rel="noopener">Blank Noopener</a>
       <form id="off-form" method="GET" action="${evilUrl}"><button id="off-submit" type="submit">Go</button></form>
@@ -225,6 +258,27 @@ try {
     const entry = t.tabs.find((x) => x.tab_id === tabId);
     return entry?.url === `${LOCKED_BASE}/home` && entry?.site === "127.0.0.1";
   });
+
+  // 0. Pre-ClientHello input bypass regression: a raw WS client omitting ClientHello
+  // must have all input ignored and must NOT navigate off-site before the lock is armed.
+  const preHelloGuest = await openWs(base, "/ws", {
+    "x-browsish-tab": `${bootId}.${tabId}`,
+    "x-browsish-site": "127.0.0.1",
+  });
+  const offSiteCenter = await evaluateInTab(
+    base,
+    tabId,
+    `(() => { const r = document.getElementById("off-site").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+  );
+  preHelloGuest.sendBinary(encodePointerEvent(1, 1, 0, offSiteCenter.x, offSiteCenter.y));
+  preHelloGuest.sendBinary(encodePointerEvent(2, 2, 0, offSiteCenter.x, offSiteCenter.y));
+  preHelloGuest.sendBinary(encodeNavigate(`${LOCKED_BASE}/page2`));
+  await sleep(500);
+  const preUrl = (await api(base, "/api/tabs")).tabs.find((x) => x.tab_id === tabId)?.url;
+  assert.equal(preUrl, `${LOCKED_BASE}/home`, "pre-hello input must be ignored completely");
+  assert.equal(otherHits, 0, "pre-hello click must not trigger off-site request");
+  preHelloGuest.close();
+  await sleep(200);
 
   // Connect a site-locked rw tab-link viewer (this synchronously arms Chrome's BrowsishSiteLock).
   const guest = await openWs(base, "/ws", {
@@ -284,10 +338,14 @@ try {
   await sleep(400);
   assert.equal(await curUrl(), `${LOCKED_BASE}/home`, "guest Navigate off-site must be blocked");
 
-  // 7. Same-site navigation still works, and Back returns to /home but CANNOT step back to /prior (localhost).
+  // 7. Same-site navigation still works, history.go(-2) into /prior is blocked, and Back returns to /home
+  // but CANNOT step back to /prior (localhost).
   await evaluateInTab(base, tabId, `document.getElementById("same-site").click()`);
   await waitFor("same-site /page2 loaded", async () => (await curUrl()) === `${LOCKED_BASE}/page2`);
   await sleep(300); // let Page.getNavigationHistory refresh
+  await evaluateInTab(base, tabId, `history.go(-2)`);
+  await sleep(500);
+  assert.equal(await curUrl(), `${LOCKED_BASE}/page2`, "history.go(-2) into off-site entry must be blocked");
   guest.sendBinary(encodeNavAction(0)); // Back -> /home (allowed)
   await waitFor("Back to /home succeeded", async () => (await curUrl()) === `${LOCKED_BASE}/home`);
   await sleep(300);
@@ -298,7 +356,8 @@ try {
   await sleep(500);
   assert.equal(await curUrl(), `${LOCKED_BASE}/home`, "JS history.back() into off-site entry must be blocked");
 
-  // 8. Owner whole-browser Navigate CAN move the tab off-site, and locked guest gets PageWithheld(true).
+  // 8. Owner whole-browser Navigate CAN move the tab off-site, locked guest gets PageWithheld(true),
+  // AND owner can still browse links, Reload, and open popups while off-site.
   const owner = await openWs(base, "/ws");
   owner.sendBinary(encodeClientHello(1280, 800, 1, "e2e-owner"));
   await waitFor("owner attached", async () => (await api(base, "/api/activity")).active_clients === 2);
@@ -306,15 +365,65 @@ try {
   await waitFor("owner navigated off-site", async () => (await curUrl()) === `${OTHER_BASE}/owner-page`);
   await waitFor("guest received PageWithheld(true)", async () => guest.withheldStates().includes(true));
 
-  // Guest clicking Back while withheld CAN return to /home because previous entry is on 127.0.0.1.
+  // While off-site (guest withheld), owner can click links, reload, and open new tabs normally.
+  const ownerNextCenter = await evaluateInTab(
+    base,
+    tabId,
+    `(() => { const r = document.getElementById("owner-next").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+  );
+  owner.sendBinary(encodePointerEvent(8, 1, 0, ownerNextCenter.x, ownerNextCenter.y));
+  owner.sendBinary(encodePointerEvent(9, 2, 0, ownerNextCenter.x, ownerNextCenter.y));
+  await waitFor("owner clicked link off-site", async () => (await curUrl()) === `${OTHER_BASE}/owner-page2`);
+  const hitsBeforeReload = ownerPage2Hits;
+  owner.sendBinary(encodeNavAction(2)); // Reload
+  await waitFor("owner Reload succeeded off-site", async () => ownerPage2Hits > hitsBeforeReload);
+  await sleep(200);
+  const blankCenter = await evaluateInTab(
+    base,
+    tabId,
+    `(() => { const r = document.getElementById("owner-blank").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+  );
+  owner.sendBinary(encodePointerEvent(10, 1, 0, blankCenter.x, blankCenter.y));
+  owner.sendBinary(encodePointerEvent(11, 2, 0, blankCenter.x, blankCenter.y));
+  await waitFor("owner target=_blank tab opened while off-site", async () => (await tabCount()) === 2);
+  const tabsWithPopup = (await api(base, "/api/tabs")).tabs.filter((t) => t.kind === "tab");
+  const popupTab = tabsWithPopup.find((t) => t.tab_id !== tabId);
+  assert.ok(popupTab, "expected popup tab");
+  await api(base, `/api/tabs/${popupTab.tab_id}`, { method: "DELETE" });
+  await waitFor("popup tab closed", async () => (await tabCount()) === 1);
   await sleep(300);
-  guest.sendBinary(encodeNavAction(0));
+
+  // Returning back to /home via owner Back -> /owner-page -> guest Back to /home re-engages the lock.
+  owner.sendBinary(encodeNavAction(0)); // Back -> /owner-page
+  await waitFor("owner stepped back to /owner-page", async () => (await curUrl()) === `${OTHER_BASE}/owner-page`);
+  await sleep(300);
+  guest.sendBinary(encodeNavAction(0)); // Back -> /home (allowed because adjacent entry is on 127.0.0.1)
   await waitFor("guest stepped back to /home", async () => (await curUrl()) === `${LOCKED_BASE}/home`);
   await waitFor("guest received PageWithheld(false)", async () => guest.withheldStates().at(-1) === false);
 
-  // 9. After locked guest disconnects, Chrome clears the lock so page links work again.
+  // Lock immediately re-engages on /home.
+  await evaluateInTab(base, tabId, `document.getElementById("off-site").click()`);
+  await sleep(500);
+  assert.equal(await curUrl(), `${LOCKED_BASE}/home`, "site lock must re-engage after returning to locked host");
+  assert.equal(otherHits, 0, "re-engaged lock must still block off-site requests");
+
+  // 9. Rapid disconnect + reconnect must not leave Chrome unlocked (generation ordering).
   guest.close();
-  await waitFor("guest disconnected", async () => (await api(base, "/api/activity")).active_clients === 1);
+  const guest2 = await openWs(base, "/ws", {
+    "x-browsish-tab": `${bootId}.${tabId}`,
+    "x-browsish-site": "127.0.0.1",
+  });
+  guest2.sendBinary(encodeClientHello(1280, 800, 1, "e2e-locked-guest-2"));
+  await waitFor("guest2 attached", async () => (await api(base, "/api/activity")).active_clients === 2);
+  await sleep(400);
+  await evaluateInTab(base, tabId, `document.getElementById("off-site").click()`);
+  await sleep(500);
+  assert.equal(await curUrl(), `${LOCKED_BASE}/home`, "site lock must remain armed across rapid disconnect+reconnect");
+  assert.equal(otherHits, 0, "rapid reconnect must not leak off-site request");
+
+  // 10. After last locked guest disconnects, Chrome clears the lock so page links work again.
+  guest2.close();
+  await waitFor("guest2 disconnected", async () => (await api(base, "/api/activity")).active_clients === 1);
   await sleep(300);
   await evaluateInTab(base, tabId, `document.getElementById("off-site").click()`);
   await waitFor("unlocked tab navigated off-site", async () => (await curUrl()) === `${OTHER_BASE}/evil`);

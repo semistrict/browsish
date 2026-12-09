@@ -205,68 +205,91 @@ impl Watch {
         tab_id: u32,
         writer: bool,
         site: Option<&SiteLock>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let locked_site = if writer {
             site.map(|s| Arc::clone(&s.0))
         } else {
             None
         };
-        let (first, updated_sites) = {
+        let (first, lock_sync) = {
             let mut pool = state.tab_pool.lock().unwrap();
-            let w = pool.tab_link_watchers.entry(tab_id).or_default();
-            let prev_sites = w.sorted_locked_sites();
-            w.viewers += 1;
-            w.writers += usize::from(writer);
-            if let Some(site) = &locked_site {
-                *w.locked_writer_sites.entry(Arc::clone(site)).or_insert(0) += 1;
-            }
-            let next_sites = w.sorted_locked_sites();
-            let changed = next_sites != prev_sites;
-            (w.viewers == 1, changed.then_some(next_sites))
+            let (first, next_sites, needs_sync) = {
+                let w = pool.tab_link_watchers.entry(tab_id).or_default();
+                let prev_sites = w.sorted_locked_sites();
+                w.viewers += 1;
+                w.writers += usize::from(writer);
+                if let Some(site) = &locked_site {
+                    *w.locked_writer_sites.entry(Arc::clone(site)).or_insert(0) += 1;
+                }
+                let next_sites = w.sorted_locked_sites();
+                // Always confirm with Chrome for every locked writer so concurrent
+                // same-site writers never attach before Chrome acknowledges the lock.
+                let needs_sync = locked_site.is_some() || next_sites != prev_sites;
+                (w.viewers == 1, next_sites, needs_sync)
+            };
+            let lock_sync = if needs_sync {
+                pool.site_lock_gen = pool.site_lock_gen.wrapping_add(1).max(1);
+                Some((next_sites, pool.site_lock_gen))
+            } else {
+                None
+            };
+            (first, lock_sync)
         };
-        if first {
-            keep_tab_visible(state, tab_id, true);
-        }
-        if let Some(sites) = updated_sites {
-            sync_tab_site_lock_await(state, tab_id, sites).await;
-        }
-        Self {
+        // Construct `Watch` before any `.await` so rollback runs automatically
+        // via `Drop` if `sync_tab_site_lock_await` fails or is cancelled.
+        let watch = Self {
             state: Arc::clone(state),
             tab_id,
             writer,
             locked_site,
+        };
+        if first {
+            keep_tab_visible(state, tab_id, true);
         }
+        if let Some((sites, generation)) = lock_sync {
+            sync_tab_site_lock_await(state, tab_id, sites, generation).await?;
+        }
+        Ok(watch)
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        let (last, updated_sites) = {
+        let (last, lock_sync) = {
             let mut pool = self.state.tab_pool.lock().unwrap();
-            let Some(w) = pool.tab_link_watchers.get_mut(&self.tab_id) else {
+            let Some((last, next_sites, changed)) = (|| {
+                let w = pool.tab_link_watchers.get_mut(&self.tab_id)?;
+                let prev_sites = w.sorted_locked_sites();
+                w.viewers -= 1;
+                w.writers -= usize::from(self.writer);
+                if let Some(site) = &self.locked_site
+                    && let Some(count) = w.locked_writer_sites.get_mut(site)
+                {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        w.locked_writer_sites.remove(site);
+                    }
+                }
+                let next_sites = w.sorted_locked_sites();
+                let changed = next_sites != prev_sites;
+                let last = w.viewers == 0;
+                Some((last, next_sites, changed))
+            })() else {
                 return;
             };
-            let prev_sites = w.sorted_locked_sites();
-            w.viewers -= 1;
-            w.writers -= usize::from(self.writer);
-            if let Some(site) = &self.locked_site
-                && let Some(count) = w.locked_writer_sites.get_mut(site)
-            {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    w.locked_writer_sites.remove(site);
-                }
-            }
-            let next_sites = w.sorted_locked_sites();
-            let changed = next_sites != prev_sites;
-            let last = w.viewers == 0;
             if last {
                 pool.tab_link_watchers.remove(&self.tab_id);
             }
-            (last, changed.then_some(next_sites))
+            let lock_sync = if changed {
+                pool.site_lock_gen = pool.site_lock_gen.wrapping_add(1).max(1);
+                Some((next_sites, pool.site_lock_gen))
+            } else {
+                None
+            };
+            (last, lock_sync)
         };
-        if let Some(sites) = updated_sites {
-            sync_tab_site_lock_fire_and_forget(&self.state, self.tab_id, sites);
+        if let Some((sites, generation)) = lock_sync {
+            sync_tab_site_lock_fire_and_forget(&self.state, self.tab_id, sites, generation);
         }
         if last {
             keep_tab_visible(&self.state, self.tab_id, false);
@@ -284,27 +307,36 @@ fn keep_tab_visible(state: &AppState, tab_id: u32, keep: bool) {
     }
 }
 
-async fn sync_tab_site_lock_await(state: &AppState, tab_id: u32, sites: Vec<String>) {
-    if state.chrome_bridge.has_chrome_host()
-        && let Err(err) = state
-            .chrome_bridge
-            .call_host(json!({
-                "cmd": "set_tab_site_lock",
-                "tab_id": tab_id,
-                "sites": sites,
-            }))
-            .await
-    {
-        tracing::warn!(tab_id, %err, "failed to arm Chrome site lock");
-    }
+async fn sync_tab_site_lock_await(
+    state: &AppState,
+    tab_id: u32,
+    sites: Vec<String>,
+    generation: u64,
+) -> Result<(), String> {
+    state
+        .chrome_bridge
+        .call_host(json!({
+            "cmd": "set_tab_site_lock",
+            "tab_id": tab_id,
+            "sites": sites,
+            "gen": generation,
+        }))
+        .await
+        .map(|_| ())
 }
 
-fn sync_tab_site_lock_fire_and_forget(state: &AppState, tab_id: u32, sites: Vec<String>) {
+fn sync_tab_site_lock_fire_and_forget(
+    state: &AppState,
+    tab_id: u32,
+    sites: Vec<String>,
+    generation: u64,
+) {
     if state.chrome_bridge.has_chrome_host() {
         state.chrome_bridge.send_fire_and_forget(json!({
             "cmd": "set_tab_site_lock",
             "tab_id": tab_id,
             "sites": sites,
+            "gen": generation,
         }));
     }
 }
@@ -404,6 +436,38 @@ pub(crate) async fn drive_tab_session(
                             tracing::warn!(%session_id, "rejecting self-nested browsish client");
                             break SessionExit::SelfNested;
                         }
+                        if watching.is_none() {
+                            tracing::info!(%session_id, tab_id, read_only, peer_id, "attaching tab link viewer");
+                            let watch = match Watch::start(&state, tab_id, !read_only, site).await {
+                                Ok(watch) => watch,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        %session_id,
+                                        tab_id,
+                                        %err,
+                                        "refusing locked tab link: failed to arm Chrome site lock"
+                                    );
+                                    if tab_session(&state, tab_id)
+                                        .is_none_or(|(_, s)| !Arc::ptr_eq(&s, &session))
+                                    {
+                                        break SessionExit::TabClosed;
+                                    }
+                                    break SessionExit::Normal;
+                                }
+                            };
+                            send_tab_list(&mut last_tab_list);
+                            let sub_id = session.attach_client(
+                                client_id,
+                                out_tx.clone(),
+                                Arc::clone(&known),
+                                sub_filter,
+                                site.map(SiteLock::scope),
+                            );
+                            watching = Some((watch, sub_id));
+                            if reaches(site, &session.meta_snapshot().url) {
+                                broadcast_collab_for_tab(&state, tab_id);
+                            }
+                        }
                         let envelope = state.multiplayer.set_viewport(
                             peer_id,
                             viewport_w,
@@ -421,23 +485,10 @@ pub(crate) async fn drive_tab_session(
                                 },
                             );
                         }
-                        if watching.is_none() {
-                            tracing::info!(%session_id, tab_id, read_only, peer_id, "attaching tab link viewer");
-                            send_tab_list(&mut last_tab_list);
-                            let watch = Watch::start(&state, tab_id, !read_only, site).await;
-                            let sub_id = session.attach_client(
-                                client_id,
-                                out_tx.clone(),
-                                Arc::clone(&known),
-                                sub_filter,
-                                site.map(SiteLock::scope),
-                            );
-                            watching = Some((watch, sub_id));
-                            if reaches(site, &session.meta_snapshot().url) {
-                                broadcast_collab_for_tab(&state, tab_id);
-                            }
-                        }
                     }
+                    // Reject every non-hello message until ClientHello completes and arms the
+                    // Chrome site lock so a raw WebSocket client cannot inject input pre-hello.
+                    _ if watching.is_none() => {}
                     ClientMessage::ViewportResize { viewport_w, viewport_h, dpr } => {
                         let envelope = state.multiplayer.set_viewport(
                             peer_id,
@@ -502,7 +553,7 @@ pub(crate) async fn drive_tab_session(
                     | ClientMessage::MediaFeedback { .. } => {}
                     ClientMessage::Navigate { url } => {
                         let url = normalize_url(&url);
-                        if reaches(site, &url) {
+                        if reaches(site, &session.meta_snapshot().url) && reaches(site, &url) {
                             state.activity.record_input();
                             session.handle_client_message_with_options(
                                 client_id,
