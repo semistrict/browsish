@@ -97,31 +97,40 @@ sudo systemctl enable --now browsish-server
   - Tabs do not survive the browser stopping, so a tab link never starts, wakes or upgrades the browser, and the Durable Object forwards it only to the running browser start its key names; otherwise it shows "This tab has closed". Dialogs and file pickers in a shared tab are answered by the browser's own viewers.
 - **Toolbar share & switcher controls:** The Worker injects **share read** and **share write** copy buttons, each minting a fresh link to the current tab per click (`GET /i/<token>/_browsish/share-links`), directly into the `browsish` toolbar (read-only sessions only see a **view only** badge + **share read**), plus a one-click **browsers** switcher popover (desktop toolbar & mobile bottom bar) to start a new browser or jump into any tracked browser when signed in.
 
+A first deployment:
+
 ```bash
-# 1. Build the Linux Chrome bundle and stage it at deploy/cloudflare/bin/browsish-chrome/
+# 1. Build the Linux Chrome bundle and the container's other binaries into deploy/cloudflare/bin/
 ./chromium/build_single_binary.sh --chrome
 cp -a target/release/browsish-chrome deploy/cloudflare/bin/browsish-chrome
+./scripts/build-exitd-linux.sh   # browsish-exitd, browsish-nm-bridge
+./scripts/build-ssh-linux.sh     # browsish-ssh
 
 # 2. Provide secrets in deploy/cloudflare/secrets.json (gitignored):
 #    { "SHARED_SECRET": "<generated-secret>", "BOUNCER_ORIGIN_SEED": "<bqs_... from pnpm run origin-key>",
 #      "CLADEFS_AWS_ACCESS_KEY_ID": "...", "CLADEFS_AWS_SECRET_ACCESS_KEY": "...", "CLADEFS_MASTER_KEY": "..." }
 # 3. Deploy with the Cloudflare CLI:
 cd deploy/cloudflare
-pnpm install
+npm ci
 CLOUDFLARE_ACCOUNT_ID=<your-account-id> \
   BROWSISH_DOMAIN=browsish.example.com \
   BOUNCER_WAITLIST=false \
   BOUNCER_ADMINS=you@example.com \
-  pnpm exec cf deploy --secrets-file secrets.json
+  npx cf deploy --secrets-file secrets.json
 ```
 
-**Client-only changes need no Chrome rebuild.** The container serves the web client from
-`/opt/browsish/client-dist` when it exists (`container/entrypoint.sh`), instead of the copy built
-into the bundle. Stage the live image's bundle (`docker create` the image `cf workers versions
-get latest --worker browsish` names, then `docker cp` its `/opt/browsish` to `bin/browsish-chrome`
-and its `/usr/local/bin/browsish-exitd` and `browsish-nm-bridge` to `bin/`), copy `client/dist` to
-`bin/browsish-chrome/client-dist`, and `cf deploy` without `BROWSISH_IMAGE_REF`. A bundle rebuilt
-later carries the client itself; its build output has no `client-dist`, so the override goes away.
+**Shipping updates: `scripts/ship.sh`.** Nothing deploys on push. Push to `main`, then run
+`scripts/ship.sh` from a checkout of `origin/main`. It deploys `browsish` (Worker and both container
+images), `browsish-cladefs-gc` and `browsish-cladefs-probe` after their typechecks and tests, and
+publishes the notarized macOS app as the latest GitHub release when the app changed
+(`scripts/ship.sh --help`). Every `browsish` setting is carried over from the version the live
+deployment serves, and every Worker keeps its secrets. The images are rebuilt from the commit, with
+one exception: the Chrome bundle, too big to build on a laptop, is the live image's bundle with
+the commit's web client staged over it, unless `--chrome DIR` gives one built from the commit. The
+container serves the web client from `/opt/browsish/client-dist` when it exists
+(`container/entrypoint.sh`) instead of the copy built into the bundle, so client changes ship
+without a Chrome rebuild. `CLOUDFLARE_ACCOUNT_ID` and `NOTARY_KEYCHAIN_PROFILE` come from the
+environment or `~/.config/browsish/ship.env`.
 
 Problem reports (docs/RECORDING.md) live in the same R2 bucket and expire after 7 days through
 lifecycle rules on the `reports/` and `reports-index/` prefixes (`cf r2 buckets lifecycle`; an
@@ -130,7 +139,7 @@ update replaces every rule, so keep the existing ones).
 **Privacy.** `/privacy` is the privacy policy (`src/privacy_page.ts`). It states what the code
 does with people's data, so a change that collects, keeps, shows or shares data differently
 changes the policy (and its date) in the same commit. Two settings fill it in, both from the
-environment at deploy like `BOUNCER_ADMINS` (GitHub secrets for CI): `PRIVACY_OPERATOR`, who runs
+environment at deploy like `BOUNCER_ADMINS`: `PRIVACY_OPERATOR`, who runs
 the deployment, and `PRIVACY_EMAIL`, the address for privacy requests. Mail to that address
 reaches the Worker's `email()` handler (`src/privacy_mail.ts`) through an Email Routing rule on
 the zone (`cf email-routing rules create`, action `worker`), which forwards it to
@@ -140,8 +149,8 @@ cannot.
 **Session handoff.** The Loopin extension hands a browser session over through
 `/api/handoff/pubkey` and `/api/handoff/session` (`src/handoff.ts`), which answer CORS only for
 the published Loopin extension's origin. `HANDOFF_CORS_ORIGINS`, a comma-separated list of origins
-(such as a development build's `chrome-extension://…`), replaces that origin; it is public, so CI
-reads it from a GitHub repository variable, and every deploy sets it from the environment.
+(such as a development build's `chrome-extension://…`), replaces that origin; every deploy sets it
+from the environment.
 
 Authentication & dashboard endpoints:
 - `GET /.well-known/bouncer.json` — this origin's ML-DSA-65 public key and its policy sealed to Bouncer (ML-KEM-768 + AES-256-GCM)
