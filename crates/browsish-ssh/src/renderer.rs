@@ -288,7 +288,7 @@ impl TerminalRenderer {
             cols,
             rows,
             mode: RenderMode::Hybrid,
-            cell_w: 8.5,
+            cell_w: 7.0,
             chrome: ChromeState::default(),
             fonts: HashMap::new(),
             images: HashMap::new(),
@@ -1631,7 +1631,7 @@ impl<'a> SubpixelCanvas<'a> {
                 }
             }
         }
-        if eff_alpha >= 140 {
+        if eff_alpha >= 140 && (visible.width() >= 24.0 || visible.height() >= 24.0) {
             self.clear_text_in_rect(visible);
         }
     }
@@ -1771,10 +1771,15 @@ impl<'a> SubpixelCanvas<'a> {
     }
 
     fn clear_text_in_rect(&mut self, rect: Rect) {
-        let c0 = (rect.left * self.cell_x_per_css).floor().max(0.0) as usize;
-        let c1 = (rect.right * self.cell_x_per_css).ceil().min(self.cols as f32) as usize;
-        let r0 = (rect.top * self.cell_y_per_css).floor().max(0.0) as usize;
-        let r1 = (rect.bottom * self.cell_y_per_css).ceil().min(self.vp_rows as f32) as usize;
+        if rect.width() < 18.0 && rect.height() < 18.0 {
+            return;
+        }
+        // Clear only cells whose center lies inside `rect` so adjacent 1px borders or small
+        // icons never eat the first letter of neighboring text.
+        let c0 = (rect.left * self.cell_x_per_css + 0.5).floor().max(0.0) as usize;
+        let c1 = (rect.right * self.cell_x_per_css - 0.5).ceil().max(0.0).min(self.cols as f32) as usize;
+        let r0 = (rect.top * self.cell_y_per_css + 0.5).floor().max(0.0) as usize;
+        let r1 = (rect.bottom * self.cell_y_per_css - 0.5).ceil().max(0.0).min(self.vp_rows as f32) as usize;
         for r in r0..r1 {
             let off = r * self.cols;
             for c in c0..c1 {
