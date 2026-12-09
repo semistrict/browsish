@@ -774,6 +774,7 @@ export class CollabController {
     } else {
       this.noteLocalChatTyping(false);
     }
+    this.reposition();
     this.syncToolbarUi();
   }
 
@@ -1001,9 +1002,15 @@ export class CollabController {
   private positionFloatingCard(el: HTMLElement, viewX: number, viewY: number): void {
     const w = this.wrap.clientWidth || 800;
     const h = this.wrap.clientHeight || 600;
-    const cardW = 250;
-    const cardH = 140;
-    const left = Math.max(12, Math.min(w - cardW - 12, viewX + 16));
+    const cardW = 268;
+    const cardH = 160;
+    const chatInset = this.chatOpen ? (this.chatDrawerEl.offsetWidth || 310) + 12 : 12;
+    const maxLeft = Math.max(12, w - chatInset - cardW);
+    let left = viewX + 16;
+    if (left > maxLeft) {
+      left = viewX - cardW - 16;
+    }
+    left = Math.max(12, Math.min(maxLeft, left));
     const top = Math.max(12, Math.min(h - cardH - 68, viewY - 12));
     el.style.left = `${Math.round(left)}px`;
     el.style.top = `${Math.round(top)}px`;
