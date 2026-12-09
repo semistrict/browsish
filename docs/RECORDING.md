@@ -23,6 +23,12 @@ state-bearing code reads `host.now()` (the time of the input being handled), nev
 their own schedule are named for what they serve (`video:<surface>:output`), so a replay matches
 their calls whatever path the core took to create them.
 
+Inputs never arrive in the middle of a step. A core in the render worker tells the UI what
+happened by message, so the UI's answer (a scroll hides the toolbar, which resizes the view) comes
+as a later input; a core on the main thread hands its events over once the step is over
+(`afterStep` in `remote_view.ts`) for the same reason. An input taken while drawing a frame would
+change that frame but be logged after it.
+
 ## Recording (`client/src/recorder/`)
 
 A live session's host is a `FlightRecorder`. It runs the core on the real clock and logs, in

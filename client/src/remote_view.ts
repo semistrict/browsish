@@ -93,9 +93,19 @@ export async function createRemoteView(
     "MainThread",
     forceSoftware,
     { ...connection, scrollSyncIntervalMs: 0 },
-    onEvent,
+    afterStep(onEvent),
   );
   return mainThreadView(session);
+}
+
+/**
+ * Hands a main-thread core's events to the UI once the core's current step is over, as a
+ * worker's arrive. The UI answers some events with commands (a scroll that hides the toolbar
+ * resizes the view): taken in the middle of drawing a frame, such a command would change the
+ * frame, yet be logged after it, and the frame's replay would differ (docs/RECORDING.md).
+ */
+function afterStep(onEvent: (event: RemoteViewEvent) => void): (event: RemoteViewEvent) => void {
+  return (event) => queueMicrotask(() => onEvent(event));
 }
 
 function base64ToUint8(b64: string): Uint8Array {
