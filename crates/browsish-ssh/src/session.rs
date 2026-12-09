@@ -484,8 +484,8 @@ fn handle_term_event(
                         y,
                         delta_x: 0.0,
                         delta_y: -120.0,
-                        predicted_x: 0.0,
-                        predicted_y: 0.0,
+                        predicted_x: f32::NAN,
+                        predicted_y: f32::NAN,
                     });
                 }
                 MouseKind::WheelDown => {
@@ -497,8 +497,34 @@ fn handle_term_event(
                         y,
                         delta_x: 0.0,
                         delta_y: 120.0,
-                        predicted_x: 0.0,
-                        predicted_y: 0.0,
+                        predicted_x: f32::NAN,
+                        predicted_y: f32::NAN,
+                    });
+                }
+                MouseKind::WheelLeft => {
+                    *seq += 1;
+                    out.push(ClientMessage::ScrollEvent {
+                        seq: *seq,
+                        scroll_id: 0,
+                        x,
+                        y,
+                        delta_x: -120.0,
+                        delta_y: 0.0,
+                        predicted_x: f32::NAN,
+                        predicted_y: f32::NAN,
+                    });
+                }
+                MouseKind::WheelRight => {
+                    *seq += 1;
+                    out.push(ClientMessage::ScrollEvent {
+                        seq: *seq,
+                        scroll_id: 0,
+                        x,
+                        y,
+                        delta_x: 120.0,
+                        delta_y: 0.0,
+                        predicted_x: f32::NAN,
+                        predicted_y: f32::NAN,
                     });
                 }
             }

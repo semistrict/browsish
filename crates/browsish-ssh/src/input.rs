@@ -33,6 +33,8 @@ pub enum MouseKind {
     Move,
     WheelUp,
     WheelDown,
+    WheelLeft,
+    WheelRight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +149,49 @@ impl InputParser {
         if self.buf.len() < 3 {
             return ParseStep::NeedMore;
         }
+        // Legacy X10/normal mouse: ESC [ M Cb Cx Cy (each offset by 32)
+        if self.buf[2] == b'M' {
+            if self.buf.len() < 6 {
+                return ParseStep::NeedMore;
+            }
+            let cb = self.buf[3].saturating_sub(32) as u16;
+            let col = self.buf[4].saturating_sub(33) as u16;
+            let row = self.buf[5].saturating_sub(33) as u16;
+            let modifiers = (if cb & 4 != 0 { 1 } else { 0 })
+                | (if cb & 16 != 0 { 2 } else { 0 })
+                | (if cb & 8 != 0 { 4 } else { 0 });
+            let is_motion = cb & 32 != 0;
+            let is_wheel = cb & 64 != 0;
+            let btn = (cb & 3) as u8;
+            let kind = if is_wheel {
+                match btn {
+                    0 => MouseKind::WheelUp,
+                    1 => MouseKind::WheelDown,
+                    2 => MouseKind::WheelLeft,
+                    _ => MouseKind::WheelRight,
+                }
+            } else if is_motion {
+                if btn == 3 {
+                    MouseKind::Move
+                } else {
+                    MouseKind::Drag(btn)
+                }
+            } else if btn == 3 {
+                MouseKind::Up(0)
+            } else {
+                MouseKind::Down(btn)
+            };
+            return ParseStep::Event(
+                TermEvent::Mouse(MouseEvent {
+                    kind,
+                    col,
+                    row,
+                    modifiers,
+                }),
+                6,
+            );
+        }
+
         // SGR 1006 mouse: ESC [ < Cb ; Cx ; Cy M|m
         if self.buf[2] == b'<' {
             let mut end = None;
@@ -178,10 +223,11 @@ impl InputParser {
                 let is_wheel = cb & 64 != 0;
                 let btn = (cb & 3) as u8;
                 let kind = if is_wheel {
-                    if btn == 0 {
-                        MouseKind::WheelUp
-                    } else {
-                        MouseKind::WheelDown
+                    match btn {
+                        0 => MouseKind::WheelUp,
+                        1 => MouseKind::WheelDown,
+                        2 => MouseKind::WheelLeft,
+                        _ => MouseKind::WheelRight,
                     }
                 } else if is_motion {
                     if btn == 3 {
