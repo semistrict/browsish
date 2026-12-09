@@ -83,6 +83,11 @@ import {
   type McpRecordingSummary,
   type McpToolResult,
 } from "./mcp";
+import {
+  handleHandoffRequest,
+  isHandoffPath,
+  type HandoffBackend,
+} from "./handoff";
 import { downloadPreflight, serveR2Download, type SignedDownload } from "./r2_download.ts";
 import { reportTools } from "./mcp_reports.ts";
 import { readCapped, receiveReport } from "./report_intake.ts";
@@ -179,6 +184,7 @@ export interface Env extends BouncerEnv, ProfileVolumeEnv {
   PROFILE_MIGRATIONS: R2Bucket;
   SHARED_SECRET: string;
   BROWSISH_NEW_USER_LIMIT_MINUTES?: string;
+  HANDOFF_CORS_ORIGINS?: string;
 }
 
 /**
@@ -357,6 +363,8 @@ function isWriteOnlyDebugPath(pathname: string): boolean {
     // Containers started before /api/environment replaced /api/theme still serve it.
     pathname === "/api/theme" ||
     pathname === "/api/viewport" ||
+    pathname === "/api/handoff" ||
+    pathname.startsWith("/api/handoff/") ||
     pathname.startsWith("/_browsish/push/")
   ) {
     return true;
@@ -5134,6 +5142,58 @@ export class BrowsishContainer extends DurableObject<Env> {
       return Response.json({ ok: true });
     }
 
+    if (
+      (url.pathname === "/_browsish/internal/handoff/pubkey" && request.method === "GET") ||
+      (url.pathname === "/_browsish/internal/handoff/session" && request.method === "POST")
+    ) {
+      if (mode !== "rw") {
+        return new Response("Forbidden\n", { status: 403 });
+      }
+      const rawTsVersion = Number(request.headers.get(TRUSTED_TS_VERSION_HEADER) ?? "0");
+      const accountTs =
+        Number.isFinite(rawTsVersion) && rawTsVersion > 0
+          ? {
+              version: rawTsVersion,
+              authKey: request.headers.get(TRUSTED_TS_AUTHKEY_HEADER) ?? "",
+              exitNode: request.headers.get(TRUSTED_TS_EXIT_NODE_HEADER) ?? "",
+            }
+          : null;
+      await this.ensureRunning(instanceId, startUrl, publicOrigin, accountTs);
+      if (accountTs) {
+        await this.applyAccountTailscaleIfNeeded(instanceId, accountTs).catch((err) =>
+          console.warn(`[${instanceId}] Account Tailscale sync failed:`, err),
+        );
+      }
+      this.recordInput();
+      await this.ensureAlarmScheduled();
+
+      const targetPath = url.pathname.endsWith("/pubkey")
+        ? "/api/handoff/pubkey"
+        : "/api/handoff/session";
+      const init: RequestInit =
+        request.method === "POST"
+          ? {
+              method: "POST",
+              headers: {
+                "Content-Type": request.headers.get("content-type") ?? "application/json",
+              },
+              body: await request.arrayBuffer(),
+            }
+          : { method: "GET" };
+
+      const containerRes = await this.requireContainer()
+        .getTcpPort(BROWSISH_PORT)
+        .fetch(`http://container${targetPath}`, init);
+      this.recordInput();
+      return new Response(containerRes.body, {
+        status: containerRes.status,
+        headers: {
+          "Content-Type": containerRes.headers.get("content-type") ?? "application/json",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
     if (url.pathname === "/_browsish/internal/mcp/call" && request.method === "POST") {
       if (mode !== "rw") {
         return new Response("Forbidden\n", { status: 403 });
@@ -7436,6 +7496,83 @@ export default {
           })
         : undefined;
       return handleMcpHttpRequest(request, { backend, extraTools });
+    }
+
+    // --- End-to-end encrypted session handoff (/api/handoff/pubkey, /api/handoff/session) ---
+    if (isHandoffPath(url.pathname)) {
+      const buildAccountTsHeaders = async (userSub: string): Promise<Record<string, string>> => {
+        const acctTs = await env.BROWSISH_USERS.getByName(userSub)
+          .getTailscaleInternalConfig()
+          .catch(() => null);
+        if (!acctTs || acctTs.version <= 0) return {};
+        return {
+          [TRUSTED_TS_VERSION_HEADER]: String(acctTs.version),
+          [TRUSTED_TS_AUTHKEY_HEADER]: acctTs.authKey,
+          [TRUSTED_TS_EXIT_NODE_HEADER]: acctTs.exitNode,
+        };
+      };
+
+      const handoffBackend: HandoffBackend = {
+        ensureUserQuota: (user) => ensureUserQuota(env, user),
+        ensureUserBrowser: async (userSub) => {
+          const userStub = env.BROWSISH_USERS.getByName(userSub);
+          const ensured = await userStub.ensureBrowser({ userSub });
+          if (!ensured.ok) {
+            return { ok: false, status: ensured.status, error: ensured.error };
+          }
+          if (ensured.created) {
+            await bindInstanceOwner(env, ensured.instance.instance_id, userSub);
+          }
+          await userStub.touchBrowser(userSub).catch(() => null);
+          return { ok: true, instance: ensured.instance, created: ensured.created };
+        },
+        forwardPubkey: async (instance, userSub) => {
+          const tsHeaders = await buildAccountTsHeaders(userSub);
+          return env.BROWSISH.getByName(instance.instance_id).fetch(
+            new Request("http://container/_browsish/internal/handoff/pubkey", {
+              method: "GET",
+              headers: {
+                [TRUSTED_INSTANCE_HEADER]: instance.instance_id,
+                [TRUSTED_MODE_HEADER]: "rw",
+                [TRUSTED_ORIGIN_HEADER]: url.origin,
+                ...(instance.start_url
+                  ? { [TRUSTED_START_URL_HEADER]: instance.start_url }
+                  : {}),
+                ...tsHeaders,
+              },
+            }),
+          );
+        },
+        forwardSession: async (instance, userSub, body, contentType) => {
+          const tsHeaders = await buildAccountTsHeaders(userSub);
+          return env.BROWSISH.getByName(instance.instance_id).fetch(
+            new Request("http://container/_browsish/internal/handoff/session", {
+              method: "POST",
+              headers: {
+                "Content-Type": contentType,
+                [TRUSTED_INSTANCE_HEADER]: instance.instance_id,
+                [TRUSTED_MODE_HEADER]: "rw",
+                [TRUSTED_ORIGIN_HEADER]: url.origin,
+                ...(instance.start_url
+                  ? { [TRUSTED_START_URL_HEADER]: instance.start_url }
+                  : {}),
+                ...tsHeaders,
+              },
+              body,
+            }),
+          );
+        },
+        buildOpenUrl: async (instance) => {
+          const urls = await buildInstanceUrls(env, url.origin, instance);
+          return urls.readWriteUrl;
+        },
+      };
+
+      return handleHandoffRequest(request, {
+        bouncer,
+        backend: handoffBackend,
+        corsOrigins: env.HANDOFF_CORS_ORIGINS,
+      });
     }
 
     // --- Signed download links: video recordings, and problem report files for admin tools ---

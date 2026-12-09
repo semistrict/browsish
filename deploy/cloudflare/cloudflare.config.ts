@@ -35,6 +35,7 @@ const bouncerWaitlistMode =
   process.env.BOUNCER_WAITLIST_MODE?.trim() || "bouncer";
 const bouncerAdmins = process.env.BOUNCER_ADMINS?.trim() || "";
 const newUserLimitMinutes = process.env.BROWSISH_NEW_USER_LIMIT_MINUTES?.trim() || "10";
+const handoffCorsOrigins = process.env.HANDOFF_CORS_ORIGINS?.trim() || "";
 
 // One R2 bucket holds both recordings and the cladefs bucket of profile volumes (`cladefs/`),
 // which the container reaches over R2's S3 API.
@@ -95,6 +96,9 @@ const worker = defineWorker({
     BOUNCER_WAITLIST_MODE: bindings.text(bouncerWaitlistMode),
     BOUNCER_ADMINS: bindings.text(bouncerAdmins),
     BROWSISH_NEW_USER_LIMIT_MINUTES: bindings.text(newUserLimitMinutes),
+    ...(handoffCorsOrigins
+      ? { HANDOFF_CORS_ORIGINS: bindings.text(handoffCorsOrigins) }
+      : {}),
   },
 });
 

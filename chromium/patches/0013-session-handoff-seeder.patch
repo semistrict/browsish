@@ -1,0 +1,41 @@
+# Wire native Browsish session handoff seeder and synthetic seed URL interceptor
+
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1022,6 +1022,8 @@ source_set("core") {
+     "chrome_resource_bundle_helper.cc",
+     "chrome_resource_bundle_helper.h",
+     "chrome_runtime_mutable_features.cc",
++    "browsish/browsish_session_seeder.cc",
++    "browsish/browsish_session_seeder.h",
+     "file_select_helper.cc",
+     "font_family_cache.cc",
+     "font_family_cache.h",
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -78,6 +78,9 @@
+ #include "chrome/browser/btm/stateful_bounce_counter.h"
+ #include "chrome/browser/child_process_host_flags.h"
+ #include "chrome/browser/chrome_browser_main.h"
++#if !BUILDFLAG(IS_ANDROID)
++#include "chrome/browser/browsish/browsish_chrome_host.h"
++#endif
+ #include "chrome/browser/chrome_content_browser_client_binder_policies.h"
+ #include "chrome/browser/chrome_content_browser_client_navigation_throttles.h"
+ #include "chrome/browser/chrome_content_browser_client_parts.h"
+@@ -7122,6 +7125,13 @@ ChromeContentBrowserClient::WillCreateURLLoaderRequestInterceptors(
+     scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner) {
+   std::vector<std::unique_ptr<content::URLLoaderRequestInterceptor>>
+       interceptors;
++#if !BUILDFLAG(IS_ANDROID)
++  if (auto seed_interceptor =
++          browsish::BrowsishChromeHost::Get().MaybeCreateSeedInterceptor(
++              frame_tree_node_id)) {
++    interceptors.push_back(std::move(seed_interceptor));
++  }
++#endif
+ #if BUILDFLAG(ENABLE_OFFLINE_PAGES)
+   interceptors.push_back(
+       std::make_unique<offline_pages::OfflinePageURLLoaderRequestInterceptor>(

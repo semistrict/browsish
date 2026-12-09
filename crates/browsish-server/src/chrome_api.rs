@@ -416,7 +416,16 @@ impl ChromeBridge {
         let _ = self.events_tx.send(event);
     }
 
-    pub async fn call_host(&self, mut cmd: Value) -> Result<Value, String> {
+    pub async fn call_host(&self, cmd: Value) -> Result<Value, String> {
+        self.call_host_with_timeout(cmd, Duration::from_secs(15))
+            .await
+    }
+
+    pub async fn call_host_with_timeout(
+        &self,
+        mut cmd: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let Some(send_fn) = self.send_host_cmd else {
             return Err("Chrome host API unavailable (running outside full Chrome mode)".to_owned());
         };
@@ -433,7 +442,7 @@ impl ChromeBridge {
         let payload = cmd.to_string();
         send_fn(payload.as_ptr() as *const c_char, payload.len());
 
-        match tokio::time::timeout(Duration::from_secs(15), rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => {
                 if reply.get("ok").and_then(Value::as_bool) == Some(false) {
                     let err = reply

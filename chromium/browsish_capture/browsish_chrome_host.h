@@ -22,6 +22,7 @@
 #include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+#include "content/public/browser/frame_tree_node_id.h"
 #include "content/public/browser/global_routing_id.h"
 #include "headless/lib/common/browsish_bvs.mojom.h"
 #include "headless/lib/common/browsish_ffi.h"
@@ -42,6 +43,7 @@ class DictValue;
 namespace content {
 class DevToolsAgentHost;
 class RenderFrameHost;
+class URLLoaderRequestInterceptor;
 class WebContents;
 }  // namespace content
 
@@ -50,6 +52,9 @@ class NotificationDelegate;
 }  // namespace message_center
 
 namespace browsish {
+
+class BrowsishSessionSeeder;
+struct SeedResult;
 
 // Full-Chrome (`//chrome --headless=new`) browser-process host for Browsish.
 //
@@ -96,6 +101,11 @@ class BrowsishChromeHost final
   void BindBvsSink(
       content::RenderFrameHost* rfh,
       mojo::PendingReceiver<headless::mojom::BrowsishBvsSink> receiver);
+
+  // Called from ChromeContentBrowserClient::WillCreateURLLoaderRequestInterceptors
+  // to serve a synthetic empty HTML document for in-flight session handoffs.
+  std::unique_ptr<content::URLLoaderRequestInterceptor>
+  MaybeCreateSeedInterceptor(content::FrameTreeNodeId frame_tree_node_id);
 
   // Thread-safe entrypoints invoked by the embedded Rust server thread.
   void OpenTab(uint64_t tab_id,
@@ -204,6 +214,10 @@ class BrowsishChromeHost final
   BrowsishHostCallbacks MakeHostCallbacks();
 
   BrowserWindowInterface* EnsureBrowser(uint32_t width, uint32_t height);
+  BrowserWindowInterface* EnsureBrowserForContext(const std::string& context,
+                                                  uint32_t width,
+                                                  uint32_t height,
+                                                  Profile** out_profile);
 
   static void OnCursorChangedStatic(content::WebContents* wc, int cursor_type);
   void OnCursorChanged(content::WebContents* wc, int cursor_type);
@@ -245,6 +259,15 @@ class BrowsishChromeHost final
                              const base::DictValue& cmd);
   void HandleSetPermission(const std::string& req_id,
                            const base::DictValue& cmd);
+  void HandleSeedSession(const std::string& req_id,
+                         const base::DictValue& cmd);
+  void OnSeedSessionComplete(std::string req_id,
+                             uint64_t tab_id,
+                             GURL target_url,
+                             uint32_t width,
+                             uint32_t height,
+                             bool replace_entry,
+                             SeedResult result);
 
   // headless::mojom::BrowsishBvsSink:
   void SendEnvelope(mojo_base::BigBuffer envelope) override;
@@ -267,6 +290,10 @@ class BrowsishChromeHost final
   scoped_refptr<base::SingleThreadTaskRunner> main_task_runner_;
   BrowsishRustCallbacks rust_callbacks_{};
   std::unique_ptr<BrowsishExtensionsHost> extensions_host_;
+  std::unique_ptr<BrowsishSessionSeeder> session_seeder_;
+  std::unordered_map<std::string, raw_ptr<Profile>> isolated_profiles_;
+  std::unordered_map<std::string, raw_ptr<BrowserWindowInterface>>
+      isolated_browsers_;
 
   uint64_t next_prompt_seq_ = 1;
   // Ids for Chrome-created targets; disjoint from the ids Rust allocates.

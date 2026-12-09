@@ -3,6 +3,7 @@
 #endif
 
 #include "chrome/browser/browsish/browsish_chrome_host.h"
+#include "chrome/browser/browsish/browsish_session_seeder.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -545,6 +546,7 @@ void BrowsishChromeHost::Initialize(Profile* profile) {
     });
   }
   extensions_host_ = std::make_unique<BrowsishExtensionsHost>(profile_, this);
+  session_seeder_ = std::make_unique<BrowsishSessionSeeder>();
 
   rust_callbacks_.on_bvs_envelope = &browsish_inproc_on_bvs_envelope;
   rust_callbacks_.on_cdp_message = &browsish_inproc_on_cdp_message;
@@ -562,6 +564,12 @@ void BrowsishChromeHost::Initialize(Profile* profile) {
 
 void BrowsishChromeHost::Shutdown() {
   content::SetBrowsishCursorCallback(nullptr);
+  if (session_seeder_) {
+    session_seeder_->CancelAll();
+    session_seeder_.reset();
+  }
+  isolated_browsers_.clear();
+  isolated_profiles_.clear();
   extensions_host_.reset();
   if (notification_service_) {
     notification_service_->RemoveObserver(this);
@@ -668,6 +676,60 @@ BrowserWindowInterface* BrowsishChromeHost::EnsureBrowser(uint32_t width,
   return browser_;
 }
 
+BrowserWindowInterface* BrowsishChromeHost::EnsureBrowserForContext(
+    const std::string& context,
+    uint32_t width,
+    uint32_t height,
+    Profile** out_profile) {
+  if (context.empty() || context == "default") {
+    *out_profile = profile_;
+    return EnsureBrowser(width, height);
+  }
+  if (!profile_) {
+    *out_profile = nullptr;
+    return nullptr;
+  }
+  Profile* target_profile = nullptr;
+  auto pit = isolated_profiles_.find(context);
+  if (pit != isolated_profiles_.end() && pit->second) {
+    target_profile = pit->second.get();
+  } else {
+    target_profile = profile_->GetOffTheRecordProfile(
+        Profile::OTRProfileID::CreateUniqueForDevTools(),
+        /*create_if_needed=*/true);
+    isolated_profiles_[context] = target_profile;
+  }
+  *out_profile = target_profile;
+  if (!target_profile) {
+    return nullptr;
+  }
+  auto bit = isolated_browsers_.find(context);
+  if (bit != isolated_browsers_.end() && bit->second) {
+    return bit->second.get();
+  }
+  BrowserWindowCreateParams params(target_profile, /*from_user_gesture=*/true);
+  params.initial_bounds =
+      gfx::Rect(0, 0, static_cast<int>(width), static_cast<int>(height));
+  BrowserWindowInterface* browser = CreateBrowserWindow(std::move(params));
+  if (browser && browser->GetWindow()) {
+    browser->GetWindow()->Show();
+  }
+  if (browser) {
+    ObserveBrowser(browser);
+    isolated_browsers_[context] = browser;
+  }
+  return browser;
+}
+
+std::unique_ptr<content::URLLoaderRequestInterceptor>
+BrowsishChromeHost::MaybeCreateSeedInterceptor(
+    content::FrameTreeNodeId frame_tree_node_id) {
+  if (!session_seeder_) {
+    return nullptr;
+  }
+  return session_seeder_->MaybeCreateSeedInterceptor(frame_tree_node_id);
+}
+
 void BrowsishChromeHost::ObserveBrowser(BrowserWindowInterface* browser) {
   if (!browser || std::ranges::find(observed_browsers_, browser) !=
                       observed_browsers_.end()) {
@@ -693,6 +755,13 @@ void BrowsishChromeHost::OnBrowserClosed(BrowserWindowInterface* browser) {
   }
   if (browser_ == browser) {
     browser_ = nullptr;
+  }
+  for (auto it = isolated_browsers_.begin(); it != isolated_browsers_.end();) {
+    if (it->second == browser) {
+      it = isolated_browsers_.erase(it);
+    } else {
+      ++it;
+    }
   }
 }
 
@@ -1296,6 +1365,8 @@ void BrowsishChromeHost::SendHostCmdOnUIThread(std::string json) {
     }
   } else if (*cmd == "media_hints") {
     HandleMediaHints(req_id, *parsed);
+  } else if (*cmd == "seed_session") {
+    HandleSeedSession(req_id, *parsed);
   } else if (!extensions_host_ ||
              !extensions_host_->HandleCommand(*cmd, req_id, *parsed)) {
     ReplyHostError(req_id, "unknown cmd: " + *cmd);
@@ -1492,6 +1563,127 @@ void BrowsishChromeHost::HandleSetPermission(const std::string& req_id,
   res.Set("origin", origin.spec());
   res.Set("permission", *perm_str);
   res.Set("setting", ContentSettingToString(cs));
+  ReplyHostCmd(req_id, std::move(res));
+}
+
+void BrowsishChromeHost::HandleSeedSession(const std::string& req_id,
+                                           const base::DictValue& cmd) {
+  if (!profile_ || !session_seeder_) {
+    ReplyHostError(req_id, "session seeder unavailable");
+    return;
+  }
+  std::optional<double> tid = cmd.FindDouble("tab_id");
+  if (!tid || *tid <= 0) {
+    ReplyHostError(req_id, "missing tab_id");
+    return;
+  }
+  const uint64_t tab_id = static_cast<uint64_t>(*tid);
+  const uint32_t width =
+      static_cast<uint32_t>(std::max(200, cmd.FindInt("width").value_or(1280)));
+  const uint32_t height =
+      static_cast<uint32_t>(std::max(120, cmd.FindInt("height").value_or(800)));
+  const std::string context =
+      cmd.FindString("context") ? *cmd.FindString("context") : "default";
+  const base::DictValue* payload = cmd.FindDict("payload");
+  if (!payload) {
+    ReplyHostError(req_id, "missing payload");
+    return;
+  }
+  const std::string* url_str = payload->FindString("url");
+  if (!url_str || url_str->empty()) {
+    ReplyHostError(req_id, "missing payload.url");
+    return;
+  }
+  GURL target_url(*url_str);
+  if (!target_url.is_valid() || !target_url.SchemeIsHTTPOrHTTPS()) {
+    ReplyHostError(req_id, "invalid payload.url");
+    return;
+  }
+
+  Profile* target_profile = nullptr;
+  BrowserWindowInterface* target_browser =
+      EnsureBrowserForContext(context, width, height, &target_profile);
+  if (!target_browser || !target_profile) {
+    ReplyHostError(req_id, "failed to create browser window for context");
+    return;
+  }
+
+  content::WebContents::CreateParams create_params(target_profile);
+  std::unique_ptr<content::WebContents> wc_owned =
+      content::WebContents::Create(create_params);
+  content::WebContents* wc = wc_owned.get();
+
+  // Register before inserting into TabStripModel so OnTabStripModelChanged
+  // does not double-adopt this tab. Leave attached = false until seeding
+  // completes so the seeder's temporary DevTools client runs cleanly first.
+  TabEntry entry;
+  entry.web_contents = wc;
+  entry.kind = TargetKind::kTab;
+  entry.attached = false;
+  wc_to_tab_id_[wc] = tab_id;
+  tabs_.emplace(tab_id, std::move(entry));
+
+  target_browser->GetTabStripModel()->AppendWebContents(std::move(wc_owned),
+                                                        /*foreground=*/true);
+  if (auto* view = wc->GetRenderWidgetHostView()) {
+    view->SetSize(gfx::Size(static_cast<int>(width), static_cast<int>(height)));
+  }
+
+  auto has_list = [&](const char* key) {
+    const base::ListValue* list = payload->FindList(key);
+    return list && !list->empty();
+  };
+  const bool replace_entry = has_list("localStorage") ||
+                             has_list("sessionStorage") ||
+                             has_list("indexedDb");
+
+  session_seeder_->StartSeed(
+      tab_id, wc, payload->Clone(),
+      base::BindOnce(&BrowsishChromeHost::OnSeedSessionComplete,
+                     base::Unretained(this), req_id, tab_id,
+                     std::move(target_url), width, height, replace_entry));
+}
+
+void BrowsishChromeHost::OnSeedSessionComplete(std::string req_id,
+                                               uint64_t tab_id,
+                                               GURL target_url,
+                                               uint32_t width,
+                                               uint32_t height,
+                                               bool replace_entry,
+                                               SeedResult result) {
+  auto it = tabs_.find(tab_id);
+  if (!result.ok || it == tabs_.end() || !it->second.web_contents) {
+    if (it != tabs_.end()) {
+      CloseTabOnUIThread(tab_id);
+    }
+    ReplyHostError(req_id,
+                   result.error.empty() ? "session seeding failed"
+                                        : result.error);
+    return;
+  }
+
+  content::WebContents* wc = it->second.web_contents.get();
+  AttachTarget(tab_id);
+  if (auto* view = wc->GetRenderWidgetHostView()) {
+    view->SetSize(gfx::Size(static_cast<int>(width), static_cast<int>(height)));
+  }
+
+  content::NavigationController::LoadURLParams load_params(target_url);
+  load_params.transition_type = ui::PAGE_TRANSITION_TYPED;
+  load_params.should_replace_current_entry = replace_entry;
+  wc->GetController().LoadURLWithParams(load_params);
+
+  base::DictValue seeded;
+  seeded.Set("cookies", static_cast<int>(result.cookies));
+  seeded.Set("localStorage", static_cast<int>(result.local_storage));
+  seeded.Set("sessionStorage", static_cast<int>(result.session_storage));
+  seeded.Set("indexedDbDatabases",
+             static_cast<int>(result.indexed_db_databases));
+
+  base::DictValue res;
+  res.Set("ok", true);
+  res.Set("tab_id", static_cast<int>(tab_id));
+  res.Set("seeded", std::move(seeded));
   ReplyHostCmd(req_id, std::move(res));
 }
 

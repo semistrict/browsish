@@ -3,6 +3,7 @@ mod chrome_api;
 mod collab;
 mod environment;
 mod extensions_api;
+mod handoff;
 mod multiplayer;
 mod surfaces;
 mod tab_link;
@@ -473,6 +474,7 @@ pub struct AppState {
     auth_token: Option<String>,
     /// Names this browser start, so tab links name one tab for good (see [`tab_link`]).
     boot_id: String,
+    handoff_keypair: Arc<handoff::HandoffKeypair>,
     multiplayer: Arc<multiplayer::MultiplayerHub>,
     collab: Arc<collab::CollabHub>,
     synthetic_room: Arc<Mutex<SyntheticRoom>>,
@@ -929,6 +931,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
             .or_else(|| std::env::var("BROWSISH_AUTH_TOKEN").ok())
             .filter(|t| !t.is_empty()),
         boot_id: tab_link::new_boot_id(),
+        handoff_keypair: Arc::new(handoff::HandoffKeypair::generate()),
         multiplayer: Arc::new(multiplayer::MultiplayerHub::new()),
         collab: Arc::new(collab::CollabHub::new()),
         synthetic_room: Arc::new(Mutex::new(SyntheticRoom::default())),
@@ -1129,6 +1132,8 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
             "/api/permissions",
             get(list_permissions_handler).put(set_permission_handler),
         )
+        .route("/api/handoff/pubkey", get(handoff::pubkey_handler))
+        .route("/api/handoff/session", post(handoff::session_handler))
         .merge(extensions_api::routes())
         .with_state(Arc::clone(&state))
         .layer(middleware::from_fn_with_state(
