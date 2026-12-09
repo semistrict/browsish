@@ -331,6 +331,7 @@ struct SyntheticRoom {
     producer: SyntheticProducer,
     subscribers: Vec<SyntheticSubscriber>,
     tick_started: bool,
+    last_scene_metrics: Option<(f32, f32)>,
 }
 
 impl Default for SyntheticRoom {
@@ -339,6 +340,7 @@ impl Default for SyntheticRoom {
             producer: SyntheticProducer::new(1280.0, 800.0, 2.0),
             subscribers: Vec::new(),
             tick_started: false,
+            last_scene_metrics: None,
         }
     }
 }
@@ -398,8 +400,26 @@ impl SyntheticRoom {
         true
     }
 
+    fn record_scene_metrics(&mut self, msgs: &[ServerMessage]) {
+        for msg in msgs {
+            if let ServerMessage::SceneFrame {
+                viewport_h,
+                scroll_nodes,
+                ..
+            } = msg
+            {
+                let content_h = bvs_producer_chromium::root_scroll_content_height(scroll_nodes);
+                self.last_scene_metrics = Some((
+                    *viewport_h,
+                    if content_h > 0.0 { content_h } else { *viewport_h },
+                ));
+            }
+        }
+    }
+
     fn attach(&mut self, peer_id: u32, tx: mpsc::Sender<Vec<u8>>) {
         let mut msgs = self.producer.initial_sync();
+        self.record_scene_metrics(&msgs);
         msgs.push(Self::tab_list_msg());
         let mut sub = SyntheticSubscriber {
             peer_id,
@@ -421,6 +441,7 @@ impl SyntheticRoom {
         if msgs.is_empty() {
             return;
         }
+        self.record_scene_metrics(msgs);
         self.subscribers
             .retain_mut(|sub| Self::send_msgs_to_sub(sub, msgs));
     }
@@ -852,15 +873,6 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
     let (tab_list_watch, _) = watch::channel(0u64);
     let mut bg_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
-    let watch_tx = tab_list_watch.clone();
-    bg_tasks.push(tokio::spawn(async move {
-        while meta_notify_rx.recv().await.is_some() {
-            while meta_notify_rx.try_recv().is_ok() {}
-            let next = watch_tx.borrow().wrapping_add(1);
-            let _ = watch_tx.send(next);
-        }
-    }));
-
     let wt_listener = if let Some(wt_addr) = args.wt_listen {
         match wt::bind_webtransport(wt_addr, args.wt_cert, args.wt_key, &args.wt_sans).await {
             Ok(listener) => Some(listener),
@@ -918,6 +930,52 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         multiplayer: Arc::new(multiplayer::MultiplayerHub::new()),
         synthetic_room: Arc::new(Mutex::new(SyntheticRoom::default())),
     });
+
+    // Forward tab metadata changes to connected clients, and reset multiplayer independent
+    // scroll height whenever a tab navigates to a new document (including link clicks & SPAs).
+    let meta_state = Arc::clone(&state);
+    bg_tasks.push(tokio::spawn(async move {
+        let mut last_tab_urls: HashMap<u32, String> = HashMap::new();
+        while meta_notify_rx.recv().await.is_some() {
+            while meta_notify_rx.try_recv().is_ok() {}
+            let snapshot: Vec<(u32, Arc<ChromiumSession>, String)> = {
+                let pool = meta_state.tab_pool.lock().unwrap();
+                pool.tabs
+                    .iter()
+                    .filter(|t| t.kind == TabKind::Tab)
+                    .map(|t| {
+                        let url = t.session.meta_snapshot().url;
+                        let base_url = url.split('#').next().unwrap_or("").to_owned();
+                        (t.tab_id, Arc::clone(&t.session), base_url)
+                    })
+                    .collect()
+            };
+            let live_ids: HashSet<u32> = snapshot.iter().map(|(id, _, _)| *id).collect();
+            last_tab_urls.retain(|id, _| live_ids.contains(id));
+            for (tid, session, base_url) in snapshot {
+                if base_url.is_empty() {
+                    continue;
+                }
+                let navigated = match last_tab_urls.get(&tid) {
+                    Some(prev) if prev != &base_url => true,
+                    _ => false,
+                };
+                last_tab_urls.insert(tid, base_url);
+                if navigated
+                    && let Some(envelope) = meta_state.multiplayer.reset_tab_scroll(Some(tid))
+                {
+                    meta_state.tab_pool.lock().unwrap().last_viewport = envelope;
+                    session.handle_client_message(ClientMessage::ViewportResize {
+                        viewport_w: envelope.0,
+                        viewport_h: envelope.1,
+                        dpr: envelope.2,
+                    });
+                }
+            }
+            let next = meta_state.tab_list_watch.borrow().wrapping_add(1);
+            let _ = meta_state.tab_list_watch.send(next);
+        }
+    }));
 
     // Clean up tabs closed externally by Chromium (e.g. window.close() or renderer crash).
     let (tab_closed_tx, mut tab_closed_rx) = mpsc::unbounded_channel::<u64>();
@@ -3267,6 +3325,13 @@ async fn drive_chromium_session(
                         }
                         ClientMessage::MultiplayerScroll { scroll_y } => {
                             let cur_tid = active.as_ref().map(|(tid, _, _)| *tid);
+                            if let Some((tid, s, _)) = &active
+                                && let Some((vp_h, content_h)) = s.rendered_scene_metrics()
+                            {
+                                state
+                                    .multiplayer
+                                    .observe_scene_metrics(*tid, vp_h, content_h);
+                            }
                             if let Some(envelope) =
                                 state.multiplayer.set_scroll(peer_id, scroll_y, cur_tid)
                                 && can_control
@@ -3729,6 +3794,10 @@ async fn drive_synthetic_session(
                         state.multiplayer.update_presence(peer_id, &name, cursor_visible);
                     }
                     ClientMessage::MultiplayerScroll { scroll_y } => {
+                        let metrics = state.synthetic_room.lock().unwrap().last_scene_metrics;
+                        if let Some((vp_h, content_h)) = metrics {
+                            state.multiplayer.observe_scene_metrics(1, vp_h, content_h);
+                        }
                         if let Some(envelope) =
                             state.multiplayer.set_scroll(peer_id, scroll_y, Some(1))
                             && can_control

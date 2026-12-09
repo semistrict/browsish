@@ -270,6 +270,32 @@ const MAX_VIEWPORT_H: u32 = 16384;
 /// than a resize in progress.
 const VIEWPORT_SETTLE: Duration = Duration::from_millis(200);
 
+/// Returns the root document scroll container's `content_h` (0.0 if none present).
+pub fn root_scroll_content_height(scroll_nodes: &[bvs_proto::ScrollNode]) -> f32 {
+    let mut best: Option<&bvs_proto::ScrollNode> = None;
+    let mut best_area = -1.0f32;
+    for node in scroll_nodes {
+        let area = (node.viewport_rect.right - node.viewport_rect.left).max(0.0)
+            * (node.viewport_rect.bottom - node.viewport_rect.top).max(0.0);
+        let is_root = node.parent_scroll_id == 0;
+        let best_is_root = best.is_some_and(|b| b.parent_scroll_id == 0);
+        if best.is_none()
+            || (is_root && !best_is_root)
+            || (is_root == best_is_root && area > best_area)
+        {
+            best = Some(node);
+            best_area = area;
+        }
+    }
+    best.map_or(0.0, |n| {
+        if n.content_h.is_finite() {
+            n.content_h.max(0.0)
+        } else {
+            0.0
+        }
+    })
+}
+
 fn clamp_viewport(viewport_w: f32, viewport_h: f32) -> (u32, u32) {
     let w = if viewport_w.is_finite() {
         (viewport_w.round() as u32).clamp(MIN_VIEWPORT_W, 7680)
@@ -993,6 +1019,11 @@ impl ChromiumSession {
     /// When this tab last played audio (epoch ms), or 0 if it never has.
     pub fn last_audio_ms(&self) -> u64 {
         self.sink.last_audio_ms()
+    }
+
+    /// Returns `(viewport_h, root_content_h)` of the latest rendered scene, if any.
+    pub fn rendered_scene_metrics(&self) -> Option<(f32, f32)> {
+        self.sink.rendered_scene_metrics()
     }
 
     pub fn set_color_scheme(&self, scheme: &str) {
@@ -3019,7 +3050,11 @@ fn process_bvs_envelope(
                 if layers.is_empty() {
                     return;
                 }
-                sink.note_rendered_viewport(viewport_w, viewport_h);
+                sink.note_scene_metrics(
+                    viewport_w,
+                    viewport_h,
+                    root_scroll_content_height(&scroll_nodes),
+                );
                 scene_topology_opt = Some(crate::session_sink::scene_layer_topology(&layers));
             }
         }
@@ -3071,11 +3106,16 @@ fn process_bvs_envelope(
                         let topology = if let ServerMessage::SceneFrame {
                             viewport_w,
                             viewport_h,
+                            scroll_nodes,
                             layers,
                             ..
                         } = &scene_msg
                         {
-                            sink.note_rendered_viewport(*viewport_w, *viewport_h);
+                            sink.note_scene_metrics(
+                                *viewport_w,
+                                *viewport_h,
+                                root_scroll_content_height(scroll_nodes),
+                            );
                             Some(crate::session_sink::scene_layer_topology(layers))
                         } else {
                             None

@@ -169,15 +169,26 @@ impl PeerEntry {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct TabScrollState {
+    /// Scroll-extended virtual Chrome viewport height (with hysteresis to avoid
+    /// resize thrashing while scrolling).
+    virtual_h: Option<f32>,
+    /// True document content height observed independent of virtual viewport inflation.
+    doc_content_h: Option<f32>,
+    /// Last `(viewport_h, content_h)` observed from Chromium's `SceneFrame`.
+    last_observed: Option<(f32, f32)>,
+}
+
 struct HubInner {
     next_peer_id: u32,
     peers: Vec<PeerEntry>,
     last_cursor_broadcast: Option<Instant>,
     /// Fallback viewport when no seated peer has reported one yet.
     fallback_viewport: (f32, f32, f32),
-    /// Per-tab scroll-extended virtual Chrome viewport height (with hysteresis to avoid
-    /// resize thrashing while scrolling). Key 0 is used before a tab id is assigned.
-    tab_virtual_heights: HashMap<u32, f32>,
+    /// Per-tab virtual viewport height and observed document height cap.
+    /// Key 0 is used before a tab id is assigned.
+    tab_scroll: HashMap<u32, TabScrollState>,
 }
 
 impl Default for HubInner {
@@ -187,7 +198,7 @@ impl Default for HubInner {
             peers: Vec::new(),
             last_cursor_broadcast: None,
             fallback_viewport: (1280.0, 800.0, 1.0),
-            tab_virtual_heights: HashMap::new(),
+            tab_scroll: HashMap::new(),
         }
     }
 }
@@ -195,6 +206,36 @@ impl Default for HubInner {
 impl HubInner {
     fn free_seat(&self) -> Option<u8> {
         (0..MAX_MULTIPLAYER_SEATS).find(|&s| !self.peers.iter().any(|p| p.seat == Some(s)))
+    }
+
+    fn base_height_for_tab(&self, tab_id: Option<u32>) -> f32 {
+        let mut base_h = 0.0f32;
+        if let Some(tid) = tab_id
+            && tid != 0
+        {
+            for p in &self.peers {
+                if p.seat.is_some()
+                    && p.tab_id == tid
+                    && let Some((_, h, _)) = p.viewport
+                {
+                    base_h = base_h.max(h);
+                }
+            }
+        }
+        if base_h <= 0.0 {
+            for p in &self.peers {
+                if p.seat.is_some()
+                    && let Some((_, h, _)) = p.viewport
+                {
+                    base_h = base_h.max(h);
+                }
+            }
+        }
+        if base_h > 0.0 {
+            base_h
+        } else {
+            self.fallback_viewport.1
+        }
     }
 
     fn envelope_for_tab(&mut self, tab_id: Option<u32>) -> (f32, f32, f32) {
@@ -275,29 +316,53 @@ impl HubInner {
         }
 
         let Some((base_w, base_h, base_dpr)) = base else {
-            self.tab_virtual_heights.remove(&key);
+            if let Some(st) = self.tab_scroll.get_mut(&key) {
+                st.virtual_h = None;
+            }
             return self.fallback_viewport;
         };
 
         // In solo mode or when every active viewer on the tab is at the top of the page,
         // keep virtual Chrome at the exact base envelope height.
         if seated_count <= 1 || max_scroll_y <= 0.5 {
-            self.tab_virtual_heights.remove(&key);
+            if let Some(st) = self.tab_scroll.get_mut(&key) {
+                st.virtual_h = None;
+            }
+            return clamp_viewport(base_w, base_h, base_dpr);
+        }
+
+        // Cap virtual viewport growth to the document's observed content height so lookahead
+        // never stretches Chrome past the real end of a page (which would otherwise inflate
+        // `ScrollNode.content_h` and create an infinite scroll feedback loop).
+        let doc_cap = self
+            .tab_scroll
+            .get(&key)
+            .and_then(|st| st.doc_content_h)
+            .map(|h| h.clamp(base_h, MAX_VIRTUAL_VIEWPORT_H))
+            .unwrap_or(base_h);
+
+        if doc_cap <= base_h + 0.5 {
+            if let Some(st) = self.tab_scroll.get_mut(&key) {
+                st.virtual_h = None;
+            }
             return clamp_viewport(base_w, base_h, base_dpr);
         }
 
         // Multiplayer independent scroll: extend virtual Chrome's height with a lookahead
-        // buffer rounded to SCROLL_STEP_PX increments, and shrink with hysteresis so small
-        // upward scroll adjustments don't thrash Chrome window resizes.
-        let target_raw = (max_reach_y + SCROLL_LOOKAHEAD_PX).min(MAX_VIRTUAL_VIEWPORT_H);
+        // buffer rounded to SCROLL_STEP_PX increments, capped strictly at `doc_cap`, and
+        // shrink with hysteresis so small upward adjustments don't thrash Chrome resizes.
+        let effective_reach = max_reach_y.min(doc_cap);
+        let target_raw = (effective_reach + SCROLL_LOOKAHEAD_PX).min(doc_cap);
         let stepped = ((target_raw / SCROLL_STEP_PX).ceil() * SCROLL_STEP_PX)
-            .clamp(base_h, MAX_VIRTUAL_VIEWPORT_H);
+            .clamp(base_h, doc_cap);
 
-        let next_h = match self.tab_virtual_heights.get(&key).copied() {
+        let entry = self.tab_scroll.entry(key).or_default();
+        let next_h = match entry.virtual_h {
             Some(prev_h) => {
-                let prev_clamped = prev_h.clamp(base_h, MAX_VIRTUAL_VIEWPORT_H);
-                if max_reach_y + SCROLL_GROW_TRIGGER_PX > prev_clamped {
-                    stepped.max(prev_clamped)
+                let prev_clamped = prev_h.clamp(base_h, doc_cap);
+                if effective_reach + SCROLL_GROW_TRIGGER_PX > prev_clamped && prev_clamped < doc_cap
+                {
+                    stepped.max(prev_clamped).min(doc_cap)
                 } else if prev_clamped > stepped + SCROLL_SHRINK_HYSTERESIS_PX {
                     stepped
                 } else {
@@ -306,7 +371,7 @@ impl HubInner {
             }
             None => stepped,
         };
-        self.tab_virtual_heights.insert(key, next_h);
+        entry.virtual_h = Some(next_h);
         clamp_virtual_envelope(base_w, next_h, base_dpr)
     }
 
@@ -487,6 +552,43 @@ impl MultiplayerHub {
         envelope
     }
 
+    /// Records the rendered `(viewport_h, root_content_h)` of `tab_id` so multiplayer
+    /// virtual Chrome growth is strictly capped at the document's true height.
+    pub fn observe_scene_metrics(&self, tab_id: u32, viewport_h: f32, content_h: f32) {
+        if !viewport_h.is_finite() || viewport_h <= 0.0 || !content_h.is_finite() || content_h <= 0.0
+        {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let tab_opt = (tab_id != 0).then_some(tab_id);
+        let base_h = inner.base_height_for_tab(tab_opt);
+        let st = inner.tab_scroll.entry(tab_id).or_default();
+        let (last_vp_h, last_content_h) = st.last_observed.unwrap_or((0.0, 0.0));
+        let vp_grew = last_vp_h > 0.0 && viewport_h > last_vp_h + 1.0;
+        let content_grew = last_content_h > 0.0 && content_h > last_content_h + 1.0;
+        let dv = viewport_h - last_vp_h;
+        let dc = content_h - last_content_h;
+
+        if viewport_h <= base_h + 1.0 {
+            st.doc_content_h = Some(content_h.max(base_h).min(MAX_VIRTUAL_VIEWPORT_H));
+        } else if content_h > viewport_h + 1.0 {
+            // Document overflows the extended viewport: allow genuine dynamic growth
+            // (infinite scroll / expanded sections), but ignore 100vh-coupled stretch that
+            // grows 1:1 with the viewport right after a virtual resize.
+            if !(vp_grew && content_grew && dc <= dv + 32.0) {
+                st.doc_content_h = Some(content_h.min(MAX_VIRTUAL_VIEWPORT_H));
+            }
+        } else if st.doc_content_h.is_none() {
+            st.doc_content_h = Some(content_h.max(base_h).min(MAX_VIRTUAL_VIEWPORT_H));
+        } else if !vp_grew {
+            // Viewport was stable and the document fits inside it: allow shrinking.
+            st.doc_content_h = st
+                .doc_content_h
+                .map(|d| d.min(content_h.max(base_h)).min(MAX_VIRTUAL_VIEWPORT_H));
+        }
+        st.last_observed = Some((viewport_h, content_h));
+    }
+
     /// Updates `peer_id`'s independent vertical scroll offset in multiplayer mode.
     /// Returns `Some(new_envelope)` when the shared virtual Chrome viewport size changed
     /// (e.g., grew taller to cover a viewer scrolling further down, or shrank back).
@@ -506,7 +608,12 @@ impl MultiplayerHub {
                 .find(|p| p.peer_id == peer_id)
                 .and_then(|p| (p.tab_id != 0).then_some(p.tab_id))
         });
-        let prev_envelope = inner.envelope_for_tab(effective_tab);
+        let key = effective_tab.unwrap_or(0);
+        let prev_h = inner
+            .tab_scroll
+            .get(&key)
+            .and_then(|st| st.virtual_h)
+            .unwrap_or_else(|| inner.base_height_for_tab(effective_tab));
         let mut changed_scroll = false;
         let is_seated;
         if let Some(p) = inner.peers.iter_mut().find(|p| p.peer_id == peer_id) {
@@ -518,12 +625,11 @@ impl MultiplayerHub {
         } else {
             return None;
         }
-        if !changed_scroll {
+        let next_envelope = inner.envelope_for_tab(effective_tab);
+        let envelope_changed = (next_envelope.1 - prev_h).abs() > 0.5;
+        if !changed_scroll && !envelope_changed {
             return None;
         }
-        let next_envelope = inner.envelope_for_tab(effective_tab);
-        let envelope_changed = (next_envelope.0 - prev_envelope.0).abs() > 0.5
-            || (next_envelope.1 - prev_envelope.1).abs() > 0.5;
         let due = inner
             .last_cursor_broadcast
             .is_none_or(|t| now.saturating_duration_since(t) >= CURSOR_BROADCAST_INTERVAL);
@@ -543,7 +649,12 @@ impl MultiplayerHub {
     pub fn reset_tab_scroll(&self, tab_id: Option<u32>) -> Option<(f32, f32, f32)> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
-        let prev_envelope = inner.envelope_for_tab(tab_id);
+        let key = tab_id.unwrap_or(0);
+        let prev_h = inner
+            .tab_scroll
+            .get(&key)
+            .and_then(|st| st.virtual_h)
+            .unwrap_or_else(|| inner.base_height_for_tab(tab_id));
         let mut any_reset = false;
         for p in &mut inner.peers {
             let on_tab = tab_id.is_none_or(|tid| tid == 0 || p.tab_id == tid);
@@ -552,16 +663,13 @@ impl MultiplayerHub {
                 any_reset = true;
             }
         }
-        let key = tab_id.unwrap_or(0);
-        let removed_virtual = inner.tab_virtual_heights.remove(&key).is_some();
+        let removed_virtual = inner.tab_scroll.remove(&key).is_some();
         if !any_reset && !removed_virtual {
             return None;
         }
         let next_envelope = inner.envelope_for_tab(tab_id);
         inner.broadcast(now);
-        if (next_envelope.0 - prev_envelope.0).abs() > 0.5
-            || (next_envelope.1 - prev_envelope.1).abs() > 0.5
-        {
+        if (next_envelope.1 - prev_h).abs() > 0.5 {
             Some(next_envelope)
         } else {
             None
@@ -914,6 +1022,8 @@ mod tests {
             hub.set_viewport(p2.peer_id, 1280.0, 800.0, 2.0, Some(1)),
             (1400.0, 820.0, 2.0)
         );
+        // Long document (9000px) observed at base viewport height.
+        hub.observe_scene_metrics(1, 820.0, 9000.0);
         let _ = drain_latest(&mut rx1);
         let _ = drain_latest(&mut rx2);
 
@@ -953,5 +1063,57 @@ mod tests {
         assert!(hub.set_scroll(p2.peer_id, 3000.0, Some(1)).is_some());
         let left = hub.leave(p2.peer_id, Some(1));
         assert_eq!(left.envelope_viewport, (1400.0, 820.0, 2.0));
+    }
+
+    #[test]
+    fn independent_scroll_caps_at_document_height_and_blocks_feedback_loop() {
+        let hub = MultiplayerHub::new();
+        let (tx1, _rx1) = mpsc::channel(32);
+        let (tx2, _rx2) = mpsc::channel(32);
+        let p1 = hub.join(tx1, false, None, Some("Alice"));
+        let p2 = hub.join(tx2, false, None, Some("Bob"));
+        assert_eq!(
+            hub.set_viewport(p1.peer_id, 1276.0, 817.0, 2.0, Some(1)),
+            (1276.0, 817.0, 2.0)
+        );
+        assert_eq!(
+            hub.set_viewport(p2.peer_id, 1276.0, 817.0, 2.0, Some(1)),
+            (1276.0, 817.0, 2.0)
+        );
+
+        // Hacker News-sized page: natural height 1480px at 817px viewport.
+        hub.observe_scene_metrics(1, 817.0, 1480.0);
+
+        // Scrolling down 300px wants 817+300+800=1917 -> capped strictly at 1480px (NOT 2000px!).
+        let grown = hub.set_scroll(p2.peer_id, 300.0, Some(1)).unwrap();
+        assert_eq!(grown, (1276.0, 1480.0, 2.0));
+
+        // Chrome renders at 1480px and reports content_h=1480px -> scrolling to bottom or
+        // beyond NEVER triggers further viewport growth.
+        hub.observe_scene_metrics(1, 1480.0, 1480.0);
+        assert_eq!(hub.set_scroll(p2.peer_id, 663.0, Some(1)), None);
+        assert_eq!(hub.set_scroll(p2.peer_id, 5000.0, Some(1)), None);
+        assert_eq!(hub.envelope_viewport(Some(1)), (1276.0, 1480.0, 2.0));
+
+        // Dynamic content growth (e.g., infinite scroll while viewport_h stays 1480 -> content_h=3400)
+        // unlocks growing up to the new real height!
+        hub.observe_scene_metrics(1, 1480.0, 3400.0);
+        let expanded = hub.set_scroll(p2.peer_id, 1800.0, Some(1)).unwrap();
+        assert_eq!(expanded, (1276.0, 3400.0, 2.0));
+
+        // 100vh-coupled stretch right after viewport growth (dv=+1920, dc=+1920 -> 5320)
+        // must NOT inflate the document cap into an infinite cascade.
+        hub.observe_scene_metrics(1, 3400.0, 5320.0);
+        assert_eq!(hub.set_scroll(p2.peer_id, 4000.0, Some(1)), None);
+        assert_eq!(hub.envelope_viewport(Some(1)), (1276.0, 3400.0, 2.0));
+
+        // Navigating to a short page (817px) resets scroll & cap cleanly.
+        assert_eq!(
+            hub.reset_tab_scroll(Some(1)),
+            Some((1276.0, 817.0, 2.0))
+        );
+        hub.observe_scene_metrics(1, 817.0, 817.0);
+        assert_eq!(hub.set_scroll(p2.peer_id, 400.0, Some(1)), None);
+        assert_eq!(hub.envelope_viewport(Some(1)), (1276.0, 817.0, 2.0));
     }
 }

@@ -536,9 +536,8 @@ export class RemoteSession {
         });
         break;
       case "SceneFrame": {
-        const docContentH = Math.round(
-          Math.max(msg.viewportH, this.renderer.scroll.documentContentHeight()),
-        );
+        const rawDocH = this.renderer.scroll.documentContentHeight();
+        const docContentH = Math.round(rawDocH > 0 ? rawDocH : msg.viewportH);
         if (
           msg.viewportW > 0 &&
           msg.viewportH > 0 &&

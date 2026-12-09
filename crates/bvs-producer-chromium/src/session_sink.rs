@@ -270,6 +270,8 @@ pub struct SessionSink {
     last_audio_ms: AtomicU64,
     /// The size, in CSS pixels, the tab last rendered at.
     rendered_viewport: watch::Sender<(u32, u32)>,
+    /// `(viewport_h, root_content_h)` of the latest rendered scene.
+    rendered_doc_metrics: Mutex<Option<(f32, f32)>>,
 }
 
 impl SessionSink {
@@ -280,10 +282,11 @@ impl SessionSink {
             last_scroll_ms: AtomicU64::new(0),
             last_audio_ms: AtomicU64::new(0),
             rendered_viewport: watch::Sender::new((0, 0)),
+            rendered_doc_metrics: Mutex::new(None),
         }
     }
 
-    /// Records the viewport size of a scene the tab rendered.
+    /// Records the viewport size and root document content height of a scene the tab rendered.
     pub fn note_rendered_viewport(&self, width: f32, height: f32) {
         let size = (width.round() as u32, height.round() as u32);
         self.rendered_viewport.send_if_modified(|current| {
@@ -291,6 +294,23 @@ impl SessionSink {
             *current = size;
             changed
         });
+    }
+
+    pub fn note_scene_metrics(&self, width: f32, height: f32, content_h: f32) {
+        self.note_rendered_viewport(width, height);
+        if height.is_finite() && height > 0.0 {
+            let doc_h = if content_h.is_finite() && content_h > 0.0 {
+                content_h
+            } else {
+                height
+            };
+            *self.rendered_doc_metrics.lock().unwrap() = Some((height, doc_h));
+        }
+    }
+
+    /// Returns `(viewport_h, root_content_h)` of the latest rendered scene, if any.
+    pub fn rendered_scene_metrics(&self) -> Option<(f32, f32)> {
+        *self.rendered_doc_metrics.lock().unwrap()
     }
 
     /// Follows the size the tab renders at, which changes when its window does.

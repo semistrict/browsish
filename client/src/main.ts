@@ -23,7 +23,11 @@ import {
   type SceneFit,
 } from "./renderer/viewport";
 import { ClickCounter, keyText, modifiersFromEvent, REMOTE_EDIT_CODES, wireButton } from "./input";
-import { MultiplayerController } from "./multiplayer";
+import {
+  emptyDocHeightState,
+  MultiplayerController,
+  reconcileDocumentContentHeight,
+} from "./multiplayer";
 import { createRemoteView, type RemoteView, type RemoteViewEvent } from "./remote_view";
 import { diagnostics } from "./report/diagnostics_log";
 import { ReportDialog } from "./report/report_dialog";
@@ -467,6 +471,7 @@ async function boot() {
   let chromeUi: ChromeUiController | null = null;
   let multiplayer: MultiplayerController | null = null;
   let currentTitle = "";
+  let resetMpDocScroll = () => {};
 
   const NOTICE_BUTTON_CSS =
     "height:34px;padding:0 14px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;";
@@ -649,8 +654,13 @@ async function boot() {
     isLoading: boolean;
   }) => {
     const urlChanged = currentUrl !== "" && meta.url !== currentUrl;
+    const docUrlChanged =
+      urlChanged && meta.url.split("#")[0] !== currentUrl.split("#")[0];
     if (urlChanged) {
       closeContextMenu();
+    }
+    if (docUrlChanged) {
+      resetMpDocScroll();
     }
     if (urlChanged && meta.isLoading) {
       cursorRegions = null;
@@ -1119,6 +1129,7 @@ async function boot() {
   let sceneViewportW = initialVp.w;
   let sceneViewportH = initialVp.h;
   let sceneContentH = initialVp.h;
+  let docHeightState = emptyDocHeightState();
   let mpActive = false;
   let mpScrollY = 0;
   const viewZoom = new ViewZoomController(initialVp.w, initialVp.h);
@@ -1133,7 +1144,7 @@ async function boot() {
     const fit = computeMultiplayerSceneFit(vp.w, vp.h, sceneViewportW, sceneViewportH, 0);
     const fitScale = fit.scale > 0 ? fit.scale : 1;
     const visibleSceneH = vp.h / fitScale;
-    const docH = Math.min(MAX_MP_VIRTUAL_HEIGHT, Math.max(sceneContentH, sceneViewportH));
+    const docH = Math.min(MAX_MP_VIRTUAL_HEIGHT, Math.max(visibleSceneH, sceneContentH));
     const maxScrollY = Math.max(0, docH - visibleSceneH);
     return { fitScale, visibleSceneH, docH, maxScrollY };
   };
@@ -1153,6 +1164,16 @@ async function boot() {
       }
     }
   };
+  resetMpDocScroll = () => {
+    docHeightState = emptyDocHeightState();
+    sceneContentH = currentViewport().h;
+    if (mpScrollY > 0) {
+      setLocalMpScroll(0, true);
+    } else if (mpActive) {
+      const b = computeMpScrollBounds();
+      multiplayer?.setScrollMetrics(mpActive, 0, b.maxScrollY, b.visibleSceneH, b.docH);
+    }
+  };
   const viewToPage = (x: number, y: number) =>
     viewPointToScene(viewZoom.getState(), currentSceneFit(), x, y);
   const pageToView = (x: number, y: number) =>
@@ -1161,7 +1182,14 @@ async function boot() {
     if (w > 0 && h > 0) {
       sceneViewportW = w;
       sceneViewportH = h;
-      sceneContentH = Math.max(h, contentH ?? h);
+      docHeightState = reconcileDocumentContentHeight(
+        docHeightState,
+        h,
+        contentH ?? h,
+        mpActive,
+        MAX_MP_VIRTUAL_HEIGHT,
+      );
+      sceneContentH = docHeightState.docH;
     }
     if (
       typeof clearColor === "number" &&
@@ -1221,7 +1249,7 @@ async function boot() {
     lastHitPassThrough = false;
     localScrollX = 0;
     localScrollY = 0;
-    if (mpScrollY > 0) setLocalMpScroll(0, true);
+    resetMpDocScroll();
     resetClickTracking();
     resetViewZoomState();
     for (const [id, entry] of tabElements.entries()) {
@@ -1902,7 +1930,7 @@ async function boot() {
     lastHitPassThrough = false;
     localScrollX = 0;
     localScrollY = 0;
-    if (mpScrollY > 0) setLocalMpScroll(0, true);
+    resetMpDocScroll();
     resetClickTracking();
     resetViewZoomState();
     setLoadingUi(true, true);
@@ -1945,23 +1973,23 @@ async function boot() {
     e.preventDefault();
     const target = urlInput.value.trim();
     if (!target) return;
-    if (mpScrollY > 0) setLocalMpScroll(0, true);
+    resetMpDocScroll();
     setLoadingUi(true, true);
     backend.navigate(target);
     canvas.focus();
   });
   btnBack.addEventListener("click", () => {
-    if (mpScrollY > 0) setLocalMpScroll(0, true);
+    resetMpDocScroll();
     setLoadingUi(true, true);
     backend.navAction(0);
   });
   btnFwd.addEventListener("click", () => {
-    if (mpScrollY > 0) setLocalMpScroll(0, true);
+    resetMpDocScroll();
     setLoadingUi(true, true);
     backend.navAction(1);
   });
   btnReload.addEventListener("click", () => {
-    if (mpScrollY > 0) setLocalMpScroll(0, true);
+    resetMpDocScroll();
     setLoadingUi(true, true);
     backend.navAction(2);
   });

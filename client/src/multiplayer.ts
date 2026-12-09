@@ -58,6 +58,60 @@ export function computeOneToOneZoom(
   return Math.min(5, Math.max(1, 1 / fit.scale));
 }
 
+export interface DocHeightTrackerState {
+  docH: number;
+  lastViewportH: number;
+  lastRawContentH: number;
+}
+
+export function emptyDocHeightState(): DocHeightTrackerState {
+  return { docH: 0, lastViewportH: 0, lastRawContentH: 0 };
+}
+
+/**
+ * Tracks a page's true document height independent of multiplayer virtual-viewport inflation.
+ * When Chrome's viewport grows taller than a finite page (e.g. Hacker News), CSSOM reports
+ * `contentH === viewportH`; keeping `docH` anchored prevents an infinite-scroll feedback loop.
+ */
+export function reconcileDocumentContentHeight(
+  prev: DocHeightTrackerState,
+  viewportH: number,
+  rawContentH: number,
+  mpActive: boolean,
+  maxVirtualH = 16384,
+): DocHeightTrackerState {
+  const vh = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 0;
+  const rc = Number.isFinite(rawContentH) && rawContentH > 0 ? rawContentH : vh;
+  if (vh <= 0) return prev;
+
+  const vpGrew = prev.lastViewportH > 0 && vh > prev.lastViewportH + 1;
+  const contentGrew = prev.lastRawContentH > 0 && rc > prev.lastRawContentH + 1;
+  const dv = vh - prev.lastViewportH;
+  const dc = rc - prev.lastRawContentH;
+
+  let nextDocH = prev.docH;
+  if (prev.docH <= 0 || !mpActive) {
+    nextDocH = rc;
+  } else if (rc > vh + 1) {
+    // Document genuinely overflows the current viewport. Ignore 100vh-coupled stretch
+    // that expands 1:1 with the viewport right after a virtual resize.
+    if (!(vpGrew && contentGrew && dc <= dv + 32)) {
+      nextDocH = rc;
+    }
+  } else if (!vpGrew) {
+    // Viewport did not grow and the document fits within it: allow shrinking cleanly.
+    nextDocH = Math.min(prev.docH, rc);
+  }
+  // If `vpGrew && rc <= vh + 1`, virtual Chrome reached or overshot the page's natural end:
+  // keep `docH` anchored instead of letting `viewportH` pull `maxScrollY` downward.
+
+  return {
+    docH: Math.max(1, Math.min(maxVirtualH, nextDocH)),
+    lastViewportH: vh,
+    lastRawContentH: rc,
+  };
+}
+
 /** Remote peers whose cursors should be drawn on the current tab. */
 export function visibleRemotePeers(
   state: MultiplayerSnapshot | null,

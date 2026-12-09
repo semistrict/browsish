@@ -225,7 +225,7 @@ fn four_player_multi_screen_multi_mouse_multi_input_and_spectator_promotion() {
     });
 
     // Verify P5 sees itself as spectator while P1..P4 occupy seats 0..3.
-    p5.wait_for(|m| match m {
+    let cara_seat = p5.wait_for(|m| match m {
         ServerMessage::MultiplayerState {
             self_peer_id,
             max_seats,
@@ -241,10 +241,11 @@ fn four_player_multi_screen_multi_mouse_multi_input_and_spectator_promotion() {
                 .find(|p| p.peer_id == *self_peer_id)
                 .is_some_and(|p| p.seat == SEAT_SPECTATOR) =>
         {
-            Some(())
+            peers.iter().find(|p| p.name == "Cara").map(|p| p.seat)
         }
         _ => None,
     });
+    assert!(cara_seat < 4, "Cara should hold an active seat, got {cara_seat}");
 
     // Multi-mouse + Multi-input: P2 clicks & types, P1 sees P2's cursor, click_seq, and typing flag.
     p2.send_msg(&ClientMessage::PointerEvent {
@@ -330,7 +331,7 @@ fn four_player_multi_screen_multi_mouse_multi_input_and_spectator_promotion() {
         _ => None,
     });
 
-    // P3 disconnects -> P5 is auto-promoted into seat 2 and envelope expands to 3840x2160!
+    // P3 disconnects -> P5 is auto-promoted into Cara's freed seat and envelope expands to 3840x2160!
     drop(p3);
     p5.wait_for(|m| match m {
         ServerMessage::MultiplayerState {
@@ -344,7 +345,7 @@ fn four_player_multi_screen_multi_mouse_multi_input_and_spectator_promotion() {
             && peers
                 .iter()
                 .find(|p| p.peer_id == *self_peer_id)
-                .is_some_and(|p| p.seat == 2) =>
+                .is_some_and(|p| p.seat == cara_seat) =>
         {
             Some(())
         }
@@ -362,25 +363,41 @@ fn four_player_multi_screen_multi_mouse_multi_input_and_spectator_promotion() {
         _ => None,
     });
 
-    // P2 scrolls down independently to y=2400 -> virtual Chrome SceneFrame extends past 4000px
-    // while P1 remains at scroll_y=0!
+    // P2 scrolls down independently on browsish://demo (content_h = 3200) -> virtual Chrome
+    // grows to 3200px and caps strictly at the page's real end (never extending past 3200px!).
     p2.send_msg(&ClientMessage::MultiplayerScroll { scroll_y: 2400.0 });
-    let tall_h = p1.wait_for(|m| match m {
+    let demo_h = p1.wait_for(|m| match m {
         ServerMessage::SceneFrame {
             viewport_w,
             viewport_h,
             ..
-        } if (*viewport_w - 1440.0).abs() < 1.0 && *viewport_h >= 4000.0 => Some(*viewport_h),
-        _ => None,
-    });
-    assert!(tall_h >= 4000.0);
-
-    // P2 scrolls deeper still (y=4200) -> virtual Chrome grows even longer (>= 6000px)!
-    p2.send_msg(&ClientMessage::MultiplayerScroll { scroll_y: 4200.0 });
-    let taller_h = p1.wait_for(|m| match m {
-        ServerMessage::SceneFrame { viewport_h, .. } if *viewport_h > tall_h + 1000.0 => {
+        } if (*viewport_w - 1440.0).abs() < 1.0 && (*viewport_h - 3200.0).abs() < 1.0 => {
             Some(*viewport_h)
         }
+        _ => None,
+    });
+    assert!((demo_h - 3200.0).abs() < 1.0);
+
+    // Navigate to browsish://stress (content_h = 148,120px) -> resets viewport to 1080,
+    // and scrolling deep (y=4200) grows virtual Chrome past 6000px!
+    p1.send_msg(&ClientMessage::Navigate {
+        url: "browsish://stress".into(),
+    });
+    p1.wait_for(|m| match m {
+        ServerMessage::SceneFrame {
+            viewport_h,
+            scroll_nodes,
+            ..
+        } if (*viewport_h - 1080.0).abs() < 1.0
+            && scroll_nodes.first().is_some_and(|n| n.content_h > 10000.0) =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    p2.send_msg(&ClientMessage::MultiplayerScroll { scroll_y: 4200.0 });
+    let taller_h = p1.wait_for(|m| match m {
+        ServerMessage::SceneFrame { viewport_h, .. } if *viewport_h >= 6000.0 => Some(*viewport_h),
         _ => None,
     });
     assert!(taller_h >= 6000.0);

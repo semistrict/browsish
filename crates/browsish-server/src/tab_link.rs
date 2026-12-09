@@ -353,6 +353,11 @@ pub(crate) async fn drive_tab_session(
                         state.multiplayer.update_presence(peer_id, &name, cursor_visible);
                     }
                     ClientMessage::MultiplayerScroll { scroll_y } => {
+                        if let Some((vp_h, content_h)) = session.rendered_scene_metrics() {
+                            state
+                                .multiplayer
+                                .observe_scene_metrics(tab_id, vp_h, content_h);
+                        }
                         if let Some(envelope) =
                             state.multiplayer.set_scroll(peer_id, scroll_y, Some(tab_id))
                             && can_control

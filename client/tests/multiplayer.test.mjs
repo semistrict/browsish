@@ -13,7 +13,9 @@ import {
 import {
   argbToCssHex,
   computeOneToOneZoom,
+  emptyDocHeightState,
   peerInitials,
+  reconcileDocumentContentHeight,
   visibleRemotePeers,
 } from "../src/multiplayer.ts";
 import {
@@ -208,4 +210,24 @@ test("BVS codec decodes MultiplayerState (0x16) and encodes PresenceUpdate (0x90
   assert.equal(decoded.peers[0].cursorX, 512.5);
   assert.equal(decoded.peers[0].cursorY, 256.25);
   assert.equal(decoded.peers[0].clickSeq, 5);
+});
+
+test("reconcileDocumentContentHeight prevents infinite scroll feedback loops on finite and 100vh pages", () => {
+  // Hacker News (1480px) at base viewport 817px
+  let st = emptyDocHeightState();
+  st = reconcileDocumentContentHeight(st, 817, 1480, true);
+  assert.equal(st.docH, 1480);
+
+  // Even if virtual Chrome grows to 2000px and CSSOM reports contentH=2000,
+  // docH stays anchored at 1480px instead of inflating maxScrollY into blank space.
+  st = reconcileDocumentContentHeight(st, 2000, 2000, true);
+  assert.equal(st.docH, 1480);
+
+  // Genuine dynamic content growth while viewport is stable (infinite scroll 2000 -> 3600)
+  st = reconcileDocumentContentHeight(st, 2000, 3600, true);
+  assert.equal(st.docH, 3600);
+
+  // 100vh-coupled stretch right after viewport growth (dv=+1600, dc=+1600 -> 5200) is ignored
+  st = reconcileDocumentContentHeight(st, 3600, 5200, true);
+  assert.equal(st.docH, 3600);
 });
