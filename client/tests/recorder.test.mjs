@@ -163,6 +163,32 @@ test("the recorder waits for the core to settle before cutting a keyframe, but n
   assert.equal(out.keyframe.settled, false);
 });
 
+test("the recorder measures what it costs per frame and keyframe, and what it holds", () => {
+  const time = manualTime();
+  let readings = 0;
+  // Every reading is 0.01 ms after the one before: each timed piece of work costs 0.01 ms.
+  const measure = () => ++readings * 0.01;
+  const rec = new FlightRecorder({ ...time, measure, keyframeIntervalMs: 100, maxBytes: 1 << 20 });
+  const core = attachCore(rec);
+  for (let i = 0; i < 70; i++) {
+    core.receive(`f${i}`, 10, 1n);
+    time.frame(); // logging the input and the frame: 0.02 ms
+  }
+  const s = rec.stats();
+  const close = (a, b) => Math.abs(a - b) < 1e-9;
+  assert.ok(close(s.peakFrameMs, 0.02), `peak ${s.peakFrameMs}`);
+  assert.ok(s.msPerFrame > 0.019 && s.msPerFrame <= 0.02 + 1e-9, `per frame ${s.msPerFrame}`);
+  assert.ok(close(s.lastKeyframeMs, 0.01) && close(s.peakKeyframeMs, 0.01), "keyframes apart");
+  assert.equal(s.resourceBytes, 10, "the page's one image");
+  assert.ok(s.heldBytes >= 10 && s.heldBytes <= 70 * 10, `held ${s.heldBytes}`);
+  assert.ok(s.spanMs >= 100 && s.spanMs < 240, `span ${s.spanMs}`);
+  assert.equal(s.maxBytes, 1 << 20);
+  assert.equal(s.unavailable, null);
+
+  const off = new FlightRecorder({ ...manualTime(), measure, record: false });
+  assert.equal(off.stats(), null, "a view that does not record measures nothing");
+});
+
 test("typed text never enters a recording", () => {
   const time = manualTime();
   const rec = new FlightRecorder({ ...time, keyframeIntervalMs: 100, maxBytes: 1 << 20 });

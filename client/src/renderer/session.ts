@@ -230,7 +230,9 @@ export class RemoteSession {
     config: RemoteSessionConfig,
     emit: RemoteViewEmit,
   ): Promise<RemoteSession> {
-    const recorder = new FlightRecorder({ record: config.record });
+    const recorder = new FlightRecorder(
+      config.record ? { record: true, maxBytes: config.record.maxBytes } : { record: false },
+    );
     const renderer = await BrowsishRenderer.create(
       recorder,
       canvas,
@@ -274,7 +276,7 @@ export class RemoteSession {
       dpr: 1,
       clientName: "browsish-replay",
       scrollSyncIntervalMs: 0,
-      record: false,
+      record: null,
     };
     return new RemoteSession(renderer, host, config, emit, null, () => DETACHED_LINK);
   }
@@ -800,6 +802,7 @@ export class RemoteSession {
 
   private resetBench(): void {
     this.renderer.resetPeaks();
+    this.recorder?.resetPeaks();
   }
 
   private setPaused(paused: boolean): void {
@@ -867,6 +870,7 @@ export class RemoteSession {
       localScrollY: Math.round(sc.localY),
       serverScrollX: Math.round(sc.serverX),
       serverScrollY: Math.round(sc.serverY),
+      recorder: this.recorder?.stats() ?? null,
     };
   }
 

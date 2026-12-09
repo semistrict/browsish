@@ -55,10 +55,31 @@ may differ. It keeps the two newest keyframes and the log since the older one, s
 covers 5–10 s.
 
 Cost: one small object per input, frame and completion, and references to frames the transport
-already received. It holds at most 64 MB, counting each frame once whether the mirror, a keyframe
-or the log holds it. Past that it drops its older keyframe; if one interval alone is too big it
-starts over; if the page's live resources alone pass half the limit it stops recording for that
-session. Only the page view records; extension popups and side panels do not.
+already received. It holds at most 64 MB (32 MB on phones: a coarse pointer on a screen under
+600 px), counting each frame once whether the mirror, a keyframe or the log holds it. Past that
+it drops its older keyframe; if one interval alone is too big it starts over; if the page's live
+resources alone pass half the limit it stops recording for that session. Only the page view
+records; extension popups and side panels do not.
+
+**Measured** (December 2026). The recorder times itself (`recorder/cost_meter.ts`): the stats HUD's
+`record` line shows its time per display frame (average and peak over the last second), its last
+and longest keyframe, the bytes it holds against its limit, and how far back it reaches.
+`?record=0` turns recording off, to compare.
+
+- Time: about 5 µs per display frame of four inputs and a draw
+  (`node client/tests/recorder_micro.bench.mjs`, which times it at a resolution worker timers
+  lack: they tick every 0.1 ms, so the HUD's per-frame figure is an average of coarse readings).
+  A keyframe over 3,000 resources takes 0.2 ms (p99 1.1 ms, garbage collection); in a headless
+  Chrome, the HUD showed 0.002–0.01 ms per frame and keyframes of 0.1–0.4 ms. Sorting the
+  resources into apply order waits for an export (`MirrorSnapshot`).
+- Frame pacing and CPU, recording on and off (`tests/e2e/bench_recorder.mjs`, headless Chrome on
+  SwiftShader, 4 vCPU, alternating rounds, medians): the synthetic stress page drew 40 fps either
+  way with a render p95 of 16.7 ms and no janky frames, the renderer process using 0.40 and 0.42
+  cores; over 10 rounds of the image-heavy torture page, 19 fps either way, render p95 83.3 ms
+  either way, 45 janky frames recording and 49 not, 0.88 and 0.87 cores.
+- Memory is the real cost: the frames it keeps alive, which the transport would otherwise drop.
+  The stress page held 0.6–3.7 MB; the torture page, which sends a burst of large images every
+  300 ms, 47–59 MB of its 64.
 
 **Typed text is never recorded.** Commands that only send text to the browser (keys, paste,
 find, accessibility values, presence names) are logged with their text blanked: they change the

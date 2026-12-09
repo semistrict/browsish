@@ -14,13 +14,17 @@
 //
 // Typed text never enters a recording: the arguments of commands that only send text to the
 // browser (keys, paste, find, accessibility values, presence) are blanked.
+//
+// It measures its own cost (`stats()`, shown in the stats HUD): the time it spends per display
+// frame and per keyframe, and the bytes it keeps alive.
 
 import type { ServerMessage } from "../bvs/types";
 import type { CoreInput, CoreState, InputLog } from "../renderer/core";
 import type { FramePrint, RenderHost, WorkBudget } from "../renderer/host";
 import type { RemoteViewCommands } from "../renderer/worker-protocol";
 import { BufferRefs } from "./buffer_refs.ts";
-import { ResourceMirror } from "./mirror.ts";
+import { CostMeter, type RecorderStats } from "./cost_meter.ts";
+import { ResourceMirror, type MirrorSnapshot } from "./mirror.ts";
 import type { Keyframe, LogEntry, Recording, RecordingMeta } from "./recording";
 
 export interface FlightRecorderOptions {
@@ -30,16 +34,24 @@ export interface FlightRecorderOptions {
   maxBytes: number;
   /** The clock; `performance.now` by default. */
   clock: () => number;
+  /** Times the recorder's own work for `stats()`; `performance.now` by default. */
+  measure: () => number;
   requestFrame: (cb: (now: number) => void) => number;
   cancelFrame: (id: number) => void;
 }
 
+/**
+ * How many bytes of received frames a recording keeps, which is also about what a report
+ * uploads. Phones get less: their memory is tighter and their uplinks slower.
+ */
+export const RECORDER_MAX_BYTES = { desktop: 64 * 1024 * 1024, phone: 32 * 1024 * 1024 } as const;
+
 export const DEFAULT_RECORDER_OPTIONS: FlightRecorderOptions = {
   record: true,
   keyframeIntervalMs: 5_000,
-  // What a report uploads is at most about this: keep it sendable from a phone.
-  maxBytes: 64 * 1024 * 1024,
+  maxBytes: RECORDER_MAX_BYTES.desktop,
   clock: () => performance.now(),
+  measure: () => performance.now(),
   requestFrame: (cb) => globalThis.requestAnimationFrame(cb),
   cancelFrame: (id) => globalThis.cancelAnimationFrame(id),
 };
@@ -69,7 +81,9 @@ export interface CoreProbe {
 }
 
 interface HeldKeyframe {
-  keyframe: Keyframe;
+  /** The keyframe but its frames, which `resources` gives in apply order at export. */
+  keyframe: Omit<Keyframe, "frames">;
+  resources: MirrorSnapshot;
   /** Index in `log` of the first entry after it. */
   logIndex: number;
 }
@@ -88,11 +102,14 @@ export class FlightRecorder implements RenderHost, InputLog {
   /** When the next keyframe fell due while the core had not settled. */
   private dueSince: number | null = null;
   private stoppedBecause: string | null = null;
+  /** Null when this view does not record: then nothing is measured either. */
+  private readonly meter: CostMeter | null;
 
   constructor(options: Partial<FlightRecorderOptions> = {}) {
     this.opts = { ...DEFAULT_RECORDER_OPTIONS, ...options };
     this.time = this.opts.clock();
     if (!this.opts.record) this.stoppedBecause = "this view does not record";
+    this.meter = this.opts.record ? new CostMeter() : null;
   }
 
   /** Where keyframes read the core from. Recording starts at the next display frame. */
@@ -103,6 +120,26 @@ export class FlightRecorder implements RenderHost, InputLog {
   /** Why there is no recording, or null when there is one. */
   get unavailable(): string | null {
     return this.stoppedBecause ?? (this.keyframes.length === 0 ? "nothing recorded yet" : null);
+  }
+
+  /** What recording costs and holds right now; null when this view does not record. */
+  stats(): RecorderStats | null {
+    if (!this.meter) return null;
+    const first = this.keyframes[0];
+    return {
+      unavailable: this.unavailable,
+      heldBytes: this.refs.bytes,
+      resourceBytes: this.mirror.bytes,
+      maxBytes: this.opts.maxBytes,
+      spanMs: first ? this.time - first.keyframe.t : 0,
+      logEntries: this.log.length - (first?.logIndex ?? this.log.length),
+      ...this.meter.snapshot(),
+    };
+  }
+
+  /** Forgets the cost peaks (the stats HUD's bench reset). */
+  resetPeaks(): void {
+    this.meter?.resetPeaks();
   }
 
   // --- RenderHost ---
@@ -117,12 +154,12 @@ export class FlightRecorder implements RenderHost, InputLog {
     work.then(
       (value) => {
         this.inFlight -= 1;
-        this.enter({ t: this.opts.clock(), kind: "async", op, ok: true });
+        this.enterTimed({ t: this.opts.clock(), kind: "async", op, ok: true });
         onValue(value);
       },
       (err: unknown) => {
         this.inFlight -= 1;
-        this.enter({ t: this.opts.clock(), kind: "async", op, ok: false });
+        this.enterTimed({ t: this.opts.clock(), kind: "async", op, ok: false });
         onError?.(err);
       },
     );
@@ -130,7 +167,7 @@ export class FlightRecorder implements RenderHost, InputLog {
 
   callback<A extends unknown[]>(key: string, fn: (...args: A) => void): (...args: A) => void {
     return (...args: A) => {
-      this.enter({ t: this.opts.clock(), kind: "async", op: key, ok: true });
+      this.enterTimed({ t: this.opts.clock(), kind: "async", op: key, ok: true });
       fn(...args);
     };
   }
@@ -152,9 +189,10 @@ export class FlightRecorder implements RenderHost, InputLog {
     const step = (now: number) => {
       if (stopped) return;
       const entry: LogEntry = { t: now, kind: "draw", print: null };
-      this.enter(entry);
+      this.enterTimed(entry);
       entry.print = draw(now);
       this.maybeCutKeyframe(now);
+      this.meter?.endFrame(now);
       id = this.opts.requestFrame(step);
     };
     id = this.opts.requestFrame(step);
@@ -167,11 +205,13 @@ export class FlightRecorder implements RenderHost, InputLog {
   // --- InputLog ---
 
   record(input: CoreInput, msg?: ServerMessage): void {
-    const t = this.opts.clock();
-    this.enter({ t, kind: "input", input: redacted(input) });
-    if (this.stoppedBecause !== null || input.kind !== "server") return;
-    if (msg) this.mirror.observe(msg, input.frame);
-    this.enforceLimit();
+    const started = this.meter ? this.opts.measure() : 0;
+    this.enter({ t: this.opts.clock(), kind: "input", input: redacted(input) });
+    if (this.stoppedBecause === null && input.kind === "server") {
+      if (msg) this.mirror.observe(msg, input.frame);
+      this.enforceLimit();
+    }
+    this.meter?.add(this.opts.measure() - started);
   }
 
   // --- Export ---
@@ -189,12 +229,23 @@ export class FlightRecorder implements RenderHost, InputLog {
         exportedAtPerfMs: this.opts.clock(),
         ...meta,
       },
-      keyframe: first.keyframe,
+      keyframe: { ...first.keyframe, frames: first.resources.frames() },
       log: this.log.slice(first.logIndex),
     };
   }
 
   // --- internals ---
+
+  /** `enter`, charging its time to the next display frame. */
+  private enterTimed(entry: LogEntry): void {
+    if (!this.meter) {
+      this.enter(entry);
+      return;
+    }
+    const started = this.opts.measure();
+    this.enter(entry);
+    this.meter.add(this.opts.measure() - started);
+  }
 
   private enter(entry: LogEntry): void {
     this.time = entry.t;
@@ -213,18 +264,21 @@ export class FlightRecorder implements RenderHost, InputLog {
     const settled = this.inFlight === 0 && probe.settled();
     if (!settled && now - this.dueSince < this.opts.keyframeIntervalMs) return;
     this.dueSince = null;
-    const frames = this.mirror.frames();
-    for (const f of frames) this.refs.retain(f);
+    const started = this.opts.measure();
+    const resources = this.mirror.snapshot();
+    resources.forEachFrame((f) => this.refs.retain(f));
     this.keyframes.push({
-      keyframe: { t: now, frames, state: probe.state(), nextOp: this.nextOp, settled },
+      keyframe: { t: now, state: probe.state(), nextOp: this.nextOp, settled },
+      resources,
       logIndex: this.log.length,
     });
     if (this.keyframes.length > 2) this.dropOldestKeyframe();
+    this.meter?.keyframe(this.opts.measure() - started);
   }
 
   private dropOldestKeyframe(): void {
     const dropped = this.keyframes.shift();
-    if (dropped) for (const f of dropped.keyframe.frames) this.refs.release(f);
+    dropped?.resources.forEachFrame((f) => this.refs.release(f));
     const keepFrom = this.keyframes[0]?.logIndex ?? this.log.length;
     for (let i = 0; i < keepFrom; i++) {
       const entry = this.log[i];

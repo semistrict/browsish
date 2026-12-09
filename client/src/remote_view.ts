@@ -149,6 +149,7 @@ function createNativeMetalView(
         localScrollY: Number(raw.localScrollY ?? 0),
         serverScrollX: Number(raw.serverScrollX ?? 0),
         serverScrollY: Number(raw.serverScrollY ?? 0),
+        recorder: null,
       };
       return;
     }
@@ -250,16 +251,11 @@ function createWorkerView(
   worker.addEventListener("message", (ev: MessageEvent<WorkerToMainMsg>) => {
     const msg = ev.data;
     switch (msg.type) {
-      case "stats":
-        stats = {
-          render: msg.render,
-          net: msg.net,
-          localScrollX: msg.localScrollX,
-          localScrollY: msg.localScrollY,
-          serverScrollX: msg.serverScrollX,
-          serverScrollY: msg.serverScrollY,
-        };
+      case "stats": {
+        const { type: _, ...latest } = msg;
+        stats = latest;
         break;
+      }
       case "pngCaptured": {
         if (msg.stats) stats = msg.stats;
         pendingCaptures.get(msg.reqId)?.({ png: msg.png, stats: msg.stats ?? stats });

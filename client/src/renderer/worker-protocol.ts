@@ -10,6 +10,7 @@ import type {
 import type { NetSimStats } from "../transport/netsim";
 import type { TransportKind } from "../transport/wt";
 import type { SessionJoinMode } from "../session_conflict";
+import type { RecorderStats } from "../recorder/cost_meter";
 import type { RenderStats } from "./engine";
 
 /** How a remote view connects; see `RemoteSession`. */
@@ -27,8 +28,11 @@ export interface RemoteSessionConfig {
   clientName: string;
   /** Minimum interval between `scrollSync` events. */
   scrollSyncIntervalMs: number;
-  /** Keep a flight recording of the last seconds (recorder/): the page view does. */
-  record: boolean;
+  /**
+   * Keep a flight recording of the last seconds (recorder/), holding at most `maxBytes` of
+   * received frames: the page view does. Null: do not record.
+   */
+  record: { maxBytes: number } | null;
 }
 
 /** What a remote view tells the UI, whether it renders in a worker or on the main thread. */
@@ -128,6 +132,8 @@ export interface RemoteViewStats {
   localScrollY: number;
   serverScrollX: number;
   serverScrollY: number;
+  /** The flight recorder's cost and state; null when the view does not record. */
+  recorder: RecorderStats | null;
 }
 
 /** Fire-and-forget operations on a remote view, forwarded verbatim to a worker. */

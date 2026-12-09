@@ -42,6 +42,8 @@ import { CollabController, type CollabViewportTransform } from "./collab";
 import { DevToolsController } from "./devtools";
 import { createRemoteView, type RemoteView, type RemoteViewEvent } from "./remote_view";
 import { diagnostics } from "./report/diagnostics_log";
+import type { RecorderStats } from "./recorder/cost_meter";
+import { RECORDER_MAX_BYTES } from "./recorder/flight_recorder";
 import { ReportDialog } from "./report/report_dialog";
 import { NET_PROFILES } from "./transport/netsim";
 import {
@@ -2195,7 +2197,7 @@ async function boot() {
             useWorker,
             forceSoftware,
             // Reports record the page view only.
-            record: false,
+            record: null,
             wsUrl: `${wsEndpoint()}/surface?tab=${tabId}`,
             wtUrl: null,
             wtCertHashBase64: null,
@@ -2377,6 +2379,15 @@ async function boot() {
         break;
     }
   };
+  /**
+   * The page view's flight recorder: a phone (a coarse pointer on a small screen) keeps less.
+   * `?record=0` turns it off, to measure what recording costs.
+   */
+  function recordLimits(): { maxBytes: number } | null {
+    if (params.get("record") === "0") return null;
+    const phone = isCoarsePointer && Math.min(screen.width, screen.height) < 600;
+    return { maxBytes: phone ? RECORDER_MAX_BYTES.phone : RECORDER_MAX_BYTES.desktop };
+  }
   const rawSessionParam = params.get("session");
   const initialSessionMode: SessionJoinMode =
     rawSessionParam === "takeover" || rawSessionParam === "share" ? rawSessionParam : "ask";
@@ -2390,7 +2401,7 @@ async function boot() {
       useWorker,
       forceSoftware,
       preferNativeMetal: true,
-      record: true,
+      record: recordLimits(),
       wsUrl: pageWsUrl,
       wtUrl,
       wtCertHashBase64,
@@ -2594,6 +2605,7 @@ async function boot() {
       compositeMs: Number((s?.lastCompositeMs ?? 0).toFixed(2)),
       fps: s?.fps ?? 0,
       wireKBps: Number(((s?.wireBytesPerSec ?? 0) / 1024).toFixed(1)),
+      recorder: latest?.recorder ?? null,
     };
   };
 
@@ -3673,6 +3685,7 @@ async function boot() {
       `<span class="k">wire    </span> <span class="v">${kbps} KB/s</span> <span class="k">(${totalKb} KB tot)</span>`,
       `<span class="k">pipe    </span> <span class="v">${net.profile.rttMs}ms / ${net.profile.downlinkKbps ? `${net.profile.downlinkKbps}k` : "∞"}</span> <span class="k">q:${rxQKb}KB</span>`,
       `<span class="k">scroll  </span> <span class="v">local ${localScrollY}px</span> <span class="k">/ srv ${serverScrollY}px</span>`,
+      recorderHudLine(latest.recorder),
     ];
     if (Math.abs(zoomState.scale - 1) > 0.005) {
       lines.push(
@@ -3681,6 +3694,20 @@ async function boot() {
     }
     hud.innerHTML = lines.join("<br/>");
   }, 150);
+}
+
+/** The stats HUD's line on the flight recorder: what it costs per frame and keyframe, and holds. */
+function recorderHudLine(r: RecorderStats | null): string {
+  const label = `<span class="k">record  </span> `;
+  if (!r) return `${label}<span class="k">off</span>`;
+  if (r.unavailable && r.heldBytes === 0) return `${label}<span class="k">${r.unavailable}</span>`;
+  const mb = (n: number) => (n / 1048576).toFixed(1);
+  return (
+    `${label}<span class="v">${r.msPerFrame.toFixed(3)}ms/f</span> ` +
+    `<span class="k">(peak ${r.peakFrameMs.toFixed(2)} / kf ${r.lastKeyframeMs.toFixed(1)}, max ${r.peakKeyframeMs.toFixed(1)}ms)</span> ` +
+    `<span class="v">${mb(r.heldBytes)}/${mb(r.maxBytes)}MB</span> ` +
+    `<span class="k">${(r.spanMs / 1000).toFixed(1)}s</span>`
+  );
 }
 
 boot().catch((err) => {

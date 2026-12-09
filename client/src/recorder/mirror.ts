@@ -34,6 +34,31 @@ interface Slot {
   frames: ArrayBuffer[];
 }
 
+/**
+ * The mirrored state at one moment, taken cheaply (a keyframe takes one every few seconds,
+ * inside a display frame); `MirrorSnapshot.frames` puts it in apply order when it is needed.
+ */
+export class MirrorSnapshot {
+  private readonly slots: readonly Slot[];
+
+  constructor(slots: readonly Slot[]) {
+    this.slots = slots;
+  }
+
+  /** Every frame held, in no particular order. */
+  forEachFrame(fn: (frame: ArrayBuffer) => void): void {
+    for (const slot of this.slots) for (const f of slot.frames) fn(f);
+  }
+
+  /** The frames that rebuild the mirrored state, in the order to apply them. */
+  frames(): ArrayBuffer[] {
+    const slots = [...this.slots].sort((a, b) =>
+      a.rank !== b.rank ? a.rank - b.rank : a.order < b.order ? -1 : a.order > b.order ? 1 : 0,
+    );
+    return slots.flatMap((slot) => slot.frames);
+  }
+}
+
 export class ResourceMirror {
   private readonly slots = new Map<string, Slot>();
   private heldBytes = 0;
@@ -108,12 +133,18 @@ export class ResourceMirror {
     }
   }
 
+  /** The state now. A video stream's slot grows in place, so it is copied; the rest are replaced. */
+  snapshot(): MirrorSnapshot {
+    const slots: Slot[] = [];
+    for (const slot of this.slots.values()) {
+      slots.push(slot.rank === Rank.VideoGop ? { ...slot, frames: slot.frames.slice() } : slot);
+    }
+    return new MirrorSnapshot(slots);
+  }
+
   /** The frames that rebuild the mirrored state, in the order to apply them. */
   frames(): ArrayBuffer[] {
-    const slots = [...this.slots.values()].sort((a, b) =>
-      a.rank !== b.rank ? a.rank - b.rank : a.order < b.order ? -1 : a.order > b.order ? 1 : 0,
-    );
-    return slots.flatMap((slot) => slot.frames);
+    return this.snapshot().frames();
   }
 
   clear(): void {
