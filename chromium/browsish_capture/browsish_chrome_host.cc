@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <optional>
+#include <set>
 #include <utility>
 #include <variant>
 
@@ -46,6 +47,7 @@
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "components/content_settings/core/common/content_settings.h"
 #include "components/content_settings/core/common/content_settings_types.h"
+#include "components/download/public/common/download_item.h"
 #include "components/favicon/content/content_favicon_driver.h"
 #include "components/favicon/core/favicon_driver_observer.h"
 #include "components/keep_alive_registry/keep_alive_types.h"
@@ -63,6 +65,7 @@
 #include "content/public/browser/browsish_cursor_hook.h"
 #include "content/public/browser/devtools_agent_host.h"
 #include "content/public/browser/devtools_agent_host_client.h"
+#include "content/public/browser/download_manager.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/reload_type.h"
@@ -72,6 +75,7 @@
 #include "content/public/browser/web_contents_observer.h"
 #include "extensions/browser/extension_host.h"
 #include "extensions/browser/extension_host_registry.h"
+#include "net/base/filename_util.h"
 #include "ui/base/base_window.h"
 #include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
 #include "ui/base/page_transition_types.h"
@@ -466,6 +470,103 @@ BrowsishChromeHost::ActiveNotification&
 BrowsishChromeHost::ActiveNotification::operator=(const ActiveNotification&) =
     default;
 
+// Observes every download across the Chrome profile (including target=_blank,
+// window.open(), background tabs, PDF viewer, extensions, and context menus)
+// so Browsish forwards every completed file to the user's real browser.
+class BrowsishChromeHost::ProfileDownloadObserver final
+    : public content::DownloadManager::Observer,
+      public download::DownloadItem::Observer {
+ public:
+  ProfileDownloadObserver(BrowsishChromeHost* host,
+                          content::DownloadManager* manager)
+      : host_(host), manager_(manager) {
+    if (manager_) {
+      manager_->AddObserver(this);
+    }
+  }
+
+  ~ProfileDownloadObserver() override { DetachAll(); }
+
+  void OnDownloadCreated(content::DownloadManager* manager,
+                         download::DownloadItem* item) override {
+    if (!item || item->IsTransient()) {
+      return;
+    }
+    // Skip persisted downloads replayed from the History database on startup.
+    if (item->GetState() != download::DownloadItem::IN_PROGRESS) {
+      return;
+    }
+    if (observed_items_.insert(item).second) {
+      item->AddObserver(this);
+    }
+  }
+
+  void ManagerGoingDown(content::DownloadManager* manager) override {
+    if (manager == manager_) {
+      DetachAll();
+    }
+  }
+
+  void OnDownloadUpdated(download::DownloadItem* item) override {
+    if (!item) {
+      return;
+    }
+    const auto state = item->GetState();
+    if (state == download::DownloadItem::IN_PROGRESS) {
+      return;
+    }
+    if (observed_items_.erase(item) > 0) {
+      item->RemoveObserver(this);
+    }
+    if (state != download::DownloadItem::COMPLETE) {
+      return;
+    }
+    const base::FilePath target_path = item->GetTargetFilePath();
+    if (target_path.empty()) {
+      return;
+    }
+    std::string filename = base::UTF16ToUTF8(net::GetSuggestedFilename(
+        item->GetURL(), item->GetContentDisposition(), std::string(),
+        item->GetSuggestedFilename(), item->GetMimeType(), "download"));
+    if (filename.empty()) {
+      const base::FilePath reported = item->GetFileNameToReportUser();
+      if (!reported.empty()) {
+        filename = reported.AsUTF8Unsafe();
+      }
+    }
+    if (filename.empty()) {
+      filename = "download.bin";
+    }
+    base::DictValue ev;
+    ev.Set("event", "download.completed");
+    ev.Set("guid", item->GetGuid());
+    ev.Set("path", target_path.AsUTF8Unsafe());
+    ev.Set("filename", filename);
+    ev.Set("size_bytes", static_cast<double>(item->GetReceivedBytes()));
+    host_->EmitHostEvent(ev);
+  }
+
+  void OnDownloadDestroyed(download::DownloadItem* item) override {
+    observed_items_.erase(item);
+  }
+
+ private:
+  void DetachAll() {
+    for (download::DownloadItem* item : observed_items_) {
+      item->RemoveObserver(this);
+    }
+    observed_items_.clear();
+    if (manager_) {
+      manager_->RemoveObserver(this);
+      manager_ = nullptr;
+    }
+  }
+
+  raw_ptr<BrowsishChromeHost> host_;
+  raw_ptr<content::DownloadManager> manager_;
+  std::set<raw_ptr<download::DownloadItem>> observed_items_;
+};
+
 BrowsishChromeHost& BrowsishChromeHost::Get() {
   static auto* instance = new BrowsishChromeHost();
   return *instance;
@@ -523,6 +624,12 @@ void BrowsishChromeHost::Initialize(Profile* profile) {
   base::CommandLine::ForCurrentProcess()->AppendSwitch("browsish-port");
   if (PrefService* prefs = profile_->GetPrefs()) {
     prefs->SetBoolean(prefs::kExtensionsUIDeveloperMode, true);
+    prefs->SetBoolean(prefs::kPromptForDownload, false);
+    base::FilePath tmp_dir;
+    if (base::PathService::Get(base::DIR_TEMP, &tmp_dir) && !tmp_dir.empty()) {
+      prefs->SetFilePath(prefs::kDownloadDefaultDirectory,
+                         tmp_dir.AppendASCII("browsish-downloads"));
+    }
 #if BUILDFLAG(IS_LINUX)
     prefs->SetBoolean(prefs::kAllowSystemNotifications, false);
 #endif
@@ -537,6 +644,9 @@ void BrowsishChromeHost::Initialize(Profile* profile) {
   if (auto* nds = NotificationDisplayServiceFactory::GetForProfile(profile_)) {
     notification_service_ = nds;
     notification_service_->AddObserver(this);
+  }
+  if (content::DownloadManager* dm = profile_->GetDownloadManager()) {
+    download_observer_ = std::make_unique<ProfileDownloadObserver>(this, dm);
   }
 
   content::SetBrowsishCursorCallback(
@@ -575,6 +685,7 @@ void BrowsishChromeHost::Shutdown() {
   isolated_browsers_.clear();
   isolated_profiles_.clear();
   extensions_host_.reset();
+  download_observer_.reset();
   if (notification_service_) {
     notification_service_->RemoveObserver(this);
     notification_service_ = nullptr;

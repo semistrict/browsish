@@ -162,6 +162,7 @@ class BrowsishChromeHost final
   class TabDevToolsClient;
   class TabPermissionObserver;
   class TargetContentsObserver;
+  class ProfileDownloadObserver;
 
   struct TabEntry {
     TabEntry();
@@ -297,6 +298,7 @@ class BrowsishChromeHost final
   BrowsishRustCallbacks rust_callbacks_{};
   std::unique_ptr<BrowsishExtensionsHost> extensions_host_;
   std::unique_ptr<BrowsishSessionSeeder> session_seeder_;
+  std::unique_ptr<ProfileDownloadObserver> download_observer_;
   std::unordered_map<std::string, raw_ptr<Profile>> isolated_profiles_;
   std::unordered_map<std::string, raw_ptr<BrowserWindowInterface>>
       isolated_browsers_;

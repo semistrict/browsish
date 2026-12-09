@@ -7,6 +7,7 @@
 //! capture, so every surface is streamed and automatable exactly like a Browsish-opened tab.
 
 use std::ffi::c_char;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use bvs_producer_chromium::ChromiumSession;
@@ -41,7 +42,48 @@ pub(crate) async fn handle_tab_event(state: &Arc<AppState>, event: &Value) {
                 "sites": sites,
             }));
         }
+        Some("download.completed") => record_chrome_download(state, event),
         other => tracing::warn!(?other, "unexpected tab event"),
+    }
+}
+
+/// Registers a profile-wide completed Chrome download (from any tab, target=_blank, PDF viewer,
+/// background tab, or extension) and broadcasts `DownloadReady` to connected whole-browser clients.
+fn record_chrome_download(state: &AppState, event: &Value) {
+    let (Some(guid), Some(raw_path)) = (
+        event.get("guid").and_then(Value::as_str).filter(|s| !s.is_empty()),
+        event.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()),
+    ) else {
+        return;
+    };
+    let path = PathBuf::from(raw_path);
+    if !path.is_file() {
+        tracing::warn!(%guid, path = %path.display(), "download.completed path missing on disk");
+        return;
+    }
+    let filename = event
+        .get("filename")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download.bin")
+        .to_owned();
+    let fallback_size = event
+        .get("size_bytes")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
+        .unwrap_or(0);
+    let size_bytes = std::fs::metadata(&path)
+        .map(|m| m.len())
+        .unwrap_or(fallback_size);
+    if let Some(rec) = state
+        .downloads
+        .register(guid.to_owned(), path, filename, size_bytes)
+    {
+        tracing::info!(
+            download_id = %rec.download_id,
+            filename = %rec.filename,
+            size_bytes = rec.size_bytes,
+            "registered completed Chrome download"
+        );
     }
 }
 

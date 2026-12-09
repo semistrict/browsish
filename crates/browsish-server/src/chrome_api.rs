@@ -483,7 +483,11 @@ impl ChromeBridge {
             .unwrap_or("");
         match ev_type {
             "host.reply" => {}
-            "target.created" | "target.attached" | "tab.favicon" | "tab.navigation_blocked" => {
+            "target.created"
+            | "target.attached"
+            | "tab.favicon"
+            | "tab.navigation_blocked"
+            | "download.completed" => {
                 if let Some(tx) = self.tab_event_sink.lock().unwrap().as_ref() {
                     let _ = tx.send(val);
                 }

@@ -64,14 +64,25 @@ import {
 } from "./session_conflict";
 import type { TransportKind, WtInfo } from "./transport/wt";
 
-function wsEndpoint(): string {
-  const basePath = location.pathname.endsWith(".html")
+function pageBasePath(): string {
+  return location.pathname.endsWith(".html")
     ? location.pathname.slice(0, location.pathname.lastIndexOf("/") + 1)
     : location.pathname.endsWith("/")
       ? location.pathname
       : `${location.pathname}/`;
+}
+
+function wsEndpoint(): string {
+  const basePath = pageBasePath();
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${location.host}${basePath}ws`;
+}
+
+function formatDownloadSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 function percentile(arr: number[], p: number): number {
@@ -1594,23 +1605,66 @@ async function boot() {
     input.click();
   };
 
+  const showDownloadToast = (
+    text: string,
+    action: HTMLElement | null,
+    durationMs = 20000,
+  ) => {
+    downloadToast.innerHTML = "";
+    const label = document.createElement("span");
+    label.textContent = text;
+    downloadToast.append(label);
+    if (action) downloadToast.append(action);
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.className = "download-toast-close";
+    dismiss.setAttribute("aria-label", "Dismiss");
+    dismiss.textContent = "×";
+    dismiss.addEventListener("click", () => {
+      downloadToast.classList.remove("open");
+      if (downloadToastTimer !== null) {
+        window.clearTimeout(downloadToastTimer);
+        downloadToastTimer = null;
+      }
+    });
+    downloadToast.append(dismiss);
+    downloadToast.classList.add("open");
+    if (downloadToastTimer !== null) window.clearTimeout(downloadToastTimer);
+    downloadToastTimer = window.setTimeout(() => {
+      downloadToast.classList.remove("open");
+      downloadToastTimer = null;
+    }, durationMs);
+  };
+
+  if (!bareMode) {
+    window.addEventListener("browsish:native-download-saved", (ev) => {
+      const detail = (ev as CustomEvent<{ filename?: string; path?: string }>).detail;
+      const savedPath = detail?.path ?? "";
+      const savedName = detail?.filename || lastDownload?.filename || "file";
+      let btn: HTMLButtonElement | null = null;
+      if (savedPath && window.__BROWSISH_NATIVE__?.revealDownload) {
+        btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "download-toast-action";
+        btn.textContent = "Show in Finder";
+        btn.addEventListener("click", () => {
+          window.__BROWSISH_NATIVE__?.revealDownload?.(savedPath);
+        });
+      }
+      showDownloadToast(`Saved ${savedName} to Downloads`, btn, 15000);
+    });
+  }
+
   const onDownloadReady = (downloadId: string, filename: string, sizeBytes: bigint) => {
     const sizeNum = Number(sizeBytes);
     lastDownload = { downloadId, filename, sizeBytes: sizeNum };
-    const url = `/api/downloads/${encodeURIComponent(downloadId)}`;
+    const url = `${pageBasePath()}api/downloads/${encodeURIComponent(downloadId)}`;
     if (!bareMode) {
-      downloadToast.innerHTML = "";
-      const label = document.createElement("span");
-      const kb = (sizeNum / 1024).toFixed(1);
-      label.textContent = `Downloaded ${filename} (${kb} KB)`;
       const link = document.createElement("a");
       link.href = url;
       link.download = filename;
-      link.textContent = "Save again";
-      downloadToast.append(label, link);
-      downloadToast.classList.add("open");
-      if (downloadToastTimer !== null) window.clearTimeout(downloadToastTimer);
-      downloadToastTimer = window.setTimeout(() => downloadToast.classList.remove("open"), 7000);
+      link.textContent = "Save";
+      showDownloadToast(`Downloaded ${filename} (${formatDownloadSize(sizeNum)})`, link, 20000);
 
       const a = document.createElement("a");
       a.href = url;
@@ -1618,7 +1672,7 @@ async function boot() {
       a.style.display = "none";
       document.body.appendChild(a);
       a.click();
-      a.remove();
+      window.setTimeout(() => a.remove(), 1000);
     }
   };
 

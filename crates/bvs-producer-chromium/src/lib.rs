@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use bvs_proto::{
@@ -37,7 +37,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 const FLAG_ZSTD: u8 = 1 << 0;
@@ -54,8 +54,108 @@ pub enum ChromiumError {
     Json(#[from] serde_json::Error),
 }
 
-/// Registry of completed Chromium downloads (`download_id -> (disk_path, suggested_filename)`).
-pub type DownloadRegistry = Arc<Mutex<HashMap<String, (PathBuf, String)>>>;
+/// A completed download stored inside the remote Chromium host, ready for the client browser.
+#[derive(Debug, Clone)]
+pub struct CompletedDownload {
+    pub download_id: String,
+    pub path: PathBuf,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub created_at_ms: u64,
+}
+
+struct DownloadStoreInner {
+    entries: HashMap<String, CompletedDownload>,
+    order: Vec<String>,
+}
+
+/// Deduplicated, browser-wide registry of completed Chromium downloads plus a broadcast channel
+/// so every connected whole-browser client is notified regardless of which tab triggered it.
+pub struct DownloadStore {
+    inner: Mutex<DownloadStoreInner>,
+    ready_tx: broadcast::Sender<CompletedDownload>,
+}
+
+impl Default for DownloadStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DownloadStore {
+    pub fn new() -> Self {
+        let (ready_tx, _) = broadcast::channel(64);
+        Self {
+            inner: Mutex::new(DownloadStoreInner {
+                entries: HashMap::new(),
+                order: Vec::new(),
+            }),
+            ready_tx,
+        }
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.inner.lock().unwrap().entries.contains_key(id)
+    }
+
+    /// Registers a completed download once per `download_id` and broadcasts it to subscribers.
+    /// Returns `None` if `download_id` was already registered.
+    pub fn register(
+        &self,
+        download_id: String,
+        path: PathBuf,
+        filename: String,
+        size_bytes: u64,
+    ) -> Option<CompletedDownload> {
+        if download_id.is_empty() {
+            return None;
+        }
+        let created_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let record = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.entries.contains_key(&download_id) {
+                return None;
+            }
+            let record = CompletedDownload {
+                download_id: download_id.clone(),
+                path,
+                filename,
+                size_bytes,
+                created_at_ms,
+            };
+            inner.entries.insert(download_id.clone(), record.clone());
+            inner.order.push(download_id);
+            record
+        };
+        let _ = self.ready_tx.send(record.clone());
+        Some(record)
+    }
+
+    pub fn get(&self, id: &str) -> Option<CompletedDownload> {
+        self.inner.lock().unwrap().entries.get(id).cloned()
+    }
+
+    /// Returns completed downloads newest-first.
+    pub fn list(&self) -> Vec<CompletedDownload> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .order
+            .iter()
+            .rev()
+            .filter_map(|id| inner.entries.get(id).cloned())
+            .collect()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<CompletedDownload> {
+        self.ready_tx.subscribe()
+    }
+}
+
+/// Shared registry of completed Chromium downloads (`download_id -> CompletedDownload`).
+pub type DownloadRegistry = Arc<DownloadStore>;
 
 /// Snapshot of a tab's page metadata (for `/api/tabs` and diagnostics).
 #[derive(Debug, Clone)]
@@ -872,13 +972,6 @@ impl ChromiumSession {
                 "behavior": "allowAndName",
                 "downloadPath": self.download_dir.to_string_lossy(),
                 "eventsEnabled": true,
-            }),
-        );
-        self.send_cdp(
-            "Page.setDownloadBehavior",
-            json!({
-                "behavior": "allow",
-                "downloadPath": self.download_dir.to_string_lossy(),
             }),
         );
         let _ = self.a11y_trigger_tx.send(());
@@ -2899,33 +2992,37 @@ fn handle_cdp_incoming(
                 if val.pointer("/params/state").and_then(Value::as_str) == Some("completed")
                     && let Some(guid) = val.pointer("/params/guid").and_then(Value::as_str)
                 {
-                    let filename = pending_downloads
-                        .lock()
-                        .unwrap()
-                        .remove(guid)
+                    if downloads.is_some_and(|reg| reg.contains(guid)) {
+                        pending_downloads.lock().unwrap().remove(guid);
+                        return;
+                    }
+                    let pending_name = pending_downloads.lock().unwrap().get(guid).cloned();
+                    let filename = pending_name
+                        .clone()
                         .unwrap_or_else(|| "download.bin".to_owned());
+                    let by_event_path = val
+                        .pointer("/params/filePath")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_file());
                     let by_guid = download_dir.join(guid);
                     let by_name = download_dir.join(&filename);
-                    let file_path = if by_guid.is_file() {
-                        Some(by_guid)
-                    } else if by_name.is_file() {
-                        Some(by_name)
-                    } else {
-                        None
-                    };
+                    let file_path = by_event_path
+                        .or_else(|| by_guid.is_file().then_some(by_guid))
+                        .or_else(|| by_name.is_file().then_some(by_name));
                     if let Some(path) = file_path {
+                        pending_downloads.lock().unwrap().remove(guid);
                         let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                         if let Some(reg) = downloads {
-                            reg.lock()
-                                .unwrap()
-                                .insert(guid.to_owned(), (path, filename.clone()));
+                            reg.register(guid.to_owned(), path, filename, size_bytes);
+                        } else {
+                            let msg = ServerMessage::DownloadReady {
+                                download_id: guid.to_owned(),
+                                filename,
+                                size_bytes,
+                            };
+                            sink.emit_transient(encode_server_message(&msg));
                         }
-                        let msg = ServerMessage::DownloadReady {
-                            download_id: guid.to_owned(),
-                            filename,
-                            size_bytes,
-                        };
-                        sink.emit_transient(encode_server_message(&msg));
                     }
                 }
             }

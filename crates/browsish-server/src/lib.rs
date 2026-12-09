@@ -31,7 +31,7 @@ use axum::routing::{delete, get, post};
 use base64::Engine as _;
 use bvs_producer_chromium::{
     BrowserDisplay, ChromiumError, ChromiumSession, ClientKnownResources, DownloadRegistry,
-    InProcessTabHandle, SubscriberFilter,
+    DownloadStore, InProcessTabHandle, SubscriberFilter,
 };
 use bvs_producer_synth::SyntheticProducer;
 use bvs_proto::{
@@ -42,6 +42,7 @@ use clap::Parser;
 use environment::{ClientEnvironment, OwnedEnvironment};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 use tower_http::services::ServeDir;
 use tracing_subscriber::EnvFilter;
@@ -939,7 +940,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         backend,
         start_url: args.start_url,
         tab_pool: Arc::new(Mutex::new(TabPool::default())),
-        downloads: Arc::new(Mutex::new(HashMap::new())),
+        downloads: Arc::new(DownloadStore::new()),
         meta_notify_tx,
         open_tab_tx,
         ui_event_tx,
@@ -1127,6 +1128,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         .route("/api/events", get(events_ws_handler))
         .route("/api/wt-info", get(wt_info_handler))
         .route("/api/upload", post(upload_files_handler))
+        .route("/api/downloads", get(list_downloads_handler))
         .route("/api/downloads/{id}", get(download_file_handler))
         .route("/api/tabs", get(list_tabs).post(create_tab))
         .route("/api/tabs/{id}", delete(delete_tab))
@@ -2109,36 +2111,107 @@ async fn upload_files_handler(
     }
 }
 
+fn format_attachment_content_disposition(filename: &str) -> String {
+    let base = filename.trim();
+    let base = if base.is_empty() { "download.bin" } else { base };
+    let ascii_fallback: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() && !matches!(c, '"' | '\\' | '/' | ';') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ascii_fallback = if ascii_fallback.trim_matches('_').is_empty() {
+        "download.bin".to_owned()
+    } else {
+        ascii_fallback
+    };
+    let mut encoded = String::with_capacity(base.len() * 3);
+    for &b in base.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~') {
+            encoded.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{b:02X}");
+        }
+    }
+    format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+async fn list_downloads_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let items: Vec<Value> = state
+        .downloads
+        .list()
+        .into_iter()
+        .filter(|d| d.path.is_file())
+        .map(|d| {
+            json!({
+                "download_id": d.download_id,
+                "filename": d.filename,
+                "size_bytes": d.size_bytes,
+                "created_at_ms": d.created_at_ms,
+            })
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        json!({ "downloads": items }).to_string(),
+    )
+}
+
 async fn download_file_handler(
     AxumPath(id): AxumPath<String>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let entry = state.downloads.lock().unwrap().get(&id).cloned();
-    let Some((path, filename)) = entry else {
+    let Some(entry) = state.downloads.get(&id) else {
         return (StatusCode::NOT_FOUND, "download not found").into_response();
     };
-    let safe_filename: String = filename
-        .chars()
-        .filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n'))
-        .collect();
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [
-                (
-                    header::CONTENT_TYPE,
-                    "application/octet-stream".to_owned(),
-                ),
-                (
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{safe_filename}\""),
-                ),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "download file missing").into_response(),
+    let file = match tokio::fs::File::open(&entry.path).await {
+        Ok(f) => f,
+        Err(_) => return (StatusCode::NOT_FOUND, "download file missing").into_response(),
+    };
+    let content_len = file.metadata().await.ok().map(|m| m.len());
+    let disposition = format_attachment_content_disposition(&entry.filename);
+    let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => Ok(None),
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(Some((buf, f)))
+            }
+            Err(e) => Err(e),
+        }
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(val) = header::HeaderValue::from_str(&disposition) {
+        headers.insert(header::CONTENT_DISPOSITION, val);
     }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, no-store"),
+    );
+    if let Some(len) = content_len
+        && let Ok(val) = header::HeaderValue::from_str(&len.to_string())
+    {
+        headers.insert(header::CONTENT_LENGTH, val);
+    }
+    (StatusCode::OK, headers, Body::from_stream(stream)).into_response()
 }
 
 async fn serve_embedded_client(uri: Uri) -> impl IntoResponse {
@@ -3270,6 +3343,7 @@ async fn drive_chromium_session(
 
     let known = Arc::new(Mutex::new(ClientKnownResources::default()));
     let mut tab_list_rx = state.tab_list_watch.subscribe();
+    let mut download_rx = state.downloads.subscribe();
     let mut last_tab_list_bytes: Vec<u8> = Vec::new();
     let mut active: Option<(u32, Arc<ChromiumSession>, u64)> = None;
     let mut hello_received = false;
@@ -3306,6 +3380,16 @@ async fn drive_chromium_session(
                     Ok(multiplayer::EvictReason::TakenOver) => SessionExit::TakenOver,
                     _ => SessionExit::Normal,
                 };
+            }
+            dl = download_rx.recv(), if !read_only => {
+                if let Ok(dl) = dl {
+                    let msg = ServerMessage::DownloadReady {
+                        download_id: dl.download_id,
+                        filename: dl.filename,
+                        size_bytes: dl.size_bytes,
+                    };
+                    let _ = out_tx.try_send(encode_server_message(&msg));
+                }
             }
             changed = tab_list_rx.changed() => {
                 if changed.is_ok() && (active.is_some() || hello_received) {
@@ -4281,5 +4365,46 @@ mod tests {
         assert!(removed.was_active);
         assert!(removed.next_active.is_none());
         assert_eq!(pool.active_tab_id, 0);
+    }
+
+    #[test]
+    fn content_disposition_encodes_ascii_and_unicode_filenames() {
+        let plain = format_attachment_content_disposition("report.pdf");
+        assert_eq!(
+            plain,
+            "attachment; filename=\"report.pdf\"; filename*=UTF-8''report.pdf"
+        );
+        let unicode = format_attachment_content_disposition("résumé 2026\u{202f}PM.txt");
+        assert!(unicode.is_ascii());
+        assert!(unicode.contains("filename=\"r_sum_ 2026_PM.txt\""));
+        assert!(unicode.contains("filename*=UTF-8''r%C3%A9sum%C3%A9%202026%E2%80%AFPM.txt"));
+        let unsafe_name = format_attachment_content_disposition("bad\"name\\;\r\n.bin");
+        assert!(unsafe_name.is_ascii());
+        assert!(!unsafe_name.contains('\r'));
+        assert!(!unsafe_name.contains('\n'));
+    }
+
+    #[test]
+    fn download_store_deduplicates_and_lists_newest_first() {
+        let store = DownloadStore::new();
+        let mut rx = store.subscribe();
+        let first = store.register("g1".into(), PathBuf::from("/tmp/g1"), "a.txt".into(), 10);
+        assert!(first.is_some());
+        assert!(
+            store
+                .register("g1".into(), PathBuf::from("/tmp/g1"), "download.bin".into(), 10)
+                .is_none(),
+            "duplicate download_id must be ignored"
+        );
+        assert!(store
+            .register("g2".into(), PathBuf::from("/tmp/g2"), "a.txt".into(), 20)
+            .is_some());
+        let listed = store.list();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].download_id, "g2");
+        assert_eq!(listed[1].download_id, "g1");
+        assert_eq!(rx.try_recv().unwrap().download_id, "g1");
+        assert_eq!(rx.try_recv().unwrap().download_id, "g2");
+        assert!(rx.try_recv().is_err());
     }
 }

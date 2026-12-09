@@ -402,6 +402,8 @@ function isWriteOnlyDebugPath(pathname: string): boolean {
     // Containers started before /api/environment replaced /api/theme still serve it.
     pathname === "/api/theme" ||
     pathname === "/api/viewport" ||
+    pathname === "/api/downloads" ||
+    pathname.startsWith("/api/downloads/") ||
     pathname === "/api/handoff" ||
     pathname.startsWith("/api/handoff/") ||
     pathname.startsWith("/_browsish/push/")

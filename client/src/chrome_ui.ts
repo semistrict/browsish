@@ -1911,6 +1911,78 @@ export class ChromeUiController {
     actionsCard.append(h1, grid);
     body.append(actionsCard);
 
+    if (!this.isTabLink) {
+      const dlCard = document.createElement("div");
+      dlCard.className = "drawer-card";
+      const dlTitle = document.createElement("div");
+      dlTitle.className = "drawer-card-title";
+      dlTitle.textContent = "Downloads";
+      const dlList = document.createElement("div");
+      dlList.className = "drawer-downloads-list";
+      const dlEmpty = document.createElement("div");
+      dlEmpty.className = "drawer-card-sub";
+      dlEmpty.textContent = "Loading recent downloads…";
+      dlList.append(dlEmpty);
+      dlCard.append(dlTitle, dlList);
+      body.append(dlCard);
+
+      void fetch(`${getBasePath()}api/downloads`, { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then(
+          (
+            data: {
+              downloads?: Array<{
+                download_id: string;
+                filename: string;
+                size_bytes: number;
+              }>;
+            } | null,
+          ) => {
+            if (!dlList.isConnected) return;
+            const items = Array.isArray(data?.downloads) ? data.downloads : [];
+            dlList.replaceChildren();
+            if (items.length === 0) {
+              const empty = document.createElement("div");
+              empty.className = "drawer-card-sub";
+              empty.textContent = "Files you download in Browsish appear here to save to your browser.";
+              dlList.append(empty);
+              return;
+            }
+            for (const item of items.slice(0, 20)) {
+              const row = document.createElement("div");
+              row.className = "download-row";
+              const info = document.createElement("div");
+              info.className = "download-row-info";
+              const nameEl = document.createElement("div");
+              nameEl.className = "download-row-name";
+              nameEl.textContent = item.filename || "download.bin";
+              nameEl.title = item.filename || "download.bin";
+              const sizeEl = document.createElement("div");
+              sizeEl.className = "download-row-size";
+              const sz = Number(item.size_bytes) || 0;
+              sizeEl.textContent =
+                sz < 1024
+                  ? `${sz} B`
+                  : sz < 1024 * 1024
+                    ? `${(sz / 1024).toFixed(1)} KB`
+                    : `${(sz / (1024 * 1024)).toFixed(1)} MB`;
+              info.append(nameEl, sizeEl);
+              const saveLink = document.createElement("a");
+              saveLink.className = "drawer-btn";
+              saveLink.href = `${getBasePath()}api/downloads/${encodeURIComponent(item.download_id)}`;
+              saveLink.download = item.filename || "download.bin";
+              saveLink.textContent = "Save";
+              row.append(info, saveLink);
+              dlList.append(row);
+            }
+          },
+        )
+        .catch(() => {
+          if (!dlList.isConnected) return;
+          dlEmpty.textContent = "No recent downloads.";
+        });
+    }
+
     // Real Chrome internal pages (Milestone 1!)
     const chromeCard = document.createElement("div");
     chromeCard.className = "drawer-card";

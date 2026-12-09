@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -12,23 +13,26 @@ use bvs_proto::{
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor,
     NSEventModifierFlags, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSTextField,
     NSView, NSWindow, NSWindowButton, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSNotification, NSNumber, NSObject, NSObjectProtocol, NSString, NSTimer, NSURL, NSURLRequest,
+    NSArray, NSData, NSError, NSHTTPURLResponse, NSNotification, NSNumber, NSObject,
+    NSObjectProtocol, NSString, NSTimer, NSURL, NSURLRequest, NSURLResponse,
 };
 use objc2_quartz_core::CATransaction;
 use objc2_web_kit::{
-    WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationDelegate, WKScriptMessage,
-    WKScriptMessageHandler, WKUIDelegate, WKUserContentController, WKUserScript,
-    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
-    WKWindowFeatures,
+    WKDownload, WKDownloadDelegate, WKFrameInfo, WKNavigation, WKNavigationAction,
+    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate,
+    WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+    WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
 use serde_json::{Value, json};
 use tracing::{debug, info, warn};
@@ -168,6 +172,10 @@ const NATIVE_BRIDGE_JS: &str = r#"
     /** Brings the app back in front of the browser it sent the user to. */
     focusApp() {
       post({ type: "app.focus" });
+    },
+    /** Reveals a saved download in Finder. */
+    revealDownload(path) {
+      post({ type: "download.reveal", path: String(path ?? "") });
     },
 
     _handleNativePaste(text) {
@@ -494,6 +502,8 @@ struct HostState {
     foreground: ForegroundPause,
     /// When the view on screen last played audio.
     last_audio_at: Option<Instant>,
+    /// In-flight WKWebView downloads (`ptr -> (Retained<WKDownload>, destination_path)`).
+    active_downloads: HashMap<usize, (Retained<WKDownload>, Option<PathBuf>)>,
 }
 
 thread_local! {
@@ -830,6 +840,11 @@ impl HostState {
                 }
             }
             "app.focus" => self.bring_to_front(),
+            "download.reveal" => {
+                if let Some(path) = msg.get("path").and_then(|v| v.as_str()) {
+                    reveal_download_in_finder(path);
+                }
+            }
             "clipboard.paste" => {
                 self.handle_native_paste();
             }
@@ -2036,6 +2051,85 @@ define_class!(
     }
 
     unsafe impl WKNavigationDelegate for WebHostDelegate {
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn decide_policy_for_navigation_action(
+            &self,
+            _web_view: &WKWebView,
+            navigation_action: &WKNavigationAction,
+            decision_handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+        ) {
+            let policy = if unsafe { navigation_action.shouldPerformDownload() } {
+                WKNavigationActionPolicy::Download
+            } else {
+                WKNavigationActionPolicy::Allow
+            };
+            decision_handler.call((policy,));
+        }
+
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn decide_policy_for_navigation_response(
+            &self,
+            _web_view: &WKWebView,
+            navigation_response: &WKNavigationResponse,
+            decision_handler: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            let can_show = unsafe { navigation_response.canShowMIMEType() };
+            let is_attachment = unsafe { navigation_response.response() }
+                .downcast_ref::<NSHTTPURLResponse>()
+                .and_then(|resp| {
+                    resp.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition"))
+                })
+                .map(|v| {
+                    v.to_string()
+                        .trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("attachment")
+                })
+                .unwrap_or(false);
+            let policy = if !can_show || is_attachment {
+                WKNavigationResponsePolicy::Download
+            } else {
+                WKNavigationResponsePolicy::Allow
+            };
+            decision_handler.call((policy,));
+        }
+
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        fn navigation_action_did_become_download(
+            &self,
+            _web_view: &WKWebView,
+            _navigation_action: &WKNavigationAction,
+            download: &WKDownload,
+        ) {
+            let delegate_proto = ProtocolObject::from_ref(self);
+            unsafe {
+                download.setDelegate(Some(delegate_proto));
+            }
+            let key = download as *const WKDownload as usize;
+            let retained = download.retain();
+            with_host(|host| {
+                host.active_downloads.insert(key, (retained, None));
+            });
+        }
+
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        fn navigation_response_did_become_download(
+            &self,
+            _web_view: &WKWebView,
+            _navigation_response: &WKNavigationResponse,
+            download: &WKDownload,
+        ) {
+            let delegate_proto = ProtocolObject::from_ref(self);
+            unsafe {
+                download.setDelegate(Some(delegate_proto));
+            }
+            let key = download as *const WKDownload as usize;
+            let retained = download.retain();
+            with_host(|host| {
+                host.active_downloads.insert(key, (retained, None));
+            });
+        }
+
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish_navigation(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
             with_host(|host| {
@@ -2057,6 +2151,76 @@ define_class!(
                 host.sync_exit_node_to_js(true);
                 host.sync_device_bridge_to_js(true);
             });
+        }
+    }
+
+    unsafe impl WKDownloadDelegate for WebHostDelegate {
+        #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
+        fn decide_destination(
+            &self,
+            download: &WKDownload,
+            _response: &NSURLResponse,
+            suggested_filename: &NSString,
+            completion_handler: &block2::DynBlock<dyn Fn(*mut NSURL)>,
+        ) {
+            let dir = user_downloads_dir();
+            let dest = unique_download_path(&dir, &suggested_filename.to_string());
+            let key = download as *const WKDownload as usize;
+            with_host(|host| {
+                if let Some(slot) = host.active_downloads.get_mut(&key) {
+                    slot.1 = Some(dest.clone());
+                } else {
+                    host.active_downloads
+                        .insert(key, (download.retain(), Some(dest.clone())));
+                }
+            });
+            let file_url = NSURL::fileURLWithPath(&NSString::from_str(&dest.to_string_lossy()));
+            completion_handler.call((Retained::as_ptr(&file_url) as *mut NSURL,));
+        }
+
+        #[unsafe(method(downloadDidFinish:))]
+        fn download_did_finish(&self, download: &WKDownload) {
+            let key = download as *const WKDownload as usize;
+            with_host(|host| {
+                let dest = host
+                    .active_downloads
+                    .remove(&key)
+                    .and_then(|(_, path)| path);
+                if let Some(path) = dest {
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("download")
+                        .to_owned();
+                    info!(path = %path.display(), "WKWebView download saved");
+                    let detail = json!({
+                        "filename": filename,
+                        "path": path.to_string_lossy(),
+                    });
+                    let script = format!(
+                        "window.dispatchEvent(new CustomEvent('browsish:native-download-saved', {{ detail: {} }}));",
+                        detail
+                    );
+                    unsafe {
+                        host.webview
+                            .evaluateJavaScript_completionHandler(&NSString::from_str(&script), None);
+                    }
+                }
+            });
+        }
+
+        #[unsafe(method(download:didFailWithError:resumeData:))]
+        fn download_did_fail(
+            &self,
+            download: &WKDownload,
+            error: &NSError,
+            _resume_data: Option<&NSData>,
+        ) {
+            let key = download as *const WKDownload as usize;
+            with_host(|host| {
+                host.active_downloads.remove(&key);
+            });
+            warn!(error = %error.localizedDescription(), "WKWebView download failed");
         }
     }
 
@@ -2500,6 +2664,7 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
             parked_views: HashMap::new(),
             foreground: ForegroundPause::new(),
             last_audio_at: None,
+            active_downloads: HashMap::new(),
         });
     });
 
@@ -2534,6 +2699,81 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
     app.activateIgnoringOtherApps(true);
     app.run();
     Ok(())
+}
+
+fn sanitize_download_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('.');
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '\0') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn unique_download_path(dir: &Path, suggested: &str) -> PathBuf {
+    let filename = sanitize_download_filename(suggested);
+    let candidate = dir.join(&filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(&filename);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&filename);
+    let ext = path.extension().and_then(|e| e.to_str());
+    for idx in 1..=10_000u32 {
+        let name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({idx}).{e}"),
+            _ => format!("{stem} ({idx})"),
+        };
+        let next = dir.join(name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{stem}-{}", std::process::id()))
+}
+
+fn user_downloads_dir() -> PathBuf {
+    let dir = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Downloads"))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn reveal_download_in_finder(raw_path: &str) {
+    let path = Path::new(raw_path);
+    let Ok(canon_file) = std::fs::canonicalize(path) else {
+        return;
+    };
+    let Ok(canon_dir) = std::fs::canonicalize(user_downloads_dir()) else {
+        return;
+    };
+    if !canon_file.starts_with(&canon_dir) {
+        return;
+    }
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&canon_file.to_string_lossy()));
+    let urls = NSArray::from_retained_slice(&[url]);
+    NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&urls);
 }
 
 #[cfg(test)]
@@ -2596,5 +2836,27 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ax["nodes"][0]["bounds"], json!([10.0, 20.0, 110.0, 45.0]));
+    }
+
+    #[test]
+    fn sanitize_and_deduplicate_download_paths() {
+        assert_eq!(sanitize_download_filename("report.pdf"), "report.pdf");
+        assert_eq!(sanitize_download_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_download_filename(".."), "download");
+        assert_eq!(sanitize_download_filename("   "), "download");
+        assert_eq!(sanitize_download_filename("a:b\nc.txt"), "a_b_c.txt");
+
+        let dir = std::env::temp_dir().join(format!("browsish-dl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = unique_download_path(&dir, "invoice.pdf");
+        assert_eq!(p1, dir.join("invoice.pdf"));
+        std::fs::write(&p1, b"1").unwrap();
+        let p2 = unique_download_path(&dir, "invoice.pdf");
+        assert_eq!(p2, dir.join("invoice (1).pdf"));
+        std::fs::write(&p2, b"2").unwrap();
+        let p3 = unique_download_path(&dir, "invoice.pdf");
+        assert_eq!(p3, dir.join("invoice (2).pdf"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

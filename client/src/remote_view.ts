@@ -55,6 +55,7 @@ export interface BrowsishNativeBridge {
   getExitNodeState?(): Record<string, unknown>;
   onExitNodeState?(cb: (state: Record<string, unknown>) => void): () => void;
   setChromeVisible?(visible: boolean): void;
+  revealDownload?(path: string): void;
 }
 
 declare global {
