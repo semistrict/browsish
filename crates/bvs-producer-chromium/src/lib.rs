@@ -2357,6 +2357,19 @@ impl ChromiumSession {
         Some(id)
     }
 
+    /// A JPEG of the tab as Chromium renders it now, at most `max_width` wide, and the scene the
+    /// viewers had been sent when it was asked for (a viewer compares it with what it drew).
+    pub async fn capture_reference_jpeg(&self, max_width: u32) -> Result<(u64, u32, u32, Vec<u8>), ChromiumError> {
+        if !reference_frames::chromium_rasterizes() {
+            return Err(ChromiumError::Cdp(
+                "Chromium does not rasterize here (BROWSISH_ENABLE_RASTER is not 1)".into(),
+            ));
+        }
+        let seq = self.sink.latest_scene_seq();
+        let (w, h, jpeg) = reference_frames::capture_small(&self.cdp, max_width).await?;
+        Ok((seq, w, h, jpeg))
+    }
+
     /// The frames frozen under `id`.
     pub fn frozen_reference_frames(&self, id: &str) -> FrozenReferenceFrames {
         let now = session_sink::now_epoch_ms();

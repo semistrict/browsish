@@ -210,6 +210,16 @@ scenes. An earlier experiment taking the same screenshots over CDP found a scree
 screenshots, and that ungated screenshots of a still page make Chromium redraw (6.5 scenes a
 second, 10% of a core).
 
+**Noticing it on its own** (`client/src/report/mismatch_watch.ts`). Every 30 s, once the page has
+been still for 3 s (and the view is at zoom 1, alone, and visible), the viewer draws a 160 px
+copy of what it shows (`BrowsishRenderer.snapshotThumb`) and asks Chromium for a frame of the
+same size (`GET api/tabs/<id>/reference-frame.jpg`, tagged with its scene). It compares the two
+at 80 px wide in 8 px cells of luminance; a cell whose mean differs by more than 40 of 255
+differs (antialiasing and JPEG do not). A difference is checked again 5 s later, and cells that
+differ both times are a lasting mismatch: the report button gets a dot and Report starts with
+that region marked. Nothing is sent unless the viewer then sends the report; the viewer's state
+(`mismatchWatch`: checks, cells that differed, whether it suspects one) goes with any report.
+
 **Admins** read reports at `/admin/reports` (list, filters, each report with both screenshots,
 details, downloads, and Resolve), or through the admin-only MCP tools on `/mcp`. A report with a
 mark leads with it: the marked frame with the region drawn on it, described in words, beside
@@ -249,10 +259,11 @@ the region's pixels; a replay keeps display lists' operations for this, a live v
   frame exactly and with the same pixels each time, and lists what painted a region; then it
   reports a problem through the dialog: the instant replay plays through, a frame is marked, and
   the report carries the mark and the marked frame.
-- `client/tests/chromium_frames.test.mjs`, the Rust tests
-  in `reference_frames.rs`: Chromium's frames, their file.
+- `client/tests/chromium_frames.test.mjs`, `client/tests/mismatch_watch.test.mjs`, the Rust tests
+  in `reference_frames.rs`: Chromium's frames, their file, and the mismatch watch's comparison.
 - `tests/e2e/test_reference_frames.mjs` (a Browsish Chrome bundle): Chromium's frames of a busy
-  page while a viewer watches, a freeze and its burst, a still page left alone and what keeping the frames costs.
+  page while a viewer watches, a freeze and its burst, a still page left alone, the mismatch
+  watch agreeing with Chromium, and what keeping the frames costs.
 - `tests/e2e/bench_recorder.mjs`: frame pacing, CPU and the recorder's own cost with recording on
   and off (not a test: it reports numbers). `client/tests/recorder_micro.bench.mjs`: the
   recorder's hot path, in microseconds.

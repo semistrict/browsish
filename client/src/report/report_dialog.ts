@@ -14,6 +14,7 @@ import {
   type ReportChoices,
   type ReportSources,
 } from "./report";
+import type { MarkRect } from "./mark";
 import { ReplayPlayer } from "./replay_player";
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -127,8 +128,11 @@ export class ReportDialog {
     return this.backdrop.classList.contains("open");
   }
 
-  /** Opens the dialog, freezing what the viewer saw up to now. */
-  open(): void {
+  /**
+   * Opens the dialog, freezing what the viewer saw up to now. `suspected` is a region the
+   * mismatch watch found drawn differently from Chromium's: the newest frame starts marked there.
+   */
+  open(suspected: MarkRect | null = null): void {
     if (this.isOpen) return;
     // The recording first: nothing after this moment enters it.
     const capture = captureReport(this.sources);
@@ -158,7 +162,7 @@ export class ReportDialog {
         "bytes" in c.recording
           ? `The ${formatMb(c.recording.bytes.byteLength)} recording covers the seconds before you pressed Report.`
           : `No recording: ${c.recording.unavailable}.`;
-      void player.load("bytes" in c.recording ? c.recording.bytes : null, c.screenshot);
+      void player.load("bytes" in c.recording ? c.recording.bytes : null, c.screenshot, suspected);
     });
   }
 

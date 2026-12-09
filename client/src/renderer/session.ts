@@ -50,6 +50,7 @@ import type { CoreInput, CoreState, LinkEvent } from "./core";
 import {
   BrowsishRenderer,
   type FrameScrollSnapshot,
+  type Thumb,
   type RenderCanvas,
   type RenderMode,
 } from "./engine";
@@ -297,6 +298,11 @@ export class RemoteSession {
   capturePng(): Uint8Array | null {
     this.take({ kind: "capture" });
     return this.renderer.snapshotPng();
+  }
+
+  /** A small RGBA copy of the latest scene as drawn now; it leaves the core as it is. */
+  snapshotThumb(maxWidth: number): Thumb | null {
+    return this.renderer.snapshotThumb(maxWidth);
   }
 
   /** A PNG of the latest scene as the core would draw it now; it leaves the core as it is. */

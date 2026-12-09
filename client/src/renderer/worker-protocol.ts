@@ -11,7 +11,7 @@ import type { NetSimStats } from "../transport/netsim";
 import type { TransportKind } from "../transport/wt";
 import type { SessionJoinMode } from "../session_conflict";
 import type { RecorderStats } from "../recorder/cost_meter";
-import type { RenderStats } from "./engine";
+import type { RenderStats, Thumb } from "./engine";
 
 /** How a remote view connects; see `RemoteSession`. */
 export interface RemoteSessionConfig {
@@ -186,10 +186,12 @@ export type MainToWorkerMsg =
   | RemoteViewCommand
   | { type: "fling"; x: number; y: number; vx: number; vy: number }
   | { type: "capturePng"; reqId: number }
+  | { type: "captureThumb"; reqId: number; maxWidth: number }
   | { type: "exportRecording"; reqId: number };
 
 export type WorkerToMainMsg =
   | RemoteViewEvent
   | ({ type: "stats" } & RemoteViewStats)
   | { type: "pngCaptured"; reqId: number; png: Uint8Array | null; stats?: RemoteViewStats }
-  | { type: "recordingExported"; reqId: number; recording: RecordingExport };
+  | { type: "recordingExported"; reqId: number; recording: RecordingExport }
+  | { type: "thumbCaptured"; reqId: number; thumb: Thumb | null };

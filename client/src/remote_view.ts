@@ -1,6 +1,7 @@
 // A canvas showing one remote target: the page a viewer streams, or an extension popup or
 // side panel. Renders in a worker (OffscreenCanvas) when it can, else on the main thread.
 
+import type { Thumb } from "./renderer/engine";
 import { RemoteSession } from "./renderer/session";
 import type {
   MainToWorkerMsg,
@@ -25,6 +26,8 @@ export interface RemoteView extends RemoteViewCommands {
   captureFrame(): Promise<{ png: Uint8Array | null; stats: RemoteViewStats | null }>;
   /** The flight recording of the last few seconds (see recorder/). */
   exportRecording(): Promise<RecordingExport>;
+  /** A small copy of what the view draws (null: it cannot say, as the native renderer). */
+  captureThumb(maxWidth: number): Promise<Thumb | null>;
   latestStats(): RemoteViewStats | null;
   /** Closes the connection for good and frees the renderer. */
   dispose(): void;
@@ -216,6 +219,7 @@ function createNativeMetalView(
     capturePng: async () => null,
     captureFrame: async () => ({ png: null, stats }),
     exportRecording: async () => ({ unavailable: "the native desktop renderer does not record" }),
+    captureThumb: async () => null,
     latestStats: () => stats,
     dispose: () => {
       if (disposed) return;
@@ -244,6 +248,7 @@ function createWorkerView(
     (res: { png: Uint8Array | null; stats: RemoteViewStats | null }) => void
   >();
   const pendingRecordings = new Map<number, (res: RecordingExport) => void>();
+  const pendingThumbs = new Map<number, (thumb: Thumb | null) => void>();
   const send = (msg: MainToWorkerMsg, transfer?: Transferable[]) => {
     if (transfer) worker.postMessage(msg, transfer);
     else worker.postMessage(msg);
@@ -266,6 +271,10 @@ function createWorkerView(
       case "recordingExported":
         pendingRecordings.get(msg.reqId)?.(msg.recording);
         pendingRecordings.delete(msg.reqId);
+        break;
+      case "thumbCaptured":
+        pendingThumbs.get(msg.reqId)?.(msg.thumb);
+        pendingThumbs.delete(msg.reqId);
         break;
       default:
         onEvent(msg);
@@ -295,9 +304,17 @@ function createWorkerView(
     capturePng: async () => (await captureFrame()).png,
     captureFrame,
     exportRecording,
+    captureThumb: (maxWidth) =>
+      new Promise((resolve) => {
+        const reqId = nextRequestId++;
+        pendingThumbs.set(reqId, resolve);
+        send({ type: "captureThumb", reqId, maxWidth });
+      }),
     latestStats: () => stats,
     dispose: () => {
       worker.terminate();
+      for (const resolve of pendingThumbs.values()) resolve(null);
+      pendingThumbs.clear();
       for (const resolve of pendingCaptures.values()) resolve({ png: null, stats });
       pendingCaptures.clear();
       for (const resolve of pendingRecordings.values()) resolve({ unavailable: "view closed" });
@@ -317,6 +334,7 @@ function mainThreadView(session: RemoteSession): RemoteView {
       return { png, stats };
     },
     exportRecording: async () => session.exportRecording(),
+    captureThumb: async (maxWidth) => session.snapshotThumb(maxWidth),
     latestStats: () => session.stats(),
     dispose: () => session.dispose(),
   };

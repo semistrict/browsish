@@ -2,7 +2,8 @@
 // End-to-end test of Chromium's side of a problem report (docs/RECORDING.md, "Chromium's
 // side"): while a viewer watches a busy page, the browser keeps small JPEGs of the tab tagged
 // with the scenes the viewer was sent; Report freezes them, with a burst after the press and
-// Chromium's full-size screenshot; a still page is left alone. Then it measures what keeping them costs Chromium's CPU, against the
+// Chromium's full-size screenshot; a still page is left alone, and the viewer's mismatch watch
+// finds it drawn right. Then it measures what keeping them costs Chromium's CPU, against the
 // same browser with BROWSISH_REFERENCE_FRAMES=0.
 //
 // Usage: node tests/e2e/test_reference_frames.mjs --bin target/release/browsish-chrome/chrome \
@@ -92,6 +93,7 @@ async function watched(port, cdpPort, viewerCdpPort) {
     base: browsish.base,
     state,
     navigate: (url) => viewer.evaluate(`window.__browsish.navigate(${JSON.stringify(url)})`),
+    evaluate: (expr) => viewer.evaluate(expr),
     stop: async () => {
       await viewerChrome.stop();
       await browsish.stop();
@@ -152,6 +154,17 @@ try {
     const s1 = (await b.state()).frameSeq;
     console.log(`still page: ${s1 - s0} scenes in 6 s`);
     assert.ok(s1 - s0 <= 2, "keeping frames does not make a still page redraw");
+
+    // The mismatch watch compares what the viewer drew with Chromium's frame once the page is
+    // still: Browsish draws this page right, so it finds nothing.
+    const watch = await waitFor("a mismatch check", async () => {
+      const w = (await b.state())?.mismatchWatch;
+      return w?.checks > 0 ? w : null;
+    }, 45_000);
+    console.log(`mismatch watch: ${JSON.stringify(watch)}`);
+    assert.equal(watch.suspected, false, "no mismatch on a page drawn right");
+    assert.ok(watch.lastDifferingCells <= 2, "Chromium's frame and the viewer's drawing agree");
+    assert.equal(await b.evaluate(`document.getElementById("btn-report").classList.contains("suspect")`), false);
 
     // Back on the busy page for the cost.
     await b.navigate(`${siteUrl}/`);

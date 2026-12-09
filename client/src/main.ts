@@ -45,6 +45,8 @@ import { diagnostics } from "./report/diagnostics_log";
 import type { RecorderStats } from "./recorder/cost_meter";
 import { RECORDER_MAX_BYTES } from "./recorder/flight_recorder";
 import { onThreeFingerTap } from "./report/gesture";
+import type { MarkRect } from "./report/mark";
+import { MismatchWatch } from "./report/mismatch_watch";
 import { ReportDialog } from "./report/report_dialog";
 import { NET_PROFILES } from "./transport/netsim";
 import {
@@ -2634,6 +2636,7 @@ async function boot() {
       sceneViewportW,
       sceneViewportH,
       sceneContentH,
+      mismatchWatch: mismatchWatch.status(),
     };
   };
 
@@ -2696,12 +2699,56 @@ async function boot() {
       context: () => ({ viewer: viewerState(), bench: benchSnapshot(), device: deviceInfo() }),
       errors: () => diagnostics.recent(),
     });
-    reportDialog.open();
+    reportDialog.open(suspectedRegion);
   };
   // One obvious action: a toolbar button, Alt+B, and a three-finger tap on touch screens.
-  document.getElementById("btn-report")?.addEventListener("click", () => openReport());
-  document.getElementById("m-btn-report")?.addEventListener("click", () => openReport());
+  const reportButtons = ["btn-report", "m-btn-report"]
+    .map((id) => document.getElementById(id))
+    .filter((b): b is HTMLElement => b !== null);
+  for (const b of reportButtons) b.addEventListener("click", () => openReport());
   onThreeFingerTap(canvas, () => openReport());
+
+  // Where Browsish's drawing lastingly differs from Chromium's, as the mismatch watch saw it:
+  // the report buttons get a dot, and Report marks the region.
+  let suspectedRegion: MarkRect | null = null;
+  const mismatchWatch = new MismatchWatch({
+    state: () => ({
+      url: currentUrl,
+      frameSeq: Number(backend.latestStats()?.render.frameSeq ?? 0n),
+      scrollY: localScrollY,
+      tabId: activeTabId,
+      comparable:
+        isConnected &&
+        !isPageLoading &&
+        !mpActive &&
+        !bareMode &&
+        !isTabLink() &&
+        document.visibilityState === "visible" &&
+        !reportDialog?.isOpen &&
+        Math.abs(viewZoom.getState().scale - 1) < 0.005 &&
+        Math.abs(sceneViewportW - canvas.clientWidth) <= 1 &&
+        Math.abs(sceneViewportH - canvas.clientHeight) <= 1,
+    }),
+    viewport: () => ({ w: sceneViewportW, h: sceneViewportH }),
+    thumb: (maxWidth) => backend.captureThumb(maxWidth),
+    chromium: async (tabId, maxWidth) => {
+      const path = tabId ? `api/tabs/${tabId}/reference-frame.jpg` : "api/reference-frame.jpg";
+      const res = await fetch(new URL(`${path}?width=${maxWidth}`, document.baseURI));
+      if (!res.ok) return null;
+      return { jpeg: await res.blob(), sceneSeq: Number(res.headers.get("X-Scene-Seq") ?? -1) };
+    },
+    onMismatch: (region) => {
+      suspectedRegion = region;
+      for (const b of reportButtons) {
+        b.classList.toggle("suspect", region !== null);
+        b.title = region
+          ? "Browsish may be drawing part of this page differently from Chromium: report it"
+          : "Saw something wrong? Report it with a replay of the last few seconds (Alt+B)";
+      }
+      if (region) diagnostics.add("warn", "Browsish's drawing differs lastingly from Chromium's in", region);
+    },
+  });
+  mismatchWatch.start();
 
   (window as unknown as Record<string, unknown>).__browsish = {
     navigate: (url: string) => {

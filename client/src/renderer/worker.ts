@@ -37,6 +37,11 @@ function handle(msg: MainToWorkerMsg, session: RemoteSession): void {
       post({ type: "pngCaptured", reqId: msg.reqId, png, stats }, png ? [png.buffer] : undefined);
       break;
     }
+    case "captureThumb": {
+      const thumb = session.snapshotThumb(msg.maxWidth);
+      post({ type: "thumbCaptured", reqId: msg.reqId, thumb }, thumb ? [thumb.rgba.buffer] : undefined);
+      break;
+    }
     case "exportRecording": {
       const recording = session.exportRecording();
       const transfer = "bytes" in recording ? [recording.bytes.buffer] : undefined;

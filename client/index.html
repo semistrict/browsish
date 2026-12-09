@@ -720,6 +720,18 @@
         flex-shrink: 0;
         cursor: pointer;
       }
+      /* The mismatch watch found Browsish drawing part of the page differently from Chromium. */
+      #btn-report.suspect::after,
+      #m-btn-report.suspect::after {
+        content: "";
+        position: absolute;
+        top: 3px;
+        right: 3px;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #f59e0b;
+      }
       #btn-menu:hover,
       #btn-report:hover,
       #btn-menu.open {

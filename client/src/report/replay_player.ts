@@ -81,6 +81,8 @@ export class ReplayPlayer {
   private exactTimer: number | null = null;
   private stillUrl: string | null = null;
   private showToken = 0;
+  /** The mark was the mismatch watch's, not yet changed by the viewer. */
+  private markPreset = false;
   private disposed = false;
 
   constructor() {
@@ -138,8 +140,11 @@ export class ReplayPlayer {
     this.reset();
   }
 
-  /** Loads what was captured: the recording to replay, else the screenshot alone. */
-  async load(recording: Uint8Array | null, screenshot: Uint8Array | null): Promise<void> {
+  /**
+   * Loads what was captured: the recording to replay, else the screenshot alone. `preset` starts
+   * marked on the newest frame (a region the mismatch watch found).
+   */
+  async load(recording: Uint8Array | null, screenshot: Uint8Array | null, preset: MarkRect | null = null): Promise<void> {
     this.reset();
     let replayFailed: string | null = null;
     if (recording) {
@@ -159,6 +164,7 @@ export class ReplayPlayer {
           this.controls.hidden = false;
           this.slider.max = String(replay.frames.length - 1);
           this.message.textContent = "";
+          if (preset) this.presetMark(preset, replay.frames.length - 1);
           void this.runFirstPass(replay);
           return;
         }
@@ -173,6 +179,7 @@ export class ReplayPlayer {
     }
     if (screenshot) await this.showScreenshot(screenshot);
     else this.message.textContent = "Nothing to show: no screenshot or recording.";
+    if (preset && screenshot) this.presetMark(preset, null);
     // The report still carries the recording: an admin's replay may do better.
     if (replayFailed) this.message.textContent = `Could not play the recording back here (${replayFailed}).`;
   }
@@ -380,7 +387,16 @@ export class ReplayPlayer {
     for (const [s, b] of Object.entries(this.tools)) b.setAttribute("aria-pressed", String(s === shape));
   }
 
+  /** Marks `rect` on frame `frame` (null: the screenshot), as if the viewer had. */
+  private presetMark(rect: MarkRect, frame: number | null): void {
+    this.marks.show(rect);
+    this.markFrame = frame;
+    this.markPreset = true;
+    this.syncMark();
+  }
+
   private onMark(rect: MarkRect | null): void {
+    this.markPreset = false;
     this.markFrame = rect && this.replay ? this.pos : null;
     this.syncMark();
   }
@@ -397,6 +413,9 @@ export class ReplayPlayer {
       this.markInfo.textContent = onScreenshot
         ? "Drag over the picture to mark what looks wrong."
         : "Stop on the frame that looks wrong, then drag over what is wrong in it.";
+    } else if (this.markPreset) {
+      this.markInfo.textContent =
+        "Marked where Browsish's drawing differs from Chromium's. Drag again to mark something else.";
     } else if (onScreenshot || !this.replay || this.markFrame === null) {
       this.markInfo.textContent = "Marked.";
     } else {

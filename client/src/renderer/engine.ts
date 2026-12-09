@@ -101,6 +101,15 @@ function loadCanvasKit(): Promise<CanvasKit> {
   return canvasKit;
 }
 
+/** A small RGBA copy of what the renderer draws (`snapshotThumb`). */
+export interface Thumb {
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+  /** The scene it shows. */
+  frameSeq: number;
+}
+
 export interface RenderStats {
   mode: RenderMode;
   backend: "WebGL2" | "Software";
@@ -1180,6 +1189,46 @@ export class BrowsishRenderer {
       externalVideoFramesDecoded: this.externalVideoFramesDecoded,
       lastExternalVideoCodec: this.lastExternalVideoCodec,
     };
+  }
+
+  /**
+   * A small copy of the latest scene as the current state draws it, at most `maxWidth` px wide
+   * (RGBA, unpremultiplied), and the scene it is: for comparing with Chromium's own frame
+   * (report/mismatch_watch.ts). It presents nothing and changes no state.
+   */
+  snapshotThumb(maxWidth: number): Thumb | null {
+    const scene = this.latestScene;
+    if (!scene) return null;
+    const ck = this.ck;
+    const scale = Math.min(1, maxWidth / Math.max(1, this.canvasEl.width));
+    const width = Math.max(1, Math.round(this.canvasEl.width * scale));
+    const height = Math.max(1, Math.round(this.canvasEl.height * scale));
+    const info = {
+      width,
+      height,
+      colorType: ck.ColorType.RGBA_8888,
+      alphaType: ck.AlphaType.Unpremul,
+      colorSpace: ck.ColorSpace.SRGB,
+    };
+    const offscreen = this.surface.makeSurface(info);
+    if (!offscreen) return null;
+    try {
+      const canvas = offscreen.getCanvas();
+      canvas.scale(scale, scale);
+      this.drawScene(canvas, scene, this.compositeCamera(scene));
+      offscreen.flush();
+      const snap = offscreen.makeImageSnapshot();
+      try {
+        const rgba = snap.readPixels(0, 0, info);
+        return rgba instanceof Uint8Array
+          ? { width, height, rgba, frameSeq: Number(scene.frameSeq) }
+          : null;
+      } finally {
+        snap.delete();
+      }
+    } finally {
+      offscreen.delete();
+    }
   }
 
   /** Keeps each display list's operations from now on, for `paintersIn` (replays only). */
