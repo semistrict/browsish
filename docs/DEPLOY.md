@@ -127,6 +127,16 @@ Problem reports (docs/RECORDING.md) live in the same R2 bucket and expire after 
 lifecycle rules on the `reports/` and `reports-index/` prefixes (`cf r2 buckets lifecycle`; an
 update replaces every rule, so keep the existing ones).
 
+**Privacy.** `/privacy` is the privacy policy (`src/privacy_page.ts`). It states what the code
+does with people's data, so a change that collects, keeps, shows or shares data differently
+changes the policy (and its date) in the same commit. Two settings fill it in, both from the
+environment at deploy like `BOUNCER_ADMINS` (GitHub secrets for CI): `PRIVACY_OPERATOR`, who runs
+the deployment, and `PRIVACY_EMAIL`, the address for privacy requests. Mail to that address
+reaches the Worker's `email()` handler (`src/privacy_mail.ts`) through an Email Routing rule on
+the zone (`cf email-routing rules create`, action `worker`), which forwards it to
+`PRIVACY_FORWARD_TO`, a destination address verified in Email Routing, and bounces it when it
+cannot.
+
 Authentication & dashboard endpoints:
 - `GET /.well-known/bouncer.json` — this origin's ML-DSA-65 public key and its policy sealed to Bouncer (ML-KEM-768 + AES-256-GCM)
 - `GET /` — Bouncer sign-in screen, waitlist status screen, or per-user instance dashboard

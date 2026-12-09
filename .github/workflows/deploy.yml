@@ -123,6 +123,9 @@ jobs:
           BOUNCER_WAITLIST: ${{ vars.BOUNCER_WAITLIST }}
           BOUNCER_WAITLIST_MODE: ${{ vars.BOUNCER_WAITLIST_MODE }}
           BROWSISH_NEW_USER_LIMIT_MINUTES: ${{ vars.BROWSISH_NEW_USER_LIMIT_MINUTES }}
+          PRIVACY_OPERATOR: ${{ secrets.PRIVACY_OPERATOR }}
+          PRIVACY_EMAIL: ${{ secrets.PRIVACY_EMAIL }}
+          PRIVACY_FORWARD_TO: ${{ secrets.PRIVACY_FORWARD_TO }}
           DEPLOY_MESSAGE: "${{ github.event.head_commit.message || 'manual redeploy' }}"
         run: |
           set -euo pipefail

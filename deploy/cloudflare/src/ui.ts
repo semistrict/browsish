@@ -178,7 +178,7 @@ const BOUNCER_SHIELD_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill
 </svg>`;
 
 /** Shell of the centered single-card pages (sign-in, app sign-in, waitlist, trial limit). */
-function renderCardPage(params: {
+export function renderCardPage(params: {
   title: string;
   maxWidth: number;
   styles: string;
@@ -481,6 +481,7 @@ export function renderLoginPage(params: {
       Download Browsish for macOS
     </a>
     ${waitlistNote}
+    <p class="hint"><a href="/privacy">Privacy</a></p>
     <script>${DEVICE_SIGN_IN_SCRIPT}</script>`,
   });
 }

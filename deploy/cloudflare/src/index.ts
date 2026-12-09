@@ -101,6 +101,8 @@ import { downloadPreflight, serveR2Download, type SignedDownload } from "./r2_do
 import { reportTools } from "./mcp_reports.ts";
 import { readCapped, receiveReport } from "./report_intake.ts";
 import { ADMIN_REPORTS_PATH, renderReportDetail, renderReportList } from "./reports_admin.ts";
+import { receivePrivacyMail, type PrivacyMailEnv } from "./privacy_mail.ts";
+import { PRIVACY_PATH, renderPrivacyPage, type PrivacyPolicyEnv } from "./privacy_page.ts";
 import { REPORT_FILE_PATH, resolveReportFileLink } from "./report_links.ts";
 import {
   admitReport,
@@ -183,7 +185,7 @@ import {
 
 export { BrowsishLinks, BrowsishUser };
 
-export interface Env extends BouncerEnv, ProfileVolumeEnv {
+export interface Env extends BouncerEnv, ProfileVolumeEnv, PrivacyMailEnv, PrivacyPolicyEnv {
   BROWSISH: DurableObjectNamespace<BrowsishContainer>;
   BROWSISH_USERS: DurableObjectNamespace<BrowsishUser>;
   /** The link registry's shards (link_registry.ts). */
@@ -7661,6 +7663,10 @@ export default {
     const bouncer = bouncerClientFor(env, url.origin);
     const issuerHost = new URL(bouncer.issuer).host;
 
+    if (url.pathname === PRIVACY_PATH && (request.method === "GET" || request.method === "HEAD")) {
+      return renderPrivacyPage(env, issuerHost);
+    }
+
     // --- Bouncer: bouncer.json, /mcp protected resource metadata, /auth/* sign-in routes ---
     const handled = await handleBouncerRequest(bouncer, request);
     if (handled) return handled;
@@ -8424,5 +8430,10 @@ export default {
       });
     }
     return serveCapabilityLink(request, env, ctx, url, bouncer, issuerHost);
+  },
+
+  /** Mail Email Routing sends here: the privacy address (privacy_mail.ts). */
+  async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
+    await receivePrivacyMail(message, env);
   },
 } satisfies ExportedHandler<Env>;

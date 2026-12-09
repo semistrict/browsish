@@ -36,6 +36,9 @@ const bouncerWaitlistMode =
 const bouncerAdmins = process.env.BOUNCER_ADMINS?.trim() || "";
 const newUserLimitMinutes = process.env.BROWSISH_NEW_USER_LIMIT_MINUTES?.trim() || "10";
 const handoffCorsOrigins = process.env.HANDOFF_CORS_ORIGINS?.trim() || "";
+const privacyOperator = process.env.PRIVACY_OPERATOR?.trim() || "";
+const privacyEmail = process.env.PRIVACY_EMAIL?.trim() || "";
+const privacyForwardTo = process.env.PRIVACY_FORWARD_TO?.trim() || "";
 
 // One R2 bucket holds both recordings and the cladefs bucket of profile volumes (`cladefs/`),
 // which the container reaches over R2's S3 API.
@@ -99,6 +102,9 @@ const worker = defineWorker({
     ...(handoffCorsOrigins
       ? { HANDOFF_CORS_ORIGINS: bindings.text(handoffCorsOrigins) }
       : {}),
+    ...(privacyOperator ? { PRIVACY_OPERATOR: bindings.text(privacyOperator) } : {}),
+    ...(privacyEmail ? { PRIVACY_EMAIL: bindings.text(privacyEmail) } : {}),
+    ...(privacyForwardTo ? { PRIVACY_FORWARD_TO: bindings.text(privacyForwardTo) } : {}),
   },
 });
 
