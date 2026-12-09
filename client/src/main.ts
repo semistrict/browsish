@@ -33,6 +33,7 @@ import {
   type SharedTabLinkSummary,
 } from "./multiplayer";
 import { CollabController, type CollabViewportTransform } from "./collab";
+import { DevToolsController } from "./devtools";
 import { createRemoteView, type RemoteView, type RemoteViewEvent } from "./remote_view";
 import { diagnostics } from "./report/diagnostics_log";
 import { ReportDialog } from "./report/report_dialog";
@@ -507,6 +508,7 @@ async function boot() {
   let chromeUi: ChromeUiController | null = null;
   let multiplayer: MultiplayerController | null = null;
   let collab: CollabController | null = null;
+  let devtools: DevToolsController | null = null;
   let currentTitle = "";
   let resetMpDocScroll = () => {};
 
@@ -558,6 +560,7 @@ async function boot() {
     statusPill.classList.remove("connected");
     chromeUi?.setConnectionState(false, statusPill.textContent);
     chromeUi?.setPaused(true);
+    devtools?.close();
     withheldNotice?.remove();
 
     const actions: HTMLElement[] = [];
@@ -1023,6 +1026,20 @@ async function boot() {
       },
     ]);
 
+    if (devtools?.canOpen()) {
+      const inspectX = data.x;
+      const inspectY = data.y;
+      groups.push([
+        {
+          label: "Inspect",
+          shortcut: "Alt+I",
+          action: () => {
+            devtools?.inspectAt(inspectX, inspectY);
+          },
+        },
+      ]);
+    }
+
     const labels: string[] = [];
     const buttons: HTMLButtonElement[] = [];
     for (let g = 0; g < groups.length; g++) {
@@ -1439,6 +1456,9 @@ async function boot() {
       if (chosen.title) {
         document.title = chosen.title;
       }
+      devtools?.setActiveTab(tabId, chosen.title || chosen.url);
+    } else {
+      devtools?.setActiveTab(tabId, "");
     }
     backend.tabSelect(tabId);
     canvas.focus();
@@ -1597,9 +1617,60 @@ async function boot() {
       }
     }
     refreshTabShareIndicators();
+    const activeTabObj = tabs.find((t) => t.tabId === displayActiveId);
+    devtools?.setActiveTab(
+      displayActiveId,
+      activeTabObj ? activeTabObj.title || activeTabObj.url : "",
+    );
     collab?.onTabOrUrlChanged();
     chromeUi?.onTabsUpdate(targets, displayActiveId);
   };
+
+  if (!bareMode) {
+    const stageEl = document.getElementById("stage-area");
+    const paneEl = document.getElementById("devtools-pane");
+    const bodyEl = document.getElementById("devtools-body");
+    const splitterEl = document.getElementById("devtools-splitter");
+    const titleEl = document.getElementById("devtools-title");
+    const statusDotEl = document.getElementById("devtools-status-dot");
+    const dockBtnEl = document.getElementById("devtools-btn-dock") as HTMLButtonElement | null;
+    const popoutBtnEl = document.getElementById("devtools-btn-popout") as HTMLButtonElement | null;
+    const reloadBtnEl = document.getElementById("devtools-btn-reload") as HTMLButtonElement | null;
+    const closeBtnEl = document.getElementById("devtools-btn-close") as HTMLButtonElement | null;
+    if (
+      stageEl &&
+      paneEl &&
+      bodyEl &&
+      splitterEl &&
+      titleEl &&
+      statusDotEl &&
+      dockBtnEl &&
+      popoutBtnEl &&
+      reloadBtnEl &&
+      closeBtnEl
+    ) {
+      devtools = new DevToolsController({
+        stageEl,
+        paneEl,
+        bodyEl,
+        splitterEl,
+        titleEl,
+        statusDotEl,
+        dockBtnEl,
+        popoutBtnEl,
+        reloadBtnEl,
+        closeBtnEl,
+        canOpen: () => !document.body.classList.contains("browsish-readonly") && !isTabLink(),
+        isNativeDesktop: () => Boolean(window.__BROWSISH_NATIVE__),
+        onLayoutChanged: () => onSidebarSettled(),
+        onOpenTab: (url) => {
+          if (!isTabLink()) backend?.tabCreate(url);
+        },
+        onCopyText: (text) => onClipboardCopy(text),
+        onFocusPage: () => canvas.focus({ preventScroll: true }),
+      });
+    }
+  }
 
   chromeUi = new ChromeUiController(
     {
@@ -1652,6 +1723,8 @@ async function boot() {
           onEvent,
         ),
       focusPage: () => canvas.focus({ preventScroll: true }),
+      toggleDevTools: () => devtools?.toggle(),
+      onDevToolsCapabilities: (available, rev) => devtools?.setCapabilities(available, rev),
     },
     bareMode,
   );
@@ -2892,12 +2965,46 @@ async function boot() {
         setSidebarCollapsed(!sidebarCollapsed);
         return;
       }
+      if (e.code === "KeyI" && !bareMode && devtools?.canOpen()) {
+        e.preventDefault();
+        devtools.toggle();
+        return;
+      }
       if (e.code.startsWith("Digit")) {
         const idx = Number(e.code.slice(5)) - 1;
         if (idx >= 0 && idx < currentTabs.length) {
           e.preventDefault();
           selectTabOptimistic(currentTabs[idx].tabId);
         }
+      }
+    }
+    if (e.altKey && e.shiftKey && !accel && e.code === "KeyJ" && !bareMode && devtools?.canOpen()) {
+      e.preventDefault();
+      devtools.open({ panel: "console" });
+      return;
+    }
+    if (
+      !bareMode &&
+      devtools?.canOpen() &&
+      (Boolean(window.__BROWSISH_NATIVE__) ||
+        window.matchMedia?.("(display-mode: standalone)").matches)
+    ) {
+      const isDevToolsToggle =
+        e.key === "F12" ||
+        (e.metaKey && e.altKey && !e.ctrlKey && e.code === "KeyI") ||
+        (e.ctrlKey && e.shiftKey && !e.metaKey && e.code === "KeyI");
+      if (isDevToolsToggle) {
+        e.preventDefault();
+        devtools.toggle();
+        return;
+      }
+      const isConsoleOpen =
+        (e.metaKey && e.altKey && !e.ctrlKey && e.code === "KeyJ") ||
+        (e.ctrlKey && e.shiftKey && !e.metaKey && e.code === "KeyJ");
+      if (isConsoleOpen) {
+        e.preventDefault();
+        devtools.open({ panel: "console" });
+        return;
       }
     }
   });

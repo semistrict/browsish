@@ -161,7 +161,7 @@ impl Cdp {
         .await
     }
 
-    async fn main_frame_id(&self) -> Result<String, ChromiumError> {
+    pub(crate) async fn main_frame_id(&self) -> Result<String, ChromiumError> {
         if let Some(id) = self.main_frame_id.lock().unwrap().clone() {
             return Ok(id);
         }

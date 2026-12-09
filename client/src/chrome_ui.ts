@@ -104,6 +104,8 @@ export interface ChromeUiCallbacks {
     onEvent: (event: RemoteViewEvent) => void,
   ) => Promise<RemoteView>;
   focusPage: () => void;
+  toggleDevTools?: () => void;
+  onDevToolsCapabilities?: (available: boolean, rev: string | null) => void;
 }
 
 function getBasePath(): string {
@@ -303,6 +305,10 @@ export class ChromeUiController {
       closeChromeMenu();
       this.openDrawer("browser");
     });
+    document.getElementById("btn-devtools")?.addEventListener("click", () => {
+      closeChromeMenu();
+      this.cb.toggleDevTools?.();
+    });
     this.btnMenu?.addEventListener("click", (e) => {
       e.stopPropagation();
       toggleChromeMenu();
@@ -492,8 +498,13 @@ export class ChromeUiController {
         const caps = (await res.json()) as {
           full_chrome?: boolean;
           unread_notifications?: number;
+          devtools?: boolean;
+          devtools_rev?: string | null;
         };
         this.fullChrome = Boolean(caps.full_chrome);
+        if (typeof caps.devtools === "boolean") {
+          this.cb.onDevToolsCapabilities?.(caps.devtools, caps.devtools_rev ?? null);
+        }
         if (typeof caps.unread_notifications === "number") {
           this.unreadCount = caps.unread_notifications;
           this.updateBadges();

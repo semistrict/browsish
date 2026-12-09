@@ -343,6 +343,12 @@ if [ "$CHROME_MODE" = "1" ]; then
     # Managed Chrome policy every instance runs with (UseBundledPolicy in
     # browsish_chrome_host.cc), e.g. the force-installed extensions.
     cp -R "$ROOT/chromium/policies" "$BUNDLE_DIR/policies"
+    # On-demand Chrome DevTools frontend served locally by browsish-server at /devtools/.
+    if [ -f "$SRC/$OUT_DIR/gen/third_party/devtools-frontend/src/front_end/devtools_resources.grd" ]; then
+      python3 "$ROOT/scripts/extract-devtools-frontend.py" \
+        --chromium-out "$SRC/$OUT_DIR" \
+        --output "$BUNDLE_DIR/devtools-frontend"
+    fi
     echo "==> Staged Linux Chrome runtime bundle at: $BUNDLE_DIR"
     ls -lh "$BUNDLE_DIR"
   elif [ "$OS" = "Darwin" ]; then

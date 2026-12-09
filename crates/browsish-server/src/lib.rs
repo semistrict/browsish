@@ -2,6 +2,7 @@ mod activity;
 mod chrome_api;
 mod collab;
 mod collab_api;
+mod devtools;
 mod environment;
 mod extensions_api;
 mod handoff;
@@ -117,6 +118,10 @@ struct Args {
     /// Optional directory containing built web client assets (overrides embedded client/dist).
     #[arg(long)]
     client_dir: Option<PathBuf>,
+
+    /// Optional directory containing extracted Chrome DevTools frontend assets (served at /devtools/).
+    #[arg(long)]
+    devtools_dir: Option<PathBuf>,
 
     /// Path to external patched `headless_shell` binary (when omitted in single-binary mode, uses in-process Chromium).
     #[arg(long)]
@@ -479,6 +484,8 @@ pub struct AppState {
     multiplayer: Arc<multiplayer::MultiplayerHub>,
     collab: Arc<collab::CollabHub>,
     synthetic_room: Arc<Mutex<SyntheticRoom>>,
+    devtools: Option<devtools::DevToolsAssets>,
+    cdp_debug_port: Option<u16>,
 }
 
 impl AppState {
@@ -913,6 +920,17 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         }
     }));
 
+    let devtools_assets =
+        devtools::DevToolsAssets::discover(args.devtools_dir.as_deref(), args.client_dir.as_deref());
+    if let Some(assets) = &devtools_assets {
+        tracing::info!(
+            path = %assets.root.display(),
+            rev = assets.rev.as_deref().unwrap_or("unknown"),
+            "serving on-demand Chrome DevTools frontend at /devtools/"
+        );
+    }
+    let cdp_debug_port = devtools::detect_remote_debugging_port(chrome_bridge.has_chrome_host());
+
     let state = Arc::new(AppState {
         backend,
         start_url: args.start_url,
@@ -936,6 +954,8 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         multiplayer: Arc::new(multiplayer::MultiplayerHub::new()),
         collab: Arc::new(collab::CollabHub::new()),
         synthetic_room: Arc::new(Mutex::new(SyntheticRoom::default())),
+        devtools: devtools_assets,
+        cdp_debug_port,
     });
 
     // Forward tab metadata changes to connected clients, and reset multiplayer independent
@@ -1137,6 +1157,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         .route("/api/handoff/session", post(handoff::session_handler))
         .merge(extensions_api::routes())
         .merge(collab_api::routes())
+        .merge(devtools::routes())
         .with_state(Arc::clone(&state))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -1372,7 +1393,11 @@ async fn origin_and_auth_middleware(
         }
     }
 
-    if (path.starts_with("/api/") || path == "/ws" || path == "/media-stream")
+    if (path.starts_with("/api/")
+        || path == "/ws"
+        || path == "/media-stream"
+        || path == "/devtools"
+        || path.starts_with("/devtools/"))
         && headers
             .get("sec-fetch-site")
             .and_then(|v| v.to_str().ok())
@@ -1423,6 +1448,8 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
             "multiplayer": true,
             "max_seats": bvs_proto::MAX_MULTIPLAYER_SEATS,
             "active_seats": state.multiplayer.active_seat_count(),
+            "devtools": state.devtools.is_some(),
+            "devtools_rev": state.devtools.as_ref().and_then(|d| d.rev.as_deref()),
         }),
     )
 }

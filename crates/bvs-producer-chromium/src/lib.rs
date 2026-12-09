@@ -2201,6 +2201,109 @@ impl ChromiumSession {
             .ok_or_else(|| ChromiumError::Cdp("Page.captureSnapshot missing data".into()))
     }
 
+    /// Resolves the DOM `backendNodeId` at CSS pixel `(x, y)` for DevTools "Inspect".
+    pub async fn node_at_location(&self, x: f64, y: f64) -> Result<u64, ChromiumError> {
+        let res = self
+            .cdp_call(
+                "DOM.getNodeForLocation",
+                json!({
+                    "x": x.round() as i32,
+                    "y": y.round() as i32,
+                    "includeUserAgentShadowDOM": true,
+                    "ignorePointerEventsNone": false,
+                }),
+            )
+            .await?;
+        res.get("backendNodeId")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ChromiumError::Cdp("DOM.getNodeForLocation missing backendNodeId".into()))
+    }
+
+    /// Fetches an HTTP(S) resource (e.g. a source map) using the remote Chromium tab's
+    /// network stack, cookies, and routing via CDP `Network.loadNetworkResource`.
+    pub async fn load_network_resource(&self, url: &str) -> Result<Value, ChromiumError> {
+        const MAX_RESOURCE_BYTES: usize = 16 * 1024 * 1024;
+        let frame_id = self.cdp.main_frame_id().await?;
+        let res = self
+            .cdp_call(
+                "Network.loadNetworkResource",
+                json!({
+                    "frameId": frame_id,
+                    "url": url,
+                    "options": {
+                        "disableCache": false,
+                        "includeCredentials": true,
+                    },
+                }),
+            )
+            .await?;
+        let resource = res
+            .get("resource")
+            .ok_or_else(|| ChromiumError::Cdp("Network.loadNetworkResource missing resource".into()))?;
+        let success = resource
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let status_code = resource
+            .get("httpStatusCode")
+            .and_then(Value::as_i64)
+            .unwrap_or(if success { 200 } else { 0 });
+        let headers = resource.get("headers").cloned().unwrap_or(Value::Null);
+        let net_error = resource.get("netError").and_then(Value::as_i64);
+        let net_error_name = resource
+            .get("netErrorName")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+
+        let mut content = String::new();
+        if let Some(handle) = resource.get("stream").and_then(Value::as_str) {
+            let mut bytes_read = 0usize;
+            loop {
+                let chunk = self
+                    .cdp_call("IO.read", json!({ "handle": handle, "size": 262_144 }))
+                    .await;
+                let Ok(chunk) = chunk else {
+                    break;
+                };
+                if let Some(data) = chunk.get("data").and_then(Value::as_str) {
+                    let b64 = chunk
+                        .get("base64Encoded")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if b64 {
+                        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(data)
+                        {
+                            bytes_read = bytes_read.saturating_add(decoded.len());
+                            if bytes_read > MAX_RESOURCE_BYTES {
+                                break;
+                            }
+                            content.push_str(&String::from_utf8_lossy(&decoded));
+                        }
+                    } else {
+                        bytes_read = bytes_read.saturating_add(data.len());
+                        if bytes_read > MAX_RESOURCE_BYTES {
+                            break;
+                        }
+                        content.push_str(data);
+                    }
+                }
+                if chunk.get("eof").and_then(Value::as_bool).unwrap_or(true) {
+                    break;
+                }
+            }
+            let _ = self.cdp_call("IO.close", json!({ "handle": handle })).await;
+        }
+
+        Ok(json!({
+            "success": success,
+            "statusCode": status_code,
+            "headers": headers,
+            "netError": net_error,
+            "netErrorName": net_error_name,
+            "content": content,
+        }))
+    }
+
     /// Opens a multiplexed CDP proxy handle connected to this tab's live DevTools session.
     pub fn open_cdp_proxy(&self) -> CdpProxyHandle {
         let id = NEXT_CDP_PROXY_ID.fetch_add(1, Ordering::Relaxed);

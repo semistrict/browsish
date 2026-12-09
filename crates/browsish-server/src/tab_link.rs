@@ -129,7 +129,10 @@ pub(crate) async fn guard_middleware(
     next: Next,
 ) -> axum::response::Response {
     let path = req.uri().path();
-    if (path.starts_with("/api/") || path.starts_with("/ws/"))
+    if (path.starts_with("/api/")
+        || path.starts_with("/ws/")
+        || path == "/devtools"
+        || path.starts_with("/devtools/"))
         && tab_scope(req.headers(), &state.boot_id) != TabScope::Browser
     {
         return (StatusCode::FORBIDDEN, "a tab link shows its tab only").into_response();

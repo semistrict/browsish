@@ -347,6 +347,10 @@ function isWriteOnlyDebugPath(pathname: string): boolean {
   if (
     pathname === "/api/cdp" ||
     pathname.startsWith("/api/cdp/") ||
+    pathname === "/api/devtools" ||
+    pathname.startsWith("/api/devtools/") ||
+    pathname === "/devtools" ||
+    pathname.startsWith("/devtools/") ||
     pathname === "/api/archive.mhtml" ||
     pathname === "/api/fonts" ||
     pathname === "/api/reference.png" ||
@@ -370,7 +374,9 @@ function isWriteOnlyDebugPath(pathname: string): boolean {
     return true;
   }
   return (
-    /^\/api\/tabs\/[^/]+\/(cdp|archive\.mhtml|fonts|reference\.png|emulation)$/.test(pathname) ||
+    /^\/api\/tabs\/[^/]+\/(cdp|devtools(?:\/(?:node-at|fetch))?|archive\.mhtml|fonts|reference\.png|emulation)$/.test(
+      pathname,
+    ) ||
     /^\/api\/sessions\/[^/]+\/reference\.png$/.test(pathname)
   );
 }

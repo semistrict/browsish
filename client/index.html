@@ -697,11 +697,153 @@
         display: flex;
         min-height: 0;
       }
+      #stage-area {
+        position: relative;
+        flex: 1;
+        min-width: 0;
+        min-height: 0;
+        display: flex;
+        flex-direction: row;
+      }
+      #stage-area[data-devtools-dock="bottom"] {
+        flex-direction: column;
+      }
       #viewport-wrap {
         position: relative;
         flex: 1;
         min-width: 0;
+        min-height: 0;
         overflow: hidden;
+      }
+      #devtools-splitter {
+        flex-shrink: 0;
+        background: var(--border);
+        z-index: 5;
+        touch-action: none;
+        transition: background 0.12s ease;
+      }
+      #devtools-splitter[hidden],
+      #devtools-pane[hidden] {
+        display: none !important;
+      }
+      #stage-area[data-devtools-dock="right"] #devtools-splitter {
+        width: 5px;
+        cursor: col-resize;
+      }
+      #stage-area[data-devtools-dock="bottom"] #devtools-splitter {
+        height: 5px;
+        cursor: row-resize;
+      }
+      #devtools-splitter:hover,
+      body.devtools-resizing #devtools-splitter {
+        background: var(--accent);
+      }
+      #devtools-pane {
+        flex-shrink: 0;
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        min-height: 0;
+        background: #202124;
+        border-left: 1px solid var(--border);
+      }
+      #stage-area[data-devtools-dock="bottom"] #devtools-pane {
+        border-left: none;
+        border-top: 1px solid var(--border);
+      }
+      .devtools-pane-header {
+        height: 30px;
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 0 8px 0 10px;
+        background: var(--chrome);
+        border-bottom: 1px solid var(--border);
+        user-select: none;
+      }
+      .devtools-pane-title-wrap {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+        flex: 1;
+      }
+      .devtools-status-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        flex-shrink: 0;
+        background: #64748b;
+      }
+      .devtools-status-dot[data-status="connecting"] {
+        background: #f59e0b;
+      }
+      .devtools-status-dot[data-status="open"] {
+        background: #22c55e;
+      }
+      .devtools-status-dot[data-status="closed"] {
+        background: #ef4444;
+      }
+      .devtools-pane-title {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: #cbd5e1;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .devtools-pane-actions {
+        display: flex;
+        align-items: center;
+        gap: 3px;
+        flex-shrink: 0;
+      }
+      .devtools-hdr-btn {
+        width: 24px;
+        height: 22px;
+        padding: 0;
+        border: 1px solid transparent;
+        border-radius: 5px;
+        background: transparent;
+        color: #94a3b8;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 13px;
+        line-height: 1;
+      }
+      .devtools-hdr-btn:hover {
+        background: rgba(148, 163, 184, 0.14);
+        color: #f8fafc;
+      }
+      .devtools-pane-body {
+        position: relative;
+        flex: 1;
+        min-width: 0;
+        min-height: 0;
+        background: #202124;
+      }
+      .devtools-iframe {
+        display: block;
+        width: 100%;
+        height: 100%;
+        border: 0;
+        background: #202124;
+      }
+      body.devtools-resizing {
+        user-select: none;
+      }
+      body.devtools-resizing .devtools-iframe {
+        pointer-events: none;
+      }
+      .devtools-unavailable {
+        padding: 20px;
+        font-size: 12.5px;
+        line-height: 1.5;
+        color: #94a3b8;
       }
       #surface {
         display: block;
@@ -717,6 +859,7 @@
       html.browsish-native-metal body,
       html.browsish-native-metal #app,
       html.browsish-native-metal #workspace,
+      html.browsish-native-metal #stage-area,
       html.browsish-native-metal #viewport-wrap,
       html.browsish-native-metal #surface {
         background: transparent !important;
@@ -1855,6 +1998,8 @@
 
       body.browsish-readonly #btn-inbox,
       body.browsish-readonly #btn-extensions,
+      body.browsish-readonly #btn-devtools,
+      body.browsish-tablink #btn-devtools,
       body.browsish-readonly #btn-fit-device,
       body.browsish-readonly #btn-menu,
       body.browsish-readonly #ext-strip {
@@ -3057,6 +3202,10 @@
           <span class="cm-item-left"><span>⚙</span><span>Chrome settings</span></span>
           <span class="cm-item-meta">›</span>
         </button>
+        <button id="btn-devtools" class="cm-item" type="button" role="menuitem" title="Open Chrome DevTools locally (Alt+I)">
+          <span class="cm-item-left"><span>🛠</span><span>Developer Tools</span></span>
+          <span class="cm-item-meta">Alt+I</span>
+        </button>
         <div class="cm-sep"></div>
         <button id="btn-hud" type="button" role="menuitemcheckbox" title="Toggle stats overlay (Alt+H)" aria-label="Toggle stats overlay" aria-pressed="false">
           <span class="cm-item-left"><span>📊</span><span>Performance overlay</span></span>
@@ -3081,6 +3230,7 @@
         </div>
         <div id="tab-list" role="tablist" aria-orientation="vertical"></div>
       </nav>
+      <div id="stage-area" data-devtools-dock="right">
       <main id="viewport-wrap">
         <canvas id="surface" tabindex="0" role="presentation"></canvas>
         <input
@@ -3117,6 +3267,23 @@
         </div>
         <div id="hud" class="hidden" aria-hidden="true">connecting…</div>
       </main>
+      <div id="devtools-splitter" role="separator" aria-label="Resize Developer Tools" hidden></div>
+      <section id="devtools-pane" aria-label="Chrome Developer Tools" hidden>
+        <header class="devtools-pane-header">
+          <div class="devtools-pane-title-wrap">
+            <span id="devtools-status-dot" class="devtools-status-dot" data-status="idle" title="DevTools idle"></span>
+            <span id="devtools-title" class="devtools-pane-title">DevTools</span>
+          </div>
+          <div class="devtools-pane-actions">
+            <button id="devtools-btn-reload" class="devtools-hdr-btn" type="button" title="Reconnect DevTools" aria-label="Reconnect DevTools">&#8635;</button>
+            <button id="devtools-btn-dock" class="devtools-hdr-btn" type="button" title="Dock DevTools to bottom" aria-label="Dock DevTools to bottom">&#9645;</button>
+            <button id="devtools-btn-popout" class="devtools-hdr-btn" type="button" title="Open DevTools in separate window" aria-label="Open DevTools in separate window">&#8599;</button>
+            <button id="devtools-btn-close" class="devtools-hdr-btn" type="button" title="Close DevTools (Alt+I)" aria-label="Close DevTools">&#215;</button>
+          </div>
+        </header>
+        <div id="devtools-body" class="devtools-pane-body"></div>
+      </section>
+      </div>
       <aside id="ext-side-panel" aria-label="Extension side panel">
         <header class="ext-side-panel-header">
           <img class="ext-side-panel-icon" alt="" hidden />

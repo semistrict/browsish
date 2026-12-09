@@ -166,12 +166,18 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
   # so avoid a recursive chown -R walk across a cold FUSE mount before launch.
   chown browsish:browsish "$PROFILE_DIR" /home/browsish
 
+  DEVTOOLS_ENV=()
+  if [ -f /opt/browsish/devtools-frontend/devtools_app.html ]; then
+    DEVTOOLS_ENV=(BROWSISH_DEVTOOLS_DIR=/opt/browsish/devtools-frontend)
+  fi
+
   setpriv --reuid=browsish --regid=browsish --init-groups -- \
     env HOME=/home/browsish \
         XDG_CONFIG_HOME=/home/browsish/.config \
         XDG_CACHE_HOME=/home/browsish/.cache \
         LANG="${LANG:-en_US.UTF-8}" \
         BROWSISH_ENABLE_RASTER="${BROWSISH_ENABLE_RASTER:-1}" \
+        "${DEVTOOLS_ENV[@]}" \
     /usr/local/bin/browsish \
       --listen "0.0.0.0:${PORT}" \
       --user-data-dir "$PROFILE_DIR" \
