@@ -28,6 +28,7 @@ import {
   computeTabShareInfo,
   emptyDocHeightState,
   MultiplayerController,
+  peersOnTab,
   reconcileDocumentContentHeight,
   type MultiplayerSnapshot,
   type SharedTabLinkSummary,
@@ -1467,6 +1468,29 @@ async function boot() {
   let latestMultiplayerSnapshot: MultiplayerSnapshot | null = null;
   let sharedTabLinks = new Map<number, SharedTabLinkSummary>();
   let sharedTabLinksFetchInFlight = false;
+  let sharedTabLinksRefetchQueued = false;
+
+  const syncMpActiveForTab = (tabId: number) => {
+    const snap = latestMultiplayerSnapshot;
+    const seatedOnTab = snap
+      ? peersOnTab(snap, tabId).filter((p) => p.seat !== SEAT_SPECTATOR).length
+      : 0;
+    const nextMpActive = seatedOnTab > 1;
+    if (nextMpActive !== mpActive) {
+      mpActive = nextMpActive;
+      if (!mpActive) {
+        setLocalMpScroll(0, true);
+      } else {
+        setLocalMpScroll(mpScrollY, false);
+      }
+    }
+    if (mpActive) {
+      const b = computeMpScrollBounds();
+      multiplayer?.setScrollMetrics(mpActive, mpScrollY, b.maxScrollY, b.visibleSceneH, b.docH);
+    } else {
+      multiplayer?.setScrollMetrics(false, 0, 0, 0, 0);
+    }
+  };
 
   const refreshTabShareIndicators = () => {
     const totalTabs = currentTabs.length;
@@ -1509,7 +1533,11 @@ async function boot() {
 
   const fetchSharedTabLinks = async () => {
     const endpoint = document.body.dataset.sharedTabsPath;
-    if (!endpoint || sharedTabLinksFetchInFlight || isTabLink()) return;
+    if (!endpoint || isTabLink()) return;
+    if (sharedTabLinksFetchInFlight) {
+      sharedTabLinksRefetchQueued = true;
+      return;
+    }
     sharedTabLinksFetchInFlight = true;
     try {
       const res = await fetch(endpoint, { cache: "no-store" });
@@ -1538,6 +1566,10 @@ async function boot() {
       // Offline or standalone server without Worker share registry: live multiplayer state still applies.
     } finally {
       sharedTabLinksFetchInFlight = false;
+      if (sharedTabLinksRefetchQueued) {
+        sharedTabLinksRefetchQueued = false;
+        void fetchSharedTabLinks();
+      }
     }
   };
 
@@ -1567,6 +1599,7 @@ async function boot() {
     pendingTabSelectId = tabId;
     pendingTabSelectAt = performance.now();
     activeTabId = tabId;
+    document.body.dataset.tabId = String(tabId);
     cursorRegions = null;
     lastHitPassThrough = false;
     localScrollX = 0;
@@ -1576,6 +1609,9 @@ async function boot() {
     resetMpDocScroll();
     resetClickTracking();
     resetViewZoomState();
+    syncMpActiveForTab(tabId);
+    multiplayer?.onActiveTabChanged();
+    refreshTabShareIndicators();
     for (const [id, entry] of tabElements.entries()) {
       entry.item.classList.toggle("active", id === tabId);
       entry.item.setAttribute("aria-selected", id === tabId ? "true" : "false");
@@ -1603,8 +1639,6 @@ async function boot() {
   };
 
   const renderTabBar = (nextActiveId: number, targets: TabInfo[]) => {
-    // The injected Share buttons link to the tab the page shows.
-    document.body.dataset.tabId = String(nextActiveId);
     const prevActiveId = activeTabId;
     const tabs = targets.filter((t) => t.kind === "tab");
     currentTabs = tabs;
@@ -1623,11 +1657,15 @@ async function boot() {
     }
     const displayActiveId = pendingTabSelectId ?? nextActiveId;
     activeTabId = displayActiveId;
+    // The injected Share buttons link to the tab the page shows.
+    document.body.dataset.tabId = String(displayActiveId);
     if (displayActiveId !== prevActiveId) {
       resetClickTracking();
       closeContextMenu();
       viewZoom.reset();
       cancelTouchMomentum();
+      syncMpActiveForTab(displayActiveId);
+      multiplayer?.onActiveTabChanged();
     }
 
     const aliveIds = new Set<number>();
@@ -2001,23 +2039,6 @@ async function boot() {
         onSceneViewport(ev.viewportW, ev.viewportH, ev.contentH, ev.clearColor);
         break;
       case "multiplayerState": {
-        const selfPeer = ev.peers.find((p) => p.peerId === ev.selfPeerId);
-        const selfTabId = selfPeer?.tabId ?? activeTabId;
-        let seatedOnTab = 0;
-        for (const p of ev.peers) {
-          if (p.seat === SEAT_SPECTATOR) continue;
-          if (selfTabId > 0 && p.tabId > 0 && p.tabId !== selfTabId) continue;
-          seatedOnTab += 1;
-        }
-        const nextMpActive = seatedOnTab > 1;
-        if (nextMpActive !== mpActive) {
-          mpActive = nextMpActive;
-          if (!mpActive) {
-            setLocalMpScroll(0, true);
-          } else {
-            setLocalMpScroll(mpScrollY, false);
-          }
-        }
         const snapshot: MultiplayerSnapshot = {
           selfPeerId: ev.selfPeerId,
           maxSeats: ev.maxSeats,
@@ -2026,12 +2047,9 @@ async function boot() {
           peers: ev.peers,
         };
         latestMultiplayerSnapshot = snapshot;
+        syncMpActiveForTab(activeTabId);
         multiplayer?.update(snapshot);
         refreshTabShareIndicators();
-        if (mpActive) {
-          const b = computeMpScrollBounds();
-          multiplayer?.setScrollMetrics(mpActive, mpScrollY, b.maxScrollY, b.visibleSceneH, b.docH);
-        }
         break;
       }
       case "collabState":

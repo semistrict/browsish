@@ -4,6 +4,7 @@
 import {
   PEER_FLAG_CURSOR_VISIBLE,
   PEER_FLAG_READ_ONLY,
+  PEER_FLAG_TAB_LINK,
   PEER_FLAG_TYPING,
   SEAT_SPECTATOR,
   type MultiplayerPeer,
@@ -113,6 +114,21 @@ export function reconcileDocumentContentHeight(
   };
 }
 
+/** Peers currently viewing `activeTabId` (always includes self when present). */
+export function peersOnTab(
+  state: MultiplayerSnapshot | null,
+  activeTabId: number,
+): MultiplayerPeer[] {
+  if (!state) return [];
+  const selfPeer = state.peers.find((p) => p.peerId === state.selfPeerId) ?? null;
+  const effectiveTabId = activeTabId > 0 ? activeTabId : (selfPeer?.tabId ?? 0);
+  return state.peers.filter((p) => {
+    if (p.peerId === state.selfPeerId) return true;
+    if (effectiveTabId > 0 && p.tabId > 0 && p.tabId !== effectiveTabId) return false;
+    return true;
+  });
+}
+
 /** Remote peers whose cursors should be drawn on the current tab. */
 export function visibleRemotePeers(
   state: MultiplayerSnapshot | null,
@@ -148,9 +164,9 @@ export interface TabShareBadgeInfo {
 }
 
 /**
- * Computes whether a tab in the left sidebar is shared — either because other multiplayer
- * viewers/controllers are currently on it, or because it has an active share link — along
- * with the inline badge label and detailed hover tooltip.
+ * Computes whether a tab in the left sidebar is shared — either because tab-link viewers
+ * are currently on it, or because it has an active share link — along with the inline badge
+ * label and detailed hover tooltip.
  */
 export function computeTabShareInfo(
   tabId: number,
@@ -159,14 +175,29 @@ export function computeTabShareInfo(
   mp: MultiplayerSnapshot | null,
   sharedLinksByTab: ReadonlyMap<number, SharedTabLinkSummary>,
 ): TabShareBadgeInfo {
+  const shareLink = sharedLinksByTab.get(tabId) ?? null;
+  const serverMarksTabLinks = mp
+    ? mp.peers.some((p) => (p.flags & PEER_FLAG_TAB_LINK) !== 0)
+    : false;
   const livePeers = mp
     ? mp.peers.filter((p) => {
         if (p.peerId === mp.selfPeerId) return false;
+        const isTabLinkPeer = (p.flags & PEER_FLAG_TAB_LINK) !== 0;
+        if (!isTabLinkPeer) {
+          // Whole-browser viewers (e.g. another tab/device of the same browser) follow
+          // whichever tab is active and do not mean this individual tab was shared.
+          // For pre-rebuild servers that do not emit PEER_FLAG_TAB_LINK yet, still
+          // recognize peers pinned to another tab, or peers on a tab whose share link
+          // has actually been opened.
+          if (p.tabId <= 0) return false;
+          if (p.tabId === activeTabId && (serverMarksTabLinks || !shareLink?.opened)) {
+            return false;
+          }
+        }
         if (p.tabId === tabId) return true;
-        return p.tabId === 0 && (totalTabs === 1 || tabId === activeTabId);
+        return isTabLinkPeer && p.tabId === 0 && (totalTabs === 1 || tabId === activeTabId);
       })
     : [];
-  const shareLink = sharedLinksByTab.get(tabId) ?? null;
 
   if (livePeers.length === 0 && !shareLink) {
     return {
@@ -494,6 +525,13 @@ export class MultiplayerController {
     this.updateViewModeButton();
   }
 
+  onActiveTabChanged(): void {
+    this.syncCursors();
+    this.renderBounds();
+    this.renderScrollbar();
+    this.renderChrome();
+  }
+
   dispose(): void {
     if (this.animRafId) {
       cancelAnimationFrame(this.animRafId);
@@ -692,22 +730,27 @@ export class MultiplayerController {
       this.spectatorBanner.hidden = true;
       return;
     }
-    const seatedPeers = st.peers.filter((p) => p.seat !== SEAT_SPECTATOR);
+    const tabPeers = peersOnTab(st, this.cb.getActiveTabId());
+    const seatedPeers = tabPeers.filter((p) => p.seat !== SEAT_SPECTATOR);
+    const allSeatedCount = st.peers.reduce(
+      (acc, p) => acc + (p.seat !== SEAT_SPECTATOR ? 1 : 0),
+      0,
+    );
     const selfPeer = st.peers.find((p) => p.peerId === st.selfPeerId) ?? null;
     const isOverflowSpectator =
       selfPeer !== null &&
       selfPeer.seat === SEAT_SPECTATOR &&
       !this.cb.isReadOnlyLink() &&
-      seatedPeers.length >= st.maxSeats;
+      allSeatedCount >= st.maxSeats;
 
     if (isOverflowSpectator && !this.bareMode) {
-      this.spectatorBanner.textContent = `Watching (${seatedPeers.length}/${st.maxSeats} players active) — you’ll get a seat automatically when one opens`;
+      this.spectatorBanner.textContent = `Watching (${allSeatedCount}/${st.maxSeats} players active) — you’ll get a seat automatically when one opens`;
       this.spectatorBanner.hidden = false;
     } else {
       this.spectatorBanner.hidden = true;
     }
 
-    const showPill = !this.bareMode && (st.peers.length > 1 || isOverflowSpectator);
+    const showPill = !this.bareMode && (tabPeers.length > 1 || isOverflowSpectator);
     this.pillBtn.hidden = !showPill;
     if (!showPill) {
       if (this.popoverOpen) this.setPopoverOpen(false);
@@ -757,7 +800,7 @@ export class MultiplayerController {
     this.toggleBoundsInput.checked = this.showBounds;
 
     this.peerListEl.replaceChildren();
-    for (const p of st.peers) {
+    for (const p of tabPeers) {
       const row = document.createElement("div");
       row.className = "mp-peer-row";
       const isSelf = p.peerId === st.selfPeerId;
@@ -829,7 +872,8 @@ export class MultiplayerController {
 
   private renderBounds(): void {
     const st = this.snapshot;
-    if (!st || st.peers.length < 2 || (!this.showBounds && this.hoveredPeerId === null)) {
+    const tabPeers = st ? peersOnTab(st, this.cb.getActiveTabId()) : [];
+    if (!st || tabPeers.length < 2 || (!this.showBounds && this.hoveredPeerId === null)) {
       if (this.boundsLayer.childElementCount > 0) {
         this.boundsLayer.replaceChildren();
       }
@@ -837,10 +881,8 @@ export class MultiplayerController {
     }
     this.boundsLayer.replaceChildren();
 
-    const activeTabId = this.cb.getActiveTabId();
-    for (const p of st.peers) {
+    for (const p of tabPeers) {
       if (p.seat === SEAT_SPECTATOR || p.viewportW <= 0 || p.viewportH <= 0) continue;
-      if (activeTabId > 0 && p.tabId > 0 && p.tabId !== activeTabId) continue;
       if (!this.showBounds && this.hoveredPeerId !== p.peerId) continue;
 
       const peerScrollY = Number.isFinite(p.scrollY) ? Math.max(0, p.scrollY) : 0;

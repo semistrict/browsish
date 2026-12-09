@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use bvs_proto::{
     CursorKind, MAX_MULTIPLAYER_SEATS, MultiplayerPeer, PEER_FLAG_CURSOR_VISIBLE,
-    PEER_FLAG_READ_ONLY, PEER_FLAG_TYPING, PointerKind, SEAT_SPECTATOR, ServerMessage,
-    encode_server_message,
+    PEER_FLAG_READ_ONLY, PEER_FLAG_TAB_LINK, PEER_FLAG_TYPING, PointerKind, SEAT_SPECTATOR,
+    ServerMessage, encode_server_message,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -304,6 +304,9 @@ impl PeerEntry {
         }
         if self.is_typing(now) {
             flags |= PEER_FLAG_TYPING;
+        }
+        if self.tab_link_tab_id.is_some() {
+            flags |= PEER_FLAG_TAB_LINK;
         }
         let (viewport_w, viewport_h) = self.viewport.map_or((0.0, 0.0), |(w, h, _)| (w, h));
         MultiplayerPeer {
@@ -1314,6 +1317,10 @@ mod tests {
         assert_eq!((shared_viewport_w, shared_viewport_h), (1440.0, 1024.0));
         assert_eq!(peers.len(), 2);
         assert!(peers.iter().all(|p| p.tab_id == 2));
+        let owner_wire = peers.iter().find(|p| p.peer_id == p1.peer_id).unwrap();
+        let guest_wire = peers.iter().find(|p| p.peer_id == p3.peer_id).unwrap();
+        assert_eq!(owner_wire.flags & PEER_FLAG_TAB_LINK, 0);
+        assert_ne!(guest_wire.flags & PEER_FLAG_TAB_LINK, 0);
     }
 
     #[test]

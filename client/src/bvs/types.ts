@@ -392,6 +392,8 @@ export const SEAT_SPECTATOR = 0xff;
 export const PEER_FLAG_READ_ONLY = 1 << 0;
 export const PEER_FLAG_CURSOR_VISIBLE = 1 << 1;
 export const PEER_FLAG_TYPING = 1 << 2;
+/** Peer is connected via a single-tab share link rather than a whole-browser link. */
+export const PEER_FLAG_TAB_LINK = 1 << 3;
 
 export interface MultiplayerPeer {
   peerId: number;

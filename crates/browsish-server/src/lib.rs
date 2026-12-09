@@ -3317,6 +3317,7 @@ async fn drive_chromium_session(
                             next_s.apply_last_mile_kbps(last_media_kbps);
                         }
                         active = Some((next_id, next_s, sub_id));
+                        broadcast_collab_for_tab(&state, next_id);
                     } else {
                         send_tab_list(&state, &out_tx, &mut last_tab_list_bytes, false);
                     }
@@ -3635,6 +3636,7 @@ async fn drive_chromium_session(
                                             next_s.apply_last_mile_kbps(last_media_kbps);
                                         }
                                         active = Some((next_id, next_s, sub_id));
+                                        broadcast_collab_for_tab(&state, next_id);
                                     } else {
                                         let envelope = state.multiplayer.envelope_viewport(None);
                                         if let Ok((new_id, fresh)) = open_tab_session(
@@ -3672,6 +3674,7 @@ async fn drive_chromium_session(
                                                 fresh.apply_last_mile_kbps(last_media_kbps);
                                             }
                                             active = Some((new_id, fresh, sub_id));
+                                            broadcast_collab_for_tab(&state, new_id);
                                         }
                                     }
                                 } else {

@@ -766,6 +766,8 @@ pub const SEAT_SPECTATOR: u8 = 0xFF;
 pub const PEER_FLAG_READ_ONLY: u8 = 1 << 0;
 pub const PEER_FLAG_CURSOR_VISIBLE: u8 = 1 << 1;
 pub const PEER_FLAG_TYPING: u8 = 1 << 2;
+/// Peer is connected via a single-tab share link rather than a whole-browser link.
+pub const PEER_FLAG_TAB_LINK: u8 = 1 << 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MultiplayerPeer {

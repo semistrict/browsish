@@ -8,6 +8,7 @@ import {
 import {
   PEER_FLAG_CURSOR_VISIBLE,
   PEER_FLAG_READ_ONLY,
+  PEER_FLAG_TAB_LINK,
   PEER_FLAG_TYPING,
   SEAT_SPECTATOR,
 } from "../src/bvs/types.ts";
@@ -17,6 +18,7 @@ import {
   computeTabShareInfo,
   emptyDocHeightState,
   peerInitials,
+  peersOnTab,
   reconcileDocumentContentHeight,
   visibleRemotePeers,
 } from "../src/multiplayer.ts";
@@ -291,4 +293,113 @@ test("computeTabShareInfo highlights tabs with live peers or active share links"
   assert.equal(t3.canControl, false);
   assert.equal(t3.label, "Shared");
   assert.match(t3.detail, /View link active \(locked to ycombinator\.com\)/);
+});
+
+test("peersOnTab and computeTabShareInfo isolate tab-link peers and ignore whole-browser peers on unshared tabs", () => {
+  const emptyLinks = new Map();
+  const basePeer = {
+    color: 0xff38bdf8,
+    viewportW: 1280,
+    viewportH: 800,
+    scrollY: 0,
+    cursorX: 0,
+    cursorY: 0,
+    cursorKind: 0,
+    buttons: 0,
+    clickSeq: 0,
+  };
+
+  // Owner is on Tab 2 (GitHub); a tab-link viewer is on Tab 1 (Hacker News).
+  const tabLinkMp = {
+    selfPeerId: 1,
+    maxSeats: 4,
+    sharedViewportW: 1280,
+    sharedViewportH: 800,
+    peers: [
+      { ...basePeer, peerId: 1, seat: 0, name: "Ramon", tabId: 2, flags: 0 },
+      { ...basePeer, peerId: 2, seat: 1, name: "Ramon", tabId: 1, flags: PEER_FLAG_TAB_LINK },
+    ],
+  };
+
+  // On Tab 2 (unshared), only self is present -> multiplayer pill must stay hidden.
+  assert.deepEqual(
+    peersOnTab(tabLinkMp, 2).map((p) => p.peerId),
+    [1],
+  );
+  // On Tab 1 (shared), both self and the tab-link viewer are shown.
+  assert.deepEqual(
+    peersOnTab(tabLinkMp, 1).map((p) => p.peerId),
+    [1, 2],
+  );
+
+  // Sidebar highlights Tab 1 (shared) and leaves Tab 2 unshared.
+  assert.equal(computeTabShareInfo(1, 2, 2, tabLinkMp, emptyLinks).shared, true);
+  assert.equal(computeTabShareInfo(1, 2, 2, tabLinkMp, emptyLinks).live, true);
+  assert.equal(computeTabShareInfo(2, 2, 2, tabLinkMp, emptyLinks).shared, false);
+
+  // Even when self switches onto Tab 1, Tab 1 stays highlighted via PEER_FLAG_TAB_LINK.
+  assert.equal(computeTabShareInfo(1, 1, 2, tabLinkMp, emptyLinks).shared, true);
+  assert.equal(computeTabShareInfo(1, 1, 2, tabLinkMp, emptyLinks).live, true);
+
+  // A second whole-browser connection (e.g. another tab/device of the same browser, without
+  // PEER_FLAG_TAB_LINK) follows activeTabId=2, so it must NOT mark Tab 2 as a "Shared tab".
+  const wholeBrowserMp = {
+    selfPeerId: 1,
+    maxSeats: 4,
+    sharedViewportW: 1280,
+    sharedViewportH: 800,
+    peers: [
+      { ...basePeer, peerId: 1, seat: 0, name: "Ramon", tabId: 2, flags: 0 },
+      { ...basePeer, peerId: 2, seat: 1, name: "Ramon", tabId: 2, flags: 0 },
+    ],
+  };
+  assert.equal(computeTabShareInfo(2, 2, 2, wholeBrowserMp, emptyLinks).shared, false);
+  assert.equal(computeTabShareInfo(1, 2, 2, wholeBrowserMp, emptyLinks).shared, false);
+  assert.deepEqual(
+    peersOnTab(wholeBrowserMp, 2).map((p) => p.peerId),
+    [1, 2],
+  );
+
+  // Pre-rebuild server compatibility (no PEER_FLAG_TAB_LINK emitted yet):
+  // an opened tab share link still reports live when the owner switches onto it,
+  // while an unopened link or unshared tab does not turn live from a whole-browser peer.
+  const preRebuildMp = {
+    selfPeerId: 1,
+    maxSeats: 4,
+    sharedViewportW: 1280,
+    sharedViewportH: 800,
+    peers: [
+      { ...basePeer, peerId: 1, seat: 0, name: "Ramon", tabId: 1, flags: 0 },
+      { ...basePeer, peerId: 2, seat: 1, name: "Guest", tabId: 1, flags: 0 },
+    ],
+  };
+  const openedLinks = new Map([
+    [
+      1,
+      {
+        tabId: 1,
+        canView: true,
+        canControl: false,
+        lockedSites: [],
+        unlocked: true,
+        opened: true,
+      },
+    ],
+  ]);
+  const unopenedLinks = new Map([
+    [
+      1,
+      {
+        tabId: 1,
+        canView: true,
+        canControl: false,
+        lockedSites: [],
+        unlocked: true,
+        opened: false,
+      },
+    ],
+  ]);
+  assert.equal(computeTabShareInfo(1, 1, 2, preRebuildMp, openedLinks).live, true);
+  assert.equal(computeTabShareInfo(1, 1, 2, preRebuildMp, unopenedLinks).live, false);
+  assert.equal(computeTabShareInfo(1, 1, 2, preRebuildMp, emptyLinks).shared, false);
 });
