@@ -66,10 +66,12 @@ EOF
   die "cladefsd did not become ready"
 }
 
-# What cladefsd fetched from the bucket so far: its counters whose names say bucket reads.
+# What cladefsd read and prefetched so far (its counters whose names say reads, including the
+# boot prediction's hits and misses), and the bytes the bucket actually sent.
 fetched() {
   ctl stats --leave-out histograms --leave-out guests --leave-out vms 2>/dev/null \
     | grep -iE 'cladefsd\.counters\.[a-z_]*(get|fetch|read|download)[a-z_]*' | sed 's/^/stat /' || true
+  ctl counters 2>/dev/null | grep -E 'downloaded_bytes' | sed 's/^/counter /' || true
 }
 
 cmd_import() {

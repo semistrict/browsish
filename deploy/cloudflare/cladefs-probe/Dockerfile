@@ -6,11 +6,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends binutils \
   && rm -rf /var/lib/apt/lists/*
 COPY --chmod=0755 container/strip-elf /usr/local/bin/strip-elf
 # Pinned by scripts/update-cladefs.sh.
-ADD --checksum=sha256:8153b8f749d3bbb3eea6a9c8f836e06542cce94afd87deb08f7f8047f2ad4341 \
-  https://github.com/semistrict/cladefs/releases/download/cladefs-fee90078/cladefsd-linux-amd64 \
+ADD --checksum=sha256:1ab3df6194cfb35484235ed35785ade57ae6ee40a84cb4f4803858e07005a8af \
+  https://github.com/semistrict/cladefs/releases/download/cladefs-934eb5ea/cladefsd-linux-amd64 \
   /out/cladefsd
-ADD --checksum=sha256:b863809bafc460b0ec10fb34e943f1d41b4fcaa3de4123a13c5300325acaff31 \
-  https://github.com/semistrict/cladefs/releases/download/cladefs-fee90078/cladefsctl-linux-amd64 \
+ADD --checksum=sha256:b8c7210be3706269acd935e7cf75f0cf072de96523ee9e3260d9ab5b0f58f7a2 \
+  https://github.com/semistrict/cladefs/releases/download/cladefs-934eb5ea/cladefsctl-linux-amd64 \
   /out/cladefsctl
 RUN chmod +x /out/* && strip-elf /out
 
