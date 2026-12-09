@@ -140,6 +140,16 @@
         word-break: break-word;
         font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
       }
+      #chromium img {
+        display: block;
+        width: 100%;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        margin-bottom: 6px;
+      }
+      #chromium[hidden] {
+        display: none;
+      }
       #divergences {
         color: var(--good);
       }
@@ -208,6 +218,11 @@
         <pre id="divergences"></pre>
         <h2>What painted the marked region</h2>
         <pre id="painters"></pre>
+        <section id="chromium" hidden>
+          <h2>What Chromium drew</h2>
+          <img id="chromium-frame" alt="Chromium's frame of this moment" hidden />
+          <div id="chromium-caption" class="muted"></div>
+        </section>
       </aside>
     </main>
     <footer>

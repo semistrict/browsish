@@ -5,6 +5,7 @@ mod element_inspect;
 mod font_subsetter;
 mod keys;
 mod oopif;
+mod reference_frames;
 mod scene_resources;
 mod session_sink;
 
@@ -362,7 +363,19 @@ pub struct ChromiumSession {
     open_tab_tx: Option<mpsc::UnboundedSender<(String, bool)>>,
     ui_event_tx: Arc<Mutex<Option<(u32, mpsc::UnboundedSender<Value>)>>>,
     download_dir: PathBuf,
+    /// Chromium's own frames of the tab while a viewer watches, for problem reports.
+    reference_frames: Arc<Mutex<reference_frames::ReferenceFrames>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+/// What a report finds of the frames frozen when its viewer pressed Report.
+pub enum FrozenReferenceFrames {
+    /// The frames (`chromium.brf`, see `reference_frames::encode_frozen`), and Chromium's
+    /// full-size screenshot from the press.
+    Ready { frames: Vec<u8>, reference_png: Option<Vec<u8>> },
+    /// Still capturing for this long.
+    Capturing(Duration),
+    Unknown,
 }
 
 const MIN_VIEWPORT_W: u32 = 200;
@@ -782,6 +795,7 @@ impl ChromiumSession {
             open_tab_tx,
             ui_event_tx,
             download_dir,
+            reference_frames: Arc::default(),
             tasks: Mutex::new(vec![
                 unix_task,
                 writer_task,
@@ -933,6 +947,7 @@ impl ChromiumSession {
             open_tab_tx,
             ui_event_tx,
             download_dir,
+            reference_frames: Arc::default(),
             tasks: Mutex::new(vec![
                 writer_task,
                 reader_task,
@@ -959,6 +974,18 @@ impl ChromiumSession {
     }
 
     fn init_cdp_session(&self, viewport: Option<(u32, u32)>) {
+        // A page tab (not a popup or side panel, which size themselves) keeps Chromium's
+        // frames while a viewer watches, so a report can show Chromium's side of a moment.
+        if viewport.is_some()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let task = runtime.spawn(reference_frames::run(
+                self.cdp.clone(),
+                Arc::clone(&self.sink),
+                Arc::clone(&self.reference_frames),
+            ));
+            self.tasks.lock().unwrap().push(task);
+        }
         self.send_cdp("Page.enable", json!({}));
         self.send_cdp("DOM.enable", json!({}));
         self.send_cdp("Accessibility.enable", json!({}));
@@ -2310,6 +2337,41 @@ impl ChromiumSession {
         base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|e| ChromiumError::Cdp(format!("invalid screenshot base64: {e}")))
+    }
+
+    /// A viewer pressed Report: keeps the frames of the last seconds and of the next few, and
+    /// Chromium's full-size screenshot now. Returns the id the report fetches them by; None
+    /// when Chromium does not rasterize here, so it has no pictures to keep.
+    pub async fn freeze_reference_frames(&self) -> Option<String> {
+        if !reference_frames::chromium_rasterizes() {
+            return None;
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let now = session_sink::now_epoch_ms();
+        let id = format!("{now:x}-{:x}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let png = self.capture_reference_png().await.ok();
+        self.reference_frames
+            .lock()
+            .unwrap()
+            .freeze(id.clone(), session_sink::now_epoch_ms(), png);
+        Some(id)
+    }
+
+    /// The frames frozen under `id`.
+    pub fn frozen_reference_frames(&self, id: &str) -> FrozenReferenceFrames {
+        let now = session_sink::now_epoch_ms();
+        let mut frames = self.reference_frames.lock().unwrap();
+        frames.settle(now);
+        match frames.lookup(id, now) {
+            reference_frames::FrozenLookup::Ready(set) => FrozenReferenceFrames::Ready {
+                frames: reference_frames::encode_frozen(set),
+                reference_png: set.reference_png.clone(),
+            },
+            reference_frames::FrozenLookup::Capturing { remaining_ms } => {
+                FrozenReferenceFrames::Capturing(Duration::from_millis(remaining_ms))
+            }
+            reference_frames::FrozenLookup::Unknown => FrozenReferenceFrames::Unknown,
+        }
     }
 
     /// Captures a self-contained MHTML archive of the current page via CDP

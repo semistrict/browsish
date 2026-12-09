@@ -7,6 +7,7 @@ import test from "node:test";
 import { handleMcpHttpRequest } from "./src/mcp.ts";
 import { reportTools } from "./src/mcp_reports.ts";
 import { readCapped, receiveReport } from "./src/report_intake.ts";
+import { chromiumFrameFor, chromiumFrameJpeg, parseChromiumFrames } from "./src/chromium_frames.ts";
 import { renderReportDetail } from "./src/reports_admin.ts";
 import { REPORT_FILE_PATH, reportFileUrl, resolveReportFileLink } from "./src/report_links.ts";
 import {
@@ -14,6 +15,7 @@ import {
   getReport,
   listReports,
   newReportId,
+  parseFreezeId,
   parseReportMark,
   parseReportRef,
   parseReportUpload,
@@ -183,6 +185,48 @@ test("a viewer's mark is kept when it is well formed, with its marked frame", as
   assert.deepEqual(replayMarkParams({ ...MARK, frame: null }), {});
 });
 
+/** A chromium.brf as the browser writes it (reference_frames.rs `encode_frozen`). */
+function brf(pressedAtMs, frames) {
+  const manifest = new TextEncoder().encode(
+    JSON.stringify({
+      pressedAtMs,
+      frames: frames.map((f) => ({ atMs: f.atMs, sceneSeq: f.sceneSeq, width: 640, height: 400, bytes: f.jpeg.length })),
+    }),
+  );
+  const out = new Uint8Array(8 + manifest.length + frames.reduce((n, f) => n + f.jpeg.length, 0));
+  out.set(new TextEncoder().encode("BRF1"));
+  new DataView(out.buffer).setUint32(4, manifest.length, true);
+  out.set(manifest, 8);
+  let at = 8 + manifest.length;
+  for (const f of frames) {
+    out.set(f.jpeg, at);
+    at += f.jpeg.length;
+  }
+  return out;
+}
+
+test("Chromium's frames line up with the viewer's scenes", () => {
+  const bytes = brf(5_000, [
+    { atMs: 4_000, sceneSeq: 30, jpeg: new Uint8Array([1]) },
+    { atMs: 4_300, sceneSeq: 41, jpeg: new Uint8Array([2, 2]) },
+    { atMs: 4_600, sceneSeq: 55, jpeg: new Uint8Array([3, 3, 3]) },
+  ]);
+  const parsed = parseChromiumFrames(bytes);
+  assert.equal(parsed.pressedAtMs, 5_000);
+  assert.deepEqual(parsed.frames.map((f) => f.sceneSeq), [30, 41, 55]);
+  assert.equal(chromiumFrameFor(parsed.frames, 44).sceneSeq, 41, "the nearest scene");
+  assert.equal(chromiumFrameFor(parsed.frames, 999).sceneSeq, 55);
+  assert.deepEqual([...chromiumFrameJpeg(bytes, chromiumFrameFor(parsed.frames, 54))], [3, 3, 3]);
+  assert.equal(parseChromiumFrames(bytes.subarray(0, bytes.length - 1)), null, "truncated");
+  assert.equal(parseChromiumFrames(new TextEncoder().encode("not one")), null);
+  assert.equal(chromiumFrameFor([], 1), null);
+
+  assert.equal(parseFreezeId("18c3a1f2b-1a"), "18c3a1f2b-1a");
+  for (const bad of ["", "x", "../etc", "18c3a1f2b-1a/reference.png", 7, null]) {
+    assert.equal(parseFreezeId(bad), null, JSON.stringify(bad));
+  }
+});
+
 test("an admin's report page leads with the marked frame, the region outlined", async () => {
   const id = newReportId(1_700_000_000_000, () => 0);
   const report = {
@@ -191,6 +235,15 @@ test("an admin's report page leads with the marked frame, the region outlined", 
     files: { "marked.png": { bytes: 3 }, "screenshot.png": { bytes: 3 }, "recording.brec.gz": { bytes: 3 } },
   };
   const html = await renderReportDetail({ report, fileHref: (n) => `/f/${n}`, replayHref: "/replay" }).text();
+  assert.ok(!html.includes("What Chromium drew at the same moment"), "no Chromium frames, no Chromium side");
+  const withChromium = await renderReportDetail({
+    report: { ...report, files: { ...report.files, "chromium.brf": { bytes: 9 } } },
+    fileHref: (n) => `/f/${n}`,
+    replayHref: "/replay",
+    chromiumFrameHref: (seq) => `/chromium/${seq}`,
+  }).text();
+  assert.match(withChromium, /What Chromium drew at the same moment \(scene 977/);
+  assert.match(withChromium, /<img src="\/chromium\/977"/);
   const lead = html.indexOf("What the viewer marked");
   assert.ok(lead > 0 && lead < html.indexOf("What was on screen"), "the mark comes first");
   assert.match(html, /<img src="\/f\/marked.png"[^>]*\/><svg viewBox="0 0 1280 800"[^>]*><ellipse class="mark-outline" cx="140" cy="220" rx="40" ry="20"/);
@@ -317,7 +370,7 @@ function intake(bucket, overrides = {}) {
       return true;
     },
     browserSide: async (reportId, viewer) => {
-      calls.push(["browser", reportId, viewer.includeVisuals]);
+      calls.push(["browser", reportId, viewer.includeVisuals, viewer.chromiumFreeze]);
       await bucket.put(`reports/${reportId}/reference.png`, new Uint8Array([7, 7]));
       return {
         owner: "owner-sub",
@@ -333,7 +386,7 @@ function intake(bucket, overrides = {}) {
 test("a report is taken in the Worker: admitted first, the browser's side added, all stored", async () => {
   const bucket = new FakeR2();
   const req = upload(
-    { note: "flicker", includeVisuals: true, includePage: false },
+    { note: "flicker", includeVisuals: true, includePage: false, chromiumFreeze: "18c3-1" },
     { screenshot: new Uint8Array([1]), recording: new Uint8Array([2, 3]) },
   );
   const body = new Uint8Array(await req.arrayBuffer());
@@ -347,7 +400,7 @@ test("a report is taken in the Worker: admitted first, the browser's side added,
   assert.equal(res.status, 201);
   const { id, reference } = await res.json();
   assert.equal(reference, reportReference(id));
-  assert.deepEqual(deps.calls, ["admit", ["browser", id, true]]);
+  assert.deepEqual(deps.calls, ["admit", ["browser", id, true, "18c3-1"]], "the press's freeze reaches the browser's side");
   const stored = await getReport(bucket, id);
   assert.equal(stored.owner, "owner-sub");
   assert.deepEqual(stored.files, {

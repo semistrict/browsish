@@ -114,6 +114,7 @@ import {
 } from "./handoff";
 import { downloadPreflight, serveR2Download, type SignedDownload } from "./r2_download.ts";
 import { reportTools } from "./mcp_reports.ts";
+import { chromiumFrameFor, chromiumFrameJpeg, parseChromiumFrames } from "./chromium_frames.ts";
 import { readCapped, receiveReport } from "./report_intake.ts";
 import { ADMIN_REPORTS_PATH, renderReportDetail, renderReportList } from "./reports_admin.ts";
 import { receivePrivacyMail, type PrivacyMailEnv } from "./privacy_mail.ts";
@@ -122,10 +123,13 @@ import { REPORT_FILE_PATH, resolveReportFileLink } from "./report_links.ts";
 import {
   admitReport,
   getReport,
+  getReportFile,
   isReportFileName,
   listReports,
   parseReportRef,
   reportedTabId,
+  FREEZES_PER_HOUR,
+  parseFreezeId,
   reportFileKey,
   REPORT_FILES,
   replayMarkParams,
@@ -3509,12 +3513,54 @@ export class BrowsishContainer extends DurableObject<Env> {
   }
 
   /**
+   * A viewer pressed Report: asks the browser to keep Chromium's frames of the last seconds
+   * and the next few, and its screenshot now (crates/browsish-server/src/reference_frames_api.rs),
+   * for the report to fetch by the id returned. Never starts the browser.
+   */
+  private async freezeReferenceFrames(
+    tabId: number | null,
+    tab: string | null,
+  ): Promise<{ freeze: string | null; reason?: string }> {
+    if (!this.isWarmAndReady()) return { freeze: null, reason: "the browser is not running" };
+    const admitted = admitReport(
+      JSON.parse(this.getState("freeze_times") ?? "[]") as number[],
+      Date.now(),
+      FREEZES_PER_HOUR,
+    );
+    if (!admitted.ok) return { freeze: null, reason: "too many reports opened in the last hour" };
+    this.setState("freeze_times", JSON.stringify(admitted.sent));
+    // A tab link reaches its own tab only, whatever the viewer says.
+    const target = tab ? Number(tab.slice(tab.indexOf(".") + 1)) || null : tabId;
+    const path = target ? `/api/tabs/${target}/reference-frames` : "/api/reference-frames";
+    try {
+      const res = await this.requireContainer()
+        .getTcpPort(BROWSISH_PORT)
+        .fetch(`http://container${path}`, { method: "POST", signal: AbortSignal.timeout(10_000) });
+      if (!res.ok) {
+        await res.body?.cancel();
+        return { freeze: null, reason: `the browser answered ${res.status}` };
+      }
+      const body = (await res.json()) as { id?: unknown };
+      return { freeze: parseFreezeId(body.id) };
+    } catch (err) {
+      return { freeze: null, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /**
    * A problem report's browser side: its state and tabs, and (when the browser runs and the
    * viewer asked) Chromium's screenshot of the viewer's tab and a copy of the page, stored in R2
    * by report id. A tab link's report sees only its own tab. Never starts the browser.
    */
   private async reportBrowserSide(
-    ask: { reportId: string; tabId: number | null; includeVisuals: boolean; includePage: boolean },
+    ask: {
+      reportId: string;
+      tabId: number | null;
+      includeVisuals: boolean;
+      includePage: boolean;
+      /** The freeze the viewer's press started, if it did. */
+      chromiumFreeze?: string | null;
+    },
     tab: string | null,
   ): Promise<{
     owner: string | null;
@@ -3552,13 +3598,26 @@ export class BrowsishContainer extends DurableObject<Env> {
         }
       }
       const tabPath = tabId ? `/api/tabs/${tabId}` : "/api";
-      const wanted: Array<[ReportFileName, boolean, string, number]> = [
-        ["reference.png", ask.includeVisuals, `${tabPath}/reference.png`, 16 << 20],
-        ["page.mhtml", ask.includePage, `${tabPath}/archive.mhtml`, 32 << 20],
+      const freeze = parseFreezeId(ask.chromiumFreeze);
+      const frozen = freeze ? `${tabPath}/reference-frames/${freeze}` : null;
+      // Chromium's side of the moment Report was pressed, when the press froze it; else now.
+      const wanted: Array<[ReportFileName, boolean, string[], number]> = [
+        [
+          "reference.png",
+          ask.includeVisuals,
+          [...(frozen ? [`${frozen}/reference.png`] : []), `${tabPath}/reference.png`],
+          16 << 20,
+        ],
+        ["chromium.brf", ask.includeVisuals && frozen !== null, frozen ? [frozen] : [], 16 << 20],
+        ["page.mhtml", ask.includePage, [`${tabPath}/archive.mhtml`], 32 << 20],
       ];
-      for (const [name, want, path, maxBytes] of wanted) {
+      for (const [name, want, paths, maxBytes] of wanted) {
         if (!want) continue;
-        const got = await fetchCapped(path, maxBytes);
+        let got: Uint8Array | string = "not asked for";
+        for (const path of paths) {
+          got = await fetchCapped(path, maxBytes);
+          if (typeof got !== "string") break;
+        }
         if (typeof got === "string") {
           missing[name] = got;
           continue;
@@ -5680,6 +5739,11 @@ export class BrowsishContainer extends DurableObject<Env> {
         ? Response.json({ ok: true })
         : Response.json({ ok: false }, { status: 429 });
     }
+    if (url.pathname === "/_browsish/internal/report-freeze" && request.method === "POST") {
+      const ask = (await request.json()) as { tabId?: unknown };
+      const tabId = typeof ask.tabId === "number" && Number.isInteger(ask.tabId) && ask.tabId > 0 ? ask.tabId : null;
+      return Response.json(await this.freezeReferenceFrames(tabId, tab));
+    }
     if (url.pathname === "/_browsish/internal/report-browser" && request.method === "POST") {
       const ask = (await request.json()) as Parameters<BrowsishContainer["reportBrowserSide"]>[0];
       return Response.json(await this.reportBrowserSide(ask, tab));
@@ -7530,8 +7594,9 @@ async function serveInstance(params: {
       },
     });
   }
-  // "Report a problem": taken here, in the stateless Worker (report_intake.ts).
-  if (innerPath === "/api/reports" && request.method === "POST") {
+  // "Report a problem": taken here, in the stateless Worker (report_intake.ts). Pressing Report
+  // freezes Chromium's frames of the moment first (`api/reports/freeze`).
+  if ((innerPath === "/api/reports" || innerPath === "/api/reports/freeze") && request.method === "POST") {
     const stub = env.BROWSISH.getByName(instanceId);
     const internal = (path: string, body?: unknown) =>
       stub.fetch(
@@ -7547,6 +7612,14 @@ async function serveInstance(params: {
           body: body === undefined ? undefined : JSON.stringify(body),
         }),
       );
+    if (innerPath === "/api/reports/freeze") {
+      const body = (await request.json().catch(() => ({}))) as { tabId?: unknown };
+      const res = await internal("/_browsish/internal/report-freeze", { tabId: body.tabId });
+      return new Response(res.body, {
+        status: res.status,
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+      });
+    }
     return receiveReport(request, {
       bucket: env.PROFILE_MIGRATIONS,
       instance: { instanceId, mode, tabLink: Boolean(tab) },
@@ -7558,6 +7631,7 @@ async function serveInstance(params: {
           tabId: reportedTabId(viewer),
           includeVisuals: viewer.includeVisuals,
           includePage: viewer.includePage,
+          chromiumFreeze: viewer.chromiumFreeze ?? null,
         });
         if (!res.ok) throw new Error(`the browser's side of the report failed: ${res.status}`);
         return res.json();
@@ -7851,6 +7925,27 @@ async function serveAdminReports(
         report,
         fileHref: (name) => `${base}/files/${name}`,
         replayHref: report.files["recording.brec.gz"] ? `${base}/replay` : null,
+        chromiumFrameHref: (seq) => `${base}/chromium-frame/${seq}`,
+      }),
+    );
+  }
+
+  // Chromium's frame of the moment the viewer's scene `seq` showed, from chromium.brf.
+  if (rest.length === 3 && rest[1] === "chromium-frame" && request.method === "GET") {
+    const seq = Number(rest[2]);
+    const obj = Number.isSafeInteger(seq) ? await getReportFile(bucket, id, "chromium.brf") : null;
+    const bytes = obj ? new Uint8Array(await obj.arrayBuffer()) : null;
+    const parsed = bytes ? parseChromiumFrames(bytes) : null;
+    const frame = parsed ? chromiumFrameFor(parsed.frames, seq) : null;
+    if (!bytes || !frame) return reply(new Response("No Chromium frame\n", { status: 404 }));
+    return reply(
+      new Response(chromiumFrameJpeg(bytes, frame), {
+        headers: {
+          "Content-Type": "image/jpeg",
+          "Cache-Control": "private, max-age=3600",
+          "X-Content-Type-Options": "nosniff",
+          "X-Chromium-Scene": String(frame.sceneSeq),
+        },
       }),
     );
   }
@@ -7895,11 +7990,12 @@ async function serveAdminReports(
     const viewer = new URL(urls.readWriteUrl);
     viewer.pathname = `${viewer.pathname.replace(/\/?$/, "/")}replay.html`;
     viewer.searchParams.set("src", `${base}/files/recording.brec.gz`);
-    // Open on the frame the viewer marked, with the region outlined.
+    // Open on the frame the viewer marked, with the region outlined, and Chromium's frames.
     const report = await getReport(bucket, id);
     for (const [key, value] of Object.entries(replayMarkParams(report?.viewer.mark))) {
       viewer.searchParams.set(key, value);
     }
+    if (report?.files["chromium.brf"]) viewer.searchParams.set("chromium", `${base}/files/chromium.brf`);
     return reply(
       new Response(null, {
         status: 302,

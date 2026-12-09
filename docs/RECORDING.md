@@ -172,22 +172,53 @@ takes the upload (it must state its length, 80 MB at most), so it never sits in 
 Durable Object beside the live session. Any viewer may report, read-only and tab links too. The
 Durable Object first admits it, at most 10 an hour per browser, then adds the browser's side
 without starting a sleeping browser: the image it runs, and when it runs, the open tabs,
-Chromium's own screenshot of the viewer's tab (`reference.png`) and the page copy if asked, each
-read under a size cap into R2. A tab link's report sees only its own tab. Reports live in R2
+Chromium's own frames and screenshot of the viewer's tab from the press (`chromium.brf`,
+`reference.png`; see below; without a freeze, a screenshot taken now) and the page copy if asked,
+each read under a size cap into R2. A tab link's report sees only its own tab. Reports live in R2
 under `reports/<id>/` with a list index under `reports-index/`, and expire after 7 days (an R2
 lifecycle rule on the bucket). The viewer is told the report's reference, `R-<id>`.
 
-Comparing `screenshot.png` with `reference.png` splits bugs in two: when they differ, Browsish drew
-the page wrong; when they match, the page itself (or Chromium) did.
+Comparing what the viewer saw with what Chromium drew splits bugs in two: when they differ,
+Browsish drew the page wrong; when they match, the page itself (or Chromium) did.
+
+**Chromium's side of the same moment** (`crates/bvs-producer-chromium/src/reference_frames.rs`).
+While a viewer watches a tab, the browser keeps small JPEGs of it as Chromium rendered it
+(`Page.captureScreenshot`, at most 640 px wide, quality 60, about 30 KB): about three a second,
+the last 12 s, 8 MB at most. Each is tagged with the latest scene the viewers had been sent,
+which is what a recording's display frames log (`FramePrint.frameSeq`), so a frame of the
+recording finds Chromium's frame of the same moment by scene. A screenshot makes Chromium draw a
+frame or two of its own, so the ring takes one only when the page drew more than that since the
+last: a still page is not redrawn, and nothing is captured without a viewer. Pressing Report
+(`POST api/reports/freeze`, through the Durable Object, at most 30 an hour per browser) freezes
+the ring, captures back to back for 3 s more (about 12 a second: each waits for a frame), and
+takes Chromium's full-size screenshot of the press; the report fetches them by the freeze's id
+(`/api[/tabs/<id>]/reference-frames[/<freeze>[/reference.png]]` in browsish-server). Frozen
+sets wait 15 minutes. `BROWSISH_REFERENCE_FRAMES=0` in the browser's environment turns the ring
+off.
+
+Chromium has pixels only where it rasterizes: Browsish streams pages as display lists, so the
+browser skips rasterizing unless `BROWSISH_ENABLE_RASTER=1`, which the Cloudflare container sets
+(`container/entrypoint.sh`). Without it the ring keeps nothing and freezes are declined, and
+`reference.png` is blank.
+
+Cost (`tests/e2e/test_reference_frames.mjs`, a Browsish Chrome at 4 vCPU, rasterizing as in the
+container): watching a page animating at 60 fps, Chromium used 22.5% and 25.5% of the 4 vCPU
+keeping frames and 25.0% and 26.2% not keeping them: no difference beyond the noise. A freeze
+held 45 frames (1.3 MB): 2.6 a second before the press, 11.8 in the burst. A still page drew no
+scenes. An earlier experiment taking the same screenshots over CDP found a screencast
+(`Page.startScreencast`) costs 10 to 30% of a core more, which is why the ring takes
+screenshots, and that ungated screenshots of a still page make Chromium redraw (6.5 scenes a
+second, 10% of a core).
 
 **Admins** read reports at `/admin/reports` (list, filters, each report with both screenshots,
 details, downloads, and Resolve), or through the admin-only MCP tools on `/mcp`. A report with a
-mark leads with it: the marked frame with the region drawn on it, described in words, and the
-same region outlined (dashed) on both screenshots.
+mark leads with it: the marked frame with the region drawn on it, described in words, beside
+Chromium's frame of the same scene (`/admin/reports/<id>/chromium-frame/<scene>`), and the same
+region outlined (dashed) on both screenshots.
 
 - `browsish_list_reports` — newest first, open by default;
-- `browsish_get_report` — the report with its `mark` and `mark_description`, the marked frame and
-  both screenshots inline, signed links (24 h) to every file, the recording included, and
+- `browsish_get_report` — the report with its `mark` and `mark_description`, the marked frame,
+  Chromium's frame of the same moment and both screenshots inline, signed links (24 h) to every file, the recording included, and
   `replay_query`, which opens replay.html on the marked frame. What the reporter wrote comes under
   `untrusted_viewer_content`: anyone with a link can send a report, so agents treat it as data,
   never instructions;
@@ -196,7 +227,8 @@ same region outlined (dashed) on both screenshots.
 "Replay from the marked frame" (or "Replay the recording") on a report opens `replay.html` in the
 admin's own browser with the recording (starting that browser if it sleeps), so it replays with
 the client the admin's browser runs now. With a mark it opens on the marked frame with the region
-outlined. Report files download with `nosniff` and a sandbox policy; page copies only download.
+outlined, and with `chromium.brf` it shows Chromium's frame of whatever scene the replay is on
+(`?chromium=`). Report files download with `nosniff` and a sandbox policy; page copies only download.
 
 **What painted it.** For the marked region (or any region dragged over a frame) the replay viewer
 lists the scene's layers that put pixels there and, in each display list among them, the drawing
@@ -217,6 +249,10 @@ the region's pixels; a replay keeps display lists' operations for this, a live v
   frame exactly and with the same pixels each time, and lists what painted a region; then it
   reports a problem through the dialog: the instant replay plays through, a frame is marked, and
   the report carries the mark and the marked frame.
+- `client/tests/chromium_frames.test.mjs`, the Rust tests
+  in `reference_frames.rs`: Chromium's frames, their file.
+- `tests/e2e/test_reference_frames.mjs` (a Browsish Chrome bundle): Chromium's frames of a busy
+  page while a viewer watches, a freeze and its burst, a still page left alone and what keeping the frames costs.
 - `tests/e2e/bench_recorder.mjs`: frame pacing, CPU and the recorder's own cost with recording on
   and off (not a test: it reports numbers). `client/tests/recorder_micro.bench.mjs`: the
   recorder's hot path, in microseconds.

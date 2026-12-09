@@ -3,12 +3,15 @@
 // `?frame=N` opens on display frame N and `?mark=shape:x,y,w,h` outlines the region a problem
 // report marked there (report/mark.ts); dragging over the frame marks another. For the marked
 // region it lists what painted it: the scene's layers and their drawing operations.
+// `?chromium=<url>` (a report's chromium.brf) shows Chromium's own frame of the moment the
+// replayed frame shows.
 // `window.__browsishReplay` drives it from scripts and agents (see docs/RECORDING.md).
 
 import type { Rect } from "../bvs/types";
 import { decodeRecording, gunzipIfNeeded, type Recording } from "../recorder/recording";
 import type { LayerPainters } from "../renderer/paint_probe";
 import { MarkLayer, parseMarkParam, type MarkRect } from "../report/mark";
+import { chromiumFrameFor, decodeChromiumFrames, type ChromiumFrame, type ChromiumFrames } from "./chromium_frames";
 import { RemoteSession } from "../renderer/session";
 import type { RemoteViewEvent } from "../renderer/worker-protocol";
 import { describeEntry } from "./describe";
@@ -30,6 +33,9 @@ const playBtn = $<HTMLButtonElement>("play");
 const speedSel = $<HTMLSelectElement>("speed");
 const stageEl = $("stage");
 const paintersEl = $("painters");
+const chromiumBox = $("chromium");
+const chromiumImg = $<HTMLImageElement>("chromium-frame");
+const chromiumCaption = $("chromium-caption");
 
 const query = new URLSearchParams(location.search);
 /** The frame a report marked, and where. */
@@ -146,6 +152,7 @@ function render(): void {
   divergencesEl.classList.toggle("bad", divergences.length > 0);
   placeMarks();
   showPainters();
+  showChromium();
 }
 
 /** Lays the mark layer over the frame as drawn. */
@@ -158,6 +165,40 @@ function placeMarks(): void {
     width: `${s.width}px`,
     height: `${s.height}px`,
   });
+}
+
+/** Chromium's frames of the report, when `?chromium=` gave them. */
+let chromium: ChromiumFrames | null = null;
+let chromiumShown: ChromiumFrame | null = null;
+let chromiumUrl: string | null = null;
+
+/** Chromium's frame of the scene the replay shows. */
+function showChromium(): void {
+  chromiumBox.hidden = !chromium;
+  if (!chromium || !replayer) return;
+  const { log, draws } = replayer;
+  // The scene on screen: the latest display frame up to here that drew one.
+  let seq: number | null = null;
+  for (let n = replayer.drawIndex; n >= 0 && seq === null; n--) {
+    const e = log[draws[n]];
+    if (e.kind === "draw" && e.print) seq = e.print.frameSeq;
+  }
+  const frame = seq === null ? null : chromiumFrameFor(chromium.frames, seq);
+  if (!frame) {
+    chromiumCaption.textContent = "Chromium kept no frame of this moment.";
+    chromiumImg.hidden = true;
+    return;
+  }
+  const fromPress = ((frame.atMs - chromium.pressedAtMs) / 1000).toFixed(1);
+  chromiumCaption.textContent =
+    `Chromium's frame of scene ${frame.sceneSeq} (this frame shows scene ${seq}), ` +
+    `${fromPress.startsWith("-") ? fromPress : `+${fromPress}`} s from the press.`;
+  if (frame === chromiumShown) return;
+  chromiumShown = frame;
+  if (chromiumUrl) URL.revokeObjectURL(chromiumUrl);
+  chromiumUrl = URL.createObjectURL(frame.jpeg);
+  chromiumImg.src = chromiumUrl;
+  chromiumImg.hidden = false;
 }
 
 function asRect(m: MarkRect): Rect {
@@ -335,6 +376,9 @@ function toBase64(bytes: Uint8Array): string {
   /** What paints `rect` ([l, t, r, b], CSS px) or the marked region, in the frame shown. */
   painters: (rect?: Rect) =>
     replayer ? (rect ? replayer.paintersIn(rect) : painters()) : null,
+  /** Chromium's frame shown for the current one (`?chromium=`): its scene and time. */
+  chromium: () =>
+    chromiumShown ? { sceneSeq: chromiumShown.sceneSeq, atMs: chromiumShown.atMs, width: chromiumShown.width } : null,
   /** Replays the whole recording and lists where it differs from what was recorded. */
   verify: async () => {
     if (!replayer) return null;
@@ -347,6 +391,18 @@ function toBase64(bytes: Uint8Array): string {
     }));
   },
 };
+const chromiumSrc = query.get("chromium");
+if (chromiumSrc) {
+  fetchRecording(chromiumSrc)
+    .then((bytes) => {
+      chromium = decodeChromiumFrames(bytes);
+      showChromium();
+    })
+    .catch((err) => {
+      chromiumBox.hidden = false;
+      chromiumCaption.textContent = `Could not load Chromium's frames: ${err instanceof Error ? err.message : String(err)}`;
+    });
+}
 const src = query.get("src");
 if (src) {
   emptyEl.textContent = "Loading recording…";

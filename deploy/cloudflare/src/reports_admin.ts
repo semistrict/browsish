@@ -142,8 +142,10 @@ export function renderReportDetail(params: {
   fileHref: (name: string) => string;
   /** Opens the recording in the replay viewer; null when there is none. */
   replayHref: string | null;
+  /** Chromium's frame of the moment scene `seq` showed (from chromium.brf). */
+  chromiumFrameHref?: (seq: number) => string;
 }): Response {
-  const { report, fileHref, replayHref } = params;
+  const { report, fileHref, replayHref, chromiumFrameHref } = params;
   const { viewer, browser } = report;
   const mark = viewer.mark ?? null;
   const shot = (name: "screenshot.png" | "reference.png", caption: string) => {
@@ -156,13 +158,20 @@ export function renderReportDetail(params: {
     return `<figure><figcaption>${escapeHtml(caption)}</figcaption>${body}</figure>`;
   };
   const markedName = mark?.frame ? "marked.png" : "screenshot.png";
+  // Chromium's own frame of the marked moment: when it shows the same thing, the page did it.
+  const chromiumSide =
+    mark?.frame && report.files["chromium.brf"] && chromiumFrameHref
+      ? `<figure><figcaption>What Chromium drew at the same moment (scene ${mark.frame.frameSeq}, or the nearest it kept)</figcaption><a class="marked" href="${escapeHtml(
+          chromiumFrameHref(mark.frame.frameSeq),
+        )}"><img src="${escapeHtml(chromiumFrameHref(mark.frame.frameSeq))}" alt="Chromium's frame" />${markOverlaySvg(mark, true)}</a></figure>`
+      : "";
   const lead = mark
     ? `<h2>What the viewer marked</h2>
-    <figure class="lead"><figcaption>${escapeHtml(describeMark(mark))}</figcaption>${
+    <div class="shots"><figure class="lead"><figcaption>${escapeHtml(describeMark(mark))}</figcaption>${
       report.files[markedName]
         ? `<a class="marked" href="${fileHref(markedName)}"><img src="${fileHref(markedName)}" alt="The marked frame" />${markOverlaySvg(mark)}</a>`
         : `<div class="missing">The marked frame was not included.</div>`
-    }</figure>`
+    }</figure>${chromiumSide}</div>`
     : "";
   const downloads = (["recording.brec.gz", "page.mhtml"] as const)
     .filter((name) => report.files[name])
@@ -196,7 +205,7 @@ export function renderReportDetail(params: {
     <h2>What was on screen</h2>
     <div class="shots">${shot("screenshot.png", "What the viewer saw (Browsish's rendering)")}${shot(
       "reference.png",
-      "What Chromium rendered for the same tab",
+      viewer.chromiumFreeze ? "What Chromium rendered for the same tab, when Report was pressed" : "What Chromium rendered for the same tab",
     )}</div>
     <div class="actions">${replay}${downloads}</div>
     <h2>Report</h2>

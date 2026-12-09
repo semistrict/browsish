@@ -2680,6 +2680,17 @@ async function boot() {
   let reportDialog: ReportDialog | null = null;
   const openReport = () => {
     reportDialog ??= new ReportDialog({
+      // A server without the endpoint (a local browsish-server) answers 404: no frames.
+      freezeChromium: async () => {
+        const res = await fetch(new URL("api/reports/freeze", document.baseURI), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tabId: activeTabId || null }),
+        });
+        if (!res.ok) return null;
+        const body = (await res.json()) as { freeze?: unknown };
+        return typeof body.freeze === "string" ? body.freeze : null;
+      },
       exportRecording: () => backend.exportRecording(),
       capturePng: () => backend.capturePng(),
       context: () => ({ viewer: viewerState(), bench: benchSnapshot(), device: deviceInfo() }),

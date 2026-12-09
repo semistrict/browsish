@@ -13,6 +13,8 @@ export const REPORT_FILES = {
   "recording.brec.gz": { contentType: "application/gzip", from: "viewer" },
   "marked.png": { contentType: "image/png", from: "viewer" },
   "reference.png": { contentType: "image/png", from: "browser" },
+  /** Chromium's own frames around the press (chromium_frames.ts). */
+  "chromium.brf": { contentType: "application/octet-stream", from: "browser" },
   "page.mhtml": { contentType: "multipart/related", from: "browser" },
 } as const;
 export type ReportFileName = keyof typeof REPORT_FILES;
@@ -93,6 +95,8 @@ const MAX_REPORT_JSON_BYTES = 1024 * 1024;
 const MAX_NOTE_CHARS = 10_000;
 /** Reports a browser may send per hour. */
 export const REPORTS_PER_HOUR = 10;
+/** Report dialogs a browser's viewers may open per hour (each freezes Chromium's frames). */
+export const FREEZES_PER_HOUR = 30;
 
 export type ReportStatus = "open" | "resolved";
 
@@ -107,6 +111,18 @@ export interface ViewerReport {
   recordingUnavailable: string | null;
   /** What the viewer marked; absent in reports from before marks. */
   mark?: ReportMark | null;
+  /**
+   * The freeze of Chromium's frames the viewer's press started (`POST api/reports/freeze`),
+   * which the browser's side fetches; absent in reports from before it.
+   */
+  chromiumFreeze?: string | null;
+}
+
+const FREEZE_ID_RE = /^[0-9a-f]{1,16}-[0-9a-f]{1,16}$/;
+
+/** A freeze id as the browser minted it, or null. */
+export function parseFreezeId(raw: unknown): string | null {
+  return typeof raw === "string" && FREEZE_ID_RE.test(raw) ? raw : null;
 }
 
 /** The browser's side of a report, as the Durable Object saw it. */
@@ -179,9 +195,13 @@ export function parseReportRef(ref: string): string | null {
 }
 
 /** Admits a report within the hourly limit; `sent` are earlier reports' times (ms). */
-export function admitReport(sent: number[], nowMs: number): { ok: boolean; sent: number[] } {
+export function admitReport(
+  sent: number[],
+  nowMs: number,
+  perHour = REPORTS_PER_HOUR,
+): { ok: boolean; sent: number[] } {
   const recent = sent.filter((t) => nowMs - t < 3_600_000);
-  if (recent.length >= REPORTS_PER_HOUR) return { ok: false, sent: recent };
+  if (recent.length >= perHour) return { ok: false, sent: recent };
   return { ok: true, sent: [...recent, nowMs] };
 }
 
@@ -230,6 +250,7 @@ export async function parseReportUpload(request: Request): Promise<{
     recordingUnavailable:
       typeof raw.recordingUnavailable === "string" ? raw.recordingUnavailable.slice(0, 500) : null,
     mark: raw.includeVisuals === true ? parseReportMark(raw.mark) : null,
+    chromiumFreeze: raw.includeVisuals === true ? parseFreezeId(raw.chromiumFreeze) : null,
   };
   const files: Partial<Record<ViewerFileName, Blob>> = {};
   if (viewer.includeVisuals) {

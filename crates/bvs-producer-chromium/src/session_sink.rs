@@ -30,7 +30,7 @@ fn send_droppable(tx: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>) -> bool {
     }
 }
 
-fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -133,6 +133,18 @@ struct SessionSnapshot {
     /// Per-client acknowledged scroll input sequence numbers so concurrent multiplayer
     /// scrollers reconcile independently without clobbering each other's `ack_input_seq`.
     client_scroll_acks: HashMap<u64, u64>,
+}
+
+/// The `frame_seq` of an encoded BVS `SceneFrame`.
+fn scene_frame_seq(frame: &[u8]) -> Option<u64> {
+    // Uncompressed SceneFrame envelope: [10-byte header][frame_seq:u64][ack_input_seq:u64]...
+    if frame.len() >= 18 && frame[3] == 0x06 && (frame[4] & 1) == 0 {
+        return Some(u64::from_le_bytes(frame[10..18].try_into().ok()?));
+    }
+    match decode_server_message(frame).ok()? {
+        ServerMessage::SceneFrame { frame_seq, .. } => Some(frame_seq),
+        _ => None,
+    }
 }
 
 /// Stamps `ack_input_seq` into an encoded BVS `SceneFrame` envelope for a specific client.
@@ -430,6 +442,18 @@ impl SessionSink {
 
     pub fn detach(&self) {
         self.state.lock().unwrap().1.clear();
+    }
+
+    /// How many subscribers watch the page (not just its media): someone is looking.
+    pub fn viewer_count(&self) -> usize {
+        let guard = self.state.lock().unwrap();
+        guard.1.iter().filter(|s| s.wants_ui() && !s.tx.is_closed()).count()
+    }
+
+    /// The `frame_seq` of the latest `SceneFrame` sent to viewers (0 before the first).
+    pub fn latest_scene_seq(&self) -> u64 {
+        let guard = self.state.lock().unwrap();
+        guard.0.latest_scene.as_deref().and_then(scene_frame_seq).unwrap_or(0)
     }
 
     pub fn detach_if(&self, sub_id: u64) {
@@ -1189,6 +1213,36 @@ mod tests {
         };
         assert_eq!(a1, 42);
         assert_eq!(a2, 7);
+    }
+
+    #[test]
+    fn the_sink_knows_who_watches_and_the_latest_scene_seq() {
+        let sink = SessionSink::new(None);
+        assert_eq!(sink.viewer_count(), 0);
+        assert_eq!(sink.latest_scene_seq(), 0);
+        let known = || Arc::new(Mutex::new(ClientKnownResources::default()));
+        let (page_tx, page_rx) = mpsc::channel(16);
+        let (media_tx, _media_rx) = mpsc::channel(16);
+        sink.attach_filtered(page_tx, known(), SubscriberFilter::All);
+        sink.attach_filtered(media_tx, known(), SubscriberFilter::MediaOnly);
+        assert_eq!(sink.viewer_count(), 1, "a media-only subscriber is not looking");
+
+        let scene = |frame_seq| ServerMessage::SceneFrame {
+            frame_seq,
+            ack_input_seq: 0,
+            viewport_w: 800.0,
+            viewport_h: 600.0,
+            dpr: 1.0,
+            clear_color: 0xFFFF_FFFF,
+            scroll_nodes: Vec::new(),
+            layers: Vec::new(),
+        };
+        sink.emit_scene(encode_server_message(&scene(41)));
+        sink.emit_scene(encode_server_message(&scene(42)));
+        assert_eq!(sink.latest_scene_seq(), 42);
+
+        drop(page_rx);
+        assert_eq!(sink.viewer_count(), 0, "a viewer that went away does not count");
     }
 
     mod page_scopes {

@@ -20,6 +20,11 @@ import type { ReportMark } from "./mark";
 
 /** Where a report's parts come from. */
 export interface ReportSources {
+  /**
+   * Asks the browser to keep Chromium's own frames of these seconds (`POST api/reports/freeze`);
+   * the id it keeps them under, or null.
+   */
+  freezeChromium(): Promise<string | null>;
   exportRecording(): Promise<RecordingExport>;
   capturePng(): Promise<Uint8Array | null>;
   /** The viewer's state, connection and render stats, device. */
@@ -30,6 +35,11 @@ export interface ReportSources {
 /** Everything captured the moment the viewer asked to report. */
 export interface ReportCapture {
   capturedAt: string;
+  /**
+   * Where the browser keeps Chromium's frames of the moment (null: it does not). Only sending
+   * waits for it: the dialog's replay need not.
+   */
+  chromiumFreeze: Promise<string | null>;
   recording: RecordingExport;
   screenshot: Uint8Array | null;
   context: Record<string, unknown>;
@@ -59,6 +69,8 @@ export interface ReportBody {
   recordingUnavailable: string | null;
   /** The frame and region the viewer marked as wrong, if they did. */
   mark: ReportMark | null;
+  /** Chromium's frames of the moment, kept by the browser under this id. */
+  chromiumFreeze: string | null;
 }
 
 export type SubmitResult =
@@ -66,12 +78,17 @@ export type SubmitResult =
   | { ok: false; unsupported: true }
   | { ok: false; unsupported: false; error: string };
 
-/** Freezes what the viewer sees now; the recording first, so nothing after this enters it. */
+/**
+ * Freezes what the viewer sees now: Chromium's frames are asked for first (a request to the
+ * browser, answered later), then the recording, so nothing after this enters it.
+ */
 export async function captureReport(sources: ReportSources): Promise<ReportCapture> {
+  const chromiumFreeze = sources.freezeChromium().catch(() => null);
   const recording = await sources.exportRecording();
   const screenshot = await sources.capturePng().catch(() => null);
   return {
     capturedAt: new Date().toISOString(),
+    chromiumFreeze,
     recording,
     screenshot,
     context: sources.context(),
@@ -79,7 +96,11 @@ export async function captureReport(sources: ReportSources): Promise<ReportCaptu
   };
 }
 
-function reportBody(capture: ReportCapture, choices: ReportChoices): ReportBody {
+function reportBody(
+  capture: ReportCapture,
+  choices: ReportChoices,
+  chromiumFreeze: string | null,
+): ReportBody {
   const recordingUnavailable = !choices.includeVisuals
     ? "left out by the viewer"
     : "unavailable" in capture.recording
@@ -95,6 +116,7 @@ function reportBody(capture: ReportCapture, choices: ReportChoices): ReportBody 
     errors: capture.errors,
     recordingUnavailable,
     mark: choices.includeVisuals ? (choices.mark?.mark ?? null) : null,
+    chromiumFreeze: choices.includeVisuals ? chromiumFreeze : null,
   };
 }
 
@@ -103,7 +125,7 @@ async function reportFiles(
   capture: ReportCapture,
   choices: ReportChoices,
 ): Promise<Array<{ name: string; type: string; data: Uint8Array<ArrayBuffer> }>> {
-  const json = JSON.stringify(reportBody(capture, choices), null, 2);
+  const json = JSON.stringify(reportBody(capture, choices, await capture.chromiumFreeze), null, 2);
   const files = [
     { name: "report.json", type: "application/json", data: new TextEncoder().encode(json) },
   ];

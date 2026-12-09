@@ -7,6 +7,7 @@ mod environment;
 mod extensions_api;
 mod handoff;
 mod multiplayer;
+mod reference_frames_api;
 mod surfaces;
 mod tab_link;
 mod targets;
@@ -1163,6 +1164,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         .route("/api/handoff/session", post(handoff::session_handler))
         .merge(extensions_api::routes())
         .merge(collab_api::routes())
+        .merge(reference_frames_api::routes())
         .merge(devtools::routes())
         .with_state(Arc::clone(&state))
         .layer(middleware::from_fn_with_state(
