@@ -32,7 +32,7 @@ import {
   type MultiplayerSnapshot,
   type SharedTabLinkSummary,
 } from "./multiplayer";
-import { CollabController } from "./collab";
+import { CollabController, type CollabViewportTransform } from "./collab";
 import { createRemoteView, type RemoteView, type RemoteViewEvent } from "./remote_view";
 import { diagnostics } from "./report/diagnostics_log";
 import { ReportDialog } from "./report/report_dialog";
@@ -465,10 +465,40 @@ async function boot() {
   const isCoarsePointer =
     typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
 
-  const onScrollSync = (sx: number, sy: number) => {
+  let presentedTransform: { scale: number; originX: number; originY: number } | null = null;
+  let presentedMpScrollY = 0;
+
+  const onScrollSync = (
+    sx: number,
+    sy: number,
+    nextMpScrollY?: number,
+    viewScale?: number,
+    viewOriginX?: number,
+    viewOriginY?: number,
+  ) => {
     localScrollX = sx;
     localScrollY = sy;
+    if (
+      typeof viewScale === "number" &&
+      typeof viewOriginX === "number" &&
+      typeof viewOriginY === "number" &&
+      Number.isFinite(viewScale) &&
+      Number.isFinite(viewOriginX) &&
+      Number.isFinite(viewOriginY)
+    ) {
+      presentedTransform = {
+        scale: viewScale,
+        originX: viewOriginX,
+        originY: viewOriginY,
+      };
+      if (typeof nextMpScrollY === "number" && Number.isFinite(nextMpScrollY)) {
+        presentedMpScrollY = nextMpScrollY;
+      }
+    }
     collab?.reposition();
+    if (mpActive && typeof nextMpScrollY === "number") {
+      multiplayer?.reposition();
+    }
     if (!isCoarsePointer && lastPointerX >= 0 && lastPointerY >= 0 && !isPointerDragging) {
       applyLocalCursor(lastPointerX, lastPointerY);
     }
@@ -902,6 +932,8 @@ async function boot() {
             lastHitPassThrough = false;
             localScrollX = 0;
             localScrollY = 0;
+            presentedTransform = null;
+            presentedMpScrollY = 0;
             resetClickTracking();
             resetViewZoomState();
             setLoadingUi(true, true);
@@ -1141,10 +1173,10 @@ async function boot() {
   let mpActive = false;
   let mpScrollY = 0;
   const viewZoom = new ViewZoomController(initialVp.w, initialVp.h);
-  const currentSceneFit = (): SceneFit => {
+  const currentSceneFit = (scrollYOverride = mpScrollY): SceneFit => {
     const vp = currentViewport();
     return mpActive
-      ? computeMultiplayerSceneFit(vp.w, vp.h, sceneViewportW, sceneViewportH, mpScrollY)
+      ? computeMultiplayerSceneFit(vp.w, vp.h, sceneViewportW, sceneViewportH, scrollYOverride)
       : computeSceneFit(vp.w, vp.h, sceneViewportW, sceneViewportH);
   };
   const computeMpScrollBounds = () => {
@@ -1166,8 +1198,12 @@ async function boot() {
     }
     multiplayer?.setScrollMetrics(mpActive, mpScrollY, maxScrollY, visibleSceneH, docH);
     if (changed) {
-      multiplayer?.reposition();
-      collab?.reposition();
+      if (!presentedTransform) {
+        // Fallback for NativeMetal / pre-first-frame when renderer does not emit frame camera sync.
+        presentedMpScrollY = clamped;
+        multiplayer?.reposition();
+        collab?.reposition();
+      }
       if (!isCoarsePointer && lastPointerX >= 0 && lastPointerY >= 0 && !isPointerDragging) {
         applyLocalCursor(lastPointerX, lastPointerY);
       }
@@ -1184,9 +1220,36 @@ async function boot() {
     }
   };
   const viewToPage = (x: number, y: number) =>
-    viewPointToScene(viewZoom.getState(), currentSceneFit(), x, y);
+    viewPointToScene(viewZoom.getState(), currentSceneFit(mpScrollY), x, y);
   const pageToView = (x: number, y: number) =>
-    scenePointToView(viewZoom.getState(), currentSceneFit(), x, y);
+    scenePointToView(
+      viewZoom.getState(),
+      currentSceneFit(presentedTransform ? presentedMpScrollY : mpScrollY),
+      x,
+      y,
+    );
+  const getCollabViewportTransform = (): CollabViewportTransform => {
+    const vp = currentViewport();
+    if (presentedTransform) {
+      return {
+        scale: presentedTransform.scale,
+        originX: presentedTransform.originX,
+        originY: presentedTransform.originY,
+        viewportW: vp.w,
+        viewportH: vp.h,
+      };
+    }
+    const fit = currentSceneFit(mpScrollY);
+    const zoom = viewZoom.getState();
+    const scale = fit.scale * zoom.scale;
+    return {
+      scale,
+      originX: (fit.offsetX - localScrollX * fit.scale) * zoom.scale + zoom.panX,
+      originY: (fit.offsetY - localScrollY * fit.scale) * zoom.scale + zoom.panY,
+      viewportW: vp.w,
+      viewportH: vp.h,
+    };
+  };
   const onSceneViewport = (w: number, h: number, contentH?: number, clearColor?: number) => {
     if (w > 0 && h > 0) {
       sceneViewportW = w;
@@ -1217,8 +1280,10 @@ async function boot() {
   };
   const syncViewZoom = (state: ViewZoomState, originX = 0, originY = 0) => {
     backend?.setViewZoom(state.scale, originX, originY, state.panX, state.panY);
-    multiplayer?.reposition();
-    collab?.reposition();
+    if (!presentedTransform) {
+      multiplayer?.reposition();
+      collab?.reposition();
+    }
   };
   let cancelTouchMomentum = () => {};
   const resetViewZoomState = () => {
@@ -1355,6 +1420,8 @@ async function boot() {
     lastHitPassThrough = false;
     localScrollX = 0;
     localScrollY = 0;
+    presentedTransform = null;
+    presentedMpScrollY = 0;
     resetMpDocScroll();
     resetClickTracking();
     resetViewZoomState();
@@ -1654,7 +1721,14 @@ async function boot() {
         onContextMenu(ev);
         break;
       case "scrollSync":
-        onScrollSync(ev.localX, ev.localY);
+        onScrollSync(
+          ev.localX,
+          ev.localY,
+          ev.mpScrollY,
+          ev.viewScale,
+          ev.viewOriginX,
+          ev.viewOriginY,
+        );
         break;
       case "sceneViewport":
         onSceneViewport(ev.viewportW, ev.viewportH, ev.contentH, ev.clearColor);
@@ -1792,19 +1866,13 @@ async function boot() {
     multiplayer.onConnected();
   }
 
+  let onCanvasWheel = (_e: WheelEvent) => {};
+
   collab = new CollabController(
     wrap,
     chrome,
     {
-      docToView: (docX, docY) =>
-        pageToView(docX - (mpActive ? 0 : localScrollX), docY - (mpActive ? 0 : localScrollY)),
-      viewToDoc: (viewX, viewY) => {
-        const p = viewToPage(viewX, viewY);
-        return {
-          x: p.x + (mpActive ? 0 : localScrollX),
-          y: p.y + (mpActive ? 0 : localScrollY),
-        };
-      },
+      getViewportTransform: getCollabViewportTransform,
       scrollToDocY: (docY) => {
         if (mpActive) {
           setLocalMpScroll(docY);
@@ -1812,7 +1880,8 @@ async function boot() {
           const deltaY = docY - localScrollY;
           if (Math.abs(deltaY) > 4) {
             const vp = currentViewport();
-            backend.wheel(vp.w * 0.5, vp.h * 0.5, 0, deltaY);
+            const pt = viewToPage(vp.w * 0.5, vp.h * 0.5);
+            backend.wheel(pt.x, pt.y, 0, deltaY);
           }
         }
       },
@@ -1827,6 +1896,7 @@ async function boot() {
       },
       sendCollabAction: (payloadJson) => backend.sendCollabAction(payloadJson),
       focusCanvas: () => canvas.focus({ preventScroll: true }),
+      onWheelPassThrough: (ev) => onCanvasWheel(ev),
     },
     bareMode,
   );
@@ -2044,6 +2114,7 @@ async function boot() {
       syncViewZoom(nextZoom, vp.w * 0.5, vp.h * 0.5);
     } else {
       multiplayer?.reposition();
+      collab?.reposition();
     }
   };
 
@@ -2095,6 +2166,8 @@ async function boot() {
     lastHitPassThrough = false;
     localScrollX = 0;
     localScrollY = 0;
+    presentedTransform = null;
+    presentedMpScrollY = 0;
     resetMpDocScroll();
     resetClickTracking();
     resetViewZoomState();
@@ -2658,24 +2731,21 @@ async function boot() {
   );
 
   // Optimistic 120fps local scroll + MacBook trackpad pinch-to-zoom (ctrlKey wheel)
-  canvas.addEventListener(
-    "wheel",
-    (e) => {
-      e.preventDefault();
-      closeContextMenu();
-      touchController.cancelMomentum();
-      const rect = getCanvasRect();
-      const rawX = e.clientX - rect.left;
-      const rawY = e.clientY - rect.top;
-      if (e.ctrlKey) {
-        const factor = Math.exp(-e.deltaY * 0.01);
-        applyZoomFactor(factor, rawX, rawY);
-        return;
-      }
-      handleScrollDelta(rawX, rawY, e.deltaX, e.deltaY);
-    },
-    { passive: false },
-  );
+  onCanvasWheel = (e: WheelEvent) => {
+    e.preventDefault();
+    closeContextMenu();
+    touchController.cancelMomentum();
+    const rect = getCanvasRect();
+    const rawX = e.clientX - rect.left;
+    const rawY = e.clientY - rect.top;
+    if (e.ctrlKey) {
+      const factor = Math.exp(-e.deltaY * 0.01);
+      applyZoomFactor(factor, rawX, rawY);
+      return;
+    }
+    handleScrollDelta(rawX, rawY, e.deltaX, e.deltaY);
+  };
+  canvas.addEventListener("wheel", onCanvasWheel, { passive: false });
 
   // Safari macOS trackpad gesture events fallback (skipped when multi-touch PointerEvents are active)
   type SafariGestureEvent = Event & { scale?: number; clientX?: number; clientY?: number };

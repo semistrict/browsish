@@ -282,6 +282,7 @@ export class MultiplayerController {
   private maxScrollY = 0;
   private visibleSceneH = 0;
   private docContentH = 0;
+  private lastPeersBarSig = "";
 
   constructor(
     wrap: HTMLElement,
@@ -539,19 +540,37 @@ export class MultiplayerController {
       return;
     }
     this.scrollbarEl.hidden = false;
-    const trackH = this.scrollbarEl.clientHeight || this.cb.getLocalViewport().h - 8;
+    const trackH = Math.max(0, this.cb.getLocalViewport().h - 8);
     if (trackH <= 0) return;
     const totalH = Math.max(this.docContentH, this.visibleSceneH + this.maxScrollY);
     const thumbH = Math.max(28, Math.min(trackH, (this.visibleSceneH / totalH) * trackH));
     const usable = Math.max(0, trackH - thumbH);
     const ratio = this.maxScrollY > 0 ? Math.max(0, Math.min(1, this.localScrollY / this.maxScrollY)) : 0;
     this.scrollbarThumbEl.style.height = `${thumbH.toFixed(1)}px`;
-    this.scrollbarThumbEl.style.transform = `translateY(${(ratio * usable).toFixed(1)}px)`;
+    this.scrollbarThumbEl.style.transform = `translate3d(0, ${(ratio * usable).toFixed(2)}px, 0)`;
+
+    const st = this.snapshot;
+    if (!st) {
+      if (this.lastPeersBarSig !== "") {
+        this.lastPeersBarSig = "";
+        this.scrollbarPeersEl.replaceChildren();
+      }
+      return;
+    }
+    const activeTabId = this.cb.getActiveTabId();
+    const parts: string[] = [`${trackH.toFixed(0)}:${totalH.toFixed(0)}:${activeTabId}`];
+    for (const p of st.peers) {
+      if (p.peerId === st.selfPeerId || p.seat === SEAT_SPECTATOR) continue;
+      if (activeTabId > 0 && p.tabId > 0 && p.tabId !== activeTabId) continue;
+      parts.push(
+        `${p.peerId}:${Math.round(p.scrollY)}:${Math.round(p.viewportH)}:${p.color}:${p.name}`,
+      );
+    }
+    const peersSig = parts.join("|");
+    if (peersSig === this.lastPeersBarSig) return;
+    this.lastPeersBarSig = peersSig;
 
     this.scrollbarPeersEl.replaceChildren();
-    const st = this.snapshot;
-    if (!st) return;
-    const activeTabId = this.cb.getActiveTabId();
     for (const p of st.peers) {
       if (p.peerId === st.selfPeerId || p.seat === SEAT_SPECTATOR) continue;
       if (activeTabId > 0 && p.tabId > 0 && p.tabId !== activeTabId) continue;
@@ -774,10 +793,14 @@ export class MultiplayerController {
   }
 
   private renderBounds(): void {
-    this.boundsLayer.replaceChildren();
     const st = this.snapshot;
-    if (!st || st.peers.length < 2) return;
-    if (!this.showBounds && this.hoveredPeerId === null) return;
+    if (!st || st.peers.length < 2 || (!this.showBounds && this.hoveredPeerId === null)) {
+      if (this.boundsLayer.childElementCount > 0) {
+        this.boundsLayer.replaceChildren();
+      }
+      return;
+    }
+    this.boundsLayer.replaceChildren();
 
     const activeTabId = this.cb.getActiveTabId();
     for (const p of st.peers) {

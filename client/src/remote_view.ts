@@ -64,8 +64,11 @@ declare global {
 
 let nextNativeViewId = 1;
 
-/** postMessage traffic is not free; cursor hit-testing needs ~15 scroll updates a second. */
-const WORKER_SCROLL_SYNC_MS = 66;
+/**
+ * Emit `scrollSync` once per composited frame whenever scroll or camera transform changes
+ * (zero traffic while idle), keeping page annotations and pins frame-locked at 60-120fps.
+ */
+const WORKER_SCROLL_SYNC_MS = 0;
 
 export async function createRemoteView(
   canvas: HTMLCanvasElement,

@@ -2443,14 +2443,22 @@
       }
       .collab-svg {
         position: absolute;
-        inset: 0;
+        left: 0;
+        top: 0;
         width: 100%;
         height: 100%;
+        z-index: 1;
         pointer-events: none;
+        transform-origin: 0 0;
+        will-change: transform;
+      }
+      .collab-svg[hidden] {
+        display: none;
       }
       .collab-capture {
         position: absolute;
         inset: 0;
+        z-index: 2;
         pointer-events: none;
       }
       .collab-capture.active {
@@ -2467,10 +2475,25 @@
       .collab-pins {
         position: absolute;
         inset: 0;
+        z-index: 3;
         pointer-events: none;
       }
-      .collab-text-tag {
+      .collab-pin-anchor,
+      .collab-text-anchor {
         position: absolute;
+        left: 0;
+        top: 0;
+        pointer-events: none;
+        will-change: transform;
+      }
+      .collab-pin-anchor[hidden],
+      .collab-text-anchor[hidden],
+      .collab-pin-card[hidden],
+      .collab-draft-composer[hidden] {
+        display: none;
+      }
+      .collab-text-tag {
+        position: relative;
         transform: translate(-6px, -50%);
         pointer-events: auto;
         display: inline-flex;
@@ -2514,7 +2537,7 @@
         color: #fb7185;
       }
       .collab-pin {
-        position: absolute;
+        position: relative;
         transform: translate(-4px, -100%);
         pointer-events: auto;
         width: 28px;
@@ -2541,8 +2564,11 @@
       .collab-pin-card,
       .collab-draft-composer {
         position: absolute;
+        left: 0;
+        top: 0;
         width: 268px;
         pointer-events: auto;
+        will-change: transform;
         border-radius: 12px;
         background: rgba(13, 20, 36, 0.96);
         border: 1px solid #334155;

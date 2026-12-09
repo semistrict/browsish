@@ -83,7 +83,17 @@ export type RemoteViewEvent =
       canGoBack: boolean;
       canGoForward: boolean;
     }
-  | { type: "scrollSync"; localX: number; localY: number }
+  | {
+      type: "scrollSync";
+      localX: number;
+      localY: number;
+      /** Multiplayer independent vertical scroll offset drawn on this frame. */
+      mpScrollY?: number;
+      /** Exact document-to-viewport affine transform composited on this frame. */
+      viewScale?: number;
+      viewOriginX?: number;
+      viewOriginY?: number;
+    }
   /** The remote scene's CSS size (or page clear color / document height) changed. */
   | {
       type: "sceneViewport";

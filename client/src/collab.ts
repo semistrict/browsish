@@ -193,9 +193,139 @@ export function renderProceduralAvatarSvg(seed: string, accentHex = "#38bdf8"): 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><defs><linearGradient id="${gradId}" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs><rect width="32" height="32" rx="16" fill="url(#${gradId})"/>${ears}<circle cx="16" cy="17.5" r="9.2" fill="${faceTint}"/><circle cx="10.4" cy="19.2" r="1.7" fill="#fda4af" opacity="0.55"/><circle cx="21.6" cy="19.2" r="1.7" fill="#fda4af" opacity="0.55"/>${eyes}${glasses}${mouth}</svg>`;
 }
 
+export interface CollabViewportTransform {
+  /** Uniform CSS-pixel scale from document space into viewport space (`fit.scale * zoom.scale`). */
+  scale: number;
+  /** Document origin `(0, 0)` projected into viewport CSS pixels. */
+  originX: number;
+  originY: number;
+  /** Cached viewport CSS dimensions (avoids layout reads during scroll). */
+  viewportW: number;
+  viewportH: number;
+}
+
+export type DocBounds = readonly [minX: number, minY: number, maxX: number, maxY: number];
+
+const MAX_GPU_SVG_LAYER_PX = 4096;
+const MAX_GPU_SVG_LAYER_SCALE = 1.25;
+
+/** Projects a document-space point into viewport CSS coordinates. */
+export function docPointToView(
+  t: CollabViewportTransform,
+  docX: number,
+  docY: number,
+): { x: number; y: number } {
+  return {
+    x: docX * t.scale + t.originX,
+    y: docY * t.scale + t.originY,
+  };
+}
+
+/** Inverse-projects a viewport CSS point into document coordinates. */
+export function viewPointToDoc(
+  t: CollabViewportTransform,
+  viewX: number,
+  viewY: number,
+): { x: number; y: number } {
+  const s = t.scale > 0 ? t.scale : 1;
+  return {
+    x: (viewX - t.originX) / s,
+    y: (viewY - t.originY) / s,
+  };
+}
+
+/** Computes padded document-space bounds for a single vector mark's points. */
+export function computeVectorShapeBounds(
+  kind: "pen" | "highlighter" | "arrow" | "rect",
+  strokeWidth: number,
+  docPoints: ReadonlyArray<readonly [number, number]>,
+): DocBounds | null {
+  if (docPoints.length < 2) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  if (kind === "arrow" || kind === "rect") {
+    const first = docPoints[0];
+    const last = docPoints[docPoints.length - 1];
+    minX = Math.min(first[0], last[0]);
+    minY = Math.min(first[1], last[1]);
+    maxX = Math.max(first[0], last[0]);
+    maxY = Math.max(first[1], last[1]);
+  } else {
+    for (let i = 0; i < docPoints.length; i++) {
+      const x = docPoints[i][0];
+      const y = docPoints[i][1];
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+  const pad =
+    kind === "arrow"
+      ? Math.max(24, strokeWidth * 4.5)
+      : Math.max(16, strokeWidth * 1.5 + 8);
+  return [
+    Math.floor(minX - pad),
+    Math.floor(minY - pad),
+    Math.ceil(maxX + pad),
+    Math.ceil(maxY + pad),
+  ];
+}
+
+/** Merges multiple document-space bounding boxes into a single union box. */
+export function unionDocBounds(boxes: Iterable<DocBounds | null>): DocBounds | null {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const b of boxes) {
+    if (!b) continue;
+    if (b[0] < minX) minX = b[0];
+    if (b[1] < minY) minY = b[1];
+    if (b[2] > maxX) maxX = b[2];
+    if (b[3] > maxY) maxY = b[3];
+  }
+  return Number.isFinite(minX) ? [minX, minY, maxX, maxY] : null;
+}
+
+/**
+ * Returns true when vector marks can be promoted to a bounded, GPU-composited `<svg>`
+ * layer (`translate3d` with zero SVG re-rasterization per scroll frame). Falls back to
+ * a viewport-sized `<g transform>` on giant sparse spans (>4096px) or deep zoom (>1.25x).
+ */
+export function shouldUseGpuSvgLayer(bounds: DocBounds | null, scale: number): boolean {
+  if (!bounds) return false;
+  const w = bounds[2] - bounds[0];
+  const h = bounds[3] - bounds[1];
+  return (
+    w > 0 &&
+    h > 0 &&
+    w <= MAX_GPU_SVG_LAYER_PX &&
+    h <= MAX_GPU_SVG_LAYER_PX &&
+    scale > 0 &&
+    scale <= MAX_GPU_SVG_LAYER_SCALE
+  );
+}
+
+/** Builds a lightweight content signature so retained SVG/DOM nodes only rebuild on actual edits. */
+export function buildMarkSignature(mark: MarkupItem): string {
+  const pts = mark.points;
+  const ptSig =
+    pts.length === 0
+      ? "0"
+      : `${pts.length}:${pts[0][0]},${pts[0][1]}:${pts[pts.length - 1][0]},${pts[pts.length - 1][1]}`;
+  const replySig =
+    mark.replies.length === 0
+      ? "0"
+      : `${mark.replies.length}:${mark.replies[mark.replies.length - 1].id}:${mark.replies[mark.replies.length - 1].text}`;
+  return `${mark.kind}|${mark.color}|${mark.strokeWidth}|${mark.pinNumber ?? ""}|${mark.resolved ? 1 : 0}|${mark.text ?? ""}|${ptSig}|${replySig}`;
+}
+
 export interface CollabCallbacks {
-  docToView: (docX: number, docY: number) => { x: number; y: number };
-  viewToDoc: (viewX: number, viewY: number) => { x: number; y: number };
+  getViewportTransform: () => CollabViewportTransform;
   scrollToDocY: (docY: number) => void;
   getActiveTabId: () => number;
   getCurrentUrl: () => string;
@@ -204,6 +334,7 @@ export interface CollabCallbacks {
   getSelfColorHex: () => string;
   sendCollabAction: (payloadJson: string) => void;
   focusCanvas: () => void;
+  onWheelPassThrough?: (ev: WheelEvent) => void;
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -267,6 +398,31 @@ function formatClockTime(tsMs: number): string {
   }
 }
 
+interface RetainedSvgMark {
+  sig: string;
+  el: SVGElement;
+  bounds: DocBounds | null;
+}
+
+interface RetainedPinEntry {
+  sig: string;
+  kind: "text" | "comment";
+  docX: number;
+  docY: number;
+  anchorEl: HTMLDivElement;
+  pinBtn: HTMLButtonElement | null;
+  visible: boolean;
+}
+
+interface RetainedOpenCard {
+  markId: number;
+  sig: string;
+  docX: number;
+  docY: number;
+  el: HTMLDivElement;
+  visible: boolean;
+}
+
 export class CollabController {
   private readonly wrap: HTMLElement;
   private readonly cb: CollabCallbacks;
@@ -274,6 +430,9 @@ export class CollabController {
 
   private readonly overlayEl: HTMLDivElement;
   private readonly svgEl: SVGSVGElement;
+  private readonly svgWorldEl: SVGGElement;
+  private readonly svgCommittedEl: SVGGElement;
+  private readonly svgPreviewEl: SVGGElement;
   private readonly captureEl: HTMLDivElement;
   private readonly pinsLayerEl: HTMLDivElement;
   private readonly draftBoxEl: HTMLDivElement;
@@ -296,6 +455,18 @@ export class CollabController {
   private readonly stateByTab = new Map<number, TabCollabSnapshot>();
   private readonly seenChatCountByTab = new Map<number, number>();
 
+  // Retained annotation DOM & SVG caches (never torn down during scrolling!)
+  private readonly svgMarksById = new Map<number, RetainedSvgMark>();
+  private readonly pinEntriesById = new Map<number, RetainedPinEntry>();
+  private openCard: RetainedOpenCard | null = null;
+  private committedSvgBounds: DocBounds | null = null;
+  private previewSvgBounds: DocBounds | null = null;
+  private svgRenderMode: "none" | "gpu" | "viewport" = "none";
+  private lastSvgBoxKey = "";
+  private lastAppliedTransform: CollabViewportTransform | null = null;
+  private lastAppliedChatInset = 12;
+  private chatInsetPx = 12;
+
   private dockOpen = false;
   private chatOpen = false;
   private marksVisible = true;
@@ -308,6 +479,7 @@ export class CollabController {
 
   // Live drag drawing state (in document coordinates)
   private dragPointerId: number | null = null;
+  private dragWrapRect: DOMRect | null = null;
   private dragPoints: Array<[number, number]> = [];
   private draftDocPt: [number, number] | null = null;
   private draftKind: "text" | "comment" | null = null;
@@ -326,12 +498,34 @@ export class CollabController {
 
     this.svgEl = document.createElementNS(SVG_NS, "svg");
     this.svgEl.setAttribute("class", "collab-svg");
+    this.svgEl.setAttribute("hidden", "");
+
+    this.svgWorldEl = document.createElementNS(SVG_NS, "g");
+    this.svgWorldEl.setAttribute("class", "collab-svg-world");
+
+    this.svgCommittedEl = document.createElementNS(SVG_NS, "g");
+    this.svgCommittedEl.setAttribute("class", "collab-svg-committed");
+
+    this.svgPreviewEl = document.createElementNS(SVG_NS, "g");
+    this.svgPreviewEl.setAttribute("class", "collab-svg-preview");
+
+    this.svgWorldEl.append(this.svgCommittedEl, this.svgPreviewEl);
+    this.svgEl.appendChild(this.svgWorldEl);
 
     this.captureEl = document.createElement("div");
     this.captureEl.className = "collab-capture";
 
     this.pinsLayerEl = document.createElement("div");
     this.pinsLayerEl.className = "collab-pins";
+    this.pinsLayerEl.addEventListener(
+      "wheel",
+      (ev) => {
+        const target = ev.target as HTMLElement | null;
+        if (target?.closest(".collab-pin-card, .collab-draft-composer")) return;
+        this.cb.onWheelPassThrough?.(ev);
+      },
+      { passive: false },
+    );
 
     this.draftBoxEl = document.createElement("div");
     this.draftBoxEl.className = "collab-draft-composer";
@@ -574,8 +768,8 @@ export class CollabController {
   }
 
   private wireCaptureHandlers(): void {
-    const viewCoords = (ev: PointerEvent): { x: number; y: number } => {
-      const r = this.wrap.getBoundingClientRect();
+    const viewCoords = (ev: PointerEvent, rect?: DOMRect | null): { x: number; y: number } => {
+      const r = rect ?? this.wrap.getBoundingClientRect();
       return { x: ev.clientX - r.left, y: ev.clientY - r.top };
     };
 
@@ -583,8 +777,9 @@ export class CollabController {
       if (ev.button !== 0 || this.activeTool === "browse") return;
       ev.preventDefault();
       ev.stopPropagation();
-      const v = viewCoords(ev);
-      const doc = this.cb.viewToDoc(v.x, v.y);
+      const wrapRect = this.wrap.getBoundingClientRect();
+      const v = viewCoords(ev, wrapRect);
+      const doc = viewPointToDoc(this.cb.getViewportTransform(), v.x, v.y);
 
       if (this.activeTool === "text" || this.activeTool === "comment") {
         this.openDraftComposer(this.activeTool, [doc.x, doc.y]);
@@ -593,17 +788,18 @@ export class CollabController {
 
       this.closeDraftComposer();
       this.dragPointerId = ev.pointerId;
+      this.dragWrapRect = wrapRect;
       this.dragPoints = [[doc.x, doc.y]];
       this.captureEl.setPointerCapture(ev.pointerId);
-      this.renderMarks();
+      this.syncDragPreview();
     });
 
     this.captureEl.addEventListener("pointermove", (ev) => {
       if (this.dragPointerId !== ev.pointerId) return;
       ev.preventDefault();
       ev.stopPropagation();
-      const v = viewCoords(ev);
-      const doc = this.cb.viewToDoc(v.x, v.y);
+      const v = viewCoords(ev, this.dragWrapRect);
+      const doc = viewPointToDoc(this.cb.getViewportTransform(), v.x, v.y);
       if (this.activeTool === "arrow" || this.activeTool === "rect") {
         if (this.dragPoints.length === 1) {
           this.dragPoints.push([doc.x, doc.y]);
@@ -618,7 +814,7 @@ export class CollabController {
           }
         }
       }
-      this.renderMarks();
+      this.syncDragPreview();
     });
 
     const finishDrag = (ev: PointerEvent) => {
@@ -631,6 +827,7 @@ export class CollabController {
       const kind = this.activeTool;
       const pts = this.dragPoints;
       this.dragPointerId = null;
+      this.dragWrapRect = null;
       this.dragPoints = [];
 
       if (
@@ -651,7 +848,7 @@ export class CollabController {
           points: pts.map(([x, y]) => [Math.round(x * 10) / 10, Math.round(y * 10) / 10]),
         });
       }
-      this.renderMarks();
+      this.syncDragPreview();
     };
 
     this.captureEl.addEventListener("pointerup", finishDrag);
@@ -767,6 +964,7 @@ export class CollabController {
   public setChatOpen(open: boolean): void {
     this.chatOpen = open;
     this.chatDrawerEl.hidden = !open;
+    this.chatInsetPx = open ? (this.chatDrawerEl.offsetWidth || 310) + 12 : 12;
     if (open) {
       this.markCurrentTabChatSeen();
       this.renderChat();
@@ -774,7 +972,7 @@ export class CollabController {
     } else {
       this.noteLocalChatTyping(false);
     }
-    this.reposition();
+    this.applyTransform(true);
     this.syncToolbarUi();
   }
 
@@ -823,13 +1021,12 @@ export class CollabController {
     this.syncToolbarUi();
   }
 
-  /** Re-projects all marks & open draft composer after scroll, zoom, or viewport resize. */
+  /**
+   * Pure GPU-composited reposition for scroll, zoom, or viewport resize.
+   * Performs zero DOM creation/teardown and zero synchronous layout reads.
+   */
   public reposition(): void {
-    this.renderMarks();
-    if (this.draftDocPt && !this.draftBoxEl.hidden) {
-      const v = this.cb.docToView(this.draftDocPt[0], this.draftDocPt[1]);
-      this.positionFloatingCard(this.draftBoxEl, v.x, v.y);
-    }
+    this.applyTransform(false);
   }
 
   private currentTabSnapshot(): TabCollabSnapshot {
@@ -987,8 +1184,9 @@ export class CollabController {
     });
 
     this.draftBoxEl.appendChild(form);
-    const v = this.cb.docToView(docPt[0], docPt[1]);
-    this.positionFloatingCard(this.draftBoxEl, v.x, v.y);
+    const t = this.cb.getViewportTransform();
+    const v = docPointToView(t, docPt[0], docPt[1]);
+    this.positionFloatingCard(this.draftBoxEl, v.x, v.y, t.viewportW, t.viewportH);
     window.setTimeout(() => input.focus(), 10);
   }
 
@@ -999,43 +1197,166 @@ export class CollabController {
     this.draftKind = null;
   }
 
-  private positionFloatingCard(el: HTMLElement, viewX: number, viewY: number): void {
-    const w = this.wrap.clientWidth || 800;
-    const h = this.wrap.clientHeight || 600;
+  private positionFloatingCard(
+    el: HTMLElement,
+    viewX: number,
+    viewY: number,
+    viewportW: number,
+    viewportH: number,
+  ): void {
+    const w = viewportW > 0 ? viewportW : 800;
+    const h = viewportH > 0 ? viewportH : 600;
     const cardW = 268;
     const cardH = 160;
-    const chatInset = this.chatOpen ? (this.chatDrawerEl.offsetWidth || 310) + 12 : 12;
-    const maxLeft = Math.max(12, w - chatInset - cardW);
+    const maxLeft = Math.max(12, w - this.chatInsetPx - cardW);
     let left = viewX + 16;
     if (left > maxLeft) {
       left = viewX - cardW - 16;
     }
     left = Math.max(12, Math.min(maxLeft, left));
     const top = Math.max(12, Math.min(h - cardH - 68, viewY - 12));
-    el.style.left = `${Math.round(left)}px`;
-    el.style.top = `${Math.round(top)}px`;
+    el.style.transform = `translate3d(${left.toFixed(2)}px, ${top.toFixed(2)}px, 0)`;
   }
 
+  /**
+   * Reconciles retained document-space SVG & DOM mark elements when collab state,
+   * page, visibility, or open pin changes. Never called on scroll ticks.
+   */
   private renderMarks(): void {
-    const rect = this.wrap.getBoundingClientRect();
-    const w = Math.max(1, Math.round(rect.width));
-    const h = Math.max(1, Math.round(rect.height));
-    this.svgEl.setAttribute("viewBox", `0 0 ${w} ${h}`);
-    this.svgEl.replaceChildren();
-    this.pinsLayerEl.replaceChildren();
-
-    if (!this.marksVisible) return;
-
-    const marks = this.visibleMarksForCurrentPage();
-    for (const mark of marks) {
-      this.renderSingleMark(mark);
+    this.pinsLayerEl.hidden = !this.marksVisible;
+    if (!this.marksVisible) {
+      this.svgEl.setAttribute("hidden", "");
+      this.svgRenderMode = "none";
+      this.lastSvgBoxKey = "";
+      return;
     }
 
-    // Live drag preview
-    if (this.dragPointerId !== null && this.dragPoints.length >= 2) {
+    const marks = this.visibleMarksForCurrentPage();
+    const liveSvgIds = new Set<number>();
+    const livePinIds = new Set<number>();
+    let svgChanged = false;
+    let openMark: MarkupItem | null = null;
+
+    for (const mark of marks) {
+      if (
+        mark.kind === "pen" ||
+        mark.kind === "highlighter" ||
+        mark.kind === "arrow" ||
+        mark.kind === "rect"
+      ) {
+        liveSvgIds.add(mark.id);
+        const sig = buildMarkSignature(mark);
+        const existing = this.svgMarksById.get(mark.id);
+        if (!existing || existing.sig !== sig) {
+          const built = this.buildVectorShapeElement(
+            mark.kind,
+            mark.color,
+            mark.strokeWidth,
+            mark.points,
+            false,
+          );
+          if (built) {
+            if (existing) {
+              existing.el.replaceWith(built.el);
+            } else {
+              this.svgCommittedEl.appendChild(built.el);
+            }
+            this.svgMarksById.set(mark.id, { sig, el: built.el, bounds: built.bounds });
+          } else if (existing) {
+            existing.el.remove();
+            this.svgMarksById.delete(mark.id);
+          }
+          svgChanged = true;
+        }
+        continue;
+      }
+
+      if (mark.points.length === 0) continue;
+      livePinIds.add(mark.id);
+      const sig = buildMarkSignature(mark);
+      const existing = this.pinEntriesById.get(mark.id);
+      const docX = mark.points[0][0];
+      const docY = mark.points[0][1];
+
+      if (!existing || existing.sig !== sig) {
+        const entry = this.buildRetainedPinEntry(mark, sig, docX, docY);
+        if (existing) {
+          existing.anchorEl.replaceWith(entry.anchorEl);
+        } else {
+          this.pinsLayerEl.appendChild(entry.anchorEl);
+        }
+        this.pinEntriesById.set(mark.id, entry);
+      } else if (existing.pinBtn) {
+        existing.pinBtn.classList.toggle("open", this.openPinId === mark.id);
+      }
+
+      if (mark.kind === "comment" && this.openPinId === mark.id) {
+        openMark = mark;
+      }
+    }
+
+    for (const [id, entry] of this.svgMarksById.entries()) {
+      if (!liveSvgIds.has(id)) {
+        entry.el.remove();
+        this.svgMarksById.delete(id);
+        svgChanged = true;
+      }
+    }
+    for (const [id, entry] of this.pinEntriesById.entries()) {
+      if (!livePinIds.has(id)) {
+        entry.anchorEl.remove();
+        this.pinEntriesById.delete(id);
+      }
+    }
+
+    // Reconcile the retained open comment card (only rebuild if open pin or its thread changed)
+    if (!openMark) {
+      if (this.openCard) {
+        this.openCard.el.remove();
+        this.openCard = null;
+      }
+    } else {
+      const cardSig = buildMarkSignature(openMark);
+      const docX = openMark.points[0][0];
+      const docY = openMark.points[0][1];
+      if (!this.openCard || this.openCard.markId !== openMark.id || this.openCard.sig !== cardSig) {
+        const cardEl = this.buildCommentCardElement(openMark);
+        if (this.openCard) {
+          this.openCard.el.replaceWith(cardEl);
+        } else {
+          this.pinsLayerEl.appendChild(cardEl);
+        }
+        this.openCard = {
+          markId: openMark.id,
+          sig: cardSig,
+          docX,
+          docY,
+          el: cardEl,
+          visible: true,
+        };
+      }
+    }
+
+    if (svgChanged) {
+      const boxes: Array<DocBounds | null> = [];
+      for (const entry of this.svgMarksById.values()) {
+        boxes.push(entry.bounds);
+      }
+      this.committedSvgBounds = unionDocBounds(boxes);
+    }
+
+    this.syncDragPreview(false);
+    this.applyTransform(true);
+  }
+
+  /** Updates only the live drag preview SVG group without touching committed marks or pins. */
+  private syncDragPreview(applyNow = true): void {
+    this.svgPreviewEl.replaceChildren();
+    this.previewSvgBounds = null;
+    if (this.marksVisible && this.dragPointerId !== null && this.dragPoints.length >= 2) {
       const kind = this.activeTool;
       if (kind === "pen" || kind === "highlighter" || kind === "arrow" || kind === "rect") {
-        this.renderVectorShape(
+        const built = this.buildVectorShapeElement(
           kind,
           this.effectiveColor(),
           kind === "highlighter"
@@ -1044,31 +1365,151 @@ export class CollabController {
           this.dragPoints,
           true,
         );
+        if (built) {
+          this.svgPreviewEl.appendChild(built.el);
+          this.previewSvgBounds = built.bounds;
+        }
       }
+    }
+    if (applyNow) {
+      this.applyTransform(true);
     }
   }
 
-  private renderSingleMark(mark: MarkupItem): void {
+  /**
+   * Projects all retained marks, pins, open card, and draft composer with pure
+   * GPU-composited transforms (no DOM creation, no layout reads).
+   */
+  private applyTransform(force: boolean): void {
+    const t = this.cb.getViewportTransform();
+    const prev = this.lastAppliedTransform;
+    if (prev && this.chatOpen && Math.abs(t.viewportW - prev.viewportW) > 0.5) {
+      this.chatInsetPx = (this.chatDrawerEl.offsetWidth || 310) + 12;
+    }
+
     if (
-      mark.kind === "pen" ||
-      mark.kind === "highlighter" ||
-      mark.kind === "arrow" ||
-      mark.kind === "rect"
+      !force &&
+      prev &&
+      Math.abs(t.scale - prev.scale) <= 1e-6 &&
+      Math.abs(t.originX - prev.originX) <= 0.005 &&
+      Math.abs(t.originY - prev.originY) <= 0.005 &&
+      Math.abs(t.viewportW - prev.viewportW) <= 0.5 &&
+      Math.abs(t.viewportH - prev.viewportH) <= 0.5 &&
+      this.chatInsetPx === this.lastAppliedChatInset
     ) {
-      this.renderVectorShape(mark.kind, mark.color, mark.strokeWidth, mark.points, false);
       return;
     }
-    if (mark.points.length === 0) return;
-    const v = this.cb.docToView(mark.points[0][0], mark.points[0][1]);
-    // Skip pins scrolled far out of view for clean DOM performance
-    const viewH = this.wrap.clientHeight || 800;
-    if (v.y < -120 || v.y > viewH + 120) return;
+    this.lastAppliedTransform = { ...t };
+    this.lastAppliedChatInset = this.chatInsetPx;
 
+    const scale = t.scale > 0 ? t.scale : 1;
+
+    // 1. Vector marks SVG layer
+    const totalBounds =
+      this.committedSvgBounds && this.previewSvgBounds
+        ? unionDocBounds([this.committedSvgBounds, this.previewSvgBounds])
+        : (this.committedSvgBounds ?? this.previewSvgBounds);
+
+    if (!this.marksVisible || !totalBounds) {
+      if (this.svgRenderMode !== "none") {
+        this.svgEl.setAttribute("hidden", "");
+        this.svgRenderMode = "none";
+        this.lastSvgBoxKey = "";
+      }
+    } else if (shouldUseGpuSvgLayer(totalBounds, scale)) {
+      const [minX, minY, maxX, maxY] = totalBounds;
+      const bbW = maxX - minX;
+      const bbH = maxY - minY;
+      const boxKey = `gpu:${minX},${minY},${bbW},${bbH}`;
+      if (this.svgRenderMode !== "gpu" || this.lastSvgBoxKey !== boxKey) {
+        if (this.svgRenderMode === "none") {
+          this.svgEl.removeAttribute("hidden");
+        }
+        this.svgWorldEl.removeAttribute("transform");
+        this.svgEl.style.width = `${bbW}px`;
+        this.svgEl.style.height = `${bbH}px`;
+        this.svgEl.setAttribute("viewBox", `${minX} ${minY} ${bbW} ${bbH}`);
+        this.svgRenderMode = "gpu";
+        this.lastSvgBoxKey = boxKey;
+      }
+      const tx = t.originX + minX * scale;
+      const ty = t.originY + minY * scale;
+      this.svgEl.style.transform =
+        Math.abs(scale - 1) <= 1e-5
+          ? `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0)`
+          : `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(6)})`;
+    } else {
+      const vpW = Math.max(1, Math.round(t.viewportW));
+      const vpH = Math.max(1, Math.round(t.viewportH));
+      const boxKey = `vp:${vpW},${vpH}`;
+      if (this.svgRenderMode !== "viewport" || this.lastSvgBoxKey !== boxKey) {
+        if (this.svgRenderMode === "none") {
+          this.svgEl.removeAttribute("hidden");
+        }
+        this.svgEl.style.width = "";
+        this.svgEl.style.height = "";
+        this.svgEl.style.transform = "";
+        this.svgEl.setAttribute("viewBox", `0 0 ${vpW} ${vpH}`);
+        this.svgRenderMode = "viewport";
+        this.lastSvgBoxKey = boxKey;
+      }
+      this.svgWorldEl.setAttribute(
+        "transform",
+        `matrix(${scale.toFixed(6)},0,0,${scale.toFixed(6)},${t.originX.toFixed(2)},${t.originY.toFixed(2)})`,
+      );
+    }
+
+    // 2. Retained pins & text notes (sub-pixel GPU translate3d)
+    if (this.marksVisible) {
+      const viewW = t.viewportW > 0 ? t.viewportW : 1200;
+      const viewH = t.viewportH > 0 ? t.viewportH : 800;
+      for (const entry of this.pinEntriesById.values()) {
+        const vx = entry.docX * scale + t.originX;
+        const vy = entry.docY * scale + t.originY;
+        const inView = vy >= -160 && vy <= viewH + 160 && vx >= -320 && vx <= viewW + 320;
+        if (inView !== entry.visible) {
+          entry.visible = inView;
+          entry.anchorEl.hidden = !inView;
+        }
+        if (inView) {
+          entry.anchorEl.style.transform = `translate3d(${vx.toFixed(2)}px, ${vy.toFixed(2)}px, 0)`;
+        }
+      }
+
+      if (this.openCard) {
+        const vx = this.openCard.docX * scale + t.originX;
+        const vy = this.openCard.docY * scale + t.originY;
+        const inView = vy >= -160 && vy <= viewH + 160 && vx >= -320 && vx <= viewW + 320;
+        if (inView !== this.openCard.visible) {
+          this.openCard.visible = inView;
+          this.openCard.el.hidden = !inView;
+        }
+        if (inView) {
+          this.positionFloatingCard(this.openCard.el, vx + 12, vy - 8, viewW, viewH);
+        }
+      }
+    }
+
+    // 3. Active draft composer
+    if (this.draftDocPt && !this.draftBoxEl.hidden) {
+      const v = docPointToView(t, this.draftDocPt[0], this.draftDocPt[1]);
+      this.positionFloatingCard(this.draftBoxEl, v.x, v.y, t.viewportW, t.viewportH);
+    }
+  }
+
+  private buildRetainedPinEntry(
+    mark: MarkupItem,
+    sig: string,
+    docX: number,
+    docY: number,
+  ): RetainedPinEntry {
     if (mark.kind === "text") {
+      const anchor = document.createElement("div");
+      anchor.className = "collab-text-anchor";
+      anchor.dataset.markId = String(mark.id);
+
       const tag = document.createElement("div");
       tag.className = "collab-text-tag";
-      tag.style.left = `${Math.round(v.x)}px`;
-      tag.style.top = `${Math.round(v.y)}px`;
       tag.style.borderColor = mark.color;
       tag.dataset.markId = String(mark.id);
 
@@ -1092,36 +1533,33 @@ export class CollabController {
 
       tag.title = `${mark.authorName} · ${formatClockTime(mark.createdAtMs)}`;
       tag.append(authorDot, body, delBtn);
-      this.pinsLayerEl.appendChild(tag);
-      return;
+      anchor.appendChild(tag);
+      return { sig, kind: "text", docX, docY, anchorEl: anchor, pinBtn: null, visible: true };
     }
 
-    if (mark.kind === "comment") {
-      const pin = document.createElement("button");
-      pin.type = "button";
-      pin.className = "collab-pin";
-      if (mark.resolved) pin.classList.add("resolved");
-      if (this.openPinId === mark.id) pin.classList.add("open");
-      pin.dataset.markId = String(mark.id);
-      pin.style.left = `${Math.round(v.x)}px`;
-      pin.style.top = `${Math.round(v.y)}px`;
-      pin.style.background = mark.color;
-      pin.title = `#${mark.pinNumber ?? ""} ${mark.authorName}: ${mark.text ?? ""}`;
-      pin.textContent = mark.resolved ? "✓" : String(mark.pinNumber ?? "•");
-      pin.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        this.openPinId = this.openPinId === mark.id ? null : mark.id;
-        this.renderMarks();
-      });
-      this.pinsLayerEl.appendChild(pin);
+    const anchor = document.createElement("div");
+    anchor.className = "collab-pin-anchor";
+    anchor.dataset.markId = String(mark.id);
 
-      if (this.openPinId === mark.id) {
-        this.renderCommentCard(mark, v.x, v.y);
-      }
-    }
+    const pin = document.createElement("button");
+    pin.type = "button";
+    pin.className = "collab-pin";
+    if (mark.resolved) pin.classList.add("resolved");
+    if (this.openPinId === mark.id) pin.classList.add("open");
+    pin.dataset.markId = String(mark.id);
+    pin.style.background = mark.color;
+    pin.title = `#${mark.pinNumber ?? ""} ${mark.authorName}: ${mark.text ?? ""}`;
+    pin.textContent = mark.resolved ? "✓" : String(mark.pinNumber ?? "•");
+    pin.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.openPinId = this.openPinId === mark.id ? null : mark.id;
+      this.renderMarks();
+    });
+    anchor.appendChild(pin);
+    return { sig, kind: "comment", docX, docY, anchorEl: anchor, pinBtn: pin, visible: true };
   }
 
-  private renderCommentCard(mark: MarkupItem, viewX: number, viewY: number): void {
+  private buildCommentCardElement(mark: MarkupItem): HTMLDivElement {
     const card = document.createElement("div");
     card.className = "collab-pin-card";
     card.addEventListener("pointerdown", (ev) => ev.stopPropagation());
@@ -1209,8 +1647,7 @@ export class CollabController {
     });
 
     card.append(head, thread, replyForm);
-    this.pinsLayerEl.appendChild(card);
-    this.positionFloatingCard(card, viewX + 12, viewY - 8);
+    return card;
   }
 
   private buildThreadRow(
@@ -1247,22 +1684,20 @@ export class CollabController {
     return row;
   }
 
-  private renderVectorShape(
+  private buildVectorShapeElement(
     kind: "pen" | "highlighter" | "arrow" | "rect",
     color: string,
     strokeWidth: number,
     docPoints: ReadonlyArray<readonly [number, number]>,
     isPreview: boolean,
-  ): void {
-    const viewPts: Array<[number, number]> = docPoints.map(([dx, dy]) => {
-      const p = this.cb.docToView(dx, dy);
-      return [p.x, p.y];
-    });
-    if (viewPts.length < 2) return;
+  ): { el: SVGElement; bounds: DocBounds } | null {
+    if (docPoints.length < 2) return null;
+    const bounds = computeVectorShapeBounds(kind, strokeWidth, docPoints);
+    if (!bounds) return null;
 
     if (kind === "pen" || kind === "highlighter") {
       const path = document.createElementNS(SVG_NS, "path");
-      path.setAttribute("d", buildSmoothSvgPath(viewPts));
+      path.setAttribute("d", buildSmoothSvgPath(docPoints));
       path.setAttribute("fill", "none");
       path.setAttribute("stroke", color);
       path.setAttribute("stroke-width", String(strokeWidth));
@@ -1273,12 +1708,11 @@ export class CollabController {
       } else if (isPreview) {
         path.setAttribute("stroke-opacity", "0.82");
       }
-      this.svgEl.appendChild(path);
-      return;
+      return { el: path, bounds };
     }
 
-    const [x1, y1] = viewPts[0];
-    const [x2, y2] = viewPts[viewPts.length - 1];
+    const [x1, y1] = docPoints[0];
+    const [x2, y2] = docPoints[docPoints.length - 1];
 
     if (kind === "arrow") {
       const g = document.createElementNS(SVG_NS, "g");
@@ -1304,28 +1738,25 @@ export class CollabController {
         g.appendChild(head);
       }
       if (isPreview) g.setAttribute("opacity", "0.82");
-      this.svgEl.appendChild(g);
-      return;
+      return { el: g, bounds };
     }
 
-    if (kind === "rect") {
-      const rx = Math.min(x1, x2);
-      const ry = Math.min(y1, y2);
-      const rw = Math.abs(x2 - x1);
-      const rh = Math.abs(y2 - y1);
-      const rect = document.createElementNS(SVG_NS, "rect");
-      rect.setAttribute("x", String(Math.round(rx * 10) / 10));
-      rect.setAttribute("y", String(Math.round(ry * 10) / 10));
-      rect.setAttribute("width", String(Math.round(rw * 10) / 10));
-      rect.setAttribute("height", String(Math.round(rh * 10) / 10));
-      rect.setAttribute("rx", "6");
-      rect.setAttribute("fill", color);
-      rect.setAttribute("fill-opacity", "0.14");
-      rect.setAttribute("stroke", color);
-      rect.setAttribute("stroke-width", String(strokeWidth));
-      if (isPreview) rect.setAttribute("stroke-dasharray", "6 4");
-      this.svgEl.appendChild(rect);
-    }
+    const rx = Math.min(x1, x2);
+    const ry = Math.min(y1, y2);
+    const rw = Math.abs(x2 - x1);
+    const rh = Math.abs(y2 - y1);
+    const rect = document.createElementNS(SVG_NS, "rect");
+    rect.setAttribute("x", String(Math.round(rx * 10) / 10));
+    rect.setAttribute("y", String(Math.round(ry * 10) / 10));
+    rect.setAttribute("width", String(Math.round(rw * 10) / 10));
+    rect.setAttribute("height", String(Math.round(rh * 10) / 10));
+    rect.setAttribute("rx", "6");
+    rect.setAttribute("fill", color);
+    rect.setAttribute("fill-opacity", "0.14");
+    rect.setAttribute("stroke", color);
+    rect.setAttribute("stroke-width", String(strokeWidth));
+    if (isPreview) rect.setAttribute("stroke-dasharray", "6 4");
+    return { el: rect, bounds };
   }
 
   private submitChatInput(): void {

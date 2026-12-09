@@ -45,7 +45,12 @@ import { NET_PROFILES, type NetSimStats } from "../transport/netsim";
 import type { TransportCallbacks } from "../transport/ws";
 import { BvsAutoTransport, type TransportKind } from "../transport/wt";
 import type { CoreInput, CoreState, LinkEvent } from "./core";
-import { BrowsishRenderer, type RenderCanvas, type RenderMode } from "./engine";
+import {
+  BrowsishRenderer,
+  type FrameScrollSnapshot,
+  type RenderCanvas,
+  type RenderMode,
+} from "./engine";
 import type { RenderHost } from "./host";
 import { ScrollWireCoalescer } from "./scroll";
 import type {
@@ -129,7 +134,15 @@ export class RemoteSession {
   private lastMpScrollSentAt = 0;
   private mpScrollTimer: number | null = null;
   private pendingMpScrollY: number | null = null;
-  private lastScrollSync = { x: Number.NaN, y: Number.NaN, atMs: 0 };
+  private lastScrollSync = {
+    x: Number.NaN,
+    y: Number.NaN,
+    mpScrollY: Number.NaN,
+    viewScale: Number.NaN,
+    viewOriginX: Number.NaN,
+    viewOriginY: Number.NaN,
+    atMs: 0,
+  };
   private supportedVideoCodecs =
     MEDIA_CODEC_BIT_H264 | MEDIA_CODEC_BIT_VP8 | MEDIA_CODEC_BIT_VP9 | MEDIA_CODEC_BIT_AV1;
   private lastSentKbps = -1;
@@ -149,6 +162,7 @@ export class RemoteSession {
     this.initialRoute = config.initialRoute;
     renderer.resize(config.viewportW, config.viewportH, config.dpr);
     renderer.setKineticStepHandler((x, y, dx, dy) => this.wheel(x, y, dx, dy));
+    renderer.setWillCompositeHandler((snap) => this.emitFrameScroll(snap));
     renderer.setKeyframeRequestHandler((surfaceId) => {
       if (!this.connected) return;
       this.transport.send(
@@ -563,7 +577,6 @@ export class RemoteSession {
             clearColor: msg.clearColor,
           });
         }
-        this.syncScroll(false);
         break;
       }
       case "MultiplayerState": {
@@ -591,17 +604,44 @@ export class RemoteSession {
     }
   }
 
-  /** Reports the document scroll offset (for cursor hit-testing), at most every `scrollSyncIntervalMs`. */
-  private syncScroll(force: boolean): void {
-    const sc = this.renderer.scroll.documentScrollOffsets();
-    const x = Math.round(sc.localX);
-    const y = Math.round(sc.localY);
+  /**
+   * Emits the exact sub-pixel scroll & document-to-viewport transform being composited
+   * on the current frame (only when it actually changed).
+   */
+  private emitFrameScroll(snap: FrameScrollSnapshot): void {
     const last = this.lastScrollSync;
-    if (x === last.x && y === last.y) return;
+    if (
+      Math.abs(snap.localX - last.x) <= 0.005 &&
+      Math.abs(snap.localY - last.y) <= 0.005 &&
+      Math.abs(snap.mpScrollY - last.mpScrollY) <= 0.005 &&
+      Math.abs(snap.viewScale - last.viewScale) <= 1e-5 &&
+      Math.abs(snap.viewOriginX - last.viewOriginX) <= 0.005 &&
+      Math.abs(snap.viewOriginY - last.viewOriginY) <= 0.005
+    ) {
+      return;
+    }
     const now = this.host.now();
-    if (!force && now - last.atMs < this.config.scrollSyncIntervalMs) return;
-    this.lastScrollSync = { x, y, atMs: now };
-    this.emit({ type: "scrollSync", localX: sc.localX, localY: sc.localY });
+    if (this.config.scrollSyncIntervalMs > 0 && now - last.atMs < this.config.scrollSyncIntervalMs) {
+      return;
+    }
+    this.lastScrollSync = {
+      x: snap.localX,
+      y: snap.localY,
+      mpScrollY: snap.mpScrollY,
+      viewScale: snap.viewScale,
+      viewOriginX: snap.viewOriginX,
+      viewOriginY: snap.viewOriginY,
+      atMs: now,
+    };
+    this.emit({
+      type: "scrollSync",
+      localX: snap.localX,
+      localY: snap.localY,
+      mpScrollY: snap.mpScrollY,
+      viewScale: snap.viewScale,
+      viewOriginX: snap.viewOriginX,
+      viewOriginY: snap.viewOriginY,
+    });
   }
 
   private resetScrollState(): void {
@@ -610,6 +650,15 @@ export class RemoteSession {
     this.renderer.scroll.reset();
     this.renderer.resetViewZoom();
     this.renderer.setMultiplayerScroll(0);
+    this.lastScrollSync = {
+      x: Number.NaN,
+      y: Number.NaN,
+      mpScrollY: Number.NaN,
+      viewScale: Number.NaN,
+      viewOriginX: Number.NaN,
+      viewOriginY: Number.NaN,
+      atMs: 0,
+    };
     if (this.mpScrollTimer !== null) {
       globalThis.clearTimeout(this.mpScrollTimer);
       this.mpScrollTimer = null;
@@ -656,7 +705,6 @@ export class RemoteSession {
     if (pred.changed) {
       this.renderer.noteLocalScroll();
       this.renderer.markDirty();
-      this.syncScroll(false);
     }
     this.scrollCoalescer.enqueue({
       seq: this.inputSeq,
@@ -672,7 +720,6 @@ export class RemoteSession {
 
   private cancelFling(): void {
     this.renderer.cancelFling();
-    this.syncScroll(true);
   }
 
   private key(kind: 0 | 1, modifiers: number, code: string, key: string, text: string): void {

@@ -26,6 +26,16 @@ import { computeMultiplayerSceneFit, computeSceneFit } from "./viewport";
 export type RenderMode = "MainThread" | "OffscreenWorker";
 export type RenderCanvas = HTMLCanvasElement | OffscreenCanvas;
 
+/** Exact scroll & document-to-viewport camera transform composited for a frame. */
+export interface FrameScrollSnapshot {
+  localX: number;
+  localY: number;
+  mpScrollY: number;
+  viewScale: number;
+  viewOriginX: number;
+  viewOriginY: number;
+}
+
 /**
  * The renderer's own state that its inputs do not rebuild: where the viewer scrolled and
  * zoomed, a fling in flight, a resize awaiting the remote reflow. Together with the resources
@@ -261,6 +271,7 @@ export class BrowsishRenderer {
   private kineticAnchorY = 0;
   private kineticLastTickMs = 0;
   private onKineticStep: ((x: number, y: number, dx: number, dy: number) => void) | null = null;
+  private onWillComposite: ((snap: FrameScrollSnapshot) => void) | null = null;
 
   // Perf counters
   private wireBytesTotal = 0;
@@ -531,6 +542,10 @@ export class BrowsishRenderer {
 
   setKeyframeRequestHandler(handler: ((surfaceId: bigint) => void) | null): void {
     this.onKeyframeRequest = handler;
+  }
+
+  setWillCompositeHandler(handler: ((snap: FrameScrollSnapshot) => void) | null): void {
+    this.onWillComposite = handler;
   }
 
   startFling(x: number, y: number, vxPxPerMs: number, vyPxPerMs: number): boolean {
@@ -1279,6 +1294,12 @@ export class BrowsishRenderer {
       this.dirty = true;
     }
 
+    // Notify main-thread overlays BEFORE budgeted display-list compilation and GPU replay
+    // so scrollSync arrives in time for the same browser vsync even when new layers compile.
+    if (this.dirty && this.latestScene) {
+      this.notifyWillComposite(this.latestScene);
+    }
+
     if (this.pendingDisplayLists.size > 0) {
       // While actively scrolling, compile only brand-new layers before composite()
       // so slow full-page recompiles never delay presenting the scrolled frame.
@@ -1363,14 +1384,9 @@ export class BrowsishRenderer {
     this.dirty = state.dirty;
   }
 
-  private composite(scene: SceneFrameMsg): void {
-    const t0 = performance.now();
-    const ck = this.ck;
-    const canvas = this.surface.getCanvas();
+  private computeCompositeCamera(scene: SceneFrameMsg) {
     const cssW = this.cssWidth > 0 ? this.cssWidth : this.canvasEl.width / (this.dpr || 1);
     const cssH = this.cssHeight > 0 ? this.cssHeight : this.canvasEl.height / (this.dpr || 1);
-    const pxPerCssX = cssW > 0 ? this.canvasEl.width / cssW : this.dpr;
-    const pxPerCssY = cssH > 0 ? this.canvasEl.height / cssH : this.dpr;
     const zoom = this.viewZoom.getState();
     const awaitingResizeMatch =
       this.host.now() < this.pendingResizeUntilMs &&
@@ -1388,10 +1404,53 @@ export class BrowsishRenderer {
       : this.multiplayerActive
         ? computeMultiplayerSceneFit(cssW, cssH, scene.viewportW, scene.viewportH, this.mpScrollY)
         : computeSceneFit(cssW, cssH, scene.viewportW, scene.viewportH);
+    return { cssW, cssH, zoom, fit };
+  }
+
+  private notifyWillComposite(scene: SceneFrameMsg): void {
+    if (!this.onWillComposite) return;
+    const { zoom, fit } = this.computeCompositeCamera(scene);
+    const doc = this.scroll.documentScrollOffsets();
+    const viewScale = fit.scale * zoom.scale;
+    const viewOriginX = (fit.offsetX - doc.localX * fit.scale) * zoom.scale + zoom.panX;
+    const viewOriginY = (fit.offsetY - doc.localY * fit.scale) * zoom.scale + zoom.panY;
+    this.onWillComposite({
+      localX: doc.localX,
+      localY: doc.localY,
+      mpScrollY: this.mpScrollY,
+      viewScale,
+      viewOriginX,
+      viewOriginY,
+    });
+  }
+
+  private composite(scene: SceneFrameMsg): void {
+    const t0 = performance.now();
+    const ck = this.ck;
+    const canvas = this.surface.getCanvas();
+    const { cssW, cssH, zoom, fit } = this.computeCompositeCamera(scene);
+    const pxPerCssX = cssW > 0 ? this.canvasEl.width / cssW : this.dpr;
+    const pxPerCssY = cssH > 0 ? this.canvasEl.height / cssH : this.dpr;
     const visTop = this.multiplayerActive ? this.mpScrollY : 0;
     const visBottom = this.multiplayerActive
       ? this.mpScrollY + cssH / (fit.scale > 0 ? fit.scale : 1)
       : scene.viewportH;
+
+    // Emit camera transform for direct composite() callers like resize() (deduplicated in session).
+    if (this.onWillComposite) {
+      const doc = this.scroll.documentScrollOffsets();
+      const viewScale = fit.scale * zoom.scale;
+      const viewOriginX = (fit.offsetX - doc.localX * fit.scale) * zoom.scale + zoom.panX;
+      const viewOriginY = (fit.offsetY - doc.localY * fit.scale) * zoom.scale + zoom.panY;
+      this.onWillComposite({
+        localX: doc.localX,
+        localY: doc.localY,
+        mpScrollY: this.mpScrollY,
+        viewScale,
+        viewOriginX,
+        viewOriginY,
+      });
+    }
 
     canvas.save();
     if (zoom.scale < 1 || fit.letterboxed) {
