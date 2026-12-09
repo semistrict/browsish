@@ -57,7 +57,7 @@ pnpm build && curl -s -X POST localhost:4747/api/extensions/<id>/reload
 Open `http://127.0.0.1:4747`, click the extension in the toolbar strip, and the real popup
 appears under its button, over the page.
 
-## Preinstalled extensions (bundled policy)
+## Bundled Chrome policy (preinstalled extensions)
 
 Every Browsish instance, local or deployed, on any profile, runs with the managed Chrome
 policy its bundle ships: [`chromium/policies/managed/*.json`](../chromium/policies/managed/),
@@ -66,29 +66,23 @@ Chrome reads machine policy from that directory instead of `/etc/chromium/polici
 `BROWSISH_POLICY_DIR=<dir>` points it elsewhere, e.g. at an empty directory to run
 without it).
 
-The policy force-installs [loopin](https://github.com/semistrict/loopin)
-(`bckkdkglbcghhkppcpdigcpgjccdggig`, the id its manifest `key` fixes) from the Chrome Web
-Store and pins it to the toolbar. Being policy, it is there in a fresh profile, after a
-restart and after a profile reset, and cannot be disabled or uninstalled (the API refuses);
-`location` is `policy`.
+By default the bundled policy sets `DeveloperToolsAvailability` to `1` (allowed everywhere)
+and does not force-install any extensions. Chrome's default blocks DevTools on
+policy-installed extensions, and Browsish streams and drives every target, popups and side
+panels included, over DevTools: without it a force-installed extension's popup never loads
+in Browsish.
 
-**Updates.** Chrome keeps it up to date from its `update_url`: a loopin release
-(`pnpm --filter @loopin/extension run deploy`, which publishes to the Web Store) reaches
-instances at Chrome's next extension update check once the store has published it, with no
-Browsish rebuild. Nothing in Browsish pins a loopin version. To preinstall another
-extension, add it to `ExtensionSettings` in that file and rebuild the bundle.
+To preinstall an extension in every instance, add an entry under `ExtensionSettings` in
+`chromium/policies/managed/browsish.json` (`installation_mode: "force_installed"`,
+`update_url`, and optionally `toolbar_pin: "force_pinned"`) and rebuild the bundle. A
+policy-installed extension is present in fresh profiles and after restarts/resets, cannot be
+disabled or uninstalled (`location` is `policy`), and Chrome keeps it updated from its
+`update_url`. To test an unpacked build of an id owned by policy, run a local instance with
+`BROWSISH_POLICY_DIR` set to an empty directory.
 
-The policy also sets `DeveloperToolsAvailability` to `1` (allowed everywhere). Chrome's
-default blocks DevTools on policy-installed extensions, and Browsish streams and drives
-every target, popups and side panels included, over DevTools: without it a force-installed
-extension's popup never loads in Browsish.
-
-Because policy owns that id, an unpacked loopin build cannot be loaded over it. To try an
-unreleased loopin build, run a local instance with `BROWSISH_POLICY_DIR` set to an empty
-directory and load it unpacked.
-
-`tests/e2e/test_bundled_policy.mjs` checks all of this for every extension the bundle's
-policy force-installs (it needs access to the Web Store).
+`tests/e2e/test_bundled_policy.mjs` verifies the bundled policy (and checks install,
+pinning, refusal to disable/uninstall, popup streaming, and restart persistence for any
+extension it force-installs).
 
 ## Remote (Cloudflare) sessions
 

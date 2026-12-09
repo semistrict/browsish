@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // End-to-end test of the managed Chrome policy a Browsish bundle ships
-// (`<bundle>/policies/managed/*.json`, from chromium/policies/): every extension it
-// force-installs is there in a fresh profile, enabled, with the id policy names, and
-// stays so. It checks, for each force-installed extension:
+// (`<bundle>/policies/managed/*.json`, from chromium/policies/): verifies
+// DeveloperToolsAvailability=1, confirms Loopin is not force-installed by default,
+// and for any extension the policy does force-install checks:
 //   - a fresh profile gets it from its update URL, enabled, installed by policy, pinned
 //     when policy pins it;
 //   - it cannot be disabled or uninstalled;
@@ -10,7 +10,6 @@
 //     (`/ws/surface?tab=<id>`) as the client shows it;
 //   - after a restart on the same profile it is still installed and enabled.
 //
-// Needs network access to the extensions' update URLs (the Chrome Web Store).
 // Usage: node tests/e2e/test_bundled_policy.mjs --bin target/release/browsish-chrome/browsish
 
 import assert from "node:assert/strict";
@@ -30,7 +29,7 @@ const { values: opts } = parseArgs({
 });
 assert.ok(opts.bin, "pass --bin");
 
-// The extension every Browsish instance must have, pinned (docs/EXTENSIONS.md).
+// Loopin is no longer force-installed by default; Browsish supports native tab access MCPs.
 const LOOPIN_ID = "bckkdkglbcghhkppcpdigcpgjccdggig";
 
 // BVS envelope message types (docs/PROTOCOL.md).
@@ -38,17 +37,19 @@ const HELLO_ACK = 0x01;
 const DEFINE_DISPLAY_LIST = 0x04;
 const SCENE_FRAME = 0x06;
 
-/** The extensions the bundle's managed policy force-installs, with their settings. */
-async function forceInstalled(bin) {
+/** Reads merged managed policy JSON and force-installed extensions from the bundle. */
+async function readBundledPolicy(bin) {
   const dir = path.join(path.dirname(await fs.realpath(bin)), "policies", "managed");
+  const merged = {};
   const found = [];
   for (const file of (await fs.readdir(dir)).filter((f) => f.endsWith(".json")).sort()) {
     const policy = JSON.parse(await fs.readFile(path.join(dir, file), "utf8"));
+    Object.assign(merged, policy);
     for (const [id, settings] of Object.entries(policy.ExtensionSettings ?? {})) {
       if (settings.installation_mode === "force_installed") found.push({ id, ...settings });
     }
   }
-  return found;
+  return { merged, forceInstalled: found };
 }
 
 /** Waits for the message types `wanted` on surface `tabId`'s viewer connection. */
@@ -89,10 +90,13 @@ async function expectRefused(base, route, method) {
   return body.error;
 }
 
-const expected = await forceInstalled(opts.bin);
-const loopin = expected.find((e) => e.id === LOOPIN_ID);
-assert.ok(loopin, `the bundle's policy force-installs loopin (${LOOPIN_ID})`);
-assert.equal(loopin.toolbar_pin, "force_pinned", "the bundle's policy pins loopin");
+const { merged: policy, forceInstalled: expected } = await readBundledPolicy(opts.bin);
+assert.equal(policy.DeveloperToolsAvailability, 1, "bundled policy enables DevTools everywhere");
+assert.equal(
+  expected.find((e) => e.id === LOOPIN_ID),
+  undefined,
+  `the bundle's policy does not force-install loopin (${LOOPIN_ID})`,
+);
 const profile = await fs.mkdtemp(path.join(os.tmpdir(), "browsish-policy-e2e-profile-"));
 const fixtureServer = await startFixtureServer();
 const fixtureUrl = `http://127.0.0.1:${fixtureServer.address().port}/`;
@@ -105,6 +109,20 @@ try {
   const pageTab = await waitFor("page tab on the fixture", async () =>
     (await api(browsish.base, "/api/tabs")).tabs.find((t) => t.kind === "tab" && t.url.startsWith(fixtureUrl)),
   );
+
+  const initialExtensions = (await api(browsish.base, "/api/extensions")).extensions;
+  assert.equal(
+    initialExtensions.find((e) => e.id === LOOPIN_ID),
+    undefined,
+    `fresh profile does not have loopin (${LOOPIN_ID}) installed`,
+  );
+  if (expected.length === 0) {
+    assert.deepEqual(
+      initialExtensions.filter((e) => e.location === "policy"),
+      [],
+      "fresh profile has no policy-installed extensions",
+    );
+  }
 
   for (const want of expected) {
     console.log(`1. ${want.id}: a fresh profile has it, enabled, installed by policy`);
@@ -146,15 +164,17 @@ try {
     }
   }
 
-  console.log("4. After a restart on the same profile they are still installed and enabled");
-  await browsish.stop();
-  browsish = await launch();
-  for (const want of expected) {
-    const ext = await waitFor(`${want.id} after restart`, async () =>
-      (await api(browsish.base, "/api/extensions")).extensions.find((e) => e.id === want.id && e.enabled),
-      30_000,
-    );
-    assert.equal(ext.location, "policy");
+  if (expected.length > 0) {
+    console.log("4. After a restart on the same profile they are still installed and enabled");
+    await browsish.stop();
+    browsish = await launch();
+    for (const want of expected) {
+      const ext = await waitFor(`${want.id} after restart`, async () =>
+        (await api(browsish.base, "/api/extensions")).extensions.find((e) => e.id === want.id && e.enabled),
+        30_000,
+      );
+      assert.equal(ext.location, "policy");
+    }
   }
 
   console.log("PASS bundled policy e2e");
