@@ -8,11 +8,13 @@
 //
 // A tab link (the Share buttons') reaches one tab, named by `<boot id>.<tab id>` (see
 // crates/browsish-server/src/tab_link.rs), and only the requests that tab needs (tabLinkReaches).
+// Share locks it to the site (registrable domain) its tab showed unless asked not to: the
+// container then shows and drives the tab only while it is on that site.
 //
 // The Worker mints short links: /i/<12 characters>/, an ID naming a record in the link registry
 // (link_registry.ts), short enough for an agent to copy. Before those, and still from mint.mjs
 // (which mints offline, with no registry to write to), tokens are HS256 JWTs ({m, i, u?, t?,
-// exp}) signed with SHARED_SECRET; both kinds open the same way. A tab link's mode is "tr" or "trw" rather than "r" or "rw", so a Worker from
+// s?, exp}) signed with SHARED_SECRET; both kinds open the same way. A tab link's mode is "tr" or "trw" rather than "r" or "rw", so a Worker from
 // before tab links refuses it instead of opening the whole browser. Legacy v1 tokens
 // (<r|rw>.<instanceId>.<sig>) still verify.
 
@@ -27,6 +29,11 @@ export interface Capability {
   startUrl: string | null;
   /** The one tab a tab link reaches (`<boot id>.<tab id>`); null for the whole browser. */
   tab: string | null;
+  /**
+   * The site (registrable domain, as tab_link.rs `site_of` names it) a tab link is locked to;
+   * null for one that reaches the tab on any site, and for the whole browser.
+   */
+  site: string | null;
 }
 
 export interface VerifiedLink extends Capability {
@@ -50,6 +57,19 @@ const JWT_TOKEN_RE = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/;
 const LEGACY_SIG_BYTES = 16; // 128-bit truncated HMAC-SHA256
 const JWT_HEADER_B64 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"; // {"alg":"HS256","typ":"JWT"}
 export const TAB_KEY_RE = /^[0-9a-f]{16}\.[1-9][0-9]{0,9}$/;
+/** A site as the container names one: a lowercase ASCII host, or a bracketed IPv6 address. */
+export const SITE_RE = /^(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*|\[[0-9a-f:.]+\])$/;
+const MAX_SITE_LENGTH = 253;
+
+export function isSite(value: unknown): value is string {
+  return typeof value === "string" && value.length <= MAX_SITE_LENGTH && SITE_RE.test(value);
+}
+
+/** Whether `cap` names its tab and site well: a site only on a tab link. */
+export function isWellFormedTarget(cap: Pick<Capability, "tab" | "site">): boolean {
+  if (cap.tab === null) return cap.site === null;
+  return TAB_KEY_RE.test(cap.tab) && (cap.site === null || isSite(cap.site));
+}
 const TAB_MODES = { r: "tr", rw: "trw" } as const;
 type TokenMode = AccessMode | (typeof TAB_MODES)[AccessMode];
 
@@ -82,13 +102,14 @@ export async function mintLinkToken(
   cap: Capability,
   nowSec: number = nowSeconds(),
 ): Promise<string> {
-  const payload: { m: TokenMode; i: string; u?: string; t?: string; exp: number } = {
+  const payload: { m: TokenMode; i: string; u?: string; t?: string; s?: string; exp: number } = {
     m: cap.tab ? TAB_MODES[cap.mode] : cap.mode,
     i: cap.instanceId,
     exp: nowSec + LINK_TTL_SEC,
   };
   if (cap.startUrl) payload.u = cap.startUrl;
   if (cap.tab) payload.t = cap.tab;
+  if (cap.site) payload.s = cap.site;
   const payloadB64 = base64UrlEncode(new TextEncoder().encode(JSON.stringify(payload)));
   const signingInput = `${JWT_HEADER_B64}.${payloadB64}`;
   return `${signingInput}.${await jwtSignature(secret, signingInput)}`;
@@ -129,6 +150,7 @@ export async function verifyLinkToken(
       instanceId,
       startUrl: null,
       tab: null,
+      site: null,
       opensUntil: UNEXPIRING_LINKS_OPEN_UNTIL_SEC,
       expired: nowSec > UNEXPIRING_LINKS_OPEN_UNTIL_SEC,
     };
@@ -141,7 +163,7 @@ export async function verifyLinkToken(
   if (!(await constantTimeEqual(suppliedSig, expectedSig))) return null;
 
   let header: { alg?: unknown };
-  let payload: { m?: unknown; i?: unknown; u?: unknown; t?: unknown; exp?: unknown };
+  let payload: { m?: unknown; i?: unknown; u?: unknown; t?: unknown; s?: unknown; exp?: unknown };
   try {
     header = decodeBase64UrlJson(headerB64);
     payload = decodeBase64UrlJson(payloadB64);
@@ -166,16 +188,22 @@ export async function verifyLinkToken(
     if (!startUrl) return null;
   }
 
-  // A tab link names its tab; a whole-browser link names none.
+  // A tab link names its tab, and maybe the site it is locked to; a whole-browser link neither.
   if (tabLink !== (payload.t !== undefined)) return null;
   if (tabLink && (typeof payload.t !== "string" || !TAB_KEY_RE.test(payload.t))) return null;
   const tab = tabLink ? (payload.t as string) : null;
+  let site: string | null = null;
+  if (payload.s !== undefined) {
+    if (!tabLink || !isSite(payload.s)) return null;
+    site = payload.s;
+  }
 
   return {
     mode,
     instanceId: payload.i,
     startUrl,
     tab,
+    site,
     opensUntil,
     expired: nowSec > opensUntil,
   };

@@ -20,7 +20,7 @@ import {
 
 const SECRET = "test-shared-secret";
 const NOW = 1_700_000_000; // before LEGACY_GRANTS_ACCEPTED_UNTIL_SEC
-const CAP = { mode: "rw", instanceId: "u-0123456789-browser", startUrl: null, tab: null };
+const CAP = { mode: "rw", instanceId: "u-0123456789-browser", startUrl: null, tab: null, site: null };
 const SHORT = /^[0-9A-Za-z]{12}$/;
 
 /** A browser: its grant store and the Worker's view of it, on a clock the test moves. */

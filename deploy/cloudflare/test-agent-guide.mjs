@@ -14,6 +14,7 @@ const LINK = {
   instanceId: "u-0123456789-browser",
   mode: "rw",
   tab: null,
+  site: null,
   opensUntil: 1_800_000_600,
   tokens: {
     access: "a1.Acc3ss",
@@ -91,6 +92,11 @@ test("read-only and tab links offer no control, but still say how to keep access
   assert.doesNotMatch(tab, /api\/cdp|api\/tabs|_browsish\/boot/);
   assert.match(tab, /single tab/);
   assert.match(tab, /BROWSISH_GRANT=g1\.Gr4nt/);
+  assert.doesNotMatch(tab, /locked to/);
+
+  const locked = renderAgentGuide({ ...LINK, tab: "00000189abcdef01.7", site: "github.com" });
+  assert.match(locked, /locked to github\.com: the tab shows only while it is on a page of github\.com, and can be used/);
+  assert.doesNotMatch(renderAgentGuide({ ...LINK, mode: "r", tab: "00000189abcdef01.7", site: "github.com" }), /can be used/);
 });
 
 test("a link that does not open tells an agent why, and how to refresh a saved grant", () => {

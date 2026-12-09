@@ -2086,9 +2086,17 @@ async fn ws_handler(
             requested_tab: params.get("tab").and_then(|v| v.parse::<u32>().ok()),
             media_split,
         },
-        tab_link::TabScope::Tab(tab_id) => Viewer::Tab { tab_id, media_split },
+        tab_link::TabScope::Tab(tab_id) => Viewer::Tab {
+            tab_id,
+            site: tab_link::SiteLock::from_headers(&headers),
+            media_split,
+        },
         // No tab has id 0: the viewer learns its tab has closed.
-        tab_link::TabScope::Gone => Viewer::Tab { tab_id: 0, media_split },
+        tab_link::TabScope::Gone => Viewer::Tab {
+            tab_id: 0,
+            site: tab_link::SiteLock::from_headers(&headers),
+            media_split,
+        },
     };
     let read_only = is_read_only(&headers);
     let viewer_name = viewer_name_from_headers(&headers);
@@ -2106,6 +2114,7 @@ async fn media_stream_handler(
 ) -> impl IntoResponse {
     let requested_tab = params.get("tab").and_then(|v| v.parse::<u32>().ok());
     let scope = tab_link::tab_scope(&headers, &state.boot_id);
+    let site = tab_link::SiteLock::from_headers(&headers).filter(|_| scope != tab_link::TabScope::Browser);
     let (wire_tx, wire_rx) = mpsc::channel::<Vec<u8>>(128);
 
     tokio::spawn(async move {
@@ -2127,7 +2136,7 @@ async fn media_stream_handler(
         };
 
         if let Some((tid, sess)) = pick_target(&state) {
-            let sub_id = sess.attach_media(raw_tx.clone());
+            let sub_id = sess.attach_media(raw_tx.clone(), site.as_ref().map(tab_link::SiteLock::scope));
             active = Some((tid, sess, sub_id));
         }
 
@@ -2147,7 +2156,7 @@ async fn media_stream_handler(
                             if let Some((_, prev, sub_id)) = active.take() {
                                 prev.detach_if(sub_id);
                             }
-                            let sub_id = next_s.attach_media(raw_tx.clone());
+                            let sub_id = next_s.attach_media(raw_tx.clone(), site.as_ref().map(tab_link::SiteLock::scope));
                             active = Some((next_id, next_s, sub_id));
                         }
                     } else if let Some((_, prev, sub_id)) = active.take() {
@@ -2240,6 +2249,8 @@ async fn list_tabs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                     "kind": t.kind.as_str(),
                     "extension_id": t.extension_id,
                     "devtools_id": pool.devtools_ids.get(&t.tab_id),
+                    // What a Share link to the tab is locked to (see tab_link.rs).
+                    "site": tab_link::site_of(&meta.url),
                     "url": meta.url,
                     "title": meta.title,
                     "is_loading": meta.is_loading,
@@ -2793,7 +2804,7 @@ impl SessionExit {
 }
 
 /// What a BVS connection shows.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Viewer {
     /// The active browser tab (`?tab=` picks one), following tab switches. Tab
     /// management, navigation and the shared viewport go through these connections.
@@ -2804,8 +2815,12 @@ enum Viewer {
     /// One extension popup or side panel, which the client draws over or beside the
     /// page (see [`surfaces`]).
     Surface { tab_id: u32 },
-    /// One tab only, for a tab link (see [`tab_link`]).
-    Tab { tab_id: u32, media_split: bool },
+    /// One tab only, for a tab link (see [`tab_link`]), locked to a site or not.
+    Tab {
+        tab_id: u32,
+        site: Option<tab_link::SiteLock>,
+        media_split: bool,
+    },
 }
 
 fn hello_ack(session_id: &str) -> ServerMessage {
@@ -2962,13 +2977,14 @@ async fn drive_viewer(
             .await;
             SessionExit::Normal
         }
-        Viewer::Tab { tab_id, media_split } if chromium => {
+        Viewer::Tab { tab_id, site, media_split } if chromium => {
             tab_link::drive_tab_session(
                 session_id,
                 inbound_rx,
                 outbound_tx,
                 state,
                 tab_id,
+                site,
                 read_only,
                 media_split,
                 viewer_name,
@@ -3078,6 +3094,7 @@ async fn drive_chromium_session(
                             out_tx.clone(),
                             Arc::clone(&known),
                             sub_filter,
+                            None,
                         );
                         if last_media_kbps > 0 {
                             next_s.apply_last_mile_kbps(last_media_kbps);
@@ -3140,6 +3157,7 @@ async fn drive_chromium_session(
                                         out_tx.clone(),
                                         Arc::clone(&known),
                                         sub_filter,
+                                        None,
                                     );
                                     active = Some((tid, s, sub_id));
                                 }
@@ -3219,6 +3237,7 @@ async fn drive_chromium_session(
                                 out_tx.clone(),
                                 Arc::clone(&known),
                                 sub_filter,
+                                None,
                             );
                             if last_media_kbps > 0 {
                                 session.apply_last_mile_kbps(last_media_kbps);
@@ -3299,6 +3318,7 @@ async fn drive_chromium_session(
                                         out_tx.clone(),
                                         Arc::clone(&known),
                                         sub_filter,
+                                        None,
                                     );
                                     if last_media_kbps > 0 {
                                         s.apply_last_mile_kbps(last_media_kbps);
@@ -3339,6 +3359,7 @@ async fn drive_chromium_session(
                                     out_tx.clone(),
                                     Arc::clone(&known),
                                     sub_filter,
+                                    None,
                                 );
                                 if last_media_kbps > 0 {
                                     s.apply_last_mile_kbps(last_media_kbps);
@@ -3370,6 +3391,7 @@ async fn drive_chromium_session(
                                             out_tx.clone(),
                                             Arc::clone(&known),
                                             sub_filter,
+                                            None,
                                         );
                                         if last_media_kbps > 0 {
                                             next_s.apply_last_mile_kbps(last_media_kbps);
@@ -3406,6 +3428,7 @@ async fn drive_chromium_session(
                                                 out_tx.clone(),
                                                 Arc::clone(&known),
                                                 sub_filter,
+                                                None,
                                             );
                                             if last_media_kbps > 0 {
                                                 fresh.apply_last_mile_kbps(last_media_kbps);

@@ -56,6 +56,8 @@ export interface AgentGuide {
   mode: AccessMode;
   /** The one tab a tab link shows; null for the whole browser. */
   tab: string | null;
+  /** The site a tab link is locked to, if it is. */
+  site: string | null;
   /** When the link stops opening on new devices (Unix seconds). */
   opensUntil: number;
   /** Credentials this request made for the client. */
@@ -145,10 +147,14 @@ open the link in a web browser.
 `;
 
   if (link.tab) {
+    const use = link.mode === "rw" ? ", and can be used and navigated only there (going back is always allowed)" : "";
+    const lock = link.site
+      ? `\nIt is locked to ${link.site}: the tab shows only while it is on a page of ${link.site}${use}.\n`
+      : "";
     return `${header}
 This link shares a single tab, to watch${link.mode === "rw" ? " and use" : ""} in a web browser. It offers no API and no
 DevTools (CDP) access, and it stops working when the tab closes.
-
+${lock}
 ${keepAccess(link)}`;
   }
 

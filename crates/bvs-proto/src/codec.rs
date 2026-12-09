@@ -30,6 +30,7 @@ pub const MSG_CONTEXT_MENU: u8 = 0x13;
 pub const MSG_CONFIGURE_EXTERNAL_VIDEO: u8 = 0x14;
 pub const MSG_PRESENT_EXTERNAL_TEXTURE: u8 = 0x15;
 pub const MSG_MULTIPLAYER_STATE: u8 = 0x16;
+pub const MSG_PAGE_WITHHELD: u8 = 0x17;
 
 pub const fn is_media_message(msg_type: u8) -> bool {
     matches!(
@@ -1531,6 +1532,10 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             }
             MSG_MULTIPLAYER_STATE
         }
+        ServerMessage::PageWithheld { withheld } => {
+            w.u8(u8::from(*withheld));
+            MSG_PAGE_WITHHELD
+        }
     };
     let meta = match msg {
         ServerMessage::UpdateExternalTexture { is_keyframe: true, .. } => MEDIA_FLAG_KEYFRAME,
@@ -1999,6 +2004,9 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                 peers,
             })
         }
+        MSG_PAGE_WITHHELD => Ok(ServerMessage::PageWithheld {
+            withheld: r.u8()? != 0,
+        }),
         other => Err(DecodeError::UnknownMessageType(other)),
     }
 }
@@ -2996,6 +3004,10 @@ mod tests {
             decode_server_message(&encode_server_message(&audio)).unwrap(),
             audio
         );
+        for withheld in [true, false] {
+            let msg = ServerMessage::PageWithheld { withheld };
+            assert_eq!(decode_server_message(&encode_server_message(&msg)).unwrap(), msg);
+        }
         let find_res = ServerMessage::FindResult {
             active_match: 2,
             total_matches: 7,

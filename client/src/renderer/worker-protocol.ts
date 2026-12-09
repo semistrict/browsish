@@ -49,6 +49,8 @@ export type RemoteViewEvent =
       canGoForward: boolean;
       isLoading: boolean;
     }
+  /** The page the tab shows is withheld from this viewer, or shown again (main.ts). */
+  | { type: "pageWithheld"; withheld: boolean }
   | { type: "clipboardCopy"; text: string }
   | { type: "tabList"; activeTabId: number; tabs: TabInfo[] }
   | { type: "a11yTree"; treeSeq: bigint; focusedNodeId: number; nodes: AxNode[] }

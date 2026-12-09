@@ -374,6 +374,11 @@ export type ServerMessage =
       sharedViewportW: number;
       sharedViewportH: number;
       peers: MultiplayerPeer[];
+    }
+  | {
+      /** The page the tab shows is outside what this viewer's link reaches (see main.ts). */
+      kind: "PageWithheld";
+      withheld: boolean;
     };
 
 export const MAX_MULTIPLAYER_SEATS = 4;

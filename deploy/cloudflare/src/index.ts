@@ -28,6 +28,7 @@ import {
   type AccessMode,
   type Capability,
   INSTANCE_ID_RE,
+  isSite,
   LINK_TTL_SEC,
   sanitizeStartUrl,
   TAB_KEY_RE,
@@ -205,6 +206,8 @@ const TRUSTED_TS_EXIT_NODE_HEADER = "x-browsish-ts-exit-node";
 const TRUSTED_OWNER_SUB_HEADER = "x-browsish-owner-sub";
 /** A tab link's tab (`<boot id>.<tab id>`); the container reads it too (tab_link.rs). */
 const TRUSTED_TAB_HEADER = "x-browsish-tab";
+/** The site a tab link is locked to; the container enforces it (tab_link.rs). */
+const TRUSTED_SITE_HEADER = "x-browsish-site";
 /** Signed-in viewer display name forwarded to multiplayer presence (stripped from untrusted clients). */
 const TRUSTED_VIEWER_NAME_HEADER = "x-browsish-viewer-name";
 
@@ -499,6 +502,8 @@ function buildInjectedClientSnippet(params: {
   shareLinksPath: string;
   /** The page is a tab link's: it shows one tab. */
   tabLink: boolean;
+  /** The site a tab link is locked to, if it is. */
+  linkSite: string | null;
   linkTtlMinutes: number;
   /** Where the page refreshes this device's access to the link (device_grants.ts TOKEN_PATH). */
   tokenPath: string;
@@ -665,15 +670,17 @@ function buildInjectedClientSnippet(params: {
 
   // text may be a promise, such as a link minted on click. A ClipboardItem built from a promise
   // keeps the click's permission to write while the text arrives, which Safari requires.
-  function copyWithFeedback(btn, text, origLabel) {
-    const done = () => {
-      btn.textContent = "copied!";
-      btn.classList.add("browsish-share-copied");
-      setTimeout(() => {
-        btn.textContent = origLabel;
-        btn.classList.remove("browsish-share-copied");
-      }, 1500);
-    };
+  // \`copiedLabel\` (a string, or a promise of one) says what was copied.
+  function copyWithFeedback(btn, text, origLabel, copiedLabel) {
+    const done = () =>
+      Promise.resolve(copiedLabel).then((label) => {
+        btn.textContent = label || "copied!";
+        btn.classList.add("browsish-share-copied");
+        setTimeout(() => {
+          btn.textContent = origLabel;
+          btn.classList.remove("browsish-share-copied");
+        }, 1500);
+      });
     const textPromise = Promise.resolve(text);
     const fallback = () => {
       textPromise.then(
@@ -694,19 +701,56 @@ function buildInjectedClientSnippet(params: {
     }
   }
 
+  // Shared links reach their tab only while it is on the site it shows now, unless the sharer
+  // unticks "lock to site". A tab link locked to a site shares that lock (the Worker sees to it).
+  let shareLocked = true;
+  const shareLockBoxes = [];
+  function shareLockControl() {
+    const label = document.createElement("label");
+    label.className = "browsish-share-lock";
+    if (CFG.linkSite) {
+      label.textContent = "links reach " + CFG.linkSite + " only";
+      return label;
+    }
+    label.title = "Shared links show and use this tab only while it is on the site it is on now";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = shareLocked;
+    box.addEventListener("change", () => {
+      shareLocked = box.checked;
+      for (const other of shareLockBoxes) other.checked = shareLocked;
+    });
+    shareLockBoxes.push(box);
+    label.append(box, document.createTextNode("lock to site"));
+    return label;
+  }
+
   // Links open on a new device only for CFG.linkTtlMinutes, so each Share click mints a fresh one.
   // The tab the page shows (the client keeps it on body[data-tab-id]).
   function freshShareLink(which) {
+    const query = new URLSearchParams();
     const shown = document.body.dataset.tabId;
-    const query = shown ? "?tab=" + encodeURIComponent(shown) : "";
-    return fetch(CFG.shareLinksPath + query, { cache: "no-store" })
+    if (shown) query.set("tab", shown);
+    if (!shareLocked) query.set("site", "any");
+    const qs = query.toString();
+    return fetch(CFG.shareLinksPath + (qs ? "?" + qs : ""), { cache: "no-store" })
       .then((res) =>
         res.json().catch(() => ({})).then((body) => {
           if (!res.ok) throw new Error(body.message || "Could not create a link. Try again.");
           if (typeof body[which] !== "string") throw new Error("Could not create a link. Try again.");
-          return body[which];
+          return { url: body[which], site: typeof body.site === "string" ? body.site : null };
         }),
       );
+  }
+
+  function copyShareLink(btn, which, origLabel) {
+    const link = freshShareLink(which);
+    copyWithFeedback(
+      btn,
+      link.then((l) => l.url),
+      origLabel,
+      link.then((l) => (l.site ? "copied · " + l.site + " only" : "copied!"), () => null),
+    );
   }
 
   function shareLinkTitle(kind) {
@@ -1244,6 +1288,29 @@ function buildInjectedClientSnippet(params: {
       .browsish-share-group.in-menu .browsish-share-row .browsish-share-btn:hover {
         border-color: #38bdf8;
       }
+      .browsish-share-lock {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        color: #94a3b8;
+        font-size: 11px;
+        white-space: nowrap;
+        cursor: pointer;
+        user-select: none;
+      }
+      .browsish-share-lock input {
+        margin: 0;
+        accent-color: #38bdf8;
+      }
+      .browsish-share-group.in-menu .browsish-share-lock {
+        padding: 2px 8px 4px;
+      }
+      .browsish-share-lock.in-drawer {
+        grid-column: 1 / -1;
+        justify-content: center;
+        padding: 2px 0 4px;
+        font-size: 12.5px;
+      }
       .browsish-acct-row {
         display: flex;
         align-items: center;
@@ -1435,6 +1502,10 @@ function buildInjectedClientSnippet(params: {
     if (CFG.tabLink) {
       document.body.classList.add("browsish-tablink");
     }
+    // The client names it when the tab leaves the site (main.ts onPageWithheld).
+    if (CFG.linkSite) {
+      document.body.dataset.linkSite = CFG.linkSite;
+    }
     if (CFG.mode === "r") {
       document.body.classList.add("browsish-readonly");
       const badge = document.createElement("span");
@@ -1616,7 +1687,7 @@ function buildInjectedClientSnippet(params: {
     btnRead.className = "browsish-share-btn";
     btnRead.textContent = menuCloudSlot ? "Share read" : "share read";
     btnRead.title = shareLinkTitle("read-only");
-    btnRead.addEventListener("click", () => copyWithFeedback(btnRead, freshShareLink("readUrl"), menuCloudSlot ? "Share read" : "share read"));
+    btnRead.addEventListener("click", () => copyShareLink(btnRead, "readUrl", menuCloudSlot ? "Share read" : "share read"));
     shareRow.appendChild(btnRead);
 
     if (CFG.mode === "rw") {
@@ -1625,11 +1696,14 @@ function buildInjectedClientSnippet(params: {
       btnWrite.className = "browsish-share-btn write";
       btnWrite.textContent = menuCloudSlot ? "Share write" : "share write";
       btnWrite.title = shareLinkTitle("read/write");
-      btnWrite.addEventListener("click", () => copyWithFeedback(btnWrite, freshShareLink("readWriteUrl"), menuCloudSlot ? "Share write" : "share write"));
+      btnWrite.addEventListener("click", () => copyShareLink(btnWrite, "readWriteUrl", menuCloudSlot ? "Share write" : "share write"));
       shareRow.appendChild(btnWrite);
     }
     if (menuCloudSlot) {
       group.appendChild(shareRow);
+      group.appendChild(shareLockControl());
+    } else {
+      shareRow.appendChild(shareLockControl());
     }
 
     if (ownsBrowserControls) {
@@ -2663,13 +2737,16 @@ function buildInjectedClientSnippet(params: {
       }
 
       const mReadBtn = addMobileBtn("Share read", {}, () => {
-        copyWithFeedback(mReadBtn, freshShareLink("readUrl"), "Share read");
+        copyShareLink(mReadBtn, "readUrl", "Share read");
       });
       if (CFG.mode === "rw") {
         const mWriteBtn = addMobileBtn("Share write", {}, () => {
-          copyWithFeedback(mWriteBtn, freshShareLink("readWriteUrl"), "Share write");
+          copyShareLink(mWriteBtn, "readWriteUrl", "Share write");
         });
       }
+      const mLock = shareLockControl();
+      mLock.classList.add("in-drawer");
+      grid.appendChild(mLock);
 
       if (ownsBrowserControls) {
         const desktopTsBtn = document.getElementById("browsish-ts-btn");
@@ -2827,10 +2904,10 @@ export class BrowsishContainer extends DurableObject<Env> {
    * Whether the browser start a tab link's `tab` key names is the one running. Tabs do not
    * survive the browser stopping, so a tab link never starts, wakes or upgrades it; a start
    * already under way (a cold boot, an upgrade, a live snapshot) is waited out first. A container
-   * that reports no boot id predates tab links and would show the whole browser, so it never
-   * serves one.
+   * that reports no boot id predates tab links and would show the whole browser, and one that
+   * reports no tab sites predates locking them, so neither serves such a link.
    */
-  private async isUpForTabLink(tab: string): Promise<boolean> {
+  private async isUpForTabLink(tab: string, site: string | null): Promise<boolean> {
     await this.startingPromise?.catch(() => {});
     const container = this.ctx.container;
     if (
@@ -2844,8 +2921,14 @@ export class BrowsishContainer extends DurableObject<Env> {
       const res = await container
         .getTcpPort(BROWSISH_PORT)
         .fetch("http://container/api/tabs", { signal: AbortSignal.timeout(3000) });
-      const data = res.ok ? ((await res.json()) as { boot_id?: unknown }) : null;
-      return typeof data?.boot_id === "string" && tab.startsWith(`${data.boot_id}.`);
+      const data = res.ok
+        ? ((await res.json()) as { boot_id?: unknown; tabs?: Array<{ tab_id?: unknown; site?: unknown }> })
+        : null;
+      if (typeof data?.boot_id !== "string" || !tab.startsWith(`${data.boot_id}.`)) return false;
+      if (site === null) return true;
+      const tabId = Number(tab.slice(data.boot_id.length + 1));
+      const entry = Array.isArray(data.tabs) ? data.tabs.find((t) => t.tab_id === tabId) : undefined;
+      return entry !== undefined && "site" in entry;
     } catch {
       return false;
     }
@@ -4388,6 +4471,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     const basePath = request.headers.get(TRUSTED_BASE_PATH_HEADER);
     const ownerSubHeader = request.headers.get(TRUSTED_OWNER_SUB_HEADER);
     const tab = request.headers.get(TRUSTED_TAB_HEADER);
+    const site = tab ? request.headers.get(TRUSTED_SITE_HEADER) : null;
     const viewerName = request.headers.get(TRUSTED_VIEWER_NAME_HEADER);
     if (!instanceId || (mode !== "r" && mode !== "rw")) {
       return new Response("Forbidden\n", { status: 403 });
@@ -5311,7 +5395,7 @@ export class BrowsishContainer extends DurableObject<Env> {
 
     const isWsUpgrade =
       request.headers.get("upgrade")?.toLowerCase() === "websocket";
-    if (tab && !(await this.isUpForTabLink(tab))) {
+    if (tab && !(await this.isUpForTabLink(tab, site))) {
       return tabClosedResponse(request, isWsUpgrade);
     }
     // Read-only links may stream the page and the extension popups and side panels
@@ -5448,12 +5532,14 @@ export class BrowsishContainer extends DurableObject<Env> {
     forwarded.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
     forwarded.headers.delete(TRUSTED_OWNER_SUB_HEADER);
     forwarded.headers.delete(TRUSTED_TAB_HEADER);
+    forwarded.headers.delete(TRUSTED_SITE_HEADER);
     forwarded.headers.delete(TRUSTED_VIEWER_NAME_HEADER);
     if (mode === "r") {
       forwarded.headers.set("x-browsish-readonly", "1");
     }
     if (tab) {
       forwarded.headers.set(TRUSTED_TAB_HEADER, tab);
+      if (site !== null) forwarded.headers.set(TRUSTED_SITE_HEADER, site);
     }
     if (viewerName) {
       forwarded.headers.set(TRUSTED_VIEWER_NAME_HEADER, viewerName);
@@ -5542,7 +5628,7 @@ async function buildInstanceUrls(
   record: UserInstanceRecord,
 ): Promise<{ readWriteUrl: string; readUrl: string }> {
   // The owner's own links (dashboard, MCP, desktop app) reach the whole browser.
-  const target = { instanceId: record.instance_id, startUrl: record.start_url, tab: null };
+  const target = { instanceId: record.instance_id, startUrl: record.start_url, tab: null, site: null };
   const registry = linkRegistry(env);
   const [readWriteUrl, readUrl] = await Promise.all([
     mintShortLinkUrl(registry, origin, { ...target, mode: "rw" }),
@@ -5561,15 +5647,22 @@ function linkRegistry(env: Env): LinkRegistry {
   };
 }
 
+/** What a Share click links to (see SHARE_LINKS_PATH), or why it cannot. */
+type ShareTarget = { tab: string; site: string | null; error: null } | { tab: null; site: null; error: string };
+
 /**
- * The tab key (`<boot id>.<tab id>`) a Share click links to: `shownTab`, else the tab the browser
- * shows. Without one, `error` says why, for the Share button to show.
+ * What a Share click links to: the tab `pick` names (a tab link's own key), else its shown tab,
+ * else the tab the browser shows (`<boot id>.<tab id>`); locked, when `lock`, to the site that
+ * tab is on. Without one, `error` says why, for the Share button to show.
  */
-async function tabKeyToShare(
+async function shareTarget(
   env: Env,
   instanceId: string,
-  shownTab: number | null,
-): Promise<{ key: string; error: null } | { key: null; error: string }> {
+  pick: { key: string } | { shownTab: number | null },
+  lock: boolean,
+): Promise<ShareTarget> {
+  const refuse = (error: string): ShareTarget => ({ tab: null, site: null, error });
+  if ("key" in pick && !lock) return { tab: pick.key, site: null, error: null };
   const res = await env.BROWSISH.getByName(instanceId)
     .fetch(
       new Request("http://container/_browsish/internal/tabs", {
@@ -5578,21 +5671,38 @@ async function tabKeyToShare(
     )
     .catch(() => null);
   const tabs = res?.ok
-    ? ((await res.json()) as { running?: boolean; active_tab_id?: number; boot_id?: string | null })
+    ? ((await res.json()) as {
+        running?: boolean;
+        active_tab_id?: number;
+        boot_id?: string | null;
+        tabs?: Array<{ tab_id?: number; site?: unknown }>;
+      })
     : null;
   if (!tabs?.running) {
-    return { key: null, error: "This browser is asleep. Open it, then share a tab." };
+    return refuse("This browser is asleep. Open it, then share a tab.");
   }
   if (!tabs.boot_id) {
-    return {
-      key: null,
-      error: "Sharing a tab needs the latest browser version. Use Update in the menu, then share again.",
-    };
+    return refuse("Sharing a tab needs the latest browser version. Use Update in the menu, then share again.");
   }
-  const key = `${tabs.boot_id}.${shownTab ?? tabs.active_tab_id ?? 0}`;
-  return TAB_KEY_RE.test(key)
-    ? { key, error: null }
-    : { key: null, error: "There is no tab to share yet." };
+  const key = "key" in pick ? pick.key : `${tabs.boot_id}.${pick.shownTab ?? tabs.active_tab_id ?? 0}`;
+  if (!TAB_KEY_RE.test(key)) return refuse("There is no tab to share yet.");
+  if (!lock) return { tab: key, site: null, error: null };
+
+  const entry = key.startsWith(`${tabs.boot_id}.`)
+    ? tabs.tabs?.find((t) => t.tab_id === Number(key.slice(tabs.boot_id!.length + 1)))
+    : undefined;
+  if (!entry) return refuse("This tab has closed.");
+  if (!("site" in entry)) {
+    return refuse(
+      "Locking a link to its tab's site needs the latest browser version (Update, in the browser's menu). Until then, untick \"lock to site\" to share it.",
+    );
+  }
+  if (!isSite(entry.site)) {
+    return refuse(
+      "This tab is not on a website, so its link cannot be locked to one. Open a site in it, or untick \"lock to site\".",
+    );
+  }
+  return { tab: key, site: entry.site, error: null };
 }
 
 async function fetchContainerStatus(
@@ -6597,6 +6707,7 @@ async function openCapabilityLink(
       instanceId: link.instanceId,
       mode: link.mode,
       tab: link.tab,
+      site: link.site,
       opensUntil: link.opensUntil,
       tokens: admission.tokens,
       isDevice: admission.device !== null,
@@ -6769,7 +6880,7 @@ async function serveInstance(params: {
   accessExpiresAt: number | null;
 }): Promise<Response> {
   const { request, env, url, token, innerPath, session, ownedBySession, issuerHost } = params;
-  const { mode, instanceId, startUrl, tab } = params.link;
+  const { mode, instanceId, startUrl, tab, site } = params.link;
   const basePath = `/i/${token}/`;
 
   // Block internal DO control routes from ever being reached via capability URLs.
@@ -6788,21 +6899,27 @@ async function serveInstance(params: {
 
   // Fresh links for the Share buttons, minted per click: a link copied from the page would have
   // expired by the time a page open for a while shares it. Shared links reach one tab: a tab
-  // link's own, else the tab the browser shows.
+  // link's own, else the tab the browser shows. They are locked to the site that tab is on
+  // unless asked not to (?site=any); a locked tab link shares its own lock, never a wider one.
   if (innerPath === SHARE_LINKS_PATH && request.method === "GET") {
     // A whole-browser viewer names the tab it shows (?tab=); it may reach any tab anyway.
     const shown = url.searchParams.get("tab");
-    const found = tab
-      ? { key: tab, error: null }
-      : await tabKeyToShare(env, instanceId, shown && /^[1-9][0-9]{0,9}$/.test(shown) ? Number(shown) : null);
-    if (!found.key) {
+    const found =
+      tab && site
+        ? { tab, site, error: null }
+        : await shareTarget(
+            env,
+            instanceId,
+            tab ? { key: tab } : { shownTab: shown && /^[1-9][0-9]{0,9}$/.test(shown) ? Number(shown) : null },
+            url.searchParams.get("site") !== "any",
+          );
+    if (!found.tab) {
       return Response.json(
         { error: "no_tab", message: found.error },
         { status: 409, headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } },
       );
     }
-    const sharedTab = found.key;
-    const target = { instanceId, startUrl, tab: sharedTab };
+    const target = { instanceId, startUrl, tab: found.tab, site: found.site };
     const [readUrl, readWriteUrl] = await Promise.all([
       mintShortLinkUrl(linkRegistry(env), url.origin, { ...target, mode: "r" }),
       mode === "rw"
@@ -6810,7 +6927,7 @@ async function serveInstance(params: {
         : Promise.resolve(null),
     ]);
     return Response.json(
-      { readUrl, readWriteUrl },
+      { readUrl, readWriteUrl, site: found.site },
       { headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } },
     );
   }
@@ -6867,6 +6984,7 @@ async function serveInstance(params: {
             [TRUSTED_INSTANCE_HEADER]: instanceId,
             [TRUSTED_MODE_HEADER]: mode,
             ...(tab ? { [TRUSTED_TAB_HEADER]: tab } : {}),
+            ...(tab && site ? { [TRUSTED_SITE_HEADER]: site } : {}),
             "Content-Type": "application/json",
           },
           body: body === undefined ? undefined : JSON.stringify(body),
@@ -6916,6 +7034,11 @@ async function serveInstance(params: {
     doRequest.headers.set(TRUSTED_TAB_HEADER, tab);
   } else {
     doRequest.headers.delete(TRUSTED_TAB_HEADER);
+  }
+  if (tab && site) {
+    doRequest.headers.set(TRUSTED_SITE_HEADER, site);
+  } else {
+    doRequest.headers.delete(TRUSTED_SITE_HEADER);
   }
   // The link's credentials are the Worker's business; the browser never needs them.
   const forwardedCookies = withoutDeviceCredentials(request.headers.get("cookie"));
@@ -7049,6 +7172,7 @@ async function serveInstance(params: {
       instanceLabel: trackedRecord?.label ?? null,
       shareLinksPath: `${basePath}${SHARE_LINKS_PATH.slice(1)}`,
       tabLink: Boolean(tab),
+      linkSite: tab ? site : null,
       linkTtlMinutes: LINK_TTL_SEC / 60,
       tokenPath: `${basePath}${TOKEN_PATH.slice(1)}`,
       accessExpiresIn:

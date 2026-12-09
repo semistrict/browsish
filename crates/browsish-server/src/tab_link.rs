@@ -15,6 +15,12 @@
 //! A read/write tab link drives its tab on web pages only: it navigates to http(s) and
 //! about:blank, its input is dropped while the tab shows anything else (chrome://, file://),
 //! and tabs the page opens while it is watched stay in the background (see `targets.rs`).
+//!
+//! The Share buttons lock a tab link to the registrable domain its tab showed (`x-browsish-site`,
+//! see [`site_of`]) unless asked not to. A locked link reaches its tab only while the tab shows a
+//! page of that site: elsewhere the page is withheld from its viewers (they get `PageWithheld`
+//! and nothing of the page, see `PageScope`), their input is dropped, and the only way they can
+//! move the tab is back. They navigate within the site only.
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,14 +29,15 @@ use axum::extract::{Request as AxumRequest, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
-use bvs_producer_chromium::{ChromiumSession, ClientKnownResources, SubscriberFilter};
-use bvs_proto::{ClientMessage, decode_client_message, encode_server_message};
+use bvs_producer_chromium::{ChromiumSession, ClientKnownResources, PageScope, SubscriberFilter};
+use bvs_proto::{ClientMessage, NavActionKind, ServerMessage, decode_client_message, encode_server_message};
 use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::{AppState, SessionExit, hello_ack, is_self_nested, normalize_url};
 
 pub(crate) const TAB_HEADER: &str = "x-browsish-tab";
+pub(crate) const SITE_HEADER: &str = "x-browsish-site";
 pub(crate) const WS_CLOSE_TAB_CLOSED: u16 = 4012;
 pub(crate) const WS_CLOSE_TAB_CLOSED_REASON: &str = "browsish:tab-closed";
 
@@ -66,6 +73,51 @@ pub(crate) fn tab_scope(headers: &HeaderMap, boot_id: &str) -> TabScope {
         Ok(tab_id) if boot == boot_id && tab_id != 0 => TabScope::Tab(tab_id),
         _ => TabScope::Gone,
     }
+}
+
+/// The site a web page belongs to: its host's registrable domain under the Public Suffix List,
+/// private suffixes included (so `a.herokuapp.com` and `b.herokuapp.com` are sites of their own),
+/// or the host itself when it has none (an IP address, `localhost`, a bare public suffix). None
+/// for anything but an http(s) page.
+pub(crate) fn site_of(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(match parsed.host()? {
+        url::Host::Domain(host) => {
+            let host = host.trim_end_matches('.');
+            psl::domain_str(host).unwrap_or(host).to_owned()
+        }
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => format!("[{ip}]"),
+    })
+}
+
+/// The site a tab link is locked to, from the edge's `x-browsish-site` header.
+#[derive(Debug, Clone)]
+pub(crate) struct SiteLock(Arc<str>);
+
+impl SiteLock {
+    /// None for an unlocked link. A header that does not read as text locks the link to no site.
+    pub(crate) fn from_headers(headers: &HeaderMap) -> Option<Self> {
+        let value = headers.get(SITE_HEADER)?;
+        Some(Self(value.to_str().unwrap_or_default().into()))
+    }
+
+    pub(crate) fn admits(&self, url: &str) -> bool {
+        !self.0.is_empty() && site_of(url).is_some_and(|site| *site == *self.0)
+    }
+
+    pub(crate) fn scope(&self) -> PageScope {
+        let lock = self.clone();
+        Arc::new(move |url: &str| lock.admits(url))
+    }
+}
+
+/// Whether a tab link (locked to `site`, if any) reaches the page at `url`: drives it, and sees it.
+fn reaches(site: Option<&SiteLock>, url: &str) -> bool {
+    is_web_url(url) && site.is_none_or(|site| site.admits(url))
 }
 
 /// Refuses a tab link's requests to anything browser-wide: every `/api/*` route and the
@@ -158,8 +210,8 @@ fn keep_tab_visible(state: &AppState, tab_id: u32, keep: bool) {
     }
 }
 
-/// Drives a tab link's viewer of `tab_id` (0 for a tab that is gone) until it disconnects or
-/// the tab closes.
+/// Drives a tab link's viewer of `tab_id` (0 for a tab that is gone), locked to `site` if any,
+/// until it disconnects or the tab closes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn drive_tab_session(
     session_id: &str,
@@ -167,6 +219,7 @@ pub(crate) async fn drive_tab_session(
     out_tx: mpsc::Sender<Vec<u8>>,
     state: Arc<AppState>,
     tab_id: u32,
+    site: Option<SiteLock>,
     read_only: bool,
     media_split: bool,
     viewer_name: Option<String>,
@@ -197,8 +250,17 @@ pub(crate) async fn drive_tab_session(
     let peer_id = peer.peer_id;
     let client_id = u64::from(peer_id);
 
+    let site = site.as_ref();
     let send_tab_list = |last: &mut Vec<u8>| {
-        let msg = state.tab_pool.lock().unwrap().single_tab_list_message(tab_id);
+        let mut msg = state.tab_pool.lock().unwrap().single_tab_list_message(tab_id);
+        // A page withheld from the viewer stays nameless too.
+        if let (Some(site), ServerMessage::TabList { tabs, .. }) = (site, &mut msg) {
+            for tab in tabs.iter_mut().filter(|t| !site.admits(&t.url)) {
+                tab.url.clear();
+                tab.title.clear();
+                tab.favicon_url.clear();
+            }
+        }
         let bytes = encode_server_message(&msg);
         if bytes != *last {
             *last = bytes.clone();
@@ -263,6 +325,7 @@ pub(crate) async fn drive_tab_session(
                                 out_tx.clone(),
                                 Arc::clone(&known),
                                 sub_filter,
+                                site.map(SiteLock::scope),
                             );
                             watching = Some((watch, sub_id));
                         }
@@ -313,14 +376,14 @@ pub(crate) async fn drive_tab_session(
                     | ClientMessage::MediaFeedback { .. } => {}
                     ClientMessage::Navigate { url } => {
                         let url = normalize_url(&url);
-                        if is_web_url(&url) {
+                        if reaches(site, &url) {
                             state.activity.record_input();
                             session.handle_client_message_from(client_id, ClientMessage::Navigate { url });
                         }
                     }
                     ClientMessage::PointerEvent { seq, kind, button, x, y, modifiers } => {
                         state.multiplayer.update_pointer(peer_id, kind, button, x, y);
-                        if is_web_url(&session.meta_snapshot().url) {
+                        if reaches(site, &session.meta_snapshot().url) {
                             state.activity.record_input();
                             session.handle_client_message_from(
                                 client_id,
@@ -332,7 +395,7 @@ pub(crate) async fn drive_tab_session(
                         if kind == bvs_proto::KeyKind::Down && state.multiplayer.note_typing(peer_id) {
                             crate::multiplayer::schedule_typing_expiry(Arc::clone(&state.multiplayer));
                         }
-                        if is_web_url(&session.meta_snapshot().url) {
+                        if reaches(site, &session.meta_snapshot().url) {
                             state.activity.record_input();
                             session.handle_client_message_from(
                                 client_id,
@@ -344,7 +407,7 @@ pub(crate) async fn drive_tab_session(
                         if !text.is_empty() && state.multiplayer.note_typing(peer_id) {
                             crate::multiplayer::schedule_typing_expiry(Arc::clone(&state.multiplayer));
                         }
-                        if is_web_url(&session.meta_snapshot().url) {
+                        if reaches(site, &session.meta_snapshot().url) {
                             state.activity.record_input();
                             session.handle_client_message_from(
                                 client_id,
@@ -352,8 +415,18 @@ pub(crate) async fn drive_tab_session(
                             );
                         }
                     }
+                    // Out of its site, a locked link can still step back.
+                    ClientMessage::NavAction { action: NavActionKind::Back }
+                        if site.is_some() && is_web_url(&session.meta_snapshot().url) =>
+                    {
+                        state.activity.record_input();
+                        session.handle_client_message_from(
+                            client_id,
+                            ClientMessage::NavAction { action: NavActionKind::Back },
+                        );
+                    }
                     other => {
-                        if is_web_url(&session.meta_snapshot().url) {
+                        if reaches(site, &session.meta_snapshot().url) {
                             if other.is_user_input() {
                                 state.activity.record_input();
                             }
@@ -417,6 +490,54 @@ mod tests {
         assert_eq!(first.len(), 16);
         assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(first, new_boot_id());
+    }
+
+    #[test]
+    fn a_site_is_a_registrable_domain_under_the_whole_public_suffix_list() {
+        for (url, site) in [
+            ("https://github.com/semistrict", "github.com"),
+            ("https://gist.github.com/x", "github.com"),
+            ("http://WWW.Example.CO.UK./path", "example.co.uk"),
+            ("https://my-app.herokuapp.com/", "my-app.herokuapp.com"),
+            ("https://someone.github.io/page", "someone.github.io"),
+            ("https://herokuapp.com/", "herokuapp.com"),
+            ("http://localhost:8080/x", "localhost"),
+            ("http://192.168.1.10/", "192.168.1.10"),
+            ("http://[::1]:3000/", "[::1]"),
+            ("https://bücher.example/", "xn--bcher-kva.example"),
+        ] {
+            assert_eq!(site_of(url).as_deref(), Some(site), "{url}");
+        }
+        for url in ["about:blank", "chrome://settings", "file:///etc/hosts", "data:text/html,x", ""] {
+            assert_eq!(site_of(url), None, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn a_locked_link_reaches_its_site_only() {
+        let mut h = HeaderMap::new();
+        assert!(SiteLock::from_headers(&h).is_none());
+        h.insert(SITE_HEADER, "github.com".parse().unwrap());
+        let lock = SiteLock::from_headers(&h).unwrap();
+        for url in ["https://github.com/", "http://api.github.com/x", "https://gist.github.com/"] {
+            assert!(reaches(Some(&lock), url), "{url}");
+            assert!((lock.scope())(url), "{url}");
+        }
+        for url in [
+            "https://github.io/",
+            "https://evilgithub.com/",
+            "https://github.com.evil.com/",
+            "about:blank",
+            "chrome://settings",
+        ] {
+            assert!(!reaches(Some(&lock), url), "{url}");
+        }
+        assert!(reaches(None, "https://anywhere.example/"));
+
+        // A header that does not read as text locks the link to nothing.
+        h.insert(SITE_HEADER, axum::http::HeaderValue::from_bytes(b"gith\xffub.com").unwrap());
+        let garbled = SiteLock::from_headers(&h).unwrap();
+        assert!(!garbled.admits("https://github.com/"));
     }
 
     #[test]

@@ -12,7 +12,7 @@ import {
 
 const SECRET = "test-shared-secret";
 const NOW = 1_800_000_000;
-const CAP = { mode: "rw", instanceId: "u-0123456789-browser", startUrl: "https://example.com/", tab: null };
+const CAP = { mode: "rw", instanceId: "u-0123456789-browser", startUrl: "https://example.com/", tab: null, site: null };
 const TAB = "00000189abcdef01.7";
 
 const b64url = (buf) => Buffer.from(buf).toString("base64url");
@@ -49,6 +49,7 @@ test("a read-only link stays read-only", async () => {
     instanceId: CAP.instanceId,
     startUrl: null,
     tab: null,
+    site: null,
     opensUntil: NOW + LINK_TTL_SEC,
     expired: false,
   });
@@ -67,6 +68,17 @@ test("a tab link names its tab, and a malformed tab claim is refused", async () 
   assert.equal(JSON.parse(Buffer.from(payload, "base64url")).m, "trw");
   const readOnly = await mintLinkToken(SECRET, { ...CAP, mode: "r", tab: TAB }, NOW);
   assert.equal((await verifyLinkToken(SECRET, readOnly, NOW)).mode, "r");
+});
+
+test("a tab link may be locked to a site; a whole-browser link may not, nor to a malformed one", async () => {
+  for (const site of ["github.com", "my-app.herokuapp.com", "192.168.1.10", "[::1]", "xn--bcher-kva.example"]) {
+    const token = await mintLinkToken(SECRET, { ...CAP, tab: TAB, site }, NOW);
+    assert.equal((await verifyLinkToken(SECRET, token, NOW)).site, site);
+  }
+  assert.equal(await verifyLinkToken(SECRET, hs256({ m: "rw", i: CAP.instanceId, s: "github.com", exp: NOW + 60 }), NOW), null);
+  for (const s of ["", "GitHub.com", "github.com/", "a b.com", "evil.com:443", 7, null, "x".repeat(254)]) {
+    assert.equal(await verifyLinkToken(SECRET, hs256({ m: "tr", i: CAP.instanceId, t: TAB, s, exp: NOW + 60 }), NOW), null, String(s));
+  }
 });
 
 test("a tab link reaches its tab's page, stream and media, and nothing browser-wide", () => {
@@ -124,6 +136,7 @@ test("links minted before expiry existed open until the cutoff", async () => {
     instanceId: CAP.instanceId,
     startUrl: null,
     tab: null,
+    site: null,
     opensUntil: UNEXPIRING_LINKS_OPEN_UNTIL_SEC,
     expired: false,
   });

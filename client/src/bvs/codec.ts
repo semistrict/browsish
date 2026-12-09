@@ -731,6 +731,8 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
         peers,
       };
     }
+    case 0x17:
+      return { kind: "PageWithheld", withheld: p.u8() !== 0 };
     default:
       throw new Error(`Unknown BVS server message 0x${msgType.toString(16)}`);
   }

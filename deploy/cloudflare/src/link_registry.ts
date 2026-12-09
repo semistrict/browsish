@@ -16,8 +16,8 @@ import {
   type AccessMode,
   type Capability,
   INSTANCE_ID_RE,
+  isWellFormedTarget,
   LINK_TTL_SEC,
-  TAB_KEY_RE,
   type VerifiedLink,
 } from "./capability_link.ts";
 import type { SqlExec } from "./device_grants.ts";
@@ -54,6 +54,7 @@ interface LinkRow {
   mode: string;
   start_url: string | null;
   tab: string | null;
+  site: string | null;
   opens_until: number;
 }
 
@@ -63,6 +64,7 @@ function toRecord(row: LinkRow): LinkRecord {
     instanceId: row.instance_id,
     startUrl: row.start_url,
     tab: row.tab,
+    site: row.site,
     opensUntil: row.opens_until,
   };
 }
@@ -79,10 +81,16 @@ export class LinkStore {
       mode TEXT NOT NULL,
       start_url TEXT,
       tab TEXT,
+      site TEXT,
       opens_until INTEGER NOT NULL,
       opened INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL
     )`);
+    // Shards made before links were locked to sites.
+    const columns = sql.exec("PRAGMA table_info(links)").toArray() as { name: string }[];
+    if (!columns.some((c) => c.name === "site")) {
+      sql.exec("ALTER TABLE links ADD COLUMN site TEXT");
+    }
     sql.exec("CREATE INDEX IF NOT EXISTS links_instance ON links (instance_id, opens_until)");
     sql.exec("CREATE INDEX IF NOT EXISTS links_unopened ON links (opened, opens_until)");
   }
@@ -92,18 +100,20 @@ export class LinkStore {
    * starts with this store's `shard`.
    */
   mint(shard: string, cap: Capability, now: number): string {
-    if (!INSTANCE_ID_RE.test(cap.instanceId) || (cap.tab !== null && !TAB_KEY_RE.test(cap.tab))) {
+    if (!INSTANCE_ID_RE.test(cap.instanceId) || !isWellFormedTarget(cap)) {
       throw new Error("Malformed link capability");
     }
     const open = this.sql
       .exec(
         `SELECT id FROM links
-         WHERE instance_id = ? AND mode = ? AND start_url IS ? AND tab IS ? AND opens_until >= ?
+         WHERE instance_id = ? AND mode = ? AND start_url IS ? AND tab IS ? AND site IS ?
+           AND opens_until >= ?
          ORDER BY opens_until DESC LIMIT 1`,
         cap.instanceId,
         cap.mode,
         cap.startUrl,
         cap.tab,
+        cap.site,
         now + LINK_TTL_SEC / 2,
       )
       .toArray() as { id: string }[];
@@ -113,13 +123,14 @@ export class LinkStore {
       const taken = this.sql.exec("SELECT 1 FROM links WHERE id = ?", id).toArray().length > 0;
       if (taken) continue;
       this.sql.exec(
-        `INSERT INTO links (id, instance_id, mode, start_url, tab, opens_until, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO links (id, instance_id, mode, start_url, tab, site, opens_until, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         cap.instanceId,
         cap.mode,
         cap.startUrl,
         cap.tab,
+        cap.site,
         now + LINK_TTL_SEC,
         now,
       );
@@ -130,7 +141,7 @@ export class LinkStore {
   get(id: string): LinkRecord | null {
     const rows = this.sql
       .exec(
-        "SELECT id, instance_id, mode, start_url, tab, opens_until FROM links WHERE id = ?",
+        "SELECT id, instance_id, mode, start_url, tab, site, opens_until FROM links WHERE id = ?",
         id,
       )
       .toArray() as LinkRow[];

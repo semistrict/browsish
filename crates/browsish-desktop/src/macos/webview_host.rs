@@ -1783,6 +1783,10 @@ fn server_msg_to_js_event(msg: &ServerMessage) -> Option<Value> {
                 "peers": wire_peers,
             }))
         }
+        ServerMessage::PageWithheld { withheld } => Some(json!({
+            "type": "pageWithheld",
+            "withheld": withheld,
+        })),
         // Rendering-only messages stay 100% in native Rust + Metal GPU!
         ServerMessage::HelloAck { .. }
         | ServerMessage::DefineFont { .. }

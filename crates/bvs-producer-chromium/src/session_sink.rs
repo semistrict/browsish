@@ -7,6 +7,8 @@ use bvs_proto::{
     LayerQuad, LayerQuadKind, ServerMessage, content_id, decode_server_message,
     encode_server_message, is_media_message,
 };
+
+use crate::scene_resources::{SceneResources, scene_resources};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 
@@ -68,12 +70,38 @@ impl SubscriberFilter {
     }
 }
 
+/// The pages a subscriber may see, by URL (a tab link locked to a site). While the session shows
+/// a page outside its scope, the subscriber is sent a `PageWithheld` and nothing of that page;
+/// once a page within it shows, it is sent what the page draws, and never resources only
+/// earlier pages drew.
+pub type PageScope = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 struct ActiveSubscriber {
     id: u64,
     client_id: u64,
     tx: mpsc::Sender<Vec<u8>>,
     known: Arc<Mutex<ClientKnownResources>>,
     filter: SubscriberFilter,
+    scope: Option<PageScope>,
+    /// The page shown is outside `scope`.
+    withheld: bool,
+    /// The latest scene was drawn before a page within `scope` showed: the next scene comes
+    /// with the resources it draws.
+    awaiting_scene: bool,
+}
+
+impl ActiveSubscriber {
+    fn wants_ui(&self) -> bool {
+        !self.withheld && self.filter.wants_ui()
+    }
+
+    fn wants_media(&self) -> bool {
+        !self.withheld && self.filter.wants_media()
+    }
+
+    fn in_scope(&self, url: &str) -> bool {
+        self.scope.as_ref().is_none_or(|scope| scope(url))
+    }
 }
 
 #[derive(Default)]
@@ -95,7 +123,11 @@ struct SessionSnapshot {
     gop_clock: u64,
     last_scene_topology: Option<Vec<(u32, u8, u64)>>,
     latest_scene: Option<Vec<u8>>,
+    /// The page's URL when `latest_scene` came.
+    scene_url: String,
     latest_meta: Option<Vec<u8>>,
+    /// The URL of the page shown, from the latest `PageMeta`.
+    page_url: String,
     latest_cursor_regions: Option<Vec<u8>>,
     latest_a11y: Option<Vec<u8>>,
     /// Per-client acknowledged scroll input sequence numbers so concurrent multiplayer
@@ -129,6 +161,92 @@ fn scene_for_subscriber(snap: &SessionSnapshot, sub: &ActiveSubscriber, frame: &
     }
     let ack = snap.client_scroll_acks.get(&sub.client_id).copied().unwrap_or(0);
     stamp_scene_ack(frame, ack)
+}
+
+fn withheld_frame(withheld: bool) -> Vec<u8> {
+    encode_server_message(&ServerMessage::PageWithheld { withheld })
+}
+
+fn snapshot_display_list(snap: &SessionSnapshot, id: u64) -> Option<&[u8]> {
+    snap.display_lists.get(&id).map(|(_, frame)| frame.as_slice())
+}
+
+/// Enqueues the snapshot's resources `sub` lacks: only those `only` names when given, else all.
+fn send_resources(snap: &SessionSnapshot, sub: &ActiveSubscriber, only: Option<&SceneResources>) {
+    let tx = &sub.tx;
+    if sub.filter.wants_ui() {
+        let mut k = sub.known.lock().unwrap();
+        for (&font_id, (hash, frame)) in &snap.fonts {
+            if only.is_none_or(|o| o.fonts.contains(&font_id))
+                && k.fonts.get(&font_id) != Some(hash)
+                && send_required(tx, frame.clone())
+            {
+                k.fonts.insert(font_id, *hash);
+            }
+        }
+        for (&image_id, frame) in &snap.images {
+            if only.is_none_or(|o| o.images.contains(&image_id))
+                && !k.images.contains(&image_id)
+                && send_required(tx, frame.clone())
+            {
+                k.images.insert(image_id);
+            }
+        }
+        // Send PictureShader child display lists (>= 0x5000...) before outer layer DLs (0x4000...).
+        let mut dls: Vec<(u64, u64, &Vec<u8>)> = snap
+            .display_lists
+            .iter()
+            .filter(|(id, _)| only.is_none_or(|o| o.display_lists.contains(id)))
+            .map(|(&id, (h, f))| (id, *h, f))
+            .collect();
+        dls.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (dl_id, hash, frame) in dls {
+            if k.display_lists.get(&dl_id) != Some(&hash) && send_required(tx, frame.clone()) {
+                k.display_lists.insert(dl_id, hash);
+            }
+        }
+        for (&surface_id, (hash, frame)) in &snap.external_textures {
+            if only.is_none_or(|o| o.surfaces.contains(&surface_id))
+                && k.external_textures.get(&surface_id) != Some(hash)
+                && send_required(tx, frame.clone())
+            {
+                k.external_textures.insert(surface_id, *hash);
+            }
+        }
+    }
+
+    if sub.filter.wants_media() {
+        let drawn = |surface_id: &u64| only.is_none_or(|o| o.surfaces.contains(surface_id));
+        for (_, frame) in snap.external_video_configs.iter().filter(|(id, _)| drawn(id)) {
+            let _ = send_droppable(tx, frame.clone());
+        }
+        for (_, (_, gop)) in snap.external_texture_gops.iter().filter(|(id, _)| drawn(id)) {
+            for frame in gop {
+                let _ = send_droppable(tx, frame.clone());
+            }
+        }
+        for (_, frame) in snap.external_texture_presents.iter().filter(|(id, _)| drawn(id)) {
+            let _ = send_droppable(tx, frame.clone());
+        }
+    }
+}
+
+/// Enqueues what `sub` needs to show the page: the resources it lacks (see [`send_resources`]),
+/// then the latest scene, meta, cursor regions and accessibility tree.
+fn send_snapshot(snap: &SessionSnapshot, sub: &ActiveSubscriber, only: Option<&SceneResources>) {
+    send_resources(snap, sub, only);
+    if !sub.filter.wants_ui() {
+        return;
+    }
+    if let Some(scene) = &snap.latest_scene {
+        let _ = send_droppable(&sub.tx, scene_for_subscriber(snap, sub, scene));
+    }
+    for frame in [&snap.latest_meta, &snap.latest_cursor_regions, &snap.latest_a11y]
+        .into_iter()
+        .flatten()
+    {
+        let _ = send_droppable(&sub.tx, frame.clone());
+    }
 }
 
 pub fn scene_layer_topology(layers: &[LayerQuad]) -> Vec<(u32, u8, u64)> {
@@ -232,103 +350,61 @@ impl SessionSink {
         known: Arc<Mutex<ClientKnownResources>>,
         filter: SubscriberFilter,
     ) -> u64 {
-        self.attach_client(0, tx, known, filter)
+        self.attach_client(0, tx, known, filter, None)
     }
 
+    /// Attaches a subscriber that sees only the pages in `scope` (all when `None`) and enqueues
+    /// what it needs to show the page: the resources not already in `known`, then the latest
+    /// `SceneFrame` and `PageMeta`. Enqueuing under the lock guarantees strict FIFO ordering so
+    /// live frames cannot overtake snapshot resource definitions. Existing subscribers remain
+    /// attached.
     pub fn attach_client(
         &self,
         client_id: u64,
         tx: mpsc::Sender<Vec<u8>>,
         known: Arc<Mutex<ClientKnownResources>>,
         filter: SubscriberFilter,
+        scope: Option<PageScope>,
     ) -> u64 {
         let sub_id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
         subs.retain(|s| !s.tx.is_closed());
 
-        if filter.wants_ui() {
-            let mut k = known.lock().unwrap();
-
-            for (&font_id, (hash, frame)) in &snap.fonts {
-                if k.fonts.get(&font_id) != Some(hash) {
-                    if send_required(&tx, frame.clone()) {
-                        k.fonts.insert(font_id, *hash);
-                    }
-                }
-            }
-            for (&image_id, frame) in &snap.images {
-                if !k.images.contains(&image_id) {
-                    if send_required(&tx, frame.clone()) {
-                        k.images.insert(image_id);
-                    }
-                }
-            }
-            // Send PictureShader child display lists (>= 0x5000...) before outer layer DLs (0x4000...).
-            let mut dls: Vec<(u64, u64, &Vec<u8>)> = snap
-                .display_lists
-                .iter()
-                .map(|(&id, (h, f))| (id, *h, f))
-                .collect();
-            dls.sort_by_key(|a| std::cmp::Reverse(a.0));
-            for (dl_id, hash, frame) in dls {
-                if k.display_lists.get(&dl_id) != Some(&hash) {
-                    if send_required(&tx, frame.clone()) {
-                        k.display_lists.insert(dl_id, hash);
-                    }
-                }
-            }
-            for (&surface_id, (hash, frame)) in &snap.external_textures {
-                if k.external_textures.get(&surface_id) != Some(hash) {
-                    if send_required(&tx, frame.clone()) {
-                        k.external_textures.insert(surface_id, *hash);
-                    }
-                }
-            }
-        }
-
-        if filter.wants_media() {
-            for frame in snap.external_video_configs.values() {
-                let _ = send_droppable(&tx, frame.clone());
-            }
-            for (_, gop) in snap.external_texture_gops.values() {
-                for frame in gop {
-                    let _ = send_droppable(&tx, frame.clone());
-                }
-            }
-            for frame in snap.external_texture_presents.values() {
-                let _ = send_droppable(&tx, frame.clone());
-            }
-        }
-
-        if filter.wants_ui() {
-            if let Some(scene) = &snap.latest_scene {
-                let frame = if client_id == 0 {
-                    scene.clone()
-                } else {
-                    let ack = snap.client_scroll_acks.get(&client_id).copied().unwrap_or(0);
-                    stamp_scene_ack(scene, ack)
-                };
-                let _ = send_droppable(&tx, frame);
-            }
-            if let Some(meta) = &snap.latest_meta {
-                let _ = send_droppable(&tx, meta.clone());
-            }
-            if let Some(regions) = &snap.latest_cursor_regions {
-                let _ = send_droppable(&tx, regions.clone());
-            }
-            if let Some(a11y) = &snap.latest_a11y {
-                let _ = send_droppable(&tx, a11y.clone());
-            }
-        }
-
-        subs.push(ActiveSubscriber {
+        let mut sub = ActiveSubscriber {
             id: sub_id,
             client_id,
             tx,
-            known: Arc::clone(&known),
+            known,
             filter,
-        });
+            scope,
+            withheld: false,
+            awaiting_scene: false,
+        };
+        if sub.scope.is_none() {
+            send_snapshot(snap, &sub, None);
+        } else if !sub.in_scope(&snap.page_url) {
+            sub.withheld = true;
+            if filter.wants_ui() {
+                let _ = send_required(&sub.tx, withheld_frame(true));
+            }
+        } else if snap.latest_scene.is_some() && !sub.in_scope(&snap.scene_url) {
+            // The page has not drawn since it showed.
+            sub.awaiting_scene = filter.wants_ui();
+            if filter.wants_ui()
+                && let Some(meta) = &snap.latest_meta
+            {
+                let _ = send_droppable(&sub.tx, meta.clone());
+            }
+        } else {
+            let drawn = snap
+                .latest_scene
+                .as_deref()
+                .map(|scene| scene_resources(scene, |id| snapshot_display_list(snap, id)))
+                .unwrap_or_default();
+            send_snapshot(snap, &sub, Some(&drawn));
+        }
+        subs.push(sub);
         sub_id
     }
 
@@ -347,7 +423,7 @@ impl SessionSink {
         let (snap, subs) = &mut *guard;
         snap.fonts.insert(font_id, (hash, frame.clone()));
         subs.retain(|s| {
-            if !s.filter.wants_ui() {
+            if !s.wants_ui() {
                 return !s.tx.is_closed();
             }
             let mut k = s.known.lock().unwrap();
@@ -369,7 +445,7 @@ impl SessionSink {
         let (snap, subs) = &mut *guard;
         snap.images.insert(image_id, frame.clone());
         subs.retain(|s| {
-            if !s.filter.wants_ui() {
+            if !s.wants_ui() {
                 return !s.tx.is_closed();
             }
             let mut k = s.known.lock().unwrap();
@@ -406,6 +482,7 @@ impl SessionSink {
             snap.dl_last_sent_ms.remove(id);
             snap.deferred_dls.remove(id);
         }
+        // Withheld subscribers too: it names only ids, and frees what they hold.
         subs.retain(|s| {
             if !s.filter.wants_ui() {
                 return !s.tx.is_closed();
@@ -553,7 +630,7 @@ impl SessionSink {
         frame: &[u8],
     ) {
         subs.retain(|s| {
-            if !s.filter.wants_ui() {
+            if !s.wants_ui() {
                 return !s.tx.is_closed();
             }
             let mut k = s.known.lock().unwrap();
@@ -579,7 +656,7 @@ impl SessionSink {
         snap.external_video_configs
             .insert(surface_id, frame.clone());
         subs.retain(|s| {
-            if !s.filter.wants_media() {
+            if !s.wants_media() {
                 return !s.tx.is_closed();
             }
             send_droppable(&s.tx, frame.clone())
@@ -592,7 +669,7 @@ impl SessionSink {
         snap.external_texture_presents
             .insert(surface_id, frame.clone());
         subs.retain(|s| {
-            if !s.filter.wants_media() {
+            if !s.wants_media() {
                 return !s.tx.is_closed();
             }
             send_droppable(&s.tx, frame.clone())
@@ -638,7 +715,7 @@ impl SessionSink {
                 }
             }
             subs.retain(|s| {
-                if !s.filter.wants_media() {
+                if !s.wants_media() {
                     return !s.tx.is_closed();
                 }
                 send_droppable(&s.tx, frame.clone())
@@ -655,7 +732,7 @@ impl SessionSink {
         snap.external_textures
             .insert(surface_id, (hash, frame.clone()));
         subs.retain(|s| {
-            if !s.filter.wants_ui() {
+            if !s.wants_ui() {
                 return !s.tx.is_closed();
             }
             let mut k = s.known.lock().unwrap();
@@ -675,13 +752,26 @@ impl SessionSink {
     pub fn emit_scene(&self, frame: Vec<u8>) {
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
-        snap.latest_scene = Some(frame.clone());
-        subs.retain(|s| {
-            if !s.filter.wants_ui() {
+        Self::fanout_scene(snap, subs, frame);
+    }
+
+    fn fanout_scene(snap: &mut SessionSnapshot, subs: &mut Vec<ActiveSubscriber>, frame: Vec<u8>) {
+        snap.scene_url.clone_from(&snap.page_url);
+        let mut drawn: Option<SceneResources> = None;
+        subs.retain_mut(|s| {
+            if !s.wants_ui() {
                 return !s.tx.is_closed();
+            }
+            if s.awaiting_scene {
+                s.awaiting_scene = false;
+                let drawn = drawn.get_or_insert_with(|| {
+                    scene_resources(&frame, |id| snapshot_display_list(snap, id))
+                });
+                send_resources(snap, s, Some(drawn));
             }
             send_droppable(&s.tx, scene_for_subscriber(snap, s, &frame))
         });
+        snap.latest_scene = Some(frame);
     }
 
     /// Emits a `SceneFrame` together with its ordered layer topology.
@@ -712,30 +802,41 @@ impl SessionSink {
             }
         }
         snap.last_scene_topology = Some(topology);
-        snap.latest_scene = Some(frame.clone());
-        subs.retain(|s| {
-            if !s.filter.wants_ui() {
-                return !s.tx.is_closed();
-            }
-            send_droppable(&s.tx, scene_for_subscriber(snap, s, &frame))
-        });
+        Self::fanout_scene(snap, subs, frame);
     }
 
-    pub fn emit_meta(&self, frame: Vec<u8>) {
-        self.emit_meta_silent(frame);
+    /// Emits the `PageMeta` `frame` of the page at `url`.
+    pub fn emit_meta(&self, url: &str, frame: Vec<u8>) {
+        self.emit_meta_silent(url, frame);
         if let Some(notify) = &self.on_meta_change {
             let _ = notify.send(());
         }
     }
 
     /// Updates `latest_meta` and forwards to all active subscribers without triggering
-    /// `on_meta_change` (used for cursor-only changes that do not affect `TabList`).
-    pub fn emit_meta_silent(&self, frame: Vec<u8>) {
+    /// `on_meta_change` (used for cursor-only changes that do not affect `TabList`). A page
+    /// leaving a subscriber's scope is withheld from it from here on, and one entering it is
+    /// shown from the next scene.
+    pub fn emit_meta_silent(&self, url: &str, frame: Vec<u8>) {
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
+        let url_changed = snap.page_url != url;
+        if url_changed {
+            snap.page_url = url.to_owned();
+        }
         snap.latest_meta = Some(frame.clone());
-        subs.retain(|s| {
-            if !s.filter.wants_ui() {
+        subs.retain_mut(|s| {
+            if url_changed && s.scope.is_some() {
+                let withheld = !s.in_scope(url);
+                if withheld != s.withheld {
+                    s.withheld = withheld;
+                    s.awaiting_scene = !withheld && s.filter.wants_ui();
+                    if s.filter.wants_ui() && !send_required(&s.tx, withheld_frame(withheld)) {
+                        return false;
+                    }
+                }
+            }
+            if !s.wants_ui() {
                 return !s.tx.is_closed();
             }
             send_droppable(&s.tx, frame.clone())
@@ -747,7 +848,7 @@ impl SessionSink {
         let (snap, subs) = &mut *guard;
         snap.latest_cursor_regions = Some(frame.clone());
         subs.retain(|s| {
-            if !s.filter.wants_ui() {
+            if !s.wants_ui() {
                 return !s.tx.is_closed();
             }
             send_droppable(&s.tx, frame.clone())
@@ -759,7 +860,7 @@ impl SessionSink {
         let (snap, subs) = &mut *guard;
         snap.latest_a11y = Some(frame.clone());
         subs.retain(|s| {
-            if !s.filter.wants_ui() {
+            if !s.wants_ui() {
                 return !s.tx.is_closed();
             }
             send_droppable(&s.tx, frame.clone())
@@ -771,9 +872,9 @@ impl SessionSink {
         let mut guard = self.state.lock().unwrap();
         guard.1.retain(|s| {
             let wanted = if is_media {
-                s.filter.wants_media()
+                s.wants_media()
             } else {
-                s.filter.wants_ui()
+                s.wants_ui()
             };
             if !wanted {
                 return !s.tx.is_closed();
@@ -795,7 +896,7 @@ mod tests {
         sink.emit_display_list(0x4000_0000_0000_0001, b"layer-dl".to_vec());
         sink.emit_display_list(0x5000_0000_0000_0001, b"shader-dl".to_vec());
         sink.emit_scene(b"scene-1".to_vec());
-        sink.emit_meta(b"meta-1".to_vec());
+        sink.emit_meta("https://example.com/", b"meta-1".to_vec());
 
         let known = Arc::new(Mutex::new(ClientKnownResources::default()));
         let (tx1, mut rx1) = mpsc::channel(64);
@@ -1034,12 +1135,14 @@ mod tests {
             tx1,
             Arc::new(Mutex::new(ClientKnownResources::default())),
             SubscriberFilter::All,
+            None,
         );
         sink.attach_client(
             2,
             tx2,
             Arc::new(Mutex::new(ClientKnownResources::default())),
             SubscriberFilter::All,
+            None,
         );
         sink.note_client_scroll_ack(1, 42);
         sink.note_client_scroll_ack(2, 7);
@@ -1066,5 +1169,139 @@ mod tests {
         };
         assert_eq!(a1, 42);
         assert_eq!(a2, 7);
+    }
+
+    mod page_scopes {
+        use super::*;
+        use crate::scene_resources::tests::{display_list_of, glyphs, image, scene_of};
+
+        const HOME: &str = "https://docs.example.com/";
+
+        fn on_example(url: &str) -> bool {
+            url.starts_with("https://docs.example.com/")
+        }
+
+        fn meta(url: &str) -> Vec<u8> {
+            encode_server_message(&ServerMessage::PageMeta {
+                url: url.to_owned(),
+                title: url.to_owned(),
+                cursor: bvs_proto::CursorKind::Default,
+                can_go_back: true,
+                can_go_forward: false,
+                is_loading: false,
+            })
+        }
+
+        fn font(id: u64) -> Vec<u8> {
+            encode_server_message(&ServerMessage::DefineFont {
+                font_id: id,
+                ttc_index: 0,
+                family_hint: format!("font-{id}"),
+                axes: Vec::new(),
+                data: vec![id as u8; 4],
+            })
+        }
+
+        fn layer(id: u64) -> bvs_proto::LayerQuadKind {
+            bvs_proto::LayerQuadKind::DisplayList { display_list_id: id }
+        }
+
+        fn attach_scoped(sink: &SessionSink, filter: SubscriberFilter) -> mpsc::Receiver<Vec<u8>> {
+            let (tx, rx) = mpsc::channel(64);
+            sink.attach_client(
+                7,
+                tx,
+                Arc::new(Mutex::new(ClientKnownResources::default())),
+                filter,
+                Some(Arc::new(on_example)),
+            );
+            rx
+        }
+
+        fn drain(rx: &mut mpsc::Receiver<Vec<u8>>) -> Vec<Vec<u8>> {
+            std::iter::from_fn(|| rx.try_recv().ok()).collect()
+        }
+
+        fn withheld(on: bool) -> Vec<u8> {
+            withheld_frame(on)
+        }
+
+        #[test]
+        fn a_scoped_subscriber_sees_its_pages_and_nothing_of_the_others() {
+            let sink = SessionSink::new(None);
+            let (dl_home, dl_away, dl_back) =
+                (0x4000_0000_0000_0001, 0x4000_0000_0000_0002, 0x4000_0000_0000_0003);
+            sink.emit_meta(HOME, meta(HOME));
+            sink.emit_font(1, font(1));
+            sink.emit_display_list(dl_home, display_list_of(dl_home, vec![glyphs(1)]));
+            let home_scene = scene_of(vec![layer(dl_home)]);
+            sink.emit_scene(home_scene.clone());
+
+            let mut rx = attach_scoped(&sink, SubscriberFilter::All);
+            let (all_tx, mut all_rx) = mpsc::channel(64);
+            sink.attach(all_tx, Arc::new(Mutex::new(ClientKnownResources::default())));
+            assert_eq!(
+                drain(&mut rx),
+                vec![
+                    font(1),
+                    display_list_of(dl_home, vec![glyphs(1)]),
+                    home_scene.clone(),
+                    meta(HOME)
+                ]
+            );
+            drain(&mut all_rx);
+
+            // The tab leaves the site: everything of the page there is withheld.
+            let away = "https://mail.other.com/inbox";
+            sink.emit_meta(away, meta(away));
+            sink.emit_font(2, font(2));
+            sink.emit_image(3, b"away-image".to_vec());
+            sink.emit_display_list(dl_away, display_list_of(dl_away, vec![glyphs(2), image(3)]));
+            sink.emit_scene(scene_of(vec![layer(dl_away)]));
+            sink.emit_a11y(b"away-a11y".to_vec());
+            sink.emit_cursor_regions(b"away-regions".to_vec());
+            sink.emit_transient(b"away-transient".to_vec());
+            assert_eq!(drain(&mut rx), vec![withheld(true)]);
+            assert_eq!(drain(&mut all_rx).len(), 8, "other viewers see the page");
+
+            // Back on the site: shown again, from the page's first scene, with only what it draws.
+            let back = "https://docs.example.com/next";
+            sink.emit_meta(back, meta(back));
+            assert_eq!(drain(&mut rx), vec![withheld(false), meta(back)]);
+            let back_list = display_list_of(dl_back, vec![glyphs(2)]);
+            sink.emit_display_list(dl_back, back_list.clone());
+            let back_scene = scene_of(vec![layer(dl_back)]);
+            sink.emit_scene(back_scene.clone());
+            assert_eq!(drain(&mut rx), vec![back_list, font(2), back_scene]);
+        }
+
+        #[test]
+        fn a_scoped_subscriber_attaching_elsewhere_is_withheld_until_its_site_draws() {
+            let sink = SessionSink::new(None);
+            let away = "https://other.com/";
+            sink.emit_meta(away, meta(away));
+            sink.emit_image(3, b"away-image".to_vec());
+            sink.emit_scene(scene_of(Vec::new()));
+
+            let mut rx = attach_scoped(&sink, SubscriberFilter::All);
+            let mut media_rx = attach_scoped(&sink, SubscriberFilter::MediaOnly);
+            assert_eq!(drain(&mut rx), vec![withheld(true)]);
+            sink.emit_external_texture(9, 5, true, b"away-video".to_vec());
+            assert!(drain(&mut media_rx).is_empty());
+
+            // The site shows but has not drawn yet: its last scene is still the other page's.
+            sink.emit_meta(HOME, meta(HOME));
+            let mut late = attach_scoped(&sink, SubscriberFilter::All);
+            assert_eq!(drain(&mut late), vec![meta(HOME)]);
+            assert_eq!(drain(&mut rx), vec![withheld(false), meta(HOME)]);
+
+            sink.emit_external_texture(9, 5, true, b"home-video".to_vec());
+            assert_eq!(drain(&mut media_rx), vec![b"home-video".to_vec()]);
+            let home_scene = scene_of(Vec::new());
+            sink.emit_scene(home_scene.clone());
+            for rx in [&mut late, &mut rx] {
+                assert_eq!(drain(rx), vec![b"home-video".to_vec(), home_scene.clone()]);
+            }
+        }
     }
 }

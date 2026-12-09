@@ -748,6 +748,11 @@ pub enum ServerMessage {
         shared_viewport_h: f32,
         peers: Vec<MultiplayerPeer>,
     },
+    /// The viewer may not see the page its tab shows (a tab link locked to another site): until
+    /// a `PageWithheld { withheld: false }`, it gets nothing of the page.
+    PageWithheld {
+        withheld: bool,
+    },
 }
 
 pub const MAX_MULTIPLAYER_SEATS: u8 = 4;

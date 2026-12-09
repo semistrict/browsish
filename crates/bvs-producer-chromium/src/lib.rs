@@ -4,6 +4,7 @@ mod display;
 mod font_subsetter;
 mod keys;
 mod oopif;
+mod scene_resources;
 mod session_sink;
 
 use std::collections::HashMap;
@@ -28,7 +29,7 @@ use futures_util::{SinkExt, StreamExt};
 use keys::{cdp_modifiers, virtual_key_code};
 use oopif::OopifComposer;
 use serde_json::{Value, json};
-pub use session_sink::{ClientKnownResources, SessionSink, SubscriberFilter};
+pub use session_sink::{ClientKnownResources, PageScope, SessionSink, SubscriberFilter};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -91,15 +92,35 @@ impl Default for PageMetaState {
     }
 }
 
+/// A page's encoded `PageMeta` and the URL it names, as [`SessionSink::emit_meta`] takes them.
+struct PageMetaFrame {
+    url: String,
+    frame: Vec<u8>,
+}
+
+impl PageMetaFrame {
+    fn emit(self, sink: &SessionSink) {
+        sink.emit_meta(&self.url, self.frame);
+    }
+
+    /// Emits it without notifying the tab list (cursor-only changes).
+    fn emit_silent(self, sink: &SessionSink) {
+        sink.emit_meta_silent(&self.url, self.frame);
+    }
+}
+
 impl PageMetaState {
-    fn to_message(&self) -> ServerMessage {
-        ServerMessage::PageMeta {
+    fn to_frame(&self) -> PageMetaFrame {
+        PageMetaFrame {
             url: self.url.clone(),
-            title: self.title.clone(),
-            cursor: self.cursor,
-            can_go_back: self.can_go_back,
-            can_go_forward: self.can_go_forward,
-            is_loading: self.is_loading,
+            frame: encode_server_message(&ServerMessage::PageMeta {
+                url: self.url.clone(),
+                title: self.title.clone(),
+                cursor: self.cursor,
+                can_go_back: self.can_go_back,
+                can_go_forward: self.can_go_forward,
+                is_loading: self.is_loading,
+            }),
         }
     }
 }
@@ -864,20 +885,24 @@ impl ChromiumSession {
         self.sink.attach_filtered(tx, known, filter)
     }
 
+    /// See [`SessionSink::attach_client`].
     pub fn attach_client(
         &self,
         client_id: u64,
         tx: mpsc::Sender<Vec<u8>>,
         known: Arc<Mutex<ClientKnownResources>>,
         filter: SubscriberFilter,
+        scope: Option<PageScope>,
     ) -> u64 {
-        self.sink.attach_client(client_id, tx, known, filter)
+        self.sink.attach_client(client_id, tx, known, filter, scope)
     }
 
-    pub fn attach_media(&self, tx: mpsc::Sender<Vec<u8>>) -> u64 {
+    /// Attaches a `/media-stream` subscriber, which sees only the pages in `scope` (all when
+    /// `None`).
+    pub fn attach_media(&self, tx: mpsc::Sender<Vec<u8>>, scope: Option<PageScope>) -> u64 {
         let known = Arc::new(Mutex::new(ClientKnownResources::default()));
         self.sink
-            .attach_filtered(tx, known, SubscriberFilter::MediaOnly)
+            .attach_client(0, tx, known, SubscriberFilter::MediaOnly, scope)
     }
 
     /// Feeds the viewer's explicitly constrained last-mile bandwidth (< 5 Mbps)
@@ -932,9 +957,9 @@ impl ChromiumSession {
                 return;
             }
             st.favicon_url = data_url.to_owned();
-            st.to_message()
+            st.to_frame()
         };
-        self.sink.emit_meta(encode_server_message(&meta));
+        meta.emit(&self.sink);
     }
 
     pub fn tab_summary(&self) -> (String, String, bool, String) {
@@ -1605,13 +1630,13 @@ impl ChromiumSession {
                                 let mut st = meta_state.lock().unwrap();
                                 if st.cursor != cursor {
                                     st.cursor = cursor;
-                                    Some(st.to_message())
+                                    Some(st.to_frame())
                                 } else {
                                     None
                                 }
                             };
                             if let Some(meta) = changed_msg {
-                                sink.emit_meta_silent(encode_server_message(&meta));
+                                meta.emit_silent(&sink);
                             }
                         }
                         in_flight.store(false, Ordering::Release);
@@ -2576,9 +2601,9 @@ fn handle_cdp_incoming(
                         let mut st = meta_state.lock().unwrap();
                         st.url = u.to_owned();
                         st.is_loading = true;
-                        st.to_message()
+                        st.to_frame()
                     };
-                    sink.emit_meta(encode_server_message(&meta));
+                    meta.emit(sink);
                     spawn_refresh_nav_meta(cdp.clone(), Arc::clone(meta_state), Arc::clone(sink));
                 }
             }
@@ -2587,9 +2612,9 @@ fn handle_cdp_incoming(
                     let meta = {
                         let mut st = meta_state.lock().unwrap();
                         st.url = u.to_owned();
-                        st.to_message()
+                        st.to_frame()
                     };
-                    sink.emit_meta(encode_server_message(&meta));
+                    meta.emit(sink);
                     spawn_refresh_nav_meta(cdp.clone(), Arc::clone(meta_state), Arc::clone(sink));
                 }
             }
@@ -2601,13 +2626,13 @@ fn handle_cdp_incoming(
                     let mut st = meta_state.lock().unwrap();
                     if method == "Page.loadEventFired" || st.is_loading {
                         st.is_loading = false;
-                        Some(st.to_message())
+                        Some(st.to_frame())
                     } else {
                         None
                     }
                 };
                 if let Some(meta) = maybe_meta {
-                    sink.emit_meta(encode_server_message(&meta));
+                    meta.emit(sink);
                     let _ = a11y_trigger_tx.send(());
                     spawn_refresh_nav_meta(cdp.clone(), Arc::clone(meta_state), Arc::clone(sink));
                 }
@@ -2721,9 +2746,9 @@ fn handle_cdp_incoming(
                     let meta = {
                         let mut st = meta_state.lock().unwrap();
                         st.title = t.to_owned();
-                        st.to_message()
+                        st.to_frame()
                     };
-                    sink.emit_meta(encode_server_message(&meta));
+                    meta.emit(sink);
                 }
             }
             _ => {}
@@ -2777,8 +2802,8 @@ fn spawn_refresh_nav_meta(cdp: Cdp, meta_state: Arc<Mutex<PageMetaState>>, sink:
             updated = true;
         }
         if updated {
-            let meta = meta_state.lock().unwrap().to_message();
-            sink.emit_meta(encode_server_message(&meta));
+            let meta = meta_state.lock().unwrap().to_frame();
+            meta.emit(&sink);
         }
     });
 }
@@ -2879,13 +2904,13 @@ fn process_bvs_envelope(
                     let mut st = ms.lock().unwrap();
                     if st.cursor != cursor {
                         st.cursor = cursor;
-                        Some(st.to_message())
+                        Some(st.to_frame())
                     } else {
                         None
                     }
                 };
                 if let Some(meta) = changed {
-                    sink.emit_meta_silent(encode_server_message(&meta));
+                    meta.emit_silent(&sink);
                 }
             }
             return;

@@ -14,7 +14,7 @@ import { randomBase62 } from "./src/short_token.ts";
 import { memorySql } from "./test-sql.mjs";
 
 const NOW = 1_700_000_000;
-const CAP = { mode: "rw", instanceId: "u-0123456789-browser", startUrl: "https://example.com/", tab: null };
+const CAP = { mode: "rw", instanceId: "u-0123456789-browser", startUrl: "https://example.com/", tab: null, site: null };
 
 /** The registry's shards, each a LinkStore, on a clock the test moves. */
 function registry() {
@@ -58,10 +58,32 @@ test("minting again while a link is open for half its window hands back the same
   assert.notEqual(await mintShortLinkUrl(r, "https://x", CAP), first);
   // A different capability is a different link.
   assert.notEqual(await mintShortLinkUrl(r, "https://x", { ...CAP, mode: "r" }), first);
-  assert.notEqual(
-    await mintShortLinkUrl(r, "https://x", { ...CAP, tab: "00000189abcdef01.7" }),
-    await mintShortLinkUrl(r, "https://x", CAP),
-  );
+  const tab = { ...CAP, tab: "00000189abcdef01.7" };
+  assert.notEqual(await mintShortLinkUrl(r, "https://x", tab), await mintShortLinkUrl(r, "https://x", CAP));
+  // So is the same tab locked to a site, or to another one.
+  const locked = await mintShortLinkUrl(r, "https://x", { ...tab, site: "github.com" });
+  assert.notEqual(locked, await mintShortLinkUrl(r, "https://x", tab));
+  assert.notEqual(locked, await mintShortLinkUrl(r, "https://x", { ...tab, site: "gitlab.com" }));
+  assert.equal(locked, await mintShortLinkUrl(r, "https://x", { ...tab, site: "github.com" }));
+});
+
+test("a link locked to a site opens locked to it", async () => {
+  const r = registry();
+  const cap = { ...CAP, tab: "00000189abcdef01.7", site: "github.com" };
+  const id = /\/i\/([0-9A-Za-z]{12})\/$/.exec(await mintShortLinkUrl(r, "https://x", cap))[1];
+  assert.deepEqual(await resolveShortLink(r, id, free, NOW), { ...cap, opensUntil: NOW + LINK_TTL_SEC, expired: false });
+});
+
+test("a shard from before site locks gains the column and keeps its links", () => {
+  const sql = memorySql();
+  sql.exec(`CREATE TABLE links (
+    id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, mode TEXT NOT NULL, start_url TEXT, tab TEXT,
+    opens_until INTEGER NOT NULL, opened INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+  )`);
+  sql.exec("INSERT INTO links VALUES ('aOldLink0000', ?, 'r', NULL, NULL, ?, 1, ?)", CAP.instanceId, NOW, NOW);
+  const store = new LinkStore(sql);
+  assert.equal(store.get("aOldLink0000").site, null);
+  assert.equal(store.get(store.mint("a", { ...CAP, tab: "00000189abcdef01.7", site: "github.com" }, NOW)).site, "github.com");
 });
 
 test("links nobody opened are forgotten a day after their window; opened ones stay", async () => {
@@ -80,6 +102,8 @@ test("a malformed capability is never stored", () => {
   const store = new LinkStore(memorySql());
   assert.throws(() => store.mint("a", { ...CAP, instanceId: "../x" }, NOW));
   assert.throws(() => store.mint("a", { ...CAP, tab: "7" }, NOW));
+  assert.throws(() => store.mint("a", { ...CAP, site: "github.com" }, NOW), "a site without a tab");
+  assert.throws(() => store.mint("a", { ...CAP, tab: "00000189abcdef01.7", site: "Git Hub" }, NOW));
 });
 
 test("an unknown link costs a lookup; a known one is cached and costs nothing", async () => {

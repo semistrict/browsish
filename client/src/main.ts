@@ -468,20 +468,22 @@ async function boot() {
   let multiplayer: MultiplayerController | null = null;
   let currentTitle = "";
 
-  // A viewer that cannot go on (opened inside itself, or a tab link whose tab closed) stops and
-  // says why instead of reconnecting.
-  let viewerBlocked = false;
-  const blockViewer = (notice: { status: string; title: string; body: string; goBack: boolean }) => {
-    if (viewerBlocked) return;
-    viewerBlocked = true;
-    isConnected = false;
-    statusPill.textContent = notice.status;
-    statusPill.classList.remove("connected");
-    chromeUi?.setConnectionState(false, statusPill.textContent);
-    chromeUi?.setPaused(true);
-
+  const NOTICE_BUTTON_CSS =
+    "height:34px;padding:0 14px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;";
+  const PRIMARY_NOTICE_BUTTON_CSS = `${NOTICE_BUTTON_CSS}border:1px solid #38bdf8;background:#0284c7;color:#fff;`;
+  const SECONDARY_NOTICE_BUTTON_CSS = `${NOTICE_BUTTON_CSS}border:1px solid #334155;background:#111827;color:#e2e8f0;text-decoration:none;`;
+  const noticeButton = (label: string, onClick: () => void) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.style.cssText = PRIMARY_NOTICE_BUTTON_CSS;
+    button.addEventListener("click", onClick);
+    return button;
+  };
+  /** A card over the viewport saying why it shows nothing. */
+  const showNotice = (notice: { id: string; title: string; body: string; actions: HTMLElement[] }) => {
     const overlay = document.createElement("div");
-    overlay.id = "viewer-blocked-notice";
+    overlay.id = notice.id;
     overlay.setAttribute("role", "alert");
     overlay.style.cssText =
       "position:absolute;inset:0;z-index:20;display:grid;place-items:center;padding:24px;background:rgba(7,11,20,0.94);color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif;";
@@ -496,26 +498,53 @@ async function boot() {
     p.style.cssText = "margin:0 0 18px;font-size:13.5px;line-height:1.55;color:#94a3b8;";
     const row = document.createElement("div");
     row.style.cssText = "display:flex;gap:10px;flex-wrap:wrap;";
-    if (notice.goBack) {
-      const backBtn = document.createElement("button");
-      backBtn.type = "button";
-      backBtn.textContent = "Go back";
-      backBtn.style.cssText =
-        "height:34px;padding:0 14px;border-radius:8px;border:1px solid #38bdf8;background:#0284c7;color:#fff;font-size:13px;font-weight:600;cursor:pointer;";
-      backBtn.addEventListener("click", () => history.back());
-      row.appendChild(backBtn);
-    }
+    row.append(...notice.actions);
+    card.append(h, p, row);
+    overlay.appendChild(card);
+    wrap.appendChild(overlay);
+    return overlay;
+  };
+
+  // A viewer that cannot go on (opened inside itself, or a tab link whose tab closed) stops and
+  // says why instead of reconnecting.
+  let viewerBlocked = false;
+  const blockViewer = (notice: { status: string; title: string; body: string; goBack: boolean }) => {
+    if (viewerBlocked) return;
+    viewerBlocked = true;
+    isConnected = false;
+    statusPill.textContent = notice.status;
+    statusPill.classList.remove("connected");
+    chromeUi?.setConnectionState(false, statusPill.textContent);
+    chromeUi?.setPaused(true);
+    withheldNotice?.remove();
+
+    const actions: HTMLElement[] = [];
+    if (notice.goBack) actions.push(noticeButton("Go back", () => history.back()));
     if (location.pathname.startsWith("/i/")) {
       const dashLink = document.createElement("a");
       dashLink.href = "/";
       dashLink.textContent = "Your browsers";
-      dashLink.style.cssText =
-        "height:34px;padding:0 14px;border-radius:8px;border:1px solid #334155;background:#111827;color:#e2e8f0;font-size:13px;font-weight:600;text-decoration:none;display:inline-flex;align-items:center;";
-      row.appendChild(dashLink);
+      dashLink.style.cssText = SECONDARY_NOTICE_BUTTON_CSS;
+      actions.push(dashLink);
     }
-    card.append(h, p, row);
-    overlay.appendChild(card);
-    wrap.appendChild(overlay);
+    showNotice({ id: "viewer-blocked-notice", title: notice.title, body: notice.body, actions });
+  };
+
+  // A tab link locked to a site (the Share buttons' default) does not see the tab while it shows a
+  // page elsewhere: the server withholds the page and says so. A writer may step back to the site.
+  let withheldNotice: HTMLElement | null = null;
+  const onPageWithheld = (withheld: boolean) => {
+    withheldNotice?.remove();
+    withheldNotice = null;
+    if (!withheld || viewerBlocked) return;
+    const site = document.body.dataset.linkSite || "the site it was shared from";
+    const readOnly = document.body.classList.contains("browsish-readonly");
+    withheldNotice = showNotice({
+      id: "page-withheld-notice",
+      title: "This tab is on another site",
+      body: `This link shows ${site} only. The tab is on a page elsewhere, and shows here again once it is back on ${site}.`,
+      actions: readOnly ? [] : [noticeButton("Go back", () => backend?.navAction(0))],
+    });
   };
   const onSelfNested = () =>
     blockViewer({
@@ -1442,6 +1471,9 @@ async function boot() {
         break;
       case "pageMeta":
         onPageMeta(ev);
+        break;
+      case "pageWithheld":
+        onPageWithheld(ev.withheld);
         break;
       case "clipboardCopy":
         onClipboardCopy(ev.text);

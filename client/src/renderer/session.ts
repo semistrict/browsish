@@ -448,6 +448,9 @@ export class RemoteSession {
           isLoading: msg.isLoading,
         });
         break;
+      case "PageWithheld":
+        this.emit({ type: "pageWithheld", withheld: msg.withheld });
+        break;
       case "ClipboardCopy":
         this.emit({ type: "clipboardCopy", text: msg.text });
         break;
