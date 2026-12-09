@@ -1313,6 +1313,11 @@ impl HostState {
                     cursor_visible,
                 });
             }
+            "sendCollabAction" => {
+                let payload_json = arg_str(0);
+                view.transport
+                    .send(ClientMessage::CollabAction { payload_json });
+            }
             "setMultiplayerScroll" => {
                 let scroll_y = arg_f32(0).max(0.0);
                 view.transport
@@ -1786,6 +1791,14 @@ fn server_msg_to_js_event(msg: &ServerMessage) -> Option<Value> {
         ServerMessage::PageWithheld { withheld } => Some(json!({
             "type": "pageWithheld",
             "withheld": withheld,
+        })),
+        ServerMessage::CollabState {
+            tab_id,
+            payload_json,
+        } => Some(json!({
+            "type": "collabState",
+            "tabId": tab_id,
+            "payloadJson": payload_json,
         })),
         // Rendering-only messages stay 100% in native Rust + Metal GPU!
         ServerMessage::HelloAck { .. }

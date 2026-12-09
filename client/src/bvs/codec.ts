@@ -733,6 +733,12 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
     }
     case 0x17:
       return { kind: "PageWithheld", withheld: p.u8() !== 0 };
+    case 0x18: {
+      const tabId = p.u32();
+      const len = p.u32();
+      const payloadJson = textDecoder.decode(p.slice(len));
+      return { kind: "CollabState", tabId, payloadJson };
+    }
     default:
       throw new Error(`Unknown BVS server message 0x${msgType.toString(16)}`);
   }
@@ -802,6 +808,14 @@ class BinWriter {
       encoded = encoded.subarray(0, end);
     }
     this.u16(encoded.byteLength);
+    this.ensure(encoded.byteLength);
+    this.bytes.set(encoded, this.pos);
+    this.pos += encoded.byteLength;
+  }
+
+  str32(s: string) {
+    const encoded = textEncoder.encode(s);
+    this.u32(encoded.byteLength);
     this.ensure(encoded.byteLength);
     this.bytes.set(encoded, this.pos);
     this.pos += encoded.byteLength;
@@ -993,4 +1007,10 @@ export function encodeMultiplayerScroll(scrollY: number): Uint8Array {
   const w = new BinWriter();
   w.f32(scrollY);
   return w.wrap(0x91);
+}
+
+export function encodeCollabAction(payloadJson: string): Uint8Array {
+  const w = new BinWriter();
+  w.str32(payloadJson);
+  return w.wrap(0x92);
 }

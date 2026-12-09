@@ -25,7 +25,7 @@ pub const SPECTATOR_COLOR: u32 = 0xFF94_A3B8;
 
 const TYPING_INDICATOR_TTL: Duration = Duration::from_millis(1600);
 const CURSOR_BROADCAST_INTERVAL: Duration = Duration::from_millis(16);
-const MAX_DISPLAY_NAME_CHARS: usize = 28;
+const MAX_DISPLAY_NAME_CHARS: usize = 36;
 /// Maximum height the shared virtual Chrome viewport can extend to when multiplayer viewers
 /// scroll independently down a long page.
 pub const MAX_VIRTUAL_VIEWPORT_H: f32 = 16384.0;
@@ -426,6 +426,14 @@ impl HubInner {
 pub struct JoinResult {
     pub peer_id: u32,
     pub seat: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerIdentity {
+    pub peer_id: u32,
+    pub seat: u8,
+    pub color: u32,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -847,6 +855,27 @@ impl MultiplayerHub {
             .iter()
             .filter(|p| p.seat.is_some())
             .count()
+    }
+
+    pub fn peer_identity(&self, peer_id: u32) -> Option<PeerIdentity> {
+        let inner = self.inner.lock().unwrap();
+        inner.peers.iter().find(|p| p.peer_id == peer_id).map(|p| PeerIdentity {
+            peer_id: p.peer_id,
+            seat: p.seat.unwrap_or(SEAT_SPECTATOR),
+            color: p.color(),
+            name: p.name.clone(),
+        })
+    }
+
+    /// Sends a pre-encoded BVS server frame to every connected peer currently viewing `tab_id`.
+    pub fn broadcast_to_tab(&self, tab_id: u32, bytes: &[u8]) {
+        let inner = self.inner.lock().unwrap();
+        for p in &inner.peers {
+            let eff_tab = p.tab_link_tab_id.unwrap_or(p.tab_id);
+            if eff_tab == tab_id || (tab_id == 1 && eff_tab == 0) {
+                let _ = p.tx.try_send(bytes.to_vec());
+            }
+        }
     }
 }
 

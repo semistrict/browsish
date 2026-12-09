@@ -15,6 +15,7 @@ import {
 } from "@bouncer/client";
 import {
   bouncerClientFor,
+  formatBouncerDisplayName,
   handleBouncerRequest,
   mcpBearerResource,
   resolveBouncerConfig,
@@ -77,6 +78,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     waitlist: false,
     waitlistMode: "bouncer",
     admins: [],
+    requestName: true,
     offlineAccess: true,
     nativeClients: true,
     deviceReturnUris: ["browsish://signed-in"],
@@ -709,9 +711,19 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     v: 1,
     name: "Browsish",
     admins: ["admin@acme.com"],
+    request_name: true,
     native_clients: true,
     device_return_uris: ["browsish://signed-in"],
   });
+
+  // Display name resolution prefers Bouncer's first + last name.
+  assert.equal(
+    formatBouncerDisplayName({ given_name: "Ada", family_name: "Lovelace", name: "Ignored" }),
+    "Ada Lovelace",
+  );
+  assert.equal(formatBouncerDisplayName({ name: "Grace Hopper", username: "grace" }), "Grace Hopper");
+  assert.equal(formatBouncerDisplayName({ username: "ramon" }), "ramon");
+  assert.equal(formatBouncerDisplayName({}), "");
 
   // Other paths fall through to browsish's own routing
   assert.equal(await client.handleRequest(new Request(`${ORIGIN}/`)), null);

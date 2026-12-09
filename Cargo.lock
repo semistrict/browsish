@@ -365,6 +365,7 @@ dependencies = [
  "clap",
  "futures-util",
  "psl",
+ "serde",
  "serde_json",
  "tokio",
  "tower-http",

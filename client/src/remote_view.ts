@@ -335,6 +335,7 @@ const COMMANDS: Record<keyof RemoteViewCommands, true> = {
   presenceUpdate: true,
   setMultiplayerActive: true,
   setMultiplayerScroll: true,
+  sendCollabAction: true,
 };
 
 /** Every command, each handing its name and arguments to `forward`. */

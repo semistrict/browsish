@@ -753,6 +753,11 @@ pub enum ServerMessage {
     PageWithheld {
         withheld: bool,
     },
+    /// Authoritative per-tab Figma-style page markup + tab chat snapshot (UTF-8 JSON payload).
+    CollabState {
+        tab_id: u32,
+        payload_json: String,
+    },
 }
 
 pub const MAX_MULTIPLAYER_SEATS: u8 = 4;
@@ -1043,6 +1048,10 @@ pub enum ClientMessage {
     /// server can extend the shared virtual Chrome viewport height to cover every viewer.
     MultiplayerScroll {
         scroll_y: f32,
+    },
+    /// Per-tab collaboration mutation (page markup, comment pins/replies, tab chat; UTF-8 JSON).
+    CollabAction {
+        payload_json: String,
     },
 }
 

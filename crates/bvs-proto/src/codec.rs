@@ -31,6 +31,7 @@ pub const MSG_CONFIGURE_EXTERNAL_VIDEO: u8 = 0x14;
 pub const MSG_PRESENT_EXTERNAL_TEXTURE: u8 = 0x15;
 pub const MSG_MULTIPLAYER_STATE: u8 = 0x16;
 pub const MSG_PAGE_WITHHELD: u8 = 0x17;
+pub const MSG_COLLAB_STATE: u8 = 0x18;
 
 pub const fn is_media_message(msg_type: u8) -> bool {
     matches!(
@@ -60,6 +61,10 @@ const MSG_CONTEXT_MENU_REQ: u8 = 0x8E;
 const MSG_MEDIA_FEEDBACK: u8 = 0x8F;
 const MSG_PRESENCE_UPDATE: u8 = 0x90;
 const MSG_MULTIPLAYER_SCROLL: u8 = 0x91;
+const MSG_COLLAB_ACTION: u8 = 0x92;
+
+const MAX_COLLAB_STATE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_COLLAB_ACTION_BYTES: usize = 64 * 1024;
 
 const OP_SAVE: u8 = 0x01;
 const OP_RESTORE: u8 = 0x02;
@@ -1536,6 +1541,17 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             w.u8(u8::from(*withheld));
             MSG_PAGE_WITHHELD
         }
+        ServerMessage::CollabState {
+            tab_id,
+            payload_json,
+        } => {
+            w.u32(*tab_id);
+            let bytes = payload_json.as_bytes();
+            let len = u32::try_from(bytes.len()).expect("CollabState exceeds u32::MAX bytes");
+            w.u32(len);
+            w.bytes(bytes);
+            MSG_COLLAB_STATE
+        }
     };
     let meta = match msg {
         ServerMessage::UpdateExternalTexture { is_keyframe: true, .. } => MEDIA_FLAG_KEYFRAME,
@@ -2007,6 +2023,19 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
         MSG_PAGE_WITHHELD => Ok(ServerMessage::PageWithheld {
             withheld: r.u8()? != 0,
         }),
+        MSG_COLLAB_STATE => {
+            let tab_id = r.u32()?;
+            let len = r.u32()? as usize;
+            if len > MAX_COLLAB_STATE_BYTES {
+                return Err(DecodeError::InvalidEnum("CollabState", 0));
+            }
+            let bytes = r.take(len)?;
+            let payload_json = std::str::from_utf8(bytes)?.to_owned();
+            Ok(ServerMessage::CollabState {
+                tab_id,
+                payload_json,
+            })
+        }
         other => Err(DecodeError::UnknownMessageType(other)),
     }
 }
@@ -2646,6 +2675,13 @@ pub fn encode_client_message(msg: &ClientMessage) -> Vec<u8> {
             w.f32(*scroll_y);
             MSG_MULTIPLAYER_SCROLL
         }
+        ClientMessage::CollabAction { payload_json } => {
+            let bytes = payload_json.as_bytes();
+            let len = u32::try_from(bytes.len()).expect("CollabAction exceeds u32::MAX bytes");
+            w.u32(len);
+            w.bytes(bytes);
+            MSG_COLLAB_ACTION
+        }
     };
     Writer::wrap_envelope(msg_type, &w.buf)
 }
@@ -2750,6 +2786,15 @@ pub fn decode_client_message(frame: &[u8]) -> Result<ClientMessage, DecodeError>
         MSG_MULTIPLAYER_SCROLL => Ok(ClientMessage::MultiplayerScroll {
             scroll_y: r.f32()?,
         }),
+        MSG_COLLAB_ACTION => {
+            let len = r.u32()? as usize;
+            if len > MAX_COLLAB_ACTION_BYTES {
+                return Err(DecodeError::InvalidEnum("CollabAction", 0));
+            }
+            let bytes = r.take(len)?;
+            let payload_json = std::str::from_utf8(bytes)?.to_owned();
+            Ok(ClientMessage::CollabAction { payload_json })
+        }
         other => Err(DecodeError::UnknownMessageType(other)),
     }
 }
@@ -3257,5 +3302,22 @@ mod tests {
         let mp_scroll = ClientMessage::MultiplayerScroll { scroll_y: 2450.25 };
         let encoded_scroll = encode_client_message(&mp_scroll);
         assert_eq!(decode_client_message(&encoded_scroll).unwrap(), mp_scroll);
+
+        let collab_action = ClientMessage::CollabAction {
+            payload_json: r#"{"type":"send_chat","tabId":1,"text":"hello"}"#.into(),
+        };
+        assert_eq!(
+            decode_client_message(&encode_client_message(&collab_action)).unwrap(),
+            collab_action
+        );
+
+        let collab_state = ServerMessage::CollabState {
+            tab_id: 3,
+            payload_json: r#"{"tabId":3,"marks":[],"chat":[],"typingPeers":[]}"#.into(),
+        };
+        assert_eq!(
+            decode_server_message(&encode_server_message(&collab_state)).unwrap(),
+            collab_state
+        );
     }
 }

@@ -2123,7 +2123,8 @@ impl ChromiumSession {
             | ClientMessage::TabClose { .. }
             | ClientMessage::MediaFeedback { .. }
             | ClientMessage::PresenceUpdate { .. }
-            | ClientMessage::MultiplayerScroll { .. } => {}
+            | ClientMessage::MultiplayerScroll { .. }
+            | ClientMessage::CollabAction { .. } => {}
         }
     }
 

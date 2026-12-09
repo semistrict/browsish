@@ -328,6 +328,9 @@ pub(crate) async fn drive_tab_session(
                                 site.map(SiteLock::scope),
                             );
                             watching = Some((watch, sub_id));
+                            if reaches(site, &session.meta_snapshot().url) {
+                                let _ = out_tx.try_send(state.collab.encoded_state_for_tab(tab_id));
+                            }
                         }
                     }
                     ClientMessage::ViewportResize { viewport_w, viewport_h, dpr } => {
@@ -371,6 +374,19 @@ pub(crate) async fn drive_tab_session(
                                     dpr: envelope.2,
                                 },
                             );
+                        }
+                    }
+                    ClientMessage::CollabAction { payload_json } => {
+                        if reaches(site, &session.meta_snapshot().url)
+                            && let Some(author) = state.multiplayer.peer_identity(peer_id)
+                            && let Some((tid, frame)) = state.collab.apply_action(
+                                &author,
+                                Some(tab_id),
+                                tab_id,
+                                &payload_json,
+                            )
+                        {
+                            state.multiplayer.broadcast_to_tab(tid, &frame);
                         }
                     }
                     _ if !can_control => {}
@@ -448,6 +464,9 @@ pub(crate) async fn drive_tab_session(
         session.detach_if(sub_id);
     }
     let left = state.multiplayer.leave(peer_id, Some(tab_id));
+    for (tid, frame) in state.collab.clear_peer_typing(peer_id) {
+        state.multiplayer.broadcast_to_tab(tid, &frame);
+    }
     if left.was_seated && state.multiplayer.active_seat_count() > 0 {
         let (w, h, dpr) = left.envelope_viewport;
         session.handle_client_message(ClientMessage::ViewportResize {

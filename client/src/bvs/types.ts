@@ -379,6 +379,12 @@ export type ServerMessage =
       /** The page the tab shows is outside what this viewer's link reaches (see main.ts). */
       kind: "PageWithheld";
       withheld: boolean;
+    }
+  | {
+      /** Authoritative per-tab Figma-style page markup and tab chat snapshot (JSON). */
+      kind: "CollabState";
+      tabId: number;
+      payloadJson: string;
     };
 
 export const MAX_MULTIPLAYER_SEATS = 4;

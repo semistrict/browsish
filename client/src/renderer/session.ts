@@ -13,6 +13,7 @@ import {
   encodeA11yAction,
   encodeClientHello,
   encodeClipboardPaste,
+  encodeCollabAction,
   encodeContextMenuRequest,
   encodeFindInPage,
   encodeKeyEvent,
@@ -399,6 +400,7 @@ export class RemoteSession {
     presenceUpdate: (s, name, visible) => s.presenceUpdate(name, visible),
     setMultiplayerActive: (s, active) => s.setMultiplayerActive(active),
     setMultiplayerScroll: (s, scrollY) => s.setMultiplayerScroll(scrollY),
+    sendCollabAction: (s, payloadJson) => s.sendCollabAction(payloadJson),
   };
 
   private onLink(event: LinkEvent): void {
@@ -450,6 +452,9 @@ export class RemoteSession {
         break;
       case "PageWithheld":
         this.emit({ type: "pageWithheld", withheld: msg.withheld });
+        break;
+      case "CollabState":
+        this.emit({ type: "collabState", tabId: msg.tabId, payloadJson: msg.payloadJson });
         break;
       case "ClipboardCopy":
         this.emit({ type: "clipboardCopy", text: msg.text });
@@ -732,6 +737,11 @@ export class RemoteSession {
 
   private setMultiplayerActive(active: boolean): void {
     this.renderer.setMultiplayerActive(active);
+  }
+
+  private sendCollabAction(payloadJson: string): void {
+    if (!this.connected) return;
+    this.transport.send(encodeCollabAction(payloadJson));
   }
 
   private setMultiplayerScroll(scrollY: number): void {

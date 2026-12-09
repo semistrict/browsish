@@ -178,6 +178,7 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
     waitlist: parseBooleanDefault(env.BOUNCER_WAITLIST, false),
     waitlistMode,
     admins: parseList(env.BOUNCER_ADMINS),
+    requestName: true,
     offlineAccess: true,
     // The desktop app signs its web view in with a device code approved in the user's own browser
     // (see DEVICE_SIGN_IN_SCRIPT in ui.ts); Bouncer allows device login only for native clients.
@@ -295,6 +296,25 @@ export async function handleBouncerRequest(
     status: 200,
     headers: handled.headers,
   });
+}
+
+/**
+ * Formats a human-readable display name from a Bouncer session user, preferring
+ * `given_name + " " + family_name` (requested via `requestName: true`), then `name`,
+ * then `username`.
+ */
+export function formatBouncerDisplayName(user: {
+  name?: string | null;
+  given_name?: string | null;
+  family_name?: string | null;
+  username?: string | null;
+}): string {
+  const parts = [user.given_name, user.family_name]
+    .map((s) => (typeof s === "string" ? s.trim() : ""))
+    .filter(Boolean);
+  const full = parts.join(" ");
+  const chosen = full || (user.name ?? "").trim() || (user.username ?? "").trim();
+  return chosen.replace(/\s+/g, " ").slice(0, 36).trim();
 }
 
 /**

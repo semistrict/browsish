@@ -22,6 +22,7 @@ bvs-proto.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 psl.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tower-http.workspace = true

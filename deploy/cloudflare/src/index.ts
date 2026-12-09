@@ -70,6 +70,7 @@ import {
 import {
   bouncerClientFor,
   handleBouncerRequest,
+  formatBouncerDisplayName,
   mcpBearerResource,
   MCP_RESOURCE_PATH,
   type BouncerEnv,
@@ -7067,7 +7068,7 @@ async function serveInstance(params: {
   doRequest.headers.delete(TRUSTED_OWNER_SUB_HEADER);
   doRequest.headers.delete(TRUSTED_VIEWER_NAME_HEADER);
   if (session) {
-    const rawName = (session.name || session.username || "").trim().slice(0, 28);
+    const rawName = formatBouncerDisplayName(session);
     if (rawName) {
       doRequest.headers.set(TRUSTED_VIEWER_NAME_HEADER, rawName);
     }
@@ -7189,8 +7190,7 @@ async function serveInstance(params: {
       needsUpgrade = Boolean(status?.needsUpgrade);
       browserViewport = status?.viewport ?? null;
       const identity =
-        session.username ||
-        session.name ||
+        formatBouncerDisplayName(session) ||
         (session.sub.length > 18 ? `${session.sub.slice(0, 14)}…` : session.sub);
       const trialLabel =
         quota && quota.tier === "trial"

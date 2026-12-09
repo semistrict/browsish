@@ -2398,6 +2398,580 @@
         cursor: pointer;
         user-select: none;
       }
+      /* Figma-style page markup overlay, floating dock, and per-tab live chat */
+      .collab-toolbar-btn {
+        position: relative;
+        width: 32px;
+        height: 30px;
+        padding: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .collab-toolbar-btn.active {
+        background: rgba(56, 189, 248, 0.18);
+        border-color: rgba(56, 189, 248, 0.55);
+        color: #7dd3fc;
+      }
+      .collab-btn-badge {
+        position: absolute;
+        top: -3px;
+        right: -4px;
+        min-width: 15px;
+        height: 15px;
+        padding: 0 4px;
+        border-radius: 999px;
+        background: #38bdf8;
+        color: #070b14;
+        font-size: 9.5px;
+        font-weight: 800;
+        line-height: 15px;
+        text-align: center;
+        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+        pointer-events: none;
+      }
+      .collab-btn-badge.unread {
+        background: #fb7185;
+        color: #fff;
+      }
+      #collab-overlay {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        overflow: hidden;
+        z-index: 26;
+      }
+      .collab-svg {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+      }
+      .collab-capture {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+      }
+      .collab-capture.active {
+        pointer-events: auto;
+        cursor: crosshair;
+        touch-action: none;
+      }
+      .collab-capture.active[data-tool="text"] {
+        cursor: text;
+      }
+      .collab-capture.active[data-tool="comment"] {
+        cursor: copy;
+      }
+      .collab-pins {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+      }
+      .collab-text-tag {
+        position: absolute;
+        transform: translate(-6px, -50%);
+        pointer-events: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        max-width: 260px;
+        padding: 4px 8px;
+        border-radius: 8px;
+        background: rgba(11, 18, 32, 0.92);
+        border: 1.5px solid #38bdf8;
+        color: #f8fafc;
+        font-size: 12.5px;
+        font-weight: 500;
+        line-height: 1.3;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+        backdrop-filter: blur(8px);
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .collab-text-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        flex-shrink: 0;
+      }
+      .collab-text-del {
+        border: none;
+        background: transparent;
+        color: #94a3b8;
+        cursor: pointer;
+        font-size: 13px;
+        line-height: 1;
+        padding: 0 2px;
+        opacity: 0;
+        transition: opacity 120ms ease;
+      }
+      .collab-text-tag:hover .collab-text-del {
+        opacity: 1;
+      }
+      .collab-text-del:hover {
+        color: #fb7185;
+      }
+      .collab-pin {
+        position: absolute;
+        transform: translate(-4px, -100%);
+        pointer-events: auto;
+        width: 28px;
+        height: 28px;
+        border-radius: 14px 14px 14px 3px;
+        border: 2px solid #070b14;
+        color: #070b14;
+        font-size: 11.5px;
+        font-weight: 800;
+        display: grid;
+        place-items: center;
+        cursor: pointer;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
+        transition: transform 130ms ease, box-shadow 130ms ease;
+      }
+      .collab-pin:hover,
+      .collab-pin.open {
+        transform: translate(-4px, -100%) scale(1.12);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.6);
+      }
+      .collab-pin.resolved {
+        opacity: 0.65;
+      }
+      .collab-pin-card,
+      .collab-draft-composer {
+        position: absolute;
+        width: 268px;
+        pointer-events: auto;
+        border-radius: 12px;
+        background: rgba(13, 20, 36, 0.96);
+        border: 1px solid #334155;
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6);
+        backdrop-filter: blur(12px);
+        color: #e2e8f0;
+        z-index: 32;
+        overflow: hidden;
+      }
+      .collab-pin-card-head,
+      .collab-draft-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 10px;
+        border-bottom: 1px solid #1e293b;
+        font-size: 11.5px;
+        font-weight: 700;
+        color: #f1f5f9;
+      }
+      .collab-pin-card-actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .collab-pin-act {
+        border: 1px solid transparent;
+        background: transparent;
+        color: #94a3b8;
+        border-radius: 5px;
+        padding: 2px 6px;
+        font-size: 11px;
+        cursor: pointer;
+      }
+      .collab-pin-act:hover {
+        background: rgba(148, 163, 184, 0.14);
+        color: #f8fafc;
+      }
+      .collab-pin-act.danger:hover {
+        color: #fb7185;
+      }
+      .collab-pin-thread {
+        max-height: 220px;
+        overflow-y: auto;
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+      .collab-thread-row {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+      }
+      .collab-avatar {
+        width: 24px;
+        height: 24px;
+        border-radius: 50%;
+        overflow: hidden;
+        flex-shrink: 0;
+        display: inline-flex;
+        box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12);
+      }
+      .collab-avatar svg {
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
+      .collab-thread-content {
+        min-width: 0;
+        flex: 1;
+      }
+      .collab-thread-meta {
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+        font-size: 11px;
+      }
+      .collab-thread-name {
+        font-weight: 700;
+        color: #f1f5f9;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .collab-thread-time {
+        color: #64748b;
+        font-size: 10px;
+        flex-shrink: 0;
+      }
+      .collab-thread-body {
+        margin-top: 2px;
+        font-size: 12px;
+        line-height: 1.4;
+        color: #e2e8f0;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .collab-pin-reply-form {
+        display: flex;
+        gap: 6px;
+        padding: 8px 10px;
+        border-top: 1px solid #1e293b;
+        background: rgba(7, 11, 20, 0.65);
+      }
+      .collab-pin-reply-input {
+        flex: 1;
+        min-width: 0;
+        height: 28px;
+        padding: 0 8px;
+        border-radius: 7px;
+        border: 1px solid #334155;
+        background: #070b14;
+        color: #f8fafc;
+        font-size: 12px;
+        outline: none;
+      }
+      .collab-pin-reply-input:focus {
+        border-color: #38bdf8;
+      }
+      .collab-draft-form {
+        display: flex;
+        flex-direction: column;
+      }
+      .collab-draft-input {
+        width: 100%;
+        padding: 8px 10px;
+        border: none;
+        background: transparent;
+        color: #f8fafc;
+        font: inherit;
+        font-size: 12.5px;
+        resize: none;
+        outline: none;
+      }
+      .collab-draft-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 6px;
+        padding: 6px 10px 8px;
+        border-top: 1px solid #1e293b;
+      }
+      .collab-btn-ghost,
+      .collab-btn-primary {
+        border-radius: 7px;
+        padding: 4px 10px;
+        font-size: 11.5px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .collab-btn-ghost {
+        border: 1px solid #334155;
+        background: transparent;
+        color: #cbd5e1;
+      }
+      .collab-btn-primary {
+        border: 1px solid #0ea5e9;
+        background: #0284c7;
+        color: #fff;
+      }
+      .collab-btn-primary:hover {
+        background: #0ea5e9;
+      }
+      /* Floating Figma-style bottom tool dock */
+      .collab-dock {
+        position: absolute;
+        left: 50%;
+        bottom: 16px;
+        transform: translateX(-50%);
+        z-index: 35;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 6px 8px;
+        border-radius: 14px;
+        background: rgba(11, 18, 32, 0.94);
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);
+        backdrop-filter: blur(14px);
+        user-select: none;
+        max-width: calc(100% - 24px);
+        overflow-x: auto;
+      }
+      .collab-dock[hidden] {
+        display: none;
+      }
+      .collab-dock-btn {
+        position: relative;
+        width: 34px;
+        height: 34px;
+        border-radius: 9px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: #cbd5e1;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        font-size: 14px;
+        font-weight: 700;
+        flex-shrink: 0;
+        transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+      }
+      .collab-dock-btn:hover {
+        background: rgba(148, 163, 184, 0.14);
+        color: #f8fafc;
+      }
+      .collab-dock-btn.active {
+        background: rgba(56, 189, 248, 0.22);
+        border-color: rgba(56, 189, 248, 0.65);
+        color: #7dd3fc;
+      }
+      .collab-dock-btn.muted {
+        opacity: 0.55;
+      }
+      .collab-dock-btn.danger:hover {
+        background: rgba(244, 63, 94, 0.18);
+        color: #fb7185;
+      }
+      .collab-key-hint {
+        position: absolute;
+        right: 3px;
+        bottom: 2px;
+        font-size: 8px;
+        font-weight: 700;
+        opacity: 0.55;
+        pointer-events: none;
+      }
+      .collab-dock-sep {
+        width: 1px;
+        height: 20px;
+        background: rgba(148, 163, 184, 0.22);
+        margin: 0 3px;
+        flex-shrink: 0;
+      }
+      .collab-swatches {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 0 3px;
+      }
+      .collab-swatch {
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        border: 2px solid rgba(7, 11, 20, 0.85);
+        cursor: pointer;
+        padding: 0;
+        flex-shrink: 0;
+        transition: transform 110ms ease, box-shadow 110ms ease;
+      }
+      .collab-swatch:hover {
+        transform: scale(1.15);
+      }
+      .collab-swatch.active {
+        box-shadow: 0 0 0 2px #f8fafc;
+        transform: scale(1.12);
+      }
+      .collab-width-btn {
+        font-size: 11px;
+        width: 28px;
+      }
+      /* Right-side Per-Tab Chat Drawer */
+      .tab-chat-drawer {
+        position: absolute;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        width: 310px;
+        max-width: min(310px, 88vw);
+        z-index: 34;
+        display: flex;
+        flex-direction: column;
+        background: rgba(10, 16, 29, 0.96);
+        border-left: 1px solid #1e293b;
+        box-shadow: -10px 0 32px rgba(0, 0, 0, 0.5);
+        backdrop-filter: blur(14px);
+        color: #e2e8f0;
+      }
+      .tab-chat-drawer[hidden] {
+        display: none;
+      }
+      .tab-chat-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 10px 12px;
+        border-bottom: 1px solid #1e293b;
+      }
+      .tab-chat-title-wrap {
+        min-width: 0;
+        flex: 1;
+      }
+      .tab-chat-title {
+        font-size: 13px;
+        font-weight: 700;
+        color: #f8fafc;
+      }
+      .tab-chat-subtitle {
+        font-size: 11px;
+        color: #94a3b8;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .tab-chat-close {
+        width: 26px;
+        height: 26px;
+        font-size: 16px;
+      }
+      .tab-chat-list {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 11px;
+      }
+      .tab-chat-empty {
+        margin: auto 0;
+        padding: 16px 8px;
+        text-align: center;
+        color: #64748b;
+        font-size: 12px;
+        line-height: 1.5;
+      }
+      .tab-chat-msg {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+      }
+      .tab-chat-msg-body-wrap {
+        min-width: 0;
+        flex: 1;
+        background: rgba(15, 23, 42, 0.8);
+        border: 1px solid rgba(51, 65, 85, 0.6);
+        border-radius: 10px;
+        padding: 7px 9px;
+      }
+      .tab-chat-msg.mine .tab-chat-msg-body-wrap {
+        background: rgba(14, 165, 233, 0.14);
+        border-color: rgba(56, 189, 248, 0.32);
+      }
+      .tab-chat-msg-meta {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        font-size: 11px;
+        margin-bottom: 2px;
+      }
+      .tab-chat-msg-name {
+        font-weight: 700;
+      }
+      .tab-chat-msg-time {
+        color: #64748b;
+        font-size: 10px;
+      }
+      .tab-chat-pin-chip {
+        margin-left: auto;
+        border: 1px solid rgba(251, 191, 36, 0.55);
+        background: rgba(245, 158, 11, 0.16);
+        color: #fde68a;
+        border-radius: 999px;
+        padding: 1px 6px;
+        font-size: 10px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .tab-chat-pin-chip:hover {
+        background: rgba(245, 158, 11, 0.28);
+      }
+      .tab-chat-msg-text {
+        font-size: 12.5px;
+        line-height: 1.42;
+        color: #f1f5f9;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .tab-chat-typing {
+        padding: 4px 12px;
+        font-size: 11px;
+        color: #7dd3fc;
+        font-style: italic;
+      }
+      .tab-chat-form {
+        display: flex;
+        align-items: flex-end;
+        gap: 6px;
+        padding: 10px;
+        border-top: 1px solid #1e293b;
+        background: rgba(7, 11, 20, 0.8);
+      }
+      .tab-chat-input {
+        flex: 1;
+        min-width: 0;
+        max-height: 92px;
+        padding: 7px 9px;
+        border-radius: 9px;
+        border: 1px solid #334155;
+        background: #070b14;
+        color: #f8fafc;
+        font: inherit;
+        font-size: 12.5px;
+        line-height: 1.35;
+        resize: none;
+        outline: none;
+      }
+      .tab-chat-input:focus {
+        border-color: #38bdf8;
+      }
+      .tab-chat-send {
+        height: 34px;
+        padding: 0 12px;
+        border-radius: 9px;
+        border: 1px solid #0ea5e9;
+        background: #0284c7;
+        color: #fff;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .tab-chat-send:hover {
+        background: #0ea5e9;
+      }
     </style>
   </head>
   <body>

@@ -1,5 +1,6 @@
 mod activity;
 mod chrome_api;
+mod collab;
 mod environment;
 mod extensions_api;
 mod multiplayer;
@@ -473,6 +474,7 @@ pub struct AppState {
     /// Names this browser start, so tab links name one tab for good (see [`tab_link`]).
     boot_id: String,
     multiplayer: Arc<multiplayer::MultiplayerHub>,
+    collab: Arc<collab::CollabHub>,
     synthetic_room: Arc<Mutex<SyntheticRoom>>,
 }
 
@@ -928,6 +930,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
             .filter(|t| !t.is_empty()),
         boot_id: tab_link::new_boot_id(),
         multiplayer: Arc::new(multiplayer::MultiplayerHub::new()),
+        collab: Arc::new(collab::CollabHub::new()),
         synthetic_room: Arc::new(Mutex::new(SyntheticRoom::default())),
     });
 
@@ -994,6 +997,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
                 removed
             };
             if let Some(removed) = removed {
+                tab_closed_state.collab.remove_tab(id);
                 let next_active_id = removed.next_active.as_ref().map_or(0, |(id, _)| *id);
                 tracing::info!(tab_id = id, next_active_id, "removed externally closed tab from pool");
                 if removed.was_active {
@@ -3177,6 +3181,7 @@ async fn drive_chromium_session(
                                     | ClientMessage::ViewportResize { .. }
                                     | ClientMessage::PresenceUpdate { .. }
                                     | ClientMessage::MultiplayerScroll { .. }
+                                    | ClientMessage::CollabAction { .. }
                             )
                         {
                             continue;
@@ -3301,6 +3306,7 @@ async fn drive_chromium_session(
                                 session.apply_last_mile_kbps(last_media_kbps);
                             }
                             active = Some((tab_id, session, sub_id));
+                            let _ = out_tx.try_send(state.collab.encoded_state_for_tab(tab_id));
                             // A requested tab can become active without a tab list change.
                             state.focus_active_tab();
                         }
@@ -3340,6 +3346,15 @@ async fn drive_chromium_session(
                                 if let Some((_, s, _)) = &active {
                                     apply_envelope(&state, s, envelope);
                                 }
+                            }
+                        }
+                        ClientMessage::CollabAction { payload_json } => {
+                            let cur_tid = active.as_ref().map_or(1, |(tid, _, _)| *tid);
+                            if let Some(author) = state.multiplayer.peer_identity(peer_id)
+                                && let Some((tid, frame)) =
+                                    state.collab.apply_action(&author, None, cur_tid, &payload_json)
+                            {
+                                state.multiplayer.broadcast_to_tab(tid, &frame);
                             }
                         }
                         ClientMessage::TabCreate { url } => {
@@ -3389,6 +3404,7 @@ async fn drive_chromium_session(
                                         s.apply_last_mile_kbps(last_media_kbps);
                                     }
                                     active = Some((tab_id, s, sub_id));
+                                    let _ = out_tx.try_send(state.collab.encoded_state_for_tab(tab_id));
                                 }
                                 Err(err) => {
                                     tracing::error!(%session_id, %err, "failed to create tab");
@@ -3430,9 +3446,11 @@ async fn drive_chromium_session(
                                     s.apply_last_mile_kbps(last_media_kbps);
                                 }
                                 active = Some((tab_id, s, sub_id));
+                                let _ = out_tx.try_send(state.collab.encoded_state_for_tab(tab_id));
                             }
                         }
                         ClientMessage::TabClose { tab_id } => {
+                            state.collab.remove_tab(tab_id);
                             let removed = state.tab_pool.lock().unwrap().remove(tab_id);
                             let (removed, next_active, was_active) = match removed {
                                 Some(r) => (Some(r.session), r.next_active, r.was_active),
@@ -3638,6 +3656,9 @@ async fn drive_chromium_session(
         s.detach_if(sub_id);
     }
     let left = state.multiplayer.leave(peer_id, last_tab_id);
+    for (tid, frame) in state.collab.clear_peer_typing(peer_id) {
+        state.multiplayer.broadcast_to_tab(tid, &frame);
+    }
     if left.was_seated && state.multiplayer.active_seat_count() > 0 {
         let (w, h, dpr) = left.envelope_viewport;
         let active_session = {
@@ -3733,6 +3754,7 @@ async fn drive_synthetic_session(
                             | ClientMessage::ViewportResize { .. }
                             | ClientMessage::PresenceUpdate { .. }
                             | ClientMessage::MultiplayerScroll { .. }
+                            | ClientMessage::CollabAction { .. }
                     )
                 {
                     continue;
@@ -3768,6 +3790,7 @@ async fn drive_synthetic_session(
                         }
                         room.attach(peer_id, out_tx.clone());
                         attached = true;
+                        let _ = out_tx.try_send(state.collab.encoded_state_for_tab(1));
                     }
                     ClientMessage::ViewportResize {
                         viewport_w,
@@ -3805,6 +3828,14 @@ async fn drive_synthetic_session(
                             let mut room = state.synthetic_room.lock().unwrap();
                             let out = room.producer.resize(envelope.0, envelope.1, envelope.2);
                             room.broadcast(&out);
+                        }
+                    }
+                    ClientMessage::CollabAction { payload_json } => {
+                        if let Some(author) = state.multiplayer.peer_identity(peer_id)
+                            && let Some((tid, frame)) =
+                                state.collab.apply_action(&author, None, 1, &payload_json)
+                        {
+                            state.multiplayer.broadcast_to_tab(tid, &frame);
                         }
                     }
                     ClientMessage::Navigate { url } => {
@@ -3897,6 +3928,9 @@ async fn drive_synthetic_session(
         state.synthetic_room.lock().unwrap().detach(peer_id);
     }
     let left = state.multiplayer.leave(peer_id, Some(1));
+    for (tid, frame) in state.collab.clear_peer_typing(peer_id) {
+        state.multiplayer.broadcast_to_tab(tid, &frame);
+    }
     if left.was_seated && state.multiplayer.active_seat_count() > 0 {
         let (w, h, dpr) = left.envelope_viewport;
         let mut room = state.synthetic_room.lock().unwrap();

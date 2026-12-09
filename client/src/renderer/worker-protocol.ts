@@ -101,6 +101,8 @@ export type RemoteViewEvent =
       sharedViewportH: number;
       peers: MultiplayerPeer[];
     }
+  /** Per-tab Figma-style page markup and live tab chat state (JSON). */
+  | { type: "collabState"; tabId: number; payloadJson: string }
   /** The render worker failed. */
   | { type: "error"; message: string };
 
@@ -141,6 +143,8 @@ export interface RemoteViewCommands {
   setMultiplayerActive(active: boolean): void;
   /** Sets this viewer's independent vertical scroll offset in multiplayer mode. */
   setMultiplayerScroll(scrollY: number): void;
+  /** Sends a per-tab collaboration action (page markup, comment pin/reply, tab chat). */
+  sendCollabAction(payloadJson: string): void;
 }
 
 export type RemoteViewCommand = {

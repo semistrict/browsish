@@ -24,6 +24,7 @@ import {
 } from "./renderer/viewport";
 import { ClickCounter, keyText, modifiersFromEvent, REMOTE_EDIT_CODES, wireButton } from "./input";
 import {
+  argbToCssHex,
   computeTabShareInfo,
   emptyDocHeightState,
   MultiplayerController,
@@ -31,6 +32,7 @@ import {
   type MultiplayerSnapshot,
   type SharedTabLinkSummary,
 } from "./multiplayer";
+import { CollabController } from "./collab";
 import { createRemoteView, type RemoteView, type RemoteViewEvent } from "./remote_view";
 import { diagnostics } from "./report/diagnostics_log";
 import { ReportDialog } from "./report/report_dialog";
@@ -466,6 +468,7 @@ async function boot() {
   const onScrollSync = (sx: number, sy: number) => {
     localScrollX = sx;
     localScrollY = sy;
+    collab?.reposition();
     if (!isCoarsePointer && lastPointerX >= 0 && lastPointerY >= 0 && !isPointerDragging) {
       applyLocalCursor(lastPointerX, lastPointerY);
     }
@@ -473,6 +476,7 @@ async function boot() {
 
   let chromeUi: ChromeUiController | null = null;
   let multiplayer: MultiplayerController | null = null;
+  let collab: CollabController | null = null;
   let currentTitle = "";
   let resetMpDocScroll = () => {};
 
@@ -677,6 +681,7 @@ async function boot() {
     }
     document.title = meta.title;
     chromeUi?.onMetaUpdate(meta.url, meta.title, meta.canGoBack, meta.canGoForward);
+    collab?.onTabOrUrlChanged();
     const prevServerCursor = lastServerCursor;
     lastServerCursor = meta.cursor;
     const hasLocalRegions = cursorRegions !== null && cursorRegions.regions.length > 0;
@@ -1162,6 +1167,7 @@ async function boot() {
     multiplayer?.setScrollMetrics(mpActive, mpScrollY, maxScrollY, visibleSceneH, docH);
     if (changed) {
       multiplayer?.reposition();
+      collab?.reposition();
       if (!isCoarsePointer && lastPointerX >= 0 && lastPointerY >= 0 && !isPointerDragging) {
         applyLocalCursor(lastPointerX, lastPointerY);
       }
@@ -1207,10 +1213,12 @@ async function boot() {
       setLocalMpScroll(mpScrollY);
     }
     multiplayer?.reposition();
+    collab?.reposition();
   };
   const syncViewZoom = (state: ViewZoomState, originX = 0, originY = 0) => {
     backend?.setViewZoom(state.scale, originX, originY, state.panX, state.panY);
     multiplayer?.reposition();
+    collab?.reposition();
   };
   let cancelTouchMomentum = () => {};
   const resetViewZoomState = () => {
@@ -1522,6 +1530,7 @@ async function boot() {
       }
     }
     refreshTabShareIndicators();
+    collab?.onTabOrUrlChanged();
     chromeUi?.onTabsUpdate(targets, displayActiveId);
   };
 
@@ -1684,6 +1693,9 @@ async function boot() {
         }
         break;
       }
+      case "collabState":
+        collab?.onCollabState(ev.tabId, ev.payloadJson);
+        break;
       case "error":
         hud.textContent = `Worker error: ${ev.message}`;
         diagnostics.add("error", "Render worker:", ev.message);
@@ -1779,6 +1791,45 @@ async function boot() {
   if (isConnected) {
     multiplayer.onConnected();
   }
+
+  collab = new CollabController(
+    wrap,
+    chrome,
+    {
+      docToView: (docX, docY) =>
+        pageToView(docX - (mpActive ? 0 : localScrollX), docY - (mpActive ? 0 : localScrollY)),
+      viewToDoc: (viewX, viewY) => {
+        const p = viewToPage(viewX, viewY);
+        return {
+          x: p.x + (mpActive ? 0 : localScrollX),
+          y: p.y + (mpActive ? 0 : localScrollY),
+        };
+      },
+      scrollToDocY: (docY) => {
+        if (mpActive) {
+          setLocalMpScroll(docY);
+        } else {
+          const deltaY = docY - localScrollY;
+          if (Math.abs(deltaY) > 4) {
+            const vp = currentViewport();
+            backend.wheel(vp.w * 0.5, vp.h * 0.5, 0, deltaY);
+          }
+        }
+      },
+      getActiveTabId: () => activeTabId,
+      getCurrentUrl: () => currentUrl,
+      getCurrentTabTitle: () => currentTitle,
+      getSelfPeerId: () => latestMultiplayerSnapshot?.selfPeerId ?? 0,
+      getSelfColorHex: () => {
+        const snap = latestMultiplayerSnapshot;
+        const me = snap?.peers.find((p) => p.peerId === snap.selfPeerId);
+        return me ? argbToCssHex(me.color) : "#38bdf8";
+      },
+      sendCollabAction: (payloadJson) => backend.sendCollabAction(payloadJson),
+      focusCanvas: () => canvas.focus({ preventScroll: true }),
+    },
+    bareMode,
+  );
 
   /** The viewer's state: connection, page, tabs, zoom, scroll and render stats. */
   const viewerState = () => {

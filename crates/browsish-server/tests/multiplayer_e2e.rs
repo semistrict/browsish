@@ -88,7 +88,9 @@ impl WsClient {
             head.contains("101"),
             "expected 101 Switching Protocols, got: {head}"
         );
-        Self { stream }
+        let mut client = Self { stream };
+        client.wait_for(|m| matches!(m, ServerMessage::HelloAck { .. }).then_some(()));
+        client
     }
 
     fn send_msg(&mut self, msg: &ClientMessage) {
@@ -410,6 +412,32 @@ fn four_player_multi_screen_multi_mouse_multi_input_and_spectator_promotion() {
             viewport_h,
             ..
         } if (*viewport_w - 1440.0).abs() < 1.0 && (*viewport_h - 1080.0).abs() < 1.0 => Some(()),
+        _ => None,
+    });
+
+    // P2 drops a Figma comment pin and sends a tab chat message -> P1 receives both in CollabState!
+    p2.send_msg(&ClientMessage::CollabAction {
+        payload_json: r##"{"type":"add_mark","tabId":1,"pageKey":"browsish://stress","kind":"comment","color":"#fb7185","points":[[320,240]],"text":"Check this chart!"}"##.into(),
+    });
+    p1.wait_for(|m| match m {
+        ServerMessage::CollabState { tab_id, payload_json }
+            if *tab_id == 1
+                && payload_json.contains("Check this chart!")
+                && payload_json.contains("\"pinNumber\":1") =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    p1.send_msg(&ClientMessage::CollabAction {
+        payload_json: r#"{"type":"send_chat","tabId":1,"text":"On it!"}"#.into(),
+    });
+    p2.wait_for(|m| match m {
+        ServerMessage::CollabState { tab_id, payload_json }
+            if *tab_id == 1 && payload_json.contains("On it!") =>
+        {
+            Some(())
+        }
         _ => None,
     });
 

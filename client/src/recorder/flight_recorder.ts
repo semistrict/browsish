@@ -51,6 +51,7 @@ const TEXT_COMMANDS: ReadonlySet<keyof RemoteViewCommands> = new Set([
   "findInPage",
   "a11yAction",
   "presenceUpdate",
+  "sendCollabAction",
 ]);
 
 /** The input as recorded: text the viewer typed blanked out. */
