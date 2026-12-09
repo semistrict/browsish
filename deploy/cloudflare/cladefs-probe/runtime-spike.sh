@@ -78,16 +78,18 @@ fetched() {
 # Reads Chrome's bundle through the filesystem (into its page cache): the binary in parallel
 # slices, and its data files and libraries.
 read_chrome_files() {
-  local chrome="$ROOT/opt/browsish/chrome" slices=8 size mib i f
+  local chrome="$ROOT/opt/browsish/chrome" slices=8 size mib i f pids=()
   size="$(stat -c %s "$chrome")" mib=$(( (size >> 20) / slices + 1 ))
   for i in $(seq 0 $((slices - 1))); do
     dd if="$chrome" of=/dev/null bs=1M skip=$((i * mib)) count="$mib" status=none &
+    pids+=($!)
   done
   for f in "$ROOT"/opt/browsish/*.pak "$ROOT"/opt/browsish/*.dat "$ROOT"/opt/browsish/*.so \
     "$ROOT"/opt/browsish/*.bin; do
-    if [ -f "$f" ]; then cat "$f" >/dev/null & fi
+    if [ -f "$f" ]; then cat "$f" >/dev/null & pids+=($!); fi
   done
-  wait
+  # Only these readers: the shell's other background job is cladefsd itself.
+  wait "${pids[@]}"
 }
 
 cmd_import() {
