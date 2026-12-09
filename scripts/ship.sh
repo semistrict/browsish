@@ -74,11 +74,15 @@ live_version() {
 # The bindings a deploy must keep: names and types, and the text of plain-text settings.
 bindings_of() { jq -S '[.bindings[] | {name, type, text}] | sort_by(.name)'; }
 
-# Logs Docker in to the account's managed registry with short-lived pull credentials.
-registry_login() {
-  local creds
-  creds="$(cfx containers registries credentials generate "$1" --permissions pull --expiration-minutes 30 2>/dev/null)"
-  jq -r .password <<<"$creds" | docker login "$1" -u "$(jq -r .username <<<"$creds")" --password-stdin >/dev/null
+# Pulls an image from the account's managed registry with short-lived pull credentials, and
+# logs out again: `cf deploy` logs in itself, and fails when the credential store already
+# holds a login for the registry.
+registry_pull() {
+  local registry="${1%%/*}" creds
+  creds="$(cfx containers registries credentials generate "$registry" --permissions pull --expiration-minutes 30 2>/dev/null)"
+  jq -r .password <<<"$creds" | docker login "$registry" -u "$(jq -r .username <<<"$creds")" --password-stdin >/dev/null
+  docker pull -q --platform linux/amd64 "$1" >/dev/null || { docker logout "$registry" >/dev/null; return 1; }
+  docker logout "$registry" >/dev/null
 }
 
 # bin/: the files the browsish Dockerfiles copy in, built from this commit (see the header).
@@ -92,8 +96,7 @@ stage_bin() {
     rm -rf "$bin/browsish-chrome/client-dist"
   else
     say "Staging the live image's Chrome bundle with this commit's web client"
-    registry_login "${live_image%%/*}"
-    docker pull -q --platform linux/amd64 "$live_image" >/dev/null
+    registry_pull "$live_image"
     cid="$(docker create --platform linux/amd64 "$live_image" true)"
     docker cp -q "$cid:/opt/browsish" "$bin/browsish-chrome"
     docker rm "$cid" >/dev/null
