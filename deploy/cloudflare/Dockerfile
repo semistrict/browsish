@@ -6,6 +6,25 @@ COPY container/mcp/package.json ./
 RUN npm install --omit=dev --no-audit --no-fund && npm cache clean --force
 COPY container/mcp/*.mjs ./
 
+# The image's large binaries, stripped of symbol tables and debug info (container/strip-elf), one
+# directory per layer of the final image so that each changes only with its own inputs.
+FROM --platform=linux/amd64 debian:trixie-slim AS binaries
+RUN apt-get update && apt-get install -y --no-install-recommends binutils \
+  && rm -rf /var/lib/apt/lists/*
+COPY --chmod=0755 container/strip-elf /usr/local/bin/strip-elf
+COPY --from=tailscale/tailscale:stable /usr/local/bin/tailscale /usr/local/bin/tailscaled /out/tools/
+COPY --from=mcp-deps /usr/local/bin/node /out/tools/node
+# The profile volume's cladefs (container/browsish-volume). Pinned by scripts/update-cladefs.sh.
+ADD --checksum=sha256:4aaa980fe20352d55288ca35fd67e882c1ff49fe34742deef0ff24183e668465 \
+  https://github.com/semistrict/cladefs/releases/download/cladefs-9569084a/cladefsd-linux-amd64 \
+  /out/cladefs/cladefsd
+ADD --checksum=sha256:aca458a9a14646dd01fffe7d6fe39984f22145e3b311a06424bffc60c046c1e3 \
+  https://github.com/semistrict/cladefs/releases/download/cladefs-9569084a/cladefsctl-linux-amd64 \
+  /out/cladefs/cladefsctl
+COPY bin/browsish-chrome/ /out/browsish/
+RUN chmod +x /out/tools/* /out/cladefs/* /out/browsish/chrome /out/browsish/chrome_crashpad_handler \
+  && strip-elf /out/tools && strip-elf /out/cladefs && strip-elf /out/browsish
+
 FROM --platform=linux/amd64 debian:trixie-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -54,25 +73,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && mkdir -p /data/profile /data/tailscale /run/browsish /run/tailscale /opt/browsish /opt/browsish-mcp /tmp/playwright-mcp /home/browsish/.config /home/browsish/.cache \
   && chown -R browsish:browsish /data/profile /tmp/playwright-mcp /home/browsish
 
-COPY --from=tailscale/tailscale:stable /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
+COPY --from=binaries /out/tools/ /usr/local/bin/
 COPY --from=mwader/static-ffmpeg:7.1.1 /ffmpeg /usr/local/bin/ffmpeg
-COPY --from=mcp-deps /usr/local/bin/node /usr/local/bin/node
 COPY --from=mcp-deps /opt/browsish-mcp /opt/browsish-mcp
-COPY bin/browsish-chrome/ /opt/browsish/
+COPY --from=binaries /out/browsish/ /opt/browsish/
 COPY bin/browsish-exitd /usr/local/bin/browsish-exitd
 COPY bin/browsish-nm-bridge /usr/local/bin/browsish-nm-bridge
 COPY container/webauthn-ext/ /opt/browsish/webauthn-ext/
 COPY container/native-messaging-hosts/ /etc/chromium/native-messaging-hosts/
 COPY container/policies/browsish-passwords.json /etc/chromium/policies/managed/browsish-passwords.json
-# The profile volume's cladefs (container/browsish-volume). Pinned by scripts/update-cladefs.sh.
-ADD --checksum=sha256:4aaa980fe20352d55288ca35fd67e882c1ff49fe34742deef0ff24183e668465 \
-  https://github.com/semistrict/cladefs/releases/download/cladefs-9569084a/cladefsd-linux-amd64 \
-  /usr/local/bin/cladefsd
-ADD --checksum=sha256:aca458a9a14646dd01fffe7d6fe39984f22145e3b311a06424bffc60c046c1e3 \
-  https://github.com/semistrict/cladefs/releases/download/cladefs-9569084a/cladefsctl-linux-amd64 \
-  /usr/local/bin/cladefsctl
+COPY --from=binaries /out/cladefs/ /usr/local/bin/
 
-RUN chmod +x /opt/browsish/chrome /opt/browsish/chrome_crashpad_handler /usr/local/bin/browsish-exitd /usr/local/bin/browsish-nm-bridge /usr/local/bin/cladefsd /usr/local/bin/cladefsctl /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/ffmpeg /usr/local/bin/node \
+RUN chmod +x /usr/local/bin/browsish-exitd /usr/local/bin/browsish-nm-bridge \
   && ln -sf /opt/browsish/chrome /usr/local/bin/browsish \
   && mkdir -p /usr/local/lib/browsish-nm \
   && for h in com.semistrict.browsish.webauthn com.apple.passwordmanager com.1password.1password com.8bit.bitwarden org.keepassxc.keepassxc_browser; do \

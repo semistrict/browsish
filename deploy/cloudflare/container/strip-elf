@@ -1,0 +1,17 @@
+#!/bin/sh
+# Strips symbol tables and debug info from every ELF file under the given paths (files or
+# directories), in place, printing what it saved. Built bundles and downloaded release binaries
+# carry hundreds of MB of both, which every container start on a host new to the image downloads;
+# nothing in the container symbolizes with them. Non-ELF files are left alone, and a file
+# stripped already stays as it is.
+set -eu
+
+before=0 after=0
+for f in $(find "$@" -type f); do
+  [ "$(head -c 4 "$f" | od -An -c | tr -d ' ')" = '177ELF' ] || continue
+  size="$(stat -c %s "$f")"
+  strip --strip-all "$f"
+  before=$((before + size))
+  after=$((after + $(stat -c %s "$f")))
+done
+echo "strip-elf: $((before >> 20)) MiB -> $((after >> 20)) MiB"
