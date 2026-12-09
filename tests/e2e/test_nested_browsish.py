@@ -378,9 +378,9 @@ def run_nested_distinct_test(
           // Let layout stabilize for 1s to confirm no shrink loop occurs.
           await new Promise(r => setTimeout(r, 1000));
 
-          const outerSidebarW = state?.wrap?.x ?? 224;
+          const outerSidebarW = state?.wrap?.x ?? 53;
           const outerChromeH = state?.wrap?.y || 44;
-          const innerSidebarW = 224; // #tab-bar expanded vertical sidebar
+          const innerSidebarW = 53; // #tab-bar collapsed-by-default vertical sidebar
           const innerChromeH = 44; // #chrome
           const btnX = outerSidebarW + innerSidebarW + 150;
           const btnY = outerChromeH + innerChromeH + 122;

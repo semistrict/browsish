@@ -39,6 +39,7 @@ import { diagnostics } from "./report/diagnostics_log";
 import { ReportDialog } from "./report/report_dialog";
 import { NET_PROFILES } from "./transport/netsim";
 import {
+  createSidebarHoverController,
   createTabIconElement,
   formatTabTooltip,
   resolveInitialSidebarCollapsed,
@@ -81,6 +82,7 @@ async function boot() {
   const a11yRoot = document.getElementById("a11y-root") as HTMLElement;
   const wrap = document.getElementById("viewport-wrap") as HTMLElement;
   const tabBar = document.getElementById("tab-bar") as HTMLElement;
+  const tabBarSlot = (document.getElementById("tab-bar-slot") as HTMLElement | null) ?? tabBar;
   const tabListEl = document.getElementById("tab-list") as HTMLElement;
   const btnNewTab = document.getElementById("btn-new-tab") as HTMLButtonElement;
   const btnSidebarToggle = document.getElementById("btn-sidebar-toggle") as HTMLButtonElement | null;
@@ -176,6 +178,7 @@ async function boot() {
   }
 
   if (bareMode) {
+    tabBarSlot.style.display = "none";
     tabBar.style.display = "none";
     chrome.style.display = "none";
     hud.style.display = "none";
@@ -195,6 +198,13 @@ async function boot() {
   let onSidebarSettled = () => {};
   let applyPreFetchResize = (_w: number, _h: number, _dpr: number) => {};
 
+  const sidebarHover = createSidebarHoverController({
+    isCollapsed: () => sidebarCollapsed && !bareMode,
+    onHoverExpandedChange: (expanded) => {
+      tabBar.classList.toggle("hover-expanded", expanded);
+    },
+  });
+
   const readCssPx = (prop: string, fallback: number): number => {
     const raw = getComputedStyle(document.documentElement).getPropertyValue(prop);
     const n = Number.parseFloat(raw);
@@ -210,10 +220,14 @@ async function boot() {
   };
 
   if (!bareMode) {
+    tabBarSlot.style.transition = "none";
     tabBar.style.transition = "none";
+    tabBarSlot.classList.toggle("collapsed", sidebarCollapsed);
     tabBar.classList.toggle("collapsed", sidebarCollapsed);
+    tabBar.classList.remove("hover-expanded");
     updateSidebarToggleUi();
-    void tabBar.offsetWidth;
+    void tabBarSlot.offsetWidth;
+    tabBarSlot.style.transition = "";
     tabBar.style.transition = "";
   }
 
@@ -252,7 +266,7 @@ async function boot() {
     const reducedMotion =
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const animate = !bareMode && !reducedMotion && tabBar.offsetParent !== null;
+    const animate = !bareMode && !reducedMotion && tabBarSlot.offsetParent !== null;
     if (animate) {
       if (canvasWidthResetTimer !== null) {
         window.clearTimeout(canvasWidthResetTimer);
@@ -264,7 +278,7 @@ async function boot() {
         // width: auto locks the canvas's CSS aspect ratio atomically to its backing pixel
         // buffer across OffscreenCanvas resizes, preventing even a 1-frame stretch/squish.
         canvas.style.width = "auto";
-        const curSidebarW = tabBar.getBoundingClientRect().width;
+        const curSidebarW = tabBarSlot.getBoundingClientRect().width;
         const targetSidebarW = sidebarCollapsed
           ? readCssPx("--sidebar-collapsed-width", 53)
           : readCssPx("--sidebar-width", 224);
@@ -280,7 +294,9 @@ async function boot() {
       if (sidebarSettleTimer !== null) window.clearTimeout(sidebarSettleTimer);
       sidebarSettleTimer = window.setTimeout(finishSidebarTransition, 280);
     }
+    tabBarSlot.classList.toggle("collapsed", sidebarCollapsed);
     tabBar.classList.toggle("collapsed", sidebarCollapsed);
+    sidebarHover.onCollapsedStateChanged(sidebarCollapsed);
     if (!animate) {
       if (canvasWidthResetTimer !== null) {
         window.clearTimeout(canvasWidthResetTimer);
@@ -292,11 +308,38 @@ async function boot() {
     }
   };
 
-  tabBar.addEventListener("transitionend", (e) => {
-    if (e.target === tabBar && e.propertyName === "width") {
+  tabBarSlot.addEventListener("transitionend", (e) => {
+    if (e.target === tabBarSlot && e.propertyName === "width") {
       finishSidebarTransition();
     }
   });
+  if (!bareMode) {
+    tabBar.addEventListener("pointerenter", (e) => {
+      sidebarHover.onPointerEnter({ pointerType: e.pointerType, buttons: e.buttons });
+    });
+    tabBar.addEventListener("pointermove", (e) => {
+      sidebarHover.onPointerMove({ pointerType: e.pointerType, buttons: e.buttons });
+    });
+    tabBar.addEventListener("pointerleave", (e) => {
+      sidebarHover.onPointerLeave({ pointerType: e.pointerType });
+    });
+    document.addEventListener(
+      "pointerdown",
+      (e) => {
+        if (!sidebarHover.isHoverExpanded()) return;
+        const target = e.target;
+        if (target instanceof Node) {
+          if (tabBar.contains(target)) return;
+          if (btnSidebarToggle?.contains(target)) return;
+        }
+        sidebarHover.collapseNow();
+      },
+      true,
+    );
+    window.addEventListener("blur", () => {
+      sidebarHover.collapseNow();
+    });
+  }
   btnSidebarToggle?.addEventListener("click", (e) => {
     e.preventDefault();
     setSidebarCollapsed(!sidebarCollapsed);
@@ -1992,6 +2035,7 @@ async function boot() {
       zoomPanY: z.panY,
       isLoading: isPageLoading,
       sidebarCollapsed,
+      sidebarHoverExpanded: sidebarHover.isHoverExpanded(),
       activeTabId,
       tabs: currentTabs,
       a11yNodeCount: a11y.nodeCount,

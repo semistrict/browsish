@@ -49,7 +49,22 @@
         padding-right: env(safe-area-inset-right, 0px);
         padding-bottom: env(safe-area-inset-bottom, 0px);
       }
+      #tab-bar-slot {
+        position: relative;
+        width: var(--sidebar-width);
+        flex-shrink: 0;
+        transition: width var(--sidebar-transition);
+        will-change: width;
+      }
+      #tab-bar-slot.collapsed {
+        width: var(--sidebar-collapsed-width);
+      }
       #tab-bar {
+        position: absolute;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        z-index: 44;
         width: var(--sidebar-width);
         display: flex;
         flex-direction: column;
@@ -58,13 +73,20 @@
         background: #080d18;
         border-right: 1px solid var(--border);
         user-select: none;
-        flex-shrink: 0;
         overflow: hidden;
-        transition: width var(--sidebar-transition);
+        transition:
+          width var(--sidebar-transition),
+          box-shadow var(--sidebar-transition),
+          border-color var(--sidebar-transition);
         will-change: width;
       }
       #tab-bar.collapsed {
         width: var(--sidebar-collapsed-width);
+      }
+      #tab-bar.collapsed.hover-expanded {
+        width: var(--sidebar-width);
+        border-right-color: rgba(148, 163, 184, 0.24);
+        box-shadow: 12px 0 32px rgba(0, 0, 0, 0.55);
       }
       .sidebar-top {
         flex-shrink: 0;
@@ -123,10 +145,10 @@
           opacity 150ms ease,
           transform var(--sidebar-transition);
       }
-      #tab-bar.collapsed #btn-new-tab {
+      #tab-bar.collapsed:not(.hover-expanded) #btn-new-tab {
         gap: 0;
       }
-      #tab-bar.collapsed .new-tab-label {
+      #tab-bar.collapsed:not(.hover-expanded) .new-tab-label {
         opacity: 0;
         transform: translateX(-6px);
         pointer-events: none;
@@ -256,7 +278,7 @@
         place-items: center;
         flex-shrink: 0;
       }
-      #tab-bar.collapsed .tab-item.tab-shared .tab-icon-slot::after {
+      #tab-bar.collapsed:not(.hover-expanded) .tab-item.tab-shared .tab-icon-slot::after {
         content: "";
         position: absolute;
         top: -2px;
@@ -269,7 +291,7 @@
         box-shadow: 0 0 6px rgba(245, 158, 11, 0.8);
         pointer-events: none;
       }
-      #tab-bar.collapsed .tab-item.tab-shared.tab-shared-live .tab-icon-slot::after {
+      #tab-bar.collapsed:not(.hover-expanded) .tab-item.tab-shared.tab-shared-live .tab-icon-slot::after {
         background: #fb923c;
         animation: tabSharedPulse 1.6s ease-in-out infinite;
       }
@@ -396,22 +418,22 @@
         background: rgba(148, 163, 184, 0.2);
         color: #f8fafc;
       }
-      #tab-bar.collapsed .tab-item {
+      #tab-bar.collapsed:not(.hover-expanded) .tab-item {
         gap: 0;
         padding-right: 8px;
       }
-      #tab-bar.collapsed .tab-title {
+      #tab-bar.collapsed:not(.hover-expanded) .tab-title {
         opacity: 0;
         transform: translateX(-6px);
         pointer-events: none;
       }
-      #tab-bar.collapsed .tab-close {
+      #tab-bar.collapsed:not(.hover-expanded) .tab-close {
         opacity: 0;
         width: 0;
         overflow: hidden;
         pointer-events: none;
       }
-      #tab-bar.collapsed .tab-shared-badge {
+      #tab-bar.collapsed:not(.hover-expanded) .tab-shared-badge {
         opacity: 0;
         width: 0;
         padding: 0;
@@ -2006,6 +2028,7 @@
         display: none;
       }
       @media (prefers-reduced-motion: reduce) {
+        #tab-bar-slot,
         #tab-bar,
         #btn-new-tab,
         .new-tab-label,
@@ -2031,7 +2054,7 @@
           padding: 0 8px 0 9px;
           font-size: 13px;
         }
-        #tab-bar.collapsed .tab-item {
+        #tab-bar.collapsed:not(.hover-expanded) .tab-item {
           padding-right: 9px;
         }
         .tab-close {
@@ -2109,6 +2132,7 @@
           padding-bottom: 0;
           padding-top: env(safe-area-inset-top, 0px);
         }
+        #tab-bar-slot,
         #tab-bar,
         #chrome {
           display: none;
@@ -3189,10 +3213,10 @@
           id="btn-sidebar-toggle"
           class="nav-btn"
           type="button"
-          title="Collapse sidebar (Alt+S)"
+          title="Expand sidebar (Alt+S)"
           aria-label="Toggle tab sidebar"
           aria-controls="tab-bar"
-          aria-expanded="true"
+          aria-expanded="false"
         >
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <rect x="1.75" y="2.5" width="12.5" height="11" rx="2.25" stroke="currentColor" stroke-width="1.35" />
@@ -3254,7 +3278,8 @@
         </div>
       </div>
       <div id="content-row">
-      <nav id="tab-bar" class="vertical-sidebar" aria-label="Browser tabs">
+      <div id="tab-bar-slot" class="collapsed">
+      <nav id="tab-bar" class="vertical-sidebar collapsed" aria-label="Browser tabs">
         <div class="sidebar-top">
           <button id="btn-new-tab" type="button" title="New tab (Alt+T)" aria-label="New tab">
             <span class="new-tab-icon" aria-hidden="true">
@@ -3267,6 +3292,7 @@
         </div>
         <div id="tab-list" role="tablist" aria-orientation="vertical"></div>
       </nav>
+      </div>
       <div id="stage-area" data-devtools-dock="right">
       <main id="viewport-wrap">
         <canvas id="surface" tabindex="0" role="presentation"></canvas>

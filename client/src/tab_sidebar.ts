@@ -1,4 +1,6 @@
 export const SIDEBAR_STORAGE_KEY = "browsish.sidebarCollapsed";
+export const SIDEBAR_HOVER_EXPAND_DELAY_MS = 300;
+export const SIDEBAR_HOVER_COLLAPSE_DELAY_MS = 180;
 
 export function resolveInitialSidebarCollapsed(
   params: URLSearchParams,
@@ -11,7 +13,136 @@ export function resolveInitialSidebarCollapsed(
   if (param === "expanded" || param === "1" || param === "true") {
     return false;
   }
-  return savedValue === "1";
+  return savedValue !== "0";
+}
+
+export interface SidebarHoverPointerInfo {
+  pointerType?: string;
+  buttons?: number;
+}
+
+export interface SidebarHoverControllerOptions {
+  isCollapsed: () => boolean;
+  onHoverExpandedChange: (expanded: boolean) => void;
+  expandDelayMs?: number;
+  collapseDelayMs?: number;
+  setTimeoutFn?: (fn: () => void, ms: number) => unknown;
+  clearTimeoutFn?: (id: unknown) => void;
+}
+
+export interface SidebarHoverController {
+  isHoverExpanded(): boolean;
+  onPointerEnter(info?: SidebarHoverPointerInfo): void;
+  onPointerMove(info?: SidebarHoverPointerInfo): void;
+  onPointerLeave(info?: SidebarHoverPointerInfo): void;
+  onCollapsedStateChanged(collapsed: boolean): void;
+  collapseNow(): void;
+  dispose(): void;
+}
+
+export function createSidebarHoverController(
+  opts: SidebarHoverControllerOptions,
+): SidebarHoverController {
+  const expandDelayMs = opts.expandDelayMs ?? SIDEBAR_HOVER_EXPAND_DELAY_MS;
+  const collapseDelayMs = opts.collapseDelayMs ?? SIDEBAR_HOVER_COLLAPSE_DELAY_MS;
+  const schedule = opts.setTimeoutFn ?? ((fn, ms) => globalThis.setTimeout(fn, ms));
+  const cancel =
+    opts.clearTimeoutFn ??
+    ((id) => globalThis.clearTimeout(id as ReturnType<typeof setTimeout>));
+
+  let pointerInside = false;
+  let hoverExpanded = false;
+  let suppressedUntilLeave = false;
+  let expandTimer: unknown = null;
+  let collapseTimer: unknown = null;
+
+  const clearExpandTimer = () => {
+    if (expandTimer !== null) {
+      cancel(expandTimer);
+      expandTimer = null;
+    }
+  };
+
+  const clearCollapseTimer = () => {
+    if (collapseTimer !== null) {
+      cancel(collapseTimer);
+      collapseTimer = null;
+    }
+  };
+
+  const setHoverExpanded = (next: boolean) => {
+    if (next === hoverExpanded) return;
+    hoverExpanded = next;
+    opts.onHoverExpandedChange(hoverExpanded);
+  };
+
+  const onPointerEnter = (info?: SidebarHoverPointerInfo) => {
+    if (info?.pointerType === "touch") return;
+    clearCollapseTimer();
+    pointerInside = true;
+    suppressedUntilLeave = false;
+    if (!opts.isCollapsed() || hoverExpanded) return;
+    if ((info?.buttons ?? 0) !== 0) return;
+    if (expandTimer !== null) return;
+    expandTimer = schedule(() => {
+      expandTimer = null;
+      if (!pointerInside || !opts.isCollapsed() || hoverExpanded) return;
+      setHoverExpanded(true);
+    }, expandDelayMs);
+  };
+
+  const onPointerMove = (info?: SidebarHoverPointerInfo) => {
+    if (info?.pointerType === "touch") return;
+    if (pointerInside || suppressedUntilLeave) return;
+    onPointerEnter(info);
+  };
+
+  const onPointerLeave = (info?: SidebarHoverPointerInfo) => {
+    if (info?.pointerType === "touch") return;
+    pointerInside = false;
+    suppressedUntilLeave = false;
+    clearExpandTimer();
+    if (!hoverExpanded) return;
+    if (collapseTimer !== null) return;
+    collapseTimer = schedule(() => {
+      collapseTimer = null;
+      if (pointerInside || !hoverExpanded) return;
+      setHoverExpanded(false);
+    }, collapseDelayMs);
+  };
+
+  const onCollapsedStateChanged = (collapsed: boolean) => {
+    clearExpandTimer();
+    clearCollapseTimer();
+    if (collapsed && pointerInside) {
+      suppressedUntilLeave = true;
+    } else if (!collapsed) {
+      suppressedUntilLeave = false;
+    }
+    setHoverExpanded(false);
+  };
+
+  const collapseNow = () => {
+    clearExpandTimer();
+    clearCollapseTimer();
+    pointerInside = false;
+    setHoverExpanded(false);
+  };
+
+  const dispose = () => {
+    clearExpandTimer();
+    clearCollapseTimer();
+  };
+
+  return {
+    isHoverExpanded: () => hoverExpanded,
+    onPointerEnter,
+    onPointerMove,
+    onPointerLeave,
+    onCollapsedStateChanged,
+    collapseNow,
+    dispose,
+  };
 }
 
 export function formatTabTooltip(title: string, url: string): string {
