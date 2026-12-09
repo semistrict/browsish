@@ -458,8 +458,8 @@ export function renderSshApprovePage(opts: {
 
   const ghInput = challenge.githubVerified
     ? `<input type="hidden" name="github_username" value="${escapeHtml(challenge.githubUsername ?? "")}" />`
-    : `<label for="gh">GitHub username (optional — verified against github.com/&lt;user&gt;.keys)</label>
-       <input id="gh" type="text" name="github_username" value="${escapeHtml(challenge.sshUsername)}" placeholder="octocat" autocomplete="off" />`;
+    : `<label for="gh">GitHub username (optional — leave blank to link key directly)</label>
+       <input id="gh" type="text" name="github_username" value="" placeholder="octocat" autocomplete="off" />`;
 
   return sshPageShell(
     "Link SSH Key",
