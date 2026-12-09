@@ -21,7 +21,7 @@ import {
   type KineticState,
   type ViewZoomState,
 } from "./touch";
-import { computeMultiplayerSceneFit, computeSceneFit } from "./viewport";
+import { computeMultiplayerSceneFit, computeSceneFit, type SceneFit } from "./viewport";
 
 export type RenderMode = "MainThread" | "OffscreenWorker";
 export type RenderCanvas = HTMLCanvasElement | OffscreenCanvas;
@@ -34,6 +34,16 @@ export interface FrameScrollSnapshot {
   viewScale: number;
   viewOriginX: number;
   viewOriginY: number;
+}
+
+/** How a scene maps onto the canvas: its CSS size, the viewer's zoom, and how the scene fits. */
+interface CompositeCamera {
+  cssW: number;
+  cssH: number;
+  zoom: ViewZoomState;
+  fit: SceneFit;
+  /** The scene matches the resize being waited for; presenting it ends the wait. */
+  resizeArrived: boolean;
 }
 
 /**
@@ -1146,29 +1156,43 @@ export class BrowsishRenderer {
     };
   }
 
-  /** Draws everything pending, then takes a PNG of it. */
-  capturePng(): Uint8Array | null {
-    this.compilePending();
-    if (this.latestScene) {
-      this.dirty = false;
-      this.composite(this.latestScene);
-    }
-    return this.snapshotPng();
-  }
-
   /** Compiles every display list waiting to be. */
   compilePending(): void {
     this.flushPendingDisplayLists(Infinity);
   }
 
-  /** A PNG of what the surface shows, drawing nothing new. */
+  /**
+   * A PNG of the latest scene as the current state draws it, which is what the last frame
+   * showed unless something has changed since. It presents nothing and changes no state.
+   *
+   * It draws into an offscreen surface instead of reading the screen back. A presented WebGL
+   * buffer is cleared, and Skia cannot copy WebGL's default framebuffer (multisampled, opaque
+   * RGB) into the RGBA texture a snapshot needs: the copy fails and the PNG is transparent.
+   */
   snapshotPng(): Uint8Array | null {
-    const snap = this.surface.makeImageSnapshot();
+    const scene = this.latestScene;
+    if (!scene) return null;
+    const ck = this.ck;
+    const offscreen = this.surface.makeSurface({
+      width: this.canvasEl.width,
+      height: this.canvasEl.height,
+      colorType: ck.ColorType.RGBA_8888,
+      alphaType: ck.AlphaType.Premul,
+      colorSpace: ck.ColorSpace.SRGB,
+    });
+    if (!offscreen) return null;
     try {
-      const encoded = snap.encodeToBytes(this.ck.ImageFormat.PNG, 100);
-      return encoded ? new Uint8Array(encoded) : null;
+      this.drawScene(offscreen.getCanvas(), scene, this.compositeCamera(scene));
+      offscreen.flush();
+      const snap = offscreen.makeImageSnapshot();
+      try {
+        const encoded = snap.encodeToBytes(ck.ImageFormat.PNG, 100);
+        return encoded ? new Uint8Array(encoded) : null;
+      } finally {
+        snap.delete();
+      }
     } finally {
-      snap.delete();
+      offscreen.delete();
     }
   }
 
@@ -1316,6 +1340,7 @@ export class BrowsishRenderer {
         frameSeq: Number(this.latestScene.frameSeq),
         scrollX: doc.localX,
         scrollY: doc.localY,
+        cameraY: this.multiplayerActive ? this.mpScrollY : 0,
       };
     }
 
@@ -1384,7 +1409,11 @@ export class BrowsishRenderer {
     this.dirty = state.dirty;
   }
 
-  private computeCompositeCamera(scene: SceneFrameMsg) {
+  /**
+   * How `scene` maps onto the canvas now. It reads state and changes none: `resizeArrived`
+   * says the scene matches a resize being waited for, which presenting it then ends.
+   */
+  private compositeCamera(scene: SceneFrameMsg): CompositeCamera {
     const cssW = this.cssWidth > 0 ? this.cssWidth : this.canvasEl.width / (this.dpr || 1);
     const cssH = this.cssHeight > 0 ? this.cssHeight : this.canvasEl.height / (this.dpr || 1);
     const zoom = this.viewZoom.getState();
@@ -1392,24 +1421,24 @@ export class BrowsishRenderer {
       this.host.now() < this.pendingResizeUntilMs &&
       Math.abs(cssW - this.pendingResizeW) <= 1 &&
       Math.abs(cssH - this.pendingResizeH) <= 1;
-    if (
+    const resizeArrived =
       awaitingResizeMatch &&
       Math.abs(scene.viewportW - cssW) <= 1 &&
-      Math.abs(scene.viewportH - cssH) <= 1
-    ) {
-      this.pendingResizeUntilMs = 0;
-    }
+      Math.abs(scene.viewportH - cssH) <= 1;
     const fit = awaitingResizeMatch
       ? { scale: 1, offsetX: 0, offsetY: 0, letterboxed: false }
       : this.multiplayerActive
         ? computeMultiplayerSceneFit(cssW, cssH, scene.viewportW, scene.viewportH, this.mpScrollY)
         : computeSceneFit(cssW, cssH, scene.viewportW, scene.viewportH);
-    return { cssW, cssH, zoom, fit };
+    return { cssW, cssH, zoom, fit, resizeArrived };
   }
 
   private notifyWillComposite(scene: SceneFrameMsg): void {
+    this.emitWillComposite(this.compositeCamera(scene));
+  }
+
+  private emitWillComposite({ zoom, fit }: CompositeCamera): void {
     if (!this.onWillComposite) return;
-    const { zoom, fit } = this.computeCompositeCamera(scene);
     const doc = this.scroll.documentScrollOffsets();
     const viewScale = fit.scale * zoom.scale;
     const viewOriginX = (fit.offsetX - doc.localX * fit.scale) * zoom.scale + zoom.panX;
@@ -1424,33 +1453,31 @@ export class BrowsishRenderer {
     });
   }
 
+  /** Presents `scene` on the canvas. */
   private composite(scene: SceneFrameMsg): void {
     const t0 = performance.now();
+    const camera = this.compositeCamera(scene);
+    if (camera.resizeArrived) this.pendingResizeUntilMs = 0;
+    // Emit camera transform for direct composite() callers like resize() (deduplicated in session).
+    this.emitWillComposite(camera);
+    this.drawScene(this.surface.getCanvas(), scene, camera);
+    this.surface.flush();
+    this.lastCompositeMs = performance.now() - t0;
+    if (this.lastCompositeMs > this.peakCompositeMs) {
+      this.peakCompositeMs = this.lastCompositeMs;
+    }
+  }
+
+  /** Draws `scene` onto `canvas`, the size of this one, as `camera` places it. */
+  private drawScene(canvas: Canvas, scene: SceneFrameMsg, camera: CompositeCamera): void {
     const ck = this.ck;
-    const canvas = this.surface.getCanvas();
-    const { cssW, cssH, zoom, fit } = this.computeCompositeCamera(scene);
+    const { cssW, cssH, zoom, fit } = camera;
     const pxPerCssX = cssW > 0 ? this.canvasEl.width / cssW : this.dpr;
     const pxPerCssY = cssH > 0 ? this.canvasEl.height / cssH : this.dpr;
     const visTop = this.multiplayerActive ? this.mpScrollY : 0;
     const visBottom = this.multiplayerActive
       ? this.mpScrollY + cssH / (fit.scale > 0 ? fit.scale : 1)
       : scene.viewportH;
-
-    // Emit camera transform for direct composite() callers like resize() (deduplicated in session).
-    if (this.onWillComposite) {
-      const doc = this.scroll.documentScrollOffsets();
-      const viewScale = fit.scale * zoom.scale;
-      const viewOriginX = (fit.offsetX - doc.localX * fit.scale) * zoom.scale + zoom.panX;
-      const viewOriginY = (fit.offsetY - doc.localY * fit.scale) * zoom.scale + zoom.panY;
-      this.onWillComposite({
-        localX: doc.localX,
-        localY: doc.localY,
-        mpScrollY: this.mpScrollY,
-        viewScale,
-        viewOriginX,
-        viewOriginY,
-      });
-    }
 
     canvas.save();
     if (zoom.scale < 1 || fit.letterboxed) {
@@ -1650,11 +1677,6 @@ export class BrowsishRenderer {
     }
 
     canvas.restore();
-    this.surface.flush();
-    this.lastCompositeMs = performance.now() - t0;
-    if (this.lastCompositeMs > this.peakCompositeMs) {
-      this.peakCompositeMs = this.lastCompositeMs;
-    }
   }
 
   private rebuildDisplayListIfCurrent(dep: {

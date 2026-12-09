@@ -278,13 +278,13 @@ export class RemoteSession {
     return this.take(input);
   }
 
-  /** A screenshot of what the renderer shows. */
+  /** A screenshot: compiles everything pending (an input, as it changes the core), then a PNG. */
   capturePng(): Uint8Array | null {
-    this.recorder?.record({ kind: "capture" });
-    return this.renderer.capturePng();
+    this.take({ kind: "capture" });
+    return this.renderer.snapshotPng();
   }
 
-  /** A PNG of what the renderer shows, drawing nothing new: it leaves the core as it is. */
+  /** A PNG of the latest scene as the core would draw it now; it leaves the core as it is. */
   snapshotPng(): Uint8Array | null {
     return this.renderer.snapshotPng();
   }
@@ -380,7 +380,7 @@ export class RemoteSession {
       case "fling":
         return this.renderer.startFling(input.x, input.y, input.vx, input.vy);
       case "capture":
-        this.renderer.capturePng();
+        this.renderer.compilePending();
         return true;
       case "link":
         this.onLink(input.event);

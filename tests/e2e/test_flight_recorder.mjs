@@ -55,6 +55,29 @@ try {
     return s?.connected && s.frameSeq > 0;
   }, 30_000);
 
+  /** In `tab`: how much of a base64 PNG is opaque, and how many colours it has. */
+  const pngStats = (tab, base64) =>
+    tab.evaluate(`(async () => {
+      const bitmap = await createImageBitmap(await (await fetch("data:image/png;base64,${base64}")).blob());
+      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(bitmap, 0, 0);
+      const px = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+      let opaque = 0;
+      const colors = new Set();
+      for (let i = 0; i < px.length; i += 4) {
+        if (px[i + 3] === 255) opaque++;
+        colors.add((px[i] << 16) | (px[i + 1] << 8) | px[i + 2]);
+      }
+      return { width: bitmap.width, height: bitmap.height, opaque: opaque / (px.length / 4), colors: colors.size };
+    })()`);
+  /** Asserts a screenshot shows the page: opaque everywhere, and not one flat colour. */
+  const assertShowsPage = async (tab, base64, what) => {
+    const stats = await pngStats(tab, base64);
+    assert.equal(stats.opaque, 1, `${what} is opaque: ${JSON.stringify(stats)}`);
+    assert.ok(stats.colors > 50, `${what} shows the page: ${JSON.stringify(stats)}`);
+  };
+
   /** Wheel events over the page, one per display frame. */
   const scroll = async (deltaY, steps) => {
     for (let i = 0; i < steps; i++) {
@@ -76,6 +99,8 @@ try {
   await scroll(80, 40);
   await scroll(-50, 20);
   await sleep(500);
+
+  await assertShowsPage(viewer, await viewer.evaluate("window.__browsish.capturePngBase64()"), "the viewer's screenshot");
 
   const exported = await viewer.evaluate("window.__browsish.exportRecordingBase64()");
   assert.ok(exported.base64, `no recording: ${JSON.stringify(exported)}`);
@@ -121,7 +146,7 @@ try {
   const first = await pngAt(mid);
   await pngAt(0);
   const again = await pngAt(mid);
-  assert.ok(first.length > 1000, "the replay drew something");
+  await assertShowsPage(replay, first, "the replayed frame");
   assert.equal(again, first, "replaying a frame again draws the same pixels");
 
   // "Report a problem" (Alt+B) captures the moment; a server without the reports endpoint (this
@@ -129,6 +154,11 @@ try {
   // when the replay's opened: bring it back.
   await viewer.send("Page.bringToFront");
   await waitFor("the viewer to reconnect", async () => (await state())?.connected, 15_000);
+  // Hidden, the viewer drew nothing while the page's traffic kept arriving; past the recorder's
+  // limit it starts over, at a keyframe the next frames cut.
+  await waitFor("the recorder to start over", () =>
+    viewer.evaluate("window.__browsish.exportRecordingBase64().then((r) => !!r.base64)"),
+  15_000);
   await viewer.send("Input.dispatchKeyEvent", { type: "rawKeyDown", modifiers: 1, code: "KeyB", key: "b", windowsVirtualKeyCode: 66 });
   await viewer.send("Input.dispatchKeyEvent", { type: "keyUp", modifiers: 1, code: "KeyB", key: "b", windowsVirtualKeyCode: 66 });
   await waitFor("the report dialog", () =>

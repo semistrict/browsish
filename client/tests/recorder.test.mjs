@@ -6,7 +6,7 @@ import test from "node:test";
 import { FlightRecorder } from "../src/recorder/flight_recorder.ts";
 import { ResourceMirror } from "../src/recorder/mirror.ts";
 import { decodeRecording, encodeRecording } from "../src/recorder/recording.ts";
-import { Replayer } from "../src/replay/replayer.ts";
+import { compareFramePrints, Replayer } from "../src/replay/replayer.ts";
 
 /** A BVS-shaped frame: only its identity and size matter to the recorder. */
 function frame(label, size = 16) {
@@ -62,7 +62,7 @@ test("a recording round-trips through its file format, sharing repeated buffers"
     },
     log: [
       { t: 11, kind: "input", input: { kind: "server", frame: shared } },
-      { t: 12, kind: "draw", print: { frameSeq: 4, scrollX: 0, scrollY: 1.5 }, budgets: [2] },
+      { t: 12, kind: "draw", print: { frameSeq: 4, scrollX: 0, scrollY: 1.5, cameraY: 0 }, budgets: [2] },
       { t: 13, kind: "async", op: 7, ok: false },
     ],
   };
@@ -248,7 +248,7 @@ function toyCore(host, advanceClock = () => {}) {
     }
     budget.end(done);
     seq += 1;
-    return { frameSeq: seq, scrollX: 0, scrollY: queue.length };
+    return { frameSeq: seq, scrollX: 0, scrollY: queue.length, cameraY: 0 };
   });
   return {
     trace,
@@ -317,4 +317,14 @@ test("a replay runs the recorded core's steps in the same order at the same time
   await replayer.seek(recording.log.length);
   assert.deepEqual(replayed.trace, live.trace);
   assert.ok(midTrace.length < live.trace.length);
+});
+
+test("a replayed frame differs when it drew another scene, scroll or multiplayer camera", () => {
+  const print = { frameSeq: 7, scrollX: 0, scrollY: 120, cameraY: 300 };
+  assert.equal(compareFramePrints(print, { ...print }), null);
+  assert.equal(compareFramePrints(print, { ...print, scrollY: 120.4 }), null, "within rounding");
+  assert.match(compareFramePrints(print, { ...print, frameSeq: 8 }), /drew scene 8 instead of 7/);
+  assert.match(compareFramePrints(print, { ...print, scrollY: 140 }), /scrolled to \(0\.0, 140\.0\)/);
+  assert.match(compareFramePrints(print, { ...print, cameraY: 0 }), /looked 0\.0 px down the shared page instead of 300\.0/);
+  assert.match(compareFramePrints(print, null), /did not draw scene 7/);
 });

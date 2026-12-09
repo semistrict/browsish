@@ -146,7 +146,8 @@ export class Timeline {
 
   private drawScrollCurve(cssW: number): void {
     const points = this.recording.log.flatMap((e) =>
-      e.kind === "draw" && e.print ? [{ t: e.t, y: e.print.scrollY }] : [],
+      // Where the viewer looked: the document's scroll plus the multiplayer camera.
+      e.kind === "draw" && e.print ? [{ t: e.t, y: e.print.scrollY + e.print.cameraY }] : [],
     );
     const top = PAD + LANES.length * LANE_H + 4;
     const h = CURVE_H - 8;

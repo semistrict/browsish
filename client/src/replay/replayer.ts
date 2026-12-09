@@ -180,5 +180,11 @@ export function compareFramePrints(recorded: FramePrint | null, replayed: FrameP
       `instead of (${recorded.scrollX.toFixed(1)}, ${recorded.scrollY.toFixed(1)})`
     );
   }
+  if (Math.abs(recorded.cameraY - replayed.cameraY) > SCROLL_TOLERANCE_PX) {
+    return (
+      `looked ${replayed.cameraY.toFixed(1)} px down the shared page ` +
+      `instead of ${recorded.cameraY.toFixed(1)}`
+    );
+  }
   return null;
 }

@@ -53,7 +53,8 @@ export function describeEntry(entry: LogEntry): string {
   switch (entry.kind) {
     case "draw":
       return entry.print
-        ? `frame drawn: scene ${entry.print.frameSeq}, scroll (${entry.print.scrollX.toFixed(1)}, ${entry.print.scrollY.toFixed(1)})`
+        ? `frame drawn: scene ${entry.print.frameSeq}, scroll (${entry.print.scrollX.toFixed(1)}, ${entry.print.scrollY.toFixed(1)})` +
+          (entry.print.cameraY ? `, camera ${entry.print.cameraY.toFixed(1)}` : "")
         : "frame: nothing to draw";
     case "async":
       return `async step ${entry.op} ${entry.ok ? "completed" : "failed"}`;

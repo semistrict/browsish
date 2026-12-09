@@ -19,7 +19,7 @@ export type CoreInput =
   /** A viewer command (scroll, resize, zoom, navigate, ...). */
   | { kind: "command"; name: keyof RemoteViewCommands; args: unknown[] }
   | { kind: "fling"; x: number; y: number; vx: number; vy: number }
-  /** A screenshot: it compiles every pending display list and draws, so it changes state. */
+  /** A screenshot: it compiles every pending display list first, so it changes state. */
   | { kind: "capture" }
   | { kind: "link"; event: LinkEvent };
 

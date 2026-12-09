@@ -31,7 +31,7 @@ order:
 | Entry | When |
 |---|---|
 | `input` | every `CoreInput`, with server frames by reference (no copy) |
-| `draw` | every display frame, with what it drew (`FramePrint`: scene `frameSeq`, document scroll) |
+| `draw` | every display frame, with what it drew (`FramePrint`: scene `frameSeq`, document scroll, multiplayer camera `cameraY`) |
 | `async` | every asynchronous completion: a `settle` step by number, a callback by its name |
 
 Budgeted runs record how many items they completed on the entry they ran under.
@@ -94,9 +94,13 @@ Scripts and agents drive it through `window.__browsishReplay`:
 | Call | Returns |
 |---|---|
 | `load(url)` | `{ frames, entries, durationMs }` |
-| `frames()` | every display frame as recorded: `{ index, t, drew: { frameSeq, scrollX, scrollY } \| null }` |
+| `frames()` | every display frame as recorded: `{ index, t, drew: { frameSeq, scrollX, scrollY, cameraY } \| null }` |
 | `seekFrame(n)` | the frame reached |
 | `frame()` | the current frame's recorded print and a PNG (base64) of what the replay drew |
+
+Screenshots, live and replayed, draw the latest scene into an offscreen surface and encode
+that. Reading the screen back does not work on WebGL: a presented buffer is cleared, and Skia
+cannot copy the default framebuffer (multisampled, opaque RGB) into the texture a snapshot needs.
 | `verify()` | replays everything and lists the divergences (`[]` when it replays exactly) |
 
 A recording replays on another machine, with another GPU; a bug that only shows on the

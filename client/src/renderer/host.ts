@@ -13,11 +13,14 @@
 // State-bearing code therefore reads `host.now()`, never `performance.now()`. Code that only
 // measures how long something took for the stats HUD still uses `performance.now()`.
 
-/** Where a frame left the screen: which scene it drew and the document's local scroll. */
+/** Where a frame left the screen: which scene it drew and where the viewer looked into it. */
 export interface FramePrint {
   frameSeq: number;
+  /** The document's local scroll. */
   scrollX: number;
   scrollY: number;
+  /** How far the multiplayer camera looks down the shared scene; 0 outside multiplayer. */
+  cameraY: number;
 }
 
 /** A run of work under a time budget, such as compiling display lists within one frame. */
