@@ -9,6 +9,7 @@ import {
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 const imageRef = process.env.BROWSISH_IMAGE_REF?.trim();
+const sshImageRef = process.env.BROWSISH_SSH_IMAGE_REF?.trim();
 
 const browsishContainer = defineContainer({
   name: "browsish-container",
@@ -22,6 +23,12 @@ const browsishContainer = defineContainer({
       ? { reference: imageRef }
       : {
           dockerfile: "./Dockerfile",
+          buildContext: ".",
+        },
+    ssh: sshImageRef
+      ? { reference: sshImageRef }
+      : {
+          dockerfile: "./Dockerfile.ssh",
           buildContext: ".",
         },
   },
@@ -99,6 +106,9 @@ const worker = defineWorker({
     BOUNCER_WAITLIST_MODE: bindings.text(bouncerWaitlistMode),
     BOUNCER_ADMINS: bindings.text(bouncerAdmins),
     BROWSISH_NEW_USER_LIMIT_MINUTES: bindings.text(newUserLimitMinutes),
+    ...(customDomain
+      ? { BROWSISH_PUBLIC_ORIGIN: bindings.text(`https://${customDomain}`) }
+      : {}),
     ...(handoffCorsOrigins
       ? { HANDOFF_CORS_ORIGINS: bindings.text(handoffCorsOrigins) }
       : {}),
