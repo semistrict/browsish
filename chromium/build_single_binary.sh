@@ -14,14 +14,12 @@ set -euo pipefail
 #   --component   Fast incremental link in `out/Browsish` (component build for quick local testing)
 #   --gn-only     Build client + Rust staticlib + run `gn gen`, stop before build
 #   --skip-client Reuse existing `client/dist` without running `pnpm build`
-#   --no-reapi    Disable Hotbed REAPI v2 (`siso ninja`) even when HOTBED_REAPI_ADDRESS is set
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CHROME_MODE=0
 COMPONENT_MODE=0
 GN_ONLY=0
 SKIP_CLIENT=0
-USE_REAPI="${BROWSISH_USE_REAPI:-auto}"
 
 for arg in "$@"; do
   case "$arg" in
@@ -29,10 +27,8 @@ for arg in "$@"; do
     --component)   COMPONENT_MODE=1 ;;
     --gn-only)     GN_ONLY=1 ;;
     --skip-client) SKIP_CLIENT=1 ;;
-    --reapi)       USE_REAPI=1 ;;
-    --no-reapi)    USE_REAPI=0 ;;
     -h|--help)
-      sed -n '3,19p' "$0"
+      sed -n '3,18p' "$0"
       exit 0
       ;;
     *)
@@ -90,24 +86,7 @@ resolve_cc_wrapper() {
 CHROOT="$(resolve_chromium_dir)"
 DEPOT="$CHROOT/depot_tools"
 SRC="$CHROOT/src"
-
-if [ "$USE_REAPI" = "auto" ]; then
-  if [ "$OS" = "Linux" ] && [ -n "${HOTBED_REAPI_ADDRESS:-}" ] && { [ -x "$DEPOT/siso" ] || command -v siso >/dev/null 2>&1; }; then
-    USE_REAPI=1
-  else
-    USE_REAPI=0
-  fi
-fi
-
-if [ "$USE_REAPI" = "1" ]; then
-  if [ -z "${HOTBED_REAPI_ADDRESS:-}" ]; then
-    echo "error: --reapi requested but HOTBED_REAPI_ADDRESS is not set" >&2
-    exit 1
-  fi
-  CC_WRAPPER=""
-else
-  CC_WRAPPER="$(resolve_cc_wrapper || true)"
-fi
+CC_WRAPPER="$(resolve_cc_wrapper || true)"
 
 if [ ! -d "$SRC/headless" ]; then
   echo "error: Chromium checkout not found at $SRC (run chromium/setup.sh or set BROWSISH_CHROMIUM_DIR)" >&2
@@ -117,23 +96,22 @@ fi
 if [ "$CHROME_MODE" = "1" ]; then
   if [ "$COMPONENT_MODE" = "1" ]; then
     OUT_DIR="${BROWSISH_OUT_DIR:-out/BrowsishChromeComponent}"
-  elif [ "$USE_REAPI" = "1" ]; then
-    OUT_DIR="${BROWSISH_OUT_DIR:-out/BrowsishChromeREAPI}"
   else
     OUT_DIR="${BROWSISH_OUT_DIR:-out/BrowsishChrome}"
   fi
 elif [ "$COMPONENT_MODE" = "1" ]; then
   OUT_DIR="${BROWSISH_OUT_DIR:-out/Browsish}"
-  # If reusing a pre-built component out dir that was compiled without cc_wrapper,
-  # don't flip cc_wrapper unexpectedly and trigger a full rebuild unless explicitly requested.
-  if [ -z "${BROWSISH_CC_WRAPPER:-}" ] \
-    && [ -f "$SRC/$OUT_DIR/args.gn" ] \
-    && ! grep -q '^cc_wrapper\s*=' "$SRC/$OUT_DIR/args.gn"; then
-    CC_WRAPPER=""
-    echo "==> Preserving existing $OUT_DIR build without cc_wrapper (set BROWSISH_CC_WRAPPER=ccache to enable)"
-  fi
 else
   OUT_DIR="${BROWSISH_OUT_DIR:-out/BrowsishSingle}"
+fi
+
+# If reusing a pre-built out dir that was compiled without cc_wrapper,
+# don't flip cc_wrapper unexpectedly and trigger a full rebuild unless explicitly requested.
+if [ -z "${BROWSISH_CC_WRAPPER:-}" ] \
+  && [ -f "$SRC/$OUT_DIR/args.gn" ] \
+  && ! grep -q '^cc_wrapper\s*=' "$SRC/$OUT_DIR/args.gn"; then
+  CC_WRAPPER=""
+  echo "==> Preserving existing $OUT_DIR build without cc_wrapper (set BROWSISH_CC_WRAPPER=ccache to enable)"
 fi
 
 # 1. Build web client assets so build.rs embeds them into libbrowsish_server.a
@@ -252,9 +230,7 @@ icu_use_data_file = false
 v8_use_external_startup_data = false
 GN
   fi
-  if [ "$USE_REAPI" = "1" ]; then
-    echo "use_remoteexec = true"
-  elif [ -n "$CC_WRAPPER" ]; then
+  if [ -n "$CC_WRAPPER" ]; then
     echo "cc_wrapper = \"$CC_WRAPPER\""
     # ccache/sccache cannot cache Chromium's Clang C++ modules (-fmodules) or PCHs.
     echo "use_clang_modules = false"
@@ -262,9 +238,7 @@ GN
   fi
 } > "$OUT_DIR/args.gn"
 
-if [ "$USE_REAPI" = "1" ]; then
-  echo "==> Chromium distributed build: Hotbed REAPI v2 ($HOTBED_REAPI_ADDRESS, instance=${HOTBED_REAPI_INSTANCE:-browsish})"
-elif [ "$CC_WRAPPER" = "ccache" ]; then
+if [ "$CC_WRAPPER" = "ccache" ]; then
   export CCACHE_SLOPPINESS="${CCACHE_SLOPPINESS:-time_macros,include_file_mtime,include_file_ctime}"
   export CCACHE_BASEDIR="${CCACHE_BASEDIR:-$SRC}"
   echo "==> Chromium compiler cache: ccache (CCACHE_BASEDIR=$CCACHE_BASEDIR)"
@@ -290,25 +264,9 @@ fi
 
 run_chromium_build() {
   local target="$1"
-  if [ "$USE_REAPI" = "1" ]; then
-    local remote_jobs="${BROWSISH_REMOTE_JOBS:-72}"
-    local siso_args=(
-      ninja
-      -C "$OUT_DIR"
-      -reapi_address "$HOTBED_REAPI_ADDRESS"
-      -reapi_insecure
-      -reapi_instance "${HOTBED_REAPI_INSTANCE:-browsish}"
-      -remote_jobs "$remote_jobs"
-    )
-    if [ "${BROWSISH_STRICT_REMOTE:-0}" = "1" ]; then
-      siso_args+=(-strict_remote)
-    fi
-    echo "==> Building $target via siso + Hotbed REAPI v2 (-remote_jobs $remote_jobs)"
-    siso "${siso_args[@]}" "$target"
-  else
-    echo "==> Building $target with -j $JOBS"
+  echo "==> Building $target with -j $JOBS"
+  env -u SISO_REAPI_ADDRESS -u SISO_REAPI_INSTANCE -u SISO_REAPI_INSECURE -u RBE_service -u RBE_instance \
     nice -n 10 autoninja -j "$JOBS" -C "$OUT_DIR" "$target"
-  fi
 }
 
 if [ "$CHROME_MODE" = "1" ]; then

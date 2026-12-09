@@ -14,7 +14,9 @@ index 6b63a2f..c984e85 100644
  
  #include <math.h>
  
-@@ -2291,7 +2294,20 @@ void RenderWidgetHostImpl::FilterDropData(DropData* drop_data) {
+@@ -2420,9 +2423,22 @@ void RenderWidgetHostImpl::FilterDropData(DropData* drop_data) {
+   if (drop_data->did_originate_from_renderer) {
+     drop_data->filenames.clear();
    }
  }
  
@@ -32,6 +34,6 @@ index 6b63a2f..c984e85 100644
 +      cb(wc, static_cast<int>(cursor.type()));
 +    }
 +  }
-   if (view_) {
-     view_->UpdateCursor(cursor);
+   if (!view_) {
+     return;
    }
