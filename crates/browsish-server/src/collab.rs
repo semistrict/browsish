@@ -17,7 +17,7 @@ const MAX_TEXT_CHARS: usize = 1000;
 const MAX_PAGE_KEY_CHARS: usize = 512;
 const CHAT_TYPING_TTL: Duration = Duration::from_secs(4);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MarkupKind {
     Pen,
@@ -88,6 +88,211 @@ pub struct TypingPeer {
     pub peer_id: u32,
     pub name: String,
     pub color: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Point2D {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RectBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub center_x: f32,
+    pub center_y: f32,
+    pub area: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArrowGeometry {
+    pub start: Point2D,
+    pub tip: Point2D,
+    pub dx: f32,
+    pub dy: f32,
+    pub length: f32,
+    /// Angle in degrees: 0 = right (+X), 90 = down (+Y), -90 = up (-Y), ±180 = left (-X).
+    pub angle_deg: f32,
+    /// Coarse direction label ("right", "down-right", "down", "down-left", "left", "up-left", "up", "up-right").
+    pub direction: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkupGeometry {
+    pub bounds: RectBounds,
+    pub point_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point: Option<Point2D>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrow: Option<ArrowGeometry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_length: Option<f32>,
+}
+
+fn round1(v: f32) -> f32 {
+    (v * 10.0).round() / 10.0
+}
+
+fn compass_direction(angle_deg: f32) -> &'static str {
+    // Normalize to [-180, 180)
+    let a = ((angle_deg + 180.0).rem_euclid(360.0)) - 180.0;
+    if (-22.5..22.5).contains(&a) {
+        "right"
+    } else if (22.5..67.5).contains(&a) {
+        "down-right"
+    } else if (67.5..112.5).contains(&a) {
+        "down"
+    } else if (112.5..157.5).contains(&a) {
+        "down-left"
+    } else if !(-157.5..157.5).contains(&a) {
+        "left"
+    } else if (-157.5..-112.5).contains(&a) {
+        "up-left"
+    } else if (-112.5..-67.5).contains(&a) {
+        "up"
+    } else {
+        "up-right"
+    }
+}
+
+/// Computes normalized page key (matching `client/src/collab.ts::pageKeyFromUrl`).
+pub fn page_key_from_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(u) = url::Url::parse(trimmed)
+        && matches!(u.scheme(), "http" | "https")
+    {
+        let mut out = format!("{}{}", u.origin().ascii_serialization(), u.path());
+        if let Some(q) = u.query() {
+            out.push('?');
+            out.push_str(q);
+        }
+        return out;
+    }
+    trimmed.split('#').next().unwrap_or("").to_owned()
+}
+
+impl MarkupItem {
+    /// Computes bounding box, dimensions, arrow vector/direction, and polyline length
+    /// for this mark in document CSS pixels.
+    pub fn geometry(&self) -> MarkupGeometry {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &[x, y] in &self.points {
+            if x < min_x {
+                min_x = x;
+            }
+            if y < min_y {
+                min_y = y;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+        }
+        if !min_x.is_finite() {
+            min_x = 0.0;
+            min_y = 0.0;
+            max_x = 0.0;
+            max_y = 0.0;
+        }
+        let width = (max_x - min_x).max(0.0);
+        let height = (max_y - min_y).max(0.0);
+        let bounds = RectBounds {
+            x: round1(min_x),
+            y: round1(min_y),
+            width: round1(width),
+            height: round1(height),
+            min_x: round1(min_x),
+            min_y: round1(min_y),
+            max_x: round1(max_x),
+            max_y: round1(max_y),
+            center_x: round1((min_x + max_x) * 0.5),
+            center_y: round1((min_y + max_y) * 0.5),
+            area: round1(width * height),
+        };
+
+        let point = if matches!(self.kind, MarkupKind::Comment | MarkupKind::Text) {
+            self.points.first().map(|&[x, y]| Point2D {
+                x: round1(x),
+                y: round1(y),
+            })
+        } else {
+            None
+        };
+
+        let arrow = if self.kind == MarkupKind::Arrow && self.points.len() >= 2 {
+            let start = self.points[0];
+            let tip = *self.points.last().unwrap();
+            let dx = tip[0] - start[0];
+            let dy = tip[1] - start[1];
+            let length = dx.hypot(dy);
+            let angle_deg = dy.atan2(dx).to_degrees();
+            Some(ArrowGeometry {
+                start: Point2D {
+                    x: round1(start[0]),
+                    y: round1(start[1]),
+                },
+                tip: Point2D {
+                    x: round1(tip[0]),
+                    y: round1(tip[1]),
+                },
+                dx: round1(dx),
+                dy: round1(dy),
+                length: round1(length),
+                angle_deg: round1(angle_deg),
+                direction: compass_direction(angle_deg).to_owned(),
+            })
+        } else {
+            None
+        };
+
+        let path_length = if matches!(
+            self.kind,
+            MarkupKind::Pen | MarkupKind::Highlighter | MarkupKind::Arrow
+        ) && self.points.len() >= 2
+        {
+            let mut total = 0.0f32;
+            for w in self.points.windows(2) {
+                total += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+            }
+            Some(round1(total))
+        } else {
+            None
+        };
+
+        MarkupGeometry {
+            bounds,
+            point_count: self.points.len(),
+            point,
+            arrow,
+            path_length,
+        }
+    }
+
+    /// Whether this mark applies to the tab's currently loaded page key.
+    pub fn matches_page(&self, current_page_key: &str) -> bool {
+        current_page_key.is_empty()
+            || self.page_key.is_empty()
+            || self.page_key == current_page_key
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -265,11 +470,11 @@ impl CollabHub {
         Self::default()
     }
 
-    /// Encodes a `ServerMessage::CollabState` frame for `tab_id`.
-    pub fn encoded_state_for_tab(&self, tab_id: u32) -> Vec<u8> {
+    /// Returns a snapshot of marks, chat, and typing peers for `tab_id`.
+    pub fn snapshot_for_tab(&self, tab_id: u32) -> TabCollabSnapshot {
         let now = Instant::now();
         let mut guard = self.tabs.lock().unwrap();
-        let snap = match guard.get_mut(&tab_id) {
+        match guard.get_mut(&tab_id) {
             Some(st) => st.snapshot(tab_id, now),
             None => TabCollabSnapshot {
                 tab_id,
@@ -277,7 +482,24 @@ impl CollabHub {
                 chat: Vec::new(),
                 typing_peers: Vec::new(),
             },
-        };
+        }
+    }
+
+    /// Lists tab IDs that currently hold any marks or chat messages.
+    pub fn tab_ids_with_collab(&self) -> Vec<u32> {
+        let guard = self.tabs.lock().unwrap();
+        let mut ids: Vec<u32> = guard
+            .iter()
+            .filter(|(_, st)| !st.marks.is_empty() || !st.chat.is_empty())
+            .map(|(&id, _)| id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Encodes a `ServerMessage::CollabState` frame for `tab_id`.
+    pub fn encoded_state_for_tab(&self, tab_id: u32) -> Vec<u8> {
+        let snap = self.snapshot_for_tab(tab_id);
         let payload_json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
         encode_server_message(&ServerMessage::CollabState {
             tab_id,
@@ -646,5 +868,79 @@ mod tests {
         let snap = decode_snap(&frame);
         assert_eq!(snap.marks.len(), 1);
         assert_eq!(snap.marks[0].author_peer_id, 2);
+    }
+
+    #[test]
+    fn geometry_computes_dimensions_arrow_vector_and_path_length() {
+        let hub = CollabHub::new();
+        let alice = peer(1, "Alice");
+
+        // Rect drawn bottom-right to top-left (reversed points) -> positive width/height/area
+        hub.apply_action(
+            &alice,
+            None,
+            1,
+            r##"{"type":"add_mark","tabId":1,"pageKey":"https://example.com/","kind":"rect","points":[[300,250],[100,150]]}"##,
+        )
+        .unwrap();
+        // Arrow pointing right-down
+        hub.apply_action(
+            &alice,
+            None,
+            1,
+            r##"{"type":"add_mark","tabId":1,"pageKey":"https://example.com/","kind":"arrow","points":[[10,20],[110,120]]}"##,
+        )
+        .unwrap();
+        // Pen L-shape: (0,0) -> (30,0) -> (30,40), path length = 70
+        hub.apply_action(
+            &alice,
+            None,
+            1,
+            r##"{"type":"add_mark","tabId":1,"pageKey":"https://example.com/","kind":"pen","points":[[0,0],[30,0],[30,40]]}"##,
+        )
+        .unwrap();
+        // Comment pin
+        hub.apply_action(
+            &alice,
+            None,
+            1,
+            r##"{"type":"add_mark","tabId":1,"pageKey":"https://example.com/","kind":"comment","points":[[50,75]],"text":"Note"}"##,
+        )
+        .unwrap();
+
+        let snap = hub.snapshot_for_tab(1);
+        assert_eq!(snap.marks.len(), 4);
+
+        let rect_g = snap.marks[0].geometry();
+        assert_eq!(rect_g.bounds.x, 100.0);
+        assert_eq!(rect_g.bounds.y, 150.0);
+        assert_eq!(rect_g.bounds.width, 200.0);
+        assert_eq!(rect_g.bounds.height, 100.0);
+        assert_eq!(rect_g.bounds.area, 20000.0);
+        assert_eq!(rect_g.bounds.center_x, 200.0);
+        assert_eq!(rect_g.bounds.center_y, 200.0);
+        assert!(rect_g.arrow.is_none());
+
+        let arrow_g = snap.marks[1].geometry();
+        let arrow = arrow_g.arrow.expect("arrow geometry");
+        assert_eq!(arrow.start, Point2D { x: 10.0, y: 20.0 });
+        assert_eq!(arrow.tip, Point2D { x: 110.0, y: 120.0 });
+        assert_eq!(arrow.dx, 100.0);
+        assert_eq!(arrow.dy, 100.0);
+        assert_eq!(arrow.direction, "down-right");
+        assert!((arrow.angle_deg - 45.0).abs() < 0.2);
+
+        let pen_g = snap.marks[2].geometry();
+        assert_eq!(pen_g.bounds.width, 30.0);
+        assert_eq!(pen_g.bounds.height, 40.0);
+        assert_eq!(pen_g.path_length, Some(70.0));
+
+        let comment_g = snap.marks[3].geometry();
+        assert_eq!(comment_g.point, Some(Point2D { x: 50.0, y: 75.0 }));
+
+        assert_eq!(
+            page_key_from_url("https://news.ycombinator.com/news?p=2#top"),
+            "https://news.ycombinator.com/news?p=2"
+        );
     }
 }

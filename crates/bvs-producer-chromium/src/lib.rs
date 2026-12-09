@@ -1,11 +1,14 @@
 mod a11y;
 mod cdp;
 mod display;
+mod element_inspect;
 mod font_subsetter;
 mod keys;
 mod oopif;
 mod scene_resources;
 mod session_sink;
+
+pub use element_inspect::DomInspectTarget;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

@@ -4,7 +4,7 @@
 //! automatic spectator promotion on disconnect.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -440,6 +440,102 @@ fn four_player_multi_screen_multi_mouse_multi_input_and_spectator_promotion() {
         }
         _ => None,
     });
+
+    // Also add an arrow and a rectangle so we can verify HTTP /api/collab geometry & actions!
+    p1.send_msg(&ClientMessage::CollabAction {
+        payload_json: r##"{"type":"add_mark","tabId":1,"pageKey":"browsish://stress","kind":"arrow","color":"#38bdf8","points":[[50,60],[250,160]]}"##.into(),
+    });
+    p1.send_msg(&ClientMessage::CollabAction {
+        payload_json: r##"{"type":"add_mark","tabId":1,"pageKey":"browsish://stress","kind":"rect","color":"#34d399","points":[[100,200],[420,380]]}"##.into(),
+    });
+    p2.wait_for(|m| match m {
+        ServerMessage::CollabState { tab_id, payload_json }
+            if *tab_id == 1
+                && payload_json.contains("\"kind\":\"arrow\"")
+                && payload_json.contains("\"kind\":\"rect\"") =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+
+    fn http_req(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, serde_json::Value) {
+        let mut s = TcpStream::connect(addr).expect("connect http");
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let req = if let Some(b) = body {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            )
+        } else {
+            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+        };
+        s.write_all(req.as_bytes()).expect("write http");
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).expect("read http");
+        let (head, body_part) = resp.split_once("\r\n\r\n").expect("http response split");
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .expect("http status");
+        let json: serde_json::Value = serde_json::from_str(body_part).expect("parse json body");
+        (status, json)
+    }
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    // Read all comments & markup via GET /api/collab
+    let (status, collab_json) = http_req(addr, "GET", "/api/collab", None);
+    assert_eq!(status, 200);
+    assert_eq!(collab_json["summary"]["totalMarks"], 3);
+    assert_eq!(collab_json["summary"]["totalComments"], 1);
+    assert_eq!(collab_json["summary"]["unresolvedComments"], 1);
+    let marks = collab_json["tabs"][0]["marks"].as_array().expect("marks array");
+    assert_eq!(marks.len(), 3);
+    // Verify comment pin geometry
+    assert_eq!(marks[0]["kind"], "comment");
+    assert_eq!(marks[0]["geometry"]["point"]["x"], 320.0);
+    assert_eq!(marks[0]["geometry"]["point"]["y"], 240.0);
+    // Verify arrow tip & direction
+    assert_eq!(marks[1]["kind"], "arrow");
+    assert_eq!(marks[1]["geometry"]["arrow"]["tip"]["x"], 250.0);
+    assert_eq!(marks[1]["geometry"]["arrow"]["tip"]["y"], 160.0);
+    assert_eq!(marks[1]["geometry"]["arrow"]["direction"], "down-right");
+    // Verify rectangle dimensions
+    assert_eq!(marks[2]["kind"], "rect");
+    assert_eq!(marks[2]["geometry"]["bounds"]["width"], 320.0);
+    assert_eq!(marks[2]["geometry"]["bounds"]["height"], 180.0);
+    assert_eq!(marks[2]["geometry"]["bounds"]["area"], 57600.0);
+
+    // Agent replies to comment pin #1 via POST /api/tabs/1/collab/action -> broadcasts live to P1!
+    let pin_id = marks[0]["id"].as_u64().expect("pin id");
+    let (post_status, post_json) = http_req(
+        addr,
+        "POST",
+        "/api/tabs/1/collab/action",
+        Some(&format!(
+            r#"{{"type":"reply_mark","markId":{pin_id},"text":"Checked by agent!","authorName":"Helper Bot"}}"#
+        )),
+    );
+    assert_eq!(post_status, 200);
+    assert_eq!(post_json["ok"], true);
+    p1.wait_for(|m| match m {
+        ServerMessage::CollabState { tab_id, payload_json }
+            if *tab_id == 1
+                && payload_json.contains("Checked by agent!")
+                && payload_json.contains("Helper Bot") =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+
+    // Filter by kind=comment via GET /api/tabs/1/collab?kind=comment
+    let (tab_status, tab_json) = http_req(addr, "GET", "/api/tabs/1/collab?kind=comment", None);
+    assert_eq!(tab_status, 200);
+    assert_eq!(tab_json["marks"].as_array().unwrap().len(), 1);
+    assert_eq!(tab_json["marks"][0]["replies"][0]["text"], "Checked by agent!");
 
     drop(p4);
     drop(p2);

@@ -17,6 +17,7 @@ const mcpPkgDir =
 const requireFromMcp = createRequire(path.join(mcpPkgDir, "package.json"));
 const { createConnection } = requireFromMcp("@playwright/mcp");
 const { EXTENSION_TOOLS } = await import(path.join(mcpPkgDir, "extension_tools.mjs"));
+const { COLLAB_TOOLS } = await import(path.join(mcpPkgDir, "collab_tools.mjs"));
 const pkgJson = requireFromMcp("@playwright/mcp/package.json");
 
 const server = await createConnection({
@@ -28,7 +29,7 @@ const server = await createConnection({
 const listHandler = server._requestHandlers.get("tools/list");
 const { tools } = await listHandler({ method: "tools/list", params: {} }, {});
 
-const normalized = [...tools, ...EXTENSION_TOOLS].map((tool) => {
+const normalized = [...tools, ...EXTENSION_TOOLS, ...COLLAB_TOOLS].map((tool) => {
   const schema = structuredClone(tool.inputSchema || { type: "object", properties: {} });
   if (!schema.properties || typeof schema.properties !== "object") {
     schema.properties = {};
@@ -54,9 +55,9 @@ const normalized = [...tools, ...EXTENSION_TOOLS].map((tool) => {
 });
 
 const outPath = path.join(cloudflareDir, "src", "container_tools.ts");
-const content = `// Auto-generated from @playwright/mcp@${pkgJson.version} (capabilities: core, vision)
-// and container/mcp/extension_tools.mjs.
-// Run \`node scripts/sync-container-tools.mjs\` to regenerate after changing either.
+const content = `// Auto-generated from @playwright/mcp@${pkgJson.version} (capabilities: core, vision),
+// container/mcp/extension_tools.mjs, and container/mcp/collab_tools.mjs.
+// Run \`node scripts/sync-container-tools.mjs\` to regenerate after changing any of them.
 
 export interface McpToolDefinition {
   name: string;

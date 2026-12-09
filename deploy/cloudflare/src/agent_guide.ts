@@ -161,9 +161,10 @@ ${keepAccess(link)}`;
   if (link.mode === "r") {
     return `${header}
 This link is read-only: it shows the browser but does not control it. Controlling it (CDP,
-opening tabs) needs a read/write link. You can list its open tabs:
+opening tabs) needs a read/write link. You can list its open tabs and read comments/markup:
 
     curl ${withAccess} "\${BROWSISH_LINK}api/tabs"
+    curl ${withAccess} "\${BROWSISH_LINK}api/collab"
 
 ${keepAccess(link)}`;
   }
@@ -208,6 +209,10 @@ CDP needs an open tab: open one first if \`api/tabs\` lists none.
     curl ${withAccess} -H 'Content-Type: application/json' \\
          -d '{"url":"https://example.com"}' "\${BROWSISH_LINK}api/tabs"                      # open a tab
     curl ${withAccess} -X DELETE "\${BROWSISH_LINK}api/tabs/<tab_id>"   # close a tab
+    curl ${withAccess} "\${BROWSISH_LINK}api/collab"                    # comments, markup, dimensions & DOM underneath
+    curl ${withAccess} "\${BROWSISH_LINK}api/tabs/<tab_id>/elements?x=420&y=310" # DOM elements at document (x, y)
+    curl ${withAccess} -H 'Content-Type: application/json' \\
+         -d '{"type":"reply_mark","markId":1,"text":"Fixed!"}' "\${BROWSISH_LINK}api/tabs/<tab_id>/collab/action"
 
 The rest of the API (extensions, prompts, downloads, screenshots) is described at
 https://github.com/semistrict/browsish/blob/main/docs/EXTENSIONS.md#http-api

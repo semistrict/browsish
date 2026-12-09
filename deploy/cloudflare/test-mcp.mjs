@@ -17,6 +17,7 @@ import {
   CONTAINER_MCP_TOOLS,
   CONTAINER_TOOL_NAMES,
 } from "./src/container_tools.ts";
+import { COLLAB_TOOLS, callCollabTool } from "./container/mcp/collab_tools.mjs";
 import {
   FakeBouncer,
   generateMlDsa65KeyPair,
@@ -795,4 +796,53 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
   assert.equal(await verifyRecordingDownloadToken(secret, badKeyTok, nowSec), null);
 }
 
-console.log("ALL MCP + Bouncer OAuth 2.1 + Playwright + Recording + Tailscale tests passed!");
+// 6. Collaboration & DOM-underneath-markup MCP tools
+{
+  for (const t of COLLAB_TOOLS) {
+    assert.ok(CONTAINER_TOOL_NAMES.has(t.name), `missing ${t.name} in CONTAINER_TOOL_NAMES`);
+    assert.ok(
+      ALL_MCP_TOOLS.some((x) => x.name === t.name),
+      `missing ${t.name} in ALL_MCP_TOOLS`,
+    );
+  }
+
+  const calls = [];
+  const fakeFetch = async (path, opts) => {
+    calls.push({ path, opts });
+    return { ok: true, echoPath: path, echoBody: opts?.body ?? null };
+  };
+
+  await callCollabTool(
+    "browsish_get_collab",
+    { tab_id: 2, include_elements: true, include_resolved: false, kind: "comment,arrow" },
+    { browsishFetch: fakeFetch },
+  );
+  assert.equal(
+    calls.at(-1).path,
+    "/api/tabs/2/collab?include_elements=true&include_resolved=false&kind=comment%2Carrow",
+  );
+
+  await callCollabTool(
+    "browsish_inspect_elements_at",
+    { from_x: 10, from_y: 20, to_x: 200, to_y: 120 },
+    { browsishFetch: fakeFetch },
+  );
+  assert.equal(calls.at(-1).path, "/api/elements?from_x=10&from_y=20&to_x=200&to_y=120");
+
+  await callCollabTool(
+    "browsish_collab_action",
+    { type: "reply_mark", tab_id: 3, mark_id: 7, text: "Looking into it!", author_name: "Claude" },
+    { browsishFetch: fakeFetch },
+  );
+  assert.equal(calls.at(-1).path, "/api/tabs/3/collab/action");
+  assert.equal(calls.at(-1).opts.method, "POST");
+  assert.deepEqual(calls.at(-1).opts.body, {
+    type: "reply_mark",
+    tabId: 3,
+    markId: 7,
+    text: "Looking into it!",
+    authorName: "Claude",
+  });
+}
+
+console.log("ALL MCP + Bouncer OAuth 2.1 + Playwright + Recording + Tailscale + Collab tests passed!");

@@ -1,6 +1,7 @@
 mod activity;
 mod chrome_api;
 mod collab;
+mod collab_api;
 mod environment;
 mod extensions_api;
 mod handoff;
@@ -1135,6 +1136,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         .route("/api/handoff/pubkey", get(handoff::pubkey_handler))
         .route("/api/handoff/session", post(handoff::session_handler))
         .merge(extensions_api::routes())
+        .merge(collab_api::routes())
         .with_state(Arc::clone(&state))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -2296,7 +2298,7 @@ fn is_read_only(headers: &HeaderMap) -> bool {
 }
 
 /// Optional display name supplied by the trusted edge proxy (e.g. signed-in user).
-fn viewer_name_from_headers(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn viewer_name_from_headers(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-browsish-viewer-name")
         .and_then(|v| v.to_str().ok())

@@ -1,6 +1,6 @@
-// Auto-generated from @playwright/mcp@0.0.86 (capabilities: core, vision)
-// and container/mcp/extension_tools.mjs.
-// Run `node scripts/sync-container-tools.mjs` to regenerate after changing either.
+// Auto-generated from @playwright/mcp@0.0.86 (capabilities: core, vision),
+// container/mcp/extension_tools.mjs, and container/mcp/collab_tools.mjs.
+// Run `node scripts/sync-container-tools.mjs` to regenerate after changing any of them.
 
 export interface McpToolDefinition {
   name: string;
@@ -1864,6 +1864,204 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
       "title": "Uninstall extension",
       "readOnlyHint": false,
       "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_get_collab",
+    "description": "Read all multiplayer page markup (numbered threaded comment pins, arrows, rectangles, pen/highlighter strokes, text labels) and tab chat across open tabs or for one tab. Every mark includes exact shape geometry/dimensions (bounds, x, y, width, height, area, arrow start/tip/vector/direction, stroke path length) and, by default, the live DOM elements underneath each comment pin, arrow tip (including forward projection when an arrow stops just short of an element), rectangle, or freehand stroke.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tab_id": {
+          "type": "number",
+          "description": "Optional Browsish tab id. Omit to read comments, markup, and chat across all open tabs."
+        },
+        "include_elements": {
+          "type": "boolean",
+          "description": "Resolve live DOM elements underneath marks on each tab's current page (default: true)."
+        },
+        "include_resolved": {
+          "type": "boolean",
+          "description": "Include resolved comment pins (default: true; pass false for open/unresolved comments only)."
+        },
+        "current_page_only": {
+          "type": "boolean",
+          "description": "Only include marks matching each tab's currently loaded page URL (default: false)."
+        },
+        "kind": {
+          "type": "string",
+          "description": "Optional comma-separated mark kind filter: comment, arrow, rect, pen, highlighter, text."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Get page comments, markup, and tab chat",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_inspect_elements_at",
+    "description": "Inspect the live DOM elements underneath a document CSS coordinate point (x, y), rectangle (x, y with width/height or x2/y2), or arrow vector (from_x, from_y, to_x, to_y) without scrolling or mutating the page.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "tab_id": {
+          "type": "number",
+          "description": "Browsish tab id to inspect. Defaults to the active browser tab."
+        },
+        "x": {
+          "type": "number",
+          "description": "Document CSS X coordinate (for point or rectangle top-left)."
+        },
+        "y": {
+          "type": "number",
+          "description": "Document CSS Y coordinate (for point or rectangle top-left)."
+        },
+        "x2": {
+          "type": "number",
+          "description": "Optional opposite corner X coordinate for a rectangle query."
+        },
+        "y2": {
+          "type": "number",
+          "description": "Optional opposite corner Y coordinate for a rectangle query."
+        },
+        "width": {
+          "type": "number",
+          "description": "Optional rectangle width in CSS px from (x, y)."
+        },
+        "height": {
+          "type": "number",
+          "description": "Optional rectangle height in CSS px from (x, y)."
+        },
+        "from_x": {
+          "type": "number",
+          "description": "Arrow tail document X coordinate (for arrow pointing-at query)."
+        },
+        "from_y": {
+          "type": "number",
+          "description": "Arrow tail document Y coordinate (for arrow pointing-at query)."
+        },
+        "to_x": {
+          "type": "number",
+          "description": "Arrowhead tip document X coordinate (for arrow pointing-at query)."
+        },
+        "to_y": {
+          "type": "number",
+          "description": "Arrowhead tip document Y coordinate (for arrow pointing-at query)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Inspect DOM elements at document coordinates",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "browsish_collab_action",
+    "description": "Interact with multiplayer page markup and tab chat in real time: reply to a comment pin (reply_mark), resolve or reopen a pin (resolve_mark), post to tab chat (send_chat), add a comment pin/arrow/rect/pen/highlighter/text mark (add_mark), delete a mark (delete_mark), or clear marks (clear_marks). Broadcasts live to all connected viewers.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "add_mark",
+            "reply_mark",
+            "resolve_mark",
+            "delete_mark",
+            "clear_marks",
+            "send_chat"
+          ],
+          "description": "Collaboration action to perform."
+        },
+        "tab_id": {
+          "type": "number",
+          "description": "Target Browsish tab id. Defaults to the active browser tab."
+        },
+        "author_name": {
+          "type": "string",
+          "description": "Display name shown on the reply, mark, or chat message (default: 'Agent')."
+        },
+        "author_color": {
+          "type": "string",
+          "description": "Optional #rrggbb accent color for the agent's avatar/marks."
+        },
+        "mark_id": {
+          "type": "number",
+          "description": "Mark id (required for reply_mark, resolve_mark, delete_mark)."
+        },
+        "text": {
+          "type": "string",
+          "description": "Text body (for reply_mark, send_chat, or add_mark with kind='comment'/'text')."
+        },
+        "resolved": {
+          "type": "boolean",
+          "description": "Whether the comment pin is resolved (required for resolve_mark)."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "pen",
+            "highlighter",
+            "arrow",
+            "rect",
+            "text",
+            "comment"
+          ],
+          "description": "Markup kind (required for add_mark)."
+        },
+        "points": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "description": "Document CSS coordinate pairs [[x, y], ...] (required for add_mark: 1 point for comment/text, 2+ for arrow/rect/pen/highlighter)."
+        },
+        "color": {
+          "type": "string",
+          "description": "Optional #rrggbb stroke or pin color (for add_mark)."
+        },
+        "stroke_width": {
+          "type": "number",
+          "description": "Optional stroke width in CSS px (for add_mark)."
+        },
+        "page_key": {
+          "type": "string",
+          "description": "Optional normalized page URL key (auto-filled from the tab's current URL for add_mark when omitted; optional filter for clear_marks)."
+        },
+        "own_only": {
+          "type": "boolean",
+          "description": "For clear_marks: if true, only clear marks created by the agent."
+        },
+        "pin_mark_id": {
+          "type": "number",
+          "description": "Optional comment pin mark id to link a chat message to (for send_chat)."
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Reply to comments, resolve pins, chat, or add markup",
+      "readOnlyHint": false,
+      "destructiveHint": false,
       "openWorldHint": true
     }
   }

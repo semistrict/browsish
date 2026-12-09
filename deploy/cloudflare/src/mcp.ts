@@ -27,6 +27,7 @@ export const MCP_INSTRUCTIONS = [
   "Use browsish_start_video_recording and browsish_stop_video_recording to record browser activity as MP4/WebM directly to R2, and browsish_list_recordings, browsish_get_recording_url, and browsish_delete_recording to retrieve signed download URLs or manage saved recordings later.",
   "Use browsish_tailscale_status, browsish_tailscale_configure, and browsish_tailscale_disconnect to configure Tailscale and residential exit nodes for your browser.",
   "Use the Playwright browser_* tools (e.g. browser_navigate, browser_snapshot, browser_click, browser_type, browser_take_screenshot, browser_tabs) to automate your persistent cloud browser directly.",
+  "Use browsish_get_collab, browsish_inspect_elements_at, and browsish_collab_action to read multiplayer page markup (comment pins, arrows, rectangles, pen/highlighter strokes, text labels) and tab chat, inspect exact shape dimensions and the live DOM elements underneath comment points or arrow tips, and reply to or resolve comments.",
 ].join(" ");
 
 export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = [

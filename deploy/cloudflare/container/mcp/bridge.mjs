@@ -9,6 +9,7 @@ import { createRequire } from "node:module";
 import { chromium } from "playwright-core";
 
 import { EXTENSION_TOOLS, callExtensionTool } from "./extension_tools.mjs";
+import { COLLAB_TOOLS, callCollabTool } from "./collab_tools.mjs";
 
 const require = createRequire(import.meta.url);
 const { createConnection } = require("@playwright/mcp");
@@ -324,16 +325,27 @@ async function listPlaywrightTools() {
 }
 
 const EXTENSION_TOOL_NAMES = new Set(EXTENSION_TOOLS.map((t) => t.name));
+const COLLAB_TOOL_NAMES = new Set(COLLAB_TOOLS.map((t) => t.name));
 
-/** All tools: @playwright/mcp browser tools followed by the Browsish extension tools. */
+/** All tools: @playwright/mcp browser tools followed by Browsish extension and collab tools. */
 export async function listTools() {
   const { tools } = await listPlaywrightTools();
-  return { tools: [...tools, ...EXTENSION_TOOLS] };
+  return { tools: [...tools, ...EXTENSION_TOOLS, ...COLLAB_TOOLS] };
 }
 
 /** Calls any tool by name. Calls are serialized, as they share one browser. */
 export async function callTool(name, args) {
   return enqueue(async () => {
+    if (COLLAB_TOOL_NAMES.has(name)) {
+      try {
+        return await callCollabTool(name, args ?? {}, { browsishFetch });
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
+        };
+      }
+    }
     if (EXTENSION_TOOL_NAMES.has(name)) {
       try {
         return await callExtensionTool(name, args ?? {}, {
