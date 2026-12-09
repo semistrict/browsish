@@ -306,8 +306,8 @@ fn handle_term_event(
     ev: TermEvent,
     out: &mut Vec<ClientMessage>,
 ) -> bool {
-    // Global quit shortcut.
-    if ev == TermEvent::Ctrl('q') {
+    // Global quit shortcuts (both Ctrl+C and Ctrl+Q exit cleanly and restore the terminal).
+    if ev == TermEvent::Ctrl('q') || ev == TermEvent::Ctrl('c') {
         return true;
     }
 

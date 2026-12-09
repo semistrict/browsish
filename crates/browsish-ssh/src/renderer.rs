@@ -767,7 +767,7 @@ impl TerminalRenderer {
         let lines: [(&str, Rgb, bool); 4] = [
             ("browsish · SSH Terminal Browser", accent, true),
             (msg, fg, false),
-            ("Ctrl+L URL · Alt+M Half-block/ASCII/Braille · Ctrl+Q Quit", muted, false),
+            ("Ctrl+L URL · Alt+M Half-block/ASCII/Braille · Ctrl+C / Ctrl+Q Quit", muted, false),
             ("Mouse click, drag, and scroll wheel work directly in the terminal", muted, false),
         ];
         let start_row = vp_rows.saturating_sub(lines.len()) / 2;
@@ -806,7 +806,7 @@ impl TerminalRenderer {
             "│  Alt+N                Next tab                      │",
             "│  Alt+= / Alt+-        Zoom in / Zoom out            │",
             "│  Alt+? / Esc          Toggle / close this help      │",
-            "│  Ctrl+Q               Disconnect                    │",
+            "│  Ctrl+C / Ctrl+Q      Disconnect                    │",
             "╰─────────────────────────────────────────────────────╯",
         ];
         let box_w = lines[0].chars().count();
