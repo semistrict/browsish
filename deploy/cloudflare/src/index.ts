@@ -858,9 +858,23 @@ function buildInjectedClientSnippet(params: {
         opacity: 0.4;
         pointer-events: none;
       }
-      body.browsish-readonly #url-input {
+      body.browsish-readonly #url-input,
+      body.browsish-sitelocked #url-input {
         opacity: 0.75;
         pointer-events: none;
+      }
+      .browsish-lock-badge {
+        height: 24px;
+        padding: 0 8px;
+        display: inline-flex;
+        align-items: center;
+        border-radius: 999px;
+        background: rgba(56, 189, 248, 0.12);
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        color: #7dd3fc;
+        font-size: 11px;
+        font-weight: 600;
+        white-space: nowrap;
       }
       /* A tab link shows one tab: nothing browser-wide. */
       body.browsish-tablink #btn-new-tab,
@@ -1557,6 +1571,17 @@ function buildInjectedClientSnippet(params: {
     // The client names it when the tab leaves the site (main.ts onPageWithheld).
     if (CFG.linkSite) {
       document.body.dataset.linkSite = CFG.linkSite;
+      document.body.classList.add("browsish-sitelocked");
+      const urlEl = document.getElementById("url-input");
+      if (urlEl) {
+        urlEl.readOnly = true;
+        urlEl.tabIndex = -1;
+      }
+      const lockBadge = document.createElement("span");
+      lockBadge.className = "browsish-lock-badge";
+      lockBadge.textContent = CFG.linkSite + " only";
+      lockBadge.title = "Locked to " + CFG.linkSite + " only";
+      group.appendChild(lockBadge);
     }
     if (CFG.sharedTabsPath) {
       document.body.dataset.sharedTabsPath = CFG.sharedTabsPath;

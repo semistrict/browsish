@@ -24,7 +24,6 @@ clap.workspace = true
 futures-util.workspace = true
 hkdf.workspace = true
 p256.workspace = true
-psl.workspace = true
 rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

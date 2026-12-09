@@ -16,12 +16,13 @@
 //! about:blank, its input is dropped while the tab shows anything else (chrome://, file://),
 //! and tabs the page opens while it is watched stay in the background (see `targets.rs`).
 //!
-//! The Share buttons lock a tab link to the registrable domain its tab showed (`x-browsish-site`,
+//! The Share buttons lock a tab link to the exact host its tab showed (`x-browsish-site`,
 //! see [`site_of`]) unless asked not to. A locked link reaches its tab only while the tab shows a
-//! page of that site: elsewhere the page is withheld from its viewers (they get `PageWithheld`
-//! and nothing of the page, see `PageScope`), their input is dropped, and the only way they can
-//! move the tab is back. They navigate within the site only.
+//! page of that host: Chrome's `BrowsishSiteLock` NavigationThrottle cancels off-site main-frame
+//! navigations, redirects, and popups before they commit, while owner-initiated navigations can
+//! still move the tab elsewhere (withholding the page from locked viewers via `PageWithheld`).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -75,20 +76,28 @@ pub(crate) fn tab_scope(headers: &HeaderMap, boot_id: &str) -> TabScope {
     }
 }
 
-/// The site a web page belongs to: its host's registrable domain under the Public Suffix List,
-/// private suffixes included (so `a.herokuapp.com` and `b.herokuapp.com` are sites of their own),
-/// or the host itself when it has none (an IP address, `localhost`, a bare public suffix). None
-/// for anything but an http(s) page.
+fn normalize_host(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix("www.")
+        && rest.contains('.')
+    {
+        rest.to_owned()
+    } else {
+        trimmed
+    }
+}
+
+/// The site a web page belongs to: its normalized exact host (lowercased ASCII/punycode, trailing
+/// dots stripped, and a single leading `www.` stripped when another dot follows so `www.example.com`
+/// and `example.com` match while `docs.google.com` and `mail.google.com` stay separate). None for
+/// anything but an http(s) page. Mirrors `browsish::NormalizeSiteHost` in Chrome.
 pub(crate) fn site_of(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
     Some(match parsed.host()? {
-        url::Host::Domain(host) => {
-            let host = host.trim_end_matches('.');
-            psl::domain_str(host).unwrap_or(host).to_owned()
-        }
+        url::Host::Domain(host) => normalize_host(host),
         url::Host::Ipv4(ip) => ip.to_string(),
         url::Host::Ipv6(ip) => format!("[{ip}]"),
     })
@@ -102,7 +111,8 @@ impl SiteLock {
     /// None for an unlocked link. A header that does not read as text locks the link to no site.
     pub(crate) fn from_headers(headers: &HeaderMap) -> Option<Self> {
         let value = headers.get(SITE_HEADER)?;
-        Some(Self(value.to_str().unwrap_or_default().into()))
+        let normalized = value.to_str().map(normalize_host).unwrap_or_default();
+        Some(Self(normalized.into()))
     }
 
     pub(crate) fn admits(&self, url: &str) -> bool {
@@ -148,11 +158,37 @@ fn is_web_url(url: &str) -> bool {
 }
 
 /// Tab link viewers per tab: while a tab has any, it keeps rendering in the background; while
-/// it has read/write ones, tabs it opens do not take the browser's focus.
-#[derive(Debug, Default, Clone, Copy)]
+/// it has read/write ones, tabs it opens do not take the browser's focus; while it has
+/// site-locked read/write ones, Chrome enforces the site lock natively in its browser process.
+#[derive(Debug, Default, Clone)]
 pub(crate) struct Watchers {
     pub(crate) viewers: usize,
     pub(crate) writers: usize,
+    pub(crate) locked_writer_sites: HashMap<Arc<str>, usize>,
+}
+
+impl Watchers {
+    fn sorted_locked_sites(&self) -> Vec<String> {
+        let mut sites: Vec<String> = self
+            .locked_writer_sites
+            .iter()
+            .filter(|(_, count)| **count > 0)
+            .map(|(site, _)| site.to_string())
+            .collect();
+        sites.sort();
+        sites
+    }
+}
+
+/// Whether `tab_id` currently has an active Chrome-enforced site lock from a locked writer.
+pub(crate) fn tab_has_site_lock(state: &AppState, tab_id: u32) -> bool {
+    state
+        .tab_pool
+        .lock()
+        .unwrap()
+        .tab_link_watchers
+        .get(&tab_id)
+        .is_some_and(|w| !w.locked_writer_sites.is_empty())
 }
 
 /// One tab link viewer counted on its tab for as long as it lives.
@@ -160,43 +196,78 @@ struct Watch {
     state: Arc<AppState>,
     tab_id: u32,
     writer: bool,
+    locked_site: Option<Arc<str>>,
 }
 
 impl Watch {
-    fn start(state: &Arc<AppState>, tab_id: u32, writer: bool) -> Self {
-        let first = {
+    async fn start(
+        state: &Arc<AppState>,
+        tab_id: u32,
+        writer: bool,
+        site: Option<&SiteLock>,
+    ) -> Self {
+        let locked_site = if writer {
+            site.map(|s| Arc::clone(&s.0))
+        } else {
+            None
+        };
+        let (first, updated_sites) = {
             let mut pool = state.tab_pool.lock().unwrap();
             let w = pool.tab_link_watchers.entry(tab_id).or_default();
+            let prev_sites = w.sorted_locked_sites();
             w.viewers += 1;
             w.writers += usize::from(writer);
-            w.viewers == 1
+            if let Some(site) = &locked_site {
+                *w.locked_writer_sites.entry(Arc::clone(site)).or_insert(0) += 1;
+            }
+            let next_sites = w.sorted_locked_sites();
+            let changed = next_sites != prev_sites;
+            (w.viewers == 1, changed.then_some(next_sites))
         };
         if first {
             keep_tab_visible(state, tab_id, true);
+        }
+        if let Some(sites) = updated_sites {
+            sync_tab_site_lock_await(state, tab_id, sites).await;
         }
         Self {
             state: Arc::clone(state),
             tab_id,
             writer,
+            locked_site,
         }
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        let last = {
+        let (last, updated_sites) = {
             let mut pool = self.state.tab_pool.lock().unwrap();
             let Some(w) = pool.tab_link_watchers.get_mut(&self.tab_id) else {
                 return;
             };
+            let prev_sites = w.sorted_locked_sites();
             w.viewers -= 1;
             w.writers -= usize::from(self.writer);
+            if let Some(site) = &self.locked_site
+                && let Some(count) = w.locked_writer_sites.get_mut(site)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    w.locked_writer_sites.remove(site);
+                }
+            }
+            let next_sites = w.sorted_locked_sites();
+            let changed = next_sites != prev_sites;
             let last = w.viewers == 0;
             if last {
                 pool.tab_link_watchers.remove(&self.tab_id);
             }
-            last
+            (last, changed.then_some(next_sites))
         };
+        if let Some(sites) = updated_sites {
+            sync_tab_site_lock_fire_and_forget(&self.state, self.tab_id, sites);
+        }
         if last {
             keep_tab_visible(&self.state, self.tab_id, false);
         }
@@ -209,6 +280,31 @@ fn keep_tab_visible(state: &AppState, tab_id: u32, keep: bool) {
             "cmd": "keep_tab_visible",
             "tab_id": tab_id,
             "keep": keep,
+        }));
+    }
+}
+
+async fn sync_tab_site_lock_await(state: &AppState, tab_id: u32, sites: Vec<String>) {
+    if state.chrome_bridge.has_chrome_host()
+        && let Err(err) = state
+            .chrome_bridge
+            .call_host(json!({
+                "cmd": "set_tab_site_lock",
+                "tab_id": tab_id,
+                "sites": sites,
+            }))
+            .await
+    {
+        tracing::warn!(tab_id, %err, "failed to arm Chrome site lock");
+    }
+}
+
+fn sync_tab_site_lock_fire_and_forget(state: &AppState, tab_id: u32, sites: Vec<String>) {
+    if state.chrome_bridge.has_chrome_host() {
+        state.chrome_bridge.send_fire_and_forget(json!({
+            "cmd": "set_tab_site_lock",
+            "tab_id": tab_id,
+            "sites": sites,
         }));
     }
 }
@@ -328,7 +424,7 @@ pub(crate) async fn drive_tab_session(
                         if watching.is_none() {
                             tracing::info!(%session_id, tab_id, read_only, peer_id, "attaching tab link viewer");
                             send_tab_list(&mut last_tab_list);
-                            let watch = Watch::start(&state, tab_id, !read_only);
+                            let watch = Watch::start(&state, tab_id, !read_only, site).await;
                             let sub_id = session.attach_client(
                                 client_id,
                                 out_tx.clone(),
@@ -408,16 +504,21 @@ pub(crate) async fn drive_tab_session(
                         let url = normalize_url(&url);
                         if reaches(site, &url) {
                             state.activity.record_input();
-                            session.handle_client_message_from(client_id, ClientMessage::Navigate { url });
+                            session.handle_client_message_with_options(
+                                client_id,
+                                ClientMessage::Navigate { url },
+                                false,
+                            );
                         }
                     }
                     ClientMessage::PointerEvent { seq, kind, button, x, y, modifiers } => {
                         state.multiplayer.update_pointer(peer_id, kind, button, x, y);
                         if reaches(site, &session.meta_snapshot().url) {
                             state.activity.record_input();
-                            session.handle_client_message_from(
+                            session.handle_client_message_with_options(
                                 client_id,
                                 ClientMessage::PointerEvent { seq, kind, button, x, y, modifiers },
+                                false,
                             );
                         }
                     }
@@ -427,9 +528,10 @@ pub(crate) async fn drive_tab_session(
                         }
                         if reaches(site, &session.meta_snapshot().url) {
                             state.activity.record_input();
-                            session.handle_client_message_from(
+                            session.handle_client_message_with_options(
                                 client_id,
                                 ClientMessage::KeyEvent { seq, kind, modifiers, code, key, text },
+                                false,
                             );
                         }
                     }
@@ -439,28 +541,46 @@ pub(crate) async fn drive_tab_session(
                         }
                         if reaches(site, &session.meta_snapshot().url) {
                             state.activity.record_input();
-                            session.handle_client_message_from(
+                            session.handle_client_message_with_options(
                                 client_id,
                                 ClientMessage::ClipboardPaste { text },
+                                false,
                             );
                         }
                     }
-                    // Out of its site, a locked link can still step back.
-                    ClientMessage::NavAction { action: NavActionKind::Back }
-                        if site.is_some() && is_web_url(&session.meta_snapshot().url) =>
+                    // Back/Forward only cross into history entries that the link's site lock admits.
+                    // A locked viewer whose tab was moved off-site by the owner can step back only
+                    // when the previous entry is back on its locked site.
+                    ClientMessage::NavAction { action }
+                        if matches!(action, NavActionKind::Back | NavActionKind::Forward) =>
                     {
-                        state.activity.record_input();
-                        session.handle_client_message_from(
-                            client_id,
-                            ClientMessage::NavAction { action: NavActionKind::Back },
-                        );
+                        let cur_url = session.meta_snapshot().url;
+                        let target_ok = match site {
+                            Some(_) => session
+                                .adjacent_history_url(action)
+                                .is_some_and(|u| reaches(site, &u)),
+                            None => {
+                                is_web_url(&cur_url)
+                                    && session
+                                        .adjacent_history_url(action)
+                                        .is_none_or(|u| is_web_url(&u))
+                            }
+                        };
+                        if target_ok {
+                            state.activity.record_input();
+                            session.handle_client_message_with_options(
+                                client_id,
+                                ClientMessage::NavAction { action },
+                                false,
+                            );
+                        }
                     }
                     other => {
                         if reaches(site, &session.meta_snapshot().url) {
                             if other.is_user_input() {
                                 state.activity.record_input();
                             }
-                            session.handle_client_message_from(client_id, other);
+                            session.handle_client_message_with_options(client_id, other, false);
                         }
                     }
                 }
@@ -526,14 +646,17 @@ mod tests {
     }
 
     #[test]
-    fn a_site_is_a_registrable_domain_under_the_whole_public_suffix_list() {
+    fn a_site_is_the_exact_normalized_host_without_sibling_subdomains() {
         for (url, site) in [
             ("https://github.com/semistrict", "github.com"),
-            ("https://gist.github.com/x", "github.com"),
+            ("https://www.github.com/semistrict", "github.com"),
+            ("https://gist.github.com/x", "gist.github.com"),
+            ("https://docs.google.com/document/d/1", "docs.google.com"),
+            ("https://mail.google.com/mail/u/0/", "mail.google.com"),
             ("http://WWW.Example.CO.UK./path", "example.co.uk"),
+            ("https://www.com/", "www.com"),
             ("https://my-app.herokuapp.com/", "my-app.herokuapp.com"),
             ("https://someone.github.io/page", "someone.github.io"),
-            ("https://herokuapp.com/", "herokuapp.com"),
             ("http://localhost:8080/x", "localhost"),
             ("http://192.168.1.10/", "192.168.1.10"),
             ("http://[::1]:3000/", "[::1]"),
@@ -547,25 +670,37 @@ mod tests {
     }
 
     #[test]
-    fn a_locked_link_reaches_its_site_only() {
+    fn a_locked_link_reaches_its_exact_host_only() {
         let mut h = HeaderMap::new();
         assert!(SiteLock::from_headers(&h).is_none());
-        h.insert(SITE_HEADER, "github.com".parse().unwrap());
+        h.insert(SITE_HEADER, "docs.google.com".parse().unwrap());
         let lock = SiteLock::from_headers(&h).unwrap();
-        for url in ["https://github.com/", "http://api.github.com/x", "https://gist.github.com/"] {
+        for url in [
+            "https://docs.google.com/",
+            "https://www.docs.google.com/document/d/1",
+            "http://docs.google.com/spreadsheets/d/2",
+        ] {
             assert!(reaches(Some(&lock), url), "{url}");
             assert!((lock.scope())(url), "{url}");
         }
         for url in [
-            "https://github.io/",
-            "https://evilgithub.com/",
-            "https://github.com.evil.com/",
+            "https://mail.google.com/",
+            "https://drive.google.com/",
+            "https://google.com/",
+            "https://docs.google.com.evil.com/",
             "about:blank",
             "chrome://settings",
         ] {
             assert!(!reaches(Some(&lock), url), "{url}");
         }
         assert!(reaches(None, "https://anywhere.example/"));
+
+        // Leading www. in header is normalized identically to URLs.
+        h.insert(SITE_HEADER, "www.github.com".parse().unwrap());
+        let gh = SiteLock::from_headers(&h).unwrap();
+        assert!(reaches(Some(&gh), "https://github.com/semistrict"));
+        assert!(reaches(Some(&gh), "https://www.github.com/semistrict"));
+        assert!(!reaches(Some(&gh), "https://gist.github.com/x"));
 
         // A header that does not read as text locks the link to nothing.
         h.insert(SITE_HEADER, axum::http::HeaderValue::from_bytes(b"gith\xffub.com").unwrap());

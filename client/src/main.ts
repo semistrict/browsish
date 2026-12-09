@@ -954,6 +954,10 @@ async function boot() {
       goBack: false,
     });
   const isTabLink = () => document.body.classList.contains("browsish-tablink");
+  const isUrlLocked = () =>
+    document.body.classList.contains("browsish-readonly") ||
+    document.body.classList.contains("browsish-sitelocked") ||
+    Boolean(document.body.dataset.linkSite);
 
   let sessionChoiceOverlay: HTMLElement | null = null;
   let sessionChoiceKeyHandler: ((e: KeyboardEvent) => void) | null = null;
@@ -2156,7 +2160,9 @@ async function boot() {
       getTabs: () => currentTabs,
       getCurrentUrl: () => currentUrl,
       getCurrentTitle: () => currentTitle,
-      navigate: (url) => backend?.navigate(url),
+      navigate: (url) => {
+        if (!isUrlLocked()) backend?.navigate(url);
+      },
       navAction: (action) => backend?.navAction(action),
       tabCreate: (url) => {
         if (!isTabLink()) backend?.tabCreate(url ?? "");
@@ -2166,6 +2172,7 @@ async function boot() {
         if (!isTabLink()) backend?.tabClose(tabId);
       },
       focusUrlBar: () => {
+        if (isUrlLocked()) return;
         chromeAutoHide.reveal();
         urlInput.focus();
         urlInput.select();
@@ -2822,6 +2829,11 @@ async function boot() {
   }
   urlForm.addEventListener("submit", (e) => {
     e.preventDefault();
+    if (isUrlLocked()) {
+      urlInput.blur();
+      canvas.focus();
+      return;
+    }
     const target = urlInput.value.trim();
     if (!target) return;
     resetMpDocScroll();
@@ -3465,6 +3477,7 @@ async function boot() {
     }
     if (accel && e.code === "KeyL") {
       e.preventDefault();
+      if (isUrlLocked()) return;
       chromeAutoHide.reveal();
       urlInput.focus();
       urlInput.select();

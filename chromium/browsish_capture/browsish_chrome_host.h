@@ -259,6 +259,12 @@ class BrowsishChromeHost final
                              const base::DictValue& cmd);
   void HandleSetPermission(const std::string& req_id,
                            const base::DictValue& cmd);
+  void HandleSetTabSiteLock(const std::string& req_id,
+                            const base::DictValue& cmd);
+  void HandleOwnerNavigate(const std::string& req_id,
+                           const base::DictValue& cmd);
+  void HandleOwnerNavAction(const std::string& req_id,
+                            const base::DictValue& cmd);
   void HandleSeedSession(const std::string& req_id,
                          const base::DictValue& cmd);
   void OnSeedSessionComplete(std::string req_id,

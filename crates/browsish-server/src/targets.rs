@@ -29,6 +29,18 @@ pub(crate) async fn handle_tab_event(state: &Arc<AppState>, event: &Value) {
         Some("target.created") => adopt_chrome_target(state, event).await,
         Some("target.attached") => record_devtools_id(state, event),
         Some("tab.favicon") => set_favicon(state, event),
+        Some("tab.navigation_blocked") => {
+            let tab_id = event.get("tab_id").and_then(Value::as_u64).unwrap_or(0);
+            let url = event.get("url").and_then(Value::as_str).unwrap_or("");
+            let sites = event.get("sites");
+            tracing::info!(tab_id, %url, ?sites, "Chrome site lock blocked off-site navigation");
+            state.chrome_bridge.emit_event(json!({
+                "type": "tab.navigation_blocked",
+                "tab_id": tab_id,
+                "url": url,
+                "sites": sites,
+            }));
+        }
         other => tracing::warn!(?other, "unexpected tab event"),
     }
 }

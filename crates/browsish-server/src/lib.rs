@@ -3787,11 +3787,22 @@ async fn drive_chromium_session(
                                     apply_envelope(&state, s, envelope);
                                 }
                             }
-                            if let Some((_, s, _)) = &active {
-                                s.handle_client_message_from(
-                                    client_id,
-                                    ClientMessage::Navigate { url },
-                                );
+                            if let Some((tid, s, _)) = &active {
+                                let normalized = normalize_url(&url);
+                                if state.chrome_bridge.has_chrome_host()
+                                    && tab_link::tab_has_site_lock(&state, *tid)
+                                {
+                                    state.chrome_bridge.send_fire_and_forget(json!({
+                                        "cmd": "owner_navigate",
+                                        "tab_id": tid,
+                                        "url": normalized,
+                                    }));
+                                } else {
+                                    s.handle_client_message_from(
+                                        client_id,
+                                        ClientMessage::Navigate { url: normalized },
+                                    );
+                                }
                             }
                         }
                         ClientMessage::NavAction { action } => {
@@ -3802,11 +3813,27 @@ async fn drive_chromium_session(
                                     apply_envelope(&state, s, envelope);
                                 }
                             }
-                            if let Some((_, s, _)) = &active {
-                                s.handle_client_message_from(
-                                    client_id,
-                                    ClientMessage::NavAction { action },
-                                );
+                            if let Some((tid, s, _)) = &active {
+                                let owner_action = match action {
+                                    bvs_proto::NavActionKind::Back => Some("back"),
+                                    bvs_proto::NavActionKind::Forward => Some("forward"),
+                                    bvs_proto::NavActionKind::Reload => None,
+                                };
+                                if let Some(act) = owner_action
+                                    && state.chrome_bridge.has_chrome_host()
+                                    && tab_link::tab_has_site_lock(&state, *tid)
+                                {
+                                    state.chrome_bridge.send_fire_and_forget(json!({
+                                        "cmd": "owner_nav_action",
+                                        "tab_id": tid,
+                                        "action": act,
+                                    }));
+                                } else {
+                                    s.handle_client_message_from(
+                                        client_id,
+                                        ClientMessage::NavAction { action },
+                                    );
+                                }
                             }
                         }
                         other => {

@@ -8,8 +8,9 @@
 //
 // A tab link (the Share buttons') reaches one tab, named by `<boot id>.<tab id>` (see
 // crates/browsish-server/src/tab_link.rs), and only the requests that tab needs (tabLinkReaches).
-// Share locks it to the site (registrable domain) its tab showed unless asked not to: the
-// container then shows and drives the tab only while it is on that site.
+// Share locks it to the exact host (with leading `www.` normalized) its tab showed unless asked
+// not to: Chrome's NavigationThrottle blocks off-site navigations, redirects, and popups, and the
+// container shows and drives the tab only while it is on that host.
 //
 // The Worker mints short links: /i/<12 characters>/, an ID naming a record in the link registry
 // (link_registry.ts), short enough for an agent to copy. Before those, and still from mint.mjs
@@ -30,7 +31,7 @@ export interface Capability {
   /** The one tab a tab link reaches (`<boot id>.<tab id>`); null for the whole browser. */
   tab: string | null;
   /**
-   * The site (registrable domain, as tab_link.rs `site_of` names it) a tab link is locked to;
+   * The exact normalized host (as tab_link.rs `site_of` names it) a tab link is locked to;
    * null for one that reaches the tab on any site, and for the whole browser.
    */
   site: string | null;

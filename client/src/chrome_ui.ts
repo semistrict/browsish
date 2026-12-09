@@ -1962,7 +1962,15 @@ export class ChromeUiController {
   }
 
   private openMobileUrlEditor(): void {
-    if (this.isReadOnly || !this.mobileBar || !this.mobileUrlInput) return;
+    if (
+      this.isReadOnly ||
+      document.body.classList.contains("browsish-sitelocked") ||
+      Boolean(document.body.dataset.linkSite) ||
+      !this.mobileBar ||
+      !this.mobileUrlInput
+    ) {
+      return;
+    }
     const cur = this.cb.getCurrentUrl();
     this.mobileUrlInput.value = cur && cur !== "about:blank" ? cur : "";
     this.syncMobileUrlClearButton();

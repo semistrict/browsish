@@ -1,0 +1,95 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "base/functional/callback.h"
+#include "base/memory/raw_ptr.h"
+#include "content/public/browser/web_contents_user_data.h"
+#include "ui/base/mojom/window_open_disposition.mojom-shared.h"
+
+class GURL;
+
+namespace content {
+class NavigationThrottleRegistry;
+class WebContents;
+}  // namespace content
+
+namespace browsish {
+
+// Normalizes an http(s) URL to its exact host, lowercased, without trailing
+// dots, and without a single leading "www." when another dot follows (so
+// "www.example.com" and "example.com" match, while "docs.google.com" never
+// matches "mail.google.com"). Returns std::nullopt for non-http(s) URLs.
+std::optional<std::string> NormalizeSiteHost(const GURL& url);
+
+// Per-WebContents site-lock policy enforced directly in Chrome's browser
+// process via content::NavigationThrottle, CanCreateWindow, and OpenURLFromTab.
+//
+// While a tab has one or more site-locked read/write tab-link viewers attached,
+// primary/prerendered main-frame navigations outside the locked host(s) are
+// cancelled before request start, redirect, or URL-loader-less commit, and
+// popup/new-tab openings from the tab are denied. Whole-browser owner
+// navigations initiated through BrowsishChromeHost enter ScopedOwnerNavigation
+// so the owner can still move their own tab off-site (triggering PageWithheld
+// for guests).
+class BrowsishSiteLock final
+    : public content::WebContentsUserData<BrowsishSiteLock> {
+ public:
+  using BlockedCallback =
+      base::RepeatingCallback<void(const GURL& blocked_url,
+                                   const std::vector<std::string>& locked_sites)>;
+
+  class ScopedOwnerNavigation {
+   public:
+    explicit ScopedOwnerNavigation(BrowsishSiteLock* lock);
+    ScopedOwnerNavigation(const ScopedOwnerNavigation&) = delete;
+    ScopedOwnerNavigation& operator=(const ScopedOwnerNavigation&) = delete;
+    ScopedOwnerNavigation(ScopedOwnerNavigation&& other) noexcept;
+    ScopedOwnerNavigation& operator=(ScopedOwnerNavigation&& other) noexcept;
+    ~ScopedOwnerNavigation();
+
+   private:
+    raw_ptr<BrowsishSiteLock> lock_;
+  };
+
+  ~BrowsishSiteLock() override;
+
+  void SetLockedSites(std::vector<std::string> sites);
+  void SetBlockedCallback(BlockedCallback cb);
+
+  bool IsLocked() const { return !locked_sites_.empty(); }
+  const std::vector<std::string>& locked_sites() const { return locked_sites_; }
+
+  bool Admits(const GURL& url) const;
+
+  ScopedOwnerNavigation EnterOwnerNavigation();
+  void AllowOwnerNavigationId(int64_t navigation_id);
+  bool IsOwnerNavigationAllowed(int64_t navigation_id) const;
+
+  void NotifyBlocked(const GURL& blocked_url);
+
+  // Hooks called by ChromeContentBrowserClient and BrowserWebContentsDelegate.
+  static void MaybeAddNavigationThrottle(
+      content::NavigationThrottleRegistry& registry);
+  static bool ShouldBlockWindowCreation(content::WebContents* opener,
+                                        const GURL& target_url);
+  static bool ShouldBlockOpenURLFromTab(
+      content::WebContents* source,
+      const GURL& url,
+      ui::mojom::WindowOpenDisposition disposition);
+
+ private:
+  explicit BrowsishSiteLock(content::WebContents* contents);
+  friend content::WebContentsUserData<BrowsishSiteLock>;
+  WEB_CONTENTS_USER_DATA_KEY_DECL();
+
+  std::vector<std::string> locked_sites_;
+  int owner_nav_depth_ = 0;
+  std::vector<int64_t> owner_allowed_nav_ids_;
+  BlockedCallback on_blocked_;
+};
+
+}  // namespace browsish

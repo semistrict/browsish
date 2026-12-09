@@ -75,7 +75,7 @@ struct PageMetaState {
     can_go_back: bool,
     can_go_forward: bool,
     is_loading: bool,
-    history_entries: Vec<i64>,
+    history_entries: Vec<(i64, String)>,
     history_index: usize,
 }
 
@@ -1011,6 +1011,22 @@ impl ChromiumSession {
         }
     }
 
+    /// Returns the URL of the adjacent history entry for Back/Forward, if known.
+    pub fn adjacent_history_url(&self, action: NavActionKind) -> Option<String> {
+        let st = self.meta_state.lock().unwrap();
+        match action {
+            NavActionKind::Back if st.history_index > 0 => st
+                .history_entries
+                .get(st.history_index - 1)
+                .map(|(_, url)| url.clone()),
+            NavActionKind::Forward => st
+                .history_entries
+                .get(st.history_index + 1)
+                .map(|(_, url)| url.clone()),
+            _ => None,
+        }
+    }
+
     pub fn set_ui_event_tx(&self, tab_id: u32, tx: mpsc::UnboundedSender<Value>) {
         *self.ui_event_tx.lock().unwrap() = Some((tab_id, tx));
     }
@@ -1237,6 +1253,15 @@ impl ChromiumSession {
     }
 
     pub fn handle_client_message_from(&self, client_id: u64, msg: ClientMessage) {
+        self.handle_client_message_with_options(client_id, msg, true);
+    }
+
+    pub fn handle_client_message_with_options(
+        &self,
+        client_id: u64,
+        msg: ClientMessage,
+        allow_open_tab: bool,
+    ) {
         match msg {
             ClientMessage::ClientHello {
                 viewport_w,
@@ -1286,7 +1311,9 @@ impl ChromiumSession {
                     let entry_id = {
                         let st = self.meta_state.lock().unwrap();
                         if st.history_index > 0 {
-                            st.history_entries.get(st.history_index - 1).copied()
+                            st.history_entries
+                                .get(st.history_index - 1)
+                                .map(|(id, _)| *id)
                         } else {
                             None
                         }
@@ -1300,7 +1327,9 @@ impl ChromiumSession {
                 NavActionKind::Forward => {
                     let entry_id = {
                         let st = self.meta_state.lock().unwrap();
-                        st.history_entries.get(st.history_index + 1).copied()
+                        st.history_entries
+                            .get(st.history_index + 1)
+                            .map(|(id, _)| *id)
                     };
                     if let Some(id) = entry_id {
                         self.send_cdp("Page.navigateToHistoryEntry", json!({ "entryId": id }));
@@ -1337,7 +1366,8 @@ impl ChromiumSession {
                 };
 
                 // Middle-click or Cmd/Ctrl+left-click on an <a href>: open in a new background tab!
-                let is_bg_tab_click = kind == PointerKind::Down
+                let is_bg_tab_click = allow_open_tab
+                    && kind == PointerKind::Down
                     && (raw_button == 1 || (raw_button == 0 && (modifiers & (2 | 8)) != 0));
                 if is_bg_tab_click && let Some(open_tx) = self.open_tab_tx.clone() {
                     let cdp = self.cdp.clone();
@@ -2928,9 +2958,17 @@ fn spawn_refresh_nav_meta(cdp: Cdp, meta_state: Arc<Mutex<PageMetaState>>, sink:
             && let Some(entries) = hist.get("entries").and_then(Value::as_array)
         {
             let idx = idx as usize;
-            let ids: Vec<i64> = entries
+            let ids: Vec<(i64, String)> = entries
                 .iter()
-                .filter_map(|e| e.get("id").and_then(Value::as_i64))
+                .filter_map(|e| {
+                    let id = e.get("id").and_then(Value::as_i64)?;
+                    let url = e
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    Some((id, url))
+                })
                 .collect();
             let cur = entries.get(idx);
             let url = cur

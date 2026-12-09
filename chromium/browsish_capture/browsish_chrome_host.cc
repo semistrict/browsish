@@ -4,6 +4,7 @@
 
 #include "chrome/browser/browsish/browsish_chrome_host.h"
 #include "chrome/browser/browsish/browsish_session_seeder.h"
+#include "chrome/browser/browsish/browsish_site_lock.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -63,6 +64,7 @@
 #include "content/public/browser/devtools_agent_host.h"
 #include "content/public/browser/devtools_agent_host_client.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
@@ -1367,6 +1369,12 @@ void BrowsishChromeHost::SendHostCmdOnUIThread(std::string json) {
       ok.Set("ok", true);
       ReplyHostCmd(req_id, std::move(ok));
     }
+  } else if (*cmd == "set_tab_site_lock") {
+    HandleSetTabSiteLock(req_id, *parsed);
+  } else if (*cmd == "owner_navigate") {
+    HandleOwnerNavigate(req_id, *parsed);
+  } else if (*cmd == "owner_nav_action") {
+    HandleOwnerNavAction(req_id, *parsed);
   } else if (*cmd == "media_hints") {
     HandleMediaHints(req_id, *parsed);
   } else if (*cmd == "seed_session") {
@@ -1689,6 +1697,132 @@ void BrowsishChromeHost::OnSeedSessionComplete(std::string req_id,
   res.Set("tab_id", static_cast<int>(tab_id));
   res.Set("seeded", std::move(seeded));
   ReplyHostCmd(req_id, std::move(res));
+}
+
+void BrowsishChromeHost::HandleSetTabSiteLock(const std::string& req_id,
+                                              const base::DictValue& cmd) {
+  std::optional<double> tid = cmd.FindDouble("tab_id");
+  if (!tid || *tid <= 0) {
+    if (!req_id.empty()) {
+      ReplyHostError(req_id, "missing tab_id");
+    }
+    return;
+  }
+  const uint64_t tab_id = static_cast<uint64_t>(*tid);
+  auto it = tabs_.find(tab_id);
+  if (it != tabs_.end() && it->second.web_contents) {
+    std::vector<std::string> sites;
+    if (const base::ListValue* list = cmd.FindList("sites")) {
+      sites.reserve(list->size());
+      for (const base::Value& item : *list) {
+        if (const std::string* s = item.GetIfString(); s && !s->empty()) {
+          sites.push_back(*s);
+        }
+      }
+    }
+    BrowsishSiteLock* lock =
+        BrowsishSiteLock::GetOrCreateForWebContents(it->second.web_contents.get());
+    if (!sites.empty()) {
+      lock->SetBlockedCallback(base::BindRepeating(
+          [](uint64_t blocked_tab_id, const GURL& blocked_url,
+             const std::vector<std::string>& locked_sites) {
+            base::DictValue ev;
+            ev.Set("event", "tab.navigation_blocked");
+            ev.Set("tab_id", static_cast<int>(blocked_tab_id));
+            ev.Set("url", blocked_url.spec());
+            base::ListValue site_list;
+            for (const std::string& s : locked_sites) {
+              site_list.Append(s);
+            }
+            ev.Set("sites", std::move(site_list));
+            BrowsishChromeHost::Get().EmitHostEvent(ev);
+          },
+          tab_id));
+    } else {
+      lock->SetBlockedCallback(BrowsishSiteLock::BlockedCallback());
+    }
+    lock->SetLockedSites(std::move(sites));
+  }
+  if (!req_id.empty()) {
+    base::DictValue ok;
+    ok.Set("ok", true);
+    ReplyHostCmd(req_id, std::move(ok));
+  }
+}
+
+void BrowsishChromeHost::HandleOwnerNavigate(const std::string& req_id,
+                                             const base::DictValue& cmd) {
+  std::optional<double> tid = cmd.FindDouble("tab_id");
+  const std::string* url_str = cmd.FindString("url");
+  if (!tid || *tid <= 0 || !url_str || url_str->empty()) {
+    if (!req_id.empty()) {
+      ReplyHostError(req_id, "missing tab_id or url");
+    }
+    return;
+  }
+  auto it = tabs_.find(static_cast<uint64_t>(*tid));
+  if (it != tabs_.end() && it->second.web_contents) {
+    GURL gurl(*url_str);
+    if (gurl.is_valid()) {
+      content::WebContents* wc = it->second.web_contents.get();
+      BrowsishSiteLock* lock = BrowsishSiteLock::FromWebContents(wc);
+      std::optional<BrowsishSiteLock::ScopedOwnerNavigation> bypass;
+      if (lock) {
+        bypass.emplace(lock->EnterOwnerNavigation());
+      }
+      content::NavigationController::LoadURLParams load_params(gurl);
+      load_params.transition_type = ui::PAGE_TRANSITION_TYPED;
+      base::WeakPtr<content::NavigationHandle> nav =
+          wc->GetController().LoadURLWithParams(load_params);
+      if (lock && nav) {
+        lock->AllowOwnerNavigationId(nav->GetNavigationId());
+      }
+    }
+  }
+  if (!req_id.empty()) {
+    base::DictValue ok;
+    ok.Set("ok", true);
+    ReplyHostCmd(req_id, std::move(ok));
+  }
+}
+
+void BrowsishChromeHost::HandleOwnerNavAction(const std::string& req_id,
+                                              const base::DictValue& cmd) {
+  std::optional<double> tid = cmd.FindDouble("tab_id");
+  const std::string* action = cmd.FindString("action");
+  if (!tid || *tid <= 0 || !action) {
+    if (!req_id.empty()) {
+      ReplyHostError(req_id, "missing tab_id or action");
+    }
+    return;
+  }
+  auto it = tabs_.find(static_cast<uint64_t>(*tid));
+  if (it != tabs_.end() && it->second.web_contents) {
+    content::WebContents* wc = it->second.web_contents.get();
+    BrowsishSiteLock* lock = BrowsishSiteLock::FromWebContents(wc);
+    std::optional<BrowsishSiteLock::ScopedOwnerNavigation> bypass;
+    if (lock) {
+      bypass.emplace(lock->EnterOwnerNavigation());
+    }
+    content::NavigationController::WeakNavigationHandleVector handles;
+    if (*action == "back" && wc->GetController().CanGoBack()) {
+      handles = wc->GetController().GoBack();
+    } else if (*action == "forward" && wc->GetController().CanGoForward()) {
+      handles = wc->GetController().GoForward();
+    }
+    if (lock) {
+      for (const base::WeakPtr<content::NavigationHandle>& nav : handles) {
+        if (nav) {
+          lock->AllowOwnerNavigationId(nav->GetNavigationId());
+        }
+      }
+    }
+  }
+  if (!req_id.empty()) {
+    base::DictValue ok;
+    ok.Set("ok", true);
+    ReplyHostCmd(req_id, std::move(ok));
+  }
 }
 
 }  // namespace browsish

@@ -1,0 +1,127 @@
+# Enforce Browsish per-tab site lock natively via NavigationThrottle, CanCreateWindow, and OpenURLFromTab
+
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -991,6 +991,22 @@ source_set("process_singleton_internal") {
+   public_deps = [ ":process_singleton" ]
+ }
+ 
++source_set("browsish_site_lock") {
++  sources = [
++    "browsish/browsish_site_lock.cc",
++    "browsish/browsish_site_lock.h",
++  ]
++  public_deps = [
++    "//base",
++    "//content/public/browser",
++    "//ui/base/mojom",
++  ]
++  deps = [
++    "//ui/base",
++    "//url",
++  ]
++}
++
+ source_set("core") {
+   sources = [
+     "about_flags.cc",
+@@ -1149,6 +1165,7 @@ source_set("core") {
+     "//chrome/browser/infobars",
+     "//chrome/browser/interstitials",
+     "//chrome/browser/language",
++    ":browsish_site_lock",
+     "//chrome/browser/language_detection",
+     "//chrome/browser/launchpad",
+     "//chrome/browser/lifetime",
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -81,6 +81,9 @@
+ #include "chrome/browser/chrome_content_browser_client_binder_policies.h"
+ #include "chrome/browser/chrome_content_browser_client_navigation_throttles.h"
+ #include "chrome/browser/chrome_content_browser_client_parts.h"
++#if !BUILDFLAG(IS_ANDROID)
++#include "chrome/browser/browsish/browsish_site_lock.h"
++#endif
+ #include "chrome/browser/content_settings/cookie_settings_factory.h"
+ #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+ #include "chrome/browser/contextual_tasks/contextual_tasks_ui_service.h"
+@@ -4562,6 +4565,12 @@ bool ChromeContentBrowserClient::CanCreateWindow(
+       Profile::FromBrowserContext(web_contents->GetBrowserContext());
+   CHECK(profile, base::NotFatalUntil::M163);
+   *no_javascript_access = false;
++#if !BUILDFLAG(IS_ANDROID)
++  if (browsish::BrowsishSiteLock::ShouldBlockWindowCreation(web_contents,
++                                                            target_url)) {
++    return false;
++  }
++#endif
+ 
+   // A privileged WebContents (see //chrome's PrivilegedWebContents) must not
+   // create related windows: the new window would share an opener relationship
+diff --git a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
+--- a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
++++ b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
+@@ -100,6 +100,7 @@
+ 
+ #else  // BUILDFLAG(IS_ANDROID)
+ #include "chrome/browser/background/background_contents_navigation_throttle.h"
++#include "chrome/browser/browsish/browsish_site_lock.h"
+ #include "chrome/browser/devtools/devtools_navigation_throttle.h"
+ #include "chrome/browser/page_info/web_view_side_panel_throttle.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
+@@ -639,6 +640,9 @@ void CreateAndAddChromeThrottlesForNavigation(
+   glic::GlicGuestNavigationThrottle::MaybeCreateAndAdd(registry);
+ 
+   pwc::PwcNavigationThrottle::MaybeCreateAndAdd(registry);
++#if !BUILDFLAG(IS_ANDROID)
++  browsish::BrowsishSiteLock::MaybeAddNavigationThrottle(registry);
++#endif
+ }
+ 
+ void CreateAndAddChromeThrottlesForCommitWithoutUrlLoader(
+@@ -650,6 +654,9 @@ void CreateAndAddChromeThrottlesForCommitWithoutUrlLoader(
+   }
+ 
+   actor::ActorNavigationThrottle::MaybeCreateAndAdd(registry);
++#if !BUILDFLAG(IS_ANDROID)
++  browsish::BrowsishSiteLock::MaybeAddNavigationThrottle(registry);
++#endif
+ 
+   // PwcNavigationThrottle must also cancel off-allowlist main-frame
+   // navigations that commit without a URL loader (e.g. a subframe navigating
+diff --git a/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn b/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
+--- a/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
++++ b/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
+@@ -13,6 +13,7 @@ if (!is_android) {
+     ]
+     deps = [
+       "//base",
++      "//chrome/browser:browsish_site_lock",
+       "//chrome/browser:file_select_helper",
+       "//chrome/browser:repost_form_warning_controller",
+       "//chrome/browser/actor",
+diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+@@ -15,6 +15,7 @@
+ #include "chrome/browser/background/background_contents.h"
+ #include "chrome/browser/background/background_contents_service.h"
+ #include "chrome/browser/background/background_contents_service_factory.h"
++#include "chrome/browser/browsish/browsish_site_lock.h"
+ #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+ #include "chrome/browser/content_settings/page_specific_content_settings_delegate.h"
+ #include "chrome/browser/custom_handlers/protocol_handler_registry_factory.h"
+@@ -609,6 +610,11 @@ content::WebContents* BrowserWebContentsDelegate::OpenURLFromTab(
+   CHECK(params.Valid(), base::NotFatalUntil::M162);
+ #endif
+ 
++  if (source && browsish::BrowsishSiteLock::ShouldBlockOpenURLFromTab(
++                    source, params.url, params.disposition)) {
++    return nullptr;
++  }
++
+   if ((browser_->GetType() == BrowserWindowInterface::Type::TYPE_DEVTOOLS)) {
+     DevToolsWindow* window = DevToolsWindow::AsDevToolsWindow(source);
+     CHECK(window, base::NotFatalUntil::M162);
