@@ -8,14 +8,21 @@ import {
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 // A Worker + container that checks a hosted Cloudflare container for browsish's profile volume
-// (src/index.ts: GET / for the environment, GET /roundtrip for a volume across two containers).
-// Not part of browsish's runtime.
+// (src/index.ts: GET / for the environment, GET /roundtrip for a volume across two containers),
+// times booting browsish's runtime from a cladefs version (GET /runtime/import, /runtime/boot)
+// and times container starts against image size (GET /start). Not part of browsish's runtime.
+const browsishImageRef = process.env.PROBE_BROWSISH_IMAGE_REF?.trim();
+
 const probeContainer = defineContainer({
   name: "browsish-cladefs-probe",
   schedulingPolicy: "durable-object",
   images: {
     // The build context is deploy/cloudflare, for container/browsish-volume.
     probe: { dockerfile: "./Dockerfile", buildContext: ".." },
+    // For timing container starts against image size (GET /start): a minimal image, and
+    // browsish's own when PROBE_BROWSISH_IMAGE_REF names it.
+    tiny: { dockerfile: "./Dockerfile.tiny", buildContext: "." },
+    ...(browsishImageRef ? { browsish: { reference: browsishImageRef } } : {}),
   },
 });
 

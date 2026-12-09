@@ -78,7 +78,7 @@ sudo systemctl enable --now browsish-server
   - Each boot takes the cell with a placement token greater than every earlier boot's, kept in the Durable Object. A container that was cut off can never write the cell again.
   - Secrets: `CLADEFS_AWS_ACCESS_KEY_ID` / `CLADEFS_AWS_SECRET_ACCESS_KEY` (an R2 API token scoped to the bucket: the token's ID, and the SHA-256 of its value) and `CLADEFS_MASTER_KEY` (64 hex digits, `openssl rand -hex 32`), which wraps every cell's keys. R2 never holds it, so losing it loses every volume.
   - `CLOUDFLARE_ACCOUNT_ID` must be set at deploy, for the bucket's S3 endpoint.
-  - `deploy/cloudflare/cladefs-probe/` is a separate Worker that checks the hosted container (kernel, FUSE, loop + XFS) and runs a volume round trip across two containers (`GET /roundtrip`).
+  - `deploy/cloudflare/cladefs-probe/` is a separate Worker that checks the hosted container (kernel, FUSE, loop + XFS) and runs a volume round trip across two containers (`GET /roundtrip`). It also measures booting the runtime from a cladefs version instead of the container image (`GET /runtime/import?url=` imports a `docker export | gzip` tarball once; `GET /runtime/boot[?prefetch=prefetch|files]` forks it into a fresh container, mounts it, runs the entrypoint in it and times each step to `/healthz`; `cladefs-probe/runtime-spike.sh`) and times container starts on fresh placements per image size (`GET /start?image=tiny|probe|browsish&n=N`, `browsish` when deployed with `PROBE_BROWSISH_IMAGE_REF`).
 - **Mint signed instance URLs offline (requires `SHARED_SECRET` locally — never sent over HTTP):**
   ```bash
   export BROWSISH_URL=https://browsish.example.com

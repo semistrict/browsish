@@ -3,6 +3,7 @@ FROM --platform=linux/amd64 debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    curl \
     iproute2 \
     procps \
     util-linux \
@@ -19,8 +20,9 @@ ADD --checksum=sha256:aca458a9a14646dd01fffe7d6fe39984f22145e3b311a06424bffc60c0
   https://github.com/semistrict/cladefs/releases/download/cladefs-9569084a/cladefsctl-linux-amd64 \
   /usr/local/bin/cladefsctl
 COPY cladefs-probe/probe.sh /usr/local/bin/cladefs-probe
+COPY cladefs-probe/runtime-spike.sh /usr/local/bin/runtime-spike
 COPY container/browsish-volume /usr/local/bin/browsish-volume
 RUN chmod +x /usr/local/bin/cladefsd /usr/local/bin/cladefsctl /usr/local/bin/cladefs-probe \
-    /usr/local/bin/browsish-volume
+    /usr/local/bin/runtime-spike /usr/local/bin/browsish-volume
 
 ENTRYPOINT ["sleep", "infinity"]

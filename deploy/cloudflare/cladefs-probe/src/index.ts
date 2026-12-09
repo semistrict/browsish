@@ -22,6 +22,9 @@ type Env = ProfileVolumeEnv & {
  * - `roundtrip`: browsish's profile volume across two containers, through browsish-volume and
  *   profile_volume.ts as browsish runs them: the first creates the cell, writes a file and
  *   detaches; the second takes the cell with a greater token, reads the file back, and deletes it.
+ * - `runtimeImport` / `runtimeBoot`: browsish's runtime booted from a cladefs version instead of
+ *   the container image (runtime-spike.sh): import a rootfs tarball once, then time fresh
+ *   containers forking it, mounting it and starting Chrome from it.
  */
 export class CladefsProbe extends DurableObject<Env> {
   private log: string[] = [];
@@ -38,17 +41,11 @@ export class CladefsProbe extends DurableObject<Env> {
   async roundtrip(): Promise<string> {
     this.log = [];
     const marker = crypto.randomUUID();
-    let token = Number((await this.ctx.storage.get<number>("token")) ?? 0);
-    const bootEnv = async (): Promise<Record<string, string>> => {
-      token += 1;
-      await this.ctx.storage.put("token", token);
-      return { ...profileVolumeBootEnv(this.env, token), ...PROBE_TENANT };
-    };
 
     // A cell an interrupted run left (recorded as soon as it was made): delete it first.
     const leftover = await this.ctx.storage.get<string>("cell");
     if (leftover) {
-      const env = await bootEnv();
+      const env = await this.bootEnv();
       await this.withContainer(env, async (container) => {
         await new ProfileVolume(container, env).delete(leftover);
       });
@@ -56,7 +53,7 @@ export class CladefsProbe extends DurableObject<Env> {
       this.note(`deleted ${leftover}, left by an earlier run`);
     }
 
-    const firstEnv = await bootEnv();
+    const firstEnv = await this.bootEnv();
     let cell = "";
     await this.withContainer(firstEnv, async (container) => {
       const volume = new ProfileVolume(container, firstEnv);
@@ -75,7 +72,7 @@ export class CladefsProbe extends DurableObject<Env> {
       this.note(`A: detach took ${Date.now() - t1} ms; attached now: ${await volume.attached()}`);
     });
 
-    const secondEnv = await bootEnv();
+    const secondEnv = await this.bootEnv();
     await this.withContainer(secondEnv, async (container) => {
       const volume = new ProfileVolume(container, secondEnv);
       const t0 = Date.now();
@@ -93,12 +90,58 @@ export class CladefsProbe extends DurableObject<Env> {
     });
 
     // A delete whose answer was lost is retried: deleting the cell again must succeed.
-    const thirdEnv = await bootEnv();
+    const thirdEnv = await this.bootEnv();
     await this.withContainer(thirdEnv, async (container) => {
       await new ProfileVolume(container, thirdEnv).delete(cell);
       this.note(`PASS deleting ${cell} again counts as deleted`);
     });
     return this.log.join("\n");
+  }
+
+  async runtimeImport(url: string, capacity: number): Promise<string> {
+    this.log = [];
+    const env = await this.bootEnv();
+    await this.withContainer(env, async (container) => {
+      const out = await this.run(container, ["/usr/local/bin/runtime-spike", "import", url, String(capacity)], env);
+      const made = /^made (\S+) (\S+)$/m.exec(out);
+      if (!made) throw new Error("import printed no cell");
+      await this.ctx.storage.put("runtime", { cell: made[1], version: made[2] });
+    });
+    return this.log.join("\n");
+  }
+
+  async runtimeBoot(prefetch: string | null): Promise<string> {
+    this.log = [];
+    const runtime = await this.ctx.storage.get<{ cell: string; version: string }>("runtime");
+    if (!runtime) throw new Error("no runtime imported: GET /runtime/import first");
+    const env = await this.bootEnv();
+    await this.withContainer(env, async (container) => {
+      const args = ["/usr/local/bin/runtime-spike", "boot", runtime.cell, runtime.version];
+      await this.run(container, prefetch ? [...args, prefetch] : args, env);
+    });
+    return this.log.join("\n");
+  }
+
+  /** Time from starting a container of the named image until its shell answers. */
+  async timeStart(image: string): Promise<string> {
+    this.log = [];
+    await this.withContainer({}, async () => {}, image);
+    return this.log.join("\n");
+  }
+
+  /** The bucket's environment for a new container, at a token greater than every earlier one's. */
+  private async bootEnv(): Promise<Record<string, string>> {
+    const token = Number((await this.ctx.storage.get<number>("token")) ?? 0) + 1;
+    await this.ctx.storage.put("token", token);
+    return { ...profileVolumeBootEnv(this.env, token), ...PROBE_TENANT };
+  }
+
+  private async run(container: Container, argv: string[], env: Record<string, string>): Promise<string> {
+    const t0 = Date.now();
+    const { stdout, stderr, code } = await this.exec(container, argv, env);
+    this.note(`$ ${argv.join(" ")} (${Date.now() - t0} ms)\n${stdout}${stderr ? `stderr: ${stderr}` : ""}`);
+    if (code !== 0) throw new Error(`exit ${code}: ${argv.join(" ")}`);
+    return stdout;
   }
 
   private note(line: string): void {
@@ -112,8 +155,9 @@ export class CladefsProbe extends DurableObject<Env> {
     return stdout;
   }
 
-  private async exec(container: Container, argv: string[]) {
-    const proc = await container.exec(argv, { stdout: "pipe", stderr: "pipe" });
+  private async exec(container: Container, argv: string[], env?: Record<string, string>) {
+    // exec doesn't inherit the start's environment: commands that need it get it here.
+    const proc = await container.exec(argv, { ...(env ? { env } : {}), stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([
       new Response(proc.stdout).text(),
       new Response(proc.stderr).text(),
@@ -125,12 +169,13 @@ export class CladefsProbe extends DurableObject<Env> {
   private async withContainer(
     env: Record<string, string>,
     body: (container: Container) => Promise<void>,
+    imageName = "probe",
   ): Promise<void> {
     const container = this.ctx.container;
     if (!container) throw new Error("no container binding");
     if (container.running) await container.destroy();
-    const image = container.images?.probe;
-    if (!image) throw new Error('named container image "probe" is not configured');
+    const image = container.images?.[imageName];
+    if (!image) throw new Error(`named container image "${imageName}" is not configured`);
     container.start({ image, instance: INSTANCE_TYPE, enableInternet: true, env });
     // monitor() settles when the container stops: its error says why a start failed.
     let exited: string | null = null;
@@ -139,7 +184,9 @@ export class CladefsProbe extends DurableObject<Env> {
       (err) => (exited = `container failed: ${String(err)}`),
     );
     try {
+      const t0 = Date.now();
       await this.waitForShell(container, () => exited);
+      this.note(`container shell ready ${Date.now() - t0} ms after start`);
       await body(container);
     } catch (err) {
       const log = await this.exec(container, ["sh", "-c", "tail -n 60 /run/cladefs/cladefsd.log"]).catch(() => null);
@@ -181,9 +228,33 @@ export default {
     }
     const stub = env.PROBE.getByName("probe");
     const path = new URL(request.url).pathname;
+    if (path === "/start") {
+      // Each start on a Durable Object of its own, so that each is a placement of its own.
+      const params = new URL(request.url).searchParams;
+      const image = params.get("image") ?? "tiny";
+      const n = Math.min(Number(params.get("n") ?? 3), 10);
+      const runs = await Promise.all(
+        Array.from({ length: n }, async (_, i) => {
+          const name = `start-${image}-${Date.now()}-${i}`;
+          try {
+            return `${name}: ${await env.PROBE.getByName(name).timeStart(image)}`;
+          } catch (err) {
+            return `${name}: failed: ${String(err)}`;
+          }
+        }),
+      );
+      return new Response(`${runs.join("\n")}\n`, { headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
     try {
+      const params = new URL(request.url).searchParams;
       const out =
-        path === "/roundtrip" ? await stub.roundtrip() : await stub.environment();
+        path === "/roundtrip"
+          ? await stub.roundtrip()
+          : path === "/runtime/import"
+            ? await stub.runtimeImport(params.get("url") ?? "", Number(params.get("capacity") ?? 4 * 2 ** 30))
+            : path === "/runtime/boot"
+              ? await stub.runtimeBoot(params.get("prefetch"))
+              : await stub.environment();
       return new Response(`${out}\n`, { headers: { "content-type": "text/plain; charset=utf-8" } });
     } catch (err) {
       const msg = err instanceof Error ? (err.stack ?? err.message) : String(err);
