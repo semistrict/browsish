@@ -175,87 +175,95 @@ export async function handleHandoffRequest(
     return jsonWithHeaders({ error: "Account is on the waitlist" }, 403, corsHeaders);
   }
 
-  const quota = await options.backend.ensureUserQuota(user);
-  if (quota.tier === "trial" && quota.exhausted) {
-    const limitMins = Math.max(1, Math.round((quota.limitMs ?? 600_000) / 60_000));
-    return jsonWithHeaders(
-      {
-        error: "quota_exceeded",
-        message: `Free trial limit reached (${limitMins} browser minutes used).`,
-        quota,
-      },
-      403,
-      corsHeaders,
-    );
-  }
-
-  let sessionBody: Uint8Array | null = null;
-  if (url.pathname === HANDOFF_SESSION_PATH) {
-    const read = await readBodyCapped(request, HANDOFF_MAX_PAYLOAD_BYTES);
-    if (!read.ok) {
+  try {
+    const quota = await options.backend.ensureUserQuota(user);
+    if (quota.tier === "trial" && quota.exhausted) {
+      const limitMins = Math.max(1, Math.round((quota.limitMs ?? 600_000) / 60_000));
       return jsonWithHeaders(
-        { error: "Handoff payload exceeds 32 MiB limit" },
-        413,
+        {
+          error: "quota_exceeded",
+          message: `Free trial limit reached (${limitMins} browser minutes used).`,
+          quota,
+        },
+        403,
         corsHeaders,
       );
     }
-    sessionBody = read.bytes;
-  }
 
-  const ensured = await options.backend.ensureUserBrowser(user.sub);
-  if (!ensured.ok) {
-    return jsonWithHeaders({ error: ensured.error }, ensured.status, corsHeaders);
-  }
+    let sessionBody: Uint8Array | null = null;
+    if (url.pathname === HANDOFF_SESSION_PATH) {
+      const read = await readBodyCapped(request, HANDOFF_MAX_PAYLOAD_BYTES);
+      if (!read.ok) {
+        return jsonWithHeaders(
+          { error: "Handoff payload exceeds 32 MiB limit" },
+          413,
+          corsHeaders,
+        );
+      }
+      sessionBody = read.bytes;
+    }
 
-  if (url.pathname === HANDOFF_PUBKEY_PATH) {
-    const containerRes = await options.backend.forwardPubkey(ensured.instance, user.sub);
-    const body = await containerRes.text();
-    return new Response(body, {
-      status: containerRes.status,
-      headers: {
-        "Content-Type": containerRes.headers.get("content-type") ?? "application/json",
-        ...corsHeaders,
-      },
-    });
-  }
+    const ensured = await options.backend.ensureUserBrowser(user.sub);
+    if (!ensured.ok) {
+      return jsonWithHeaders({ error: ensured.error }, ensured.status, corsHeaders);
+    }
 
-  const contentType = request.headers.get("content-type") ?? "application/json";
-  const containerRes = await options.backend.forwardSession(
-    ensured.instance,
-    user.sub,
-    sessionBody ?? new Uint8Array(0),
-    contentType,
-  );
+    if (url.pathname === HANDOFF_PUBKEY_PATH) {
+      const containerRes = await options.backend.forwardPubkey(ensured.instance, user.sub);
+      const body = await containerRes.text();
+      return new Response(body, {
+        status: containerRes.status,
+        headers: {
+          "Content-Type": containerRes.headers.get("content-type") ?? "application/json",
+          ...corsHeaders,
+        },
+      });
+    }
 
-  const rawText = await containerRes.text();
-  if (!containerRes.ok) {
-    return new Response(rawText, {
-      status: containerRes.status,
-      headers: {
-        "Content-Type": containerRes.headers.get("content-type") ?? "application/json",
-        ...corsHeaders,
-      },
-    });
-  }
+    const contentType = request.headers.get("content-type") ?? "application/json";
+    const containerRes = await options.backend.forwardSession(
+      ensured.instance,
+      user.sub,
+      sessionBody ?? new Uint8Array(0),
+      contentType,
+    );
 
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(rawText) as Record<string, unknown>;
-  } catch {
+    const rawText = await containerRes.text();
+    if (!containerRes.ok) {
+      return new Response(rawText, {
+        status: containerRes.status,
+        headers: {
+          "Content-Type": containerRes.headers.get("content-type") ?? "application/json",
+          ...corsHeaders,
+        },
+      });
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      return jsonWithHeaders(
+        { error: "Invalid response from browser container" },
+        502,
+        corsHeaders,
+      );
+    }
+
+    const openUrl = await options.backend.buildOpenUrl(ensured.instance);
     return jsonWithHeaders(
-      { error: "Invalid response from browser container" },
-      502,
+      {
+        ...parsed,
+        openUrl,
+      },
+      containerRes.status,
       corsHeaders,
     );
+  } catch (err) {
+    const message =
+      err instanceof Error && err.message
+        ? err.message
+        : "Browser container is starting up; please try again.";
+    return jsonWithHeaders({ error: message }, 503, corsHeaders);
   }
-
-  const openUrl = await options.backend.buildOpenUrl(ensured.instance);
-  return jsonWithHeaders(
-    {
-      ...parsed,
-      openUrl,
-    },
-    containerRes.status,
-    corsHeaders,
-  );
 }

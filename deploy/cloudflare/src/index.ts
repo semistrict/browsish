@@ -5233,20 +5233,31 @@ export class BrowsishContainer extends DurableObject<Env> {
       const targetPath = url.pathname.endsWith("/pubkey")
         ? "/api/handoff/pubkey"
         : "/api/handoff/session";
-      const init: RequestInit =
-        request.method === "POST"
-          ? {
-              method: "POST",
-              headers: {
-                "Content-Type": request.headers.get("content-type") ?? "application/json",
-              },
-              body: await request.arrayBuffer(),
-            }
-          : { method: "GET" };
+      const contentType = request.headers.get("content-type") ?? "application/json";
+      const bodyBuffer = request.method === "POST" ? await request.arrayBuffer() : null;
+      const sendToContainer = () => {
+        const init: RequestInit =
+          bodyBuffer !== null
+            ? {
+                method: "POST",
+                headers: { "Content-Type": contentType },
+                body: bodyBuffer.slice(0),
+              }
+            : { method: "GET" };
+        return this.requireContainer()
+          .getTcpPort(BROWSISH_PORT)
+          .fetch(`http://container${targetPath}`, init);
+      };
 
-      const containerRes = await this.requireContainer()
-        .getTcpPort(BROWSISH_PORT)
-        .fetch(`http://container${targetPath}`, init);
+      let containerRes: Response;
+      try {
+        containerRes = await sendToContainer();
+      } catch (firstErr) {
+        console.warn(`[${instanceId}] Handoff container fetch failed, re-verifying health:`, firstErr);
+        await this.ensureRunning(instanceId, startUrl, publicOrigin, accountTs);
+        await this.waitForHealthz();
+        containerRes = await sendToContainer();
+      }
       this.recordInput();
       return new Response(containerRes.body, {
         status: containerRes.status,

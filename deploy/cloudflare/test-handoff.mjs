@@ -401,3 +401,33 @@ test("passes through 409 KEY_MISMATCH from container and rejects > 32 MiB payloa
   assert.equal(mismatch.headers.get("Access-Control-Allow-Origin"), LOOPIN_ORIGIN);
   assert.equal(mismatch.headers.get("Cache-Control"), "no-store");
 });
+
+test("returns CORS-enabled 503 JSON if backend throws during cold container startup", async () => {
+  const bouncer = createTestBouncer();
+  const token = mintDeviceAccessToken();
+  const res = await handleHandoffRequest(
+    new Request(`${ORIGIN}/api/handoff/pubkey`, {
+      method: "GET",
+      headers: {
+        Origin: LOOPIN_ORIGIN,
+        Authorization: `Bearer ${token}`,
+      },
+    }),
+    {
+      bouncer,
+      backend: {
+        ensureUserQuota: async () => makeQuota(),
+        ensureUserBrowser: async () => ({ ok: true, instance: makeInstance(), created: false }),
+        forwardPubkey: async () => {
+          throw new Error("Container still warming up");
+        },
+        forwardSession: async () => Response.json({}),
+        buildOpenUrl: async () => `${ORIGIN}/i/tok/`,
+      },
+    },
+  );
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), { error: "Container still warming up" });
+  assert.equal(res.headers.get("Access-Control-Allow-Origin"), LOOPIN_ORIGIN);
+  assert.equal(res.headers.get("Cache-Control"), "no-store");
+});
