@@ -4,12 +4,13 @@
 #   runtime-spike import URL CAPACITY_BYTES
 #       Fetch a rootfs tarball (`docker export | gzip`) from URL, import it as an XFS disk cell
 #       with a version, wait until R2 has it, and print `TENANT/CELL VERSION`.
-#   runtime-spike boot TENANT/CELL VERSION [prefetch|files]
+#   runtime-spike boot TENANT/CELL VERSION [prefetch|files|local]
 #       Fork the version into an ephemeral cell, loop-mount it at /runtime, chroot into it, run
 #       browsish's entrypoint (fresh tmpfs profile) and wait for /healthz. With `prefetch`, read
 #       the whole image in the background from the moment it is mounted; with `files`, Chrome's
-#       bundle in parallel slices. Prints one `name value`
-#       line per measurement.
+#       bundle in parallel slices; with `local`, Chrome's bundle in full before Chrome starts, so
+#       the time from `local` to `healthz` is Chrome's own startup. Prints one `name value` line
+#       per measurement.
 #
 # The boot's environment carries the bucket (CLADEFS_BUCKET_URL, AWS_*, CLADEFS_MASTER_KEY,
 # CLADEFSD_TOKEN), as profile_volume.ts passes it to browsish-volume.
@@ -74,6 +75,21 @@ fetched() {
   ctl counters 2>/dev/null | grep -E 'downloaded_bytes' | sed 's/^/counter /' || true
 }
 
+# Reads Chrome's bundle through the filesystem (into its page cache): the binary in parallel
+# slices, and its data files and libraries.
+read_chrome_files() {
+  local chrome="$ROOT/opt/browsish/chrome" slices=8 size mib i f
+  size="$(stat -c %s "$chrome")" mib=$(( (size >> 20) / slices + 1 ))
+  for i in $(seq 0 $((slices - 1))); do
+    dd if="$chrome" of=/dev/null bs=1M skip=$((i * mib)) count="$mib" status=none &
+  done
+  for f in "$ROOT"/opt/browsish/*.pak "$ROOT"/opt/browsish/*.dat "$ROOT"/opt/browsish/*.so \
+    "$ROOT"/opt/browsish/*.bin; do
+    if [ -f "$f" ]; then cat "$f" >/dev/null & fi
+  done
+  wait
+}
+
 cmd_import() {
   local url="${1:?import URL CAPACITY_BYTES}" capacity="${2:?import URL CAPACITY_BYTES}"
   start_daemon
@@ -89,7 +105,7 @@ cmd_import() {
 }
 
 cmd_boot() {
-  local cell="${1:?boot TENANT/CELL VERSION [prefetch|files]}" version="${2:?boot TENANT/CELL VERSION [prefetch|files]}"
+  local cell="${1:?boot TENANT/CELL VERSION [prefetch|files|local]}" version="${2:?boot TENANT/CELL VERSION [prefetch|files|local]}"
   local prefetch="${3:-}"
   start_daemon
   mark daemon
@@ -102,23 +118,10 @@ cmd_boot() {
   mkdir -p "$ROOT"
   mount -t xfs -o loop,noatime "$image" "$ROOT"
   mark mount
-  if [ "$prefetch" = files ]; then
-    # Chrome's bundle, read in parallel slices through the filesystem (into its page cache).
-    (
-      p0="$(now_ms)"
-      chrome="$ROOT/opt/browsish/chrome" slices=8
-      size="$(stat -c %s "$chrome")" mib=$(( (size >> 20) / slices + 1 ))
-      for i in $(seq 0 $((slices - 1))); do
-        dd if="$chrome" of=/dev/null bs=1M skip=$((i * mib)) count="$mib" status=none &
-      done
-      for f in "$ROOT"/opt/browsish/*.pak "$ROOT"/opt/browsish/*.dat "$ROOT"/opt/browsish/*.so \
-        "$ROOT"/opt/browsish/*.bin; do
-        [ -f "$f" ] && cat "$f" >/dev/null &
-      done
-      wait
-      echo "prefetch_done $(( $(now_ms) - T0 ))ms (took $(( $(now_ms) - p0 ))ms)" > /run/prefetch_done
-    ) &
-  fi
+  case "$prefetch" in
+    files) (read_chrome_files; echo "prefetch_done $(( $(now_ms) - T0 ))ms" > /run/prefetch_done) & ;;
+    local) read_chrome_files; mark local ;;
+  esac
   if [ "$prefetch" = prefetch ]; then
     (
       p0="$(now_ms)"
@@ -159,5 +162,5 @@ cmd_boot() {
 case "${1:-}" in
   import) shift; cmd_import "$@" ;;
   boot) shift; cmd_boot "$@" ;;
-  *) die "usage: runtime-spike import URL CAPACITY_BYTES | boot TENANT/CELL VERSION [prefetch|files]" ;;
+  *) die "usage: runtime-spike import URL CAPACITY_BYTES | boot TENANT/CELL VERSION [prefetch|files|local]" ;;
 esac
