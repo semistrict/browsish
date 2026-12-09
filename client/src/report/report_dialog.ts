@@ -79,7 +79,7 @@ export class ReportDialog {
       el(
         "div",
         { className: "drawer-card-sub" },
-        "Device, connection and render details and recent errors are always included.",
+        "Device, connection and render details and recent errors are always included. Reports are deleted after 7 days.",
       ),
       this.status,
       el("div", { className: "drawer-row-actions report-actions" }, this.cancel, this.send),

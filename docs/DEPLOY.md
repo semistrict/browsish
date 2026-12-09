@@ -123,7 +123,7 @@ and its `/usr/local/bin/browsish-exitd` and `browsish-nm-bridge` to `bin/`), cop
 `bin/browsish-chrome/client-dist`, and `cf deploy` without `BROWSISH_IMAGE_REF`. A bundle rebuilt
 later carries the client itself; its build output has no `client-dist`, so the override goes away.
 
-Problem reports (docs/RECORDING.md) live in the same R2 bucket and expire after 180 days through
+Problem reports (docs/RECORDING.md) live in the same R2 bucket and expire after 7 days through
 lifecycle rules on the `reports/` and `reports-index/` prefixes (`cf r2 buckets lifecycle`; an
 update replaces every rule, so keep the existing ones).
 

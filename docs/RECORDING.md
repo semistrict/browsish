@@ -123,7 +123,7 @@ Durable Object first admits it, at most 10 an hour per browser, then adds the br
 without starting a sleeping browser: the image it runs, and when it runs, the open tabs,
 Chromium's own screenshot of the viewer's tab (`reference.png`) and the page copy if asked, each
 read under a size cap into R2. A tab link's report sees only its own tab. Reports live in R2
-under `reports/<id>/` with a list index under `reports-index/`, and expire after 180 days (an R2
+under `reports/<id>/` with a list index under `reports-index/`, and expire after 7 days (an R2
 lifecycle rule on the bucket). The viewer is told the report's reference, `R-<id>`.
 
 Comparing `screenshot.png` with `reference.png` splits bugs in two: when they differ, Browsish drew
