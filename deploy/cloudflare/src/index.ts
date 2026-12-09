@@ -13,6 +13,15 @@ import {
   type ViewportMetrics,
 } from "./viewport_guard.ts";
 import {
+  OwnerSessionTracker,
+  parseSessionJoinMode,
+  sanitizeViewerId,
+  WS_CLOSE_SESSION_CONFLICT,
+  WS_CLOSE_SESSION_TAKEN_OVER,
+  WS_CLOSE_SESSION_TAKEN_OVER_REASON,
+  type SessionJoinMode,
+} from "./session_guard.ts";
+import {
   computeUserInstancePrefix,
   constantTimeEqual,
   hmacSha256,
@@ -220,6 +229,8 @@ const TRUSTED_SITE_HEADER = "x-browsish-site";
 const TRUSTED_VIEWER_NAME_HEADER = "x-browsish-viewer-name";
 /** Signed-in viewer Bouncer avatar JSON forwarded to multiplayer presence (stripped from untrusted clients). */
 const TRUSTED_VIEWER_AVATAR_HEADER = "x-browsish-viewer-avatar";
+/** Signed-in viewer Bouncer subject forwarded for multi-device session coordination (stripped from untrusted clients). */
+const TRUSTED_VIEWER_SUB_HEADER = "x-browsish-viewer-sub";
 
 class QuotaExceededError extends Error {
   readonly quota: UserQuotaSummary;
@@ -2964,6 +2975,11 @@ export class BrowsishContainer extends DurableObject<Env> {
   private mcpStartingPromise: Promise<void> | null = null;
   private vapidInitPromise: Promise<VapidKeys> | null = null;
   private readonly rwViewports = new RwViewportTracker<WebSocket>();
+  /** Active whole-browser RW viewer sockets for same-user multi-device conflict & takeover. */
+  private readonly ownerSessions = new OwnerSessionTracker<{
+    server: WebSocket;
+    upstream: WebSocket;
+  }>();
   /** The client end of every browser WebSocket proxied now (viewers, events, CDP). */
   private readonly clientSockets = new Set<WebSocket>();
   private bootProgress: {
@@ -4218,6 +4234,11 @@ export class BrowsishContainer extends DurableObject<Env> {
     forwarded: Request,
     filter: ClientFrameFilter,
     trackRwViewport = false,
+    ownerSession: {
+      viewerId: string | null;
+      viewerSub: string | null;
+      mode: SessionJoinMode;
+    } | null = null,
   ): Promise<Response> {
     const upstreamRes = await this.requireContainer()
       .getTcpPort(BROWSISH_PORT)
@@ -4231,6 +4252,55 @@ export class BrowsishContainer extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
+
+    let ownerSessionId: number | null = null;
+    if (ownerSession) {
+      const admitted = this.ownerSessions.admit({
+        viewerId: ownerSession.viewerId,
+        viewerSub: ownerSession.viewerSub,
+        mode: ownerSession.mode,
+        handle: { server, upstream },
+      });
+      if (!admitted.admitted) {
+        try {
+          upstream.accept();
+          upstream.close(1000, "session conflict");
+        } catch {
+          // ignore
+        }
+        server.accept();
+        server.close(WS_CLOSE_SESSION_CONFLICT, admitted.conflict.reason);
+        return new Response(null, { status: 101, webSocket: client });
+      }
+      ownerSessionId = admitted.id;
+      for (const prev of admitted.takenOver) {
+        this.clientSockets.delete(prev.server);
+        try {
+          prev.server.close(WS_CLOSE_SESSION_TAKEN_OVER, WS_CLOSE_SESSION_TAKEN_OVER_REASON);
+        } catch {
+          // already closed
+        }
+        try {
+          prev.upstream.close(1000, "session taken over");
+        } catch {
+          // already closed
+        }
+      }
+      for (const prev of admitted.replaced) {
+        this.clientSockets.delete(prev.server);
+        try {
+          prev.server.close(1000, "replaced");
+        } catch {
+          // already closed
+        }
+        try {
+          prev.upstream.close(1000, "replaced");
+        } catch {
+          // already closed
+        }
+      }
+    }
+
     this.clientSockets.add(server);
     const rwClientId = trackRwViewport ? this.rwViewports.register(upstream) : null;
     let rwReleased = false;
@@ -4246,6 +4316,10 @@ export class BrowsishContainer extends DurableObject<Env> {
 
     const releaseRwClient = () => {
       this.clientSockets.delete(server);
+      if (ownerSessionId !== null) {
+        this.ownerSessions.unregister(ownerSessionId);
+        ownerSessionId = null;
+      }
       if (rwClientId === null || rwReleased) return;
       rwReleased = true;
       restoreViewport(this.rwViewports.unregister(rwClientId));
@@ -4306,6 +4380,9 @@ export class BrowsishContainer extends DurableObject<Env> {
                 // ignore
               }
               return;
+            }
+            if (ownerSessionId !== null) {
+              this.ownerSessions.updateViewport(ownerSessionId, vp);
             }
             // Track the shared envelope viewport state for cross-device resize suggestions.
             this.recordViewportState(this.rwViewports.envelopeViewport() ?? vp, out[3] === 0x81);
@@ -4556,6 +4633,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     const site = tab ? request.headers.get(TRUSTED_SITE_HEADER) : null;
     const viewerName = request.headers.get(TRUSTED_VIEWER_NAME_HEADER);
     const viewerAvatar = request.headers.get(TRUSTED_VIEWER_AVATAR_HEADER);
+    const viewerSub = request.headers.get(TRUSTED_VIEWER_SUB_HEADER);
     if (!instanceId || (mode !== "r" && mode !== "rw")) {
       return new Response("Forbidden\n", { status: 403 });
     }
@@ -5681,6 +5759,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     forwarded.headers.delete(TRUSTED_SITE_HEADER);
     forwarded.headers.delete(TRUSTED_VIEWER_NAME_HEADER);
     forwarded.headers.delete(TRUSTED_VIEWER_AVATAR_HEADER);
+    forwarded.headers.delete(TRUSTED_VIEWER_SUB_HEADER);
     if (mode === "r") {
       forwarded.headers.set("x-browsish-readonly", "1");
     }
@@ -5694,13 +5773,42 @@ export class BrowsishContainer extends DurableObject<Env> {
     if (viewerAvatar) {
       forwarded.headers.set(TRUSTED_VIEWER_AVATAR_HEADER, viewerAvatar);
     }
+    const isWholeBrowserRwWs = isWsUpgrade && mode === "rw" && url.pathname === "/ws" && !tab;
+    const effectiveViewerSub =
+      viewerSub || (mode === "rw" && !tab ? this.getState("owner_sub") : null) || null;
+    if (effectiveViewerSub) {
+      forwarded.headers.set(TRUSTED_VIEWER_SUB_HEADER, effectiveViewerSub);
+    }
 
     if (isWsUpgrade) {
+      let ownerSession: {
+        viewerId: string | null;
+        viewerSub: string | null;
+        mode: SessionJoinMode;
+      } | null = null;
+      if (isWholeBrowserRwWs) {
+        const sessionMode = parseSessionJoinMode(url.searchParams.get("session"));
+        const viewerId = sanitizeViewerId(url.searchParams.get("viewer_id"));
+        if (sessionMode === "ask") {
+          const conflict = this.ownerSessions.checkConflict({
+            viewerId,
+            viewerSub: effectiveViewerSub,
+          });
+          if (conflict) {
+            const [client, server] = Object.values(new WebSocketPair());
+            server.accept();
+            server.close(WS_CLOSE_SESSION_CONFLICT, conflict.reason);
+            return new Response(null, { status: 101, webSocket: client });
+          }
+        }
+        ownerSession = { viewerId, viewerSub: effectiveViewerSub, mode: sessionMode };
+      }
       return this.proxyWebSocket(
         forwarded,
         mode === "r" ? readOnlyFilter() : readWriteFilter(),
         // The browser's remembered viewport is its own viewers', not a tab link's.
-        mode === "rw" && url.pathname === "/ws" && !tab,
+        isWholeBrowserRwWs,
+        ownerSession,
       );
     }
 
@@ -7206,7 +7314,9 @@ async function serveInstance(params: {
   doRequest.headers.delete(TRUSTED_OWNER_SUB_HEADER);
   doRequest.headers.delete(TRUSTED_VIEWER_NAME_HEADER);
   doRequest.headers.delete(TRUSTED_VIEWER_AVATAR_HEADER);
+  doRequest.headers.delete(TRUSTED_VIEWER_SUB_HEADER);
   if (session) {
+    doRequest.headers.set(TRUSTED_VIEWER_SUB_HEADER, session.sub);
     const rawName = formatBouncerDisplayName(session);
     if (rawName) {
       doRequest.headers.set(TRUSTED_VIEWER_NAME_HEADER, rawName);

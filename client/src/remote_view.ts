@@ -335,6 +335,7 @@ const COMMANDS: Record<keyof RemoteViewCommands, true> = {
   setViewZoom: true,
   resetBench: true,
   setPaused: true,
+  setSessionMode: true,
   presenceUpdate: true,
   setMultiplayerActive: true,
   setMultiplayerScroll: true,

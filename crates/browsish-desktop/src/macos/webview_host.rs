@@ -415,14 +415,49 @@ struct NativeViewSession {
     last_used_at: Instant,
     /// Its browser fell asleep for lack of use; it stays disconnected until the page wakes it.
     asleep: bool,
+    /// Multi-device session pause (`("sessionConflict" | "sessionTakenOver", reason)`); stays
+    /// disconnected until the user chooses to take over or share.
+    session_pause: Option<(&'static str, String)>,
     /// Disconnected because the app sat in the background (see foreground.rs).
     background_paused: bool,
+}
+
+fn set_ws_session_mode(ws_url: &mut String, mode: &str) {
+    let Ok(mut parsed) = url::Url::parse(ws_url) else {
+        return;
+    };
+    let mut pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| k != "session")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if matches!(mode, "ask" | "takeover" | "share") {
+        pairs.push(("session".to_owned(), mode.to_owned()));
+    }
+    if pairs.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut ser = parsed.query_pairs_mut();
+        ser.clear();
+        for (k, v) in pairs {
+            ser.append_pair(&k, &v);
+        }
+    }
+    *ws_url = parsed.to_string();
+}
+
+fn ws_session_mode_is_takeover(ws_url: &str) -> bool {
+    url::Url::parse(ws_url).ok().is_some_and(|u| {
+        u.query_pairs()
+            .any(|(k, v)| k == "session" && v == "takeover")
+    })
 }
 
 impl NativeViewSession {
     /// Connects to its browser again, waking it if it sleeps.
     fn reconnect(&mut self) {
         self.asleep = false;
+        self.session_pause = None;
         self.background_paused = false;
         if let Ok(ep) = RemoteEndpoint::parse(&self.ws_url) {
             self.transport.connect(ep, None, false, None, None, None, None);
@@ -500,7 +535,8 @@ impl HostState {
             Some(Transition::Pause) => {
                 info!("app in the background; disconnecting its views");
                 for view in self.active_view.iter_mut().chain(self.parked_views.values_mut()) {
-                    if !view.asleep && !view.background_paused {
+                    if !view.asleep && view.session_pause.is_none() && !view.background_paused {
+                        set_ws_session_mode(&mut view.ws_url, "ask");
                         view.transport.disconnect();
                         view.background_paused = true;
                     }
@@ -957,6 +993,8 @@ impl HostState {
             let resumed = self.active_view.as_mut().expect("just resumed");
             if resumed.asleep {
                 self.dispatch_view_event(view_id, &json!({ "type": "asleep" }));
+            } else if let Some((kind, reason)) = resumed.session_pause.clone() {
+                self.dispatch_view_event(view_id, &json!({ "type": kind, "reason": reason }));
             } else if resumed.background_paused && !self.foreground.paused() {
                 resumed.reconnect();
             }
@@ -1009,6 +1047,7 @@ impl HostState {
             dpr,
             last_used_at: now,
             asleep: false,
+            session_pause: None,
             background_paused: false,
         });
     }
@@ -1305,6 +1344,10 @@ impl HostState {
                     view.reconnect();
                 }
             }
+            "setSessionMode" => {
+                let mode = arg_str(0);
+                set_ws_session_mode(&mut view.ws_url, &mode);
+            }
             "presenceUpdate" => {
                 let name = arg_str(0);
                 let cursor_visible = arg_u32(1).min(2) as u8;
@@ -1357,9 +1400,26 @@ impl HostState {
                                 }),
                             ));
                         }
+                        if now_connected && ws_session_mode_is_takeover(&view.ws_url) {
+                            set_ws_session_mode(&mut view.ws_url, "ask");
+                        }
                         if matches!(st, ConnectionState::Asleep { .. }) {
                             view.asleep = true;
                             outgoing_events.push((view_id, json!({ "type": "asleep" })));
+                        }
+                        if let ConnectionState::SessionConflict { reason, .. } = &st {
+                            view.session_pause = Some(("sessionConflict", reason.clone()));
+                            outgoing_events.push((
+                                view_id,
+                                json!({ "type": "sessionConflict", "reason": reason }),
+                            ));
+                        }
+                        if let ConnectionState::SessionTakenOver { reason, .. } = &st {
+                            view.session_pause = Some(("sessionTakenOver", reason.clone()));
+                            outgoing_events.push((
+                                view_id,
+                                json!({ "type": "sessionTakenOver", "reason": reason }),
+                            ));
                         }
                         if let ConnectionState::Error(msg) = &st {
                             if msg.contains("self-nested") {
@@ -1514,6 +1574,12 @@ impl HostState {
                         );
                         if matches!(st, ConnectionState::Asleep { .. }) {
                             view.asleep = true;
+                        }
+                        if let ConnectionState::SessionConflict { reason, .. } = &st {
+                            view.session_pause = Some(("sessionConflict", reason.clone()));
+                        }
+                        if let ConnectionState::SessionTakenOver { reason, .. } = &st {
+                            view.session_pause = Some(("sessionTakenOver", reason.clone()));
                         }
                     }
                     TransportEvent::Message { msg, wire_bytes } => {

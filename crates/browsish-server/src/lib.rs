@@ -2197,8 +2197,23 @@ async fn ws_handler(
     let read_only = is_read_only(&headers);
     let viewer_name = viewer_name_from_headers(&headers);
     let viewer_avatar = viewer_avatar_from_headers(&headers);
+    let session_policy = ViewerSessionPolicy {
+        viewer_id: params
+            .get("viewer_id")
+            .and_then(|v| multiplayer::sanitize_viewer_id(v)),
+        viewer_sub: viewer_sub_from_headers(&headers),
+        mode: multiplayer::SessionJoinMode::from_query(params.get("session").map(String::as_str)),
+    };
     ws.on_upgrade(move |socket| {
-        handle_ws_socket(socket, state, viewer, read_only, viewer_name, viewer_avatar)
+        handle_ws_socket(
+            socket,
+            state,
+            viewer,
+            read_only,
+            viewer_name,
+            viewer_avatar,
+            session_policy,
+        )
     })
 }
 
@@ -2315,7 +2330,15 @@ async fn surface_ws_handler(
     };
     let read_only = is_read_only(&headers);
     ws.on_upgrade(move |socket| {
-        handle_ws_socket(socket, state, Viewer::Surface { tab_id }, read_only, None, None)
+        handle_ws_socket(
+            socket,
+            state,
+            Viewer::Surface { tab_id },
+            read_only,
+            None,
+            None,
+            ViewerSessionPolicy::default(),
+        )
     })
 }
 
@@ -2341,6 +2364,14 @@ pub(crate) fn viewer_avatar_from_headers(headers: &HeaderMap) -> Option<Value> {
         .get("x-browsish-viewer-avatar")
         .and_then(|v| v.to_str().ok())
         .and_then(multiplayer::sanitize_viewer_avatar)
+}
+
+/// Optional authenticated user subject supplied by the trusted edge proxy.
+pub(crate) fn viewer_sub_from_headers(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-browsish-viewer-sub")
+        .and_then(|v| v.to_str().ok())
+        .and_then(multiplayer::sanitize_viewer_sub)
 }
 
 /// Broadcasts the latest `CollabState` (including active peer Bouncer avatars) to every viewer on `tab_id`.
@@ -2884,8 +2915,28 @@ async fn open_tab_session(
 
 const WS_CLOSE_SELF_NESTED: u16 = 4009;
 const WS_CLOSE_SELF_NESTED_REASON: &str = "browsish:self-nested";
+const WS_CLOSE_SESSION_CONFLICT: u16 = 4013;
+const WS_CLOSE_SESSION_TAKEN_OVER: u16 = 4014;
+const WS_CLOSE_SESSION_TAKEN_OVER_REASON: &str = "browsish:session-taken-over";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+struct ViewerSessionPolicy {
+    viewer_id: Option<String>,
+    viewer_sub: Option<String>,
+    mode: multiplayer::SessionJoinMode,
+}
+
+impl Default for ViewerSessionPolicy {
+    fn default() -> Self {
+        Self {
+            viewer_id: None,
+            viewer_sub: None,
+            mode: multiplayer::SessionJoinMode::Share,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SessionExit {
     Normal,
     SelfNested,
@@ -2893,21 +2944,30 @@ enum SessionExit {
     SurfaceClosed,
     /// The tab a tab link showed has closed (or belonged to an earlier browser start).
     TabClosed,
+    /// Another device of the same user already holds an active session; client should prompt.
+    SessionConflict(String),
+    /// Another device of the same user took over the session; stay closed until user acts.
+    TakenOver,
 }
 
 impl SessionExit {
     /// The close frame that tells the client not to reconnect, if any.
-    fn close_frame(self) -> Option<CloseFrame> {
-        let (code, reason) = match self {
+    fn close_frame(&self) -> Option<CloseFrame> {
+        let (code, reason): (u16, String) = match self {
             Self::Normal => return None,
-            Self::SelfNested => (WS_CLOSE_SELF_NESTED, WS_CLOSE_SELF_NESTED_REASON),
+            Self::SelfNested => (WS_CLOSE_SELF_NESTED, WS_CLOSE_SELF_NESTED_REASON.to_owned()),
             Self::SurfaceClosed => (
                 surfaces::WS_CLOSE_SURFACE_CLOSED,
-                surfaces::WS_CLOSE_SURFACE_CLOSED_REASON,
+                surfaces::WS_CLOSE_SURFACE_CLOSED_REASON.to_owned(),
             ),
             Self::TabClosed => (
                 tab_link::WS_CLOSE_TAB_CLOSED,
-                tab_link::WS_CLOSE_TAB_CLOSED_REASON,
+                tab_link::WS_CLOSE_TAB_CLOSED_REASON.to_owned(),
+            ),
+            Self::SessionConflict(reason) => (WS_CLOSE_SESSION_CONFLICT, reason.clone()),
+            Self::TakenOver => (
+                WS_CLOSE_SESSION_TAKEN_OVER,
+                WS_CLOSE_SESSION_TAKEN_OVER_REASON.to_owned(),
             ),
         };
         Some(CloseFrame {
@@ -2969,6 +3029,7 @@ async fn handle_ws_socket(
     read_only: bool,
     viewer_name: Option<String>,
     viewer_avatar: Option<Value>,
+    session_policy: ViewerSessionPolicy,
 ) {
     let session_id = format!(
         "sess-{:x}",
@@ -2977,7 +3038,7 @@ async fn handle_ws_socket(
             .unwrap_or_default()
             .as_micros()
     );
-    tracing::info!(%session_id, ?viewer, read_only, "client connected");
+    tracing::info!(%session_id, ?viewer, read_only, mode = ?session_policy.mode, "client connected");
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(256);
@@ -2995,6 +3056,7 @@ async fn handle_ws_socket(
             read_only,
             viewer_name,
             viewer_avatar,
+            session_policy,
         )
         .await
     });
@@ -3046,7 +3108,18 @@ pub async fn drive_session(
         requested_tab: None,
         media_split: false,
     };
-    let _ = drive_viewer(session_id, inbound_rx, outbound_tx, state, page, false, None, None).await;
+    let _ = drive_viewer(
+        session_id,
+        inbound_rx,
+        outbound_tx,
+        state,
+        page,
+        false,
+        None,
+        None,
+        ViewerSessionPolicy::default(),
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3059,6 +3132,7 @@ async fn drive_viewer(
     read_only: bool,
     viewer_name: Option<String>,
     viewer_avatar: Option<Value>,
+    session_policy: ViewerSessionPolicy,
 ) -> SessionExit {
     let _client = state.activity.enter_client();
     let chromium = matches!(
@@ -3081,6 +3155,7 @@ async fn drive_viewer(
                 media_split,
                 viewer_name,
                 viewer_avatar,
+                session_policy,
             )
             .await
         }
@@ -3093,9 +3168,9 @@ async fn drive_viewer(
                 read_only,
                 viewer_name,
                 viewer_avatar,
+                session_policy,
             )
-            .await;
-            SessionExit::Normal
+            .await
         }
         Viewer::Tab { tab_id, site, media_split } if chromium => {
             tab_link::drive_tab_session(
@@ -3139,19 +3214,39 @@ async fn drive_chromium_session(
     media_split: bool,
     viewer_name: Option<String>,
     viewer_avatar: Option<Value>,
+    session_policy: ViewerSessionPolicy,
 ) -> SessionExit {
     let sub_filter = if media_split {
         SubscriberFilter::UiOnly
     } else {
         SubscriberFilter::All
     };
-    if out_tx
-        .send(encode_server_message(&hello_ack(session_id)))
-        .await
-        .is_err()
-    {
-        return SessionExit::Normal;
-    }
+
+    let peer = match state.multiplayer.join_with_policy(
+        out_tx.clone(),
+        read_only,
+        None,
+        viewer_name.as_deref(),
+        viewer_avatar,
+        session_policy.viewer_id,
+        session_policy.viewer_sub,
+        session_policy.mode,
+        Some(encode_server_message(&hello_ack(session_id))),
+    ) {
+        Ok(joined) => joined,
+        Err(conflict) => {
+            tracing::info!(
+                %session_id,
+                other_count = conflict.other_count,
+                ?conflict.other_viewport,
+                "rejecting concurrent same-user viewer until user chooses takeover or share"
+            );
+            return SessionExit::SessionConflict(conflict.close_reason());
+        }
+    };
+    let peer_id = peer.peer_id;
+    let mut evict_rx = peer.evict_rx;
+    let client_id = u64::from(peer_id);
 
     let known = Arc::new(Mutex::new(ClientKnownResources::default()));
     let mut tab_list_rx = state.tab_list_watch.subscribe();
@@ -3159,16 +3254,6 @@ async fn drive_chromium_session(
     let mut active: Option<(u32, Arc<ChromiumSession>, u64)> = None;
     let mut hello_received = false;
     let mut last_media_kbps: u32 = 0;
-
-    let peer = state.multiplayer.join_with_avatar(
-        out_tx.clone(),
-        read_only,
-        None,
-        viewer_name.as_deref(),
-        viewer_avatar,
-    );
-    let peer_id = peer.peer_id;
-    let client_id = u64::from(peer_id);
 
     let send_tab_list = |state: &AppState,
                          out_tx: &mpsc::Sender<Vec<u8>>,
@@ -3196,6 +3281,12 @@ async fn drive_chromium_session(
 
     let exit = loop {
         tokio::select! {
+            evicted = &mut evict_rx => {
+                break match evicted {
+                    Ok(multiplayer::EvictReason::TakenOver) => SessionExit::TakenOver,
+                    _ => SessionExit::Normal,
+                };
+            }
             changed = tab_list_rx.changed() => {
                 if changed.is_ok() && (active.is_some() || hello_received) {
                     // If a foreground tab was opened externally (e.g. target=_blank / window.open),
@@ -3762,6 +3853,7 @@ async fn is_self_nested(state: &AppState, client_name: &str) -> bool {
         .any(|matched| matched)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_synthetic_session(
     session_id: &str,
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
@@ -3770,14 +3862,32 @@ async fn drive_synthetic_session(
     read_only: bool,
     viewer_name: Option<String>,
     viewer_avatar: Option<Value>,
-) {
-    if out_tx
-        .send(encode_server_message(&hello_ack(session_id)))
-        .await
-        .is_err()
-    {
-        return;
-    }
+    session_policy: ViewerSessionPolicy,
+) -> SessionExit {
+    let peer = match state.multiplayer.join_with_policy(
+        out_tx.clone(),
+        read_only,
+        None,
+        viewer_name.as_deref(),
+        viewer_avatar,
+        session_policy.viewer_id,
+        session_policy.viewer_sub,
+        session_policy.mode,
+        Some(encode_server_message(&hello_ack(session_id))),
+    ) {
+        Ok(joined) => joined,
+        Err(conflict) => {
+            tracing::info!(
+                %session_id,
+                other_count = conflict.other_count,
+                ?conflict.other_viewport,
+                "rejecting concurrent same-user synthetic viewer until user chooses takeover or share"
+            );
+            return SessionExit::SessionConflict(conflict.close_reason());
+        }
+    };
+    let peer_id = peer.peer_id;
+    let mut evict_rx = peer.evict_rx;
 
     // Start one shared tick loop for the synthetic room so all multiplayer peers share one
     // synchronized synthetic scene.
@@ -3802,17 +3912,23 @@ async fn drive_synthetic_session(
         }
     }
 
-    let peer = state.multiplayer.join_with_avatar(
-        out_tx.clone(),
-        read_only,
-        None,
-        viewer_name.as_deref(),
-        viewer_avatar,
-    );
-    let peer_id = peer.peer_id;
     let mut attached = false;
 
-    while let Some(data) = inbound_rx.recv().await {
+    let exit = loop {
+        let data = tokio::select! {
+            evicted = &mut evict_rx => {
+                break match evicted {
+                    Ok(multiplayer::EvictReason::TakenOver) => SessionExit::TakenOver,
+                    _ => SessionExit::Normal,
+                };
+            }
+            incoming = inbound_rx.recv() => {
+                let Some(data) = incoming else {
+                    break SessionExit::Normal;
+                };
+                data
+            }
+        };
         match decode_client_message(&data) {
             Ok(msg) => {
                 let can_control = state.multiplayer.can_control(peer_id);
@@ -3991,7 +4107,7 @@ async fn drive_synthetic_session(
                 tracing::warn!(%session_id, %err, "invalid BVS client message");
             }
         }
-    }
+    };
 
     if attached {
         state.synthetic_room.lock().unwrap().detach(peer_id);
@@ -4006,6 +4122,7 @@ async fn drive_synthetic_session(
         let out = room.producer.resize(w, h, dpr);
         room.broadcast(&out);
     }
+    exit
 }
 
 #[cfg(test)]

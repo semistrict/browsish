@@ -46,6 +46,13 @@ import {
   SIDEBAR_STORAGE_KEY,
 } from "./tab_sidebar";
 import { WS_CLOSE_SELF_NESTED, WS_CLOSE_TAB_CLOSED } from "./transport/ws";
+import {
+  formatSessionConflictCopy,
+  getOrCreateViewerId,
+  parseSessionConflictReason,
+  withViewerSessionParams,
+  type SessionJoinMode,
+} from "./session_conflict";
 import type { TransportKind, WtInfo } from "./transport/wt";
 
 function wsEndpoint(): string {
@@ -605,6 +612,7 @@ async function boot() {
     chromeUi?.setPaused(true);
     devtools?.close();
     withheldNotice?.remove();
+    dismissSessionChoice();
 
     const actions: HTMLElement[] = [];
     if (notice.goBack) actions.push(noticeButton("Go back", () => history.back()));
@@ -650,17 +658,100 @@ async function boot() {
     });
   const isTabLink = () => document.body.classList.contains("browsish-tablink");
 
+  let sessionChoiceOverlay: HTMLElement | null = null;
+  let sessionChoiceKeyHandler: ((e: KeyboardEvent) => void) | null = null;
+  const dismissSessionChoice = () => {
+    if (sessionChoiceKeyHandler) {
+      document.removeEventListener("keydown", sessionChoiceKeyHandler, true);
+      sessionChoiceKeyHandler = null;
+    }
+    sessionChoiceOverlay?.remove();
+    sessionChoiceOverlay = null;
+  };
+  const showSessionChoice = (opts: {
+    title: string;
+    body: string;
+    takeoverLabel: string;
+    shareLabel: string;
+    onTakeover: () => void;
+    onShare: () => void;
+  }) => {
+    dismissSessionChoice();
+    const overlay = document.createElement("div");
+    overlay.id = "session-choice-notice";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-labelledby", "session-choice-title");
+    overlay.style.cssText =
+      "position:absolute;inset:0;z-index:25;display:grid;place-items:center;padding:24px;background:rgba(7,11,20,0.92);backdrop-filter:blur(8px);color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Inter,Segoe UI,sans-serif;";
+    const card = document.createElement("div");
+    card.style.cssText =
+      "max-width:460px;width:100%;background:#0d1424;border:1px solid #334155;border-radius:14px;padding:24px;box-shadow:0 20px 56px rgba(0,0,0,0.6);";
+    const h = document.createElement("h2");
+    h.id = "session-choice-title";
+    h.textContent = opts.title;
+    h.style.cssText = "margin:0 0 10px;font-size:17px;font-weight:700;color:#f8fafc;";
+    const p = document.createElement("p");
+    p.textContent = opts.body;
+    p.style.cssText = "margin:0 0 20px;font-size:13.5px;line-height:1.55;color:#94a3b8;";
+
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:10px;flex-wrap:wrap;align-items:center;";
+
+    const choose = (fn: () => void) => {
+      dismissSessionChoice();
+      fn();
+    };
+
+    const takeoverBtn = document.createElement("button");
+    takeoverBtn.type = "button";
+    takeoverBtn.style.cssText = `${PRIMARY_NOTICE_BUTTON_CSS}gap:8px;`;
+    const takeoverText = document.createElement("span");
+    takeoverText.textContent = opts.takeoverLabel;
+    const defaultTag = document.createElement("span");
+    defaultTag.textContent = "Default";
+    defaultTag.style.cssText =
+      "font-size:10.5px;font-weight:600;padding:1px 6px;border-radius:999px;background:rgba(255,255,255,0.18);color:#f0f9ff;";
+    takeoverBtn.append(takeoverText, defaultTag);
+    takeoverBtn.addEventListener("click", () => choose(opts.onTakeover));
+
+    const shareBtn = document.createElement("button");
+    shareBtn.type = "button";
+    shareBtn.textContent = opts.shareLabel;
+    shareBtn.style.cssText = SECONDARY_NOTICE_BUTTON_CSS;
+    shareBtn.addEventListener("click", () => choose(opts.onShare));
+
+    row.append(takeoverBtn, shareBtn);
+    card.append(h, p, row);
+    overlay.appendChild(card);
+    wrap.appendChild(overlay);
+    sessionChoiceOverlay = overlay;
+
+    sessionChoiceKeyHandler = (e: KeyboardEvent) => {
+      if (!sessionChoiceOverlay) return;
+      if (e.key === "Enter" && document.activeElement !== shareBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        choose(opts.onTakeover);
+      }
+    };
+    document.addEventListener("keydown", sessionChoiceKeyHandler, true);
+    takeoverBtn.focus();
+  };
+
   const onStatus = (connected: boolean, transport: TransportKind = activeTransport) => {
     if (viewerBlocked) return;
     isConnected = connected;
     activeTransport = transport;
     if (connected) {
+      dismissSessionChoice();
       statusPill.textContent =
         transport === "WebTransport" ? "connected · H3" : "connected · WS";
       statusPill.classList.add("connected");
       chromeUi?.setConnectionState(true, statusPill.textContent);
       multiplayer?.onConnected();
     } else {
+      if (viewerPause.has("session_conflict") || viewerPause.has("taken_over")) return;
       statusPill.textContent = "reconnecting…";
       statusPill.classList.remove("connected");
       chromeUi?.setConnectionState(false, statusPill.textContent);
@@ -1784,8 +1875,62 @@ async function boot() {
       onTabClosed();
       return;
     }
+    dismissSessionChoice();
     viewerPause.set("asleep", true);
     chromeUi?.showAsleep(() => viewerPause.set("asleep", false));
+  };
+  const onSessionConflict = (reason: string) => {
+    if (viewerBlocked) return;
+    isConnected = false;
+    statusPill.textContent = "active on another device";
+    statusPill.classList.remove("connected");
+    chromeUi?.hideWakeOverlay();
+    chromeUi?.setConnectionState(false, statusPill.textContent);
+    viewerPause.set("session_conflict", true);
+    const copy = formatSessionConflictCopy(parseSessionConflictReason(reason));
+    showSessionChoice({
+      title: copy.title,
+      body: copy.body,
+      takeoverLabel: "Take over session",
+      shareLabel: "Join as sharing session",
+      onTakeover: () => {
+        statusPill.textContent = "taking over…";
+        backend.setSessionMode("takeover");
+        viewerPause.set("session_conflict", false);
+      },
+      onShare: () => {
+        statusPill.textContent = "joining sharing session…";
+        backend.setSessionMode("share");
+        viewerPause.set("session_conflict", false);
+      },
+    });
+  };
+  const onSessionTakenOver = () => {
+    if (viewerBlocked) return;
+    isConnected = false;
+    statusPill.textContent = "moved to another device";
+    statusPill.classList.remove("connected");
+    chromeUi?.hideWakeOverlay();
+    chromeUi?.setConnectionState(false, statusPill.textContent);
+    viewerPause.set("taken_over", true);
+    showSessionChoice({
+      title: "Session moved to another device",
+      body:
+        "Your browser session was taken over on another device. Take it back to disconnect the other device " +
+        "and start a fresh session sized to this screen, or join as a sharing session alongside it.",
+      takeoverLabel: "Take back session",
+      shareLabel: "Join as sharing session",
+      onTakeover: () => {
+        statusPill.textContent = "taking over…";
+        backend.setSessionMode("takeover");
+        viewerPause.set("taken_over", false);
+      },
+      onShare: () => {
+        statusPill.textContent = "joining sharing session…";
+        backend.setSessionMode("share");
+        viewerPause.set("taken_over", false);
+      },
+    });
   };
 
   const onRemoteEvent = (ev: RemoteViewEvent) => {
@@ -1799,6 +1944,12 @@ async function boot() {
         break;
       case "asleep":
         onAsleep();
+        break;
+      case "sessionConflict":
+        onSessionConflict(ev.reason);
+        break;
+      case "sessionTakenOver":
+        onSessionTakenOver();
         break;
       case "pageMeta":
         onPageMeta(ev);
@@ -1892,6 +2043,13 @@ async function boot() {
         break;
     }
   };
+  const rawSessionParam = params.get("session");
+  const initialSessionMode: SessionJoinMode =
+    rawSessionParam === "takeover" || rawSessionParam === "share" ? rawSessionParam : "ask";
+  const pageWsUrl = bareMode
+    ? wsEndpoint()
+    : withViewerSessionParams(wsEndpoint(), getOrCreateViewerId(), initialSessionMode);
+
   backend = await createRemoteView(
     canvas,
     {
@@ -1899,7 +2057,7 @@ async function boot() {
       forceSoftware,
       preferNativeMetal: true,
       record: true,
-      wsUrl: wsEndpoint(),
+      wsUrl: pageWsUrl,
       wtUrl,
       wtCertHashBase64,
       netProfile: netSelect.value,
@@ -1920,7 +2078,13 @@ async function boot() {
     isAudible: () => audioPlayer.isAudible(),
     setTimer: (fn, ms) => window.setTimeout(fn, ms),
     clearTimer: (handle) => window.clearTimeout(handle as number),
-    setPaused: (paused) => viewerPause.set("hidden", paused),
+    setPaused: (paused) => {
+      if (paused && !bareMode) {
+        // Re-check for another active device if this tab comes back after idling in the background.
+        backend.setSessionMode("ask");
+      }
+      viewerPause.set("hidden", paused);
+    },
   });
   document.addEventListener("visibilitychange", () => backgroundPause.visibilityChanged());
 

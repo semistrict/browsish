@@ -541,3 +541,213 @@ fn four_player_multi_screen_multi_mouse_multi_input_and_spectator_promotion() {
     drop(p2);
     drop(p1);
 }
+
+impl WsClient {
+    fn connect_raw(
+        port: u16,
+        path_and_query: &str,
+        viewer_name: Option<&str>,
+        viewer_sub: Option<&str>,
+    ) -> Self {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut req = format!(
+            "GET {path_and_query} HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n"
+        );
+        if let Some(name) = viewer_name {
+            req.push_str(&format!("x-browsish-viewer-name: {name}\r\n"));
+        }
+        if let Some(sub) = viewer_sub {
+            req.push_str(&format!("x-browsish-viewer-sub: {sub}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1];
+        while !hdr.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut b).unwrap();
+            hdr.push(b[0]);
+        }
+        let head = String::from_utf8_lossy(&hdr);
+        assert!(
+            head.contains("101"),
+            "expected 101 Switching Protocols, got: {head}"
+        );
+        Self { stream }
+    }
+
+    fn read_close(&mut self) -> (u16, String) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let mut h2 = [0u8; 2];
+            self.stream.read_exact(&mut h2).unwrap();
+            let opcode = h2[0] & 0x0f;
+            let masked = (h2[1] & 0x80) != 0;
+            let mut len = (h2[1] & 0x7f) as usize;
+            if len == 126 {
+                let mut b = [0u8; 2];
+                self.stream.read_exact(&mut b).unwrap();
+                len = u16::from_be_bytes(b) as usize;
+            } else if len == 127 {
+                let mut b = [0u8; 8];
+                self.stream.read_exact(&mut b).unwrap();
+                len = u64::from_be_bytes(b) as usize;
+            }
+            let mut mask = [0u8; 4];
+            if masked {
+                self.stream.read_exact(&mut mask).unwrap();
+            }
+            let mut payload = vec![0u8; len];
+            self.stream.read_exact(&mut payload).unwrap();
+            if masked {
+                for (i, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= mask[i & 3];
+                }
+            }
+            if opcode == 0x08 {
+                let code = if payload.len() >= 2 {
+                    u16::from_be_bytes([payload[0], payload[1]])
+                } else {
+                    1005
+                };
+                let reason = if payload.len() > 2 {
+                    String::from_utf8_lossy(&payload[2..]).into_owned()
+                } else {
+                    String::new()
+                };
+                return (code, reason);
+            }
+        }
+        panic!("timed out waiting for WebSocket Close frame");
+    }
+}
+
+#[test]
+fn multi_device_same_user_prompts_and_supports_takeover_or_share() {
+    let port = free_port();
+    let bin = env!("CARGO_BIN_EXE_browsish-server");
+    let child = Command::new(bin)
+        .args(["--synthetic", "--listen", &format!("127.0.0.1:{port}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn browsish-server");
+    let _guard = ServerGuard { child };
+    wait_ready(port);
+
+    // 1. Device A (desktop) connects solo with session=ask.
+    let mut dev_a = WsClient::connect_raw(
+        port,
+        "/ws?viewer_id=dev-alpha-1&session=ask",
+        Some("Ramon"),
+        Some("usr_ramon"),
+    );
+    dev_a.wait_for(|m| matches!(m, ServerMessage::HelloAck { .. }).then_some(()));
+    dev_a.send_msg(&ClientMessage::ClientHello {
+        viewport_w: 1440.0,
+        viewport_h: 900.0,
+        dpr: 2.0,
+        client_name: "desktop-a".into(),
+    });
+    dev_a.wait_for(|m| match m {
+        ServerMessage::SceneFrame {
+            viewport_w,
+            viewport_h,
+            ..
+        } if (*viewport_w - 1440.0).abs() < 1.0 && (*viewport_h - 900.0).abs() < 1.0 => Some(()),
+        _ => None,
+    });
+
+    // 2. Device B (phone) logs in with same user + session=ask -> gets immediate 4013 conflict
+    //    without joining multiplayer or mutating Device A's viewport.
+    let mut dev_b_ask = WsClient::connect_raw(
+        port,
+        "/ws?viewer_id=dev-beta-2&session=ask",
+        Some("Ramon"),
+        Some("usr_ramon"),
+    );
+    let (code, reason) = dev_b_ask.read_close();
+    assert_eq!(code, 4013, "expected WS_CLOSE_SESSION_CONFLICT, got {code} ({reason})");
+    assert!(
+        reason.contains("browsish:session-conflict;count=1;vp=1440x900"),
+        "unexpected conflict reason: {reason}"
+    );
+
+    // 3. Device B chooses default Takeover -> Device A receives 4014 and Device B runs solo
+    //    at its exact native 390x844 viewport (no 1440x900 sharing transform!).
+    let mut dev_b = WsClient::connect_raw(
+        port,
+        "/ws?viewer_id=dev-beta-2&session=takeover",
+        Some("Ramon"),
+        Some("usr_ramon"),
+    );
+    dev_b.wait_for(|m| matches!(m, ServerMessage::HelloAck { .. }).then_some(()));
+    let (evict_code, evict_reason) = dev_a.read_close();
+    assert_eq!(evict_code, 4014, "expected WS_CLOSE_SESSION_TAKEN_OVER");
+    assert_eq!(evict_reason, "browsish:session-taken-over");
+
+    dev_b.send_msg(&ClientMessage::ClientHello {
+        viewport_w: 390.0,
+        viewport_h: 844.0,
+        dpr: 3.0,
+        client_name: "phone-b".into(),
+    });
+    dev_b.wait_for(|m| match m {
+        ServerMessage::SceneFrame {
+            viewport_w,
+            viewport_h,
+            ..
+        } if (*viewport_w - 390.0).abs() < 1.0 && (*viewport_h - 844.0).abs() < 1.0 => Some(()),
+        _ => None,
+    });
+
+    // 4. Device A explicitly chooses Join as sharing session -> both stay connected and share envelope.
+    let mut dev_a_share = WsClient::connect_raw(
+        port,
+        "/ws?viewer_id=dev-alpha-1&session=share",
+        Some("Ramon"),
+        Some("usr_ramon"),
+    );
+    dev_a_share.wait_for(|m| matches!(m, ServerMessage::HelloAck { .. }).then_some(()));
+    dev_a_share.send_msg(&ClientMessage::ClientHello {
+        viewport_w: 1440.0,
+        viewport_h: 900.0,
+        dpr: 2.0,
+        client_name: "desktop-a".into(),
+    });
+    dev_b.wait_for(|m| match m {
+        ServerMessage::MultiplayerState {
+            shared_viewport_w,
+            shared_viewport_h,
+            peers,
+            ..
+        } if peers.len() == 2
+            && (*shared_viewport_w - 1440.0).abs() < 1.0
+            && (*shared_viewport_h - 900.0).abs() < 1.0 =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+
+    // 5. A different user connecting with session=ask never conflicts and joins multiplayer directly.
+    let mut other_user = WsClient::connect_raw(
+        port,
+        "/ws?viewer_id=dev-gamma-3&session=ask",
+        Some("Alice"),
+        Some("usr_alice"),
+    );
+    other_user.wait_for(|m| matches!(m, ServerMessage::HelloAck { .. }).then_some(()));
+
+    drop(other_user);
+    drop(dev_a_share);
+    drop(dev_b);
+}

@@ -11,7 +11,83 @@ use bvs_proto::{
     PEER_FLAG_READ_ONLY, PEER_FLAG_TYPING, PointerKind, SEAT_SPECTATOR, ServerMessage,
     encode_server_message,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+
+/// How a whole-browser read-write connection handles an already-active session of the same user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionJoinMode {
+    /// Reject with `SessionConflict` if another device already holds an active session.
+    Ask,
+    /// Disconnect other active whole-browser sessions of the same user and start a fresh solo session.
+    Takeover,
+    /// Explicitly join alongside existing sessions as a multiplayer sharing session.
+    Share,
+}
+
+impl SessionJoinMode {
+    pub fn from_query(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("ask") => Self::Ask,
+            Some("takeover") => Self::Takeover,
+            Some("share") => Self::Share,
+            _ => Self::Share,
+        }
+    }
+}
+
+/// Why an existing peer's WebSocket driver was evicted by a newer connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictReason {
+    /// Another device took over this user's session (`WS_CLOSE_SESSION_TAKEN_OVER`).
+    TakenOver,
+    /// Same tab/viewer reconnected while its previous socket was still closing.
+    Replaced,
+}
+
+/// Summary of an existing whole-browser session that blocked a `SessionJoinMode::Ask` join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionConflict {
+    pub other_count: usize,
+    pub other_viewport: Option<(u32, u32)>,
+}
+
+impl SessionConflict {
+    pub fn close_reason(&self) -> String {
+        let mut out = format!(
+            "browsish:session-conflict;count={}",
+            self.other_count.max(1)
+        );
+        if let Some((w, h)) = self.other_viewport {
+            out.push_str(&format!(";vp={w}x{h}"));
+        }
+        out
+    }
+}
+
+pub fn sanitize_viewer_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if (8..=64).contains(&trimmed.len())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+pub fn sanitize_viewer_sub(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed.bytes().all(|b| !b.is_ascii_control())
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
 
 /// Distinct high-contrast ARGB8888 seat colors for Players 1..4.
 pub const SEAT_COLORS: [u32; 4] = [
@@ -184,6 +260,12 @@ struct PeerEntry {
     tab_id: u32,
     /// When `Some(tid)`, this connection is a tab-link viewer scoped strictly to `tid`.
     tab_link_tab_id: Option<u32>,
+    /// Per-tab client identifier so reloads/reconnects of the same tab replace cleanly.
+    viewer_id: Option<String>,
+    /// Authenticated user subject (when available) so conflict/takeover is scoped to the same user.
+    viewer_sub: Option<String>,
+    /// Signals this peer's connection driver to close when replaced or taken over.
+    evict_tx: Option<oneshot::Sender<EvictReason>>,
     viewport: Option<(f32, f32, f32)>,
     scroll_y: f32,
     cursor_x: f32,
@@ -502,6 +584,13 @@ pub struct JoinResult {
     pub seat: Option<u8>,
 }
 
+pub struct JoinWithPolicyResult {
+    pub peer_id: u32,
+    #[allow(dead_code)]
+    pub seat: Option<u8>,
+    pub evict_rx: oneshot::Receiver<EvictReason>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeerIdentity {
     pub peer_id: u32,
@@ -547,9 +636,106 @@ impl MultiplayerHub {
         preferred_name: Option<&str>,
         avatar: Option<serde_json::Value>,
     ) -> JoinResult {
+        let joined = self
+            .join_with_policy(
+                tx,
+                read_only,
+                tab_link_tab_id,
+                preferred_name,
+                avatar,
+                None,
+                None,
+                SessionJoinMode::Share,
+                None,
+            )
+            .expect("SessionJoinMode::Share never conflicts");
+        JoinResult {
+            peer_id: joined.peer_id,
+            seat: joined.seat,
+        }
+    }
+
+    /// Joins the multiplayer hub while enforcing single-user multi-device session policy for
+    /// whole-browser read-write connections (`tab_link_tab_id.is_none() && !read_only`).
+    ///
+    /// When `initial_frame` is supplied (e.g. `HelloAck`), it is queued on `tx` only after
+    /// admission succeeds and before the initial `MultiplayerState` broadcast.
+    #[allow(clippy::too_many_arguments)]
+    pub fn join_with_policy(
+        &self,
+        tx: mpsc::Sender<Vec<u8>>,
+        read_only: bool,
+        tab_link_tab_id: Option<u32>,
+        preferred_name: Option<&str>,
+        avatar: Option<serde_json::Value>,
+        viewer_id: Option<String>,
+        viewer_sub: Option<String>,
+        mode: SessionJoinMode,
+        initial_frame: Option<Vec<u8>>,
+    ) -> Result<JoinWithPolicyResult, SessionConflict> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         inner.peers.retain(|p| !p.tx.is_closed());
+
+        if tab_link_tab_id.is_none() && !read_only {
+            let is_same_user = |p: &PeerEntry| {
+                p.tab_link_tab_id.is_none() && !p.read_only && p.viewer_sub == viewer_sub
+            };
+            let is_same_viewer = |p: &PeerEntry| {
+                viewer_id.is_some() && p.viewer_id == viewer_id
+            };
+
+            if mode == SessionJoinMode::Ask {
+                let mut other_count = 0usize;
+                let mut other_viewport: Option<(u32, u32)> = None;
+                for p in &inner.peers {
+                    if is_same_user(p) && !is_same_viewer(p) {
+                        other_count += 1;
+                        if other_viewport.is_none()
+                            && let Some((w, h, _)) = p.viewport
+                        {
+                            other_viewport = Some((w.round() as u32, h.round() as u32));
+                        }
+                    }
+                }
+                if other_count > 0 {
+                    return Err(SessionConflict {
+                        other_count,
+                        other_viewport,
+                    });
+                }
+            }
+
+            let mut kept = Vec::with_capacity(inner.peers.len() + 1);
+            let mut evicted_any_other = false;
+            for mut p in inner.peers.drain(..) {
+                if is_same_user(&p) {
+                    if is_same_viewer(&p) {
+                        if let Some(etx) = p.evict_tx.take() {
+                            let _ = etx.send(EvictReason::Replaced);
+                        }
+                        continue;
+                    }
+                    if mode == SessionJoinMode::Takeover {
+                        if let Some(etx) = p.evict_tx.take() {
+                            let _ = etx.send(EvictReason::TakenOver);
+                        }
+                        evicted_any_other = true;
+                        continue;
+                    }
+                }
+                kept.push(p);
+            }
+            inner.peers = kept;
+            if evicted_any_other {
+                inner.tab_scroll.clear();
+            }
+        }
+
+        if let Some(frame) = initial_frame {
+            let _ = tx.try_send(frame);
+        }
+
         let peer_id = inner.next_peer_id;
         inner.next_peer_id = inner.next_peer_id.wrapping_add(1).max(1);
         let seat = if read_only { None } else { inner.free_seat() };
@@ -561,6 +747,7 @@ impl MultiplayerHub {
             .and_then(|a| a.get("color"))
             .and_then(|c| c.as_str())
             .and_then(parse_hex_argb);
+        let (evict_tx, evict_rx) = oneshot::channel();
         inner.peers.push(PeerEntry {
             peer_id,
             seat,
@@ -572,6 +759,9 @@ impl MultiplayerHub {
             avatar_color,
             tab_id: tab_link_tab_id.unwrap_or(0),
             tab_link_tab_id,
+            viewer_id,
+            viewer_sub,
+            evict_tx: Some(evict_tx),
             viewport: None,
             scroll_y: 0.0,
             cursor_x: 0.0,
@@ -584,7 +774,11 @@ impl MultiplayerHub {
             tx,
         });
         inner.broadcast(now);
-        JoinResult { peer_id, seat }
+        Ok(JoinWithPolicyResult {
+            peer_id,
+            seat,
+            evict_rx,
+        })
     }
 
     /// Returns whether `peer_id` currently holds one of the active interactive seats (0..4).
@@ -910,11 +1104,16 @@ impl MultiplayerHub {
     pub fn leave(&self, peer_id: u32, tab_id: Option<u32>) -> LeaveResult {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
-        let mut was_seated = false;
-        if let Some(pos) = inner.peers.iter().position(|p| p.peer_id == peer_id) {
-            let removed = inner.peers.remove(pos);
-            was_seated = removed.seat.is_some();
-        }
+        let Some(pos) = inner.peers.iter().position(|p| p.peer_id == peer_id) else {
+            let envelope_viewport = inner.envelope_for_tab(tab_id);
+            return LeaveResult {
+                was_seated: false,
+                promoted_peer_id: None,
+                envelope_viewport,
+            };
+        };
+        let removed = inner.peers.remove(pos);
+        let was_seated = removed.seat.is_some();
         let mut promoted_peer_id = None;
         if was_seated && let Some(free_seat) = inner.free_seat() {
             if let Some(waiting) = inner
@@ -1274,5 +1473,136 @@ mod tests {
         assert_eq!(ident.avatar, Some(sanitized.clone()));
         let map = hub.peer_avatars_for_tab(1);
         assert_eq!(map.get(&joined.peer_id), Some(&sanitized));
+    }
+
+    #[test]
+    fn session_policy_ask_conflicts_for_same_user_different_device_and_allows_reload() {
+        let hub = MultiplayerHub::new();
+        let (tx1, _rx1) = mpsc::channel(16);
+        let p1 = hub
+            .join_with_policy(
+                tx1,
+                false,
+                None,
+                Some("Ramon"),
+                None,
+                Some("viewer-device-1".into()),
+                Some("usr_ramon".into()),
+                SessionJoinMode::Ask,
+                None,
+            )
+            .expect("first device connects solo");
+        hub.set_viewport(p1.peer_id, 1440.0, 900.0, 2.0, Some(1));
+
+        // Second device of same user under Ask -> SessionConflict with viewport info.
+        let (tx2, _rx2) = mpsc::channel(16);
+        let conflict = hub
+            .join_with_policy(
+                tx2,
+                false,
+                None,
+                Some("Ramon"),
+                None,
+                Some("viewer-device-2".into()),
+                Some("usr_ramon".into()),
+                SessionJoinMode::Ask,
+                None,
+            )
+            .err()
+            .expect("expected conflict for second device");
+        assert_eq!(conflict.other_count, 1);
+        assert_eq!(conflict.other_viewport, Some((1440, 900)));
+        assert_eq!(
+            conflict.close_reason(),
+            "browsish:session-conflict;count=1;vp=1440x900"
+        );
+
+        // Same tab reload (same viewer_id) replaces cleanly without conflict.
+        let (tx1_reload, _rx1_reload) = mpsc::channel(16);
+        let mut p1_evict = p1.evict_rx;
+        let p1_new = hub
+            .join_with_policy(
+                tx1_reload,
+                false,
+                None,
+                Some("Ramon"),
+                None,
+                Some("viewer-device-1".into()),
+                Some("usr_ramon".into()),
+                SessionJoinMode::Ask,
+                None,
+            )
+            .expect("same-tab reload replaces cleanly");
+        assert_eq!(p1_evict.try_recv(), Ok(EvictReason::Replaced));
+        assert_eq!(hub.active_seat_count(), 1);
+        assert_eq!(p1_new.seat, Some(0));
+    }
+
+    #[test]
+    fn session_policy_takeover_evicts_other_device_resets_scroll_and_keeps_tab_link_guest() {
+        let hub = MultiplayerHub::new();
+        let (tx1, _rx1) = mpsc::channel(16);
+        let (tx_guest, _rx_guest) = mpsc::channel(16);
+        let (tx_other_user, _rx_other_user) = mpsc::channel(16);
+
+        let p1 = hub
+            .join_with_policy(
+                tx1,
+                false,
+                None,
+                Some("Ramon"),
+                None,
+                Some("viewer-laptop-1".into()),
+                Some("usr_ramon".into()),
+                SessionJoinMode::Ask,
+                None,
+            )
+            .expect("laptop joins");
+        hub.set_viewport(p1.peer_id, 1440.0, 900.0, 2.0, Some(1));
+
+        // Tab-link guest on tab 2 and another signed-in user should not be evicted by Ramon's takeover.
+        let _guest = hub.join(tx_guest, false, Some(2), Some("Guest"));
+        let other_user = hub
+            .join_with_policy(
+                tx_other_user,
+                false,
+                None,
+                Some("Alice"),
+                None,
+                Some("viewer-alice-1".into()),
+                Some("usr_alice".into()),
+                SessionJoinMode::Ask,
+                None,
+            )
+            .expect("different user never conflicts");
+
+        // Takeover from Ramon's phone evicts laptop with TakenOver and leaves Guest + Alice intact.
+        let (tx2, _rx2) = mpsc::channel(16);
+        let mut p1_evict = p1.evict_rx;
+        let mut alice_evict = other_user.evict_rx;
+        let p2 = hub
+            .join_with_policy(
+                tx2,
+                false,
+                None,
+                Some("Ramon"),
+                None,
+                Some("viewer-phone-2".into()),
+                Some("usr_ramon".into()),
+                SessionJoinMode::Takeover,
+                None,
+            )
+            .expect("takeover succeeds");
+        assert_eq!(p1_evict.try_recv(), Ok(EvictReason::TakenOver));
+        assert!(alice_evict.try_recv().is_err());
+
+        // Phone gets solo native viewport on tab 1 without laptop's 1440x900 envelope.
+        let env = hub.set_viewport(p2.peer_id, 390.0, 844.0, 3.0, Some(1));
+        assert_eq!(env, (390.0, 844.0, 3.0));
+
+        // Evicted laptop's teardown leave() is a no-op and does not disturb phone.
+        let left = hub.leave(p1.peer_id, Some(1));
+        assert!(!left.was_seated);
+        assert_eq!(hub.envelope_viewport(Some(1)), (390.0, 844.0, 3.0));
     }
 }

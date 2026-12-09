@@ -10,6 +10,8 @@ export type LinkEvent =
   | { type: "open" }
   | { type: "close" }
   | { type: "asleep" }
+  | { type: "sessionConflict"; reason: string }
+  | { type: "sessionTakenOver"; reason: string }
   | { type: "fatalClose"; code: number; reason: string };
 
 /** Everything from outside that changes the core, in the order it arrives. */

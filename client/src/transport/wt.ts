@@ -1,5 +1,10 @@
 import { NetworkSimulator, type NetProfile, type NetSimStats } from "./netsim";
 import { BvsWebSocket, type TransportCallbacks } from "./ws";
+import {
+  readSessionModeParam,
+  withSessionModeParam,
+  type SessionJoinMode,
+} from "../session_conflict";
 
 export interface WtInfo {
   enabled: boolean;
@@ -11,6 +16,7 @@ export type TransportKind = "WebTransport" | "WebSocket";
 
 export interface BvsTransport {
   setNetProfile(profileId: string): NetProfile;
+  setSessionMode?(mode: SessionJoinMode): void;
   getNetStats(): NetSimStats;
   getLastMileKbps?(): number;
   send(bytes: Uint8Array): void;
@@ -235,6 +241,7 @@ export type AutoTransportCallbacks = TransportCallbacks & {
 export class BvsAutoTransport implements BvsTransport {
   private active: BvsTransport;
   private currentProfile: string;
+  private sessionMode: SessionJoinMode | null;
   private paused = false;
   private fatalClosed = false;
 
@@ -246,7 +253,12 @@ export class BvsAutoTransport implements BvsTransport {
     private readonly cb: AutoTransportCallbacks,
   ) {
     this.currentProfile = initialNetProfile;
+    this.sessionMode = readSessionModeParam(wsUrl);
     this.active = this.open();
+  }
+
+  private effectiveWsUrl(): string {
+    return this.sessionMode ? withSessionModeParam(this.wsUrl, this.sessionMode) : this.wsUrl;
   }
 
   private wrappedCallbacks(): AutoTransportCallbacks {
@@ -261,11 +273,20 @@ export class BvsAutoTransport implements BvsTransport {
         this.paused = true;
         this.cb.onAsleep?.();
       },
+      onSessionConflict: (reason) => {
+        this.paused = true;
+        this.cb.onSessionConflict?.(reason);
+      },
+      onSessionTakenOver: (reason) => {
+        this.paused = true;
+        this.cb.onSessionTakenOver?.(reason);
+      },
     };
   }
 
   private open(): BvsTransport {
     const wrapped = this.wrappedCallbacks();
+    const wsUrl = this.effectiveWsUrl();
     const WtCtor = (globalThis as unknown as { WebTransport?: Window["WebTransport"] })
       .WebTransport;
     if (this.wtUrl && WtCtor) {
@@ -276,16 +297,21 @@ export class BvsAutoTransport implements BvsTransport {
         wrapped,
         () => {
           console.info("WebTransport unavailable; falling back to WebSocket");
-          this.active = new BvsWebSocket(this.wsUrl, this.currentProfile, wrapped);
+          this.active = new BvsWebSocket(wsUrl, this.currentProfile, wrapped);
           this.cb.onTransportChange?.("WebSocket");
         },
       );
       this.cb.onTransportChange?.("WebTransport");
       return wt;
     }
-    const ws = new BvsWebSocket(this.wsUrl, this.currentProfile, wrapped);
+    const ws = new BvsWebSocket(wsUrl, this.currentProfile, wrapped);
     this.cb.onTransportChange?.("WebSocket");
     return ws;
+  }
+
+  setSessionMode(mode: SessionJoinMode): void {
+    this.sessionMode = mode;
+    this.active.setSessionMode?.(mode);
   }
 
   /**

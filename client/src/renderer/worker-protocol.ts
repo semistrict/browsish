@@ -9,6 +9,7 @@ import type {
 } from "../bvs/types";
 import type { NetSimStats } from "../transport/netsim";
 import type { TransportKind } from "../transport/wt";
+import type { SessionJoinMode } from "../session_conflict";
 import type { RenderStats } from "./engine";
 
 /** How a remote view connects; see `RemoteSession`. */
@@ -40,6 +41,10 @@ export type RemoteViewEvent =
    * (`setPaused(false)`), which wakes it.
    */
   | { type: "asleep" }
+  /** Another device already holds an active session for this user; prompt to take over or share. */
+  | { type: "sessionConflict"; reason: string }
+  /** Another device took over this user's session; stays closed until the user acts. */
+  | { type: "sessionTakenOver"; reason: string }
   | {
       type: "pageMeta";
       url: string;
@@ -147,6 +152,8 @@ export interface RemoteViewCommands {
   resetBench(): void;
   /** Drops (true) or re-opens (false) the connection to the browser. */
   setPaused(paused: boolean): void;
+  /** Sets the multi-device session join mode (`ask`, `takeover`, `share`) for subsequent connects. */
+  setSessionMode(mode: SessionJoinMode): void;
   /** Updates multiplayer display name (empty = unchanged) and cursor visibility (0 hide, 1 show, 2 unchanged). */
   presenceUpdate(name: string, cursorVisible: 0 | 1 | 2): void;
   /** Tells the renderer whether multiple active seats share the viewport. */

@@ -149,7 +149,10 @@ export class RwViewportTracker<T> {
    * per-client state on multiplayer-aware containers.
    */
   unregister(clientId: number): { vp: ViewportMetrics; handle: T } | null {
-    if (!this.clients.delete(clientId)) return null;
+    const removed = this.clients.get(clientId);
+    if (!removed) return null;
+    this.clients.delete(clientId);
+    if (!removed.vp) return null;
     const remainingWithVp: Array<{ vp: ViewportMetrics; handle: T }> = [];
     for (const entry of this.clients.values()) {
       if (entry.vp) {

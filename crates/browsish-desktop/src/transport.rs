@@ -31,6 +31,10 @@ pub const WS_CLOSE_SELF_NESTED: u16 = 4009;
 pub const WS_CLOSE_ASLEEP: u16 = 4011;
 /// The tab a tab link showed has closed (crates/browsish-server/src/tab_link.rs).
 pub const WS_CLOSE_TAB_CLOSED: u16 = 4012;
+/// Another device already holds an active session for this user; prompt to take over or share.
+pub const WS_CLOSE_SESSION_CONFLICT: u16 = 4013;
+/// Another device took over this user's session; stay closed until the user acts.
+pub const WS_CLOSE_SESSION_TAKEN_OVER: u16 = 4014;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -45,6 +49,10 @@ pub enum ConnectionState {
     Reconnecting { name: String, reason: String },
     /// The browser fell asleep for lack of use; nothing reconnects until the next `connect`.
     Asleep { name: String },
+    /// Another device holds an active session; wait for user choice (take over or share).
+    SessionConflict { name: String, reason: String },
+    /// Another device took over this session; wait for user choice.
+    SessionTakenOver { name: String, reason: String },
     Error(String),
 }
 
@@ -991,6 +999,8 @@ async fn transport_loop(
         let mut got_first_scene = false;
         let mut fatal_close = false;
         let mut asleep = false;
+        let mut session_conflict: Option<String> = None;
+        let mut session_taken_over: Option<String> = None;
         let mut disconnect_reason = String::new();
         let mut switched_target = false;
         let first_frame_deadline = tokio::time::sleep(Duration::from_secs(15));
@@ -1055,6 +1065,12 @@ async fn transport_loop(
                                 } else if u16::from(cf.code) == WS_CLOSE_ASLEEP {
                                     asleep = true;
                                     disconnect_reason = "browser asleep".to_owned();
+                                } else if u16::from(cf.code) == WS_CLOSE_SESSION_CONFLICT {
+                                    session_conflict = Some(cf.reason.to_string());
+                                    disconnect_reason = "session active on another device".to_owned();
+                                } else if u16::from(cf.code) == WS_CLOSE_SESSION_TAKEN_OVER {
+                                    session_taken_over = Some(cf.reason.to_string());
+                                    disconnect_reason = "session taken over by another device".to_owned();
                                 } else {
                                     disconnect_reason = format!("closed ({}): {}", cf.code, cf.reason);
                                 }
@@ -1211,6 +1227,22 @@ async fn transport_loop(
             surfaces.clear();
             emitter.emit(TransportEvent::State(ConnectionState::Asleep {
                 name: display_name.clone(),
+            }));
+            continue;
+        }
+        if let Some(reason) = session_conflict {
+            surfaces.clear();
+            emitter.emit(TransportEvent::State(ConnectionState::SessionConflict {
+                name: display_name.clone(),
+                reason,
+            }));
+            continue;
+        }
+        if let Some(reason) = session_taken_over {
+            surfaces.clear();
+            emitter.emit(TransportEvent::State(ConnectionState::SessionTakenOver {
+                name: display_name.clone(),
+                reason,
             }));
             continue;
         }

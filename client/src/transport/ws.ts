@@ -1,5 +1,6 @@
 import { appendMediaSplitParam, deriveMediaStreamUrl } from "./media_url";
 import { NetworkSimulator, type NetProfile, type NetSimStats } from "./netsim";
+import { withSessionModeParam, type SessionJoinMode } from "../session_conflict";
 
 /** The viewer opened this Browsish instance inside one of its own tabs. */
 export const WS_CLOSE_SELF_NESTED = 4009;
@@ -12,6 +13,16 @@ export const WS_CLOSE_SURFACE_CLOSED = 4010;
 export const WS_CLOSE_ASLEEP = 4011;
 /** The tab a tab link showed has closed (crates/browsish-server/src/tab_link.rs). */
 export const WS_CLOSE_TAB_CLOSED = 4012;
+/**
+ * Another device already holds an active session for this user; stay closed until
+ * the user chooses to take over (default) or join as a sharing session.
+ */
+export const WS_CLOSE_SESSION_CONFLICT = 4013;
+/**
+ * Another device took over this user's session; stay closed until the user chooses
+ * to take it back or join as a sharing session.
+ */
+export const WS_CLOSE_SESSION_TAKEN_OVER = 4014;
 /** Close codes after which reconnecting cannot help. */
 const FATAL_CLOSE_CODES = new Set([
   WS_CLOSE_SELF_NESTED,
@@ -27,6 +38,10 @@ export interface TransportCallbacks {
   onFatalClose?: (code: number, reason: string) => void;
   /** The server put the browser to sleep (`WS_CLOSE_ASLEEP`); the transport stays closed. */
   onAsleep?: () => void;
+  /** Another device already holds an active session (`WS_CLOSE_SESSION_CONFLICT`); stays closed. */
+  onSessionConflict?: (reason: string) => void;
+  /** Another device took over this session (`WS_CLOSE_SESSION_TAKEN_OVER`); stays closed. */
+  onSessionTakenOver?: (reason: string) => void;
   /** One BVS frame from the server, as received (see `RemoteSession` for decoding). */
   onFrame: (frame: ArrayBuffer, wireBytes: number) => void;
 }
@@ -64,6 +79,10 @@ export class BvsWebSocket {
 
   setNetProfile(profileId: string): NetProfile {
     return this.netSim.setProfile(profileId);
+  }
+
+  setSessionMode(mode: SessionJoinMode): void {
+    this.url = withSessionModeParam(this.url, mode);
   }
 
   kind(): "WebSocket" {
@@ -192,13 +211,13 @@ export class BvsWebSocket {
 
     ws.addEventListener("open", () => {
       this.cb.onOpen();
-      if (this.mediaSplitActive) {
-        this.startMediaStream();
-      }
     });
 
     ws.addEventListener("message", (ev) => {
       if (!(ev.data instanceof ArrayBuffer)) return;
+      if (this.mediaSplitActive && !this.mediaAbort && !this.closed) {
+        this.startMediaStream();
+      }
       this.netSim.enqueueRx(ev.data);
     });
 
@@ -214,6 +233,16 @@ export class BvsWebSocket {
       if (ev.code === WS_CLOSE_ASLEEP) {
         this.closed = true;
         this.cb.onAsleep?.();
+        return;
+      }
+      if (ev.code === WS_CLOSE_SESSION_CONFLICT) {
+        this.closed = true;
+        this.cb.onSessionConflict?.(ev.reason);
+        return;
+      }
+      if (ev.code === WS_CLOSE_SESSION_TAKEN_OVER) {
+        this.closed = true;
+        this.cb.onSessionTakenOver?.(ev.reason);
         return;
       }
       this.cb.onClose();

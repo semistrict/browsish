@@ -8,6 +8,8 @@ export function deriveMediaStreamUrl(rawWsUrl: string): string | null {
     parsed.protocol = parsed.protocol === "wss:" ? "https:" : "http:";
     parsed.pathname = `${parsed.pathname.slice(0, -3)}/media-stream`;
     parsed.searchParams.delete("media_split");
+    parsed.searchParams.delete("viewer_id");
+    parsed.searchParams.delete("session");
     return parsed.toString();
   } catch {
     return null;

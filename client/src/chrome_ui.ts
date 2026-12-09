@@ -761,6 +761,11 @@ export class ChromeUiController {
     this.wakeOverlay.showAsleep(onWake);
   }
 
+  /** Hides any waking/asleep overlay (e.g. while showing a multi-device session choice modal). */
+  public hideWakeOverlay(): void {
+    this.wakeOverlay.hide();
+  }
+
   public onMetaUpdate(
     url: string,
     title: string,

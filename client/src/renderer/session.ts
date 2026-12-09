@@ -44,6 +44,7 @@ import { encodeRecording } from "../recorder/recording";
 import { NET_PROFILES, type NetSimStats } from "../transport/netsim";
 import type { TransportCallbacks } from "../transport/ws";
 import { BvsAutoTransport, type TransportKind } from "../transport/wt";
+import { readSessionModeParam, type SessionJoinMode } from "../session_conflict";
 import type { CoreInput, CoreState, LinkEvent } from "./core";
 import {
   BrowsishRenderer,
@@ -71,6 +72,7 @@ export interface SessionLink {
   getNetStats(): NetSimStats;
   setNetProfile(profileId: string): void;
   setPaused(paused: boolean): void;
+  setSessionMode(mode: SessionJoinMode): void;
   close(): void;
 }
 
@@ -88,6 +90,7 @@ const DETACHED_LINK: SessionLink = {
   }),
   setNetProfile: () => {},
   setPaused: () => {},
+  setSessionMode: () => {},
   close: () => {},
 };
 
@@ -148,6 +151,7 @@ export class RemoteSession {
   private lastSentKbps = -1;
   private mediaFeedbackTimer: number | null = null;
   private connected = false;
+  private sessionMode: SessionJoinMode | null = null;
 
   private constructor(
     private readonly renderer: BrowsishRenderer,
@@ -160,6 +164,7 @@ export class RemoteSession {
   ) {
     this.viewport = { w: config.viewportW, h: config.viewportH, dpr: config.dpr };
     this.initialRoute = config.initialRoute;
+    this.sessionMode = readSessionModeParam(config.wsUrl);
     renderer.resize(config.viewportW, config.viewportH, config.dpr);
     renderer.setKineticStepHandler((x, y, dx, dy) => this.wheel(x, y, dx, dy));
     renderer.setWillCompositeHandler((snap) => this.emitFrameScroll(snap));
@@ -205,6 +210,10 @@ export class RemoteSession {
       onFatalClose: (code, reason) =>
         this.take({ kind: "link", event: { type: "fatalClose", code, reason } }),
       onAsleep: () => this.take({ kind: "link", event: { type: "asleep" } }),
+      onSessionConflict: (reason) =>
+        this.take({ kind: "link", event: { type: "sessionConflict", reason } }),
+      onSessionTakenOver: (reason) =>
+        this.take({ kind: "link", event: { type: "sessionTakenOver", reason } }),
       onFrame: (frame, wireBytes) => this.receive(frame, wireBytes),
     });
     recorder?.attach({
@@ -411,6 +420,7 @@ export class RemoteSession {
     setViewZoom: (s, scale, ox, oy, px, py) => s.setViewZoom(scale, ox, oy, px, py),
     resetBench: (s) => s.resetBench(),
     setPaused: (s, paused) => s.setPaused(paused),
+    setSessionMode: (s, mode) => s.setSessionMode(mode),
     presenceUpdate: (s, name, visible) => s.presenceUpdate(name, visible),
     setMultiplayerActive: (s, active) => s.setMultiplayerActive(active),
     setMultiplayerScroll: (s, scrollY) => s.setMultiplayerScroll(scrollY),
@@ -427,6 +437,7 @@ export class RemoteSession {
         this.emit({ type: "status", connected: false, transport: this.transport.kind() });
         break;
       case "fatalClose":
+        this.connected = false;
         this.emit({ type: "fatalClose", code: event.code, reason: event.reason });
         break;
       case "asleep":
@@ -434,24 +445,42 @@ export class RemoteSession {
         this.emit({ type: "status", connected: false, transport: this.transport.kind() });
         this.emit({ type: "asleep" });
         break;
+      case "sessionConflict":
+        this.connected = false;
+        this.emit({ type: "sessionConflict", reason: event.reason });
+        break;
+      case "sessionTakenOver":
+        this.connected = false;
+        this.emit({ type: "sessionTakenOver", reason: event.reason });
+        break;
     }
   }
 
   private onOpen(): void {
-    this.connected = true;
-    this.emit({ type: "status", connected: true, transport: this.transport.kind() });
     const { w, h, dpr } = this.viewport;
     this.transport.send(encodeClientHello(w, h, dpr, this.config.clientName));
     const kbps = this.transport.getLastMileKbps();
     this.lastSentKbps = kbps;
     this.transport.send(encodeMediaFeedback(kbps, this.supportedVideoCodecs, 0n));
+  }
+
+  private confirmConnected(): void {
+    if (this.connected) return;
+    this.connected = true;
+    this.emit({ type: "status", connected: true, transport: this.transport.kind() });
     if (this.initialRoute) {
       this.transport.send(encodeNavigate(this.initialRoute));
       this.initialRoute = null;
     }
+    if (this.sessionMode === "takeover") {
+      // Once the takeover succeeded, reset back to "ask" so a later wake/reconnect after
+      // another device took over prompts instead of silently stealing back.
+      this.setSessionMode("ask");
+    }
   }
 
   private onServerMessage(msg: ServerMessage): void {
+    this.confirmConnected();
     switch (msg.kind) {
       case "PageMeta":
         this.emit({
@@ -775,6 +804,11 @@ export class RemoteSession {
 
   private setPaused(paused: boolean): void {
     this.transport.setPaused(paused);
+  }
+
+  private setSessionMode(mode: SessionJoinMode): void {
+    this.sessionMode = mode;
+    this.transport.setSessionMode(mode);
   }
 
   private presenceUpdate(name: string, cursorVisible: 0 | 1 | 2): void {
