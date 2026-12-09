@@ -75,6 +75,11 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
       },
       iconUrl: `${ORIGIN}/icon-192.png`,
     },
+    avatar: {
+      style: "critter",
+      styles: ["critter", "pixel", "bubbles"],
+      shape: "circle",
+    },
     waitlist: false,
     waitlistMode: "bouncer",
     admins: [],
@@ -194,7 +199,6 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   assert.deepEqual(openedPolicy.appearance, {
     style: "clean",
     radius: "lg",
-    color_scheme: "auto",
     background_style: "gradient",
     fonts: {
       display: "Inter",
@@ -216,6 +220,10 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
       border: "#1e293b",
     },
     icon_url: `${ORIGIN}/icon-192.png`,
+  });
+  assert.deepEqual(openedPolicy.avatar, {
+    style: "critter",
+    styles: ["critter", "pixel", "bubbles"],
   });
   const cookieHeader = (res) => res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
   const tokenGrants = [];
@@ -333,7 +341,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     Date.now = realNow;
   }
 
-  // Sign-out only from browsish's own pages; it revokes and goes through Bouncer's logout
+  // Sign-out only from browsish's own pages; it revokes and clears the local session cookie
   const forged = await client.handleRequest(
     new Request(`${ORIGIN}/auth/logout`, {
       method: "POST",
@@ -346,7 +354,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     new Request(`${ORIGIN}/auth/logout`, { method: "POST", headers: { cookie, origin: ORIGIN } }),
   );
   assert.equal(logout.status, 303);
-  assert.equal(new URL(logout.headers.get("Location")).pathname, "/oauth/logout");
+  assert.equal(new URL(logout.headers.get("Location"), ORIGIN).pathname, "/");
   assert.deepEqual(bouncer.revoked, ["rt_1"]);
   assert.match(cookieHeader(logout), /__Host-bouncer_session=(;|$)/);
 }
@@ -707,13 +715,17 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   ]);
   assert.equal(doc.policy.alg, "ML-KEM-768+A256GCM");
   assert.equal(doc.policy.kid, bouncer.kemJwk.kid);
-  assert.deepEqual(await bouncer.openPolicy(doc), {
-    v: 1,
-    name: "Browsish",
-    admins: ["admin@acme.com"],
-    request_name: true,
-    native_clients: true,
-    device_return_uris: ["browsish://signed-in"],
+  const openedDocPolicy = await bouncer.openPolicy(doc);
+  assert.equal(openedDocPolicy.v, 1);
+  assert.equal(openedDocPolicy.name, "Browsish");
+  assert.deepEqual(openedDocPolicy.admins, ["admin@acme.com"]);
+  assert.equal(openedDocPolicy.request_name, true);
+  assert.equal(openedDocPolicy.native_clients, true);
+  assert.deepEqual(openedDocPolicy.device_return_uris, ["browsish://signed-in"]);
+  assert.equal(openedDocPolicy.appearance?.style, "clean");
+  assert.deepEqual(openedDocPolicy.avatar, {
+    style: "critter",
+    styles: ["critter", "pixel", "bubbles"],
   });
 
   // Display name resolution prefers Bouncer's first + last name.

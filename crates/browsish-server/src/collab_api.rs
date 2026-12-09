@@ -15,7 +15,10 @@ use serde_json::{Map, Value, json};
 
 use crate::collab::{MarkupItem, MarkupKind, page_key_from_url};
 use crate::multiplayer::{PeerIdentity, sanitize_display_name};
-use crate::{AppState, json_resp, viewer_name_from_headers};
+use crate::{
+    AppState, broadcast_collab_for_tab, json_resp, viewer_avatar_from_headers,
+    viewer_name_from_headers,
+};
 
 const AGENT_DEFAULT_COLOR: u32 = 0xffa7_8bfa; // violet (#a78bfa)
 
@@ -604,9 +607,10 @@ async fn apply_http_collab_action(
         seat: 255,
         color: author_color,
         name: author_name,
+        avatar: viewer_avatar_from_headers(&headers),
     };
 
-    let Some((tid, frame)) =
+    let Some((tid, _)) =
         state
             .collab
             .apply_action(&author, path_tab_id, effective_tab_id, &payload_json)
@@ -618,7 +622,7 @@ async fn apply_http_collab_action(
         .into_response();
     };
 
-    state.multiplayer.broadcast_to_tab(tid, &frame);
+    broadcast_collab_for_tab(&state, tid);
     let snap = state.collab.snapshot_for_tab(tid);
     json_resp(
         StatusCode::OK,

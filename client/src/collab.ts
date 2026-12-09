@@ -2,6 +2,7 @@
 // threaded comment pins) and per-tab live chat synchronized over BVS CollabState / CollabAction.
 
 import { argbToCssHex } from "./multiplayer.ts";
+import { renderFallbackAvatarSvg, renderPeerAvatarSvg } from "./avatar.ts";
 
 export type MarkupKind = "pen" | "highlighter" | "arrow" | "rect" | "text" | "comment";
 export type MarkupTool = "browse" | MarkupKind;
@@ -12,6 +13,7 @@ export interface MarkupReply {
   authorSeat: number;
   authorColor: number;
   authorName: string;
+  authorAvatar?: unknown;
   createdAtMs: number;
   text: string;
 }
@@ -23,6 +25,7 @@ export interface MarkupItem {
   authorSeat: number;
   authorColor: number;
   authorName: string;
+  authorAvatar?: unknown;
   createdAtMs: number;
   kind: MarkupKind;
   color: string;
@@ -40,6 +43,7 @@ export interface ChatMessage {
   authorSeat: number;
   authorColor: number;
   authorName: string;
+  authorAvatar?: unknown;
   createdAtMs: number;
   text: string;
   pinMarkId?: number;
@@ -51,6 +55,7 @@ export interface TypingPeer {
   peerId: number;
   name: string;
   color: number;
+  avatar?: unknown;
 }
 
 export interface TabCollabSnapshot {
@@ -58,6 +63,7 @@ export interface TabCollabSnapshot {
   marks: MarkupItem[];
   chat: ChatMessage[];
   typingPeers: TypingPeer[];
+  peerAvatars?: Record<string, unknown>;
 }
 
 export const MARKUP_COLORS = [
@@ -132,65 +138,18 @@ export function buildArrowHeadPath(
   return `M ${fmt(lx)} ${fmt(ly)} L ${fmt(x2)} ${fmt(y2)} L ${fmt(rx)} ${fmt(ry)}`;
 }
 
-function fnv1a32(input: string): number {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < input.length; i++) {
-    h ^= input.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
-  }
-  return h >>> 0;
-}
-
 /**
- * Generates a cute deterministic procedural SVG avatar for a peer (friendly face with
- * subtle pastel/seat backdrop, ears/antenna/glasses/smile variants). Used until Bouncer
- * supplies its own procedural avatar claim, at which point an explicit avatar URL wins.
+ * Renders a peer's avatar SVG (using `@bouncer/client/avatar` when a Bouncer
+ * `user.avatar` spec is supplied, else falling back to a deterministic SVG face).
  */
-export function renderProceduralAvatarSvg(seed: string, accentHex = "#38bdf8"): string {
-  const h = fnv1a32(seed || "peer");
-  const bgPalettes = [
-    ["#0ea5e9", "#2563eb"],
-    ["#f43f5e", "#db2777"],
-    ["#f59e0b", "#ea580c"],
-    ["#10b981", "#0d9488"],
-    ["#8b5cf6", "#6366f1"],
-    ["#ec4899", "#8b5cf6"],
-  ];
-  const [c1, c2] = bgPalettes[h % bgPalettes.length];
-  const faceTint = "#fff7ed";
-  const eyeStyle = (h >>> 4) % 3; // 0: round sparkle, 1: happy arcs, 2: wink
-  const mouthStyle = (h >>> 7) % 3; // 0: smile, 1: cat smile, 2: open grin
-  const earStyle = (h >>> 10) % 3; // 0: round bear ears, 1: cat ears, 2: sprout/antenna
-  const hasGlasses = ((h >>> 13) & 3) === 0;
-  const gradId = `av${(h & 0xffffff).toString(16)}`;
-  const safeAccent = /^#[0-9a-f]{6}$/i.test(accentHex) ? accentHex : c1;
-
-  const ears =
-    earStyle === 0
-      ? `<circle cx="9.5" cy="10.5" r="4.2" fill="${faceTint}"/><circle cx="9.5" cy="10.5" r="2.1" fill="${safeAccent}" opacity="0.45"/><circle cx="22.5" cy="10.5" r="4.2" fill="${faceTint}"/><circle cx="22.5" cy="10.5" r="2.1" fill="${safeAccent}" opacity="0.45"/>`
-      : earStyle === 1
-        ? `<polygon points="7,14 9,6 15,10" fill="${faceTint}"/><polygon points="25,14 23,6 17,10" fill="${faceTint}"/>`
-        : `<path d="M16 9 Q16 5 19.5 5.2" stroke="${faceTint}" stroke-width="1.8" stroke-linecap="round" fill="none"/><circle cx="20" cy="5.5" r="2" fill="${faceTint}"/>`;
-
-  const eyes =
-    eyeStyle === 0
-      ? `<circle cx="12.5" cy="16.2" r="1.7" fill="#1e293b"/><circle cx="19.5" cy="16.2" r="1.7" fill="#1e293b"/><circle cx="13" cy="15.6" r="0.55" fill="#fff"/><circle cx="20" cy="15.6" r="0.55" fill="#fff"/>`
-      : eyeStyle === 1
-        ? `<path d="M10.7 16.5 Q12.5 14.4 14.3 16.5" stroke="#1e293b" stroke-width="1.6" stroke-linecap="round" fill="none"/><path d="M17.7 16.5 Q19.5 14.4 21.3 16.5" stroke="#1e293b" stroke-width="1.6" stroke-linecap="round" fill="none"/>`
-        : `<circle cx="12.5" cy="16.2" r="1.7" fill="#1e293b"/><circle cx="13" cy="15.6" r="0.55" fill="#fff"/><path d="M17.8 16.3 Q19.5 14.7 21.2 16.3" stroke="#1e293b" stroke-width="1.6" stroke-linecap="round" fill="none"/>`;
-
-  const mouth =
-    mouthStyle === 0
-      ? `<path d="M13.5 20.2 Q16 22.6 18.5 20.2" stroke="#1e293b" stroke-width="1.5" stroke-linecap="round" fill="none"/>`
-      : mouthStyle === 1
-        ? `<path d="M13 20 Q14.5 21.8 16 20.3 Q17.5 21.8 19 20" stroke="#1e293b" stroke-width="1.4" stroke-linecap="round" fill="none"/>`
-        : `<path d="M13.6 19.8 Q16 23.2 18.4 19.8 Z" fill="#fb7185" stroke="#1e293b" stroke-width="1.1" stroke-linejoin="round"/>`;
-
-  const glasses = hasGlasses
-    ? `<rect x="9.6" y="13.8" width="5.6" height="4.6" rx="2" fill="none" stroke="#1e293b" stroke-width="1.15"/><rect x="16.8" y="13.8" width="5.6" height="4.6" rx="2" fill="none" stroke="#1e293b" stroke-width="1.15"/><line x1="15.2" y1="16" x2="16.8" y2="16" stroke="#1e293b" stroke-width="1.15"/>`
-    : "";
-
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><defs><linearGradient id="${gradId}" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs><rect width="32" height="32" rx="16" fill="url(#${gradId})"/>${ears}<circle cx="16" cy="17.5" r="9.2" fill="${faceTint}"/><circle cx="10.4" cy="19.2" r="1.7" fill="#fda4af" opacity="0.55"/><circle cx="21.6" cy="19.2" r="1.7" fill="#fda4af" opacity="0.55"/>${eyes}${glasses}${mouth}</svg>`;
+export function renderProceduralAvatarSvg(
+  seed: string,
+  accentHex = "#38bdf8",
+  bouncerAvatar?: unknown,
+): string {
+  return bouncerAvatar
+    ? renderPeerAvatarSvg(bouncerAvatar, seed, accentHex, 32, { title: seed })
+    : renderFallbackAvatarSvg(seed, accentHex, 32);
 }
 
 export interface CollabViewportTransform {
@@ -333,6 +292,7 @@ export interface CollabCallbacks {
   getSelfPeerId: () => number;
   getSelfColorHex: () => string;
   sendCollabAction: (payloadJson: string) => void;
+  onPeerAvatars?: (avatars: Record<string, unknown>) => void;
   focusCanvas: () => void;
   onWheelPassThrough?: (ev: WheelEvent) => void;
 }
@@ -1005,7 +965,11 @@ export class CollabController {
       marks: Array.isArray(parsed.marks) ? parsed.marks : [],
       chat: Array.isArray(parsed.chat) ? parsed.chat : [],
       typingPeers: Array.isArray(parsed.typingPeers) ? parsed.typingPeers : [],
+      peerAvatars: parsed.peerAvatars && typeof parsed.peerAvatars === "object" ? parsed.peerAvatars : undefined,
     });
+    if (tabId === this.effectiveTabId() && parsed.peerAvatars && typeof parsed.peerAvatars === "object") {
+      this.cb.onPeerAvatars?.(parsed.peerAvatars);
+    }
     const curCount = this.stateByTab.get(tabId)!.chat.length;
     if (!prev) {
       // Initial sync for a tab doesn't flash unread unless chat already has messages?
@@ -1612,12 +1576,25 @@ export class CollabController {
 
     const thread = document.createElement("div");
     thread.className = "collab-pin-thread";
+    const peerAvatars = this.currentTabSnapshot().peerAvatars;
     thread.appendChild(
-      this.buildThreadRow(mark.authorName, argbToCssHex(mark.authorColor), mark.createdAtMs, mark.text || ""),
+      this.buildThreadRow(
+        mark.authorName,
+        argbToCssHex(mark.authorColor),
+        mark.createdAtMs,
+        mark.text || "",
+        mark.authorAvatar ?? peerAvatars?.[String(mark.authorPeerId)],
+      ),
     );
     for (const r of mark.replies) {
       thread.appendChild(
-        this.buildThreadRow(r.authorName, argbToCssHex(r.authorColor), r.createdAtMs, r.text),
+        this.buildThreadRow(
+          r.authorName,
+          argbToCssHex(r.authorColor),
+          r.createdAtMs,
+          r.text,
+          r.authorAvatar ?? peerAvatars?.[String(r.authorPeerId)],
+        ),
       );
     }
 
@@ -1655,13 +1632,16 @@ export class CollabController {
     accentHex: string,
     createdAtMs: number,
     text: string,
+    authorAvatar?: unknown,
   ): HTMLDivElement {
     const row = document.createElement("div");
     row.className = "collab-thread-row";
 
     const av = document.createElement("span");
     av.className = "collab-avatar";
-    av.innerHTML = renderProceduralAvatarSvg(authorName, accentHex);
+    av.innerHTML = renderPeerAvatarSvg(authorAvatar, authorName, accentHex, 28, {
+      title: authorName,
+    });
 
     const content = document.createElement("div");
     content.className = "collab-thread-content";
@@ -1819,7 +1799,13 @@ export class CollabController {
         const accentHex = argbToCssHex(msg.authorColor);
         const av = document.createElement("span");
         av.className = "collab-avatar";
-        av.innerHTML = renderProceduralAvatarSvg(msg.authorName, accentHex);
+        av.innerHTML = renderPeerAvatarSvg(
+          msg.authorAvatar ?? snap.peerAvatars?.[String(msg.authorPeerId)],
+          msg.authorName,
+          accentHex,
+          28,
+          { title: msg.authorName },
+        );
 
         const bodyWrap = document.createElement("div");
         bodyWrap.className = "tab-chat-msg-body-wrap";

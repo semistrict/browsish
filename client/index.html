@@ -2300,6 +2300,20 @@
         display: inline-flex;
         align-items: center;
       }
+      .mp-cursor-avatar {
+        width: 16px;
+        height: 16px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: 0 0 auto;
+        margin-left: -2px;
+      }
+      .mp-cursor-avatar svg {
+        width: 16px;
+        height: 16px;
+        display: block;
+      }
       .mp-avatar-dot {
         width: 19px;
         height: 19px;
@@ -2311,6 +2325,29 @@
         place-items: center;
         border: 1.5px solid #0d1424;
         margin-left: -4px;
+        overflow: hidden;
+      }
+      .mp-avatar-dot.has-avatar {
+        padding: 0;
+        background: transparent;
+      }
+      .mp-avatar-dot.has-avatar svg {
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
+      .mp-peer-avatar {
+        width: 20px;
+        height: 20px;
+        border-radius: 50%;
+        overflow: hidden;
+        flex: 0 0 auto;
+        display: inline-flex;
+      }
+      .mp-peer-avatar svg {
+        width: 100%;
+        height: 100%;
+        display: block;
       }
       .mp-avatar-dot:first-child {
         margin-left: 0;

@@ -34,7 +34,7 @@ use bvs_proto::{ClientMessage, NavActionKind, ServerMessage, decode_client_messa
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use crate::{AppState, SessionExit, hello_ack, is_self_nested, normalize_url};
+use crate::{AppState, SessionExit, broadcast_collab_for_tab, hello_ack, is_self_nested, normalize_url};
 
 pub(crate) const TAB_HEADER: &str = "x-browsish-tab";
 pub(crate) const SITE_HEADER: &str = "x-browsish-site";
@@ -216,6 +216,7 @@ fn keep_tab_visible(state: &AppState, tab_id: u32, keep: bool) {
 /// Drives a tab link's viewer of `tab_id` (0 for a tab that is gone), locked to `site` if any,
 /// until it disconnects or the tab closes.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn drive_tab_session(
     session_id: &str,
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
@@ -226,6 +227,7 @@ pub(crate) async fn drive_tab_session(
     read_only: bool,
     media_split: bool,
     viewer_name: Option<String>,
+    viewer_avatar: Option<serde_json::Value>,
 ) -> SessionExit {
     if out_tx
         .send(encode_server_message(&hello_ack(session_id)))
@@ -247,9 +249,13 @@ pub(crate) async fn drive_tab_session(
     let known = Arc::new(Mutex::new(ClientKnownResources::default()));
     let mut watching: Option<(Watch, u64)> = None;
     let mut last_tab_list: Vec<u8> = Vec::new();
-    let peer = state
-        .multiplayer
-        .join(out_tx.clone(), read_only, Some(tab_id), viewer_name.as_deref());
+    let peer = state.multiplayer.join_with_avatar(
+        out_tx.clone(),
+        read_only,
+        Some(tab_id),
+        viewer_name.as_deref(),
+        viewer_avatar,
+    );
     let peer_id = peer.peer_id;
     let client_id = u64::from(peer_id);
 
@@ -332,7 +338,7 @@ pub(crate) async fn drive_tab_session(
                             );
                             watching = Some((watch, sub_id));
                             if reaches(site, &session.meta_snapshot().url) {
-                                let _ = out_tx.try_send(state.collab.encoded_state_for_tab(tab_id));
+                                broadcast_collab_for_tab(&state, tab_id);
                             }
                         }
                     }
@@ -382,14 +388,14 @@ pub(crate) async fn drive_tab_session(
                     ClientMessage::CollabAction { payload_json } => {
                         if reaches(site, &session.meta_snapshot().url)
                             && let Some(author) = state.multiplayer.peer_identity(peer_id)
-                            && let Some((tid, frame)) = state.collab.apply_action(
+                            && let Some((tid, _)) = state.collab.apply_action(
                                 &author,
                                 Some(tab_id),
                                 tab_id,
                                 &payload_json,
                             )
                         {
-                            state.multiplayer.broadcast_to_tab(tid, &frame);
+                            broadcast_collab_for_tab(&state, tid);
                         }
                     }
                     _ if !can_control => {}

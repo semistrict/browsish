@@ -1968,6 +1968,7 @@ async function boot() {
         return me ? argbToCssHex(me.color) : "#38bdf8";
       },
       sendCollabAction: (payloadJson) => backend.sendCollabAction(payloadJson),
+      onPeerAvatars: (avatars) => multiplayer?.setPeerAvatars(avatars),
       focusCanvas: () => canvas.focus({ preventScroll: true }),
       onWheelPassThrough: (ev) => onCanvasWheel(ev),
     },

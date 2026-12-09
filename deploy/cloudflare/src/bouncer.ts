@@ -7,15 +7,12 @@
 import {
   BouncerClient,
   DEFAULT_BOUNCER_ISSUER,
-  WELL_KNOWN_BOUNCER_PATH,
-  findPolicyEncryptionKey,
-  sealPolicy,
+  type BouncerAvatarConfig,
   type BouncerClientConfig,
-  type BouncerPolicy,
-  type BouncerWellKnownDocument,
-  type SealedPolicy,
   type WaitlistMode,
 } from "@bouncer/client";
+
+export type BouncerAppearance = NonNullable<BouncerClientConfig["appearance"]>;
 
 export interface BouncerEnv {
   BOUNCER_ISSUER?: string;
@@ -29,40 +26,13 @@ export interface BouncerEnv {
   BOUNCER_ORIGIN_SEED?: string;
 }
 
-/**
- * Bouncer per-app login & consent UI appearance schema (`BouncerClientConfig.appearance`).
- * Defined locally until `@bouncer/client` (currently 0.16.0) exports it and serializes it
- * into the sealed `/.well-known/bouncer.json` policy.
- */
-export interface BouncerAppearanceColors {
-  background?: string;
-  card?: string;
-  primary?: string;
-  accent?: string;
-  border?: string;
-}
-
-export interface BouncerAppearanceFonts {
-  display?: string;
-  sans?: string;
-  mono?: string;
-}
-
-export interface BouncerAppearance {
-  style?: "brutal" | "clean" | "flat";
-  radius?: "none" | "sm" | "md" | "lg" | "full";
-  colorScheme?: "auto" | "light" | "dark";
-  backgroundStyle?: "solid" | "gradient" | "mesh";
-  fonts?: BouncerAppearanceFonts;
-  light?: BouncerAppearanceColors;
-  dark?: BouncerAppearanceColors;
-  iconUrl?: string;
-  backgroundImageUrl?: string;
-}
-
 /** Plain, structured-cloneable client config (what `BouncerClient.toConfig()` returns). */
-export type BouncerConfig = Omit<BouncerClientConfig, "fetch"> & {
-  appearance?: BouncerAppearance;
+export type BouncerConfig = Omit<BouncerClientConfig, "fetch">;
+
+export const BROWSISH_AVATAR_CONFIG: BouncerAvatarConfig = {
+  style: "critter",
+  styles: ["critter", "pixel", "bubbles"],
+  shape: "circle",
 };
 
 export const MCP_RESOURCE_PATH = "/mcp";
@@ -175,6 +145,7 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
     redirectUri: `${normalizedOrigin}${AUTH_BASE_PATH}/callback`,
     name: APP_NAME,
     appearance: resolveBrowsishAppearance(normalizedOrigin, privateApp),
+    avatar: BROWSISH_AVATAR_CONFIG,
     waitlist: parseBooleanDefault(env.BOUNCER_WAITLIST, false),
     waitlistMode,
     admins: parseList(env.BOUNCER_ADMINS),
@@ -209,93 +180,12 @@ export function mcpBearerResource(client: BouncerClient): string | undefined {
   return client.privateApp ? undefined : `${client.origin}${MCP_RESOURCE_PATH}`;
 }
 
-/** Wire-format `appearance` object inside Bouncer's sealed `bouncer.json` policy. */
-export interface BouncerPolicyAppearance {
-  style?: "brutal" | "clean" | "flat";
-  radius?: "none" | "sm" | "md" | "lg" | "full";
-  color_scheme?: "auto" | "light" | "dark";
-  background_style?: "solid" | "gradient" | "mesh";
-  fonts?: BouncerAppearanceFonts;
-  light?: BouncerAppearanceColors;
-  dark?: BouncerAppearanceColors;
-  icon_url?: string;
-  background_image_url?: string;
-}
-
-export function appearanceToPolicy(appearance: BouncerAppearance): BouncerPolicyAppearance {
-  const out: BouncerPolicyAppearance = {};
-  if (appearance.style) out.style = appearance.style;
-  if (appearance.radius) out.radius = appearance.radius;
-  if (appearance.colorScheme) out.color_scheme = appearance.colorScheme;
-  if (appearance.backgroundStyle) out.background_style = appearance.backgroundStyle;
-  if (appearance.fonts) out.fonts = { ...appearance.fonts };
-  if (appearance.light) out.light = { ...appearance.light };
-  if (appearance.dark) out.dark = { ...appearance.dark };
-  if (appearance.iconUrl) out.icon_url = appearance.iconUrl;
-  if (appearance.backgroundImageUrl) out.background_image_url = appearance.backgroundImageUrl;
-  return out;
-}
-
-const SEALED_APPEARANCE_CACHE = new Map<string, SealedPolicy>();
-
-/**
- * Delegates to `bouncer.handleRequest(request)`. While `@bouncer/client` (0.16.0) does not yet
- * serialize `config.appearance` into `bouncer.policy`, re-seals `/.well-known/bouncer.json`'s
- * policy with `appearance` included using the SDK's own `sealPolicy` + `findPolicyEncryptionKey`.
- * Once `@bouncer/client` adds native `appearance` support, `"appearance" in bouncer.policy` is
- * true and this shim becomes a no-op.
- */
+/** Delegates Bouncer protocol and auth routes to the SDK (`/.well-known/bouncer.json`, `/auth/*`, PRM). */
 export async function handleBouncerRequest(
   bouncer: BouncerClient,
   request: Request,
 ): Promise<Response | null> {
-  const handled = await bouncer.handleRequest(request);
-  if (!handled) return null;
-
-  const url = new URL(request.url);
-  if (
-    url.pathname !== WELL_KNOWN_BOUNCER_PATH ||
-    (request.method !== "GET" && request.method !== "HEAD") ||
-    handled.status !== 200 ||
-    "appearance" in bouncer.policy
-  ) {
-    return handled;
-  }
-
-  const appearance = (bouncer.toConfig() as BouncerConfig).appearance;
-  if (!appearance) return handled;
-
-  const [jwks, clientId] = await Promise.all([bouncer.getJwks(), bouncer.getClientId()]);
-  const encryptionKey = findPolicyEncryptionKey(jwks);
-  if (!encryptionKey) return handled;
-
-  const policyWithAppearance = {
-    ...bouncer.policy,
-    appearance: appearanceToPolicy(appearance),
-  } as BouncerPolicy & { appearance: BouncerPolicyAppearance };
-
-  const cacheKey = `${bouncer.issuer} ${clientId} ${encryptionKey.kid} ${JSON.stringify(policyWithAppearance)}`;
-  let sealed = SEALED_APPEARANCE_CACHE.get(cacheKey);
-  if (!sealed) {
-    sealed = await sealPolicy({
-      clientId,
-      policy: policyWithAppearance,
-      key: encryptionKey,
-    });
-    if (SEALED_APPEARANCE_CACHE.size >= 32) SEALED_APPEARANCE_CACHE.clear();
-    SEALED_APPEARANCE_CACHE.set(cacheKey, sealed);
-  }
-
-  if (request.method === "HEAD") {
-    return new Response(null, { status: 200, headers: handled.headers });
-  }
-
-  const doc = (await handled.json()) as BouncerWellKnownDocument;
-  const updated: BouncerWellKnownDocument = { ...doc, policy: sealed };
-  return new Response(JSON.stringify(updated), {
-    status: 200,
-    headers: handled.headers,
-  });
+  return bouncer.handleRequest(request);
 }
 
 /**

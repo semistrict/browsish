@@ -95,6 +95,75 @@ pub fn sanitize_display_name(raw: &str) -> Option<String> {
     }
 }
 
+fn parse_hex_argb(raw: &str) -> Option<u32> {
+    let hex = raw.trim().strip_prefix('#')?;
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        u32::from_str_radix(hex, 16)
+            .ok()
+            .map(|rgb| 0xff00_0000 | rgb)
+    } else {
+        None
+    }
+}
+
+/// Validates and strips a Bouncer `user.avatar` JSON object (`{ url, color, style, shape, palette, seed }`)
+/// so only safe, canonical avatar fields are stored and broadcast to peers.
+pub fn sanitize_viewer_avatar(raw: &str) -> Option<serde_json::Value> {
+    if raw.len() > 2048 {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    let style = obj.get("style")?.as_str()?;
+    if !matches!(style, "critter" | "pixel" | "bubbles") {
+        return None;
+    }
+    let shape = obj.get("shape")?.as_str()?;
+    if !matches!(shape, "circle" | "squircle" | "square" | "none") {
+        return None;
+    }
+    let seed = obj.get("seed")?.as_str()?;
+    if seed.is_empty()
+        || seed.len() > 64
+        || !seed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let palette_raw = obj.get("palette")?.as_array()?;
+    if !(2..=8).contains(&palette_raw.len()) {
+        return None;
+    }
+    let mut palette = Vec::with_capacity(palette_raw.len());
+    for item in palette_raw {
+        let s = item.as_str()?.trim().to_ascii_lowercase();
+        parse_hex_argb(&s)?;
+        palette.push(serde_json::Value::String(s));
+    }
+
+    let mut out = serde_json::Map::new();
+    out.insert("style".into(), serde_json::Value::String(style.to_owned()));
+    out.insert("shape".into(), serde_json::Value::String(shape.to_owned()));
+    out.insert("palette".into(), serde_json::Value::Array(palette));
+    out.insert("seed".into(), serde_json::Value::String(seed.to_owned()));
+    if let Some(color) = obj.get("color").and_then(|v| v.as_str()) {
+        let lower = color.trim().to_ascii_lowercase();
+        if parse_hex_argb(&lower).is_some() {
+            out.insert("color".into(), serde_json::Value::String(lower));
+        }
+    }
+    if let Some(url) = obj.get("url").and_then(|v| v.as_str()) {
+        let trimmed = url.trim();
+        if trimmed.len() <= 512
+            && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        {
+            out.insert("url".into(), serde_json::Value::String(trimmed.to_owned()));
+        }
+    }
+    Some(serde_json::Value::Object(out))
+}
+
 fn default_name_for_seat(seat: Option<u8>, read_only: bool) -> String {
     match seat {
         Some(s) => format!("Player {}", s + 1),
@@ -110,6 +179,8 @@ struct PeerEntry {
     read_only: bool,
     custom_name: bool,
     name: String,
+    avatar: Option<serde_json::Value>,
+    avatar_color: Option<u32>,
     tab_id: u32,
     /// When `Some(tid)`, this connection is a tab-link viewer scoped strictly to `tid`.
     tab_link_tab_id: Option<u32>,
@@ -127,6 +198,9 @@ struct PeerEntry {
 
 impl PeerEntry {
     fn color(&self) -> u32 {
+        if let Some(c) = self.avatar_color {
+            return c;
+        }
         match self.seat {
             Some(s) => SEAT_COLORS[(s as usize) % SEAT_COLORS.len()],
             None => SPECTATOR_COLOR,
@@ -428,12 +502,13 @@ pub struct JoinResult {
     pub seat: Option<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PeerIdentity {
     pub peer_id: u32,
     pub seat: u8,
     pub color: u32,
     pub name: String,
+    pub avatar: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -453,12 +528,24 @@ impl MultiplayerHub {
         Self::default()
     }
 
+    #[allow(dead_code)]
     pub fn join(
         &self,
         tx: mpsc::Sender<Vec<u8>>,
         read_only: bool,
         tab_link_tab_id: Option<u32>,
         preferred_name: Option<&str>,
+    ) -> JoinResult {
+        self.join_with_avatar(tx, read_only, tab_link_tab_id, preferred_name, None)
+    }
+
+    pub fn join_with_avatar(
+        &self,
+        tx: mpsc::Sender<Vec<u8>>,
+        read_only: bool,
+        tab_link_tab_id: Option<u32>,
+        preferred_name: Option<&str>,
+        avatar: Option<serde_json::Value>,
     ) -> JoinResult {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
@@ -469,6 +556,11 @@ impl MultiplayerHub {
         let sanitized = preferred_name.and_then(sanitize_display_name);
         let custom_name = sanitized.is_some();
         let name = sanitized.unwrap_or_else(|| default_name_for_seat(seat, read_only));
+        let avatar_color = avatar
+            .as_ref()
+            .and_then(|a| a.get("color"))
+            .and_then(|c| c.as_str())
+            .and_then(parse_hex_argb);
         inner.peers.push(PeerEntry {
             peer_id,
             seat,
@@ -476,6 +568,8 @@ impl MultiplayerHub {
             read_only,
             custom_name,
             name,
+            avatar,
+            avatar_color,
             tab_id: tab_link_tab_id.unwrap_or(0),
             tab_link_tab_id,
             viewport: None,
@@ -864,7 +958,22 @@ impl MultiplayerHub {
             seat: p.seat.unwrap_or(SEAT_SPECTATOR),
             color: p.color(),
             name: p.name.clone(),
+            avatar: p.avatar.clone(),
         })
+    }
+
+    /// Returns a map of `peer_id -> BouncerAvatar` for connected peers visible on `tab_id`.
+    pub fn peer_avatars_for_tab(&self, tab_id: u32) -> HashMap<u32, serde_json::Value> {
+        let inner = self.inner.lock().unwrap();
+        let mut out = HashMap::new();
+        for peer in &inner.peers {
+            if let Some(av) = &peer.avatar
+                && (peer.tab_link_tab_id.is_none() || peer.tab_link_tab_id == Some(tab_id))
+            {
+                out.insert(peer.peer_id, av.clone());
+            }
+        }
+        out
     }
 
     /// Sends a pre-encoded BVS server frame to every connected peer currently viewing `tab_id`.
@@ -1144,5 +1253,26 @@ mod tests {
         hub.observe_scene_metrics(1, 817.0, 817.0);
         assert_eq!(hub.set_scroll(p2.peer_id, 400.0, Some(1)), None);
         assert_eq!(hub.envelope_viewport(Some(1)), (1276.0, 817.0, 2.0));
+    }
+
+    #[test]
+    fn sanitize_viewer_avatar_validates_fields_and_tints_peer_color() {
+        let raw = r##"{"style":"critter","shape":"circle","palette":["#FF8FAB","#ffd166","#06d6a0"],"seed":"AAAAAAAAAAAAAAAAAAAAAA","color":"#FF8FAB","url":"https://bouncer.semistrict.com/avatar/v1/critter/circle/ff8fab.ffd166.06d6a0/AAAAAAAAAAAAAAAAAAAAAA.svg","extra":"stripped"}"##;
+        let sanitized = sanitize_viewer_avatar(raw).expect("valid avatar");
+        assert_eq!(sanitized["style"], "critter");
+        assert_eq!(sanitized["color"], "#ff8fab");
+        assert!(sanitized.get("extra").is_none());
+
+        assert!(sanitize_viewer_avatar(r##"{"style":"evil","shape":"circle","palette":["#111111","#222222"],"seed":"abc"}"##).is_none());
+        assert!(sanitize_viewer_avatar(r##"{"style":"critter","shape":"circle","palette":["#111111"],"seed":"abc"}"##).is_none());
+
+        let hub = MultiplayerHub::new();
+        let (tx, _rx) = mpsc::channel(16);
+        let joined = hub.join_with_avatar(tx, false, None, Some("Ramon"), Some(sanitized.clone()));
+        let ident = hub.peer_identity(joined.peer_id).unwrap();
+        assert_eq!(ident.color, 0xffff_8fab);
+        assert_eq!(ident.avatar, Some(sanitized.clone()));
+        let map = hub.peer_avatars_for_tab(1);
+        assert_eq!(map.get(&joined.peer_id), Some(&sanitized));
     }
 }

@@ -2196,7 +2196,10 @@ async fn ws_handler(
     };
     let read_only = is_read_only(&headers);
     let viewer_name = viewer_name_from_headers(&headers);
-    ws.on_upgrade(move |socket| handle_ws_socket(socket, state, viewer, read_only, viewer_name))
+    let viewer_avatar = viewer_avatar_from_headers(&headers);
+    ws.on_upgrade(move |socket| {
+        handle_ws_socket(socket, state, viewer, read_only, viewer_name, viewer_avatar)
+    })
 }
 
 /// `GET /media-stream`: dedicated HTTP/3-friendly streaming media lane carrying
@@ -2312,7 +2315,7 @@ async fn surface_ws_handler(
     };
     let read_only = is_read_only(&headers);
     ws.on_upgrade(move |socket| {
-        handle_ws_socket(socket, state, Viewer::Surface { tab_id }, read_only, None)
+        handle_ws_socket(socket, state, Viewer::Surface { tab_id }, read_only, None, None)
     })
 }
 
@@ -2330,6 +2333,21 @@ pub(crate) fn viewer_name_from_headers(headers: &HeaderMap) -> Option<String> {
         .get("x-browsish-viewer-name")
         .and_then(|v| v.to_str().ok())
         .and_then(multiplayer::sanitize_display_name)
+}
+
+/// Optional Bouncer procedural avatar JSON supplied by the trusted edge proxy.
+pub(crate) fn viewer_avatar_from_headers(headers: &HeaderMap) -> Option<Value> {
+    headers
+        .get("x-browsish-viewer-avatar")
+        .and_then(|v| v.to_str().ok())
+        .and_then(multiplayer::sanitize_viewer_avatar)
+}
+
+/// Broadcasts the latest `CollabState` (including active peer Bouncer avatars) to every viewer on `tab_id`.
+pub(crate) fn broadcast_collab_for_tab(state: &AppState, tab_id: u32) {
+    let avatars = state.multiplayer.peer_avatars_for_tab(tab_id);
+    let frame = state.collab.encoded_state_for_tab_with_avatars(tab_id, avatars);
+    state.multiplayer.broadcast_to_tab(tab_id, &frame);
 }
 
 async fn list_tabs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -2950,6 +2968,7 @@ async fn handle_ws_socket(
     viewer: Viewer,
     read_only: bool,
     viewer_name: Option<String>,
+    viewer_avatar: Option<Value>,
 ) {
     let session_id = format!(
         "sess-{:x}",
@@ -2975,6 +2994,7 @@ async fn handle_ws_socket(
             viewer,
             read_only,
             viewer_name,
+            viewer_avatar,
         )
         .await
     });
@@ -3026,9 +3046,10 @@ pub async fn drive_session(
         requested_tab: None,
         media_split: false,
     };
-    let _ = drive_viewer(session_id, inbound_rx, outbound_tx, state, page, false, None).await;
+    let _ = drive_viewer(session_id, inbound_rx, outbound_tx, state, page, false, None, None).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_viewer(
     session_id: &str,
     inbound_rx: mpsc::Receiver<Vec<u8>>,
@@ -3037,6 +3058,7 @@ async fn drive_viewer(
     viewer: Viewer,
     read_only: bool,
     viewer_name: Option<String>,
+    viewer_avatar: Option<Value>,
 ) -> SessionExit {
     let _client = state.activity.enter_client();
     let chromium = matches!(
@@ -3058,6 +3080,7 @@ async fn drive_viewer(
                 read_only,
                 media_split,
                 viewer_name,
+                viewer_avatar,
             )
             .await
         }
@@ -3069,6 +3092,7 @@ async fn drive_viewer(
                 state,
                 read_only,
                 viewer_name,
+                viewer_avatar,
             )
             .await;
             SessionExit::Normal
@@ -3084,6 +3108,7 @@ async fn drive_viewer(
                 read_only,
                 media_split,
                 viewer_name,
+                viewer_avatar,
             )
             .await
         }
@@ -3113,6 +3138,7 @@ async fn drive_chromium_session(
     read_only: bool,
     media_split: bool,
     viewer_name: Option<String>,
+    viewer_avatar: Option<Value>,
 ) -> SessionExit {
     let sub_filter = if media_split {
         SubscriberFilter::UiOnly
@@ -3134,9 +3160,13 @@ async fn drive_chromium_session(
     let mut hello_received = false;
     let mut last_media_kbps: u32 = 0;
 
-    let peer = state
-        .multiplayer
-        .join(out_tx.clone(), read_only, None, viewer_name.as_deref());
+    let peer = state.multiplayer.join_with_avatar(
+        out_tx.clone(),
+        read_only,
+        None,
+        viewer_name.as_deref(),
+        viewer_avatar,
+    );
     let peer_id = peer.peer_id;
     let client_id = u64::from(peer_id);
 
@@ -3340,7 +3370,7 @@ async fn drive_chromium_session(
                                 session.apply_last_mile_kbps(last_media_kbps);
                             }
                             active = Some((tab_id, session, sub_id));
-                            let _ = out_tx.try_send(state.collab.encoded_state_for_tab(tab_id));
+                            broadcast_collab_for_tab(&state, tab_id);
                             // A requested tab can become active without a tab list change.
                             state.focus_active_tab();
                         }
@@ -3385,10 +3415,10 @@ async fn drive_chromium_session(
                         ClientMessage::CollabAction { payload_json } => {
                             let cur_tid = active.as_ref().map_or(1, |(tid, _, _)| *tid);
                             if let Some(author) = state.multiplayer.peer_identity(peer_id)
-                                && let Some((tid, frame)) =
+                                && let Some((tid, _)) =
                                     state.collab.apply_action(&author, None, cur_tid, &payload_json)
                             {
-                                state.multiplayer.broadcast_to_tab(tid, &frame);
+                                broadcast_collab_for_tab(&state, tid);
                             }
                         }
                         ClientMessage::TabCreate { url } => {
@@ -3438,7 +3468,7 @@ async fn drive_chromium_session(
                                         s.apply_last_mile_kbps(last_media_kbps);
                                     }
                                     active = Some((tab_id, s, sub_id));
-                                    let _ = out_tx.try_send(state.collab.encoded_state_for_tab(tab_id));
+                                    broadcast_collab_for_tab(&state, tab_id);
                                 }
                                 Err(err) => {
                                     tracing::error!(%session_id, %err, "failed to create tab");
@@ -3480,7 +3510,7 @@ async fn drive_chromium_session(
                                     s.apply_last_mile_kbps(last_media_kbps);
                                 }
                                 active = Some((tab_id, s, sub_id));
-                                let _ = out_tx.try_send(state.collab.encoded_state_for_tab(tab_id));
+                                broadcast_collab_for_tab(&state, tab_id);
                             }
                         }
                         ClientMessage::TabClose { tab_id } => {
@@ -3739,6 +3769,7 @@ async fn drive_synthetic_session(
     state: Arc<AppState>,
     read_only: bool,
     viewer_name: Option<String>,
+    viewer_avatar: Option<Value>,
 ) {
     if out_tx
         .send(encode_server_message(&hello_ack(session_id)))
@@ -3771,9 +3802,13 @@ async fn drive_synthetic_session(
         }
     }
 
-    let peer = state
-        .multiplayer
-        .join(out_tx.clone(), read_only, None, viewer_name.as_deref());
+    let peer = state.multiplayer.join_with_avatar(
+        out_tx.clone(),
+        read_only,
+        None,
+        viewer_name.as_deref(),
+        viewer_avatar,
+    );
     let peer_id = peer.peer_id;
     let mut attached = false;
 
@@ -3824,7 +3859,7 @@ async fn drive_synthetic_session(
                         }
                         room.attach(peer_id, out_tx.clone());
                         attached = true;
-                        let _ = out_tx.try_send(state.collab.encoded_state_for_tab(1));
+                        broadcast_collab_for_tab(&state, 1);
                     }
                     ClientMessage::ViewportResize {
                         viewport_w,
@@ -3866,10 +3901,10 @@ async fn drive_synthetic_session(
                     }
                     ClientMessage::CollabAction { payload_json } => {
                         if let Some(author) = state.multiplayer.peer_identity(peer_id)
-                            && let Some((tid, frame)) =
+                            && let Some((tid, _)) =
                                 state.collab.apply_action(&author, None, 1, &payload_json)
                         {
-                            state.multiplayer.broadcast_to_tab(tid, &frame);
+                            broadcast_collab_for_tab(&state, tid);
                         }
                     }
                     ClientMessage::Navigate { url } => {

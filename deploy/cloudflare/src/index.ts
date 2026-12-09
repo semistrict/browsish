@@ -218,6 +218,8 @@ const TRUSTED_TAB_HEADER = "x-browsish-tab";
 const TRUSTED_SITE_HEADER = "x-browsish-site";
 /** Signed-in viewer display name forwarded to multiplayer presence (stripped from untrusted clients). */
 const TRUSTED_VIEWER_NAME_HEADER = "x-browsish-viewer-name";
+/** Signed-in viewer Bouncer avatar JSON forwarded to multiplayer presence (stripped from untrusted clients). */
+const TRUSTED_VIEWER_AVATAR_HEADER = "x-browsish-viewer-avatar";
 
 class QuotaExceededError extends Error {
   readonly quota: UserQuotaSummary;
@@ -533,6 +535,7 @@ function buildInjectedClientSnippet(params: {
   hasDashboard?: boolean;
   account?: {
     identity: string;
+    avatarUrl?: string | null;
     isAdmin: boolean;
     issuerHost: string;
     mcpUrl: string;
@@ -1343,6 +1346,20 @@ function buildInjectedClientSnippet(params: {
         color: #94a3b8;
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       }
+      .browsish-acct-who {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+        flex: 1 1 auto;
+      }
+      .browsish-acct-avatar {
+        width: 22px;
+        height: 22px;
+        border-radius: 999px;
+        flex: 0 0 auto;
+        display: block;
+      }
       .browsish-acct-id {
         overflow: hidden;
         text-overflow: ellipsis;
@@ -1544,11 +1561,23 @@ function buildInjectedClientSnippet(params: {
     if (CFG.hasDashboard && CFG.account && menuCloudSlot) {
       const acctRow = document.createElement("div");
       acctRow.className = "browsish-acct-row";
+      const acctWho = document.createElement("span");
+      acctWho.className = "browsish-acct-who";
+      if (CFG.account.avatarUrl) {
+        const av = document.createElement("img");
+        av.className = "browsish-acct-avatar";
+        av.src = CFG.account.avatarUrl;
+        av.alt = "";
+        av.width = 22;
+        av.height = 22;
+        acctWho.appendChild(av);
+      }
       const acctId = document.createElement("span");
       acctId.className = "browsish-acct-id";
       acctId.textContent = CFG.account.identity;
       acctId.title = "Signed in via " + CFG.account.issuerHost;
-      acctRow.appendChild(acctId);
+      acctWho.appendChild(acctId);
+      acctRow.appendChild(acctWho);
       const pills = document.createElement("span");
       pills.className = "browsish-acct-pills";
       if (CFG.account.isAdmin) {
@@ -2671,6 +2700,17 @@ function buildInjectedClientSnippet(params: {
           group.appendChild(btnReset);
         }
 
+        const btnAvatar = document.createElement("button");
+        btnAvatar.type = "button";
+        btnAvatar.className = "browsish-share-btn";
+        btnAvatar.textContent = menuCloudSlot ? "Change avatar" : "avatar";
+        btnAvatar.title = "Pick or shuffle your avatar on Bouncer";
+        btnAvatar.addEventListener("click", () => {
+          closeChromeMenu();
+          window.location.href = "/auth/login?return_to=" + encodeURIComponent(window.location.pathname + window.location.search);
+        });
+        group.appendChild(btnAvatar);
+
         const btnSignOut = document.createElement("button");
         btnSignOut.type = "button";
         btnSignOut.className = "browsish-share-btn";
@@ -2716,10 +2756,22 @@ function buildInjectedClientSnippet(params: {
         const hdr = document.createElement("div");
         hdr.className = "browsish-acct-row";
         hdr.style.padding = "0";
+        const who = document.createElement("span");
+        who.className = "browsish-acct-who";
+        if (CFG.account.avatarUrl) {
+          const av = document.createElement("img");
+          av.className = "browsish-acct-avatar";
+          av.src = CFG.account.avatarUrl;
+          av.alt = "";
+          av.width = 22;
+          av.height = 22;
+          who.appendChild(av);
+        }
         const idSpan = document.createElement("span");
         idSpan.className = "browsish-acct-id";
         idSpan.textContent = CFG.account.identity;
-        hdr.appendChild(idSpan);
+        who.appendChild(idSpan);
+        hdr.appendChild(who);
         const pills = document.createElement("span");
         pills.className = "browsish-acct-pills";
         if (CFG.account.isAdmin) {
@@ -2805,6 +2857,10 @@ function buildInjectedClientSnippet(params: {
             if (resetBtn) resetBtn.click();
           });
         }
+        addMobileBtn("Change avatar", { full: true }, () => {
+          closeMobileDrawer();
+          window.location.href = "/auth/login?return_to=" + encodeURIComponent(window.location.pathname + window.location.search);
+        });
         addMobileBtn("Sign out", { full: true }, () => {
           closeMobileDrawer();
           const form = document.createElement("form");
@@ -4499,6 +4555,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     const tab = request.headers.get(TRUSTED_TAB_HEADER);
     const site = tab ? request.headers.get(TRUSTED_SITE_HEADER) : null;
     const viewerName = request.headers.get(TRUSTED_VIEWER_NAME_HEADER);
+    const viewerAvatar = request.headers.get(TRUSTED_VIEWER_AVATAR_HEADER);
     if (!instanceId || (mode !== "r" && mode !== "rw")) {
       return new Response("Forbidden\n", { status: 403 });
     }
@@ -5612,6 +5669,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     forwarded.headers.delete(TRUSTED_TAB_HEADER);
     forwarded.headers.delete(TRUSTED_SITE_HEADER);
     forwarded.headers.delete(TRUSTED_VIEWER_NAME_HEADER);
+    forwarded.headers.delete(TRUSTED_VIEWER_AVATAR_HEADER);
     if (mode === "r") {
       forwarded.headers.set("x-browsish-readonly", "1");
     }
@@ -5621,6 +5679,9 @@ export class BrowsishContainer extends DurableObject<Env> {
     }
     if (viewerName) {
       forwarded.headers.set(TRUSTED_VIEWER_NAME_HEADER, viewerName);
+    }
+    if (viewerAvatar) {
+      forwarded.headers.set(TRUSTED_VIEWER_AVATAR_HEADER, viewerAvatar);
     }
 
     if (isWsUpgrade) {
@@ -7133,10 +7194,14 @@ async function serveInstance(params: {
   doRequest.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
   doRequest.headers.delete(TRUSTED_OWNER_SUB_HEADER);
   doRequest.headers.delete(TRUSTED_VIEWER_NAME_HEADER);
+  doRequest.headers.delete(TRUSTED_VIEWER_AVATAR_HEADER);
   if (session) {
     const rawName = formatBouncerDisplayName(session);
     if (rawName) {
       doRequest.headers.set(TRUSTED_VIEWER_NAME_HEADER, rawName);
+    }
+    if (session.avatar) {
+      doRequest.headers.set(TRUSTED_VIEWER_AVATAR_HEADER, JSON.stringify(session.avatar));
     }
   }
   if (tab) {
@@ -7230,6 +7295,7 @@ async function serveInstance(params: {
     let trackedRecord: UserInstanceRecord | null = null;
     let accountInfo: {
       identity: string;
+      avatarUrl: string | null;
       isAdmin: boolean;
       issuerHost: string;
       mcpUrl: string;
@@ -7266,6 +7332,7 @@ async function serveInstance(params: {
           : null;
       accountInfo = {
         identity,
+        avatarUrl: session.avatar?.url ?? null,
         isAdmin: Boolean(session.isAdmin),
         issuerHost,
         mcpUrl: `${origin.replace(/\/+$/, "")}/mcp`,

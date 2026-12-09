@@ -9,6 +9,7 @@ import {
   type MultiplayerPeer,
 } from "./bvs/types.ts";
 import { computeMultiplayerSceneFit } from "./renderer/viewport.ts";
+import { hasBouncerAvatar, renderPeerAvatarSvg } from "./avatar.ts";
 
 export const MP_NAME_STORAGE_KEY = "browsish.mp.name";
 
@@ -232,6 +233,8 @@ export interface MultiplayerCallbacks {
 interface CursorVisual {
   root: HTMLDivElement;
   svg: SVGSVGElement;
+  avatarEl: HTMLSpanElement;
+  avatarKey: string;
   label: HTMLSpanElement;
   typing: HTMLSpanElement;
   ring: HTMLDivElement;
@@ -252,6 +255,7 @@ const CURSOR_ARROW_SVG = `<svg viewBox="0 0 22 22" width="20" height="20" aria-h
 export class MultiplayerController {
   private snapshot: MultiplayerSnapshot | null = null;
   private readonly cursors = new Map<number, CursorVisual>();
+  private readonly peerAvatars = new Map<number, unknown>();
   private readonly cursorLayer: HTMLDivElement;
   private readonly boundsLayer: HTMLDivElement;
   private readonly scrollbarEl: HTMLDivElement;
@@ -433,6 +437,21 @@ export class MultiplayerController {
 
   getSavedName(): string {
     return this.savedName;
+  }
+
+  /** Updates connected peers' Bouncer procedural avatars (keyed by peerId). */
+  setPeerAvatars(avatars: Record<string, unknown> | null | undefined): void {
+    this.peerAvatars.clear();
+    if (avatars && typeof avatars === "object") {
+      for (const [key, val] of Object.entries(avatars)) {
+        const pid = Number(key);
+        if (Number.isFinite(pid) && hasBouncerAvatar(val)) {
+          this.peerAvatars.set(pid, val);
+        }
+      }
+    }
+    this.renderChrome();
+    this.syncCursors();
   }
 
   getSnapshot(): MultiplayerSnapshot | null {
@@ -702,10 +721,17 @@ export class MultiplayerController {
     for (const p of seatedPeers.slice(0, st.maxSeats)) {
       const dot = document.createElement("span");
       dot.className = "mp-avatar-dot";
-      dot.style.background = argbToCssHex(p.color);
+      const color = argbToCssHex(p.color);
+      const av = this.peerAvatars.get(p.peerId);
+      if (av) {
+        dot.classList.add("has-avatar");
+        dot.innerHTML = renderPeerAvatarSvg(av, p.name, color, 20, { title: p.name });
+      } else {
+        dot.style.background = color;
+        dot.textContent = peerInitials(p.name, p.seat);
+      }
       if (p.peerId === st.selfPeerId) dot.classList.add("self");
       if ((p.flags & PEER_FLAG_TYPING) !== 0 || p.buttons !== 0) dot.classList.add("active");
-      dot.textContent = peerInitials(p.name, p.seat);
       stack.appendChild(dot);
     }
     const count = document.createElement("span");
@@ -740,13 +766,22 @@ export class MultiplayerController {
 
       const left = document.createElement("div");
       left.className = "mp-peer-left";
-      const swatch = document.createElement("span");
-      swatch.className = "mp-peer-swatch";
-      swatch.style.background = color;
+      const av = this.peerAvatars.get(p.peerId);
+      if (av) {
+        const avEl = document.createElement("span");
+        avEl.className = "mp-peer-avatar";
+        avEl.innerHTML = renderPeerAvatarSvg(av, p.name, color, 20, { title: p.name });
+        left.appendChild(avEl);
+      } else {
+        const swatch = document.createElement("span");
+        swatch.className = "mp-peer-swatch";
+        swatch.style.background = color;
+        left.appendChild(swatch);
+      }
       const nameSpan = document.createElement("span");
       nameSpan.className = "mp-peer-name";
       nameSpan.textContent = isSelf ? `${p.name} (you)` : p.name;
-      left.append(swatch, nameSpan);
+      left.append(nameSpan);
 
       if ((p.flags & PEER_FLAG_TYPING) !== 0) {
         const badge = document.createElement("span");
@@ -864,12 +899,15 @@ export class MultiplayerController {
         const pill = document.createElement("div");
         pill.className = "mp-cursor-pill";
         pill.style.background = color;
+        const avatarEl = document.createElement("span");
+        avatarEl.className = "mp-cursor-avatar";
+        avatarEl.hidden = true;
         const label = document.createElement("span");
         label.className = "mp-cursor-name";
         const typing = document.createElement("span");
         typing.className = "mp-cursor-typing";
         typing.textContent = "•••";
-        pill.append(label, typing);
+        pill.append(avatarEl, label, typing);
 
         root.append(ring, svgWrap, pill);
         this.cursorLayer.appendChild(root);
@@ -877,6 +915,8 @@ export class MultiplayerController {
         vis = {
           root,
           svg,
+          avatarEl,
+          avatarKey: "",
           label,
           typing,
           ring,
@@ -905,6 +945,22 @@ export class MultiplayerController {
         vis.targetY = p.cursorY;
         if (Math.hypot(vis.targetX - vis.curX, vis.targetY - vis.curY) > 0.4) {
           needsAnim = true;
+        }
+      }
+
+      const peerAv = this.peerAvatars.get(p.peerId);
+      const nextAvKey = peerAv ? JSON.stringify(peerAv) : "";
+      if (vis.avatarKey !== nextAvKey) {
+        vis.avatarKey = nextAvKey;
+        if (peerAv) {
+          vis.avatarEl.innerHTML = renderPeerAvatarSvg(peerAv, p.name, color, 16, {
+            title: p.name,
+            shapeOverride: "none",
+          });
+          vis.avatarEl.hidden = false;
+        } else {
+          vis.avatarEl.replaceChildren();
+          vis.avatarEl.hidden = true;
         }
       }
 

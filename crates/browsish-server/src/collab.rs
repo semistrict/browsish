@@ -36,6 +36,8 @@ pub struct MarkupReply {
     pub author_seat: u8,
     pub author_color: u32,
     pub author_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar: Option<serde_json::Value>,
     pub created_at_ms: u64,
     pub text: String,
 }
@@ -49,6 +51,8 @@ pub struct MarkupItem {
     pub author_seat: u8,
     pub author_color: u32,
     pub author_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar: Option<serde_json::Value>,
     pub created_at_ms: u64,
     pub kind: MarkupKind,
     pub color: String,
@@ -72,6 +76,8 @@ pub struct ChatMessage {
     pub author_seat: u8,
     pub author_color: u32,
     pub author_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar: Option<serde_json::Value>,
     pub created_at_ms: u64,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,6 +94,8 @@ pub struct TypingPeer {
     pub peer_id: u32,
     pub name: String,
     pub color: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -302,6 +310,8 @@ pub struct TabCollabSnapshot {
     pub marks: Vec<MarkupItem>,
     pub chat: Vec<ChatMessage>,
     pub typing_peers: Vec<TypingPeer>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub peer_avatars: HashMap<u32, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -430,13 +440,13 @@ struct TabCollabState {
     next_pin_number: u32,
     marks: Vec<MarkupItem>,
     chat: Vec<ChatMessage>,
-    typing: HashMap<u32, (String, u32, Instant)>,
+    typing: HashMap<u32, (String, u32, Option<serde_json::Value>, Instant)>,
 }
 
 impl TabCollabState {
     fn prune_typing(&mut self, now: Instant) {
         self.typing
-            .retain(|_, (_, _, at)| now.saturating_duration_since(*at) < CHAT_TYPING_TTL);
+            .retain(|_, (_, _, _, at)| now.saturating_duration_since(*at) < CHAT_TYPING_TTL);
     }
 
     fn snapshot(&mut self, tab_id: u32, now: Instant) -> TabCollabSnapshot {
@@ -444,10 +454,11 @@ impl TabCollabState {
         let mut typing_peers: Vec<TypingPeer> = self
             .typing
             .iter()
-            .map(|(&peer_id, (name, color, _))| TypingPeer {
+            .map(|(&peer_id, (name, color, avatar, _))| TypingPeer {
                 peer_id,
                 name: name.clone(),
                 color: *color,
+                avatar: avatar.clone(),
             })
             .collect();
         typing_peers.sort_by_key(|p| p.peer_id);
@@ -456,6 +467,7 @@ impl TabCollabState {
             marks: self.marks.clone(),
             chat: self.chat.clone(),
             typing_peers,
+            peer_avatars: HashMap::new(),
         }
     }
 }
@@ -481,6 +493,7 @@ impl CollabHub {
                 marks: Vec::new(),
                 chat: Vec::new(),
                 typing_peers: Vec::new(),
+                peer_avatars: HashMap::new(),
             },
         }
     }
@@ -497,14 +510,25 @@ impl CollabHub {
         ids
     }
 
-    /// Encodes a `ServerMessage::CollabState` frame for `tab_id`.
-    pub fn encoded_state_for_tab(&self, tab_id: u32) -> Vec<u8> {
-        let snap = self.snapshot_for_tab(tab_id);
+    /// Encodes a `ServerMessage::CollabState` frame for `tab_id`, attaching active peer avatars.
+    pub fn encoded_state_for_tab_with_avatars(
+        &self,
+        tab_id: u32,
+        peer_avatars: HashMap<u32, serde_json::Value>,
+    ) -> Vec<u8> {
+        let mut snap = self.snapshot_for_tab(tab_id);
+        snap.peer_avatars = peer_avatars;
         let payload_json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
         encode_server_message(&ServerMessage::CollabState {
             tab_id,
             payload_json,
         })
+    }
+
+    /// Encodes a `ServerMessage::CollabState` frame for `tab_id`.
+    #[allow(dead_code)]
+    pub fn encoded_state_for_tab(&self, tab_id: u32) -> Vec<u8> {
+        self.encoded_state_for_tab_with_avatars(tab_id, HashMap::new())
     }
 
     /// Applies a JSON-encoded `CollabAction` from `author` on `effective_tab_id`.
@@ -580,6 +604,7 @@ impl CollabHub {
                     author_seat: author.seat,
                     author_color: author.color,
                     author_name: author.name.clone(),
+                    author_avatar: author.avatar.clone(),
                     created_at_ms: ts_ms,
                     kind,
                     color: sanitize_hex_color(&color, author.color),
@@ -608,6 +633,7 @@ impl CollabHub {
                         author_seat: author.seat,
                         author_color: author.color,
                         author_name: author.name.clone(),
+                        author_avatar: author.avatar.clone(),
                         created_at_ms: ts_ms,
                         text: comment_text,
                         pin_mark_id: Some(id),
@@ -640,6 +666,7 @@ impl CollabHub {
                     author_seat: author.seat,
                     author_color: author.color,
                     author_name: author.name.clone(),
+                    author_avatar: author.avatar.clone(),
                     created_at_ms: ts_ms,
                     text: clean,
                 });
@@ -693,6 +720,7 @@ impl CollabHub {
                     author_seat: author.seat,
                     author_color: author.color,
                     author_name: author.name.clone(),
+                    author_avatar: author.avatar.clone(),
                     created_at_ms: ts_ms,
                     text: clean,
                     pin_mark_id: linked_mark.map(|m| m.id),
@@ -708,8 +736,10 @@ impl CollabHub {
             }
             CollabAction::ChatTyping { typing, .. } => {
                 if typing {
-                    st.typing
-                        .insert(author.peer_id, (author.name.clone(), author.color, now));
+                    st.typing.insert(
+                        author.peer_id,
+                        (author.name.clone(), author.color, author.avatar.clone(), now),
+                    );
                     true
                 } else {
                     st.typing.remove(&author.peer_id).is_some()
@@ -768,6 +798,7 @@ mod tests {
             seat: (id - 1) as u8,
             color: 0xff38_bdf8,
             name: name.to_owned(),
+            avatar: None,
         }
     }
 

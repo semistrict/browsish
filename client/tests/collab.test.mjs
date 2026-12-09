@@ -46,7 +46,7 @@ test("buildSmoothSvgPath and buildArrowHeadPath generate valid SVG geometry", ()
   assert.equal(buildArrowHeadPath(5, 5, 5, 5, 12), "");
 });
 
-test("renderProceduralAvatarSvg is deterministic and safe for arbitrary seeds", () => {
+test("renderProceduralAvatarSvg uses Bouncer avatar spec when valid and falls back safely", () => {
   const a1 = renderProceduralAvatarSvg("Ada Lovelace", "#38bdf8");
   const a2 = renderProceduralAvatarSvg("Ada Lovelace", "#38bdf8");
   const b = renderProceduralAvatarSvg("Grace Hopper", "#fb7185");
@@ -54,6 +54,20 @@ test("renderProceduralAvatarSvg is deterministic and safe for arbitrary seeds", 
   assert.notEqual(a1, b);
   assert.ok(a1.startsWith("<svg "));
   assert.ok(a1.endsWith("</svg>"));
+
+  const bouncerAvatar = {
+    style: "critter",
+    shape: "circle",
+    palette: ["#ff8fab", "#ffd166", "#06d6a0"],
+    seed: "AAAAAAAAAAAAAAAAAAAAAA",
+    color: "#ff8fab",
+    url: "https://bouncer.semistrict.com/avatar/v1/critter/circle/ff8fab.ffd166.06d6a0/AAAAAAAAAAAAAAAAAAAAAA.svg",
+  };
+  const bouncerSvg = renderProceduralAvatarSvg("Ada Lovelace", "#38bdf8", bouncerAvatar);
+  assert.ok(bouncerSvg.startsWith("<svg "));
+  assert.ok(bouncerSvg.endsWith("</svg>"));
+  assert.notEqual(bouncerSvg, a1);
+  assert.ok(bouncerSvg.includes("<title>Ada Lovelace</title>"));
 });
 
 test("BVS codec encodes CollabAction (0x92) and decodes CollabState (0x18)", () => {
