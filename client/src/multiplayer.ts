@@ -127,6 +127,95 @@ export function visibleRemotePeers(
   });
 }
 
+export interface SharedTabLinkSummary {
+  tabId: number;
+  canView: boolean;
+  canControl: boolean;
+  lockedSites: string[];
+  unlocked: boolean;
+  opened: boolean;
+}
+
+export interface TabShareBadgeInfo {
+  shared: boolean;
+  live: boolean;
+  canControl: boolean;
+  livePeers: MultiplayerPeer[];
+  shareLink: SharedTabLinkSummary | null;
+  label: string;
+  detail: string;
+}
+
+/**
+ * Computes whether a tab in the left sidebar is shared — either because other multiplayer
+ * viewers/controllers are currently on it, or because it has an active share link — along
+ * with the inline badge label and detailed hover tooltip.
+ */
+export function computeTabShareInfo(
+  tabId: number,
+  activeTabId: number,
+  totalTabs: number,
+  mp: MultiplayerSnapshot | null,
+  sharedLinksByTab: ReadonlyMap<number, SharedTabLinkSummary>,
+): TabShareBadgeInfo {
+  const livePeers = mp
+    ? mp.peers.filter((p) => {
+        if (p.peerId === mp.selfPeerId) return false;
+        if (p.tabId === tabId) return true;
+        return p.tabId === 0 && (totalTabs === 1 || tabId === activeTabId);
+      })
+    : [];
+  const shareLink = sharedLinksByTab.get(tabId) ?? null;
+
+  if (livePeers.length === 0 && !shareLink) {
+    return {
+      shared: false,
+      live: false,
+      canControl: false,
+      livePeers: [],
+      shareLink: null,
+      label: "",
+      detail: "",
+    };
+  }
+
+  const live = livePeers.length > 0;
+  const anyLiveControl = livePeers.some(
+    (p) => p.seat !== SEAT_SPECTATOR && (p.flags & PEER_FLAG_READ_ONLY) === 0,
+  );
+  const canControl = anyLiveControl || Boolean(shareLink?.canControl);
+
+  const label = live && livePeers.length > 1 ? `Shared · ${livePeers.length}` : "Shared";
+
+  const parts: string[] = [];
+  if (live) {
+    const names = livePeers.map((p) =>
+      p.name.trim() || (p.seat === SEAT_SPECTATOR ? "Viewer" : `Player ${p.seat + 1}`),
+    );
+    const access = anyLiveControl ? "can control" : "view only";
+    parts.push(`Live with ${names.join(", ")} (${access})`);
+  }
+  if (shareLink) {
+    const kind = shareLink.canControl ? "Control link active" : "View link active";
+    const scope = shareLink.unlocked
+      ? " (any site)"
+      : shareLink.lockedSites.length > 0
+        ? ` (locked to ${shareLink.lockedSites.join(", ")})`
+        : "";
+    parts.push(`${kind}${scope}`);
+  }
+
+  return {
+    shared: true,
+    live,
+    canControl,
+    livePeers,
+    shareLink,
+    label,
+    detail: `Shared tab — ${parts.join(" · ")}`,
+  };
+}
+
 export interface MultiplayerCallbacks {
   pageToView: (x: number, y: number) => { x: number; y: number };
   getLocalViewport: () => { w: number; h: number };

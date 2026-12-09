@@ -7,12 +7,14 @@ import {
 } from "../src/bvs/codec.ts";
 import {
   PEER_FLAG_CURSOR_VISIBLE,
+  PEER_FLAG_READ_ONLY,
   PEER_FLAG_TYPING,
   SEAT_SPECTATOR,
 } from "../src/bvs/types.ts";
 import {
   argbToCssHex,
   computeOneToOneZoom,
+  computeTabShareInfo,
   emptyDocHeightState,
   peerInitials,
   reconcileDocumentContentHeight,
@@ -230,4 +232,63 @@ test("reconcileDocumentContentHeight prevents infinite scroll feedback loops on 
   // 100vh-coupled stretch right after viewport growth (dv=+1600, dc=+1600 -> 5200) is ignored
   st = reconcileDocumentContentHeight(st, 3600, 5200, true);
   assert.equal(st.docH, 3600);
+});
+
+test("computeTabShareInfo highlights tabs with live peers or active share links", () => {
+  const emptyLinks = new Map();
+  const basePeer = {
+    color: 0xff38bdf8,
+    viewportW: 1280,
+    viewportH: 800,
+    scrollY: 0,
+    cursorX: 0,
+    cursorY: 0,
+    cursorKind: 0,
+    buttons: 0,
+    clickSeq: 0,
+  };
+  const mp = {
+    selfPeerId: 1,
+    maxSeats: 4,
+    sharedViewportW: 1280,
+    sharedViewportH: 800,
+    peers: [
+      { ...basePeer, peerId: 1, seat: 0, name: "Alice", tabId: 1, flags: 0 },
+      { ...basePeer, peerId: 2, seat: 1, name: "Bob", tabId: 2, flags: 0 },
+      { ...basePeer, peerId: 3, seat: SEAT_SPECTATOR, name: "Guest", tabId: 2, flags: PEER_FLAG_READ_ONLY },
+    ],
+  };
+
+  // Tab 1 has only self and no share link -> not shared.
+  const t1 = computeTabShareInfo(1, 1, 3, mp, emptyLinks);
+  assert.equal(t1.shared, false);
+
+  // Tab 2 has 2 live peers (Bob + Guest) even while Alice is viewing Tab 1.
+  const t2 = computeTabShareInfo(2, 1, 3, mp, emptyLinks);
+  assert.equal(t2.shared, true);
+  assert.equal(t2.live, true);
+  assert.equal(t2.canControl, true);
+  assert.equal(t2.label, "Shared · 2");
+  assert.match(t2.detail, /Bob, Guest/);
+
+  // Tab 3 has no live peers, but has an active site-locked view link.
+  const links = new Map([
+    [
+      3,
+      {
+        tabId: 3,
+        canView: true,
+        canControl: false,
+        lockedSites: ["ycombinator.com"],
+        unlocked: false,
+        opened: false,
+      },
+    ],
+  ]);
+  const t3 = computeTabShareInfo(3, 1, 3, mp, links);
+  assert.equal(t3.shared, true);
+  assert.equal(t3.live, false);
+  assert.equal(t3.canControl, false);
+  assert.equal(t3.label, "Shared");
+  assert.match(t3.detail, /View link active \(locked to ycombinator\.com\)/);
 });

@@ -2,7 +2,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Capability } from "./capability_link.ts";
-import { type LinkRecord, LinkStore } from "./link_registry.ts";
+import { type LinkRecord, LinkStore, type SharedTabLinkSummary } from "./link_registry.ts";
 
 const COLLECT_EVERY_MS = 24 * 60 * 60 * 1000;
 
@@ -28,6 +28,10 @@ export class BrowsishLinks extends DurableObject<Record<string, unknown>> {
 
   async markOpened(id: string): Promise<void> {
     this.store.markOpened(id);
+  }
+
+  async listSharedTabs(instanceId: string, bootId: string): Promise<SharedTabLinkSummary[]> {
+    return this.store.listSharedTabs(instanceId, bootId, Math.floor(Date.now() / 1000));
   }
 
   async alarm(): Promise<void> {

@@ -58,6 +58,7 @@ import {
   mintShortLinkUrl,
   resolveShortLink,
   SHORT_LINK_RE,
+  shardOfInstance,
   shardOfLink,
 } from "./link_registry.ts";
 import {
@@ -489,6 +490,8 @@ function agentTextHeaders(): HeadersInit {
 
 /** Under a link's base path: mints fresh links to its browser for the Share buttons. */
 const SHARE_LINKS_PATH = "/_browsish/share-links";
+/** Under a full-browser link's base path: lists tabs of the current boot with active share links. */
+const SHARED_TABS_PATH = "/_browsish/shared-tabs";
 
 const MACOS_DOWNLOAD_URL =
   "https://github.com/semistrict/browsish/releases/latest/download/Browsish-macOS-arm64.dmg";
@@ -500,6 +503,8 @@ function buildInjectedClientSnippet(params: {
   instanceLabel?: string | null;
   /** Where the Share buttons mint fresh links (see SHARE_LINKS_PATH). */
   shareLinksPath: string;
+  /** Where the sidebar checks which tabs have active share links (whole-browser links only). */
+  sharedTabsPath: string | null;
   /** The page is a tab link's: it shows one tab. */
   tabLink: boolean;
   /** The site a tab link is locked to, if it is. */
@@ -732,12 +737,14 @@ function buildInjectedClientSnippet(params: {
     const shown = document.body.dataset.tabId;
     if (shown) query.set("tab", shown);
     if (!shareLocked) query.set("site", "any");
+    query.set("mode", which === "readWriteUrl" ? "rw" : "r");
     const qs = query.toString();
     return fetch(CFG.shareLinksPath + (qs ? "?" + qs : ""), { cache: "no-store" })
       .then((res) =>
         res.json().catch(() => ({})).then((body) => {
           if (!res.ok) throw new Error(body.message || "Could not create a link. Try again.");
           if (typeof body[which] !== "string") throw new Error("Could not create a link. Try again.");
+          window.dispatchEvent(new CustomEvent("browsish:shared-tabs-changed"));
           return { url: body[which], site: typeof body.site === "string" ? body.site : null };
         }),
       );
@@ -1505,6 +1512,10 @@ function buildInjectedClientSnippet(params: {
     // The client names it when the tab leaves the site (main.ts onPageWithheld).
     if (CFG.linkSite) {
       document.body.dataset.linkSite = CFG.linkSite;
+    }
+    if (CFG.sharedTabsPath) {
+      document.body.dataset.sharedTabsPath = CFG.sharedTabsPath;
+      window.dispatchEvent(new CustomEvent("browsish:shared-tabs-changed"));
     }
     if (CFG.mode === "r") {
       document.body.classList.add("browsish-readonly");
@@ -5644,6 +5655,7 @@ function linkRegistry(env: Env): LinkRegistry {
     mint: (name, cap) => shard(name).mint(name, cap),
     get: (name, id) => shard(name).get(id),
     markOpened: (name, id) => shard(name).markOpened(id),
+    listSharedTabs: (name, instanceId, bootId) => shard(name).listSharedTabs(instanceId, bootId),
   };
 }
 
@@ -6920,14 +6932,44 @@ async function serveInstance(params: {
       );
     }
     const target = { instanceId, startUrl, tab: found.tab, site: found.site };
+    const reqMode = url.searchParams.get("mode");
+    const wantRead = reqMode !== "rw";
+    const wantWrite = mode === "rw" && reqMode !== "r";
     const [readUrl, readWriteUrl] = await Promise.all([
-      mintShortLinkUrl(linkRegistry(env), url.origin, { ...target, mode: "r" }),
-      mode === "rw"
+      wantRead
+        ? mintShortLinkUrl(linkRegistry(env), url.origin, { ...target, mode: "r" })
+        : Promise.resolve(null),
+      wantWrite
         ? mintShortLinkUrl(linkRegistry(env), url.origin, { ...target, mode: "rw" })
         : Promise.resolve(null),
     ]);
     return Response.json(
       { readUrl, readWriteUrl, site: found.site },
+      { headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } },
+    );
+  }
+
+  // Lists tabs of the running browser boot that currently have active share links so the
+  // left tab sidebar can mark them clearly even when no recipient is connected yet.
+  if (innerPath === SHARED_TABS_PATH && request.method === "GET") {
+    const res = await env.BROWSISH.getByName(instanceId)
+      .fetch(
+        new Request("http://container/_browsish/internal/tabs", {
+          headers: { [TRUSTED_INSTANCE_HEADER]: instanceId, [TRUSTED_MODE_HEADER]: "r" },
+        }),
+      )
+      .catch(() => null);
+    const info = res?.ok
+      ? ((await res.json().catch(() => null)) as { running?: boolean; boot_id?: string | null } | null)
+      : null;
+    const bootId = info?.running && typeof info.boot_id === "string" ? info.boot_id : null;
+    const registry = linkRegistry(env);
+    const tabs =
+      bootId && registry.listSharedTabs
+        ? await registry.listSharedTabs(shardOfInstance(instanceId), instanceId, bootId)
+        : [];
+    return Response.json(
+      { bootId, tabs },
       { headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } },
     );
   }
@@ -7171,6 +7213,7 @@ async function serveInstance(params: {
       instanceId,
       instanceLabel: trackedRecord?.label ?? null,
       shareLinksPath: `${basePath}${SHARE_LINKS_PATH.slice(1)}`,
+      sharedTabsPath: tab ? null : `${basePath}${SHARED_TABS_PATH.slice(1)}`,
       tabLink: Boolean(tab),
       linkSite: tab ? site : null,
       linkTtlMinutes: LINK_TTL_SEC / 60,

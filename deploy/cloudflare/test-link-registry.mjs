@@ -150,3 +150,51 @@ test("lookups are charged per IPv4 address, or per IPv6 /64", async () => {
   // Without a limiter (local tests), lookups are free.
   await lookupSpender(undefined, req("203.0.113.9"))();
 });
+
+test("listSharedTabs reports active and opened tab links for the current boot only", () => {
+  const store = new LinkStore(memorySql());
+  const boot = "00000189abcdef01";
+  const otherBoot = "00000189abcdef02";
+
+  // Whole-browser link and other boot's tab link must be excluded.
+  store.mint("a", CAP, NOW);
+  store.mint("a", { ...CAP, tab: `${otherBoot}.1`, site: "example.com" }, NOW);
+
+  // Tab 2: locked view-only link, still inside open window.
+  const t2View = store.mint("a", { ...CAP, mode: "r", tab: `${boot}.2`, site: "ycombinator.com" }, NOW);
+  // Tab 5: unlocked control link, opened by a device (stays active even after window closes).
+  const t5Ctrl = store.mint("a", { ...CAP, mode: "rw", tab: `${boot}.5`, site: null }, NOW);
+  store.markOpened(t5Ctrl);
+
+  assert.deepEqual(store.listSharedTabs(CAP.instanceId, boot, NOW), [
+    {
+      tabId: 2,
+      canView: true,
+      canControl: false,
+      lockedSites: ["ycombinator.com"],
+      unlocked: false,
+      opened: false,
+    },
+    {
+      tabId: 5,
+      canView: true,
+      canControl: true,
+      lockedSites: [],
+      unlocked: true,
+      opened: true,
+    },
+  ]);
+
+  // After the open window closes, unopened Tab 2 disappears while opened Tab 5 remains shared.
+  assert.deepEqual(store.listSharedTabs(CAP.instanceId, boot, NOW + LINK_TTL_SEC + 1), [
+    {
+      tabId: 5,
+      canView: true,
+      canControl: true,
+      lockedSites: [],
+      unlocked: true,
+      opened: true,
+    },
+  ]);
+  assert.ok(t2View);
+});

@@ -24,9 +24,12 @@ import {
 } from "./renderer/viewport";
 import { ClickCounter, keyText, modifiersFromEvent, REMOTE_EDIT_CODES, wireButton } from "./input";
 import {
+  computeTabShareInfo,
   emptyDocHeightState,
   MultiplayerController,
   reconcileDocumentContentHeight,
+  type MultiplayerSnapshot,
+  type SharedTabLinkSummary,
 } from "./multiplayer";
 import { createRemoteView, type RemoteView, type RemoteViewEvent } from "./remote_view";
 import { diagnostics } from "./report/diagnostics_log";
@@ -1229,10 +1232,105 @@ async function boot() {
       item: HTMLDivElement;
       iconSlot: HTMLSpanElement;
       titleEl: HTMLSpanElement;
+      sharedBadge: HTMLSpanElement;
+      sharedText: HTMLSpanElement;
       faviconUrl: string;
       isLoading: boolean;
+      baseTooltip: string;
     }
   >();
+
+  let latestMultiplayerSnapshot: MultiplayerSnapshot | null = null;
+  let sharedTabLinks = new Map<number, SharedTabLinkSummary>();
+  let sharedTabLinksFetchInFlight = false;
+
+  const refreshTabShareIndicators = () => {
+    const totalTabs = currentTabs.length;
+    for (const [tabId, entry] of tabElements.entries()) {
+      const info = computeTabShareInfo(
+        tabId,
+        activeTabId,
+        totalTabs,
+        latestMultiplayerSnapshot,
+        sharedTabLinks,
+      );
+      entry.item.classList.toggle("tab-shared", info.shared);
+      entry.item.classList.toggle("tab-shared-live", info.live);
+      entry.item.classList.toggle("tab-shared-control", info.shared && info.canControl);
+      entry.item.dataset.shared = info.shared ? (info.live ? "live" : "link") : "false";
+      if (info.shared) {
+        if (entry.sharedText.textContent !== info.label) {
+          entry.sharedText.textContent = info.label;
+        }
+        entry.sharedBadge.title = info.detail;
+      } else {
+        entry.sharedBadge.removeAttribute("title");
+      }
+      const nextTooltip = info.shared
+        ? `${entry.baseTooltip}\n${info.detail}`
+        : entry.baseTooltip;
+      if (entry.item.title !== nextTooltip) {
+        entry.item.title = nextTooltip;
+      }
+      if (info.shared) {
+        entry.item.setAttribute(
+          "aria-label",
+          `${entry.titleEl.textContent || "Tab"} — ${info.detail}`,
+        );
+      } else {
+        entry.item.removeAttribute("aria-label");
+      }
+    }
+  };
+
+  const fetchSharedTabLinks = async () => {
+    const endpoint = document.body.dataset.sharedTabsPath;
+    if (!endpoint || sharedTabLinksFetchInFlight || isTabLink()) return;
+    sharedTabLinksFetchInFlight = true;
+    try {
+      const res = await fetch(endpoint, { cache: "no-store" });
+      if (!res.ok) return;
+      const body = (await res.json().catch(() => null)) as {
+        tabs?: SharedTabLinkSummary[];
+      } | null;
+      const next = new Map<number, SharedTabLinkSummary>();
+      if (Array.isArray(body?.tabs)) {
+        for (const item of body.tabs) {
+          if (typeof item?.tabId === "number" && item.tabId > 0) {
+            next.set(item.tabId, {
+              tabId: item.tabId,
+              canView: Boolean(item.canView),
+              canControl: Boolean(item.canControl),
+              lockedSites: Array.isArray(item.lockedSites) ? item.lockedSites : [],
+              unlocked: Boolean(item.unlocked),
+              opened: Boolean(item.opened),
+            });
+          }
+        }
+      }
+      sharedTabLinks = next;
+      refreshTabShareIndicators();
+    } catch {
+      // Offline or standalone server without Worker share registry: live multiplayer state still applies.
+    } finally {
+      sharedTabLinksFetchInFlight = false;
+    }
+  };
+
+  window.addEventListener("browsish:shared-tabs-changed", () => {
+    void fetchSharedTabLinks();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      void fetchSharedTabLinks();
+    }
+  });
+  window.setInterval(() => {
+    if (!document.hidden) {
+      void fetchSharedTabLinks();
+    }
+  }, 30_000);
+  void fetchSharedTabLinks();
 
   let resetClickTracking = () => {};
 
@@ -1362,15 +1460,28 @@ async function boot() {
         iconSlot.className = "tab-icon-slot";
         setTabIconSlot(iconSlot, tab.isLoading, tab.faviconUrl);
 
+        const sharedBadge = document.createElement("span");
+        sharedBadge.className = "tab-shared-badge";
+        const sharedDot = document.createElement("span");
+        sharedDot.className = "tab-shared-dot";
+        sharedDot.setAttribute("aria-hidden", "true");
+        const sharedText = document.createElement("span");
+        sharedText.className = "tab-shared-text";
+        sharedText.textContent = "Shared";
+        sharedBadge.append(sharedDot, sharedText);
+
         entry = {
           item,
           iconSlot,
           titleEl,
+          sharedBadge,
+          sharedText,
           faviconUrl: tab.faviconUrl,
           isLoading: tab.isLoading,
+          baseTooltip: formatTabTooltip(tab.title, tab.url),
         };
 
-        item.append(iconSlot, titleEl, closeBtn);
+        item.append(iconSlot, titleEl, sharedBadge, closeBtn);
         tabElements.set(tab.tabId, entry);
       } else {
         const nextTitle = tab.title || tab.url || "New Tab";
@@ -1387,8 +1498,7 @@ async function boot() {
       entry.item.classList.toggle("active", isAct);
       entry.item.setAttribute("aria-selected", isAct ? "true" : "false");
       entry.item.classList.toggle("loading", tab.isLoading);
-      const tooltip = formatTabTooltip(tab.title, tab.url);
-      if (entry.item.title !== tooltip) entry.item.title = tooltip;
+      entry.baseTooltip = formatTabTooltip(tab.title, tab.url);
       if (isAct && displayActiveId !== prevActiveId) {
         entry.item.scrollIntoView({ block: "nearest" });
       }
@@ -1411,6 +1521,7 @@ async function boot() {
         tabListEl.insertBefore(el, cursorNode);
       }
     }
+    refreshTabShareIndicators();
     chromeUi?.onTabsUpdate(targets, displayActiveId);
   };
 
@@ -1557,13 +1668,16 @@ async function boot() {
             setLocalMpScroll(mpScrollY, false);
           }
         }
-        multiplayer?.update({
+        const snapshot: MultiplayerSnapshot = {
           selfPeerId: ev.selfPeerId,
           maxSeats: ev.maxSeats,
           sharedViewportW: ev.sharedViewportW,
           sharedViewportH: ev.sharedViewportH,
           peers: ev.peers,
-        });
+        };
+        latestMultiplayerSnapshot = snapshot;
+        multiplayer?.update(snapshot);
+        refreshTabShareIndicators();
         if (mpActive) {
           const b = computeMpScrollBounds();
           multiplayer?.setScrollMetrics(mpActive, mpScrollY, b.maxScrollY, b.visibleSceneH, b.docH);

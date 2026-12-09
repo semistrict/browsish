@@ -204,16 +204,124 @@
         opacity: 1;
         transform: translateY(-50%) scaleY(1);
       }
+      .tab-item.tab-shared {
+        background: rgba(245, 158, 11, 0.09);
+        border-color: rgba(245, 158, 11, 0.36);
+        color: #fde68a;
+      }
+      .tab-item.tab-shared:hover {
+        background: rgba(245, 158, 11, 0.16);
+        border-color: rgba(251, 191, 36, 0.55);
+        color: #fffbeb;
+      }
+      .tab-item.tab-shared.tab-shared-live {
+        background: rgba(249, 115, 22, 0.14);
+        border-color: rgba(251, 146, 60, 0.56);
+        color: #ffedd5;
+      }
+      .tab-item.tab-shared.tab-shared-live:hover {
+        background: rgba(249, 115, 22, 0.22);
+        border-color: rgba(251, 146, 60, 0.78);
+        color: #fff7ed;
+      }
+      .tab-item.active.tab-shared {
+        background: linear-gradient(90deg, rgba(245, 158, 11, 0.22), #131e33 82%);
+        border-color: rgba(251, 191, 36, 0.65);
+        color: #fffbeb;
+      }
+      .tab-item.active.tab-shared.tab-shared-live {
+        background: linear-gradient(90deg, rgba(249, 115, 22, 0.28), #131e33 82%);
+        border-color: rgba(251, 146, 60, 0.82);
+        color: #fff7ed;
+      }
+      .tab-item.tab-shared::before {
+        opacity: 1;
+        height: 20px;
+        background: #f59e0b;
+        transform: translateY(-50%) scaleY(1);
+      }
+      .tab-item.tab-shared.tab-shared-live::before {
+        background: #fb923c;
+        box-shadow: 0 0 8px rgba(251, 146, 60, 0.75);
+      }
       .tab-item:focus-visible {
         outline: 1.5px solid var(--accent);
         outline-offset: -1.5px;
       }
       .tab-icon-slot {
+        position: relative;
         width: 18px;
         height: 18px;
         display: grid;
         place-items: center;
         flex-shrink: 0;
+      }
+      #tab-bar.collapsed .tab-item.tab-shared .tab-icon-slot::after {
+        content: "";
+        position: absolute;
+        top: -2px;
+        right: -3px;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #f59e0b;
+        border: 1.5px solid #080d18;
+        box-shadow: 0 0 6px rgba(245, 158, 11, 0.8);
+        pointer-events: none;
+      }
+      #tab-bar.collapsed .tab-item.tab-shared.tab-shared-live .tab-icon-slot::after {
+        background: #fb923c;
+        animation: tabSharedPulse 1.6s ease-in-out infinite;
+      }
+      .tab-shared-badge {
+        display: none;
+        align-items: center;
+        gap: 4px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: rgba(245, 158, 11, 0.22);
+        border: 1px solid rgba(251, 191, 36, 0.5);
+        color: #fef3c7;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        line-height: 1.35;
+        white-space: nowrap;
+        flex-shrink: 0;
+        transition:
+          opacity 150ms ease,
+          width var(--sidebar-transition),
+          padding var(--sidebar-transition);
+      }
+      .tab-item.tab-shared .tab-shared-badge {
+        display: inline-flex;
+      }
+      .tab-item.tab-shared.tab-shared-live .tab-shared-badge {
+        background: rgba(249, 115, 22, 0.28);
+        border-color: rgba(251, 146, 60, 0.78);
+        color: #ffedd5;
+      }
+      .tab-shared-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #fbbf24;
+        flex-shrink: 0;
+      }
+      .tab-item.tab-shared.tab-shared-live .tab-shared-dot {
+        background: #fb923c;
+        box-shadow: 0 0 6px rgba(251, 146, 60, 0.9);
+        animation: tabSharedPulse 1.6s ease-in-out infinite;
+      }
+      @keyframes tabSharedPulse {
+        0%, 100% {
+          opacity: 1;
+          transform: scale(1);
+        }
+        50% {
+          opacity: 0.55;
+          transform: scale(0.84);
+        }
       }
       .tab-favicon {
         width: 16px;
@@ -300,6 +408,14 @@
       #tab-bar.collapsed .tab-close {
         opacity: 0;
         width: 0;
+        overflow: hidden;
+        pointer-events: none;
+      }
+      #tab-bar.collapsed .tab-shared-badge {
+        opacity: 0;
+        width: 0;
+        padding: 0;
+        border-width: 0;
         overflow: hidden;
         pointer-events: none;
       }

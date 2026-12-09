@@ -33,6 +33,18 @@ export interface LinkRecord extends Capability {
   opensUntil: number;
 }
 
+/** Active share-link summary for one tab of the current browser boot. */
+export interface SharedTabLinkSummary {
+  tabId: number;
+  canView: boolean;
+  canControl: boolean;
+  lockedSites: string[];
+  unlocked: boolean;
+  opened: boolean;
+}
+
+const BOOT_ID_RE = /^[0-9a-f]{16}$/;
+
 /** The shard (one of BASE62's characters) holding a link. */
 export function shardOfLink(id: string): string {
   return id[0];
@@ -160,6 +172,73 @@ export class LinkStore {
       now - UNOPENED_LINK_KEPT_SEC,
     );
   }
+
+  /**
+   * Tabs of `instanceId` in `bootId` that currently have at least one active share link
+   * (either still inside its open window or already opened by a device).
+   */
+  listSharedTabs(instanceId: string, bootId: string, now: number): SharedTabLinkSummary[] {
+    if (!INSTANCE_ID_RE.test(instanceId) || !BOOT_ID_RE.test(bootId)) {
+      return [];
+    }
+    const prefix = `${bootId}.`;
+    const rows = this.sql
+      .exec(
+        `SELECT tab, mode, site, opened FROM links
+         WHERE instance_id = ? AND tab LIKE ? AND (opened = 1 OR opens_until >= ?)`,
+        instanceId,
+        `${prefix}%`,
+        now,
+      )
+      .toArray() as { tab: string; mode: string; site: string | null; opened: number }[];
+
+    const byTab = new Map<
+      number,
+      { canView: boolean; canControl: boolean; sites: Set<string>; unlocked: boolean; opened: boolean }
+    >();
+    for (const row of rows) {
+      if (!row.tab?.startsWith(prefix)) continue;
+      const rawId = row.tab.slice(prefix.length);
+      if (!/^[1-9][0-9]{0,9}$/.test(rawId)) continue;
+      const tabId = Number(rawId);
+      let entry = byTab.get(tabId);
+      if (!entry) {
+        entry = {
+          canView: false,
+          canControl: false,
+          sites: new Set<string>(),
+          unlocked: false,
+          opened: false,
+        };
+        byTab.set(tabId, entry);
+      }
+      if (row.mode === "rw") {
+        entry.canControl = true;
+        entry.canView = true;
+      } else {
+        entry.canView = true;
+      }
+      if (row.site) {
+        entry.sites.add(row.site);
+      } else {
+        entry.unlocked = true;
+      }
+      if (row.opened) {
+        entry.opened = true;
+      }
+    }
+
+    return Array.from(byTab.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([tabId, entry]) => ({
+        tabId,
+        canView: entry.canView,
+        canControl: entry.canControl,
+        lockedSites: Array.from(entry.sites).sort(),
+        unlocked: entry.unlocked,
+        opened: entry.opened,
+      }));
+  }
 }
 
 /** The registry as the Worker reaches it (BrowsishLinks' RPC methods, by shard). */
@@ -167,6 +246,7 @@ export interface LinkRegistry {
   mint(shard: string, cap: Capability): Promise<string>;
   get(shard: string, id: string): Promise<LinkRecord | null>;
   markOpened(shard: string, id: string): Promise<void>;
+  listSharedTabs?(shard: string, instanceId: string, bootId: string): Promise<SharedTabLinkSummary[]>;
 }
 
 /** Mints a short link to `cap` and returns its URL. */
