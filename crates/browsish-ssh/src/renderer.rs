@@ -596,7 +596,7 @@ impl TerminalRenderer {
                     cur_underline = cell.underline;
                 }
 
-                if cur_fg != Some(cell.fg) {
+                if cell.ch != ' ' && cur_fg != Some(cell.fg) {
                     let _ = write!(out, "\x1b[38;2;{};{};{}m", cell.fg.r, cell.fg.g, cell.fg.b);
                     cur_fg = Some(cell.fg);
                 }
@@ -1603,9 +1603,9 @@ impl<'a> SubpixelCanvas<'a> {
             }
             let gx = positions.get(i * 2).copied().unwrap_or(0.0);
             let gy = positions.get(i * 2 + 1).copied().unwrap_or(0.0);
-            // Skia glyph positions sit on the baseline; shift upward by ~0.35*size to hit
+            // Skia glyph positions sit on the baseline; shift upward by ~0.45*size to hit
             // the visual center of the glyph box when quantizing to terminal rows.
-            let (sx, sy) = map_point(&state.matrix, origin_x + gx, origin_y + gy - size * 0.35);
+            let (sx, sy) = map_point(&state.matrix, origin_x + gx, origin_y + gy - size * 0.45);
             if !clip.contains(sx, sy) {
                 continue;
             }
@@ -1651,7 +1651,7 @@ impl<'a> SubpixelCanvas<'a> {
             .map(|f| (f.is_bold || size >= 18.0, f.is_italic))
             .unwrap_or((size >= 18.0, false));
 
-        let (sx, sy) = map_point(&state.matrix, x, y - size * 0.35);
+        let (sx, sy) = map_point(&state.matrix, x, y - size * 0.45);
         if !clip.contains(sx, sy) {
             return;
         }

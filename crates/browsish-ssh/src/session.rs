@@ -6,6 +6,7 @@ use bvs_proto::{
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::auth::{AuthClient, PollResponse, ResolveResponse, VerifiedSshClient, render_signin_screen};
 use crate::input::{
@@ -65,7 +66,12 @@ pub async fn run_ssh_browser_session(
         let _ = pty_tx.send(frame.into_bytes()).await;
     }
 
-    let ws_stream = match tokio_tungstenite::connect_async(&ws_url).await {
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = None;
+    ws_cfg.max_frame_size = None;
+    let ws_stream = match tokio_tungstenite::connect_async_with_config(&ws_url, Some(ws_cfg), false)
+        .await
+    {
         Ok((ws, _)) => ws,
         Err(err) => {
             let _ = pty_tx.send(TERM_LEAVE_SEQ.to_vec()).await;
@@ -161,8 +167,9 @@ pub async fn run_ssh_browser_session(
             maybe_ws = ws_rx.next() => {
                 match maybe_ws {
                     Some(Ok(Message::Binary(bin))) => {
-                        if let Ok(msg) = decode_server_message(&bin) {
-                            renderer.apply_server_message(msg);
+                        match decode_server_message(&bin) {
+                            Ok(msg) => renderer.apply_server_message(msg),
+                            Err(err) => tracing::warn!(%err, bytes = bin.len(), "failed to decode BVS message"),
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -391,6 +398,10 @@ fn handle_term_event(
         }
         TermEvent::Alt('m') => {
             renderer.cycle_mode();
+            return false;
+        }
+        TermEvent::Alt('r') => {
+            renderer.mark_full_redraw();
             return false;
         }
         TermEvent::Alt('n') => {

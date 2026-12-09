@@ -127,11 +127,14 @@ impl BrowsishSshHandler {
         let handle = session.handle();
         let target = self.target.clone();
 
-        // Pump rendered terminal frames back to the SSH channel.
+        // Pump rendered terminal frames back to the SSH channel in <=16 KiB chunks so large
+        // full-screen redraws never exceed standard OpenSSH max packet sizes.
         tokio::spawn(async move {
-            while let Some(bytes) = out_rx.recv().await {
-                if handle.data(channel, bytes).await.is_err() {
-                    break;
+            'outer: while let Some(bytes) = out_rx.recv().await {
+                for chunk in bytes.chunks(16_384) {
+                    if handle.data(channel, chunk.to_vec()).await.is_err() {
+                        break 'outer;
+                    }
                 }
             }
             let _ = handle.exit_status_request(channel, 0).await;
