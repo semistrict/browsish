@@ -267,6 +267,17 @@ impl ScrollPredictor {
             .map_or((0.0, 0.0), |st| (st.predicted_x, st.predicted_y))
     }
 
+    pub fn document_content_height(&self) -> f32 {
+        self.document_scroll_state()
+            .map_or(0.0, |st| {
+                if st.node.content_h.is_finite() {
+                    st.node.content_h.max(0.0)
+                } else {
+                    0.0
+                }
+            })
+    }
+
     pub fn document_server_scroll_offsets(&self) -> (f32, f32) {
         self.document_scroll_state()
             .map_or((0.0, 0.0), |st| (st.node.scroll_x, st.node.scroll_y))
@@ -531,5 +542,33 @@ mod tests {
         // Once panel scrolls down 100px, child moves to y=70..150 (inside panel) and CAN be hit.
         pred.apply_local_delta(2, 0.0, 100.0, 1, t0);
         assert_eq!(pred.hit_test(100.0, 100.0), Some(3));
+    }
+
+    #[test]
+    fn document_content_height_tracks_root_scroller_over_nested_panels() {
+        let mut pred = ScrollPredictor::default();
+        assert_eq!(pred.document_content_height(), 0.0);
+
+        let t0 = Instant::now();
+        let doc = ScrollNode {
+            scroll_id: 1,
+            parent_scroll_id: 0,
+            viewport_rect: Rect::xywh(0.0, 0.0, 1200.0, 800.0),
+            content_w: 1200.0,
+            content_h: 3200.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        let nested = ScrollNode {
+            scroll_id: 2,
+            parent_scroll_id: 1,
+            viewport_rect: Rect::xywh(10.0, 10.0, 300.0, 400.0),
+            content_w: 300.0,
+            content_h: 9000.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        pred.sync_from_server(&[nested, doc], 0, t0);
+        assert_eq!(pred.document_content_height(), 3200.0);
     }
 }

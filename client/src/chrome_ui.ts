@@ -773,8 +773,11 @@ export class ChromeUiController {
     canGoForward: boolean,
   ): void {
     if (this.mobileUrlLabel) {
-      this.mobileUrlLabel.textContent = displayHost(url);
+      const host = displayHost(url);
+      this.mobileUrlLabel.textContent = host;
       this.mobileUrlLabel.title = title || url;
+      const mobileRevealLabel = document.getElementById("mobile-reveal-label");
+      if (mobileRevealLabel) mobileRevealLabel.textContent = host;
     }
     if (this.mobileBackBtn) this.mobileBackBtn.disabled = !canGoBack;
     if (this.mobileFwdBtn) this.mobileFwdBtn.disabled = !canGoForward;

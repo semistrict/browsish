@@ -2,6 +2,11 @@ import { A11yOverlay } from "./a11y/overlay";
 import { BvsAudioPlayer } from "./audio/player";
 import { BackgroundPause } from "./background_pause";
 import { PauseGate } from "./pause_gate";
+import {
+  createChromeAutoHideController,
+  resolveAutoHideEnabled,
+  type ChromeAutoHideState,
+} from "./chrome_autohide";
 import { ChromeUiController } from "./chrome_ui";
 import {
   CURSOR_CSS,
@@ -85,6 +90,7 @@ function uint8ToBase64(bytes: Uint8Array): string {
 diagnostics.install();
 
 async function boot() {
+  const appEl = document.getElementById("app") as HTMLElement;
   const canvas = document.getElementById("surface") as HTMLCanvasElement;
   const mobileKbd = document.getElementById("mobile-kbd") as HTMLInputElement | null;
   const a11yRoot = document.getElementById("a11y-root") as HTMLElement;
@@ -95,6 +101,12 @@ async function boot() {
   const btnNewTab = document.getElementById("btn-new-tab") as HTMLButtonElement;
   const btnSidebarToggle = document.getElementById("btn-sidebar-toggle") as HTMLButtonElement | null;
   const chrome = document.getElementById("chrome") as HTMLElement;
+  const chromeSlot = (document.getElementById("chrome-slot") as HTMLElement | null) ?? chrome;
+  const chromeRevealStrip = document.getElementById("chrome-reveal-strip") as HTMLButtonElement | null;
+  const mobileBarSlot = document.getElementById("mobile-bar-slot") as HTMLElement | null;
+  const mobileBar = document.getElementById("mobile-bar") as HTMLElement | null;
+  const mobileRevealStrip = document.getElementById("mobile-reveal-strip") as HTMLButtonElement | null;
+  const chromeMenuEl = document.getElementById("browsish-chrome-menu") as HTMLElement | null;
   const hud = document.getElementById("hud") as HTMLElement;
   const statusPill = document.getElementById("status-pill") as HTMLElement;
   const urlForm = document.getElementById("url-form") as HTMLFormElement;
@@ -188,7 +200,11 @@ async function boot() {
   if (bareMode) {
     tabBarSlot.style.display = "none";
     tabBar.style.display = "none";
+    chromeSlot.style.display = "none";
     chrome.style.display = "none";
+    if (chromeRevealStrip) chromeRevealStrip.style.display = "none";
+    if (mobileBarSlot) mobileBarSlot.style.display = "none";
+    if (mobileRevealStrip) mobileRevealStrip.style.display = "none";
     hud.style.display = "none";
     a11yRoot.style.display = "none";
   }
@@ -203,13 +219,18 @@ async function boot() {
   let sidebarAnimating = false;
   let sidebarSettleTimer: number | null = null;
   let canvasWidthResetTimer: number | null = null;
-  let onSidebarSettled = () => {};
+  let chromeAnimating = false;
+  let chromeSettleTimer: number | null = null;
+  let canvasHeightResetTimer: number | null = null;
+  let onLayoutSettled = () => {};
   let applyPreFetchResize = (_w: number, _h: number, _dpr: number) => {};
+  let syncSidebarChromePin = () => {};
 
   const sidebarHover = createSidebarHoverController({
     isCollapsed: () => sidebarCollapsed && !bareMode,
     onHoverExpandedChange: (expanded) => {
       tabBar.classList.toggle("hover-expanded", expanded);
+      syncSidebarChromePin();
     },
   });
 
@@ -246,7 +267,7 @@ async function boot() {
     }
     if (!sidebarAnimating) return;
     sidebarAnimating = false;
-    onSidebarSettled();
+    if (!chromeAnimating) onLayoutSettled();
     // Keep width: auto for a couple frames while the OffscreenCanvas worker commits the
     // final resized buffer so CSS width and buffer width stay locked 1:1 with zero squish.
     if (canvasWidthResetTimer !== null) window.clearTimeout(canvasWidthResetTimer);
@@ -305,6 +326,7 @@ async function boot() {
     tabBarSlot.classList.toggle("collapsed", sidebarCollapsed);
     tabBar.classList.toggle("collapsed", sidebarCollapsed);
     sidebarHover.onCollapsedStateChanged(sidebarCollapsed);
+    syncSidebarChromePin();
     if (!animate) {
       if (canvasWidthResetTimer !== null) {
         window.clearTimeout(canvasWidthResetTimer);
@@ -312,7 +334,7 @@ async function boot() {
       }
       canvas.style.width = "";
       sidebarAnimating = false;
-      onSidebarSettled();
+      if (!chromeAnimating) onLayoutSettled();
     }
   };
 
@@ -321,6 +343,264 @@ async function boot() {
       finishSidebarTransition();
     }
   });
+
+  // Safari iOS-style automatic chrome collapse on scroll down, reveal on scroll up / hover / tap.
+  const autoHideEnabled = resolveAutoHideEnabled(params, bareMode);
+  const measureActiveChromeBar = (): {
+    slot: HTMLElement | null;
+    expandedH: number;
+    collapsedH: number;
+  } => {
+    if (chromeSlot.offsetParent !== null) {
+      const expandedH = Math.max(1, chrome.getBoundingClientRect().height || 44);
+      const safeTop = Math.max(0, Number.parseFloat(getComputedStyle(chrome).paddingTop) || 0);
+      return { slot: chromeSlot, expandedH, collapsedH: safeTop };
+    }
+    if (mobileBarSlot && mobileBar && mobileBarSlot.offsetParent !== null) {
+      const expandedH = Math.max(1, mobileBar.getBoundingClientRect().height || 52);
+      const padBottom = Math.max(0, Number.parseFloat(getComputedStyle(mobileBar).paddingBottom) || 0);
+      const basePad = window.matchMedia?.("(pointer: coarse) and (orientation: landscape) and (max-height: 520px)").matches
+        ? 4
+        : 6;
+      const safeBottom = Math.max(0, padBottom - basePad);
+      return { slot: mobileBarSlot, expandedH, collapsedH: safeBottom };
+    }
+    return { slot: null, expandedH: 44, collapsedH: 0 };
+  };
+
+  const finishChromeTransition = () => {
+    if (chromeSettleTimer !== null) {
+      window.clearTimeout(chromeSettleTimer);
+      chromeSettleTimer = null;
+    }
+    if (!chromeAnimating) return;
+    chromeAnimating = false;
+    if (!sidebarAnimating) onLayoutSettled();
+    if (canvasHeightResetTimer !== null) window.clearTimeout(canvasHeightResetTimer);
+    canvasHeightResetTimer = window.setTimeout(() => {
+      canvasHeightResetTimer = null;
+      if (!chromeAnimating) {
+        canvas.style.height = "";
+        refreshViewportMetrics();
+      }
+    }, 80);
+  };
+
+  const applyChromeAutoHideState = (state: ChromeAutoHideState, prev: ChromeAutoHideState) => {
+    const collapsedChanged = state.collapsed !== prev.collapsed;
+    if (collapsedChanged) {
+      const reducedMotion =
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const activeBar = measureActiveChromeBar();
+      const animate = !bareMode && !reducedMotion && activeBar.slot !== null;
+      if (animate && activeBar.slot) {
+        if (canvasHeightResetTimer !== null) {
+          window.clearTimeout(canvasHeightResetTimer);
+          canvasHeightResetTimer = null;
+        }
+        chromeAnimating = true;
+        const isNativeMetal = document.documentElement.classList.contains("browsish-native-metal");
+        if (!isNativeMetal) {
+          canvas.style.height = "auto";
+          const curSlotH = activeBar.slot.getBoundingClientRect().height;
+          const targetSlotH = state.collapsed ? activeBar.collapsedH : activeBar.expandedH;
+          const vp = refreshViewportMetrics();
+          const targetViewportH = Math.max(1, Math.round(vp.h + (curSlotH - targetSlotH)));
+          if (targetViewportH > vp.h) {
+            // Collapsing (viewport growing): pre-resize once at t=0 so the extra height
+            // renders cleanly as the bar slides away, with zero squish and zero thrashing.
+            applyPreFetchResize(vp.w, targetViewportH, vp.dpr);
+          }
+        }
+        if (chromeSettleTimer !== null) window.clearTimeout(chromeSettleTimer);
+        chromeSettleTimer = window.setTimeout(finishChromeTransition, 280);
+      } else {
+        if (canvasHeightResetTimer !== null) {
+          window.clearTimeout(canvasHeightResetTimer);
+          canvasHeightResetTimer = null;
+        }
+        canvas.style.height = "";
+        chromeAnimating = false;
+      }
+    }
+
+    appEl.classList.toggle("chrome-collapsed", state.collapsed);
+    appEl.classList.toggle("chrome-hover-revealed", state.hoverRevealed);
+    chromeSlot.classList.toggle("collapsed", state.collapsed);
+    chrome.classList.toggle("collapsed", state.collapsed);
+    chrome.classList.toggle("hover-revealed", state.hoverRevealed);
+    mobileBarSlot?.classList.toggle("collapsed", state.collapsed);
+    mobileBar?.classList.toggle("collapsed", state.collapsed);
+    window.__BROWSISH_NATIVE__?.setChromeVisible?.(state.visible);
+
+    if (collapsedChanged && !chromeAnimating && !sidebarAnimating) {
+      onLayoutSettled();
+    }
+  };
+
+  const chromeAutoHide = createChromeAutoHideController({
+    enabled: autoHideEnabled,
+    getChromeHeight: () => {
+      const bar = measureActiveChromeBar();
+      return Math.max(0, bar.expandedH - bar.collapsedH);
+    },
+    onStateChange: applyChromeAutoHideState,
+  });
+
+  syncSidebarChromePin = () => {
+    chromeAutoHide.setPin("sidebar", !bareMode && (!sidebarCollapsed || sidebarHover.isHoverExpanded()));
+  };
+  syncSidebarChromePin();
+  chromeAutoHide.setPin("disconnected", true);
+  chromeAutoHide.setPin("loading", true);
+
+  chromeSlot.addEventListener("transitionend", (e) => {
+    if (e.target === chromeSlot && e.propertyName === "height") {
+      finishChromeTransition();
+    }
+  });
+  mobileBarSlot?.addEventListener("transitionend", (e) => {
+    if (e.target === mobileBarSlot && e.propertyName === "height") {
+      finishChromeTransition();
+    }
+  });
+
+  if (!bareMode) {
+    const isChromeFocusTarget = (el: Element | null): boolean => {
+      if (!el) return false;
+      if (chrome.contains(el)) return true;
+      if (mobileBar?.contains(el)) return true;
+      if (chromeMenuEl?.contains(el)) return true;
+      if (findBar.contains(el)) return true;
+      const mpPopover = document.getElementById("mp-popover");
+      if (mpPopover?.contains(el)) return true;
+      return false;
+    };
+    const syncFocusPin = () => {
+      chromeAutoHide.setPin("focus", isChromeFocusTarget(document.activeElement));
+    };
+    document.addEventListener("focusin", syncFocusPin, true);
+    document.addEventListener("focusout", () => {
+      // Defer one microtask so focus moving between two chrome buttons never flickers unlocked.
+      queueMicrotask(syncFocusPin);
+    }, true);
+
+    const hasOpenChromeOverlay = (): boolean => {
+      if (chromeMenuEl?.classList.contains("open")) return true;
+      if (document.getElementById("browsish-drawer-backdrop")?.classList.contains("open")) return true;
+      if (document.getElementById("tab-sheet-backdrop")?.classList.contains("open")) return true;
+      if (document.getElementById("ext-side-panel")?.classList.contains("open")) return true;
+      if (document.getElementById("prompt-bar")?.classList.contains("open")) return true;
+      if (document.getElementById("js-dialog-backdrop")?.classList.contains("open")) return true;
+      if (document.getElementById("notif-toast")?.classList.contains("open")) return true;
+      if (findBar.classList.contains("open")) return true;
+      if (document.getElementById("wake-overlay")?.classList.contains("open")) return true;
+      if (mobileBar?.classList.contains("editing")) return true;
+      const mpPopover = document.getElementById("mp-popover");
+      if (mpPopover && !mpPopover.hidden) return true;
+      const chatDrawer = document.getElementById("tab-chat-drawer");
+      if (chatDrawer && !chatDrawer.hidden) return true;
+      if (document.getElementById("report-backdrop")?.classList.contains("open")) return true;
+      if (document.querySelector(".ext-popup-bubble")) return true;
+      return false;
+    };
+    const syncOverlayPin = () => {
+      chromeAutoHide.setPin("overlay", hasOpenChromeOverlay());
+    };
+    const observedOverlayEls = new WeakSet<Element>();
+    const overlayAttrObserver = new MutationObserver(() => syncOverlayPin());
+    const watchOverlayEl = (el: Element | null) => {
+      if (!el || observedOverlayEls.has(el)) return;
+      observedOverlayEls.add(el);
+      overlayAttrObserver.observe(el, {
+        attributes: true,
+        attributeFilter: ["class", "hidden"],
+      });
+    };
+    for (const id of [
+      "browsish-chrome-menu",
+      "browsish-drawer-backdrop",
+      "tab-sheet-backdrop",
+      "ext-side-panel",
+      "prompt-bar",
+      "js-dialog-backdrop",
+      "notif-toast",
+      "find-bar",
+      "wake-overlay",
+      "mobile-bar",
+    ]) {
+      watchOverlayEl(document.getElementById(id));
+    }
+    const bodyChildObserver = new MutationObserver((records) => {
+      for (const rec of records) {
+        for (const node of rec.addedNodes) {
+          if (node instanceof Element) {
+            if (node.id === "mp-popover" || node.id === "report-backdrop") {
+              watchOverlayEl(node);
+            }
+          }
+        }
+      }
+      syncOverlayPin();
+    });
+    bodyChildObserver.observe(document.body, { childList: true });
+    const wrapChildObserver = new MutationObserver((records) => {
+      for (const rec of records) {
+        for (const node of rec.addedNodes) {
+          if (node instanceof Element && node.id === "tab-chat-drawer") {
+            watchOverlayEl(node);
+            syncOverlayPin();
+          }
+        }
+      }
+    });
+    wrapChildObserver.observe(wrap, { childList: true });
+    syncOverlayPin();
+
+    chromeRevealStrip?.addEventListener("pointerenter", (e) => {
+      chromeAutoHide.onTopEdgePointerEnter({ pointerType: e.pointerType, buttons: e.buttons });
+    });
+    chromeRevealStrip?.addEventListener("pointermove", (e) => {
+      chromeAutoHide.onTopEdgePointerEnter({ pointerType: e.pointerType, buttons: e.buttons });
+    });
+    chromeRevealStrip?.addEventListener("pointerleave", (e) => {
+      chromeAutoHide.onTopEdgePointerLeave({ pointerType: e.pointerType });
+    });
+    chromeRevealStrip?.addEventListener("click", (e) => {
+      e.preventDefault();
+      chromeAutoHide.reveal();
+    });
+    mobileRevealStrip?.addEventListener("click", (e) => {
+      e.preventDefault();
+      chromeAutoHide.reveal();
+    });
+    chrome.addEventListener("pointerenter", (e) => {
+      chromeAutoHide.onChromePointerEnter({ pointerType: e.pointerType, buttons: e.buttons });
+    });
+    chrome.addEventListener("pointerleave", (e) => {
+      chromeAutoHide.onChromePointerLeave({ pointerType: e.pointerType });
+    });
+    document.addEventListener(
+      "pointerdown",
+      (e) => {
+        if (!chromeAutoHide.getState().hoverRevealed) return;
+        const target = e.target;
+        if (target instanceof Node) {
+          if (chrome.contains(target)) return;
+          if (chromeRevealStrip?.contains(target)) return;
+          if (chromeMenuEl?.contains(target)) return;
+          const mpPopover = document.getElementById("mp-popover");
+          if (mpPopover?.contains(target)) return;
+        }
+        chromeAutoHide.dismissHoverReveal();
+      },
+      true,
+    );
+    window.addEventListener("blur", () => {
+      chromeAutoHide.dismissHoverReveal();
+    });
+  }
   if (!bareMode) {
     tabBar.addEventListener("pointerenter", (e) => {
       sidebarHover.onPointerEnter({ pointerType: e.pointerType, buttons: e.buttons });
@@ -551,6 +831,17 @@ async function boot() {
     if (mpActive && typeof nextMpScrollY === "number") {
       multiplayer?.reposition();
     }
+    const activeScrollY = mpActive
+      ? typeof nextMpScrollY === "number" && Number.isFinite(nextMpScrollY)
+        ? nextMpScrollY
+        : mpScrollY
+      : sy;
+    const activeMaxScrollY = mpActive
+      ? computeMpScrollBounds().maxScrollY
+      : sceneContentH > 0 && sceneViewportH > 0
+        ? Math.max(0, sceneContentH - sceneViewportH)
+        : null;
+    chromeAutoHide.onScrollPosition(activeScrollY, activeMaxScrollY);
     if (!isCoarsePointer && lastPointerX >= 0 && lastPointerY >= 0 && !isPointerDragging) {
       applyLocalCursor(lastPointerX, lastPointerY);
     }
@@ -603,10 +894,15 @@ async function boot() {
   // A viewer that cannot go on (opened inside itself, or a tab link whose tab closed) stops and
   // says why instead of reconnecting.
   let viewerBlocked = false;
+  let viewerPaused = false;
+  const syncConnectionChromePin = () => {
+    chromeAutoHide.setPin("disconnected", !isConnected || viewerPaused || viewerBlocked);
+  };
   const blockViewer = (notice: { status: string; title: string; body: string; goBack: boolean }) => {
     if (viewerBlocked) return;
     viewerBlocked = true;
     isConnected = false;
+    syncConnectionChromePin();
     statusPill.textContent = notice.status;
     statusPill.classList.remove("connected");
     chromeUi?.setConnectionState(false, statusPill.textContent);
@@ -744,6 +1040,7 @@ async function boot() {
     if (viewerBlocked) return;
     isConnected = connected;
     activeTransport = transport;
+    syncConnectionChromePin();
     if (connected) {
       dismissSessionChoice();
       statusPill.textContent =
@@ -765,6 +1062,7 @@ async function boot() {
 
   const setLoadingUi = (loading: boolean, resetProgress = false) => {
     isPageLoading = loading;
+    chromeAutoHide.setPin("loading", loading);
     btnReload.classList.toggle("loading", loading);
     if (bareMode) return;
     if (loadBarFadeTimer !== null) {
@@ -836,6 +1134,7 @@ async function boot() {
     }
     if (docUrlChanged) {
       resetMpDocScroll();
+      chromeAutoHide.resetForNavigation(0);
     }
     if (urlChanged && meta.isLoading) {
       cursorRegions = null;
@@ -1074,6 +1373,7 @@ async function boot() {
             presentedMpScrollY = 0;
             resetClickTracking();
             resetViewZoomState();
+            chromeAutoHide.resetForNavigation(0);
             setLoadingUi(true, true);
             backend.tabCreate(href);
           },
@@ -1350,6 +1650,9 @@ async function boot() {
     }
     multiplayer?.setScrollMetrics(mpActive, mpScrollY, maxScrollY, visibleSceneH, docH);
     if (changed) {
+      if (mpActive) {
+        chromeAutoHide.onScrollPosition(clamped, maxScrollY);
+      }
       if (!presentedTransform) {
         // Fallback for NativeMetal / pre-first-frame when renderer does not emit frame camera sync.
         presentedMpScrollY = clamped;
@@ -1483,6 +1786,7 @@ async function boot() {
       } else {
         setLocalMpScroll(mpScrollY, false);
       }
+      chromeAutoHide.resetScrollAnchor(mpActive ? mpScrollY : localScrollY);
     }
     if (mpActive) {
       const b = computeMpScrollBounds();
@@ -1612,6 +1916,7 @@ async function boot() {
     syncMpActiveForTab(tabId);
     multiplayer?.onActiveTabChanged();
     refreshTabShareIndicators();
+    chromeAutoHide.resetForNavigation(0);
     for (const [id, entry] of tabElements.entries()) {
       entry.item.classList.toggle("active", id === tabId);
       entry.item.setAttribute("aria-selected", id === tabId ? "true" : "false");
@@ -1666,6 +1971,7 @@ async function boot() {
       cancelTouchMomentum();
       syncMpActiveForTab(displayActiveId);
       multiplayer?.onActiveTabChanged();
+      chromeAutoHide.resetForNavigation(0);
     }
 
     const aliveIds = new Set<number>();
@@ -1834,7 +2140,7 @@ async function boot() {
         closeBtnEl,
         canOpen: () => !document.body.classList.contains("browsish-readonly") && !isTabLink(),
         isNativeDesktop: () => Boolean(window.__BROWSISH_NATIVE__),
-        onLayoutChanged: () => onSidebarSettled(),
+        onLayoutChanged: () => onLayoutSettled(),
         onOpenTab: (url) => {
           if (!isTabLink()) backend?.tabCreate(url);
         },
@@ -1860,6 +2166,7 @@ async function boot() {
         if (!isTabLink()) backend?.tabClose(tabId);
       },
       focusUrlBar: () => {
+        chromeAutoHide.reveal();
         urlInput.focus();
         urlInput.select();
       },
@@ -1904,6 +2211,8 @@ async function boot() {
   // The viewer (stream, events, extension surfaces) disconnects while hidden a while or once
   // the browser fell asleep, and connects again when neither holds.
   const viewerPause = new PauseGate((paused) => {
+    viewerPaused = paused;
+    syncConnectionChromePin();
     backend.setPaused(paused);
     chromeUi?.setPaused(paused);
   });
@@ -2218,6 +2527,8 @@ async function boot() {
       isLoading: isPageLoading,
       sidebarCollapsed,
       sidebarHoverExpanded: sidebarHover.isHoverExpanded(),
+      chromeCollapsed: chromeAutoHide.getState().collapsed,
+      chromeHoverRevealed: chromeAutoHide.getState().hoverRevealed,
       activeTabId,
       tabs: currentTabs,
       a11yNodeCount: a11y.nodeCount,
@@ -2323,6 +2634,7 @@ async function boot() {
     },
     setSidebarCollapsed: (collapsed: boolean) => setSidebarCollapsed(collapsed),
     toggleSidebar: () => setSidebarCollapsed(!sidebarCollapsed),
+    revealChrome: () => chromeAutoHide.reveal(),
     findInPage: (query: string, forward = true, next = false) =>
       backend.findInPage(query, forward, next),
     selectOption: (index: number) => {
@@ -2432,7 +2744,7 @@ async function boot() {
     }
   };
 
-  onSidebarSettled = () => syncViewportResize(false);
+  onLayoutSettled = () => syncViewportResize(false);
   applyPreFetchResize = (w: number, h: number, dpr: number) => {
     if (w <= 0 || h <= 0) return;
     lastAppliedW = w;
@@ -2444,7 +2756,7 @@ async function boot() {
   };
 
   const ro = new ResizeObserver(() => {
-    if (sidebarAnimating) return;
+    if (sidebarAnimating || chromeAnimating) return;
     syncViewportResize(false);
   });
   ro.observe(wrap);
@@ -2471,6 +2783,7 @@ async function boot() {
     resetMpDocScroll();
     resetClickTracking();
     resetViewZoomState();
+    chromeAutoHide.resetForNavigation(0);
     setLoadingUi(true, true);
     backend.tabCreate("");
     urlInput.focus();
@@ -2512,22 +2825,26 @@ async function boot() {
     const target = urlInput.value.trim();
     if (!target) return;
     resetMpDocScroll();
+    chromeAutoHide.resetForNavigation(0);
     setLoadingUi(true, true);
     backend.navigate(target);
     canvas.focus();
   });
   btnBack.addEventListener("click", () => {
     resetMpDocScroll();
+    chromeAutoHide.resetForNavigation(0);
     setLoadingUi(true, true);
     backend.navAction(0);
   });
   btnFwd.addEventListener("click", () => {
     resetMpDocScroll();
+    chromeAutoHide.resetForNavigation(0);
     setLoadingUi(true, true);
     backend.navAction(1);
   });
   btnReload.addEventListener("click", () => {
     resetMpDocScroll();
+    chromeAutoHide.resetForNavigation(0);
     setLoadingUi(true, true);
     backend.navAction(2);
   });
@@ -2694,6 +3011,7 @@ async function boot() {
     const fit = currentSceneFit();
     const fitScale = fit.scale > 0 ? fit.scale : 1;
     if (!viewZoom.isZoomed()) {
+      chromeAutoHide.onUserScrollIntent(deltaY);
       if (mpActive && Math.abs(deltaY) > 0.01) {
         const { maxScrollY } = computeMpScrollBounds();
         const unwindingSoloScroll = mpScrollY <= 0.5 && deltaY < 0 && localScrollY > 0.5;
@@ -2724,6 +3042,9 @@ async function boot() {
     const { remDeltaX, remDeltaY, panned } = viewZoom.consumeScrollPan(deltaX, deltaY);
     if (panned) {
       syncViewZoom(viewZoom.getState(), rawX, rawY);
+    }
+    if (Math.abs(remDeltaY) > 0.01) {
+      chromeAutoHide.onUserScrollIntent(remDeltaY);
     }
     if (mpActive && Math.abs(remDeltaY) > 0.01) {
       const { maxScrollY } = computeMpScrollBounds();
@@ -3144,6 +3465,7 @@ async function boot() {
     }
     if (accel && e.code === "KeyL") {
       e.preventDefault();
+      chromeAutoHide.reveal();
       urlInput.focus();
       urlInput.select();
       return;
@@ -3294,6 +3616,21 @@ async function boot() {
       e.preventDefault();
       backend.navAction(1);
       return;
+    }
+    if (
+      e.key === "PageUp" ||
+      e.key === "ArrowUp" ||
+      e.key === "Home" ||
+      (e.code === "Space" && e.shiftKey)
+    ) {
+      chromeAutoHide.onUserScrollIntent(-1);
+    } else if (
+      e.key === "PageDown" ||
+      e.key === "ArrowDown" ||
+      e.key === "End" ||
+      (e.code === "Space" && !e.shiftKey)
+    ) {
+      chromeAutoHide.onUserScrollIntent(1);
     }
     e.preventDefault();
     backend.key(0, modifiersFromEvent(e), e.code, e.key, keyText(e));

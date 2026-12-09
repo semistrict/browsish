@@ -17,7 +17,7 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor,
     NSEventModifierFlags, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSTextField,
-    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSView, NSWindow, NSWindowButton, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -44,6 +44,7 @@ use crate::transport::{ConnectionState, TransportEvent, TransportHandle, WS_CLOS
 
 const MAX_PARKED_VIEWS: usize = 6;
 const SCROLL_WIRE_INTERVAL_MS: u128 = 33;
+const SCROLL_SYNC_INTERVAL_MS: u128 = 16;
 const STATS_INTERVAL_MS: u128 = 500;
 
 const NATIVE_BRIDGE_JS: &str = r#"
@@ -150,6 +151,9 @@ const NATIVE_BRIDGE_JS: &str = r#"
     },
     toggleWindowZoom() {
       post({ type: "window.zoom" });
+    },
+    setChromeVisible(visible) {
+      post({ type: "window.chromeVisible", visible: !!visible });
     },
     requestPaste() {
       post({ type: "clipboard.paste" });
@@ -322,8 +326,12 @@ const NATIVE_BRIDGE_JS: &str = r#"
     const inWindowDragZone = (target, clientY) => {
       const tabBar = document.getElementById("tab-bar");
       const chromeBar = document.getElementById("chrome");
+      const chromeVisible =
+        chromeBar &&
+        (!chromeBar.classList.contains("collapsed") ||
+          chromeBar.classList.contains("hover-revealed"));
       const inTabBar = tabBar && target instanceof Node && tabBar.contains(target);
-      const inChromeBar = chromeBar && target instanceof Node && chromeBar.contains(target);
+      const inChromeBar = chromeVisible && target instanceof Node && chromeBar.contains(target);
       const inTopStrip = !tabBar && !chromeBar && clientY <= 38;
       return !!(inTabBar || inChromeBar || inTopStrip);
     };
@@ -405,8 +413,9 @@ struct NativeViewSession {
     input_seq: u64,
     pending_scroll: Option<PendingScroll>,
     last_scroll_flush: Instant,
+    last_scroll_sync: Option<(f32, f32, Instant)>,
     last_stats_push: Instant,
-    last_scene_size: Option<(f32, f32)>,
+    last_scene_size: Option<(f32, f32, f32)>,
     last_page_meta_event: Option<Value>,
     last_tab_list_event: Option<Value>,
     last_cursor_regions_event: Option<Value>,
@@ -800,6 +809,21 @@ impl HostState {
             "window.zoom" => {
                 self.window.performZoom(None);
             }
+            "window.chromeVisible" => {
+                let visible = msg
+                    .get("visible")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                for btn in [
+                    NSWindowButton::CloseButton,
+                    NSWindowButton::MiniaturizeButton,
+                    NSWindowButton::ZoomButton,
+                ] {
+                    if let Some(control) = self.window.standardWindowButton(btn) {
+                        control.setHidden(!visible);
+                    }
+                }
+            }
             "app.openExternal" => {
                 if let Some(url) = msg.get("url").and_then(|v| v.as_str()) {
                     open_external_url(url);
@@ -984,10 +1008,15 @@ impl HostState {
             if let Some(c) = replay_cursors {
                 self.dispatch_view_event(view_id, &c);
             }
-            if let Some((sw, sh)) = replay_scene {
+            if let Some((sw, sh, ch)) = replay_scene {
                 self.dispatch_view_event(
                     view_id,
-                    &json!({ "type": "sceneViewport", "viewportW": sw, "viewportH": sh }),
+                    &json!({
+                        "type": "sceneViewport",
+                        "viewportW": sw,
+                        "viewportH": sh,
+                        "contentH": ch,
+                    }),
                 );
             }
             let resumed = self.active_view.as_mut().expect("just resumed");
@@ -1038,6 +1067,7 @@ impl HostState {
             input_seq: 1,
             pending_scroll: None,
             last_scroll_flush: now,
+            last_scroll_sync: None,
             last_stats_push: now,
             last_scene_size: None,
             last_page_meta_event: None,
@@ -1194,7 +1224,30 @@ impl HostState {
                 });
             }
         }
+        let scroll_sync_ev = {
+            let (lx, ly) = view.renderer.scroll.document_scroll_offsets();
+            let should_emit = match view.last_scroll_sync {
+                None => true,
+                Some((px, py, at)) => {
+                    ((lx - px).abs() > 0.25 || (ly - py).abs() > 0.25)
+                        && (ly <= 1.0
+                            || now.duration_since(at).as_millis() >= SCROLL_SYNC_INTERVAL_MS)
+                }
+            };
+            if should_emit {
+                view.last_scroll_sync = Some((lx, ly, now));
+                Some((
+                    view.view_id,
+                    json!({ "type": "scrollSync", "localX": lx, "localY": ly }),
+                ))
+            } else {
+                None
+            }
+        };
         self.render_active(false);
+        if let Some((vid, ev)) = scroll_sync_ev {
+            self.dispatch_view_event(vid, &ev);
+        }
     }
 
     fn handle_view_cmd(&mut self, msg: &Value) {
@@ -1243,6 +1296,7 @@ impl HostState {
                 });
             }
             "navigate" => {
+                view.last_scroll_sync = None;
                 view.transport.send(ClientMessage::Navigate { url: arg_str(0) });
             }
             "navAction" => {
@@ -1290,10 +1344,12 @@ impl HostState {
                     .send(ClientMessage::ClipboardPaste { text: arg_str(0) });
             }
             "tabCreate" => {
+                view.last_scroll_sync = None;
                 view.transport
                     .send(ClientMessage::TabCreate { url: arg_str(0) });
             }
             "tabSelect" => {
+                view.last_scroll_sync = None;
                 view.transport
                     .send(ClientMessage::TabSelect { tab_id: arg_u32(0) });
             }
@@ -1435,26 +1491,16 @@ impl HostState {
                         }
                     }
                     TransportEvent::Message { msg, wire_bytes } => {
-                        // Track scene size changes & UI metadata before feeding renderer.
-                        if let ServerMessage::SceneFrame {
+                        let scene_dims = if let ServerMessage::SceneFrame {
                             viewport_w,
                             viewport_h,
                             ..
                         } = &msg
                         {
-                            let sz = (*viewport_w, *viewport_h);
-                            if view.last_scene_size != Some(sz) {
-                                view.last_scene_size = Some(sz);
-                                outgoing_events.push((
-                                    view_id,
-                                    json!({
-                                        "type": "sceneViewport",
-                                        "viewportW": viewport_w,
-                                        "viewportH": viewport_h,
-                                    }),
-                                ));
-                            }
-                        }
+                            Some((*viewport_w, *viewport_h))
+                        } else {
+                            None
+                        };
 
                         if let ServerMessage::ClipboardCopy { text } = &msg {
                             if !text.is_empty() {
@@ -1477,6 +1523,22 @@ impl HostState {
                         }
 
                         view.renderer.handle_message(msg, wire_bytes);
+                        if let Some((viewport_w, viewport_h)) = scene_dims {
+                            let content_h = view.renderer.scroll.document_content_height();
+                            let sz = (viewport_w, viewport_h, content_h);
+                            if view.last_scene_size != Some(sz) {
+                                view.last_scene_size = Some(sz);
+                                outgoing_events.push((
+                                    view_id,
+                                    json!({
+                                        "type": "sceneViewport",
+                                        "viewportW": viewport_w,
+                                        "viewportH": viewport_h,
+                                        "contentH": content_h,
+                                    }),
+                                ));
+                            }
+                        }
                         if view.renderer.dirty {
                             need_render = true;
                         }
@@ -1508,6 +1570,28 @@ impl HostState {
             if view.renderer.scroll.reconcile_if_quiet(now) {
                 view.renderer.dirty = true;
                 need_render = true;
+            }
+            {
+                let (local_x, local_y) = view.renderer.scroll.document_scroll_offsets();
+                let should_emit = match view.last_scroll_sync {
+                    None => local_x != 0.0 || local_y != 0.0,
+                    Some((px, py, at)) => {
+                        ((local_x - px).abs() > 0.25 || (local_y - py).abs() > 0.25)
+                            && (local_y <= 1.0
+                                || now.duration_since(at).as_millis() >= SCROLL_SYNC_INTERVAL_MS)
+                    }
+                };
+                if should_emit {
+                    view.last_scroll_sync = Some((local_x, local_y, now));
+                    outgoing_events.push((
+                        view_id,
+                        json!({
+                            "type": "scrollSync",
+                            "localX": local_x,
+                            "localY": local_y,
+                        }),
+                    ));
+                }
             }
             if now.duration_since(view.last_stats_push).as_millis() >= STATS_INTERVAL_MS
                 || (need_render && view.renderer.stats().frame_seq <= 2)
@@ -1598,15 +1682,21 @@ impl HostState {
                                 view.last_cursor_regions_event = Some(js_ev);
                             }
                         }
-                        if let ServerMessage::SceneFrame {
+                        let scene_dims = if let ServerMessage::SceneFrame {
                             viewport_w,
                             viewport_h,
                             ..
                         } = &msg
                         {
-                            view.last_scene_size = Some((*viewport_w, *viewport_h));
-                        }
+                            Some((*viewport_w, *viewport_h))
+                        } else {
+                            None
+                        };
                         view.renderer.handle_message(msg, wire_bytes);
+                        if let Some((viewport_w, viewport_h)) = scene_dims {
+                            let content_h = view.renderer.scroll.document_content_height();
+                            view.last_scene_size = Some((viewport_w, viewport_h, content_h));
+                        }
                     }
                     _ => {}
                 }
