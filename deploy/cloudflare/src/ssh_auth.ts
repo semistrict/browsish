@@ -22,7 +22,7 @@ export const SSH_LINK_PATH_PREFIX = "/ssh/link/";
 export const INTERNAL_SSH_SECRET_HEADER = "X-Browsish-Internal-Secret";
 
 const GITHUB_USERNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
-const CHALLENGE_CODE_RE = /^[A-Za-z0-9_-]{16,40}$/;
+const CHALLENGE_CODE_RE = /^[A-Za-z0-9_-]{12,40}$/;
 const FINGERPRINT_RE = /^SHA256:[A-Za-z0-9+/=_-]{32,64}$/;
 const SUPPORTED_KEY_TYPES = new Set([
   "ssh-ed25519",

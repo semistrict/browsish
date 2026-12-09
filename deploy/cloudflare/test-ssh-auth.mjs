@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   canonicalOpenSshKey,
+  isValidChallengeCode,
   isValidGitHubUsername,
   renderSshApprovedPage,
   renderSshApprovePage,
@@ -54,6 +55,7 @@ test("first-time challenge links SSH key persistently and redeems once", async (
     },
     NOW,
   );
+  assert.equal(isValidChallengeCode(code), true);
   assert.equal(expiresAt, NOW + SSH_CHALLENGE_TTL_SEC);
 
   // Wrong poll token is rejected without leaking state.
