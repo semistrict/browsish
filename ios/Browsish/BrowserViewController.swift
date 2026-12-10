@@ -18,6 +18,10 @@ final class BrowserViewController: UIViewController {
     private var activeDownloads: [ObjectIdentifier: (WKDownload, URL?)] = [:]
     private var authSession: ASWebAuthenticationSession?
     private var pendingWake: Bool = false
+    private var keyboardOverlapHeight: CGFloat = 0
+    private var highRefreshUntil: CFTimeInterval = 0
+    private var isHighRefreshActive: Bool = false
+    private var initialTargetUrl: URL?
 
     private final class WeakHostBox {
         weak var controller: BrowserViewController?
@@ -66,7 +70,6 @@ final class BrowserViewController: UIViewController {
         mirrorCookies(from: dataStore.httpCookieStore)
 
         let wv = WKWebView(frame: view.bounds, configuration: config)
-        wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         wv.isOpaque = false
         wv.backgroundColor = .clear
         wv.scrollView.backgroundColor = .clear
@@ -143,13 +146,11 @@ final class BrowserViewController: UIViewController {
         let layerPtr = Unmanaged.passUnretained(metalView.metalLayer).toOpaque()
         host = browsish_ios_host_create(layerPtr, Double(currentScale()), callbacks)
 
-        // 4. ProMotion-aware CADisplayLink (60-120Hz) for transport drain + kinetic scroll.
+        // 4. Adaptive ProMotion CADisplayLink (120Hz during flings/interaction, 20Hz idle backstop).
         let link = CADisplayLink(target: self, selector: #selector(onDisplayLink(_:)))
-        if #available(iOS 15.0, *) {
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-        }
         link.add(to: .main, forMode: .common)
         displayLink = link
+        boostDisplayLink()
 
         // 5. Lifecycle & keyboard observers.
         let nc = NotificationCenter.default
@@ -173,8 +174,14 @@ final class BrowserViewController: UIViewController {
         )
         nc.addObserver(
             self,
-            selector: #selector(onKeyboardFrameChanged),
+            selector: #selector(onKeyboardFrameChanged(_:)),
             name: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(onKeyboardWillHide(_:)),
+            name: UIResponder.keyboardWillHideNotification,
             object: nil
         )
 
@@ -199,8 +206,22 @@ final class BrowserViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        layoutWebView()
         if let host {
             browsish_ios_render(host, Double(currentScale()), true)
+        }
+    }
+
+    private func layoutWebView() {
+        guard let webView else { return }
+        let b = view.bounds
+        let targetH = max(1.0, b.height - keyboardOverlapHeight)
+        let targetFrame = CGRect(x: b.origin.x, y: b.origin.y, width: b.width, height: targetH)
+        if webView.frame != targetFrame {
+            webView.frame = targetFrame
+        }
+        if webView.scrollView.contentOffset != .zero {
+            webView.scrollView.setContentOffset(.zero, animated: false)
         }
     }
 
@@ -281,7 +302,29 @@ final class BrowserViewController: UIViewController {
             comps?.queryItems = queryItems
         }
         let finalUrl = comps?.url ?? startUrl
+        initialTargetUrl = finalUrl
         webView.load(URLRequest(url: finalUrl))
+    }
+
+    private func boostDisplayLink(duration: CFTimeInterval = 0.4) {
+        let now = CACurrentMediaTime()
+        highRefreshUntil = max(highRefreshUntil, now + duration)
+        updateDisplayLinkCadence(now: now)
+    }
+
+    private func updateDisplayLinkCadence(now: CFTimeInterval = CACurrentMediaTime()) {
+        guard let link = displayLink else { return }
+        let animating = host.map { browsish_ios_has_active_animation($0) } ?? false
+        let wantHigh = animating || now < highRefreshUntil
+        if wantHigh == isHighRefreshActive { return }
+        isHighRefreshActive = wantHigh
+        if #available(iOS 15.0, *) {
+            if wantHigh {
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            } else {
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 20)
+            }
+        }
     }
 
     private func scheduleWakeTick() {
@@ -290,6 +333,7 @@ final class BrowserViewController: UIViewController {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.pendingWake = false
+            self.boostDisplayLink()
             self.tickNow()
         }
     }
@@ -297,6 +341,7 @@ final class BrowserViewController: UIViewController {
     private func tickNow() {
         guard let host else { return }
         browsish_ios_tick(host, Double(currentScale()), isForeground)
+        updateDisplayLinkCadence()
     }
 
     @objc private func onDisplayLink(_ link: CADisplayLink) {
@@ -312,20 +357,49 @@ final class BrowserViewController: UIViewController {
     @objc private func onWillEnterForeground() {
         isForeground = true
         displayLink?.isPaused = false
+        boostDisplayLink()
         tickNow()
     }
 
     @objc private func onDidBecomeActive() {
         isForeground = true
         displayLink?.isPaused = false
+        boostDisplayLink()
         tickNow()
     }
 
-    @objc private func onKeyboardFrameChanged() {
-        // Keep WKWebView's root scrollView pinned so `#surface` stays aligned with Metal.
-        webView?.scrollView.setContentOffset(.zero, animated: false)
-        if let host {
-            browsish_ios_render(host, Double(currentScale()), true)
+    @objc private func onKeyboardFrameChanged(_ notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let endFrameScreen = (userInfo[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
+        else { return }
+        let endFrameInView = view.convert(endFrameScreen, from: nil)
+        // Ignore floating/undocked iPad keyboards that don't dock to the bottom edge.
+        let docked = endFrameInView.maxY >= view.bounds.maxY - 1.0
+        let overlap = docked ? max(0, view.bounds.maxY - endFrameInView.minY) : 0
+        applyKeyboardOverlap(overlap, userInfo: userInfo)
+    }
+
+    @objc private func onKeyboardWillHide(_ notification: Notification) {
+        applyKeyboardOverlap(0, userInfo: notification.userInfo)
+    }
+
+    private func applyKeyboardOverlap(_ overlap: CGFloat, userInfo: [AnyHashable: Any]?) {
+        let clamped = max(0, min(overlap, view.bounds.height - 120))
+        if abs(clamped - keyboardOverlapHeight) < 0.5 {
+            webView?.scrollView.setContentOffset(.zero, animated: false)
+            return
+        }
+        keyboardOverlapHeight = clamped
+        boostDisplayLink(duration: 0.6)
+        let duration = (userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+        let curveRaw = (userInfo?[UIResponder.keyboardAnimationCurveUserInfoKey] as? NSNumber)?.uintValue ?? 7
+        let options = UIView.AnimationOptions(rawValue: (curveRaw << 16) | UIView.AnimationOptions.beginFromCurrentState.rawValue)
+        UIView.animate(withDuration: duration, delay: 0, options: options) {
+            self.layoutWebView()
+        } completion: { _ in
+            if let host = self.host {
+                browsish_ios_render(host, Double(self.currentScale()), true)
+            }
         }
     }
 
@@ -497,6 +571,7 @@ extension BrowserViewController: WKScriptMessageHandler {
         }
 
         guard let host else { return }
+        boostDisplayLink()
         raw.withCString { cstr in
             browsish_ios_on_js_message(host, cstr, raw.utf8.count)
         }
@@ -550,6 +625,53 @@ extension BrowserViewController: WKNavigationDelegate {
     ) {
         download.delegate = self
         activeDownloads[ObjectIdentifier(download)] = (download, nil)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+            return
+        }
+        metalView.isHidden = true
+        let target = initialTargetUrl?.absoluteString ?? rootOrigin
+        let escapedTarget = target
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+        let escapedMsg = error.localizedDescription
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+        let html = """
+        <!doctype html>
+        <html>
+        <head>
+        <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+        <style>
+          body { margin:0; min-height:100dvh; display:flex; align-items:center; justify-content:center;
+                 background:#070b14; color:#e2e8f0; font-family:-apple-system,sans-serif; padding:24px; }
+          .card { max-width:340px; width:100%; background:#0d1424; border:1px solid #1e293b;
+                  border-radius:16px; padding:24px; text-align:center; }
+          h1 { margin:0 0 8px; font-size:18px; font-weight:600; }
+          p { margin:0 0 18px; font-size:13px; color:#94a3b8; line-height:1.45; word-break:break-word; }
+          a.btn { display:inline-block; padding:10px 20px; border-radius:10px; background:#38bdf8;
+                  color:#070b14; font-weight:600; font-size:14px; text-decoration:none; }
+        </style>
+        </head>
+        <body>
+          <div class="card">
+            <h1>Could not connect</h1>
+            <p>\(escapedTarget)<br><br>\(escapedMsg)</p>
+            <a class="btn" href="\(escapedTarget)">Retry</a>
+          </div>
+        </body>
+        </html>
+        """
+        webView.loadHTMLString(html, baseURL: nil)
     }
 }
 

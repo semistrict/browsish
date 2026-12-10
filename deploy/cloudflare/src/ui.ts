@@ -197,7 +197,8 @@ export function renderCardPage(params: {
     body {
       display: grid;
       place-items: center;
-      padding: 24px 16px;
+      min-height: 100dvh;
+      padding: calc(24px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px)) calc(24px + env(safe-area-inset-bottom, 0px)) calc(16px + env(safe-area-inset-left, 0px));
     }
     .card {
       width: 100%;
@@ -327,7 +328,7 @@ const DEVICE_SIGN_IN_SCRIPT = `
     try {
       const res = await post("/auth/device/start", {
         return_uri: ${JSON.stringify(DESKTOP_APP_RETURN_URI)},
-        device_name: "Browsish for macOS",
+        device_name: native.platform === "ios" ? "Browsish for iOS" : "Browsish for macOS",
       });
       if (!res.ok) throw new Error("device/start " + res.status);
       device = await res.json();
@@ -676,7 +677,8 @@ export function renderBootingPage(params: {
     body {
       display: grid;
       place-items: center;
-      padding: 24px 16px;
+      min-height: 100dvh;
+      padding: calc(24px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px)) calc(24px + env(safe-area-inset-bottom, 0px)) calc(16px + env(safe-area-inset-left, 0px));
     }
     .card {
       width: 100%;
