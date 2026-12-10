@@ -2731,9 +2731,9 @@ async function boot() {
     }),
     viewport: () => ({ w: sceneViewportW, h: sceneViewportH }),
     thumb: (maxWidth) => backend.captureThumb(maxWidth),
-    chromium: async (tabId, maxWidth) => {
+    chromium: async (tabId) => {
       const path = tabId ? `api/tabs/${tabId}/reference-frame.jpg` : "api/reference-frame.jpg";
-      const res = await fetch(new URL(`${path}?width=${maxWidth}`, document.baseURI));
+      const res = await fetch(new URL(path, document.baseURI));
       if (!res.ok) return null;
       return { jpeg: await res.blob(), sceneSeq: Number(res.headers.get("X-Scene-Seq") ?? -1) };
     },

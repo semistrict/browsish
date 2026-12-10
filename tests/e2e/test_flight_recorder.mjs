@@ -191,13 +191,22 @@ try {
         still: !document.querySelector(".report-still")?.hidden,
       };
     })()`);
-  let lastPlayer;
-  const played = await waitFor("the instant replay to play through", async () => {
-    const p = (lastPlayer = await player());
-    return p.shown && p.max >= 20 && p.value === p.max ? p : null;
-  }, 30_000).catch((err) => {
-    throw new Error(`${err.message}; the player: ${JSON.stringify(lastPlayer)}`);
-  });
+  // It plays at the recording's pace where it can; drawn in software on the page's own thread
+  // (headless Chrome), it runs slower. What must hold: it keeps going until the end.
+  let played = null;
+  let lastPlayer = null;
+  let progressAt = Date.now();
+  const startedAt = Date.now();
+  while (!played) {
+    const p = await player();
+    if (p.shown && p.max >= 20 && p.value === p.max) played = p;
+    if (p.value !== lastPlayer?.value || p.max !== lastPlayer?.max) progressAt = Date.now();
+    lastPlayer = p;
+    assert.ok(Date.now() - progressAt < 15_000, `the instant replay stopped advancing: ${JSON.stringify(p)}`);
+    assert.ok(Date.now() - startedAt < 180_000, `the instant replay never reached its end: ${JSON.stringify(p)}`);
+    if (!played) await sleep(250);
+  }
+  console.log(`instant replay played through in ${((Date.now() - startedAt) / 1000).toFixed(1)} s`);
   console.log(`instant replay: ${played.max + 1} frames`);
   // Scrub back to the middle and mark a region of that frame.
   await viewer.evaluate(`(() => {

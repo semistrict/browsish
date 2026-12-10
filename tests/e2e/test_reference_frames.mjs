@@ -94,6 +94,8 @@ async function watched(port, cdpPort, viewerCdpPort) {
     state,
     navigate: (url) => viewer.evaluate(`window.__browsish.navigate(${JSON.stringify(url)})`),
     evaluate: (expr) => viewer.evaluate(expr),
+    /** A PNG of what the viewer shows (its whole page), base64. */
+    screenshot: async () => (await viewer.send("Page.captureScreenshot", { format: "png" })).data,
     stop: async () => {
       await viewerChrome.stop();
       await browsish.stop();
@@ -138,7 +140,7 @@ try {
     assert.ok(after.length / span(after) > before.length / span(before), "the burst captures faster");
     for (const f of set.frames) {
       assert.ok(f.jpeg[0] === 0xff && f.jpeg[1] === 0xd8, "a JPEG");
-      assert.ok(f.width <= 640 && f.width > 0, `small: ${f.width}x${f.height}`);
+      assert.ok(f.width > 0 && f.height > 0, `sized: ${f.width}x${f.height}`);
     }
     const png = await fetch(`${b.base}/api/reference-frames/${freeze.id}/reference.png`);
     assert.equal(png.status, 200);
@@ -154,6 +156,17 @@ try {
     const s1 = (await b.state()).frameSeq;
     console.log(`still page: ${s1 - s0} scenes in 6 s`);
     assert.ok(s1 - s0 <= 2, "keeping frames does not make a still page redraw");
+
+    // A freeze's burst of screenshots leaves what viewers see alone. (A screenshot with a scaled
+    // clip made Chromium draw the page small for a frame, which viewers saw as flicker.)
+    const still = await b.screenshot();
+    const burst = fetch(`${b.base}/api/reference-frames`, { method: "POST" }).then((r) => r.json());
+    const seen = new Set([still]);
+    const burstStart = Date.now();
+    while (Date.now() - burstStart < 4_500) seen.add(await b.screenshot());
+    assert.match((await burst).id, /-/);
+    console.log(`during a freeze's burst on the still page, the viewer showed ${seen.size} distinct picture(s)`);
+    assert.equal(seen.size, 1, "the viewer's picture never changes while Chromium is captured");
 
     // The mismatch watch compares what the viewer drew with Chromium's frame once the page is
     // still: Browsish draws this page right, so it finds nothing.

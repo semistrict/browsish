@@ -13,16 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::cdp::Cdp;
 use crate::session_sink::{SessionSink, now_epoch_ms};
 
 /// How often the ring takes a frame while a viewer watches a changing page.
 const INTERVAL: Duration = Duration::from_millis(333);
-/// The widest frame kept (CSS px of the viewport are scaled down to it).
-const MAX_WIDTH: u32 = 640;
-const JPEG_QUALITY: u32 = 60;
+const JPEG_QUALITY: u32 = 50;
 /// Taking a screenshot makes Chromium draw a frame or two of its own: the page counts as
 /// changing only when more scenes than that came since the last capture, so a still page is
 /// left alone.
@@ -170,7 +168,7 @@ pub(crate) async fn run(cdp: Cdp, sink: Arc<SessionSink>, frames: Arc<Mutex<Refe
         // A count that went back started over (another renderer): that is a change too.
         let changed = seq < seq_after_capture || seq >= seq_after_capture + SCENES_A_CAPTURE_DRAWS;
         if bursting || (changed && sink.viewer_count() > 0) {
-            match capture_small(&cdp, MAX_WIDTH).await {
+            match capture_frame(&cdp).await {
                 Ok((width, height, jpeg)) => {
                     seq_after_capture = sink.latest_scene_seq();
                     frames.lock().unwrap().push(ReferenceFrame {
@@ -199,16 +197,12 @@ pub fn chromium_rasterizes() -> bool {
     !std::env::var("BROWSISH_SKIP_RASTER").is_ok_and(|v| v == "1")
 }
 
-/// A JPEG of the tab's viewport, at most `max_width` wide: `(width, height, jpeg)`.
-pub(crate) async fn capture_small(cdp: &Cdp, max_width: u32) -> Result<(u32, u32, Vec<u8>), crate::ChromiumError> {
-    let metrics = cdp.call("Page.getLayoutMetrics", json!({})).await?;
-    let vp = &metrics["cssVisualViewport"];
-    let num = |v: &Value| v.as_f64().filter(|n| n.is_finite()).unwrap_or(0.0);
-    let (w, h) = (num(&vp["clientWidth"]), num(&vp["clientHeight"]));
-    if w < 1.0 || h < 1.0 {
-        return Err(crate::ChromiumError::Cdp("the tab has no viewport".into()));
-    }
-    let scale = (f64::from(max_width.max(16)) / w).min(1.0);
+/// A JPEG of the tab's viewport as Chromium renders it: `(width, height, jpeg)`.
+///
+/// At Chromium's own size, never scaled or clipped: a screenshot with a `clip` (and its
+/// `scale`) makes Chromium draw the page at that size, and Browsish streams what Chromium
+/// draws, so every viewer would see the page flash small. Those who want it smaller scale it.
+pub(crate) async fn capture_frame(cdp: &Cdp) -> Result<(u32, u32, Vec<u8>), crate::ChromiumError> {
     let shot = cdp
         .call(
             "Page.captureScreenshot",
@@ -217,7 +211,6 @@ pub(crate) async fn capture_small(cdp: &Cdp, max_width: u32) -> Result<(u32, u32
                 "quality": JPEG_QUALITY,
                 "optimizeForSpeed": true,
                 "captureBeyondViewport": false,
-                "clip": { "x": num(&vp["pageX"]), "y": num(&vp["pageY"]), "width": w, "height": h, "scale": scale },
             }),
         )
         .await?;
@@ -227,7 +220,32 @@ pub(crate) async fn capture_small(cdp: &Cdp, max_width: u32) -> Result<(u32, u32
     let jpeg = base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|e| crate::ChromiumError::Cdp(format!("invalid screenshot base64: {e}")))?;
-    Ok(((w * scale).round() as u32, (h * scale).round() as u32, jpeg))
+    let (width, height) =
+        jpeg_size(&jpeg).ok_or_else(|| crate::ChromiumError::Cdp("the screenshot is not a JPEG".into()))?;
+    Ok((width, height, jpeg))
+}
+
+/// A JPEG's `(width, height)`, from its start-of-frame segment.
+fn jpeg_size(jpeg: &[u8]) -> Option<(u32, u32)> {
+    if jpeg.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut at = 2;
+    while at + 9 < jpeg.len() {
+        if jpeg[at] != 0xFF {
+            return None;
+        }
+        let marker = jpeg[at + 1];
+        let len = usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+        // SOF0..SOF15, but not DHT (C4), JPG (C8) or DAC (CC).
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            let h = u16::from_be_bytes([jpeg[at + 5], jpeg[at + 6]]);
+            let w = u16::from_be_bytes([jpeg[at + 7], jpeg[at + 8]]);
+            return Some((u32::from(w), u32::from(h)));
+        }
+        at += 2 + len;
+    }
+    None
 }
 
 /// Frozen frames as a report stores them (`chromium.brf`):
@@ -315,6 +333,16 @@ mod tests {
 
         r.settle(14_000 + FROZEN_TTL_MS);
         assert_eq!(r.lookup("a", 14_000 + FROZEN_TTL_MS), FrozenLookup::Unknown, "it expires");
+    }
+
+    #[test]
+    fn a_jpegs_size_comes_from_its_frame_header() {
+        // SOI, an APP0 segment, then SOF0 for 1403x824.
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00];
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08, 0x03, 0x38, 0x05, 0x7B, 0x03]);
+        jpeg.extend_from_slice(&[0; 12]);
+        assert_eq!(jpeg_size(&jpeg), Some((1403, 824)));
+        assert_eq!(jpeg_size(b"not a jpeg"), None);
     }
 
     #[test]

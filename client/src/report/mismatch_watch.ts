@@ -1,11 +1,11 @@
 // Noticing on its own that Browsish draws a page differently from Chromium. Every half minute,
 // and only once the page has been still for a few seconds, the viewer compares a small copy of
-// what it drew with a small frame Chromium takes of the tab
+// what it drew with a frame Chromium takes of the tab
 // (`GET api/tabs/<id>/reference-frame.jpg`, crates/browsish-server/src/reference_frames_api.rs).
 // A difference in the same place on two checks in a row is a lasting mismatch: the report
 // button gets a dot, and pressing it marks the region that differs. Nothing is sent anywhere
 // unless the viewer then sends a report. Never per frame: a check costs a 160 px drawing and
-// a request.
+// one screenshot.
 
 import type { Thumb } from "../renderer/engine";
 
@@ -86,8 +86,11 @@ export interface MismatchSources {
   /** The viewport, in CSS px. */
   viewport(): { w: number; h: number };
   thumb(maxWidth: number): Promise<Thumb | null>;
-  /** Chromium's frame of the tab now, at most `maxWidth` wide, and the scene it was asked at. */
-  chromium(tabId: number, maxWidth: number): Promise<{ jpeg: Blob; sceneSeq: number } | null>;
+  /**
+   * Chromium's frame of the tab now, at its own size (the browser never scales it: that would
+   * make Chromium draw the page small for every viewer), and the scene it was asked at.
+   */
+  chromium(tabId: number): Promise<{ jpeg: Blob; sceneSeq: number } | null>;
   /** A lasting mismatch in `region` (CSS px), or none any more (null). */
   onMismatch(region: { x: number; y: number; w: number; h: number } | null): void;
 }
@@ -170,13 +173,16 @@ export class MismatchWatch {
 
   private async check(s: ReturnType<MismatchSources["state"]>, key: string): Promise<void> {
     const thumb = await this.sources.thumb(COMPARE_WIDTH * 2);
-    const chromium = await this.sources.chromium(s.tabId, COMPARE_WIDTH * 2);
+    const chromium = await this.sources.chromium(s.tabId);
     if (!thumb || !chromium) return;
     // Another scene came in between: these show different moments.
     if (Math.abs(chromium.sceneSeq - thumb.frameSeq) > SCENES_A_CHECK_DRAWS) return;
     const height = Math.max(1, Math.round((COMPARE_WIDTH * thumb.height) / thumb.width));
-    const mine = await createImageBitmap(new ImageData(new Uint8ClampedArray(thumb.rgba), thumb.width, thumb.height));
-    const theirs = await createImageBitmap(chromium.jpeg);
+    // Scaled with averaging: drawing a full-size frame straight down to a few dozen pixels
+    // samples single pixels, and text turns into noise that reads as a difference.
+    const small = { resizeWidth: COMPARE_WIDTH, resizeHeight: height, resizeQuality: "high" } as const;
+    const mine = await createImageBitmap(new ImageData(new Uint8ClampedArray(thumb.rgba), thumb.width, thumb.height), small);
+    const theirs = await createImageBitmap(chromium.jpeg, small);
     const cells = differingCells(grayOf(mine, COMPARE_WIDTH, height), grayOf(theirs, COMPARE_WIDTH, height));
     mine.close();
     theirs.close();

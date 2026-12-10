@@ -146,7 +146,8 @@ export class ReplayPlayer {
    */
   async load(recording: Uint8Array | null, screenshot: Uint8Array | null, preset: MarkRect | null = null): Promise<void> {
     this.reset();
-    let replayFailed: string | null = null;
+    /** What to say over the screenshot when there is no replay to show. */
+    let note: string | null = null;
     if (recording) {
       this.message.textContent = "Loading the replay…";
       const canvas = el("canvas", { className: "report-canvas", width: 1, height: 1 });
@@ -169,10 +170,11 @@ export class ReplayPlayer {
           return;
         }
         replay.dispose();
-        replayFailed = "the recording drew no frames";
+        // The page drew nothing new in those seconds: the screenshot is all there was.
+        note = "Nothing changed on screen in the seconds before you pressed Report.";
       } catch (err) {
         console.warn("Report replay failed:", err);
-        replayFailed = err instanceof Error ? err.message : String(err);
+        note = `Could not play the recording back here (${err instanceof Error ? err.message : String(err)}).`;
       }
       canvas.remove();
       this.canvas = null;
@@ -181,7 +183,7 @@ export class ReplayPlayer {
     else this.message.textContent = "Nothing to show: no screenshot or recording.";
     if (preset && screenshot) this.presetMark(preset, null);
     // The report still carries the recording: an admin's replay may do better.
-    if (replayFailed) this.message.textContent = `Could not play the recording back here (${replayFailed}).`;
+    if (note) this.message.textContent = note;
   }
 
   /** What the viewer marked, in the page's CSS pixels. */

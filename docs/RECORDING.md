@@ -182,15 +182,18 @@ Comparing what the viewer saw with what Chromium drew splits bugs in two: when t
 Browsish drew the page wrong; when they match, the page itself (or Chromium) did.
 
 **Chromium's side of the same moment** (`crates/bvs-producer-chromium/src/reference_frames.rs`).
-While a viewer watches a tab, the browser keeps small JPEGs of it as Chromium rendered it
-(`Page.captureScreenshot`, at most 640 px wide, quality 60, about 30 KB): about three a second,
-the last 12 s, 8 MB at most. Each is tagged with the latest scene the viewers had been sent,
+While a viewer watches a tab, the browser keeps JPEGs of it as Chromium rendered it
+(`Page.captureScreenshot`, quality 50, at Chromium's own size): about three a second, the last
+12 s, 8 MB at most. Never scaled or clipped: a screenshot with a `clip` (and its `scale`) makes
+Chromium draw the page at that size, and since Browsish streams what Chromium draws, every viewer
+saw the page flash small with each one (it flickered right after Alt+B, and while scrolling);
+whoever wants a frame smaller scales it. Each is tagged with the latest scene the viewers had been sent,
 which is what a recording's display frames log (`FramePrint.frameSeq`), so a frame of the
 recording finds Chromium's frame of the same moment by scene. A screenshot makes Chromium draw a
 frame or two of its own, so the ring takes one only when the page drew more than that since the
 last: a still page is not redrawn, and nothing is captured without a viewer. Pressing Report
 (`POST api/reports/freeze`, through the Durable Object, at most 30 an hour per browser) freezes
-the ring, captures back to back for 3 s more (about 12 a second: each waits for a frame), and
+the ring, captures back to back for 3 s more (about 8 a second: each waits for a frame), and
 takes Chromium's full-size screenshot of the press; the report fetches them by the freeze's id
 (`/api[/tabs/<id>]/reference-frames[/<freeze>[/reference.png]]` in browsish-server). Frozen
 sets wait 15 minutes. `BROWSISH_REFERENCE_FRAMES=0` in the browser's environment turns the ring
@@ -202,18 +205,18 @@ browser skips rasterizing unless `BROWSISH_ENABLE_RASTER=1`, which the Cloudflar
 `reference.png` is blank.
 
 Cost (`tests/e2e/test_reference_frames.mjs`, a Browsish Chrome at 4 vCPU, rasterizing as in the
-container): watching a page animating at 60 fps, Chromium used 22.5% and 25.5% of the 4 vCPU
-keeping frames and 25.0% and 26.2% not keeping them: no difference beyond the noise. A freeze
-held 45 frames (1.3 MB): 2.6 a second before the press, 11.8 in the burst. A still page drew no
-scenes. An earlier experiment taking the same screenshots over CDP found a screencast
+container): watching a page animating at 60 fps, Chromium used 24.2% and 25.9% of the 4 vCPU
+keeping frames and 24.8% and 23.5% not keeping them: no difference beyond the noise. A freeze
+held 31 frames (2 MB, about 64 KB each): 2.2 a second before the press, 7.9 in the burst. A still
+page drew no scenes, and during a burst the viewer's picture did not change. An earlier experiment taking the same screenshots over CDP found a screencast
 (`Page.startScreencast`) costs 10 to 30% of a core more, which is why the ring takes
 screenshots, and that ungated screenshots of a still page make Chromium redraw (6.5 scenes a
 second, 10% of a core).
 
 **Noticing it on its own** (`client/src/report/mismatch_watch.ts`). Every 30 s, once the page has
 been still for 3 s (and the view is at zoom 1, alone, and visible), the viewer draws a 160 px
-copy of what it shows (`BrowsishRenderer.snapshotThumb`) and asks Chromium for a frame of the
-same size (`GET api/tabs/<id>/reference-frame.jpg`, tagged with its scene). It compares the two
+copy of what it shows (`BrowsishRenderer.snapshotThumb`) and asks Chromium for a frame
+(`GET api/tabs/<id>/reference-frame.jpg`, tagged with its scene), which it scales down. It compares the two
 at 80 px wide in 8 px cells of luminance; a cell whose mean differs by more than 40 of 255
 differs (antialiasing and JPEG do not). A difference is checked again 5 s later, and cells that
 differ both times are a lasting mismatch: the report button gets a dot and Report starts with
