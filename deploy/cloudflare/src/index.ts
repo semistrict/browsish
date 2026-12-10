@@ -181,6 +181,7 @@ import {
 } from "./webpush";
 import {
   computeDirectBootBreakdown,
+  formatLaunchIo,
   healthzProbeSchedule,
   ProfileVolume,
   profileVolumeBootEnv,
@@ -4452,11 +4453,11 @@ export class BrowsishContainer extends DurableObject<Env> {
                           })
                         : null;
                       const phases = breakdown
-                        ? `vm=${breakdown.vmBootMs}ms, attach=${breakdown.attachMs}ms [${bootTiming!.summary}], launch=${breakdown.launchMs}ms`
+                        ? `vm=${breakdown.vmBootMs}ms, attach=${breakdown.attachMs}ms [${bootTiming!.summary}], launch=${breakdown.launchMs}ms [${formatLaunchIo(bootTiming!.launchIo)}]`
                         : `attach=[${bootTiming?.summary ?? "n/a"}]`;
                       console.log(
                         `[${instanceId}] Cold boot ready in ${totalMs}ms ` +
-                          `(direct_attach=true, runtime=${runtimeBoot}, ${phases}, healthz=[probes=${healthz.attempts} timeouts=${healthz.timeouts} max=${healthz.maxProbeMs}ms], fresh=false)`,
+                          `(direct_attach=true, runtime=${runtimeBoot}, profile=${(Number(this.getState("volume_size_bytes") ?? "0") / 1e6).toFixed(0)}MB, ${phases}, healthz=[probes=${healthz.attempts} timeouts=${healthz.timeouts} max=${healthz.maxProbeMs}ms], fresh=false)`,
                       );
                     })(),
                   );

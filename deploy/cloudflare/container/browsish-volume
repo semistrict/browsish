@@ -163,17 +163,17 @@ cmd_attach() {
   t3="$(now_ms)"
   mount -t xfs -o loop,noatime "$image" "$DATA_DIR"
   t4="$(now_ms)"
-  mkdir -p "$DATA_DIR/profile" "$DATA_DIR/tailscale"
+  mkdir -p "$DATA_DIR/profile" "$DATA_DIR/tailscale" /run/browsish
   chown browsish:browsish "$DATA_DIR/profile"
+  # What cladefsd fetched and read so far: the Worker logs what Chrome's start adds to it.
+  ctl counters > /run/browsish/attach_counters 2>/dev/null || true
   if [ -n "$ready" ]; then
-    mkdir -p /run/browsish
     touch /run/browsish/migration_ready
   fi
   t5="$(now_ms)"
   local summary
   summary="$(printf 'daemon=%dms take=%dms prep=%dms mount=%dms post=%dms' \
     "$((t1 - t0))" "$((t2 - t1))" "$((t3 - t2))" "$((t4 - t3))" "$((t5 - t4))")"
-  mkdir -p /run/browsish
   printf '%s\n' "$summary" > /run/browsish/attach_timing
   printf '%s\n' "$summary"
 }

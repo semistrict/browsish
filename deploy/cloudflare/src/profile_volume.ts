@@ -109,6 +109,58 @@ export interface DirectAttachTiming {
   attachMs: number | null;
   /** Elapsed ms inside the container from `attach_timing` mtime until the read exec ran. */
   sinceAttachMs: number | null;
+  /** What cladefsd fetched and read from the attach's end until the read exec ran. */
+  launchIo: LaunchIo | null;
+}
+
+/** cladefsd's counters' growth over a stretch of a boot (`cladefsctl counters`, one daemon). */
+export interface LaunchIo {
+  /** Bytes R2 sent, and the ranged GETs that sent them. */
+  downloadedBytes: number;
+  rangeGets: number;
+  /** Reads of cells' data (the profile volume's and the runtime's), and their bytes. */
+  reads: number;
+  readBytes: number;
+  /** Parts fetched ahead of reads by a boot prediction (the runtime's). */
+  prefetches: number;
+}
+
+const LAUNCH_IO_COUNTERS = {
+  downloadedBytes: "object_storage.downloaded_bytes",
+  rangeGets: "object_storage.requests.get-range",
+  reads: "reads",
+  readBytes: "read_bytes",
+  prefetches: "prefetches",
+} as const satisfies Record<keyof LaunchIo, string>;
+
+function parseCounters(text: string): Map<string, number> {
+  const counters = new Map<string, number>();
+  for (const line of text.split("\n")) {
+    const [name, value] = line.trim().split(/\s+/);
+    if (name && value !== undefined && /^\d+$/.test(value)) counters.set(name, Number(value));
+  }
+  return counters;
+}
+
+/** How much each LaunchIo counter grew between two `cladefsctl counters` outputs. */
+export function launchIoBetween(before: string, after: string): LaunchIo | null {
+  const a = parseCounters(before);
+  const b = parseCounters(after);
+  const io = {} as LaunchIo;
+  for (const [key, name] of Object.entries(LAUNCH_IO_COUNTERS) as Array<[keyof LaunchIo, string]>) {
+    const from = a.get(name);
+    const to = b.get(name);
+    if (from === undefined || to === undefined) return null;
+    io[key] = to - from;
+  }
+  return io;
+}
+
+/** `gets=… downloaded=…MB reads=… read=…MB prefetches=…`, for the boot's log line. */
+export function formatLaunchIo(io: LaunchIo | null): string {
+  if (!io) return "n/a";
+  const mb = (bytes: number) => (bytes / 1e6).toFixed(1);
+  return `gets=${io.rangeGets} downloaded=${mb(io.downloadedBytes)}MB reads=${io.reads} read=${mb(io.readBytes)}MB prefetches=${io.prefetches}`;
 }
 
 export interface DirectBootBreakdown {
@@ -239,7 +291,7 @@ export class ProfileVolume {
   /**
    * Reads the attach phase timing written by `browsish-volume attach` along with how many ms have
    * elapsed inside the container since `attach_timing` was written (for `vm` / `attach` / `launch`
-   * phase breakdown without clock-skew assumptions).
+   * phase breakdown without clock-skew assumptions), and what cladefsd fetched and read since.
    */
   async readBootTiming(): Promise<DirectAttachTiming | null> {
     try {
@@ -247,7 +299,7 @@ export class ProfileVolume {
         [
           "sh",
           "-c",
-          'now_ms=$(date +%s%3N); timing=$(cat /run/browsish/attach_timing 2>/dev/null) || exit 1; mtime=$(stat -c %y /run/browsish/attach_timing 2>/dev/null) && mtime_ms=$(date -d "$mtime" +%s%3N 2>/dev/null) || mtime_ms=0; printf "%s\n%s\n%s\n" "$timing" "$now_ms" "$mtime_ms"',
+          'now_ms=$(date +%s%3N); timing=$(cat /run/browsish/attach_timing 2>/dev/null) || exit 1; mtime=$(stat -c %y /run/browsish/attach_timing 2>/dev/null) && mtime_ms=$(date -d "$mtime" +%s%3N 2>/dev/null) || mtime_ms=0; printf "%s\n%s\n%s\n" "$timing" "$now_ms" "$mtime_ms"; echo ---; cat /run/browsish/attach_counters 2>/dev/null; echo ---; cladefsctl --config /run/cladefs/cladefs.toml counters 2>/dev/null',
         ],
         {
           stdout: "pipe",
@@ -259,7 +311,8 @@ export class ProfileVolume {
         proc.exitCode,
       ]);
       if (exitCode !== 0) return null;
-      const lines = stdout.trim().split("\n");
+      const [head = "", before = "", after = ""] = stdout.split(/^---$/m);
+      const lines = head.trim().split("\n");
       const summary = (lines[0] ?? "").trim();
       if (!summary) return null;
       const nowMs = Number(lines[1] ?? "0");
@@ -272,6 +325,7 @@ export class ProfileVolume {
         summary,
         attachMs: parseAttachTimingMs(summary),
         sinceAttachMs,
+        launchIo: launchIoBetween(before, after),
       };
     } catch {
       return null;

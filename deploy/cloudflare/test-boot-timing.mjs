@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   computeDirectBootBreakdown,
+  formatLaunchIo,
   healthzProbeSchedule,
+  launchIoBetween,
   parseAttachTimingMs,
   ProfileVolume,
 } from "./src/profile_volume.ts";
@@ -75,5 +77,43 @@ test("ProfileVolume.readBootTiming parses attach summary and container-relative 
     summary: "daemon=1000ms take=650ms prep=3ms mount=900ms post=5ms",
     attachMs: 2558,
     sinceAttachMs: 1200,
+    launchIo: null,
   });
+});
+
+const counters = (downloaded, gets, reads, readBytes, prefetches) =>
+  [
+    "commits 15",
+    `object_storage.downloaded_bytes ${downloaded}`,
+    "object_storage.requests.get 21",
+    `object_storage.requests.get-range ${gets}`,
+    `prefetches ${prefetches}`,
+    `read_bytes ${readBytes}`,
+    `reads ${reads}`,
+  ].join("\n");
+
+test("ProfileVolume.readBootTiming reads what cladefsd fetched since the attach", async () => {
+  const body =
+    "daemon=1000ms take=650ms prep=3ms mount=900ms post=5ms\n1796761335200\n1796761334000\n" +
+    `---\n${counters(300_000_000, 600, 4000, 230_000_000, 540)}\n---\n${counters(345_500_000, 1200, 9000, 290_000_000, 552)}\n`;
+  const vol = new ProfileVolume({
+    async exec() {
+      return { stdout: new Response(body).body, stderr: new Response("").body, exitCode: Promise.resolve(0) };
+    },
+  });
+  const timing = await vol.readBootTiming();
+  assert.deepEqual(timing.launchIo, {
+    downloadedBytes: 45_500_000,
+    rangeGets: 600,
+    reads: 5000,
+    readBytes: 60_000_000,
+    prefetches: 12,
+  });
+  assert.equal(formatLaunchIo(timing.launchIo), "gets=600 downloaded=45.5MB reads=5000 read=60.0MB prefetches=12");
+});
+
+test("launchIoBetween needs every counter on both sides", () => {
+  assert.equal(launchIoBetween("", counters(1, 1, 1, 1, 1)), null);
+  assert.equal(launchIoBetween(counters(1, 1, 1, 1, 1), "reads 5"), null);
+  assert.equal(formatLaunchIo(null), "n/a");
 });

@@ -2,6 +2,10 @@
 set -euo pipefail
 
 PROFILE_DIR="${BROWSISH_PROFILE_DIR:-/data/profile}"
+# Chrome's HTTP and code caches, on the container's own disk: on the profile volume (where Chrome
+# puts them by default, next to the profile), every cache write would upload to R2, and the boot
+# would read them back from R2. A new container starts with them empty.
+CACHE_DIR="${BROWSISH_CACHE_DIR:-/var/lib/browsish-cache}"
 TS_DIR="${BROWSISH_TAILSCALE_DIR:-/data/tailscale}"
 TS_PROXY_MARKER="$TS_DIR/proxy_enabled"
 RUN_DIR="/run/browsish"
@@ -12,8 +16,8 @@ PORT="${BROWSISH_PORT:-4747}"
 EXITD_PORT="${BROWSISH_EXIT_NODE_PORT:-4749}"
 EXITD_PID_FILE="$RUN_DIR/exitd.pid"
 
-mkdir -p "$PROFILE_DIR" "$TS_DIR" "$RUN_DIR" /run/tailscale /home/browsish/.config /home/browsish/.cache
-chown -R browsish:browsish "$PROFILE_DIR" /home/browsish
+mkdir -p "$PROFILE_DIR" "$TS_DIR" "$RUN_DIR" "$CACHE_DIR" /run/tailscale /home/browsish/.config /home/browsish/.cache
+chown -R browsish:browsish "$PROFILE_DIR" "$CACHE_DIR" /home/browsish
 # Always clear quiesce marker on container boot (e.g. when restored from an idle snapshot).
 rm -f "$QUIESCE_FILE" "$PID_FILE"
 
@@ -181,6 +185,7 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
     /usr/local/bin/browsish \
       --listen "0.0.0.0:${PORT}" \
       --user-data-dir "$PROFILE_DIR" \
+      --disk-cache-dir="$CACHE_DIR" \
       --remote-debugging-port=9222 \
       --remote-debugging-address=127.0.0.1 \
       --enable-unsafe-swiftshader \
