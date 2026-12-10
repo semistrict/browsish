@@ -623,6 +623,9 @@
       #url-input:focus {
         border-color: var(--accent);
       }
+      #browsish-chrome-menu-backdrop {
+        display: none;
+      }
       #browsish-chrome-menu {
         position: fixed;
         top: 50px;
@@ -644,6 +647,9 @@
       }
       #browsish-chrome-menu.open {
         display: flex;
+      }
+      .cm-mobile-only {
+        display: none;
       }
       .cm-status-row {
         display: flex;
@@ -2327,7 +2333,8 @@
       body.browsish-readonly #btn-devtools,
       body.browsish-tablink #btn-devtools,
       body.browsish-readonly #btn-fit-device,
-      body.browsish-readonly #btn-menu,
+      body.browsish-readonly #btn-chrome-settings,
+      body.browsish-readonly #btn-menu-reload,
       body.browsish-readonly #ext-strip {
         display: none;
       }
@@ -2458,6 +2465,66 @@
         }
         #app.chrome-collapsed #mobile-reveal-strip {
           display: flex;
+        }
+        #browsish-chrome-menu-backdrop.open {
+          display: block;
+          position: fixed;
+          inset: 0;
+          z-index: 5999;
+          background: rgba(2, 6, 23, 0.55);
+          backdrop-filter: blur(2px);
+          -webkit-backdrop-filter: blur(2px);
+        }
+        #browsish-chrome-menu {
+          top: auto !important;
+          bottom: calc(var(--mobile-bar-height) + 8px);
+          left: 10px;
+          right: 10px !important;
+          width: auto;
+          max-height: calc(100dvh - var(--mobile-bar-height) - env(safe-area-inset-top, 0px) - 20px);
+          border-radius: 14px;
+          padding: 8px;
+          gap: 3px;
+          font-size: 14px;
+          -webkit-overflow-scrolling: touch;
+        }
+        #browsish-chrome-menu .cm-item,
+        #browsish-chrome-menu #btn-hud {
+          min-height: 40px;
+          padding: 9px 11px;
+          font-size: 14px;
+          border-radius: 9px;
+        }
+        #browsish-chrome-menu .cm-row {
+          min-height: 40px;
+          padding: 6px 11px;
+        }
+        #browsish-chrome-menu #net-select {
+          height: 34px;
+          max-width: 170px;
+          font-size: 13px;
+        }
+        #browsish-chrome-menu .cm-mobile-only {
+          display: flex;
+        }
+        #browsish-chrome-menu .cm-sep.cm-mobile-only {
+          display: block;
+        }
+        #browsish-chrome-menu .cm-desktop-kbd {
+          display: none;
+        }
+        #m-btn-menu.open {
+          background: rgba(56, 189, 248, 0.16);
+          border-color: rgba(56, 189, 248, 0.45);
+          color: #f8fafc;
+        }
+        #mp-popover {
+          top: auto !important;
+          bottom: calc(var(--mobile-bar-height) + 8px);
+          left: 10px;
+          right: 10px !important;
+          width: auto;
+          max-width: none;
         }
       }
       @media (pointer: coarse) and (orientation: landscape) and (max-height: 520px) {
@@ -3580,13 +3647,33 @@
       >
         <span class="reveal-pill" aria-hidden="true"></span>
       </button>
-      <div id="browsish-chrome-menu" role="menu" aria-label="Browser menu">
+      <div id="browsish-chrome-menu-backdrop" aria-hidden="true"></div>
+      <div id="browsish-chrome-menu" role="menu" aria-label="Browser menu" data-unified-menu="1">
         <div class="cm-status-row">
           <span style="font-size:11.5px;font-weight:600;color:#94a3b8;">Browsish</span>
           <span id="status-pill" role="status" aria-live="polite">connecting…</span>
         </div>
         <div id="browsish-chrome-menu-cloud"></div>
         <div class="cm-sep"></div>
+        <button id="btn-menu-reload" class="cm-item cm-mobile-only" type="button" role="menuitem">
+          <span class="cm-item-left"><span>↻</span><span>Reload page</span></span>
+        </button>
+        <button id="btn-find-in-page" class="cm-item" type="button" role="menuitem">
+          <span class="cm-item-left"><span>🔍</span><span>Find in page</span></span>
+          <span class="cm-item-meta cm-desktop-kbd">⌘F</span>
+        </button>
+        <button id="btn-menu-people" class="cm-item cm-mobile-only" type="button" role="menuitem">
+          <span class="cm-item-left"><span>👥</span><span>People &amp; cursors</span></span>
+          <span class="cm-item-meta">›</span>
+        </button>
+        <button id="btn-menu-markup" class="cm-item cm-mobile-only" type="button" role="menuitem">
+          <span class="cm-item-left"><span>✏️</span><span>Mark up page</span></span>
+        </button>
+        <button id="btn-menu-chat" class="cm-item cm-mobile-only" type="button" role="menuitem">
+          <span class="cm-item-left"><span>💬</span><span>Tab chat</span></span>
+          <span class="cm-item-meta">›</span>
+        </button>
+        <div class="cm-sep cm-mobile-only"></div>
         <button id="btn-extensions" class="cm-item" type="button" role="menuitem">
           <span class="cm-item-left"><span>🧩</span><span>Extensions</span></span>
           <span class="cm-item-meta">›</span>
@@ -3604,7 +3691,7 @@
         </button>
         <button id="btn-devtools" class="cm-item" type="button" role="menuitem" title="Open Chrome DevTools locally (Alt+I)">
           <span class="cm-item-left"><span>🛠</span><span>Developer Tools</span></span>
-          <span class="cm-item-meta">Alt+I</span>
+          <span class="cm-item-meta cm-desktop-kbd">Alt+I</span>
         </button>
         <div class="cm-sep"></div>
         <button id="btn-hud" type="button" role="menuitemcheckbox" title="Toggle stats overlay (Alt+H)" aria-label="Toggle stats overlay" aria-pressed="false">
@@ -3708,7 +3795,7 @@
             <circle cx="8.2" cy="8.4" r="1.7" fill="currentColor" />
           </svg>
         </button>
-        <button id="m-btn-menu" class="m-btn" type="button" aria-label="Menu">⋯<span id="mobile-inbox-dot"></span></button>
+        <button id="m-btn-menu" class="m-btn" type="button" aria-label="Browser menu" aria-haspopup="menu" aria-expanded="false">⋯<span id="mobile-inbox-dot"></span></button>
         <form id="m-url-form" role="search" novalidate>
           <div class="m-url-input-wrap">
             <input

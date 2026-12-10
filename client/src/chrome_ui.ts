@@ -106,6 +106,10 @@ export interface ChromeUiCallbacks {
   focusPage: () => void;
   toggleDevTools?: () => void;
   onDevToolsCapabilities?: (available: boolean, rev: string | null) => void;
+  openFind?: () => void;
+  togglePeople?: () => void;
+  toggleMarkup?: () => void;
+  toggleChat?: () => void;
 }
 
 function getBasePath(): string {
@@ -191,6 +195,7 @@ export class ChromeUiController {
   private pendingPrompts: PromptRecord[] = [];
   private notifications: NotificationRecord[] = [];
   private unreadCount = 0;
+  private updateAvailable = false;
   private extensions: ExtensionRecord[] = [];
   private permissions: PermissionEntry[] = [];
   private drawerTab: "inbox" | "extensions" | "permissions" | "browser" = "inbox";
@@ -213,6 +218,8 @@ export class ChromeUiController {
   private inboxBadge: HTMLElement | null;
   private btnExtensions: HTMLButtonElement | null;
   private btnMenu: HTMLButtonElement | null;
+  private menuDot: HTMLElement | null;
+  private mobileMenuBtn: HTMLButtonElement | null;
   private drawerBackdrop: HTMLElement | null;
   private drawerBody: HTMLElement | null;
   private tabSheetBackdrop: HTMLElement | null;
@@ -240,6 +247,8 @@ export class ChromeUiController {
     this.inboxBadge = document.getElementById("inbox-badge");
     this.btnExtensions = document.getElementById("btn-extensions") as HTMLButtonElement | null;
     this.btnMenu = document.getElementById("btn-menu") as HTMLButtonElement | null;
+    this.menuDot = document.getElementById("menu-dot");
+    this.mobileMenuBtn = document.getElementById("m-btn-menu") as HTMLButtonElement | null;
     this.drawerBackdrop = document.getElementById("browsish-drawer-backdrop");
     this.drawerBody = document.getElementById("browsish-drawer-body");
     this.tabSheetBackdrop = document.getElementById("tab-sheet-backdrop");
@@ -266,32 +275,68 @@ export class ChromeUiController {
 
   private bindUiHandlers(): void {
     const chromeMenu = document.getElementById("browsish-chrome-menu");
+    const chromeMenuBackdrop = document.getElementById("browsish-chrome-menu-backdrop");
+    const syncMenuTriggers = (open: boolean) => {
+      const expanded = open ? "true" : "false";
+      this.btnMenu?.classList.toggle("open", open);
+      this.btnMenu?.setAttribute("aria-expanded", expanded);
+      this.mobileMenuBtn?.classList.toggle("open", open);
+      this.mobileMenuBtn?.setAttribute("aria-expanded", expanded);
+    };
     const closeChromeMenu = () => {
       if (!chromeMenu) return;
       chromeMenu.classList.remove("open");
-      this.btnMenu?.classList.remove("open");
-      this.btnMenu?.setAttribute("aria-expanded", "false");
+      chromeMenuBackdrop?.classList.remove("open");
+      syncMenuTriggers(false);
     };
-    const toggleChromeMenu = () => {
+    const toggleChromeMenu = (anchor: "desktop" | "mobile") => {
       if (!chromeMenu) {
         this.openDrawer("browser");
         return;
       }
       const willOpen = !chromeMenu.classList.contains("open");
-      if (willOpen && this.btnMenu) {
-        const rect = this.btnMenu.getBoundingClientRect();
-        chromeMenu.style.top = `${Math.round(rect.bottom + 6)}px`;
-        chromeMenu.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
+      if (willOpen) {
+        if (anchor === "desktop" && this.btnMenu) {
+          const rect = this.btnMenu.getBoundingClientRect();
+          chromeMenu.style.top = `${Math.round(rect.bottom + 6)}px`;
+          chromeMenu.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
+        } else {
+          chromeMenu.style.top = "";
+          chromeMenu.style.right = "";
+        }
       }
       chromeMenu.classList.toggle("open", willOpen);
-      this.btnMenu?.classList.toggle("open", willOpen);
-      this.btnMenu?.setAttribute("aria-expanded", willOpen ? "true" : "false");
+      chromeMenuBackdrop?.classList.toggle("open", willOpen);
+      syncMenuTriggers(willOpen);
+      if (willOpen) {
+        window.dispatchEvent(new CustomEvent("browsish:chrome-menu-opened", { detail: { anchor } }));
+      }
     };
 
     const btnFit = document.getElementById("btn-fit-device");
     btnFit?.addEventListener("click", async () => {
       closeChromeMenu();
       await this.fitToCurrentDevice();
+    });
+    document.getElementById("btn-menu-reload")?.addEventListener("click", () => {
+      closeChromeMenu();
+      this.cb.navAction(2);
+    });
+    document.getElementById("btn-find-in-page")?.addEventListener("click", () => {
+      closeChromeMenu();
+      this.cb.openFind?.();
+    });
+    document.getElementById("btn-menu-people")?.addEventListener("click", () => {
+      closeChromeMenu();
+      this.cb.togglePeople?.();
+    });
+    document.getElementById("btn-menu-markup")?.addEventListener("click", () => {
+      closeChromeMenu();
+      this.cb.toggleMarkup?.();
+    });
+    document.getElementById("btn-menu-chat")?.addEventListener("click", () => {
+      closeChromeMenu();
+      this.cb.toggleChat?.();
     });
     this.btnInbox?.addEventListener("click", () => {
       closeChromeMenu();
@@ -311,12 +356,20 @@ export class ChromeUiController {
     });
     this.btnMenu?.addEventListener("click", (e) => {
       e.stopPropagation();
-      toggleChromeMenu();
+      toggleChromeMenu("desktop");
+    });
+    chromeMenuBackdrop?.addEventListener("click", () => {
+      closeChromeMenu();
     });
     document.addEventListener("click", (e) => {
       if (!chromeMenu || !chromeMenu.classList.contains("open")) return;
       const t = e.target;
-      if (t instanceof Node && !chromeMenu.contains(t) && !this.btnMenu?.contains(t)) {
+      if (
+        t instanceof Node &&
+        !chromeMenu.contains(t) &&
+        !this.btnMenu?.contains(t) &&
+        !this.mobileMenuBtn?.contains(t)
+      ) {
         closeChromeMenu();
       }
     });
@@ -326,6 +379,11 @@ export class ChromeUiController {
       }
     });
     window.addEventListener("browsish:close-chrome-menu", closeChromeMenu);
+    window.addEventListener("browsish:update-available", (ev) => {
+      const detail = (ev as CustomEvent<{ available?: boolean }>).detail;
+      this.updateAvailable = Boolean(detail?.available);
+      this.updateBadges();
+    });
 
     document.getElementById("browsish-drawer-close")?.addEventListener("click", () => {
       this.closeDrawer();
@@ -385,8 +443,9 @@ export class ChromeUiController {
     document.getElementById("m-btn-tabs")?.addEventListener("click", () => {
       this.openTabSheet();
     });
-    document.getElementById("m-btn-menu")?.addEventListener("click", () => {
-      this.openDrawer(this.unreadCount > 0 ? "inbox" : "browser");
+    this.mobileMenuBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleChromeMenu("mobile");
     });
 
     // Tab switcher sheet
@@ -814,12 +873,16 @@ export class ChromeUiController {
   }
 
   private updateBadges(): void {
+    const showDot = this.unreadCount > 0 || this.updateAvailable;
     if (this.inboxBadge) {
       this.inboxBadge.textContent = this.unreadCount > 99 ? "99+" : String(this.unreadCount);
       this.inboxBadge.classList.toggle("visible", this.unreadCount > 0);
     }
+    if (this.menuDot) {
+      this.menuDot.classList.toggle("show", showDot);
+    }
     if (this.mobileInboxDot) {
-      this.mobileInboxDot.classList.toggle("visible", this.unreadCount > 0);
+      this.mobileInboxDot.classList.toggle("visible", showDot);
     }
   }
 

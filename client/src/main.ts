@@ -2277,6 +2277,10 @@ async function boot() {
       focusPage: () => canvas.focus({ preventScroll: true }),
       toggleDevTools: () => devtools?.toggle(),
       onDevToolsCapabilities: (available, rev) => devtools?.setCapabilities(available, rev),
+      openFind: () => openFindBar(),
+      togglePeople: () => multiplayer?.togglePopover(),
+      toggleMarkup: () => collab?.toggleDock(),
+      toggleChat: () => collab?.toggleChat(),
     },
     bareMode,
   );

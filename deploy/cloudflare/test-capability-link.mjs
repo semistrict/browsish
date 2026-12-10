@@ -111,6 +111,7 @@ test("a tab link reaches its tab's page, stream and media, and nothing browser-w
     ["GET", "/_browsish/bridge/ws"],
     ["POST", "/_browsish/boot"],
     ["POST", "/_browsish/sleep"],
+    ["POST", "/_browsish/update"],
     ["GET", "/manifest.webmanifest"],
     ["GET", "/sw.js"],
     ["POST", "/"],

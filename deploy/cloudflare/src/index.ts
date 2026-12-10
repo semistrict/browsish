@@ -1544,45 +1544,41 @@ function buildInjectedClientSnippet(params: {
           font-size: 12px;
           padding: 7px 8px 7px 12px;
         }
-      }
-      .browsish-mobile-cloud-card {
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-      }
-      .browsish-mobile-cloud-grid {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 6px;
-      }
-      .browsish-mobile-cloud-btn {
-        height: 34px;
-        padding: 0 10px;
-        border-radius: 8px;
-        border: 1px solid #334155;
-        background: #111827;
-        color: #e2e8f0;
-        font-family: inherit;
-        font-size: 12.5px;
-        font-weight: 600;
-        cursor: pointer;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        gap: 6px;
-        text-decoration: none;
-      }
-      .browsish-mobile-cloud-btn.full {
-        grid-column: 1 / -1;
-      }
-      .browsish-mobile-cloud-btn.primary {
-        background: #0284c7;
-        border-color: #38bdf8;
-        color: #fff;
-      }
-      .browsish-mobile-cloud-btn.danger {
-        border-color: rgba(248, 113, 113, 0.4);
-        color: #fca5a5;
+        .browsish-share-group.in-menu .browsish-share-btn {
+          min-height: 40px;
+          padding: 9px 11px;
+          font-size: 14px;
+          border-radius: 9px;
+        }
+        .browsish-share-group.in-menu .browsish-share-row .browsish-share-btn {
+          min-height: 38px;
+          font-size: 13px;
+          padding: 7px 10px;
+        }
+        .browsish-share-group.in-menu .browsish-share-lock {
+          font-size: 12.5px;
+          padding: 4px 10px 6px;
+        }
+        #browsish-chrome-menu[data-legacy-mobile-menu="1"] {
+          top: auto !important;
+          bottom: calc(var(--mobile-bar-height, 52px) + 8px);
+          left: 10px;
+          right: 10px !important;
+          width: auto;
+          max-height: calc(100dvh - var(--mobile-bar-height, 52px) - env(safe-area-inset-top, 0px) - 20px);
+          border-radius: 14px;
+          padding: 8px;
+          gap: 3px;
+          font-size: 14px;
+          -webkit-overflow-scrolling: touch;
+        }
+        #browsish-chrome-menu[data-legacy-mobile-menu="1"] .cm-item,
+        #browsish-chrome-menu[data-legacy-mobile-menu="1"] #btn-hud {
+          min-height: 40px;
+          padding: 9px 11px;
+          font-size: 14px;
+          border-radius: 9px;
+        }
       }
     \`;
     document.head.appendChild(style);
@@ -1669,7 +1665,7 @@ function buildInjectedClientSnippet(params: {
     let hideSwitchLoading = () => {};
     let overlaySub = null;
 
-    if (CFG.hasDashboard) {
+    if (CFG.hasDashboard || ownsBrowserControls) {
       const overlay = document.createElement("div");
       overlay.id = "browsish-switch-overlay";
       overlay.setAttribute("role", "status");
@@ -1734,14 +1730,18 @@ function buildInjectedClientSnippet(params: {
       });
     }
 
-    if (CFG.hasDashboard && ownsBrowserControls) {
+    if (ownsBrowserControls) {
       const btnUpdate = document.createElement("button");
       btnUpdate.id = "browsish-update-btn";
       btnUpdate.type = "button";
       btnUpdate.className = "browsish-share-btn update-avail";
       btnUpdate.textContent = "↑ Update browser to latest";
       btnUpdate.title = "Save your profile and restart onto the latest browser image";
-      btnUpdate.style.display = CFG.needsUpgrade ? "" : "none";
+      const setUpdateAvailable = (avail) => {
+        btnUpdate.style.display = avail ? "" : "none";
+        window.dispatchEvent(new CustomEvent("browsish:update-available", { detail: { available: Boolean(avail) } }));
+      };
+      setUpdateAvailable(Boolean(CFG.needsUpgrade));
       btnUpdate.addEventListener("click", async () => {
         closeChromeMenu();
         btnUpdate.disabled = true;
@@ -1750,7 +1750,11 @@ function buildInjectedClientSnippet(params: {
           "Saving your profile and booting the latest version…",
         );
         try {
-          const res = await origFetch("/api/browser/update", { method: "POST" });
+          const updateUrl =
+            CFG.hasDashboard && CFG.account
+              ? "/api/browser/update"
+              : CFG.basePath + "_browsish/update";
+          const res = await origFetch(updateUrl, { method: "POST" });
           if (res.status === 401) {
             location.href = "/auth/login";
             return;
@@ -1780,18 +1784,23 @@ function buildInjectedClientSnippet(params: {
           const res = await origFetch(CFG.basePath + "_browsish/status", { cache: "no-store" });
           if (res.ok) {
             const data = await res.json();
-            btnUpdate.style.display = data && data.needsUpgrade ? "" : "none";
+            setUpdateAvailable(Boolean(data && data.needsUpgrade));
           }
         } catch {}
         finally {
           checkingUpdate = false;
         }
       };
-      const chromeMenuBtn = document.getElementById("btn-menu");
-      if (chromeMenuBtn) {
-        chromeMenuBtn.addEventListener("click", () => {
-          void checkForUpdate();
-        });
+      window.addEventListener("browsish:chrome-menu-opened", () => {
+        void checkForUpdate();
+      });
+      for (const triggerId of ["btn-menu", "m-btn-menu"]) {
+        const trigger = document.getElementById(triggerId);
+        if (trigger) {
+          trigger.addEventListener("click", () => {
+            void checkForUpdate();
+          });
+        }
       }
       setInterval(() => {
         if (document.visibilityState === "visible") void checkForUpdate();
@@ -2579,218 +2588,237 @@ function buildInjectedClientSnippet(params: {
           }
         });
       }
-      if (CFG.hasDashboard && CFG.account) {
-        const mcpBtn = document.createElement("button");
-        mcpBtn.type = "button";
-        mcpBtn.className = "browsish-share-btn";
-        mcpBtn.textContent = menuCloudSlot ? "MCP server" : "mcp";
-        mcpBtn.title = "Connect an MCP client (Claude Code, Cursor, T3 Code)";
-        group.appendChild(mcpBtn);
+    }
 
-        const mcpPop = document.createElement("div");
-        mcpPop.id = "browsish-mcp-popover";
-        mcpPop.setAttribute("role", "dialog");
-        mcpPop.setAttribute("aria-label", "MCP Server integration");
+    const hasAccount = Boolean(CFG.hasDashboard && CFG.account);
+    if (hasAccount) {
+      const mcpBtn = document.createElement("button");
+      mcpBtn.type = "button";
+      mcpBtn.className = "browsish-share-btn";
+      mcpBtn.textContent = menuCloudSlot ? "MCP server" : "mcp";
+      mcpBtn.title = "Connect an MCP client (Claude Code, Cursor, T3 Code)";
+      group.appendChild(mcpBtn);
 
-        const mcpHead = document.createElement("div");
-        mcpHead.className = "bsw-head";
-        const mcpTitle = document.createElement("span");
-        mcpTitle.className = "bsw-title";
-        mcpTitle.textContent = "MCP Server";
-        const mcpClose = document.createElement("button");
-        mcpClose.type = "button";
-        mcpClose.className = "bts-btn bts-btn-sm";
-        mcpClose.textContent = "×";
-        mcpClose.setAttribute("aria-label", "Close MCP panel");
-        mcpClose.addEventListener("click", () => mcpPop.classList.remove("open"));
-        mcpHead.append(mcpTitle, mcpClose);
+      const mcpPop = document.createElement("div");
+      mcpPop.id = "browsish-mcp-popover";
+      mcpPop.setAttribute("role", "dialog");
+      mcpPop.setAttribute("aria-label", "MCP Server integration");
 
-        const mcpBody = document.createElement("div");
-        mcpBody.className = "bts-body";
-        const mcpDesc = document.createElement("p");
-        mcpDesc.className = "bts-desc";
-        mcpDesc.textContent =
-          "Connect any Streamable HTTP MCP client (Claude Code, Cursor, T3 Code, etc.) via OAuth 2.1 (" +
-          CFG.account.issuerHost +
-          ") to automate this browser, capture screenshots, and record video.";
-        const mcpCard = document.createElement("div");
-        mcpCard.className = "bts-card";
-        const mcpUrlRow = document.createElement("div");
-        mcpUrlRow.className = "bts-kv";
-        const mcpK = document.createElement("span");
-        mcpK.className = "bts-k";
-        mcpK.textContent = "Endpoint";
-        const mcpV = document.createElement("span");
-        mcpV.className = "bts-v";
-        mcpV.textContent = CFG.account.mcpUrl;
-        mcpUrlRow.append(mcpK, mcpV);
-        mcpCard.appendChild(mcpUrlRow);
+      const mcpHead = document.createElement("div");
+      mcpHead.className = "bsw-head";
+      const mcpTitle = document.createElement("span");
+      mcpTitle.className = "bsw-title";
+      mcpTitle.textContent = "MCP Server";
+      const mcpClose = document.createElement("button");
+      mcpClose.type = "button";
+      mcpClose.className = "bts-btn bts-btn-sm";
+      mcpClose.textContent = "×";
+      mcpClose.setAttribute("aria-label", "Close MCP panel");
+      mcpClose.addEventListener("click", () => mcpPop.classList.remove("open"));
+      mcpHead.append(mcpTitle, mcpClose);
 
-        const mcpActions = document.createElement("div");
-        mcpActions.className = "bts-row";
-        const btnCopyMcpUrl = document.createElement("button");
-        btnCopyMcpUrl.type = "button";
-        btnCopyMcpUrl.className = "bts-btn bts-btn-sm";
-        btnCopyMcpUrl.style.flex = "1";
-        btnCopyMcpUrl.textContent = "Copy URL";
-        btnCopyMcpUrl.addEventListener("click", () =>
-          copyWithFeedback(btnCopyMcpUrl, CFG.account.mcpUrl, "Copy URL"),
-        );
-        const btnCopyClaude = document.createElement("button");
-        btnCopyClaude.type = "button";
-        btnCopyClaude.className = "bts-btn bts-btn-sm";
-        btnCopyClaude.style.flex = "1";
-        btnCopyClaude.textContent = "Copy Claude CLI";
-        btnCopyClaude.addEventListener("click", () =>
-          copyWithFeedback(
-            btnCopyClaude,
-            "claude mcp add --transport http browsish " + CFG.account.mcpUrl,
-            "Copy Claude CLI",
-          ),
-        );
-        mcpActions.append(btnCopyMcpUrl, btnCopyClaude);
-        mcpBody.append(mcpDesc, mcpCard, mcpActions);
-        mcpPop.append(mcpHead, mcpBody);
-        document.body.appendChild(mcpPop);
+      const mcpBody = document.createElement("div");
+      mcpBody.className = "bts-body";
+      const mcpDesc = document.createElement("p");
+      mcpDesc.className = "bts-desc";
+      mcpDesc.textContent =
+        "Connect any Streamable HTTP MCP client (Claude Code, Cursor, T3 Code, etc.) via OAuth 2.1 (" +
+        CFG.account.issuerHost +
+        ") to automate this browser, capture screenshots, and record video.";
+      const mcpCard = document.createElement("div");
+      mcpCard.className = "bts-card";
+      const mcpUrlRow = document.createElement("div");
+      mcpUrlRow.className = "bts-kv";
+      const mcpK = document.createElement("span");
+      mcpK.className = "bts-k";
+      mcpK.textContent = "Endpoint";
+      const mcpV = document.createElement("span");
+      mcpV.className = "bts-v";
+      mcpV.textContent = CFG.account.mcpUrl;
+      mcpUrlRow.append(mcpK, mcpV);
+      mcpCard.appendChild(mcpUrlRow);
 
-        mcpBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          closeChromeMenu();
-          mcpPop.classList.toggle("open");
-        });
-        document.addEventListener("click", (e) => {
-          if (!mcpPop.classList.contains("open")) return;
-          const t = e.target;
-          if (t instanceof Node && !mcpPop.contains(t) && !mcpBtn.contains(t)) {
-            mcpPop.classList.remove("open");
-          }
-        });
-        document.addEventListener("keydown", (e) => {
-          if (e.key === "Escape" && mcpPop.classList.contains("open")) {
-            mcpPop.classList.remove("open");
-          }
-        });
+      const mcpActions = document.createElement("div");
+      mcpActions.className = "bts-row";
+      const btnCopyMcpUrl = document.createElement("button");
+      btnCopyMcpUrl.type = "button";
+      btnCopyMcpUrl.className = "bts-btn bts-btn-sm";
+      btnCopyMcpUrl.style.flex = "1";
+      btnCopyMcpUrl.textContent = "Copy URL";
+      btnCopyMcpUrl.addEventListener("click", () =>
+        copyWithFeedback(btnCopyMcpUrl, CFG.account.mcpUrl, "Copy URL"),
+      );
+      const btnCopyClaude = document.createElement("button");
+      btnCopyClaude.type = "button";
+      btnCopyClaude.className = "bts-btn bts-btn-sm";
+      btnCopyClaude.style.flex = "1";
+      btnCopyClaude.textContent = "Copy Claude CLI";
+      btnCopyClaude.addEventListener("click", () =>
+        copyWithFeedback(
+          btnCopyClaude,
+          "claude mcp add --transport http browsish " + CFG.account.mcpUrl,
+          "Copy Claude CLI",
+        ),
+      );
+      mcpActions.append(btnCopyMcpUrl, btnCopyClaude);
+      mcpBody.append(mcpDesc, mcpCard, mcpActions);
+      mcpPop.append(mcpHead, mcpBody);
+      document.body.appendChild(mcpPop);
 
-        const macLink = document.createElement("a");
-        macLink.className = "browsish-share-btn";
-        macLink.href = ${JSON.stringify(MACOS_DOWNLOAD_URL)};
-        macLink.textContent = menuCloudSlot ? "Download macOS App" : "macOS app";
-        macLink.title = "Download native macOS Metal app (Apple Silicon)";
-        macLink.addEventListener("click", () => closeChromeMenu());
-        group.appendChild(macLink);
-
-        if (menuCloudSlot) {
-          const sep = document.createElement("div");
-          sep.className = "browsish-menu-sep";
-          group.appendChild(sep);
+      mcpBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeChromeMenu();
+        mcpPop.classList.toggle("open");
+      });
+      document.addEventListener("click", (e) => {
+        if (!mcpPop.classList.contains("open")) return;
+        const t = e.target;
+        if (t instanceof Node && !mcpPop.contains(t) && !mcpBtn.contains(t)) {
+          mcpPop.classList.remove("open");
         }
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && mcpPop.classList.contains("open")) {
+          mcpPop.classList.remove("open");
+        }
+      });
 
-        // Sleep and reset act on the signed-in user's own browser: a shared tab's page leaves them out.
-        if (ownsBrowserControls) {
-          const btnSleep = document.createElement("button");
-          btnSleep.type = "button";
-          btnSleep.className = "browsish-share-btn";
-          btnSleep.textContent = menuCloudSlot ? "Sleep browser" : "sleep";
-          btnSleep.title = "Save profile and stop container to save resources";
-          btnSleep.addEventListener("click", async () => {
-            closeChromeMenu();
-            btnSleep.disabled = true;
-            showSwitchLoading("Putting browser to sleep…", "Saving your profile and stopping container…");
-            try {
-              const res = await origFetch("/api/browser/sleep", { method: "POST" });
-              if (res.status === 401) {
-                location.href = "/auth/login";
-                return;
-              }
-              if (!res.ok) {
-                const data = await res.json().catch(() => ({}));
-                hideSwitchLoading();
-                btnSleep.disabled = false;
-                window.alert(data.error || "Failed to sleep browser");
-                return;
-              }
-              showOverlayMessage(
-                "Browser is sleeping",
-                "Your profile has been saved. Wake it whenever you're ready.",
-                "Wake browser",
-                () => location.reload(),
-              );
-            } catch (err) {
-              hideSwitchLoading();
-              btnSleep.disabled = false;
-              window.alert("Sleep failed: " + (err && err.message ? err.message : String(err)));
-            }
-          });
-          group.appendChild(btnSleep);
+      const macLink = document.createElement("a");
+      macLink.className = "browsish-share-btn";
+      macLink.href = ${JSON.stringify(MACOS_DOWNLOAD_URL)};
+      macLink.textContent = menuCloudSlot ? "Download macOS App" : "macOS app";
+      macLink.title = "Download native macOS Metal app (Apple Silicon)";
+      macLink.addEventListener("click", () => closeChromeMenu());
+      group.appendChild(macLink);
+    }
 
-          const btnReset = document.createElement("button");
-          btnReset.type = "button";
-          btnReset.className = "browsish-share-btn danger";
-          btnReset.textContent = menuCloudSlot ? "Reset data dir" : "reset data dir";
-          btnReset.title = "Wipe saved cookies, logins, extensions, history, and tabs";
-          btnReset.addEventListener("click", async () => {
-            closeChromeMenu();
-            if (
-              !window.confirm(
-                "Reset your browser data directory? This stops the browser and permanently clears cookies, logins, extensions, history, and open tabs.",
-              )
-            ) {
+    if (menuCloudSlot && (ownsBrowserControls || hasAccount)) {
+      const sep = document.createElement("div");
+      sep.className = "browsish-menu-sep";
+      group.appendChild(sep);
+    }
+
+    if (ownsBrowserControls) {
+      const btnSleep = document.createElement("button");
+      btnSleep.type = "button";
+      btnSleep.className = "browsish-share-btn";
+      btnSleep.textContent = menuCloudSlot ? "Sleep browser" : "sleep";
+      btnSleep.title = "Save profile and stop container to save resources";
+      btnSleep.addEventListener("click", async () => {
+        closeChromeMenu();
+        btnSleep.disabled = true;
+        showSwitchLoading("Putting browser to sleep…", "Saving your profile and stopping container…");
+        try {
+          const sleepUrl = hasAccount
+            ? "/api/browser/sleep"
+            : CFG.basePath + "_browsish/sleep";
+          const res = await origFetch(sleepUrl, { method: "POST" });
+          if (res.status === 401) {
+            location.href = "/auth/login";
+            return;
+          }
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            hideSwitchLoading();
+            btnSleep.disabled = false;
+            window.alert(data.error || "Failed to sleep browser");
+            return;
+          }
+          showOverlayMessage(
+            "Browser is sleeping",
+            "Your profile has been saved. Wake it whenever you're ready.",
+            "Wake browser",
+            () => location.reload(),
+          );
+        } catch (err) {
+          hideSwitchLoading();
+          btnSleep.disabled = false;
+          window.alert("Sleep failed: " + (err && err.message ? err.message : String(err)));
+        }
+      });
+      group.appendChild(btnSleep);
+
+      if (hasAccount) {
+        const btnReset = document.createElement("button");
+        btnReset.type = "button";
+        btnReset.className = "browsish-share-btn danger";
+        btnReset.textContent = menuCloudSlot ? "Reset data dir" : "reset data dir";
+        btnReset.title = "Wipe saved cookies, logins, extensions, history, and tabs";
+        btnReset.addEventListener("click", async () => {
+          closeChromeMenu();
+          if (
+            !window.confirm(
+              "Reset your browser data directory? This stops the browser and permanently clears cookies, logins, extensions, history, and open tabs.",
+            )
+          ) {
+            return;
+          }
+          btnReset.disabled = true;
+          showSwitchLoading(
+            "Resetting data directory…",
+            "Stopping browser and clearing saved profile…",
+          );
+          try {
+            const res = await origFetch("/api/browser/reset", { method: "POST" });
+            if (res.status === 401) {
+              location.href = "/auth/login";
               return;
             }
-            btnReset.disabled = true;
-            showSwitchLoading(
-              "Resetting data directory…",
-              "Stopping browser and clearing saved profile…",
-            );
-            try {
-              const res = await origFetch("/api/browser/reset", { method: "POST" });
-              if (res.status === 401) {
-                location.href = "/auth/login";
-                return;
-              }
-              if (!res.ok) {
-                const data = await res.json().catch(() => ({}));
-                hideSwitchLoading();
-                btnReset.disabled = false;
-                window.alert(data.error || "Failed to reset browser data directory");
-                return;
-              }
-              if (overlaySub) overlaySub.textContent = "Starting fresh browser…";
-              location.reload();
-            } catch (err) {
+            if (!res.ok) {
+              const data = await res.json().catch(() => ({}));
               hideSwitchLoading();
               btnReset.disabled = false;
-              window.alert("Reset failed: " + (err && err.message ? err.message : String(err)));
+              window.alert(data.error || "Failed to reset browser data directory");
+              return;
             }
-          });
-          group.appendChild(btnReset);
-        }
-
-        const btnAvatar = document.createElement("button");
-        btnAvatar.type = "button";
-        btnAvatar.className = "browsish-share-btn";
-        btnAvatar.textContent = menuCloudSlot ? "Change avatar" : "avatar";
-        btnAvatar.title = "Pick or shuffle your avatar on Bouncer";
-        btnAvatar.addEventListener("click", () => {
-          closeChromeMenu();
-          window.location.href = "/auth/login?return_to=" + encodeURIComponent(window.location.pathname + window.location.search);
+            if (overlaySub) overlaySub.textContent = "Starting fresh browser…";
+            location.reload();
+          } catch (err) {
+            hideSwitchLoading();
+            btnReset.disabled = false;
+            window.alert("Reset failed: " + (err && err.message ? err.message : String(err)));
+          }
         });
-        group.appendChild(btnAvatar);
-
-        const btnSignOut = document.createElement("button");
-        btnSignOut.type = "button";
-        btnSignOut.className = "browsish-share-btn";
-        btnSignOut.textContent = menuCloudSlot ? "Sign out" : "sign out";
-        btnSignOut.addEventListener("click", () => {
-          closeChromeMenu();
-          const form = document.createElement("form");
-          form.method = "POST";
-          form.action = "/auth/logout";
-          document.body.appendChild(form);
-          form.submit();
-        });
-        group.appendChild(btnSignOut);
+        group.appendChild(btnReset);
       }
+    }
+
+    if (hasAccount) {
+      const btnAvatar = document.createElement("button");
+      btnAvatar.type = "button";
+      btnAvatar.className = "browsish-share-btn";
+      btnAvatar.textContent = menuCloudSlot ? "Change avatar" : "avatar";
+      btnAvatar.title = "Pick or shuffle your avatar on Bouncer";
+      btnAvatar.addEventListener("click", () => {
+        closeChromeMenu();
+        window.location.href = "/auth/login?return_to=" + encodeURIComponent(window.location.pathname + window.location.search);
+      });
+      group.appendChild(btnAvatar);
+
+      const btnSignOut = document.createElement("button");
+      btnSignOut.type = "button";
+      btnSignOut.className = "browsish-share-btn";
+      btnSignOut.textContent = menuCloudSlot ? "Sign out" : "sign out";
+      btnSignOut.addEventListener("click", () => {
+        closeChromeMenu();
+        const form = document.createElement("form");
+        form.method = "POST";
+        form.action = "/auth/logout";
+        document.body.appendChild(form);
+        form.submit();
+      });
+      group.appendChild(btnSignOut);
+    } else if (ownsBrowserControls) {
+      const btnSignIn = document.createElement("button");
+      btnSignIn.type = "button";
+      btnSignIn.className = "browsish-share-btn";
+      btnSignIn.textContent = menuCloudSlot ? "Sign in" : "sign in";
+      btnSignIn.title = "Sign in to manage account settings, MCP, and sign out";
+      btnSignIn.addEventListener("click", () => {
+        closeChromeMenu();
+        window.location.href = "/auth/login?return_to=" + encodeURIComponent(window.location.pathname + window.location.search);
+      });
+      group.appendChild(btnSignIn);
     }
 
     if (menuCloudSlot) {
@@ -2801,155 +2829,34 @@ function buildInjectedClientSnippet(params: {
       chrome.appendChild(group);
     }
 
-    // Mirror cloud & account controls into the mobile Chrome drawer (#browsish-drawer-body)
-    // because mobile mode hides #chrome and opens #browsish-drawer instead of #browsish-chrome-menu.
-    const drawerBody = document.getElementById("browsish-drawer-body");
-    const closeMobileDrawer = () => {
-      const closeBtn = document.getElementById("browsish-drawer-close");
-      if (closeBtn) closeBtn.click();
-    };
-    const mountMobileDrawerCloudCard = () => {
-      if (!drawerBody) return;
-      const activeTab = document.querySelector(".drawer-tab-btn.active");
-      if (!activeTab || activeTab.getAttribute("data-tab") !== "browser") return;
-      if (document.getElementById("browsish-mobile-cloud-card")) return;
-
-      const card = document.createElement("div");
-      card.id = "browsish-mobile-cloud-card";
-      card.className = "drawer-card browsish-mobile-cloud-card";
-
-      if (CFG.hasDashboard && CFG.account) {
-        const hdr = document.createElement("div");
-        hdr.className = "browsish-acct-row";
-        hdr.style.padding = "0";
-        const who = document.createElement("span");
-        who.className = "browsish-acct-who";
-        if (CFG.account.avatarUrl) {
-          const av = document.createElement("img");
-          av.className = "browsish-acct-avatar";
-          av.src = CFG.account.avatarUrl;
-          av.alt = "";
-          av.width = 22;
-          av.height = 22;
-          who.appendChild(av);
-        }
-        const idSpan = document.createElement("span");
-        idSpan.className = "browsish-acct-id";
-        idSpan.textContent = CFG.account.identity;
-        who.appendChild(idSpan);
-        hdr.appendChild(who);
-        const pills = document.createElement("span");
-        pills.className = "browsish-acct-pills";
-        if (CFG.account.isAdmin) {
-          const p = document.createElement("span");
-          p.className = "browsish-pill";
-          p.textContent = "admin";
-          pills.appendChild(p);
-        }
-        if (CFG.account.trialLabel) {
-          const p = document.createElement("span");
-          p.className = "browsish-pill" + (CFG.account.trialExhausted ? " warn" : "");
-          p.textContent = CFG.account.trialLabel;
-          pills.appendChild(p);
-        }
-        if (pills.childNodes.length > 0) hdr.appendChild(pills);
-        card.appendChild(hdr);
-      }
-
-      const grid = document.createElement("div");
-      grid.className = "browsish-mobile-cloud-grid";
-      const addMobileBtn = (label, opts, onClick) => {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className =
-          "browsish-mobile-cloud-btn" +
-          (opts && opts.full ? " full" : "") +
-          (opts && opts.primary ? " primary" : "") +
-          (opts && opts.danger ? " danger" : "");
-        b.textContent = label;
-        b.addEventListener("click", onClick);
-        grid.appendChild(b);
-        return b;
-      };
-
-      const desktopUpdateBtn = document.getElementById("browsish-update-btn");
-      if (desktopUpdateBtn && desktopUpdateBtn.style.display !== "none") {
-        addMobileBtn("↑ Update browser to latest", { full: true, primary: true }, () => {
-          closeMobileDrawer();
-          desktopUpdateBtn.click();
-        });
-      }
-
-      const mReadBtn = addMobileBtn("Share read", {}, () => {
-        copyShareLink(mReadBtn, "readUrl", "Share read");
+    // Backwards-compatibility bridge for already-running containers serving older index.html
+    // (before unified mobile menu): route #m-btn-menu to #browsish-chrome-menu so they get
+    // immediate desktop parity (including Update, Sleep, Sign out / Sign in) without updating first.
+    const chromeMenuEl = document.getElementById("browsish-chrome-menu");
+    const mMenuBtn = document.getElementById("m-btn-menu");
+    if (chromeMenuEl && mMenuBtn && chromeMenuEl.dataset.unifiedMenu !== "1") {
+      chromeMenuEl.dataset.legacyMobileMenu = "1";
+      mMenuBtn.addEventListener(
+        "click",
+        (e) => {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          const willOpen = !chromeMenuEl.classList.contains("open");
+          chromeMenuEl.style.top = "";
+          chromeMenuEl.style.right = "";
+          chromeMenuEl.classList.toggle("open", willOpen);
+          mMenuBtn.classList.toggle("open", willOpen);
+          mMenuBtn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+          if (willOpen) {
+            window.dispatchEvent(new CustomEvent("browsish:chrome-menu-opened", { detail: { anchor: "mobile" } }));
+          }
+        },
+        true,
+      );
+      window.addEventListener("browsish:close-chrome-menu", () => {
+        mMenuBtn.classList.remove("open");
+        mMenuBtn.setAttribute("aria-expanded", "false");
       });
-      if (CFG.mode === "rw") {
-        const mWriteBtn = addMobileBtn("Share write", {}, () => {
-          copyShareLink(mWriteBtn, "readWriteUrl", "Share write");
-        });
-      }
-      const mLock = shareLockControl();
-      mLock.classList.add("in-drawer");
-      grid.appendChild(mLock);
-
-      if (ownsBrowserControls) {
-        const desktopTsBtn = document.getElementById("browsish-ts-btn");
-        const tsLabel = desktopTsBtn ? desktopTsBtn.textContent || "Tailnet" : "Tailnet";
-        addMobileBtn(tsLabel, { full: !CFG.hasDashboard }, (e) => {
-          e.stopPropagation();
-          closeMobileDrawer();
-          window.dispatchEvent(new CustomEvent("browsish:open-tailnet"));
-        });
-      }
-
-      if (CFG.hasDashboard && CFG.account) {
-        addMobileBtn("MCP server", {}, (e) => {
-          e.stopPropagation();
-          closeMobileDrawer();
-          const mcpPop = document.getElementById("browsish-mcp-popover");
-          if (mcpPop) mcpPop.classList.add("open");
-        });
-        if (ownsBrowserControls) {
-          addMobileBtn("Sleep browser", {}, () => {
-            closeMobileDrawer();
-            const btns = Array.from(group.querySelectorAll("button"));
-            const sleepBtn = btns.find((b) => /sleep/i.test(b.textContent || ""));
-            if (sleepBtn) sleepBtn.click();
-          });
-          addMobileBtn("Reset data dir", { danger: true }, () => {
-            closeMobileDrawer();
-            const btns = Array.from(group.querySelectorAll("button"));
-            const resetBtn = btns.find((b) => /reset data dir/i.test(b.textContent || ""));
-            if (resetBtn) resetBtn.click();
-          });
-        }
-        addMobileBtn("Change avatar", { full: true }, () => {
-          closeMobileDrawer();
-          window.location.href = "/auth/login?return_to=" + encodeURIComponent(window.location.pathname + window.location.search);
-        });
-        addMobileBtn("Sign out", { full: true }, () => {
-          closeMobileDrawer();
-          const form = document.createElement("form");
-          form.method = "POST";
-          form.action = "/auth/logout";
-          document.body.appendChild(form);
-          form.submit();
-        });
-      }
-
-      card.appendChild(grid);
-      drawerBody.insertBefore(card, drawerBody.firstChild);
-    };
-
-    if (drawerBody) {
-      const obs = new MutationObserver(() => mountMobileDrawerCloudCard());
-      obs.observe(drawerBody, { childList: true });
-      const mMenuBtn = document.getElementById("m-btn-menu");
-      if (mMenuBtn) {
-        mMenuBtn.addEventListener("click", () => {
-          setTimeout(mountMobileDrawerCloudCard, 0);
-        });
-      }
     }
 
     // Floating bottom resize suggestion when opening on a significantly different device size
@@ -5399,7 +5306,10 @@ export class BrowsishContainer extends DurableObject<Env> {
       });
     }
 
-    if (url.pathname === "/_browsish/internal/update" && request.method === "POST") {
+    if (
+      (url.pathname === "/_browsish/internal/update" || url.pathname === "/_browsish/update") &&
+      request.method === "POST"
+    ) {
       if (mode !== "rw") {
         return new Response("Forbidden\n", { status: 403 });
       }
@@ -7446,6 +7356,18 @@ async function serveInstance(params: {
       headers: { "Referrer-Policy": "no-referrer" },
     });
   }
+  if (
+    request.method === "POST" &&
+    (innerPath === "/_browsish/sleep" || innerPath === "/_browsish/update")
+  ) {
+    const reqOrigin = request.headers.get("origin");
+    if (reqOrigin !== null && reqOrigin !== url.origin) {
+      return new Response("Forbidden\n", {
+        status: 403,
+        headers: { "Referrer-Policy": "no-referrer" },
+      });
+    }
+  }
   if (tab && !tabLinkReaches(request.method, innerPath)) {
     return new Response("A tab link shows its tab only\n", {
       status: 403,
@@ -7664,7 +7586,10 @@ async function serveInstance(params: {
     mode === "rw" &&
     !tab &&
     session &&
-    (innerPath === "/" || innerPath === "/ws" || innerPath === "/_browsish/boot")
+    (innerPath === "/" ||
+      innerPath === "/ws" ||
+      innerPath === "/_browsish/boot" ||
+      innerPath === "/_browsish/update")
   ) {
     const acctTs = await env.BROWSISH_USERS.getByName(session.sub)
       .getTailscaleInternalConfig()
@@ -7732,6 +7657,10 @@ async function serveInstance(params: {
     } | null = null;
     let needsUpgrade = false;
     let browserViewport: StoredViewportState | null = null;
+    const statusPromise =
+      mode === "rw" && !tab
+        ? fetchContainerStatus(env, instanceId).catch(() => null)
+        : Promise.resolve(null);
     if (session) {
       const userStub = env.BROWSISH_USERS.getByName(session.sub);
       const [rec, quota, status] = await Promise.all([
@@ -7742,9 +7671,7 @@ async function serveInstance(params: {
               .catch(() => null)
           : userStub.getInstanceById(instanceId).catch(() => null),
         ensureUserQuota(env, session).catch(() => null),
-        mode === "rw"
-          ? fetchContainerStatus(env, instanceId).catch(() => null)
-          : Promise.resolve(null),
+        statusPromise,
       ]);
       trackedRecord = rec;
       needsUpgrade = Boolean(status?.needsUpgrade);
@@ -7767,6 +7694,10 @@ async function serveInstance(params: {
         trialLabel,
         trialExhausted: Boolean(quota && quota.tier === "trial" && quota.exhausted),
       };
+    } else {
+      const status = await statusPromise;
+      needsUpgrade = Boolean(status?.needsUpgrade);
+      browserViewport = status?.viewport ?? null;
     }
     const snippet = buildInjectedClientSnippet({
       basePath,

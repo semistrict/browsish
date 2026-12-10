@@ -649,6 +649,10 @@ export class MultiplayerController {
     }
   }
 
+  public togglePopover(): void {
+    this.setPopoverOpen(!this.popoverOpen);
+  }
+
   private setPopoverOpen(open: boolean): void {
     this.popoverOpen = open;
     this.popover.hidden = !open;
@@ -660,8 +664,13 @@ export class MultiplayerController {
     }
     if (open) {
       const rect = this.pillBtn.getBoundingClientRect();
-      this.popover.style.top = `${Math.round(rect.bottom + 8)}px`;
-      this.popover.style.right = `${Math.max(10, Math.round(window.innerWidth - rect.right))}px`;
+      if (rect.width > 0 && rect.height > 0) {
+        this.popover.style.top = `${Math.round(rect.bottom + 8)}px`;
+        this.popover.style.right = `${Math.max(10, Math.round(window.innerWidth - rect.right))}px`;
+      } else {
+        this.popover.style.top = "";
+        this.popover.style.right = "";
+      }
       this.renderChrome();
     }
   }
