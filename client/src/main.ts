@@ -1654,7 +1654,8 @@ async function boot() {
         btn = document.createElement("button");
         btn.type = "button";
         btn.className = "download-toast-action";
-        btn.textContent = "Show in Finder";
+        btn.textContent =
+          window.__BROWSISH_NATIVE__?.platform === "ios-metal" ? "Share" : "Show in Finder";
         btn.addEventListener("click", () => {
           window.__BROWSISH_NATIVE__?.revealDownload?.(savedPath);
         });
@@ -2475,7 +2476,9 @@ async function boot() {
       dpr: initialVp.dpr,
       clientName:
         typeof window !== "undefined" && window.__BROWSISH_NATIVE__
-          ? `browsish-desktop-metal#${clientToken}`
+          ? window.__BROWSISH_NATIVE__.platform === "ios-metal"
+            ? `browsish-ios-metal#${clientToken}`
+            : `browsish-desktop-metal#${clientToken}`
           : `browsish-web-${useWorker ? "offscreen-worker" : "canvaskit"}#${clientToken}`,
     },
     onRemoteEvent,

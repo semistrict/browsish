@@ -8,6 +8,7 @@ members = [
     "crates/browsish-fidelity",
     "crates/browsish-native-core",
     "crates/browsish-desktop",
+    "crates/browsish-ios",
     "crates/browsish-exitd",
 ]
 

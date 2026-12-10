@@ -324,6 +324,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "block2",
+ "browsish-native-core",
  "bvs-producer-synth",
  "bvs-proto",
  "clap",
@@ -386,6 +387,47 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tower-http",
+]
+
+[[package]]
+name = "browsish-ios"
+version = "0.1.0"
+dependencies = [
+ "browsish-native-core",
+ "objc2",
+ "objc2-quartz-core",
+ "serde",
+ "serde_json",
+ "skia-safe",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "browsish-native-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bvs-producer-synth",
+ "bvs-proto",
+ "futures-util",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-metal",
+ "objc2-quartz-core",
+ "p256",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "skia-safe",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
 ]
 
 [[package]]
