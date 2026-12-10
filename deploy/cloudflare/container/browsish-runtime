@@ -8,9 +8,9 @@
 #       In a container of the full image: its root filesystem as an XFS disk cell of the runtime
 #       tenant with a version, in R2 once this returns. Prints `made TENANT/CELL VERSION`.
 #   browsish-runtime boot
-#       The boot image's entrypoint: forks BROWSISH_RUNTIME_CELL at BROWSISH_RUNTIME_VERSION into
-#       an ephemeral cell, mounts it at /runtime, lays its RUNTIME_DIRS over this root and execs
-#       browsish's entrypoint from there. Everything else stays the boot image's: /run, /tmp,
+#       The boot image's entrypoint (Dockerfile.boot: static busybox and bash, and cladefs): forks
+#       BROWSISH_RUNTIME_CELL at BROWSISH_RUNTIME_VERSION into an ephemeral cell, mounts it at
+#       /runtime, lays its RUNTIME_DIRS over this root and execs browsish's entrypoint from there. Everything else stays the boot image's: /run, /tmp,
 #       /data (the profile volume) and /var/lib/cladefs, where cladefsd keeps both cells. The
 #       Worker's commands (container.exec) share this mount namespace, so they run the runtime's
 #       tools too. Writes /run/browsish/runtime_timing (`daemon=… fork=… mount=…`) and
@@ -25,7 +25,11 @@ set -euo pipefail
 # reads the same boot evidence.
 TENANT=3
 ROOT=/runtime
-RUNTIME_DIRS=(usr etc opt home root var/cache)
+# Laid over the boot image's root in this order: the runtime's loader and libraries first and its
+# commands last, so that what lays them over (busybox, static, by absolute path) runs throughout.
+# Debian's /lib64, /lib, /sbin and /bin are links into its /usr; the boot image's are its own.
+RUNTIME_DIRS=(lib64 lib sbin usr etc opt home root var/cache bin)
+BUSYBOX=/bin/busybox
 # What the host gives the container in /etc, kept over the runtime's.
 HOST_ETC=(resolv.conf hosts hostname)
 CLADEFS_CONFIG=/run/cladefs/cladefs.toml
@@ -34,7 +38,21 @@ RUN_DIR=/run/browsish
 
 die() { echo "browsish-runtime: $*" >&2; exit 1; }
 ctl() { cladefsctl --config "$CLADEFS_CONFIG" "$@"; }
-now_ms() { date +%s%3N; }
+# Milliseconds since the epoch, by bash alone (busybox's date has no %N).
+now_ms() { local t="${EPOCHREALTIME/[.,]/}"; echo "${t%???}"; }
+
+# Where the runtime's DIR is, through its own link (Debian's /bin is usr/bin); empty if it has none.
+runtime_dir() {
+  local path="$ROOT/$1" target
+  if [ -L "$path" ]; then
+    target="$("$BUSYBOX" readlink "$path")"
+    case $target in
+      /*) path="$ROOT$target" ;;
+      *) path="$ROOT/$target" ;;
+    esac
+  fi
+  if [ -d "$path" ]; then echo "$path"; fi
+}
 
 cmd_import() {
   local capacity="${1:?import CAPACITY_BYTES}" tarball="$WORK/runtime.tar" made
@@ -53,7 +71,7 @@ cmd_import() {
 
 cmd_boot() {
   local cell="${BROWSISH_RUNTIME_CELL:?}" version="${BROWSISH_RUNTIME_VERSION:?}"
-  local t0 t1 t2 t3 fork image dir file
+  local t0 t1 t2 t3 fork image dir file source
   t0="$(now_ms)"
   /usr/local/bin/browsish-volume daemon
   t1="$(now_ms)"
@@ -61,17 +79,19 @@ cmd_boot() {
   image="/run/cladefs/disks/$fork/volume.img"
   [ -f "$image" ] || die "fork $fork has no $image"
   t2="$(now_ms)"
-  mkdir -p "$ROOT"
-  mount -t xfs -o loop,noatime "$image" "$ROOT"
+  "$BUSYBOX" mkdir -p "$ROOT" "$RUN_DIR"
+  "$BUSYBOX" mount -t xfs -o loop,noatime "$image" "$ROOT"
   for file in "${HOST_ETC[@]}"; do
-    if [ -e "/etc/$file" ]; then cp -L "/etc/$file" "$ROOT/etc/$file"; fi
+    if [ -e "/etc/$file" ]; then "$BUSYBOX" cp -L "/etc/$file" "$ROOT/etc/$file"; fi
   done
   for dir in "${RUNTIME_DIRS[@]}"; do
-    mkdir -p "/$dir"
-    mount --bind "$ROOT/$dir" "/$dir"
+    source="$(runtime_dir "$dir")"
+    [ -n "$source" ] || continue
+    "$BUSYBOX" mkdir -p "/$dir"
+    "$BUSYBOX" mount -o bind "$source" "/$dir"
   done
+  # From here on, every command is the runtime's.
   t3="$(now_ms)"
-  mkdir -p "$RUN_DIR"
   printf 'daemon=%dms fork=%dms mount=%dms\n' "$((t1 - t0))" "$((t2 - t1))" "$((t3 - t2))" \
     > "$RUN_DIR/runtime_timing"
   touch "$RUN_DIR/runtime_ready"
