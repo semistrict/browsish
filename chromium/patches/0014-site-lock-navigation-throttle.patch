@@ -113,7 +113,7 @@ diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_content
  #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
  #include "chrome/browser/content_settings/page_specific_content_settings_delegate.h"
  #include "chrome/browser/custom_handlers/protocol_handler_registry_factory.h"
-@@ -609,6 +610,11 @@ content::WebContents* BrowserWebContentsDelegate::OpenURLFromTab(
+@@ -609,6 +610,12 @@ content::WebContents* BrowserWebContentsDelegate::OpenURLFromTab(
    CHECK(params.Valid(), base::NotFatalUntil::M162);
  #endif
  
@@ -121,7 +121,20 @@ diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_content
 +                    source, params.url, params.disposition)) {
 +    return nullptr;
 +  }
++  browsish::BrowsishSiteLock::ScopedPendingOpener browsish_pending_opener(source);
 +
    if ((browser_->GetType() == BrowserWindowInterface::Type::TYPE_DEVTOOLS)) {
      DevToolsWindow* window = DevToolsWindow::AsDevToolsWindow(source);
      CHECK(window, base::NotFatalUntil::M162);
+@@ -725,6 +732,11 @@ content::WebContents* BrowserWebContentsDelegate::AddNewContents(
+     const blink::mojom::WindowFeatures& window_features,
+     bool user_gesture,
+     bool* was_blocked) {
++  browsish::BrowsishSiteLock::ScopedPendingOpener browsish_pending_opener(source);
++  if (source && new_contents) {
++    browsish::BrowsishSiteLock::InheritFrom(source, new_contents.get());
++  }
++
+   // Handle a window.open() split tab request. The renderer chooses a tab or
+   // popup disposition as the fallback, and the browser decides whether to
+   // create the split. The renderer doesn't send the request if the user's

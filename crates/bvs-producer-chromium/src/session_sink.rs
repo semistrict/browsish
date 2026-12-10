@@ -461,6 +461,56 @@ impl SessionSink {
         guard.1.retain(|s| s.id != sub_id);
     }
 
+    /// Re-evaluates every scoped subscriber against the current page URL after a dynamic
+    /// allowlist changes (e.g. the owner approved sharing a new destination with guests).
+    /// Subscribers transitioning out of `withheld` immediately receive `PageWithheld(false)`
+    /// and a fresh snapshot of the current page so even static pages appear right away.
+    pub fn refresh_scopes(&self) {
+        let mut guard = self.state.lock().unwrap();
+        let (snap, subs) = &mut *guard;
+        let page_url = snap.page_url.clone();
+        let scene_url = snap.scene_url.clone();
+        let mut drawn_cache = None;
+        subs.retain_mut(|s| {
+            if s.scope.is_none() {
+                return !s.tx.is_closed();
+            }
+            let withheld = !s.in_scope(&page_url);
+            if withheld == s.withheld {
+                return !s.tx.is_closed();
+            }
+            s.withheld = withheld;
+            if withheld {
+                s.awaiting_scene = false;
+                if s.filter.wants_ui() && !send_required(&s.tx, withheld_frame(true)) {
+                    return false;
+                }
+                return !s.tx.is_closed();
+            }
+            if s.filter.wants_ui() && !send_required(&s.tx, withheld_frame(false)) {
+                return false;
+            }
+            if snap.latest_scene.is_some() && s.in_scope(&scene_url) {
+                s.awaiting_scene = false;
+                let drawn = drawn_cache.get_or_insert_with(|| {
+                    snap.latest_scene
+                        .as_deref()
+                        .map(|scene| scene_resources(scene, |id| snapshot_display_list(snap, id)))
+                        .unwrap_or_default()
+                });
+                send_snapshot(snap, s, Some(drawn));
+            } else {
+                s.awaiting_scene = s.filter.wants_ui();
+                if s.filter.wants_ui()
+                    && let Some(meta) = &snap.latest_meta
+                {
+                    let _ = send_droppable(&s.tx, meta.clone());
+                }
+            }
+            !s.tx.is_closed()
+        });
+    }
+
     pub fn emit_font(&self, font_id: u64, frame: Vec<u8>) {
         let hash = content_id(&frame);
         let mut guard = self.state.lock().unwrap();
@@ -1376,6 +1426,33 @@ mod tests {
             for rx in [&mut late, &mut rx] {
                 assert_eq!(drain(rx), vec![b"home-video".to_vec(), home_scene.clone()]);
             }
+        }
+
+        #[test]
+        fn refresh_scopes_unwithholds_and_replays_static_scene_when_allowlist_expands() {
+            let sink = SessionSink::new(None);
+            let away = "https://other.com/";
+            let away_scene = scene_of(Vec::new());
+            sink.emit_meta(away, meta(away));
+            sink.emit_scene(away_scene.clone());
+
+            let allowed = Arc::new(std::sync::RwLock::new(vec![HOME.to_owned()]));
+            let allowed_clone = Arc::clone(&allowed);
+            let scope: PageScope = Arc::new(move |url| {
+                allowed_clone.read().unwrap().iter().any(|u| u == url)
+            });
+
+            let (tx, mut rx) = mpsc::channel(16);
+            let known = Arc::new(Mutex::new(ClientKnownResources::default()));
+            sink.attach_client(1, tx, known, SubscriberFilter::All, Some(scope));
+            assert_eq!(drain(&mut rx), vec![withheld(true)]);
+
+            allowed.write().unwrap().push(away.to_owned());
+            sink.refresh_scopes();
+            assert_eq!(
+                drain(&mut rx),
+                vec![withheld(false), away_scene, meta(away)]
+            );
         }
     }
 }

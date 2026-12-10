@@ -55,6 +55,27 @@ class BrowsishSiteLock final
     raw_ptr<BrowsishSiteLock> lock_;
   };
 
+  // Tracks the source WebContents across BrowserWebContentsDelegate::OpenURLFromTab
+  // so tabs opened with rel="noopener" still inherit the opener's site lock and
+  // report their opener_tab_id to Browsish for shared tab group membership.
+  class ScopedPendingOpener {
+   public:
+    explicit ScopedPendingOpener(content::WebContents* source);
+    ScopedPendingOpener(const ScopedPendingOpener&) = delete;
+    ScopedPendingOpener& operator=(const ScopedPendingOpener&) = delete;
+    ~ScopedPendingOpener();
+
+   private:
+    raw_ptr<content::WebContents> prev_;
+  };
+
+  static content::WebContents* CurrentOpenURLSource();
+
+  // Synchronously copies an active site lock from `opener` onto a newly created
+  // `child` WebContents before its first navigation or redirect can commit.
+  static bool InheritFrom(content::WebContents* opener,
+                          content::WebContents* child);
+
   ~BrowsishSiteLock() override;
 
   // Applies a locked-site snapshot if `gen` is zero or >= `last_applied_gen_`.

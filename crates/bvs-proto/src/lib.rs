@@ -11,7 +11,8 @@ pub use codec::{
     MSG_PRESENT_EXTERNAL_TEXTURE, MSG_SCENE_FRAME, MSG_SELECT_POPUP, MSG_TAB_LIST,
     MSG_UPDATE_EXTERNAL_TEXTURE, decode_client_message, decode_ops_slice, decode_server_envelope,
     decode_server_message, decode_server_messages_batch, encode_client_message,
-    encode_server_message, is_media_message, visit_display_list_payload,
+    encode_multiplayer_state_uncompressed, encode_server_message, is_media_message,
+    visit_display_list_payload,
 };
 pub use types::*;
 

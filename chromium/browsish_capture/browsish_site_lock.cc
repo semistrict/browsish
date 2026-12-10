@@ -21,6 +21,9 @@ namespace {
 
 constexpr size_t kMaxTrackedOwnerNavIds = 16;
 
+// Browser UI thread only: current OpenURLFromTab source WebContents.
+content::WebContents* g_pending_open_url_source = nullptr;
+
 std::string NormalizeHostString(std::string_view raw_host) {
   while (!raw_host.empty() && raw_host.back() == '.') {
     raw_host.remove_suffix(1);
@@ -131,6 +134,41 @@ BrowsishSiteLock::ScopedOwnerNavigation::~ScopedOwnerNavigation() {
   }
 }
 
+BrowsishSiteLock::ScopedPendingOpener::ScopedPendingOpener(
+    content::WebContents* source)
+    : prev_(g_pending_open_url_source) {
+  g_pending_open_url_source = source;
+}
+
+BrowsishSiteLock::ScopedPendingOpener::~ScopedPendingOpener() {
+  g_pending_open_url_source = prev_;
+}
+
+// static
+content::WebContents* BrowsishSiteLock::CurrentOpenURLSource() {
+  return g_pending_open_url_source;
+}
+
+// static
+bool BrowsishSiteLock::InheritFrom(content::WebContents* opener,
+                                   content::WebContents* child) {
+  if (!opener || !child || opener == child) {
+    return false;
+  }
+  BrowsishSiteLock* src = FromWebContents(opener);
+  if (!src || !src->IsLocked()) {
+    return false;
+  }
+  BrowsishSiteLock* dst = GetOrCreateForWebContents(child);
+  if (dst->IsLocked()) {
+    return false;
+  }
+  dst->locked_sites_ = src->locked_sites_;
+  dst->last_applied_gen_ = src->last_applied_gen_;
+  child->GetController().GetBackForwardCache().Flush();
+  return true;
+}
+
 BrowsishSiteLock::BrowsishSiteLock(content::WebContents* contents)
     : content::WebContentsUserData<BrowsishSiteLock>(*contents) {}
 
@@ -168,7 +206,10 @@ bool BrowsishSiteLock::ShouldEnforceForCurrentPage() const {
   if (!IsLocked()) {
     return false;
   }
-  return Admits(GetWebContents().GetLastCommittedURL());
+  const GURL& current = GetWebContents().GetLastCommittedURL();
+  // Enforce on admitted pages AND on brand-new tabs before their first commit
+  // so an inherited site lock cannot be bypassed via win.location before load.
+  return current.is_empty() || Admits(current);
 }
 
 void BrowsishSiteLock::SetBlockedCallback(BlockedCallback cb) {
@@ -183,7 +224,7 @@ bool BrowsishSiteLock::Admits(const GURL& url) const {
   if (!host) {
     return false;
   }
-  return std::all_of(
+  return std::any_of(
       locked_sites_.begin(), locked_sites_.end(),
       [&](const std::string& locked) { return !locked.empty() && locked == *host; });
 }
@@ -226,6 +267,16 @@ void BrowsishSiteLock::MaybeAddNavigationThrottle(
     return;
   }
   BrowsishSiteLock* lock = BrowsishSiteLock::FromWebContents(wc);
+  if (!lock) {
+    content::WebContents* opener =
+        wc->GetFirstWebContentsInLiveOriginalOpenerChain();
+    if (!opener || opener == wc) {
+      opener = CurrentOpenURLSource();
+    }
+    if (opener && InheritFrom(opener, wc)) {
+      lock = BrowsishSiteLock::FromWebContents(wc);
+    }
+  }
   if (!lock || !lock->IsLocked()) {
     return;
   }
@@ -250,6 +301,12 @@ bool BrowsishSiteLock::ShouldBlockWindowCreation(content::WebContents* opener,
       lock->owner_nav_depth_ > 0) {
     return false;
   }
+  // Allow opening new tabs/windows ONLY to admitted HTTP(S) hosts so guests in
+  // a shared tab group can open same-site tabs without escaping via about:blank
+  // or off-site popups.
+  if (lock->Admits(target_url)) {
+    return false;
+  }
   LOG(INFO) << "[browsish] site-lock blocked window creation to "
             << target_url.spec();
   lock->NotifyBlocked(target_url);
@@ -271,8 +328,9 @@ bool BrowsishSiteLock::ShouldBlockOpenURLFromTab(
   if (lock->owner_nav_depth_ > 0) {
     return false;
   }
-  if (disposition != ui::mojom::WindowOpenDisposition::kCurrentTab ||
-      !lock->Admits(url)) {
+  // Allow current-tab and new-tab/popup dispositions within admitted hosts;
+  // block any off-site or non-HTTP(S) URL regardless of disposition.
+  if (!lock->Admits(url)) {
     LOG(INFO) << "[browsish] site-lock blocked OpenURLFromTab to "
               << url.spec();
     lock->NotifyBlocked(url);

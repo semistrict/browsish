@@ -1574,6 +1574,50 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
     Writer::wrap_envelope_with_meta(msg_type, meta, &w.buf)
 }
 
+/// Encodes `ServerMessage::MultiplayerState` without zstd compression so callers
+/// broadcasting to hundreds of viewers can encode the peer list once per scope and
+/// patch the 4-byte little-endian `self_peer_id` at bytes `10..14` per recipient.
+pub fn encode_multiplayer_state_uncompressed(
+    self_peer_id: u32,
+    max_seats: u8,
+    shared_viewport_w: f32,
+    shared_viewport_h: f32,
+    peers: &[MultiplayerPeer],
+) -> Vec<u8> {
+    let mut w = Writer::new(16 + peers.len() * 44);
+    w.u32(self_peer_id);
+    w.u8(max_seats);
+    w.f32(shared_viewport_w);
+    w.f32(shared_viewport_h);
+    let count = peers.len().min(u16::MAX as usize);
+    w.u16(count as u16);
+    for p in &peers[..count] {
+        w.u32(p.peer_id);
+        w.u8(p.seat);
+        w.u32(p.color);
+        w.str(&p.name);
+        w.u32(p.tab_id);
+        w.f32(p.viewport_w);
+        w.f32(p.viewport_h);
+        w.f32(p.scroll_y);
+        w.f32(p.cursor_x);
+        w.f32(p.cursor_y);
+        w.u8(p.cursor_kind as u8);
+        w.u8(p.buttons);
+        w.u8(p.flags);
+        w.u32(p.click_seq);
+    }
+    let mut out = Vec::with_capacity(10 + w.buf.len());
+    out.extend_from_slice(&BVS_MAGIC.to_le_bytes());
+    out.push(BVS_VERSION);
+    out.push(MSG_MULTIPLAYER_STATE);
+    out.push(0); // uncompressed
+    out.push(0); // meta
+    out.extend_from_slice(&(w.buf.len() as u32).to_le_bytes());
+    out.extend_from_slice(&w.buf);
+    out
+}
+
 fn take_tail_bytes(
     payload: std::borrow::Cow<'_, [u8]>,
     offset: usize,

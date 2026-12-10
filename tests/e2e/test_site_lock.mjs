@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
 import { parseArgs } from "node:util";
+import zlib from "node:zlib";
 
 import { api, evaluateInTab, sleep, startBrowsish, waitFor } from "./harness.mjs";
 
@@ -20,11 +21,15 @@ const { values: opts } = parseArgs({
 });
 assert.ok(opts.bin, "pass --bin");
 
+const MSG_TAB_LIST = 0x09;
 const MSG_PAGE_WITHHELD = 0x17;
 const CLIENT_HELLO = 0x80;
 const CLIENT_NAVIGATE = 0x82;
 const CLIENT_POINTER_EVENT = 0x83;
 const CLIENT_NAV_ACTION = 0x86;
+const CLIENT_TAB_CREATE = 0x88;
+const CLIENT_TAB_SELECT = 0x89;
+const CLIENT_TAB_CLOSE = 0x8a;
 
 function bvsEnvelope(type, payload) {
   const out = new Uint8Array(10 + payload.byteLength);
@@ -71,6 +76,61 @@ function encodePointerEvent(seq, kind, button, x, y, modifiers = 0) {
 
 function encodeNavAction(action) {
   return bvsEnvelope(CLIENT_NAV_ACTION, new Uint8Array([action]));
+}
+
+function encodeTabCreate(url) {
+  const urlBytes = new TextEncoder().encode(url);
+  const payload = new Uint8Array(2 + urlBytes.byteLength);
+  new DataView(payload.buffer).setUint16(0, urlBytes.byteLength, true);
+  payload.set(urlBytes, 2);
+  return bvsEnvelope(CLIENT_TAB_CREATE, payload);
+}
+
+function encodeTabSelect(tabId) {
+  const payload = new Uint8Array(4);
+  new DataView(payload.buffer).setUint32(0, tabId, true);
+  return bvsEnvelope(CLIENT_TAB_SELECT, payload);
+}
+
+function encodeTabClose(tabId) {
+  const payload = new Uint8Array(4);
+  new DataView(payload.buffer).setUint32(0, tabId, true);
+  return bvsEnvelope(CLIENT_TAB_CLOSE, payload);
+}
+
+function decodeTabListFrame(frame) {
+  if (frame.length < 10 || frame[0] !== 0x56 || frame[1] !== 0x42 || frame[3] !== MSG_TAB_LIST) {
+    return null;
+  }
+  const compressed = (frame[4] & 1) !== 0;
+  const payload = compressed ? zlib.zstdDecompressSync(frame.subarray(10)) : frame.subarray(10);
+  if (payload.length < 6) return null;
+  const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  let off = 0;
+  const activeTabId = dv.getUint32(off, true);
+  off += 4;
+  const count = dv.getUint16(off, true);
+  off += 2;
+  const readStr = () => {
+    const len = dv.getUint16(off, true);
+    off += 2;
+    const s = new TextDecoder().decode(payload.subarray(off, off + len));
+    off += len;
+    return s;
+  };
+  const tabs = [];
+  for (let i = 0; i < count; i++) {
+    const tabId = dv.getUint32(off, true);
+    off += 4;
+    const kind = payload[off++];
+    const title = readStr();
+    const url = readStr();
+    const isLoading = payload[off++] !== 0;
+    const faviconUrl = readStr();
+    const extensionId = readStr();
+    tabs.push({ tabId, kind, title, url, isLoading, faviconUrl, extensionId });
+  }
+  return { activeTabId, tabs };
 }
 
 /** Minimal RFC 6455 binary WebSocket client supporting custom request headers (zero npm deps). */
@@ -166,6 +226,13 @@ async function openWs(baseUrl, path, headers = {}) {
           frames
             .filter((f) => f.length >= 11 && f[0] === 0x56 && f[1] === 0x42 && f[3] === MSG_PAGE_WITHHELD)
             .map((f) => f[10] !== 0),
+        latestTabList: () => {
+          for (let i = frames.length - 1; i >= 0; i--) {
+            const parsed = decodeTabListFrame(frames[i]);
+            if (parsed) return parsed;
+          }
+          return null;
+        },
       });
     });
     req.on("response", (res) => {
@@ -215,6 +282,7 @@ const server = http.createServer((req, res) => {
     res.end(`<!doctype html><html><head><title>Home</title></head><body>
       <h1>Home</h1>
       <a id="same-site" href="http://127.0.0.1:${port}/page2">Same Site</a>
+      <a id="same-site-blank" href="http://127.0.0.1:${port}/page2" target="_blank" rel="noopener" style="display:inline-block;padding:20px;">Same Site Blank</a>
       <a id="off-site" href="${evilUrl}" style="display:inline-block;padding:20px;">Off Site</a>
       <a id="bounce" href="http://127.0.0.1:${port}/bounce">Bounce</a>
       <a id="blank-noopener" href="${evilUrl}" target="_blank" rel="noopener">Blank Noopener</a>
@@ -356,14 +424,95 @@ try {
   await sleep(500);
   assert.equal(await curUrl(), `${LOCKED_BASE}/home`, "JS history.back() into off-site entry must be blocked");
 
-  // 8. Owner whole-browser Navigate CAN move the tab off-site, locked guest gets PageWithheld(true),
-  // AND owner can still browse links, Reload, and open popups while off-site.
+  // 8. Shared tab group: same-site new tab inherits site lock synchronously, read-only guest can
+  // switch tabs without interacting, read/write guest can open/close tabs only within allowed sites.
+  const sameBlankCenter = await evaluateInTab(
+    base,
+    tabId,
+    `(() => { const r = document.getElementById("same-site-blank").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+  );
+  guest.sendBinary(encodePointerEvent(20, 1, 0, sameBlankCenter.x, sameBlankCenter.y));
+  guest.sendBinary(encodePointerEvent(21, 2, 0, sameBlankCenter.x, sameBlankCenter.y));
+  await waitFor("same-site target=_blank opened new tab in shared group", async () => (await tabCount()) === 2);
+  const groupAfterBlank = (await api(base, "/api/tab-groups")).groups[0];
+  assert.ok(groupAfterBlank, "expected shared tab group");
+  assert.equal(groupAfterBlank.tab_ids.length, 2, "new same-site tab must join shared group");
+  const childTabId = groupAfterBlank.tab_ids.find((id) => id !== tabId);
+  assert.ok(childTabId, "expected child tab id");
+  await waitFor("child tab loaded /page2", async () => {
+    const t = await api(base, "/api/tabs");
+    return t.tabs.find((x) => x.tab_id === childTabId)?.url === `${LOCKED_BASE}/page2`;
+  });
+  // Inherited site lock MUST block off-site navigation on the child tab too!
+  await evaluateInTab(base, childTabId, `window.location.href = ${JSON.stringify(`${OTHER_BASE}/evil-child`)}`);
+  await sleep(400);
+  assert.equal(
+    (await api(base, "/api/tabs")).tabs.find((x) => x.tab_id === childTabId)?.url,
+    `${LOCKED_BASE}/page2`,
+    "child tab in shared group must inherit site lock",
+  );
+  assert.equal(otherHits, 0, "blocked child-tab escape must send zero requests");
+
+  // Guest TabCreate with off-site URL must be rejected; empty/same-site TabCreate opens in group.
+  guest.sendBinary(encodeTabCreate(`${OTHER_BASE}/evil-create`));
+  await sleep(400);
+  assert.equal(await tabCount(), 2, "off-site guest TabCreate must be rejected");
+  guest.sendBinary(encodeTabCreate(""));
+  await waitFor("guest TabCreate opened 3rd tab in group", async () => (await tabCount()) === 3);
+  const groupWith3 = (await api(base, "/api/tab-groups")).groups[0];
+  assert.equal(groupWith3.tab_ids.length, 3, "guest TabCreate tab must join shared group");
+  const thirdTabId = groupWith3.tab_ids.find((id) => id !== tabId && id !== childTabId);
+  assert.ok(thirdTabId, "expected third tab id");
+
+  // Read-only guest sees all group tabs, can switch tabs independently, cannot open/close tabs.
+  const roGuest = await openWs(base, "/ws", {
+    "x-browsish-tab": `${bootId}.${tabId}`,
+    "x-browsish-site": "127.0.0.1",
+    "x-browsish-readonly": "1",
+  });
+  roGuest.sendBinary(encodeClientHello(1280, 800, 1, "e2e-ro-guest"));
+  await waitFor("roGuest received 3-tab group TabList", async () => roGuest.latestTabList()?.tabs.length === 3);
+  roGuest.sendBinary(encodeTabSelect(childTabId));
+  await waitFor("roGuest switched to childTabId", async () => roGuest.latestTabList()?.activeTabId === childTabId);
+  roGuest.sendBinary(encodeTabCreate(`${LOCKED_BASE}/ro-should-fail`));
+  roGuest.sendBinary(encodeTabClose(thirdTabId));
+  await sleep(400);
+  assert.equal(await tabCount(), 3, "read-only guest must not create or close tabs");
+
+  // Read/write guest can close extra tabs in group (back down to 1), but CANNOT close the last tab.
+  guest.sendBinary(encodeTabClose(thirdTabId));
+  guest.sendBinary(encodeTabClose(childTabId));
+  await waitFor("guest closed extra tabs back to 1", async () => (await tabCount()) === 1);
+  guest.sendBinary(encodeTabClose(tabId));
+  await sleep(400);
+  assert.equal(await tabCount(), 1, "guest must not close the last tab of the shared group");
+  roGuest.close();
+  await sleep(200);
+
+  // 9. Owner off-site navigation triggers destination prompt (Yes/No); owner can browse off-site while
+  // withheld, No suppresses re-prompting, Yes adds host to group allowlist and un-withholds guest live!
   const owner = await openWs(base, "/ws");
   owner.sendBinary(encodeClientHello(1280, 800, 1, "e2e-owner"));
   await waitFor("owner attached", async () => (await api(base, "/api/activity")).active_clients === 2);
   owner.sendBinary(encodeNavigate(`${OTHER_BASE}/owner-page`));
   await waitFor("owner navigated off-site", async () => (await curUrl()) === `${OTHER_BASE}/owner-page`);
   await waitFor("guest received PageWithheld(true)", async () => guest.withheldStates().includes(true));
+
+  // Verify server detected off-site navigation and created a pending owner prompt for "localhost".
+  await waitFor("pending share destination prompt for localhost", async () => {
+    const g = (await api(base, "/api/tab-groups")).groups[0];
+    return g?.pending_prompt?.site === "localhost" && g?.pending_prompt?.tab_id === tabId;
+  });
+  const groupId = (await api(base, "/api/tab-groups")).groups[0].id;
+
+  // Owner selects "No" -> prompt clears, tab stays withheld, navigating on localhost does not re-prompt.
+  await api(base, `/api/tab-groups/${groupId}/destination`, {
+    method: "POST",
+    body: { site: "localhost", allow: false },
+  });
+  const afterNo = (await api(base, "/api/tab-groups")).groups[0];
+  assert.equal(afterNo.pending_prompt, null, "No must clear pending prompt");
+  assert.ok(afterNo.declined_sites.includes("localhost"), "No must record declined site");
 
   // While off-site (guest withheld), owner can click links, reload, and open new tabs normally.
   const ownerNextCenter = await evaluateInTab(
@@ -392,6 +541,8 @@ try {
   await api(base, `/api/tabs/${popupTab.tab_id}`, { method: "DELETE" });
   await waitFor("popup tab closed", async () => (await tabCount()) === 1);
   await sleep(300);
+  // Still no re-prompt for localhost after owner said No.
+  assert.equal((await api(base, "/api/tab-groups")).groups[0].pending_prompt, null, "localhost must stay declined");
 
   // Returning back to /home via owner Back -> /owner-page -> guest Back to /home re-engages the lock.
   owner.sendBinary(encodeNavAction(0)); // Back -> /owner-page
@@ -407,7 +558,42 @@ try {
   assert.equal(await curUrl(), `${LOCKED_BASE}/home`, "site lock must re-engage after returning to locked host");
   assert.equal(otherHits, 0, "re-engaged lock must still block off-site requests");
 
-  // 9. Rapid disconnect + reconnect must not leave Chrome unlocked (generation ordering).
+  // 10. Owner selects "Yes" to share localhost with the group -> guest immediately un-withholds and can visit localhost!
+  owner.sendBinary(encodeNavigate(`${OTHER_BASE}/owner-page`));
+  await waitFor("owner navigated to localhost again", async () => (await curUrl()) === `${OTHER_BASE}/owner-page`);
+  await waitFor("guest withheld again", async () => guest.withheldStates().at(-1) === true);
+  await api(base, `/api/tab-groups/${groupId}/destination`, {
+    method: "POST",
+    body: { site: "localhost", allow: true },
+  });
+  await waitFor("guest un-withheld immediately after owner Yes", async () => guest.withheldStates().at(-1) === false);
+  const afterYes = (await api(base, "/api/tab-groups")).groups[0];
+  assert.deepEqual(afterYes.allowed_sites, ["127.0.0.1", "localhost"], "Yes must add localhost to group allowlist");
+  // Non-HTTP(S) about:blank is still blocked even after approving localhost!
+  await evaluateInTab(base, tabId, `window.location.href = "about:blank"`);
+  await sleep(400);
+  assert.equal(await curUrl(), `${OTHER_BASE}/owner-page`, "about:blank must still be blocked on multi-site locked group");
+
+  // Owner opens a new tab inside the shared group via API -> guest sees it; private owner tab stays hidden!
+  const ownerGroupTab = await api(base, `/api/tab-groups/${groupId}/tabs`, {
+    method: "POST",
+    body: { url: `${LOCKED_BASE}/home` },
+  });
+  const privateTab = await api(base, "/api/tabs", {
+    method: "POST",
+    body: { url: `${OTHER_BASE}/private-owner-only` },
+  });
+  await waitFor("guest sees owner's new group tab but NOT private owner tab", async () => {
+    const ids = guest.latestTabList()?.tabs.map((t) => t.tabId) ?? [];
+    return ids.includes(ownerGroupTab.tab_id) && !ids.includes(privateTab.tab_id) && ids.length === 2;
+  });
+  await api(base, `/api/tabs/${privateTab.tab_id}`, { method: "DELETE" });
+  await api(base, `/api/tabs/${ownerGroupTab.tab_id}`, { method: "DELETE" });
+  await waitFor("back to 1 tab", async () => (await tabCount()) === 1);
+
+  // 11. Rapid disconnect + reconnect must not leave Chrome unlocked (generation ordering).
+  owner.sendBinary(encodeNavigate(`${LOCKED_BASE}/home`));
+  await waitFor("back on /home", async () => (await curUrl()) === `${LOCKED_BASE}/home`);
   guest.close();
   const guest2 = await openWs(base, "/ws", {
     "x-browsish-tab": `${bootId}.${tabId}`,
@@ -416,12 +602,11 @@ try {
   guest2.sendBinary(encodeClientHello(1280, 800, 1, "e2e-locked-guest-2"));
   await waitFor("guest2 attached", async () => (await api(base, "/api/activity")).active_clients === 2);
   await sleep(400);
-  await evaluateInTab(base, tabId, `document.getElementById("off-site").click()`);
-  await sleep(500);
+  await evaluateInTab(base, tabId, `window.location.href = "about:blank"`);
+  await sleep(400);
   assert.equal(await curUrl(), `${LOCKED_BASE}/home`, "site lock must remain armed across rapid disconnect+reconnect");
-  assert.equal(otherHits, 0, "rapid reconnect must not leak off-site request");
 
-  // 10. After last locked guest disconnects, Chrome clears the lock so page links work again.
+  // 12. After last locked guest disconnects, Chrome clears the lock so about:blank/off-site work again.
   guest2.close();
   await waitFor("guest2 disconnected", async () => (await api(base, "/api/activity")).active_clients === 1);
   await sleep(300);

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use bvs_proto::{
     CursorKind, MAX_MULTIPLAYER_SEATS, MultiplayerPeer, PEER_FLAG_CURSOR_VISIBLE,
     PEER_FLAG_READ_ONLY, PEER_FLAG_TAB_LINK, PEER_FLAG_TYPING, PointerKind, SEAT_SPECTATOR,
-    ServerMessage, encode_server_message,
+    encode_multiplayer_state_uncompressed,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -474,16 +474,42 @@ impl HubInner {
             }
         }
 
-        let Some((base_w, base_h, base_dpr)) = base else {
+        let (base_w, base_h, base_dpr) = match base {
+            Some(vp) => vp,
+            None => self.fallback_viewport,
+        };
+
+        // Include read-only viewers on this tab in independent scroll reach (without
+        // letting unseated viewports inflate `base_w`/`base_h`/`base_dpr`) so hundreds
+        // of read-only viewers can scroll their own viewports independently.
+        let mut total_viewers_on_tab = seated_count;
+        let mut readonly_scrolled = false;
+        if let Some(tid) = tab_id
+            && tid != 0
+        {
+            for p in &self.peers {
+                if p.seat.is_none() && p.tab_id == tid {
+                    total_viewers_on_tab += 1;
+                    if p.scroll_y > 0.5 {
+                        readonly_scrolled = true;
+                        max_scroll_y = max_scroll_y.max(p.scroll_y);
+                        let eff_h = p.viewport.map_or(base_h, |vp| vp.1).min(base_h);
+                        max_reach_y = max_reach_y.max(eff_h + p.scroll_y);
+                    }
+                }
+            }
+        }
+
+        if base.is_none() && !readonly_scrolled {
             if let Some(st) = self.tab_scroll.get_mut(&key) {
                 st.virtual_h = None;
             }
             return self.fallback_viewport;
-        };
+        }
 
         // In solo mode or when every active viewer on the tab is at the top of the page,
         // keep virtual Chrome at the exact base envelope height.
-        if seated_count <= 1 || max_scroll_y <= 0.5 {
+        if (total_viewers_on_tab <= 1 && !readonly_scrolled) || max_scroll_y <= 0.5 {
             if let Some(st) = self.tab_scroll.get_mut(&key) {
                 st.virtual_h = None;
             }
@@ -559,24 +585,34 @@ impl HubInner {
                 .or_insert_with(|| self.envelope_for_tab(eff));
         }
 
+        // Encode each distinct (scoped_tab, effective_envelope_tab) template ONCE and patch
+        // the 4-byte little-endian `self_peer_id` at bytes 10..14 per recipient. This keeps
+        // broadcasts O(N) instead of O(N^2) when hundreds of read-only viewers are connected.
+        let mut templates: HashMap<(Option<u32>, Option<u32>), Vec<u8>> = HashMap::new();
         for recipient in &self.peers {
             let scoped_tab = recipient.tab_link_tab_id;
             let eff = scoped_tab.or((recipient.tab_id != 0).then_some(recipient.tab_id));
-            let (shared_viewport_w, shared_viewport_h, _) =
-                envelopes.get(&eff).copied().unwrap_or(self.fallback_viewport);
-            let peers: Vec<MultiplayerPeer> = wire_peers
-                .iter()
-                .filter(|(_, _, wp)| scoped_tab.is_none_or(|tid| wp.tab_id == tid))
-                .map(|(_, _, wp)| wp.clone())
-                .collect();
-            let msg = ServerMessage::MultiplayerState {
-                self_peer_id: recipient.peer_id,
-                max_seats: MAX_MULTIPLAYER_SEATS,
-                shared_viewport_w,
-                shared_viewport_h,
-                peers,
-            };
-            let _ = recipient.tx.try_send(encode_server_message(&msg));
+            let key = (scoped_tab, eff);
+            let template = templates.entry(key).or_insert_with(|| {
+                let (shared_viewport_w, shared_viewport_h, _) =
+                    envelopes.get(&eff).copied().unwrap_or(self.fallback_viewport);
+                let peers: Vec<MultiplayerPeer> = wire_peers
+                    .iter()
+                    .filter(|(_, _, wp)| scoped_tab.is_none_or(|tid| wp.tab_id == tid))
+                    .map(|(_, _, wp)| wp.clone())
+                    .collect();
+                encode_multiplayer_state_uncompressed(
+                    0,
+                    MAX_MULTIPLAYER_SEATS,
+                    shared_viewport_w,
+                    shared_viewport_h,
+                    &peers,
+                )
+            });
+            let mut frame = template.clone();
+            debug_assert!(frame.len() >= 14);
+            frame[10..14].copy_from_slice(&recipient.peer_id.to_le_bytes());
+            let _ = recipient.tx.try_send(frame);
         }
     }
 }
@@ -841,6 +877,9 @@ impl MultiplayerHub {
                 p.scroll_y = 0.0;
             }
             p.tab_id = tab_id;
+            if p.tab_link_tab_id.is_some() && tab_id != 0 {
+                p.tab_link_tab_id = Some(tab_id);
+            }
             p.cursor_visible = false;
         }
         if prev_tab_id != 0 && prev_tab_id != tab_id {
@@ -915,12 +954,14 @@ impl MultiplayerHub {
             .unwrap_or_else(|| inner.base_height_for_tab(effective_tab));
         let mut changed_scroll = false;
         let is_seated;
+        let is_read_only;
         if let Some(p) = inner.peers.iter_mut().find(|p| p.peer_id == peer_id) {
             if (p.scroll_y - next_scroll).abs() > 0.25 {
                 p.scroll_y = next_scroll;
                 changed_scroll = true;
             }
             is_seated = p.seat.is_some();
+            is_read_only = p.read_only;
         } else {
             return None;
         }
@@ -936,7 +977,7 @@ impl MultiplayerHub {
             inner.last_cursor_broadcast = Some(now);
             inner.broadcast(now);
         }
-        if is_seated && envelope_changed {
+        if (is_seated || is_read_only) && envelope_changed {
             Some(next_envelope)
         } else {
             None
@@ -987,6 +1028,11 @@ impl MultiplayerHub {
         let mut inner = self.inner.lock().unwrap();
         let mut immediate = false;
         if let Some(p) = inner.peers.iter_mut().find(|p| p.peer_id == peer_id) {
+            // Read-only / unseated spectators never show remote cursors; ignore pointer
+            // traffic early so hundreds of read-only viewers never cause broadcast storms.
+            if p.read_only || p.seat.is_none() {
+                return;
+            }
             if !p.cursor_visible {
                 immediate = true;
             }
@@ -1200,7 +1246,7 @@ pub fn schedule_typing_expiry(hub: std::sync::Arc<MultiplayerHub>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bvs_proto::decode_server_message;
+    use bvs_proto::{ServerMessage, decode_server_message};
 
     fn drain_latest(rx: &mut mpsc::Receiver<Vec<u8>>) -> Option<ServerMessage> {
         let mut last = None;
@@ -1611,5 +1657,58 @@ mod tests {
         let left = hub.leave(p1.peer_id, Some(1));
         assert!(!left.was_seated);
         assert_eq!(hub.envelope_viewport(Some(1)), (390.0, 844.0, 3.0));
+    }
+
+    #[test]
+    fn hundreds_of_read_only_viewers_get_independent_scroll_and_exact_self_peer_id() {
+        let hub = MultiplayerHub::new();
+        let (owner_tx, mut owner_rx) = mpsc::channel(64);
+        let owner = hub.join(owner_tx, false, None, Some("Owner"));
+        assert_eq!(owner.seat, Some(0));
+        hub.set_viewport(owner.peer_id, 1280.0, 800.0, 1.0, Some(1));
+        hub.observe_scene_metrics(1, 800.0, 3200.0);
+
+        let mut ro_rxs = Vec::new();
+        let mut ro_ids = Vec::new();
+        for i in 0..250 {
+            let (tx, rx) = mpsc::channel(16);
+            let j = hub.join(tx, true, Some(1), Some(&format!("Viewer {i}")));
+            assert_eq!(j.seat, None);
+            assert!(!hub.can_control(j.peer_id));
+            ro_ids.push(j.peer_id);
+            ro_rxs.push(rx);
+        }
+
+        // Only 1 seated interactive peer, 251 total peers on tab 1.
+        assert_eq!(hub.active_seat_count(), 1);
+        let last_ro_id = *ro_ids.last().unwrap();
+        let last_msg = drain_latest(ro_rxs.last_mut().unwrap()).unwrap();
+        match last_msg {
+            ServerMessage::MultiplayerState {
+                self_peer_id,
+                max_seats,
+                peers,
+                ..
+            } => {
+                assert_eq!(self_peer_id, last_ro_id);
+                assert_eq!(max_seats, 4);
+                assert_eq!(peers.len(), 251);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Read-only viewer can scroll independently and extend Chrome's virtual height
+        // without changing base width/DPR.
+        let env = hub
+            .set_scroll(ro_ids[100], 900.0, Some(1))
+            .expect("read-only scroll should extend virtual viewport height");
+        assert_eq!(env.0, 1280.0);
+        assert!(env.1 > 800.0 && env.1 <= 3200.0);
+        assert_eq!(env.2, 1.0);
+
+        // Read-only pointer moves are ignored without broadcasting.
+        let _ = drain_latest(&mut owner_rx);
+        hub.update_pointer(ro_ids[0], PointerKind::Move, 0, 100.0, 100.0);
+        assert!(drain_latest(&mut owner_rx).is_none());
     }
 }

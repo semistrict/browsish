@@ -210,10 +210,15 @@ struct TabPool {
     focused_tab_id: u32,
     next_tab_id: u32,
     last_viewport: (f32, f32, f32),
-    /// Tabs that tab links watch (see [`tab_link`]).
-    tab_link_watchers: HashMap<u32, tab_link::Watchers>,
+    /// Shared tab groups (see [`tab_link`]).
+    shared_groups: HashMap<u32, tab_link::SharedTabGroup>,
+    /// Live member `tab_id -> group_id`.
+    tab_to_group: HashMap<u32, u32>,
+    /// Original link `root_tab_id -> group_id` (kept while any tab in the group remains open).
+    root_tab_to_group: HashMap<u32, u32>,
+    next_group_id: u32,
     /// Monotonic generation stamped on every `set_tab_site_lock` command so
-    /// out-of-order updates (e.g. a stale `Watch::drop`) cannot overwrite a newer lock.
+    /// out-of-order updates (e.g. a stale `Drop`) cannot overwrite a newer lock.
     site_lock_gen: u64,
     shutting_down: bool,
 }
@@ -228,7 +233,10 @@ impl Default for TabPool {
             focused_tab_id: 0,
             next_tab_id: 1,
             last_viewport: (1280.0, 800.0, 1.0),
-            tab_link_watchers: HashMap::new(),
+            shared_groups: HashMap::new(),
+            tab_to_group: HashMap::new(),
+            root_tab_to_group: HashMap::new(),
+            next_group_id: 1,
             site_lock_gen: 0,
             shutting_down: false,
         }
@@ -288,6 +296,15 @@ impl TabPool {
         let pos = self.tabs.iter().position(|t| t.tab_id == tab_id)?;
         let entry = self.tabs.remove(pos);
         self.devtools_ids.remove(&tab_id);
+        if let Some(group_id) = self.tab_to_group.remove(&tab_id)
+            && let Some(g) = self.shared_groups.get_mut(&group_id)
+        {
+            g.tab_ids.retain(|&id| id != tab_id);
+            if g.tab_ids.is_empty() {
+                self.shared_groups.remove(&group_id);
+                self.root_tab_to_group.retain(|_, &mut gid| gid != group_id);
+            }
+        }
         let was_active = self.active_tab_id == tab_id;
         let mut next_active = None;
         if was_active {
@@ -313,6 +330,47 @@ impl TabPool {
         id
     }
 
+    fn group_for_tab(&self, tab_id: u32) -> Option<&tab_link::SharedTabGroup> {
+        let gid = self.tab_to_group.get(&tab_id)?;
+        self.shared_groups.get(gid)
+    }
+
+    fn group_for_root_or_tab(&self, root_tab_id: u32) -> Option<&tab_link::SharedTabGroup> {
+        let gid = self
+            .tab_to_group
+            .get(&root_tab_id)
+            .or_else(|| self.root_tab_to_group.get(&root_tab_id))?;
+        self.shared_groups.get(gid)
+    }
+
+    fn ensure_group_for_tab(&mut self, root_tab_id: u32, initial_site: Option<&str>) -> Option<u32> {
+        if let Some(&gid) = self
+            .tab_to_group
+            .get(&root_tab_id)
+            .or_else(|| self.root_tab_to_group.get(&root_tab_id))
+            && let Some(g) = self.shared_groups.get_mut(&gid)
+            && !g.tab_ids.is_empty()
+        {
+            if let Some(site) = initial_site
+                && !site.is_empty()
+                && g.allowlist.is_none()
+            {
+                g.allowlist = Some(tab_link::SharedSiteAllowlist::new(site));
+            }
+            return Some(gid);
+        }
+        if !self.is_page_tab(root_tab_id) {
+            return None;
+        }
+        let gid = self.next_group_id;
+        self.next_group_id += 1;
+        let group = tab_link::SharedTabGroup::new(gid, root_tab_id, initial_site);
+        self.shared_groups.insert(gid, group);
+        self.tab_to_group.insert(root_tab_id, gid);
+        self.root_tab_to_group.insert(root_tab_id, gid);
+        Some(gid)
+    }
+
     fn tab_list_message(&self) -> ServerMessage {
         ServerMessage::TabList {
             active_tab_id: self.active_tab_id,
@@ -320,16 +378,22 @@ impl TabPool {
         }
     }
 
-    /// The tab list a tab link's viewer gets: its own tab, as the active one.
-    fn single_tab_list_message(&self, tab_id: u32) -> ServerMessage {
+    /// The tab list a shared tab-group viewer gets: all live tabs in `group_id`, with
+    /// `active_tab_id` set to the viewer's own selected tab.
+    fn group_tab_list_message(&self, group_id: u32, active_tab_id: u32) -> ServerMessage {
+        let member_ids = self
+            .shared_groups
+            .get(&group_id)
+            .map(|g| g.tab_ids.as_slice())
+            .unwrap_or(&[]);
+        let tabs = member_ids
+            .iter()
+            .filter_map(|&tid| self.tabs.iter().find(|t| t.tab_id == tid && t.kind == TabKind::Tab))
+            .map(TabEntry::info)
+            .collect();
         ServerMessage::TabList {
-            active_tab_id: tab_id,
-            tabs: self
-                .tabs
-                .iter()
-                .filter(|t| t.tab_id == tab_id)
-                .map(TabEntry::info)
-                .collect(),
+            active_tab_id,
+            tabs,
         }
     }
 }
@@ -1005,6 +1069,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
                     });
                 }
             }
+            tab_link::reconcile_group_prompts(&meta_state);
             let next = meta_state.tab_list_watch.borrow().wrapping_add(1);
             let _ = meta_state.tab_list_watch.send(next);
         }
@@ -1033,6 +1098,8 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
                 if removed.was_active {
                     tab_closed_state.activate_chrome_tab(next_active_id);
                 }
+                tab_link::reconcile_group_prompts(&tab_closed_state);
+                tab_link::emit_tab_groups_event(&tab_closed_state);
                 tab_closed_state.bump_tab_list();
                 let session = removed.session;
                 tokio::spawn(async move {
@@ -1133,6 +1200,22 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         .route("/api/downloads/{id}", get(download_file_handler))
         .route("/api/tabs", get(list_tabs).post(create_tab))
         .route("/api/tabs/{id}", delete(delete_tab))
+        .route(
+            "/api/tab-groups",
+            get(tab_link::list_tab_groups_handler).post(tab_link::ensure_tab_group_handler),
+        )
+        .route(
+            "/api/tab-groups/{group_id}/destination",
+            post(tab_link::decide_destination_handler),
+        )
+        .route(
+            "/api/tab-groups/{group_id}/tabs",
+            post(tab_link::add_group_tab_handler),
+        )
+        .route(
+            "/api/tab-groups/{group_id}/tabs/{tab_id}",
+            delete(tab_link::remove_group_tab_handler),
+        )
         .route("/api/tabs/{id}/emulation", post(tab_emulation_handler))
         .route("/api/tabs/{id}/reference.png", get(tab_reference_png))
         .route("/api/reference.png", get(latest_reference_png))
@@ -1590,6 +1673,7 @@ async fn handle_events_ws_socket(socket: WebSocket, state: Arc<AppState>) {
             "prompts": prompts,
             "notifications": notifications,
             "unread_count": unread_count,
+            "tab_groups": tab_link::shared_groups_json(&state),
         })
     };
     if ws_tx
@@ -2315,21 +2399,24 @@ async fn media_stream_handler(
         let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(128);
         let mut active: Option<(u32, Arc<ChromiumSession>, u64)> = None;
 
-        let pick_target = |state: &AppState| -> Option<(u32, Arc<ChromiumSession>)> {
-            match scope {
-                tab_link::TabScope::Browser => {
-                    let pool = state.tab_pool.lock().unwrap();
-                    requested_tab
-                        .and_then(|tid| pool.session_by_id(tid).map(|s| (tid, s)))
-                        .or_else(|| pool.active_session())
+        let pick_target =
+            |state: &AppState| -> Option<(u32, Arc<ChromiumSession>, Option<bvs_producer_chromium::PageScope>)> {
+                match scope {
+                    tab_link::TabScope::Browser => {
+                        let pool = state.tab_pool.lock().unwrap();
+                        requested_tab
+                            .and_then(|tid| pool.session_by_id(tid).map(|s| (tid, s, None)))
+                            .or_else(|| pool.active_session().map(|(tid, s)| (tid, s, None)))
+                    }
+                    tab_link::TabScope::Tab(tab_id) => {
+                        tab_link::media_target_for_tab_link(state, tab_id, requested_tab, site.as_ref())
+                    }
+                    tab_link::TabScope::Gone => None,
                 }
-                tab_link::TabScope::Tab(tab_id) => tab_link::tab_session(state, tab_id),
-                tab_link::TabScope::Gone => None,
-            }
-        };
+            };
 
-        if let Some((tid, sess)) = pick_target(&state) {
-            let sub_id = sess.attach_media(raw_tx.clone(), site.as_ref().map(tab_link::SiteLock::scope));
+        if let Some((tid, sess, media_scope)) = pick_target(&state) {
+            let sub_id = sess.attach_media(raw_tx.clone(), media_scope);
             active = Some((tid, sess, sub_id));
         }
 
@@ -2344,12 +2431,12 @@ async fn media_stream_handler(
                         break;
                     }
                     let cur_id = active.as_ref().map(|(id, _, _)| *id);
-                    if let Some((next_id, next_s)) = pick_target(&state) {
+                    if let Some((next_id, next_s, media_scope)) = pick_target(&state) {
                         if cur_id != Some(next_id) {
                             if let Some((_, prev, sub_id)) = active.take() {
                                 prev.detach_if(sub_id);
                             }
-                            let sub_id = next_s.attach_media(raw_tx.clone(), site.as_ref().map(tab_link::SiteLock::scope));
+                            let sub_id = next_s.attach_media(raw_tx.clone(), media_scope);
                             active = Some((next_id, next_s, sub_id));
                         }
                     } else if let Some((_, prev, sub_id)) = active.take() {
@@ -2577,6 +2664,8 @@ async fn delete_tab(
     }
     removed.session.shutdown().await;
     drop(removed);
+    tab_link::reconcile_group_prompts(&state);
+    tab_link::emit_tab_groups_event(&state);
     state.bump_tab_list();
     json_resp(StatusCode::OK, json!({ "closed": id }))
 }
@@ -3720,6 +3809,8 @@ async fn drive_chromium_session(
                             };
 
                             if let Some(closed_session) = removed {
+                                tab_link::reconcile_group_prompts(&state);
+                                tab_link::emit_tab_groups_event(&state);
                                 if was_active {
                                     if let Some((_, prev, sub_id)) = active.take() {
                                         prev.release_client_input(client_id);

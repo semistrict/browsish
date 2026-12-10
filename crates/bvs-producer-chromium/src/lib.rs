@@ -1096,6 +1096,11 @@ impl ChromiumSession {
         self.sink.detach_if(sub_id);
     }
 
+    /// Re-evaluates all scoped subscribers after a dynamic shared-group allowlist update.
+    pub fn refresh_scopes(&self) {
+        self.sink.refresh_scopes();
+    }
+
     /// Sets the tab's favicon (a `data:` URL, or empty for none). The browser host
     /// supplies it from the favicon the browser itself downloaded, so Browsish never
     /// requests icons from inside the page.

@@ -904,9 +904,10 @@ function buildInjectedClientSnippet(params: {
         font-weight: 600;
         white-space: nowrap;
       }
-      /* A tab link shows one tab: nothing browser-wide. */
-      body.browsish-tablink #btn-new-tab,
-      body.browsish-tablink .tab-close,
+      /* A tab link shows its shared tab group only: nothing browser-wide.
+         Read-only guests can switch tabs, scroll, annotate, and chat, but cannot open/close tabs. */
+      body.browsish-tablink.browsish-readonly #btn-new-tab,
+      body.browsish-tablink.browsish-readonly .tab-close,
       body.browsish-tablink #btn-inbox,
       body.browsish-tablink #btn-extensions,
       body.browsish-tablink #ext-strip {
@@ -7409,6 +7410,24 @@ async function serveInstance(params: {
         ? mintShortLinkUrl(linkRegistry(env), url.origin, { ...target, mode: "rw" })
         : Promise.resolve(null),
     ]);
+    // Register the shared tab group in the container right away so the owner sees the
+    // group pill + inline "+" button immediately, even before the first guest connects.
+    const tabIdPart = Number(found.tab.split(".")[1]);
+    if (Number.isInteger(tabIdPart) && tabIdPart > 0) {
+      await env.BROWSISH.getByName(instanceId)
+        .fetch(
+          new Request("http://container/api/tab-groups", {
+            method: "POST",
+            headers: {
+              [TRUSTED_INSTANCE_HEADER]: instanceId,
+              [TRUSTED_MODE_HEADER]: "rw",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ tab_id: tabIdPart, site: found.site }),
+          }),
+        )
+        .catch(() => {});
+    }
     return Response.json(
       { readUrl, readWriteUrl, site: found.site },
       { headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } },

@@ -900,12 +900,15 @@ void BrowsishChromeHost::OnTabStripModelChanged(
     }
     const bool activate = tab_strip_model->GetActiveWebContents() == wc;
     // The tab it was opened from, so Browsish can keep a tab a tab link shares
-    // from pulling the browser's own viewers onto the tabs it opens.
+    // from pulling the browser's own viewers onto the tabs it opens, inherit
+    // its site lock synchronously, and add the new tab to the shared group.
     tabs::TabInterface* opener =
         tab_strip_model->GetOpenerOfTabAt(inserted.index);
+    content::WebContents* opener_wc =
+        opener ? opener->GetContents() : BrowsishSiteLock::CurrentOpenURLSource();
     std::optional<uint64_t> opener_tab_id;
-    if (opener) {
-      opener_tab_id = TargetIdForWebContents(opener->GetContents());
+    if (opener_wc) {
+      opener_tab_id = TargetIdForWebContents(opener_wc);
     }
     AdoptTarget(wc, TargetKind::kTab, std::string(), activate, opener_tab_id);
   }
@@ -937,6 +940,33 @@ void BrowsishChromeHost::AdoptTarget(content::WebContents* wc,
   wc_to_tab_id_[wc] = tab_id;
   tabs_.emplace(tab_id, std::move(entry));
 
+  // Synchronously inherit any active site lock from the opener tab so the new
+  // tab is protected before its initial request or redirect can commit.
+  if (kind == TargetKind::kTab && opener_tab_id) {
+    auto opener_it = tabs_.find(*opener_tab_id);
+    if (opener_it != tabs_.end() && opener_it->second.web_contents) {
+      BrowsishSiteLock::InheritFrom(opener_it->second.web_contents.get(), wc);
+    }
+  }
+  if (BrowsishSiteLock* lock = BrowsishSiteLock::FromWebContents(wc);
+      lock && lock->IsLocked()) {
+    lock->SetBlockedCallback(base::BindRepeating(
+        [](uint64_t blocked_tab_id, const GURL& blocked_url,
+           const std::vector<std::string>& locked_sites) {
+          base::DictValue ev;
+          ev.Set("event", "tab.navigation_blocked");
+          ev.Set("tab_id", static_cast<int>(blocked_tab_id));
+          ev.Set("url", blocked_url.spec());
+          base::ListValue site_list;
+          for (const std::string& s : locked_sites) {
+            site_list.Append(s);
+          }
+          ev.Set("sites", std::move(site_list));
+          BrowsishChromeHost::Get().EmitHostEvent(ev);
+        },
+        tab_id));
+  }
+
   base::DictValue ev;
   ev.Set("event", "target.created");
   ev.Set("tab_id", static_cast<int>(tab_id));
@@ -944,7 +974,7 @@ void BrowsishChromeHost::AdoptTarget(content::WebContents* wc,
   ev.Set("url", wc->GetVisibleURL().spec());
   ev.Set("activate", activate);
   if (opener_tab_id) {
-    ev.Set("opener_tab_id", static_cast<double>(*opener_tab_id));
+    ev.Set("opener_tab_id", static_cast<int>(*opener_tab_id));
   }
   if (!extension_id.empty()) {
     ev.Set("extension_id", extension_id);

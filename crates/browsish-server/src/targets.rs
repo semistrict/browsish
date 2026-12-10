@@ -140,7 +140,10 @@ async fn adopt_chrome_target(state: &Arc<AppState>, event: &Value) {
     let activate = event.get("activate").and_then(Value::as_bool).unwrap_or(false);
     let opener_tab_id = event
         .get("opener_tab_id")
-        .and_then(Value::as_u64)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
+        })
         .and_then(|id| u32::try_from(id).ok());
     let extension_id = event
         .get("extension_id")
@@ -199,11 +202,14 @@ async fn adopt_chrome_target(state: &Arc<AppState>, event: &Value) {
             kind,
             extension_id: extension_id.clone(),
         });
-        // A tab a read/write tab link's page opens stays in the background: the browser's own
-        // viewers follow the active tab, and the visitor sees only the tab it was given.
-        let opened_by_visitor = opener_tab_id
-            .and_then(|id| pool.tab_link_watchers.get(&id))
-            .is_some_and(|w| w.writers > 0);
+    }
+    let opened_by_visitor = if kind == TabKind::Tab {
+        crate::tab_link::on_chrome_tab_adopted(state, tab_id, opener_tab_id)
+    } else {
+        false
+    };
+    {
+        let mut pool = state.tab_pool.lock().unwrap();
         if kind == TabKind::Tab && pool.active_tab_id == 0 {
             pool.active_tab_id = tab_id;
         } else if kind == TabKind::Tab && activate && !opened_by_visitor {

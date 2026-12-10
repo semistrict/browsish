@@ -80,6 +80,27 @@ export interface PermissionEntry {
   setting: string;
 }
 
+export interface ShareDestinationPrompt {
+  id: string;
+  group_id: number;
+  tab_id: number;
+  site: string;
+  url: string;
+  guest_count: number;
+}
+
+export interface SharedTabGroupSummary {
+  id: number;
+  tab_ids: number[];
+  allowed_sites: string[] | null;
+  declined_sites: string[];
+  viewers: number;
+  writers: number;
+  locked_viewers: number;
+  locked_writers: number;
+  pending_prompt: ShareDestinationPrompt | null;
+}
+
 export interface ChromeUiCallbacks {
   getActiveTabId: () => number;
   /** Page tabs shown in the tab strip. */
@@ -97,6 +118,8 @@ export interface ChromeUiCallbacks {
   reportProblem: () => void;
   getViewport: () => { w: number; h: number; dpr: number };
   applyLocalResize: () => { w: number; h: number; dpr: number };
+  /** Optional callback fired when shared tab group membership or prompts change. */
+  onTabGroupsChange?: (groups: SharedTabGroupSummary[]) => void;
   /** Connects `canvas` to an extension popup or side panel. */
   createSurfaceView: (
     canvas: HTMLCanvasElement,
@@ -193,6 +216,7 @@ export class ChromeUiController {
   private eventsReconnectTimer: number | null = null;
   private paused = false;
   private pendingPrompts: PromptRecord[] = [];
+  private tabGroups: SharedTabGroupSummary[] = [];
   private notifications: NotificationRecord[] = [];
   private unreadCount = 0;
   private updateAvailable = false;
@@ -705,6 +729,10 @@ export class ChromeUiController {
         if (Array.isArray(ev.prompts)) {
           this.pendingPrompts = ev.prompts as PromptRecord[];
         }
+        if (Array.isArray(ev.tab_groups)) {
+          this.tabGroups = ev.tab_groups as SharedTabGroupSummary[];
+          this.cb.onTabGroupsChange?.(this.tabGroups);
+        }
         if (Array.isArray(ev.notifications)) {
           this.notifications = ev.notifications as NotificationRecord[];
         }
@@ -714,6 +742,14 @@ export class ChromeUiController {
         this.renderPrompts();
         this.updateBadges();
         if (this.drawerOpen) this.renderDrawerBody();
+        break;
+      }
+      case "tab_groups.updated": {
+        if (Array.isArray(ev.groups)) {
+          this.tabGroups = ev.groups as SharedTabGroupSummary[];
+          this.cb.onTabGroupsChange?.(this.tabGroups);
+          this.renderPrompts();
+        }
         break;
       }
       case "prompt.opened": {
@@ -887,13 +923,16 @@ export class ChromeUiController {
   }
 
   private renderPrompts(): void {
-    // 1. Permission prompts -> inline top banner
+    // 1. Permission prompts or off-site shared destination prompts -> inline top banner
     const permPrompt = this.pendingPrompts.find((p) => p.kind === "permission");
+    const destPrompt = !permPrompt
+      ? (this.tabGroups.find((g) => g.pending_prompt !== null)?.pending_prompt ?? null)
+      : null;
     if (this.promptBar) {
-      if (!permPrompt) {
+      if (!permPrompt && !destPrompt) {
         this.promptBar.classList.remove("open");
         this.promptBar.innerHTML = "";
-      } else {
+      } else if (permPrompt) {
         this.promptBar.innerHTML = "";
         const icon = document.createElement("span");
         icon.className = "prompt-icon";
@@ -931,6 +970,43 @@ export class ChromeUiController {
           mkBtn("×", "dismiss", "dismiss"),
         );
 
+        this.promptBar.append(icon, textWrap, actions);
+        this.promptBar.classList.add("open");
+      } else if (destPrompt) {
+        this.promptBar.innerHTML = "";
+        const icon = document.createElement("span");
+        icon.className = "prompt-icon";
+        icon.textContent = "🔗";
+
+        const textWrap = document.createElement("div");
+        textWrap.className = "prompt-text";
+        const hostEl = document.createElement("strong");
+        hostEl.textContent = destPrompt.site;
+        const guestLabel = destPrompt.guest_count === 1 ? "1 guest" : `${destPrompt.guest_count} guests`;
+        const msgEl = document.createElement("span");
+        msgEl.textContent = ` is outside this shared tab group (${guestLabel} waiting). Share this site with guests?`;
+        textWrap.append(hostEl, msgEl);
+
+        const actions = document.createElement("div");
+        actions.className = "prompt-actions";
+
+        const yesBtn = document.createElement("button");
+        yesBtn.type = "button";
+        yesBtn.className = "prompt-btn allow";
+        yesBtn.textContent = "Yes, share";
+        yesBtn.addEventListener("click", () => {
+          void this.decideShareDestination(destPrompt.group_id, destPrompt.site, true);
+        });
+
+        const noBtn = document.createElement("button");
+        noBtn.type = "button";
+        noBtn.className = "prompt-btn deny";
+        noBtn.textContent = "No";
+        noBtn.addEventListener("click", () => {
+          void this.decideShareDestination(destPrompt.group_id, destPrompt.site, false);
+        });
+
+        actions.append(yesBtn, noBtn);
         this.promptBar.append(icon, textWrap, actions);
         this.promptBar.classList.add("open");
       }
@@ -999,6 +1075,56 @@ export class ChromeUiController {
           okBtn.focus();
         }
       }
+    }
+  }
+
+  public async decideShareDestination(
+    groupId: number,
+    site: string,
+    allow: boolean,
+  ): Promise<void> {
+    try {
+      await fetch(apiPath(`/api/tab-groups/${groupId}/destination`), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ site, allow }),
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  public async openTabInSharedGroup(groupId: number, url?: string): Promise<void> {
+    try {
+      await fetch(apiPath(`/api/tab-groups/${groupId}/tabs`), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(url ? { url } : {}),
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  public async addTabToSharedGroup(groupId: number, tabId: number): Promise<void> {
+    try {
+      await fetch(apiPath(`/api/tab-groups/${groupId}/tabs`), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tab_id: tabId }),
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  public async removeTabFromSharedGroup(groupId: number, tabId: number): Promise<void> {
+    try {
+      await fetch(apiPath(`/api/tab-groups/${groupId}/tabs/${tabId}`), {
+        method: "DELETE",
+      });
+    } catch {
+      // ignore
     }
   }
 
