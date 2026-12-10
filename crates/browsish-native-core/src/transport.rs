@@ -967,6 +967,18 @@ async fn transport_loop(
             continue;
         }
 
+        let supported_codecs = crate::video::supported_codec_mask();
+        if supported_codecs != 0 {
+            let feedback = ClientMessage::MediaFeedback {
+                last_mile_kbps: 25_000,
+                supported_codecs,
+                request_keyframe_surface_id: 0,
+            };
+            let _ = sink
+                .send(Message::Binary(encode_client_message(&feedback).into()))
+                .await;
+        }
+
         if let Some(tab_id) = pending_initial_tab_id.take() {
             let sel = ClientMessage::TabSelect { tab_id };
             let _ = sink

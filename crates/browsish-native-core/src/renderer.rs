@@ -21,6 +21,7 @@ use skia_safe::{
 };
 
 use crate::scroll::{SceneFit, ScrollPredictor, ViewZoom};
+use crate::video::ExternalVideoManager;
 
 const GPU_TILE_PX: i32 = 1024;
 pub const DEFAULT_GPU_TILE_CACHE_BUDGET_BYTES: usize = 96 * 1024 * 1024;
@@ -387,6 +388,7 @@ pub struct BvsRenderer {
     images: HashMap<u64, Image>,
     image_declared_dims: HashMap<u64, (u32, u32)>,
     external_textures: HashMap<u64, Image>,
+    external_video: ExternalVideoManager,
     pictures: HashMap<u64, Picture>,
     picture_meta: HashMap<u64, PictureMeta>,
     tile_cache: GpuTileCache,
@@ -436,6 +438,7 @@ impl BvsRenderer {
             images: HashMap::new(),
             image_declared_dims: HashMap::new(),
             external_textures: HashMap::new(),
+            external_video: ExternalVideoManager::new(),
             pictures: HashMap::new(),
             picture_meta: HashMap::new(),
             tile_cache: GpuTileCache::with_budget(tile_cache_budget_bytes),
@@ -457,7 +460,12 @@ impl BvsRenderer {
     /// Drops transient GPU tile caches under OS memory pressure (e.g. iOS memory warning).
     pub fn trim_memory(&mut self) {
         self.tile_cache.clear();
+        self.external_video.trim_memory();
         self.dirty = true;
+    }
+
+    pub fn take_video_keyframe_requests(&mut self) -> Vec<u64> {
+        self.external_video.take_keyframe_requests()
     }
 
     pub fn reset_for_reconnect(&mut self) {
@@ -466,6 +474,7 @@ impl BvsRenderer {
         self.cursor_regions = None;
         self.latest_scene = None;
         self.tile_cache.clear();
+        self.external_video.clear();
         self.dirty = true;
     }
 
@@ -567,15 +576,56 @@ impl BvsRenderer {
                 });
                 self.dirty = true;
             }
+            ServerMessage::ConfigureExternalVideo {
+                surface_id,
+                config_seq,
+                codec,
+                coded_width,
+                coded_height,
+                visible_width,
+                visible_height,
+                codec_string,
+                description,
+            } => {
+                self.external_video.configure(
+                    surface_id,
+                    config_seq,
+                    codec,
+                    coded_width,
+                    coded_height,
+                    visible_width,
+                    visible_height,
+                    &codec_string,
+                    &description,
+                );
+            }
             ServerMessage::UpdateExternalTexture {
                 surface_id,
                 codec,
                 width,
                 height,
+                timestamp_us,
+                is_keyframe,
                 data,
-                ..
             } => {
-                self.update_external_texture(surface_id, codec, width, height, &data);
+                self.update_external_texture(
+                    surface_id,
+                    codec,
+                    width,
+                    height,
+                    timestamp_us,
+                    is_keyframe,
+                    &data,
+                );
+            }
+            ServerMessage::PresentExternalTexture {
+                surface_id,
+                config_seq,
+                timestamp_us,
+            } => {
+                if self.external_video.present(surface_id, config_seq, timestamp_us) {
+                    self.dirty = true;
+                }
             }
             ServerMessage::CursorRegions {
                 scroll_x,
@@ -651,15 +701,56 @@ impl BvsRenderer {
                 });
                 self.dirty = true;
             }
+            ServerMessage::ConfigureExternalVideo {
+                surface_id,
+                config_seq,
+                codec,
+                coded_width,
+                coded_height,
+                visible_width,
+                visible_height,
+                codec_string,
+                description,
+            } => {
+                self.external_video.configure(
+                    *surface_id,
+                    *config_seq,
+                    *codec,
+                    *coded_width,
+                    *coded_height,
+                    *visible_width,
+                    *visible_height,
+                    codec_string,
+                    description,
+                );
+            }
             ServerMessage::UpdateExternalTexture {
                 surface_id,
                 codec,
                 width,
                 height,
+                timestamp_us,
+                is_keyframe,
                 data,
-                ..
             } => {
-                self.update_external_texture(*surface_id, *codec, *width, *height, data);
+                self.update_external_texture(
+                    *surface_id,
+                    *codec,
+                    *width,
+                    *height,
+                    *timestamp_us,
+                    *is_keyframe,
+                    data,
+                );
+            }
+            ServerMessage::PresentExternalTexture {
+                surface_id,
+                config_seq,
+                timestamp_us,
+            } => {
+                if self.external_video.present(*surface_id, *config_seq, *timestamp_us) {
+                    self.dirty = true;
+                }
             }
             ServerMessage::CursorRegions {
                 scroll_x,
@@ -785,6 +876,7 @@ impl BvsRenderer {
 
         let vis_css_w = view_w.max(scene.viewport_w);
         let vis_css_h = view_h.max(scene.viewport_h);
+        self.external_video.begin_frame();
 
         for layer in &scene.layers {
             // Never apply destructive Porter-Duff mask blend modes directly onto flattened root.
@@ -992,17 +1084,23 @@ impl BvsRenderer {
                     surface_id,
                     dst_rect,
                 } => {
-                    if let Some(tex) = self.external_textures.get(&surface_id) {
-                        let mut p = SkPaint::default();
-                        p.set_anti_alias(true);
-                        let src = SkRect::from_wh(tex.width() as f32, tex.height() as f32);
-                        canvas.draw_image_rect_with_sampling_options(
-                            tex,
-                            Some((&src, SrcRectConstraint::Fast)),
-                            to_sk_rect(dst_rect),
-                            SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
-                            &p,
-                        );
+                    let mut p = SkPaint::default();
+                    p.set_anti_alias(true);
+                    let sk_dst = to_sk_rect(dst_rect);
+                    if !self
+                        .external_video
+                        .draw_surface(surface_id, canvas, sk_dst, &p)
+                    {
+                        if let Some(tex) = self.external_textures.get(&surface_id) {
+                            let src = SkRect::from_wh(tex.width() as f32, tex.height() as f32);
+                            canvas.draw_image_rect_with_sampling_options(
+                                tex,
+                                Some((&src, SrcRectConstraint::Fast)),
+                                sk_dst,
+                                SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
+                                &p,
+                            );
+                        }
                     }
                 }
             }
@@ -1210,14 +1308,35 @@ impl BvsRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_external_texture(
         &mut self,
         surface_id: u64,
         codec: TextureCodec,
         width: u32,
         height: u32,
+        timestamp_us: u64,
+        is_keyframe: bool,
         data: &[u8],
     ) {
+        if matches!(
+            codec,
+            TextureCodec::H264 | TextureCodec::Vp9 | TextureCodec::Av1
+        ) {
+            if self.external_video.decode_chunk(
+                surface_id,
+                codec,
+                width,
+                height,
+                timestamp_us,
+                is_keyframe,
+                data,
+            ) {
+                self.external_textures.remove(&surface_id);
+                self.dirty = true;
+            }
+            return;
+        }
         let img = match codec {
             TextureCodec::Rgba8888 => {
                 let info = ImageInfo::new(

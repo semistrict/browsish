@@ -123,6 +123,9 @@ xcrun --sdk "${SDK_NAME}" swiftc \
   -framework CoreGraphics \
   -framework CoreText \
   -framework CoreFoundation \
+  -framework CoreMedia \
+  -framework CoreVideo \
+  -framework VideoToolbox \
   -framework ImageIO \
   -framework AuthenticationServices \
   -framework AVFoundation \

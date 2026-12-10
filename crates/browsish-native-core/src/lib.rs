@@ -9,6 +9,7 @@ pub mod link_access;
 pub mod renderer;
 pub mod scroll;
 pub mod transport;
+pub mod video;
 pub mod webauthn;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]

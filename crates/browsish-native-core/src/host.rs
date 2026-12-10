@@ -1030,6 +1030,17 @@ impl NativeHostCore {
                         }
 
                         view.renderer.handle_message(msg, wire_bytes);
+                        let keyframe_reqs = view.renderer.take_video_keyframe_requests();
+                        if !keyframe_reqs.is_empty() {
+                            let supported_codecs = crate::video::supported_codec_mask();
+                            for surface_id in keyframe_reqs {
+                                view.transport.send(ClientMessage::MediaFeedback {
+                                    last_mile_kbps: 25_000,
+                                    supported_codecs,
+                                    request_keyframe_surface_id: surface_id,
+                                });
+                            }
+                        }
                         if let Some((viewport_w, viewport_h)) = scene_dims {
                             let content_h = view.renderer.scroll.document_content_height();
                             let sz = (viewport_w, viewport_h, content_h);
@@ -1189,6 +1200,17 @@ impl NativeHostCore {
                             None
                         };
                         view.renderer.handle_message(msg, wire_bytes);
+                        let keyframe_reqs = view.renderer.take_video_keyframe_requests();
+                        if !keyframe_reqs.is_empty() {
+                            let supported_codecs = crate::video::supported_codec_mask();
+                            for surface_id in keyframe_reqs {
+                                view.transport.send(ClientMessage::MediaFeedback {
+                                    last_mile_kbps: 25_000,
+                                    supported_codecs,
+                                    request_keyframe_surface_id: surface_id,
+                                });
+                            }
+                        }
                         if let Some((viewport_w, viewport_h)) = scene_dims {
                             let content_h = view.renderer.scroll.document_content_height();
                             view.last_scene_size = Some((viewport_w, viewport_h, content_h));
