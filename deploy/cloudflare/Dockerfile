@@ -15,11 +15,11 @@ COPY --chmod=0755 container/strip-elf /usr/local/bin/strip-elf
 COPY --from=tailscale/tailscale:stable /usr/local/bin/tailscale /usr/local/bin/tailscaled /out/tools/
 COPY --from=mcp-deps /usr/local/bin/node /out/tools/node
 # The profile volume's cladefs (container/browsish-volume). Pinned by scripts/update-cladefs.sh.
-ADD --checksum=sha256:6ac6b7361cec2ce7d3e0f9061d76276e272ece8cdcffece983b52405c0a255f2 \
-  https://github.com/semistrict/cladefs/releases/download/cladefs-87f0fb0d/cladefsd-linux-amd64 \
+ADD --checksum=sha256:2ec3343bf0608cd29604c6fa034b9ae6794c8d2ee4ce54a923d23255328d9bb2 \
+  https://github.com/semistrict/cladefs/releases/download/cladefs-b26b357f/cladefsd-linux-amd64 \
   /out/cladefs/cladefsd
-ADD --checksum=sha256:ec7e2496bc96955c07d6b751338e625a808af3f6a07df288b660608d75800aa3 \
-  https://github.com/semistrict/cladefs/releases/download/cladefs-87f0fb0d/cladefsctl-linux-amd64 \
+ADD --checksum=sha256:c8b4a637f3ce22cf761ace879d4a348e8057f24108160fc0c6909a784d8de292 \
+  https://github.com/semistrict/cladefs/releases/download/cladefs-b26b357f/cladefsctl-linux-amd64 \
   /out/cladefs/cladefsctl
 COPY bin/browsish-chrome/ /out/browsish/
 RUN chmod +x /out/tools/* /out/cladefs/* /out/browsish/chrome /out/browsish/chrome_crashpad_handler \
