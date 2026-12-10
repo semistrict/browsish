@@ -11,6 +11,15 @@ export const PROFILE_VOLUME_CAPACITY_BYTES = 32 * 1024 ** 3;
 
 const VOLUME_CTL = "/usr/local/bin/browsish-volume";
 
+/**
+ * Where R2 keeps a browser's boot diagnostics: the last cold boot's cladefsd log (replaced at every
+ * boot) and the survey of its profile (made once).
+ */
+export function bootDiagnosticsKeys(instanceId: string): { bootLog: string; survey: string } {
+  const dir = `diagnostics/${encodeURIComponent(instanceId)}`;
+  return { bootLog: `${dir}/boot-cladefsd.log`, survey: `${dir}/profile-survey.txt` };
+}
+
 export interface ProfileVolumeEnv {
   /** `s3://BUCKET/PREFIX` of the cladefs bucket. */
   CLADEFS_BUCKET_URL?: string;
@@ -330,6 +339,19 @@ export class ProfileVolume {
     } catch {
       return null;
     }
+  }
+
+  /** cladefsd's counters, `---`, then its log: every GET from R2 and what boot evidence predicted. */
+  async bootLog(): Promise<string> {
+    return this.run(["boot-log"]);
+  }
+
+  /**
+   * The cell's stat, `---`, then the largest directories of the profile. It reads every inode, the
+   * cold ones from R2, so it runs once per profile and well after the boot.
+   */
+  async survey(): Promise<string> {
+    return this.run(["survey"]);
   }
 
   /**

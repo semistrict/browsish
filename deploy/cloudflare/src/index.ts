@@ -165,6 +165,7 @@ import {
   type VapidKeys,
 } from "./webpush";
 import {
+  bootDiagnosticsKeys,
   computeDirectBootBreakdown,
   formatLaunchIo,
   healthzProbeSchedule,
@@ -238,6 +239,11 @@ const CONTAINER_SAFETY_INACTIVITY_MS = 15 * 60 * 1000;
 const ALARM_INTERVAL_MS = 2 * 60 * 1000;
 const READY_TIMEOUT_MS = 45_000;
 const COLD_BOOT_READY_TIMEOUT_MS = 120_000;
+/**
+ * How long after a cold boot's healthz its cladefsd log is kept: past boot evidence's window (15 s
+ * from the mount), so the log also shows what Chrome read as it restored its tabs.
+ */
+const BOOT_DIAGNOSTICS_DELAY_MS = 25_000;
 const R2_MULTIPART_CHUNK_BYTES = 6 * 1024 * 1024; // >= 5 MiB R2 minimum part size
 
 const TRUSTED_INSTANCE_HEADER = "x-browsish-instance";
@@ -3685,6 +3691,28 @@ export class BrowsishContainer extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Keeps a cold boot's cladefsd log in R2 (bootDiagnosticsKeys), replacing the last boot's, and
+   * the profile's survey the first time: what cladefs fetched for Chrome's start, and why.
+   */
+  private async keepBootDiagnostics(
+    instanceId: string,
+    vol: ProfileVolume,
+    boot: { at: number; runtime: string },
+  ): Promise<void> {
+    const keys = bootDiagnosticsKeys(instanceId);
+    const bucket = this.env.PROFILE_MIGRATIONS;
+    const customMetadata = { bootAt: new Date(boot.at).toISOString(), runtime: boot.runtime };
+    try {
+      await bucket.put(keys.bootLog, await vol.bootLog(), { customMetadata });
+      if (!(await bucket.head(keys.survey))) {
+        await bucket.put(keys.survey, await vol.survey(), { customMetadata });
+      }
+    } catch (err) {
+      console.warn(`[${instanceId}] Boot diagnostics not kept: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   /** Imports `imageRef`'s root filesystem in a container of it; the version, in R2. */
   private async importRuntimeVersion(imageRef: string): Promise<RuntimeVersion> {
     const container = this.requireContainer();
@@ -4347,6 +4375,8 @@ export class BrowsishContainer extends DurableObject<Env> {
                         `[${instanceId}] Cold boot ready in ${totalMs}ms ` +
                           `(direct_attach=true, runtime=${runtimeBoot}, profile=${(Number(this.getState("volume_size_bytes") ?? "0") / 1e6).toFixed(0)}MB, ${phases}, healthz=[probes=${healthz.attempts} timeouts=${healthz.timeouts} max=${healthz.maxProbeMs}ms], fresh=false)`,
                       );
+                      await scheduler.wait(Math.max(0, tReady + BOOT_DIAGNOSTICS_DELAY_MS - Date.now()));
+                      await this.keepBootDiagnostics(instanceId, vol, { at: tReady, runtime: runtimeBoot });
                     })(),
                   );
                   return;

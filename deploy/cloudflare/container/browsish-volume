@@ -29,6 +29,10 @@
 #   delete CELL CAPACITY_BYTES
 #                      delete CELL (detached first if attached here); a cell deleted already
 #                      or gone from R2 counts as deleted
+#   boot-log           print cladefsd's counters, then its log (the first 8 MiB): every GET it made
+#                      and what boot evidence predicted, for the Worker to keep after a boot
+#   survey             print the cell's stat, then the largest directories of /data/profile (du
+#                      reads every inode, cold ones from R2: not for the boot path)
 #   attached           exit 0 when /data is the volume, mounted
 #   pending            exit 0 when a cell is attached or still uploading (detach to finish)
 set -euo pipefail
@@ -88,6 +92,11 @@ path = "$CLADEFS_DISK"
 [fuse]
 mountpoint = "$FUSE_MOUNT"
 fsync = "local"
+
+# cladefsd reads its log level here alone. The two debug targets log a line per GET from R2 (with
+# its byte range) and what boot evidence predicted, which boot-log hands to the Worker.
+[telemetry]
+log_level = "info,cladefs_core::evidence=debug,bucket_cell::object_bucket=debug"
 EOF
 }
 
@@ -240,6 +249,19 @@ cmd_delete() {
   ctl delete "$cell"
 }
 
+cmd_boot_log() {
+  ctl counters 2>/dev/null || true
+  echo ---
+  head -c 8388608 "$CLADEFS_LOG" 2>/dev/null || true
+}
+
+cmd_survey() {
+  [ -f "$CELL_FILE" ] || die "no volume attached"
+  ctl stat --json "$(cat "$CELL_FILE")"
+  echo ---
+  du -x -k -d 3 "$DATA_DIR/profile" 2>/dev/null | sort -rn | head -n 80
+}
+
 case "${1:-}" in
   daemon) cmd_daemon ;;
   create) shift; cmd_create "$@" ;;
@@ -247,7 +269,9 @@ case "${1:-}" in
   sync) cmd_sync ;;
   detach) cmd_detach ;;
   delete) shift; cmd_delete "$@" ;;
+  boot-log) cmd_boot_log ;;
+  survey) cmd_survey ;;
   attached) [ -f "$CELL_FILE" ] && mountpoint -q "$DATA_DIR" ;;
   pending) [ -f "$CELL_FILE" ] ;;
-  *) die "usage: browsish-volume daemon|create|attach|sync|detach|delete|attached|pending" ;;
+  *) die "usage: browsish-volume daemon|create|attach|sync|detach|delete|boot-log|survey|attached|pending" ;;
 esac
