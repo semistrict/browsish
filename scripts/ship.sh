@@ -13,8 +13,8 @@
 #               image from its runtime version (deploy/cloudflare/src/runtime.ts: imported once,
 #               then booted twice as a check and to record what a boot reads); they boot the full
 #               image itself meanwhile, and for good if the import fails.
-#               The browsish images are rebuilt from this commit: browsish-exitd,
-#               browsish-nm-bridge and browsish-ssh are built here (scripts/build-*-linux.sh, in
+#               The browsish images are rebuilt from this commit: browsish-exitd and
+#               browsish-nm-bridge are built here (scripts/build-exitd-linux.sh, in
 #               Docker). The Chrome bundle is too big to build here: it is --chrome DIR (the
 #               output of chromium/build_single_binary.sh, built from this commit), or else the
 #               live image's bundle with this commit's web client staged over it (client-dist).
@@ -107,9 +107,8 @@ stage_bin() {
     rm -rf "$bin/browsish-chrome/client-dist"
     cp -a client/dist "$bin/browsish-chrome/client-dist"
   fi
-  say "Building browsish-exitd, browsish-nm-bridge and browsish-ssh (linux/amd64)"
+  say "Building browsish-exitd and browsish-nm-bridge (linux/amd64)"
   scripts/build-exitd-linux.sh
-  scripts/build-ssh-linux.sh
 }
 
 ship_cloudflare() {
@@ -136,7 +135,7 @@ ship_cloudflare() {
     origin="${BROWSISH_PUBLIC_ORIGIN:-}"
     export BROWSISH_DOMAIN="${origin#https://}"
     [[ -n $BROWSISH_DOMAIN && -n ${BOUNCER_ADMINS:-} ]] || die "the live version has no BROWSISH_PUBLIC_ORIGIN or BOUNCER_ADMINS"
-    unset BROWSISH_IMAGE_REF BROWSISH_SSH_IMAGE_REF
+    unset BROWSISH_IMAGE_REF
     cd "$cf_dir" && npx cf deploy --message "$message"
   )
   after="$(live_version)"

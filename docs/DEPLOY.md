@@ -111,7 +111,6 @@ A first deployment:
 ./chromium/build_single_binary.sh --chrome
 cp -a target/release/browsish-chrome deploy/cloudflare/bin/browsish-chrome
 ./scripts/build-exitd-linux.sh   # browsish-exitd, browsish-nm-bridge
-./scripts/build-ssh-linux.sh     # browsish-ssh
 
 # 2. Provide secrets in deploy/cloudflare/secrets.json (gitignored):
 #    { "SHARED_SECRET": "<generated-secret>", "BOUNCER_ORIGIN_SEED": "<bqs_... from pnpm run origin-key>",

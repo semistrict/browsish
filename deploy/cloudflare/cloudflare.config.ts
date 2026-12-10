@@ -9,7 +9,6 @@ import {
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 const imageRef = process.env.BROWSISH_IMAGE_REF?.trim();
-const sshImageRef = process.env.BROWSISH_SSH_IMAGE_REF?.trim();
 
 const browsishContainer = defineContainer({
   name: "browsish-container",
@@ -23,12 +22,6 @@ const browsishContainer = defineContainer({
       ? { reference: imageRef }
       : {
           dockerfile: "./Dockerfile",
-          buildContext: ".",
-        },
-    ssh: sshImageRef
-      ? { reference: sshImageRef }
-      : {
-          dockerfile: "./Dockerfile.ssh",
           buildContext: ".",
         },
     // Boots browsish's full image ("browsish") as a cladefs version instead of pulling it, once

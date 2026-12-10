@@ -8,7 +8,6 @@ members = [
     "crates/browsish-fidelity",
     "crates/browsish-desktop",
     "crates/browsish-exitd",
-    "crates/browsish-ssh",
 ]
 
 [workspace.package]
