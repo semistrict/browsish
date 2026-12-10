@@ -7,6 +7,7 @@ import {
   DisplayListOpStream,
 } from "../src/bvs/codec.ts";
 import { BVS_MAGIC, BVS_VERSION } from "../src/bvs/types.ts";
+import { BandHashTracker, bandsDifferForRect } from "../src/renderer/band_hash.ts";
 import {
   computeTileGrid,
   floorDiv,
@@ -288,4 +289,148 @@ test("lazy DefineDisplayList op streaming matches eager decode bit-for-bit acros
   while (stream.hasNext()) streamed.push(stream.next());
   assert.deepEqual(streamed, eager.ops);
   assert.deepEqual(decodeDisplayListOps(lazy.lazyOps), eager.ops);
+});
+
+function solidPaint(color = 0xffffffff, blendMode = 0) {
+  return {
+    color,
+    stroke: false,
+    strokeWidth: 0,
+    antialias: true,
+    blendMode,
+    shader: null,
+    blurSigma: null,
+    dash: null,
+  };
+}
+
+function hashOps(ops, ctxOverrides = {}) {
+  const ctx = {
+    hasImage: ctxOverrides.hasImage ?? (() => false),
+    fontVersion: ctxOverrides.fontVersion ?? (() => 1),
+    pictureVersion: ctxOverrides.pictureVersion ?? (() => 1),
+  };
+  const tracker = new BandHashTracker();
+  for (const op of ops) tracker.pushOp(op, ctx);
+  return tracker.finish();
+}
+
+test("BandHashTracker allows opaque kSrc background and nested SaveLayer DstIn while rejecting true top-level non-SrcOver", () => {
+  // CNN-style root layer: opaque white kSrc clear + nested SaveLayer containing a DstIn mask.
+  const cnnLike = hashOps([
+    { kind: "DrawRect", rect: [0, 0, 402, 30737], paint: solidPaint(0xffffffff, 4) },
+    { kind: "SaveLayer", bounds: [0, 100, 402, 300], alpha: 255, blendMode: 0, blurSigma: 0 },
+    { kind: "SaveLayer", bounds: [0, 100, 402, 300], alpha: 255, blendMode: 8, blurSigma: 0 },
+    { kind: "DrawRect", rect: [10, 110, 100, 200], paint: solidPaint(0xff000000, 8) },
+    { kind: "Restore" },
+    { kind: "Restore" },
+  ]);
+  assert.equal(cnnLike.hasNonSrcOver, false);
+
+  // Translucent kSrc at top level IS non-SrcOver (erases pixels behind the layer).
+  const translucentSrc = hashOps([
+    { kind: "DrawRect", rect: [0, 0, 100, 100], paint: solidPaint(0x80ffffff, 4) },
+  ]);
+  assert.equal(translucentSrc.hasNonSrcOver, true);
+
+  // Top-level Multiply blend IS non-SrcOver.
+  const topMultiply = hashOps([
+    { kind: "DrawRect", rect: [0, 0, 100, 100], paint: solidPaint(0xff112233, 1) },
+  ]);
+  assert.equal(topMultiply.hasNonSrcOver, true);
+
+  // Top-level SaveLayer with DstIn IS non-SrcOver.
+  const topDstInLayer = hashOps([
+    { kind: "SaveLayer", bounds: [0, 0, 100, 100], alpha: 255, blendMode: 8, blurSigma: 0 },
+    { kind: "Restore" },
+  ]);
+  assert.equal(topDstInLayer.hasNonSrcOver, true);
+});
+
+test("BandHashTracker preserves visible-strip hashes across Blink interest-rect shifts, page height growth, and localized image decodes", () => {
+  const baseOps = [
+    { kind: "DrawRect", rect: [0, 0, 402, 30737], paint: solidPaint(0xffffffff, 4) },
+    { kind: "DrawRect", rect: [16, 1000, 386, 1100], paint: solidPaint(0xff222222, 0) },
+    {
+      kind: "DrawImageRect",
+      imageId: 42n,
+      src: [0, 0, 640, 360],
+      dst: [16, 1200, 386, 1400],
+      alpha: 255,
+    },
+    { kind: "DrawRect", rect: [16, 1500, 386, 1600], paint: solidPaint(0xff333333, 0) },
+  ];
+
+  const snapA = hashOps(baseOps, { hasImage: () => false });
+
+  // Simulate Blink interest-rect shift: page height grows below the fold + new ops added at y=5500.
+  const shiftedOps = [
+    { kind: "DrawRect", rect: [0, 0, 402, 32500], paint: solidPaint(0xffffffff, 4) },
+    ...baseOps.slice(1),
+    { kind: "DrawRect", rect: [16, 5500, 386, 5700], paint: solidPaint(0xff990000, 0) },
+  ];
+  const snapB = hashOps(shiftedOps, { hasImage: () => false });
+
+  // Visible strips at y=900..1700 did not change at all.
+  assert.equal(bandsDifferForRect(snapA, snapB, [0, 896, 402, 1152]), false);
+  assert.equal(bandsDifferForRect(snapA, snapB, [0, 1152, 402, 1408]), false);
+  assert.equal(bandsDifferForRect(snapA, snapB, [0, 1408, 402, 1664]), false);
+  // Far-offscreen strip at y=5500 DID change.
+  assert.equal(bandsDifferForRect(snapA, snapB, [0, 5400, 402, 5800]), true);
+
+  // Now image 42 finishes decoding: ONLY the strip overlapping [1200..1400] should invalidate!
+  const snapC = hashOps(shiftedOps, { hasImage: (id) => id === 42n });
+  assert.equal(bandsDifferForRect(snapB, snapC, [0, 896, 402, 1152]), false);
+  assert.equal(bandsDifferForRect(snapB, snapC, [0, 1152, 402, 1408]), true);
+  assert.equal(bandsDifferForRect(snapB, snapC, [0, 1408, 402, 1664]), false);
+});
+
+test("GpuTileCache.invalidateDisplayListWhere evicts only dirty tiles and retains unchanged strips", () => {
+  const MB = 1024 * 1024;
+  const cache = new GpuTileCache(16 * MB);
+  const strip0 = fakeImg(0);
+  const strip1 = fakeImg(1);
+  const strip2 = fakeImg(2);
+  cache.insert(tileKey(9n, 768, 768, 0, 0), {
+    image: strip0,
+    localRect: [0, 0, 402, 128],
+    width: 1206,
+    height: 384,
+    bytes: 2 * MB,
+    dlId: 9n,
+  });
+  cache.insert(tileKey(9n, 768, 768, 0, 1), {
+    image: strip1,
+    localRect: [0, 128, 402, 256],
+    width: 1206,
+    height: 384,
+    bytes: 2 * MB,
+    dlId: 9n,
+  });
+  cache.insert(tileKey(9n, 768, 768, 0, 2), {
+    image: strip2,
+    localRect: [0, 256, 402, 384],
+    width: 1206,
+    height: 384,
+    bytes: 2 * MB,
+    dlId: 9n,
+  });
+  assert.equal(cache.hasTilesForDisplayList(9n), true);
+
+  // Evict only strip 1 (y = 128..256).
+  const evicted = cache.invalidateDisplayListWhere(9n, (e) => e.localRect[1] === 128);
+  assert.equal(evicted, 1);
+  assert.equal(strip0.deleted, 0);
+  assert.equal(strip1.deleted, 1);
+  assert.equal(strip2.deleted, 0);
+  assert.equal(cache.size, 2);
+  assert.equal(cache.bytes, 4 * MB);
+  assert.equal(cache.hasTilesForDisplayList(9n), true);
+
+  // Evict remaining strips.
+  const evictedRest = cache.invalidateDisplayListWhere(9n, () => true);
+  assert.equal(evictedRest, 2);
+  assert.equal(cache.size, 0);
+  assert.equal(cache.bytes, 0);
+  assert.equal(cache.hasTilesForDisplayList(9n), false);
 });

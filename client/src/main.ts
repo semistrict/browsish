@@ -2824,6 +2824,11 @@ async function boot() {
       compositeMs: Number((s?.lastCompositeMs ?? 0).toFixed(2)),
       fps: s?.fps ?? 0,
       wireKBps: Number(((s?.wireBytesPerSec ?? 0) / 1024).toFixed(1)),
+      tileCacheHits: s?.tileCacheHits ?? 0,
+      tileCacheMisses: s?.tileCacheMisses ?? 0,
+      tileCacheSize: s?.tileCacheSize ?? 0,
+      externalVideoFramesReceived: s?.externalVideoFramesReceived ?? 0,
+      externalVideoFramesDecoded: s?.externalVideoFramesDecoded ?? 0,
       recorder: latest?.recorder ?? null,
     };
   };

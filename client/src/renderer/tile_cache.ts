@@ -233,6 +233,11 @@ export class GpuTileCache<T extends DeletableImage> {
     }
   }
 
+  hasTilesForDisplayList(dlId: bigint): boolean {
+    const keys = this.byDl.get(dlId);
+    return keys !== undefined && keys.size > 0;
+  }
+
   invalidateDisplayList(dlId: bigint): void {
     const keys = this.byDl.get(dlId);
     if (!keys) return;
@@ -245,6 +250,35 @@ export class GpuTileCache<T extends DeletableImage> {
       }
     }
     this.byDl.delete(dlId);
+  }
+
+  /**
+   * Selectively invalidates only tiles belonging to `dlId` that satisfy `predicate`,
+   * preserving unchanged strip tiles across interest-rect shifts and partial repaints.
+   * Returns the number of evicted tiles.
+   */
+  invalidateDisplayListWhere(dlId: bigint, predicate: (entry: TileEntry<T>) => boolean): number {
+    const keys = this.byDl.get(dlId);
+    if (!keys) return 0;
+    let evicted = 0;
+    for (const key of [...keys]) {
+      const entry = this.entries.get(key);
+      if (!entry) {
+        keys.delete(key);
+        continue;
+      }
+      if (predicate(entry)) {
+        this.totalBytes = Math.max(0, this.totalBytes - entry.bytes);
+        entry.image.delete();
+        this.entries.delete(key);
+        keys.delete(key);
+        evicted += 1;
+      }
+    }
+    if (keys.size === 0) {
+      this.byDl.delete(dlId);
+    }
+    return evicted;
   }
 
   clear(): void {
