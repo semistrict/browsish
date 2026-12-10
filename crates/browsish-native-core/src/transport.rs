@@ -103,6 +103,7 @@ pub enum TransportEvent {
     },
     Message {
         msg: ServerMessage,
+        raw_frame: Arc<[u8]>,
         wire_bytes: usize,
     },
     /// Zstd-decompressed `MSG_DEFINE_DISPLAY_LIST` payload streamed zero-copy into Skia
@@ -110,6 +111,7 @@ pub enum TransportEvent {
     RawDisplayList {
         display_list_id: u64,
         payload: Arc<[u8]>,
+        raw_frame: Arc<[u8]>,
         wire_bytes: usize,
     },
     /// Encoded PNG/JPEG/WebP image decoded off the UI thread into Metal-native BGRA8888 Premul.
@@ -120,6 +122,7 @@ pub enum TransportEvent {
         declared_w: u32,
         declared_h: u32,
         bgra_premul: Vec<u8>,
+        raw_frame: Arc<[u8]>,
         wire_bytes: usize,
     },
 }
@@ -1068,6 +1071,7 @@ async fn transport_loop(
                     match incoming {
                         Some(Ok(Message::Binary(data))) => {
                             let wire_bytes = data.len();
+                            let raw_frame: Arc<[u8]> = Arc::from(data.as_ref());
                             if let Ok((MSG_DEFINE_DISPLAY_LIST, payload)) =
                                 decode_server_envelope(&data)
                             {
@@ -1079,6 +1083,7 @@ async fn transport_loop(
                                     emitter.emit(TransportEvent::RawDisplayList {
                                         display_list_id,
                                         payload: Arc::from(payload.into_owned().into_boxed_slice()),
+                                        raw_frame,
                                         wire_bytes,
                                     });
                                     continue;
@@ -1149,6 +1154,7 @@ async fn transport_loop(
                                                         declared_w: width,
                                                         declared_h: height,
                                                         bgra_premul,
+                                                        raw_frame,
                                                         wire_bytes,
                                                     });
                                                 } else {
@@ -1160,6 +1166,7 @@ async fn transport_loop(
                                                             height,
                                                             data: raw_data,
                                                         },
+                                                        raw_frame,
                                                         wire_bytes,
                                                     });
                                                 }
@@ -1183,12 +1190,14 @@ async fn transport_loop(
                                                     images,
                                                     display_lists,
                                                 },
+                                                raw_frame,
                                                 wire_bytes,
                                             });
                                         }
                                         other => {
                                             emitter.emit(TransportEvent::Message {
                                                 msg: other,
+                                                raw_frame,
                                                 wire_bytes,
                                             });
                                         }

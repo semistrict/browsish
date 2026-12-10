@@ -44,6 +44,10 @@ export interface RemoteViewOptions extends Omit<RemoteSessionConfig, "scrollSync
 export interface BrowsishNativeBridge {
   version: string;
   platform: string;
+  capabilities?: {
+    capture?: boolean;
+    recording?: boolean;
+  };
   createView(viewId: number, config: RemoteSessionConfig): void;
   setViewRect(
     viewId: number,
@@ -128,6 +132,14 @@ function createNativeMetalView(
   const viewId = nextNativeViewId++;
   let stats: RemoteViewStats | null = null;
   let disposed = false;
+  let nextReqId = 1;
+  const pendingCaptures = new Map<
+    number,
+    (res: { png: Uint8Array | null; stats: RemoteViewStats | null }) => void
+  >();
+  const pendingThumbs = new Map<number, (thumb: Thumb | null) => void>();
+  const pendingRecordings = new Map<number, (res: RecordingExport) => void>();
+  const recordingChunks = new Map<number, Uint8Array>();
 
   document.documentElement.classList.add("browsish-native-metal");
 
@@ -145,6 +157,66 @@ function createNativeMetalView(
 
   const unsubscribe = native.onViewEvent(viewId, (raw) => {
     if (disposed || !raw || typeof raw.type !== "string") return;
+    if (raw.type === "capturePngResult") {
+      const reqId = Number(raw.reqId ?? 0);
+      const resolve = pendingCaptures.get(reqId);
+      if (resolve) {
+        pendingCaptures.delete(reqId);
+        const png = typeof raw.pngB64 === "string" ? base64ToUint8(raw.pngB64) : null;
+        resolve({ png, stats });
+      }
+      return;
+    }
+    if (raw.type === "captureThumbResult") {
+      const reqId = Number(raw.reqId ?? 0);
+      const resolve = pendingThumbs.get(reqId);
+      if (resolve) {
+        pendingThumbs.delete(reqId);
+        const width = Number(raw.width ?? 0);
+        const height = Number(raw.height ?? 0);
+        const frameSeq = Number(raw.frameSeq ?? 0);
+        if (typeof raw.rgbaB64 === "string" && width > 0 && height > 0) {
+          resolve({ width, height, frameSeq, rgba: base64ToUint8(raw.rgbaB64) });
+        } else {
+          resolve(null);
+        }
+      }
+      return;
+    }
+    if (raw.type === "exportRecordingChunk") {
+      const reqId = Number(raw.reqId ?? 0);
+      const offset = Number(raw.offset ?? 0);
+      const totalBytes = Number(raw.totalBytes ?? 0);
+      if (typeof raw.dataB64 === "string" && totalBytes > 0 && pendingRecordings.has(reqId)) {
+        let buf = recordingChunks.get(reqId);
+        if (!buf || buf.byteLength !== totalBytes) {
+          buf = new Uint8Array(totalBytes);
+          recordingChunks.set(reqId, buf);
+        }
+        const chunk = base64ToUint8(raw.dataB64);
+        if (offset >= 0 && offset + chunk.byteLength <= buf.byteLength) {
+          buf.set(chunk, offset);
+        }
+      }
+      return;
+    }
+    if (raw.type === "exportRecordingResult") {
+      const reqId = Number(raw.reqId ?? 0);
+      const resolve = pendingRecordings.get(reqId);
+      const buf = recordingChunks.get(reqId);
+      recordingChunks.delete(reqId);
+      if (resolve) {
+        pendingRecordings.delete(reqId);
+        if (typeof raw.unavailable === "string") {
+          resolve({ unavailable: raw.unavailable });
+        } else if (buf && buf.byteLength > 0) {
+          resolve({ bytes: buf });
+        } else {
+          resolve({ unavailable: "empty recording" });
+        }
+      }
+      return;
+    }
     if (raw.type === "stats") {
       stats = {
         render: raw.render as RemoteViewStats["render"],
@@ -205,6 +277,63 @@ function createNativeMetalView(
   };
   window.addEventListener("pagehide", onUnload);
 
+  const captureFrame = (): Promise<{ png: Uint8Array | null; stats: RemoteViewStats | null }> => {
+    if (disposed || !native.capabilities?.capture) {
+      return Promise.resolve({ png: null, stats });
+    }
+    return new Promise((resolve) => {
+      const reqId = nextReqId++;
+      const timer = window.setTimeout(() => {
+        if (pendingCaptures.delete(reqId)) resolve({ png: null, stats });
+      }, 10_000);
+      pendingCaptures.set(reqId, (res) => {
+        window.clearTimeout(timer);
+        resolve(res);
+      });
+      native.command(viewId, "capturePng", [reqId]);
+    });
+  };
+
+  const captureThumb = (maxWidth: number): Promise<Thumb | null> => {
+    if (disposed || !native.capabilities?.capture) {
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+      const reqId = nextReqId++;
+      const timer = window.setTimeout(() => {
+        if (pendingThumbs.delete(reqId)) resolve(null);
+      }, 5_000);
+      pendingThumbs.set(reqId, (thumb) => {
+        window.clearTimeout(timer);
+        resolve(thumb);
+      });
+      native.command(viewId, "captureThumb", [reqId, maxWidth]);
+    });
+  };
+
+  const exportRecording = (): Promise<RecordingExport> => {
+    if (disposed) {
+      return Promise.resolve({ unavailable: "view disposed" });
+    }
+    if (!native.capabilities?.recording) {
+      return Promise.resolve({ unavailable: "update the native app to record problem reports" });
+    }
+    return new Promise((resolve) => {
+      const reqId = nextReqId++;
+      const timer = window.setTimeout(() => {
+        recordingChunks.delete(reqId);
+        if (pendingRecordings.delete(reqId)) {
+          resolve({ unavailable: "timed out exporting recording" });
+        }
+      }, 15_000);
+      pendingRecordings.set(reqId, (res) => {
+        window.clearTimeout(timer);
+        resolve(res);
+      });
+      native.command(viewId, "exportRecording", [reqId]);
+    });
+  };
+
   return {
     ...forwardCommands((name, args) => {
       if (disposed) return;
@@ -216,14 +345,23 @@ function createNativeMetalView(
       native.fling(viewId, x, y, vx, vy);
       return true;
     },
-    capturePng: async () => null,
-    captureFrame: async () => ({ png: null, stats }),
-    exportRecording: async () => ({ unavailable: "the native desktop renderer does not record" }),
-    captureThumb: async () => null,
+    capturePng: async () => (await captureFrame()).png,
+    captureFrame,
+    exportRecording,
+    captureThumb,
     latestStats: () => stats,
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      for (const resolve of pendingCaptures.values()) resolve({ png: null, stats });
+      pendingCaptures.clear();
+      for (const resolve of pendingThumbs.values()) resolve(null);
+      pendingThumbs.clear();
+      for (const resolve of pendingRecordings.values()) {
+        resolve({ unavailable: "view disposed" });
+      }
+      pendingRecordings.clear();
+      recordingChunks.clear();
       ro.disconnect();
       window.removeEventListener("resize", onWinResize);
       window.removeEventListener("pagehide", onUnload);

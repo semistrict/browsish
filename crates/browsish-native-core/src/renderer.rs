@@ -1079,6 +1079,60 @@ impl BvsRenderer {
         }
     }
 
+    /// Renders the current scene into an offscreen raster PNG (compiling any pending
+    /// DisplayLists first so the report screenshot matches what the viewer saw).
+    pub fn capture_png(&mut self, view_w: f32, view_h: f32, dpr: f32) -> Option<Vec<u8>> {
+        self.latest_scene.as_ref()?;
+        self.process_pending_work(Duration::from_secs(2));
+        let scale = dpr.clamp(1.0, 3.0);
+        let px_w = ((view_w * scale).round() as i32).clamp(1, 2560);
+        let px_h = ((view_h * scale).round() as i32).clamp(1, 4096);
+        let eff_scale = (px_w as f32 / view_w.max(1.0)).min(px_h as f32 / view_h.max(1.0));
+        let mut surface = skia_safe::surfaces::raster_n32_premul((px_w, px_h))?;
+        self.composite(surface.canvas(), view_w, view_h, eff_scale);
+        let img = surface.image_snapshot();
+        let data = img.encode(None, skia_safe::EncodedImageFormat::PNG, None)?;
+        Some(data.as_bytes().to_vec())
+    }
+
+    /// Renders a small RGBA8888 unpremul thumbnail of the current scene (for mismatch watch).
+    pub fn capture_thumb(
+        &mut self,
+        view_w: f32,
+        view_h: f32,
+        max_width: u32,
+    ) -> Option<(u32, u32, u64, Vec<u8>)> {
+        let frame_seq = self.latest_scene.as_ref()?.frame_seq;
+        if view_w < 1.0 || view_h < 1.0 {
+            return None;
+        }
+        let target_w = max_width.clamp(16, 512) as f32;
+        let scale = (target_w / view_w).min(1.0);
+        let px_w = (view_w * scale).round().max(1.0) as i32;
+        let px_h = (view_h * scale).round().max(1.0) as i32;
+        let mut surface = skia_safe::surfaces::raster_n32_premul((px_w, px_h))?;
+        self.composite(surface.canvas(), view_w, view_h, scale);
+        let img = surface.image_snapshot();
+        let info = ImageInfo::new(
+            (px_w, px_h),
+            ColorType::RGBA8888,
+            AlphaType::Unpremul,
+            Some(ColorSpace::new_srgb()),
+        );
+        let row_bytes = (px_w as usize) * 4;
+        let mut rgba = vec![0u8; row_bytes * (px_h as usize)];
+        if !img.read_pixels(
+            &info,
+            &mut rgba,
+            row_bytes,
+            (0, 0),
+            skia_safe::image::CachingHint::Disallow,
+        ) {
+            return None;
+        }
+        Some((px_w as u32, px_h as u32, frame_seq, rgba))
+    }
+
     pub fn composite(&mut self, canvas: &Canvas, view_w: f32, view_h: f32, dpr: f32) {
         let t0 = Instant::now();
         let Some(scene) = self.latest_scene.take() else {

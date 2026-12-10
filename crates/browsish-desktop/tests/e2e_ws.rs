@@ -116,7 +116,9 @@ fn transport_and_skia_renderer_roundtrip_over_websocket() {
             Ok(TransportEvent::State(
                 ConnectionState::Connected { .. } | ConnectionState::WaitingForFirstFrame { .. },
             )) => connected = true,
-            Ok(TransportEvent::Message { msg, wire_bytes }) => {
+            Ok(TransportEvent::Message {
+                msg, wire_bytes, ..
+            }) => {
                 renderer.handle_message(msg, wire_bytes);
                 if renderer.latest_scene.is_some() && renderer.stats().pictures_cached > 0 {
                     break;
@@ -126,6 +128,7 @@ fn transport_and_skia_renderer_roundtrip_over_websocket() {
                 display_list_id,
                 payload,
                 wire_bytes,
+                ..
             }) => {
                 renderer.define_display_list_raw(display_list_id, payload, wire_bytes);
                 if renderer.latest_scene.is_some() && renderer.stats().pictures_cached > 0 {
@@ -140,6 +143,7 @@ fn transport_and_skia_renderer_roundtrip_over_websocket() {
                 declared_h,
                 bgra_premul,
                 wire_bytes,
+                ..
             }) => {
                 renderer.define_predecoded_image(
                     image_id,

@@ -85,6 +85,76 @@ impl ScrollPredictor {
         self.states.clear();
     }
 
+    /// Serializes the predictor state in the exact `ScrollPredictorState` JSON shape
+    /// expected by `client/src/replay/replayer.ts` (with `{"$n": "..."}` bigint tags).
+    pub fn capture_state_json(&self, recorder_epoch: Instant) -> serde_json::Value {
+        let overscroll_str = |o: OverscrollBehavior| match o {
+            OverscrollBehavior::Auto => "auto",
+            OverscrollBehavior::Contain => "contain",
+            OverscrollBehavior::None => "none",
+        };
+        let mut items = Vec::with_capacity(self.order.len());
+        for &id in &self.order {
+            let Some(st) = self.states.get(&id) else {
+                continue;
+            };
+            let n = st.node;
+            let mut node_obj = serde_json::json!({
+                "scrollId": n.scroll_id,
+                "parentScrollId": n.parent_scroll_id,
+                "viewportRect": [
+                    n.viewport_rect.left,
+                    n.viewport_rect.top,
+                    n.viewport_rect.right,
+                    n.viewport_rect.bottom
+                ],
+                "contentW": n.content_w,
+                "contentH": n.content_h,
+                "scrollX": n.scroll_x,
+                "scrollY": n.scroll_y,
+            });
+            if let Some(inp) = n.input {
+                node_obj["input"] = serde_json::json!({
+                    "userScrollableX": inp.user_scrollable_x,
+                    "userScrollableY": inp.user_scrollable_y,
+                    "innerViewport": inp.inner_viewport,
+                    "outerViewport": inp.outer_viewport,
+                    "overscrollX": overscroll_str(inp.overscroll_x),
+                    "overscrollY": overscroll_str(inp.overscroll_y),
+                });
+            }
+            let last_local_ms = st
+                .last_local_at
+                .map(|t| t.saturating_duration_since(recorder_epoch).as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            let sent: Vec<serde_json::Value> = st
+                .sent
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "seq": { "$n": s.seq.to_string() },
+                        "x": s.x,
+                        "y": s.y,
+                        "deltaX": s.delta_x,
+                        "deltaY": s.delta_y,
+                    })
+                })
+                .collect();
+            items.push(serde_json::json!({
+                "node": node_obj,
+                "predictedX": st.predicted_x,
+                "predictedY": st.predicted_y,
+                "lastLocalSeq": { "$n": st.last_local_seq.to_string() },
+                "lastAckSeq": { "$n": st.last_ack_seq.to_string() },
+                "lastLocalTimeMs": last_local_ms,
+                "sent": sent,
+                "offScenes": st.off_scenes,
+                "following": st.following,
+            }));
+        }
+        serde_json::Value::Array(items)
+    }
+
     pub fn sync_from_server(&mut self, nodes: &[ScrollNode], ack_input_seq: u64, now: Instant) {
         let mut active = Vec::with_capacity(nodes.len());
         for &node in nodes {
@@ -658,6 +728,32 @@ impl ScrollWire {
         self.pending = None;
     }
 
+    pub fn capture_state_json(&self, recorder_epoch: Instant) -> serde_json::Value {
+        let pending = self.pending.map(|p| {
+            serde_json::json!({
+                "seq": { "$n": p.seq.to_string() },
+                "scrollId": p.scroll_id,
+                "latchId": p.latch_id,
+                "x": p.x,
+                "y": p.y,
+                "deltaX": p.delta_x,
+                "deltaY": p.delta_y,
+                "predX": p.pred_x,
+                "predY": p.pred_y,
+                "baseX": p.base_x,
+                "baseY": p.base_y,
+            })
+        });
+        let last_flush_ms = self
+            .last_flush
+            .map(|t| t.saturating_duration_since(recorder_epoch).as_secs_f64() * 1000.0)
+            .unwrap_or(-1e15);
+        serde_json::json!({
+            "pending": pending,
+            "lastFlushMs": last_flush_ms,
+        })
+    }
+
     /// Whether a delta can ride in `packet`: it is over the same scroller, and Chromium, handed
     /// the packet's sum with it from where the packet began, still moves the scroller it moves.
     fn joins(
@@ -842,6 +938,23 @@ impl KineticScroller {
             return 0.0;
         }
         self.vx.hypot(self.vy) * 16.0
+    }
+
+    pub fn capture_state_json(&self, recorder_epoch: Instant) -> (serde_json::Value, f32, f32, f64) {
+        let last_tick_ms = self
+            .last_step
+            .map(|t| t.saturating_duration_since(recorder_epoch).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        (
+            serde_json::json!({
+                "vx": self.vx,
+                "vy": self.vy,
+                "active": self.active,
+            }),
+            self.anchor_x,
+            self.anchor_y,
+            last_tick_ms,
+        )
     }
 
     pub fn start(&mut self, x: f32, y: f32, vx_px_per_ms: f32, vy_px_per_ms: f32, now: Instant) -> bool {

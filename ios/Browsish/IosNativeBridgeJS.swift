@@ -18,6 +18,7 @@ let iosNativeBridgeJS: String = #"""
   window.__BROWSISH_NATIVE__ = {
     version: "0.2.0",
     platform: "ios-metal",
+    capabilities: { capture: true, recording: true },
 
     createView(viewId, config) {
       post({ type: "view.create", viewId, config });

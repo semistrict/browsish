@@ -6,6 +6,7 @@ pub mod foreground;
 pub mod host;
 pub mod keycodes;
 pub mod link_access;
+pub mod recorder;
 pub mod renderer;
 pub mod scroll;
 pub mod transport;

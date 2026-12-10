@@ -20,6 +20,7 @@ use tracing::{debug, info};
 
 use crate::config::RemoteEndpoint;
 use crate::foreground::{BACKGROUND_PAUSE, ForegroundPause, Transition};
+use crate::recorder::{DEFAULT_RECORDER_MAX_BYTES, FlightRecorder, IOS_RECORDER_MAX_BYTES};
 use crate::renderer::{
     BvsRenderer, DEFAULT_GPU_TILE_CACHE_BUDGET_BYTES, IOS_GPU_TILE_CACHE_BUDGET_BYTES,
 };
@@ -60,6 +61,8 @@ pub struct HostConfig {
     pub compile_budget_ms: u64,
     /// Minimum interval (ms) between `scrollSync` JS notifications during active scroll.
     pub scroll_sync_interval_ms: u128,
+    /// Maximum memory budget (bytes) for the rolling `.brec` flight recorder.
+    pub recorder_max_bytes: usize,
 }
 
 impl HostConfig {
@@ -72,6 +75,7 @@ impl HostConfig {
             sync_present_on_rect_change: true,
             compile_budget_ms: 4,
             scroll_sync_interval_ms: SCROLL_SYNC_INTERVAL_MS,
+            recorder_max_bytes: DEFAULT_RECORDER_MAX_BYTES,
         }
     }
 
@@ -84,6 +88,7 @@ impl HostConfig {
             sync_present_on_rect_change: false,
             compile_budget_ms: 3,
             scroll_sync_interval_ms: 48,
+            recorder_max_bytes: IOS_RECORDER_MAX_BYTES,
         }
     }
 }
@@ -133,11 +138,15 @@ struct NativeViewSession {
     transport_rx: std::sync::mpsc::Receiver<TransportEvent>,
     wake_flag: Arc<AtomicBool>,
     renderer: BvsRenderer,
+    recorder: FlightRecorder,
     kinetic: KineticScroller,
     touch_rails: ScrollRails,
     touch_anchor: (f32, f32),
     peak_composite_ms: f32,
     peak_compile_ms: f32,
+    last_active_tab_id: u32,
+    last_local_scroll_at: Option<Instant>,
+    scene_frame_counter: u64,
     connected: bool,
     input_seq: u64,
     scroll_wire: ScrollWire,
@@ -254,6 +263,13 @@ impl NativeHostCore {
             (view.touch_anchor.0, view.touch_anchor.1, rdx, rdy)
         };
         if rdx.abs() > 1e-4 || rdy.abs() > 1e-4 {
+            if let Some(view) = self.active_view.as_mut() {
+                view.recorder.record_command(
+                    "wheel",
+                    &[json!(anchor_x), json!(anchor_y), json!(rdx), json!(rdy)],
+                    Instant::now(),
+                );
+            }
             let allow_immediate = !self.config.defer_render_to_tick;
             self.apply_wheel_inner(anchor_x, anchor_y, rdx, rdy, true, allow_immediate, platform);
         }
@@ -274,7 +290,11 @@ impl NativeHostCore {
             let rvx = rvx.clamp(-8.0, 8.0);
             let rvy = rvy.clamp(-8.0, 8.0);
             let (ax, ay) = view.touch_anchor;
-            let started = view.kinetic.start(ax, ay, rvx, rvy, Instant::now());
+            let now = Instant::now();
+            let started = view.kinetic.start(ax, ay, rvx, rvy, now);
+            if started {
+                view.recorder.record_fling(ax, ay, rvx, rvy, now);
+            }
             (ax, ay, rvx, rvy, started)
         };
         if started {
@@ -308,13 +328,14 @@ impl NativeHostCore {
         }
     }
 
-    /// Drops parked views and transient GPU tile caches under OS memory pressure.
+    /// Drops parked views, transient GPU tile caches, and recorder buffers under OS memory pressure.
     pub fn trim_memory(&mut self) {
         for (_, evicted) in self.parked_views.drain() {
             evicted.transport.disconnect();
         }
         if let Some(view) = self.active_view.as_mut() {
             view.renderer.trim_memory();
+            view.recorder.reset();
         }
     }
 
@@ -424,6 +445,59 @@ impl NativeHostCore {
         });
         view.peak_composite_ms = view.peak_composite_ms.max(view.renderer.last_composite_ms);
         view.peak_compile_ms = view.peak_compile_ms.max(view.renderer.last_compile_ms);
+
+        // Log the drawn frame into the rolling `.brec` flight recorder (cuts a keyframe every ~5s).
+        if let Some(scene) = view.renderer.latest_scene.as_ref() {
+            let now = Instant::now();
+            let frame_seq = scene.frame_seq;
+            let (local_x, local_y) = view.renderer.scroll.document_scroll_offsets();
+            let settled = !view.renderer.has_pending_work();
+            let epoch = view.recorder.started_at();
+            let input_seq = view.input_seq;
+            let last_active_tab_id = view.last_active_tab_id;
+            let scene_frame_counter = view.scene_frame_counter;
+            let last_local_scroll_ms = view
+                .last_local_scroll_at
+                .map(|t| t.saturating_duration_since(epoch).as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            let zoom = view.renderer.zoom;
+            let dirty = view.renderer.dirty;
+            let scroll_json = view.renderer.scroll.capture_state_json(epoch);
+            let scroll_wire_json = view.scroll_wire.capture_state_json(epoch);
+            let (kinetic_json, k_ax, k_ay, k_last_ms) = view.kinetic.capture_state_json(epoch);
+            view.recorder
+                .record_draw(frame_seq, local_x, local_y, settled, now, |_| {
+                    json!({
+                        "viewport": { "w": vw, "h": vh, "dpr": dpr },
+                        "inputSeq": { "$n": input_seq.to_string() },
+                        "lastActiveTabId": last_active_tab_id,
+                        "renderer": {
+                            "cssWidth": vw,
+                            "cssHeight": vh,
+                            "dpr": dpr,
+                            "pendingResizeUntilMs": 0.0,
+                            "pendingResizeW": 0.0,
+                            "pendingResizeH": 0.0,
+                            "lastLocalScrollMs": last_local_scroll_ms,
+                            "sceneFrameCounter": scene_frame_counter,
+                            "scroll": scroll_json,
+                            "zoom": {
+                                "scale": zoom.scale,
+                                "panX": zoom.pan_x,
+                                "panY": zoom.pan_y,
+                            },
+                            "kinetic": kinetic_json,
+                            "kineticAnchorX": k_ax,
+                            "kineticAnchorY": k_ay,
+                            "kineticLastTickMs": k_last_ms,
+                            "dirty": dirty,
+                            "multiplayerActive": false,
+                            "mpScrollY": 0.0,
+                        },
+                        "scrollWire": scroll_wire_json,
+                    })
+                });
+        }
     }
 
     pub fn drain_all(&mut self, foreground: bool, platform: &mut impl HostPlatform) {
@@ -710,6 +784,10 @@ impl NativeHostCore {
         let mut renderer =
             BvsRenderer::with_tile_cache_budget(self.config.tile_cache_budget_bytes);
         renderer.set_budgeted_compilation(true);
+        #[cfg(target_os = "ios")]
+        let recorder_ua = "Browsish-ios/0.2 (Metal)";
+        #[cfg(not(target_os = "ios"))]
+        let recorder_ua = "Browsish-macos/0.2 (Metal)";
         self.active_view = Some(NativeViewSession {
             view_id,
             ws_url,
@@ -717,11 +795,15 @@ impl NativeHostCore {
             transport_rx,
             wake_flag,
             renderer,
+            recorder: FlightRecorder::new(self.config.recorder_max_bytes, recorder_ua),
             kinetic: KineticScroller::default(),
             touch_rails: ScrollRails::new(TOUCH_SLOP_PX, vp_w, vp_h),
             touch_anchor: (0.0, 0.0),
             peak_composite_ms: 0.0,
             peak_compile_ms: 0.0,
+            last_active_tab_id: 0,
+            last_local_scroll_at: None,
+            scene_frame_counter: 0,
             connected: false,
             input_seq: 1,
             scroll_wire: ScrollWire::new(SCROLL_WIRE_INTERVAL_MS),
@@ -807,7 +889,12 @@ impl NativeHostCore {
             if view.view_id != view_id {
                 return;
             }
-            view.kinetic.start(x, y, vx, vy, Instant::now())
+            let now = Instant::now();
+            let ok = view.kinetic.start(x, y, vx, vy, now);
+            if ok {
+                view.recorder.record_fling(x, y, vx, vy, now);
+            }
+            ok
         } else {
             return;
         };
@@ -885,6 +972,7 @@ impl NativeHostCore {
         if !moved && !cancel_kinetic {
             return false;
         }
+        view.last_local_scroll_at = Some(now);
         view.renderer.dirty = true;
         if allow_immediate_render {
             let scroll_sync_ev = {
@@ -933,6 +1021,10 @@ impl NativeHostCore {
         };
         if view.view_id != view_id {
             return;
+        }
+
+        if !matches!(name, "capturePng" | "captureThumb" | "exportRecording") {
+            view.recorder.record_command(name, &args, Instant::now());
         }
 
         let arg_f32 = |i: usize| args.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
@@ -1102,6 +1194,92 @@ impl NativeHostCore {
                 view.transport
                     .send(ClientMessage::MultiplayerScroll { scroll_y });
             }
+            "capturePng" => {
+                let req_id = arg_u32(0);
+                let vw = view.rect.width.max(1.0) as f32;
+                let vh = view.rect.height.max(1.0) as f32;
+                let dpr = platform.default_scale().max(1.0);
+                let png_b64 = view
+                    .renderer
+                    .capture_png(vw, vh, dpr)
+                    .map(|bytes| BASE64.encode(bytes));
+                Self::dispatch_view_event(
+                    platform,
+                    view_id,
+                    &json!({
+                        "type": "capturePngResult",
+                        "reqId": req_id,
+                        "pngB64": png_b64,
+                    }),
+                );
+            }
+            "captureThumb" => {
+                let req_id = arg_u32(0);
+                let max_width = arg_u32(1).clamp(16, 512);
+                let vw = view.rect.width.max(1.0) as f32;
+                let vh = view.rect.height.max(1.0) as f32;
+                let ev = match view.renderer.capture_thumb(vw, vh, max_width) {
+                    Some((w, h, frame_seq, rgba)) => json!({
+                        "type": "captureThumbResult",
+                        "reqId": req_id,
+                        "width": w,
+                        "height": h,
+                        "frameSeq": frame_seq,
+                        "rgbaB64": BASE64.encode(rgba),
+                    }),
+                    None => json!({
+                        "type": "captureThumbResult",
+                        "reqId": req_id,
+                        "rgbaB64": Value::Null,
+                    }),
+                };
+                Self::dispatch_view_event(platform, view_id, &ev);
+            }
+            "exportRecording" => {
+                let req_id = arg_u32(0);
+                match view.recorder.export_brec(Instant::now()) {
+                    Ok(bytes) => {
+                        const CHUNK_BYTES: usize = 1_572_864; // 1.5 MiB raw (~2 MiB base64)
+                        let total_bytes = bytes.len();
+                        let mut offset = 0usize;
+                        while offset < total_bytes {
+                            let end = (offset + CHUNK_BYTES).min(total_bytes);
+                            Self::dispatch_view_event(
+                                platform,
+                                view_id,
+                                &json!({
+                                    "type": "exportRecordingChunk",
+                                    "reqId": req_id,
+                                    "offset": offset,
+                                    "totalBytes": total_bytes,
+                                    "dataB64": BASE64.encode(&bytes[offset..end]),
+                                }),
+                            );
+                            offset = end;
+                        }
+                        Self::dispatch_view_event(
+                            platform,
+                            view_id,
+                            &json!({
+                                "type": "exportRecordingResult",
+                                "reqId": req_id,
+                                "totalBytes": total_bytes,
+                            }),
+                        );
+                    }
+                    Err(reason) => {
+                        Self::dispatch_view_event(
+                            platform,
+                            view_id,
+                            &json!({
+                                "type": "exportRecordingResult",
+                                "reqId": req_id,
+                                "unavailable": reason,
+                            }),
+                        );
+                    }
+                }
+            }
             "setMultiplayerActive" | "setNetProfile" | "resetBench" => {}
             _ => debug!(name, "unhandled native view command"),
         }
@@ -1172,17 +1350,27 @@ impl NativeHostCore {
                             }
                         }
                     }
-                    TransportEvent::Message { msg, wire_bytes } => {
+                    TransportEvent::Message {
+                        msg,
+                        raw_frame,
+                        wire_bytes,
+                    } => {
+                        let now_msg = Instant::now();
+                        view.recorder.record_server_message(&msg, raw_frame, now_msg);
                         let scene_dims = if let ServerMessage::SceneFrame {
                             viewport_w,
                             viewport_h,
                             ..
                         } = &msg
                         {
+                            view.scene_frame_counter = view.scene_frame_counter.wrapping_add(1);
                             Some((*viewport_w, *viewport_h))
                         } else {
                             None
                         };
+                        if let ServerMessage::TabList { active_tab_id, .. } = &msg {
+                            view.last_active_tab_id = *active_tab_id;
+                        }
 
                         if let ServerMessage::ClipboardCopy { text } = &msg {
                             if !text.is_empty() {
@@ -1191,7 +1379,7 @@ impl NativeHostCore {
                         }
 
                         if matches!(msg, ServerMessage::AudioChunk { .. }) {
-                            self.last_audio_at = Some(Instant::now());
+                            self.last_audio_at = Some(now_msg);
                         }
                         if let Some(js_ev) = server_msg_to_js_event(&msg) {
                             if matches!(msg, ServerMessage::PageMeta { .. }) {
@@ -1239,8 +1427,11 @@ impl NativeHostCore {
                     TransportEvent::RawDisplayList {
                         display_list_id,
                         payload,
+                        raw_frame,
                         wire_bytes,
                     } => {
+                        view.recorder
+                            .record_raw_display_list(display_list_id, raw_frame, Instant::now());
                         view.renderer
                             .define_display_list_raw(display_list_id, payload, wire_bytes);
                         if view.renderer.dirty {
@@ -1254,8 +1445,11 @@ impl NativeHostCore {
                         declared_w,
                         declared_h,
                         bgra_premul,
+                        raw_frame,
                         wire_bytes,
                     } => {
+                        view.recorder
+                            .record_decoded_image(image_id, raw_frame, Instant::now());
                         view.renderer.define_predecoded_image(
                             image_id,
                             width,
@@ -1391,7 +1585,13 @@ impl NativeHostCore {
                             view.session_pause = Some(("sessionTakenOver", reason.clone()));
                         }
                     }
-                    TransportEvent::Message { msg, wire_bytes } => {
+                    TransportEvent::Message {
+                        msg,
+                        raw_frame,
+                        wire_bytes,
+                    } => {
+                        view.recorder
+                            .record_server_message(&msg, raw_frame, Instant::now());
                         if let ServerMessage::ClipboardCopy { text } = &msg {
                             if !text.is_empty() {
                                 clipboard_copies.push(text.clone());
@@ -1437,8 +1637,11 @@ impl NativeHostCore {
                     TransportEvent::RawDisplayList {
                         display_list_id,
                         payload,
+                        raw_frame,
                         wire_bytes,
                     } => {
+                        view.recorder
+                            .record_raw_display_list(display_list_id, raw_frame, Instant::now());
                         view.renderer
                             .define_display_list_raw(display_list_id, payload, wire_bytes);
                     }
@@ -1449,8 +1652,11 @@ impl NativeHostCore {
                         declared_w,
                         declared_h,
                         bgra_premul,
+                        raw_frame,
                         wire_bytes,
                     } => {
+                        view.recorder
+                            .record_decoded_image(image_id, raw_frame, Instant::now());
                         view.renderer.define_predecoded_image(
                             image_id,
                             width,
