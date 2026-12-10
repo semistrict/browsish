@@ -110,11 +110,12 @@ export class CladefsProbe extends DurableObject<Env> {
     return this.log.join("\n");
   }
 
-  async runtimeBoot(prefetch: string | null): Promise<string> {
+  /** With `withLog`, the output ends with cladefsd's whole (debug) log. */
+  async runtimeBoot(prefetch: string | null, withLog: boolean): Promise<string> {
     this.log = [];
     const runtime = await this.ctx.storage.get<{ cell: string; version: string }>("runtime");
     if (!runtime) throw new Error("no runtime imported: GET /runtime/import first");
-    const env = await this.bootEnv();
+    const env = { ...(await this.bootEnv()), ...(withLog ? { RUNTIME_SPIKE_LOG: "1" } : {}) };
     await this.withContainer(env, async (container) => {
       const args = ["/usr/local/bin/runtime-spike", "boot", runtime.cell, runtime.version];
       await this.run(container, prefetch ? [...args, prefetch] : args, env);
@@ -253,7 +254,7 @@ export default {
           : path === "/runtime/import"
             ? await stub.runtimeImport(params.get("url") ?? "", Number(params.get("capacity") ?? 4 * 2 ** 30))
             : path === "/runtime/boot"
-              ? await stub.runtimeBoot(params.get("prefetch"))
+              ? await stub.runtimeBoot(params.get("prefetch"), params.get("log") === "1")
               : await stub.environment();
       return new Response(`${out}\n`, { headers: { "content-type": "text/plain; charset=utf-8" } });
     } catch (err) {
