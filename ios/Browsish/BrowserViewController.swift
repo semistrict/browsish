@@ -2,9 +2,68 @@ import AuthenticationServices
 import AVFoundation
 import QuartzCore
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import WebKit
 
 private let defaultRemoteHost = "https://browsish.semistrict.com"
+
+/// Catches a fast inertial fling on touch-down with 0ms latency (bypassing WKWebView IPC)
+/// and suppresses accidental tap activation if the finger lifts without dragging.
+private final class FlingCatchGestureRecognizer: UIGestureRecognizer {
+    var shouldCatchAt: ((CGPoint) -> Bool)?
+    var onCatch: (() -> Void)?
+    private var caughtFastFling = false
+    private var startPoint: CGPoint = .zero
+
+    override func reset() {
+        super.reset()
+        caughtFastFling = false
+        startPoint = .zero
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        guard touches.count == 1, let touch = touches.first else {
+            state = .failed
+            return
+        }
+        let pt = touch.location(in: view)
+        if shouldCatchAt?(pt) == true {
+            caughtFastFling = true
+            startPoint = pt
+            onCatch?()
+        } else {
+            state = .failed
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        guard caughtFastFling, let touch = touches.first else {
+            state = .failed
+            return
+        }
+        let pt = touch.location(in: view)
+        if hypot(pt.x - startPoint.x, pt.y - startPoint.y) > 8.0 {
+            // User transitioned into a drag: fail so `nativeScrollPan` takes over cleanly.
+            state = .failed
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        if caughtFastFling {
+            state = .recognized
+        } else {
+            state = .failed
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        state = .cancelled
+    }
+}
 
 /// Hosts the native Rust + Skia Metal layer directly behind a transparent `WKWebView`
 /// that renders 100% of the shared Browsish web chrome and mobile UI.
@@ -22,6 +81,9 @@ final class BrowserViewController: UIViewController {
     private var highRefreshUntil: CFTimeInterval = 0
     private var isHighRefreshActive: Bool = false
     private var initialTargetUrl: URL?
+    private var nativeTouchScrollAllowed: Bool = false
+    private var nativeScrollPan: UIPanGestureRecognizer?
+    private var flingCatchRecognizer: FlingCatchGestureRecognizer?
 
     private final class WeakHostBox {
         weak var controller: BrowserViewController?
@@ -85,6 +147,38 @@ final class BrowserViewController: UIViewController {
         wv.uiDelegate = self
         webView = wv
         view.addSubview(wv)
+
+        // Native 120Hz UIKit pan & instant fling-catch bypass WKWebView's 60Hz cross-process
+        // pointermove IPC during single-finger page scrolling while leaving taps, long-presses,
+        // pinch-to-zoom, and all chrome overlays (URL bar, menus, tab sheets) untouched.
+        let flingCatch = FlingCatchGestureRecognizer(target: nil, action: nil)
+        flingCatch.cancelsTouchesInView = true
+        flingCatch.delaysTouchesBegan = false
+        flingCatch.delaysTouchesEnded = false
+        flingCatch.delegate = self
+        flingCatch.shouldCatchAt = { [weak self] ptInWebView in
+            guard let self, self.canHandleNativeScroll(atWebViewPoint: ptInWebView),
+                  let host = self.host
+            else { return false }
+            return browsish_ios_is_fast_fling(host)
+        }
+        flingCatch.onCatch = { [weak self] in
+            guard let self, let host = self.host else { return }
+            browsish_ios_cancel_fling(host)
+            self.boostDisplayLink()
+        }
+        wv.addGestureRecognizer(flingCatch)
+        flingCatchRecognizer = flingCatch
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(onNativeScrollPan(_:)))
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 1
+        pan.cancelsTouchesInView = true
+        pan.delaysTouchesBegan = false
+        pan.delaysTouchesEnded = false
+        pan.delegate = self
+        wv.addGestureRecognizer(pan)
+        nativeScrollPan = pan
 
         // 3. Initialize native Rust + Skia Metal host attached to `metalView.metalLayer`.
         let box = Unmanaged.passRetained(WeakHostBox(self))
@@ -347,6 +441,73 @@ final class BrowserViewController: UIViewController {
         tickNow()
     }
 
+    private func canHandleNativeScroll(atWebViewPoint ptInWebView: CGPoint) -> Bool {
+        guard nativeTouchScrollAllowed,
+              !metalView.isHidden,
+              metalView.bounds.width >= 1.0,
+              metalView.bounds.height >= 1.0,
+              let host,
+              !browsish_ios_is_zoomed(host),
+              let webView
+        else { return false }
+        let ptInMetal = metalView.convert(ptInWebView, from: webView)
+        return metalView.bounds.contains(ptInMetal)
+    }
+
+    @objc private func onNativeScrollPan(_ pan: UIPanGestureRecognizer) {
+        guard let host else { return }
+        switch pan.state {
+        case .began:
+            let loc = pan.location(in: metalView)
+            let trans = pan.translation(in: metalView)
+            let anchor = CGPoint(x: loc.x - trans.x, y: loc.y - trans.y)
+            browsish_ios_touch_scroll_begin(
+                host,
+                Float(anchor.x),
+                Float(anchor.y),
+                Float(metalView.bounds.width),
+                Float(metalView.bounds.height)
+            )
+            if abs(trans.x) > 1e-3 || abs(trans.y) > 1e-3 {
+                browsish_ios_touch_scroll_move(
+                    host,
+                    Float(loc.x),
+                    Float(loc.y),
+                    Float(-trans.x),
+                    Float(-trans.y)
+                )
+            }
+            pan.setTranslation(.zero, in: metalView)
+            boostDisplayLink()
+        case .changed:
+            let loc = pan.location(in: metalView)
+            let trans = pan.translation(in: metalView)
+            pan.setTranslation(.zero, in: metalView)
+            if abs(trans.x) > 1e-3 || abs(trans.y) > 1e-3 {
+                browsish_ios_touch_scroll_move(
+                    host,
+                    Float(loc.x),
+                    Float(loc.y),
+                    Float(-trans.x),
+                    Float(-trans.y)
+                )
+            }
+            boostDisplayLink()
+        case .ended:
+            let vel = pan.velocity(in: metalView)
+            browsish_ios_touch_scroll_end(
+                host,
+                Float(-vel.x / 1000.0),
+                Float(-vel.y / 1000.0)
+            )
+            boostDisplayLink()
+        case .cancelled, .failed:
+            browsish_ios_cancel_fling(host)
+        default:
+            break
+        }
+    }
+
     @objc private func onDidEnterBackground() {
         isForeground = false
         displayLink?.isPaused = true
@@ -514,6 +675,29 @@ final class BrowserViewController: UIViewController {
     }
 }
 
+extension BrowserViewController: UIGestureRecognizerDelegate {
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === nativeScrollPan {
+            guard let webView else { return false }
+            return canHandleNativeScroll(atWebViewPoint: gestureRecognizer.location(in: webView))
+        }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        // Allow `flingCatchRecognizer` to observe touchesBegan alongside `nativeScrollPan` and
+        // `WKWebView` without delaying taps or pans. Once `nativeScrollPan` begins, it cancels
+        // `WKWebView`'s pending touch so `touch.ts` never double-scrolls.
+        if gestureRecognizer === flingCatchRecognizer || otherGestureRecognizer === flingCatchRecognizer {
+            return true
+        }
+        return false
+    }
+}
+
 extension BrowserViewController: UIScrollViewDelegate {
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         if scrollView.contentOffset != .zero {
@@ -543,6 +727,9 @@ extension BrowserViewController: WKScriptMessageHandler {
                let kind = obj["type"] as? String
             {
                 switch kind {
+                case "nativeTouch.allow":
+                    nativeTouchScrollAllowed = (obj["enabled"] as? Bool) ?? false
+                    return
                 case "clipboard.paste":
                     handleNativePaste()
                     return
@@ -628,6 +815,10 @@ extension BrowserViewController: WKNavigationDelegate {
         activeDownloads[ObjectIdentifier(download)] = (download, nil)
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        nativeTouchScrollAllowed = false
+    }
+
     func webView(
         _ webView: WKWebView,
         didFailProvisionalNavigation navigation: WKNavigation!,
@@ -637,6 +828,7 @@ extension BrowserViewController: WKNavigationDelegate {
         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
             return
         }
+        nativeTouchScrollAllowed = false
         metalView.isHidden = true
         let target = initialTargetUrl?.absoluteString ?? rootOrigin
         let escapedTarget = target

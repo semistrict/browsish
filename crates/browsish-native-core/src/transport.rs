@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bvs_proto::{
-    ClientMessage, ImageEncoding, ServerMessage, TabInfo, decode_server_message,
-    encode_client_message,
+    ClientMessage, ImageEncoding, MSG_DEFINE_DISPLAY_LIST, ServerMessage, TabInfo,
+    decode_server_envelope, decode_server_message, encode_client_message,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -103,6 +103,13 @@ pub enum TransportEvent {
     },
     Message {
         msg: ServerMessage,
+        wire_bytes: usize,
+    },
+    /// Zstd-decompressed `MSG_DEFINE_DISPLAY_LIST` payload streamed zero-copy into Skia
+    /// without materializing intermediate `Vec<PaintOp>` / `String` heap trees.
+    RawDisplayList {
+        display_list_id: u64,
+        payload: Arc<[u8]>,
         wire_bytes: usize,
     },
     /// Encoded PNG/JPEG/WebP image decoded off the UI thread into Metal-native BGRA8888 Premul.
@@ -1061,6 +1068,22 @@ async fn transport_loop(
                     match incoming {
                         Some(Ok(Message::Binary(data))) => {
                             let wire_bytes = data.len();
+                            if let Ok((MSG_DEFINE_DISPLAY_LIST, payload)) =
+                                decode_server_envelope(&data)
+                            {
+                                if payload.len() >= 8 {
+                                    let display_list_id = u64::from_le_bytes([
+                                        payload[0], payload[1], payload[2], payload[3],
+                                        payload[4], payload[5], payload[6], payload[7],
+                                    ]);
+                                    emitter.emit(TransportEvent::RawDisplayList {
+                                        display_list_id,
+                                        payload: Arc::from(payload.into_owned().into_boxed_slice()),
+                                        wire_bytes,
+                                    });
+                                    continue;
+                                }
+                            }
                             match decode_server_message(&data) {
                                 Ok(msg) => {
                                     if !got_first_scene && matches!(msg, ServerMessage::SceneFrame { .. }) {

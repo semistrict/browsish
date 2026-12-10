@@ -351,6 +351,73 @@ pub unsafe extern "C" fn browsish_ios_has_active_animation(host: *const Browsish
     host.core.has_active_animation()
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browsish_ios_is_zoomed(host: *const BrowsishIosHost) -> bool {
+    let Some(host) = (unsafe { host.as_ref() }) else {
+        return false;
+    };
+    host.core.is_active_view_zoomed()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browsish_ios_is_fast_fling(host: *const BrowsishIosHost) -> bool {
+    let Some(host) = (unsafe { host.as_ref() }) else {
+        return false;
+    };
+    host.core.is_fast_fling()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browsish_ios_cancel_fling(host: *mut BrowsishIosHost) {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return;
+    };
+    host.core.cancel_fling();
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browsish_ios_touch_scroll_begin(
+    host: *mut BrowsishIosHost,
+    anchor_x: f32,
+    anchor_y: f32,
+    view_w: f32,
+    view_h: f32,
+) {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return;
+    };
+    host.core
+        .touch_scroll_begin(anchor_x, anchor_y, view_w, view_h);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browsish_ios_touch_scroll_move(
+    host: *mut BrowsishIosHost,
+    cur_x: f32,
+    cur_y: f32,
+    dx: f32,
+    dy: f32,
+) {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return;
+    };
+    host.core
+        .touch_scroll_move(cur_x, cur_y, dx, dy, &mut host.platform);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browsish_ios_touch_scroll_end(
+    host: *mut BrowsishIosHost,
+    vx_px_per_ms: f32,
+    vy_px_per_ms: f32,
+) {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return;
+    };
+    host.core
+        .touch_scroll_end(vx_px_per_ms, vy_px_per_ms, &mut host.platform);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

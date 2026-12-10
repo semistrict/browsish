@@ -797,6 +797,13 @@ impl KineticScroller {
         self.active
     }
 
+    pub fn speed_px_per_frame(&self) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        self.vx.hypot(self.vy) * 16.0
+    }
+
     pub fn start(&mut self, x: f32, y: f32, vx_px_per_ms: f32, vy_px_per_ms: f32, now: Instant) -> bool {
         let speed_per_frame = vx_px_per_ms.hypot(vy_px_per_ms) * 16.0;
         if !speed_per_frame.is_finite() || speed_per_frame < KINETIC_STOP_SPEED_PX_PER_FRAME {
@@ -842,11 +849,138 @@ impl KineticScroller {
     }
 }
 
+/// Touch scroll axis railing (port of `client/src/renderer/scroll_rails.ts` / Chromium
+/// `SnapScrollController`) so vertical finger drags on mobile stay locked to the vertical axis
+/// instead of letting sideways thumb jitter accidentally latch horizontal carousels.
+const RAIL_MIN_RATIO: f32 = 1.25;
+const RAIL_CHANNEL_PER_SLOP: f32 = 1.5;
+const RAIL_CHANNEL_PER_DIAGONAL: f32 = 480.0;
+pub const TOUCH_SLOP_PX: f32 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RailMode {
+    Pending,
+    Vertical,
+    Horizontal,
+    #[default]
+    Free,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScrollRails {
+    mode: RailMode,
+    down_x: f32,
+    down_y: f32,
+    off_axis_x: f32,
+    off_axis_y: f32,
+    slop: f32,
+    channel: f32,
+}
+
+impl Default for ScrollRails {
+    fn default() -> Self {
+        Self::new(TOUCH_SLOP_PX, 430.0, 932.0)
+    }
+}
+
+impl ScrollRails {
+    pub fn new(slop: f32, display_w: f32, display_h: f32) -> Self {
+        let min = slop * RAIL_CHANNEL_PER_SLOP;
+        let max = min * 3.0;
+        let channel = if display_w > 0.0 && display_h > 0.0 {
+            (display_w.hypot(display_h) * (min / RAIL_CHANNEL_PER_DIAGONAL)).clamp(min, max)
+        } else {
+            min
+        };
+        Self {
+            mode: RailMode::Free,
+            down_x: 0.0,
+            down_y: 0.0,
+            off_axis_x: 0.0,
+            off_axis_y: 0.0,
+            slop,
+            channel,
+        }
+    }
+
+    pub fn mode(&self) -> RailMode {
+        self.mode
+    }
+
+    pub fn down(&mut self, x: f32, y: f32) {
+        self.mode = RailMode::Pending;
+        self.down_x = x;
+        self.down_y = y;
+        self.off_axis_x = 0.0;
+        self.off_axis_y = 0.0;
+    }
+
+    pub fn move_to(&mut self, x: f32, y: f32) {
+        if self.mode != RailMode::Pending {
+            return;
+        }
+        let dx = (x - self.down_x).abs();
+        let dy = (y - self.down_y).abs();
+        let max_bound = self.slop * 2.0;
+        if dx * dx + dy * dy > self.slop * self.slop {
+            if dy == 0.0 || (dx / dy > RAIL_MIN_RATIO && dy < max_bound) {
+                self.mode = RailMode::Horizontal;
+            } else if dx == 0.0 || (dy / dx > RAIL_MIN_RATIO && dx < max_bound) {
+                self.mode = RailMode::Vertical;
+            }
+        }
+        if self.mode == RailMode::Pending && dx > max_bound && dy > max_bound {
+            self.mode = RailMode::Free;
+        }
+    }
+
+    pub fn scroll(&mut self, dx: f32, dy: f32) -> (f32, f32) {
+        if matches!(self.mode, RailMode::Vertical | RailMode::Horizontal) {
+            self.off_axis_x += dx.abs();
+            self.off_axis_y += dy.abs();
+            let (along, across) = if self.mode == RailMode::Vertical {
+                (self.off_axis_y, self.off_axis_x)
+            } else {
+                (self.off_axis_x, self.off_axis_y)
+            };
+            if across > self.channel {
+                self.mode = RailMode::Free;
+            } else if along > self.channel {
+                self.off_axis_x = 0.0;
+                self.off_axis_y = 0.0;
+            }
+        }
+        self.railed(dx, dy)
+    }
+
+    pub fn fling(&self, vx: f32, vy: f32) -> (f32, f32) {
+        self.railed(vx, vy)
+    }
+
+    fn railed(&self, dx: f32, dy: f32) -> (f32, f32) {
+        match self.mode {
+            RailMode::Vertical => (0.0, dy),
+            RailMode::Horizontal => (dx, 0.0),
+            RailMode::Pending | RailMode::Free => (dx, dy),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bvs_proto::Rect;
     use std::time::Duration;
+
+    #[test]
+    fn scroll_rails_lock_vertical_swipe_and_strip_sideways_jitter() {
+        let mut rails = ScrollRails::new(TOUCH_SLOP_PX, 430.0, 932.0);
+        rails.down(200.0, 400.0);
+        rails.move_to(202.0, 420.0);
+        assert_eq!(rails.mode(), RailMode::Vertical);
+        assert_eq!(rails.scroll(1.5, 18.0), (0.0, 18.0));
+        assert_eq!(rails.fling(0.2, 2.5), (0.0, 2.5));
+    }
 
     #[test]
     fn predicts_and_reconciles_scroll() {

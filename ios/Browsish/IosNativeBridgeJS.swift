@@ -32,6 +32,7 @@ let iosNativeBridgeJS: String = #"""
         height: rect.height,
         visible: !!rect.visible
       });
+      scheduleNativeTouchCheck();
     },
     command(viewId, name, args) {
       post({ type: "view.cmd", viewId, name, args });
@@ -123,12 +124,60 @@ let iosNativeBridgeJS: String = #"""
     }
   };
 
+  let lastNativeTouchAllowed = null;
+  let nativeTouchCheckRaf = 0;
+
+  function checkNativeTouchAllowed() {
+    nativeTouchCheckRaf = 0;
+    const c = document.getElementById("surface");
+    let allowed = false;
+    if (c) {
+      const r = c.getBoundingClientRect();
+      if (r.width >= 2 && r.height >= 2) {
+        allowed = true;
+        const probes = [
+          [r.left + r.width * 0.5, r.top + r.height * 0.5],
+          [r.left + r.width * 0.5, r.top + r.height * 0.25],
+          [r.left + r.width * 0.5, r.top + r.height * 0.75]
+        ];
+        for (const [px, py] of probes) {
+          const top = document.elementFromPoint(px, py);
+          if (!top || (top !== c && top.id !== "a11y-overlay" && !(top.closest && top.closest("#a11y-overlay")))) {
+            allowed = false;
+            break;
+          }
+        }
+      }
+    }
+    if (allowed !== lastNativeTouchAllowed) {
+      lastNativeTouchAllowed = allowed;
+      post({ type: "nativeTouch.allow", enabled: allowed });
+    }
+  }
+
+  function scheduleNativeTouchCheck() {
+    if (!nativeTouchCheckRaf) {
+      nativeTouchCheckRaf = requestAnimationFrame(checkNativeTouchAllowed);
+    }
+  }
+
   function installIosShellHints() {
     document.documentElement.classList.add("browsish-native-ios");
     const hudEl = document.getElementById("hud");
     if (hudEl && /canvaskit/i.test(hudEl.textContent || "")) {
       hudEl.textContent = "connecting Metal…";
     }
+    if (document.body && typeof MutationObserver !== "undefined") {
+      const mo = new MutationObserver(scheduleNativeTouchCheck);
+      mo.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class", "hidden", "style", "open"]
+      });
+    }
+    window.addEventListener("resize", scheduleNativeTouchCheck);
+    scheduleNativeTouchCheck();
   }
 
   if (document.readyState === "loading") {

@@ -23,7 +23,7 @@ use crate::foreground::{BACKGROUND_PAUSE, ForegroundPause, Transition};
 use crate::renderer::{
     BvsRenderer, DEFAULT_GPU_TILE_CACHE_BUDGET_BYTES, IOS_GPU_TILE_CACHE_BUDGET_BYTES,
 };
-use crate::scroll::{KineticScroller, ScrollPacket, ScrollWire};
+use crate::scroll::{KineticScroller, ScrollPacket, ScrollRails, ScrollWire, TOUCH_SLOP_PX};
 use crate::transport::{ConnectionState, TransportEvent, TransportHandle, WS_CLOSE_SELF_NESTED};
 
 pub const DEFAULT_MAX_PARKED_VIEWS: usize = 6;
@@ -58,6 +58,8 @@ pub struct HostConfig {
     pub sync_present_on_rect_change: bool,
     /// Per-frame wall-clock budget (ms) for compiling queued DisplayLists and image-dep rebuilds.
     pub compile_budget_ms: u64,
+    /// Minimum interval (ms) between `scrollSync` JS notifications during active scroll.
+    pub scroll_sync_interval_ms: u128,
 }
 
 impl HostConfig {
@@ -69,6 +71,7 @@ impl HostConfig {
             defer_render_to_tick: false,
             sync_present_on_rect_change: true,
             compile_budget_ms: 4,
+            scroll_sync_interval_ms: SCROLL_SYNC_INTERVAL_MS,
         }
     }
 
@@ -80,6 +83,7 @@ impl HostConfig {
             defer_render_to_tick: true,
             sync_present_on_rect_change: false,
             compile_budget_ms: 3,
+            scroll_sync_interval_ms: 48,
         }
     }
 }
@@ -130,6 +134,10 @@ struct NativeViewSession {
     wake_flag: Arc<AtomicBool>,
     renderer: BvsRenderer,
     kinetic: KineticScroller,
+    touch_rails: ScrollRails,
+    touch_anchor: (f32, f32),
+    peak_composite_ms: f32,
+    peak_compile_ms: f32,
     connected: bool,
     input_seq: u64,
     scroll_wire: ScrollWire,
@@ -198,6 +206,94 @@ impl NativeHostCore {
         self.active_view.as_ref().is_some_and(|v| {
             v.kinetic.is_active() || v.renderer.dirty || v.renderer.has_pending_work()
         })
+    }
+
+    pub fn is_active_view_zoomed(&self) -> bool {
+        self.active_view
+            .as_ref()
+            .is_some_and(|v| v.renderer.zoom.is_zoomed())
+    }
+
+    pub fn is_fast_fling(&self) -> bool {
+        self.active_view
+            .as_ref()
+            .is_some_and(|v| v.kinetic.speed_px_per_frame() > 1.5)
+    }
+
+    pub fn cancel_fling(&mut self) {
+        if let Some(view) = self.active_view.as_mut() {
+            view.kinetic.cancel();
+        }
+    }
+
+    /// Starts a native 120Hz touch scroll drag (bypassing WKWebView 60Hz pointer IPC).
+    pub fn touch_scroll_begin(&mut self, anchor_x: f32, anchor_y: f32, view_w: f32, view_h: f32) {
+        if let Some(view) = self.active_view.as_mut() {
+            view.kinetic.cancel();
+            view.touch_rails = ScrollRails::new(TOUCH_SLOP_PX, view_w, view_h);
+            view.touch_rails.down(anchor_x, anchor_y);
+            view.touch_anchor = (anchor_x, anchor_y);
+        }
+    }
+
+    /// Applies one native 120Hz touch drag delta `(dx, dy)` in scroll direction (finger drag negated).
+    pub fn touch_scroll_move(
+        &mut self,
+        cur_x: f32,
+        cur_y: f32,
+        dx: f32,
+        dy: f32,
+        platform: &mut impl HostPlatform,
+    ) {
+        let (anchor_x, anchor_y, rdx, rdy) = {
+            let Some(view) = self.active_view.as_mut() else {
+                return;
+            };
+            view.touch_rails.move_to(cur_x, cur_y);
+            let (rdx, rdy) = view.touch_rails.scroll(dx, dy);
+            (view.touch_anchor.0, view.touch_anchor.1, rdx, rdy)
+        };
+        if rdx.abs() > 1e-4 || rdy.abs() > 1e-4 {
+            let allow_immediate = !self.config.defer_render_to_tick;
+            self.apply_wheel_inner(anchor_x, anchor_y, rdx, rdy, true, allow_immediate, platform);
+        }
+    }
+
+    /// Finishes a native 120Hz touch drag and launches railed inertial fling physics.
+    pub fn touch_scroll_end(
+        &mut self,
+        vx_px_per_ms: f32,
+        vy_px_per_ms: f32,
+        platform: &mut impl HostPlatform,
+    ) {
+        let (anchor_x, anchor_y, rvx, rvy, started) = {
+            let Some(view) = self.active_view.as_mut() else {
+                return;
+            };
+            let (rvx, rvy) = view.touch_rails.fling(vx_px_per_ms, vy_px_per_ms);
+            let rvx = rvx.clamp(-8.0, 8.0);
+            let rvy = rvy.clamp(-8.0, 8.0);
+            let (ax, ay) = view.touch_anchor;
+            let started = view.kinetic.start(ax, ay, rvx, rvy, Instant::now());
+            (ax, ay, rvx, rvy, started)
+        };
+        if started {
+            let allow_immediate = !self.config.defer_render_to_tick;
+            let moved = self.apply_wheel_inner(
+                anchor_x,
+                anchor_y,
+                rvx * 8.0,
+                rvy * 8.0,
+                false,
+                allow_immediate,
+                platform,
+            );
+            if !moved {
+                if let Some(view) = self.active_view.as_mut() {
+                    view.kinetic.cancel();
+                }
+            }
+        }
     }
 
     pub fn open_external_url_in_tab(&self, raw_url: &str) {
@@ -326,6 +422,8 @@ impl NativeHostCore {
         platform.render_frame(vw, vh, dpr, needs_readback, sync_present, &mut |canvas| {
             renderer.composite(canvas, vw, vh, dpr);
         });
+        view.peak_composite_ms = view.peak_composite_ms.max(view.renderer.last_composite_ms);
+        view.peak_compile_ms = view.peak_compile_ms.max(view.renderer.last_compile_ms);
     }
 
     pub fn drain_all(&mut self, foreground: bool, platform: &mut impl HostPlatform) {
@@ -620,6 +718,10 @@ impl NativeHostCore {
             wake_flag,
             renderer,
             kinetic: KineticScroller::default(),
+            touch_rails: ScrollRails::new(TOUCH_SLOP_PX, vp_w, vp_h),
+            touch_anchor: (0.0, 0.0),
+            peak_composite_ms: 0.0,
+            peak_compile_ms: 0.0,
             connected: false,
             input_seq: 1,
             scroll_wire: ScrollWire::new(SCROLL_WIRE_INTERVAL_MS),
@@ -1134,6 +1236,17 @@ impl NativeHostCore {
                             need_render = true;
                         }
                     }
+                    TransportEvent::RawDisplayList {
+                        display_list_id,
+                        payload,
+                        wire_bytes,
+                    } => {
+                        view.renderer
+                            .define_display_list_raw(display_list_id, payload, wire_bytes);
+                        if view.renderer.dirty {
+                            need_render = true;
+                        }
+                    }
                     TransportEvent::DecodedImage {
                         image_id,
                         width,
@@ -1185,7 +1298,8 @@ impl NativeHostCore {
                     Some((px, py, at)) => {
                         ((local_x - px).abs() > 0.25 || (local_y - py).abs() > 0.25)
                             && (local_y <= 1.0
-                                || now.duration_since(at).as_millis() >= SCROLL_SYNC_INTERVAL_MS)
+                                || now.duration_since(at).as_millis()
+                                    >= self.config.scroll_sync_interval_ms)
                     }
                 };
                 if should_emit {
@@ -1205,6 +1319,10 @@ impl NativeHostCore {
             {
                 view.last_stats_push = now;
                 let st = view.renderer.stats();
+                let peak_comp = view.peak_composite_ms.max(st.last_composite_ms);
+                let peak_cmpl = view.peak_compile_ms.max(st.last_compile_ms);
+                view.peak_composite_ms = 0.0;
+                view.peak_compile_ms = 0.0;
                 let (local_x, local_y) = view.renderer.scroll.document_scroll_offsets();
                 let (server_x, server_y) = view.renderer.scroll.document_server_scroll_offsets();
                 outgoing_events.push((
@@ -1219,8 +1337,8 @@ impl NativeHostCore {
                             "fontsCached": st.fonts_cached,
                             "imagesCached": st.images_cached,
                             "picturesCached": st.pictures_cached,
-                            "lastCompositeMs": st.last_composite_ms,
-                            "peakCompileMs": st.last_compile_ms,
+                            "lastCompositeMs": peak_comp,
+                            "peakCompileMs": peak_cmpl,
                             "peakImageDecodeMs": 0.0,
                             "wireBytesPerSec": 0.0,
                             "wireBytesTotal": st.wire_bytes_total,
@@ -1315,6 +1433,14 @@ impl NativeHostCore {
                             let content_h = view.renderer.scroll.document_content_height();
                             view.last_scene_size = Some((viewport_w, viewport_h, content_h));
                         }
+                    }
+                    TransportEvent::RawDisplayList {
+                        display_list_id,
+                        payload,
+                        wire_bytes,
+                    } => {
+                        view.renderer
+                            .define_display_list_raw(display_list_id, payload, wire_bytes);
                     }
                     TransportEvent::DecodedImage {
                         image_id,

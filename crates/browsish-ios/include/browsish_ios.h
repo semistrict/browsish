@@ -68,6 +68,34 @@ void browsish_ios_did_receive_memory_warning(BrowsishIosHost *host);
 
 bool browsish_ios_has_active_animation(const BrowsishIosHost *host);
 
+bool browsish_ios_is_zoomed(const BrowsishIosHost *host);
+
+bool browsish_ios_is_fast_fling(const BrowsishIosHost *host);
+
+void browsish_ios_cancel_fling(BrowsishIosHost *host);
+
+void browsish_ios_touch_scroll_begin(
+    BrowsishIosHost *host,
+    float anchor_x,
+    float anchor_y,
+    float view_w,
+    float view_h
+);
+
+void browsish_ios_touch_scroll_move(
+    BrowsishIosHost *host,
+    float cur_x,
+    float cur_y,
+    float dx,
+    float dy
+);
+
+void browsish_ios_touch_scroll_end(
+    BrowsishIosHost *host,
+    float vx_px_per_ms,
+    float vy_px_per_ms
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -122,6 +122,16 @@ fn transport_and_skia_renderer_roundtrip_over_websocket() {
                     break;
                 }
             }
+            Ok(TransportEvent::RawDisplayList {
+                display_list_id,
+                payload,
+                wire_bytes,
+            }) => {
+                renderer.define_display_list_raw(display_list_id, payload, wire_bytes);
+                if renderer.latest_scene.is_some() && renderer.stats().pictures_cached > 0 {
+                    break;
+                }
+            }
             Ok(TransportEvent::DecodedImage {
                 image_id,
                 width,

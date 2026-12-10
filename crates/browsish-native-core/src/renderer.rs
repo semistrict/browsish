@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bvs_proto::{
     BlendMode, BorrowedPaint, BorrowedPaintOp, CursorKind, CursorRegion, DecodeError, FontAxis,
     ImageEncoding, LayerQuad, LayerQuadKind, MSG_DEFINE_DISPLAY_LIST, Matrix2d, Paint, PaintOp,
     PaintShader, PathVerb, Rect, ScrollNode, ServerMessage, TextureCodec, TileMode,
-    CURSOR_REGION_EDITABLE, CURSOR_REGION_FIXED, CURSOR_REGION_PASS_THROUGH, decode_ops_slice,
+    CURSOR_REGION_EDITABLE, CURSOR_REGION_FIXED, CURSOR_REGION_PASS_THROUGH,
     decode_server_envelope, decode_server_message, visit_display_list_payload,
 };
 use skia_safe::canvas::{SaveLayerRec, SrcRectConstraint};
@@ -31,9 +32,9 @@ const GPU_TILE_W: i32 = 1280;
 const GPU_TILE_H: i32 = 384;
 const MIN_TILED_AREA_PX: i64 = 192 * 192;
 const MAX_VISIBLE_TILES_PER_DRAW: i32 = 48;
-const MAX_NEW_TILES_PER_FRAME: u32 = 3;
-const NEW_TILE_BUDGET_MS: f32 = 3.0;
-const PREWARM_COMPOSITE_HEADROOM_MS: f32 = 2.5;
+const MAX_NEW_TILES_PER_FRAME: u32 = 2;
+const NEW_TILE_BUDGET_MS: f32 = 2.0;
+const PREWARM_COMPOSITE_HEADROOM_MS: f32 = 2.0;
 const VOLATILE_MUTATION_THRESHOLD: u32 = 3;
 const VOLATILE_WINDOW: Duration = Duration::from_millis(1500);
 
@@ -107,11 +108,20 @@ pub struct CachedScene {
 }
 
 #[derive(Debug, Clone)]
+enum PendingDlSource {
+    /// Zero-copy decompressed `MSG_DEFINE_DISPLAY_LIST` wire payload (no `Vec<PaintOp>` heap tree).
+    Raw(Arc<[u8]>),
+    Ops {
+        bounds: Rect,
+        ops: Vec<PaintOp>,
+    },
+}
+
+#[derive(Debug, Clone)]
 struct PendingDl {
     id: u64,
     generation: u64,
-    bounds: Rect,
-    ops: Vec<PaintOp>,
+    source: PendingDlSource,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -612,10 +622,8 @@ impl BvsRenderer {
             if self.dl_generation.get(&id).copied() != Some(pending.generation) {
                 continue;
             }
-            if let Some((pic, has_non_src_over)) =
-                self.compile_display_list(pending.id, pending.generation, pending.bounds, &pending.ops)
-            {
-                self.store_picture(pending.id, pic, has_non_src_over, pending.ops.len());
+            if let Some((pic, has_non_src_over, op_count)) = self.compile_pending_dl(&pending) {
+                self.store_picture(pending.id, pic, has_non_src_over, op_count);
                 self.dirty = true;
                 did_work = true;
             }
@@ -676,12 +684,46 @@ impl BvsRenderer {
         self.dirty = true;
     }
 
-    /// True if any layer in the current scene uses a backdrop filter requiring framebuffer readback.
+    /// True if any currently-visible layer in the scene uses a backdrop filter requiring framebuffer readback.
     pub fn needs_framebuffer_readback(&self) -> bool {
-        self.latest_scene.as_ref().is_some_and(|s| {
-            s.layers
-                .iter()
-                .any(|l| l.backdrop_blur_sigma > 0.0)
+        let Some(scene) = self.latest_scene.as_ref() else {
+            return false;
+        };
+        let vw = scene.viewport_w.max(1.0);
+        let vh = scene.viewport_h.max(1.0);
+        scene.layers.iter().any(|l| {
+            if l.backdrop_blur_sigma <= 0.0 {
+                return false;
+            }
+            let [sx, kx, tx, ky, sy, ty] = l.transform;
+            if kx != 0.0 || ky != 0.0 || sx <= 0.0 || sy <= 0.0 || self.zoom.is_zoomed() {
+                return true;
+            }
+            let (mut off_x, mut off_y) = if l.scroll_id != 0 {
+                self.scroll.get_cumulative_offset(l.scroll_id)
+            } else {
+                (0.0, 0.0)
+            };
+            if let Some(st) = l.sticky {
+                let (st_x, st_y) = self.scroll.sticky_offset(st);
+                off_x -= st_x;
+                off_y -= st_y;
+            }
+            let local_rect = match l.kind {
+                LayerQuadKind::SolidColor { rect, .. } => Some(rect),
+                LayerQuadKind::ExternalTexture { dst_rect, .. } => Some(dst_rect),
+                LayerQuadKind::DisplayList { display_list_id } => {
+                    self.picture_meta.get(&display_list_id).map(|m| m.cull_rect)
+                }
+            };
+            let Some(cr) = local_rect else {
+                return true;
+            };
+            let left = cr.left * sx + tx - off_x;
+            let top = cr.top * sy + ty - off_y;
+            let right = cr.right * sx + tx - off_x;
+            let bottom = cr.bottom * sy + ty - off_y;
+            !(right < 0.0 || bottom < 0.0 || left > vw || top > vh)
         })
     }
 
@@ -1848,13 +1890,106 @@ impl BvsRenderer {
         {
             return false;
         }
-        if let Some((pic, has_non_src_over)) =
-            self.compile_display_list(dep.id, dep.generation, dep.bounds, &dep.ops)
-        {
-            self.store_picture(dep.id, pic, has_non_src_over, dep.ops.len());
+        if let Some((pic, has_non_src_over, op_count)) = self.compile_pending_dl(dep) {
+            self.store_picture(dep.id, pic, has_non_src_over, op_count);
             return true;
         }
         false
+    }
+
+    fn compile_pending_dl(&mut self, pending: &PendingDl) -> Option<(Picture, bool, usize)> {
+        match &pending.source {
+            PendingDlSource::Raw(payload) => {
+                self.compile_raw_display_list(pending.id, pending.generation, payload)
+                    .ok()
+                    .flatten()
+            }
+            PendingDlSource::Ops { bounds, ops } => self
+                .compile_display_list(pending.id, pending.generation, *bounds, ops)
+                .map(|(pic, non_src_over)| (pic, non_src_over, ops.len())),
+        }
+    }
+
+    /// Zero-copy ingest for a Zstd-decompressed `MSG_DEFINE_DISPLAY_LIST` payload.
+    /// In budgeted mode, queueing is an O(1) `Arc` move with zero `PaintOp` allocation.
+    pub fn define_display_list_raw(
+        &mut self,
+        id: u64,
+        payload: Arc<[u8]>,
+        wire_bytes: usize,
+    ) {
+        self.wire_bytes_total = self.wire_bytes_total.saturating_add(wire_bytes as u64);
+        let generation = self.next_dl_gen;
+        self.next_dl_gen += 1;
+        self.dl_generation.insert(id, generation);
+        if self.budgeted_compilation {
+            self.queued_dl_rebuilds.remove(&id);
+            self.queued_dl_compiles.insert(
+                id,
+                PendingDl {
+                    id,
+                    generation,
+                    source: PendingDlSource::Raw(payload),
+                },
+            );
+            self.dirty = true;
+            return;
+        }
+        let t0 = Instant::now();
+        if let Ok(Some((pic, has_non_src_over, op_count))) =
+            self.compile_raw_display_list(id, generation, &payload)
+        {
+            self.store_picture(id, pic, has_non_src_over, op_count);
+            self.last_compile_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        }
+        self.dirty = true;
+    }
+
+    fn compile_raw_display_list(
+        &mut self,
+        expected_id: u64,
+        generation: u64,
+        payload: &Arc<[u8]>,
+    ) -> Result<Option<(Picture, bool, usize)>, DecodeError> {
+        let mut recorder = PictureRecorder::new();
+        let canvas_ptr = std::cell::Cell::new(std::ptr::null::<Canvas>());
+        let mut missing_images = Vec::new();
+        let mut picture_refs = Vec::new();
+        let mut has_non_src_over = false;
+
+        let (id, _bounds, _ops_slice, op_count) = visit_display_list_payload(
+            payload,
+            |_id, bounds, op_count| {
+                let use_bbh = op_count > 128;
+                let c = recorder.begin_recording(to_sk_rect(bounds), use_bbh);
+                canvas_ptr.set(c as *const Canvas);
+            },
+            |op| {
+                // SAFETY: `recorder` lives for the entire `visit_display_list_payload` call and
+                // its recording canvas remains valid until `finish_recording_as_picture` below.
+                let canvas = unsafe { &*canvas_ptr.get() };
+                self.replay_borrowed_op(
+                    canvas,
+                    op,
+                    &mut missing_images,
+                    &mut picture_refs,
+                    &mut has_non_src_over,
+                );
+            },
+        )?;
+
+        if !missing_images.is_empty() || !picture_refs.is_empty() {
+            let entry = PendingDl {
+                id: if id != 0 { id } else { expected_id },
+                generation,
+                source: PendingDlSource::Raw(Arc::clone(payload)),
+            };
+            self.register_pending_deps_entry(entry, &missing_images, &picture_refs);
+        }
+
+        Ok(recorder
+            .finish_recording_as_picture(None)
+            .map(|pic| (pic, has_non_src_over, op_count)))
     }
 
     fn define_display_list_owned(&mut self, id: u64, bounds: Rect, ops: Vec<PaintOp>) {
@@ -1868,8 +2003,7 @@ impl BvsRenderer {
                 PendingDl {
                     id,
                     generation,
-                    bounds,
-                    ops,
+                    source: PendingDlSource::Ops { bounds, ops },
                 },
             );
             self.dirty = true;
@@ -1891,8 +2025,10 @@ impl BvsRenderer {
                 PendingDl {
                     id,
                     generation,
-                    bounds,
-                    ops: ops.to_vec(),
+                    source: PendingDlSource::Ops {
+                        bounds,
+                        ops: ops.to_vec(),
+                    },
                 },
             );
             self.dirty = true;
@@ -1908,47 +2044,24 @@ impl BvsRenderer {
     }
 
     fn define_display_list_from_payload(&mut self, payload: &[u8]) -> Result<(), DecodeError> {
-        let mut recorder = PictureRecorder::new();
-        let canvas_ptr = std::cell::Cell::new(std::ptr::null::<Canvas>());
-        let mut missing_images = Vec::new();
-        let mut picture_refs = Vec::new();
-        let mut has_non_src_over = false;
-
-        let (id, bounds, ops_slice, op_count) = visit_display_list_payload(
-            payload,
-            |_id, bounds, op_count| {
-                let use_bbh = op_count > 128;
-                let c = recorder.begin_recording(to_sk_rect(bounds), use_bbh);
-                canvas_ptr.set(c as *const Canvas);
-            },
-            |op| {
-                // SAFETY: `recorder` lives for the entire `visit_display_list_payload` call and
-                // its recording canvas remains valid until `finish_recording_as_picture` below.
-                let canvas = unsafe { &*canvas_ptr.get() };
-                self.replay_borrowed_op(
-                    canvas,
-                    op,
-                    &mut missing_images,
-                    &mut picture_refs,
-                    &mut has_non_src_over,
-                );
-            },
-        )?;
-
-        let generation = self.next_dl_gen;
-        self.next_dl_gen += 1;
-        self.dl_generation.insert(id, generation);
-
-        if !missing_images.is_empty() || !picture_refs.is_empty() {
-            let ops = decode_ops_slice(ops_slice, op_count)?;
-            self.register_pending_deps(id, generation, bounds, &ops, &missing_images, &picture_refs);
+        let arc_payload: Arc<[u8]> = Arc::from(payload);
+        if payload.len() >= 8 {
+            let id = u64::from_le_bytes([
+                payload[0], payload[1], payload[2], payload[3],
+                payload[4], payload[5], payload[6], payload[7],
+            ]);
+            let generation = self.next_dl_gen;
+            self.next_dl_gen += 1;
+            self.dl_generation.insert(id, generation);
+            if let Some((pic, has_non_src_over, op_count)) =
+                self.compile_raw_display_list(id, generation, &arc_payload)?
+            {
+                self.store_picture(id, pic, has_non_src_over, op_count);
+            }
+            self.dirty = true;
+            return Ok(());
         }
-
-        if let Some(pic) = recorder.finish_recording_as_picture(None) {
-            self.store_picture(id, pic, has_non_src_over, op_count);
-        }
-        self.dirty = true;
-        Ok(())
+        Err(DecodeError::UnexpectedEof)
     }
 
     fn store_picture(&mut self, id: u64, pic: Picture, has_non_src_over: bool, op_count: usize) {
@@ -1968,22 +2081,14 @@ impl BvsRenderer {
         self.pictures.insert(id, pic);
     }
 
-    fn register_pending_deps(
+    fn register_pending_deps_entry(
         &mut self,
-        id: u64,
-        generation: u64,
-        bounds: Rect,
-        ops: &[PaintOp],
+        entry: PendingDl,
         missing_images: &[u64],
         picture_refs: &[u64],
     ) {
+        let id = entry.id;
         if !missing_images.is_empty() {
-            let entry = PendingDl {
-                id,
-                generation,
-                bounds,
-                ops: ops.to_vec(),
-            };
             for &img_id in missing_images {
                 let list = self.pending_image_deps.entry(img_id).or_default();
                 if let Some(slot) = list.iter_mut().find(|d| d.id == id) {
@@ -1994,12 +2099,6 @@ impl BvsRenderer {
             }
         }
         if !picture_refs.is_empty() {
-            let entry = PendingDl {
-                id,
-                generation,
-                bounds,
-                ops: ops.to_vec(),
-            };
             for &child_id in picture_refs {
                 let list = self.picture_deps.entry(child_id).or_default();
                 if let Some(slot) = list.iter_mut().find(|d| d.id == id) {
@@ -2009,6 +2108,26 @@ impl BvsRenderer {
                 }
             }
         }
+    }
+
+    fn register_pending_deps(
+        &mut self,
+        id: u64,
+        generation: u64,
+        bounds: Rect,
+        ops: &[PaintOp],
+        missing_images: &[u64],
+        picture_refs: &[u64],
+    ) {
+        let entry = PendingDl {
+            id,
+            generation,
+            source: PendingDlSource::Ops {
+                bounds,
+                ops: ops.to_vec(),
+            },
+        };
+        self.register_pending_deps_entry(entry, missing_images, picture_refs);
     }
 
     fn compile_display_list(
