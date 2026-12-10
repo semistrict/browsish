@@ -64,7 +64,7 @@ mountpoint = "$FUSE_MOUNT"
 fsync = "local"
 EOF
   AWS_REGION="${AWS_REGION:-auto}" \
-    RUST_LOG="${CLADEFSD_LOG:-info,cladefs_core::evidence=debug,bucket_cell::object_bucket=debug}" \
+    CLADEFS_LOG_LEVEL="${CLADEFSD_LOG:-info,cladefs_core::evidence=debug,bucket_cell::object_bucket=debug}" \
     nohup cladefsd --config "$CONFIG" </dev/null >>"$LOG" 2>&1 &
   for _ in $(seq 1 1500); do
     if [ -S "$RUN/control.sock" ] && ctl disks >/dev/null 2>&1; then return 0; fi
