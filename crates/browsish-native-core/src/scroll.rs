@@ -389,6 +389,72 @@ impl ViewZoom {
     }
 }
 
+/// Exponential-friction inertial scroll physics matching `client/src/renderer/touch.ts`
+/// (`0.94` per 16ms frame, refresh-rate independent) so touch flings decelerate smoothly at
+/// 60–120Hz ProMotion inside the native Metal compositor.
+pub const KINETIC_FRICTION_PER_FRAME: f32 = 0.94;
+pub const KINETIC_STOP_SPEED_PX_PER_FRAME: f32 = 0.4;
+
+#[derive(Debug, Clone, Default)]
+pub struct KineticScroller {
+    anchor_x: f32,
+    anchor_y: f32,
+    vx: f32, // px/ms in scroll direction
+    vy: f32,
+    last_step: Option<Instant>,
+    active: bool,
+}
+
+impl KineticScroller {
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn start(&mut self, x: f32, y: f32, vx_px_per_ms: f32, vy_px_per_ms: f32, now: Instant) -> bool {
+        let speed_per_frame = vx_px_per_ms.hypot(vy_px_per_ms) * 16.0;
+        if !speed_per_frame.is_finite() || speed_per_frame < KINETIC_STOP_SPEED_PX_PER_FRAME {
+            self.cancel();
+            return false;
+        }
+        self.anchor_x = x;
+        self.anchor_y = y;
+        self.vx = vx_px_per_ms;
+        self.vy = vy_px_per_ms;
+        self.last_step = Some(now);
+        self.active = true;
+        true
+    }
+
+    pub fn cancel(&mut self) {
+        self.vx = 0.0;
+        self.vy = 0.0;
+        self.last_step = None;
+        self.active = false;
+    }
+
+    /// Advances inertial physics to `now`, returning `(anchor_x, anchor_y, dx, dy)` when active.
+    pub fn step(&mut self, now: Instant) -> Option<(f32, f32, f32, f32)> {
+        if !self.active {
+            return None;
+        }
+        let prev = self.last_step.replace(now).unwrap_or(now);
+        let raw_dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
+        if raw_dt_ms < 0.5 {
+            return None;
+        }
+        let dt_ms = raw_dt_ms.clamp(1.0, 64.0);
+        let dx = self.vx * dt_ms;
+        let dy = self.vy * dt_ms;
+        let decay = KINETIC_FRICTION_PER_FRAME.powf(dt_ms / 16.0);
+        self.vx *= decay;
+        self.vy *= decay;
+        if self.vx.hypot(self.vy) * 16.0 < KINETIC_STOP_SPEED_PX_PER_FRAME {
+            self.cancel();
+        }
+        Some((self.anchor_x, self.anchor_y, dx, dy))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

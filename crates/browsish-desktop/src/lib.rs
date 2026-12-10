@@ -1,16 +1,10 @@
 pub mod bridge;
-pub mod cloud;
-pub mod config;
 pub mod exit_node;
-pub mod extensions;
-pub mod favicon;
-pub mod foreground;
-pub mod keycodes;
-pub mod link_access;
-pub mod renderer;
-pub mod scroll;
-pub mod transport;
-pub mod webauthn;
+
+pub use browsish_native_core::{
+    cloud, config, extensions, favicon, foreground, host, keycodes, link_access, renderer, scroll,
+    transport, webauthn,
+};
 
 #[cfg(target_os = "macos")]
 pub mod macos;

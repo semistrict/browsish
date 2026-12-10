@@ -6,6 +6,7 @@ members = [
     "crates/bvs-producer-chromium",
     "crates/browsish-server",
     "crates/browsish-fidelity",
+    "crates/browsish-native-core",
     "crates/browsish-desktop",
     "crates/browsish-exitd",
 ]
@@ -20,6 +21,7 @@ license = "BSD-3-Clause"
 bvs-proto = { path = "crates/bvs-proto" }
 bvs-producer-synth = { path = "crates/bvs-producer-synth" }
 bvs-producer-chromium = { path = "crates/bvs-producer-chromium" }
+browsish-native-core = { path = "crates/browsish-native-core" }
 
 aes-gcm = "0.10"
 axum = { version = "0.8", features = ["ws"] }

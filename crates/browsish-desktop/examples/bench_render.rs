@@ -41,6 +41,9 @@ fn msg_kind_name(m: &ServerMessage) -> &'static str {
         ServerMessage::ContextMenu { .. } => "ContextMenu",
         ServerMessage::ConfigureExternalVideo { .. } => "ConfigureExternalVideo",
         ServerMessage::PresentExternalTexture { .. } => "PresentExternalTexture",
+        ServerMessage::MultiplayerState { .. } => "MultiplayerState",
+        ServerMessage::PageWithheld { .. } => "PageWithheld",
+        ServerMessage::CollabState { .. } => "CollabState",
     }
 }
 

@@ -11,6 +11,9 @@ use skia_safe::gpu::{
 };
 use skia_safe::{AlphaType, Canvas, ColorSpace, ColorType, EncodedImageFormat, ImageInfo, Surface};
 
+pub const DEFAULT_SKIA_RESOURCE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+pub const IOS_SKIA_RESOURCE_CACHE_BYTES: usize = 40 * 1024 * 1024;
+
 pub struct MetalSkiaContext {
     _device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -25,17 +28,25 @@ pub struct MetalSkiaContext {
 
 impl MetalSkiaContext {
     pub fn new() -> Result<Self, String> {
+        let layer = CAMetalLayer::new();
+        Self::with_existing_layer(layer, DEFAULT_SKIA_RESOURCE_CACHE_BYTES)
+    }
+
+    pub fn with_existing_layer(
+        layer: Retained<CAMetalLayer>,
+        resource_cache_limit: usize,
+    ) -> Result<Self, String> {
         let device =
             MTLCreateSystemDefaultDevice().ok_or_else(|| "Metal device unavailable".to_owned())?;
         let queue = device
             .newCommandQueue()
             .ok_or_else(|| "failed to create Metal command queue".to_owned())?;
 
-        let layer = CAMetalLayer::new();
         layer.setDevice(Some(&device));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         // Enable Apple Silicon TBDR fast-path by default; switch to false only when backdrop-filter is present.
         layer.setFramebufferOnly(true);
+        #[cfg(target_os = "macos")]
         layer.setDisplaySyncEnabled(true);
         unsafe {
             layer.setContentsGravity(kCAGravityTopLeft);
@@ -49,7 +60,7 @@ impl MetalSkiaContext {
         };
         let mut direct_context = direct_contexts::make_metal(&backend, None)
             .ok_or_else(|| "failed to create Skia Metal DirectContext".to_owned())?;
-        direct_context.set_resource_cache_limit(128 * 1024 * 1024);
+        direct_context.set_resource_cache_limit(resource_cache_limit);
 
         Ok(Self {
             _device: device,
@@ -70,6 +81,10 @@ impl MetalSkiaContext {
             self.layer.setFramebufferOnly(want_fb_only);
             self.framebuffer_only = want_fb_only;
         }
+    }
+
+    pub fn purge_resources(&mut self) {
+        self.direct_context.free_gpu_resources();
     }
 
     pub fn layer(&self) -> &CAMetalLayer {
@@ -176,7 +191,7 @@ impl HeadlessMetalSurface {
         };
         let mut direct_context = direct_contexts::make_metal(&backend, None)
             .ok_or_else(|| "failed to create Skia Metal DirectContext".to_owned())?;
-        direct_context.set_resource_cache_limit(128 * 1024 * 1024);
+        direct_context.set_resource_cache_limit(DEFAULT_SKIA_RESOURCE_CACHE_BYTES);
         let info = ImageInfo::new(
             (px_w.max(1), px_h.max(1)),
             ColorType::BGRA8888,

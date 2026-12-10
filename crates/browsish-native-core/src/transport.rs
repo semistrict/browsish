@@ -950,6 +950,9 @@ async fn transport_loop(
             viewport_w: viewport.0,
             viewport_h: viewport.1,
             dpr: viewport.2,
+            #[cfg(target_os = "ios")]
+            client_name: "Browsish-ios".to_owned(),
+            #[cfg(not(target_os = "ios"))]
             client_name: "Browsish-macos".to_owned(),
         };
         if let Err(err) = sink
@@ -1337,6 +1340,9 @@ fn build_ws_request(
     }
     req.headers_mut().insert(
         "User-Agent",
+        #[cfg(target_os = "ios")]
+        HeaderValue::from_static("browsish-ios/0.1 (iOS)"),
+        #[cfg(not(target_os = "ios"))]
         HeaderValue::from_static("browsish-desktop/0.1 (macOS)"),
     );
     crate::link_access::attach_to(&mut req);

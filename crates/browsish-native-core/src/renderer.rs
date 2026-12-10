@@ -23,7 +23,8 @@ use skia_safe::{
 use crate::scroll::{SceneFit, ScrollPredictor, ViewZoom};
 
 const GPU_TILE_PX: i32 = 1024;
-const GPU_TILE_CACHE_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+pub const DEFAULT_GPU_TILE_CACHE_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+pub const IOS_GPU_TILE_CACHE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CachedScene {
@@ -70,16 +71,33 @@ struct CachedTile {
     last_used: u64,
 }
 
-#[derive(Default)]
 struct GpuTileCache {
     tiles: HashMap<TileKey, CachedTile>,
     total_bytes: usize,
+    budget_bytes: usize,
     clock: u64,
     hits: u64,
     misses: u64,
 }
 
+impl Default for GpuTileCache {
+    fn default() -> Self {
+        Self::with_budget(DEFAULT_GPU_TILE_CACHE_BUDGET_BYTES)
+    }
+}
+
 impl GpuTileCache {
+    fn with_budget(budget_bytes: usize) -> Self {
+        Self {
+            tiles: HashMap::new(),
+            total_bytes: 0,
+            budget_bytes: budget_bytes.max(4 * 1024 * 1024),
+            clock: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
     fn invalidate_dl(&mut self, dl_id: u64) {
         self.tiles.retain(|k, v| {
             if k.dl_id == dl_id {
@@ -110,7 +128,7 @@ impl GpuTileCache {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        if self.total_bytes > GPU_TILE_CACHE_BUDGET_BYTES {
+        if self.total_bytes > self.budget_bytes {
             self.evict_lru();
         }
     }
@@ -128,7 +146,7 @@ impl GpuTileCache {
     }
 
     fn evict_lru(&mut self) {
-        let target = GPU_TILE_CACHE_BUDGET_BYTES * 3 / 4;
+        let target = self.budget_bytes * 3 / 4;
         let mut order: Vec<(u64, TileKey)> = self
             .tiles
             .iter()
@@ -395,6 +413,10 @@ impl Default for BvsRenderer {
 
 impl BvsRenderer {
     pub fn new() -> Self {
+        Self::with_tile_cache_budget(DEFAULT_GPU_TILE_CACHE_BUDGET_BYTES)
+    }
+
+    pub fn with_tile_cache_budget(tile_cache_budget_bytes: usize) -> Self {
         let font_mgr = FontMgr::new();
         let fallback_typeface = font_mgr
             .match_family_style("Helvetica Neue", skia_safe::FontStyle::normal())
@@ -416,7 +438,7 @@ impl BvsRenderer {
             external_textures: HashMap::new(),
             pictures: HashMap::new(),
             picture_meta: HashMap::new(),
-            tile_cache: GpuTileCache::default(),
+            tile_cache: GpuTileCache::with_budget(tile_cache_budget_bytes),
             dl_generation: HashMap::new(),
             next_dl_gen: 1,
             pending_image_deps: HashMap::new(),
@@ -430,6 +452,12 @@ impl BvsRenderer {
             wire_bytes_total: 0,
             last_composite_ms: 0.0,
         }
+    }
+
+    /// Drops transient GPU tile caches under OS memory pressure (e.g. iOS memory warning).
+    pub fn trim_memory(&mut self) {
+        self.tile_cache.clear();
+        self.dirty = true;
     }
 
     pub fn reset_for_reconnect(&mut self) {
@@ -2513,9 +2541,9 @@ fn image_shader_matrix(
 /// Cross-platform headless render surface (Metal GPU on macOS, Skia CPU raster elsewhere)
 /// used by `browsish-fidelity` to run all pixel-perfect fidelity tests on the native backend.
 pub struct HeadlessRenderTarget {
-    #[cfg(target_os = "macos")]
-    metal: crate::macos::metal::HeadlessMetalSurface,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    metal: crate::metal::HeadlessMetalSurface,
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     raster: skia_safe::Surface,
     width: u32,
     height: u32,
@@ -2523,16 +2551,16 @@ pub struct HeadlessRenderTarget {
 
 impl HeadlessRenderTarget {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
-            let metal = crate::macos::metal::HeadlessMetalSurface::new(width as i32, height as i32)?;
+            let metal = crate::metal::HeadlessMetalSurface::new(width as i32, height as i32)?;
             Ok(Self {
                 metal,
                 width,
                 height,
             })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             let raster = skia_safe::surfaces::raster_n32_premul((width as i32, height as i32))
                 .ok_or_else(|| "failed to create Skia raster surface".to_owned())?;
@@ -2547,12 +2575,12 @@ impl HeadlessRenderTarget {
     pub fn render_png(&mut self, renderer: &mut BvsRenderer, dpr: f32) -> Result<Vec<u8>, String> {
         let w = self.width as f32 / dpr.max(1.0);
         let h = self.height as f32 / dpr.max(1.0);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             self.metal
                 .render_and_encode_png(|canvas| renderer.composite(canvas, w, h, dpr))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             renderer.composite(self.raster.canvas(), w, h, dpr);
             let img = self.raster.image_snapshot();
@@ -2566,12 +2594,12 @@ impl HeadlessRenderTarget {
     pub fn render_rgba(&mut self, renderer: &mut BvsRenderer, dpr: f32) -> Result<Vec<u8>, String> {
         let w = self.width as f32 / dpr.max(1.0);
         let h = self.height as f32 / dpr.max(1.0);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             self.metal
                 .render_and_read_rgba(|canvas| renderer.composite(canvas, w, h, dpr))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             renderer.composite(self.raster.canvas(), w, h, dpr);
             let info = ImageInfo::new(

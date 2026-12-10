@@ -21,15 +21,30 @@ pub enum Transition {
     Resume,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ForegroundPause {
+    pause_after: Duration,
     background_since: Option<Instant>,
     paused: bool,
 }
 
+impl Default for ForegroundPause {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ForegroundPause {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_pause_after(BACKGROUND_PAUSE)
+    }
+
+    pub fn with_pause_after(pause_after: Duration) -> Self {
+        Self {
+            pause_after,
+            background_since: None,
+            paused: false,
+        }
     }
 
     /// Whether the views are disconnected for being in the background.
@@ -57,7 +72,7 @@ impl ForegroundPause {
             return None;
         }
         let since = *self.background_since.get_or_insert(now);
-        if now.duration_since(since) >= BACKGROUND_PAUSE {
+        if now.duration_since(since) >= self.pause_after {
             self.paused = true;
             return Some(Transition::Pause);
         }
