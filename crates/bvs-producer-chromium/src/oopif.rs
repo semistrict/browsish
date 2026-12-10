@@ -611,6 +611,7 @@ mod tests {
                     content_h: 1000.0,
                     scroll_x: 0.0,
                     scroll_y: 150.0,
+                    input: None,
                 },
                 ScrollNode {
                     scroll_id: 2,
@@ -620,6 +621,7 @@ mod tests {
                     content_h: 80.0,
                     scroll_x: 20.0,
                     scroll_y: 0.0,
+                    input: None,
                 },
             ],
             vec![
@@ -752,6 +754,7 @@ mod tests {
                 content_h: 2000.0,
                 scroll_x: 0.0,
                 scroll_y: 50.0,
+                input: None,
             }],
             vec![LayerQuad {
                 layer_id: 1,
@@ -802,6 +805,7 @@ mod tests {
                 content_h: 2000.0,
                 scroll_x: 0.0,
                 scroll_y: 200.0,
+                input: None,
             }],
             vec![LayerQuad {
                 layer_id: 1,

@@ -532,6 +532,7 @@ impl SyntheticProducer {
                 content_h: self.content_height(),
                 scroll_x: 0.0,
                 scroll_y: self.scroll_y,
+                input: None,
             }],
             layers: vec![
                 LayerQuad {

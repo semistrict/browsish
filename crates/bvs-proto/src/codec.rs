@@ -2903,6 +2903,7 @@ mod tests {
                 content_h: 4800.0,
                 scroll_x: 0.0,
                 scroll_y: 320.5,
+                input: None,
             }],
             layers: vec![LayerQuad {
                 layer_id: 10,

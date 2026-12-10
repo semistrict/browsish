@@ -2775,6 +2775,7 @@ mod tests {
             content_h: 1000.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            input: None,
         };
         let table_scroll = ScrollNode {
             scroll_id: 6,
@@ -2785,6 +2786,7 @@ mod tests {
             content_h: 40.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            input: None,
         };
         renderer.handle_message(
             ServerMessage::SceneFrame {

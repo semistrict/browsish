@@ -705,6 +705,7 @@ mod tests {
             content_h: 2400.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            input: None,
         };
         pred.sync_from_server(&[node], 0, t0);
         assert_eq!(pred.hit_test(100.0, 100.0), Some(1));
@@ -735,6 +736,7 @@ mod tests {
             content_h: 4000.0,
             scroll_x: 0.0,
             scroll_y: 300.0,
+            input: None,
         };
         let table = ScrollNode {
             scroll_id: 6,
@@ -745,6 +747,7 @@ mod tests {
             content_h: 120.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            input: None,
         };
         pred.sync_from_server(&[root, table], 0, t0);
 
@@ -787,6 +790,7 @@ mod tests {
             content_h: 4000.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            input: None,
         };
         pred.sync_from_server(&[root], 0, t0);
         let st = StickyConstraint {
@@ -817,6 +821,7 @@ mod tests {
             content_h: 2000.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            input: None,
         };
         let panel = ScrollNode {
             scroll_id: 2,
@@ -826,6 +831,7 @@ mod tests {
             content_h: 800.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            input: None,
         };
         let child = ScrollNode {
             scroll_id: 3,
@@ -836,6 +842,7 @@ mod tests {
             content_h: 80.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            input: None,
         };
         pred.sync_from_server(&[doc, panel, child], 0, t0);
         // Pointer at y=200 is outside panel (50..150), so invisible child (3) must NOT win.
@@ -860,6 +867,7 @@ mod tests {
             content_h: 3200.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            input: None,
         };
         let nested = ScrollNode {
             scroll_id: 2,
@@ -869,6 +877,7 @@ mod tests {
             content_h: 9000.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            input: None,
         };
         pred.sync_from_server(&[nested, doc], 0, t0);
         assert_eq!(pred.document_content_height(), 3200.0);
@@ -885,6 +894,7 @@ mod tests {
             content_h: 3964.0,
             scroll_x: 0.0,
             scroll_y: 800.0,
+            input: None,
         };
         let row = ScrollNode {
             scroll_id: 2,
@@ -894,6 +904,7 @@ mod tests {
             content_h: 250.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            input: None,
         };
         pred.sync_from_server(&[page, row], 0, t0);
         pred
