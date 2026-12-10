@@ -284,11 +284,11 @@ fn bench_scene(name: &str, url: Option<&str>, profile: bool) {
         for i in 0..15 {
             renderer
                 .scroll
-                .apply_local_delta(1, 0.0, 24.0, i + 1, Instant::now());
+                .scroll_by(1, 0.0, 24.0, i + 1, Instant::now());
             renderer.composite(surface.canvas(), vw, vh, dpr);
             let _ = ctx.flush_submit_and_sync_cpu();
         }
-        renderer.scroll.apply_local_delta(1, 0.0, -10000.0, 16, Instant::now());
+        renderer.scroll.scroll_by(1, 0.0, -10000.0, 16, Instant::now());
 
         let stats_before = renderer.stats();
         let mut rec_ms = Vec::with_capacity(120);
@@ -297,7 +297,7 @@ fn bench_scene(name: &str, url: Option<&str>, profile: bool) {
         for i in 0..120 {
             renderer
                 .scroll
-                .apply_local_delta(1, 0.0, 32.0, 20 + i, Instant::now());
+                .scroll_by(1, 0.0, 32.0, 20 + i, Instant::now());
             let t0 = Instant::now();
             renderer.composite(surface.canvas(), vw, vh, dpr);
             let t1 = Instant::now();
@@ -309,11 +309,11 @@ fn bench_scene(name: &str, url: Option<&str>, profile: bool) {
         let stats_after = renderer.stats();
 
         // Measure non-blocking CPU record + Metal flush/submit separately (matches real vsync app loop)
-        renderer.scroll.apply_local_delta(1, 0.0, -10000.0, 150, Instant::now());
+        renderer.scroll.scroll_by(1, 0.0, -10000.0, 150, Instant::now());
         for i in 0..120 {
             renderer
                 .scroll
-                .apply_local_delta(1, 0.0, 32.0, 151 + i, Instant::now());
+                .scroll_by(1, 0.0, 32.0, 151 + i, Instant::now());
             let t0 = Instant::now();
             renderer.composite(surface.canvas(), vw, vh, dpr);
             let _ = ctx.flush_and_submit();
@@ -322,12 +322,12 @@ fn bench_scene(name: &str, url: Option<&str>, profile: bool) {
         let _ = ctx.flush_submit_and_sync_cpu();
 
         // Also measure pipelined 120-frame GPU throughput (1 sync at end, like real Metal swapchain)
-        renderer.scroll.apply_local_delta(1, 0.0, -10000.0, 200, Instant::now());
+        renderer.scroll.scroll_by(1, 0.0, -10000.0, 200, Instant::now());
         let t_pipe = Instant::now();
         for i in 0..120 {
             renderer
                 .scroll
-                .apply_local_delta(1, 0.0, 32.0, 201 + i, Instant::now());
+                .scroll_by(1, 0.0, 32.0, 201 + i, Instant::now());
             renderer.composite(surface.canvas(), vw, vh, dpr);
             let _ = ctx.flush_and_submit();
         }

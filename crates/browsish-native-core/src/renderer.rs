@@ -2842,9 +2842,10 @@ mod tests {
         );
 
         // Optimistically scroll page down by 70px without any server SceneFrame update!
+        let latched = renderer.scroll.latch_for(6, 0.0, 70.0, None).unwrap();
         renderer
             .scroll
-            .apply_local_delta(6, 0.0, 70.0, 1, Instant::now());
+            .scroll_by(latched, 0.0, 70.0, 1, Instant::now());
 
         let mut surface = skia_safe::surfaces::raster_n32_premul((200, 200)).unwrap();
         renderer.composite(surface.canvas(), 200.0, 200.0, 1.0);

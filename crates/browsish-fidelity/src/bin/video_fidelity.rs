@@ -1135,7 +1135,7 @@ async fn record_native_session(
                 client
                     .renderer
                     .scroll
-                    .apply_local_delta(sid, 0.0, dy, input_seq, tick_now);
+                    .wheel(sid, 0.0, dy, input_seq, tick_now);
             pending_wire_dy += dy;
             pending_wire_seq = input_seq;
             pending_wire_scroll_id = sid;

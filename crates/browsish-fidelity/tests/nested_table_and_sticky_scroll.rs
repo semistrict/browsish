@@ -221,7 +221,7 @@ async fn nested_tables_and_sticky_headers_scroll_in_lockstep_without_ghosts() {
         let now = Instant::now();
         let dy = 24.0f32;
         let sid = renderer.scroll.hit_test(540.0, 420.0).unwrap_or(0);
-        let (_, _, changed) = renderer.scroll.apply_local_delta(sid, 0.0, dy, seq, now);
+        let (_, _, changed) = renderer.scroll.wheel(sid, 0.0, dy, seq, now);
         assert!(
             changed,
             "vertical scroll stalled at step {step} when pointer hit scroll_id={sid}!"

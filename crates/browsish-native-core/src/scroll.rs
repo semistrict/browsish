@@ -3,6 +3,17 @@ use std::time::Instant;
 
 use bvs_proto::{Rect, ScrollNode, StickyConstraint};
 
+/// Offset changes smaller than this (px) are float noise, not movement.
+const SCROLL_EPSILON: f32 = 1e-3;
+
+/// One scroller standing at another offset than its predicted one.
+#[derive(Debug, Clone, Copy)]
+pub struct ScrollAt {
+    pub scroll_id: u32,
+    pub x: f32,
+    pub y: f32,
+}
+
 #[derive(Debug, Clone)]
 struct ScrollState {
     node: ScrollNode,
@@ -92,10 +103,45 @@ impl ScrollPredictor {
         matched
     }
 
-    /// Applies `(delta_x, delta_y)` starting at `scroll_id` with independent-axis scroll
-    /// chaining up the `parent_scroll_id` hierarchy (so vertical scrolling over a
-    /// horizontally-scrollable nested container like a GitHub table smoothly scrolls the page).
-    pub fn apply_local_delta(
+    /// The scroller Chromium moves with a wheel event of `(delta_x, delta_y)` over `start_id`,
+    /// if any (cc's `InputHandler::FindNodeToLatch`). DevTools delivers each wheel event as a
+    /// gesture of its own, so Chromium chooses afresh for every one: from the scroller under the
+    /// pointer outwards, the first that can move by the delta on either axis, stopping at the
+    /// viewport. Only that scroller moves; what it cannot take is dropped, not passed outwards.
+    /// Mirrors `ScrollPredictor.latchFor` in client/src/renderer/scroll.ts.
+    ///
+    /// `at` stands one scroller at another offset: where it stood when a packet of deltas began.
+    pub fn latch_for(
+        &self,
+        start_id: u32,
+        delta_x: f32,
+        delta_y: f32,
+        at: Option<ScrollAt>,
+    ) -> Option<u32> {
+        let viewport = self.viewport_id();
+        let mut cur = self.states.get(&start_id);
+        for _ in 0..32 {
+            let st = cur?;
+            let id = st.node.scroll_id;
+            if Some(id) == viewport || Self::can_consume(st, delta_x, delta_y, at) {
+                return Some(id);
+            }
+            let parent = st.node.parent_scroll_id;
+            cur = if parent != 0 && parent != id {
+                self.states.get(&parent)
+            } else if Some(id) != viewport {
+                viewport.and_then(|v| self.states.get(&v))
+            } else {
+                None
+            };
+        }
+        None
+    }
+
+    /// Scrolls one scroller by `(delta_x, delta_y)`, clamped to its range on the axes it
+    /// scrolls, and nothing else: the latched scroller of `latch_for` (cc's
+    /// `ScrollLatchedScroller`). Returns its offset and whether it moved.
+    pub fn scroll_by(
         &mut self,
         scroll_id: u32,
         delta_x: f32,
@@ -103,46 +149,84 @@ impl ScrollPredictor {
         seq: u64,
         now: Instant,
     ) -> (f32, f32, bool) {
-        let mut rem_x = delta_x;
-        let mut rem_y = delta_y;
-        let mut cur = scroll_id;
-        let mut any_changed = false;
-        let mut primary_pos = self.get_offset(scroll_id);
-        let mut depth = 0usize;
-
-        while cur != 0 && depth < 16 {
-            if rem_x.abs() <= f32::EPSILON && rem_y.abs() <= f32::EPSILON {
-                break;
-            }
-            depth += 1;
-            let Some(st) = self.states.get_mut(&cur) else {
-                break;
-            };
-            let max_x = (st.node.content_w - st.node.viewport_rect.width()).max(0.0);
-            let max_y = (st.node.content_h - st.node.viewport_rect.height()).max(0.0);
-            let next_x = (st.predicted_x + rem_x).clamp(0.0, max_x);
-            let next_y = (st.predicted_y + rem_y).clamp(0.0, max_y);
-            let used_x = next_x - st.predicted_x;
-            let used_y = next_y - st.predicted_y;
-            if used_x.abs() > f32::EPSILON || used_y.abs() > f32::EPSILON {
-                st.predicted_x = next_x;
-                st.predicted_y = next_y;
-                st.last_local_seq = seq;
-                st.last_local_at = Some(now);
-                if !any_changed {
-                    primary_pos = (next_x, next_y);
-                }
-                any_changed = true;
-                rem_x -= used_x;
-                rem_y -= used_y;
-            }
-            let parent = st.node.parent_scroll_id;
-            if parent == cur {
-                break;
-            }
-            cur = parent;
+        let Some(st) = self.states.get_mut(&scroll_id) else {
+            return (0.0, 0.0, false);
+        };
+        let (x, y) = Self::offset_after(st, st.predicted_x, st.predicted_y, delta_x, delta_y);
+        let changed =
+            (x - st.predicted_x).abs() > SCROLL_EPSILON || (y - st.predicted_y).abs() > SCROLL_EPSILON;
+        if changed {
+            st.predicted_x = x;
+            st.predicted_y = y;
+            st.last_local_seq = seq;
+            st.last_local_at = Some(now);
         }
-        (primary_pos.0, primary_pos.1, any_changed)
+        (st.predicted_x, st.predicted_y, changed)
+    }
+
+    /// Scrolls what Chromium scrolls with one wheel event of `(delta_x, delta_y)` over
+    /// `start_id`: `latch_for`, then `scroll_by`. For callers that send each delta as an event
+    /// of its own; packets of several go through [`ScrollWire`].
+    pub fn wheel(
+        &mut self,
+        start_id: u32,
+        delta_x: f32,
+        delta_y: f32,
+        seq: u64,
+        now: Instant,
+    ) -> (f32, f32, bool) {
+        match self.latch_for(start_id, delta_x, delta_y, None) {
+            Some(id) => self.scroll_by(id, delta_x, delta_y, seq, now),
+            None => (0.0, 0.0, false),
+        }
+    }
+
+    /// Whether `st` would move by `(delta_x, delta_y)` on either axis (cc's `CanConsumeDelta`).
+    fn can_consume(st: &ScrollState, delta_x: f32, delta_y: f32, at: Option<ScrollAt>) -> bool {
+        if delta_x == 0.0 && delta_y == 0.0 {
+            return true;
+        }
+        let (from_x, from_y) = match at {
+            Some(at) if at.scroll_id == st.node.scroll_id => (at.x, at.y),
+            _ => (st.predicted_x, st.predicted_y),
+        };
+        let (x, y) = Self::offset_after(st, from_x, from_y, delta_x, delta_y);
+        (x - from_x).abs() > SCROLL_EPSILON || (y - from_y).abs() > SCROLL_EPSILON
+    }
+
+    /// Where `st` stands after scrolling by the delta from `(x, y)`: held to its scroll range,
+    /// and unmoved on an axis it does not scroll.
+    fn offset_after(st: &ScrollState, x: f32, y: f32, delta_x: f32, delta_y: f32) -> (f32, f32) {
+        let max_x = (st.node.content_w - st.node.viewport_rect.width()).max(0.0);
+        let max_y = (st.node.content_h - st.node.viewport_rect.height()).max(0.0);
+        let along = |from: f32, delta: f32, max: f32| {
+            if max > SCROLL_EPSILON {
+                (from + delta).clamp(0.0, max)
+            } else {
+                from
+            }
+        };
+        (along(x, delta_x, max_x), along(y, delta_y, max_y))
+    }
+
+    /// The viewport's scroller, which ends every walk: the largest top-level scroller that
+    /// fills the view from its corner. None when the document does not scroll.
+    fn viewport_id(&self) -> Option<u32> {
+        let mut best: Option<(u32, f32)> = None;
+        for &id in &self.order {
+            let Some(st) = self.states.get(&id) else {
+                continue;
+            };
+            let r = st.node.viewport_rect;
+            if st.node.parent_scroll_id != 0 || r.left != 0.0 || r.top != 0.0 {
+                continue;
+            }
+            let area = r.width().max(0.0) * r.height().max(0.0);
+            if best.is_none_or(|(_, a)| area > a) {
+                best = Some((id, area));
+            }
+        }
+        best.map(|(id, _)| id)
     }
 
     pub fn get_offset(&self, scroll_id: u32) -> (f32, f32) {
@@ -281,6 +365,154 @@ impl ScrollPredictor {
     pub fn document_server_scroll_offsets(&self) -> (f32, f32) {
         self.document_scroll_state()
             .map_or((0.0, 0.0), |st| (st.node.scroll_x, st.node.scroll_y))
+    }
+}
+
+/// A packet of wheel deltas on its way to the browser, where it arrives as one wheel event.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollPacket {
+    /// The last input it carries; the browser acknowledges that.
+    pub seq: u64,
+    /// The scroller under the pointer.
+    pub scroll_id: u32,
+    /// The scroller Chromium moves with it (`ScrollPredictor::latch_for`); 0 when none.
+    pub latch_id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub delta_x: f32,
+    pub delta_y: f32,
+    /// Where the latched scroller stands here after it.
+    pub pred_x: f32,
+    pub pred_y: f32,
+    /// Where the latched scroller stood when the packet began.
+    base_x: f32,
+    base_y: f32,
+}
+
+/// Scrolls locally at once and sends the browser the same scrolls, coalesced into ~30Hz
+/// packets. Chromium picks the scroller for each packet from the packet's summed delta, so each
+/// local delta goes to the scroller its packet will move, and a delta that would change that
+/// choice starts a packet of its own. Mirrors `ScrollWire` in client/src/renderer/scroll.ts.
+#[derive(Debug)]
+pub struct ScrollWire {
+    pending: Option<ScrollPacket>,
+    last_flush: Option<Instant>,
+    interval_ms: u128,
+}
+
+impl ScrollWire {
+    pub fn new(interval_ms: u128) -> Self {
+        Self {
+            pending: None,
+            last_flush: None,
+            interval_ms,
+        }
+    }
+
+    /// A wheel delta at `(x, y)` over the scroller `scroll_id` (`ScrollPredictor::hit_test`):
+    /// scrolls what Chromium will scroll with it and queues it, handing `send` any packet due.
+    /// Returns whether anything moved here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wheel(
+        &mut self,
+        predictor: &mut ScrollPredictor,
+        scroll_id: u32,
+        x: f32,
+        y: f32,
+        delta_x: f32,
+        delta_y: f32,
+        seq: u64,
+        now: Instant,
+        send: &mut dyn FnMut(ScrollPacket),
+    ) -> bool {
+        if let Some(packet) = self.pending
+            && !Self::joins(predictor, &packet, scroll_id, delta_x, delta_y)
+        {
+            self.flush(now, send);
+        }
+        let packet = self.pending.get_or_insert_with(|| {
+            let latch_id = predictor
+                .latch_for(scroll_id, delta_x, delta_y, None)
+                .unwrap_or(0);
+            let (base_x, base_y) = predictor.get_offset(latch_id);
+            ScrollPacket {
+                seq,
+                scroll_id,
+                latch_id,
+                x,
+                y,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                pred_x: base_x,
+                pred_y: base_y,
+                base_x,
+                base_y,
+            }
+        });
+        let mut changed = false;
+        if packet.latch_id != 0 {
+            let (px, py, moved) = predictor.scroll_by(packet.latch_id, delta_x, delta_y, seq, now);
+            packet.pred_x = px;
+            packet.pred_y = py;
+            changed = moved;
+        }
+        packet.seq = seq;
+        packet.x = x;
+        packet.y = y;
+        packet.delta_x += delta_x;
+        packet.delta_y += delta_y;
+        self.tick(now, send);
+        changed
+    }
+
+    /// Sends the packet being built once a packet interval has passed since the last.
+    pub fn tick(&mut self, now: Instant, send: &mut dyn FnMut(ScrollPacket)) {
+        let due = self
+            .last_flush
+            .is_none_or(|t| now.saturating_duration_since(t).as_millis() >= self.interval_ms);
+        if self.pending.is_some() && due {
+            self.flush(now, send);
+        }
+    }
+
+    /// Drops what has not been sent: the tab it was for is gone.
+    pub fn reset(&mut self) {
+        self.pending = None;
+    }
+
+    /// Whether a delta can ride in `packet`: it is over the same scroller, and Chromium, handed
+    /// the packet's sum with it from where the packet began, still moves the scroller it moves.
+    fn joins(
+        predictor: &ScrollPredictor,
+        packet: &ScrollPacket,
+        scroll_id: u32,
+        delta_x: f32,
+        delta_y: f32,
+    ) -> bool {
+        if packet.scroll_id != scroll_id {
+            return false;
+        }
+        let at = ScrollAt {
+            scroll_id: packet.latch_id,
+            x: packet.base_x,
+            y: packet.base_y,
+        };
+        let latch_id = predictor
+            .latch_for(
+                scroll_id,
+                packet.delta_x + delta_x,
+                packet.delta_y + delta_y,
+                Some(at),
+            )
+            .unwrap_or(0);
+        latch_id == packet.latch_id
+    }
+
+    fn flush(&mut self, now: Instant, send: &mut dyn FnMut(ScrollPacket)) {
+        if let Some(packet) = self.pending.take() {
+            self.last_flush = Some(now);
+            send(packet);
+        }
     }
 }
 
@@ -476,7 +708,7 @@ mod tests {
         };
         pred.sync_from_server(&[node], 0, t0);
         assert_eq!(pred.hit_test(100.0, 100.0), Some(1));
-        let (x, y, changed) = pred.apply_local_delta(1, 0.0, 250.0, 1, t0);
+        let (x, y, changed) = pred.scroll_by(1, 0.0, 250.0, 1, t0);
         assert!(changed);
         assert_eq!((x, y), (0.0, 250.0));
 
@@ -492,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_horizontal_table_chains_vertical_scroll_and_tracks_parent_viewport() {
+    fn nested_horizontal_table_tracks_parent_viewport_and_each_wheel_moves_one_scroller() {
         let mut pred = ScrollPredictor::default();
         let t0 = Instant::now();
         let root = ScrollNode {
@@ -522,8 +754,10 @@ mod tests {
         );
         assert_eq!(pred.hit_test(320.0, 450.0), Some(6));
 
-        // Vertical scroll while pointer is over horizontal-only table chains up to root (3).
-        let (_, _, changed) = pred.apply_local_delta(6, 0.0, 80.0, 1, t0);
+        // A vertical wheel over the horizontally-scrollable table goes on to the root (3),
+        // which the table rides along with.
+        assert_eq!(pred.latch_for(6, 0.0, 80.0, None), Some(3));
+        let (_, _, changed) = pred.scroll_by(3, 0.0, 80.0, 1, t0);
         assert!(changed);
         assert_eq!(pred.get_offset(6), (0.0, 0.0));
         assert_eq!(pred.get_offset(3), (0.0, 380.0));
@@ -533,10 +767,12 @@ mod tests {
             Some(Rect::new(32.0, 320.0, 608.0, 440.0))
         );
 
-        // Diagonal trackpad wheel scrolls table horizontally and page vertically together.
-        let (_, _, diag_changed) = pred.apply_local_delta(6, 25.0, 40.0, 2, t0);
+        // A diagonal wheel the table can take part of goes to the table alone, as in Chromium:
+        // its vertical part is dropped, not passed on to the page.
+        assert_eq!(pred.latch_for(6, 25.0, 40.0, None), Some(6));
+        let (_, _, diag_changed) = pred.scroll_by(6, 25.0, 40.0, 2, t0);
         assert!(diag_changed);
-        assert_eq!(pred.get_cumulative_offset(6), (25.0, 420.0));
+        assert_eq!(pred.get_cumulative_offset(6), (25.0, 380.0));
     }
 
     #[test]
@@ -561,11 +797,11 @@ mod tests {
             end_y: 1200.0,
         };
         assert_eq!(pred.sticky_offset(st), (0.0, 0.0));
-        pred.apply_local_delta(3, 0.0, 150.0, 1, t0);
+        pred.scroll_by(3, 0.0, 150.0, 1, t0);
         assert_eq!(pred.sticky_offset(st), (0.0, 0.0));
-        pred.apply_local_delta(3, 0.0, 200.0, 2, t0); // y = 350
+        pred.scroll_by(3, 0.0, 200.0, 2, t0); // y = 350
         assert_eq!(pred.sticky_offset(st), (0.0, 150.0));
-        pred.apply_local_delta(3, 0.0, 1050.0, 3, t0); // y = 1400
+        pred.scroll_by(3, 0.0, 1050.0, 3, t0); // y = 1400
         assert_eq!(pred.sticky_offset(st), (0.0, 1000.0));
     }
 
@@ -606,7 +842,7 @@ mod tests {
         assert_eq!(pred.hit_test(100.0, 200.0), Some(1));
         assert_eq!(pred.get_clipped_screen_viewport_rect(3), None);
         // Once panel scrolls down 100px, child moves to y=70..150 (inside panel) and CAN be hit.
-        pred.apply_local_delta(2, 0.0, 100.0, 1, t0);
+        pred.scroll_by(2, 0.0, 100.0, 1, t0);
         assert_eq!(pred.hit_test(100.0, 100.0), Some(3));
     }
 
@@ -636,5 +872,63 @@ mod tests {
         };
         pred.sync_from_server(&[nested, doc], 0, t0);
         assert_eq!(pred.document_content_height(), 3200.0);
+    }
+
+    /// A phone-sized page with a horizontally scrolling card row (report R-AVUI6D4ZB8LUR).
+    fn page_with_row(t0: Instant) -> ScrollPredictor {
+        let mut pred = ScrollPredictor::default();
+        let page = ScrollNode {
+            scroll_id: 1,
+            parent_scroll_id: 0,
+            viewport_rect: Rect::xywh(0.0, 0.0, 430.0, 775.0),
+            content_w: 430.0,
+            content_h: 3964.0,
+            scroll_x: 0.0,
+            scroll_y: 800.0,
+        };
+        let row = ScrollNode {
+            scroll_id: 2,
+            parent_scroll_id: 1,
+            viewport_rect: Rect::new(12.0, 1400.0, 418.0, 1650.0),
+            content_w: 9008.0,
+            content_h: 250.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        pred.sync_from_server(&[page, row], 0, t0);
+        pred
+    }
+
+    #[test]
+    fn a_wheel_with_sideways_drift_over_a_card_row_moves_the_row_not_the_page() {
+        let pred = page_with_row(Instant::now());
+        assert_eq!(pred.hit_test(312.0, 652.0), Some(2));
+        assert_eq!(pred.latch_for(2, 1.3, 17.7, None), Some(2));
+        assert_eq!(pred.latch_for(2, 0.0, 22.0, None), Some(1));
+        assert_eq!(pred.latch_for(2, -1.3, 23.0, None), Some(1));
+    }
+
+    #[test]
+    fn scroll_wire_splits_packets_where_chromium_would_choose_another_scroller() {
+        let t0 = Instant::now();
+        let mut pred = page_with_row(t0);
+        let mut wire = ScrollWire::new(33);
+        let mut sent = Vec::new();
+        let ms = |n| t0 + Duration::from_millis(n);
+        assert!(wire.wheel(&mut pred, 2, 312.0, 652.0, 0.0, 10.0, 1, ms(0), &mut |p| sent.push(p)));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].latch_id, 1);
+        wire.wheel(&mut pred, 2, 312.0, 652.0, 0.0, 10.0, 2, ms(8), &mut |p| sent.push(p));
+        assert_eq!(sent.len(), 1);
+        wire.wheel(&mut pred, 2, 312.0, 652.0, 2.0, 10.0, 3, ms(16), &mut |p| sent.push(p));
+        assert_eq!(sent.len(), 2);
+        assert_eq!((sent[1].latch_id, sent[1].delta_y, sent[1].seq), (1, 10.0, 2));
+        assert_eq!(pred.get_offset(1), (0.0, 820.0));
+        assert_eq!(pred.get_offset(2), (2.0, 0.0));
+        wire.tick(ms(40), &mut |p| sent.push(p));
+        assert_eq!(sent.len(), 2);
+        wire.tick(ms(49), &mut |p| sent.push(p));
+        assert_eq!(sent.len(), 3);
+        assert_eq!((sent[2].latch_id, sent[2].delta_x), (2, 2.0));
     }
 }

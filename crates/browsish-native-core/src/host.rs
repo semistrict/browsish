@@ -23,7 +23,7 @@ use crate::foreground::{BACKGROUND_PAUSE, ForegroundPause, Transition};
 use crate::renderer::{
     BvsRenderer, DEFAULT_GPU_TILE_CACHE_BUDGET_BYTES, IOS_GPU_TILE_CACHE_BUDGET_BYTES,
 };
-use crate::scroll::KineticScroller;
+use crate::scroll::{KineticScroller, ScrollPacket, ScrollWire};
 use crate::transport::{ConnectionState, TransportEvent, TransportHandle, WS_CLOSE_SELF_NESTED};
 
 pub const DEFAULT_MAX_PARKED_VIEWS: usize = 6;
@@ -92,16 +92,18 @@ pub trait HostPlatform {
     fn on_connection_changed(&mut self) {}
 }
 
-#[derive(Debug, Clone)]
-struct PendingScroll {
-    seq: u64,
-    scroll_id: u32,
-    x: f32,
-    y: f32,
-    delta_x: f32,
-    delta_y: f32,
-    pred_x: f32,
-    pred_y: f32,
+/// Sends a packet of scroll deltas (`ScrollWire`) to the browser.
+fn send_scroll_packet(transport: &TransportHandle, p: ScrollPacket) {
+    transport.send(ClientMessage::ScrollEvent {
+        seq: p.seq,
+        scroll_id: p.scroll_id,
+        x: p.x,
+        y: p.y,
+        delta_x: p.delta_x,
+        delta_y: p.delta_y,
+        predicted_x: p.pred_x,
+        predicted_y: p.pred_y,
+    });
 }
 
 struct NativeViewSession {
@@ -114,8 +116,7 @@ struct NativeViewSession {
     kinetic: KineticScroller,
     connected: bool,
     input_seq: u64,
-    pending_scroll: Option<PendingScroll>,
-    last_scroll_flush: Instant,
+    scroll_wire: ScrollWire,
     last_scroll_sync: Option<(f32, f32, Instant)>,
     last_stats_push: Instant,
     last_scene_size: Option<(f32, f32, f32)>,
@@ -574,8 +575,7 @@ impl NativeHostCore {
             kinetic: KineticScroller::default(),
             connected: false,
             input_seq: 1,
-            pending_scroll: None,
-            last_scroll_flush: now,
+            scroll_wire: ScrollWire::new(SCROLL_WIRE_INTERVAL_MS),
             last_scroll_sync: None,
             last_stats_push: now,
             last_scene_size: None,
@@ -701,66 +701,22 @@ impl NativeHostCore {
         let seq = view.input_seq;
         view.input_seq += 1;
         let now = Instant::now();
-        let (pred_x, pred_y, moved) =
-            view.renderer
-                .scroll
-                .apply_local_delta(scroll_id, dx, dy, seq, now);
+        let transport = &view.transport;
+        let moved = view.scroll_wire.wheel(
+            &mut view.renderer.scroll,
+            scroll_id,
+            x,
+            y,
+            dx,
+            dy,
+            seq,
+            now,
+            &mut |p| send_scroll_packet(transport, p),
+        );
         if !moved && !cancel_kinetic {
             return false;
         }
         view.renderer.dirty = true;
-
-        match &mut view.pending_scroll {
-            Some(p) if p.scroll_id == scroll_id => {
-                p.seq = seq;
-                p.x = x;
-                p.y = y;
-                p.delta_x += dx;
-                p.delta_y += dy;
-                p.pred_x = pred_x;
-                p.pred_y = pred_y;
-            }
-            _ => {
-                if let Some(prev) = view.pending_scroll.take() {
-                    view.last_scroll_flush = now;
-                    view.transport.send(ClientMessage::ScrollEvent {
-                        seq: prev.seq,
-                        scroll_id: prev.scroll_id,
-                        x: prev.x,
-                        y: prev.y,
-                        delta_x: prev.delta_x,
-                        delta_y: prev.delta_y,
-                        predicted_x: prev.pred_x,
-                        predicted_y: prev.pred_y,
-                    });
-                }
-                view.pending_scroll = Some(PendingScroll {
-                    seq,
-                    scroll_id,
-                    x,
-                    y,
-                    delta_x: dx,
-                    delta_y: dy,
-                    pred_x,
-                    pred_y,
-                });
-            }
-        }
-        if now.duration_since(view.last_scroll_flush).as_millis() >= SCROLL_WIRE_INTERVAL_MS {
-            if let Some(p) = view.pending_scroll.take() {
-                view.last_scroll_flush = now;
-                view.transport.send(ClientMessage::ScrollEvent {
-                    seq: p.seq,
-                    scroll_id: p.scroll_id,
-                    x: p.x,
-                    y: p.y,
-                    delta_x: p.delta_x,
-                    delta_y: p.delta_y,
-                    predicted_x: p.pred_x,
-                    predicted_y: p.pred_y,
-                });
-            }
-        }
         let scroll_sync_ev = {
             let (lx, ly) = view.renderer.scroll.document_scroll_offsets();
             let should_emit = match view.last_scroll_sync {
@@ -1100,24 +1056,9 @@ impl NativeHostCore {
 
             // Flush coalesced scroll + reconcile quiet prediction + push periodic HUD stats.
             let now = Instant::now();
-            if let Some(p) = &view.pending_scroll {
-                if now.duration_since(view.last_scroll_flush).as_millis() >= SCROLL_WIRE_INTERVAL_MS
-                {
-                    let p = p.clone();
-                    view.pending_scroll = None;
-                    view.last_scroll_flush = now;
-                    view.transport.send(ClientMessage::ScrollEvent {
-                        seq: p.seq,
-                        scroll_id: p.scroll_id,
-                        x: p.x,
-                        y: p.y,
-                        delta_x: p.delta_x,
-                        delta_y: p.delta_y,
-                        predicted_x: p.pred_x,
-                        predicted_y: p.pred_y,
-                    });
-                }
-            }
+            let transport = &view.transport;
+            view.scroll_wire
+                .tick(now, &mut |p| send_scroll_packet(transport, p));
             if view.renderer.scroll.reconcile_if_quiet(now) {
                 view.renderer.dirty = true;
                 need_render = true;

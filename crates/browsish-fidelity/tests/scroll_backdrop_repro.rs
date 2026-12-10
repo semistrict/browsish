@@ -221,7 +221,7 @@ async fn sticky_backdrop_fixed_bg_and_hover_scroll_have_no_artifacts() {
         let scroll_id = renderer.scroll.hit_test(400.0, 350.0).unwrap_or(0);
         let (predicted_x, predicted_y, _) = renderer
             .scroll
-            .apply_local_delta(scroll_id, 0.0, 28.0, seq, now);
+            .wheel(scroll_id, 0.0, 28.0, seq, now);
         let wheel = encode_client_message(&ClientMessage::ScrollEvent {
             seq,
             scroll_id,
