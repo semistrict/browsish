@@ -379,6 +379,7 @@ export class BrowsishRenderer {
   private kineticAnchorY = 0;
   private kineticLastTickMs = 0;
   private onKineticStep: ((x: number, y: number, dx: number, dy: number) => void) | null = null;
+  private onFrameTick: ((now: number) => void) | null = null;
   private onWillComposite: ((snap: FrameScrollSnapshot) => void) | null = null;
   /** Each display list's operations, kept for `paintersIn` in replays; null live. */
   private retainedOps: Map<bigint, PaintOp[]> | null = null;
@@ -672,6 +673,11 @@ export class BrowsishRenderer {
 
   setKineticStepHandler(fn: (x: number, y: number, dx: number, dy: number) => void): void {
     this.onKineticStep = fn;
+  }
+
+  /** Runs `fn` once per display frame with the frame's time, after the fling's step. */
+  setFrameTickHandler(fn: (now: number) => void): void {
+    this.onFrameTick = fn;
   }
 
   setKeyframeRequestHandler(handler: ((surfaceId: bigint) => void) | null): void {
@@ -1768,6 +1774,7 @@ export class BrowsishRenderer {
         this.onKineticStep?.(this.kineticAnchorX, this.kineticAnchorY, res.dx, res.dy);
       }
     }
+    this.onFrameTick?.(now);
 
     const scrolling = this.kinetic.isActive() || now - this.lastLocalScrollMs < 100;
     if (!scrolling && this.scroll.reconcileIfQuiet(now)) {

@@ -48,10 +48,10 @@ A recording must start mid-stream, after fonts, images and display lists arrived
 keeps, from the frames received, the frames that would rebuild what the viewer holds now (the
 same state the server keeps for viewers that attach late, `SessionSnapshot` in
 `crates/bvs-producer-chromium/src/session_sink.rs`). About every 5 s the recorder cuts a
-**keyframe**: the mirror's frames, the core's own state (`CoreState`: scroll prediction, zoom,
-fling, pending resize, whether the next frame draws, multiplayer fit), and the next async step
-number. It cuts it right after a display frame once the core has **settled** (no display list
-waiting to compile, no image decoding), so a replay starts from exactly that state; a core that
+**keyframe**: the mirror's frames, the core's own state (`CoreState`: scroll prediction, the scroll
+packet being built, zoom, fling, pending resize, whether the next frame draws, multiplayer fit),
+and the next async step number. It cuts it right after a display frame once the core has
+**settled** (no display list waiting to compile, no image decoding), so a replay starts from exactly that state; a core that
 never settles gets a keyframe marked unsettled after another 5 s, whose first replayed frames
 may differ. It keeps the two newest keyframes and the log since the older one, so an export
 covers 5–10 s.

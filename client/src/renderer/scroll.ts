@@ -9,14 +9,24 @@ export interface ScrollState {
   lastLocalTimeMs: number;
 }
 
-/**
- * Client-side 120fps scroll predictor with server ack reconciliation.
- * Applies wheel deltas immediately so cached SkPictures scroll at 0ms RTT,
- * then snaps/reconciles once the server acknowledges the input sequence.
- */
 /** Every scroller's predicted offsets, in hit-test order. */
 export type ScrollPredictorState = ScrollState[];
 
+/** One scroller standing at another offset than its predicted one. */
+export interface ScrollAt {
+  scrollId: number;
+  x: number;
+  y: number;
+}
+
+/** Offset changes smaller than this (px) are float noise, not movement. */
+const SCROLL_EPSILON = 1e-3;
+
+/**
+ * Client-side 120fps scroll predictor with server ack reconciliation.
+ * Applies wheel deltas immediately, to the scroller Chromium will move with them, so cached
+ * SkPictures scroll at 0ms RTT, then reconciles once the server acknowledges the input sequence.
+ */
 export class ScrollPredictor {
   private states = new Map<number, ScrollState>();
 
@@ -100,49 +110,112 @@ export class ScrollPredictor {
     return matched;
   }
 
-  applyLocalDelta(
+  /**
+   * The scroller Chromium moves with a wheel event of (`deltaX`, `deltaY`) over `startId`, or
+   * null when there is none (cc's `InputHandler::FindNodeToLatch`). DevTools delivers each wheel
+   * event as a gesture of its own, so Chromium chooses afresh for every one: from the scroller
+   * under the pointer outwards, the first that can move by the delta on either axis, stopping at
+   * the viewport. Only that scroller moves; what it cannot take is dropped, not passed outwards.
+   * So a mostly vertical event with a pixel of sideways delta, over a carousel that can scroll
+   * that way, moves the carousel and not the page.
+   *
+   * `at` stands one scroller at another offset: where it stood when a packet of deltas began.
+   */
+  latchFor(startId: number, deltaX: number, deltaY: number, at?: ScrollAt): number | null {
+    const viewport = this.viewportState();
+    let cur = this.states.get(startId);
+    for (let depth = 0; cur && depth < 32; depth++) {
+      if (cur === viewport || this.canConsume(cur, deltaX, deltaY, at)) {
+        return cur.node.scrollId;
+      }
+      cur = this.parentState(cur, viewport);
+    }
+    return null;
+  }
+
+  /**
+   * Scrolls one scroller by (`deltaX`, `deltaY`), clamped to its range on the axes it scrolls,
+   * and nothing else: the latched scroller of `latchFor` (cc's `ScrollLatchedScroller`).
+   */
+  scrollBy(
     scrollId: number,
     deltaX: number,
     deltaY: number,
     seq: bigint,
     now: number,
   ): { x: number; y: number; changed: boolean } {
-    let remX = deltaX;
-    let remY = deltaY;
-    let cur = scrollId;
-    let anyChanged = false;
-    let primary = this.getOffset(scrollId);
-    let depth = 0;
-
-    while (cur !== 0 && depth < 16) {
-      if (Math.abs(remX) <= 1e-6 && Math.abs(remY) <= 1e-6) break;
-      depth += 1;
-      const st = this.states.get(cur);
-      if (!st) break;
-      const [l, t, r, b] = st.node.viewportRect;
-      const maxX = Math.max(0, st.node.contentW - (r - l));
-      const maxY = Math.max(0, st.node.contentH - (b - t));
-      const nextX = Math.min(maxX, Math.max(0, st.predictedX + remX));
-      const nextY = Math.min(maxY, Math.max(0, st.predictedY + remY));
-      const usedX = nextX - st.predictedX;
-      const usedY = nextY - st.predictedY;
-      if (Math.abs(usedX) > 1e-6 || Math.abs(usedY) > 1e-6) {
-        st.predictedX = nextX;
-        st.predictedY = nextY;
-        st.lastLocalSeq = seq;
-        st.lastLocalTimeMs = now;
-        if (!anyChanged) {
-          primary = { x: nextX, y: nextY };
-        }
-        anyChanged = true;
-        remX -= usedX;
-        remY -= usedY;
-      }
-      const parent = st.node.parentScrollId;
-      if (parent === cur) break;
-      cur = parent;
+    const st = this.states.get(scrollId);
+    if (!st) return { x: 0, y: 0, changed: false };
+    const next = this.offsetAfter(st, st.predictedX, st.predictedY, deltaX, deltaY);
+    const changed =
+      Math.abs(next.x - st.predictedX) > SCROLL_EPSILON ||
+      Math.abs(next.y - st.predictedY) > SCROLL_EPSILON;
+    if (changed) {
+      st.predictedX = next.x;
+      st.predictedY = next.y;
+      st.lastLocalSeq = seq;
+      st.lastLocalTimeMs = now;
     }
-    return { x: primary.x, y: primary.y, changed: anyChanged };
+    return { x: st.predictedX, y: st.predictedY, changed };
+  }
+
+  /** Whether `st` would move by (`deltaX`, `deltaY`) on either axis (cc's `CanConsumeDelta`). */
+  private canConsume(st: ScrollState, deltaX: number, deltaY: number, at?: ScrollAt): boolean {
+    if (deltaX === 0 && deltaY === 0) return true;
+    const from =
+      at && at.scrollId === st.node.scrollId ? at : { x: st.predictedX, y: st.predictedY };
+    const next = this.offsetAfter(st, from.x, from.y, deltaX, deltaY);
+    return (
+      Math.abs(next.x - from.x) > SCROLL_EPSILON || Math.abs(next.y - from.y) > SCROLL_EPSILON
+    );
+  }
+
+  /**
+   * Where `st` stands after scrolling by (`deltaX`, `deltaY`) from (`x`, `y`): held to its
+   * scroll range, and unmoved on an axis it does not scroll.
+   */
+  private offsetAfter(
+    st: ScrollState,
+    x: number,
+    y: number,
+    deltaX: number,
+    deltaY: number,
+  ): { x: number; y: number } {
+    const [l, t, r, b] = st.node.viewportRect;
+    const maxX = Math.max(0, st.node.contentW - (r - l));
+    const maxY = Math.max(0, st.node.contentH - (b - t));
+    const along = (from: number, delta: number, max: number) =>
+      max > SCROLL_EPSILON ? Math.min(max, Math.max(0, from + delta)) : from;
+    return { x: along(x, deltaX, maxX), y: along(y, deltaY, maxY) };
+  }
+
+  /**
+   * The scroller a wheel event goes on to when `st` cannot take it: its parent, or for a
+   * scroller at the top of the tree (one inside position: fixed, say) the viewport.
+   */
+  private parentState(st: ScrollState, viewport: ScrollState | null): ScrollState | undefined {
+    const parent = st.node.parentScrollId;
+    if (parent !== 0 && parent !== st.node.scrollId) return this.states.get(parent);
+    return st === viewport || !viewport ? undefined : viewport;
+  }
+
+  /**
+   * The viewport's scroller, which ends every walk: the largest top-level scroller that fills
+   * the view from its corner. Null when the document does not scroll.
+   */
+  private viewportState(): ScrollState | null {
+    let best: ScrollState | null = null;
+    let bestArea = -1;
+    for (const st of this.states.values()) {
+      const [l, t, r, b] = st.node.viewportRect;
+      if (st.node.parentScrollId !== 0 || l !== 0 || t !== 0) continue;
+      const area = Math.max(0, r - l) * Math.max(0, b - t);
+      if (area > bestArea) {
+        best = st;
+        bestArea = area;
+      }
+    }
+    return best;
   }
 
   getOffset(scrollId: number): { x: number; y: number } {
@@ -275,80 +348,155 @@ export class ScrollPredictor {
   }
 }
 
-export interface CoalescedScroll {
+/**
+ * A packet of wheel deltas on its way to the browser, where it arrives as one wheel event.
+ */
+export interface ScrollPacket {
+  /** The last input it carries; the browser acknowledges that. */
   seq: bigint;
+  /** The scroller under the pointer. */
   scrollId: number;
+  /** The scroller Chromium moves with it (`ScrollPredictor.latchFor`); 0 when none. */
+  latchId: number;
   x: number;
   y: number;
   deltaX: number;
   deltaY: number;
+  /** Where the latched scroller stands here after it. */
   predX: number;
   predY: number;
+  /** Where the latched scroller stood when the packet began. */
+  baseX: number;
+  baseY: number;
+}
+
+export interface ScrollWireState {
+  pending: ScrollPacket | null;
+  lastFlushMs: number;
 }
 
 /**
- * Coalesces high-frequency (60-120Hz) touch/wheel scroll deltas into ~30Hz network
- * packets while local ScrollPredictor continues rendering every frame at 120fps.
- * Prevents flooding remote Chromium with 120 mouseWheel + BeginMainFrame cycles/sec
- * on pages with scroll-linked headers/progress bars.
+ * Scrolls locally at once and sends the browser the same scrolls, coalescing 60-120Hz touch
+ * and wheel deltas into ~30Hz packets so remote Chromium is not flooded with 120 mouseWheel +
+ * BeginMainFrame cycles a second on pages with scroll-linked headers or progress bars.
+ *
+ * Chromium picks the scroller for each packet from the packet's summed delta, so each local
+ * delta goes to the scroller the packet will move: a delta that would change that choice starts
+ * a packet of its own. Packets leave on the core's clock (`host.now()`, at inputs and display
+ * frames), never on a timer, so a replay cuts them, and so scrolls, exactly as the live view did.
  */
-export class ScrollWireCoalescer {
-  private pending: CoalescedScroll | null = null;
-  private timerId: ReturnType<typeof setTimeout> | null = null;
-  private lastFlushMs = 0;
+export class ScrollWire {
+  private pending: ScrollPacket | null = null;
+  private lastFlushMs = Number.MIN_SAFE_INTEGER;
+  private readonly predictor: ScrollPredictor;
+  private readonly send: (packet: ScrollPacket) => void;
   private readonly intervalMs: number;
-  private readonly onFlush: (ev: CoalescedScroll) => void;
 
-  constructor(onFlush: (ev: CoalescedScroll) => void, intervalMs = 33) {
-    this.onFlush = onFlush;
+  constructor(
+    predictor: ScrollPredictor,
+    send: (packet: ScrollPacket) => void,
+    intervalMs = 33,
+  ) {
+    this.predictor = predictor;
+    this.send = send;
     this.intervalMs = intervalMs;
   }
 
-  enqueue(ev: CoalescedScroll): void {
-    if (this.pending && this.pending.scrollId !== ev.scrollId) {
-      this.flush();
+  /**
+   * A wheel delta at (`x`, `y`) over the scroller `scrollId` (`ScrollPredictor.hitTest`):
+   * scrolls what Chromium will scroll with it and queues it for the browser. Returns whether
+   * anything moved here.
+   */
+  wheel(
+    scrollId: number,
+    x: number,
+    y: number,
+    deltaX: number,
+    deltaY: number,
+    seq: bigint,
+    now: number,
+  ): boolean {
+    let packet = this.pending;
+    if (packet && !this.joins(packet, scrollId, deltaX, deltaY)) {
+      this.flush(now);
+      packet = null;
     }
-    if (this.pending) {
-      this.pending.seq = ev.seq;
-      this.pending.x = ev.x;
-      this.pending.y = ev.y;
-      this.pending.deltaX += ev.deltaX;
-      this.pending.deltaY += ev.deltaY;
-      this.pending.predX = ev.predX;
-      this.pending.predY = ev.predY;
-    } else {
-      this.pending = { ...ev };
+    if (!packet) {
+      const latchId = this.predictor.latchFor(scrollId, deltaX, deltaY) ?? 0;
+      const base = this.predictor.getOffset(latchId);
+      packet = {
+        seq,
+        scrollId,
+        latchId,
+        x,
+        y,
+        deltaX: 0,
+        deltaY: 0,
+        predX: base.x,
+        predY: base.y,
+        baseX: base.x,
+        baseY: base.y,
+      };
+      this.pending = packet;
     }
-
-    const now = performance.now();
-    const elapsed = now - this.lastFlushMs;
-    if (elapsed >= this.intervalMs) {
-      this.flush();
-    } else if (this.timerId === null) {
-      this.timerId = setTimeout(() => {
-        this.timerId = null;
-        this.flush();
-      }, Math.max(1, Math.ceil(this.intervalMs - elapsed)));
+    let changed = false;
+    if (packet.latchId !== 0) {
+      const moved = this.predictor.scrollBy(packet.latchId, deltaX, deltaY, seq, now);
+      changed = moved.changed;
+      packet.predX = moved.x;
+      packet.predY = moved.y;
     }
+    packet.seq = seq;
+    packet.x = x;
+    packet.y = y;
+    packet.deltaX += deltaX;
+    packet.deltaY += deltaY;
+    this.tick(now);
+    return changed;
   }
 
-  flush(): void {
-    if (this.timerId !== null) {
-      clearTimeout(this.timerId);
-      this.timerId = null;
-    }
-    const ev = this.pending;
-    if (!ev) return;
-    this.pending = null;
-    this.lastFlushMs = performance.now();
-    this.onFlush(ev);
+  /** Sends the packet being built once a packet interval has passed since the last. */
+  tick(now: number): void {
+    if (this.pending && now - this.lastFlushMs >= this.intervalMs) this.flush(now);
   }
 
+  /** Drops what has not been sent: the tab it was for is gone. */
   reset(): void {
-    if (this.timerId !== null) {
-      clearTimeout(this.timerId);
-      this.timerId = null;
-    }
     this.pending = null;
+  }
+
+  captureState(): ScrollWireState {
+    return {
+      pending: this.pending ? { ...this.pending } : null,
+      lastFlushMs: this.lastFlushMs,
+    };
+  }
+
+  restoreState(state: ScrollWireState | undefined): void {
+    this.pending = state?.pending ? { ...state.pending } : null;
+    this.lastFlushMs = state?.lastFlushMs ?? Number.MIN_SAFE_INTEGER;
+  }
+
+  /**
+   * Whether a delta can ride in `packet`: it is over the same scroller, and Chromium, handed
+   * the packet's sum with it from where the packet began, still moves the scroller it moves.
+   */
+  private joins(packet: ScrollPacket, scrollId: number, deltaX: number, deltaY: number): boolean {
+    if (packet.scrollId !== scrollId) return false;
+    const latchId =
+      this.predictor.latchFor(scrollId, packet.deltaX + deltaX, packet.deltaY + deltaY, {
+        scrollId: packet.latchId,
+        x: packet.baseX,
+        y: packet.baseY,
+      }) ?? 0;
+    return latchId === packet.latchId;
+  }
+
+  private flush(now: number): void {
+    const packet = this.pending;
+    if (!packet) return;
+    this.pending = null;
+    this.lastFlushMs = now;
+    this.send(packet);
   }
 }

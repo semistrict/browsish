@@ -1,0 +1,239 @@
+// Which scroller a wheel event moves, as Chromium decides it (cc's InputHandler::FindNodeToLatch
+// and ScrollLatchedScroller), how deltas are packed for the browser so each packet moves what
+// moved here, and the touch rails that keep a vertical swipe vertical.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { ScrollPredictor, ScrollWire } from "../src/renderer/scroll.ts";
+import { ScrollRails } from "../src/renderer/scroll_rails.ts";
+
+const PAGE = 1;
+const ROW = 2;
+
+/**
+ * A phone-sized page (430x775) with a horizontally scrolling, snapping card row: the layout of
+ * report R-AVUI6D4ZB8LUR (claude.ai/explore), where a vertical swipe over the row did nothing
+ * in Chromium while the viewer scrolled the page.
+ */
+function pageWithRow({ rowX = 0 } = {}) {
+  const pred = new ScrollPredictor();
+  pred.syncFromServer(
+    [
+      {
+        scrollId: PAGE,
+        parentScrollId: 0,
+        viewportRect: [0, 0, 430, 775],
+        contentW: 430,
+        contentH: 3964,
+        scrollX: 0,
+        scrollY: 800,
+      },
+      {
+        scrollId: ROW,
+        parentScrollId: PAGE,
+        // Document space: the row sits at y = 1400..1650, on screen at 600..850 at scrollY 800.
+        viewportRect: [12, 1400, 418, 1650],
+        contentW: 9008,
+        contentH: 250,
+        scrollX: rowX,
+        scrollY: 0,
+      },
+    ],
+    0n,
+    0,
+  );
+  return pred;
+}
+
+test("a wheel event goes to the innermost scroller that can take it, on either axis", () => {
+  const pred = pageWithRow();
+  assert.equal(pred.hitTest(312, 652), ROW);
+  // The report's swipe: a pixel of rightward drift hands the whole event to the row.
+  assert.equal(pred.latchFor(ROW, 1.3, 17.7), ROW);
+  // Straight down: the row cannot take it, so the page does.
+  assert.equal(pred.latchFor(ROW, 0, 22), PAGE);
+  // Leftward drift with the row at its start: the row cannot go left, so the page does.
+  assert.equal(pred.latchFor(ROW, -1.3, 23), PAGE);
+  // ... but once the row has room to its left, it takes that event too.
+  assert.equal(pageWithRow({ rowX: 40 }).latchFor(ROW, -1.3, 23), ROW);
+  // A zero delta latches where it lands.
+  assert.equal(pred.latchFor(ROW, 0, 0), ROW);
+});
+
+test("only the latched scroller moves: what it cannot take is dropped", () => {
+  const pred = pageWithRow();
+  const moved = pred.scrollBy(ROW, 1.3, 17.7, 1n, 0);
+  assert.equal(moved.changed, true);
+  assert.deepEqual(pred.getOffset(ROW), { x: 1.3, y: 0 });
+  assert.deepEqual(pred.getOffset(PAGE), { x: 0, y: 800 });
+});
+
+test("a scroller at the top of the tree hands what it cannot take to the viewport", () => {
+  const pred = new ScrollPredictor();
+  pred.syncFromServer(
+    [
+      {
+        scrollId: PAGE,
+        parentScrollId: 0,
+        viewportRect: [0, 0, 400, 800],
+        contentW: 400,
+        contentH: 3000,
+        scrollX: 0,
+        scrollY: 0,
+      },
+      {
+        // A menu in position: fixed scrolls with nothing, so it sits at the top of the tree.
+        scrollId: 7,
+        parentScrollId: 0,
+        viewportRect: [0, 100, 200, 300],
+        contentW: 200,
+        contentH: 600,
+        scrollX: 0,
+        scrollY: 0,
+      },
+    ],
+    0n,
+    0,
+  );
+  assert.equal(pred.hitTest(50, 150), 7);
+  assert.equal(pred.latchFor(7, 0, 500), 7);
+  pred.scrollBy(7, 0, 500, 1n, 0);
+  assert.deepEqual(pred.getOffset(7), { x: 0, y: 400 });
+  // At its end the menu cannot go further down, and the next event goes on to the page.
+  assert.equal(pred.latchFor(7, 0, 10), PAGE);
+  assert.equal(pred.latchFor(7, 0, -10), 7);
+});
+
+test("when the document does not scroll, a wheel an inner scroller cannot take moves nothing", () => {
+  const pred = new ScrollPredictor();
+  pred.syncFromServer(
+    [
+      {
+        // The app's own scrolling pane below a 60 px header; the document itself is not scrollable.
+        scrollId: 4,
+        parentScrollId: 0,
+        viewportRect: [0, 60, 430, 775],
+        contentW: 430,
+        contentH: 4000,
+        scrollX: 0,
+        scrollY: 0,
+      },
+    ],
+    0n,
+    0,
+  );
+  assert.equal(pred.latchFor(4, 0, 40), 4);
+  assert.equal(pred.latchFor(4, 0, -40), null);
+});
+
+test("packets carry deltas that move the same scroller, and split where Chromium would choose another", () => {
+  const pred = pageWithRow();
+  const sent = [];
+  const wire = new ScrollWire(pred, (packet) => sent.push({ ...packet }), 33);
+
+  // The first delta of a swipe leaves at once, alone, so the browser chooses with it as we did.
+  assert.equal(wire.wheel(ROW, 312, 652, 0, 10, 1n, 1000), true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].latchId, PAGE);
+  assert.deepEqual([sent[0].deltaX, sent[0].deltaY], [0, 10]);
+
+  // Within the packet interval, deltas join the packet being built...
+  wire.wheel(ROW, 312, 652, 0, 10, 2n, 1008);
+  assert.equal(sent.length, 1);
+  // ... unless, summed with it, Chromium would hand them to another scroller: that delta
+  // starts a packet of its own, and moves the row here.
+  wire.wheel(ROW, 312, 652, 2, 10, 3n, 1016);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].latchId, PAGE);
+  assert.deepEqual([sent[1].deltaX, sent[1].deltaY, sent[1].seq], [0, 10, 2n]);
+  assert.deepEqual(pred.getOffset(PAGE), { x: 0, y: 820 });
+  assert.deepEqual(pred.getOffset(ROW), { x: 2, y: 0 });
+
+  // Packets leave on the core's clock, at the next display frame past the interval.
+  wire.tick(1040);
+  assert.equal(sent.length, 2);
+  wire.tick(1049);
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2].latchId, ROW);
+  assert.deepEqual([sent[2].deltaX, sent[2].deltaY, sent[2].predX], [2, 10, 2]);
+});
+
+test("a packet joins deltas judged from where its scroller stood when it began", () => {
+  const pred = pageWithRow({ rowX: 3 });
+  const sent = [];
+  const wire = new ScrollWire(pred, (packet) => sent.push({ ...packet }), 33);
+  wire.wheel(ROW, 312, 652, 0, 5, 1n, 0);
+  // Row at 3: a leftward delta of 2 goes to the row, and moves it to 1.
+  wire.wheel(ROW, 312, 652, -2, 5, 2n, 10);
+  assert.deepEqual(pred.getOffset(ROW), { x: 1, y: 0 });
+  // Summed, the packet's -4 from 3 still leaves the row room to move: it joins.
+  wire.wheel(ROW, 312, 652, -2, 5, 3n, 20);
+  assert.equal(sent.length, 1);
+  wire.tick(40);
+  assert.equal(sent.length, 2);
+  assert.deepEqual([sent[1].latchId, sent[1].deltaX, sent[1].predX], [ROW, -4, 0]);
+});
+
+test("the packet being built is state: a restored wire carries on exactly as the live one", () => {
+  const live = pageWithRow();
+  const liveSent = [];
+  const wire = new ScrollWire(live, (packet) => liveSent.push({ ...packet }), 33);
+  wire.wheel(ROW, 312, 652, 0, 10, 1n, 1000);
+  wire.wheel(ROW, 312, 652, 0, 10, 2n, 1010);
+  const state = structuredClone(wire.captureState());
+  const scroll = structuredClone(live.captureState());
+
+  const replayed = new ScrollPredictor();
+  replayed.restoreState(scroll);
+  const replaySent = [];
+  const again = new ScrollWire(replayed, (packet) => replaySent.push({ ...packet }), 33);
+  again.restoreState(state);
+
+  for (const w of [wire, again]) {
+    w.wheel(ROW, 312, 652, 3, 10, 3n, 1020);
+    w.tick(1060);
+  }
+  assert.deepEqual(replaySent, liveSent.slice(1));
+  assert.deepEqual(replayed.getOffset(ROW), live.getOffset(ROW));
+  assert.deepEqual(replayed.getOffset(PAGE), live.getOffset(PAGE));
+});
+
+test("a drag that sets out vertically drops its sideways jitter, and so does its fling", () => {
+  const rails = new ScrollRails(8, 430, 932);
+  rails.down(300, 600);
+  rails.move(301, 590);
+  assert.equal(rails.current, "vertical");
+  assert.deepEqual(rails.scroll(1.3, 17.7), { dx: 0, dy: 17.7 });
+  assert.deepEqual(rails.scroll(-0.7, 10), { dx: 0, dy: 10 });
+  assert.deepEqual(rails.fling(-0.2, 0.9), { vx: 0, vy: 0.9 });
+});
+
+test("a diagonal drag is not railed, and a railed drag that strays a channel off its axis breaks free", () => {
+  const diagonal = new ScrollRails(8, 430, 932);
+  diagonal.down(0, 0);
+  diagonal.move(7, 7);
+  diagonal.move(20, 20);
+  assert.equal(diagonal.current, "free");
+  assert.deepEqual(diagonal.scroll(5, 5), { dx: 5, dy: 5 });
+
+  const rails = new ScrollRails(8, 430, 932);
+  rails.down(0, 0);
+  rails.move(1, 12);
+  assert.equal(rails.current, "vertical");
+  // The channel on a 430x932 display is about 25.6 px of sideways travel in all.
+  for (let i = 0; i < 5; i++) assert.deepEqual(rails.scroll(5, 1), { dx: 0, dy: 1 });
+  assert.deepEqual(rails.scroll(5, 1), { dx: 5, dy: 1 });
+  assert.equal(rails.current, "free");
+});
+
+test("travelling a channel along the rail forgives the sideways wander so far", () => {
+  const rails = new ScrollRails(8, 430, 932);
+  rails.down(0, 0);
+  rails.move(0, 12);
+  for (let i = 0; i < 20; i++) {
+    // 4 px sideways per 30 px down never adds up to a channel before the count restarts.
+    assert.deepEqual(rails.scroll(4, 30), { dx: 0, dy: 30 });
+  }
+  assert.equal(rails.current, "vertical");
+});

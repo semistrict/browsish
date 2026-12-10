@@ -3,6 +3,7 @@
 
 import type { ServerMessage } from "../bvs/types";
 import type { RendererState } from "./engine";
+import type { ScrollWireState } from "./scroll";
 import type { RemoteViewCommands } from "./worker-protocol";
 
 /** What happened to the session's connection to the browser. */
@@ -37,4 +38,6 @@ export interface CoreState {
   inputSeq: bigint;
   lastActiveTabId: number;
   renderer: RendererState;
+  /** The scroll packet being built; absent in recordings made before packets were state. */
+  scrollWire?: ScrollWireState;
 }

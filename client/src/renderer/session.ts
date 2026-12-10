@@ -56,7 +56,7 @@ import {
 } from "./engine";
 import type { RenderHost } from "./host";
 import type { LayerPainters } from "./paint_probe";
-import { ScrollWireCoalescer } from "./scroll";
+import { ScrollWire } from "./scroll";
 import type {
   RecordingExport,
   RemoteSessionConfig,
@@ -127,7 +127,7 @@ async function probeSupportedVideoCodecs(): Promise<number> {
 
 export class RemoteSession {
   private readonly transport: SessionLink;
-  private readonly scrollCoalescer: ScrollWireCoalescer;
+  private readonly scrollWire: ScrollWire;
   private inputSeq = 0n;
   private viewport: { w: number; h: number; dpr: number };
   private initialRoute: string | null;
@@ -170,6 +170,7 @@ export class RemoteSession {
     this.sessionMode = readSessionModeParam(config.wsUrl);
     renderer.resize(config.viewportW, config.viewportH, config.dpr);
     renderer.setKineticStepHandler((x, y, dx, dy) => this.wheel(x, y, dx, dy));
+    renderer.setFrameTickHandler((now) => this.scrollWire.tick(now));
     renderer.setWillCompositeHandler((snap) => this.emitFrameScroll(snap));
     renderer.setKeyframeRequestHandler((surfaceId) => {
       if (!this.connected) return;
@@ -193,17 +194,17 @@ export class RemoteSession {
         this.transport.send(encodeMediaFeedback(kbps, this.supportedVideoCodecs, 0n));
       }
     }, 2000) as unknown as number;
-    this.scrollCoalescer = new ScrollWireCoalescer((ev) => {
+    this.scrollWire = new ScrollWire(renderer.scroll, (packet) => {
       this.transport.send(
         encodeScrollEvent(
-          ev.seq,
-          ev.scrollId,
-          ev.x,
-          ev.y,
-          ev.deltaX,
-          ev.deltaY,
-          ev.predX,
-          ev.predY,
+          packet.seq,
+          packet.scrollId,
+          packet.x,
+          packet.y,
+          packet.deltaX,
+          packet.deltaY,
+          packet.predX,
+          packet.predY,
         ),
       );
     });
@@ -349,6 +350,7 @@ export class RemoteSession {
       inputSeq: this.inputSeq,
       lastActiveTabId: this.lastActiveTabId,
       renderer: this.renderer.captureState(),
+      scrollWire: this.scrollWire.captureState(),
     };
   }
 
@@ -357,6 +359,7 @@ export class RemoteSession {
     this.inputSeq = state.inputSeq;
     this.lastActiveTabId = state.lastActiveTabId;
     this.renderer.restoreState(state.renderer);
+    this.scrollWire.restoreState(state.scrollWire);
   }
 
   private take(input: CoreInput, decoded?: ServerMessage): boolean {
@@ -692,7 +695,7 @@ export class RemoteSession {
   }
 
   private resetScrollState(): void {
-    this.scrollCoalescer.reset();
+    this.scrollWire.reset();
     this.renderer.cancelFling();
     this.renderer.scroll.reset();
     this.renderer.resetViewZoom();
@@ -737,32 +740,18 @@ export class RemoteSession {
     this.transport.send(encodePointerEvent(this.inputSeq, kind, button, x, y, modifiers));
   }
 
-  /** Scrolls locally at once (optimistic prediction) and tells the server, coalesced. */
+  /**
+   * Scrolls locally at once (optimistic prediction), moving what Chromium will move, and tells
+   * the server, coalesced.
+   */
   private wheel(x: number, y: number, deltaX: number, deltaY: number): void {
     const scrollId = this.renderer.scroll.hitTest(x, y);
     if (scrollId === null) return;
     this.inputSeq += 1n;
-    const pred = this.renderer.scroll.applyLocalDelta(
-      scrollId,
-      deltaX,
-      deltaY,
-      this.inputSeq,
-      this.host.now(),
-    );
-    if (pred.changed) {
+    if (this.scrollWire.wheel(scrollId, x, y, deltaX, deltaY, this.inputSeq, this.host.now())) {
       this.renderer.noteLocalScroll();
       this.renderer.markDirty();
     }
-    this.scrollCoalescer.enqueue({
-      seq: this.inputSeq,
-      scrollId,
-      x,
-      y,
-      deltaX,
-      deltaY,
-      predX: pred.x,
-      predY: pred.y,
-    });
   }
 
   private cancelFling(): void {
@@ -902,7 +891,7 @@ export class RemoteSession {
       this.mpScrollTimer = null;
     }
     this.transport.close();
-    this.scrollCoalescer.reset();
+    this.scrollWire.reset();
     this.renderer.destroy();
   }
 }

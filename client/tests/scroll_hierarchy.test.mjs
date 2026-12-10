@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { ScrollPredictor } from "../src/renderer/scroll.ts";
 
-test("nested horizontal table tracks parent scroll and chains vertical wheel deltas", () => {
+test("nested horizontal table tracks parent scroll; each wheel event moves one scroller", () => {
   const pred = new ScrollPredictor();
   pred.syncFromServer(
     [
@@ -35,20 +35,24 @@ test("nested horizontal table tracks parent scroll and chains vertical wheel del
   assert.deepEqual(pred.getScreenViewportRect(6), [32, 400, 608, 520]);
   assert.equal(pred.hitTest(320, 450), 6);
 
-  // Vertical wheel over the horizontally-scrollable table must chain up to parent doc (scrollId=3).
-  const res = pred.applyLocalDelta(6, 0, 80, 1n, 0);
+  // A vertical wheel over the horizontally-scrollable table goes on to the document (scrollId=3),
+  // which the table rides along with.
+  assert.equal(pred.latchFor(6, 0, 80), 3);
+  const res = pred.scrollBy(3, 0, 80, 1n, 0);
   assert.equal(res.changed, true);
   assert.deepEqual(pred.getOffset(6), { x: 0, y: 0 });
   assert.deepEqual(pred.getOffset(3), { x: 0, y: 380 });
   assert.deepEqual(pred.getCumulativeOffset(6), { x: 0, y: 380 });
   assert.deepEqual(pred.getScreenViewportRect(6), [32, 320, 608, 440]);
 
-  // Diagonal trackpad wheel (dx=25, dy=40) scrolls table horizontally and page vertically.
-  const diag = pred.applyLocalDelta(6, 25, 40, 2n, 0);
+  // A diagonal wheel (dx=25, dy=40) the table can take part of goes to the table alone, as in
+  // Chromium: its vertical part is dropped, not passed on to the document.
+  assert.equal(pred.latchFor(6, 25, 40), 6);
+  const diag = pred.scrollBy(6, 25, 40, 2n, 0);
   assert.equal(diag.changed, true);
   assert.deepEqual(pred.getOffset(6), { x: 25, y: 0 });
-  assert.deepEqual(pred.getOffset(3), { x: 0, y: 420 });
-  assert.deepEqual(pred.getCumulativeOffset(6), { x: 25, y: 420 });
+  assert.deepEqual(pred.getOffset(3), { x: 0, y: 380 });
+  assert.deepEqual(pred.getCumulativeOffset(6), { x: 25, y: 380 });
 });
 
 test("stickyOffset clamps cleanly across engage, pinned, and disengage thresholds", () => {
@@ -72,15 +76,15 @@ test("stickyOffset clamps cleanly across engage, pinned, and disengage threshold
 
   assert.deepEqual(pred.stickyOffset(sticky), { x: 0, y: 0 });
 
-  pred.applyLocalDelta(3, 0, 150, 1n, 0);
+  pred.scrollBy(3, 0, 150, 1n, 0);
   assert.deepEqual(pred.stickyOffset(sticky), { x: 0, y: 0 });
 
   // Cross stick threshold (y = 200 -> 350): sticky offset grows 1:1 with scroll.
-  pred.applyLocalDelta(3, 0, 200, 2n, 0);
+  pred.scrollBy(3, 0, 200, 2n, 0);
   assert.deepEqual(pred.stickyOffset(sticky), { x: 0, y: 150 });
 
   // Cross disengage threshold (y = 1400 > 1200): clamps at endY - startY = 1000.
-  pred.applyLocalDelta(3, 0, 1050, 3n, 0);
+  pred.scrollBy(3, 0, 1050, 3n, 0);
   assert.deepEqual(pred.stickyOffset(sticky), { x: 0, y: 1000 });
 });
 
@@ -122,6 +126,6 @@ test("hitTest intersects ancestor viewports so clipped descendants cannot steal 
   assert.equal(pred.getClippedScreenViewportRect(3), null);
   assert.equal(pred.hitTest(100, 200), 1);
 
-  pred.applyLocalDelta(2, 0, 100, 1n, 0);
+  pred.scrollBy(2, 0, 100, 1n, 0);
   assert.equal(pred.hitTest(100, 100), 3);
 });

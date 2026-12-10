@@ -1,3 +1,5 @@
+import { ScrollRails } from "./scroll_rails";
+
 export const MIN_VIEW_ZOOM = 0.5;
 export const MAX_VIEW_ZOOM = 4.0;
 export const VIEW_ZOOM_STOPS = [
@@ -490,7 +492,8 @@ type GestureState = "idle" | "pending" | "scroll" | "longpress" | "pinch" | "pin
 /**
  * Unified touch gesture recognizer for `#surface`:
  * - Single-finger tap (<8px) with clickCount + double-tap reset when zoomed
- * - Single-finger 1:1 scroll (>=8px) with 80ms velocity tracking + rAF kinetic momentum fling
+ * - Single-finger 1:1 scroll (>=8px) with 80ms velocity tracking + rAF kinetic momentum fling,
+ *   railed to the axis the drag set out along (scroll_rails.ts)
  * - Long-press (>=520ms stationary) dispatching synthetic `contextmenu` on canvas
  * - Two-finger pinch-to-zoom + simultaneous two-finger pan at 120fps
  */
@@ -500,6 +503,11 @@ export class TouchController {
   private readonly activePointers = new Map<number, TouchPoint>();
   private readonly velocity = new VelocityTracker();
   private readonly kinetic = new KineticScroller();
+  private readonly rails = new ScrollRails(
+    TOUCH_SLOP_PX,
+    globalThis.screen?.width ?? 0,
+    globalThis.screen?.height ?? 0,
+  );
 
   private state: GestureState = "idle";
   private primaryPointerId: number | null = null;
@@ -642,6 +650,7 @@ export class TouchController {
       this.primaryPointerId = e.pointerId;
       this.startX = pt.x;
       this.startY = pt.y;
+      this.rails.down(pt.x, pt.y);
       this.startClientX = e.clientX;
       this.startClientY = e.clientY;
       this.startScreenX = e.screenX;
@@ -715,6 +724,7 @@ export class TouchController {
     }
 
     if (e.pointerId !== this.primaryPointerId) return;
+    this.rails.move(pt.x, pt.y);
 
     if (this.state === "pending") {
       const travel = Math.hypot(pt.x - this.startX, pt.y - this.startY);
@@ -730,9 +740,7 @@ export class TouchController {
         this.lastX = pt.x;
         this.lastY = pt.y;
         this.velocity.addSample(pt.x, pt.y, this.sampleTime(e));
-        if (dx !== 0 || dy !== 0) {
-          this.callbacks.onScroll(this.scrollAnchorX, this.scrollAnchorY, -dx, -dy);
-        }
+        this.scrollBy(-dx, -dy);
       }
       return;
     }
@@ -743,11 +751,18 @@ export class TouchController {
       this.lastX = pt.x;
       this.lastY = pt.y;
       this.velocity.addSample(pt.x, pt.y, this.sampleTime(e));
-      if (dx !== 0 || dy !== 0) {
-        this.callbacks.onScroll(this.scrollAnchorX, this.scrollAnchorY, -dx, -dy);
-      }
+      this.scrollBy(-dx, -dy);
     }
   };
+
+  /** Scrolls by a drag's delta, railed to the axis the drag set out along. */
+  private scrollBy(deltaX: number, deltaY: number): void {
+    if (deltaX === 0 && deltaY === 0) return;
+    const { dx, dy } = this.rails.scroll(deltaX, deltaY);
+    if (dx !== 0 || dy !== 0) {
+      this.callbacks.onScroll(this.scrollAnchorX, this.scrollAnchorY, dx, dy);
+    }
+  }
 
   private readonly onPointerUp = (e: PointerEvent): void => {
     if (e.pointerType !== "touch") return;
@@ -831,9 +846,8 @@ export class TouchController {
       const vel = this.velocity.getVelocity(this.sampleTime(e));
       const anchorX = this.scrollAnchorX;
       const anchorY = this.scrollAnchorY;
-      const vx = -vel.vx;
-      const vy = -vel.vy;
-      // Scroll direction is opposite to finger movement direction.
+      // Scroll direction is opposite to finger movement direction; the fling keeps the drag's rail.
+      const { vx, vy } = this.rails.fling(-vel.vx, -vel.vy);
       // When unzoomed, delegate kinetic fling directly into the renderer/Worker's own
       // rAF loop so physics and compositing are 100% phase-locked with zero postMessage hops.
       if (!this.callbacks.isZoomed() && this.callbacks.onFling?.(anchorX, anchorY, vx, vy)) {
