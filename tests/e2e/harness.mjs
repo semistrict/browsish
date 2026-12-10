@@ -98,9 +98,17 @@ export function spawnGroup(bin, args, { onStopped } = {}) {
 
 /**
  * Starts `bin` in Browsish mode with Chrome's DevTools port, on `profile` (kept on stop)
- * or a fresh profile (removed on stop).
+ * or a fresh profile (removed on stop). `clientDir` serves that web client build instead of the
+ * one built into `bin`.
  */
-export async function startBrowsish({ bin, port, cdpPort, startUrl = "about:blank", profile }) {
+export async function startBrowsish({
+  bin,
+  port,
+  cdpPort,
+  startUrl = "about:blank",
+  profile,
+  clientDir,
+}) {
   const ownProfile = !profile;
   profile ??= await fs.mkdtemp(path.join(os.tmpdir(), "browsish-e2e-profile-"));
   const { stop } = spawnGroup(
@@ -112,6 +120,7 @@ export async function startBrowsish({ bin, port, cdpPort, startUrl = "about:blan
       `--remote-debugging-port=${cdpPort}`,
       "--remote-debugging-address=127.0.0.1",
       "--no-sandbox",
+      ...(clientDir ? ["--client-dir", clientDir] : []),
     ],
     {
       // Chrome's helper processes may still be flushing the profile briefly.

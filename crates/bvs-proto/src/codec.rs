@@ -1283,9 +1283,17 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
                 w.f32(l.filter_blur_sigma);
                 w.f32(l.backdrop_blur_sigma);
             }
-            // Optional backward-compatible trailing sticky constraint table.
+            // Optional backward-compatible trailing tables, each read only by decoders that know
+            // it: sticky constraints, then how each scroll node takes wheel input. A decoder
+            // stops at the tables it does not know, so the sticky table (empty, if need be) is
+            // written whenever the scroll input table follows it.
             let sticky_count = layers.iter().filter(|l| l.sticky.is_some()).count();
-            if sticky_count > 0 {
+            let scroll_inputs: Option<Vec<u8>> = scroll_nodes
+                .iter()
+                .map(|s| s.input.map(ScrollInput::to_bits))
+                .collect();
+            let scroll_inputs = scroll_inputs.filter(|bits| !bits.is_empty());
+            if sticky_count > 0 || scroll_inputs.is_some() {
                 w.u16(sticky_count as u16);
                 for (idx, l) in layers.iter().enumerate() {
                     if let Some(st) = l.sticky {
@@ -1296,6 +1304,12 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
                         w.f32(st.start_y);
                         w.f32(st.end_y);
                     }
+                }
+            }
+            if let Some(bits) = scroll_inputs {
+                w.u16(bits.len() as u16);
+                for b in bits {
+                    w.u8(b);
                 }
             }
             MSG_SCENE_FRAME
@@ -1717,6 +1731,7 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                     content_h: r.f32()?,
                     scroll_x: r.f32()?,
                     scroll_y: r.f32()?,
+                    input: None,
                 });
             }
             let l_count = r.u16()? as usize;
@@ -1776,6 +1791,16 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                     };
                     if let Some(layer) = layers.get_mut(layer_idx) {
                         layer.sticky = Some(st);
+                    }
+                }
+            }
+            if r.remaining() >= 2 {
+                let count = r.u16()? as usize;
+                let _ = r.checked_cap(count, 1)?;
+                for i in 0..count {
+                    let bits = r.u8()?;
+                    if let Some(node) = scroll_nodes.get_mut(i) {
+                        node.input = Some(ScrollInput::from_bits(bits));
                     }
                 }
             }

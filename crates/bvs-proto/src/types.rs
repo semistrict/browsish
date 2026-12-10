@@ -452,6 +452,66 @@ pub struct ScrollNode {
     pub content_h: f32,
     pub scroll_x: f32,
     pub scroll_y: f32,
+    /// How the scroller takes wheel input; None when the browser did not say (older builds).
+    pub input: Option<ScrollInput>,
+}
+
+/// What a scroller does with wheel input, as Chromium decides it (its cc `ScrollNode`): which
+/// axes the user may scroll, whether it is the viewport, and its `overscroll-behavior`. Viewers
+/// need it to move the scroller Chromium moves with each wheel event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollInput {
+    pub user_scrollable_x: bool,
+    pub user_scrollable_y: bool,
+    /// The visual viewport, which scrolls when pinch-zoomed.
+    pub inner_viewport: bool,
+    /// The layout viewport: the document's own scroller.
+    pub outer_viewport: bool,
+    pub overscroll_x: OverscrollBehavior,
+    pub overscroll_y: OverscrollBehavior,
+}
+
+/// CSS `overscroll-behavior` on one axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverscrollBehavior {
+    #[default]
+    Auto,
+    Contain,
+    None,
+}
+
+impl ScrollInput {
+    /// Packed in one byte: bit 0 user-scrollable x, bit 1 y, bit 2 inner viewport, bit 3 outer
+    /// viewport, bits 4-5 overscroll-behavior x, bits 6-7 y (0 auto, 1 contain, 2 none).
+    pub fn to_bits(self) -> u8 {
+        let osb = |b: OverscrollBehavior| match b {
+            OverscrollBehavior::Auto => 0u8,
+            OverscrollBehavior::Contain => 1,
+            OverscrollBehavior::None => 2,
+        };
+        u8::from(self.user_scrollable_x)
+            | (u8::from(self.user_scrollable_y) << 1)
+            | (u8::from(self.inner_viewport) << 2)
+            | (u8::from(self.outer_viewport) << 3)
+            | (osb(self.overscroll_x) << 4)
+            | (osb(self.overscroll_y) << 6)
+    }
+
+    pub fn from_bits(bits: u8) -> Self {
+        let osb = |v: u8| match v & 3 {
+            1 => OverscrollBehavior::Contain,
+            2 => OverscrollBehavior::None,
+            _ => OverscrollBehavior::Auto,
+        };
+        Self {
+            user_scrollable_x: bits & 1 != 0,
+            user_scrollable_y: bits & 2 != 0,
+            inner_viewport: bits & 4 != 0,
+            outer_viewport: bits & 8 != 0,
+            overscroll_x: osb(bits >> 4),
+            overscroll_y: osb(bits >> 6),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
