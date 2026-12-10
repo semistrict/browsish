@@ -133,7 +133,11 @@ xcrun --sdk "${SDK_NAME}" swiftc \
   -o "${APP_BUNDLE}/${APP_NAME}"
 
 echo "==> Generating iOS app icons & Info.plist..."
-sed "s/\$(PRODUCT_MODULE_NAME)/${APP_NAME}/g" "${IOS_SRC}/Info.plist" > "${APP_BUNDLE}/Info.plist"
+sed \
+  -e "s/\$(PRODUCT_MODULE_NAME)/${APP_NAME}/g" \
+  -e "s/\$(MARKETING_VERSION)/0.1.0/g" \
+  -e "s/\$(CURRENT_PROJECT_VERSION)/1/g" \
+  "${IOS_SRC}/Info.plist" > "${APP_BUNDLE}/Info.plist"
 printf "APPL????" > "${APP_BUNDLE}/PkgInfo"
 
 python3 - "${APP_BUNDLE}" <<'PY'
