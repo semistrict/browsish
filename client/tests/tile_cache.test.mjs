@@ -10,12 +10,15 @@ import { BVS_MAGIC, BVS_VERSION } from "../src/bvs/types.ts";
 import {
   computeTileGrid,
   floorDiv,
-  GPU_TILE_PX,
+  GPU_TILE_H,
+  GPU_TILE_W,
   GpuTileCache,
+  LayerStabilityTracker,
   MAX_VISIBLE_TILES_PER_DRAW,
   shouldUseOffscreenWorker,
   tileKey,
 } from "../src/renderer/tile_cache.ts";
+import { collectTransferBuffers } from "../src/transport/io_transfer.ts";
 
 function fakeImg(id) {
   return {
@@ -36,23 +39,28 @@ test("floorDiv handles negative coordinates cleanly", () => {
   assert.equal(floorDiv(-513, 512), -2);
 });
 
-test("computeTileGrid partitions visible physical pixels and rejects empty or oversized grids", () => {
-  // iPhone Pro 393x852 @ 3x DPR = 1179x2556 physical px -> 3 x 5 = 15 tiles at 512px
+test("computeTileGrid partitions visible physical pixels into wide strip tiles and rejects tiny, empty, or oversized grids", () => {
+  // iPhone Pro 393x852 @ 3x DPR = 1179x2556 physical px -> 1 strip wide (1280px) x 7 strips tall (384px)
   const grid = computeTileGrid([0, 0, 393, 10000], [0, 0, 393, 852], 3, 3);
   assert.ok(grid);
+  assert.equal(grid.tileW, GPU_TILE_W);
+  assert.equal(grid.tileH, GPU_TILE_H);
   assert.equal(grid.tx0, 0);
-  assert.equal(grid.tx1, 2);
+  assert.equal(grid.tx1, 0);
   assert.equal(grid.ty0, 0);
-  assert.equal(grid.ty1, 4);
+  assert.equal(grid.ty1, Math.floor((2556 - 1) / GPU_TILE_H));
   assert.equal(grid.scaleXQ, 768);
   assert.equal(grid.scaleYQ, 768);
+
+  // Tiny icon/badge layer below MIN_TILED_AREA_PX -> null (draw directly without FBO churn)
+  assert.equal(computeTileGrid([0, 0, 32, 32], [0, 0, 32, 32], 3, 3), null);
 
   // Completely scrolled past visible area -> null
   assert.equal(computeTileGrid([0, 0, 393, 200], [0, 500, 393, 900], 3, 3), null);
 
   // Pathological zoom producing > MAX_VISIBLE_TILES_PER_DRAW tiles -> null
-  const hugeW = (MAX_VISIBLE_TILES_PER_DRAW + 4) * GPU_TILE_PX;
-  assert.equal(computeTileGrid([0, 0, hugeW, 1024], [0, 0, hugeW, 1024], 1, 1), null);
+  const hugeW = (MAX_VISIBLE_TILES_PER_DRAW + 4) * GPU_TILE_W;
+  assert.equal(computeTileGrid([0, 0, hugeW, GPU_TILE_H], [0, 0, hugeW, GPU_TILE_H], 1, 1), null);
 
   // Negative local coordinates produce negative tile indices
   const neg = computeTileGrid([-200, -100, 200, 100], [-200, -100, 200, 100], 2, 2);
@@ -61,6 +69,49 @@ test("computeTileGrid partitions visible physical pixels and rejects empty or ov
   assert.equal(neg.tx1, 0);
   assert.equal(neg.ty0, -1);
   assert.equal(neg.ty1, 0);
+});
+
+test("LayerStabilityTracker marks rapidly mutating layers volatile and recovers after quiet window", () => {
+  const tracker = new LayerStabilityTracker();
+  assert.equal(tracker.isVolatile(7n, 1000), false);
+  tracker.recordMutation(7n, 1000);
+  tracker.recordMutation(7n, 1200);
+  assert.equal(tracker.isVolatile(7n, 1200), false);
+  tracker.recordMutation(7n, 1400);
+  assert.equal(tracker.isVolatile(7n, 1400), true);
+  // Once animations settle past the volatile window, tiling resumes.
+  assert.equal(tracker.isVolatile(7n, 3100), false);
+  tracker.delete(7n);
+  assert.equal(tracker.isVolatile(7n, 3100), false);
+});
+
+test("collectTransferBuffers transfers frame and distinct decoded payload buffers without duplicates", () => {
+  const frame = new ArrayBuffer(32);
+  // Uncompressed DisplayList viewing into `frame` -> only 1 unique buffer transferred.
+  const sameBufMsg = {
+    kind: "DefineDisplayList",
+    displayListId: 1n,
+    bounds: [0, 0, 100, 100],
+    ops: [],
+    lazyOps: { opCount: 0, bytes: new Uint8Array(frame, 8, 16) },
+  };
+  const sameList = collectTransferBuffers(frame, sameBufMsg);
+  assert.equal(sameList.length, 1);
+  assert.equal(sameList[0], frame);
+
+  // Zstd-decompressed DisplayList backed by its own buffer -> both frame and payload buffer transferred.
+  const payload = new Uint8Array(64);
+  const diffBufMsg = {
+    kind: "DefineDisplayList",
+    displayListId: 2n,
+    bounds: [0, 0, 100, 100],
+    ops: [],
+    lazyOps: { opCount: 1, bytes: payload },
+  };
+  const diffList = collectTransferBuffers(frame, diffBufMsg);
+  assert.equal(diffList.length, 2);
+  assert.equal(diffList[0], frame);
+  assert.equal(diffList[1], payload.buffer);
 });
 
 test("GpuTileCache evicts LRU entries down to 75% budget and deletes every evicted image", () => {

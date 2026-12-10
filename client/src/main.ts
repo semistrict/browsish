@@ -2412,6 +2412,7 @@ async function boot() {
         onContextMenu(ev);
         break;
       case "scrollSync":
+        a11yOverlay.noteScrollActivity();
         onScrollSync(
           ev.localX,
           ev.localY,

@@ -45,6 +45,7 @@ import { encodeRecording } from "../recorder/recording";
 import { NET_PROFILES, type NetSimStats } from "../transport/netsim";
 import type { TransportCallbacks } from "../transport/ws";
 import { BvsAutoTransport, type TransportKind } from "../transport/wt";
+import { IoWorkerTransport, type IoWorkerCallbacks } from "../transport/io_worker_client";
 import { readSessionModeParam, type SessionJoinMode } from "../session_conflict";
 import type { CoreInput, CoreState, LinkEvent } from "./core";
 import {
@@ -66,6 +67,8 @@ import type {
 } from "./worker-protocol";
 
 export type RemoteViewEmit = (event: RemoteViewEvent, transfer?: Transferable[]) => void;
+
+type SessionTransportCallbacks = TransportCallbacks & Pick<IoWorkerCallbacks, "onDecodedFrame">;
 
 /** What a session needs of its connection to the browser (`BvsAutoTransport` when live). */
 export interface SessionLink {
@@ -163,7 +166,7 @@ export class RemoteSession {
     private readonly emit: RemoteViewEmit,
     /** The live session's recorder; null when replaying. */
     private readonly recorder: FlightRecorder | null,
-    link: (callbacks: TransportCallbacks) => SessionLink,
+    link: (callbacks: SessionTransportCallbacks) => SessionLink,
   ) {
     this.viewport = { w: config.viewportW, h: config.viewportH, dpr: config.dpr };
     this.initialRoute = config.initialRoute;
@@ -219,6 +222,8 @@ export class RemoteSession {
       onSessionTakenOver: (reason) =>
         this.take({ kind: "link", event: { type: "sessionTakenOver", reason } }),
       onFrame: (frame, wireBytes) => this.receive(frame, wireBytes),
+      onDecodedFrame: (frame, msg, wireBytes, decodeMs, bitmapPromise) =>
+        this.receiveDecoded(frame, msg, wireBytes, decodeMs, bitmapPromise),
     });
     recorder?.attach({
       state: () => this.captureState(),
@@ -238,22 +243,38 @@ export class RemoteSession {
       config.record ? { record: true, maxBytes: config.record.maxBytes } : { record: false },
     );
     const useNativeImageDecode = !forceSoftware && typeof createImageBitmap === "function";
+    const useIoWorker = mode === "MainThread" && typeof Worker === "function";
     const renderer = await BrowsishRenderer.create(
       recorder,
       canvas,
       mode,
       useNativeImageDecode,
       forceSoftware,
+      !useIoWorker,
     );
-    return new RemoteSession(renderer, recorder, config, emit, recorder, (callbacks) =>
-      new BvsAutoTransport(
+    return new RemoteSession(renderer, recorder, config, emit, recorder, (callbacks) => {
+      if (useIoWorker) {
+        try {
+          return new IoWorkerTransport(
+            config.wsUrl,
+            config.wtUrl,
+            config.wtCertHashBase64,
+            config.netProfile,
+            useNativeImageDecode,
+            callbacks,
+          );
+        } catch (err) {
+          console.warn("IO worker unavailable; falling back to main-thread transport:", err);
+        }
+      }
+      return new BvsAutoTransport(
         config.wsUrl,
         config.wtUrl,
         config.wtCertHashBase64,
         config.netProfile,
         callbacks,
-      ),
-    );
+      );
+    });
   }
 
   /** A session that replays a recording: it has no connection, and `host` plays time back. */
@@ -362,9 +383,13 @@ export class RemoteSession {
     this.scrollWire.restoreState(state.scrollWire);
   }
 
-  private take(input: CoreInput, decoded?: ServerMessage): boolean {
+  private take(
+    input: CoreInput,
+    decoded?: ServerMessage,
+    bitmapPromise?: Promise<ImageBitmap>,
+  ): boolean {
     this.recorder?.record(input, decoded);
-    return this.applyInput(input, decoded);
+    return this.applyInput(input, decoded, bitmapPromise);
   }
 
   /** A frame from the transport: decoded once, then taken as an input. */
@@ -381,7 +406,23 @@ export class RemoteSession {
     this.take({ kind: "server", frame }, msg);
   }
 
-  private applyInput(input: CoreInput, decoded: ServerMessage | undefined): boolean {
+  /** A frame already zstd-decompressed and decoded in the dedicated IO Worker. */
+  private receiveDecoded(
+    frame: ArrayBuffer,
+    msg: ServerMessage,
+    wireBytes: number,
+    decodeMs: number,
+    bitmapPromise?: Promise<ImageBitmap>,
+  ): void {
+    this.renderer.recordWireBytes(wireBytes, decodeMs);
+    this.take({ kind: "server", frame }, msg, bitmapPromise);
+  }
+
+  private applyInput(
+    input: CoreInput,
+    decoded: ServerMessage | undefined,
+    bitmapPromise?: Promise<ImageBitmap>,
+  ): boolean {
     switch (input.kind) {
       case "server": {
         let msg = decoded;
@@ -393,7 +434,7 @@ export class RemoteSession {
             return true;
           }
         }
-        this.renderer.handleMessage(msg);
+        this.renderer.handleMessage(msg, bitmapPromise);
         this.onServerMessage(msg);
         return true;
       }
@@ -749,7 +790,7 @@ export class RemoteSession {
     if (scrollId === null) return;
     this.inputSeq += 1n;
     if (this.scrollWire.wheel(scrollId, x, y, deltaX, deltaY, this.inputSeq, this.host.now())) {
-      this.renderer.noteLocalScroll();
+      this.renderer.noteLocalScroll(deltaY);
       this.renderer.markDirty();
     }
   }

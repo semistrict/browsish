@@ -151,6 +151,10 @@ export class A11yOverlay {
   private lastAssertiveText = "";
   private nodeCount = 0;
   private treeSeq = 0n;
+  private lastScrollActivityMs = 0;
+  private pendingUpdate: { treeSeq: bigint; focusedNodeId: number; nodes: AxNode[] } | null = null;
+  private flushTimer: number | null = null;
+  private idleHandle: number | null = null;
 
   constructor(root: HTMLElement, onAction: A11yActionCallback) {
     this.root = root;
@@ -176,10 +180,84 @@ export class A11yOverlay {
     return { nodeCount: this.nodeCount, treeSeq: Number(this.treeSeq) };
   }
 
+  /** Marks active scroll/fling so heavy DOM rebuilds defer until scrolling settles. */
+  noteScrollActivity(nowMs = performance.now()): void {
+    this.lastScrollActivityMs = nowMs;
+    if (this.pendingUpdate && this.flushTimer === null && this.idleHandle === null) {
+      this.scheduleDeferredFlush();
+    }
+  }
+
   update(treeSeq: bigint, focusedNodeId: number, nodes: AxNode[]): void {
     this.treeSeq = treeSeq;
     this.nodeCount = nodes.length;
 
+    const prevFocusedEl = document.activeElement as HTMLElement | null;
+    const focusWasInside = !!(prevFocusedEl && this.root.contains(prevFocusedEl));
+    if (focusWasInside) {
+      this.cancelDeferredFlush();
+      this.pendingUpdate = null;
+      this.applyUpdate(focusedNodeId, nodes);
+      return;
+    }
+
+    // Coalesce burst A11yTree snapshots and keep 1,000+-node DOM rebuilds off active scroll frames.
+    this.pendingUpdate = { treeSeq, focusedNodeId, nodes };
+    this.scheduleDeferredFlush();
+  }
+
+  private cancelDeferredFlush(): void {
+    if (this.flushTimer !== null) {
+      window.clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    if (this.idleHandle !== null) {
+      const cancelIdle = (
+        window as unknown as { cancelIdleCallback?: (id: number) => void }
+      ).cancelIdleCallback;
+      cancelIdle?.(this.idleHandle);
+      this.idleHandle = null;
+    }
+  }
+
+  private scheduleDeferredFlush(): void {
+    if (this.flushTimer !== null || this.idleHandle !== null) return;
+    const quietDelayMs = 300;
+    const elapsed = performance.now() - this.lastScrollActivityMs;
+    const waitMs = Math.max(80, quietDelayMs - elapsed);
+    this.flushTimer = window.setTimeout(() => {
+      this.flushTimer = null;
+      if (!this.pendingUpdate) return;
+      const sinceScroll = performance.now() - this.lastScrollActivityMs;
+      if (sinceScroll < quietDelayMs) {
+        this.scheduleDeferredFlush();
+        return;
+      }
+      const run = () => {
+        this.idleHandle = null;
+        const next = this.pendingUpdate;
+        if (!next) return;
+        if (performance.now() - this.lastScrollActivityMs < quietDelayMs) {
+          this.scheduleDeferredFlush();
+          return;
+        }
+        this.pendingUpdate = null;
+        this.applyUpdate(next.focusedNodeId, next.nodes);
+      };
+      const reqIdle = (
+        window as unknown as {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        }
+      ).requestIdleCallback;
+      if (typeof reqIdle === "function") {
+        this.idleHandle = reqIdle(run, { timeout: 500 });
+      } else {
+        run();
+      }
+    }, waitMs);
+  }
+
+  private applyUpdate(focusedNodeId: number, nodes: AxNode[]): void {
     const prevFocusedEl = document.activeElement as HTMLElement | null;
     const focusWasInside = !!(prevFocusedEl && this.root.contains(prevFocusedEl));
     const prevFocusedBackendId = focusWasInside

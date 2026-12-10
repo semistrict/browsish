@@ -38,9 +38,10 @@ import { ScrollPredictor, type ScrollPredictorState } from "./scroll";
 import {
   computeTileGrid,
   GPU_TILE_BUDGET_BYTES,
-  GPU_TILE_PX,
   GpuTileCache,
+  LayerStabilityTracker,
   MIN_TILED_OP_COUNT,
+  type TileGrid,
   tileKey,
 } from "./tile_cache";
 import {
@@ -82,12 +83,21 @@ const MAX_PROBED_OPS = 600;
 const COMPILE_CHUNK_OPS = 128;
 
 /**
- * Cap new GPU tile FBO allocations per frame so cold loads, resizes, and fast scroll
- * jumps never trigger a 15-FBO stall (especially in WebKit's IPC GPU process where each
- * FBO creation does a synchronous glCheckFramebufferStatus round-trip).
+ * Cap new GPU strip-tile FBO allocations per frame so cold loads, resizes, and fast scroll
+ * jumps never trigger a burst of WebKit GPU-process glCheckFramebufferStatus stalls.
  */
-const MAX_NEW_TILES_PER_FRAME = 3;
+const MAX_NEW_TILES_PER_FRAME = 2;
 const NEW_TILE_BUDGET_MS = 4;
+
+interface PrewarmTileCandidate {
+  dlId: bigint;
+  pic: SkPicture;
+  grid: TileGrid;
+  tx: number;
+  ty: number;
+  effSx: number;
+  effSy: number;
+}
 
 interface PictureMeta {
   cullRect: Rect;
@@ -338,11 +348,19 @@ export class BrowsishRenderer {
   private pendingImageDependents = new Map<bigint, DisplayListDependent[]>();
   private pictureDependents = new Map<bigint, DisplayListDependent[]>();
   private pendingEvictedImages = new Set<bigint>();
+  private pendingBitmapUploads = new Map<
+    bigint,
+    { bitmap: ImageBitmap; declaredDims: ImageDimensions }
+  >();
   private pendingDisplayLists = new Map<bigint, DisplayListSource>();
   private activeCompile: ActiveCompile | null = null;
   private pictures = new Map<bigint, SkPicture>();
   private pictureMeta = new Map<bigint, PictureMeta>();
   private tileCache: GpuTileCache<SkImage>;
+  private readonly layerStability = new LayerStabilityTracker();
+  private lastScrollDirY = 1;
+  private frameRasterizedTiles = 0;
+  private prewarmCandidate: PrewarmTileCandidate | null = null;
   private imageDecoder: OffThreadImageDecoder;
   private fontCache = new Map<bigint, Map<number, SkFont>>();
   private fontCacheCount = 0;
@@ -415,6 +433,7 @@ export class BrowsishRenderer {
     backend: "WebGL2" | "Software",
     useNativeImageDecode: boolean,
     forceSoftware: boolean,
+    preferImageWorker: boolean,
   ) {
     this.ck = ck;
     this.canvasEl = canvasEl;
@@ -443,7 +462,9 @@ export class BrowsishRenderer {
     this.tileCache = new GpuTileCache<SkImage>(
       isSmallScreen ? GPU_TILE_BUDGET_BYTES.phone : GPU_TILE_BUDGET_BYTES.desktop,
     );
-    this.imageDecoder = new OffThreadImageDecoder(useNativeImageDecode && mode === "MainThread");
+    this.imageDecoder = new OffThreadImageDecoder(
+      preferImageWorker && useNativeImageDecode && mode === "MainThread",
+    );
     this.stopFrames = host.frames((now) => this.frame(now));
   }
 
@@ -457,6 +478,7 @@ export class BrowsishRenderer {
     mode: RenderMode = "MainThread",
     useNativeImageDecode = false,
     forceSoftware = false,
+    preferImageWorker = true,
   ): Promise<BrowsishRenderer> {
     const ck = await loadCanvasKit();
     const { surface, backend, grContext } = BrowsishRenderer.makeSurface(
@@ -475,6 +497,7 @@ export class BrowsishRenderer {
       backend,
       useNativeImageDecode,
       forceSoftware,
+      preferImageWorker,
     );
   }
 
@@ -667,8 +690,10 @@ export class BrowsishRenderer {
     this.dirty = true;
   }
 
-  noteLocalScroll(): void {
+  noteLocalScroll(deltaY = 0): void {
     this.lastLocalScrollMs = this.host.now();
+    if (deltaY > 0.5) this.lastScrollDirY = 1;
+    else if (deltaY < -0.5) this.lastScrollDirY = -1;
   }
 
   setKineticStepHandler(fn: (x: number, y: number, dx: number, dy: number) => void): void {
@@ -695,6 +720,8 @@ export class BrowsishRenderer {
     const ok = this.kinetic.setVelocity(vxPxPerMs, vyPxPerMs);
     if (ok) {
       this.lastLocalScrollMs = this.kineticLastTickMs;
+      if (vyPxPerMs > 0.01) this.lastScrollDirY = 1;
+      else if (vyPxPerMs < -0.01) this.lastScrollDirY = -1;
     }
     return ok;
   }
@@ -756,7 +783,7 @@ export class BrowsishRenderer {
     return font;
   }
 
-  handleMessage(msg: ServerMessage): void {
+  handleMessage(msg: ServerMessage, predecodedBitmap?: Promise<ImageBitmap>): void {
     switch (msg.kind) {
       case "DefineFont": {
         const copy = new Uint8Array(msg.data).buffer;
@@ -777,6 +804,7 @@ export class BrowsishRenderer {
         // If EvictResources arrived ahead of a delayed DefineImage on the separate image stream,
         // consume the one-shot tombstone and drop the stale image instead of leaking it.
         if (this.pendingEvictedImages.delete(msg.imageId)) {
+          predecodedBitmap?.then((b) => b.close(), () => {});
           break;
         }
         const declaredDims: ImageDimensions = [msg.width, msg.height];
@@ -796,42 +824,27 @@ export class BrowsishRenderer {
           );
           if (img) this.commitDecodedImage(msg.imageId, img);
           this.recordImageDecodeMs(performance.now() - t0);
-        } else if (this.useNativeImageDecode && typeof createImageBitmap === "function") {
-          // Off-thread native PNG/JPEG/WebP/AVIF decode + eager one-shot GPU texture upload
-          // so ImageBitmaps are closed immediately instead of staying pinned lazily.
+        } else if (
+          predecodedBitmap ||
+          (this.useNativeImageDecode && typeof createImageBitmap === "function")
+        ) {
+          // Off-thread native PNG/JPEG/WebP/AVIF decode + budgeted per-frame GPU texture upload
+          // so image bursts on heavy news pages never stall a single WebGL2 frame.
           const imageId = msg.imageId;
           const mime = IMAGE_MIME[msg.encoding] ?? "image/png";
+          const decodePromise = predecodedBitmap ?? this.imageDecoder.decode(msg.data, mime);
           this.host.settle(
-            this.imageDecoder.decode(msg.data, mime),
+            decodePromise,
             (bitmap) => {
               // The tuple also identifies the definition that started this decode.
               if (this.imageDeclaredDims.get(imageId) !== declaredDims) {
                 bitmap.close();
                 return;
               }
-              const tUpload = performance.now();
-              let img: SkImage | null = null;
-              let shouldCloseBitmap = true;
-              if (this.backend === "WebGL2") {
-                try {
-                  img = this.surface.makeImageFromTextureSource(bitmap);
-                } catch {
-                  img = null;
-                }
-                if (!img) {
-                  img = this.ck.MakeLazyImageFromTextureSource(bitmap);
-                  shouldCloseBitmap = false;
-                }
-              } else {
-                img = this.ck.MakeImageFromCanvasImageSource(bitmap);
-              }
-              if (shouldCloseBitmap) {
-                bitmap.close();
-              }
-              if (img) {
-                this.commitDecodedImage(imageId, img);
-              }
-              this.recordImageDecodeMs(performance.now() - tUpload);
+              const prevQueued = this.pendingBitmapUploads.get(imageId);
+              if (prevQueued) prevQueued.bitmap.close();
+              this.pendingBitmapUploads.set(imageId, { bitmap, declaredDims });
+              this.dirty = true;
             },
             () => {
               if (this.imageDeclaredDims.get(imageId) === declaredDims) {
@@ -885,6 +898,11 @@ export class BrowsishRenderer {
           if (!this.imageDeclaredDims.delete(id)) {
             this.pendingEvictedImages.add(id);
           }
+          const queued = this.pendingBitmapUploads.get(id);
+          if (queued) {
+            queued.bitmap.close();
+            this.pendingBitmapUploads.delete(id);
+          }
           this.images.get(id)?.delete();
           this.images.delete(id);
           this.pendingImageDependents.delete(id);
@@ -897,6 +915,7 @@ export class BrowsishRenderer {
           this.pendingDisplayLists.delete(id);
           this.dlGeneration.delete(id);
           this.tileCache.invalidateDisplayList(id);
+          this.layerStability.delete(id);
           this.pictures.get(id)?.delete();
           this.pictures.delete(id);
           this.pictureMeta.delete(id);
@@ -910,7 +929,7 @@ export class BrowsishRenderer {
         break;
       }
       case "UpdateExternalTexture": {
-        this.handleExternalTexture(msg);
+        this.handleExternalTexture(msg, predecodedBitmap);
         break;
       }
       case "PresentExternalTexture": {
@@ -992,6 +1011,47 @@ export class BrowsishRenderer {
     }
   }
 
+  private isExternalSurfaceVisible(surfaceId: bigint): boolean {
+    const scene = this.latestScene;
+    if (!scene) return true;
+    const visTop = this.multiplayerActive ? this.mpScrollY : 0;
+    const visBottom = this.multiplayerActive
+      ? this.mpScrollY + Math.max(scene.viewportH, this.cssHeight)
+      : scene.viewportH;
+    let found = false;
+    for (let i = 0; i < scene.layers.length; i++) {
+      const layer = scene.layers[i];
+      if (layer.payload.kind !== "ExternalTexture" || layer.payload.surfaceId !== surfaceId) {
+        continue;
+      }
+      found = true;
+      const [sx, kx, tx, ky, sy, ty] = layer.transform;
+      if (kx !== 0 || ky !== 0 || sx <= 0 || sy <= 0) return true;
+      let offX = 0;
+      let offY = 0;
+      if (layer.scrollId !== 0) {
+        const off = this.scroll.getCumulativeOffset(layer.scrollId);
+        offX = off.x;
+        offY = off.y;
+      }
+      if (layer.sticky) {
+        const st = this.scroll.stickyOffset(layer.sticky);
+        offX -= st.x;
+        offY -= st.y;
+      }
+      const r = layer.payload.dstRect;
+      const l = r[0] * sx + tx - offX;
+      const t = r[1] * sy + ty - offY;
+      const right = r[2] * sx + tx - offX;
+      const bottom = r[3] * sy + ty - offY;
+      if (right >= 0 && bottom >= visTop && l <= scene.viewportW && t <= visBottom) {
+        return true;
+      }
+    }
+    // If not yet placed in a scene, stay conservative and let the next frame present when ready.
+    return !found;
+  }
+
   private setExternalTextureImage(
     surfaceId: bigint,
     img: SkImage | null,
@@ -1013,7 +1073,9 @@ export class BrowsishRenderer {
       this.externalVideoFrames.delete(surfaceId);
     }
     this.externalTextures.set(surfaceId, img);
-    this.dirty = true;
+    if (this.isExternalSurfaceVisible(surfaceId)) {
+      this.dirty = true;
+    }
   }
 
   private displayDecodedVideoFrame(surfaceId: bigint, frame: VideoFrame): void {
@@ -1194,6 +1256,7 @@ export class BrowsishRenderer {
 
   private handleExternalTexture(
     msg: Extract<ServerMessage, { kind: "UpdateExternalTexture" }>,
+    predecodedBitmap?: Promise<ImageBitmap>,
   ): void {
     const surfaceId = msg.surfaceId;
     this.externalSurfaceLastSeenFrame.set(surfaceId, {
@@ -1227,20 +1290,28 @@ export class BrowsishRenderer {
       // Compressed frame (1=JPEG, 2=WebP, 3=PNG)
       const mime =
         msg.codec === 1 ? "image/jpeg" : msg.codec === 2 ? "image/webp" : "image/png";
-      if (typeof createImageBitmap === "function") {
-        const copy = new Uint8Array(msg.data);
-        this.host.settle(
-          createImageBitmap(new Blob([copy], { type: mime })),
-          (bitmap) => {
-            const img =
-              this.backend === "WebGL2"
-                ? this.ck.MakeLazyImageFromTextureSource(bitmap)
-                : this.ck.MakeImageFromCanvasImageSource(bitmap);
-            if (this.backend !== "WebGL2") bitmap.close();
-            this.setExternalTextureImage(surfaceId, img);
-            this.externalVideoFramesDecoded += 1;
-          },
-        );
+      if (predecodedBitmap || typeof createImageBitmap === "function") {
+        const decodePromise = predecodedBitmap ?? this.imageDecoder.decode(msg.data, mime);
+        this.host.settle(decodePromise, (bitmap) => {
+          let img: SkImage | null = null;
+          let shouldCloseBitmap = true;
+          if (this.backend === "WebGL2") {
+            try {
+              img = this.surface.makeImageFromTextureSource(bitmap);
+            } catch {
+              img = null;
+            }
+            if (!img) {
+              img = this.ck.MakeLazyImageFromTextureSource(bitmap);
+              shouldCloseBitmap = false;
+            }
+          } else {
+            img = this.ck.MakeImageFromCanvasImageSource(bitmap);
+          }
+          if (shouldCloseBitmap) bitmap.close();
+          this.setExternalTextureImage(surfaceId, img);
+          this.externalVideoFramesDecoded += 1;
+        });
       } else {
         this.setExternalTextureImage(surfaceId, this.ck.MakeImageFromEncoded(msg.data));
         this.externalVideoFramesDecoded += 1;
@@ -1494,6 +1565,7 @@ export class BrowsishRenderer {
 
   /** Compiles every display list waiting to be. */
   compilePending(): void {
+    this.flushPendingBitmapUploads(Infinity);
     this.flushPendingDisplayLists(Infinity);
   }
 
@@ -1541,6 +1613,9 @@ export class BrowsishRenderer {
       this.activeCompile = null;
     }
     this.tileCache.clear();
+    this.layerStability.clear();
+    for (const q of this.pendingBitmapUploads.values()) q.bitmap.close();
+    this.pendingBitmapUploads.clear();
     for (const f of this.blurFilterCache.values()) f.delete();
     this.blurFilterCache.clear();
     for (const p of this.pictures.values()) p.delete();
@@ -1574,6 +1649,9 @@ export class BrowsishRenderer {
   }
 
   private storePicture(id: bigint, pic: SkPicture, hasNonSrcOver: boolean, opCount: number): void {
+    if (this.pictures.has(id)) {
+      this.layerStability.recordMutation(id, this.host.now());
+    }
     this.tileCache.invalidateDisplayList(id);
     this.pictures.set(id, pic);
     const cr = pic.cullRect();
@@ -1666,6 +1744,86 @@ export class BrowsishRenderer {
     };
   }
 
+  private enqueueDependentDisplayList(dep: DisplayListDependent): boolean {
+    if (this.dlGeneration.get(dep.id) !== dep.gen || !this.pictures.has(dep.id)) {
+      return false;
+    }
+    if (!this.pendingDisplayLists.has(dep.id)) {
+      this.pendingDisplayLists.set(dep.id, {
+        bounds: dep.bounds,
+        ops: dep.ops,
+        lazyOps: dep.lazyOps,
+      });
+    }
+    return true;
+  }
+
+  private enqueuePictureDependents(childId: bigint): void {
+    const parents = this.pictureDependents.get(childId);
+    if (!parents) return;
+    const stillLive: DisplayListDependent[] = [];
+    for (const p of parents) {
+      if (this.dlGeneration.get(p.id) !== p.gen) continue;
+      stillLive.push(p);
+      this.enqueueDependentDisplayList(p);
+    }
+    if (stillLive.length > 0) this.pictureDependents.set(childId, stillLive);
+    else this.pictureDependents.delete(childId);
+  }
+
+  private flushPendingBitmapUploads(budgetMs: number): boolean {
+    if (this.pendingBitmapUploads.size === 0) return false;
+    const budget = this.host.budget(budgetMs);
+    let uploaded = 0;
+    const t0 = performance.now();
+
+    while (budget.more(uploaded) && this.pendingBitmapUploads.size > 0) {
+      const first = this.pendingBitmapUploads.entries().next();
+      if (first.done) break;
+      const [imageId, entry] = first.value;
+      this.pendingBitmapUploads.delete(imageId);
+
+      if (this.imageDeclaredDims.get(imageId) !== entry.declaredDims) {
+        entry.bitmap.close();
+        continue;
+      }
+
+      const tUpload = performance.now();
+      let img: SkImage | null = null;
+      let shouldCloseBitmap = true;
+      if (this.backend === "WebGL2") {
+        try {
+          img = this.surface.makeImageFromTextureSource(entry.bitmap);
+        } catch {
+          img = null;
+        }
+        if (!img) {
+          img = this.ck.MakeLazyImageFromTextureSource(entry.bitmap);
+          shouldCloseBitmap = false;
+        }
+      } else {
+        img = this.ck.MakeImageFromCanvasImageSource(entry.bitmap);
+      }
+      if (shouldCloseBitmap) {
+        entry.bitmap.close();
+      }
+      if (img) {
+        this.commitDecodedImage(imageId, img);
+      }
+      this.recordImageDecodeMs(performance.now() - tUpload);
+      uploaded += 1;
+    }
+
+    budget.end(uploaded);
+    if (this.pendingBitmapUploads.size > 0) {
+      this.dirty = true;
+    }
+    if (uploaded > 0 && performance.now() - t0 > 0) {
+      return true;
+    }
+    return uploaded > 0;
+  }
+
   private flushPendingDisplayLists(budgetMs: number, onlyNew = false): boolean {
     const canResumeActive =
       this.activeCompile !== null && (!onlyNew || !this.pictures.has(this.activeCompile.id));
@@ -1724,7 +1882,10 @@ export class BrowsishRenderer {
         this.activeCompile = null;
         const prev = this.pictures.get(cur.id);
         if (prev) prev.delete();
-        if (pic) this.storePicture(cur.id, pic, cur.hasNonSrcOver, cur.opCount);
+        if (pic) {
+          this.storePicture(cur.id, pic, cur.hasNonSrcOver, cur.opCount);
+          this.enqueuePictureDependents(cur.id);
+        }
         completedAny = true;
       }
     }
@@ -1787,6 +1948,10 @@ export class BrowsishRenderer {
       this.notifyWillComposite(this.latestScene);
     }
 
+    if (!scrolling && this.pendingBitmapUploads.size > 0) {
+      this.flushPendingBitmapUploads(3.5);
+    }
+
     if (this.pendingDisplayLists.size > 0 || this.activeCompile !== null) {
       // While actively scrolling, compile only brand-new layers before composite()
       // so slow full-page recompiles never delay presenting the scrolled frame.
@@ -1807,7 +1972,13 @@ export class BrowsishRenderer {
       };
     }
 
-    // Drain updates to already-cached DisplayLists *after* presenting the frame.
+    // Drain decoded bitmap uploads & updates to already-cached DisplayLists *after* presenting
+    // the frame during active scroll so touch/fling latency stays phase-locked.
+    if (scrolling && this.pendingBitmapUploads.size > 0) {
+      if (this.flushPendingBitmapUploads(1.5)) {
+        this.dirty = true;
+      }
+    }
     if (scrolling && (this.pendingDisplayLists.size > 0 || this.activeCompile !== null)) {
       if (this.flushPendingDisplayLists(3, false)) {
         this.dirty = true;
@@ -1839,9 +2010,13 @@ export class BrowsishRenderer {
     };
   }
 
-  /** Whether nothing waits to be compiled. */
+  /** Whether nothing waits to be compiled or uploaded. */
   isSettled(): boolean {
-    return this.pendingDisplayLists.size === 0 && this.activeCompile === null;
+    return (
+      this.pendingDisplayLists.size === 0 &&
+      this.activeCompile === null &&
+      this.pendingBitmapUploads.size === 0
+    );
   }
 
   /** Waits until every video decoder has put out all it was given. */
@@ -1923,11 +2098,28 @@ export class BrowsishRenderer {
     if (camera.resizeArrived) this.pendingResizeUntilMs = 0;
     // Emit camera transform for direct composite() callers like resize() (deduplicated in session).
     this.emitWillComposite(camera);
+    this.frameRasterizedTiles = 0;
+    this.prewarmCandidate = null;
     this.drawScene(this.surface.getCanvas(), scene, camera);
     this.surface.flush();
     this.lastCompositeMs = performance.now() - t0;
     if (this.lastCompositeMs > this.peakCompositeMs) {
       this.peakCompositeMs = this.lastCompositeMs;
+    }
+    // Pre-warm at most 1 off-screen strip immediately ahead of the scroll direction on fast
+    // frames so upcoming scroll bands hit warm GPU tiles with zero FBO stalls.
+    const cand = this.prewarmCandidate as PrewarmTileCandidate | null;
+    this.prewarmCandidate = null;
+    if (
+      cand &&
+      this.frameRasterizedTiles === 0 &&
+      this.lastCompositeMs < 6 &&
+      this.pendingDisplayLists.size === 0 &&
+      this.activeCompile === null &&
+      this.pendingBitmapUploads.size === 0 &&
+      this.pictures.get(cand.dlId) === cand.pic
+    ) {
+      this.rasterizeTile(cand.dlId, cand.pic, cand.grid, cand.tx, cand.ty, cand.effSx, cand.effSy);
     }
   }
 
@@ -1952,17 +2144,17 @@ export class BrowsishRenderer {
   private rasterizeTile(
     dlId: bigint,
     pic: SkPicture,
-    grid: NonNullable<ReturnType<typeof computeTileGrid>>,
+    grid: TileGrid,
     tx: number,
     ty: number,
     effSx: number,
     effSy: number,
   ): { image: SkImage; localRect: Rect; width: number; height: number } | null {
     const ck = this.ck;
-    const tilePxL = Math.max(tx * GPU_TILE_PX, grid.picPxL);
-    const tilePxT = Math.max(ty * GPU_TILE_PX, grid.picPxT);
-    const tilePxR = Math.min((tx + 1) * GPU_TILE_PX, grid.picPxR);
-    const tilePxB = Math.min((ty + 1) * GPU_TILE_PX, grid.picPxB);
+    const tilePxL = Math.max(tx * grid.tileW, grid.picPxL);
+    const tilePxT = Math.max(ty * grid.tileH, grid.picPxT);
+    const tilePxR = Math.min((tx + 1) * grid.tileW, grid.picPxR);
+    const tilePxB = Math.min((ty + 1) * grid.tileH, grid.picPxB);
     const tw = tilePxR - tilePxL;
     const th = tilePxB - tilePxT;
     if (tw <= 0 || th <= 0) return null;
@@ -2013,6 +2205,7 @@ export class BrowsishRenderer {
     effSy: number,
     pixelAligned: boolean,
   ): boolean {
+    if (this.layerStability.isVolatile(dlId, this.host.now())) return false;
     const grid = computeTileGrid(meta.cullRect, visLocal, effSx, effSy);
     if (!grid) return false;
     const ck = this.ck;
@@ -2047,7 +2240,7 @@ export class BrowsishRenderer {
       // Check if we are out of FBO budget and this entire row is uncached — if so, merge it
       // into a single clipped drawPicture band instead of issuing one drawPicture per tile.
       const outOfBudget =
-        rasterized >= MAX_NEW_TILES_PER_FRAME ||
+        this.frameRasterizedTiles >= MAX_NEW_TILES_PER_FRAME ||
         (rasterized > 0 && performance.now() - t0 >= NEW_TILE_BUDGET_MS);
       if (outOfBudget) {
         let rowHasCached = false;
@@ -2058,10 +2251,10 @@ export class BrowsishRenderer {
           }
         }
         if (!rowHasCached) {
-          const rowPxL = Math.max(grid.tx0 * GPU_TILE_PX, grid.picPxL);
-          const rowPxT = Math.max(ty * GPU_TILE_PX, grid.picPxT);
-          const rowPxR = Math.min((grid.tx1 + 1) * GPU_TILE_PX, grid.picPxR);
-          const rowPxB = Math.min((ty + 1) * GPU_TILE_PX, grid.picPxB);
+          const rowPxL = Math.max(grid.tx0 * grid.tileW, grid.picPxL);
+          const rowPxT = Math.max(ty * grid.tileH, grid.picPxT);
+          const rowPxR = Math.min((grid.tx1 + 1) * grid.tileW, grid.picPxR);
+          const rowPxB = Math.min((ty + 1) * grid.tileH, grid.picPxB);
           if (rowPxR > rowPxL && rowPxB > rowPxT) {
             tailBandLeft = Math.min(tailBandLeft, rowPxL / effSx);
             tailBandTop = Math.min(tailBandTop, rowPxT / effSy);
@@ -2094,13 +2287,14 @@ export class BrowsishRenderer {
         }
 
         if (
-          rasterized < MAX_NEW_TILES_PER_FRAME &&
+          this.frameRasterizedTiles < MAX_NEW_TILES_PER_FRAME &&
           (rasterized === 0 || performance.now() - t0 < NEW_TILE_BUDGET_MS)
         ) {
           this.tileCache.misses += 1;
           const built = this.rasterizeTile(dlId, pic, grid, tx, ty, effSx, effSy);
           if (built) {
             rasterized += 1;
+            this.frameRasterizedTiles += 1;
             this.tileSrcRect[0] = 0;
             this.tileSrcRect[1] = 0;
             this.tileSrcRect[2] = built.width;
@@ -2118,10 +2312,10 @@ export class BrowsishRenderer {
         }
         // Over per-frame FBO budget on a partially-cached row: draw just this tile's rect
         // directly so there is no blank/checkerboard frame and zero overdraw.
-        const tilePxL = Math.max(tx * GPU_TILE_PX, grid.picPxL);
-        const tilePxT = Math.max(ty * GPU_TILE_PX, grid.picPxT);
-        const tilePxR = Math.min((tx + 1) * GPU_TILE_PX, grid.picPxR);
-        const tilePxB = Math.min((ty + 1) * GPU_TILE_PX, grid.picPxB);
+        const tilePxL = Math.max(tx * grid.tileW, grid.picPxL);
+        const tilePxT = Math.max(ty * grid.tileH, grid.picPxT);
+        const tilePxR = Math.min((tx + 1) * grid.tileW, grid.picPxR);
+        const tilePxB = Math.min((ty + 1) * grid.tileH, grid.picPxB);
         if (tilePxR <= tilePxL || tilePxB <= tilePxT) continue;
         const localRect: Rect = [
           tilePxL / effSx,
@@ -2137,6 +2331,21 @@ export class BrowsishRenderer {
     }
 
     flushTailBand();
+
+    // Capture 1 off-screen strip immediately ahead of the scroll direction for post-flush pre-warm.
+    if (!this.prewarmCandidate && this.frameRasterizedTiles === 0) {
+      const nextTy = this.lastScrollDirY >= 0 ? grid.ty1 + 1 : grid.ty0 - 1;
+      const nextTop = Math.max(nextTy * grid.tileH, grid.picPxT);
+      const nextBot = Math.min((nextTy + 1) * grid.tileH, grid.picPxB);
+      if (nextBot > nextTop) {
+        for (let tx = grid.tx0; tx <= grid.tx1; tx++) {
+          if (!this.tileCache.has(tileKey(dlId, grid.scaleXQ, grid.scaleYQ, tx, nextTy))) {
+            this.prewarmCandidate = { dlId, pic, grid, tx, ty: nextTy, effSx, effSy };
+            break;
+          }
+        }
+      }
+    }
     return true;
   }
 
@@ -2402,19 +2611,6 @@ export class BrowsishRenderer {
     canvas.restore();
   }
 
-  private rebuildDisplayListIfCurrent(dep: DisplayListDependent): boolean {
-    if (this.dlGeneration.get(dep.id) !== dep.gen || !this.pictures.has(dep.id)) {
-      return false;
-    }
-    const oldPic = this.pictures.get(dep.id);
-    oldPic?.delete();
-    const compiled = this.compileDisplayList(dep.id, dep.gen, dep);
-    if (compiled) {
-      this.storePicture(dep.id, compiled.pic, compiled.hasNonSrcOver, compiled.opCount);
-    }
-    return true;
-  }
-
   private commitDecodedImage(imageId: bigint, img: SkImage): void {
     const prev = this.images.get(imageId);
     if (prev) prev.delete();
@@ -2422,72 +2618,13 @@ export class BrowsishRenderer {
     const deps = this.pendingImageDependents.get(imageId);
     if (deps) {
       this.pendingImageDependents.delete(imageId);
-      const rebuiltIds: bigint[] = [];
+      // Coalesce image-dependent DisplayList rebuilds into pendingDisplayLists instead of
+      // synchronously recompiling full pages on every single image decode completion.
       for (const dep of deps) {
-        if (this.rebuildDisplayListIfCurrent(dep)) {
-          rebuiltIds.push(dep.id);
-        }
-      }
-      // If a PictureShader child DL was rebuilt, also rebuild any current-generation parent DLs.
-      const visited = new Set<bigint>(rebuiltIds);
-      for (let i = 0; i < rebuiltIds.length; i++) {
-        const childId = rebuiltIds[i];
-        const parents = this.pictureDependents.get(childId);
-        if (!parents) continue;
-        const stillLive: typeof parents = [];
-        for (const p of parents) {
-          if (this.dlGeneration.get(p.id) !== p.gen) continue;
-          stillLive.push(p);
-          if (!visited.has(p.id) && this.rebuildDisplayListIfCurrent(p)) {
-            visited.add(p.id);
-            rebuiltIds.push(p.id);
-          }
-        }
-        if (stillLive.length > 0) this.pictureDependents.set(childId, stillLive);
-        else this.pictureDependents.delete(childId);
+        this.enqueueDependentDisplayList(dep);
       }
     }
     this.dirty = true;
-  }
-
-  private compileDisplayList(
-    id: bigint,
-    gen: number,
-    source: DisplayListSource,
-  ): { pic: SkPicture; hasNonSrcOver: boolean; opCount: number } | null {
-    const ck = this.ck;
-    const recorder = new ck.PictureRecorder();
-    // Pass computeBounds=true so Skia builds an R-Tree BBH inside the SkPicture,
-    // culling off-screen ops in tall documents (e.g. 7,000px articles) during scroll.
-    const canvas = recorder.beginRecording(source.bounds, true);
-    let hasNonSrcOver = false;
-    let opCount = 0;
-    if (source.lazyOps) {
-      const stream = new DisplayListOpStream(source.lazyOps);
-      opCount = stream.opCount;
-      while (stream.hasNext()) {
-        const op = stream.next();
-        if (!hasNonSrcOver && this.opHasNonSrcOver(op)) {
-          hasNonSrcOver = true;
-        }
-        this.registerCompileDeps(id, gen, source, op);
-        this.replayOp(canvas, op);
-      }
-    } else {
-      const ops = source.ops;
-      opCount = ops.length;
-      for (let i = 0; i < ops.length; i++) {
-        const op = ops[i];
-        if (!hasNonSrcOver && this.opHasNonSrcOver(op)) {
-          hasNonSrcOver = true;
-        }
-        this.registerCompileDeps(id, gen, source, op);
-        this.replayOp(canvas, op);
-      }
-    }
-    const pic = recorder.finishRecordingAsPicture();
-    recorder.delete();
-    return pic ? { pic, hasNonSrcOver, opCount } : null;
   }
 
   private fillColor4f(argb: number): Float32Array {

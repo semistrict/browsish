@@ -1,17 +1,28 @@
 import type { Rect } from "../bvs/types";
 
 /**
- * Physical-pixel edge length of one cached GPU tile.
- * 512x512 RGBA8888 = 1 MiB per tile: fine enough that newly exposed scroll bands
- * rasterize within a single frame on mobile GPUs while keeping draw-call counts low.
+ * Physical-pixel dimensions of one cached GPU strip tile.
+ * 1280x384 RGBA8888 = 1.875 MiB per strip: spans the full width of a 3x Retina iPhone
+ * (1170-1290 px) in a single FBO so scrolling vertically into a new band triggers 1 WebKit
+ * FBO allocation and 1 SkPicture R-Tree traversal instead of 3, and cuts composite draw calls 3x.
  */
+export const GPU_TILE_W = 1280;
+export const GPU_TILE_H = 384;
+/** @deprecated Legacy square tile constant kept for backwards compatibility. */
 export const GPU_TILE_PX = 512;
 
 /** Maximum visible tiles allowed in a single layer draw before falling back to drawPicture. */
-export const MAX_VISIBLE_TILES_PER_DRAW = 64;
+export const MAX_VISIBLE_TILES_PER_DRAW = 48;
 
 /** Minimum PaintOp count for a DisplayList to benefit from GPU tile caching. */
 export const MIN_TILED_OP_COUNT = 12;
+
+/** Minimum physical pixel area for a DisplayList to justify GPU FBO allocation over direct drawPicture. */
+export const MIN_TILED_AREA_PX = 192 * 192;
+
+/** Number of mutations within VOLATILE_WINDOW_MS before a DisplayList is treated as animated/volatile. */
+export const VOLATILE_MUTATION_THRESHOLD = 3;
+export const VOLATILE_WINDOW_MS = 1500;
 
 /** Default tile cache byte budgets (phone vs desktop). */
 export const GPU_TILE_BUDGET_BYTES = {
@@ -43,6 +54,8 @@ export interface TileGrid {
   tx1: number;
   ty0: number;
   ty1: number;
+  tileW: number;
+  tileH: number;
   scaleXQ: number;
   scaleYQ: number;
 }
@@ -54,14 +67,15 @@ export function floorDiv(a: number, b: number): number {
 
 /**
  * Computes the physical-pixel tile grid covering the visible portion of a DisplayList layer,
- * or null if the layer is empty, clipped out, or spans too many tiles to cache sensibly.
+ * or null if the layer is empty, too small, clipped out, or spans too many tiles to cache sensibly.
  */
 export function computeTileGrid(
   cullRect: Rect,
   visLocal: Rect,
   effSx: number,
   effSy: number,
-  tilePx = GPU_TILE_PX,
+  tileW = GPU_TILE_W,
+  tileH = GPU_TILE_H,
 ): TileGrid | null {
   if (cullRect[2] <= cullRect[0] || cullRect[3] <= cullRect[1]) return null;
   if (!(effSx > 0) || !(effSy > 0)) return null;
@@ -71,6 +85,9 @@ export function computeTileGrid(
   const picPxR = Math.ceil(cullRect[2] * effSx);
   const picPxB = Math.ceil(cullRect[3] * effSy);
 
+  const picArea = (picPxR - picPxL) * (picPxB - picPxT);
+  if (picArea < MIN_TILED_AREA_PX) return null;
+
   const visPxL = Math.max(Math.floor(visLocal[0] * effSx), picPxL);
   const visPxT = Math.max(Math.floor(visLocal[1] * effSy), picPxT);
   const visPxR = Math.min(Math.ceil(visLocal[2] * effSx), picPxR);
@@ -78,10 +95,10 @@ export function computeTileGrid(
 
   if (visPxR <= visPxL || visPxB <= visPxT) return null;
 
-  const tx0 = floorDiv(visPxL, tilePx);
-  const tx1 = floorDiv(visPxR - 1, tilePx);
-  const ty0 = floorDiv(visPxT, tilePx);
-  const ty1 = floorDiv(visPxB - 1, tilePx);
+  const tx0 = floorDiv(visPxL, tileW);
+  const tx1 = floorDiv(visPxR - 1, tileW);
+  const ty0 = floorDiv(visPxT, tileH);
+  const ty1 = floorDiv(visPxB - 1, tileH);
 
   const count = (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
   if (count <= 0 || count > MAX_VISIBLE_TILES_PER_DRAW) return null;
@@ -95,9 +112,47 @@ export function computeTileGrid(
     tx1,
     ty0,
     ty1,
+    tileW,
+    tileH,
     scaleXQ: Math.round(effSx * 256),
     scaleYQ: Math.round(effSy * 256),
   };
+}
+
+/**
+ * Tracks per-DisplayList mutation frequency so animated layers (news tickers, live ads,
+ * CSS transitions) bypass GPU tile FBO allocation instead of thrashing FBOs every frame.
+ */
+export class LayerStabilityTracker {
+  private readonly history = new Map<bigint, { count: number; windowStartMs: number; lastMutatedMs: number }>();
+
+  recordMutation(dlId: bigint, nowMs: number): void {
+    const prev = this.history.get(dlId);
+    if (!prev || nowMs - prev.windowStartMs > VOLATILE_WINDOW_MS) {
+      this.history.set(dlId, { count: 1, windowStartMs: nowMs, lastMutatedMs: nowMs });
+      return;
+    }
+    prev.count += 1;
+    prev.lastMutatedMs = nowMs;
+  }
+
+  isVolatile(dlId: bigint, nowMs: number): boolean {
+    const prev = this.history.get(dlId);
+    if (!prev) return false;
+    if (nowMs - prev.lastMutatedMs > VOLATILE_WINDOW_MS) {
+      this.history.delete(dlId);
+      return false;
+    }
+    return prev.count >= VOLATILE_MUTATION_THRESHOLD;
+  }
+
+  delete(dlId: bigint): void {
+    this.history.delete(dlId);
+  }
+
+  clear(): void {
+    this.history.clear();
+  }
 }
 
 export function tileKey(
