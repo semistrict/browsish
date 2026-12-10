@@ -139,6 +139,26 @@ export interface ScrollNode {
   contentH: number;
   scrollX: number;
   scrollY: number;
+  /** How it takes wheel input; absent when the browser did not say (older builds). */
+  input?: ScrollInput;
+}
+
+/** CSS `overscroll-behavior` on one axis. */
+export type OverscrollBehavior = "auto" | "contain" | "none";
+
+/**
+ * What a scroller does with wheel input, as Chromium decides it (bvs_proto::ScrollInput): which
+ * axes the user may scroll, whether it is the viewport, and its `overscroll-behavior`.
+ */
+export interface ScrollInput {
+  userScrollableX: boolean;
+  userScrollableY: boolean;
+  /** The visual viewport, which scrolls when pinch-zoomed. */
+  innerViewport: boolean;
+  /** The layout viewport: the document's own scroller. */
+  outerViewport: boolean;
+  overscrollX: OverscrollBehavior;
+  overscrollY: OverscrollBehavior;
 }
 
 export type LayerQuadKind =

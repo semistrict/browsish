@@ -237,3 +237,92 @@ test("travelling a channel along the rail forgives the sideways wander so far", 
   }
   assert.equal(rails.current, "vertical");
 });
+
+/** How a scroller takes wheel input, as the browser reports it (bvs ScrollInput). */
+function input(overrides = {}) {
+  return {
+    userScrollableX: true,
+    userScrollableY: true,
+    innerViewport: false,
+    outerViewport: false,
+    overscrollX: "auto",
+    overscrollY: "auto",
+    ...overrides,
+  };
+}
+
+test("with the browser's word, overscroll-behavior keeps a scroller's events from going on", () => {
+  const pred = new ScrollPredictor();
+  pred.syncFromServer(
+    [
+      {
+        scrollId: PAGE,
+        parentScrollId: 0,
+        viewportRect: [0, 0, 430, 775],
+        contentW: 430,
+        contentH: 3964,
+        scrollX: 0,
+        scrollY: 0,
+        input: input({ outerViewport: true, userScrollableX: false }),
+      },
+      {
+        // A chat pane with overscroll-behavior: contain, scrolled to its end.
+        scrollId: 9,
+        parentScrollId: PAGE,
+        viewportRect: [0, 100, 430, 500],
+        contentW: 430,
+        contentH: 1200,
+        scrollX: 0,
+        scrollY: 800,
+        input: input({ userScrollableX: false, overscrollY: "contain" }),
+      },
+    ],
+    0n,
+    0,
+  );
+  // Further down, it can take nothing, and Chromium latches to it rather than the page.
+  assert.equal(pred.latchFor(9, 0, 40), 9);
+  assert.equal(pred.scrollBy(9, 0, 40, 1n, 0).changed, false);
+  // Back up, it scrolls itself.
+  assert.equal(pred.latchFor(9, 0, -40), 9);
+  // overscroll-behavior on y does not hold a purely horizontal event, which the pane cannot take.
+  assert.equal(pred.latchFor(9, 30, 0), PAGE);
+});
+
+test("with the browser's word, a scroller the user cannot scroll sideways takes no sideways delta", () => {
+  const pred = new ScrollPredictor();
+  pred.syncFromServer(
+    [
+      {
+        // The document, below a 60 px header: the browser says it is the viewport, though it
+        // does not start at the view's corner.
+        scrollId: PAGE,
+        parentScrollId: 0,
+        viewportRect: [0, 60, 430, 775],
+        contentW: 430,
+        contentH: 3964,
+        scrollX: 0,
+        scrollY: 0,
+        input: input({ outerViewport: true, userScrollableX: false }),
+      },
+      {
+        // overflow-x: hidden, overflow-y: auto, with wide content.
+        scrollId: 5,
+        parentScrollId: PAGE,
+        viewportRect: [0, 100, 430, 400],
+        contentW: 900,
+        contentH: 300,
+        scrollX: 0,
+        scrollY: 0,
+        input: input({ userScrollableX: false, userScrollableY: false }),
+      },
+    ],
+    0n,
+    0,
+  );
+  // Overflowing to the right is not enough: the user may not scroll it that way.
+  assert.equal(pred.latchFor(5, 2, 20), PAGE);
+  pred.scrollBy(5, 30, 0, 1n, 0);
+  assert.deepEqual(pred.getOffset(5), { x: 0, y: 0 });
+});
+

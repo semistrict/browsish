@@ -22,6 +22,24 @@ export interface ScrollAt {
 /** Offset changes smaller than this (px) are float noise, not movement. */
 const SCROLL_EPSILON = 1e-3;
 
+/** Whether the browser says `node` scrolls a viewport (inner or outer). */
+function isViewport(node: ScrollNode): boolean {
+  return node.input ? node.input.innerViewport || node.input.outerViewport : false;
+}
+
+/**
+ * Whether a wheel event `node` cannot take goes on to its parent: not when its
+ * `overscroll-behavior` is contain or none on an axis the event moves along (cc's
+ * `CanPropagate`). Chromium then latches the event to `node`, which does not move.
+ */
+function passesOn(node: ScrollNode, deltaX: number, deltaY: number): boolean {
+  const input = node.input;
+  if (!input) return true;
+  return (
+    (deltaX === 0 || input.overscrollX === "auto") && (deltaY === 0 || input.overscrollY === "auto")
+  );
+}
+
 /**
  * Client-side 120fps scroll predictor with server ack reconciliation.
  * Applies wheel deltas immediately, to the scroller Chromium will move with them, so cached
@@ -115,9 +133,10 @@ export class ScrollPredictor {
    * null when there is none (cc's `InputHandler::FindNodeToLatch`). DevTools delivers each wheel
    * event as a gesture of its own, so Chromium chooses afresh for every one: from the scroller
    * under the pointer outwards, the first that can move by the delta on either axis, stopping at
-   * the viewport. Only that scroller moves; what it cannot take is dropped, not passed outwards.
-   * So a mostly vertical event with a pixel of sideways delta, over a carousel that can scroll
-   * that way, moves the carousel and not the page.
+   * the viewport, or at a scroller whose `overscroll-behavior` keeps the event from going on.
+   * Only that scroller moves; what it cannot take is dropped, not passed outwards. So a mostly
+   * vertical event with a pixel of sideways delta, over a carousel that can scroll that way,
+   * moves the carousel and not the page.
    *
    * `at` stands one scroller at another offset: where it stood when a packet of deltas began.
    */
@@ -125,9 +144,11 @@ export class ScrollPredictor {
     const viewport = this.viewportState();
     let cur = this.states.get(startId);
     for (let depth = 0; cur && depth < 32; depth++) {
+      if (isViewport(cur.node)) return viewport?.node.scrollId ?? cur.node.scrollId;
       if (cur === viewport || this.canConsume(cur, deltaX, deltaY, at)) {
         return cur.node.scrollId;
       }
+      if (!passesOn(cur.node, deltaX, deltaY)) return cur.node.scrollId;
       cur = this.parentState(cur, viewport);
     }
     return null;
@@ -184,9 +205,13 @@ export class ScrollPredictor {
     const [l, t, r, b] = st.node.viewportRect;
     const maxX = Math.max(0, st.node.contentW - (r - l));
     const maxY = Math.max(0, st.node.contentH - (b - t));
-    const along = (from: number, delta: number, max: number) =>
-      max > SCROLL_EPSILON ? Math.min(max, Math.max(0, from + delta)) : from;
-    return { x: along(x, deltaX, maxX), y: along(y, deltaY, maxY) };
+    // Without the browser's word, a scroller scrolls on each axis it overflows.
+    const input = st.node.input;
+    const scrollsX = (input?.userScrollableX ?? true) && maxX > SCROLL_EPSILON;
+    const scrollsY = (input?.userScrollableY ?? true) && maxY > SCROLL_EPSILON;
+    const along = (from: number, delta: number, max: number, scrolls: boolean) =>
+      scrolls ? Math.min(max, Math.max(0, from + delta)) : from;
+    return { x: along(x, deltaX, maxX, scrollsX), y: along(y, deltaY, maxY, scrollsY) };
   }
 
   /**
@@ -200,10 +225,23 @@ export class ScrollPredictor {
   }
 
   /**
-   * The viewport's scroller, which ends every walk: the largest top-level scroller that fills
-   * the view from its corner. Null when the document does not scroll.
+   * The viewport's scroller, which ends every walk: the document's own (outer viewport) when
+   * the browser says which that is, else the pinch-zoom (inner) viewport; from older browsers,
+   * the largest top-level scroller that fills the view from its corner. Null when the document
+   * does not scroll.
    */
   private viewportState(): ScrollState | null {
+    let outer: ScrollState | null = null;
+    let inner: ScrollState | null = null;
+    let told = false;
+    for (const st of this.states.values()) {
+      const input = st.node.input;
+      if (!input) continue;
+      told = true;
+      if (input.outerViewport) outer ??= st;
+      else if (input.innerViewport) inner ??= st;
+    }
+    if (told) return outer ?? inner;
     let best: ScrollState | null = null;
     let bestArea = -1;
     for (const st of this.states.values()) {

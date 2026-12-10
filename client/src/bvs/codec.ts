@@ -8,9 +8,11 @@ import {
   type LayerQuad,
   type LazyDisplayListOps,
   type Matrix2d,
+  type OverscrollBehavior,
   type Paint,
   type PaintOp,
   type Rect,
+  type ScrollInput,
   type ScrollNode,
   type ServerMessage,
   type TabInfo,
@@ -416,6 +418,23 @@ export function decodeDisplayListOps(lazy: LazyDisplayListOps): PaintOp[] {
   return ops;
 }
 
+/**
+ * A scroll node's input byte (bvs_proto::ScrollInput::to_bits): bit 0 user-scrollable x, bit 1
+ * y, bit 2 inner viewport, bit 3 outer viewport, bits 4-5 overscroll-behavior x, bits 6-7 y.
+ */
+export function scrollInputFromBits(bits: number): ScrollInput {
+  const overscroll = (v: number): OverscrollBehavior =>
+    (v & 3) === 1 ? "contain" : (v & 3) === 2 ? "none" : "auto";
+  return {
+    userScrollableX: (bits & 1) !== 0,
+    userScrollableY: (bits & 2) !== 0,
+    innerViewport: (bits & 4) !== 0,
+    outerViewport: (bits & 8) !== 0,
+    overscrollX: overscroll(bits >> 4),
+    overscrollY: overscroll(bits >> 6),
+  };
+}
+
 export function decodeServerMessage(
   buf: ArrayBuffer,
   opts?: { lazyDisplayLists?: boolean },
@@ -568,6 +587,13 @@ export function decodeServerMessage(
           if (layerIdx < layers.length) {
             layers[layerIdx].sticky = st;
           }
+        }
+      }
+      if (p.remaining() >= 2) {
+        const inputCount = p.u16();
+        for (let i = 0; i < inputCount && p.remaining() >= 1; i++) {
+          const input = scrollInputFromBits(p.u8());
+          if (i < scrollNodes.length) scrollNodes[i].input = input;
         }
       }
       return {

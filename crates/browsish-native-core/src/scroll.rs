@@ -1,10 +1,26 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use bvs_proto::{Rect, ScrollNode, StickyConstraint};
+use bvs_proto::{OverscrollBehavior, Rect, ScrollInput, ScrollNode, StickyConstraint};
 
 /// Offset changes smaller than this (px) are float noise, not movement.
 const SCROLL_EPSILON: f32 = 1e-3;
+
+/// Whether the browser says `node` scrolls a viewport (inner or outer).
+fn is_viewport(node: &ScrollNode) -> bool {
+    node.input
+        .is_some_and(|i| i.inner_viewport || i.outer_viewport)
+}
+
+/// Whether a wheel event `node` cannot take goes on to its parent: not when its
+/// `overscroll-behavior` is contain or none on an axis the event moves along (cc's
+/// `CanPropagate`). Chromium then latches the event to `node`, which does not move.
+fn passes_on(node: &ScrollNode, delta_x: f32, delta_y: f32) -> bool {
+    node.input.is_none_or(|i| {
+        (delta_x == 0.0 || i.overscroll_x == OverscrollBehavior::Auto)
+            && (delta_y == 0.0 || i.overscroll_y == OverscrollBehavior::Auto)
+    })
+}
 
 /// One scroller standing at another offset than its predicted one.
 #[derive(Debug, Clone, Copy)]
@@ -123,7 +139,13 @@ impl ScrollPredictor {
         for _ in 0..32 {
             let st = cur?;
             let id = st.node.scroll_id;
-            if Some(id) == viewport || Self::can_consume(st, delta_x, delta_y, at) {
+            if is_viewport(&st.node) {
+                return viewport.or(Some(id));
+            }
+            if Some(id) == viewport
+                || Self::can_consume(st, delta_x, delta_y, at)
+                || !passes_on(&st.node, delta_x, delta_y)
+            {
                 return Some(id);
             }
             let parent = st.node.parent_scroll_id;
@@ -199,19 +221,39 @@ impl ScrollPredictor {
     fn offset_after(st: &ScrollState, x: f32, y: f32, delta_x: f32, delta_y: f32) -> (f32, f32) {
         let max_x = (st.node.content_w - st.node.viewport_rect.width()).max(0.0);
         let max_y = (st.node.content_h - st.node.viewport_rect.height()).max(0.0);
-        let along = |from: f32, delta: f32, max: f32| {
-            if max > SCROLL_EPSILON {
+        // Without the browser's word, a scroller scrolls on each axis it overflows.
+        let input = st.node.input;
+        let scrolls_x = input.is_none_or(|i| i.user_scrollable_x) && max_x > SCROLL_EPSILON;
+        let scrolls_y = input.is_none_or(|i| i.user_scrollable_y) && max_y > SCROLL_EPSILON;
+        let along = |from: f32, delta: f32, max: f32, scrolls: bool| {
+            if scrolls {
                 (from + delta).clamp(0.0, max)
             } else {
                 from
             }
         };
-        (along(x, delta_x, max_x), along(y, delta_y, max_y))
+        (
+            along(x, delta_x, max_x, scrolls_x),
+            along(y, delta_y, max_y, scrolls_y),
+        )
     }
 
-    /// The viewport's scroller, which ends every walk: the largest top-level scroller that
-    /// fills the view from its corner. None when the document does not scroll.
+    /// The viewport's scroller, which ends every walk: the document's own (outer viewport)
+    /// when the browser says which that is, else the pinch-zoom (inner) viewport; from older
+    /// browsers, the largest top-level scroller that fills the view from its corner. None when
+    /// the document does not scroll.
     fn viewport_id(&self) -> Option<u32> {
+        let told = |want: fn(&ScrollInput) -> bool| {
+            self.order.iter().copied().find(|id| {
+                self.states
+                    .get(id)
+                    .and_then(|st| st.node.input)
+                    .is_some_and(|i| want(&i))
+            })
+        };
+        if self.states.values().any(|st| st.node.input.is_some()) {
+            return told(|i| i.outer_viewport).or_else(|| told(|i| i.inner_viewport));
+        }
         let mut best: Option<(u32, f32)> = None;
         for &id in &self.order {
             let Some(st) = self.states.get(&id) else {

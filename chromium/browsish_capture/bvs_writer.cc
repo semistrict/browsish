@@ -332,6 +332,75 @@ void EnsureAudioHookRegistered() {
   });
 }
 
+// The body of a SceneFrame (and of a RendererScene, after its embed token and header fields):
+// scroll nodes, layers, and the optional trailing tables.
+void WriteSceneBody(ByteWriter& w,
+                    const std::vector<ScrollNodeData>& scroll_nodes,
+                    const std::vector<LayerQuadData>& layers) {
+  w.U16(static_cast<uint16_t>(scroll_nodes.size()));
+  for (const auto& s : scroll_nodes) {
+    w.U32(s.scroll_id);
+    w.U32(s.parent_scroll_id);
+    w.WriteRect(s.viewport_rect);
+    w.F32(s.content_w);
+    w.F32(s.content_h);
+    w.F32(s.scroll_x);
+    w.F32(s.scroll_y);
+  }
+
+  w.U16(static_cast<uint16_t>(layers.size()));
+  for (const auto& l : layers) {
+    w.U32(l.layer_id);
+    w.U32(l.scroll_id);
+    w.U32(l.clip_scroll_id);
+    w.U8(l.kind);
+    w.F32(l.opacity);
+    for (int i = 0; i < 6; ++i) {
+      w.F32(l.transform[i]);
+    }
+    w.WriteOptRect(l.has_clip, l.clip_rect);
+    if (l.kind == 0) {
+      w.U64(l.display_list_id);
+    } else if (l.kind == 1) {
+      w.WriteRect(l.solid_rect);
+      w.U32(l.solid_color);
+    } else {
+      w.U64(l.surface_id);
+      w.WriteRect(l.dst_rect);
+    }
+    w.U8(l.blend_mode);
+    w.F32(l.filter_blur_sigma);
+    w.F32(l.backdrop_blur_sigma);
+  }
+  // Optional trailing tables, each read only by decoders that know it: sticky constraints,
+  // then how each scroll node takes wheel input. A decoder stops at the tables it does not
+  // know, so the sticky table (empty, if need be) is written whenever another follows it.
+  uint16_t sticky_count = 0;
+  for (const auto& l : layers) {
+    if (l.has_sticky) ++sticky_count;
+  }
+  const bool has_scroll_inputs = !scroll_nodes.empty();
+  if (sticky_count > 0 || has_scroll_inputs) {
+    w.U16(sticky_count);
+    for (size_t i = 0; i < layers.size(); ++i) {
+      const auto& l = layers[i];
+      if (!l.has_sticky) continue;
+      w.U16(static_cast<uint16_t>(i));
+      w.U32(l.sticky_scroll_id);
+      w.F32(l.sticky_start_x);
+      w.F32(l.sticky_end_x);
+      w.F32(l.sticky_start_y);
+      w.F32(l.sticky_end_y);
+    }
+  }
+  if (has_scroll_inputs) {
+    w.U16(static_cast<uint16_t>(scroll_nodes.size()));
+    for (const auto& s : scroll_nodes) {
+      w.U8(s.input_bits);
+    }
+  }
+}
+
 }  // namespace
 
 struct BvsClient::MediaState {
@@ -1209,58 +1278,7 @@ void BvsClient::SendSceneFrame(uint64_t frame_seq,
   w.F32(dpr);
   w.U32(clear_color);
 
-  w.U16(static_cast<uint16_t>(scroll_nodes.size()));
-  for (const auto& s : scroll_nodes) {
-    w.U32(s.scroll_id);
-    w.U32(s.parent_scroll_id);
-    w.WriteRect(s.viewport_rect);
-    w.F32(s.content_w);
-    w.F32(s.content_h);
-    w.F32(s.scroll_x);
-    w.F32(s.scroll_y);
-  }
-
-  w.U16(static_cast<uint16_t>(layers.size()));
-  for (const auto& l : layers) {
-    w.U32(l.layer_id);
-    w.U32(l.scroll_id);
-    w.U32(l.clip_scroll_id);
-    w.U8(l.kind);
-    w.F32(l.opacity);
-    for (int i = 0; i < 6; ++i) {
-      w.F32(l.transform[i]);
-    }
-    w.WriteOptRect(l.has_clip, l.clip_rect);
-    if (l.kind == 0) {
-      w.U64(l.display_list_id);
-    } else if (l.kind == 1) {
-      w.WriteRect(l.solid_rect);
-      w.U32(l.solid_color);
-    } else {
-      w.U64(l.surface_id);
-      w.WriteRect(l.dst_rect);
-    }
-    w.U8(l.blend_mode);
-    w.F32(l.filter_blur_sigma);
-    w.F32(l.backdrop_blur_sigma);
-  }
-  uint16_t sticky_count = 0;
-  for (const auto& l : layers) {
-    if (l.has_sticky) ++sticky_count;
-  }
-  if (sticky_count > 0) {
-    w.U16(sticky_count);
-    for (size_t i = 0; i < layers.size(); ++i) {
-      const auto& l = layers[i];
-      if (!l.has_sticky) continue;
-      w.U16(static_cast<uint16_t>(i));
-      w.U32(l.sticky_scroll_id);
-      w.F32(l.sticky_start_x);
-      w.F32(l.sticky_end_x);
-      w.F32(l.sticky_start_y);
-      w.F32(l.sticky_end_y);
-    }
-  }
+  WriteSceneBody(w, scroll_nodes, layers);
 
   SendEnvelopeLocked(kMsgSceneFrame, w.data());
 }
@@ -1287,58 +1305,7 @@ void BvsClient::SendRendererScene(
   w.F32(dpr);
   w.U32(clear_color);
 
-  w.U16(static_cast<uint16_t>(scroll_nodes.size()));
-  for (const auto& s : scroll_nodes) {
-    w.U32(s.scroll_id);
-    w.U32(s.parent_scroll_id);
-    w.WriteRect(s.viewport_rect);
-    w.F32(s.content_w);
-    w.F32(s.content_h);
-    w.F32(s.scroll_x);
-    w.F32(s.scroll_y);
-  }
-
-  w.U16(static_cast<uint16_t>(layers.size()));
-  for (const auto& l : layers) {
-    w.U32(l.layer_id);
-    w.U32(l.scroll_id);
-    w.U32(l.clip_scroll_id);
-    w.U8(l.kind);
-    w.F32(l.opacity);
-    for (int i = 0; i < 6; ++i) {
-      w.F32(l.transform[i]);
-    }
-    w.WriteOptRect(l.has_clip, l.clip_rect);
-    if (l.kind == 0) {
-      w.U64(l.display_list_id);
-    } else if (l.kind == 1) {
-      w.WriteRect(l.solid_rect);
-      w.U32(l.solid_color);
-    } else {
-      w.U64(l.surface_id);
-      w.WriteRect(l.dst_rect);
-    }
-    w.U8(l.blend_mode);
-    w.F32(l.filter_blur_sigma);
-    w.F32(l.backdrop_blur_sigma);
-  }
-  uint16_t sticky_count = 0;
-  for (const auto& l : layers) {
-    if (l.has_sticky) ++sticky_count;
-  }
-  if (sticky_count > 0) {
-    w.U16(sticky_count);
-    for (size_t i = 0; i < layers.size(); ++i) {
-      const auto& l = layers[i];
-      if (!l.has_sticky) continue;
-      w.U16(static_cast<uint16_t>(i));
-      w.U32(l.sticky_scroll_id);
-      w.F32(l.sticky_start_x);
-      w.F32(l.sticky_end_x);
-      w.F32(l.sticky_start_y);
-      w.F32(l.sticky_end_y);
-    }
-  }
+  WriteSceneBody(w, scroll_nodes, layers);
 
   // Deduplicate identical RendererScene frames (skipping frame_seq at bytes 8..16)
   // when no visible resource changed, eliminating 60Hz idle churn from culled

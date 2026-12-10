@@ -55,6 +55,31 @@ uint64_t EmbedTokenId(const base::UnguessableToken& token) {
   return 0xC000000000000000ULL | (h & 0x0FFFFFFFFFFFFFFFULL);
 }
 
+// overscroll-behavior on one axis as bvs_proto::OverscrollBehavior: 0 auto (or chain, which
+// passes scrolls on as auto does), 1 contain, 2 none.
+uint8_t OverscrollBits(cc::OverscrollBehavior::Type type) {
+  switch (type) {
+    case cc::OverscrollBehavior::Type::kContain:
+      return 1;
+    case cc::OverscrollBehavior::Type::kNone:
+      return 2;
+    default:
+      return 0;
+  }
+}
+
+// How a scroller takes wheel input (bvs_proto::ScrollInput), so viewers move the scroller
+// cc's InputHandler::FindNodeToLatch will move with each wheel event.
+uint8_t ScrollInputBits(const cc::ScrollNode& node) {
+  return static_cast<uint8_t>(
+      (node.user_scrollable_horizontal ? 1 : 0) |
+      (node.user_scrollable_vertical ? 2 : 0) |
+      (node.scrolls_inner_viewport ? 4 : 0) |
+      (node.scrolls_outer_viewport ? 8 : 0) |
+      (OverscrollBits(node.overscroll_behavior.x) << 4) |
+      (OverscrollBits(node.overscroll_behavior.y) << 6));
+}
+
 }  // namespace
 
 void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
@@ -177,6 +202,7 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
     data.content_h = static_cast<float>(content.height());
     data.scroll_x = offset.x();
     data.scroll_y = offset.y();
+    data.input_bits = ScrollInputBits(snode);
     scroll_nodes.push_back(data);
     scroll_by_id[snode.id] = data;
     xform_to_scroll_id[snode.transform_id] = data.scroll_id;
@@ -192,6 +218,8 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
     root.content_h = vp_h;
     root.scroll_x = 0.0f;
     root.scroll_y = 0.0f;
+    // The viewport, scrollable on neither axis.
+    root.input_bits = 8;
     scroll_nodes.push_back(root);
   }
 

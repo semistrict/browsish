@@ -112,6 +112,10 @@ struct ScrollNodeData {
   float content_h = 0.0f;
   float scroll_x = 0.0f;
   float scroll_y = 0.0f;
+  // How the scroller takes wheel input (bvs_proto::ScrollInput): bit 0 user-scrollable x,
+  // bit 1 y, bit 2 inner viewport, bit 3 outer viewport, bits 4-5 overscroll-behavior x,
+  // bits 6-7 y (0 auto, 1 contain, 2 none).
+  uint8_t input_bits = 0;
 };
 
 struct LayerQuadData {

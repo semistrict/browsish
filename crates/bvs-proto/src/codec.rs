@@ -2976,6 +2976,98 @@ mod tests {
         assert_eq!(scene, decoded_scene);
     }
 
+    /// A scene of two scroll nodes, the document and a carousel in it, with or without what the
+    /// browser says of how they take wheel input, and with or without a sticky layer.
+    fn scene_with_scrollers(input: bool, sticky: bool) -> ServerMessage {
+        let page = ScrollInput {
+            user_scrollable_x: false,
+            user_scrollable_y: true,
+            inner_viewport: false,
+            outer_viewport: true,
+            overscroll_x: OverscrollBehavior::Auto,
+            overscroll_y: OverscrollBehavior::None,
+        };
+        let row = ScrollInput {
+            user_scrollable_x: true,
+            user_scrollable_y: false,
+            inner_viewport: false,
+            outer_viewport: false,
+            overscroll_x: OverscrollBehavior::Contain,
+            overscroll_y: OverscrollBehavior::Auto,
+        };
+        let node = |scroll_id, parent_scroll_id, input| ScrollNode {
+            scroll_id,
+            parent_scroll_id,
+            viewport_rect: Rect::xywh(0.0, 0.0, 430.0, 775.0),
+            content_w: 9000.0,
+            content_h: 3964.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            input,
+        };
+        ServerMessage::SceneFrame {
+            frame_seq: 1,
+            ack_input_seq: 0,
+            viewport_w: 430.0,
+            viewport_h: 775.0,
+            dpr: 3.0,
+            clear_color: 0xFFFF_FFFF,
+            scroll_nodes: vec![
+                node(1, 0, input.then_some(page)),
+                node(2, 1, input.then_some(row)),
+            ],
+            layers: vec![LayerQuad {
+                layer_id: 1,
+                scroll_id: 1,
+                clip_scroll_id: 1,
+                opacity: 1.0,
+                transform: IDENTITY_MATRIX,
+                clip_rect: None,
+                kind: LayerQuadKind::DisplayList { display_list_id: 1 },
+                blend_mode: BlendMode::SrcOver,
+                filter_blur_sigma: 0.0,
+                backdrop_blur_sigma: 0.0,
+                sticky: sticky.then_some(StickyConstraint {
+                    scroll_id: 1,
+                    start_x: 0.0,
+                    end_x: 0.0,
+                    start_y: 10.0,
+                    end_y: 20.0,
+                }),
+            }],
+        }
+    }
+
+    #[test]
+    fn scroll_input_rides_in_its_own_trailing_table() {
+        for (input, sticky) in [(true, false), (true, true), (false, true), (false, false)] {
+            let scene = scene_with_scrollers(input, sticky);
+            let decoded = decode_server_message(&encode_server_message(&scene)).unwrap();
+            assert_eq!(decoded, scene, "input {input}, sticky {sticky}");
+        }
+        for bits in 0..=u8::MAX {
+            if (bits >> 4) & 3 != 3 && bits >> 6 != 3 {
+                assert_eq!(ScrollInput::from_bits(bits).to_bits(), bits);
+            }
+        }
+    }
+
+    #[test]
+    fn decoders_that_stop_at_the_sticky_table_still_read_a_scene_with_scroll_input() {
+        // A decoder from before the scroll input table reads the sticky table (here empty) and
+        // ignores what follows: cut the frame there and it must still decode, input unknown.
+        let with = encode_server_message(&scene_with_scrollers(true, false));
+        let table = 2 + 2; // the scroll input table: count, then one byte per node
+        let mut cut = with[..with.len() - table].to_vec();
+        let payload = (cut.len() - 10) as u32;
+        cut[6..10].copy_from_slice(&payload.to_le_bytes());
+        let ServerMessage::SceneFrame { scroll_nodes, .. } = decode_server_message(&cut).unwrap()
+        else {
+            panic!("expected a SceneFrame");
+        };
+        assert!(scroll_nodes.iter().all(|n| n.input.is_none()));
+    }
+
     #[test]
     fn roundtrip_client_messages() {
         let msgs = vec![
