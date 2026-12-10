@@ -62,10 +62,13 @@ path = "/var/lib/cladefs/disk0"
 [fuse]
 mountpoint = "$FUSE_MOUNT"
 fsync = "local"
+
+# From a config file cladefsd takes its log level from here only, not CLADEFS_LOG_LEVEL
+# (cladefs board 16969).
+[telemetry]
+log_level = "${CLADEFSD_LOG:-info,cladefs_core::evidence=debug,bucket_cell::object_bucket=debug}"
 EOF
-  AWS_REGION="${AWS_REGION:-auto}" \
-    CLADEFS_LOG_LEVEL="${CLADEFSD_LOG:-info,cladefs_core::evidence=debug,bucket_cell::object_bucket=debug}" \
-    nohup cladefsd --config "$CONFIG" </dev/null >>"$LOG" 2>&1 &
+  AWS_REGION="${AWS_REGION:-auto}" nohup cladefsd --config "$CONFIG" </dev/null >>"$LOG" 2>&1 &
   for _ in $(seq 1 1500); do
     if [ -S "$RUN/control.sock" ] && ctl disks >/dev/null 2>&1; then return 0; fi
     sleep 0.02
