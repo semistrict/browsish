@@ -256,6 +256,8 @@ cmd_boot_log() {
 }
 
 cmd_survey() {
+  # Not while a sleep unmounts it: du of the bare mountpoint would report an empty profile.
+  mountpoint -q "$DATA_DIR" || die "$DATA_DIR is not mounted"
   [ -f "$CELL_FILE" ] || die "no volume attached"
   ctl stat --json "$(cat "$CELL_FILE")"
   echo ---
