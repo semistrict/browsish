@@ -11,6 +11,11 @@ export interface ScrollState {
   sent?: SentScroll[];
   /** Scenes in a row that found Chromium well off where it should be (`followServer`). */
   offScenes?: number;
+  /** Latest packet sequence checked by `followServer` so duplicate acks never double-count. */
+  lastCheckedAckSeq?: bigint;
+  /** Chromium's scroll offset at `lastCheckedAckSeq` to detect forward catch-up progress. */
+  lastCheckedServerX?: number;
+  lastCheckedServerY?: number;
   /**
    * Chromium went its own way during this gesture: until the gesture ends, the scroller stands
    * where Chromium's scenes put it, and local scrolls do not move it.
@@ -109,6 +114,8 @@ export class ScrollPredictor {
           lastLocalTimeMs: 0,
         });
       } else {
+        const prevNodeX = existing.node.scrollX;
+        const prevNodeY = existing.node.scrollY;
         existing.node = node;
         if (ackInputSeq > existing.lastAckSeq) {
           existing.lastAckSeq = ackInputSeq;
@@ -122,12 +129,15 @@ export class ScrollPredictor {
           existing.predictedY = node.scrollY;
           existing.sent = [];
           existing.offScenes = 0;
+          existing.lastCheckedAckSeq = undefined;
+          existing.lastCheckedServerX = undefined;
+          existing.lastCheckedServerY = undefined;
           existing.following = false;
         } else if (existing.following) {
           existing.predictedX = node.scrollX;
           existing.predictedY = node.scrollY;
         } else {
-          this.followServer(existing, ackInputSeq);
+          this.followServer(existing, ackInputSeq, prevNodeX, prevNodeY);
         }
       }
     }
@@ -141,21 +151,41 @@ export class ScrollPredictor {
    * cancels the wheel, snaps, or scrolls itself) and from then on, until the gesture ends,
    * shows the scroller where Chromium has it, rather than scrolling on alone until the gesture
    * ends and the whole gap shows at once. Each packet sent says where it should leave the
-   * scroller; once a scene acknowledges it, the scene's offset should be there. A scene drawn
-   * as the packet landed may not show it yet, so only a gap well beyond the packet's own
-   * movement, in OFF_COURSE_SCENES scenes in a row, counts.
+   * scroller; once a scene acknowledges it, the scene's offset should be there. Only newly
+   * acknowledged packets count (duplicate scenes on the same ack never double-count), and if
+   * Chromium is actively advancing toward the acknowledged offset (catching up on a heavy page)
+   * it is following the gesture rather than fighting it.
    */
-  private followServer(st: ScrollState, ackInputSeq: bigint): void {
+  private followServer(
+    st: ScrollState,
+    ackInputSeq: bigint,
+    prevNodeX: number,
+    prevNodeY: number,
+  ): void {
     const sent = st.sent ?? [];
     let acked: SentScroll | undefined;
     while (sent.length > 0 && sent[0].seq <= ackInputSeq) acked = sent.shift();
     st.sent = sent;
     if (!acked) return;
+    if (st.lastCheckedAckSeq !== undefined && acked.seq <= st.lastCheckedAckSeq) {
+      sent.unshift(acked);
+      return;
+    }
+    const prevX = st.lastCheckedServerX ?? prevNodeX;
+    const prevY = st.lastCheckedServerY ?? prevNodeY;
+    st.lastCheckedAckSeq = acked.seq;
+    st.lastCheckedServerX = st.node.scrollX;
+    st.lastCheckedServerY = st.node.scrollY;
+
     const gapX = acked.x - st.node.scrollX;
     const gapY = acked.y - st.node.scrollY;
     const off = (gap: number, delta: number) =>
       Math.abs(gap) > Math.max(OFF_COURSE_MIN_PX, OFF_COURSE_PACKETS * Math.abs(delta));
-    if (!off(gapX, acked.deltaX) && !off(gapY, acked.deltaY)) {
+    const advancingX = (st.node.scrollX - prevX) * gapX > 0.5;
+    const advancingY = (st.node.scrollY - prevY) * gapY > 0.5;
+    const stalledX = off(gapX, acked.deltaX) && !advancingX;
+    const stalledY = off(gapY, acked.deltaY) && !advancingY;
+    if (!stalledX && !stalledY) {
       st.offScenes = 0;
       sent.unshift(acked);
       return;
@@ -166,6 +196,9 @@ export class ScrollPredictor {
       return;
     }
     st.offScenes = 0;
+    st.lastCheckedAckSeq = undefined;
+    st.lastCheckedServerX = undefined;
+    st.lastCheckedServerY = undefined;
     st.following = true;
     st.sent = [];
     st.predictedX = st.node.scrollX;
@@ -190,6 +223,9 @@ export class ScrollPredictor {
       // The gesture is over: the next one predicts afresh.
       st.following = false;
       st.offScenes = 0;
+      st.lastCheckedAckSeq = undefined;
+      st.lastCheckedServerX = undefined;
+      st.lastCheckedServerY = undefined;
       if (st.predictedX !== st.node.scrollX || st.predictedY !== st.node.scrollY) {
         st.predictedX = st.node.scrollX;
         st.predictedY = st.node.scrollY;

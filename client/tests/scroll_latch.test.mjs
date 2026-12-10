@@ -384,3 +384,48 @@ test("mid-gesture, when Chromium does not follow, the viewer moves to it without
   wire.wheel(PAGE, 200, 400, 0, 20, 11n, now + 600);
   assert.deepEqual(pred.getOffset(PAGE), { x: 0, y: 20 });
 });
+
+test("mid-gesture, duplicate scenes on the same ackInputSeq never double-count or flash backwards", () => {
+  const pred = new ScrollPredictor();
+  pred.syncFromServer(pageAt(0), 0n, 0);
+  const wire = new ScrollWire(pred, () => {}, 33);
+  // Rapid swipe to y=437 before Chromium commits its first scrolled frame (report R-AVUHW76AULOXB).
+  wire.wheel(PAGE, 200, 400, 0, 220, 30n, 1000);
+  wire.wheel(PAGE, 200, 400, 0, 217, 38n, 1040);
+  assert.equal(pred.getOffset(PAGE).y, 437);
+
+  // Two scenes arrive 3ms apart acknowledging the same packet (ack=38): first still at 0, second at 32.
+  pred.syncFromServer(pageAt(0), 38n, 1050);
+  pred.syncFromServer(pageAt(32), 38n, 1053);
+  // Must stay smoothly at 437 instead of flashing backwards -405px to 32.
+  assert.equal(pred.getOffset(PAGE).y, 437);
+
+  // 15ms later Chromium catches up to 416 on ack=48.
+  wire.wheel(PAGE, 200, 400, 0, 10, 48n, 1060);
+  pred.syncFromServer(pageAt(416), 48n, 1068);
+  assert.equal(pred.getOffset(PAGE).y, 447);
+});
+
+test("mid-gesture, Chromium lagging behind a decelerating fling while advancing forward never snaps back", () => {
+  const pred = new ScrollPredictor();
+  pred.syncFromServer(pageAt(1762), 178n, 0);
+  const wire = new ScrollWire(pred, () => {}, 33);
+  // Decelerating fling running ~500px ahead while Chromium steadily catches up (report R-AVUHVED15DJSM).
+  const steps = [
+    { seq: 180n, dy: 280, srvY: 1762, t: 1000 },
+    { seq: 184n, dy: 200, srvY: 1762, t: 1035 },
+    { seq: 187n, dy: 122, srvY: 1817, t: 1070 },
+    { seq: 189n, dy: 10, srvY: 1822, t: 1105 },
+    { seq: 194n, dy: 8, srvY: 2093, t: 1140 },
+    { seq: 202n, dy: 6, srvY: 2254, t: 1175 },
+  ];
+  let prevY = pred.getOffset(PAGE).y;
+  for (const s of steps) {
+    wire.wheel(PAGE, 200, 400, 0, s.dy, s.seq, s.t);
+    pred.syncFromServer(pageAt(s.srvY), s.seq, s.t + 5);
+    const curY = pred.getOffset(PAGE).y;
+    assert.ok(curY >= prevY, `scrollY snapped backwards from ${prevY} to ${curY} at seq=${s.seq}`);
+    prevY = curY;
+  }
+  assert.equal(pred.getOffset(PAGE).y, 1762 + 280 + 200 + 122 + 10 + 8 + 6);
+});

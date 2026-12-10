@@ -42,6 +42,11 @@ struct ScrollState {
     sent: Vec<SentScroll>,
     /// Scenes in a row that found Chromium well off where it should be (`follow_server`).
     off_scenes: u8,
+    /// Latest packet sequence checked by `follow_server` so duplicate acks never double-count.
+    last_checked_ack_seq: Option<u64>,
+    /// Chromium's scroll offset at `last_checked_ack_seq` to detect forward catch-up progress.
+    last_checked_server_x: Option<f32>,
+    last_checked_server_y: Option<f32>,
     /// Chromium went its own way during this gesture: until the gesture ends, the scroller
     /// stands where Chromium's scenes put it, and local scrolls do not move it.
     following: bool,
@@ -85,6 +90,8 @@ impl ScrollPredictor {
         for &node in nodes {
             active.push(node.scroll_id);
             if let Some(existing) = self.states.get_mut(&node.scroll_id) {
+                let prev_node_x = existing.node.scroll_x;
+                let prev_node_y = existing.node.scroll_y;
                 existing.node = node;
                 if ack_input_seq > existing.last_ack_seq {
                     existing.last_ack_seq = ack_input_seq;
@@ -97,12 +104,15 @@ impl ScrollPredictor {
                     existing.predicted_y = node.scroll_y;
                     existing.sent.clear();
                     existing.off_scenes = 0;
+                    existing.last_checked_ack_seq = None;
+                    existing.last_checked_server_x = None;
+                    existing.last_checked_server_y = None;
                     existing.following = false;
                 } else if existing.following {
                     existing.predicted_x = node.scroll_x;
                     existing.predicted_y = node.scroll_y;
                 } else {
-                    Self::follow_server(existing, ack_input_seq);
+                    Self::follow_server(existing, ack_input_seq, prev_node_x, prev_node_y);
                 }
             } else {
                 self.states.insert(
@@ -116,6 +126,9 @@ impl ScrollPredictor {
                         last_local_at: None,
                         sent: Vec::new(),
                         off_scenes: 0,
+                        last_checked_ack_seq: None,
+                        last_checked_server_x: None,
+                        last_checked_server_y: None,
                         following: false,
                     },
                 );
@@ -137,6 +150,9 @@ impl ScrollPredictor {
             // The gesture is over: the next one predicts afresh.
             st.following = false;
             st.off_scenes = 0;
+            st.last_checked_ack_seq = None;
+            st.last_checked_server_x = None;
+            st.last_checked_server_y = None;
             if st.predicted_x != st.node.scroll_x || st.predicted_y != st.node.scroll_y {
                 st.predicted_x = st.node.scroll_x;
                 st.predicted_y = st.node.scroll_y;
@@ -252,7 +268,12 @@ impl ScrollPredictor {
     /// page cancels the wheel, snaps, or scrolls itself) and from then on, until the gesture
     /// ends, shows the scroller where Chromium has it. Mirrors `followServer` in
     /// client/src/renderer/scroll.ts.
-    fn follow_server(st: &mut ScrollState, ack_input_seq: u64) {
+    fn follow_server(
+        st: &mut ScrollState,
+        ack_input_seq: u64,
+        prev_node_x: f32,
+        prev_node_y: f32,
+    ) {
         let mut acked = None;
         while st.sent.first().is_some_and(|p| p.seq <= ack_input_seq) {
             acked = Some(st.sent.remove(0));
@@ -260,10 +281,26 @@ impl ScrollPredictor {
         let Some(acked) = acked else {
             return;
         };
+        if st.last_checked_ack_seq.is_some_and(|prev| acked.seq <= prev) {
+            st.sent.insert(0, acked);
+            return;
+        }
+        let prev_x = st.last_checked_server_x.unwrap_or(prev_node_x);
+        let prev_y = st.last_checked_server_y.unwrap_or(prev_node_y);
+        st.last_checked_ack_seq = Some(acked.seq);
+        st.last_checked_server_x = Some(st.node.scroll_x);
+        st.last_checked_server_y = Some(st.node.scroll_y);
+
         let gap_x = acked.x - st.node.scroll_x;
         let gap_y = acked.y - st.node.scroll_y;
-        let off = |gap: f32, delta: f32| gap.abs() > OFF_COURSE_MIN_PX.max(OFF_COURSE_PACKETS * delta.abs());
-        if !off(gap_x, acked.delta_x) && !off(gap_y, acked.delta_y) {
+        let off = |gap: f32, delta: f32| {
+            gap.abs() > OFF_COURSE_MIN_PX.max(OFF_COURSE_PACKETS * delta.abs())
+        };
+        let advancing_x = (st.node.scroll_x - prev_x) * gap_x > 0.5;
+        let advancing_y = (st.node.scroll_y - prev_y) * gap_y > 0.5;
+        let stalled_x = off(gap_x, acked.delta_x) && !advancing_x;
+        let stalled_y = off(gap_y, acked.delta_y) && !advancing_y;
+        if !stalled_x && !stalled_y {
             st.off_scenes = 0;
             st.sent.insert(0, acked);
             return;
@@ -274,6 +311,9 @@ impl ScrollPredictor {
             return;
         }
         st.off_scenes = 0;
+        st.last_checked_ack_seq = None;
+        st.last_checked_server_x = None;
+        st.last_checked_server_y = None;
         st.following = true;
         st.sent.clear();
         st.predicted_x = st.node.scroll_x;

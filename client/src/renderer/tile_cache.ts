@@ -2,11 +2,11 @@ import type { Rect } from "../bvs/types";
 
 /**
  * Physical-pixel dimensions of one cached GPU strip tile.
- * 1280x384 RGBA8888 = 1.875 MiB per strip: spans the full width of a 3x Retina iPhone
- * (1170-1290 px) in a single FBO so scrolling vertically into a new band triggers 1 WebKit
- * FBO allocation and 1 SkPicture R-Tree traversal instead of 3, and cuts composite draw calls 3x.
+ * 1344x384 RGBA8888 = 1.97 MiB per strip: spans the full width of every 3x Retina iPhone
+ * including Pro Max models (430-440 CSS px = 1290-1320 physical px) in a single FBO so
+ * scrolling vertically into a new band triggers 1 FBO allocation and 1 SkPicture traversal.
  */
-export const GPU_TILE_W = 1280;
+export const GPU_TILE_W = 1344;
 export const GPU_TILE_H = 384;
 /** @deprecated Legacy square tile constant kept for backwards compatibility. */
 export const GPU_TILE_PX = 512;

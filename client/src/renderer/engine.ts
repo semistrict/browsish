@@ -112,10 +112,30 @@ interface PictureMeta {
   bandHashes: BandHashSnapshot;
 }
 
+/** Maximum time to hold a resized DisplayList waiting for its accompanying SceneFrame. */
+const STAGED_RESIZE_MAX_MS = 120;
+
 interface DisplayListSource {
   bounds: Rect;
   ops: PaintOp[];
   lazyOps?: LazyDisplayListOps;
+  receivedAtSceneCounter: number;
+}
+
+interface StagedPicture {
+  pic: SkPicture;
+  bandHashes: BandHashSnapshot;
+  opCount: number;
+  stagedAtMs: number;
+}
+
+function rectsDiffer(a: Rect, b: Rect): boolean {
+  return (
+    Math.abs(a[0] - b[0]) > 0.5 ||
+    Math.abs(a[1] - b[1]) > 0.5 ||
+    Math.abs(a[2] - b[2]) > 0.5 ||
+    Math.abs(a[3] - b[3]) > 0.5
+  );
 }
 
 interface DisplayListDependent extends DisplayListSource {
@@ -369,6 +389,7 @@ export class BrowsishRenderer {
   private activeCompile: ActiveCompile | null = null;
   private pictures = new Map<bigint, SkPicture>();
   private pictureMeta = new Map<bigint, PictureMeta>();
+  private stagedResizedPictures = new Map<bigint, StagedPicture>();
   private tileCache: GpuTileCache<SkImage>;
   private readonly layerStability = new LayerStabilityTracker();
   private readonly bandHashCtx: BandHashContext = {
@@ -1084,6 +1105,7 @@ export class BrowsishRenderer {
           bounds: msg.bounds,
           ops: msg.ops,
           lazyOps: msg.lazyOps,
+          receivedAtSceneCounter: this.sceneFrameCounter,
         });
         if (this.retainedOps) {
           this.retainedOps.set(
@@ -1128,6 +1150,11 @@ export class BrowsishRenderer {
             this.activeCompile = null;
           }
           this.pendingDisplayLists.delete(id);
+          const staged = this.stagedResizedPictures.get(id);
+          if (staged) {
+            staged.pic.delete();
+            this.stagedResizedPictures.delete(id);
+          }
           this.dlGeneration.delete(id);
           this.tileCache.invalidateDisplayList(id);
           this.layerStability.delete(id);
@@ -1154,6 +1181,7 @@ export class BrowsishRenderer {
       case "SceneFrame": {
         this.latestScene = msg;
         this.sceneFrameCounter += 1;
+        this.flushStagedResizedPictures();
         const nowMs = this.host.now();
         this.scroll.syncFromServer(msg.scrollNodes, msg.ackInputSeq, nowMs);
         // Touch active display lists in Map insertion order (LRU) so background tabs'
@@ -1820,6 +1848,7 @@ export class BrowsishRenderer {
     this.flushPendingFonts(Infinity);
     this.flushPendingBitmapUploads(Infinity);
     this.flushPendingDisplayLists(Infinity);
+    this.flushStagedResizedPictures();
   }
 
   /**
@@ -1873,6 +1902,8 @@ export class BrowsishRenderer {
     this.blurFilterCache.clear();
     for (const p of this.pictures.values()) p.delete();
     this.pictureMeta.clear();
+    for (const s of this.stagedResizedPictures.values()) s.pic.delete();
+    this.stagedResizedPictures.clear();
     for (const i of this.images.values()) i.delete();
     this.imageDeclaredDims.clear();
     for (const tex of this.externalTextures.values()) tex.delete();
@@ -1901,6 +1932,32 @@ export class BrowsishRenderer {
       this.grContext.delete();
       this.grContext = null;
     }
+  }
+
+  private commitCompiledPicture(
+    id: bigint,
+    pic: SkPicture,
+    bandHashes: BandHashSnapshot,
+    opCount: number,
+  ): void {
+    const prev = this.pictures.get(id);
+    if (prev && prev !== pic) prev.delete();
+    this.storePicture(id, pic, bandHashes, opCount);
+    this.enqueuePictureDependents(id);
+  }
+
+  private flushStagedResizedPictures(expiredBeforeMs?: number): boolean {
+    if (this.stagedResizedPictures.size === 0) return false;
+    let flushed = false;
+    for (const [id, staged] of [...this.stagedResizedPictures.entries()]) {
+      if (expiredBeforeMs !== undefined && staged.stagedAtMs > expiredBeforeMs) {
+        continue;
+      }
+      this.stagedResizedPictures.delete(id);
+      this.commitCompiledPicture(id, staged.pic, staged.bandHashes, staged.opCount);
+      flushed = true;
+    }
+    return flushed;
   }
 
   private storePicture(
@@ -2020,6 +2077,7 @@ export class BrowsishRenderer {
         bounds: dep.bounds,
         ops: dep.ops,
         lazyOps: dep.lazyOps,
+        receivedAtSceneCounter: dep.receivedAtSceneCounter,
       });
     }
     return true;
@@ -2148,13 +2206,37 @@ export class BrowsishRenderer {
         const pic = cur.recorder.finishRecordingAsPicture();
         cur.recorder.delete();
         this.activeCompile = null;
-        const prev = this.pictures.get(cur.id);
-        if (prev) prev.delete();
         if (pic) {
-          this.storePicture(cur.id, pic, cur.bandTracker.finish(), cur.opCount);
-          this.enqueuePictureDependents(cur.id);
+          const bandHashes = cur.bandTracker.finish();
+          const prevMeta = this.pictureMeta.get(cur.id);
+          // When a DefineDisplayList changes an existing layer's bounds before the
+          // accompanying SceneFrame arrives (e.g. an off-screen banner growing from
+          // 101px to 293px before its transform shifts from y=-101 to y=-293), stage
+          // the swap until the next SceneFrame so the resized layer never flashes at
+          // the stale transform/clipRect.
+          if (
+            prevMeta &&
+            cur.source.receivedAtSceneCounter === this.sceneFrameCounter &&
+            rectsDiffer(prevMeta.cullRect, cur.source.bounds)
+          ) {
+            const oldStaged = this.stagedResizedPictures.get(cur.id);
+            if (oldStaged) oldStaged.pic.delete();
+            this.stagedResizedPictures.set(cur.id, {
+              pic,
+              bandHashes,
+              opCount: cur.opCount,
+              stagedAtMs: this.host.now(),
+            });
+          } else {
+            const oldStaged = this.stagedResizedPictures.get(cur.id);
+            if (oldStaged) {
+              oldStaged.pic.delete();
+              this.stagedResizedPictures.delete(cur.id);
+            }
+            this.commitCompiledPicture(cur.id, pic, bandHashes, cur.opCount);
+            completedAny = true;
+          }
         }
-        completedAny = true;
       }
     }
 
@@ -2207,6 +2289,11 @@ export class BrowsishRenderer {
     this.onFrameTick?.(now);
 
     const scrolling = this.isActivelyScrolling(now);
+    if (this.stagedResizedPictures.size > 0) {
+      if (this.flushStagedResizedPictures(now - STAGED_RESIZE_MAX_MS)) {
+        this.dirty = true;
+      }
+    }
     if (!scrolling && this.scroll.reconcileIfQuiet(now)) {
       this.dirty = true;
     }
@@ -2309,7 +2396,8 @@ export class BrowsishRenderer {
       this.pendingFonts.size === 0 &&
       this.pendingDisplayLists.size === 0 &&
       this.activeCompile === null &&
-      this.pendingBitmapUploads.size === 0
+      this.pendingBitmapUploads.size === 0 &&
+      this.stagedResizedPictures.size === 0
     );
   }
 

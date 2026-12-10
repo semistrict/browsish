@@ -53,6 +53,12 @@ test("computeTileGrid partitions visible physical pixels into wide strip tiles a
   assert.equal(grid.scaleXQ, 768);
   assert.equal(grid.scaleYQ, 768);
 
+  // iPhone Pro Max 430x932 @ 3x DPR = 1290x2796 physical px -> 1 single strip wide (1344px)
+  const proMax = computeTileGrid([0, 0, 430, 10000], [0, 0, 430, 932], 3, 3);
+  assert.ok(proMax);
+  assert.equal(proMax.tx0, 0);
+  assert.equal(proMax.tx1, 0);
+
   // Tiny icon/badge layer below MIN_TILED_AREA_PX -> null (draw directly without FBO churn)
   assert.equal(computeTileGrid([0, 0, 32, 32], [0, 0, 32, 32], 3, 3), null);
 
