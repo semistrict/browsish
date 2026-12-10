@@ -20,6 +20,7 @@ import {
   type TabInfo,
 } from "./bvs/types";
 import { TouchController, ViewZoomController, type ViewZoomState } from "./renderer/touch";
+import { shouldUseOffscreenWorker } from "./renderer/tile_cache";
 import {
   computeMultiplayerSceneFit,
   computeSceneFit,
@@ -181,10 +182,15 @@ async function boot() {
   // Browsish capturer can read pixels from a software TextureLayerImpl instead of an
   // uncaptured OffscreenCanvas SurfaceLayer or GPU-only WebGL SharedImage.
   const forceSoftware = params.get("sw") === "1" || (!forceWorker && detectSoftwareWebGL());
-  const useWorker =
-    !forceMainThread &&
-    !forceSoftware &&
-    typeof canvas.transferControlToOffscreen === "function";
+  const useWorker = shouldUseOffscreenWorker({
+    hasOffscreenCanvas: typeof canvas.transferControlToOffscreen === "function",
+    forceMainThread,
+    forceWorker,
+    forceSoftware,
+    userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "",
+    platform: typeof navigator !== "undefined" ? navigator.platform : "",
+    maxTouchPoints: typeof navigator !== "undefined" ? navigator.maxTouchPoints : 0,
+  });
 
   // Unique per-document token published on the document element so browsish-server can
   // detect when an instance is opened inside one of its own tabs and reject the

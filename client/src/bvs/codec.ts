@@ -6,6 +6,7 @@ import {
   BVS_VERSION,
   type CursorRegion,
   type LayerQuad,
+  type LazyDisplayListOps,
   type Matrix2d,
   type Paint,
   type PaintOp,
@@ -18,6 +19,7 @@ import {
 
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
+const IS_LITTLE_ENDIAN = new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1;
 
 class BinReader {
   private view: DataView;
@@ -64,6 +66,39 @@ class BinReader {
     return v;
   }
 
+  u16Array(count: number): Uint16Array {
+    if (count === 0) return new Uint16Array(0);
+    const out = new Uint16Array(count);
+    if (IS_LITTLE_ENDIAN) {
+      new Uint8Array(out.buffer).set(this.slice(count * 2));
+    } else {
+      for (let i = 0; i < count; i++) out[i] = this.u16();
+    }
+    return out;
+  }
+
+  u32Array(count: number): Uint32Array {
+    if (count === 0) return new Uint32Array(0);
+    const out = new Uint32Array(count);
+    if (IS_LITTLE_ENDIAN) {
+      new Uint8Array(out.buffer).set(this.slice(count * 4));
+    } else {
+      for (let i = 0; i < count; i++) out[i] = this.u32();
+    }
+    return out;
+  }
+
+  f32Array(count: number): Float32Array {
+    if (count === 0) return new Float32Array(0);
+    const out = new Float32Array(count);
+    if (IS_LITTLE_ENDIAN) {
+      new Uint8Array(out.buffer).set(this.slice(count * 4));
+    } else {
+      for (let i = 0; i < count; i++) out[i] = this.f32();
+    }
+    return out;
+  }
+
   slice(len: number): Uint8Array {
     if (len < 0 || this.pos + len > this.bytes.byteLength) {
       throw new RangeError(
@@ -101,10 +136,8 @@ class BinReader {
     const tileMode = this.u8();
     const matrix = this.matrix();
     const n = this.u8();
-    const colors = new Uint32Array(n);
-    for (let i = 0; i < n; i++) colors[i] = this.u32();
-    const positions = new Float32Array(n);
-    for (let i = 0; i < n; i++) positions[i] = this.f32();
+    const colors = this.u32Array(n);
+    const positions = this.f32Array(n);
     return { tileMode, matrix, colors, positions };
   }
 
@@ -174,8 +207,7 @@ class BinReader {
     if ((flags & 16) !== 0) {
       const phase = this.f32();
       const n = this.u8();
-      const intervals = new Float32Array(n);
-      for (let i = 0; i < n; i++) intervals[i] = this.f32();
+      const intervals = this.f32Array(n);
       dash = { phase, intervals };
     }
     return {
@@ -234,8 +266,7 @@ class BinReader {
         const vLen = this.u32();
         const verbs = new Uint8Array(this.slice(vLen));
         const pLen = this.u32();
-        const points = new Float32Array(pLen);
-        for (let i = 0; i < pLen; i++) points[i] = this.f32();
+        const points = this.f32Array(pLen);
         const flags = this.u8();
         return {
           kind: "ClipPath",
@@ -295,8 +326,7 @@ class BinReader {
         const vLen = this.u32();
         const verbs = new Uint8Array(this.slice(vLen));
         const pLen = this.u32();
-        const points = new Float32Array(pLen);
-        for (let i = 0; i < pLen; i++) points[i] = this.f32();
+        const points = this.f32Array(pLen);
         const pathFlags = this.u8();
         const paint = this.paint();
         return {
@@ -324,10 +354,8 @@ class BinReader {
         const originY = this.f32();
         const paint = this.paint();
         const count = this.u16();
-        const glyphs = new Uint16Array(count);
-        for (let i = 0; i < count; i++) glyphs[i] = this.u16();
-        const positions = new Float32Array(count * 2);
-        for (let i = 0; i < count * 2; i++) positions[i] = this.f32();
+        const glyphs = this.u16Array(count);
+        const positions = this.f32Array(count * 2);
         return { kind: "DrawGlyphs", fontId, size, originX, originY, paint, glyphs, positions };
       }
       case 0x17:
@@ -359,7 +387,39 @@ function decodeTabKind(raw: number): TabKind {
   return kind;
 }
 
-export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
+export class DisplayListOpStream {
+  private readonly reader: BinReader;
+  readonly opCount: number;
+  index = 0;
+
+  constructor(lazy: LazyDisplayListOps) {
+    this.reader = new BinReader(lazy.bytes);
+    this.opCount = lazy.opCount;
+  }
+
+  hasNext(): boolean {
+    return this.index < this.opCount;
+  }
+
+  next(): PaintOp {
+    this.index += 1;
+    return this.reader.paintOp();
+  }
+}
+
+export function decodeDisplayListOps(lazy: LazyDisplayListOps): PaintOp[] {
+  const reader = new BinReader(lazy.bytes);
+  const ops: PaintOp[] = new Array(lazy.opCount);
+  for (let i = 0; i < lazy.opCount; i++) {
+    ops[i] = reader.paintOp();
+  }
+  return ops;
+}
+
+export function decodeServerMessage(
+  buf: ArrayBuffer,
+  opts?: { lazyDisplayLists?: boolean },
+): ServerMessage {
   const r = new BinReader(buf);
   const magic = r.u16();
   if (magic !== BVS_MAGIC) throw new Error(`Bad BVS magic 0x${magic.toString(16)}`);
@@ -411,7 +471,17 @@ export function decodeServerMessage(buf: ArrayBuffer): ServerMessage {
       const bounds = p.rect();
       const opCount = p.u32();
       const opsLen = p.u32();
-      const opsReader = new BinReader(p.slice(opsLen));
+      const rawOps = p.slice(opsLen);
+      if (opts?.lazyDisplayLists) {
+        return {
+          kind: "DefineDisplayList",
+          displayListId,
+          bounds,
+          ops: [],
+          lazyOps: { opCount, bytes: rawOps },
+        };
+      }
+      const opsReader = new BinReader(rawOps);
       const ops: PaintOp[] = new Array(opCount);
       for (let i = 0; i < opCount; i++) {
         ops[i] = opsReader.paintOp();

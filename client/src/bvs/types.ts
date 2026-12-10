@@ -220,6 +220,11 @@ export interface AxNode {
 
 export type A11yActionKind = 0 | 1 | 2; // 0=Focus, 1=Click, 2=SetValue
 
+export interface LazyDisplayListOps {
+  opCount: number;
+  bytes: Uint8Array;
+}
+
 export type ServerMessage =
   | {
       kind: "HelloAck";
@@ -248,6 +253,7 @@ export type ServerMessage =
       displayListId: bigint;
       bounds: Rect;
       ops: PaintOp[];
+      lazyOps?: LazyDisplayListOps;
     }
   | {
       kind: "EvictResources";

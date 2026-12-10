@@ -236,11 +236,12 @@ export class RemoteSession {
     const recorder = new FlightRecorder(
       config.record ? { record: true, maxBytes: config.record.maxBytes } : { record: false },
     );
+    const useNativeImageDecode = !forceSoftware && typeof createImageBitmap === "function";
     const renderer = await BrowsishRenderer.create(
       recorder,
       canvas,
       mode,
-      mode === "OffscreenWorker",
+      useNativeImageDecode,
       forceSoftware,
     );
     return new RemoteSession(renderer, recorder, config, emit, recorder, (callbacks) =>
@@ -335,7 +336,7 @@ export class RemoteSession {
     const recording = recorder.export({
       mode: stats.mode,
       backend: stats.backend,
-      nativeImageDecode: stats.mode === "OffscreenWorker",
+      nativeImageDecode: this.renderer.usesNativeImageDecode(),
       forceSoftware: stats.backend === "Software",
       userAgent: globalThis.navigator?.userAgent ?? "",
     });
@@ -368,7 +369,7 @@ export class RemoteSession {
     const t0 = performance.now();
     let msg: ServerMessage;
     try {
-      msg = decodeServerMessage(frame);
+      msg = decodeServerMessage(frame, { lazyDisplayLists: true });
     } catch (err) {
       console.error("Failed to decode BVS frame:", err);
       return;
@@ -383,7 +384,7 @@ export class RemoteSession {
         let msg = decoded;
         if (!msg) {
           try {
-            msg = decodeServerMessage(input.frame);
+            msg = decodeServerMessage(input.frame, { lazyDisplayLists: true });
           } catch (err) {
             console.error("Failed to decode BVS frame:", err);
             return true;

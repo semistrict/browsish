@@ -4,15 +4,26 @@ import CanvasKitInit, {
   type Font as SkFont,
   type GrDirectContext,
   type Image as SkImage,
+  type ImageFilter,
   type Paint as SkPaint,
+  type PictureRecorder,
   type SkPicture,
   type Surface,
   type Typeface,
 } from "canvaskit-wasm";
 import wasmUrl from "canvaskit-wasm/bin/canvaskit.wasm?url";
 
-import type { Matrix2d, Paint, PaintOp, Rect, ServerMessage } from "../bvs/types";
+import { decodeDisplayListOps, DisplayListOpStream } from "../bvs/codec";
+import type {
+  LazyDisplayListOps,
+  Matrix2d,
+  Paint,
+  PaintOp,
+  Rect,
+  ServerMessage,
+} from "../bvs/types";
 import type { FramePrint, RenderHost } from "./host";
+import { OffThreadImageDecoder } from "./image_decoder";
 import { imageShaderMatrix, imageSourceRect, type ImageDimensions } from "./image_geometry";
 import {
   describeOp,
@@ -24,6 +35,14 @@ import {
   type OpPainter,
 } from "./paint_probe";
 import { ScrollPredictor, type ScrollPredictorState } from "./scroll";
+import {
+  computeTileGrid,
+  GPU_TILE_BUDGET_BYTES,
+  GPU_TILE_PX,
+  GpuTileCache,
+  MIN_TILED_OP_COUNT,
+  tileKey,
+} from "./tile_cache";
 import {
   KineticScroller,
   ViewZoomController,
@@ -58,6 +77,46 @@ interface LayerProbe {
 
 /** A display list operation run at most this many times to test whether it paints a region. */
 const MAX_PROBED_OPS = 600;
+
+/** Ops compiled per budget check during incremental DisplayList compilation. */
+const COMPILE_CHUNK_OPS = 128;
+
+/**
+ * Cap new GPU tile FBO allocations per frame so cold loads, resizes, and fast scroll
+ * jumps never trigger a 15-FBO stall (especially in WebKit's IPC GPU process where each
+ * FBO creation does a synchronous glCheckFramebufferStatus round-trip).
+ */
+const MAX_NEW_TILES_PER_FRAME = 3;
+const NEW_TILE_BUDGET_MS = 4;
+
+interface PictureMeta {
+  cullRect: Rect;
+  hasNonSrcOver: boolean;
+  opCount: number;
+}
+
+interface DisplayListSource {
+  bounds: Rect;
+  ops: PaintOp[];
+  lazyOps?: LazyDisplayListOps;
+}
+
+interface DisplayListDependent extends DisplayListSource {
+  id: bigint;
+  gen: number;
+}
+
+interface ActiveCompile {
+  id: bigint;
+  gen: number;
+  source: DisplayListSource;
+  stream: DisplayListOpStream | null;
+  opCount: number;
+  index: number;
+  hasNonSrcOver: boolean;
+  recorder: PictureRecorder;
+  canvas: Canvas;
+}
 
 interface CompositeCamera {
   cssW: number;
@@ -146,14 +205,6 @@ const IMAGE_MIME: Record<number, string> = {
   2: "image/webp",
   3: "image/avif",
 };
-
-function argbToColor4f(ck: CanvasKit, argb: number): Float32Array {
-  const a = ((argb >>> 24) & 0xff) / 255;
-  const r = ((argb >>> 16) & 0xff) / 255;
-  const g = ((argb >>> 8) & 0xff) / 255;
-  const b = (argb & 0xff) / 255;
-  return ck.Color4f(r, g, b, a);
-}
 
 function toBlendMode(ck: CanvasKit, mode: number) {
   switch (mode) {
@@ -284,21 +335,37 @@ export class BrowsishRenderer {
   private lastExternalVideoCodec = -1;
   private dlGeneration = new Map<bigint, number>();
   private nextDlGen = 1;
-  private pendingImageDependents = new Map<
-    bigint,
-    Array<{ id: bigint; gen: number; bounds: Rect; ops: PaintOp[] }>
-  >();
-  private pictureDependents = new Map<
-    bigint,
-    Array<{ id: bigint; gen: number; bounds: Rect; ops: PaintOp[] }>
-  >();
+  private pendingImageDependents = new Map<bigint, DisplayListDependent[]>();
+  private pictureDependents = new Map<bigint, DisplayListDependent[]>();
   private pendingEvictedImages = new Set<bigint>();
-  private pendingDisplayLists = new Map<bigint, { bounds: Rect; ops: PaintOp[] }>();
+  private pendingDisplayLists = new Map<bigint, DisplayListSource>();
+  private activeCompile: ActiveCompile | null = null;
   private pictures = new Map<bigint, SkPicture>();
-  private pictureCullRects = new Map<bigint, Rect>();
-  private fontCache = new Map<string, SkFont>();
+  private pictureMeta = new Map<bigint, PictureMeta>();
+  private tileCache: GpuTileCache<SkImage>;
+  private imageDecoder: OffThreadImageDecoder;
+  private fontCache = new Map<bigint, Map<number, SkFont>>();
+  private fontCacheCount = 0;
+  private lastFontKeyId = -2n;
+  private lastFontKeySize = -1;
+  private lastFont: SkFont | null = null;
   private scratchPaint: SkPaint;
+  private scratchAA = true;
+  private scratchColor = 0xff000000;
+  private scratchStroke = false;
+  private scratchStrokeWidth = 0;
+  private scratchBlendMode = 0;
+  private tilePaint: SkPaint;
+  private layerPaint: SkPaint;
+  private blurFilterCache = new Map<string, ImageFilter>();
   private readonly color4fBuf = new Float32Array(4);
+  private readonly rrectBufA = new Float32Array(12);
+  private readonly rrectBufB = new Float32Array(12);
+  private readonly tileSrcRect = new Float32Array(4);
+  private readonly mat3Buf = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+  private gradColorBuf = new Float32Array(16);
+  private pathVerbBuf = new Uint8Array(64);
+  private readonly bvsToSkVerb: Uint8Array;
   private latestScene: SceneFrameMsg | null = null;
   private dirty = false;
   private lastLocalScrollMs = 0;
@@ -357,7 +424,30 @@ export class BrowsishRenderer {
     this.useNativeImageDecode = useNativeImageDecode;
     this.forceSoftware = forceSoftware;
     this.scratchPaint = new ck.Paint();
+    this.scratchPaint.setAntiAlias(true);
+    this.scratchPaint.setColor(this.fillColor4f(0xff000000));
+    this.scratchPaint.setStyle(ck.PaintStyle.Fill);
+    this.scratchPaint.setBlendMode(ck.BlendMode.SrcOver);
+    this.tilePaint = new ck.Paint();
+    this.layerPaint = new ck.Paint();
+    this.bvsToSkVerb = new Uint8Array([
+      ck.MOVE_VERB,
+      ck.LINE_VERB,
+      ck.QUAD_VERB,
+      ck.CUBIC_VERB,
+      ck.CLOSE_VERB,
+    ]);
+    const isSmallScreen =
+      typeof screen !== "undefined" && Math.min(screen.width, screen.height) < 600;
+    this.tileCache = new GpuTileCache<SkImage>(
+      isSmallScreen ? GPU_TILE_BUDGET_BYTES.phone : GPU_TILE_BUDGET_BYTES.desktop,
+    );
+    this.imageDecoder = new OffThreadImageDecoder(useNativeImageDecode && mode === "MainThread");
     this.stopFrames = host.frames((now) => this.frame(now));
+  }
+
+  usesNativeImageDecode(): boolean {
+    return this.useNativeImageDecode;
   }
 
   static async create(
@@ -505,6 +595,7 @@ export class BrowsishRenderer {
       this.surface = next.surface;
       this.backend = next.backend;
       if (this.grContext && this.grContext !== next.grContext) {
+        this.tileCache.clear();
         try {
           this.grContext.delete();
         } catch {
@@ -607,32 +698,55 @@ export class BrowsishRenderer {
   }
 
   private evictFontCacheFor(fontId?: bigint): void {
+    this.lastFontKeyId = -2n;
+    this.lastFontKeySize = -1;
+    this.lastFont = null;
     if (fontId === undefined) {
-      for (const f of this.fontCache.values()) f.delete();
+      for (const sizes of this.fontCache.values()) {
+        for (const f of sizes.values()) f.delete();
+      }
       this.fontCache.clear();
+      this.fontCacheCount = 0;
       return;
     }
-    const prefix = `${fontId}:`;
-    for (const [k, f] of this.fontCache.entries()) {
-      if (k.startsWith(prefix)) {
-        f.delete();
-        this.fontCache.delete(k);
-      }
-    }
+    const sizes = this.fontCache.get(fontId);
+    if (!sizes) return;
+    for (const f of sizes.values()) f.delete();
+    this.fontCacheCount = Math.max(0, this.fontCacheCount - sizes.size);
+    this.fontCache.delete(fontId);
   }
 
   private getCachedFont(fontId: bigint, size: number): SkFont {
     const resolved = this.typefaces.get(fontId);
-    const tf = resolved ?? this.fallbackTypeface;
-    const key = `${resolved ? fontId : -1n}:${Math.round(size * 100)}`;
-    const existing = this.fontCache.get(key);
-    if (existing) return existing;
-    if (this.fontCache.size > 256) {
-      this.evictFontCacheFor();
+    const keyId = resolved ? fontId : -1n;
+    const sizeQ = Math.round(size * 100);
+    if (keyId === this.lastFontKeyId && sizeQ === this.lastFontKeySize && this.lastFont) {
+      return this.lastFont;
     }
+    let sizes = this.fontCache.get(keyId);
+    const existing = sizes?.get(sizeQ);
+    if (existing) {
+      this.lastFontKeyId = keyId;
+      this.lastFontKeySize = sizeQ;
+      this.lastFont = existing;
+      return existing;
+    }
+    if (this.fontCacheCount > 256) {
+      this.evictFontCacheFor();
+      sizes = undefined;
+    }
+    if (!sizes) {
+      sizes = new Map();
+      this.fontCache.set(keyId, sizes);
+    }
+    const tf = resolved ?? this.fallbackTypeface;
     const font = new this.ck.Font(tf, size);
     font.setSubpixel(true);
-    this.fontCache.set(key, font);
+    sizes.set(sizeQ, font);
+    this.fontCacheCount += 1;
+    this.lastFontKeyId = keyId;
+    this.lastFontKeySize = sizeQ;
+    this.lastFont = font;
     return font;
   }
 
@@ -677,13 +791,12 @@ export class BrowsishRenderer {
           if (img) this.commitDecodedImage(msg.imageId, img);
           this.recordImageDecodeMs(performance.now() - t0);
         } else if (this.useNativeImageDecode && typeof createImageBitmap === "function") {
-          // Off-thread native C++ PNG/JPEG/WebP/AVIF decode + zero-readback GPU texture upload
-          const t0 = performance.now();
+          // Off-thread native PNG/JPEG/WebP/AVIF decode + eager one-shot GPU texture upload
+          // so ImageBitmaps are closed immediately instead of staying pinned lazily.
           const imageId = msg.imageId;
           const mime = IMAGE_MIME[msg.encoding] ?? "image/png";
-          const copy = new Uint8Array(msg.data);
           this.host.settle(
-            createImageBitmap(new Blob([copy], { type: mime })),
+            this.imageDecoder.decode(msg.data, mime),
             (bitmap) => {
               // The tuple also identifies the definition that started this decode.
               if (this.imageDeclaredDims.get(imageId) !== declaredDims) {
@@ -691,18 +804,27 @@ export class BrowsishRenderer {
                 return;
               }
               const tUpload = performance.now();
-              const img =
-                this.backend === "WebGL2"
-                  ? this.ck.MakeLazyImageFromTextureSource(bitmap)
-                  : this.ck.MakeImageFromCanvasImageSource(bitmap);
-              if (this.backend !== "WebGL2") {
+              let img: SkImage | null = null;
+              let shouldCloseBitmap = true;
+              if (this.backend === "WebGL2") {
+                try {
+                  img = this.surface.makeImageFromTextureSource(bitmap);
+                } catch {
+                  img = null;
+                }
+                if (!img) {
+                  img = this.ck.MakeLazyImageFromTextureSource(bitmap);
+                  shouldCloseBitmap = false;
+                }
+              } else {
+                img = this.ck.MakeImageFromCanvasImageSource(bitmap);
+              }
+              if (shouldCloseBitmap) {
                 bitmap.close();
               }
               if (img) {
                 this.commitDecodedImage(imageId, img);
               }
-              // Report only the synchronous JS/GPU-upload cost (decode ran off-thread!)
-              void t0;
               this.recordImageDecodeMs(performance.now() - tUpload);
             },
             () => {
@@ -722,11 +844,21 @@ export class BrowsishRenderer {
       case "DefineDisplayList": {
         // Coalesce burst updates for the same displayListId and compile inside
         // the rAF render loop with a per-frame time budget so scrolling stays smooth.
+        if (this.activeCompile?.id === msg.displayListId) {
+          this.activeCompile.recorder.delete();
+          this.activeCompile = null;
+        }
         this.pendingDisplayLists.set(msg.displayListId, {
           bounds: msg.bounds,
           ops: msg.ops,
+          lazyOps: msg.lazyOps,
         });
-        this.retainedOps?.set(msg.displayListId, msg.ops);
+        if (this.retainedOps) {
+          this.retainedOps.set(
+            msg.displayListId,
+            msg.lazyOps ? decodeDisplayListOps(msg.lazyOps) : msg.ops,
+          );
+        }
         this.dirty = true;
         break;
       }
@@ -752,11 +884,16 @@ export class BrowsishRenderer {
           this.pendingImageDependents.delete(id);
         }
         for (const id of msg.displayLists) {
+          if (this.activeCompile?.id === id) {
+            this.activeCompile.recorder.delete();
+            this.activeCompile = null;
+          }
           this.pendingDisplayLists.delete(id);
           this.dlGeneration.delete(id);
+          this.tileCache.invalidateDisplayList(id);
           this.pictures.get(id)?.delete();
           this.pictures.delete(id);
-          this.pictureCullRects.delete(id);
+          this.pictureMeta.delete(id);
           this.pictureDependents.delete(id);
           this.retainedOps?.delete(id);
         }
@@ -833,9 +970,10 @@ export class BrowsishRenderer {
             if (this.pictures.size <= 3072) break;
             // Retain PictureShader child display lists (>= 0x5000...) alongside active layers.
             if (!activeIds.has(id) && id < 0x5000000000000000n) {
+              this.tileCache.invalidateDisplayList(id);
               pic.delete();
               this.pictures.delete(id);
-              this.pictureCullRects.delete(id);
+              this.pictureMeta.delete(id);
               this.dlGeneration.delete(id);
             }
           }
@@ -1215,7 +1353,7 @@ export class BrowsishRenderer {
     try {
       const canvas = offscreen.getCanvas();
       canvas.scale(scale, scale);
-      this.drawScene(canvas, scene, this.compositeCamera(scene));
+      this.drawScene(canvas, scene, this.compositeCamera(scene), null, false);
       offscreen.flush();
       const snap = offscreen.makeImageSnapshot();
       try {
@@ -1391,8 +1529,16 @@ export class BrowsishRenderer {
   destroy(): void {
     this.stopFrames();
     this.kinetic.cancel();
+    this.imageDecoder.dispose();
+    if (this.activeCompile) {
+      this.activeCompile.recorder.delete();
+      this.activeCompile = null;
+    }
+    this.tileCache.clear();
+    for (const f of this.blurFilterCache.values()) f.delete();
+    this.blurFilterCache.clear();
     for (const p of this.pictures.values()) p.delete();
-    this.pictureCullRects.clear();
+    this.pictureMeta.clear();
     for (const i of this.images.values()) i.delete();
     this.imageDeclaredDims.clear();
     for (const tex of this.externalTextures.values()) tex.delete();
@@ -1411,6 +1557,8 @@ export class BrowsishRenderer {
     this.externalSurfaceLastSeenFrame.clear();
     this.evictFontCacheFor();
     this.scratchPaint.delete();
+    this.tilePaint.delete();
+    this.layerPaint.delete();
     for (const t of this.typefaces.values()) t.delete();
     this.surface.delete();
     if (this.grContext) {
@@ -1419,56 +1567,172 @@ export class BrowsishRenderer {
     }
   }
 
-  private storePicture(id: bigint, pic: SkPicture): void {
+  private storePicture(id: bigint, pic: SkPicture, hasNonSrcOver: boolean, opCount: number): void {
+    this.tileCache.invalidateDisplayList(id);
     this.pictures.set(id, pic);
     const cr = pic.cullRect();
-    this.pictureCullRects.set(id, [cr[0], cr[1], cr[2], cr[3]]);
+    this.pictureMeta.set(id, {
+      cullRect: [cr[0], cr[1], cr[2], cr[3]],
+      hasNonSrcOver,
+      opCount,
+    });
   }
 
-  private flushPendingDisplayLists(budgetMs: number, onlyNew = false): boolean {
-    if (this.pendingDisplayLists.size === 0) return false;
-    // Prioritize brand-new layers (not yet cached in `pictures`) before updating
-    // already-cached layers (such as scroll-linked progress bars), and honor the
-    // per-frame budget so scrolling never misses vsync.
-    const ordered: bigint[] = [];
+  private registerCompileDeps(
+    id: bigint,
+    gen: number,
+    source: DisplayListSource,
+    op: PaintOp,
+  ): void {
+    if (op.kind === "DrawImageRect") {
+      if (this.images.has(op.imageId)) return;
+      let list = this.pendingImageDependents.get(op.imageId);
+      if (!list) {
+        list = [];
+        this.pendingImageDependents.set(op.imageId, list);
+      }
+      const existingIdx = list.findIndex((d) => d.id === id);
+      const dep: DisplayListDependent = { id, gen, ...source };
+      if (existingIdx >= 0) list[existingIdx] = dep;
+      else list.push(dep);
+    } else if ("paint" in op && op.paint.shader?.kind === "Image") {
+      const imageId = op.paint.shader.imageId;
+      if (this.images.has(imageId)) return;
+      let list = this.pendingImageDependents.get(imageId);
+      if (!list) {
+        list = [];
+        this.pendingImageDependents.set(imageId, list);
+      }
+      const existingIdx = list.findIndex((d) => d.id === id);
+      const dep: DisplayListDependent = { id, gen, ...source };
+      if (existingIdx >= 0) list[existingIdx] = dep;
+      else list.push(dep);
+    } else if ("paint" in op && op.paint.shader?.kind === "Picture") {
+      const childId = op.paint.shader.displayListId;
+      let list = this.pictureDependents.get(childId);
+      if (!list) {
+        list = [];
+        this.pictureDependents.set(childId, list);
+      }
+      const existingIdx = list.findIndex((d) => d.id === id);
+      const dep: DisplayListDependent = { id, gen, ...source };
+      if (existingIdx >= 0) list[existingIdx] = dep;
+      else list.push(dep);
+    }
+  }
+
+  private opHasNonSrcOver(op: PaintOp): boolean {
+    if (op.kind === "SaveLayer") return op.blendMode !== 0;
+    return "paint" in op && op.paint.blendMode !== 0;
+  }
+
+  private pickNextPendingDl(onlyNew: boolean): bigint | null {
     for (const id of this.pendingDisplayLists.keys()) {
-      if (!this.pictures.has(id)) ordered.push(id);
+      if (!this.pictures.has(id)) return id;
     }
     if (!onlyNew) {
       for (const id of this.pendingDisplayLists.keys()) {
-        if (this.pictures.has(id)) ordered.push(id);
+        return id;
       }
     }
-    if (ordered.length === 0) return false;
+    return null;
+  }
+
+  private startActiveCompile(id: bigint, source: DisplayListSource): ActiveCompile {
+    const gen = this.nextDlGen++;
+    this.dlGeneration.set(id, gen);
+    const recorder = new this.ck.PictureRecorder();
+    // Pass computeBounds=true so Skia builds an R-Tree BBH inside the SkPicture,
+    // culling off-screen ops in tall documents during direct drawPicture or tile rasterization.
+    const canvas = recorder.beginRecording(source.bounds, true);
+    const stream = source.lazyOps ? new DisplayListOpStream(source.lazyOps) : null;
+    const opCount = stream ? stream.opCount : source.ops.length;
+    return {
+      id,
+      gen,
+      source,
+      stream,
+      opCount,
+      index: 0,
+      hasNonSrcOver: false,
+      recorder,
+      canvas,
+    };
+  }
+
+  private flushPendingDisplayLists(budgetMs: number, onlyNew = false): boolean {
+    const canResumeActive =
+      this.activeCompile !== null && (!onlyNew || !this.pictures.has(this.activeCompile.id));
+    if (!canResumeActive && this.pendingDisplayLists.size === 0) return false;
+    if (!canResumeActive && this.pickNextPendingDl(onlyNew) === null) return false;
 
     const budget = this.host.budget(budgetMs);
-    let compiled = 0;
-    for (const id of ordered) {
-      if (!budget.more(compiled)) {
-        this.dirty = true;
-        break;
-      }
-      const item = this.pendingDisplayLists.get(id);
-      if (!item) continue;
-      this.pendingDisplayLists.delete(id);
+    let chunks = 0;
+    let completedAny = false;
+    const tSliceStart = performance.now();
 
-      const t0 = performance.now();
-      const gen = this.nextDlGen++;
-      this.dlGeneration.set(id, gen);
-      const prev = this.pictures.get(id);
-      if (prev) prev.delete();
-      const pic = this.compileDisplayList(id, gen, item.bounds, item.ops);
-      if (pic) this.storePicture(id, pic);
-      const dt = performance.now() - t0;
+    while (budget.more(chunks)) {
+      let cur =
+        this.activeCompile !== null && (!onlyNew || !this.pictures.has(this.activeCompile.id))
+          ? this.activeCompile
+          : null;
+      if (!cur) {
+        // Only start a brand-new DL if no other compile is currently paused (or finish paused first when !onlyNew).
+        if (this.activeCompile !== null) break;
+        const nextId = this.pickNextPendingDl(onlyNew);
+        if (nextId === null) break;
+        const item = this.pendingDisplayLists.get(nextId);
+        this.pendingDisplayLists.delete(nextId);
+        if (!item) continue;
+        cur = this.startActiveCompile(nextId, item);
+        this.activeCompile = cur;
+      }
+
+      const end = Math.min(cur.opCount, cur.index + COMPILE_CHUNK_OPS);
+      if (cur.stream) {
+        for (let i = cur.index; i < end; i++) {
+          const op = cur.stream.next();
+          if (!cur.hasNonSrcOver && this.opHasNonSrcOver(op)) {
+            cur.hasNonSrcOver = true;
+          }
+          this.registerCompileDeps(cur.id, cur.gen, cur.source, op);
+          this.replayOp(cur.canvas, op);
+        }
+      } else {
+        const ops = cur.source.ops;
+        for (let i = cur.index; i < end; i++) {
+          const op = ops[i];
+          if (!cur.hasNonSrcOver && this.opHasNonSrcOver(op)) {
+            cur.hasNonSrcOver = true;
+          }
+          this.registerCompileDeps(cur.id, cur.gen, cur.source, op);
+          this.replayOp(cur.canvas, op);
+        }
+      }
+      cur.index = end;
+      chunks += 1;
+
+      if (cur.index >= cur.opCount) {
+        const pic = cur.recorder.finishRecordingAsPicture();
+        cur.recorder.delete();
+        this.activeCompile = null;
+        const prev = this.pictures.get(cur.id);
+        if (prev) prev.delete();
+        if (pic) this.storePicture(cur.id, pic, cur.hasNonSrcOver, cur.opCount);
+        completedAny = true;
+      }
+    }
+
+    budget.end(chunks);
+    if (chunks > 0) {
+      const dt = performance.now() - tSliceStart;
       this.lastCompileMs = dt;
       if (dt > this.peakCompileMs) this.peakCompileMs = dt;
-      compiled += 1;
     }
-    budget.end(compiled);
-    if (this.pendingDisplayLists.size > 0) {
+    if (this.activeCompile !== null || this.pendingDisplayLists.size > 0) {
       this.dirty = true;
     }
-    return compiled > 0;
+    return completedAny;
   }
 
   /** Draws one display frame at `now`; reports what it put on screen. */
@@ -1516,7 +1780,7 @@ export class BrowsishRenderer {
       this.notifyWillComposite(this.latestScene);
     }
 
-    if (this.pendingDisplayLists.size > 0) {
+    if (this.pendingDisplayLists.size > 0 || this.activeCompile !== null) {
       // While actively scrolling, compile only brand-new layers before composite()
       // so slow full-page recompiles never delay presenting the scrolled frame.
       this.flushPendingDisplayLists(scrolling ? 4 : 6, scrolling);
@@ -1537,7 +1801,7 @@ export class BrowsishRenderer {
     }
 
     // Drain updates to already-cached DisplayLists *after* presenting the frame.
-    if (scrolling && this.pendingDisplayLists.size > 0) {
+    if (scrolling && (this.pendingDisplayLists.size > 0 || this.activeCompile !== null)) {
       if (this.flushPendingDisplayLists(3, false)) {
         this.dirty = true;
       }
@@ -1570,7 +1834,7 @@ export class BrowsishRenderer {
 
   /** Whether nothing waits to be compiled. */
   isSettled(): boolean {
-    return this.pendingDisplayLists.size === 0;
+    return this.pendingDisplayLists.size === 0 && this.activeCompile === null;
   }
 
   /** Waits until every video decoder has put out all it was given. */
@@ -1660,12 +1924,222 @@ export class BrowsishRenderer {
     }
   }
 
+  private getCachedBlurFilter(sigma: number, clamp: boolean): ImageFilter {
+    const key = `${Math.round(sigma * 100)}:${clamp ? 1 : 0}`;
+    const existing = this.blurFilterCache.get(key);
+    if (existing) return existing;
+    if (this.blurFilterCache.size > 32) {
+      for (const f of this.blurFilterCache.values()) f.delete();
+      this.blurFilterCache.clear();
+    }
+    const filter = this.ck.ImageFilter.MakeBlur(
+      sigma,
+      sigma,
+      clamp ? this.ck.TileMode.Clamp : this.ck.TileMode.Decal,
+      null,
+    );
+    this.blurFilterCache.set(key, filter);
+    return filter;
+  }
+
+  private rasterizeTile(
+    dlId: bigint,
+    pic: SkPicture,
+    grid: NonNullable<ReturnType<typeof computeTileGrid>>,
+    tx: number,
+    ty: number,
+    effSx: number,
+    effSy: number,
+  ): { image: SkImage; localRect: Rect; width: number; height: number } | null {
+    const ck = this.ck;
+    const tilePxL = Math.max(tx * GPU_TILE_PX, grid.picPxL);
+    const tilePxT = Math.max(ty * GPU_TILE_PX, grid.picPxT);
+    const tilePxR = Math.min((tx + 1) * GPU_TILE_PX, grid.picPxR);
+    const tilePxB = Math.min((ty + 1) * GPU_TILE_PX, grid.picPxB);
+    const tw = tilePxR - tilePxL;
+    const th = tilePxB - tilePxT;
+    if (tw <= 0 || th <= 0) return null;
+
+    const tileSurf = this.surface.makeSurface({
+      width: tw,
+      height: th,
+      colorType: ck.ColorType.RGBA_8888,
+      alphaType: ck.AlphaType.Premul,
+      colorSpace: ck.ColorSpace.SRGB,
+    });
+    if (!tileSurf) return null;
+
+    const tileLeftLocal = tilePxL / effSx;
+    const tileTopLocal = tilePxT / effSy;
+    const tileRightLocal = tilePxR / effSx;
+    const tileBottomLocal = tilePxB / effSy;
+    const localRect: Rect = [tileLeftLocal, tileTopLocal, tileRightLocal, tileBottomLocal];
+
+    const tc = tileSurf.getCanvas();
+    tc.clear(ck.TRANSPARENT);
+    tc.scale(effSx, effSy);
+    tc.translate(-tileLeftLocal, -tileTopLocal);
+    tc.drawPicture(pic);
+    const img = tileSurf.makeImageSnapshot();
+    tileSurf.delete();
+    if (!img) return null;
+
+    const key = tileKey(dlId, grid.scaleXQ, grid.scaleYQ, tx, ty);
+    this.tileCache.insert(key, {
+      image: img,
+      localRect,
+      width: tw,
+      height: th,
+      bytes: tw * th * 4,
+      dlId,
+    });
+    return { image: img, localRect, width: tw, height: th };
+  }
+
+  private drawTiledPicture(
+    canvas: Canvas,
+    dlId: bigint,
+    pic: SkPicture,
+    meta: PictureMeta,
+    visLocal: Rect,
+    effSx: number,
+    effSy: number,
+    pixelAligned: boolean,
+  ): boolean {
+    const grid = computeTileGrid(meta.cullRect, visLocal, effSx, effSy);
+    if (!grid) return false;
+    const ck = this.ck;
+    const filterMode = pixelAligned ? ck.FilterMode.Nearest : ck.FilterMode.Linear;
+
+    let rasterized = 0;
+    const t0 = performance.now();
+    // Contiguous band of completely-uncached rows collapsed into a single clipped drawPicture.
+    let tailBandTop = Infinity;
+    let tailBandBottom = -Infinity;
+    let tailBandLeft = Infinity;
+    let tailBandRight = -Infinity;
+
+    const flushTailBand = () => {
+      if (tailBandRight > tailBandLeft && tailBandBottom > tailBandTop) {
+        canvas.save();
+        canvas.clipRect(
+          [tailBandLeft, tailBandTop, tailBandRight, tailBandBottom],
+          ck.ClipOp.Intersect,
+          false,
+        );
+        canvas.drawPicture(pic);
+        canvas.restore();
+        tailBandTop = Infinity;
+        tailBandBottom = -Infinity;
+        tailBandLeft = Infinity;
+        tailBandRight = -Infinity;
+      }
+    };
+
+    for (let ty = grid.ty0; ty <= grid.ty1; ty++) {
+      // Check if we are out of FBO budget and this entire row is uncached — if so, merge it
+      // into a single clipped drawPicture band instead of issuing one drawPicture per tile.
+      const outOfBudget =
+        rasterized >= MAX_NEW_TILES_PER_FRAME ||
+        (rasterized > 0 && performance.now() - t0 >= NEW_TILE_BUDGET_MS);
+      if (outOfBudget) {
+        let rowHasCached = false;
+        for (let tx = grid.tx0; tx <= grid.tx1; tx++) {
+          if (this.tileCache.has(tileKey(dlId, grid.scaleXQ, grid.scaleYQ, tx, ty))) {
+            rowHasCached = true;
+            break;
+          }
+        }
+        if (!rowHasCached) {
+          const rowPxL = Math.max(grid.tx0 * GPU_TILE_PX, grid.picPxL);
+          const rowPxT = Math.max(ty * GPU_TILE_PX, grid.picPxT);
+          const rowPxR = Math.min((grid.tx1 + 1) * GPU_TILE_PX, grid.picPxR);
+          const rowPxB = Math.min((ty + 1) * GPU_TILE_PX, grid.picPxB);
+          if (rowPxR > rowPxL && rowPxB > rowPxT) {
+            tailBandLeft = Math.min(tailBandLeft, rowPxL / effSx);
+            tailBandTop = Math.min(tailBandTop, rowPxT / effSy);
+            tailBandRight = Math.max(tailBandRight, rowPxR / effSx);
+            tailBandBottom = Math.max(tailBandBottom, rowPxB / effSy);
+          }
+          continue;
+        }
+      }
+
+      flushTailBand();
+
+      for (let tx = grid.tx0; tx <= grid.tx1; tx++) {
+        const key = tileKey(dlId, grid.scaleXQ, grid.scaleYQ, tx, ty);
+        const cached = this.tileCache.get(key);
+        if (cached) {
+          this.tileSrcRect[0] = 0;
+          this.tileSrcRect[1] = 0;
+          this.tileSrcRect[2] = cached.width;
+          this.tileSrcRect[3] = cached.height;
+          canvas.drawImageRectOptions(
+            cached.image,
+            this.tileSrcRect,
+            cached.localRect,
+            filterMode,
+            ck.MipmapMode.None,
+            this.tilePaint,
+          );
+          continue;
+        }
+
+        if (
+          rasterized < MAX_NEW_TILES_PER_FRAME &&
+          (rasterized === 0 || performance.now() - t0 < NEW_TILE_BUDGET_MS)
+        ) {
+          this.tileCache.misses += 1;
+          const built = this.rasterizeTile(dlId, pic, grid, tx, ty, effSx, effSy);
+          if (built) {
+            rasterized += 1;
+            this.tileSrcRect[0] = 0;
+            this.tileSrcRect[1] = 0;
+            this.tileSrcRect[2] = built.width;
+            this.tileSrcRect[3] = built.height;
+            canvas.drawImageRectOptions(
+              built.image,
+              this.tileSrcRect,
+              built.localRect,
+              filterMode,
+              ck.MipmapMode.None,
+              this.tilePaint,
+            );
+            continue;
+          }
+        }
+        // Over per-frame FBO budget on a partially-cached row: draw just this tile's rect
+        // directly so there is no blank/checkerboard frame and zero overdraw.
+        const tilePxL = Math.max(tx * GPU_TILE_PX, grid.picPxL);
+        const tilePxT = Math.max(ty * GPU_TILE_PX, grid.picPxT);
+        const tilePxR = Math.min((tx + 1) * GPU_TILE_PX, grid.picPxR);
+        const tilePxB = Math.min((ty + 1) * GPU_TILE_PX, grid.picPxB);
+        if (tilePxR <= tilePxL || tilePxB <= tilePxT) continue;
+        const localRect: Rect = [
+          tilePxL / effSx,
+          tilePxT / effSy,
+          tilePxR / effSx,
+          tilePxB / effSy,
+        ];
+        canvas.save();
+        canvas.clipRect(localRect, ck.ClipOp.Intersect, false);
+        canvas.drawPicture(pic);
+        canvas.restore();
+      }
+    }
+
+    flushTailBand();
+    return true;
+  }
+
   /** Draws `scene` onto `canvas`, the size of this one, as `camera` places it. */
   private drawScene(
     canvas: Canvas,
     scene: SceneFrameMsg,
     camera: CompositeCamera,
     probe: LayerProbe | null = null,
+    allowTileCache = true,
   ): void {
     const ck = this.ck;
     const { cssW, cssH, zoom, fit } = camera;
@@ -1675,17 +2149,23 @@ export class BrowsishRenderer {
     const visBottom = this.multiplayerActive
       ? this.mpScrollY + cssH / (fit.scale > 0 ? fit.scale : 1)
       : scene.viewportH;
+    const fitScale = fit.scale > 0 ? fit.scale : 1;
+    const sceneVisL = -fit.offsetX / fitScale;
+    const sceneVisT = -fit.offsetY / fitScale;
+    const sceneVisR = (cssW - fit.offsetX) / fitScale;
+    const sceneVisB = (cssH - fit.offsetY) / fitScale;
+    const isUnzoomed = zoom.scale === 1 && zoom.panX === 0 && zoom.panY === 0;
 
     canvas.save();
     if (probe) {
       canvas.clear(ck.TRANSPARENT);
     } else if (zoom.scale < 1 || fit.letterboxed) {
-      canvas.clear(argbToColor4f(ck, 0xff070b14));
+      canvas.clear(this.fillColor4f(0xff070b14));
     } else {
-      canvas.clear(argbToColor4f(ck, scene.clearColor));
+      canvas.clear(this.fillColor4f(scene.clearColor));
     }
     canvas.scale(pxPerCssX, pxPerCssY);
-    if (zoom.scale !== 1 || zoom.panX !== 0 || zoom.panY !== 0) {
+    if (!isUnzoomed) {
       canvas.translate(zoom.panX, zoom.panY);
       canvas.scale(zoom.scale, zoom.scale);
     }
@@ -1697,14 +2177,15 @@ export class BrowsishRenderer {
     }
     if (!probe && (zoom.scale < 1 || fit.letterboxed) && scene.viewportW > 0 && scene.viewportH > 0) {
       canvas.clipRect([0, 0, scene.viewportW, scene.viewportH], ck.ClipOp.Intersect, false);
-      const bg = new ck.Paint();
-      bg.setColor(argbToColor4f(ck, scene.clearColor));
-      canvas.drawRect([0, 0, scene.viewportW, scene.viewportH], bg);
-      bg.delete();
+      canvas.drawRect(
+        [0, 0, scene.viewportW, scene.viewportH],
+        this.applySolidScratchPaint(scene.clearColor, false, false, 0, 0),
+      );
     }
 
-    for (const [index, layer] of scene.layers.entries()) {
+    for (let index = 0; index < scene.layers.length; index++) {
       if (probe && index !== probe.layer) continue;
+      const layer = scene.layers[index];
       // Defense in depth: never apply destructive Porter-Duff mask blend modes
       // (Clear=5, DstIn=8, DstOut=10) directly onto the flattened root canvas.
       if (layer.blendMode === 5 || layer.blendMode === 8 || layer.blendMode === 10) {
@@ -1725,29 +2206,28 @@ export class BrowsishRenderer {
         offY -= st.y;
       }
 
+      const axisAligned = kx === 0 && ky === 0 && sx > 0 && sy > 0;
+      const dlMeta =
+        layer.payload.kind === "DisplayList"
+          ? this.pictureMeta.get(layer.payload.displayListId)
+          : undefined;
+
       // Skip drawing DisplayList layers whose scrolled screen-space bounds lie
       // completely outside the viewport (avoids SkPicture replay + GPU work).
       if (
-        layer.payload.kind === "DisplayList" &&
-        zoom.scale === 1 &&
-        zoom.panX === 0 &&
-        zoom.panY === 0 &&
-        kx === 0 &&
-        ky === 0 &&
-        sx > 0 &&
-        sy > 0 &&
+        dlMeta &&
+        isUnzoomed &&
+        axisAligned &&
         layer.filterBlurSigma === 0 &&
         layer.backdropBlurSigma === 0
       ) {
-        const cr = this.pictureCullRects.get(layer.payload.displayListId);
-        if (cr) {
-          const l = cr[0] * sx + tx - offX;
-          const t = cr[1] * sy + ty - offY;
-          const r = cr[2] * sx + tx - offX;
-          const b = cr[3] * sy + ty - offY;
-          if (r < 0 || b < visTop || l > scene.viewportW || t > visBottom) {
-            continue;
-          }
+        const cr = dlMeta.cullRect;
+        const l = cr[0] * sx + tx - offX;
+        const t = cr[1] * sy + ty - offY;
+        const r = cr[2] * sx + tx - offX;
+        const b = cr[3] * sy + ty - offY;
+        if (r < 0 || b < visTop || l > scene.viewportW || t > visBottom) {
+          continue;
         }
       }
 
@@ -1794,43 +2274,42 @@ export class BrowsishRenderer {
       if (offX !== 0 || offY !== 0) {
         canvas.translate(-offX, -offY);
       }
-      canvas.concat([sx, kx, tx, ky, sy, ty, 0, 0, 1]);
+      if (kx !== 0 || ky !== 0 || sx !== 1 || sy !== 1) {
+        this.mat3Buf[0] = sx;
+        this.mat3Buf[1] = kx;
+        this.mat3Buf[2] = tx;
+        this.mat3Buf[3] = ky;
+        this.mat3Buf[4] = sy;
+        this.mat3Buf[5] = ty;
+        canvas.concat(this.mat3Buf);
+      } else if (tx !== 0 || ty !== 0) {
+        canvas.translate(tx, ty);
+      }
 
       const needsLayer =
         !probe &&
         (layer.opacity < 0.999 ||
-        layer.blendMode !== 0 ||
-        layer.filterBlurSigma > 0 ||
-        layer.backdropBlurSigma > 0);
+          layer.blendMode !== 0 ||
+          layer.filterBlurSigma > 0 ||
+          layer.backdropBlurSigma > 0);
 
       if (needsLayer) {
-        const lp = new ck.Paint();
+        const lp = this.layerPaint;
         lp.setAlphaf(layer.opacity);
-        if (layer.blendMode !== 0) {
-          lp.setBlendMode(toBlendMode(ck, layer.blendMode));
-        }
-        let imgFilter = null;
-        if (layer.filterBlurSigma > 0) {
-          imgFilter = ck.ImageFilter.MakeBlur(
-            layer.filterBlurSigma,
-            layer.filterBlurSigma,
-            ck.TileMode.Decal,
-            null,
-          );
-          lp.setImageFilter(imgFilter);
-        }
-        let backdropFilter = null;
+        lp.setBlendMode(layer.blendMode !== 0 ? toBlendMode(ck, layer.blendMode) : ck.BlendMode.SrcOver);
+        lp.setImageFilter(
+          layer.filterBlurSigma > 0 ? this.getCachedBlurFilter(layer.filterBlurSigma, false) : null,
+        );
+        let backdropFilter: ImageFilter | null = null;
         let layerBounds: Float32Array | Rect | undefined = undefined;
         if (layer.backdropBlurSigma > 0) {
-          backdropFilter = ck.ImageFilter.MakeBlur(
-            layer.backdropBlurSigma,
-            layer.backdropBlurSigma,
-            ck.TileMode.Clamp,
-            null,
-          );
+          backdropFilter = this.getCachedBlurFilter(layer.backdropBlurSigma, true);
           if (layer.payload.kind === "DisplayList") {
-            const pic = this.pictures.get(layer.payload.displayListId);
-            if (pic) layerBounds = pic.cullRect();
+            if (dlMeta) layerBounds = dlMeta.cullRect;
+            else {
+              const pic = this.pictures.get(layer.payload.displayListId);
+              if (pic) layerBounds = pic.cullRect();
+            }
           } else if (layer.payload.kind === "SolidColor") {
             layerBounds = layer.payload.rect;
           } else if (layer.payload.kind === "ExternalTexture") {
@@ -1841,35 +2320,69 @@ export class BrowsishRenderer {
           }
         }
         canvas.saveLayer(lp, layerBounds ?? null, backdropFilter);
-        backdropFilter?.delete();
-        imgFilter?.delete();
-        lp.delete();
       }
 
       if (layer.payload.kind === "DisplayList" && probe?.payload) {
         probe.payload(canvas);
       } else if (layer.payload.kind === "DisplayList") {
-        const pic = this.pictures.get(layer.payload.displayListId);
+        const dlId = layer.payload.displayListId;
+        const pic = this.pictures.get(dlId);
         if (pic) {
-          canvas.drawPicture(pic);
+          const effSx = sx * fitScale * zoom.scale * pxPerCssX;
+          const effSy = sy * fitScale * zoom.scale * pxPerCssY;
+          const canTile =
+            allowTileCache &&
+            !probe &&
+            this.backend === "WebGL2" &&
+            isUnzoomed &&
+            axisAligned &&
+            layer.filterBlurSigma === 0 &&
+            layer.backdropBlurSigma === 0 &&
+            effSx >= 0.25 &&
+            effSx <= 8 &&
+            effSy >= 0.25 &&
+            effSy <= 8 &&
+            dlMeta !== undefined &&
+            !dlMeta.hasNonSrcOver &&
+            dlMeta.opCount >= MIN_TILED_OP_COUNT;
+          if (canTile && dlMeta) {
+            const visLocal: Rect = [
+              (sceneVisL + offX - tx) / sx,
+              (sceneVisT + offY - ty) / sy,
+              (sceneVisR + offX - tx) / sx,
+              (sceneVisB + offY - ty) / sy,
+            ];
+            const fracX = Math.abs((fit.offsetX * pxPerCssX + (tx - offX) * fitScale * pxPerCssX) % 1);
+            const fracY = Math.abs((fit.offsetY * pxPerCssY + (ty - offY) * fitScale * pxPerCssY) % 1);
+            const pixelAligned =
+              (fracX < 1e-3 || fracX > 1 - 1e-3) && (fracY < 1e-3 || fracY > 1 - 1e-3);
+            if (!this.drawTiledPicture(canvas, dlId, pic, dlMeta, visLocal, effSx, effSy, pixelAligned)) {
+              canvas.drawPicture(pic);
+            }
+          } else {
+            canvas.drawPicture(pic);
+          }
         }
       } else if (layer.payload.kind === "SolidColor") {
-        const p = new ck.Paint();
-        p.setColor(argbToColor4f(ck, layer.payload.color));
-        canvas.drawRect(layer.payload.rect, p);
-        p.delete();
+        canvas.drawRect(
+          layer.payload.rect,
+          this.applySolidScratchPaint(layer.payload.color, false, false, 0, 0),
+        );
       } else if (layer.payload.kind === "ExternalTexture") {
         const tex = this.externalTextures.get(layer.payload.surfaceId);
         if (tex) {
-          const p = new ck.Paint();
-          p.setAntiAlias(true);
-          canvas.drawImageRect(
+          this.tileSrcRect[0] = 0;
+          this.tileSrcRect[1] = 0;
+          this.tileSrcRect[2] = tex.width();
+          this.tileSrcRect[3] = tex.height();
+          canvas.drawImageRectOptions(
             tex,
-            [0, 0, tex.width(), tex.height()],
+            this.tileSrcRect,
             layer.payload.dstRect,
-            p,
+            ck.FilterMode.Linear,
+            ck.MipmapMode.None,
+            this.applySolidScratchPaint(0xffffffff, true, false, 0, 0),
           );
-          p.delete();
         }
       }
 
@@ -1882,19 +2395,16 @@ export class BrowsishRenderer {
     canvas.restore();
   }
 
-  private rebuildDisplayListIfCurrent(dep: {
-    id: bigint;
-    gen: number;
-    bounds: Rect;
-    ops: PaintOp[];
-  }): boolean {
+  private rebuildDisplayListIfCurrent(dep: DisplayListDependent): boolean {
     if (this.dlGeneration.get(dep.id) !== dep.gen || !this.pictures.has(dep.id)) {
       return false;
     }
     const oldPic = this.pictures.get(dep.id);
     oldPic?.delete();
-    const nextPic = this.compileDisplayList(dep.id, dep.gen, dep.bounds, dep.ops);
-    if (nextPic) this.storePicture(dep.id, nextPic);
+    const compiled = this.compileDisplayList(dep.id, dep.gen, dep);
+    if (compiled) {
+      this.storePicture(dep.id, compiled.pic, compiled.hasNonSrcOver, compiled.opCount);
+    }
     return true;
   }
 
@@ -1936,54 +2446,41 @@ export class BrowsishRenderer {
   private compileDisplayList(
     id: bigint,
     gen: number,
-    bounds: Rect,
-    ops: PaintOp[],
-  ): SkPicture | null {
+    source: DisplayListSource,
+  ): { pic: SkPicture; hasNonSrcOver: boolean; opCount: number } | null {
     const ck = this.ck;
     const recorder = new ck.PictureRecorder();
     // Pass computeBounds=true so Skia builds an R-Tree BBH inside the SkPicture,
     // culling off-screen ops in tall documents (e.g. 7,000px articles) during scroll.
-    const canvas = recorder.beginRecording(bounds, true);
-    const registerPendingImg = (imageId: bigint) => {
-      if (this.images.has(imageId)) return;
-      let list = this.pendingImageDependents.get(imageId);
-      if (!list) {
-        list = [];
-        this.pendingImageDependents.set(imageId, list);
+    const canvas = recorder.beginRecording(source.bounds, true);
+    let hasNonSrcOver = false;
+    let opCount = 0;
+    if (source.lazyOps) {
+      const stream = new DisplayListOpStream(source.lazyOps);
+      opCount = stream.opCount;
+      while (stream.hasNext()) {
+        const op = stream.next();
+        if (!hasNonSrcOver && this.opHasNonSrcOver(op)) {
+          hasNonSrcOver = true;
+        }
+        this.registerCompileDeps(id, gen, source, op);
+        this.replayOp(canvas, op);
       }
-      const existingIdx = list.findIndex((d) => d.id === id);
-      if (existingIdx >= 0) {
-        list[existingIdx] = { id, gen, bounds, ops };
-      } else {
-        list.push({ id, gen, bounds, ops });
+    } else {
+      const ops = source.ops;
+      opCount = ops.length;
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i];
+        if (!hasNonSrcOver && this.opHasNonSrcOver(op)) {
+          hasNonSrcOver = true;
+        }
+        this.registerCompileDeps(id, gen, source, op);
+        this.replayOp(canvas, op);
       }
-    };
-    const registerPictureDep = (childId: bigint) => {
-      let list = this.pictureDependents.get(childId);
-      if (!list) {
-        list = [];
-        this.pictureDependents.set(childId, list);
-      }
-      const existingIdx = list.findIndex((d) => d.id === id);
-      if (existingIdx >= 0) {
-        list[existingIdx] = { id, gen, bounds, ops };
-      } else {
-        list.push({ id, gen, bounds, ops });
-      }
-    };
-    for (const op of ops) {
-      if (op.kind === "DrawImageRect") {
-        registerPendingImg(op.imageId);
-      } else if ("paint" in op && op.paint.shader?.kind === "Image") {
-        registerPendingImg(op.paint.shader.imageId);
-      } else if ("paint" in op && op.paint.shader?.kind === "Picture") {
-        registerPictureDep(op.paint.shader.displayListId);
-      }
-      this.replayOp(canvas, op);
     }
     const pic = recorder.finishRecordingAsPicture();
     recorder.delete();
-    return pic;
+    return pic ? { pic, hasNonSrcOver, opCount } : null;
   }
 
   private fillColor4f(argb: number): Float32Array {
@@ -1994,27 +2491,92 @@ export class BrowsishRenderer {
     return this.color4fBuf;
   }
 
-  private buildSkPaint(paint: Paint): { skPaint: SkPaint; dispose: () => void } {
-    const ck = this.ck;
-    // Fast path for the common case (solid fill/stroke without shader/blur/dash):
-    // reuse a single scratch SkPaint + Float32Array(4) to avoid hundreds of WASM
-    // heap allocations & embind wrapper teardowns per DisplayList compile.
+  private fillRRect(buf: Float32Array, rect: Rect, rx: number, ry: number): Float32Array {
+    buf[0] = rect[0];
+    buf[1] = rect[1];
+    buf[2] = rect[2];
+    buf[3] = rect[3];
+    buf[4] = rx;
+    buf[5] = ry;
+    buf[6] = rx;
+    buf[7] = ry;
+    buf[8] = rx;
+    buf[9] = ry;
+    buf[10] = rx;
+    buf[11] = ry;
+    return buf;
+  }
+
+  private fillGradColors(colors: Uint32Array): Float32Array {
+    const need = colors.length * 4;
+    if (this.gradColorBuf.length < need) {
+      this.gradColorBuf = new Float32Array(Math.max(need, this.gradColorBuf.length * 2));
+    }
+    const out = this.gradColorBuf.subarray(0, need);
+    for (let i = 0; i < colors.length; i++) {
+      const argb = colors[i];
+      const o = i * 4;
+      out[o] = ((argb >>> 16) & 0xff) / 255;
+      out[o + 1] = ((argb >>> 8) & 0xff) / 255;
+      out[o + 2] = (argb & 0xff) / 255;
+      out[o + 3] = ((argb >>> 24) & 0xff) / 255;
+    }
+    return out;
+  }
+
+  private applySolidScratchPaint(
+    color: number,
+    antialias: boolean,
+    stroke: boolean,
+    strokeWidth: number,
+    blendMode: number,
+  ): SkPaint {
+    const sp = this.scratchPaint;
+    if (antialias !== this.scratchAA) {
+      sp.setAntiAlias(antialias);
+      this.scratchAA = antialias;
+    }
+    if (color !== this.scratchColor) {
+      sp.setColor(this.fillColor4f(color));
+      this.scratchColor = color;
+    }
+    if (stroke !== this.scratchStroke) {
+      sp.setStyle(stroke ? this.ck.PaintStyle.Stroke : this.ck.PaintStyle.Fill);
+      this.scratchStroke = stroke;
+    }
+    if (stroke && strokeWidth !== this.scratchStrokeWidth) {
+      sp.setStrokeWidth(strokeWidth);
+      this.scratchStrokeWidth = strokeWidth;
+    }
+    if (blendMode !== this.scratchBlendMode) {
+      sp.setBlendMode(blendMode !== 0 ? toBlendMode(this.ck, blendMode) : this.ck.BlendMode.SrcOver);
+      this.scratchBlendMode = blendMode;
+    }
+    return sp;
+  }
+
+  /**
+   * Prepares an `SkPaint` for `paint`. Returns `null` when the dirty-tracked reusable
+   * `this.scratchPaint` was updated (zero allocations), or an array whose `[0]` is a fresh
+   * `SkPaint` followed by its owned Shader/MaskFilter/PathEffect disposables.
+   */
+  private acquirePaint(paint: Paint): Array<{ delete(): void }> | null {
     if (
       !paint.shader &&
       (paint.blurSigma === null || paint.blurSigma <= 0) &&
       (!paint.dash || paint.dash.intervals.length < 2)
     ) {
-      const sp = this.scratchPaint;
-      sp.setAntiAlias(paint.antialias);
-      sp.setColor(this.fillColor4f(paint.color));
-      sp.setStyle(paint.stroke ? ck.PaintStyle.Stroke : ck.PaintStyle.Fill);
-      if (paint.stroke) {
-        sp.setStrokeWidth(paint.strokeWidth);
-      }
-      sp.setBlendMode(paint.blendMode !== 0 ? toBlendMode(ck, paint.blendMode) : ck.BlendMode.SrcOver);
-      return { skPaint: sp, dispose: () => {} };
+      this.applySolidScratchPaint(
+        paint.color,
+        paint.antialias,
+        paint.stroke,
+        paint.strokeWidth,
+        paint.blendMode,
+      );
+      return null;
     }
 
+    const ck = this.ck;
     const skPaint = new ck.Paint();
     const disposables: Array<{ delete(): void }> = [skPaint];
 
@@ -2031,44 +2593,40 @@ export class BrowsishRenderer {
       const s = paint.shader;
       let shader = null;
       if (s.kind === "Linear") {
-        const colors = Array.from(s.colors, (c) => argbToColor4f(ck, c));
         shader = ck.Shader.MakeLinearGradient(
           [s.x0, s.y0],
           [s.x1, s.y1],
-          colors,
-          Array.from(s.positions),
+          this.fillGradColors(s.colors),
+          s.positions as unknown as number[],
           toTileMode(ck, s.tileMode),
           isIdentityMat(s.matrix) ? undefined : toMat3(s.matrix),
         );
       } else if (s.kind === "Radial") {
-        const colors = Array.from(s.colors, (c) => argbToColor4f(ck, c));
         shader = ck.Shader.MakeRadialGradient(
           [s.cx, s.cy],
           s.radius,
-          colors,
-          Array.from(s.positions),
+          this.fillGradColors(s.colors),
+          s.positions as unknown as number[],
           toTileMode(ck, s.tileMode),
           isIdentityMat(s.matrix) ? undefined : toMat3(s.matrix),
         );
       } else if (s.kind === "Conical") {
-        const colors = Array.from(s.colors, (c) => argbToColor4f(ck, c));
         shader = ck.Shader.MakeTwoPointConicalGradient(
           [s.startX, s.startY],
           s.startR,
           [s.endX, s.endY],
           s.endR,
-          colors,
-          Array.from(s.positions),
+          this.fillGradColors(s.colors),
+          s.positions as unknown as number[],
           toTileMode(ck, s.tileMode),
           isIdentityMat(s.matrix) ? undefined : toMat3(s.matrix),
         );
       } else if (s.kind === "Sweep") {
-        const colors = Array.from(s.colors, (c) => argbToColor4f(ck, c));
         shader = ck.Shader.MakeSweepGradient(
           s.cx,
           s.cy,
-          colors,
-          Array.from(s.positions),
+          this.fillGradColors(s.colors),
+          s.positions as unknown as number[],
           toTileMode(ck, s.tileMode),
           isIdentityMat(s.matrix) ? null : toMat3(s.matrix),
           0,
@@ -2115,24 +2673,50 @@ export class BrowsishRenderer {
       disposables.push(maskFilter);
     }
     if (paint.dash && paint.dash.intervals.length >= 2) {
-      const pathEffect = ck.PathEffect.MakeDash(Array.from(paint.dash.intervals), paint.dash.phase);
+      const pathEffect = ck.PathEffect.MakeDash(
+        paint.dash.intervals as unknown as number[],
+        paint.dash.phase,
+      );
       if (pathEffect) {
         skPaint.setPathEffect(pathEffect);
         disposables.push(pathEffect);
       }
     }
+    return disposables;
+  }
 
-    return {
-      skPaint,
-      dispose: () => {
-        for (let i = disposables.length - 1; i >= 0; i--) {
-          disposables[i].delete();
-        }
-      },
-    };
+  private releasePaint(disposables: Array<{ delete(): void }>): void {
+    for (let i = disposables.length - 1; i >= 0; i--) {
+      disposables[i].delete();
+    }
   }
 
   private buildPath(verbs: Uint8Array, points: Float32Array, evenOdd = false) {
+    const n = verbs.length;
+    if (n > 0) {
+      if (this.pathVerbBuf.length < n) {
+        this.pathVerbBuf = new Uint8Array(Math.max(n, this.pathVerbBuf.length * 2));
+      }
+      const mapped = this.pathVerbBuf.subarray(0, n);
+      const lut = this.bvsToSkVerb;
+      let valid = true;
+      for (let i = 0; i < n; i++) {
+        const v = verbs[i];
+        if (v > 4) {
+          valid = false;
+          break;
+        }
+        mapped[i] = lut[v];
+      }
+      if (valid) {
+        const path = this.ck.Path.MakeFromVerbsPointsWeights(mapped, points);
+        if (evenOdd) {
+          path.setFillType(this.ck.FillType.EvenOdd);
+        }
+        return path;
+      }
+    }
+
     const path = new this.ck.Path();
     if (evenOdd) {
       path.setFillType(this.ck.FillType.EvenOdd);
@@ -2176,17 +2760,13 @@ export class BrowsishRenderer {
         canvas.restore();
         break;
       case "SaveLayer": {
-        const p = new ck.Paint();
+        const p = this.layerPaint;
         p.setAlphaf(op.alpha / 255);
-        p.setBlendMode(toBlendMode(ck, op.blendMode));
-        let filter = null;
-        if (op.blurSigma > 0) {
-          filter = ck.ImageFilter.MakeBlur(op.blurSigma, op.blurSigma, ck.TileMode.Decal, null);
-          p.setImageFilter(filter);
-        }
+        p.setBlendMode(op.blendMode !== 0 ? toBlendMode(ck, op.blendMode) : ck.BlendMode.SrcOver);
+        p.setImageFilter(
+          op.blurSigma > 0 ? this.getCachedBlurFilter(op.blurSigma, false) : null,
+        );
         canvas.saveLayer(p, op.bounds ?? undefined);
-        filter?.delete();
-        p.delete();
         break;
       }
       case "Translate":
@@ -2197,7 +2777,13 @@ export class BrowsishRenderer {
         break;
       case "ConcatMatrix": {
         const [sx, kx, tx, ky, sy, ty] = op.matrix;
-        canvas.concat([sx, kx, tx, ky, sy, ty, 0, 0, 1]);
+        this.mat3Buf[0] = sx;
+        this.mat3Buf[1] = kx;
+        this.mat3Buf[2] = tx;
+        this.mat3Buf[3] = ky;
+        this.mat3Buf[4] = sy;
+        this.mat3Buf[5] = ty;
+        canvas.concat(this.mat3Buf);
         break;
       }
       case "ClipRect":
@@ -2209,7 +2795,7 @@ export class BrowsishRenderer {
         break;
       case "ClipRRect":
         canvas.clipRRect(
-          ck.RRectXY(op.rect, op.rx, op.ry),
+          this.fillRRect(this.rrectBufA, op.rect, op.rx, op.ry),
           op.difference ? ck.ClipOp.Difference : ck.ClipOp.Intersect,
           op.antialias,
         );
@@ -2226,48 +2812,52 @@ export class BrowsishRenderer {
         break;
       }
       case "DrawRect": {
-        const { skPaint, dispose } = this.buildSkPaint(op.paint);
-        canvas.drawRect(op.rect, skPaint);
-        dispose();
+        const d = this.acquirePaint(op.paint);
+        canvas.drawRect(op.rect, d ? (d[0] as SkPaint) : this.scratchPaint);
+        if (d) this.releasePaint(d);
         break;
       }
       case "DrawRRect": {
-        const { skPaint, dispose } = this.buildSkPaint(op.paint);
-        canvas.drawRRect(ck.RRectXY(op.rect, op.rx, op.ry), skPaint);
-        dispose();
+        const d = this.acquirePaint(op.paint);
+        canvas.drawRRect(
+          this.fillRRect(this.rrectBufA, op.rect, op.rx, op.ry),
+          d ? (d[0] as SkPaint) : this.scratchPaint,
+        );
+        if (d) this.releasePaint(d);
         break;
       }
       case "DrawDRRect": {
-        const { skPaint, dispose } = this.buildSkPaint(op.paint);
+        const d = this.acquirePaint(op.paint);
         canvas.drawDRRect(
-          ck.RRectXY(op.outer, op.outerRx, op.outerRy),
-          ck.RRectXY(op.inner, op.innerRx, op.innerRy),
-          skPaint,
+          this.fillRRect(this.rrectBufA, op.outer, op.outerRx, op.outerRy),
+          this.fillRRect(this.rrectBufB, op.inner, op.innerRx, op.innerRy),
+          d ? (d[0] as SkPaint) : this.scratchPaint,
         );
-        dispose();
+        if (d) this.releasePaint(d);
         break;
       }
       case "DrawOval": {
-        const { skPaint, dispose } = this.buildSkPaint(op.paint);
-        canvas.drawOval(op.rect, skPaint);
-        dispose();
+        const d = this.acquirePaint(op.paint);
+        canvas.drawOval(op.rect, d ? (d[0] as SkPaint) : this.scratchPaint);
+        if (d) this.releasePaint(d);
         break;
       }
       case "DrawCircle": {
-        const { skPaint, dispose } = this.buildSkPaint(op.paint);
-        canvas.drawCircle(op.cx, op.cy, op.radius, skPaint);
-        dispose();
+        const d = this.acquirePaint(op.paint);
+        canvas.drawCircle(op.cx, op.cy, op.radius, d ? (d[0] as SkPaint) : this.scratchPaint);
+        if (d) this.releasePaint(d);
         break;
       }
       case "DrawLine": {
-        const { skPaint, dispose } = this.buildSkPaint(op.paint);
-        canvas.drawLine(op.x0, op.y0, op.x1, op.y1, skPaint);
-        dispose();
+        const d = this.acquirePaint(op.paint);
+        canvas.drawLine(op.x0, op.y0, op.x1, op.y1, d ? (d[0] as SkPaint) : this.scratchPaint);
+        if (d) this.releasePaint(d);
         break;
       }
       case "DrawPath": {
         const path = this.buildPath(op.verbs, op.points, op.evenOdd);
-        const { skPaint, dispose } = this.buildSkPaint(op.paint);
+        const d = this.acquirePaint(op.paint);
+        const skPaint = d ? (d[0] as SkPaint) : this.scratchPaint;
         if (op.inverse) {
           canvas.save();
           canvas.clipPath(path, ck.ClipOp.Difference, op.paint.antialias);
@@ -2276,7 +2866,7 @@ export class BrowsishRenderer {
         } else {
           canvas.drawPath(path, skPaint);
         }
-        dispose();
+        if (d) this.releasePaint(d);
         path.delete();
         break;
       }
@@ -2289,24 +2879,34 @@ export class BrowsishRenderer {
           img.width(),
           img.height(),
         );
-        const p = new ck.Paint();
-        p.setAlphaf(op.alpha / 255);
-        canvas.drawImageRect(img, src, op.dst, p);
-        p.delete();
+        const argb = ((op.alpha & 0xff) << 24) | 0x00ffffff;
+        canvas.drawImageRect(
+          img,
+          src,
+          op.dst,
+          this.applySolidScratchPaint(argb >>> 0, true, false, 0, 0),
+        );
         break;
       }
       case "DrawGlyphs": {
         const font = this.getCachedFont(op.fontId, op.size);
-        const { skPaint, dispose } = this.buildSkPaint(op.paint);
-        canvas.drawGlyphs(op.glyphs, op.positions, op.originX, op.originY, font, skPaint);
-        dispose();
+        const d = this.acquirePaint(op.paint);
+        canvas.drawGlyphs(
+          op.glyphs,
+          op.positions,
+          op.originX,
+          op.originY,
+          font,
+          d ? (d[0] as SkPaint) : this.scratchPaint,
+        );
+        if (d) this.releasePaint(d);
         break;
       }
       case "DrawText": {
         const font = this.getCachedFont(op.fontId, op.size);
-        const { skPaint, dispose } = this.buildSkPaint(op.paint);
-        canvas.drawText(op.text, op.x, op.y, skPaint, font);
-        dispose();
+        const d = this.acquirePaint(op.paint);
+        canvas.drawText(op.text, op.x, op.y, d ? (d[0] as SkPaint) : this.scratchPaint, font);
+        if (d) this.releasePaint(d);
         break;
       }
     }
