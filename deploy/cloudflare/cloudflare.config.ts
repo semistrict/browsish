@@ -31,6 +31,12 @@ const browsishContainer = defineContainer({
           dockerfile: "./Dockerfile.ssh",
           buildContext: ".",
         },
+    // Boots browsish's full image ("browsish") as a cladefs version instead of pulling it, once
+    // the runtime importer has imported it (src/runtime.ts).
+    boot: {
+      dockerfile: "./Dockerfile.boot",
+      buildContext: ".",
+    },
   },
 });
 

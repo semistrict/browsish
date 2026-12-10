@@ -188,6 +188,25 @@ import {
 } from "./profile_volume";
 import { createAdaptiveMediaStream } from "./media_stream";
 import {
+  importAction,
+  parseStoredJob,
+  parseStoredRecord,
+  readRuntimeRecord,
+  RUNTIME_IMPORT_ATTEMPTS,
+  RUNTIME_IMPORTER_ID,
+  RUNTIME_RETRY_DELAY_MS,
+  RUNTIME_WARMUP_BOOTS,
+  RUNTIME_WARMUP_HOLD_MS,
+  runtimeBootEnv,
+  RuntimeCommands,
+  type RuntimeRecord,
+  type RuntimeStatus,
+  runtimeStatusOf,
+  type RuntimeVersion,
+  type RuntimeWarmup,
+  writeRuntimeRecord,
+} from "./runtime.ts";
+import {
   isBrowserNavigation,
   isLinkPreviewBot,
   renderAgentGuide,
@@ -3471,7 +3490,8 @@ export class BrowsishContainer extends DurableObject<Env> {
     }
     const bootEnv = profileVolumeBootEnv(this.env, this.nextVolumeToken());
     container.start({
-      image: this.getCurrentImageRef(),
+      // browsish-volume alone: the boot image has it, and starts sooner than the full image.
+      image: this.getBootImageRef() ?? this.getCurrentImageRef(),
       instance: INSTANCE,
       enableInternet: true,
       entrypoint: ["sleep", "infinity"],
@@ -3666,6 +3686,157 @@ export class BrowsishContainer extends DurableObject<Env> {
     return ref;
   }
 
+  /** The boot image (container/browsish-runtime), if this deployment has one. */
+  private getBootImageRef(): string | null {
+    return this.requireContainer().images?.boot ?? null;
+  }
+
+  /**
+   * The current full image's runtime version (src/runtime.ts), once the importer has recorded
+   * one: this instance boots it with the boot image. Until then null, the instance boots the full
+   * image, and the importer is asked for one. The browser counts as on the full image either way
+   * (`active_image_ref`): both boot the same files.
+   */
+  private async currentRuntime(): Promise<RuntimeRecord | null> {
+    if (!this.getBootImageRef()) return null;
+    const imageRef = this.getCurrentImageRef();
+    const cached = parseStoredRecord(this.getState("runtime_record"), imageRef);
+    if (cached) return cached;
+    const record = await readRuntimeRecord(this.env.PROFILE_MIGRATIONS, imageRef).catch((err) => {
+      console.warn("Reading the runtime record failed; booting the full image:", err);
+      return null;
+    });
+    if (record) {
+      this.setState("runtime_record", JSON.stringify(record));
+      return record;
+    }
+    this.ctx.waitUntil(
+      this.env.BROWSISH.getByName(RUNTIME_IMPORTER_ID)
+        .ensureRuntime()
+        .then(
+          () => {},
+          (err) => console.warn("Asking for the runtime's import failed:", err),
+        ),
+    );
+    return null;
+  }
+
+  /**
+   * The importer's (RUNTIME_IMPORTER_ID's) answer for the current full image's runtime version,
+   * whose import it starts (its alarm runs it) when none is recorded or under way.
+   */
+  async ensureRuntime(): Promise<RuntimeStatus> {
+    const imageRef = this.getCurrentImageRef();
+    if (!this.getBootImageRef()) throw new Error('Named container image "boot" is not configured');
+    const record = await readRuntimeRecord(this.env.PROFILE_MIGRATIONS, imageRef);
+    let job = parseStoredJob(this.getState("runtime_import"));
+    if (!record && importAction(job, imageRef, Date.now()) === "start") {
+      job = { imageRef, state: "importing", startedAt: Date.now(), attempts: 0 };
+      const started = job;
+      this.ctx.storage.transactionSync(() => {
+        this.setState("runtime_importer", "1");
+        this.setState("runtime_import", JSON.stringify(started));
+      });
+      await this.ctx.storage.setAlarm(Date.now());
+    }
+    return runtimeStatusOf(record, job?.imageRef === imageRef ? job : null);
+  }
+
+  /**
+   * The importer's alarm: imports the current full image's runtime version, boots it
+   * RUNTIME_WARMUP_BOOTS times (the first records the boot evidence later boots prefetch by, and
+   * shows that it boots at all) and only then records it, for browsers to boot. A failure is
+   * retried a few times; browsers keep booting the full image meanwhile.
+   */
+  private async importRuntime(): Promise<void> {
+    const imageRef = this.getCurrentImageRef();
+    const job = parseStoredJob(this.getState("runtime_import"));
+    // Asked about another image since: ensureRuntime starts that one afresh.
+    if (!job || job.imageRef !== imageRef) return;
+    if (await readRuntimeRecord(this.env.PROFILE_MIGRATIONS, imageRef)) {
+      this.deleteState("runtime_import");
+      return;
+    }
+    const bootImage = this.getBootImageRef();
+    if (!bootImage) throw new Error('Named container image "boot" is not configured');
+    this.setState("runtime_import", JSON.stringify({ ...job, state: "importing", startedAt: Date.now() }));
+    try {
+      const t0 = Date.now();
+      const runtime = await this.importRuntimeVersion(imageRef);
+      const importMs = Date.now() - t0;
+      const warmups: RuntimeWarmup[] = [];
+      for (let i = 0; i < RUNTIME_WARMUP_BOOTS; i++) {
+        warmups.push(await this.warmUpRuntime(bootImage, runtime));
+      }
+      await writeRuntimeRecord(this.env.PROFILE_MIGRATIONS, {
+        imageRef,
+        ...runtime,
+        importedAt: Date.now(),
+        importMs,
+        warmups,
+      });
+      this.deleteState("runtime_import");
+      console.log(
+        `Runtime ${runtime.cell}@${runtime.version} of ${imageRef} ready: imported in ${importMs}ms, ` +
+          `warm-up boots ${warmups.map((w) => `${w.healthzMs}ms [${w.timing ?? "n/a"}]`).join(", ")}`,
+      );
+    } catch (err) {
+      const attempts = job.attempts + 1;
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`Runtime import of ${imageRef} failed (attempt ${attempts}): ${msg}`);
+      this.setState(
+        "runtime_import",
+        JSON.stringify({ ...job, state: "failed", attempts, finishedAt: Date.now(), error: msg.slice(0, 2000) }),
+      );
+      if (attempts < RUNTIME_IMPORT_ATTEMPTS) {
+        await this.ctx.storage.setAlarm(Date.now() + RUNTIME_RETRY_DELAY_MS);
+      }
+    } finally {
+      await this.destroyAndWait("Runtime import done").catch(() => {});
+    }
+  }
+
+  /** Imports `imageRef`'s root filesystem in a container of it; the version, in R2. */
+  private async importRuntimeVersion(imageRef: string): Promise<RuntimeVersion> {
+    const container = this.requireContainer();
+    const bootEnv = profileVolumeBootEnv(this.env, this.nextVolumeToken());
+    container.start({
+      image: imageRef,
+      instance: INSTANCE,
+      enableInternet: true,
+      entrypoint: ["sleep", "infinity"],
+      env: bootEnv,
+    });
+    try {
+      await this.waitForContainerShell();
+      return await new RuntimeCommands(container, bootEnv).import();
+    } finally {
+      await this.destroyAndWait("Runtime imported");
+    }
+  }
+
+  /** Boots `runtime` as a browser does (on a throwaway profile) and holds it past the window. */
+  private async warmUpRuntime(bootImage: string, runtime: RuntimeVersion): Promise<RuntimeWarmup> {
+    const container = this.requireContainer();
+    const t0 = Date.now();
+    container.start({
+      image: bootImage,
+      instance: INSTANCE,
+      enableInternet: true,
+      env: { ...profileVolumeBootEnv(this.env, this.nextVolumeToken()), ...runtimeBootEnv(runtime) },
+    });
+    try {
+      await this.waitForHealthz(COLD_BOOT_READY_TIMEOUT_MS);
+      const healthzMs = Date.now() - t0;
+      const timing = await new RuntimeCommands(container).timing();
+      const hold = t0 + RUNTIME_WARMUP_HOLD_MS - Date.now();
+      if (hold > 0) await scheduler.wait(hold);
+      return { healthzMs, timing };
+    } finally {
+      await this.destroyAndWait("Runtime warm-up boot done");
+    }
+  }
+
   private async ensureAlarmScheduled(overrideDelayMs?: number): Promise<void> {
     const existing = await this.ctx.storage.getAlarm();
     const interval =
@@ -3748,7 +3919,8 @@ export class BrowsishContainer extends DurableObject<Env> {
     });
   }
 
-  private async waitForContainerShell(): Promise<void> {
+  /** Waits until the container runs commands (and `ready` says it is, when given). */
+  private async waitForContainerShell(ready?: () => Promise<boolean>): Promise<void> {
     const container = this.requireContainer();
     const deadline = Date.now() + 120_000;
     let lastError: unknown;
@@ -3758,12 +3930,17 @@ export class BrowsishContainer extends DurableObject<Env> {
         throw new Error("Migration container exited before shell became ready");
       }
       try {
-        const proc = await container.exec(["true"]);
-        const code = await proc.exitCode;
-        if (code === 0) {
-          return;
+        if (ready) {
+          if (await ready()) return;
+          lastError = new Error("container not ready yet");
+        } else {
+          const proc = await container.exec(["true"]);
+          const code = await proc.exitCode;
+          if (code === 0) {
+            return;
+          }
+          lastError = new Error(`exec true exited with ${code}`);
         }
-        lastError = new Error(`exec true exited with ${code}`);
       } catch (err) {
         lastError = err;
       }
@@ -4210,9 +4387,17 @@ export class BrowsishContainer extends DurableObject<Env> {
           // recorded again once this boot passes its health check.
           this.deleteState("active_image_ref");
           let freshProfile = false;
+          // The image's runtime version, once imported, booted by the small boot image; a boot of
+          // it that fails is retried on the full image, which always boots.
+          const runtime = await this.currentRuntime();
+          const bootImage = this.getBootImageRef();
+          let tryRuntime = true;
 
           const startOnLatestImage = async () => {
             for (let attempt = 0; attempt < 3; attempt++) {
+              const rt = tryRuntime && bootImage ? runtime : null;
+              const runtimeNote = async () =>
+                rt ? `cladefs [${(await new RuntimeCommands(container).timing()) ?? "n/a"}]` : "image";
               const existingCell = this.getVolumeCell();
               const directAttach = Boolean(
                 existingCell && this.getState("volume_needs_format") !== "1",
@@ -4238,14 +4423,17 @@ export class BrowsishContainer extends DurableObject<Env> {
                     : "Booting cloud container…",
                 );
                 container.start({
-                  image: targetImage,
+                  image: rt ? bootImage! : targetImage,
                   instance: INSTANCE,
                   enableInternet: true,
-                  env: bootEnv,
+                  env: rt ? { ...bootEnv, ...runtimeBootEnv(rt) } : bootEnv,
                 });
                 await container.setInactivityTimeout(CONTAINER_SAFETY_INACTIVITY_MS);
                 if (directAttach) {
-                  const healthz = await this.waitForHealthz(COLD_BOOT_READY_TIMEOUT_MS);
+                  // The runtime boots in seconds or not at all: fall back on the image sooner.
+                  const healthz = await this.waitForHealthz(
+                    rt ? READY_TIMEOUT_MS : COLD_BOOT_READY_TIMEOUT_MS,
+                  );
                   const tReady = Date.now();
                   const totalMs = tReady - tStart;
                   freshProfile = false;
@@ -4254,6 +4442,7 @@ export class BrowsishContainer extends DurableObject<Env> {
                     (async () => {
                       const tExecStart = Date.now();
                       const bootTiming = await vol.readBootTiming();
+                      const runtimeBoot = await runtimeNote();
                       const tExecMid = (tExecStart + Date.now()) / 2;
                       const breakdown = bootTiming
                         ? computeDirectBootBreakdown({
@@ -4267,13 +4456,15 @@ export class BrowsishContainer extends DurableObject<Env> {
                         : `attach=[${bootTiming?.summary ?? "n/a"}]`;
                       console.log(
                         `[${instanceId}] Cold boot ready in ${totalMs}ms ` +
-                          `(direct_attach=true, ${phases}, healthz=[probes=${healthz.attempts} timeouts=${healthz.timeouts} max=${healthz.maxProbeMs}ms], fresh=false)`,
+                          `(direct_attach=true, runtime=${runtimeBoot}, ${phases}, healthz=[probes=${healthz.attempts} timeouts=${healthz.timeouts} max=${healthz.maxProbeMs}ms], fresh=false)`,
                       );
                     })(),
                   );
                   return;
                 }
-                await this.waitForContainerShell();
+                await this.waitForContainerShell(
+                  rt ? () => new RuntimeCommands(container).ready() : undefined,
+                );
                 const tShell = Date.now();
                 this.setBootProgress("profile", "Mounting saved profile volume…");
                 const attached = await this.attachProfileVolume(volumeEnv);
@@ -4284,7 +4475,7 @@ export class BrowsishContainer extends DurableObject<Env> {
                 const tReady = Date.now();
                 console.log(
                   `[${instanceId}] Cold boot ready in ${tReady - tStart}ms ` +
-                    `(shell=${tShell - tStart}ms, attach=${tAttach - tShell}ms [${attached.timing}], launch=${tReady - tAttach}ms, healthz=[probes=${healthz.attempts} timeouts=${healthz.timeouts} max=${healthz.maxProbeMs}ms], fresh=${freshProfile})`,
+                    `(runtime=${await runtimeNote()}, shell=${tShell - tStart}ms, attach=${tAttach - tShell}ms [${attached.timing}], launch=${tReady - tAttach}ms, healthz=[probes=${healthz.attempts} timeouts=${healthz.timeouts} max=${healthz.maxProbeMs}ms], fresh=${freshProfile})`,
                 );
                 return;
               } catch (err) {
@@ -4294,6 +4485,12 @@ export class BrowsishContainer extends DurableObject<Env> {
                 );
                 if (container.running) {
                   await this.destroyAndWait("Failed container startup").catch(() => {});
+                }
+                if (rt) {
+                  console.error(`[${instanceId}] Runtime ${rt.cell}@${rt.version} did not boot; retrying on the full image`);
+                  tryRuntime = false;
+                  this.setBootProgress("starting", "Retrying container startup…");
+                  continue;
                 }
                 if (attempt < 2 && msg.includes("not been started")) {
                   this.setBootProgress("starting", "Retrying container startup…");
@@ -4641,6 +4838,10 @@ export class BrowsishContainer extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    if (this.getState("runtime_importer") === "1") {
+      await this.exclusive(() => this.importRuntime());
+      return;
+    }
     await this.exclusive(async () => {
       const container = this.requireContainer();
       const instanceId = this.getState("instance_id") ?? "default";
@@ -8423,6 +8624,13 @@ export default {
 
     if (url.pathname === PRIVACY_PATH && (request.method === "GET" || request.method === "HEAD")) {
       return renderPrivacyPage(env, issuerHost);
+    }
+
+    // The current image's runtime version (src/runtime.ts): whether browsers boot it yet, its
+    // import started if not. scripts/ship.sh waits on it after a deploy.
+    if (url.pathname === "/_browsish/runtime" && request.method === "GET") {
+      const status = await env.BROWSISH.getByName(RUNTIME_IMPORTER_ID).ensureRuntime();
+      return Response.json(status, { headers: { "Cache-Control": "no-store" } });
     }
 
     // --- Bouncer: bouncer.json, /mcp protected resource metadata, /auth/* sign-in routes ---

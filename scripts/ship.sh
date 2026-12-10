@@ -6,10 +6,13 @@
 #   scripts/ship.sh [cloudflare] [macos] [--chrome DIR] [--version X.Y.Z] [--notes TEXT]
 #
 # Stages (both when none is named):
-#   cloudflare  browsish (Worker and both container images, rolled out), browsish-cladefs-gc and
+#   cloudflare  browsish (Worker and its container images, rolled out), browsish-cladefs-gc and
 #               browsish-cladefs-probe, after their typechecks and tests. browsish's settings are
 #               carried over from the version its live deployment serves, and every Worker keeps
-#               its secrets (no --secrets-file).
+#               its secrets (no --secrets-file). Then it waits until browsers boot the new full
+#               image from its runtime version (deploy/cloudflare/src/runtime.ts: imported once,
+#               then booted twice as a check and to record what a boot reads); they boot the full
+#               image itself meanwhile, and for good if the import fails.
 #               The browsish images are rebuilt from this commit: browsish-exitd,
 #               browsish-nm-bridge and browsish-ssh are built here (scripts/build-*-linux.sh, in
 #               Docker). The Chrome bundle is too big to build here: it is --chrome DIR (the
@@ -146,6 +149,35 @@ ship_cloudflare() {
   (cd "$cf_dir/cladefs-gc" && npx cf deploy --message "$message")
   say "Deploying browsish-cladefs-probe"
   (cd "$cf_dir/cladefs-probe" && npx cf deploy --message "$message")
+
+  wait_for_runtime "$(jq -r '.bindings[] | select(.name == "BROWSISH_PUBLIC_ORIGIN") | .text' <<<"$after")"
+}
+
+# Asks browsish for the new full image's runtime version (starting its import) and waits until
+# it is ready: imported, and booted by the importer's warm-up boots.
+wait_for_runtime() {
+  local origin=$1 status state deadline=$((SECONDS + 25 * 60)) shown=""
+  say "Importing the runtime (browsers boot the full image until it is ready)"
+  while :; do
+    status="$(curl -fsS --max-time 30 "$origin/_browsish/runtime" || echo '{"state":"unreachable"}')"
+    state="$(jq -r .state <<<"$status")"
+    case $state in
+      ready)
+        jq -r '"runtime ready: imported in \(.importMs / 1000 | round)s, warm-up boots \(.warmupsMs | map("\(. / 100 | round / 10)s") | join(", "))"' <<<"$status"
+        return
+        ;;
+      failed)
+        echo "ship.sh: warning: the runtime import failed $(jq -r .attempts <<<"$status") times; browsers boot the full image (see browsish's logs)" >&2
+        return
+        ;;
+    esac
+    [[ $state == "$shown" ]] || { echo "runtime: $state"; shown=$state; }
+    if ((SECONDS > deadline)); then
+      echo "ship.sh: warning: the runtime is not ready after 25 minutes ($state); browsers boot the full image until it is" >&2
+      return
+    fi
+    sleep 15
+  done
 }
 
 # What the macOS app is built from: the workspace crates browsish-desktop depends on, and the

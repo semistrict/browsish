@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# browsish's runtime (Chrome, its libraries, fonts and the container's tools: browsish's full image)
+# as a cladefs version, which a small boot image forks and mounts instead of the host pulling the
+# full image. cladefsd fetches what the boot reads, ahead of it from what earlier boots of the
+# version read (their boot evidence), and nothing else.
+#
+#   browsish-runtime import CAPACITY_BYTES
+#       In a container of the full image: its root filesystem as an XFS disk cell of the runtime
+#       tenant with a version, in R2 once this returns. Prints `made TENANT/CELL VERSION`.
+#   browsish-runtime boot
+#       The boot image's entrypoint: forks BROWSISH_RUNTIME_CELL at BROWSISH_RUNTIME_VERSION into
+#       an ephemeral cell, mounts it at /runtime, lays its RUNTIME_DIRS over this root and execs
+#       browsish's entrypoint from there. Everything else stays the boot image's: /run, /tmp,
+#       /data (the profile volume) and /var/lib/cladefs, where cladefsd keeps both cells. The
+#       Worker's commands (container.exec) share this mount namespace, so they run the runtime's
+#       tools too. Writes /run/browsish/runtime_timing (`daemon=… fork=… mount=…`) and
+#       /run/browsish/runtime_ready once the runtime is laid over.
+#
+# Both take the boot's environment (container/browsish-volume), which starts cladefsd; the
+# profile volume's commands then use the same daemon.
+set -euo pipefail
+
+# The cladefs tenant of runtime versions and their forks (profiles are 1, cladefs-probe's 2): one
+# tenant, so a boot's forks need no shared version, and every boot of a version records and
+# reads the same boot evidence.
+TENANT=3
+ROOT=/runtime
+RUNTIME_DIRS=(usr etc opt home root var/cache)
+# What the host gives the container in /etc, kept over the runtime's.
+HOST_ETC=(resolv.conf hosts hostname)
+CLADEFS_CONFIG=/run/cladefs/cladefs.toml
+WORK=/var/lib/cladefs
+RUN_DIR=/run/browsish
+
+die() { echo "browsish-runtime: $*" >&2; exit 1; }
+ctl() { cladefsctl --config "$CLADEFS_CONFIG" "$@"; }
+now_ms() { date +%s%3N; }
+
+cmd_import() {
+  local capacity="${1:?import CAPACITY_BYTES}" tarball="$WORK/runtime.tar" made
+  /usr/local/bin/browsish-volume daemon
+  # This root filesystem alone (not /proc, /sys, /dev or /data, mounts of their own), as
+  # `docker export` writes it, less what a boot keeps the boot image's (cladefsd's files and log
+  # among them, which change as this reads).
+  tar --create --file "$tarball" --directory / --one-file-system --numeric-owner \
+    --exclude=./var/lib/cladefs --exclude='./run/*' --exclude='./tmp/*' --exclude='./proc/*' \
+    --exclude='./sys/*' --exclude='./dev/*' --exclude='./data/*' .
+  made="$(ctl import --fs xfs --version --tenant "$TENANT" "$capacity" "$tarball")"
+  rm -f "$tarball"
+  ctl sync "${made% *}"
+  echo "made $made"
+}
+
+cmd_boot() {
+  local cell="${BROWSISH_RUNTIME_CELL:?}" version="${BROWSISH_RUNTIME_VERSION:?}"
+  local t0 t1 t2 t3 fork image dir file
+  t0="$(now_ms)"
+  /usr/local/bin/browsish-volume daemon
+  t1="$(now_ms)"
+  fork="$(ctl fork-version --ephemeral --tenant "$TENANT" "$cell" "$version")"
+  image="/run/cladefs/disks/$fork/volume.img"
+  [ -f "$image" ] || die "fork $fork has no $image"
+  t2="$(now_ms)"
+  mkdir -p "$ROOT"
+  mount -t xfs -o loop,noatime "$image" "$ROOT"
+  for file in "${HOST_ETC[@]}"; do
+    if [ -e "/etc/$file" ]; then cp -L "/etc/$file" "$ROOT/etc/$file"; fi
+  done
+  for dir in "${RUNTIME_DIRS[@]}"; do
+    mkdir -p "/$dir"
+    mount --bind "$ROOT/$dir" "/$dir"
+  done
+  t3="$(now_ms)"
+  mkdir -p "$RUN_DIR"
+  printf 'daemon=%dms fork=%dms mount=%dms\n' "$((t1 - t0))" "$((t2 - t1))" "$((t3 - t2))" \
+    > "$RUN_DIR/runtime_timing"
+  touch "$RUN_DIR/runtime_ready"
+  unset BROWSISH_RUNTIME_CELL BROWSISH_RUNTIME_VERSION
+  # The runtime's entrypoint, as PID 1: it handles the container's stop.
+  exec /usr/local/bin/browsish-entrypoint
+}
+
+case "${1:-}" in
+  import) shift; cmd_import "$@" ;;
+  boot) cmd_boot ;;
+  *) die "usage: browsish-runtime import CAPACITY_BYTES | boot" ;;
+esac

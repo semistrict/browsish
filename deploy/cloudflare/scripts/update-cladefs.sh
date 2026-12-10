@@ -2,7 +2,7 @@
 # Moves browsish onto cladefs release TAG, all at once, so that the collector reads the bucket
 # layout the daemon writes:
 #   - pins cladefsd-linux-amd64 and cladefsctl-linux-amd64 in every Dockerfile that ADDs them
-#     (the browsish container and cladefs-probe), by the release's SHA256SUMS;
+#     (browsish's runtime and boot images, and cladefs-probe), by the release's SHA256SUMS;
 #   - vendors the release's collector (cladefs-gc-collector.tar.gz) into cladefs-gc/vendor and
 #     records the tag and the archive's SHA-256 in cladefs-gc/vendor/RELEASE.
 #
@@ -42,7 +42,7 @@ pins=()
 for bin in cladefsd-linux-amd64 cladefsctl-linux-amd64; do
   pins+=("$bin=$(sum_of "$bin")")
 done
-python3 - "$tag" "${pins[@]}" "$root/Dockerfile" "$root/cladefs-probe/Dockerfile" <<'EOF'
+python3 - "$tag" "${pins[@]}" "$root/Dockerfile" "$root/Dockerfile.boot" "$root/cladefs-probe/Dockerfile" <<'EOF'
 import re, sys
 tag, rest = sys.argv[1], sys.argv[2:]
 pins = dict(a.split("=", 1) for a in rest if "=" in a and not a.startswith("/"))

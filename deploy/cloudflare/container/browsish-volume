@@ -60,7 +60,7 @@ daemon_ready() {
 
 write_config() {
   : "${CLADEFS_BUCKET_URL:?}" "${CLADEFSD_TOKEN:?}"
-  mkdir -p "$CLADEFS_DISK" "$FUSE_MOUNT"
+  mkdir -p "$CLADEFS_DISK" /var/lib/cladefs/ephemeral "$FUSE_MOUNT"
   # Memory is fixed (ungoverned): the container has no swap and shares its RAM with Chrome.
   # fsync means the container's disk; sync and detach wait for R2 (see `sync`).
   cat > "$CLADEFS_CONFIG" <<EOF
@@ -79,6 +79,8 @@ bytes = "512MiB"
 [disk]
 headroom = "1GiB"
 cache_cap = "4GiB"
+# Where forks made with fork-version --ephemeral (container/browsish-runtime) keep their writes.
+ephemeral_journal = "/var/lib/cladefs/ephemeral"
 
 [[disks]]
 path = "$CLADEFS_DISK"

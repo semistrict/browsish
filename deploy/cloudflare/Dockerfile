@@ -94,6 +94,7 @@ RUN chmod +x /usr/local/bin/browsish-exitd /usr/local/bin/browsish-nm-bridge \
 COPY --chmod=0755 container/entrypoint.sh /usr/local/bin/browsish-entrypoint
 COPY --chmod=0755 container/browsish-ctl /usr/local/bin/browsish-ctl
 COPY --chmod=0755 container/browsish-volume /usr/local/bin/browsish-volume
+COPY --chmod=0755 container/browsish-runtime /usr/local/bin/browsish-runtime
 
 EXPOSE 4747 4748 4749
 
