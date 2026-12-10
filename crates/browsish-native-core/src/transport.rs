@@ -1,10 +1,11 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bvs_proto::{
-    ClientMessage, ServerMessage, TabInfo, decode_server_message, encode_client_message,
+    ClientMessage, ImageEncoding, ServerMessage, TabInfo, decode_server_message,
+    encode_client_message,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -102,6 +103,16 @@ pub enum TransportEvent {
     },
     Message {
         msg: ServerMessage,
+        wire_bytes: usize,
+    },
+    /// Encoded PNG/JPEG/WebP image decoded off the UI thread into Metal-native BGRA8888 Premul.
+    DecodedImage {
+        image_id: u64,
+        width: u32,
+        height: u32,
+        declared_w: u32,
+        declared_h: u32,
+        bgra_premul: Vec<u8>,
         wire_bytes: usize,
     },
 }
@@ -1018,6 +1029,9 @@ async fn transport_loop(
         let mut session_taken_over: Option<String> = None;
         let mut disconnect_reason = String::new();
         let mut switched_target = false;
+        let image_decode_sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let image_decode_gen: Arc<Mutex<HashMap<u64, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+        let mut next_image_gen: u64 = 1;
         let first_frame_deadline = tokio::time::sleep(Duration::from_secs(15));
         tokio::pin!(first_frame_deadline);
         let mut keepalive = tokio::time::interval(Duration::from_secs(20));
@@ -1061,7 +1075,101 @@ async fn transport_loop(
                                             host: resolved_endpoint.display_host.clone(),
                                         }));
                                     }
-                                    emitter.emit(TransportEvent::Message { msg, wire_bytes });
+                                    match msg {
+                                        ServerMessage::DefineImage {
+                                            image_id,
+                                            encoding,
+                                            width,
+                                            height,
+                                            data,
+                                        } if encoding != ImageEncoding::Rgba8888 => {
+                                            let generation = next_image_gen;
+                                            next_image_gen = next_image_gen.wrapping_add(1);
+                                            if let Ok(mut map) = image_decode_gen.lock() {
+                                                map.insert(image_id, generation);
+                                            }
+                                            let sem = Arc::clone(&image_decode_sem);
+                                            let gen_map = Arc::clone(&image_decode_gen);
+                                            let em = emitter.clone();
+                                            tokio::spawn(async move {
+                                                let Ok(_permit) = sem.acquire_owned().await else {
+                                                    return;
+                                                };
+                                                // Skip decode if already evicted or superseded while queued.
+                                                if gen_map
+                                                    .lock()
+                                                    .ok()
+                                                    .is_none_or(|m| m.get(&image_id).copied() != Some(generation))
+                                                {
+                                                    return;
+                                                }
+                                                let decoded = tokio::task::spawn_blocking(move || {
+                                                    let res = decode_image_to_bgra_premul(&data);
+                                                    (res, data)
+                                                })
+                                                .await;
+                                                let Ok((res, raw_data)) = decoded else {
+                                                    return;
+                                                };
+                                                if gen_map
+                                                    .lock()
+                                                    .ok()
+                                                    .is_none_or(|m| m.get(&image_id).copied() != Some(generation))
+                                                {
+                                                    return;
+                                                }
+                                                if let Some((w, h, bgra_premul)) = res {
+                                                    em.emit(TransportEvent::DecodedImage {
+                                                        image_id,
+                                                        width: w,
+                                                        height: h,
+                                                        declared_w: width,
+                                                        declared_h: height,
+                                                        bgra_premul,
+                                                        wire_bytes,
+                                                    });
+                                                } else {
+                                                    em.emit(TransportEvent::Message {
+                                                        msg: ServerMessage::DefineImage {
+                                                            image_id,
+                                                            encoding,
+                                                            width,
+                                                            height,
+                                                            data: raw_data,
+                                                        },
+                                                        wire_bytes,
+                                                    });
+                                                }
+                                            });
+                                        }
+                                        ServerMessage::EvictResources {
+                                            fonts,
+                                            images,
+                                            display_lists,
+                                        } => {
+                                            if !images.is_empty() {
+                                                if let Ok(mut map) = image_decode_gen.lock() {
+                                                    for &id in &images {
+                                                        map.remove(&id);
+                                                    }
+                                                }
+                                            }
+                                            emitter.emit(TransportEvent::Message {
+                                                msg: ServerMessage::EvictResources {
+                                                    fonts,
+                                                    images,
+                                                    display_lists,
+                                                },
+                                                wire_bytes,
+                                            });
+                                        }
+                                        other => {
+                                            emitter.emit(TransportEvent::Message {
+                                                msg: other,
+                                                wire_bytes,
+                                            });
+                                        }
+                                    }
                                 }
                                 Err(err) => tracing::warn!(%err, wire_bytes, "failed to decode BVS frame"),
                             }
@@ -1229,6 +1337,9 @@ async fn transport_loop(
             }
         }
 
+        if let Ok(mut map) = image_decode_gen.lock() {
+            map.clear();
+        }
         if switched_target {
             continue;
         }
@@ -1359,4 +1470,36 @@ fn build_ws_request(
     );
     crate::link_access::attach_to(&mut req);
     Ok(req)
+}
+
+/// Decodes a compressed PNG/JPEG/WebP image off the UI thread into Metal-native
+/// `BGRA8888` premultiplied pixels so the main thread never stalls on image decode
+/// or pixel format swizzling when uploading to GPU tiles.
+fn decode_image_to_bgra_premul(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    use skia_safe::image::CachingHint;
+    use skia_safe::{AlphaType, ColorSpace, ColorType, Data, Image, ImageInfo};
+
+    let img = Image::from_encoded(Data::new_copy(data))?;
+    let w = img.width();
+    let h = img.height();
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let row_bytes = (w as usize).checked_mul(4)?;
+    let total_bytes = row_bytes.checked_mul(h as usize)?;
+    // Cap single raster decode to 64 MiB to keep mobile memory bounded.
+    if total_bytes > 64 * 1024 * 1024 {
+        return None;
+    }
+    let info = ImageInfo::new(
+        (w, h),
+        ColorType::BGRA8888,
+        AlphaType::Premul,
+        Some(ColorSpace::new_srgb()),
+    );
+    let mut pixels = vec![0u8; total_bytes];
+    if !img.read_pixels(&info, &mut pixels, row_bytes, (0, 0), CachingHint::Disallow) {
+        return None;
+    }
+    Some((w as u32, h as u32, pixels))
 }

@@ -48,6 +48,16 @@ pub struct HostConfig {
     pub max_parked_views: usize,
     pub tile_cache_budget_bytes: usize,
     pub background_pause_delay: Duration,
+    /// When true (iOS CADisplayLink), coalesce all wheel/fling/network/rect renders into
+    /// a single VSync-locked `render_active()` inside `drain_all()` so `CAMetalLayer`'s
+    /// 3-drawable pool is never exhausted mid-frame.
+    pub defer_render_to_tick: bool,
+    /// When true (macOS live window/sidebar resize), present synchronously inside the
+    /// CoreAnimation transaction (`presentsWithTransaction` + `waitUntilScheduled`).
+    /// Disabled on iOS so mobile chrome auto-hide never stalls the main thread on GPU sync.
+    pub sync_present_on_rect_change: bool,
+    /// Per-frame wall-clock budget (ms) for compiling queued DisplayLists and image-dep rebuilds.
+    pub compile_budget_ms: u64,
 }
 
 impl HostConfig {
@@ -56,6 +66,9 @@ impl HostConfig {
             max_parked_views: DEFAULT_MAX_PARKED_VIEWS,
             tile_cache_budget_bytes: DEFAULT_GPU_TILE_CACHE_BUDGET_BYTES,
             background_pause_delay: BACKGROUND_PAUSE,
+            defer_render_to_tick: false,
+            sync_present_on_rect_change: true,
+            compile_budget_ms: 4,
         }
     }
 
@@ -64,6 +77,9 @@ impl HostConfig {
             max_parked_views: IOS_MAX_PARKED_VIEWS,
             tile_cache_budget_bytes: IOS_GPU_TILE_CACHE_BUDGET_BYTES,
             background_pause_delay: Duration::ZERO,
+            defer_render_to_tick: true,
+            sync_present_on_rect_change: false,
+            compile_budget_ms: 3,
         }
     }
 }
@@ -179,9 +195,9 @@ impl NativeHostCore {
     }
 
     pub fn has_active_animation(&self) -> bool {
-        self.active_view
-            .as_ref()
-            .is_some_and(|v| v.kinetic.is_active())
+        self.active_view.as_ref().is_some_and(|v| {
+            v.kinetic.is_active() || v.renderer.dirty || v.renderer.has_pending_work()
+        })
     }
 
     pub fn open_external_url_in_tab(&self, raw_url: &str) {
@@ -315,7 +331,10 @@ impl NativeHostCore {
     pub fn drain_all(&mut self, foreground: bool, platform: &mut impl HostPlatform) {
         self.update_foreground(foreground, platform);
         self.step_kinetic(platform);
-        self.drain_active_view(platform);
+        let need_render = self.drain_active_view(platform);
+        if need_render {
+            self.render_active(false, platform);
+        }
         self.drain_parked_views(platform);
     }
 
@@ -363,7 +382,9 @@ impl NativeHostCore {
         };
         if let Some((x, y, dx, dy)) = step {
             if dx.abs() > 1e-3 || dy.abs() > 1e-3 {
-                let moved = self.apply_wheel_inner(x, y, dx, dy, false, platform);
+                // Defer rendering to the single unified `render_active()` at the end of `drain_all()`
+                // so kinetic scroll + incoming SceneFrames never render twice in the same VSync.
+                let moved = self.apply_wheel_inner(x, y, dx, dy, false, false, platform);
                 if !moved {
                     if let Some(view) = self.active_view.as_mut() {
                         view.kinetic.cancel();
@@ -378,6 +399,29 @@ impl NativeHostCore {
         let script = format!(
             "window.__BROWSISH_NATIVE__&&window.__BROWSISH_NATIVE__._dispatchViewEvent({view_id},{json_str});"
         );
+        platform.eval_js(&script);
+    }
+
+    /// Batches multiple outgoing view events into a single `eval_js` IPC round-trip.
+    fn dispatch_view_events(platform: &mut impl HostPlatform, events: &[(u32, Value)]) {
+        if events.is_empty() {
+            return;
+        }
+        if events.len() == 1 {
+            Self::dispatch_view_event(platform, events[0].0, &events[0].1);
+            return;
+        }
+        let mut script = String::with_capacity(events.len() * 128 + 64);
+        script.push_str("if(window.__BROWSISH_NATIVE__){var _n=window.__BROWSISH_NATIVE__;");
+        for (vid, ev) in events {
+            let json_str = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_owned());
+            script.push_str("_n._dispatchViewEvent(");
+            script.push_str(&vid.to_string());
+            script.push(',');
+            script.push_str(&json_str);
+            script.push_str(");");
+        }
+        script.push('}');
         platform.eval_js(&script);
     }
 
@@ -565,13 +609,16 @@ impl NativeHostCore {
 
         let now = Instant::now();
         info!(%ws_url, view_id, "created native Metal view");
+        let mut renderer =
+            BvsRenderer::with_tile_cache_budget(self.config.tile_cache_budget_bytes);
+        renderer.set_budgeted_compilation(true);
         self.active_view = Some(NativeViewSession {
             view_id,
             ws_url,
             transport,
             transport_rx,
             wake_flag,
-            renderer: BvsRenderer::with_tile_cache_budget(self.config.tile_cache_budget_bytes),
+            renderer,
             kinetic: KineticScroller::default(),
             connected: false,
             input_seq: 1,
@@ -613,7 +660,16 @@ impl NativeHostCore {
                     || view.rect.visible != rect.visible;
                 view.rect = rect;
                 if changed {
-                    self.apply_metal_frame(rect, true, platform);
+                    if self.config.defer_render_to_tick {
+                        platform.set_metal_frame(rect);
+                        view.renderer.dirty = true;
+                    } else {
+                        self.apply_metal_frame(
+                            rect,
+                            self.config.sync_present_on_rect_change,
+                            platform,
+                        );
+                    }
                 }
             }
         }
@@ -656,7 +712,16 @@ impl NativeHostCore {
 
         // Apply an immediate first-frame impulse so touch-up momentum has zero stall frame.
         if started {
-            let moved = self.apply_wheel_inner(x, y, vx * 8.0, vy * 8.0, false, platform);
+            let allow_immediate = !self.config.defer_render_to_tick;
+            let moved = self.apply_wheel_inner(
+                x,
+                y,
+                vx * 8.0,
+                vy * 8.0,
+                false,
+                allow_immediate,
+                platform,
+            );
             if !moved {
                 if let Some(view) = self.active_view.as_mut() {
                     view.kinetic.cancel();
@@ -666,6 +731,7 @@ impl NativeHostCore {
     }
 
     /// Applies a scroll delta; returns `true` if any scroll container actually moved.
+    #[allow(clippy::too_many_arguments)]
     fn apply_wheel_inner(
         &mut self,
         x: f32,
@@ -673,6 +739,7 @@ impl NativeHostCore {
         dx: f32,
         dy: f32,
         cancel_kinetic: bool,
+        allow_immediate_render: bool,
         platform: &mut impl HostPlatform,
     ) -> bool {
         let Some(view) = self.active_view.as_mut() else {
@@ -717,29 +784,31 @@ impl NativeHostCore {
             return false;
         }
         view.renderer.dirty = true;
-        let scroll_sync_ev = {
-            let (lx, ly) = view.renderer.scroll.document_scroll_offsets();
-            let should_emit = match view.last_scroll_sync {
-                None => true,
-                Some((px, py, at)) => {
-                    ((lx - px).abs() > 0.25 || (ly - py).abs() > 0.25)
-                        && (ly <= 1.0
-                            || now.duration_since(at).as_millis() >= SCROLL_SYNC_INTERVAL_MS)
+        if allow_immediate_render {
+            let scroll_sync_ev = {
+                let (lx, ly) = view.renderer.scroll.document_scroll_offsets();
+                let should_emit = match view.last_scroll_sync {
+                    None => true,
+                    Some((px, py, at)) => {
+                        ((lx - px).abs() > 0.25 || (ly - py).abs() > 0.25)
+                            && (ly <= 1.0
+                                || now.duration_since(at).as_millis() >= SCROLL_SYNC_INTERVAL_MS)
+                    }
+                };
+                if should_emit {
+                    view.last_scroll_sync = Some((lx, ly, now));
+                    Some((
+                        view.view_id,
+                        json!({ "type": "scrollSync", "localX": lx, "localY": ly }),
+                    ))
+                } else {
+                    None
                 }
             };
-            if should_emit {
-                view.last_scroll_sync = Some((lx, ly, now));
-                Some((
-                    view.view_id,
-                    json!({ "type": "scrollSync", "localX": lx, "localY": ly }),
-                ))
-            } else {
-                None
+            self.render_active(false, platform);
+            if let Some((vid, ev)) = scroll_sync_ev {
+                Self::dispatch_view_event(platform, vid, &ev);
             }
-        };
-        self.render_active(false, platform);
-        if let Some((vid, ev)) = scroll_sync_ev {
-            Self::dispatch_view_event(platform, vid, &ev);
         }
         moved
     }
@@ -823,7 +892,8 @@ impl NativeHostCore {
                 let y = arg_f32(1);
                 let dx = arg_f32(2);
                 let dy = arg_f32(3);
-                self.apply_wheel_inner(x, y, dx, dy, true, platform);
+                let allow_immediate = !self.config.defer_render_to_tick;
+                self.apply_wheel_inner(x, y, dx, dy, true, allow_immediate, platform);
             }
             "cancelFling" => {
                 view.kinetic.cancel();
@@ -896,7 +966,9 @@ impl NativeHostCore {
                 view.renderer.zoom.pan_x = pan_x;
                 view.renderer.zoom.pan_y = pan_y;
                 view.renderer.dirty = true;
-                self.render_active(false, platform);
+                if !self.config.defer_render_to_tick {
+                    self.render_active(false, platform);
+                }
             }
             "setPaused" => {
                 if arg_bool(0) {
@@ -933,11 +1005,12 @@ impl NativeHostCore {
         }
     }
 
-    fn drain_active_view(&mut self, platform: &mut impl HostPlatform) {
+    fn drain_active_view(&mut self, platform: &mut impl HostPlatform) -> bool {
         let mut outgoing_events: Vec<(u32, Value)> = Vec::new();
         let mut clipboard_copies: Vec<String> = Vec::new();
         let mut need_render = false;
         let mut connection_changed = false;
+        let compile_budget = Duration::from_millis(self.config.compile_budget_ms);
 
         if let Some(view) = self.active_view.as_mut() {
             view.wake_flag.store(false, Ordering::Release);
@@ -1061,8 +1134,38 @@ impl NativeHostCore {
                             need_render = true;
                         }
                     }
+                    TransportEvent::DecodedImage {
+                        image_id,
+                        width,
+                        height,
+                        declared_w,
+                        declared_h,
+                        bgra_premul,
+                        wire_bytes,
+                    } => {
+                        view.renderer.define_predecoded_image(
+                            image_id,
+                            width,
+                            height,
+                            declared_w,
+                            declared_h,
+                            &bgra_premul,
+                            wire_bytes,
+                        );
+                        if view.renderer.dirty {
+                            need_render = true;
+                        }
+                    }
                     _ => {}
                 }
+            }
+
+            // Compile queued DisplayLists and coalesced image-dep rebuilds within the per-frame budget.
+            if view.renderer.process_pending_work(compile_budget) {
+                need_render = true;
+            }
+            if view.renderer.dirty {
+                need_render = true;
             }
 
             // Flush coalesced scroll + reconcile quiet prediction + push periodic HUD stats.
@@ -1117,7 +1220,7 @@ impl NativeHostCore {
                             "imagesCached": st.images_cached,
                             "picturesCached": st.pictures_cached,
                             "lastCompositeMs": st.last_composite_ms,
-                            "peakCompileMs": st.last_composite_ms,
+                            "peakCompileMs": st.last_compile_ms,
                             "peakImageDecodeMs": 0.0,
                             "wireBytesPerSec": 0.0,
                             "wireBytesTotal": st.wire_bytes_total,
@@ -1141,15 +1244,11 @@ impl NativeHostCore {
         for text in clipboard_copies {
             platform.write_clipboard(&text);
         }
-        for (vid, ev) in outgoing_events {
-            Self::dispatch_view_event(platform, vid, &ev);
-        }
+        Self::dispatch_view_events(platform, &outgoing_events);
         if connection_changed {
             platform.on_connection_changed();
         }
-        if need_render {
-            self.render_active(false, platform);
-        }
+        need_render
     }
 
     fn drain_parked_views(&mut self, platform: &mut impl HostPlatform) {
@@ -1216,6 +1315,25 @@ impl NativeHostCore {
                             let content_h = view.renderer.scroll.document_content_height();
                             view.last_scene_size = Some((viewport_w, viewport_h, content_h));
                         }
+                    }
+                    TransportEvent::DecodedImage {
+                        image_id,
+                        width,
+                        height,
+                        declared_w,
+                        declared_h,
+                        bgra_premul,
+                        wire_bytes,
+                    } => {
+                        view.renderer.define_predecoded_image(
+                            image_id,
+                            width,
+                            height,
+                            declared_w,
+                            declared_h,
+                            &bgra_premul,
+                            wire_bytes,
+                        );
                     }
                     _ => {}
                 }

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bvs_proto::{
     BlendMode, BorrowedPaint, BorrowedPaintOp, CursorKind, CursorRegion, DecodeError, FontAxis,
@@ -23,9 +23,76 @@ use skia_safe::{
 use crate::scroll::{SceneFit, ScrollPredictor, ViewZoom};
 use crate::video::ExternalVideoManager;
 
-const GPU_TILE_PX: i32 = 1024;
+/// Physical-pixel dimensions of one cached GPU strip tile.
+/// 1280×384 BGRA8888 = 1.875 MiB per strip: spans the full width of a 3× Retina iPhone
+/// (1170–1290 px) in a single Metal texture so scrolling vertically into a new band triggers
+/// 1 offscreen surface rasterization instead of 2–3 and cuts composite draw calls.
+const GPU_TILE_W: i32 = 1280;
+const GPU_TILE_H: i32 = 384;
+const MIN_TILED_AREA_PX: i64 = 192 * 192;
+const MAX_VISIBLE_TILES_PER_DRAW: i32 = 48;
+const MAX_NEW_TILES_PER_FRAME: u32 = 3;
+const NEW_TILE_BUDGET_MS: f32 = 3.0;
+const PREWARM_COMPOSITE_HEADROOM_MS: f32 = 2.5;
+const VOLATILE_MUTATION_THRESHOLD: u32 = 3;
+const VOLATILE_WINDOW: Duration = Duration::from_millis(1500);
+
 pub const DEFAULT_GPU_TILE_CACHE_BUDGET_BYTES: usize = 96 * 1024 * 1024;
-pub const IOS_GPU_TILE_CACHE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+pub const IOS_GPU_TILE_CACHE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
+
+/// Tracks per-DisplayList mutation frequency so animated layers (news tickers, live ads,
+/// CSS transitions) bypass Metal tile FBO allocation instead of thrashing every frame.
+#[derive(Default)]
+struct LayerStabilityTracker {
+    history: HashMap<u64, (u32, Instant, Instant)>,
+}
+
+impl LayerStabilityTracker {
+    fn record_mutation(&mut self, dl_id: u64, now: Instant) {
+        match self.history.get_mut(&dl_id) {
+            Some((count, window_start, last_mutated))
+                if now.saturating_duration_since(*window_start) <= VOLATILE_WINDOW =>
+            {
+                *count = count.saturating_add(1);
+                *last_mutated = now;
+            }
+            _ => {
+                self.history.insert(dl_id, (1, now, now));
+            }
+        }
+    }
+
+    fn is_volatile(&mut self, dl_id: u64, now: Instant) -> bool {
+        let Some(&(count, _, last_mutated)) = self.history.get(&dl_id) else {
+            return false;
+        };
+        if now.saturating_duration_since(last_mutated) > VOLATILE_WINDOW {
+            self.history.remove(&dl_id);
+            return false;
+        }
+        count >= VOLATILE_MUTATION_THRESHOLD
+    }
+
+    fn remove(&mut self, dl_id: u64) {
+        self.history.remove(&dl_id);
+    }
+
+    fn clear(&mut self) {
+        self.history.clear();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PrewarmCandidate {
+    dl_id: u64,
+    key: TileKey,
+    tile_px_l: i32,
+    tile_px_t: i32,
+    tile_px_r: i32,
+    tile_px_b: i32,
+    eff_sx: f32,
+    eff_sy: f32,
+}
 
 #[derive(Debug, Clone)]
 pub struct CachedScene {
@@ -132,6 +199,10 @@ impl GpuTileCache {
         if self.total_bytes > self.budget_bytes {
             self.evict_lru();
         }
+    }
+
+    fn contains(&self, key: &TileKey) -> bool {
+        self.tiles.contains_key(key)
     }
 
     fn get(&mut self, key: &TileKey) -> Option<(&Image, SkRect)> {
@@ -292,6 +363,7 @@ pub struct RenderStats {
     pub frame_seq: u64,
     pub wire_bytes_total: u64,
     pub last_composite_ms: f32,
+    pub last_compile_ms: f32,
     pub tile_cache_hits: u64,
     pub tile_cache_misses: u64,
     pub tile_cache_bytes: usize,
@@ -392,10 +464,19 @@ pub struct BvsRenderer {
     pictures: HashMap<u64, Picture>,
     picture_meta: HashMap<u64, PictureMeta>,
     tile_cache: GpuTileCache,
+    layer_stability: LayerStabilityTracker,
     dl_generation: HashMap<u64, u64>,
     next_dl_gen: u64,
     pending_image_deps: HashMap<u64, Vec<PendingDl>>,
     picture_deps: HashMap<u64, Vec<PendingDl>>,
+    budgeted_compilation: bool,
+    queued_dl_compiles: HashMap<u64, PendingDl>,
+    queued_dl_rebuilds: HashMap<u64, PendingDl>,
+    frame_rasterized_tiles: u32,
+    has_pending_tile_work: bool,
+    last_scroll_y: f32,
+    last_scroll_dir_y: f32,
+    prewarm_candidate: Option<PrewarmCandidate>,
 
     pub latest_scene: Option<CachedScene>,
     pub scroll: ScrollPredictor,
@@ -405,6 +486,7 @@ pub struct BvsRenderer {
     pub dirty: bool,
     pub wire_bytes_total: u64,
     pub last_composite_ms: f32,
+    pub last_compile_ms: f32,
 }
 
 impl Default for BvsRenderer {
@@ -442,10 +524,19 @@ impl BvsRenderer {
             pictures: HashMap::new(),
             picture_meta: HashMap::new(),
             tile_cache: GpuTileCache::with_budget(tile_cache_budget_bytes),
+            layer_stability: LayerStabilityTracker::default(),
             dl_generation: HashMap::new(),
             next_dl_gen: 1,
             pending_image_deps: HashMap::new(),
             picture_deps: HashMap::new(),
+            budgeted_compilation: false,
+            queued_dl_compiles: HashMap::new(),
+            queued_dl_rebuilds: HashMap::new(),
+            frame_rasterized_tiles: 0,
+            has_pending_tile_work: false,
+            last_scroll_y: 0.0,
+            last_scroll_dir_y: 1.0,
+            prewarm_candidate: None,
             latest_scene: None,
             scroll: ScrollPredictor::default(),
             zoom: ViewZoom::default(),
@@ -454,7 +545,109 @@ impl BvsRenderer {
             dirty: false,
             wire_bytes_total: 0,
             last_composite_ms: 0.0,
+            last_compile_ms: 0.0,
         }
+    }
+
+    /// Enables time-budgeted DisplayList compilation and coalesced image-dependency rebuilds
+    /// for interactive 120Hz sessions (headless/fidelity tests keep immediate synchronous compile).
+    pub fn set_budgeted_compilation(&mut self, enabled: bool) {
+        self.budgeted_compilation = enabled;
+    }
+
+    /// True if there are uncompiled DisplayLists, coalesced image-dep rebuilds, or uncached
+    /// visible tiles waiting for the next VSync budget slice.
+    pub fn has_pending_work(&self) -> bool {
+        self.has_pending_tile_work
+            || !self.queued_dl_compiles.is_empty()
+            || !self.queued_dl_rebuilds.is_empty()
+    }
+
+    /// Compiles queued DisplayLists and coalesced image-dependency rebuilds within `budget`,
+    /// prioritizing DisplayLists referenced by the current scene (especially ones not yet drawn).
+    pub fn process_pending_work(&mut self, budget: Duration) -> bool {
+        if self.queued_dl_compiles.is_empty() && self.queued_dl_rebuilds.is_empty() {
+            return false;
+        }
+        let t0 = Instant::now();
+        let mut did_work = false;
+
+        let scene_dls: HashSet<u64> = self
+            .latest_scene
+            .as_ref()
+            .map(|s| {
+                s.layers
+                    .iter()
+                    .filter_map(|l| match l.kind {
+                        LayerQuadKind::DisplayList { display_list_id } => Some(display_list_id),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Phase 1: new/updated DisplayLists — prioritize scene-visible missing pictures first.
+        while !self.queued_dl_compiles.is_empty() {
+            if did_work && t0.elapsed() >= budget {
+                break;
+            }
+            let next_id = self
+                .queued_dl_compiles
+                .keys()
+                .copied()
+                .find(|id| scene_dls.contains(id) && !self.pictures.contains_key(id))
+                .or_else(|| {
+                    self.queued_dl_compiles
+                        .keys()
+                        .copied()
+                        .find(|id| scene_dls.contains(id))
+                })
+                .or_else(|| self.queued_dl_compiles.keys().copied().next());
+            let Some(id) = next_id else {
+                break;
+            };
+            let Some(pending) = self.queued_dl_compiles.remove(&id) else {
+                break;
+            };
+            if self.dl_generation.get(&id).copied() != Some(pending.generation) {
+                continue;
+            }
+            if let Some((pic, has_non_src_over)) =
+                self.compile_display_list(pending.id, pending.generation, pending.bounds, &pending.ops)
+            {
+                self.store_picture(pending.id, pic, has_non_src_over, pending.ops.len());
+                self.dirty = true;
+                did_work = true;
+            }
+        }
+
+        // Phase 2: coalesced image-dependency DisplayList rebuilds (also prioritized by scene).
+        while !self.queued_dl_rebuilds.is_empty() {
+            if did_work && t0.elapsed() >= budget {
+                break;
+            }
+            let next_id = self
+                .queued_dl_rebuilds
+                .keys()
+                .copied()
+                .find(|id| scene_dls.contains(id))
+                .or_else(|| self.queued_dl_rebuilds.keys().copied().next());
+            let Some(id) = next_id else {
+                break;
+            };
+            let Some(dep) = self.queued_dl_rebuilds.remove(&id) else {
+                break;
+            };
+            if self.rebuild_dl_and_parents(&dep) {
+                self.dirty = true;
+                did_work = true;
+            }
+        }
+
+        if did_work {
+            self.last_compile_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        }
+        did_work
     }
 
     /// Drops transient GPU tile caches under OS memory pressure (e.g. iOS memory warning).
@@ -474,6 +667,11 @@ impl BvsRenderer {
         self.cursor_regions = None;
         self.latest_scene = None;
         self.tile_cache.clear();
+        self.layer_stability.clear();
+        self.queued_dl_compiles.clear();
+        self.queued_dl_rebuilds.clear();
+        self.has_pending_tile_work = false;
+        self.prewarm_candidate = None;
         self.external_video.clear();
         self.dirty = true;
     }
@@ -496,6 +694,7 @@ impl BvsRenderer {
             frame_seq: self.latest_scene.as_ref().map_or(0, |s| s.frame_seq),
             wire_bytes_total: self.wire_bytes_total,
             last_composite_ms: self.last_composite_ms,
+            last_compile_ms: self.last_compile_ms,
             tile_cache_hits: self.tile_cache.hits,
             tile_cache_misses: self.tile_cache.misses,
             tile_cache_bytes: self.tile_cache.total_bytes,
@@ -542,7 +741,7 @@ impl BvsRenderer {
                 bounds,
                 ops,
             } => {
-                self.define_display_list(display_list_id, bounds, &ops);
+                self.define_display_list_owned(display_list_id, bounds, ops);
             }
             ServerMessage::EvictResources {
                 fonts,
@@ -784,8 +983,11 @@ impl BvsRenderer {
             self.pictures.remove(&id);
             self.picture_meta.remove(&id);
             self.tile_cache.invalidate_dl(id);
+            self.layer_stability.remove(id);
             self.dl_generation.remove(&id);
             self.picture_deps.remove(&id);
+            self.queued_dl_compiles.remove(&id);
+            self.queued_dl_rebuilds.remove(&id);
         }
     }
 
@@ -876,6 +1078,15 @@ impl BvsRenderer {
 
         let vis_css_w = view_w.max(scene.viewport_w);
         let vis_css_h = view_h.max(scene.viewport_h);
+        self.frame_rasterized_tiles = 0;
+        self.has_pending_tile_work = false;
+        self.prewarm_candidate = None;
+        let (_, cur_scroll_y) = self.scroll.document_scroll_offsets();
+        let scroll_dy = cur_scroll_y - self.last_scroll_y;
+        if scroll_dy.abs() > 0.5 {
+            self.last_scroll_dir_y = if scroll_dy >= 0.0 { 1.0 } else { -1.0 };
+        }
+        self.last_scroll_y = cur_scroll_y;
         self.external_video.begin_frame();
 
         for layer in &scene.layers {
@@ -1112,9 +1323,81 @@ impl BvsRenderer {
         }
 
         canvas.restore();
+
+        // When every visible strip hit the Metal cache and we have frame-time headroom,
+        // rasterize 1 off-screen strip immediately ahead of the scroll direction so the next
+        // scroll band hits a warm GPU texture with zero stall.
+        if is_gpu_canvas
+            && self.frame_rasterized_tiles == 0
+            && t0.elapsed().as_secs_f32() * 1000.0 < PREWARM_COMPOSITE_HEADROOM_MS
+        {
+            if let Some(cand) = self.prewarm_candidate.take() {
+                self.rasterize_and_cache_tile(
+                    canvas,
+                    cand.dl_id,
+                    cand.key,
+                    cand.tile_px_l,
+                    cand.tile_px_t,
+                    cand.tile_px_r,
+                    cand.tile_px_b,
+                    cand.eff_sx,
+                    cand.eff_sy,
+                );
+            }
+        }
+
         self.latest_scene = Some(scene);
-        self.dirty = false;
+        self.dirty = self.has_pending_tile_work;
         self.last_composite_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_and_cache_tile(
+        &mut self,
+        canvas: &Canvas,
+        dl_id: u64,
+        key: TileKey,
+        tile_px_l: i32,
+        tile_px_t: i32,
+        tile_px_r: i32,
+        tile_px_b: i32,
+        eff_sx: f32,
+        eff_sy: f32,
+    ) -> Option<(Image, SkRect)> {
+        let tw = tile_px_r - tile_px_l;
+        let th = tile_px_b - tile_px_t;
+        if tw <= 0 || th <= 0 {
+            return None;
+        }
+        let info = ImageInfo::new(
+            (tw, th),
+            ColorType::BGRA8888,
+            AlphaType::Premul,
+            Some(ColorSpace::new_srgb()),
+        );
+        let mut tile_surf = canvas.new_surface(&info, None)?;
+        let pic = self.pictures.get(&dl_id)?;
+        let tile_left_local = tile_px_l as f32 / eff_sx;
+        let tile_top_local = tile_px_t as f32 / eff_sy;
+        let tile_right_local = tile_px_r as f32 / eff_sx;
+        let tile_bottom_local = tile_px_b as f32 / eff_sy;
+        let dst_rect = SkRect::from_ltrb(
+            tile_left_local,
+            tile_top_local,
+            tile_right_local,
+            tile_bottom_local,
+        );
+        {
+            let tc = tile_surf.canvas();
+            tc.clear(Color::TRANSPARENT);
+            tc.scale((eff_sx, eff_sy));
+            tc.translate((-tile_left_local, -tile_top_local));
+            tc.draw_picture(pic, None, None);
+        }
+        let img = tile_surf.image_snapshot();
+        let bytes = (tw as usize) * (th as usize) * 4;
+        self.tile_cache.insert(key, img.clone(), dst_rect, bytes);
+        Some((img, dst_rect))
     }
 
     fn draw_tiled_picture(
@@ -1126,6 +1409,10 @@ impl BvsRenderer {
         eff_sy: f32,
         pixel_aligned: bool,
     ) -> bool {
+        let now = Instant::now();
+        if self.layer_stability.is_volatile(dl_id, now) {
+            return false;
+        }
         let Some(meta) = self.picture_meta.get(&dl_id).copied() else {
             return false;
         };
@@ -1140,6 +1427,11 @@ impl BvsRenderer {
         let pic_px_r = (cr.right * eff_sx).ceil() as i32;
         let pic_px_b = (cr.bottom * eff_sy).ceil() as i32;
 
+        let pic_area = (pic_px_r - pic_px_l) as i64 * (pic_px_b - pic_px_t) as i64;
+        if pic_area < MIN_TILED_AREA_PX {
+            return false;
+        }
+
         let vis_px_l = ((vis_local.left * eff_sx).floor() as i32).max(pic_px_l);
         let vis_px_t = ((vis_local.top * eff_sy).floor() as i32).max(pic_px_t);
         let vis_px_r = ((vis_local.right * eff_sx).ceil() as i32).min(pic_px_r);
@@ -1149,13 +1441,13 @@ impl BvsRenderer {
             return true;
         }
 
-        let tx0 = vis_px_l.div_euclid(GPU_TILE_PX);
-        let tx1 = (vis_px_r - 1).div_euclid(GPU_TILE_PX);
-        let ty0 = vis_px_t.div_euclid(GPU_TILE_PX);
-        let ty1 = (vis_px_b - 1).div_euclid(GPU_TILE_PX);
+        let tx0 = vis_px_l.div_euclid(GPU_TILE_W);
+        let tx1 = (vis_px_r - 1).div_euclid(GPU_TILE_W);
+        let ty0 = vis_px_t.div_euclid(GPU_TILE_H);
+        let ty1 = (vis_px_b - 1).div_euclid(GPU_TILE_H);
 
         // Guard against pathological zoom/scroll producing excessive tiles.
-        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 64 {
+        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > MAX_VISIBLE_TILES_PER_DRAW {
             return false;
         }
 
@@ -1170,8 +1462,71 @@ impl BvsRenderer {
             MipmapMode::None,
         );
         let paint = SkPaint::default();
+        let tile_t0 = Instant::now();
+        let mut rasterized_here: u32 = 0;
+
+        // Contiguous band of completely-uncached rows collapsed into one clipped draw_picture
+        // once the per-frame tile budget is spent — zero blank frames and zero main-thread stalls.
+        let mut tail_band: Option<SkRect> = None;
+        let flush_tail_band = |canvas: &Canvas, band: &mut Option<SkRect>, pic: Option<&Picture>| {
+            if let Some(rect) = band.take() {
+                if let Some(pic) = pic {
+                    canvas.save();
+                    canvas.clip_rect(rect, ClipOp::Intersect, false);
+                    canvas.draw_picture(pic, None, None);
+                    canvas.restore();
+                }
+            }
+        };
 
         for ty in ty0..=ty1 {
+            let over_budget = self.frame_rasterized_tiles >= MAX_NEW_TILES_PER_FRAME
+                || (rasterized_here > 0
+                    && tile_t0.elapsed().as_secs_f32() * 1000.0 >= NEW_TILE_BUDGET_MS);
+            if over_budget {
+                let mut row_has_cached = false;
+                for tx in tx0..=tx1 {
+                    let key = TileKey {
+                        dl_id,
+                        scale_x_q,
+                        scale_y_q,
+                        tx,
+                        ty,
+                    };
+                    if self.tile_cache.contains(&key) {
+                        row_has_cached = true;
+                        break;
+                    }
+                }
+                if !row_has_cached {
+                    let row_px_l = (tx0 * GPU_TILE_W).max(pic_px_l);
+                    let row_px_t = (ty * GPU_TILE_H).max(pic_px_t);
+                    let row_px_r = ((tx1 + 1) * GPU_TILE_W).min(pic_px_r);
+                    let row_px_b = ((ty + 1) * GPU_TILE_H).min(pic_px_b);
+                    if row_px_r > row_px_l && row_px_b > row_px_t {
+                        let r = SkRect::from_ltrb(
+                            row_px_l as f32 / eff_sx,
+                            row_px_t as f32 / eff_sy,
+                            row_px_r as f32 / eff_sx,
+                            row_px_b as f32 / eff_sy,
+                        );
+                        tail_band = Some(match tail_band {
+                            Some(prev) => SkRect::from_ltrb(
+                                prev.left.min(r.left),
+                                prev.top.min(r.top),
+                                prev.right.max(r.right),
+                                prev.bottom.max(r.bottom),
+                            ),
+                            None => r,
+                        });
+                        self.has_pending_tile_work = true;
+                    }
+                    continue;
+                }
+            }
+
+            flush_tail_band(canvas, &mut tail_band, self.pictures.get(&dl_id));
+
             for tx in tx0..=tx1 {
                 let key = TileKey {
                     dl_id,
@@ -1190,54 +1545,94 @@ impl BvsRenderer {
                     );
                     continue;
                 }
-                self.tile_cache.misses += 1;
 
-                // Rasterize this tile once into a GPU-resident Metal texture via `canvas.new_surface`.
-                let tile_px_l = (tx * GPU_TILE_PX).max(pic_px_l);
-                let tile_px_t = (ty * GPU_TILE_PX).max(pic_px_t);
-                let tile_px_r = ((tx + 1) * GPU_TILE_PX).min(pic_px_r);
-                let tile_px_b = ((ty + 1) * GPU_TILE_PX).min(pic_px_b);
-                let tw = tile_px_r - tile_px_l;
-                let th = tile_px_b - tile_px_t;
-                if tw <= 0 || th <= 0 {
+                let tile_px_l = (tx * GPU_TILE_W).max(pic_px_l);
+                let tile_px_t = (ty * GPU_TILE_H).max(pic_px_t);
+                let tile_px_r = ((tx + 1) * GPU_TILE_W).min(pic_px_r);
+                let tile_px_b = ((ty + 1) * GPU_TILE_H).min(pic_px_b);
+                if tile_px_r <= tile_px_l || tile_px_b <= tile_px_t {
                     continue;
                 }
 
-                let info = ImageInfo::new(
-                    (tw, th),
-                    ColorType::BGRA8888,
-                    AlphaType::Premul,
-                    Some(ColorSpace::new_srgb()),
-                );
-                let Some(mut tile_surf) = canvas.new_surface(&info, None) else {
+                let allow_raster = self.frame_rasterized_tiles < MAX_NEW_TILES_PER_FRAME
+                    && (rasterized_here == 0
+                        || tile_t0.elapsed().as_secs_f32() * 1000.0 < NEW_TILE_BUDGET_MS);
+                if allow_raster {
+                    self.tile_cache.misses += 1;
+                    if let Some((img, dst_rect)) = self.rasterize_and_cache_tile(
+                        canvas, dl_id, key, tile_px_l, tile_px_t, tile_px_r, tile_px_b, eff_sx,
+                        eff_sy,
+                    ) {
+                        rasterized_here += 1;
+                        self.frame_rasterized_tiles += 1;
+                        canvas.draw_image_rect_with_sampling_options(
+                            &img,
+                            None,
+                            dst_rect,
+                            sampling,
+                            &paint,
+                        );
+                        continue;
+                    }
                     return false;
-                };
-                let Some(pic) = self.pictures.get(&dl_id) else {
-                    return false;
-                };
-                let tile_left_local = tile_px_l as f32 / eff_sx;
-                let tile_top_local = tile_px_t as f32 / eff_sy;
-                let tile_right_local = tile_px_r as f32 / eff_sx;
-                let tile_bottom_local = tile_px_b as f32 / eff_sy;
-                let dst_rect = SkRect::from_ltrb(
-                    tile_left_local,
-                    tile_top_local,
-                    tile_right_local,
-                    tile_bottom_local,
-                );
-
-                {
-                    let tc = tile_surf.canvas();
-                    tc.clear(Color::TRANSPARENT);
-                    tc.scale((eff_sx, eff_sy));
-                    tc.translate((-tile_left_local, -tile_top_local));
-                    tc.draw_picture(pic, None, None);
                 }
-                let img = tile_surf.image_snapshot();
-                canvas.draw_image_rect_with_sampling_options(&img, None, dst_rect, sampling, &paint);
 
-                let bytes = (tw as usize) * (th as usize) * 4;
-                self.tile_cache.insert(key, img, dst_rect, bytes);
+                // Over per-frame tile budget on a partially-cached row: draw just this tile
+                // directly so there is no blank frame, and warm it on the next VSync.
+                self.has_pending_tile_work = true;
+                let dst_rect = SkRect::from_ltrb(
+                    tile_px_l as f32 / eff_sx,
+                    tile_px_t as f32 / eff_sy,
+                    tile_px_r as f32 / eff_sx,
+                    tile_px_b as f32 / eff_sy,
+                );
+                if let Some(pic) = self.pictures.get(&dl_id) {
+                    canvas.save();
+                    canvas.clip_rect(dst_rect, ClipOp::Intersect, false);
+                    canvas.draw_picture(pic, None, None);
+                    canvas.restore();
+                }
+            }
+        }
+
+        flush_tail_band(canvas, &mut tail_band, self.pictures.get(&dl_id));
+
+        // Capture 1 off-screen strip ahead of the scroll direction for post-composite pre-warm.
+        if self.prewarm_candidate.is_none() && self.frame_rasterized_tiles == 0 {
+            let next_ty = if self.last_scroll_dir_y >= 0.0 {
+                ty1 + 1
+            } else {
+                ty0 - 1
+            };
+            let next_px_t = (next_ty * GPU_TILE_H).max(pic_px_t);
+            let next_px_b = ((next_ty + 1) * GPU_TILE_H).min(pic_px_b);
+            if next_px_b > next_px_t {
+                for tx in tx0..=tx1 {
+                    let key = TileKey {
+                        dl_id,
+                        scale_x_q,
+                        scale_y_q,
+                        tx,
+                        ty: next_ty,
+                    };
+                    if !self.tile_cache.contains(&key) {
+                        let next_px_l = (tx * GPU_TILE_W).max(pic_px_l);
+                        let next_px_r = ((tx + 1) * GPU_TILE_W).min(pic_px_r);
+                        if next_px_r > next_px_l {
+                            self.prewarm_candidate = Some(PrewarmCandidate {
+                                dl_id,
+                                key,
+                                tile_px_l: next_px_l,
+                                tile_px_t: next_px_t,
+                                tile_px_r: next_px_r,
+                                tile_px_b: next_px_b,
+                                eff_sx,
+                                eff_sy,
+                            });
+                            break;
+                        }
+                    }
+                }
             }
         }
         true
@@ -1276,6 +1671,41 @@ impl BvsRenderer {
             self.last_font_key = (u64::MAX, 0);
         }
         self.dirty = true;
+    }
+
+    /// Commits a PNG/JPEG/WebP image that was already decoded off the UI thread into
+    /// Metal-native `BGRA8888` premultiplied pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn define_predecoded_image(
+        &mut self,
+        image_id: u64,
+        width: u32,
+        height: u32,
+        declared_w: u32,
+        declared_h: u32,
+        bgra_premul: &[u8],
+        wire_bytes: usize,
+    ) {
+        self.wire_bytes_total = self.wire_bytes_total.saturating_add(wire_bytes as u64);
+        if declared_w > 0 && declared_h > 0 {
+            self.image_declared_dims
+                .insert(image_id, (declared_w, declared_h));
+        } else if width > 0 && height > 0 {
+            self.image_declared_dims.insert(image_id, (width, height));
+        }
+        let info = ImageInfo::new(
+            (width as i32, height as i32),
+            ColorType::BGRA8888,
+            AlphaType::Premul,
+            Some(ColorSpace::new_srgb()),
+        );
+        if let Some(img) = images::raster_from_data(
+            &info,
+            Data::new_copy(bgra_premul),
+            (width as usize) * 4,
+        ) {
+            self.commit_decoded_image(image_id, img);
+        }
     }
 
     fn define_image(
@@ -1361,36 +1791,55 @@ impl BvsRenderer {
     fn commit_decoded_image(&mut self, image_id: u64, img: Image) {
         self.images.insert(image_id, img);
         if let Some(deps) = self.pending_image_deps.remove(&image_id) {
-            let mut rebuilt = Vec::new();
-            for dep in deps {
-                if self.rebuild_dl_if_current(&dep) {
-                    rebuilt.push(dep.id);
+            if self.budgeted_compilation {
+                // Coalesce multiple image arrivals targeting the same DisplayList so 20 images
+                // arriving in a burst trigger at most 1 rebuild within the frame time budget.
+                for dep in deps {
+                    if self.dl_generation.get(&dep.id).copied() == Some(dep.generation)
+                        && !self.queued_dl_compiles.contains_key(&dep.id)
+                    {
+                        self.queued_dl_rebuilds.insert(dep.id, dep);
+                    }
                 }
-            }
-            let mut visited: HashSet<u64> = rebuilt.iter().copied().collect();
-            let mut idx = 0;
-            while idx < rebuilt.len() {
-                let child_id = rebuilt[idx];
-                idx += 1;
-                if let Some(parents) = self.picture_deps.remove(&child_id) {
-                    let mut still_live = Vec::new();
-                    for p in parents {
-                        if self.dl_generation.get(&p.id).copied() != Some(p.generation) {
-                            continue;
-                        }
-                        if !visited.contains(&p.id) && self.rebuild_dl_if_current(&p) {
-                            visited.insert(p.id);
-                            rebuilt.push(p.id);
-                        }
-                        still_live.push(p);
-                    }
-                    if !still_live.is_empty() {
-                        self.picture_deps.insert(child_id, still_live);
-                    }
+            } else {
+                for dep in deps {
+                    self.rebuild_dl_and_parents(&dep);
                 }
             }
         }
         self.dirty = true;
+    }
+
+    fn rebuild_dl_and_parents(&mut self, dep: &PendingDl) -> bool {
+        let mut rebuilt = Vec::new();
+        if self.rebuild_dl_if_current(dep) {
+            rebuilt.push(dep.id);
+        } else {
+            return false;
+        }
+        let mut visited: HashSet<u64> = rebuilt.iter().copied().collect();
+        let mut idx = 0;
+        while idx < rebuilt.len() {
+            let child_id = rebuilt[idx];
+            idx += 1;
+            if let Some(parents) = self.picture_deps.remove(&child_id) {
+                let mut still_live = Vec::new();
+                for p in parents {
+                    if self.dl_generation.get(&p.id).copied() != Some(p.generation) {
+                        continue;
+                    }
+                    if !visited.contains(&p.id) && self.rebuild_dl_if_current(&p) {
+                        visited.insert(p.id);
+                        rebuilt.push(p.id);
+                    }
+                    still_live.push(p);
+                }
+                if !still_live.is_empty() {
+                    self.picture_deps.insert(child_id, still_live);
+                }
+            }
+        }
+        true
     }
 
     fn rebuild_dl_if_current(&mut self, dep: &PendingDl) -> bool {
@@ -1408,13 +1857,52 @@ impl BvsRenderer {
         false
     }
 
+    fn define_display_list_owned(&mut self, id: u64, bounds: Rect, ops: Vec<PaintOp>) {
+        if self.budgeted_compilation {
+            let generation = self.next_dl_gen;
+            self.next_dl_gen += 1;
+            self.dl_generation.insert(id, generation);
+            self.queued_dl_rebuilds.remove(&id);
+            self.queued_dl_compiles.insert(
+                id,
+                PendingDl {
+                    id,
+                    generation,
+                    bounds,
+                    ops,
+                },
+            );
+            self.dirty = true;
+            return;
+        }
+        self.define_display_list(id, bounds, &ops);
+    }
+
     fn define_display_list(&mut self, id: u64, bounds: Rect, ops: &[PaintOp]) {
         let generation = self.next_dl_gen;
         self.next_dl_gen += 1;
         self.dl_generation.insert(id, generation);
+        if self.budgeted_compilation {
+            // Supersede any stale queued rebuild for this DL and let `process_pending_work`
+            // compile it within the frame time budget (prioritizing scene-visible layers).
+            self.queued_dl_rebuilds.remove(&id);
+            self.queued_dl_compiles.insert(
+                id,
+                PendingDl {
+                    id,
+                    generation,
+                    bounds,
+                    ops: ops.to_vec(),
+                },
+            );
+            self.dirty = true;
+            return;
+        }
+        let t0 = Instant::now();
         if let Some((pic, has_non_src_over)) = self.compile_display_list(id, generation, bounds, ops)
         {
             self.store_picture(id, pic, has_non_src_over, ops.len());
+            self.last_compile_ms = t0.elapsed().as_secs_f32() * 1000.0;
         }
         self.dirty = true;
     }
@@ -1464,6 +1952,9 @@ impl BvsRenderer {
     }
 
     fn store_picture(&mut self, id: u64, pic: Picture, has_non_src_over: bool, op_count: usize) {
+        if self.pictures.contains_key(&id) {
+            self.layer_stability.record_mutation(id, Instant::now());
+        }
         let cr = pic.cull_rect();
         self.picture_meta.insert(
             id,
@@ -2997,5 +3488,112 @@ mod tests {
         assert_eq!(px(100, 70), (0, 0, 255), "nested table should scroll up with parent to y=50..90");
         assert_eq!(px(190, 70), (255, 255, 255), "nested table must stay clipped to x<=180");
         assert_eq!(px(100, 140), (255, 255, 255), "no ghost table left behind at old y=140");
+    }
+
+    #[test]
+    fn layer_stability_tracker_marks_rapidly_mutating_layers_volatile() {
+        let mut tracker = LayerStabilityTracker::default();
+        let t0 = Instant::now();
+        assert!(!tracker.is_volatile(42, t0));
+        tracker.record_mutation(42, t0);
+        tracker.record_mutation(42, t0 + Duration::from_millis(100));
+        assert!(!tracker.is_volatile(42, t0 + Duration::from_millis(100)));
+        tracker.record_mutation(42, t0 + Duration::from_millis(200));
+        assert!(tracker.is_volatile(42, t0 + Duration::from_millis(250)));
+        assert!(!tracker.is_volatile(42, t0 + Duration::from_millis(2000)));
+    }
+
+    #[test]
+    fn budgeted_compilation_coalesces_image_rebuilds_and_renders_predecoded_bgra() {
+        let mut renderer = BvsRenderer::new();
+        renderer.set_budgeted_compilation(true);
+
+        // DisplayList references two images that have not arrived yet.
+        renderer.handle_message(
+            ServerMessage::DefineDisplayList {
+                display_list_id: 77,
+                bounds: Rect::xywh(0.0, 0.0, 40.0, 20.0),
+                ops: vec![
+                    PaintOp::DrawImageRect {
+                        image_id: 1,
+                        src: Rect::xywh(0.0, 0.0, 2.0, 2.0),
+                        dst: Rect::xywh(0.0, 0.0, 20.0, 20.0),
+                        alpha: 255,
+                        sampling: 0,
+                    },
+                    PaintOp::DrawImageRect {
+                        image_id: 2,
+                        src: Rect::xywh(0.0, 0.0, 2.0, 2.0),
+                        dst: Rect::xywh(20.0, 0.0, 20.0, 20.0),
+                        alpha: 255,
+                        sampling: 0,
+                    },
+                ],
+            },
+            0,
+        );
+        renderer.handle_message(
+            ServerMessage::SceneFrame {
+                frame_seq: 1,
+                ack_input_seq: 0,
+                viewport_w: 40.0,
+                viewport_h: 20.0,
+                dpr: 1.0,
+                clear_color: 0xff00_0000,
+                scroll_nodes: vec![],
+                layers: vec![LayerQuad {
+                    layer_id: 1,
+                    kind: LayerQuadKind::DisplayList { display_list_id: 77 },
+                    transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    scroll_id: 0,
+                    clip_scroll_id: 0,
+                    clip_rect: None,
+                    opacity: 1.0,
+                    blend_mode: BlendMode::SrcOver,
+                    filter_blur_sigma: 0.0,
+                    backdrop_blur_sigma: 0.0,
+                    sticky: None,
+                }],
+            },
+            0,
+        );
+
+        assert!(renderer.has_pending_work());
+        assert!(renderer.process_pending_work(Duration::from_millis(10)));
+        assert!(!renderer.has_pending_work());
+
+        // Both pre-decoded BGRA8888 Premul images arrive in the same burst (red left, green right).
+        let red_bgra = [0u8, 0, 255, 255].repeat(4);
+        let green_bgra = [0u8, 255, 0, 255].repeat(4);
+        renderer.define_predecoded_image(1, 2, 2, 2, 2, &red_bgra, 16);
+        renderer.define_predecoded_image(2, 2, 2, 2, 2, &green_bgra, 16);
+        // Coalesced into a single pending rebuild for DL 77.
+        assert_eq!(renderer.queued_dl_rebuilds.len(), 1);
+        assert!(renderer.process_pending_work(Duration::from_millis(10)));
+        assert!(!renderer.has_pending_work());
+
+        let mut surface = skia_safe::surfaces::raster_n32_premul((40, 20)).unwrap();
+        renderer.composite(surface.canvas(), 40.0, 20.0, 1.0);
+        let img = surface.image_snapshot();
+        let info = ImageInfo::new(
+            (40, 20),
+            ColorType::RGBA8888,
+            AlphaType::Unpremul,
+            Some(ColorSpace::new_srgb()),
+        );
+        let mut pixels = vec![0u8; 40 * 20 * 4];
+        assert!(img.read_pixels(
+            &info,
+            &mut pixels,
+            40 * 4,
+            (0, 0),
+            skia_safe::image::CachingHint::Disallow
+        ));
+        let px = |x: usize, y: usize| -> (u8, u8, u8) {
+            let i = (y * 40 + x) * 4;
+            (pixels[i], pixels[i + 1], pixels[i + 2])
+        };
+        assert_eq!(px(10, 10), (255, 0, 0));
+        assert_eq!(px(30, 10), (0, 255, 0));
     }
 }

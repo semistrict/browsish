@@ -207,9 +207,7 @@ final class BrowserViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         layoutWebView()
-        if let host {
-            browsish_ios_render(host, Double(currentScale()), true)
-        }
+        boostDisplayLink()
     }
 
     private func layoutWebView() {
@@ -333,8 +331,9 @@ final class BrowserViewController: UIViewController {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.pendingWake = false
+            // Never call `nextDrawable()` out-of-band from network wakes; keep all Metal
+            // presentation strictly phase-locked to the 120Hz CADisplayLink VSync.
             self.boostDisplayLink()
-            self.tickNow()
         }
     }
 
@@ -397,9 +396,7 @@ final class BrowserViewController: UIViewController {
         UIView.animate(withDuration: duration, delay: 0, options: options) {
             self.layoutWebView()
         } completion: { _ in
-            if let host = self.host {
-                browsish_ios_render(host, Double(self.currentScale()), true)
-            }
+            self.boostDisplayLink()
         }
     }
 
@@ -538,35 +535,39 @@ extension BrowserViewController: WKScriptMessageHandler {
     ) {
         guard let raw = message.body as? String, !raw.isEmpty else { return }
 
-        if let data = raw.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let kind = obj["type"] as? String
-        {
-            switch kind {
-            case "clipboard.paste":
-                handleNativePaste()
-                return
-            case "clipboard.write":
-                if let text = obj["text"] as? String {
-                    UIPasteboard.general.string = text
+        // Fast-path hot `view.*` messages (wheel/pointer/fling/rect) directly into Rust
+        // without double-parsing JSON via Swift `JSONSerialization`.
+        if !raw.hasPrefix("{\"type\":\"view.") {
+            if let data = raw.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let kind = obj["type"] as? String
+            {
+                switch kind {
+                case "clipboard.paste":
+                    handleNativePaste()
+                    return
+                case "clipboard.write":
+                    if let text = obj["text"] as? String {
+                        UIPasteboard.general.string = text
+                    }
+                    return
+                case "app.openExternal":
+                    if let url = obj["url"] as? String {
+                        openExternalUrl(url)
+                    }
+                    return
+                case "app.focus":
+                    authSession?.cancel()
+                    authSession = nil
+                    return
+                case "download.reveal":
+                    if let path = obj["path"] as? String {
+                        shareDownload(atPath: path)
+                    }
+                    return
+                default:
+                    break
                 }
-                return
-            case "app.openExternal":
-                if let url = obj["url"] as? String {
-                    openExternalUrl(url)
-                }
-                return
-            case "app.focus":
-                authSession?.cancel()
-                authSession = nil
-                return
-            case "download.reveal":
-                if let path = obj["path"] as? String {
-                    shareDownload(atPath: path)
-                }
-                return
-            default:
-                break
             }
         }
 

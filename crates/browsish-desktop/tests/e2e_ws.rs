@@ -122,6 +122,25 @@ fn transport_and_skia_renderer_roundtrip_over_websocket() {
                     break;
                 }
             }
+            Ok(TransportEvent::DecodedImage {
+                image_id,
+                width,
+                height,
+                declared_w,
+                declared_h,
+                bgra_premul,
+                wire_bytes,
+            }) => {
+                renderer.define_predecoded_image(
+                    image_id,
+                    width,
+                    height,
+                    declared_w,
+                    declared_h,
+                    &bgra_premul,
+                    wire_bytes,
+                );
+            }
             Ok(_) => {}
             Err(_) => {}
         }

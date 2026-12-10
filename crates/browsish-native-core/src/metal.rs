@@ -106,7 +106,13 @@ impl MetalSkiaContext {
         let size_changed = px_w != self.last_drawable_w
             || px_h != self.last_drawable_h
             || (scale - self.last_scale).abs() > 1e-3;
+        // On macOS, synchronize live window/sidebar resizes inside the CATransaction to avoid
+        // black edge flashes. On iOS, `CADisplayLink` is already synchronized with CoreAnimation
+        // and calling `waitUntilScheduled()` during mobile toolbar auto-hide stalls scrolling.
+        #[cfg(target_os = "macos")]
         let use_tx = sync_present || size_changed;
+        #[cfg(not(target_os = "macos"))]
+        let use_tx = sync_present;
 
         if use_tx != self.presents_with_transaction {
             self.layer.setPresentsWithTransaction(use_tx);
