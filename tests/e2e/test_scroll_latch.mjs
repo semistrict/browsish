@@ -7,7 +7,10 @@
 //      thumb does: the swipe must scroll the page in Chromium, and the viewer must never jump
 //      back (before the fix it scrolled the page alone, then snapped back 500 px);
 //   2. turns a mouse wheel over the row with a little sideways delta: Chromium hands each such
-//      event to the row, so the page must not move in the viewer either.
+//      event to the row, so the page must not move in the viewer either;
+//   3. turns a mouse wheel over a box whose script cancels wheel events, as maps do: the viewer
+//      cannot know, and scrolls the page at first, but must notice within a few packets that
+//      Chromium does not follow and go back to it, not run ahead to the end of the gesture.
 //
 // Each time the viewer's flight recording (every frame it drew, with its scroll) shows whether
 // it ever jumped, and it must end where Chromium is.
@@ -42,8 +45,12 @@ body{margin:0;font:18px sans-serif}
 .band{height:700px;background:linear-gradient(#e0e7ff,#fde68a)}
 #row{display:flex;gap:10px;overflow-x:auto;scroll-snap-type:x mandatory;padding:10px}
 .card{flex:0 0 85%;height:260px;scroll-snap-align:start;border-radius:14px;padding:16px;box-sizing:border-box}
+#trap{height:300px;margin:10px;border-radius:14px;background:#334155;color:white;padding:16px}
 </style></head><body><div class=band>top</div><div id=row>${CARDS}</div>
-<div class=band>middle</div><div class=band>bottom</div><div class=band>end</div></body></html>`;
+<div class=band>middle</div><div id=trap>wheel events stop here</div>
+<div class=band>bottom</div><div class=band>end</div>
+<script>document.getElementById("trap").addEventListener("wheel", (e) => e.preventDefault(), { passive: false });</script>
+</body></html>`;
 
 const site = http.createServer((_req, res) => {
   res.writeHead(200, { "Content-Type": "text/html" });
@@ -101,11 +108,11 @@ try {
   const inChromium = (expr) => evaluateInTab(browsish.base, tabId, expr);
 
   /**
-   * Scrolls Chromium so the row's top is `top` px down its view, waits for the viewer to show
-   * it, and returns where the row's middle is on the viewer's screen.
+   * Scrolls Chromium so element `id`'s top is `top` px down its view, waits for the viewer to
+   * show it, and returns where 140 px into it is on the viewer's screen.
    */
-  async function rowOnScreen(top) {
-    await inChromium(`document.getElementById("row").scrollLeft = 0; scrollTo(0, document.getElementById("row").offsetTop - ${top})`);
+  async function onScreen(id, top) {
+    await inChromium(`document.getElementById("row").scrollLeft = 0; scrollTo(0, document.getElementById(${JSON.stringify(id)}).offsetTop - ${top})`);
     const y = await inChromium("scrollY");
     await waitFor("the viewer to catch up", async () => Math.abs((await state()).scrollY - y) < 1, 10_000);
     await sleep(500);
@@ -126,7 +133,7 @@ try {
   }
 
   // --- 1. A thumb's swipe down the page, starting on the row and drifting sideways ---
-  const start = await rowOnScreen(250);
+  const start = await onScreen("row", 250);
   const touch = (type, x, y) =>
     viewer.send("Input.dispatchTouchEvent", {
       type,
@@ -157,7 +164,7 @@ try {
   assert.ok(Math.abs(local.scrollY - swiped.y) <= 2, "the viewer ends where Chromium is");
 
   // --- 2. A mouse wheel over the row with a little sideways delta ---
-  const wheelAt = await rowOnScreen(250);
+  const wheelAt = await onScreen("row", 250);
   const wheelStart = Date.now();
   for (let i = 0; i < 12; i++) {
     await viewer.send("Input.dispatchMouseEvent", {
@@ -181,6 +188,34 @@ try {
   assert.ok(Math.abs(wheeled.y - wheelAt.chromiumY) <= 1, "Chromium hands each event to the row, not the page");
   assert.ok(ranAhead <= 2, `the viewer does not scroll the page Chromium leaves still (ran ${ranAhead.toFixed(1)} px)`);
   assert.ok(Math.abs(afterWheel.scrollY - wheeled.y) <= 2, "the viewer ends where Chromium is");
+
+  // --- 3. A mouse wheel over a box that cancels wheel events ---
+  const trapAt = await onScreen("trap", 250);
+  const trapStart = Date.now();
+  for (let i = 0; i < 16; i++) {
+    await viewer.send("Input.dispatchMouseEvent", {
+      type: "mouseWheel",
+      x: trapAt.x,
+      y: trapAt.y,
+      deltaX: 0,
+      deltaY: 30,
+    });
+    await sleep(20);
+  }
+  await sleep(2_000);
+  const trapped = await recording(trapStart);
+  const stayed = await inChromium("scrollY");
+  const ahead = Math.max(...trapped.map((f) => f.y - trapAt.chromiumY));
+  const afterTrap = await state();
+  console.log(
+    `cancelled wheel: Chromium page moved ${(stayed - trapAt.chromiumY).toFixed(0)} px; ` +
+      `the viewer ran up to ${ahead.toFixed(1)} px ahead of it (the wheel asked for ${16 * 30} px)`,
+  );
+  assert.ok(Math.abs(stayed - trapAt.chromiumY) <= 1, "the page's script keeps Chromium's page still");
+  // It learns of the gap a round trip and a scene after each packet, so it runs a few packets
+  // ahead; before it watched for this, it ran the whole gesture ahead and jumped back at the end.
+  assert.ok(ahead <= 16 * 30 / 2, `the viewer notices within a few packets (ran ${ahead.toFixed(1)} px ahead)`);
+  assert.ok(Math.abs(afterTrap.scrollY - stayed) <= 2, "the viewer ends where Chromium is");
 
   console.log("scroll latch e2e: OK");
 } finally {

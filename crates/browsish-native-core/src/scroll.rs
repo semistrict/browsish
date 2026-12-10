@@ -38,7 +38,32 @@ struct ScrollState {
     last_local_seq: u64,
     last_ack_seq: u64,
     last_local_at: Option<Instant>,
+    /// Packets sent that moved it and that no scene has acknowledged, oldest first.
+    sent: Vec<SentScroll>,
+    /// Scenes in a row that found Chromium well off where it should be (`follow_server`).
+    off_scenes: u8,
+    /// Chromium went its own way during this gesture: until the gesture ends, the scroller
+    /// stands where Chromium's scenes put it, and local scrolls do not move it.
+    following: bool,
 }
+
+/// A packet sent that moved a scroller: where that should leave it, and how far it moved it.
+#[derive(Debug, Clone, Copy)]
+struct SentScroll {
+    seq: u64,
+    x: f32,
+    y: f32,
+    delta_x: f32,
+    delta_y: f32,
+}
+
+/// How far (px) Chromium may stand from where an acknowledged packet should have left a
+/// scroller before the viewer believes Chromium did not follow it, at the least; and as a
+/// multiple of that packet's own movement, which a scene drawn as the packet landed may not show.
+const OFF_COURSE_MIN_PX: f32 = 48.0;
+const OFF_COURSE_PACKETS: f32 = 2.0;
+/// Scenes in a row that must find Chromium off course before the viewer follows it.
+const OFF_COURSE_SCENES: u8 = 2;
 
 /// Client-side 120fps scroll predictor with server ack reconciliation.
 /// Mirrors `client/src/renderer/scroll.ts` so cached SkPictures scroll at 0ms RTT
@@ -70,6 +95,14 @@ impl ScrollPredictor {
                 if ack_input_seq >= existing.last_local_seq && quiet {
                     existing.predicted_x = node.scroll_x;
                     existing.predicted_y = node.scroll_y;
+                    existing.sent.clear();
+                    existing.off_scenes = 0;
+                    existing.following = false;
+                } else if existing.following {
+                    existing.predicted_x = node.scroll_x;
+                    existing.predicted_y = node.scroll_y;
+                } else {
+                    Self::follow_server(existing, ack_input_seq);
                 }
             } else {
                 self.states.insert(
@@ -81,6 +114,9 @@ impl ScrollPredictor {
                         last_local_seq: 0,
                         last_ack_seq: ack_input_seq,
                         last_local_at: None,
+                        sent: Vec::new(),
+                        off_scenes: 0,
+                        following: false,
                     },
                 );
             }
@@ -95,10 +131,13 @@ impl ScrollPredictor {
             let quiet = st
                 .last_local_at
                 .is_none_or(|t| now.saturating_duration_since(t).as_millis() >= 120);
-            if st.last_ack_seq >= st.last_local_seq
-                && quiet
-                && (st.predicted_x != st.node.scroll_x || st.predicted_y != st.node.scroll_y)
-            {
+            if st.last_ack_seq < st.last_local_seq || !quiet {
+                continue;
+            }
+            // The gesture is over: the next one predicts afresh.
+            st.following = false;
+            st.off_scenes = 0;
+            if st.predicted_x != st.node.scroll_x || st.predicted_y != st.node.scroll_y {
                 st.predicted_x = st.node.scroll_x;
                 st.predicted_y = st.node.scroll_y;
                 adjusted = true;
@@ -174,6 +213,12 @@ impl ScrollPredictor {
         let Some(st) = self.states.get_mut(&scroll_id) else {
             return (0.0, 0.0, false);
         };
+        if st.following {
+            // Chromium leads this gesture: the scroll goes to it, and its scenes show what it did.
+            st.last_local_seq = seq;
+            st.last_local_at = Some(now);
+            return (st.predicted_x, st.predicted_y, false);
+        }
         let (x, y) = Self::offset_after(st, st.predicted_x, st.predicted_y, delta_x, delta_y);
         let changed =
             (x - st.predicted_x).abs() > SCROLL_EPSILON || (y - st.predicted_y).abs() > SCROLL_EPSILON;
@@ -200,6 +245,52 @@ impl ScrollPredictor {
         match self.latch_for(start_id, delta_x, delta_y, None) {
             Some(id) => self.scroll_by(id, delta_x, delta_y, seq, now),
             None => (0.0, 0.0, false),
+        }
+    }
+
+    /// Mid-gesture, notices when Chromium does not scroll a scroller as the viewer does (the
+    /// page cancels the wheel, snaps, or scrolls itself) and from then on, until the gesture
+    /// ends, shows the scroller where Chromium has it. Mirrors `followServer` in
+    /// client/src/renderer/scroll.ts.
+    fn follow_server(st: &mut ScrollState, ack_input_seq: u64) {
+        let mut acked = None;
+        while st.sent.first().is_some_and(|p| p.seq <= ack_input_seq) {
+            acked = Some(st.sent.remove(0));
+        }
+        let Some(acked) = acked else {
+            return;
+        };
+        let gap_x = acked.x - st.node.scroll_x;
+        let gap_y = acked.y - st.node.scroll_y;
+        let off = |gap: f32, delta: f32| gap.abs() > OFF_COURSE_MIN_PX.max(OFF_COURSE_PACKETS * delta.abs());
+        if !off(gap_x, acked.delta_x) && !off(gap_y, acked.delta_y) {
+            st.off_scenes = 0;
+            st.sent.insert(0, acked);
+            return;
+        }
+        st.off_scenes += 1;
+        if st.off_scenes < OFF_COURSE_SCENES {
+            st.sent.insert(0, acked);
+            return;
+        }
+        st.off_scenes = 0;
+        st.following = true;
+        st.sent.clear();
+        st.predicted_x = st.node.scroll_x;
+        st.predicted_y = st.node.scroll_y;
+    }
+
+    /// A packet that moves `scroll_id` left: it should leave it at `(x, y)`.
+    fn note_sent(&mut self, scroll_id: u32, sent: SentScroll) {
+        let Some(st) = self.states.get_mut(&scroll_id) else {
+            return;
+        };
+        if st.following {
+            return;
+        }
+        st.sent.push(sent);
+        if st.sent.len() > 64 {
+            st.sent.remove(0);
         }
     }
 
@@ -470,7 +561,7 @@ impl ScrollWire {
         if let Some(packet) = self.pending
             && !Self::joins(predictor, &packet, scroll_id, delta_x, delta_y)
         {
-            self.flush(now, send);
+            self.flush(predictor, now, send);
         }
         let packet = self.pending.get_or_insert_with(|| {
             let latch_id = predictor
@@ -503,17 +594,22 @@ impl ScrollWire {
         packet.y = y;
         packet.delta_x += delta_x;
         packet.delta_y += delta_y;
-        self.tick(now, send);
+        self.tick(predictor, now, send);
         changed
     }
 
     /// Sends the packet being built once a packet interval has passed since the last.
-    pub fn tick(&mut self, now: Instant, send: &mut dyn FnMut(ScrollPacket)) {
+    pub fn tick(
+        &mut self,
+        predictor: &mut ScrollPredictor,
+        now: Instant,
+        send: &mut dyn FnMut(ScrollPacket),
+    ) {
         let due = self
             .last_flush
             .is_none_or(|t| now.saturating_duration_since(t).as_millis() >= self.interval_ms);
         if self.pending.is_some() && due {
-            self.flush(now, send);
+            self.flush(predictor, now, send);
         }
     }
 
@@ -550,9 +646,26 @@ impl ScrollWire {
         latch_id == packet.latch_id
     }
 
-    fn flush(&mut self, now: Instant, send: &mut dyn FnMut(ScrollPacket)) {
+    fn flush(
+        &mut self,
+        predictor: &mut ScrollPredictor,
+        now: Instant,
+        send: &mut dyn FnMut(ScrollPacket),
+    ) {
         if let Some(packet) = self.pending.take() {
             self.last_flush = Some(now);
+            if packet.latch_id != 0 {
+                predictor.note_sent(
+                    packet.latch_id,
+                    SentScroll {
+                        seq: packet.seq,
+                        x: packet.pred_x,
+                        y: packet.pred_y,
+                        delta_x: packet.delta_x,
+                        delta_y: packet.delta_y,
+                    },
+                );
+            }
             send(packet);
         }
     }
@@ -978,10 +1091,46 @@ mod tests {
         assert_eq!((sent[1].latch_id, sent[1].delta_y, sent[1].seq), (1, 10.0, 2));
         assert_eq!(pred.get_offset(1), (0.0, 820.0));
         assert_eq!(pred.get_offset(2), (2.0, 0.0));
-        wire.tick(ms(40), &mut |p| sent.push(p));
+        wire.tick(&mut pred, ms(40), &mut |p| sent.push(p));
         assert_eq!(sent.len(), 2);
-        wire.tick(ms(49), &mut |p| sent.push(p));
+        wire.tick(&mut pred, ms(49), &mut |p| sent.push(p));
         assert_eq!(sent.len(), 3);
         assert_eq!((sent[2].latch_id, sent[2].delta_x), (2, 2.0));
+    }
+
+    #[test]
+    fn mid_gesture_when_chromium_does_not_follow_the_viewer_goes_to_it_and_stays() {
+        let t0 = Instant::now();
+        let page = |scroll_y| ScrollNode {
+            scroll_id: 1,
+            parent_scroll_id: 0,
+            viewport_rect: Rect::xywh(0.0, 0.0, 430.0, 775.0),
+            content_w: 430.0,
+            content_h: 3964.0,
+            scroll_x: 0.0,
+            scroll_y,
+            input: None,
+        };
+        let ms = |n| t0 + Duration::from_millis(n);
+        let swipe = |chromium: &dyn Fn(u64) -> f32| {
+            let mut pred = ScrollPredictor::default();
+            pred.sync_from_server(&[page(0.0)], 0, t0);
+            let mut wire = ScrollWire::new(33);
+            let mut seen = Vec::new();
+            for i in 1..=10u64 {
+                let now = ms(1000 + 40 * i);
+                wire.wheel(&mut pred, 1, 200.0, 400.0, 0.0, 20.0, i, now, &mut |_| {});
+                pred.sync_from_server(&[page(chromium(i))], i, now + Duration::from_millis(5));
+                seen.push(pred.get_offset(1).1);
+            }
+            seen
+        };
+        // One packet behind, as a scene drawn just before the scroll lands: nothing changes.
+        assert_eq!(swipe(&|i| (i - 1) as f32 * 20.0).last(), Some(&200.0));
+        // The page cancels the wheel: after two scenes well off course, the viewer stays with
+        // Chromium for the rest of the gesture.
+        let cancelled = swipe(&|_| 0.0);
+        assert!(cancelled.iter().all(|&y| y <= 80.0), "{cancelled:?}");
+        assert_eq!(&cancelled[4..], &[0.0; 6], "{cancelled:?}");
     }
 }

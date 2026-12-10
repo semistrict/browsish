@@ -7,7 +7,35 @@ export interface ScrollState {
   lastLocalSeq: bigint;
   lastAckSeq: bigint;
   lastLocalTimeMs: number;
+  /** Packets sent that moved it and that no scene has acknowledged, oldest first. */
+  sent?: SentScroll[];
+  /** Scenes in a row that found Chromium well off where it should be (`followServer`). */
+  offScenes?: number;
+  /**
+   * Chromium went its own way during this gesture: until the gesture ends, the scroller stands
+   * where Chromium's scenes put it, and local scrolls do not move it.
+   */
+  following?: boolean;
 }
+
+/** A packet sent that moved a scroller: where that should leave it, and how far it moved it. */
+export interface SentScroll {
+  seq: bigint;
+  x: number;
+  y: number;
+  deltaX: number;
+  deltaY: number;
+}
+
+/**
+ * How far (px) Chromium may stand from where an acknowledged packet should have left a
+ * scroller before the viewer believes Chromium did not follow it, at the least; and as a
+ * multiple of that packet's own movement, which a scene drawn as the packet landed may not show.
+ */
+const OFF_COURSE_MIN_PX = 48;
+const OFF_COURSE_PACKETS = 2;
+/** Scenes in a row that must find Chromium off course before the viewer follows it. */
+const OFF_COURSE_SCENES = 2;
 
 /** Every scroller's predicted offsets, in hit-test order. */
 export type ScrollPredictorState = ScrollState[];
@@ -21,6 +49,11 @@ export interface ScrollAt {
 
 /** Offset changes smaller than this (px) are float noise, not movement. */
 const SCROLL_EPSILON = 1e-3;
+
+/** A copy of `st` that shares nothing it changes. */
+function copyScrollState(st: ScrollState): ScrollState {
+  return { ...st, sent: st.sent?.map((p) => ({ ...p })) };
+}
 
 /** Whether the browser says `node` scrolls a viewport (inner or outer). */
 function isViewport(node: ScrollNode): boolean {
@@ -54,11 +87,11 @@ export class ScrollPredictor {
   }
 
   captureState(): ScrollPredictorState {
-    return [...this.states.values()].map((st) => ({ ...st }));
+    return [...this.states.values()].map(copyScrollState);
   }
 
   restoreState(state: ScrollPredictorState): void {
-    this.states = new Map(state.map((st) => [st.node.scrollId, { ...st }]));
+    this.states = new Map(state.map((st) => [st.node.scrollId, copyScrollState(st)]));
   }
 
   syncFromServer(nodes: ScrollNode[], ackInputSeq: bigint, now: number): void {
@@ -87,6 +120,14 @@ export class ScrollPredictor {
         if (ackInputSeq >= existing.lastLocalSeq && now - existing.lastLocalTimeMs >= 120) {
           existing.predictedX = node.scrollX;
           existing.predictedY = node.scrollY;
+          existing.sent = [];
+          existing.offScenes = 0;
+          existing.following = false;
+        } else if (existing.following) {
+          existing.predictedX = node.scrollX;
+          existing.predictedY = node.scrollY;
+        } else {
+          this.followServer(existing, ackInputSeq);
         }
       }
     }
@@ -96,17 +137,60 @@ export class ScrollPredictor {
   }
 
   /**
+   * Mid-gesture, notices when Chromium does not scroll a scroller as the viewer does (the page
+   * cancels the wheel, snaps, or scrolls itself) and from then on, until the gesture ends,
+   * shows the scroller where Chromium has it, rather than scrolling on alone until the gesture
+   * ends and the whole gap shows at once. Each packet sent says where it should leave the
+   * scroller; once a scene acknowledges it, the scene's offset should be there. A scene drawn
+   * as the packet landed may not show it yet, so only a gap well beyond the packet's own
+   * movement, in OFF_COURSE_SCENES scenes in a row, counts.
+   */
+  private followServer(st: ScrollState, ackInputSeq: bigint): void {
+    const sent = st.sent ?? [];
+    let acked: SentScroll | undefined;
+    while (sent.length > 0 && sent[0].seq <= ackInputSeq) acked = sent.shift();
+    st.sent = sent;
+    if (!acked) return;
+    const gapX = acked.x - st.node.scrollX;
+    const gapY = acked.y - st.node.scrollY;
+    const off = (gap: number, delta: number) =>
+      Math.abs(gap) > Math.max(OFF_COURSE_MIN_PX, OFF_COURSE_PACKETS * Math.abs(delta));
+    if (!off(gapX, acked.deltaX) && !off(gapY, acked.deltaY)) {
+      st.offScenes = 0;
+      sent.unshift(acked);
+      return;
+    }
+    st.offScenes = (st.offScenes ?? 0) + 1;
+    if (st.offScenes < OFF_COURSE_SCENES) {
+      sent.unshift(acked);
+      return;
+    }
+    st.offScenes = 0;
+    st.following = true;
+    st.sent = [];
+    st.predictedX = st.node.scrollX;
+    st.predictedY = st.node.scrollY;
+  }
+
+  /** A packet that moves `scrollId` left: it should leave it at (`x`, `y`). */
+  noteSent(scrollId: number, seq: bigint, x: number, y: number, deltaX: number, deltaY: number): void {
+    const st = this.states.get(scrollId);
+    if (!st || st.following) return;
+    st.sent = [...(st.sent ?? []), { seq, x, y, deltaX, deltaY }].slice(-64);
+  }
+
+  /**
    * Applies any already-acknowledged server scroll offset once the 120ms local
    * quiescence window expires, even if no further SceneFrame arrives.
    */
   reconcileIfQuiet(now: number): boolean {
     let adjusted = false;
     for (const st of this.states.values()) {
-      if (
-        st.lastAckSeq >= st.lastLocalSeq &&
-        now - st.lastLocalTimeMs >= 120 &&
-        (st.predictedX !== st.node.scrollX || st.predictedY !== st.node.scrollY)
-      ) {
+      if (st.lastAckSeq < st.lastLocalSeq || now - st.lastLocalTimeMs < 120) continue;
+      // The gesture is over: the next one predicts afresh.
+      st.following = false;
+      st.offScenes = 0;
+      if (st.predictedX !== st.node.scrollX || st.predictedY !== st.node.scrollY) {
         st.predictedX = st.node.scrollX;
         st.predictedY = st.node.scrollY;
         adjusted = true;
@@ -167,6 +251,12 @@ export class ScrollPredictor {
   ): { x: number; y: number; changed: boolean } {
     const st = this.states.get(scrollId);
     if (!st) return { x: 0, y: 0, changed: false };
+    if (st.following) {
+      // Chromium leads this gesture: the scroll goes to it, and its scenes show what it did.
+      st.lastLocalSeq = seq;
+      st.lastLocalTimeMs = now;
+      return { x: st.predictedX, y: st.predictedY, changed: false };
+    }
     const next = this.offsetAfter(st, st.predictedX, st.predictedY, deltaX, deltaY);
     const changed =
       Math.abs(next.x - st.predictedX) > SCROLL_EPSILON ||
@@ -535,6 +625,16 @@ export class ScrollWire {
     if (!packet) return;
     this.pending = null;
     this.lastFlushMs = now;
+    if (packet.latchId !== 0) {
+      this.predictor.noteSent(
+        packet.latchId,
+        packet.seq,
+        packet.predX,
+        packet.predY,
+        packet.deltaX,
+        packet.deltaY,
+      );
+    }
     this.send(packet);
   }
 }

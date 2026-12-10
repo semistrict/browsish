@@ -326,3 +326,61 @@ test("with the browser's word, a scroller the user cannot scroll sideways takes 
   assert.deepEqual(pred.getOffset(5), { x: 0, y: 0 });
 });
 
+/** A page that scrolls, the scene Chromium sends of it (`scrollY`, acknowledging `ack`). */
+function pageAt(scrollY) {
+  return [
+    {
+      scrollId: PAGE,
+      parentScrollId: 0,
+      viewportRect: [0, 0, 430, 775],
+      contentW: 430,
+      contentH: 3964,
+      scrollX: 0,
+      scrollY,
+    },
+  ];
+}
+
+/** Swipes the page down `packets` packets of `step` px, one each 40 ms, with a scene after each. */
+function swipe(pred, wire, { packets, step, chromium }) {
+  let now = 1000;
+  for (let i = 1; i <= packets; i++) {
+    now += 40;
+    wire.wheel(PAGE, 200, 400, 0, step, BigInt(i), now);
+    // The scene that acknowledges the packet: Chromium where `chromium` says it is.
+    pred.syncFromServer(pageAt(chromium(i)), BigInt(i), now + 5);
+  }
+}
+
+test("mid-gesture, a scene that has not caught up with the packet it acknowledges moves nothing", () => {
+  const pred = new ScrollPredictor();
+  pred.syncFromServer(pageAt(0), 0n, 0);
+  const wire = new ScrollWire(pred, () => {}, 33);
+  // Chromium one packet behind, as when a scene is drawn just before the scroll lands.
+  swipe(pred, wire, { packets: 20, step: 30, chromium: (i) => (i - 1) * 30 });
+  assert.deepEqual(pred.getOffset(PAGE), { x: 0, y: 600 });
+});
+
+test("mid-gesture, when Chromium does not follow, the viewer moves to it without waiting for the end", () => {
+  const pred = new ScrollPredictor();
+  pred.syncFromServer(pageAt(0), 0n, 0);
+  const wire = new ScrollWire(pred, () => {}, 33);
+  // The page cancels the wheel: Chromium stays at 0 while the viewer scrolls on.
+  const seen = [];
+  let now = 1000;
+  for (let i = 1; i <= 10; i++) {
+    now += 40;
+    wire.wheel(PAGE, 200, 400, 0, 20, BigInt(i), now);
+    pred.syncFromServer(pageAt(0), BigInt(i), now + 5);
+    seen.push(pred.getOffset(PAGE).y);
+  }
+  // Once Chromium is well off course for two scenes, the viewer goes to it, and stays with it
+  // for the rest of the gesture instead of running ahead again.
+  assert.ok(Math.max(...seen) <= 80, `the viewer ran at most 80 px ahead (${seen.join(", ")})`);
+  assert.deepEqual(seen.slice(4), [0, 0, 0, 0, 0, 0], `then stays with Chromium (${seen.join(", ")})`);
+
+  // When the gesture is over, the next one predicts again.
+  pred.syncFromServer(pageAt(0), 10n, now + 500);
+  wire.wheel(PAGE, 200, 400, 0, 20, 11n, now + 600);
+  assert.deepEqual(pred.getOffset(PAGE), { x: 0, y: 20 });
+});

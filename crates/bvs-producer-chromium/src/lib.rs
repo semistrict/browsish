@@ -34,6 +34,7 @@ use keys::{cdp_modifiers, virtual_key_code};
 use oopif::OopifComposer;
 use serde_json::{Value, json};
 pub use session_sink::{ClientKnownResources, PageScope, SessionSink, SubscriberFilter};
+use session_sink::{SCROLL_ACK_WITHOUT_SCENE_MS, now_epoch_ms};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -2936,7 +2937,12 @@ fn handle_cdp_incoming(
             if client_id == 0 {
                 acked_input_seq.fetch_max(input_seq, Ordering::Relaxed);
             } else {
-                sink.note_client_scroll_ack(client_id, input_seq);
+                sink.note_client_scroll_ack(client_id, input_seq, now_epoch_ms());
+                let sink = Arc::clone(sink);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(SCROLL_ACK_WITHOUT_SCENE_MS)).await;
+                    sink.send_unsent_scroll_acks(now_epoch_ms());
+                });
             }
         }
         cdp.complete(cdp_id, &val);

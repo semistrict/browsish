@@ -133,7 +133,14 @@ struct SessionSnapshot {
     /// Per-client acknowledged scroll input sequence numbers so concurrent multiplayer
     /// scrollers reconcile independently without clobbering each other's `ack_input_seq`.
     client_scroll_acks: HashMap<u64, u64>,
+    /// When each client's latest scroll acknowledgement came, if no scene has carried it since.
+    unsent_scroll_acks: HashMap<u64, u64>,
 }
+
+/// How long an acknowledged scroll waits for a scene to carry the acknowledgement before the
+/// latest scene is sent again with it: a scroll that moved nothing (the page cancelled it)
+/// draws nothing, and the viewer, which scrolled at once, must still learn where Chromium is.
+pub const SCROLL_ACK_WITHOUT_SCENE_MS: u64 = 50;
 
 /// The `frame_seq` of an encoded BVS `SceneFrame`.
 fn scene_frame_seq(frame: &[u8]) -> Option<u64> {
@@ -358,14 +365,42 @@ impl SessionSink {
         self.attach_filtered(tx, known, SubscriberFilter::All)
     }
 
-    pub fn note_client_scroll_ack(&self, client_id: u64, seq: u64) {
+    /// Chromium has taken `client_id`'s scroll input `seq` (at `now_ms`): the next scene tells
+    /// the client. Call [`Self::send_unsent_scroll_acks`] [`SCROLL_ACK_WITHOUT_SCENE_MS`] later,
+    /// in case no scene comes.
+    pub fn note_client_scroll_ack(&self, client_id: u64, seq: u64, now_ms: u64) {
         if client_id == 0 {
             return;
         }
         let mut guard = self.state.lock().unwrap();
-        let entry = guard.0.client_scroll_acks.entry(client_id).or_insert(0);
+        let snap = &mut guard.0;
+        let entry = snap.client_scroll_acks.entry(client_id).or_insert(0);
         if seq > *entry {
             *entry = seq;
+            snap.unsent_scroll_acks.insert(client_id, now_ms);
+        }
+    }
+
+    /// Sends the latest scene again, with its acknowledgement, to each client whose scroll was
+    /// acknowledged [`SCROLL_ACK_WITHOUT_SCENE_MS`] ago and no scene has carried since.
+    pub fn send_unsent_scroll_acks(&self, now_ms: u64) {
+        let mut guard = self.state.lock().unwrap();
+        let (snap, subs) = &mut *guard;
+        let mut due = Vec::new();
+        snap.unsent_scroll_acks.retain(|&client_id, &mut acked_ms| {
+            let late = now_ms.saturating_sub(acked_ms) >= SCROLL_ACK_WITHOUT_SCENE_MS;
+            if late {
+                due.push(client_id);
+            }
+            !late
+        });
+        let Some(scene) = &snap.latest_scene else {
+            return;
+        };
+        for sub in subs.iter() {
+            if due.contains(&sub.client_id) && sub.wants_ui() && !sub.awaiting_scene {
+                let _ = send_droppable(&sub.tx, scene_for_subscriber(snap, sub, scene));
+            }
         }
     }
 
@@ -373,7 +408,9 @@ impl SessionSink {
         if client_id == 0 {
             return;
         }
-        self.state.lock().unwrap().0.client_scroll_acks.remove(&client_id);
+        let mut guard = self.state.lock().unwrap();
+        guard.0.client_scroll_acks.remove(&client_id);
+        guard.0.unsent_scroll_acks.remove(&client_id);
     }
 
     pub fn attach_filtered(
@@ -851,6 +888,8 @@ impl SessionSink {
 
     fn fanout_scene(snap: &mut SessionSnapshot, subs: &mut Vec<ActiveSubscriber>, frame: Vec<u8>) {
         snap.scene_url.clone_from(&snap.page_url);
+        // This scene carries every acknowledgement so far.
+        snap.unsent_scroll_acks.clear();
         let mut drawn: Option<SceneResources> = None;
         subs.retain_mut(|s| {
             if !s.wants_ui() {
@@ -1238,8 +1277,8 @@ mod tests {
             SubscriberFilter::All,
             None,
         );
-        sink.note_client_scroll_ack(1, 42);
-        sink.note_client_scroll_ack(2, 7);
+        sink.note_client_scroll_ack(1, 42, 0);
+        sink.note_client_scroll_ack(2, 7, 0);
 
         let scene = ServerMessage::SceneFrame {
             frame_seq: 9,
@@ -1263,6 +1302,53 @@ mod tests {
         };
         assert_eq!(a1, 42);
         assert_eq!(a2, 7);
+    }
+
+    #[test]
+    fn an_acknowledged_scroll_no_scene_carries_is_sent_with_the_latest_scene_again() {
+        let sink = SessionSink::new(None);
+        let (tx, mut rx) = mpsc::channel(16);
+        sink.attach_client(
+            1,
+            tx,
+            Arc::new(Mutex::new(ClientKnownResources::default())),
+            SubscriberFilter::All,
+            None,
+        );
+        let scene = |frame_seq| {
+            encode_server_message(&ServerMessage::SceneFrame {
+                frame_seq,
+                ack_input_seq: 0,
+                viewport_w: 800.0,
+                viewport_h: 600.0,
+                dpr: 1.0,
+                clear_color: 0xFFFF_FFFF,
+                scroll_nodes: Vec::new(),
+                layers: Vec::new(),
+            })
+        };
+        let ack_of = |frame: Vec<u8>| match decode_server_message(&frame).unwrap() {
+            ServerMessage::SceneFrame { ack_input_seq, frame_seq, .. } => (frame_seq, ack_input_seq),
+            other => panic!("expected a SceneFrame, got {other:?}"),
+        };
+        sink.emit_scene(scene(5));
+        assert_eq!(ack_of(rx.try_recv().unwrap()), (5, 0));
+
+        // A scene drawn after the acknowledgement carries it: nothing more is sent.
+        sink.note_client_scroll_ack(1, 3, 1_000);
+        sink.emit_scene(scene(6));
+        assert_eq!(ack_of(rx.try_recv().unwrap()), (6, 3));
+        sink.send_unsent_scroll_acks(1_000 + SCROLL_ACK_WITHOUT_SCENE_MS);
+        assert!(rx.try_recv().is_err());
+
+        // A scroll that draws nothing: the latest scene goes again, with the acknowledgement.
+        sink.note_client_scroll_ack(1, 4, 2_000);
+        sink.send_unsent_scroll_acks(2_000 + SCROLL_ACK_WITHOUT_SCENE_MS - 1);
+        assert!(rx.try_recv().is_err(), "a scene may yet come");
+        sink.send_unsent_scroll_acks(2_000 + SCROLL_ACK_WITHOUT_SCENE_MS);
+        assert_eq!(ack_of(rx.try_recv().unwrap()), (6, 4));
+        sink.send_unsent_scroll_acks(2_000 + 10 * SCROLL_ACK_WITHOUT_SCENE_MS);
+        assert!(rx.try_recv().is_err(), "once");
     }
 
     #[test]

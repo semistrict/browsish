@@ -1068,8 +1068,9 @@ impl NativeHostCore {
             // Flush coalesced scroll + reconcile quiet prediction + push periodic HUD stats.
             let now = Instant::now();
             let transport = &view.transport;
-            view.scroll_wire
-                .tick(now, &mut |p| send_scroll_packet(transport, p));
+            view.scroll_wire.tick(&mut view.renderer.scroll, now, &mut |p| {
+                send_scroll_packet(transport, p)
+            });
             if view.renderer.scroll.reconcile_if_quiet(now) {
                 view.renderer.dirty = true;
                 need_render = true;
