@@ -884,7 +884,7 @@ export class ChromeUiController {
       this.mobileTabCount.textContent = String(Math.max(1, pageTabs.length));
     }
     if (this.tabSheetOpen) {
-      this.renderTabSheet(pageTabs, activeTabId);
+      this.renderTabSheet(this.cb.getTabs(), activeTabId);
     }
     this.surfaces.sync(tabs);
   }

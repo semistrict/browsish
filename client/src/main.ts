@@ -52,7 +52,10 @@ import { NET_PROFILES } from "./transport/netsim";
 import {
   createSidebarHoverController,
   createTabIconElement,
+  createTabListAnimator,
   formatTabTooltip,
+  orderSidebarEntries,
+  pickNextActiveTabAfterClose,
   resolveInitialSidebarCollapsed,
   SIDEBAR_STORAGE_KEY,
 } from "./tab_sidebar";
@@ -749,7 +752,9 @@ async function boot() {
   let activeTransport: TransportKind = "WebSocket";
   let currentUrl = "";
   let isPageLoading = true;
-  /** Page tabs (the tab strip); the target list also has extension popups and side panels. */
+  /** Raw target list last received from the server (creation order + extension surfaces). */
+  let lastTabTargets: TabInfo[] = [];
+  /** Page tabs in visual sidebar order (newest at top, matching Alt+1..9). */
   let currentTabs: TabInfo[] = [];
   let activeTabId = 0;
   let pendingTabSelectId: number | null = null;
@@ -1836,6 +1841,14 @@ async function boot() {
       baseTooltip: string;
     }
   >();
+  const tabGroupHeaders = new Map<
+    number,
+    {
+      header: HTMLDivElement;
+      label: HTMLSpanElement;
+    }
+  >();
+  const tabListAnimator = createTabListAnimator();
 
   let latestMultiplayerSnapshot: MultiplayerSnapshot | null = null;
   let sharedTabLinks = new Map<number, SharedTabLinkSummary>();
@@ -2079,13 +2092,32 @@ async function boot() {
     canvas.focus();
   };
 
+  const closeTab = (tabId: number) => {
+    if (document.body.classList.contains("browsish-readonly")) return;
+    if (isTabLink() && currentTabs.length <= 1) return;
+    const nextNeighbor = pickNextActiveTabAfterClose(currentTabs, tabId, activeTabId);
+    if (nextNeighbor !== null) {
+      selectTabOptimistic(nextNeighbor);
+    } else {
+      pendingTabSelectId = null;
+    }
+    backend?.tabClose(tabId);
+  };
+
   const setTabIconSlot = (slot: HTMLSpanElement, isLoading: boolean, faviconUrl: string) => {
     slot.replaceChildren(createTabIconElement(isLoading, faviconUrl));
   };
 
   const renderTabBar = (nextActiveId: number, targets: TabInfo[]) => {
     const prevActiveId = activeTabId;
-    const tabs = targets.filter((t) => t.kind === "tab");
+    lastTabTargets = targets;
+    const rawPageTabs = targets.filter((t) => t.kind === "tab");
+    const showGroups = !isTabLink() && sharedTabGroups.length > 0;
+    const { entries: sidebarEntries, orderedTabs: tabs } = orderSidebarEntries(
+      rawPageTabs,
+      sharedTabGroups,
+      showGroups,
+    );
     currentTabs = tabs;
     const stillExists =
       pendingTabSelectId !== null && targets.some((t) => t.tabId === pendingTabSelectId);
@@ -2115,10 +2147,12 @@ async function boot() {
     }
 
     const aliveIds = new Set<number>();
+    const newlyCreatedIds = new Set<number>();
     for (const tab of tabs) {
       aliveIds.add(tab.tabId);
       let entry = tabElements.get(tab.tabId);
       if (!entry) {
+        newlyCreatedIds.add(tab.tabId);
         const item = document.createElement("div");
         item.className = "tab-item";
         item.dataset.tabId = String(tab.tabId);
@@ -2134,12 +2168,7 @@ async function boot() {
         closeBtn.type = "button";
         closeBtn.title = "Close tab";
         closeBtn.textContent = "×";
-        const triggerClose = () => {
-          if (document.body.classList.contains("browsish-readonly")) return;
-          if (isTabLink() && currentTabs.length <= 1) return;
-          pendingTabSelectId = null;
-          backend.tabClose(tab.tabId);
-        };
+        const triggerClose = () => closeTab(tab.tabId);
         closeBtn.addEventListener("pointerdown", (ev) => {
           if (ev.button !== 0) return;
           ev.stopPropagation();
@@ -2221,37 +2250,45 @@ async function boot() {
       entry.item.setAttribute("aria-selected", isAct ? "true" : "false");
       entry.item.classList.toggle("loading", tab.isLoading);
       entry.baseTooltip = formatTabTooltip(tab.title, tab.url);
-      if (isAct && displayActiveId !== prevActiveId) {
-        entry.item.scrollIntoView({ block: "nearest" });
-      }
     }
 
-    for (const [id, entry] of tabElements.entries()) {
+    for (const [id] of tabElements.entries()) {
       if (!aliveIds.has(id)) {
-        entry.item.remove();
         tabElements.delete(id);
       }
     }
 
     document.body.classList.toggle("browsish-single-tab", tabs.length <= 1);
 
-    // Rebuild shared group header pills for the owner when shared tab groups are active,
-    // placing each group's header directly above its first member tab with an inline "+".
-    for (const oldHeader of tabListEl.querySelectorAll(".tab-group-header")) {
-      oldHeader.remove();
-    }
-    const desiredNodes: Node[] = [];
-    if (!isTabLink() && sharedTabGroups.length > 0) {
-      const groupedTabIds = new Set<number>();
-      for (const group of sharedTabGroups) {
-        const groupTabs = group.tab_ids
-          .map((id) => tabs.find((t) => t.tabId === id))
-          .filter((t): t is TabInfo => Boolean(t));
-        if (groupTabs.length === 0) continue;
-        const header = document.createElement("div");
-        header.className = `tab-group-header${group.viewers > 0 ? " live" : ""}`;
-        const label = document.createElement("span");
-        label.className = "tab-group-label";
+    const aliveGroupIds = new Set<number>();
+    const desiredNodes: HTMLElement[] = [];
+    for (const entry of sidebarEntries) {
+      if (entry.kind === "group-header") {
+        const group = entry.group;
+        aliveGroupIds.add(group.id);
+        let headerEntry = tabGroupHeaders.get(group.id);
+        if (!headerEntry) {
+          const header = document.createElement("div");
+          const label = document.createElement("span");
+          label.className = "tab-group-label";
+
+          const addBtn = document.createElement("button");
+          addBtn.type = "button";
+          addBtn.className = "tab-group-add-btn";
+          addBtn.textContent = "+";
+          addBtn.title = "Open new tab in shared group";
+          addBtn.setAttribute("aria-label", "Open new tab in shared group");
+          addBtn.addEventListener("pointerdown", (ev) => {
+            if (ev.button !== 0) return;
+            ev.stopPropagation();
+            ev.preventDefault();
+            void chromeUi?.openTabInSharedGroup(group.id);
+          });
+          header.append(label, addBtn);
+          headerEntry = { header, label };
+          tabGroupHeaders.set(group.id, headerEntry);
+        }
+        headerEntry.header.className = `tab-group-header${group.viewers > 0 ? " live" : ""}`;
         const siteLabel =
           group.allowed_sites && group.allowed_sites.length > 0
             ? group.allowed_sites.length === 1
@@ -2259,51 +2296,39 @@ async function boot() {
               : `${group.allowed_sites.length} sites`
             : "Any site";
         const viewerLabel = group.viewers > 0 ? ` · ${group.viewers} live` : "";
-        label.textContent = `Shared · ${siteLabel}${viewerLabel}`;
-        label.title =
+        const nextLabel = `Shared · ${siteLabel}${viewerLabel}`;
+        if (headerEntry.label.textContent !== nextLabel) {
+          headerEntry.label.textContent = nextLabel;
+        }
+        const nextTitle =
           group.allowed_sites && group.allowed_sites.length > 0
             ? `Shared tab group (${group.allowed_sites.join(", ")})`
             : "Shared tab group (any site)";
-
-        const addBtn = document.createElement("button");
-        addBtn.type = "button";
-        addBtn.className = "tab-group-add-btn";
-        addBtn.textContent = "+";
-        addBtn.title = "Open new tab in shared group";
-        addBtn.setAttribute("aria-label", "Open new tab in shared group");
-        addBtn.addEventListener("pointerdown", (ev) => {
-          if (ev.button !== 0) return;
-          ev.stopPropagation();
-          ev.preventDefault();
-          void chromeUi?.openTabInSharedGroup(group.id);
-        });
-        header.append(label, addBtn);
-        desiredNodes.push(header);
-        for (const t of groupTabs) {
-          groupedTabIds.add(t.tabId);
-          desiredNodes.push(tabElements.get(t.tabId)!.item);
+        if (headerEntry.label.title !== nextTitle) {
+          headerEntry.label.title = nextTitle;
         }
-      }
-      for (const tab of tabs) {
-        if (!groupedTabIds.has(tab.tabId)) {
-          desiredNodes.push(tabElements.get(tab.tabId)!.item);
-        }
-      }
-    } else {
-      for (const tab of tabs) {
-        desiredNodes.push(tabElements.get(tab.tabId)!.item);
-      }
-    }
-
-    // Reorder/append only if DOM child sequence actually differs (preserves pointer capture & hover!).
-    let cursorNode: ChildNode | null = tabListEl.firstChild;
-    for (const node of desiredNodes) {
-      if (cursorNode === node) {
-        cursorNode = cursorNode.nextSibling;
+        desiredNodes.push(headerEntry.header);
       } else {
-        tabListEl.insertBefore(node, cursorNode);
+        desiredNodes.push(tabElements.get(entry.tab.tabId)!.item);
       }
     }
+
+    for (const [gid] of tabGroupHeaders.entries()) {
+      if (!aliveGroupIds.has(gid)) {
+        tabGroupHeaders.delete(gid);
+      }
+    }
+
+    const activeItem = tabElements.get(displayActiveId)?.item ?? null;
+    const topEntry = sidebarEntries[0];
+    const scrollToTop =
+      topEntry?.kind === "tab" &&
+      newlyCreatedIds.has(topEntry.tab.tabId) &&
+      topEntry.tab.tabId === displayActiveId;
+    tabListAnimator.reconcile(tabListEl, desiredNodes, {
+      scrollToTop,
+      activeNode: displayActiveId !== prevActiveId ? activeItem : null,
+    });
     refreshTabShareIndicators();
     const activeTabObj = tabs.find((t) => t.tabId === displayActiveId);
     devtools?.setActiveTab(
@@ -2375,14 +2400,10 @@ async function boot() {
         backend?.tabCreate(url ?? "");
       },
       tabSelect: (tabId) => selectTabOptimistic(tabId),
-      tabClose: (tabId) => {
-        if (document.body.classList.contains("browsish-readonly")) return;
-        if (isTabLink() && currentTabs.length <= 1) return;
-        backend?.tabClose(tabId);
-      },
+      tabClose: (tabId) => closeTab(tabId),
       onTabGroupsChange: (groups) => {
         sharedTabGroups = groups;
-        renderTabBar(activeTabId, currentTabs);
+        renderTabBar(activeTabId, lastTabTargets);
       },
       focusUrlBar: () => {
         if (isUrlLocked()) return;
@@ -2929,12 +2950,7 @@ async function boot() {
       backend.tabCreate(url);
     },
     tabSelect: (tabId: number) => selectTabOptimistic(tabId),
-    tabClose: (tabId: number) => {
-      if (document.body.classList.contains("browsish-readonly")) return;
-      if (isTabLink() && currentTabs.length <= 1) return;
-      pendingTabSelectId = null;
-      backend.tabClose(tabId);
-    },
+    tabClose: (tabId: number) => closeTab(tabId),
     setSidebarCollapsed: (collapsed: boolean) => setSidebarCollapsed(collapsed),
     toggleSidebar: () => setSidebarCollapsed(!sidebarCollapsed),
     revealChrome: () => chromeAutoHide.reveal(),
@@ -3811,8 +3827,7 @@ async function boot() {
         (!isTabLink() || currentTabs.length > 1)
       ) {
         e.preventDefault();
-        pendingTabSelectId = null;
-        backend.tabClose(activeTabId);
+        closeTab(activeTabId);
         return;
       }
       if (e.code === "KeyH" && !bareMode) {

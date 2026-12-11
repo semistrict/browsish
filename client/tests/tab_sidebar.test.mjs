@@ -7,10 +7,15 @@ import { fileURLToPath } from "node:url";
 import {
   createSidebarHoverController,
   createTabIconElement,
+  createTabListAnimator,
   formatTabTooltip,
+  orderSidebarEntries,
+  pickNextActiveTabAfterClose,
   resolveInitialSidebarCollapsed,
   SIDEBAR_HOVER_COLLAPSE_DELAY_MS,
   SIDEBAR_HOVER_EXPAND_DELAY_MS,
+  TAB_SLIDE_DURATION_MS,
+  TAB_SLIDE_EASING,
 } from "../src/tab_sidebar.ts";
 
 function makeFakeDom() {
@@ -269,4 +274,257 @@ test("index.html places collapsed-by-default hover-expandable vertical #tab-bar 
   assert.match(html, /#tab-bar\.collapsed\.hover-expanded\s*\{/);
   assert.match(html, /transition:\s*width\s+var\(--sidebar-transition\)/);
   assert.match(html, /prefers-reduced-motion:\s*reduce/);
+});
+
+test("orderSidebarEntries puts newest tabs right under the top New Tab button and newest group tabs under group headers", () => {
+  const tabs = [{ tabId: 1 }, { tabId: 2 }, { tabId: 3 }, { tabId: 4 }];
+
+  // Plain list: newest first (4, 3, 2, 1).
+  const plain = orderSidebarEntries(tabs, [], false);
+  assert.deepEqual(
+    plain.orderedTabs.map((t) => t.tabId),
+    [4, 3, 2, 1],
+  );
+  assert.deepEqual(
+    plain.entries.map((e) => (e.kind === "tab" ? `t:${e.tab.tabId}` : `g:${e.group.id}`)),
+    ["t:4", "t:3", "t:2", "t:1"],
+  );
+
+  // With shared groups: ungrouped tabs stay right under #btn-new-tab (newest first),
+  // followed by each shared group with its newest member right under the group header "+".
+  const groups = [
+    { id: 10, tab_ids: [1, 3] },
+    { id: 11, tab_ids: [99] }, // no live tabs -> skipped
+  ];
+  const grouped = orderSidebarEntries(tabs, groups, true);
+  assert.deepEqual(
+    grouped.entries.map((e) => (e.kind === "tab" ? `t:${e.tab.tabId}` : `g:${e.group.id}`)),
+    ["t:4", "t:2", "g:10", "t:3", "t:1"],
+  );
+  assert.deepEqual(
+    grouped.orderedTabs.map((t) => t.tabId),
+    [4, 2, 3, 1],
+  );
+});
+
+test("pickNextActiveTabAfterClose selects the visual neighbor sliding up into place", () => {
+  const ordered = [{ tabId: 4 }, { tabId: 3 }, { tabId: 2 }, { tabId: 1 }];
+  // Closing top active tab activates the tab directly below it.
+  assert.equal(pickNextActiveTabAfterClose(ordered, 4, 4), 3);
+  // Closing middle active tab activates the tab directly below it.
+  assert.equal(pickNextActiveTabAfterClose(ordered, 3, 3), 2);
+  // Closing bottom active tab activates the tab directly above it.
+  assert.equal(pickNextActiveTabAfterClose(ordered, 1, 1), 2);
+  // Closing a background tab does not change selection.
+  assert.equal(pickNextActiveTabAfterClose(ordered, 2, 4), null);
+  // Closing the only remaining tab returns null.
+  assert.equal(pickNextActiveTabAfterClose([{ tabId: 1 }], 1, 1), null);
+});
+
+function makeFakeTabListDom({ rowHeight = 34, rowGap = 3, containerTop = 48, containerHeight = 400 } = {}) {
+  const children = [];
+  const container = {
+    scrollTop: 0,
+    get children() {
+      return children;
+    },
+    get firstChild() {
+      return children[0] ?? null;
+    },
+    getBoundingClientRect() {
+      return { top: containerTop, height: containerHeight };
+    },
+    insertBefore(node, ref) {
+      const existingIdx = children.indexOf(node);
+      if (existingIdx !== -1) children.splice(existingIdx, 1);
+      const refIdx = ref ? children.indexOf(ref) : -1;
+      if (refIdx === -1) {
+        children.push(node);
+      } else {
+        children.splice(refIdx, 0, node);
+      }
+      node._parent = container;
+      syncSiblings();
+      return node;
+    },
+  };
+
+  const syncSiblings = () => {
+    for (let i = 0; i < children.length; i++) {
+      children[i].nextSibling = children[i + 1] ?? null;
+    }
+  };
+
+  const makeItem = (id, height = rowHeight) => {
+    const animations = [];
+    const node = {
+      id,
+      _parent: null,
+      _visualOffsetY: 0,
+      nextSibling: null,
+      scrolledIntoViewCount: 0,
+      animations,
+      getBoundingClientRect() {
+        const idx = children.indexOf(node);
+        const layoutTop =
+          idx === -1
+            ? 0
+            : containerTop - container.scrollTop + idx * (height + rowGap);
+        return { top: layoutTop + node._visualOffsetY, height };
+      },
+      animate(keyframes, options) {
+        const anim = {
+          keyframes,
+          options,
+          cancelled: false,
+          onfinish: null,
+          oncancel: null,
+          cancel() {
+            this.cancelled = true;
+            node._visualOffsetY = 0;
+            this.oncancel?.();
+          },
+        };
+        animations.push(anim);
+        return anim;
+      },
+      scrollIntoView() {
+        node.scrolledIntoViewCount++;
+      },
+      remove() {
+        const idx = children.indexOf(node);
+        if (idx !== -1) children.splice(idx, 1);
+        node._parent = null;
+        node.nextSibling = null;
+        syncSiblings();
+      },
+    };
+    return node;
+  };
+
+  return { container, makeItem, rowGap };
+}
+
+test("createTabListAnimator skips initial render, then slides new top tabs in while pushing existing tabs down in lockstep", () => {
+  const { container, makeItem, rowGap } = makeFakeTabListDom();
+  const animator = createTabListAnimator({
+    prefersReducedMotion: () => false,
+    getRowGap: () => rowGap,
+  });
+
+  const tab1 = makeItem(1);
+  const tab2 = makeItem(2);
+
+  // Initial render places DOM nodes without animating.
+  animator.reconcile(container, [tab2, tab1]);
+  assert.deepEqual(
+    container.children.map((n) => n.id),
+    [2, 1],
+  );
+  assert.equal(tab1.animations.length, 0);
+  assert.equal(tab2.animations.length, 0);
+
+  // User presses New Tab: tab3 appears at the top (index 0) and slides tab2 & tab1 down by 37px.
+  const tab3 = makeItem(3);
+  container.scrollTop = 0;
+  animator.reconcile(container, [tab3, tab2, tab1], { scrollToTop: true, activeNode: tab3 });
+
+  assert.deepEqual(
+    container.children.map((n) => n.id),
+    [3, 2, 1],
+  );
+  assert.equal(tab3.animations.length, 1);
+  assert.deepEqual(tab3.animations[0].keyframes, [
+    {
+      transform: "translateY(-37px)",
+      clipPath: "inset(100% 0% 0% 0% round 8px)",
+      opacity: 0,
+    },
+    {
+      transform: "translateY(0)",
+      clipPath: "inset(0% 0% 0% 0% round 8px)",
+      opacity: 1,
+    },
+  ]);
+  assert.deepEqual(tab3.animations[0].options, {
+    duration: TAB_SLIDE_DURATION_MS,
+    easing: TAB_SLIDE_EASING,
+  });
+
+  // Existing tabs slide down by the exact same -37px -> 0 delta.
+  for (const existing of [tab2, tab1]) {
+    assert.equal(existing.animations.length, 1);
+    assert.deepEqual(existing.animations[0].keyframes, [
+      { transform: "translateY(-37px)" },
+      { transform: "translateY(0)" },
+    ]);
+  }
+
+  // Non-structural render (e.g. title/favicon update 40ms later) must NOT cancel running slide animations.
+  animator.reconcile(container, [tab3, tab2, tab1]);
+  assert.equal(tab3.animations[0].cancelled, false);
+  assert.equal(tab2.animations[0].cancelled, false);
+  assert.equal(tab3.animations.length, 1);
+});
+
+test("createTabListAnimator handles rapid consecutive new tabs, tab close slide-up, and reduced motion", () => {
+  const { container, makeItem, rowGap } = makeFakeTabListDom();
+  let reduced = false;
+  const animator = createTabListAnimator({
+    prefersReducedMotion: () => reduced,
+    getRowGap: () => rowGap,
+  });
+
+  const tab1 = makeItem(1);
+  animator.reconcile(container, [tab1]);
+
+  // First new tab arrives.
+  const tab2 = makeItem(2);
+  animator.reconcile(container, [tab2, tab1], { scrollToTop: true });
+  assert.equal(tab2.animations.length, 1);
+  assert.equal(tab1.animations.length, 1);
+
+  // Simulate mid-flight state (11px still remaining from -37px slide) when user rapidly clicks New Tab again.
+  tab2._visualOffsetY = -11;
+  tab1._visualOffsetY = -11;
+  const tab3 = makeItem(3);
+  animator.reconcile(container, [tab3, tab2, tab1], { scrollToTop: true });
+
+  // Previous animations were cancelled after capturing live visual Y.
+  assert.equal(tab2.animations[0].cancelled, true);
+  assert.equal(tab1.animations[0].cancelled, true);
+  // tab2 was visually at top-11 (offset 0 - 11 = -11), moved to slot 1 (+37), so deltaY = -48px.
+  // tab3 starts at -48px too so the 3px gap between tab3 and tab2 stays exact mid-flight.
+  assert.equal(tab2.animations[1].keyframes[0].transform, "translateY(-48px)");
+  assert.equal(tab1.animations[1].keyframes[0].transform, "translateY(-48px)");
+  assert.equal(tab3.animations[0].keyframes[0].transform, "translateY(-48px)");
+
+  // Closing the top tab (tab3) slides tab2 and tab1 smoothly UP by +37px -> 0.
+  tab3._visualOffsetY = 0;
+  tab2._visualOffsetY = 0;
+  tab1._visualOffsetY = 0;
+  animator.reconcile(container, [tab2, tab1]);
+  assert.deepEqual(
+    container.children.map((n) => n.id),
+    [2, 1],
+  );
+  assert.deepEqual(tab2.animations[2].keyframes, [
+    { transform: "translateY(37px)" },
+    { transform: "translateY(0)" },
+  ]);
+  assert.deepEqual(tab1.animations[2].keyframes, [
+    { transform: "translateY(37px)" },
+    { transform: "translateY(0)" },
+  ]);
+
+  // Reduced motion disables animations while still updating DOM order.
+  reduced = true;
+  const tab4 = makeItem(4);
+  animator.reconcile(container, [tab4, tab2, tab1], { scrollToTop: true });
+  assert.deepEqual(
+    container.children.map((n) => n.id),
+    [4, 2, 1],
+  );
+  assert.equal(tab4.animations.length, 0);
+  assert.equal(tab2.animations.length, 3);
 });
