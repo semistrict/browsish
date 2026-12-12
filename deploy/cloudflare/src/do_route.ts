@@ -5,9 +5,10 @@
 import type { BouncerClient } from "@bouncer/client";
 import type { BrowsishKitesurf } from "./kitesurf_do.ts";
 import { renderWaitlistPage } from "./ui";
+import { parseShortcutTargetUrl, shortcutUsageResponse } from "./url_shortcut.ts";
 
 const DO_SESSION_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
-const RESERVED_SEGMENTS = new Set(["ws", "api", "assets", "fonts", "media-stream"]);
+const RESERVED_SEGMENTS = new Set(["ws", "api", "assets", "fonts", "media-stream", "u"]);
 
 export interface DoRouteEnv {
   BROWSISH_DO: DurableObjectNamespace<BrowsishKitesurf>;
@@ -99,6 +100,26 @@ export async function handleDoRoute(
   }
 
   const { sessionName, innerPath } = parsed;
+
+  // Direct-open URL shortcut: /do/u/<url> and /do/<session>/u/<url> -> /do/[<session>/]?url=<encoded>
+  if ((innerPath === "/u" || innerPath.startsWith("/u/")) && request.method === "GET") {
+    const prefix = sessionName === "default" ? "/do/u/" : `/do/${sessionName}/u/`;
+    const targetUrl = parseShortcutTargetUrl(url, prefix);
+    if (!targetUrl) {
+      return shortcutUsageResponse();
+    }
+    const dest = new URL(url.origin);
+    dest.pathname = sessionName === "default" ? "/do/" : `/do/${sessionName}/`;
+    dest.searchParams.set("url", targetUrl);
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: dest.toString(),
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  }
 
   if (innerPath === "/api/wt-info" && request.method === "GET") {
     return Response.json({ enabled: false });

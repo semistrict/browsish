@@ -210,6 +210,11 @@ import {
 } from "./idle_policy";
 import { BrowsishKitesurf } from "./kitesurf_do.ts";
 import { handleDoRoute } from "./do_route.ts";
+import {
+  normalizeShortcutUrl,
+  parseShortcutTargetUrl,
+  shortcutUsageResponse,
+} from "./url_shortcut.ts";
 
 export {
   SandboxOutbound,
@@ -7418,6 +7423,31 @@ async function serveInstance(params: {
     });
   }
 
+  // Direct-open URL shortcut inside a read-write instance link: /i/<token>/u/<url> -> /i/<token>/?url=<encoded>
+  if ((innerPath === "/u" || innerPath.startsWith("/u/")) && request.method === "GET") {
+    if (mode !== "rw" || tab) {
+      return new Response("Forbidden\n", {
+        status: 403,
+        headers: { "Referrer-Policy": "no-referrer" },
+      });
+    }
+    const targetUrl = parseShortcutTargetUrl(url, `${basePath}u/`);
+    if (!targetUrl) {
+      return shortcutUsageResponse();
+    }
+    const dest = new URL(url.origin);
+    dest.pathname = basePath;
+    dest.searchParams.set("url", targetUrl);
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: dest.toString(),
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  }
+
   // Fresh links for the Share buttons, minted per click: a link copied from the page would have
   // expired by the time a page open for a while shares it. Shared links reach one tab: a tab
   // link's own, else the tab the browser shows. They are locked to the site that tab is on
@@ -7632,8 +7662,13 @@ async function serveInstance(params: {
   } else {
     doRequest.headers.delete("cookie");
   }
-  if (startUrl) {
-    doRequest.headers.set(TRUSTED_START_URL_HEADER, startUrl);
+  const queryStartUrl =
+    innerPath === "/" && mode === "rw" && !tab && url.searchParams.has("url")
+      ? normalizeShortcutUrl(url.searchParams.get("url") ?? "")
+      : null;
+  const effectiveStartUrl = startUrl || queryStartUrl;
+  if (effectiveStartUrl) {
+    doRequest.headers.set(TRUSTED_START_URL_HEADER, effectiveStartUrl);
   } else {
     doRequest.headers.delete(TRUSTED_START_URL_HEADER);
   }
@@ -8166,10 +8201,36 @@ export default {
       if (doResp) return doResp;
     }
 
-    // --- Landing / Sign-in / Waitlist / Direct redirect to user's single browser ---
-    if (url.pathname === "/" && request.method === "GET") {
+    // --- Landing / Sign-in / Waitlist / Direct redirect to user's single browser (plus /u/<url> and /?url=<url>) ---
+    const isUrlShortcut = url.pathname === "/u" || url.pathname.startsWith("/u/");
+    if ((url.pathname === "/" || isUrlShortcut) && request.method === "GET") {
+      let targetUrl: string | null = null;
+      if (isUrlShortcut) {
+        targetUrl = parseShortcutTargetUrl(url, "/u/");
+        if (!targetUrl) {
+          return shortcutUsageResponse();
+        }
+      } else if (url.searchParams.has("url")) {
+        targetUrl = normalizeShortcutUrl(url.searchParams.get("url") ?? "");
+      }
+
       const resolved = await bouncer.getSession(request);
       if (!resolved.user) {
+        if (isUrlShortcut) {
+          const loginUrl = new URL("/", url.origin);
+          loginUrl.searchParams.set("return_to", `/?url=${encodeURIComponent(targetUrl!)}`);
+          return appendSetCookie(
+            new Response(null, {
+              status: 302,
+              headers: {
+                Location: loginUrl.toString(),
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+              },
+            }),
+            resolved.setCookie,
+          );
+        }
         return appendSetCookie(
           renderLoginPage({
             issuerHost,
@@ -8179,7 +8240,9 @@ export default {
             errorMessage: friendlyAuthError(
               url.searchParams.get("bouncer_error") ?? (resolved.ended ? "session_ended" : null),
             ),
-            returnTo: url.searchParams.get("return_to") ?? undefined,
+            returnTo:
+              url.searchParams.get("return_to") ??
+              (targetUrl ? `/?url=${encodeURIComponent(targetUrl)}` : undefined),
           }),
           resolved.setCookie,
         );
@@ -8212,11 +8275,15 @@ export default {
       }
       await userStub.touchBrowser(resolved.user.sub).catch(() => null);
       const urls = await buildInstanceUrls(env, url.origin, ensured.instance);
+      const dest = new URL(urls.readWriteUrl);
+      if (targetUrl) {
+        dest.searchParams.set("url", targetUrl);
+      }
       return appendSetCookie(
         new Response(null, {
           status: 302,
           headers: {
-            Location: urls.readWriteUrl,
+            Location: dest.toString(),
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
           },

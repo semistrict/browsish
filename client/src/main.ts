@@ -150,7 +150,12 @@ async function boot() {
   const params = new URLSearchParams(location.search);
   const initialNet = params.get("net") ?? "direct";
   // Opened once, on the first connection: reconnects keep wherever the user went since.
-  const initialRoute = params.get("url");
+  const rawInitialRoute = params.get("url");
+  const initialRoute =
+    rawInitialRoute && location.hash && !rawInitialRoute.includes("#")
+      ? rawInitialRoute + location.hash
+      : rawInitialRoute;
+  let initialRouteConsumed = !initialRoute;
   const bareMode = params.get("bare") === "1";
   const forceWs = params.get("transport") === "ws";
   const dprOverride = Number(params.get("dpr"));
@@ -1072,6 +1077,17 @@ async function boot() {
     activeTransport = transport;
     syncConnectionChromePin();
     if (connected) {
+      if (!initialRouteConsumed) {
+        initialRouteConsumed = true;
+        try {
+          const clean = new URL(location.href);
+          if (clean.searchParams.has("url")) {
+            clean.searchParams.delete("url");
+            clean.hash = "";
+            history.replaceState(null, "", clean.pathname + clean.search);
+          }
+        } catch {}
+      }
       dismissSessionChoice();
       statusPill.textContent =
         transport === "WebTransport" ? "connected · H3" : "connected · WS";
@@ -2628,9 +2644,16 @@ async function boot() {
   const rawSessionParam = params.get("session");
   const initialSessionMode: SessionJoinMode =
     rawSessionParam === "takeover" || rawSessionParam === "share" ? rawSessionParam : "ask";
-  const pageWsUrl = bareMode
+  const basePageWsUrl = bareMode
     ? wsEndpoint()
     : withViewerSessionParams(wsEndpoint(), getOrCreateViewerId(), initialSessionMode);
+  const pageWsUrl = initialRoute
+    ? (() => {
+        const u = new URL(basePageWsUrl);
+        u.searchParams.set("url", initialRoute);
+        return u.toString();
+      })()
+    : basePageWsUrl;
 
   backend = await createRemoteView(
     canvas,

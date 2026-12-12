@@ -372,6 +372,10 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
     this.tailnetEgress.warmUp();
 
     const active = this.activeTab();
+    if (active && startUrl) {
+      active.url = normalizeUrl(startUrl);
+      this.persistTabs();
+    }
     if (active && active.url && active.url !== "about:blank") {
       this.ctx.waitUntil(this.navigateTab(active, active.url));
     }
@@ -1025,7 +1029,11 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
         if (!tab) {
           await this.createTabInternal(normalizeUrl(msg.url), true);
         } else {
-          await this.navigateTab(tab, msg.url);
+          const targetUrl = normalizeUrl(msg.url);
+          if (tab.navigating && normalizeUrl(tab.url) === targetUrl) {
+            break;
+          }
+          await this.navigateTab(tab, targetUrl);
         }
         break;
       }
