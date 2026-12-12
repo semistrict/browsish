@@ -134,6 +134,26 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
   private frameTimer: ReturnType<typeof setTimeout> | null = null;
   private frameInFlight = false;
   private framePending = false;
+  private a11yTimer: ReturnType<typeof setTimeout> | null = null;
+  private a11yInFlight = false;
+  private a11yPending = false;
+  private lastA11yFrame: Uint8Array | null = null;
+  private lastCursorFrame: Uint8Array | null = null;
+  private pendingMove: {
+    x: number;
+    y: number;
+    modifiers: number;
+    buttons: number;
+  } | null = null;
+  private moveInFlight = false;
+  private pendingScroll: {
+    seq: bigint;
+    x: number;
+    y: number;
+    deltaX: number;
+    deltaY: number;
+  } | null = null;
+  private scrollInFlight = false;
   private initialized = false;
   private bootPromise: Promise<void> | null = null;
   private ownerSub = "";
@@ -300,6 +320,11 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
     const dispatchCtx = session.makeCtx(clientState, async (req) =>
       dispatch(dispatchCtx, req as CdpRequest),
     );
+    const baseEmit = dispatchCtx.emit;
+    dispatchCtx.emit = (event) => {
+      baseEmit(event);
+      this.handleCdpEvent(event);
+    };
     ensureBrowserTarget(dispatchCtx);
 
     this.session = session;
@@ -465,6 +490,7 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
         this.broadcastTabList();
         this.broadcastPageMeta(tab);
         this.scheduleFrame(true);
+        this.scheduleA11y(true);
       }
     }
   }
@@ -507,6 +533,171 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
         canGoForward,
         isLoading: tab.isLoading,
       }),
+    );
+  }
+
+  private handleCdpEvent(event: { method?: string; params?: Record<string, unknown> }): void {
+    const method = event?.method;
+    if (!method) return;
+    const tab = this.activeTab();
+    if (!tab) return;
+    const target = this.targetOf(tab);
+    if (!target) return;
+
+    if (method === "Page.frameStartedLoading") {
+      const frameId = event.params?.frameId;
+      if (frameId && frameId !== target.frameId) return;
+      if (!tab.isLoading) {
+        tab.isLoading = true;
+        this.broadcastTabList();
+        this.broadcastPageMeta(tab);
+      }
+    } else if (method === "Page.frameNavigated") {
+      const frame = event.params?.frame as { id?: string; url?: string } | undefined;
+      if (frame?.id && frame.id !== target.frameId) return;
+      if (frame?.url && frame.url !== tab.url) {
+        tab.url = frame.url;
+        this.persistTabs();
+        this.broadcastTabList();
+        this.broadcastPageMeta(tab);
+      }
+      this.scheduleFrame(true);
+      this.scheduleA11y(false);
+    } else if (method === "Page.navigatedWithinDocument") {
+      const url = event.params?.url;
+      if (typeof url === "string" && url && url !== tab.url) {
+        tab.url = url;
+        this.persistTabs();
+        this.broadcastTabList();
+        this.broadcastPageMeta(tab);
+      }
+      this.scheduleFrame(true);
+      this.scheduleA11y(false);
+    } else if (method === "Page.loadEventFired" || method === "Page.frameStoppedLoading") {
+      tab.isLoading = false;
+      if (target.url) tab.url = target.url;
+      if (target.title) tab.title = target.title;
+      this.persistTabs();
+      this.broadcastTabList();
+      this.broadcastPageMeta(tab);
+      this.scheduleFrame(true);
+      this.scheduleA11y(true);
+    }
+  }
+
+  private scheduleA11y(immediate = false): void {
+    if (this.viewers.size === 0) return;
+    if (this.a11yInFlight) {
+      this.a11yPending = true;
+      return;
+    }
+    if (immediate) {
+      if (this.a11yTimer !== null) {
+        clearTimeout(this.a11yTimer);
+        this.a11yTimer = null;
+      }
+      this.ctx.waitUntil(this.refreshAndBroadcastA11y());
+      return;
+    }
+    if (this.a11yTimer !== null) {
+      clearTimeout(this.a11yTimer);
+    }
+    this.a11yTimer = setTimeout(() => {
+      this.a11yTimer = null;
+      this.ctx.waitUntil(this.refreshAndBroadcastA11y());
+    }, 300);
+  }
+
+  private async refreshAndBroadcastA11y(): Promise<void> {
+    if (this.a11yInFlight) {
+      this.a11yPending = true;
+      return;
+    }
+    if (this.viewers.size === 0) return;
+    const tab = this.activeTab();
+    const target = tab ? this.targetOf(tab) : null;
+    const ps = target?.pageScript;
+    if (!tab || !target || !ps) return;
+
+    this.a11yInFlight = true;
+    try {
+      this.treeSeq += 1n;
+      const reply = await stubQueryDom(ps, "bvsAccessibilityTree", {
+        treeSeq: Number(this.treeSeq),
+      }).catch(() => null);
+      if (reply?.frame && reply.frame.byteLength > 0) {
+        this.lastA11yFrame = reply.frame;
+        this.broadcast(reply.frame);
+      }
+    } finally {
+      this.a11yInFlight = false;
+      if (this.a11yPending) {
+        this.a11yPending = false;
+        this.scheduleA11y(false);
+      }
+    }
+  }
+
+  private pumpPendingMove(): void {
+    if (this.moveInFlight || !this.pendingMove) return;
+    const tab = this.activeTab();
+    const target = tab ? this.targetOf(tab) : null;
+    if (!target) {
+      this.pendingMove = null;
+      return;
+    }
+    const move = this.pendingMove;
+    this.pendingMove = null;
+    this.moveInFlight = true;
+    this.ctx.waitUntil(
+      this.sendCdp(target, "Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x: move.x,
+        y: move.y,
+        modifiers: move.modifiers,
+        buttons: move.buttons,
+      })
+        .catch(() => {})
+        .finally(() => {
+          this.moveInFlight = false;
+          if (this.pendingMove) {
+            this.pumpPendingMove();
+          }
+        }),
+    );
+  }
+
+  private pumpPendingScroll(): void {
+    if (this.scrollInFlight || !this.pendingScroll) return;
+    const tab = this.activeTab();
+    const target = tab ? this.targetOf(tab) : null;
+    if (!target) {
+      this.pendingScroll = null;
+      return;
+    }
+    const batch = this.pendingScroll;
+    this.pendingScroll = null;
+    this.scrollInFlight = true;
+    this.ctx.waitUntil(
+      this.sendCdp(target, "Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x: batch.x,
+        y: batch.y,
+        deltaX: batch.deltaX,
+        deltaY: batch.deltaY,
+      })
+        .catch(() => {})
+        .finally(() => {
+          if (batch.seq > this.ackInputSeq) {
+            this.ackInputSeq = batch.seq;
+          }
+          this.scrollInFlight = false;
+          if (this.pendingScroll) {
+            this.pumpPendingScroll();
+          }
+          this.scheduleFrame(false);
+          this.scheduleA11y(false);
+        }),
     );
   }
 
@@ -716,7 +907,11 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
       // 4. Refresh interactive cursor regions so the client has 0-RTT hover cursors.
       const cursorReply = await stubQueryDom(ps, "bvsCursorRegions", {}).catch(() => null);
       if (cursorReply?.frame && cursorReply.frame.byteLength > 0) {
+        this.lastCursorFrame = cursorReply.frame;
         this.broadcast(cursorReply.frame);
+      }
+      if (!this.lastA11yFrame) {
+        this.scheduleA11y(false);
       }
 
       // 5. Refresh page metadata if title or URL changed via SPA navigation.
@@ -770,6 +965,16 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
         if (tab) {
           this.broadcastPageMeta(tab);
         }
+        if (this.lastCursorFrame) {
+          try {
+            viewer.ws.send(this.lastCursorFrame);
+          } catch {}
+        }
+        if (this.lastA11yFrame) {
+          try {
+            viewer.ws.send(this.lastA11yFrame);
+          } catch {}
+        }
         if (target) {
           target.viewportWidth = this.viewportW;
           target.viewportHeight = this.viewportH;
@@ -783,6 +988,7 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
           }
         }
         this.scheduleFrame(true);
+        this.scheduleA11y(true);
         break;
       }
 
@@ -856,51 +1062,72 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
       }
 
       case "PointerEvent": {
-        this.ackInputSeq = msg.seq;
         if (!target) return;
         const cdpMods = bvsModifiersToCdp(msg.modifiers);
         if (msg.eventKind === 0) {
+          // Coalesce mouseMoved out-of-band so clicks and scrolls never queue behind hover traffic.
           const buttons = (msg.button & 0x80) !== 0 ? msg.button & 0x07 : 0;
-          await this.sendCdp(target, "Input.dispatchMouseEvent", {
-            type: "mouseMoved",
-            x: msg.x,
-            y: msg.y,
-            modifiers: cdpMods,
-            buttons,
-          }).catch(() => {});
-        } else {
-          const rawBtn = msg.button & 0x0f;
-          const clickCount = Math.max(1, (msg.button >> 4) & 0x03);
-          const type = msg.eventKind === 1 ? "mousePressed" : "mouseReleased";
-          await this.sendCdp(target, "Input.dispatchMouseEvent", {
-            type,
-            x: msg.x,
-            y: msg.y,
-            button: cdpMouseButton(rawBtn),
-            clickCount,
-            modifiers: cdpMods,
-          }).catch(() => {});
-          this.scheduleFrame(true);
+          this.pendingMove = { x: msg.x, y: msg.y, modifiers: cdpMods, buttons };
+          this.pumpPendingMove();
+          return;
         }
-        break;
-      }
-
-      case "ScrollEvent": {
-        this.ackInputSeq = msg.seq;
-        if (!target) return;
+        this.pendingMove = null;
+        if (msg.seq > this.ackInputSeq) {
+          this.ackInputSeq = msg.seq;
+        }
+        const rawBtn = msg.button & 0x0f;
+        const clickCount = Math.max(1, (msg.button >> 4) & 0x03);
+        const type = msg.eventKind === 1 ? "mousePressed" : "mouseReleased";
         await this.sendCdp(target, "Input.dispatchMouseEvent", {
-          type: "mouseWheel",
+          type,
           x: msg.x,
           y: msg.y,
-          deltaX: msg.deltaX,
-          deltaY: msg.deltaY,
+          button: cdpMouseButton(rawBtn),
+          clickCount,
+          modifiers: cdpMods,
         }).catch(() => {});
+        if (type === "mouseReleased") {
+          // Sync URL/title immediately if a click triggered navigation.
+          if (tab) {
+            if (target.url && target.url !== tab.url) {
+              tab.url = target.url;
+              tab.title = target.title || tab.url;
+              this.persistTabs();
+              this.broadcastTabList();
+              this.broadcastPageMeta(tab);
+            }
+          }
+          this.scheduleA11y(false);
+        }
         this.scheduleFrame(true);
         break;
       }
 
+      case "ScrollEvent": {
+        if (!target) return;
+        if (this.pendingScroll) {
+          this.pendingScroll.seq = msg.seq;
+          this.pendingScroll.x = msg.x;
+          this.pendingScroll.y = msg.y;
+          this.pendingScroll.deltaX += msg.deltaX;
+          this.pendingScroll.deltaY += msg.deltaY;
+        } else {
+          this.pendingScroll = {
+            seq: msg.seq,
+            x: msg.x,
+            y: msg.y,
+            deltaX: msg.deltaX,
+            deltaY: msg.deltaY,
+          };
+        }
+        this.pumpPendingScroll();
+        break;
+      }
+
       case "KeyEvent": {
-        this.ackInputSeq = msg.seq;
+        if (msg.seq > this.ackInputSeq) {
+          this.ackInputSeq = msg.seq;
+        }
         if (!target) return;
         const cdpMods = bvsModifiersToCdp(msg.modifiers);
         const type = msg.eventKind === 0 ? "keyDown" : "keyUp";
@@ -912,6 +1139,9 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
           modifiers: cdpMods,
         }).catch(() => {});
         this.scheduleFrame(true);
+        if (msg.eventKind === 1) {
+          this.scheduleA11y(false);
+        }
         break;
       }
 
@@ -985,7 +1215,7 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
             nodeId: msg.backendDomNodeId,
             value: msg.value,
           }).catch(() => {});
-        } else if (msg.action === 0 /* Click */) {
+        } else if (msg.action === 1 /* Click */) {
           const rect = await stubQueryDom(target.pageScript, "getRect", {
             nodeId: msg.backendDomNodeId,
           }).catch(() => null);
@@ -1009,6 +1239,7 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
           }
         }
         this.scheduleFrame(true);
+        this.scheduleA11y(false);
         break;
       }
 
@@ -1053,6 +1284,8 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
         deliveredFrameSeq,
         activeNavSeq: active?.navSeq ?? 0,
         activeRenderedNavSeq: active?.renderedNavSeq ?? 0,
+        scroll: { x: active?.lastScrollX ?? 0, y: active?.lastScrollY ?? 0 },
+        a11yTreeSeq: Number(this.treeSeq),
         viewport: { width: this.viewportW, height: this.viewportH, dpr: this.dpr },
         tailscale: this.tailnetEgress.getStatus(),
       });

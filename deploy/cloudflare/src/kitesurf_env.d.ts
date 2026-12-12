@@ -38,8 +38,15 @@ declare module "@kitesurf/engine/embed" {
     deviceScaleFactor: number;
     sessions: Set<string>;
     pageScript: PageScriptStub | null;
+    frameId?: string;
     navigationHistory: Array<{ id: number; url: string; title: string }>;
     navigationHistoryIndex: number;
+  }
+
+  export interface CdpEvent {
+    method: string;
+    params?: Record<string, unknown>;
+    sessionId?: string;
   }
 
   export interface BrowserState {
@@ -61,6 +68,7 @@ declare module "@kitesurf/engine/embed" {
 
   export interface DispatchCtx {
     browser: BrowserState;
+    emit: (event: CdpEvent) => void;
   }
 
   export interface CdpClientState {
@@ -132,6 +140,10 @@ declare module "@kitesurf/engine/embed" {
     };
     bvsCursorRegions: {
       req: Record<string, never>;
+      res: { frame?: Uint8Array };
+    };
+    bvsAccessibilityTree: {
+      req: { treeSeq: number };
       res: { frame?: Uint8Array };
     };
     setControlValueAsUser: {
