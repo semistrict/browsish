@@ -1,4 +1,6 @@
 /target
+/crates/browsish-tailnet-wasm/target
+/crates/browsish-tailnet-wasm/pkg
 /client/node_modules
 /client/dist
 /vendor/chromium

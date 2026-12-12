@@ -153,6 +153,19 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
         }
         return this.env.BROWSISH_USERS.getByName(this.ownerSub).getTailscaleInternalConfig();
       },
+      onTailnetDiscovered: (info) => {
+        if (!this.ownerSub || this.ownerSub === "local-dev" || !this.env.BROWSISH_USERS) {
+          return;
+        }
+        this.ctx.waitUntil(
+          this.env.BROWSISH_USERS.getByName(this.ownerSub)
+            .updateCachedTailscaleInfo({
+              tailnetName: info.tailnetName,
+              exitNodes: info.exitNodes,
+            })
+            .catch(() => {}),
+        );
+      },
       readMeta: (key) => this.readMeta(key),
       writeMeta: (key, value) => this.writeMeta(key, value),
       waitUntil: (p) => this.ctx.waitUntil(p),
@@ -331,6 +344,7 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
     }
 
     this.initialized = true;
+    this.tailnetEgress.warmUp();
 
     const active = this.activeTab();
     if (active && active.url && active.url !== "about:blank") {
@@ -1022,6 +1036,7 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
 
     if (url.pathname === "/api/status") {
       await this.tailnetEgress.refreshConfig(false).catch(() => {});
+      this.tailnetEgress.warmUp();
       let deliveredFrameSeq = 0;
       for (const v of this.viewers) {
         const n = Number(v.lastFrameSeq);

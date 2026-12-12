@@ -5,7 +5,7 @@
 
 import { connect } from "cloudflare:sockets";
 import type { AccountTailscaleInternalConfig } from "./user_account.ts";
-import { sanitizeTailscaleHostname } from "./tailscale.ts";
+import { sanitizeTailscaleHostname, type TailscaleExitNode } from "./tailscale.ts";
 import wasmModule from "./tailnet_wasm/browsish_tailnet_wasm_bg.wasm";
 import { initSync, WasmTailnet } from "./tailnet_wasm/browsish_tailnet_wasm.js";
 
@@ -71,9 +71,19 @@ interface HttpResponseMeta {
   error?: string | null;
 }
 
+interface EngineExitNodeInfo {
+  id: string;
+  hostName: string;
+  dnsName: string;
+  ip: string;
+  online: boolean;
+  active: boolean;
+}
+
 export interface TailnetEgressStatus {
   enabled: boolean;
   configured: boolean;
+  connected: boolean;
   exitNode: string;
   tunnelReady: boolean;
   engine?: Record<string, unknown> | null;
@@ -83,9 +93,40 @@ export interface TailnetEgressStatus {
 export interface TailnetEgressDeps {
   hostnameSeed: string;
   getAccountConfig: () => Promise<AccountTailscaleInternalConfig | null>;
+  onTailnetDiscovered?: (info: {
+    tailnetName: string | null;
+    exitNodes: TailscaleExitNode[];
+  }) => void;
   readMeta: (key: string) => string | null;
   writeMeta: (key: string, value: string) => void;
   waitUntil: (p: Promise<unknown>) => void;
+}
+
+function isTailscaleCgnatIp(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  return nums[0] === 100 && nums[1] >= 64 && nums[1] <= 127;
+}
+
+function looksLikeTailnetHost(
+  host: string,
+  cfg: AccountTailscaleInternalConfig,
+  engine: WasmTailnet | null,
+): boolean {
+  const h = host.replace(/\.$/, "").toLowerCase();
+  if (isTailscaleCgnatIp(h) || h.endsWith(".ts.net")) return true;
+  if (cfg.tailnetName) {
+    const dom = cfg.tailnetName.replace(/\.$/, "").toLowerCase();
+    if (dom && (h === dom || h.endsWith(`.${dom}`))) return true;
+  }
+  if (engine) {
+    try {
+      return engine.can_route_host(h);
+    } catch {}
+  }
+  return false;
 }
 
 export class TailnetEgressManager {
@@ -106,11 +147,16 @@ export class TailnetEgressManager {
   private derpHost = "";
 
   private bootPromise: Promise<void> | null = null;
-  private readyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+  private readyWaiters: Array<{
+    needExit: boolean;
+    resolve: () => void;
+    reject: (err: Error) => void;
+  }> = [];
   private pending = new Map<number, PendingRequestEntry>();
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private tickMode: "none" | "active" | "idle" = "none";
   private lastError: string | null = null;
+  private lastDiscoveredSig = "";
 
   constructor(deps: TailnetEgressDeps) {
     this.deps = deps;
@@ -133,14 +179,34 @@ export class TailnetEgressManager {
     return this.cachedCfg;
   }
 
+  /** Starts the tailnet connection in the background if the user has Tailscale configured. */
+  warmUp(): void {
+    this.deps.waitUntil(
+      this.refreshConfig(false)
+        .then((cfg) => {
+          if (cfg?.configured && cfg.authKey) {
+            return this.ensureStarted(cfg);
+          }
+          if (this.engine) {
+            this.teardown("tailscale disconnected");
+          }
+        })
+        .catch((err) => {
+          console.warn("[browsish-do-ts] warmUp failed:", err);
+        }),
+    );
+  }
+
   /** Returns live Tailscale status for /do/api/status. */
   getStatus(): TailnetEgressStatus {
     const cfg = this.cachedCfg;
     let engineStatus: Record<string, unknown> | null = null;
+    let connected = false;
     let tunnelReady = false;
     if (this.engine) {
       try {
         engineStatus = JSON.parse(this.engine.status_json()) as Record<string, unknown>;
+        connected = this.engine.is_tailnet_ready();
         tunnelReady = this.engine.is_tunnel_ready();
       } catch {}
     }
@@ -149,6 +215,7 @@ export class TailnetEgressManager {
     return {
       enabled: configured && Boolean(exitNode),
       configured,
+      connected,
       exitNode,
       tunnelReady,
       engine: engineStatus,
@@ -158,8 +225,11 @@ export class TailnetEgressManager {
 
   /**
    * Kitesurf ExternalOutbound fetch hook.
-   * Transparently routes through the user's configured Tailscale exit node when enabled,
-   * or falls back to direct Cloudflare Worker fetch when Tailscale / exit node is not set.
+   * Mirrors Chromium's tailscaled behavior using the user's shared UserAccount Tailscale config:
+   * - If Tailscale is not configured: direct Cloudflare Worker fetch.
+   * - If Tailscale is configured WITH an exit node: ALL traffic routes over WireGuard through that exit node.
+   * - If Tailscale is configured WITHOUT an exit node: tailnet hosts (100.64.0.0/10, *.ts.net, MagicDNS peers)
+   *   route over WireGuard directly to the peer, while public internet traffic uses direct fetch.
    */
   async fetch(request: Request): Promise<Response> {
     // WebSocket upgrades stay on native fetch for now.
@@ -177,18 +247,40 @@ export class TailnetEgressManager {
     }
 
     const cfg = await this.refreshConfig(false);
-    if (!cfg || !cfg.configured || !cfg.authKey || !cfg.exitNode) {
+    if (!cfg || !cfg.configured || !cfg.authKey) {
       if (this.engine) {
-        this.teardown("tailscale exit node disabled");
+        this.teardown("tailscale not configured");
       }
       return fetch(request);
     }
 
-    await this.ensureTunnelReady(cfg);
-    return this.executeOverTunnel(request);
+    if (cfg.exitNode) {
+      await this.ensureReady(cfg, true);
+      return this.executeOverTunnel(request);
+    }
+
+    // No exit node selected: keep tailnet connected in the background for peer discovery +
+    // direct tailnet routing, and tunnel only tailnet hosts.
+    if (!this.engine || this.activeAuthKey !== cfg.authKey || this.controlSocket === null) {
+      this.deps.waitUntil(
+        this.ensureStarted(cfg).catch((err) => {
+          console.warn("[browsish-do-ts] background connect failed:", err);
+        }),
+      );
+    } else if (this.activeExitNode !== "") {
+      this.activeExitNode = "";
+      this.engine.set_exit_node("");
+    }
+
+    if (looksLikeTailnetHost(urlObj.hostname, cfg, this.engine)) {
+      await this.ensureReady(cfg, false);
+      return this.executeOverTunnel(request);
+    }
+
+    return fetch(request);
   }
 
-  private async ensureTunnelReady(cfg: AccountTailscaleInternalConfig): Promise<void> {
+  private async ensureStarted(cfg: AccountTailscaleInternalConfig): Promise<void> {
     if (
       this.engine &&
       this.activeAuthKey === cfg.authKey &&
@@ -199,34 +291,45 @@ export class TailnetEgressManager {
         this.engine.set_exit_node(cfg.exitNode);
         this.maybeConnectDesiredDerp(this.generation);
       }
-      if (this.engine.is_tunnel_ready()) {
-        return;
-      }
-      return this.waitForReady(TUNNEL_READY_TIMEOUT_MS);
+      return;
     }
 
     if (this.bootPromise) {
       await this.bootPromise;
-      if (this.engine?.is_tunnel_ready()) return;
-      return this.waitForReady(TUNNEL_READY_TIMEOUT_MS);
+      return;
     }
 
     this.bootPromise = this.startTunnel(cfg).finally(() => {
       this.bootPromise = null;
     });
     await this.bootPromise;
-    if (this.engine?.is_tunnel_ready()) return;
-    return this.waitForReady(TUNNEL_READY_TIMEOUT_MS);
   }
 
-  private waitForReady(timeoutMs: number): Promise<void> {
-    if (this.engine?.is_tunnel_ready()) return Promise.resolve();
+  private async ensureReady(
+    cfg: AccountTailscaleInternalConfig,
+    needExit: boolean,
+  ): Promise<void> {
+    await this.ensureStarted(cfg);
+    if (needExit ? this.engine?.is_tunnel_ready() : this.engine?.is_tailnet_ready()) {
+      return;
+    }
+    return this.waitForReady(TUNNEL_READY_TIMEOUT_MS, needExit);
+  }
+
+  private waitForReady(timeoutMs: number, needExit: boolean): Promise<void> {
+    if (needExit ? this.engine?.is_tunnel_ready() : this.engine?.is_tailnet_ready()) {
+      return Promise.resolve();
+    }
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         const idx = this.readyWaiters.findIndex((w) => w.resolve === onResolve);
         if (idx >= 0) this.readyWaiters.splice(idx, 1);
         const st = this.engine ? this.engine.status_json() : "no-engine";
-        reject(new Error(`tailscale exit-node tunnel timed out after ${timeoutMs}ms (${st})`));
+        reject(
+          new Error(
+            `tailscale ${needExit ? "exit-node tunnel" : "tailnet"} timed out after ${timeoutMs}ms (${st})`,
+          ),
+        );
       }, timeoutMs);
       const onResolve = () => {
         clearTimeout(timer);
@@ -236,14 +339,24 @@ export class TailnetEgressManager {
         clearTimeout(timer);
         reject(err);
       };
-      this.readyWaiters.push({ resolve: onResolve, reject: onReject });
+      this.readyWaiters.push({ needExit, resolve: onResolve, reject: onReject });
     });
   }
 
   private resolveReadyWaiters(): void {
-    if (this.readyWaiters.length === 0) return;
-    const list = this.readyWaiters.splice(0, this.readyWaiters.length);
-    for (const w of list) w.resolve();
+    if (this.readyWaiters.length === 0 || !this.engine) return;
+    const tailnetReady = this.engine.is_tailnet_ready();
+    const tunnelReady = this.engine.is_tunnel_ready();
+    if (!tailnetReady && !tunnelReady) return;
+    const remaining: typeof this.readyWaiters = [];
+    for (const w of this.readyWaiters) {
+      if ((w.needExit && tunnelReady) || (!w.needExit && tailnetReady)) {
+        w.resolve();
+      } else {
+        remaining.push(w);
+      }
+    }
+    this.readyWaiters = remaining;
   }
 
   private rejectReadyWaiters(err: Error): void {
@@ -456,9 +569,8 @@ export class TailnetEgressManager {
     this.flushControlOutput(gen);
     this.flushDerpOutput(gen);
 
-    if (this.engine.is_tunnel_ready()) {
-      this.resolveReadyWaiters();
-    }
+    this.resolveReadyWaiters();
+    this.maybeSyncDiscoveredTailnet();
 
     for (;;) {
       const metaJson = this.engine.poll_completed_meta_json();
@@ -479,10 +591,45 @@ export class TailnetEgressManager {
     this.updateTickTimer();
   }
 
+  private maybeSyncDiscoveredTailnet(): void {
+    if (!this.engine || !this.deps.onTailnetDiscovered) return;
+    let parsed: {
+      stage?: string;
+      domain?: string;
+      availableExitNodes?: EngineExitNodeInfo[];
+    };
+    try {
+      parsed = JSON.parse(this.engine.status_json());
+    } catch {
+      return;
+    }
+    if (parsed.stage !== "mapped") return;
+    const domain = parsed.domain || null;
+    const rawNodes = Array.isArray(parsed.availableExitNodes) ? parsed.availableExitNodes : [];
+    const sig = JSON.stringify({ domain, ids: rawNodes.map((n) => `${n.id}:${n.ip}:${n.online}`) });
+    if (sig === this.lastDiscoveredSig) return;
+    this.lastDiscoveredSig = sig;
+    const exitNodes: TailscaleExitNode[] = rawNodes.map((n) => ({
+      id: n.id,
+      hostName: n.hostName,
+      dnsName: n.dnsName,
+      ip: n.ip,
+      online: n.online,
+      active: n.active,
+      os: null,
+      location: null,
+    }));
+    this.deps.onTailnetDiscovered({ tailnetName: domain, exitNodes });
+  }
+
   private updateTickTimer(): void {
-    const needsFastTick =
+    const isSteady =
       this.engine !== null &&
-      (this.pending.size > 0 || !this.engine.is_tunnel_ready());
+      (this.activeExitNode
+        ? this.engine.is_tunnel_ready()
+        : this.engine.is_tailnet_ready());
+    const needsFastTick =
+      this.engine !== null && (this.pending.size > 0 || !isSteady);
     const desiredMode: "none" | "active" | "idle" = !this.engine
       ? "none"
       : needsFastTick
@@ -615,6 +762,7 @@ export class TailnetEgressManager {
     }
     this.activeAuthKey = "";
     this.activeExitNode = "";
+    this.lastDiscoveredSig = "";
 
     const err = new Error(reason);
     this.rejectReadyWaiters(err);

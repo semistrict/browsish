@@ -67,8 +67,16 @@ impl WasmTailnet {
             .map_err(|e| JsValue::from_str(&e))
     }
 
+    pub fn is_tailnet_ready(&self) -> bool {
+        self.inner.is_tailnet_ready()
+    }
+
     pub fn is_tunnel_ready(&self) -> bool {
         self.inner.is_tunnel_ready()
+    }
+
+    pub fn can_route_host(&self, host: &str) -> bool {
+        self.inner.can_route_host(host)
     }
 
     pub fn start_request(&mut self, req_json: &str, body: &[u8], now_ms: f64) -> Result<u32, JsValue> {

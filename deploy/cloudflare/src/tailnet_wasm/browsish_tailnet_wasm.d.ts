@@ -4,18 +4,20 @@
 export class WasmTailnet {
     free(): void;
     [Symbol.dispose](): void;
+    can_route_host(host: string): boolean;
     cancel_request(id: number): void;
     desired_derp_json(): string;
     export_keys_json(): string;
-    feed_control(data: Uint8Array): void;
-    feed_derp(data: Uint8Array, now_ms: number): void;
+    feed_control(data: Uint8Array | number[]): void;
+    feed_derp(data: Uint8Array | number[], now_ms: number): void;
+    is_tailnet_ready(): boolean;
     is_tunnel_ready(): boolean;
     constructor(config_json: string);
     poll_completed_meta_json(): string;
     set_exit_node(exit_node: string): void;
     start_control(authority: string): void;
     start_derp(region_id: number, host: string, port: number, now_ms: number): void;
-    start_request(req_json: string, body: Uint8Array, now_ms: number): number;
+    start_request(req_json: string, body: Uint8Array | number[], now_ms: number): number;
     status_json(): string;
     take_completed_body(id: number): Uint8Array;
     take_control_output(): Uint8Array;
@@ -29,11 +31,13 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __getrandom_custom: (a: number, b: number) => number;
     readonly __wbg_wasmtailnet_free: (a: number, b: number) => void;
+    readonly wasmtailnet_can_route_host: (a: number, b: number, c: number) => number;
     readonly wasmtailnet_cancel_request: (a: number, b: number) => void;
     readonly wasmtailnet_desired_derp_json: (a: number, b: number) => void;
     readonly wasmtailnet_export_keys_json: (a: number, b: number) => void;
     readonly wasmtailnet_feed_control: (a: number, b: number, c: number, d: number) => void;
     readonly wasmtailnet_feed_derp: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly wasmtailnet_is_tailnet_ready: (a: number) => number;
     readonly wasmtailnet_is_tunnel_ready: (a: number) => number;
     readonly wasmtailnet_new: (a: number, b: number, c: number) => void;
     readonly wasmtailnet_poll_completed_meta_json: (a: number, b: number) => void;
@@ -46,10 +50,13 @@ export interface InitOutput {
     readonly wasmtailnet_take_control_output: (a: number, b: number) => void;
     readonly wasmtailnet_take_derp_output: (a: number, b: number) => void;
     readonly wasmtailnet_tick: (a: number, b: number) => void;
+    readonly __wbindgen_externrefs: WebAssembly.Table;
+    readonly __wbindgen_export: (a: number, b: number) => number;
+    readonly __wbindgen_export2: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_export3: (a: number, b: number, c: number) => void;
     readonly __wbindgen_add_to_stack_pointer: (a: number) => number;
-    readonly __wbindgen_export: (a: number, b: number, c: number) => void;
-    readonly __wbindgen_export2: (a: number, b: number) => number;
-    readonly __wbindgen_export3: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_export4: (a: number) => void;
+    readonly __wbindgen_start: () => void;
 }
 
 export type SyncInitInput = BufferSource | WebAssembly.Module;

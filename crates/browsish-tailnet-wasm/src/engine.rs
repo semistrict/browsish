@@ -188,6 +188,17 @@ pub struct DerpTarget {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExitNodeInfo {
+    pub id: String,
+    pub host_name: String,
+    pub dns_name: String,
+    pub ip: String,
+    pub online: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineStatus {
     pub stage: String,
     pub self_ip: Option<String>,
@@ -195,10 +206,12 @@ pub struct EngineStatus {
     pub derp_region: i32,
     pub derp_host: Option<String>,
     pub derp_ready: bool,
+    pub tailnet_ready: bool,
     pub exit_node_name: Option<String>,
     pub exit_node_ip: Option<String>,
     pub wg_ready: bool,
     pub peers_count: usize,
+    pub available_exit_nodes: Vec<ExitNodeInfo>,
     pub active_requests: usize,
     pub last_error: Option<String>,
 }
@@ -1044,13 +1057,39 @@ impl TailnetEngine {
         None
     }
 
-    pub fn is_tunnel_ready(&self) -> bool {
+    /// True once registered, assigned a tailnet IPv4, and connected to a DERP relay.
+    pub fn is_tailnet_ready(&self) -> bool {
         let derp_ready = self.derp.as_ref().is_some_and(DerpSession::is_ready);
+        self.self_ip.is_some() && derp_ready
+    }
+
+    /// True once connected to the tailnet AND the selected exit node's WireGuard session is up.
+    pub fn is_tunnel_ready(&self) -> bool {
         let wg_ready = self
             .selected_exit_node_key
             .and_then(|k| self.tunnels.get(&k))
             .is_some_and(Tunn::has_session);
-        self.self_ip.is_some() && derp_ready && wg_ready
+        self.is_tailnet_ready() && wg_ready
+    }
+
+    /// True if `host` belongs to this tailnet (CGNAT 100.64.0.0/10, known MagicDNS peer,
+    /// `*.ts.net`, or `*.<domain>`).
+    pub fn can_route_host(&self, host: &str) -> bool {
+        let h = host.trim_end_matches('.').to_ascii_lowercase();
+        if let Ok(ip) = h.parse::<Ipv4Addr>() {
+            let [a, b, _, _] = ip.octets();
+            return a == 100 && (64..=127).contains(&b);
+        }
+        if h.ends_with(".ts.net") {
+            return true;
+        }
+        if !self.domain.is_empty() {
+            let dom = self.domain.trim_end_matches('.').to_ascii_lowercase();
+            if h == dom || h.ends_with(&format!(".{dom}")) {
+                return true;
+            }
+        }
+        self.resolve_peer_magicdns(&h).is_some()
     }
 
     /// Enqueues a new HTTP/HTTPS request routed over the Tailscale tunnel.
@@ -1309,7 +1348,10 @@ impl TailnetEngine {
             // Phase 1: waiting for DNS
             if matches!(req.phase, HttpPhase::ResolvingDns) {
                 let lower = req.host.to_ascii_lowercase();
-                if let Some(&(ip, _)) = self.dns_cache.get(&lower) {
+                if let Some(ip) = self
+                    .resolve_peer_magicdns(&req.host)
+                    .or_else(|| self.dns_cache.get(&lower).map(|&(ip, _)| ip))
+                {
                     req.target_ip = Some(ip);
                     req.phase = HttpPhase::ConnectingTcp;
                 } else {
@@ -1318,9 +1360,9 @@ impl TailnetEngine {
                 }
             }
 
-            // Phase 2: open smoltcp TCP socket once tunnel is ready
+            // Phase 2: open smoltcp TCP socket once target peer's WireGuard session is ready
             if matches!(req.phase, HttpPhase::ConnectingTcp) {
-                if !self.is_tunnel_ready() || self.iface.is_none() {
+                if !self.is_tailnet_ready() || self.iface.is_none() {
                     self.requests.insert(id, req);
                     continue;
                 }
@@ -1328,6 +1370,22 @@ impl TailnetEngine {
                     self.push_error_response(id, "missing target IP".into());
                     continue;
                 };
+                let Some(peer_key) = self.route_peer_for_ip(ip) else {
+                    self.push_error_response(
+                        id,
+                        format!("no tailscale route for {ip} (select an exit node)"),
+                    );
+                    continue;
+                };
+                let peer_wg_ready = self
+                    .tunnels
+                    .get(&peer_key)
+                    .is_some_and(Tunn::has_session);
+                if !peer_wg_ready {
+                    self.ensure_wg_initiation(peer_key, now_ms);
+                    self.requests.insert(id, req);
+                    continue;
+                }
                 if req.is_https {
                     let sni = match ServerName::try_from(req.host.clone()) {
                         Ok(s) => s,
@@ -1640,6 +1698,32 @@ impl TailnetEngine {
             .selected_exit_node_key
             .and_then(|k| self.tunnels.get(&k))
             .is_some_and(Tunn::has_session);
+        let available_exit_nodes: Vec<ExitNodeInfo> = self
+            .peers
+            .values()
+            .filter(|p| p.is_exit_node)
+            .map(|p| {
+                let dns_name = p.name.trim_end_matches('.').to_string();
+                let host_name = dns_name
+                    .split('.')
+                    .next()
+                    .unwrap_or(&dns_name)
+                    .to_string();
+                let ip = p
+                    .addresses
+                    .first()
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_default();
+                ExitNodeInfo {
+                    id: p.id.to_string(),
+                    host_name,
+                    dns_name,
+                    ip,
+                    online: p.home_derp != 0,
+                    active: self.selected_exit_node_key == Some(p.key),
+                }
+            })
+            .collect();
         EngineStatus {
             stage,
             self_ip: self.self_ip.map(|ip| ip.to_string()),
@@ -1647,12 +1731,14 @@ impl TailnetEngine {
             derp_region: self.derp_region,
             derp_host: self.derp_host.clone(),
             derp_ready: self.derp.as_ref().is_some_and(DerpSession::is_ready),
+            tailnet_ready: self.is_tailnet_ready(),
             exit_node_name: exit_peer.map(|p| p.name.clone()),
             exit_node_ip: exit_peer
                 .and_then(|p| p.addresses.first())
                 .map(|ip| ip.to_string()),
             wg_ready,
             peers_count: self.peers.len(),
+            available_exit_nodes,
             active_requests: self.requests.len(),
             last_error: self.last_error.clone(),
         }
