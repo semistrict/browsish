@@ -43,16 +43,6 @@ export interface DoEnv {
   BROWSISH_DO: DurableObjectNamespace<BrowsishKitesurf>;
   LOADER: WorkerLoader;
   FONT_ASSETS: Fetcher;
-  KITESURF_ENV?: string;
-  KITESURF_VERSION?: string;
-  KITESURF_RESOURCE_DRAIN_QUIET_TURNS?: string;
-  KITESURF_NATIVE_EVAL?: string;
-  KITESURF_DISABLE_PARTIAL_RASTER?: string;
-  KITESURF_PAGE_CPU_MS_CAP?: string;
-  KITESURF_PAGE_WALL_MS_CAP?: string;
-  KITESURF_LAG_WATCHDOG?: string;
-  KITESURF_FONT_PROFILE?: string;
-  KITESURF_ALLOW_PRIVATE_NETWORK?: string;
   BROWSISH_DEFAULT_URL?: string;
 }
 
@@ -236,13 +226,30 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
       props: (this.ctx as unknown as { props: SessionContext["props"] }).props,
     };
 
+    const kitesurfEnv = {
+      ...this.env,
+      KITESURF_ENV: "production",
+      KITESURF_VERSION: "browsish-do",
+      KITESURF_RESOURCE_DRAIN_QUIET_TURNS: "3",
+      KITESURF_NATIVE_EVAL: "",
+      KITESURF_DISABLE_PARTIAL_RASTER: "",
+      KITESURF_PAGE_CPU_MS_CAP: "",
+      KITESURF_PAGE_WALL_MS_CAP: "",
+      KITESURF_LAG_WATCHDOG: "",
+      KITESURF_FONT_PROFILE: "",
+      KITESURF_INSPECTOR_BASE_URL: "",
+      KITESURF_INSPECTOR_FALLBACK_URL: "",
+      KITESURF_ALLOW_PRIVATE_NETWORK: "",
+      WEB_BOT_AUTH_SIGNATURE_AGENT: "",
+    };
+
     const session = new BrowserSession(
       syntheticReq,
-      this.env as unknown as ConstructorParameters<typeof BrowserSession>[1],
+      kitesurfEnv as unknown as ConstructorParameters<typeof BrowserSession>[1],
       sessionCtx,
       params,
     );
-    session.browser.fontProfile = this.env.KITESURF_FONT_PROFILE === "macos" ? "macos" : DEFAULT_FONT_PROFILE;
+    session.browser.fontProfile = DEFAULT_FONT_PROFILE;
     session.browser.onPaintDirty = (targetId) => {
       const active = this.activeTab();
       if (active && active.targetId === targetId) {

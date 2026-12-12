@@ -8,6 +8,7 @@ import {
 } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
+const skipContainers = process.env.BROWSISH_SKIP_CONTAINERS === "1";
 const imageRef = process.env.BROWSISH_IMAGE_REF?.trim();
 
 const browsishContainer = defineContainer({
@@ -55,7 +56,14 @@ const worker = defineWorker({
   name: "browsish",
   entrypoint,
   compatibilityDate: "2026-12-01",
+  compatibilityFlags: ["global_fetch_strictly_public"],
   ...(customDomain ? { domains: [customDomain] } : {}),
+  assets: {
+    runWorkerFirst: true,
+  },
+  limits: {
+    cpuMs: 300000,
+  },
   observability: {
     enabled: true,
     logs: { enabled: true },
@@ -63,7 +71,10 @@ const worker = defineWorker({
   exports: {
     BrowsishContainer: exports.durableObject({
       storage: "sqlite",
-      container: browsishContainer,
+      ...(skipContainers ? {} : { container: browsishContainer }),
+    }),
+    BrowsishKitesurf: exports.durableObject({
+      storage: "sqlite",
     }),
     BrowsishUser: exports.durableObject({
       storage: "sqlite",
@@ -77,6 +88,12 @@ const worker = defineWorker({
       worker: "browsish",
       exportName: "BrowsishContainer",
     }),
+    BROWSISH_DO: bindings.durableObject({
+      worker: "browsish",
+      exportName: "BrowsishKitesurf",
+    }),
+    LOADER: bindings.workerLoader(),
+    FONT_ASSETS: bindings.assets(),
     BROWSISH_USERS: bindings.durableObject({
       worker: "browsish",
       exportName: "BrowsishUser",
@@ -120,5 +137,5 @@ const worker = defineWorker({
 export default defineConfig({
   ...(accountId ? { accountId } : {}),
   worker,
-  containers: [browsishContainer],
+  containers: skipContainers ? [] : [browsishContainer],
 });

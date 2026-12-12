@@ -14,7 +14,7 @@ import {
   packU64Set,
   parseBvsFramePacket,
   sniffImageEncoding,
-} from "../src/bvs_wire.ts";
+} from "./src/bvs_wire.ts";
 import {
   decodeServerMessage,
   encodeA11yAction,
@@ -29,7 +29,7 @@ import {
   encodeTabCreate,
   encodeTabSelect,
   encodeViewportResize,
-} from "../../../client/src/bvs/codec.ts";
+} from "../../client/src/bvs/codec.ts";
 
 test("server messages encoded by bvs_wire decode identically in client/src/bvs/codec", () => {
   const hello = decodeServerMessage(encodeHelloAck("sess-42", 123456789n, 3).buffer);

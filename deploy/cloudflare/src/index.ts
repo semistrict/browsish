@@ -208,11 +208,23 @@ import {
   WS_CLOSE_ASLEEP,
   WS_CLOSE_ASLEEP_REASON,
 } from "./idle_policy";
+import { BrowsishKitesurf } from "./kitesurf_do.ts";
+import { handleDoRoute } from "./do_route.ts";
 
-export { BrowsishLinks, BrowsishUser };
+export {
+  SandboxOutbound,
+  PageIsolateHost,
+  DeniedOutbound,
+  PageScriptTail,
+  SpanSink,
+} from "@kitesurf/engine/embed";
+export { BrowsishKitesurf, BrowsishLinks, BrowsishUser };
 
 export interface Env extends BouncerEnv, ProfileVolumeEnv, PrivacyMailEnv, PrivacyPolicyEnv {
   BROWSISH: DurableObjectNamespace<BrowsishContainer>;
+  BROWSISH_DO: DurableObjectNamespace<BrowsishKitesurf>;
+  LOADER: WorkerLoader;
+  FONT_ASSETS: Fetcher;
   BROWSISH_USERS: DurableObjectNamespace<BrowsishUser>;
   /** The link registry's shards (link_registry.ts). */
   LINKS: DurableObjectNamespace<BrowsishLinks>;
@@ -8146,6 +8158,12 @@ export default {
           "Referrer-Policy": "no-referrer",
         },
       });
+    }
+
+    // --- Experimental Durable Object browser runtime (/do, /do/<name>/) — zero container boot ---
+    if (url.pathname === "/do" || url.pathname.startsWith("/do/") || url.pathname === "/api/wt-info") {
+      const doResp = await handleDoRoute(request, env, url, bouncer, issuerHost);
+      if (doResp) return doResp;
     }
 
     // --- Landing / Sign-in / Waitlist / Direct redirect to user's single browser ---

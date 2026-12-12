@@ -39,13 +39,14 @@ ship_env="${BROWSISH_SHIP_ENV:-$HOME/.config/browsish/ship.env}"
 # shellcheck source=/dev/null
 if [[ -f $ship_env ]]; then set -a; . "$ship_env"; set +a; fi
 
-stages=() chrome="" version="" notes=""
+stages=() chrome="" version="" notes="" allow_binding_changes=0
 while (($#)); do
   case $1 in
     cloudflare | macos) stages+=("$1") ;;
     --chrome) chrome="$(cd "${2:?--chrome DIR}" && pwd)"; shift ;;
     --version) version="${2:?--version X.Y.Z}"; shift ;;
     --notes) notes="${2:?--notes TEXT}"; shift ;;
+    --allow-binding-changes) allow_binding_changes=1 ;;
     -h | --help) sed -n '2,/^set -euo/{/^set -euo/d; s/^# \{0,1\}//; p;}' "$0"; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
   esac
@@ -63,7 +64,7 @@ message="${subject:0:100}"
 
 cf_dir="$root/deploy/cloudflare"
 export CF_SEND_TELEMETRY=false
-cfx() { (cd "$cf_dir" && npx cf "$@"); }
+cfx() { (cd "$cf_dir" && pnpm exec cf "$@"); }
 
 # The browsish version the live deployment serves (`cf workers versions get` JSON). Not
 # `versions get latest`, which has returned a version many deploys old.
@@ -107,6 +108,11 @@ stage_bin() {
     rm -rf "$bin/browsish-chrome/client-dist"
     cp -a client/dist "$bin/browsish-chrome/client-dist"
   fi
+  say "Staging DO static assets (client/dist + kitesurf fonts)"
+  if [[ ! -d client/dist ]]; then
+    (cd client && pnpm install --frozen-lockfile --silent && pnpm run build)
+  fi
+  node "$cf_dir/scripts/stage-do-public.mjs"
   say "Building browsish-exitd and browsish-nm-bridge (linux/amd64)"
   scripts/build-exitd-linux.sh
 }
@@ -116,9 +122,9 @@ ship_cloudflare() {
   export CLOUDFLARE_ACCOUNT_ID
 
   say "Typechecking and testing the Workers"
-  (cd "$cf_dir" && npm ci --no-audit --no-fund --silent && npm run typecheck && npm test)
-  (cd "$cf_dir/cladefs-gc" && npm ci --no-audit --no-fund --silent && npm run typecheck && npm test)
-  (cd "$cf_dir/cladefs-probe" && npm ci --no-audit --no-fund --silent && npm run typecheck)
+  (cd "$cf_dir" && pnpm install --frozen-lockfile --silent && pnpm run typecheck && pnpm test)
+  (cd "$cf_dir/cladefs-gc" && pnpm install --frozen-lockfile --silent && pnpm run typecheck && pnpm test)
+  (cd "$cf_dir/cladefs-probe" && pnpm install --frozen-lockfile --silent && pnpm run typecheck)
 
   say "Reading the live browsish deployment"
   local live after
@@ -136,18 +142,23 @@ ship_cloudflare() {
     export BROWSISH_DOMAIN="${origin#https://}"
     [[ -n $BROWSISH_DOMAIN && -n ${BOUNCER_ADMINS:-} ]] || die "the live version has no BROWSISH_PUBLIC_ORIGIN or BOUNCER_ADMINS"
     unset BROWSISH_IMAGE_REF
-    cd "$cf_dir" && npx cf deploy --message "$message"
+    cd "$cf_dir" && pnpm exec cf deploy --message "$message"
   )
   after="$(live_version)"
-  diff <(bindings_of <<<"$live") <(bindings_of <<<"$after") ||
-    die "browsish's bindings changed in version $(jq -r .number <<<"$after") (diff above)"
-  echo "browsish: version $(jq -r .number <<<"$after"), bindings unchanged"
+  if ((allow_binding_changes)); then
+    diff <(bindings_of <<<"$live") <(bindings_of <<<"$after") || true
+    echo "browsish: version $(jq -r .number <<<"$after"), binding changes allowed"
+  else
+    diff <(bindings_of <<<"$live") <(bindings_of <<<"$after") ||
+      die "browsish's bindings changed in version $(jq -r .number <<<"$after") (diff above; pass --allow-binding-changes if intentional)"
+    echo "browsish: version $(jq -r .number <<<"$after"), bindings unchanged"
+  fi
   jq -r '.containers[0].images | to_entries[] | "  \(.key): \(.value)"' <<<"$after"
 
   say "Deploying browsish-cladefs-gc"
-  (cd "$cf_dir/cladefs-gc" && npx cf deploy --message "$message")
+  (cd "$cf_dir/cladefs-gc" && pnpm exec cf deploy --message "$message")
   say "Deploying browsish-cladefs-probe"
-  (cd "$cf_dir/cladefs-probe" && npx cf deploy --message "$message")
+  (cd "$cf_dir/cladefs-probe" && pnpm exec cf deploy --message "$message")
 
   wait_for_runtime "$(jq -r '.bindings[] | select(.name == "BROWSISH_PUBLIC_ORIGIN") | .text' <<<"$after")"
 }

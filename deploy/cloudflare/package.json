@@ -4,21 +4,29 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "stage:public": "node ./scripts/stage-do-public.mjs",
+    "dev": "node ./scripts/stage-do-public.mjs && BROWSISH_SKIP_CONTAINERS=1 cf dev",
     "typecheck": "tsc --noEmit",
-    "test": "node --test ./test-runtime.mjs ./test-capability-link.mjs ./test-device-grants.mjs ./test-link-registry.mjs ./test-agent-guide.mjs ./test-boot-timing.mjs ./test-reports.mjs ./test-privacy.mjs ./test-handoff.mjs && node ./test-pwa.mjs && node ./test-bouncer.mjs && node ./test-tailscale.mjs && node ./test-quota.mjs && node ./test-mcp.mjs && node ./test-key-event-shim.mjs && node --test ./test-viewport-guard.mjs ./test-session-guard.mjs ./test-idle-policy.mjs && node ./test-media-stream.mjs",
+    "test": "node --test ./test-runtime.mjs ./test-capability-link.mjs ./test-device-grants.mjs ./test-link-registry.mjs ./test-agent-guide.mjs ./test-boot-timing.mjs ./test-reports.mjs ./test-privacy.mjs ./test-handoff.mjs ./test-bvs-wire.mjs && node ./test-pwa.mjs && node ./test-bouncer.mjs && node ./test-tailscale.mjs && node ./test-quota.mjs && node ./test-mcp.mjs && node ./test-key-event-shim.mjs && node --test ./test-viewport-guard.mjs ./test-session-guard.mjs ./test-idle-policy.mjs && node ./test-media-stream.mjs",
     "mint": "node ./mint.mjs",
-    "deploy": "cf deploy",
+    "deploy": "node ./scripts/stage-do-public.mjs && cf deploy",
     "origin-key": "node ./scripts/generate-origin-key.mjs"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "^2.0.0-rc.8",
+    "@cloudflare/vite-plugin": "^2.0.0-rc.9",
     "@cloudflare/workers-types": "^5.20261129.1",
     "@noble/post-quantum": "^0.7.1",
+    "@types/node": "^25.6.2",
     "cf": "^1.0.0-rc.7",
+    "devtools-protocol": "^0.0.1669207",
     "typescript": "^5.8.3",
-    "vite": "^8.4.0"
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000",
+    "vite-plus": "^1.10.0"
   },
   "dependencies": {
-    "@bouncer/client": "^0.19.0"
+    "@bouncer/client": "^0.19.0",
+    "es-module-lexer": "^2.1.0",
+    "nanoid": "^6.0.1",
+    "web-bot-auth": "^0.1.3"
   }
 }
