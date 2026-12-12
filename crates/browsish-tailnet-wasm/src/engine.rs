@@ -468,14 +468,14 @@ impl TailnetEngine {
                     let req = RegisterRequest {
                         version: CAPABILITY_VERSION,
                         node_key: fmt_node_pub(self.node_key.public()),
-                        old_node_key: String::new(),
+                        old_node_key: fmt_node_pub(&[0u8; 32]),
                         auth: Some(RegisterResponseAuth {
                             auth_key: self.auth_key.clone(),
                         }),
                         expiry: ZERO_TIME.to_string(),
                         followup: String::new(),
                         hostinfo: self.build_hostinfo(),
-                        ephemeral: true,
+                        ephemeral: false,
                     };
                     let body = serde_json::to_vec(&req)
                         .map_err(|e| format!("encode register req: {e}"))?;
