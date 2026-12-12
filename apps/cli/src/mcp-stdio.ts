@@ -9,6 +9,7 @@ import {
   SKILLS_INSTRUCTIONS,
 } from "@loopin/mcp-tools";
 import type { LoopinRelayClient, TabsListOutcome } from "./client";
+import pkg from "../package.json";
 
 function sharedTabsListing(outcome: TabsListOutcome): SharedTabsListing {
   const browsers = outcome.onlinePairedBrowsers;
@@ -20,7 +21,7 @@ function sharedTabsListing(outcome: TabsListOutcome): SharedTabsListing {
             "### No paired browsers connected",
             "- Open the loopin Chrome extension popup, click 'Pair CLI', and run `loopin pair <token>`.",
           ]
-        : ["### No tabs shared", "- Ask the user to click the loopin extension icon on a tab and switch it on."],
+        : ["### No tabs shared", "- Open a new tab or ask the user to share an existing tab."],
     tabs: outcome.tabs.map((tab) => ({
       index: tab.index,
       current: tab.shareId === outcome.currentShareId,
@@ -38,11 +39,15 @@ export function formatTabsListMarkdown(outcome: TabsListOutcome): string {
 }
 
 export function createLocalE2eeMcpServer(client: LoopinRelayClient): McpServer {
-  const server = new McpServer({ name: "loopin-e2ee", version: "0.1.0" }, { instructions: SKILLS_INSTRUCTIONS });
+  const server = new McpServer({ name: "loopin-e2ee", version: pkg.version }, { instructions: SKILLS_INSTRUCTIONS });
   registerSkills(server);
 
   registerBrowserTools(server, {
-    tabParamDescription: "Optional target tab share ID (e.g. k3v), index, or URL to snapshot and select",
+    browsers: {
+      list: () => client.listBrowsers(),
+      open: (command, browser) => client.openTab(command, browser),
+    },
+    tabParamDescription: "Optional target tab share ID (e.g. k3v), index, or URL to choose the shared tab for this command",
     async runCommand(command, tab) {
       const outcome = await client.executeCommand(command, { tab });
       const listing =

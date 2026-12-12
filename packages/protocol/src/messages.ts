@@ -1,5 +1,11 @@
 import { z } from "zod";
-import { CommandErrorSchema, TabCommandResultSchema, TabCommandSchema } from "./commands";
+import {
+  AgentCommandResultSchema,
+  AgentCommandSchema,
+  BrowserCommandRequestSchema,
+  CommandErrorSchema,
+  TabCommandSchema,
+} from "./commands";
 import { EncryptedEnvelopeSchema } from "./e2ee";
 import { RelayErrorCodeSchema } from "./relay";
 
@@ -23,9 +29,9 @@ export const CommandRecordSchema = z.object({
   id: z.string(),
   tabKey: z.string().nullable(),
   tabId: z.number().int().positive().nullable(),
-  command: TabCommandSchema,
+  command: AgentCommandSchema,
   status: z.enum(["pending", "completed", "failed", "timeout"]),
-  result: TabCommandResultSchema.nullable(),
+  result: AgentCommandResultSchema.nullable(),
   error: CommandErrorSchema.nullable(),
   createdAt: z.number().int(),
   completedAt: z.number().int().nullable(),
@@ -70,6 +76,10 @@ export type UserStatus = z.infer<typeof UserStatusSchema>;
 // Messages sent FROM Extension TO UserDO
 export const ExtensionToServerMessageSchema = z.discriminatedUnion("type", [
   z.object({
+    type: z.literal("browser:announce"),
+    browserName: z.string().min(1).max(128),
+  }),
+  z.object({
     type: z.literal("tab:attached"),
     tab: z.object({
       tabId: z.number().int().positive(),
@@ -97,7 +107,7 @@ export const ExtensionToServerMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("command:response"),
     commandId: z.string().min(1),
     ok: z.literal(true),
-    result: TabCommandResultSchema,
+    result: AgentCommandResultSchema,
   }),
   z.object({
     type: z.literal("command:error"),
@@ -145,6 +155,7 @@ export const ServerToExtensionMessageSchema = z.discriminatedUnion("type", [
     /** This browser's share ID prefix, unique within the user; see ids.ts. */
     browserPrefix: z.string().length(1),
   }),
+  BrowserCommandRequestSchema.extend({ commandId: z.string() }),
   z.object({
     type: z.literal("command:dispatch"),
     commandId: z.string(),
@@ -163,3 +174,4 @@ export const ServerToExtensionMessageSchema = z.discriminatedUnion("type", [
 ]);
 
 export type ServerToExtensionMessage = z.infer<typeof ServerToExtensionMessageSchema>;
+export type HostedCommand = Extract<ServerToExtensionMessage, { type: "command:dispatch" | "browser:command" }>;

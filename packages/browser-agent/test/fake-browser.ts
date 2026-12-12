@@ -48,6 +48,8 @@ export class FakeBrowser {
   readonly injections: number[] = [];
   readonly toolbarRenders: Array<{ tabId: number | null; state: ToolbarIndicatorState | null }> = [];
   readonly createdTabs: string[] = [];
+  readonly siteRequests = new Set<number>();
+  readonly grantedOrigins = new Set<string>();
   /** What `tabs.sessionId()` answers; change it to simulate a browser restart. */
   sessionId = "session-1";
   readonly screenshots: Array<{ tabId: number; format: ScreenshotFormat; quality?: number }> = [];
@@ -230,7 +232,12 @@ export class FakeBrowser {
         get: async (tabId) => this.info(this.requireTab(tabId)),
         create: async (url) => {
           this.createdTabs.push(url);
+          const tab = this.createTab(Math.max(0, ...this.tabsById.keys()) + 1, url);
+          tab.granted = this.tabAccess === "permanent" || this.grantedOrigins.has(new URL(url).origin);
+          return this.info(tab);
         },
+        requestSiteAccess: async (id) => { this.siteRequests.add(id); },
+        cancelSiteAccessRequest: async (id) => { this.siteRequests.delete(id); },
         navigate: async (tabId, url) => this.navigateTab(tabId, url),
         onUpdated: (listener) => {
           this.updatedListeners.add(listener);

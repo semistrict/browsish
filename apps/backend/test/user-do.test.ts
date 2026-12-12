@@ -320,6 +320,67 @@ describe("loopin MCP server & per-user UserDO", () => {
     extSocket.close(1000, "done");
   });
 
+  it("routes browser commands with zero tabs, requiring an ID only when ambiguous", async () => {
+    const sub = "usr_browser_targets";
+    const stub = env.USER_DO.getByName(sub);
+    const opens: string[] = [];
+    const connect = async (name: string, browserId: string, version = "0.11.0") => {
+      const response = await stub.fetch("https://user-do/ws", {
+        headers: {
+          Upgrade: "websocket",
+          "x-loopin-user-sub": sub,
+          "x-loopin-browser-id": browserId,
+          "x-loopin-extension-version": version,
+          "x-loopin-extension-version-explicit": "1",
+        },
+      });
+      const ws = response.webSocket!;
+      const connected = new Promise<string>((resolve) => {
+        ws.addEventListener("message", ({ data }) => {
+          const msg = JSON.parse(String(data));
+          if (msg.type === "connected") resolve(msg.browserPrefix);
+          if (msg.type !== "browser:command") return;
+          opens.push(name);
+          expect(msg).not.toHaveProperty("tabId");
+          ws.send(JSON.stringify({
+            type: "command:error", commandId: msg.commandId, ok: false,
+            error: { code: "EXECUTION_FAILED", message: `Reached ${name}` },
+          }));
+        });
+      });
+      ws.accept();
+      const prefix = await connected;
+      if (version === "0.11.0") ws.send(JSON.stringify({ type: "browser:announce", browserName: name }));
+      return { ws, prefix };
+    };
+    const command = { type: "browser_open_tab", url: "https://new.test/" } as const;
+    const profile = crypto.randomUUID();
+    const first = await connect("Chrome", profile);
+    const second = await connect("Loopin", crypto.randomUUID());
+    await expect.poll(() => stub.listBrowsers()).toHaveLength(2);
+    expect((await stub.executeBrowserCommand(command)).error?.code).toBe("INVALID_COMMAND");
+    expect(opens).toEqual([]);
+    const result = await stub.executeBrowserCommand(command, second.prefix);
+    expect(result).toMatchObject({ tabId: null, tabKey: null, error: { message: "Reached Loopin" } });
+    expect(opens).toEqual(["Loopin"]);
+
+    // A reconnect can overlap its previous socket. Going encrypted-only must not
+    // reveal the older connection or leave a hosted route to the new one.
+    const replacement = await connect("New Chrome", profile);
+    expect(replacement.prefix).toBe(first.prefix);
+    await expect.poll(() => stub.listBrowsers()).toContainEqual({
+      browserPrefix: first.prefix, browserName: "New Chrome",
+    });
+    replacement.ws.send(JSON.stringify({ type: "tabs:clear_plaintext" }));
+    await expect.poll(() => stub.listBrowsers()).toEqual([{ browserPrefix: second.prefix, browserName: "Loopin" }]);
+    expect((await stub.executeBrowserCommand(command, first.prefix)).error?.code).toBe("EXTENSION_OFFLINE");
+    expect((await stub.executeBrowserCommand(command)).error?.message).toBe("Reached Loopin");
+    expect(opens).toEqual(["Loopin", "Loopin"]);
+    const older = await connect("Legacy", crypto.randomUUID(), "0.10.0");
+    expect((await stub.executeBrowserCommand(command, older.prefix)).error?.code).toBe("UPGRADE_REQUIRED");
+    for (const browser of [first, second, replacement, older]) browser.ws.close(1000, "done");
+  });
+
   it("supports multiple shared tabs across multiple browsers even with colliding numeric tabIds", async () => {
     const bouncer = await createTestBouncerIdentity();
     const { signAccessToken, mockFetch } = bouncer;

@@ -58,7 +58,12 @@ export function parseServerFrame(rawData: unknown, distribution: HostDistributio
   // Forward-compat: if a newer backend dispatches a command this release does not recognize yet,
   // answer with an immediate error instead of letting the caller hang until timeout.
   const frame = parsedJson as { type?: unknown; commandId?: unknown } | null;
-  if (frame && typeof frame === "object" && frame.type === "command:dispatch" && typeof frame.commandId === "string") {
+  if (
+    frame &&
+    typeof frame === "object" &&
+    (frame.type === "command:dispatch" || frame.type === "browser:command") &&
+    typeof frame.commandId === "string"
+  ) {
     return {
       kind: "unsupported_command",
       commandId: frame.commandId,

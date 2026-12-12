@@ -41,7 +41,7 @@ function sharedTabsListing(status: UserStatus): SharedTabsListing {
   const recent = status.recentDetaches ?? [];
   const whenEmpty = [
     "### No tabs shared",
-    "- Ask the user to click the loopin extension icon on a tab and click 'Share this tab'.",
+    "- Use browser_list and browser_open_tab, or ask the user to share an existing tab.",
     ...(recent.length > 0
       ? ["", "### Recently unshared", ...recent.map(formatRecentDetachLine)]
       : []),
@@ -79,8 +79,12 @@ function createLoopinMcpServer(stub: DurableObjectStub<UserDO>, userSub: string)
   registerSkills(server);
 
   registerBrowserTools(server, {
+    browsers: {
+      list: () => stub.listBrowsers(),
+      open: async (command, browser) => recordOutcome(await stub.executeBrowserCommand(command, browser)),
+    },
     tabParamDescription:
-      "Optional target tab share ID (as in tab=… or a /tab/<id> link), tabKey, or URL to snapshot and select",
+      "Optional target tab share ID (as in tab=… or a /tab/<id> link), tabKey, or URL to choose the shared tab for this command",
     async runCommand(command, tab) {
       const outcome = recordOutcome(await stub.executeCommand({ tabKey: tab, command }));
       const listing =

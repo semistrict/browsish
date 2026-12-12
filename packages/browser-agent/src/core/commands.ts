@@ -3,7 +3,9 @@ import {
   type CommandError,
   type EncryptedRpcRequest,
   type EncryptedRpcResponse,
+  type HostedCommand,
   type TabCommand,
+  type TabOpenedResult,
 } from "@loopin/protocol";
 import { classifyCommand, recordCommandActivity } from "../state/activity";
 import type { LocalAttachedTab } from "../state/store";
@@ -13,10 +15,9 @@ import type { AgentContext } from "./context";
 import type { ActivityIndicators } from "./indicators";
 import type { SharedTabs } from "./shared-tabs";
 
-/** Runs agent commands on shared tabs, for hosted MCP (plaintext) and for E2EE CLIs. */
+/** Runs commands on the browser and its shared tabs, for hosted MCP (plaintext) and for E2EE CLIs. */
 export interface CommandRunner {
-  /** A `command:dispatch` from the backend's hosted MCP server. */
-  handleHostedCommand(commandId: string, tabId: number, command: TabCommand): Promise<void>;
+  handleHostedCommand(message: HostedCommand): Promise<void>;
   /** A decrypted RPC from a paired or certified CLI. */
   executeEncryptedRpc(rpc: EncryptedRpcRequest): Promise<EncryptedRpcResponse>;
 }
@@ -32,6 +33,40 @@ export function createCommandRunner(
 ): CommandRunner {
   const { store, platform } = ctx;
   const { connection, indicators, sharedTabs, executor } = deps;
+
+  const openTab = async (url: string): Promise<
+    { ok: true; result: TabOpenedResult } | { ok: false; error: CommandError }
+  > => {
+    try {
+      const tab = await sharedTabs.open(url);
+      if (!tab) {
+        return {
+          ok: false,
+          error: { code: "TAB_NOT_FOUND", message: "The new tab was closed or sharing stopped." },
+        };
+      }
+      const { browserPrefix } = await store.read();
+      const pending = tab.pendingSiteAccess;
+      const note = !pending
+        ? "Ready for a snapshot."
+        : pending.stage === "loading"
+          ? "The page is still loading. Check the tab list for access before taking a snapshot."
+          : "Wait for the user to choose Allow this site in the loopin popup and confirm in Chrome. " +
+            "If the popup is missing, click the loopin icon under Extensions (puzzle piece) for temporary access.";
+      return {
+        ok: true,
+        result: {
+          type: "tab_opened",
+          tabId: tab.tabId,
+          shareId: formatTabShareId(browserPrefix ?? "0", tab.tabId),
+          activeTabGranted: tab.activeTabGranted,
+          note,
+        },
+      };
+    } catch (err) {
+      return { ok: false, error: platform.classifyError(err) };
+    }
+  };
 
   /** Executes a command while showing it as in flight, then records what it did to the tab. */
   const runTracked = async (tabId: number, command: TabCommand): Promise<TabActionOutcome> => {
@@ -87,7 +122,7 @@ export function createCommandRunner(
 
   /** The tab an encrypted RPC addresses: by ID, by URL, or the first accessible shared tab. */
   const resolveRpcTarget = (
-    rpc: Exclude<EncryptedRpcRequest, { type: "tabs:list" }>,
+    rpc: Extract<EncryptedRpcRequest, { type: "tab:command" }>,
     attachedTabs: LocalAttachedTab[],
   ): LocalAttachedTab | undefined => {
     if (rpc.tabId !== undefined) return attachedTabs.find((t) => t.tabId === rpc.tabId);
@@ -101,7 +136,8 @@ export function createCommandRunner(
   };
 
   return {
-    async handleHostedCommand(commandId, tabId, command) {
+    async handleHostedCommand(message) {
+      const { commandId } = message;
       const { e2eeOnly } = await store.read();
       if (e2eeOnly) {
         connection.send({
@@ -117,7 +153,9 @@ export function createCommandRunner(
         return;
       }
 
-      const outcome = await runTracked(tabId, command);
+      const outcome = message.type === "browser:command"
+        ? await openTab(message.command.url)
+        : await runTracked(message.tabId, message.command);
       if (outcome.ok) {
         connection.send({ type: "command:response", commandId, ok: true, result: outcome.result });
       } else {
@@ -126,6 +164,11 @@ export function createCommandRunner(
     },
 
     async executeEncryptedRpc(rpc) {
+      if (rpc.type === "browser:command") {
+        const outcome = await openTab(rpc.command.url);
+        return outcome.ok ? outcome.result : { type: "browser:command:error", error: outcome.error };
+      }
+
       const { attachedTabs, browserPrefix: storedPrefix } = await store.read();
       const browserPrefix = storedPrefix ?? "0";
 
@@ -152,9 +195,7 @@ export function createCommandRunner(
           message:
             rpc.tabId !== undefined
               ? `Tab ${formatTabShareId(browserPrefix, rpc.tabId)} is not shared in this browser.`
-              : platform.tabSharing === "everyTab"
-                ? `No tab is open in ${platform.browserName}. Open a page in it first.`
-                : "No browser tab is shared. Ask the user to open loopin on a tab and switch it on.",
+              : `No tab is shared in ${platform.browserName}. Use browser_open_tab to open a page.`,
         };
         return { type: "tab:command:error", tabId: rpc.tabId, error };
       }
@@ -166,17 +207,18 @@ export function createCommandRunner(
           error: {
             code: "ACTIVE_TAB_REQUIRED",
             message:
-              "activeTab permission was revoked (for example after navigation). Ask the user to click the loopin extension icon once on the tab to resume access.",
+              "Tab access is paused. Ask the user to approve the loopin popup or click Extensions (puzzle piece) → loopin on this tab for temporary access.",
           },
         };
       }
 
       const outcome = await runTracked(target.tabId, rpc.command);
       if (outcome.ok) {
+        const { tabId } = target;
         return {
           type: "tab:command:result",
-          tabId: target.tabId,
-          shareId: formatTabShareId(browserPrefix, target.tabId),
+          tabId,
+          shareId: formatTabShareId(browserPrefix, tabId),
           result: outcome.result,
         };
       }

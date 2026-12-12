@@ -259,15 +259,13 @@ async function triggerRealActiveTab(ctx: BrowserContext, extId: string, pageUrl:
 }
 
 /**
- * Seeds a valid DeviceSession for `sub` into the extension's storage and attaches `tabId` through
- * a real `chrome.runtime.sendMessage` from an extension page so the background service worker opens
- * a live WebSocket to the local Cloudflare Worker and announces the tab.
+ * Seed a signed-in browser, optionally sharing a tab, through the real popup message channel.
  */
-async function signInAndAttachTab(
+async function signInBrowser(
   ctx: BrowserContext,
   sw: Worker,
   extId: string,
-  opts: { sub: string; wsAccessToken: string; tabId: number; url: string; title: string },
+  opts: { sub: string; wsAccessToken: string; tab?: { tabId: number; url: string; title: string } },
 ): Promise<void> {
   await sw.evaluate(
     async ({ sub, accessToken }) => {
@@ -301,12 +299,8 @@ async function signInAndAttachTab(
   try {
     await helperPage.goto(`chrome-extension://${extId}/popup.html`, { waitUntil: "domcontentloaded" });
     const attachResp = await helperPage.evaluate(
-      ({ tabId, url, title }) =>
-        chrome.runtime.sendMessage({
-          type: "tab_attach",
-          tab: { tabId, windowId: 1, url, title },
-        }),
-      { tabId: opts.tabId, url: opts.url, title: opts.title },
+      (tab) => chrome.runtime.sendMessage(tab ? { type: "tab_attach", tab } : { type: "get_state" }),
+      opts.tab,
     );
     expect(attachResp).toMatchObject({ ok: true });
   } finally {
@@ -370,6 +364,46 @@ afterAll(async () => {
 });
 
 describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome extension E2E", () => {
+  it("discovers a browser with zero shares and opens a new site without sharing existing pages", async () => {
+    const sub = "usr_e2e_empty";
+    const mcpClient = await createMcpClient(workerOrigin, bouncer.signAccessToken(sub, `${BOUNCER_ORIGIN}/mcp`));
+    const { ctx, sw, extId, cleanup } = await launchExtension(builtExtDir);
+    try {
+      const page = await ctx.newPage();
+      const topUrl = fixtures.topOrigin + "/";
+      await page.goto(topUrl);
+      await signInBrowser(ctx, sw, extId, { sub, wsAccessToken: bouncer.signAccessToken(sub, BOUNCER_ORIGIN) });
+      const list = async () => (await callMcpTool(mcpClient, "browser_list")).text;
+      await expect.poll(list, { timeout: 15_000 }).toContain("browser=");
+      const browser = /browser=(\w)/.exec(await list())![1]!;
+      expect((await callMcpTool(mcpClient, "browser_tabs")).text).toContain("No tabs shared");
+
+      // Chrome withholds the destination URL until a grant. The native request only
+      // signals the user, and the original tab stays private.
+      const target = fixtures.topOrigin.replace("127.0.0.1", "localhost") + "/same";
+      const opened = await callMcpTool(mcpClient, "browser_open_tab", { browser, url: target });
+      expect(opened.isError, opened.text).toBe(false);
+      expect(opened.text).toContain("Allow this site");
+      expect(page.url()).toBe(topUrl);
+      expect(ctx.pages().some((p) => p.url() === target)).toBe(true);
+      // Opening our popup programmatically must not grant Chrome's activeTab permission.
+      await expect.poll(() => sw.evaluate(async () => {
+        const contexts = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.POPUP] });
+        return contexts.map((context) => context.documentUrl);
+      })).toContain(`chrome-extension://${extId}/popup.html`);
+      const paused = await callMcpTool(mcpClient, "browser_snapshot");
+      expect(paused.isError).toBe(true);
+      expect(paused.text).toContain("ACTIVE_TAB_REQUIRED");
+      await triggerRealActiveTab(ctx, extId, target);
+      await expect.poll(async () => (await callMcpTool(mcpClient, "browser_snapshot")).text)
+        .toContain(`Page URL: ${target}`);
+      expect((await callMcpTool(mcpClient, "browser_tabs")).text).not.toContain(topUrl);
+    } finally {
+      await mcpClient.close();
+      await cleanup();
+    }
+  });
+
   it("drives same-origin iframes under real activeTab and annotates unpermitted cross-origin iframes over MCP", async () => {
     const sub = "usr_e2e_activetab";
     const mcpClient = await createMcpClient(
@@ -393,12 +427,10 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
       });
       expect(typeof tabId).toBe("number");
 
-      await signInAndAttachTab(ctx, sw, extId, {
+      await signInBrowser(ctx, sw, extId, {
         sub,
         wsAccessToken: bouncer.signAccessToken(sub, BOUNCER_ORIGIN),
-        tabId: tabId!,
-        url: topUrl,
-        title: "Cloud Console",
+        tab: { tabId: tabId!, url: topUrl, title: "Cloud Console" },
       });
       await page.bringToFront();
 
@@ -438,6 +470,7 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
           }),
         )
         .toEqual([fixtures.midOrigin]);
+
     } finally {
       await mcpClient.close();
       await cleanup();
@@ -479,12 +512,10 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
         });
         expect(typeof tabId).toBe("number");
 
-        await signInAndAttachTab(ctx, sw, extId, {
+        await signInBrowser(ctx, sw, extId, {
           sub,
           wsAccessToken: bouncer.signAccessToken(sub, BOUNCER_ORIGIN),
-          tabId: tabId!,
-          url: topUrl,
-          title: "Cloud Console",
+          tab: { tabId: tabId!, url: topUrl, title: "Cloud Console" },
         });
         await page.bringToFront();
 
@@ -551,6 +582,16 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
         expect(shot.isError, shot.text).toBe(false);
         expect(shot.images.length).toBe(1);
         expect(shot.images[0]!.data.length).toBeGreaterThan(100);
+
+        // A previously allowed site opens ready for commands and becomes the selected tab.
+        const target = fixtures.topOrigin + "/same";
+        const opened = await callMcpTool(mcpClient, "browser_open_tab", { url: target });
+        expect(opened.isError, opened.text).toBe(false);
+        expect(opened.text).toContain("Ready for a snapshot");
+        const child = await callMcpTool(mcpClient, "browser_snapshot");
+        expect(child.text).toContain(`Page URL: ${target}`);
+        expect(page.url()).toBe(topUrl);
+        await ctx.pages().find((p) => p.url() === target)!.close();
 
         // 3. Close the live Chromium tab → real chrome.tabs.onRemoved → tab:detached (reason: "tab_closed")
         //    → MCP browser_tabs surfaces "### Recently unshared" explaining why the tab vanished.

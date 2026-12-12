@@ -62,6 +62,8 @@ export interface PopupHost {
   close(): Promise<void>;
   /** Calls `listener` whenever the agent's persisted state changes, so the popup re-renders. */
   onStateChanged(listener: () => void): void;
+  /** Request one site synchronously from the user's Allow click. Chrome can dismiss the popup during confirmation. */
+  requestSiteAccess?(site: string): Promise<boolean>;
   /** Optional (Chrome extension): enables the "Open in Browsish" handoff row for shared tabs. */
   browsishHandoff?: BrowsishPopupBridge;
   /** Optional (Chrome extension): enables opt-in host permission grants for blocked cross-origin iframes. */

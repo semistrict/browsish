@@ -1,8 +1,14 @@
 import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { skillGuide } from "@loopin/mcp-tools";
-import { formatKeyFingerprint, PQ_RPC_SUITE, type TabCommand } from "@loopin/protocol";
+import { formatBrowsers, skillGuide } from "@loopin/mcp-tools";
+import {
+  BrowserOpenTabCommandSchema,
+  BrowserPrefixSchema,
+  formatKeyFingerprint,
+  PQ_RPC_SUITE,
+  type TabCommand,
+} from "@loopin/protocol";
 import pkg from "../package.json";
 import { LoopinRelayClient, type ExecuteCommandOutcome } from "./client";
 import { createFileConfigStore, isCliDeviceSession, type ConfigStore } from "./config";
@@ -66,6 +72,8 @@ Local E2EE MCP Bridge:
   ${cmd} mcp                            Run a local stdio MCP server (Playwright-MCP tools over PQ E2EE)
 
 Browser Commands (all encrypted end-to-end; Cloudflare acts strictly as a dumb relay):
+  ${cmd} browsers                       List available browsers and their IDs
+  ${cmd} open <url> [--browser <id>]      Open and select a new tab, even with no shared tabs
   ${cmd} tabs                           List shared tabs across paired browsers
   ${cmd} select <index | shareId>       Select a tab and print its snapshot
   ${cmd} snapshot [--tab <id>] [--interactive] [--include <pat>...]
@@ -141,6 +149,10 @@ function printCommandOutcome(
       io.stdout(res.valueJson);
       return 0;
 
+    case "tab_opened":
+      io.stdout(`Opened tab=${res.shareId}. ${res.note}`);
+      return 0;
+
     case "navigated":
       if (res.url) io.stdout(`Navigated to: ${res.url}`);
       io.stdout(res.note);
@@ -198,6 +210,7 @@ export async function runCli(
       "no-open": { type: "boolean", default: false },
       all: { type: "boolean", default: false },
       tab: { type: "string" },
+      browser: { type: "string" },
       interactive: { type: "boolean", default: false },
       include: { type: "string", multiple: true },
       element: { type: "string" },
@@ -218,6 +231,11 @@ export async function runCli(
   if (parsed.values.help) {
     io.stdout(formatHelpText(cmd));
     return 0;
+  }
+
+  if (parsed.values.browser !== undefined && command !== "open") {
+    io.stderr("Only open accepts --browser. Use --tab <shareId> to target a shared tab.");
+    return 1;
   }
 
   const originOpt = typeof parsed.values.origin === "string" ? parsed.values.origin : undefined;
@@ -406,6 +424,12 @@ export async function runCli(
         return 0;
       }
 
+      case "browsers": {
+        const browsers = await client.listBrowsers();
+        io.stdout(jsonOpt ? JSON.stringify({ browsers }, null, 2) : formatBrowsers(browsers));
+        return 0;
+      }
+
       case "tabs": {
         const listed = await client.listTabs();
         if (jsonOpt) {
@@ -566,6 +590,16 @@ export async function runCli(
           { json: jsonOpt },
           io,
         );
+      }
+
+      case "open": {
+        const request = BrowserOpenTabCommandSchema.safeParse({ type: "browser_open_tab", url: pos[0] });
+        const browser = BrowserPrefixSchema.optional().safeParse(parsed.values.browser);
+        if (!request.success || !browser.success || pos.length !== 1 || parsed.values.tab !== undefined) {
+          io.stderr(`Usage: ${cmd} open <http(s) URL> [--browser <id>]`);
+          return 1;
+        }
+        return printCommandOutcome(await client.openTab(request.data, browser.data), { json: jsonOpt }, io);
       }
 
       case "navigate": {

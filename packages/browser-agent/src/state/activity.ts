@@ -250,6 +250,7 @@ export function getTabVisualState(
   now: number,
 ): ToolbarVisualState {
   if (!tab.activeTabGranted) {
+    if (tab.pendingSiteAccess) return pausedState("loopin — Click to allow access to this new tab");
     return pausedState("loopin — Access paused after switching sites (click to resume)");
   }
   if (wsStatus !== "connected") return CONNECTING_STATE;

@@ -105,6 +105,10 @@ export function mountPopup(host: PopupHost): void {
   const deviceLink = el<HTMLAnchorElement>("device-link");
   const cancelDeviceBtn = el<HTMLButtonElement>("cancel-device-btn");
 
+  const siteAccess = el<HTMLElement>("site-access");
+  const siteLabel = el<HTMLElement>("site-access-site");
+  const siteAllow = el<HTMLButtonElement>("site-access-allow");
+  const siteCancel = el<HTMLButtonElement>("site-access-cancel");
   const viewSignedIn = el<HTMLElement>("view-signed-in");
   const newDeviceBanner = el<HTMLDivElement>("new-device-banner");
   const newDeviceText = el<HTMLDivElement>("new-device-text");
@@ -367,7 +371,9 @@ export function mountPopup(host: PopupHost): void {
       resume.textContent = "Resume";
       resume.addEventListener("click", () => act(attachActiveTab));
       currentSub.append(" · ", resume);
-      currentHint.textContent = "This tab switched sites, so access was paused.";
+      currentHint.textContent = entry.pendingSiteAccess
+        ? "Your agent opened this tab and is waiting for access."
+        : "This tab switched sites, so access was paused.";
     }
   }
 
@@ -389,7 +395,7 @@ export function mountPopup(host: PopupHost): void {
 
     const title = document.createElement("span");
     title.className = "row-title";
-    title.textContent = tab.title || "Untitled tab";
+    title.textContent = tab.title || (tab.pendingSiteAccess ? "New tab opened by your agent" : "Untitled tab");
     const sub = document.createElement("span");
     sub.className = "row-sub";
     statusSub(sub, formatHost(tab.url) || "Tab", tab);
@@ -647,6 +653,17 @@ export function mountPopup(host: PopupHost): void {
     }
   }
 
+  // A programmatically opened popup has no activeTab grant. A toolbar click that
+  // already revealed the URL takes the existing temporary-access path instead.
+  function pendingSite(state: AgentStateSnapshot | null) {
+    if (!state?.session || !host.requestSiteAccess || !currentActiveTab || currentActiveTab.url) return null;
+    const { tabId } = currentActiveTab;
+    const entry = state.attachedTabs.find((tab) => tab.tabId === tabId);
+    const pending = entry?.pendingSiteAccess;
+    if (entry?.activeTabGranted || !pending?.site || pending.stage === "loading") return null;
+    return { tabId, site: pending.site };
+  }
+
   function renderState(state: AgentStateSnapshot): void {
     currentState = state;
     showError(state.lastError);
@@ -657,7 +674,13 @@ export function mountPopup(host: PopupHost): void {
     );
 
     viewSignedOut.classList.toggle("hidden", Boolean(state.session));
-    viewSignedIn.classList.toggle("hidden", !state.session);
+    const approval = pendingSite(state);
+    siteAccess.classList.toggle("hidden", !approval);
+    viewSignedIn.classList.toggle("hidden", !state.session || Boolean(approval));
+    if (approval) {
+      siteLabel.textContent = approval.site;
+      return;
+    }
 
     if (!state.session) {
       renderSignedOut(state);
@@ -714,6 +737,33 @@ export function mountPopup(host: PopupHost): void {
   // -----------------------------------------------------------------------------
   // Event wiring
   // -----------------------------------------------------------------------------
+
+  async function respondToSiteRequest(allow: boolean): Promise<void> {
+    const approval = pendingSite(currentState);
+    if (!approval || !host.requestSiteAccess || siteAllow.disabled) return;
+    siteAllow.disabled = siteCancel.disabled = true;
+    showError(null);
+    try {
+      if (allow) {
+        // Keep the Chrome permission call inside the click gesture. The service
+        // worker observes onAdded even if Chrome dismisses this popup.
+        if (!(await host.requestSiteAccess(approval.site))) {
+          showError("Access was declined. The tab is still paused.");
+          return;
+        }
+      } else {
+        await detachTab(approval.tabId);
+      }
+      await host.close();
+    } catch (err) {
+      showError(err instanceof Error ? err.message : String(err));
+    } finally {
+      siteAllow.disabled = siteCancel.disabled = false;
+    }
+  }
+
+  siteAllow.addEventListener("click", () => void respondToSiteRequest(true));
+  siteCancel.addEventListener("click", () => void respondToSiteRequest(false));
 
   loginBtn.addEventListener("click", () => {
     showError(null);

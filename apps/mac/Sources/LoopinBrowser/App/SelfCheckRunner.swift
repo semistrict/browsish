@@ -90,7 +90,7 @@ final class SelfCheckRunner {
         await waitForLoad(of: popupView)
         var result = await runPageCheck(in: popupView, name: "popup-\(phase)", options: ["phase": .string(phase)])
         guard case .object(var object) = result else { return result }
-        object["fitsContent"] = popoverFit(popupView, check: result)
+        object["fitsContent"] = await popoverFit(popupView, check: result)
         object["image"] = .string(await snapshotPNG(of: popupView, name: "popup-\(phase).png"))
         if phase == "signedIn" {
             let sharedTab = environment.browser.focusedWindow?.selectedTab?.id
@@ -108,12 +108,17 @@ final class SelfCheckRunner {
 
     /// Whether the popover shows the page's whole content (up to its maximum height), as Chrome
     /// sizes extension popups.
-    private func popoverFit(_ popupView: WKWebView, check: JSONValue) -> JSONValue {
+    private func popoverFit(_ popupView: WKWebView, check: JSONValue) async -> JSONValue {
         guard let content = check["contentHeight"]?.numberValue else {
             return ["ok": false, "error": "the popup check reported no content height"]
         }
-        let shown = Double(popupView.bounds.height)
         let expected = min(content, Double(PopupController.maxHeight))
+        // The page can report its expanded content before AppKit applies the resize.
+        let deadline = ContinuousClock.now + .seconds(2)
+        while abs(Double(popupView.bounds.height) - expected) > 1 && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(16))
+        }
+        let shown = Double(popupView.bounds.height)
         return ["ok": .bool(abs(shown - expected) <= 1), "contentHeight": .number(content), "shownHeight": .number(shown),
                 "shownWidth": .number(Double(popupView.bounds.width))]
     }

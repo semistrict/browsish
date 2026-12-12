@@ -194,7 +194,20 @@ export function createChromePlatform(): BrowserPlatform {
         return toTabInfo({ ...tab, id: tabId });
       },
       async create(url) {
-        await chrome.tabs.create({ url });
+        const tab = await chrome.tabs.create({ url, active: true });
+        if (tab.id === undefined) throw new Error("Chrome did not return a new tab ID.");
+        return toTabInfo({ ...tab, id: tab.id });
+      },
+      // Chrome scopes this to the committed top origin and clears it on cross-origin navigation.
+      async requestSiteAccess(tabId) {
+        await chrome.permissions.addHostAccessRequest({ tabId });
+      },
+      async showSiteAccessPopup(tabId) {
+        const tab = await chrome.tabs.get(tabId);
+        if (tab.active && !tab.url) await chrome.action.openPopup({ windowId: tab.windowId });
+      },
+      async cancelSiteAccessRequest(tabId) {
+        await chrome.permissions.removeHostAccessRequest({ tabId });
       },
       async navigate(tabId, url) {
         await chrome.tabs.update(tabId, { url });

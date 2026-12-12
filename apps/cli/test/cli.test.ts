@@ -135,6 +135,15 @@ async function createMockDumbRelayAndBrowser() {
             },
           ],
         };
+      } else if (rpc.type === "browser:command") {
+        expect(opened.payload).toEqual({ type: "browser:command", command: { type: "browser_open_tab", url: "https://new.test/page" } });
+        responsePayload = {
+          type: "tab_opened",
+          tabId: 12,
+          shareId: formatTabShareId(browserPrefix, 12),
+          activeTabGranted: false,
+          note: "Awaiting site access.",
+        };
       } else if (rpc.command.type === "browser_snapshot") {
         responsePayload = {
           type: "tab:command:result",
@@ -272,6 +281,24 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     expect(tabs.stdout).toContain("Top Secret Roadmap");
     expect(tabs.stdout).toContain("tab=kb");
 
+    const before = relayInterceptedBodies.length;
+    const browsers = await run(["browsers", "--json"]);
+    expect(JSON.parse(browsers.stdout)).toEqual({ browsers: [{ browserName: "Brave", browserPrefix: "k" }] });
+    expect((await run(["open", "https://new.test/page", "--browser", "x"])).code).toBe(1);
+    expect((await run(["open", "https://new.test/page", "--tab", "kb"])).code).toBe(1);
+    expect(await run(["snapshot", "--browser", "x"])).toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("--tab <shareId>"),
+    });
+    expect(relayInterceptedBodies).toHaveLength(before);
+    const opened = await run(["open", "https://new.test/page", "--browser", "k"]);
+    expect(relayInterceptedBodies).toHaveLength(before + 2);
+    expect(opened.code).toBe(0);
+    expect(opened.stdout).toBe("Opened tab=kc. Awaiting site access.");
+    expect(store.load().currentTab?.shareId).toBe("kc");
+    expect(relayInterceptedBodies.join("")).not.toContain("new.test");
+    expect((await run(["open", "chrome://settings"])).code).toBe(1);
+
     const snap = await run(["snapshot", "--tab", "kb"]);
     expect(snap.code).toBe(0);
     expect(snap.stdout).toContain("https://private.acme.internal/secrets");
@@ -337,6 +364,10 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       expect(names).toContain("browser_evaluate");
       expect(names).toContain("browser_tabs");
       expect(names).toContain("browser_done");
+      expect(names).toContain("browser_list");
+      const opened = await mcpClient.callTool({ name: "browser_open_tab", arguments: { url: "https://new.test/page" } });
+      expect(opened.isError).not.toBe(true);
+      expect(store.load().currentTab?.shareId).toBe("kc");
 
       // The loopin-browser skill, over the Skills Extension and as a plain resource.
       expect(mcpClient.getServerCapabilities()?.extensions).toHaveProperty(["io.modelcontextprotocol/skills"]);

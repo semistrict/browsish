@@ -1,9 +1,9 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import type { CommandError, TabCommandResult } from "@loopin/protocol";
+import type { AgentCommandResult, CommandError, ConnectedBrowser } from "@loopin/protocol";
 
-/** Result of running one tab command, however it travelled (hosted relay or E2EE CLI). */
+/** Result of running one browser or tab command, however it travelled (hosted relay or E2EE CLI). */
 export type CommandOutcome =
-  | { ok: true; result: TabCommandResult }
+  | { ok: true; result: AgentCommandResult }
   | { ok: false; error: CommandError };
 
 export interface SharedTabLine {
@@ -29,6 +29,14 @@ export function textResult(text: string): CallToolResult {
 
 export function errorResult(text: string): CallToolResult {
   return { isError: true, content: [{ type: "text", text }] };
+}
+
+export function formatBrowsers(browsers: readonly ConnectedBrowser[]): string {
+  if (!browsers.length) return "No browsers available. Sign in to loopin in a browser first.";
+  return [
+    "### Connected browsers",
+    ...browsers.map((b) => `- ${b.browserName} browser=${b.browserPrefix}`),
+  ].join("\n");
 }
 
 export function formatSharedTabs(listing: SharedTabsListing): string {
@@ -80,6 +88,9 @@ export function formatCommandOutcome(
 
     case "evaluate":
       return textResult(`- Result: ${res.valueJson}`);
+
+    case "tab_opened":
+      return textResult(`Opened tab=${res.shareId}. ${res.note}`);
 
     case "navigated": {
       const lines: string[] = [];

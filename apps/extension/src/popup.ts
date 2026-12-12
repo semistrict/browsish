@@ -11,6 +11,17 @@ mountPopup({
   brandIconUrl: "icons/icon-48.png",
   request: (request) => chrome.runtime.sendMessage<typeof request, AgentResponse>(request),
   getActiveTab: queryActiveTab,
+  async requestSiteAccess(site) {
+    const { protocol, hostname } = new URL(site);
+    if (
+      (protocol !== "https:" && protocol !== "http:") ||
+      hostname.includes("*") ||
+      site !== `${protocol}//${hostname}`
+    ) {
+      throw new Error("Choose a single website to allow access.");
+    }
+    return chrome.permissions.request({ origins: [`${site}/*`] });
+  },
   async showTab(tabId, windowId) {
     await chrome.tabs.update(tabId, { active: true });
     if (windowId !== undefined) await chrome.windows.update(windowId, { focused: true });

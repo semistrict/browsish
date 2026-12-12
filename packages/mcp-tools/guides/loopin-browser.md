@@ -1,28 +1,22 @@
 # loopin browser guide
 
-loopin lets you drive the user's real browser: their logins, on their screen, with a ghost cursor showing each action. Two hosts, one CLI (`loopin`) for both:
+Use `loopin browsers` or the MCP tool `browser_list` to find connected browsers, even when no tabs are shared. Each browser has a short ID such as `k`. The tab share IDs for that browser start with the same character.
 
-- **Loopin.app** (default): a Mac browser where every tab is shared with you. You open pages yourself.
-- **loopin Chrome extension** (when the user asks for Chrome, the extension, or a tab they already have open there): the user shares each tab by hand.
+- Use **Loopin.app** by default. Every tab in the app is shared. If the app is closed, launch it with `open -b com.semistrict.loopin.browser` and list browsers again.
+- Use the **Chrome extension** when the user asks for Chrome or an existing Chrome tab. Existing tabs stay private until the user shares them.
 
-If a `loopin` MCP server's `browser_*` tools are already connected, use them in place of the CLI; the steps are the same, and `browser_tabs` lists tabs.
+## Open a new tab
 
-## Open a URL in Loopin.app
+1. Choose the intended browser. If several are connected, specify its ID. When only one is connected, you can omit the ID.
+2. Run `loopin open "<url>" --browser k` or call `browser_open_tab` with `{"browser":"k","url":"https://example.com/"}`. Use the actual ID and URL. This selects the new tab and returns its share ID.
+3. If access is paused, wait for the user to choose **Allow this site** in the loopin popup and confirm in Chrome. For temporary access, use **Extensions** (puzzle piece) → **loopin** on the new tab. Continue in the same tab after approval. If the user cancels, stop.
+4. Run `loopin snapshot` or call `browser_snapshot` to read the selected page.
 
-1. Open it: `open -b com.semistrict.loopin.browser "<url>"`. It opens in a new selected tab and is shared from the moment it opens; nothing for the user to switch on.
-2. Find it: `loopin tabs` and pick the row whose URL is that page (it may have redirected; match on host and path). A tab can take a moment to appear: list again if it is missing.
-3. Select it: `loopin select <shareId>` prints its snapshot, and later commands without `--tab` go to it.
-4. Work, then finish (see **Working in a tab**).
+## Use an existing tab
 
-To reuse the tab you already selected, `loopin navigate "<url>"` instead of opening a new one.
+Run `loopin tabs` or call `browser_tabs` to list shared tabs. In Chrome, if the desired page is missing, ask the user to click the loopin icon on it and enable **This tab**. Select it with `loopin select <shareId>` or `browser_snapshot` with the `tab` argument. Use `loopin navigate "<url>"` to reuse the selected tab.
 
-## Open a URL with the Chrome extension
-
-1. Open it: `open -a "Google Chrome" "<url>"` (or the user's Chromium browser).
-2. Ask the user to click the loopin toolbar icon on that tab and switch on **This tab**. You cannot share a tab yourself here.
-3. Then `loopin tabs` and `loopin select <shareId>` as above.
-
-Extension access is `activeTab`: same-origin navigation keeps it, but a cross-origin jump (including SSO redirects) pauses it with `ACTIVE_TAB_REQUIRED`. Ask the user to click the loopin icon on the tab once to resume. The page overlay has a **Stop** button: after the user presses it, commands fail with `TAB_NOT_FOUND`. Treat that as the user taking the tab back.
+Same-origin navigation keeps access. A cross-origin jump to a site without permission pauses access with `ACTIVE_TAB_REQUIRED`. Ask the user to click the loopin icon on that tab once to resume. The page overlay has a **Stop** button: after the user presses it, commands fail with `TAB_NOT_FOUND`. Treat that as the user taking the tab back.
 
 ## Working in a tab
 
@@ -38,6 +32,6 @@ Run these checks only when a step above fails:
 
 - **Not signed in** (`loopin status` says so, or commands fail on auth): `loopin login`, then tell the user to confirm the code and fingerprint on Bouncer and approve.
 - **`open -b` can't find the app:** Loopin.app isn't installed or has never been opened. Ask the user to install and open it, or offer the Chrome extension.
-- **`loopin tabs` shows no Loopin browser:** the app is signed out. Ask the user to click the loopin toolbar button in Loopin and **Sign in**.
+- **`loopin browsers` shows no Loopin browser after launch:** check that the app is signed in. Ask the user to click the loopin toolbar button in Loopin and **Sign in**.
 
 When the user states a lasting preference ("always use Chrome for loopin"), save it to memory and follow it from then on.

@@ -45,9 +45,11 @@ const STATE: AgentStateSnapshot = {
 function installChromeStub({
   state,
   permissionGranted,
+  withholdUrl,
 }: {
   state: AgentStateSnapshot;
   permissionGranted: boolean;
+  withholdUrl: boolean;
 }): void {
   const w = window as unknown as {
     __calls: unknown[];
@@ -71,7 +73,10 @@ function installChromeStub({
     },
     tabs: {
       query: async () => [
-        { id: 11, windowId: 1, url: "https://app.acme.dev/", title: "Acme", active: true, status: "complete" },
+        {
+          id: 11, windowId: 1, active: true, status: "complete",
+          ...(!withholdUrl && { url: "https://app.acme.dev/", title: "Acme" }),
+        },
       ],
       update: async (tabId: number, props: unknown) => void w.__calls.push(["tabs.update", tabId, props]),
     },
@@ -138,7 +143,7 @@ const CONTENT_TYPES: Record<string, string> = {
 
 async function openPopup(
   state: AgentStateSnapshot = STATE,
-  options: { permissionGranted?: boolean } = {},
+  options: { permissionGranted?: boolean; withholdUrl?: boolean } = {},
 ): Promise<Page> {
   const page = await browser.newPage({ viewport: { width: 320, height: 200 } });
   await page.route(`${ORIGIN}/**`, (route) => {
@@ -151,15 +156,57 @@ async function openPopup(
   await page.addInitScript(installChromeStub, {
     state,
     permissionGranted: options.permissionGranted ?? false,
+    withholdUrl: options.withholdUrl ?? false,
   });
   await page.goto(`${ORIGIN}/popup.html`);
-  await page.locator("#view-signed-in:not(.hidden)").waitFor();
+  await page.locator("#view-signed-in:not(.hidden), #site-access:not(.hidden)").waitFor();
   return page;
 }
 
 const calls = (page: Page) => page.evaluate(() => (window as unknown as { __calls: unknown[] }).__calls);
 
 describe("extension popup on Chrome APIs", () => {
+  const pendingSite = (site: string): AgentStateSnapshot => ({
+    ...STATE,
+    attachedTabs: [
+      { tabId: 11, activeTabGranted: false, pendingSiteAccess: { stage: "requested", site } },
+      ...STATE.attachedTabs,
+    ],
+  });
+
+  it("requests only the displayed site, and only on an explicit click", async () => {
+    const page = await openPopup(pendingSite("https://app.acme.dev"), { withholdUrl: true });
+    expect(await page.locator("#site-access-site").textContent()).toBe("https://app.acme.dev");
+    expect(await page.locator("#view-signed-in").isVisible()).toBe(false);
+    expect(await calls(page)).toEqual([["sendMessage", { type: "get_state" }]]);
+    await page.getByRole("button", { name: "Allow this site" }).click();
+    await expect.poll(() => calls(page)).toEqual([
+      ["sendMessage", { type: "get_state" }],
+      ["permissions.request", { origins: ["https://app.acme.dev/*"] }],
+      ["window.close"],
+    ]);
+    await page.close();
+  });
+
+  it("cancels only the new share without requesting any permission", async () => {
+    const page = await openPopup(pendingSite("https://app.acme.dev"), { withholdUrl: true });
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await expect.poll(() => calls(page)).toEqual([
+      ["sendMessage", { type: "get_state" }],
+      ["sendMessage", { type: "tab_detach", tabId: 11 }],
+      ["window.close"],
+    ]);
+    await page.close();
+  });
+
+  it("refuses wildcard grants even if a malformed site reaches the popup", async () => {
+    const page = await openPopup(pendingSite("https://*.acme.dev"), { withholdUrl: true });
+    await page.locator("#site-access-allow").click();
+    await page.locator("#error-banner").waitFor();
+    expect(await calls(page)).toEqual([["sendMessage", { type: "get_state" }]]);
+    await page.close();
+  });
+
   it("renders the current tab from chrome.tabs and the brand icon from the extension's icons", async () => {
     const page = await openPopup();
     expect(await page.locator("#current-title").textContent()).toBe("Acme");

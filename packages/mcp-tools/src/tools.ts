@@ -9,6 +9,11 @@ import {
   BrowserNavigateBackCommandSchema,
   BrowserNavigateCommandSchema,
   BrowserNavigateForwardCommandSchema,
+  BrowserOpenTabCommandSchema,
+  BrowserPrefixSchema,
+  ConnectedBrowserSchema,
+  type BrowserCommand,
+  type ConnectedBrowser,
   BrowserPressKeyCommandSchema,
   BrowserSelectOptionCommandSchema,
   BrowserSnapshotCommandSchema,
@@ -24,6 +29,7 @@ import {
   type SharedTabsListing,
   errorResult,
   formatCommandOutcome,
+  formatBrowsers,
   formatSharedTabs,
   textResult,
 } from "./format";
@@ -39,7 +45,7 @@ interface CommandToolSpec {
 }
 
 /**
- * Every browser command exposed as an MCP tool. Inputs come straight from the protocol schemas
+ * Every tab command exposed as an MCP tool. Inputs come straight from the protocol schemas
  * (including their field descriptions), so adding a command to the protocol and a row here is
  * all it takes to expose it on both the hosted and the E2EE CLI MCP servers.
  */
@@ -92,7 +98,7 @@ const COMMAND_TOOLS: readonly CommandToolSpec[] = [
     schema: BrowserNavigateCommandSchema,
     title: "Navigate to a URL",
     description:
-      "Navigate the shared tab to an http(s) URL (same-origin navigations keep activeTab access and return a fresh snapshot; cross-origin navigations revoke activeTab until the user clicks loopin once)",
+      "Navigate the shared tab to an http(s) URL (same-origin navigations keep activeTab access and return a fresh snapshot; cross-origin navigations pause access unless the destination has a site grant)",
     readOnly: false,
   },
   {
@@ -137,6 +143,10 @@ const COMMAND_TOOLS: readonly CommandToolSpec[] = [
 ];
 
 export interface BrowserToolsOptions {
+  browsers: {
+    list(): Promise<ConnectedBrowser[]>;
+    open(command: BrowserCommand, browser?: string): Promise<CommandOutcome>;
+  };
   /** Runs a validated command, on `tab` when the agent named one. */
   runCommand(command: TabCommand, tab?: string): Promise<CallToolResult>;
   /** What the `tab` argument accepts on this transport. */
@@ -164,6 +174,37 @@ function describeIssues(error: z.ZodError): string {
 }
 
 export function registerBrowserTools(server: McpServer, options: BrowserToolsOptions): void {
+  server.registerTool(
+    "browser_list",
+    {
+      title: "List connected browsers",
+      description: "List browsers and their IDs, including browsers with no shared tabs.",
+      inputSchema: {},
+      outputSchema: { browsers: z.array(ConnectedBrowserSchema) },
+      annotations: annotationsFor(true),
+    },
+    async () => {
+      const browsers = await options.browsers.list();
+      return { ...textResult(formatBrowsers(browsers)), structuredContent: { browsers } };
+    },
+  );
+
+  server.registerTool(
+    "browser_open_tab",
+    {
+      title: "Open a new tab",
+      description:
+        "Open and select a new HTTP(S) tab in a connected browser. No shared tab is needed. Wait for site approval if prompted, then take a snapshot.",
+      inputSchema: z.strictObject({
+        url: BrowserOpenTabCommandSchema.shape.url,
+        browser: BrowserPrefixSchema.optional().describe("ID from browser_list. Required when multiple browsers are connected."),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async ({ url, browser }) =>
+      formatCommandOutcome(await options.browsers.open({ type: "browser_open_tab", url }, browser)),
+  );
+
   for (const spec of COMMAND_TOOLS) {
     const type = spec.schema.shape.type.value;
     const { type: _type, ...fields } = spec.schema.shape;

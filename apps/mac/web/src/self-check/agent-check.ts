@@ -17,7 +17,7 @@
  * The app runs a self-check with throwaway storage, so none of this touches the user's state.
  */
 import { AGENT_VERSION, type Agent, type AgentRequest, type AgentStateSnapshot } from "@loopin/browser-agent";
-import type { CommandError, ExtensionToServerMessage, TabCommand, TabCommandResult } from "@loopin/protocol";
+import type { CommandError, ExtensionToServerMessage, TabCommand, AgentCommandResult } from "@loopin/protocol";
 import type { DiagnosticEntry } from "../diagnostics";
 import type { HostBridge, HostEvents, JSONValue, TabInfo } from "../host-bridge";
 import { assert, Checks, measureImage, nextMatch } from "./checks";
@@ -90,7 +90,7 @@ function refFor(yaml: string, role: string, name: string): string {
   return ref;
 }
 
-type Outcome = { ok: true; result: TabCommandResult } | { ok: false; error: CommandError };
+type Outcome = { ok: true; result: AgentCommandResult } | { ok: false; error: CommandError };
 
 export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }: AgentSelfCheckContext): Promise<JSONValue> {
   const checks = new Checks();
@@ -226,7 +226,7 @@ export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }:
 
   /** Dispatches `command` as the backend would and returns the agent's answer. */
   const dispatch = async (tabId: number, command: TabCommand): Promise<Outcome> => {
-    const answer = await backend.dispatch(tabId, command);
+    const answer = await backend.dispatch({ type: "command:dispatch", tabId, command });
     return answer.type === "command:response" ? { ok: true, result: answer.result } : { ok: false, error: answer.error };
   };
 
@@ -254,7 +254,13 @@ export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }:
       return { url: snap.url, title: snap.title, yamlExcerpt: snap.yaml.slice(0, 400) };
     });
 
-  const tabA = await checks.run("tabs.openFixture", () => open(new URL("index.html", fixtureUrl).href, true));
+  const tabA = await checks.run("tabs.openFixture", async () => {
+    const url = new URL("index.html", fixtureUrl).href;
+    const answer = await backend.dispatch({ type: "browser:command", command: { type: "browser_open_tab", url } });
+    if (answer.type === "command:error") throw new Error(answer.error.message);
+    assert(answer.result.type === "tab_opened" && answer.result.activeTabGranted, "new tab is ready");
+    return loaded(answer.result.tabId, `load of ${url}`);
+  });
   if (!tabA) return finish();
   await checks.run("share.everyTab", async () => {
     // Nobody switches the tab on: it is shared because it is open.

@@ -1,3 +1,4 @@
+export * from "./browsers";
 export * from "./commands";
 export * from "./e2ee";
 export * from "./handoff";

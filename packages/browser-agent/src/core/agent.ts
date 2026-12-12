@@ -1,6 +1,6 @@
 import { resolveAgentConfig, type AgentConfig } from "../config";
 import type { BrowserPlatform, Unsubscribe } from "../platform";
-import { createAgentStore, isDeviceSession, type AgentState } from "../state/store";
+import { createAgentStore, isDeviceSession } from "../state/store";
 import { createPageRuntimeClient } from "../tabs/page-runtime-client";
 import { createTabCommandExecutor } from "../tabs/tab-actions";
 import { BrowsishHandoffCancelledError, createBrowsishHandoff } from "./browsish";
@@ -21,17 +21,6 @@ export interface Agent {
   handleRequest: RequestHandler["handle"];
   /** Unsubscribes from the platform, closes the connection and clears every timer. */
   stop(): void;
-}
-
-function shouldKeepConnected(state: AgentState): boolean {
-  return Boolean(
-    state.session &&
-      (isDeviceSession(state.session) ||
-        state.attachedTabs.length > 0 ||
-        state.pairedClients.length > 0 ||
-        state.pendingPairing !== null ||
-        state.e2eeOnly),
-  );
 }
 
 /**
@@ -70,8 +59,8 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     onMessage(message) {
       if (message.type === "connected") {
         void store.saveBrowserPrefix(message.browserPrefix);
-      } else if (message.type === "command:dispatch") {
-        void commands.handleHostedCommand(message.commandId, message.tabId, message.command);
+      } else if (message.type === "command:dispatch" || message.type === "browser:command") {
+        void commands.handleHostedCommand(message);
       } else if (message.type === "relay:request") {
         void relay.handleRelayRequest(message.envelope);
       }
@@ -85,7 +74,7 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     onStatusChange() {
       void indicators.refresh();
     },
-    shouldReconnect: async () => shouldKeepConnected(await store.read()),
+    shouldReconnect: async () => Boolean((await store.read()).session),
   });
 
   const indicators = createActivityIndicators(ctx, () => connection.status);
@@ -146,7 +135,7 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
   if (platform.channel.onHostPermissionsAdded) {
     subscriptions.push(
       platform.channel.onHostPermissionsAdded((origins) => {
-        void sharedTabs.clearGrantedIframeOrigins(origins);
+        void sharedTabs.handleHostPermissionsAdded(origins);
       }),
     );
   }
@@ -156,7 +145,7 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     await sharedTabs.shareOpenTabs();
     const state = await store.read();
     await indicators.refresh();
-    if (shouldKeepConnected(state)) await connection.ensureConnected();
+    if (state.session) await connection.ensureConnected();
   })();
 
   return {

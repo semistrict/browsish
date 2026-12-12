@@ -36,12 +36,7 @@ describe("Chrome MV3 manifest constraints", () => {
 
   it("uses MV3 with activeTab and strictly zero install-time host permissions", () => {
     expect(manifest.manifest_version).toBe(3);
-    expect(manifest.permissions).toContain("activeTab");
-    expect(manifest.permissions).toContain("scripting");
-    expect(manifest.permissions).toContain("storage");
-    expect(manifest.permissions).toContain("cookies");
-    expect(manifest.permissions).not.toContain("tabs");
-    expect(manifest.permissions).not.toContain("<all_urls>");
+    expect(manifest.permissions?.toSorted()).toEqual(["activeTab", "cookies", "scripting", "storage"]);
     expect(manifest.host_permissions).toBeUndefined();
     expect(manifest.optional_host_permissions).toEqual(["*://*/*"]);
     expect(manifest.background?.service_worker).toBe("background.js");

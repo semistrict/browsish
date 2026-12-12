@@ -89,6 +89,10 @@ export const BrowserNavigateCommandSchema = z.object({
     .describe("The http(s) URL to navigate to"),
 });
 
+export const BrowserOpenTabCommandSchema = BrowserNavigateCommandSchema.extend({
+  type: z.literal("browser_open_tab"),
+});
+
 export const BrowserNavigateBackCommandSchema = z.object({
   type: z.literal("browser_navigate_back"),
 });
@@ -170,6 +174,18 @@ export const TabCommandSchema = z.discriminatedUnion("type", [
 
 export type TabCommand = z.infer<typeof TabCommandSchema>;
 
+export type BrowserCommand = z.infer<typeof BrowserOpenTabCommandSchema>;
+export const BrowserCommandRequestSchema = z.object({
+  type: z.literal("browser:command"),
+  command: BrowserOpenTabCommandSchema,
+});
+
+export const AgentCommandSchema = z.discriminatedUnion("type", [
+  ...TabCommandSchema.options,
+  BrowserOpenTabCommandSchema,
+]);
+export type AgentCommand = z.infer<typeof AgentCommandSchema>;
+
 export const SnapshotResultSchema = z.object({
   type: z.literal("snapshot"),
   url: z.string(),
@@ -199,6 +215,14 @@ export const NavigatedResultSchema = z.object({
   note: z.string(),
 });
 
+export const TabOpenedResultSchema = z.object({
+  type: z.literal("tab_opened"),
+  tabId: z.number().int().positive(),
+  shareId: z.string().min(2),
+  activeTabGranted: z.boolean(),
+  note: z.string(),
+});
+
 export const DoneResultSchema = z.object({
   type: z.literal("done"),
 });
@@ -212,6 +236,13 @@ export const TabCommandResultSchema = z.discriminatedUnion("type", [
 ]);
 
 export type TabCommandResult = z.infer<typeof TabCommandResultSchema>;
+
+export type TabOpenedResult = z.infer<typeof TabOpenedResultSchema>;
+export const AgentCommandResultSchema = z.discriminatedUnion("type", [
+  ...TabCommandResultSchema.options,
+  TabOpenedResultSchema,
+]);
+export type AgentCommandResult = z.infer<typeof AgentCommandResultSchema>;
 
 export const CommandErrorCodeSchema = z.enum([
   "ACTIVE_TAB_REQUIRED",

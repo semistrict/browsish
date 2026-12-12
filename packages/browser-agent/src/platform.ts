@@ -33,7 +33,7 @@ export type TabAccessModel = "activeTab" | "permanent";
 /**
  * Which tabs the agent may use.
  *
- * - `"chosen"` (Chrome): only the tabs the user shares one by one from the popup.
+ * - `"chosen"` (Chrome): user-selected tabs and new tabs opened from those shares.
  * - `"everyTab"` (native browser): the browser exists to be shared with agents, so every tab is
  *   shared, from the moment it opens, for as long as the user is signed in. There is nothing to
  *   switch off: the popup offers no per-tab switch and the page overlay no Stop button.
@@ -88,8 +88,13 @@ export interface BrowserTabs {
   list(): Promise<TabInfo[]>;
   /** Rejects when the tab no longer exists. */
   get(tabId: number): Promise<TabInfo>;
-  /** Opens `url` in a new foreground tab (used to show Bouncer's sign-in page). */
-  create(url: string): Promise<void>;
+  /** Opens a foreground tab. Creation alone does not share the tab. */
+  create(url: string): Promise<TabInfo>;
+  /** Signal a request for the tab's current top-level site, if supported. */
+  requestSiteAccess?(tabId: number): Promise<void>;
+  /** Open the extension's permission UI only if this tab is still active. */
+  showSiteAccessPopup?(tabId: number): Promise<void>;
+  cancelSiteAccessRequest?(tabId: number): Promise<void>;
   /** Loads `url` in the tab. Resolves once the navigation has started, not when it completes. */
   navigate(tabId: number, url: string): Promise<void>;
   onUpdated(listener: (tabId: number, change: TabChangeInfo, tab: TabInfo) => void): Unsubscribe;
@@ -184,8 +189,7 @@ export interface AgentChannel {
    */
   onBrowsishHandoffReady?(listener: (tab: TabDescriptor, handoffId: string) => void): Unsubscribe;
   /**
-   * Fires when the user grants optional origin host permissions (e.g. for cross-origin iframes),
-   * so cached blocked-iframe notices can clear immediately.
+   * Optional site grants resume pending new tabs and clear blocked iframe notices.
    */
   onHostPermissionsAdded?(listener: (origins: string[]) => void): Unsubscribe;
 }

@@ -420,7 +420,7 @@ describe("page runtime & on-page visual indicator", () => {
             status: "complete",
             active: true,
           }),
-          create: async () => undefined,
+          create: async () => { throw new Error("Unexpected tab creation"); },
           navigate: async () => undefined,
           onUpdated: () => () => undefined,
           onRemoved: () => () => undefined,

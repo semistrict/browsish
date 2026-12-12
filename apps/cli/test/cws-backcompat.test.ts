@@ -97,7 +97,8 @@ describe("@loopin/cli backwards compatibility with prior CWS releases", () => {
 
         const rawPayload = opened.payload as { type?: string; command?: { type?: string } };
         let responsePayload: unknown;
-        if (rawPayload.type === "tab:command" && rawPayload.command?.type === "browser_done") {
+        if (rawPayload.type === "browser:command" ||
+            (rawPayload.type === "tab:command" && rawPayload.command?.type === "browser_done")) {
           // Exact behavior of CWS 0.4.0-0.6.1 handleEncryptedRpc on unknown command:
           // EncryptedRpcRequestSchema.safeParse fails -> INVALID_COMMAND
           responsePayload = {
@@ -199,6 +200,10 @@ describe("@loopin/cli backwards compatibility with prior CWS releases", () => {
     const done = await run(["done", "Finished"]);
     expect(done.code).toBe(1);
     expect(done.stderr).toContain("INVALID_COMMAND");
+
+    const open = await run(["open", "https://new.test/"]);
+    expect(open.code).toBe(1);
+    expect(open.stderr).toContain("UPGRADE_REQUIRED");
   });
 
   it("loads a pre-0.6.0 CLI config.json (TokenSession without kind or issuer) without data loss", async () => {

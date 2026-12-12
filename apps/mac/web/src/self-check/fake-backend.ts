@@ -8,11 +8,14 @@ import {
   ExtensionToServerMessageSchema,
   type ExtensionToServerMessage,
   type ServerToExtensionMessage,
-  type TabCommand,
+  type HostedCommand,
 } from "@loopin/protocol";
 import { nextMatch } from "./checks";
 
 type Sent = ExtensionToServerMessage;
+type CommandTarget = {
+  [K in HostedCommand["type"]]: Omit<Extract<HostedCommand, { type: K }>, "commandId">;
+}[HostedCommand["type"]];
 export type CommandAnswer = Extract<Sent, { type: "command:response" | "command:error" }>;
 
 export class FakeBackend {
@@ -49,10 +52,13 @@ export class FakeBackend {
   }
 
   /**
-   * Sends a `command:dispatch` and resolves with the agent's `command:response` or `command:error`.
+   * Sends a browser or tab command and resolves with the agent's `command:response` or `command:error`.
    * Rejects if none arrives within `deadlineMs` (the backend's own command timeout is 60s).
    */
-  dispatch(tabId: number, command: TabCommand, deadlineMs = 60_000): Promise<CommandAnswer> {
+  dispatch(
+    target: CommandTarget,
+    deadlineMs = 60_000,
+  ): Promise<CommandAnswer> {
     const commandId = `self-check-${this.nextCommandId++}`;
     const answer = nextMatch(
       (listener: (message: Sent) => void) => this.onMessage(listener),
@@ -60,10 +66,10 @@ export class FakeBackend {
         (message.type === "command:response" || message.type === "command:error") && message.commandId === commandId
           ? message
           : undefined,
-      `answer to ${command.type}`,
+      `answer to ${target.command.type}`,
       deadlineMs,
     );
-    this.serverSends({ type: "command:dispatch", commandId, tabId, command });
+    this.serverSends({ ...target, commandId });
     return answer;
   }
 

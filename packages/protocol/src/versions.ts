@@ -7,7 +7,7 @@
  * clean Upgrade Required response.
  */
 
-import type { CommandError, TabCommand, TabCommandResult } from "./commands";
+import type { AgentCommand, CommandError, TabCommand, TabCommandResult } from "./commands";
 
 export const EXTENSION_ID = "bckkdkglbcghhkppcpdigcpgjccdggig" as const;
 
@@ -260,8 +260,10 @@ export interface CommandRequirement {
  * unknown option is stripped, so the command silently does less (a viewport screenshot instead of
  * an element's). Callers that know the connected release refuse such commands up front.
  */
-export function commandRequirement(command: TabCommand): CommandRequirement | null {
+export function commandRequirement(command: AgentCommand): CommandRequirement | null {
   switch (command.type) {
+    case "browser_open_tab":
+      return { version: "0.11.0", feature: "browser_open_tab" };
     case "browser_done":
       return { version: "0.7.0", feature: "browser_done" };
     case "browser_take_screenshot":

@@ -13,6 +13,12 @@ import {
   RelaySendResponseSchema,
   base64UrlDecode,
   buildCliDeviceKeys,
+  commandRequirement,
+  selectBrowser,
+  upgradeRequiredError,
+  type AgentCommandResult,
+  type BrowserCommand,
+  type ConnectedBrowser,
   extractCertifiedBrowserPeer,
   formatKeyFingerprint,
   openPairAckEnvelope,
@@ -30,7 +36,6 @@ import {
   type RelayPeerInfo,
   type RelaySendResponse,
   type TabCommand,
-  type TabCommandResult,
 } from "@loopin/protocol";
 import {
   isCliDeviceSession,
@@ -49,10 +54,8 @@ export interface ListedTab extends EncryptedTabInfo {
   browserName: string;
 }
 
-export interface ResolvedBrowserPeer {
+export interface ResolvedBrowserPeer extends ConnectedBrowser {
   authMode: "bouncer-cert" | "manual-pair";
-  browserPrefix: string;
-  browserName: string;
   browserKeyId: string;
   browserKemPublicKey: string;
   browserSignPublicKey: string;
@@ -75,7 +78,7 @@ export type ExecuteCommandOutcome =
       browserPrefix: string;
       tabId: number;
       shareId: string;
-      result: TabCommandResult;
+      result: AgentCommandResult;
     }
   | {
       ok: false;
@@ -533,6 +536,44 @@ export class LoopinRelayClient {
     return EncryptedRpcResponseSchema.parse(opened.payload);
   }
 
+  async listBrowsers(): Promise<ConnectedBrowser[]> {
+    const { browsers } = await this.resolveOnlineBrowsers();
+    return Array.from(browsers.values(), ({ browserPrefix, browserName }) => ({ browserPrefix, browserName }));
+  }
+
+  async openTab(command: BrowserCommand, browserPrefix?: string): Promise<ExecuteCommandOutcome> {
+    const { browsers } = await this.resolveOnlineBrowsers();
+    const selected = selectBrowser([...browsers.values()], browserPrefix);
+    if (!selected.ok) return selected;
+
+    // Browser commands never enumerate tabs or retry against a different browser.
+    const response = await this.sendEncryptedRpc(selected.browser, { type: "browser:command", command });
+    if (response.type === "tab_opened") {
+      return this.selectResult(selected.browser, response);
+    }
+    if (response.type === "tab:command:error" || response.type === "browser:command:error") {
+      // Pre-0.11 agents decode unknown encrypted RPCs as an invalid tab command.
+      const requirement = commandRequirement(command);
+      if (response.type === "tab:command:error" && response.error.code === "INVALID_COMMAND" && requirement) {
+        return { ok: false, error: upgradeRequiredError(requirement) };
+      }
+      return { ok: false, error: response.error };
+    }
+    return { ok: false, error: { code: "EXECUTION_FAILED", message: "Unexpected response to open tab." } };
+  }
+
+  private selectResult(
+    { browserPrefix }: ConnectedBrowser,
+    response: Extract<EncryptedRpcResponse, { type: "tab_opened" | "tab:command:result" }>,
+  ): ExecuteCommandOutcome {
+    const { tabId, shareId } = response;
+    const result = response.type === "tab_opened" ? response : response.result;
+    const latest = this.store.load();
+    latest.currentTab = { browserPrefix, tabId, shareId };
+    this.store.save(latest);
+    return { ok: true, browserPrefix, tabId, shareId, result };
+  }
+
   async listTabs(): Promise<TabsListOutcome> {
     const cfg = this.store.load();
     const { onlinePeers, browsers, unpairedOnlinePrefixes } = await this.resolveOnlineBrowsers();
@@ -698,7 +739,7 @@ export class LoopinRelayClient {
               : {
                   code: "TAB_NOT_FOUND",
                   message:
-                    "No browser tab is shared. Open the loopin extension popup on a tab and switch it on.",
+                    "No browser tab is shared. Use 'loopin open <url>' or share an existing tab.",
                 },
         };
       }
@@ -732,20 +773,7 @@ export class LoopinRelayClient {
       // The relay is blind, so no one checked the browser's release before sending.
       const outdated = outdatedAgentError(command, rpcRes.result);
       if (outdated) return { ok: false, error: outdated };
-      const latest = this.store.load();
-      latest.currentTab = {
-        browserPrefix: targetBrowser.browserPrefix,
-        tabId: rpcRes.tabId,
-        shareId: rpcRes.shareId,
-      };
-      this.store.save(latest);
-      return {
-        ok: true,
-        browserPrefix: targetBrowser.browserPrefix,
-        tabId: rpcRes.tabId,
-        shareId: rpcRes.shareId,
-        result: rpcRes.result,
-      };
+      return this.selectResult(targetBrowser, rpcRes);
     }
 
     if (rpcRes.type === "tab:command:error") {

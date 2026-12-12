@@ -604,7 +604,21 @@ button.row-text:hover .row-title {
   flex: 1;
 }
 
-/* Signed-out */
+#site-access-site {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+#site-access-heading {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+/* Welcome and approval panels */
 .intro {
   display: flex;
   flex-direction: column;

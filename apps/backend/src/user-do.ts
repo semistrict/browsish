@@ -4,23 +4,27 @@ import {
   commandRequirement,
   ExtensionToServerMessageSchema,
   LAST_UNVERSIONED_EXTENSION_VERSION,
-  TabCommandResultSchema,
+  AgentCommandResultSchema,
   formatTabShareId,
   isSemverAtLeast,
   parseTabShareId,
-  TabCommandSchema,
+  AgentCommandSchema,
+  selectBrowser,
   upgradeRequiredError,
   type AttachedTab,
   type CommandError,
   type CommandRecord,
   type ExecuteCommandRequest,
+  type HostedCommand,
   type RecentTabDetach,
   type RelayPeerInfo,
   type RelaySendRequest,
   type RelaySendResponse,
   type ServerToExtensionMessage,
-  type TabCommand,
-  type TabCommandResult,
+  type AgentCommand,
+  type AgentCommandResult,
+  type BrowserCommand,
+  type ConnectedBrowser,
   type TabDetachReason,
   type UserStatus,
 } from "@loopin/protocol";
@@ -31,6 +35,8 @@ interface SocketAttachment {
   browserPrefix: string;
   connectedAt: number;
   deviceCert?: string;
+  /** Present only while this connection advertises hosted browser commands. */
+  hostedName?: string;
   extensionVersion?: string;
   extensionVersionExplicit?: boolean;
 }
@@ -51,6 +57,15 @@ function isKnownOlderThan(att: SocketAttachment | null, required: string): boole
   return predatesDeviceCerts
     ? isSemverAtLeast(required, "0.6.0")
     : !isSemverAtLeast(LAST_UNVERSIONED_EXTENSION_VERSION, required);
+}
+
+interface BrowserConnection {
+  ws: WebSocket;
+  attachment: SocketAttachment;
+}
+
+function newCommandId(): string {
+  return `cmd_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
 }
 
 interface PendingWaiter {
@@ -235,11 +250,14 @@ export class UserDO extends DurableObject<Env> {
     const extensionVersion = request.headers.get("x-loopin-extension-version") ?? undefined;
     const extensionVersionExplicit =
       request.headers.get("x-loopin-extension-version-explicit") === "1";
+    const browserPrefix = this.assignBrowserPrefix(browserId, now);
+    const previous = this.connectedBrowsers().get(browserPrefix);
     const attachment: SocketAttachment = {
       connectionId,
       userSub,
-      browserPrefix: this.assignBrowserPrefix(browserId, now),
-      connectedAt: now,
+      browserPrefix,
+      // A reconnect can land in the same millisecond as the socket it supersedes.
+      connectedAt: previous ? Math.max(now, previous.attachment.connectedAt + 1) : now,
       ...(extensionVersion ? { extensionVersion, extensionVersionExplicit } : {}),
     };
 
@@ -290,7 +308,7 @@ export class UserDO extends DurableObject<Env> {
   async getStatus(userSub: string): Promise<UserStatus> {
     this.setUserSub(userSub);
     this.pruneStaleTabs();
-    const extensionConnections = this.ctx.getWebSockets("extension").length;
+    const extensionConnections = this.connectedBrowsers().size;
     const tabs = this.readAttachedTabs();
     const currentTabKey = this.resolveCurrentTabKey(tabs);
     const recentDetaches = this.readRecentDetaches();
@@ -322,7 +340,7 @@ export class UserDO extends DurableObject<Env> {
       };
     }
     this.setCurrentTabKey(chosen.tabKey);
-    const extensionConnections = this.ctx.getWebSockets("extension").length;
+    const extensionConnections = this.connectedBrowsers().size;
     return {
       ok: true,
       status: {
@@ -345,29 +363,11 @@ export class UserDO extends DurableObject<Env> {
   // ---------------------------------------------------------------------------
 
   async listRelayPeers(): Promise<RelayPeerInfo[]> {
-    const newestByPrefix = new Map<
-      string,
-      { connectionId: string; connectedAt: number; deviceCert?: string }
-    >();
-    for (const ws of this.ctx.getWebSockets("extension")) {
-      const att = ws.deserializeAttachment() as SocketAttachment | null;
-      if (!att?.browserPrefix || !att.connectionId) continue;
-      const existing = newestByPrefix.get(att.browserPrefix);
-      if (!existing || att.connectedAt >= existing.connectedAt) {
-        newestByPrefix.set(att.browserPrefix, {
-          connectionId: att.connectionId,
-          connectedAt: att.connectedAt,
-          deviceCert: att.deviceCert,
-        });
-      }
-    }
-    return Array.from(newestByPrefix.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([browserPrefix, info]) => ({
-        browserPrefix,
-        connectionId: info.connectionId,
-        ...(info.deviceCert ? { deviceCert: info.deviceCert } : {}),
-      }));
+    return Array.from(this.connectedBrowsers().values(), ({ attachment }) => ({
+      browserPrefix: attachment.browserPrefix,
+      connectionId: attachment.connectionId,
+      ...(attachment.deviceCert ? { deviceCert: attachment.deviceCert } : {}),
+    }));
   }
 
   async relayEnvelope(request: RelaySendRequest): Promise<RelaySendResponse> {
@@ -381,7 +381,7 @@ export class UserDO extends DurableObject<Env> {
       };
     }
 
-    const target = this.findSocketByBrowserPrefix(request.browserPrefix);
+    const target = this.connectedBrowsers().get(request.browserPrefix);
     if (!target) {
       return {
         ok: false,
@@ -447,11 +447,41 @@ export class UserDO extends DurableObject<Env> {
     });
   }
 
+  private hostedBrowsers(connections: Map<string, BrowserConnection>): ConnectedBrowser[] {
+    return Array.from(connections.values()).flatMap(({ attachment: { browserPrefix, hostedName } }) =>
+      hostedName ? [{ browserPrefix, browserName: hostedName }] : [],
+    );
+  }
+
+  async listBrowsers(): Promise<ConnectedBrowser[]> {
+    return this.hostedBrowsers(this.connectedBrowsers());
+  }
+
+  async executeBrowserCommand(command: BrowserCommand, browserPrefix?: string): Promise<CommandRecord> {
+    const commandId = newCommandId();
+    const connections = this.connectedBrowsers();
+    const selected = selectBrowser(this.hostedBrowsers(connections), browserPrefix);
+    if (!selected.ok) {
+      // Older releases cannot announce browser commands. Explain how to enable them
+      // when the named (or only) connected browser predates this command.
+      const candidate = browserPrefix === undefined
+        ? (connections.size === 1 ? connections.values().next().value : undefined)
+        : connections.get(browserPrefix);
+      const requirement = commandRequirement(command);
+      const error = candidate && requirement && isKnownOlderThan(candidate.attachment, requirement.version)
+        ? upgradeRequiredError(requirement)
+        : selected.error;
+      return this.persistImmediateFailure(commandId, null, null, command, error, Date.now());
+    }
+    const { ws, attachment } = connections.get(selected.browser.browserPrefix)!;
+    return this.dispatch(ws, attachment.connectionId, { type: "browser:command", commandId, command });
+  }
+
   async executeCommand(request: ExecuteCommandRequest): Promise<CommandRecord> {
     this.pruneStaleTabs();
 
     const now = Date.now();
-    const commandId = `cmd_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const commandId = newCommandId();
     const targetTab = this.selectTargetTab(request.tabKey);
 
     if (!targetTab) {
@@ -461,7 +491,7 @@ export class UserDO extends DurableObject<Env> {
             code: "TAB_NOT_FOUND",
             message: request.tabKey
               ? `Tab ${request.tabKey} is not shared in this user session`
-              : "No browser tab is shared. Ask the user to click the loopin extension icon on a tab and click 'Share this tab'.",
+              : "No tab is shared. Open a new tab with browser_open_tab or ask the user to share an existing tab.",
           }
         : {
             code: "EXTENSION_OFFLINE",
@@ -486,7 +516,7 @@ export class UserDO extends DurableObject<Env> {
         {
           code: "ACTIVE_TAB_REQUIRED",
           message:
-            "activeTab permission was revoked (for example after navigation). Ask the user to click the loopin extension icon once on the tab to resume access.",
+            "Tab access is paused. Ask the user to approve the loopin popup or click Extensions (puzzle piece) → loopin on this tab for temporary access.",
         },
         now,
       );
@@ -511,31 +541,40 @@ export class UserDO extends DurableObject<Env> {
       );
     }
 
+    return this.dispatch(
+      extensionSocket,
+      targetTab.connection_id,
+      { type: "command:dispatch", commandId, tabId: targetTab.tab_id, command: request.command },
+      request.timeoutMs,
+    );
+  }
+
+  private async dispatch(
+    extensionSocket: WebSocket,
+    connectionId: string,
+    dispatch: HostedCommand,
+    timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
+  ): Promise<CommandRecord> {
+    const { commandId, command } = dispatch;
+    const tabId = dispatch.type === "command:dispatch" ? dispatch.tabId : null;
+    const tabKey = tabId === null ? null : makeTabKey(connectionId, tabId);
+    const now = Date.now();
     const socketAttachment = extensionSocket.deserializeAttachment() as SocketAttachment | null;
-    const requirement = commandRequirement(request.command);
+    const requirement = commandRequirement(command);
     if (requirement && isKnownOlderThan(socketAttachment, requirement.version)) {
-      return this.persistImmediateFailure(
-        commandId,
-        targetTab.tab_key,
-        targetTab.tab_id,
-        request.command,
-        upgradeRequiredError(requirement),
-        now,
-      );
+      return this.persistImmediateFailure(commandId, tabKey, tabId, command, upgradeRequiredError(requirement), now);
     }
 
     this.ctx.storage.sql.exec(
       `INSERT INTO commands (id, tab_key, tab_id, command_json, status, result_json, error_code, error_message, created_at, completed_at)
        VALUES (?, ?, ?, ?, 'pending', NULL, NULL, NULL, ?, NULL)`,
       commandId,
-      targetTab.tab_key,
-      targetTab.tab_id,
-      JSON.stringify(request.command),
+      tabKey,
+      tabId,
+      JSON.stringify(command),
       now,
     );
     this.trimCommandHistory();
-
-    const timeoutMs = request.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
 
     return new Promise<CommandRecord>((resolve) => {
       const timer = setTimeout(() => {
@@ -543,7 +582,7 @@ export class UserDO extends DurableObject<Env> {
         const completedAt = Date.now();
         const error: CommandError = {
           code: "COMMAND_TIMEOUT",
-          message: `Tab command timed out after ${timeoutMs}ms`,
+          message: `Command timed out after ${timeoutMs}ms`,
         };
         this.ctx.storage.sql.exec(
           `UPDATE commands
@@ -556,9 +595,9 @@ export class UserDO extends DurableObject<Env> {
         );
         resolve({
           id: commandId,
-          tabKey: targetTab.tab_key,
-          tabId: targetTab.tab_id,
-          command: request.command,
+          tabKey,
+          tabId,
+          command,
           status: "timeout",
           result: null,
           error,
@@ -568,17 +607,10 @@ export class UserDO extends DurableObject<Env> {
       }, timeoutMs);
 
       this.pendingWaiters.set(commandId, {
-        connectionId: targetTab.connection_id,
+        connectionId,
         timer,
         resolve,
       });
-
-      const dispatch: ServerToExtensionMessage = {
-        type: "command:dispatch",
-        commandId,
-        tabId: targetTab.tab_id,
-        command: request.command,
-      };
 
       try {
         extensionSocket.send(JSON.stringify(dispatch));
@@ -604,9 +636,9 @@ export class UserDO extends DurableObject<Env> {
         );
         resolve({
           id: commandId,
-          tabKey: targetTab.tab_key,
-          tabId: targetTab.tab_id,
-          command: request.command,
+          tabKey,
+          tabId,
+          command,
           status: "failed",
           result: null,
           error,
@@ -639,6 +671,12 @@ export class UserDO extends DurableObject<Env> {
     const now = Date.now();
 
     switch (msg.type) {
+      case "browser:announce": {
+        attachment.hostedName = msg.browserName;
+        ws.serializeAttachment(attachment);
+        return;
+      }
+
       case "tab:attached": {
         const tabKey = makeTabKey(attachment.connectionId, msg.tab.tabId);
         this.ctx.storage.sql.exec(
@@ -707,16 +745,24 @@ export class UserDO extends DurableObject<Env> {
       }
 
       case "command:response": {
+        if (this.pendingWaiters.get(msg.commandId)?.connectionId !== attachment.connectionId) return;
+        if (msg.result.type === "tab_opened") {
+          const key = makeTabKey(attachment.connectionId, msg.result.tabId);
+          if (this.queryTab("WHERE tab_key = ?", key)) this.setCurrentTabKey(key);
+        }
         this.completePendingCommand(msg.commandId, msg.result, null);
         return;
       }
 
       case "command:error": {
+        if (this.pendingWaiters.get(msg.commandId)?.connectionId !== attachment.connectionId) return;
         this.completePendingCommand(msg.commandId, null, msg.error);
         return;
       }
 
       case "tabs:clear_plaintext": {
+        delete attachment.hostedName;
+        ws.serializeAttachment(attachment);
         this.ctx.storage.sql.exec(
           `DELETE FROM attached_tabs WHERE connection_id = ?`,
           attachment.connectionId,
@@ -760,7 +806,7 @@ export class UserDO extends DurableObject<Env> {
 
   private completePendingCommand(
     commandId: string,
-    result: TabCommandResult | null,
+    result: AgentCommandResult | null,
     error: CommandError | null,
   ): void {
     const completedAt = Date.now();
@@ -906,7 +952,7 @@ export class UserDO extends DurableObject<Env> {
     commandId: string,
     tabKey: string | null,
     tabId: number | null,
-    command: TabCommand,
+    command: AgentCommand,
     error: CommandError,
     now: number,
   ): CommandRecord {
@@ -1156,18 +1202,18 @@ export class UserDO extends DurableObject<Env> {
     return sockets[0] ?? null;
   }
 
-  private findSocketByBrowserPrefix(
-    browserPrefix: string,
-  ): { ws: WebSocket; attachment: SocketAttachment } | null {
-    let newest: { ws: WebSocket; attachment: SocketAttachment } | null = null;
+  /** A reconnect can overlap the old socket. Discovery and both transports use the same winner. */
+  private connectedBrowsers(): Map<string, BrowserConnection> {
+    const newest = new Map<string, BrowserConnection>();
     for (const ws of this.ctx.getWebSockets("extension")) {
-      const att = ws.deserializeAttachment() as SocketAttachment | null;
-      if (!att || att.browserPrefix !== browserPrefix) continue;
-      if (!newest || att.connectedAt >= newest.attachment.connectedAt) {
-        newest = { ws, attachment: att };
+      const attachment = ws.deserializeAttachment() as SocketAttachment | null;
+      if (!attachment?.browserPrefix || !attachment.connectionId) continue;
+      const previous = newest.get(attachment.browserPrefix);
+      if (!previous || attachment.connectedAt >= previous.attachment.connectedAt) {
+        newest.set(attachment.browserPrefix, { ws, attachment });
       }
     }
-    return newest;
+    return new Map([...newest].sort(([a], [b]) => a.localeCompare(b)));
   }
 
   private sendToSocket(ws: WebSocket, payload: unknown): void {
@@ -1197,9 +1243,9 @@ export class UserDO extends DurableObject<Env> {
   }
 
   private rowToCommandRecord(row: CommandRow): CommandRecord {
-    const parsedCommand = TabCommandSchema.parse(JSON.parse(row.command_json));
+    const parsedCommand = AgentCommandSchema.parse(JSON.parse(row.command_json));
     const parsedResult = row.result_json
-      ? TabCommandResultSchema.parse(JSON.parse(row.result_json))
+      ? AgentCommandResultSchema.parse(JSON.parse(row.result_json))
       : null;
 
     const error: CommandError | null =

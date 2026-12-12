@@ -24,6 +24,12 @@ export interface LocalAttachedTab extends TabDescriptor {
    * `activeTab` hosts it turns false when a cross-origin navigation revokes the grant.
    */
   activeTabGranted: boolean;
+  /** Local-only state for an agent-created tab awaiting its first load or per-site approval. */
+  pendingSiteAccess?: {
+    stage: "loading" | "requested" | "toolbar";
+    /** Exact scheme and host requested by the agent. Chrome may hide a redirect destination. */
+    site?: string;
+  };
   /** Local-only recent agent command timestamps for toolbar/popup indicators. */
   activity?: TabActivity;
   /**

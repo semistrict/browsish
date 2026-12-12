@@ -67,7 +67,7 @@ export function createMacPlatform({ bridge, coreSlot, loadPageRuntime }: MacPlat
       list: async () => (await call("tabs.list")).map(toTabInfo),
       get: async (tabId) => toTabInfo(await call("tabs.get", { tabId })),
       async create(url) {
-        await call("tabs.create", { url });
+        return toTabInfo(await call("tabs.create", { url }));
       },
       async navigate(tabId, url) {
         await call("tabs.navigate", { tabId, url });

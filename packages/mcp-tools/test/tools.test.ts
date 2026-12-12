@@ -1,7 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { TabCommandSchema, type TabCommand } from "@loopin/protocol";
+import { AgentCommandSchema, type AgentCommand } from "@loopin/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   type BrowserToolsOptions,
@@ -23,9 +23,18 @@ const LISTING: SharedTabsListing = {
 let client: Client | undefined;
 
 async function connect(overrides: Partial<BrowserToolsOptions> = {}) {
-  const calls: Array<{ command: TabCommand; tab?: string }> = [];
+  const calls: Array<{ command: AgentCommand; tab?: string; browser?: string }> = [];
   const server = new McpServer({ name: "test", version: "0.0.0" });
   registerBrowserTools(server, {
+    browsers: {
+      async list() {
+        return [{ browserPrefix: "k", browserName: "Chrome" }];
+      },
+      async open(command, browser) {
+        calls.push({ command, browser });
+        return { ok: true, result: { type: "tab_opened", tabId: 3, shareId: "k3", activeTabGranted: true, note: "Ready." } };
+      },
+    },
     tabParamDescription: "Tab to act on",
     async runCommand(command, tab) {
       calls.push({ command, tab });
@@ -57,11 +66,11 @@ afterEach(async () => {
 });
 
 describe("registerBrowserTools", () => {
-  it("exposes every protocol command as a tool, plus browser_tabs", async () => {
+  it("exposes every protocol command as a tool, plus browser and tab discovery", async () => {
     const { client } = await connect();
     const names = (await client.listTools()).tools.map((tool) => tool.name).sort();
-    const commandTypes = TabCommandSchema.options.map((schema) => schema.shape.type.value);
-    expect(names).toEqual([...commandTypes, "browser_tabs"].sort());
+    const commandTypes = AgentCommandSchema.options.map((schema) => schema.shape.type.value);
+    expect(names).toEqual([...commandTypes, "browser_list", "browser_tabs"].sort());
   });
 
   it("documents tool inputs with the protocol's field descriptions", async () => {
@@ -93,6 +102,22 @@ describe("registerBrowserTools", () => {
     expect(result.isError).toBe(true);
     expect(text(result)).toBe("Error: Either time, text, or textGone must be provided");
     expect(calls).toEqual([]);
+  });
+
+  it("discovers browsers independently and only opens web URLs on a browser target", async () => {
+    const { client, calls } = await connect();
+    const listed = await client.callTool({ name: "browser_list", arguments: {} });
+    expect(text(listed)).toContain("Chrome browser=k");
+    expect(listed.structuredContent).toEqual({ browsers: [{ browserPrefix: "k", browserName: "Chrome" }] });
+    for (const url of ["file:///tmp/local", "javascript:void(0)", "chrome://settings", "invalid"]) {
+      const result = await client.callTool({ name: "browser_open_tab", arguments: { url } });
+      expect(result.isError).toBe(true);
+    }
+    const url = "https://new.test/";
+    const stale = await client.callTool({ name: "browser_open_tab", arguments: { tab: "k3", url } });
+    expect(stale.isError).toBe(true);
+    await client.callTool({ name: "browser_open_tab", arguments: { browser: "k", url } });
+    expect(calls).toEqual([{ command: { type: "browser_open_tab", url }, browser: "k" }]);
   });
 
   it("lists shared tabs and reports selection failures", async () => {

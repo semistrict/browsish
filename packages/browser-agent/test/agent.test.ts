@@ -1,6 +1,15 @@
 /** The agent core driven end to end through a fake platform and a fake backend WebSocket. */
 import { deviceKeysFingerprint } from "@bouncer/client/device";
-import { BrowserIdentitySchema, WS_CLOSE_UPGRADE_REQUIRED, buildBrowserDeviceKeys } from "@loopin/protocol";
+import {
+  BrowserIdentitySchema,
+  EncryptedEnvelopeSchema,
+  WS_CLOSE_UPGRADE_REQUIRED,
+  buildBrowserDeviceKeys,
+  generateBrowserIdentity,
+  generateCliIdentity,
+  openRpcResponseEnvelope,
+  sealRpcRequestEnvelope,
+} from "@loopin/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentStateSnapshot } from "../src/agent-api";
 import { startAgent, type Agent } from "../src/core/agent";
@@ -430,6 +439,191 @@ describe("shared tabs across browser sessions", () => {
 
     const state = await boot(browser);
     expect(state.attachedTabs).toEqual([]);
+  });
+});
+
+describe("opening a new tab", () => {
+  const url = "https://new.test/page";
+  const open = async (socket: FakeWebSocket, granted: boolean) => {
+    socket.serverSends({
+      type: "browser:command",
+      commandId: "open",
+      command: { type: "browser_open_tab", url },
+    });
+    await vi.waitFor(() => expect(socket.messages()).toContainEqual({
+      type: "command:response",
+      commandId: "open",
+      ok: true,
+      result: expect.objectContaining({ type: "tab_opened", tabId: 8, shareId: "k8", activeTabGranted: granted }),
+    }));
+  };
+
+  it("announces the browser and opens with no shares, leaving existing tabs private", async () => {
+    const { browser, socket } = await connectedAgent("activeTab");
+    await vi.waitFor(() =>
+      expect(socket.messages()).toContainEqual({ type: "browser:announce", browserName: "FakeBrowser" }),
+    );
+    await open(socket, false);
+    expect(browser.storageData.get("loopin_attached_tabs")).toMatchObject([{ tabId: 8, activeTabGranted: false }]);
+    expect(browser.tabsById.get(TAB)?.url).toBe(TAB_URL);
+    expect(browser.lastRender(TAB)).toBeUndefined();
+    expect(JSON.stringify(socket.messages())).not.toContain(TAB_URL);
+  });
+
+  it("shows the approval once after loading, with only the requested scheme and host stored locally", async () => {
+    const { browser, socket } = await connectedAgent("activeTab");
+    const popup = vi.fn(async () => {});
+    browser.platform.tabs.showSiteAccessPopup = popup;
+    browser.platform.tabs.create = async (url) => {
+      const child = browser.openTab(8, url);
+      child.granted = false;
+      child.status = "loading";
+      return browser.platform.tabs.get(8);
+    };
+    socket.serverSends({
+      type: "browser:command", commandId: "open",
+      command: { type: "browser_open_tab", url: "https://new.test:8443/path?search=hello" },
+    });
+    await vi.waitFor(() => expect(browser.lastRender(8)?.mode).toBe("paused"));
+    expect(popup).not.toHaveBeenCalled();
+    browser.tabsById.get(8)!.status = "complete";
+    browser.emitRawUpdate(8, { status: "complete" }, await browser.platform.tabs.get(8));
+    await vi.waitFor(() => expect(popup).toHaveBeenCalledWith(8));
+    expect(popup).toHaveBeenCalledTimes(1);
+    expect(storedTab(browser)?.pendingSiteAccess).toEqual({ stage: "requested", site: "https://new.test" });
+    expect(JSON.stringify(socket.messages())).not.toContain("new.test");
+    expect(browser.injections).toEqual([]);
+  });
+
+  it("opens through the encrypted browser route without exposing the tab or URL to the relay", async () => {
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: true });
+    const identity = await generateBrowserIdentity();
+    const cli = await generateCliIdentity();
+    browser.storageData.set("loopin_e2ee_identity", identity);
+    browser.storageData.set("loopin_paired_clients", [{
+      keyId: cli.keyId, signPublicKey: cli.signPublicKey, name: "Laptop", fingerprint: "test", pairedAt: Date.now(),
+    }]);
+    browser.grantedOrigins.add(new URL(url).origin);
+    const request = await sealRpcRequestEnvelope({
+      cliIdentity: cli,
+      browserKeyId: identity.keyId,
+      browserKemPublicKey: identity.kemPublicKey,
+      payload: { type: "browser:command", command: { type: "browser_open_tab", url } },
+    });
+    socket.serverSends({ type: "relay:request", envelope: request.envelope });
+    const response = await vi.waitFor(() => {
+      const message = socket.messages().find((m) => m.type === "relay:response");
+      return EncryptedEnvelopeSchema.parse(message?.envelope);
+    });
+    const opened = await openRpcResponseEnvelope({
+      envelope: response,
+      expectedEnvelopeId: request.envelope.envelopeId,
+      expectedBrowserKeyId: identity.keyId,
+      browserSignPublicKey: identity.signPublicKey,
+      cliKeyId: cli.keyId,
+      kemCiphertextHashB64u: request.kemCiphertextHashB64u,
+      responseKey: request.responseKey,
+    });
+    expect(opened.payload).toMatchObject({ type: "tab_opened", tabId: 8, shareId: "k8", activeTabGranted: true });
+    expect(browser.createdTabs).toEqual([url]);
+    expect(socket.messages().map((m) => m.type)).not.toContain("tab:attached");
+    expect(JSON.stringify(socket.messages())).not.toContain(url);
+  });
+
+  it("rejects hosted opening in encrypted-only mode and restores discovery when enabled", async () => {
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: true });
+    expect(socket.messages().some((msg) => msg.type === "browser:announce")).toBe(false);
+    socket.serverSends({ type: "browser:command", commandId: "blocked", command: { type: "browser_open_tab", url } });
+    await vi.waitFor(() => expect(socket.messages().find((m) => m.commandId === "blocked"))
+      .toMatchObject({ type: "command:error", error: { code: "E2EE_REQUIRED" } }));
+    expect(browser.createdTabs).toEqual([]);
+    await browser.request({ type: "set_e2ee_only", enabled: false });
+    expect(socket.messages()).toContainEqual({ type: "browser:announce", browserName: "FakeBrowser" });
+  });
+
+  it("resumes only the requested tab on a matching grant, using the final site after a redirect", async () => {
+    const { browser, socket } = await connectedAgent("activeTab");
+    await shareTab(browser);
+    await open(socket, false);
+    expect(browser.siteRequests).toEqual(new Set([8]));
+    expect(browser.lastRender(8)?.mode).toBe("paused");
+    expect(storedTab(browser)).toMatchObject({ url: TAB_URL, activeTabGranted: true });
+    expect(browser.injections).toEqual([]);
+    const child = browser.tabsById.get(8)!;
+    child.url = "https://final.test/home";
+    child.granted = true;
+    browser.openTab(9, child.url);
+    browser.emitHostPermissionsAdded(["https://new.test/*"]);
+    // Flush the shared-tab queue before checking that the unrelated grant was ignored.
+    await browser.request({ type: "iframe_origin_granted", pattern: "https://other.test/*" });
+    expect(browser.lastRender(8)?.mode).toBe("paused");
+    browser.emitHostPermissionsAdded(["https://final.test/*"]);
+    await vi.waitFor(() => expect(browser.lastRender(8)?.mode).toBe("idle"));
+    const granted = socket.messages().filter((m) => m.type === "tab:attached" &&
+      (m.tab as LocalAttachedTab).activeTabGranted);
+    expect(granted.map((m) => (m.tab as LocalAttachedTab).tabId)).toEqual([TAB, 8]);
+    expect(granted[1]!.tab).toMatchObject({ url: child.url, title: child.title });
+  });
+
+  it("never resumes a stopped request, even when access subsequently arrives", async () => {
+    const { browser, socket } = await connectedAgent("activeTab");
+    await shareTab(browser);
+    await open(socket, false);
+    await browser.request({ type: "tab_detach", tabId: 8 });
+    expect(browser.siteRequests.size).toBe(0);
+    browser.tabsById.get(8)!.granted = true;
+    browser.emitHostPermissionsAdded(["https://new.test/*"]);
+    const state = await shareTab(browser);
+    expect(state.attachedTabs.map((t) => t.tabId)).toEqual([TAB]);
+  });
+
+  it("respects Stop during the first load and never asks for site access afterward", async () => {
+    const { browser, socket } = await connectedAgent("activeTab");
+    await shareTab(browser);
+    browser.platform.tabs.create = async (url) => {
+      const child = browser.openTab(8, url);
+      child.granted = false;
+      child.status = "loading";
+      return browser.platform.tabs.get(8);
+    };
+    socket.serverSends({
+      type: "browser:command",
+      commandId: "open",
+      command: { type: "browser_open_tab", url },
+    });
+    await vi.waitFor(() => expect(browser.lastRender(8)?.mode).toBe("paused"));
+    await browser.request({ type: "tab_detach", tabId: 8 });
+    browser.tabsById.get(8)!.status = "complete";
+    browser.emitRawUpdate(8, { status: "complete" }, await browser.platform.tabs.get(8));
+    await vi.waitFor(() => expect(socket.messages().find((m) => m.commandId === "open"))
+      .toMatchObject({ type: "command:error", error: { code: "TAB_NOT_FOUND" } }));
+    expect(browser.siteRequests.size).toBe(0);
+    expect((await shareTab(browser)).attachedTabs.map((t) => t.tabId)).toEqual([TAB]);
+  });
+
+  it("falls back to the toolbar when native requests are unavailable", async () => {
+    const { browser, socket } = await connectedAgent("activeTab");
+    await shareTab(browser);
+    browser.platform.tabs.requestSiteAccess = async () => { throw new Error("Rate limited"); };
+    await open(socket, false);
+    expect(socket.messages().find((m) => m.commandId === "open")?.result)
+      .toMatchObject({ note: expect.stringContaining("click the loopin icon") });
+  });
+
+  it.each(["activeTab", "permanent"] as const)("attaches an accessible site without prompting on %s", async (access) => {
+    const { browser, socket } = await connectedAgent(access, {
+      tabSharing: access === "permanent" ? "everyTab" : "chosen",
+    });
+    if (access === "activeTab") await shareTab(browser);
+    const popup = vi.fn(async () => {});
+    browser.platform.tabs.showSiteAccessPopup = popup;
+    browser.grantedOrigins.add(new URL(url).origin);
+    await open(socket, true);
+    expect(popup).not.toHaveBeenCalled();
+    expect(browser.siteRequests.size).toBe(0);
+    expect(browser.storageData.get("loopin_attached_tabs")).toMatchObject([
+      { tabId: TAB, url: TAB_URL }, { tabId: 8, url, activeTabGranted: true },
+    ]);
   });
 });
 

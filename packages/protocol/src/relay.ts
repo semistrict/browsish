@@ -1,5 +1,11 @@
 import { z } from "zod";
-import { CommandErrorSchema, TabCommandResultSchema, TabCommandSchema } from "./commands";
+import {
+  BrowserCommandRequestSchema,
+  CommandErrorSchema,
+  TabCommandResultSchema,
+  TabCommandSchema,
+  TabOpenedResultSchema,
+} from "./commands";
 import { EncryptedEnvelopeSchema } from "./e2ee";
 
 export const RelayErrorCodeSchema = z.enum([
@@ -50,6 +56,7 @@ export const EncryptedTabInfoSchema = z.object({
 export type EncryptedTabInfo = z.infer<typeof EncryptedTabInfoSchema>;
 
 export const EncryptedRpcRequestSchema = z.discriminatedUnion("type", [
+  BrowserCommandRequestSchema,
   z.object({
     type: z.literal("tabs:list"),
   }),
@@ -64,6 +71,11 @@ export const EncryptedRpcRequestSchema = z.discriminatedUnion("type", [
 export type EncryptedRpcRequest = z.infer<typeof EncryptedRpcRequestSchema>;
 
 export const EncryptedRpcResponseSchema = z.discriminatedUnion("type", [
+  TabOpenedResultSchema,
+  z.object({
+    type: z.literal("browser:command:error"),
+    error: CommandErrorSchema,
+  }),
   z.object({
     type: z.literal("tabs:list"),
     browserPrefix: z.string().length(1),

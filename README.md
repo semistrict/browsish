@@ -2,7 +2,7 @@
 
 Modern TypeScript pnpm monorepo for a Playwright-MCP-compatible AI agent browser-tab controller:
 
-- **Chrome MV3 Extension (`apps/extension`)**: strictly uses `activeTab` + `scripting` + `storage` with **zero `host_permissions`**, a pure-JS AST interpreter (`acorn`) for CSP-safe `browser_evaluate`, and an optional **End-to-end encrypted (CLI only)** mode.
+- **Chrome MV3 Extension (`apps/extension`)**: uses `activeTab` and optional per-site grants with **zero install-time host permissions**, a pure-JS AST interpreter (`acorn`) for CSP-safe `browser_evaluate`, and an optional **End-to-end encrypted (CLI only)** mode.
 - **Open-Source Post-Quantum E2EE CLI & Local MCP Bridge (`apps/cli`)**: optional local CLI (`loopin snapshot`, `loopin click`, `loopin tabs`, etc.) and local stdio MCP server (`loopin mcp`). Uses CNSA 2.0 Level 5 + hybrid post-quantum E2EE (**ML-KEM-1024 + P-384** hybrid KEM, **ML-DSA-87** mutual signatures, **HKDF-SHA-384**, **AES-256-GCM**) with out-of-band pairing (`lp2.<prefix>.<keyId>.<secret>`), turning the Cloudflare backend into a blind ciphertext relay.
 - **Cloudflare Workers + Per-User Durable Object (`apps/backend`)**: Streamable HTTP MCP server (`POST /mcp`) + blind E2EE relay (`GET /relay/peers`, `POST /relay/send`) + RFC 9728 Protected Resource metadata (`/.well-known/oauth-protected-resource`) backed by a per-user SQLite `UserDO` with WebSocket Hibernation.
 - **Bouncer OAuth 2.1 Authentication (`https://bouncer.semistrict.com`)**:
@@ -22,7 +22,7 @@ packages/
 apps/
   backend/      # @loopin/backend — Cloudflare Worker MCP server + blind E2EE relay + per-user SQLite UserDO
   cli/          # @semistrict/loopin — open-source post-quantum E2EE CLI (`loopin` / `npx @semistrict/loopin`) and local stdio MCP bridge (`loopin mcp`)
-  extension/    # @loopin/extension — Chrome MV3 host of @loopin/browser-agent (activeTab only, no host_permissions)
+  extension/    # @loopin/extension — Chrome MV3 host of @loopin/browser-agent (activeTab and optional site access)
   mac/          # @loopin/mac — Mac browser (Swift package + web/ agent and popup pages) hosting @loopin/browser-agent
 ```
 
@@ -102,6 +102,8 @@ If you want the Cloudflare backend to act strictly as a blind ciphertext proxy (
 3. Use either direct CLI subcommands or the local stdio MCP server:
 
    ```bash
+   loopin browsers
+   loopin open https://example.com/
    loopin tabs
    loopin snapshot
    loopin mcp    # Local stdio Playwright-MCP server over PQ E2EE (e.g. `claude mcp add loopin -- loopin mcp`)
@@ -128,7 +130,9 @@ pnpm run deploy:extension # Build dist + .zip/.crx + upload & submit to CWS
 - `browser_select_option` — Select dropdown option(s) by value or label
 - `browser_type` — Type text into an editable element (`submit`, `slowly`)
 - `browser_press_key` — Press a keyboard key
-- `browser_navigate` / `browser_navigate_back` / `browser_navigate_forward` — Navigate the shared tab (same-origin navigations keep Chrome's `activeTab` grant and return a fresh snapshot; cross-origin navigations revoke it until the user clicks loopin once)
+- `browser_list` — List connected browsers by name and short ID, including browsers with no shared tabs (`loopin browsers`). The ID is the first character of that browser’s tab share IDs.
+- `browser_open_tab` — Open and select an HTTP(S) URL in a connected browser (`loopin open <url> [--browser <id>]`). Supply the `browser` ID when several browsers are available. No shared tab is needed. Chrome reuses existing site grants. For a new site, choose **Allow this site** in the loopin popup and confirm in Chrome to save access. **Cancel** stops sharing the new tab. For temporary access, use **Extensions → loopin** on that tab.
+- `browser_navigate` / `browser_navigate_back` / `browser_navigate_forward` — Navigate the shared tab (same-origin navigations keep Chrome's `activeTab` grant and return a fresh snapshot; cross-origin navigations pause access unless the destination already has a site grant)
 - `browser_take_screenshot` — Capture the visible viewport, or one element by `ref` (scrolled into view), as an MCP image (`png` or `jpeg`)
 - `browser_wait_for` — Wait for time, text to appear, or text to disappear
 - `browser_evaluate` — Evaluate JavaScript on the page or a target `ref` using loopin's zero-`eval` JS-in-JS AST interpreter

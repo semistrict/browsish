@@ -3,6 +3,7 @@ import type { TabChangeInfo, TabInfo } from "../platform";
 import { getRecentActivityKind } from "../state/activity";
 import type { LocalAttachedTab, TabDescriptor } from "../state/store";
 import type { PageRuntimeClient } from "../tabs/page-runtime-client";
+import { waitIfTabCurrentlyLoading } from "../tabs/tab-load-watcher";
 import type { Connection } from "./connection";
 import type { AgentContext } from "./context";
 import type { ActivityIndicators } from "./indicators";
@@ -18,6 +19,8 @@ export interface SharedTabs {
   update(tabId: number, updater: (tab: LocalAttachedTab) => LocalAttachedTab): Promise<LocalAttachedTab | null>;
   /** Shares (or re-shares, restoring access to) a tab. */
   attach(tab: TabDescriptor): Promise<void>;
+  /** Open and share only the newly created tab, even when the browser has no shares. */
+  open(url: string): Promise<LocalAttachedTab | null>;
   /** Stops sharing a tab, optionally removing its page overlay too. */
   detach(tabId: number, options: { clearOverlay: boolean; reason?: TabDetachReason }): Promise<void>;
   detachAll(reason?: TabDetachReason): Promise<void>;
@@ -37,8 +40,8 @@ export interface SharedTabs {
   handleTabReplaced(addedTabId: number, removedTabId: number): Promise<void>;
   /** Updates the tab's local list of inaccessible cross-origin iframe origins from the latest snapshot. */
   setBlockedIframeOrigins(tabId: number, origins: readonly string[]): Promise<void>;
-  /** Removes origins that are now covered by newly granted Chrome optional host permissions. */
-  clearGrantedIframeOrigins(patterns: readonly string[]): Promise<void>;
+  /** Resume pending new tabs and clear iframe notices covered by a new site grant. */
+  handleHostPermissionsAdded(patterns: readonly string[]): Promise<void>;
   /** Forgets shared tabs that closed while the agent was not running to hear about it. */
   forgetClosed(): Promise<void>;
 }
@@ -145,14 +148,25 @@ export function createSharedTabs(
     return updated;
   };
 
-  const attach = async (tab: TabDescriptor): Promise<void> => {
+  const cancelRequest = (tab: LocalAttachedTab) => {
+    if (tab.pendingSiteAccess?.stage === "requested") {
+      void platform.tabs.cancelSiteAccessRequest?.(tab.tabId).catch(() => undefined);
+    }
+  };
+
+  const attach = async (
+    tab: TabDescriptor,
+    pendingSiteAccess?: LocalAttachedTab["pendingSiteAccess"],
+  ): Promise<LocalAttachedTab> => {
     const { attachedTabs, e2eeOnly } = await store.read();
     const existingIdx = attachedTabs.findIndex((t) => t.tabId === tab.tabId);
     const existing = existingIdx >= 0 ? attachedTabs[existingIdx] : undefined;
+    if (existing) cancelRequest(existing);
     const sameUrl = existing?.url && tab.url && existing.url === tab.url;
     const attached: LocalAttachedTab = {
       ...tab,
-      activeTabGranted: true,
+      activeTabGranted: !pendingSiteAccess,
+      ...(pendingSiteAccess ? { pendingSiteAccess } : {}),
       activity: existing?.activity,
       ...(sameUrl && existing?.blockedIframeOrigins?.length
         ? { blockedIframeOrigins: existing.blockedIframeOrigins }
@@ -166,6 +180,32 @@ export function createSharedTabs(
     await connection.ensureConnected();
     if (!e2eeOnly) connection.send(attachedMessage(attached));
     await indicators.refresh();
+    return attached;
+  };
+
+  // Chrome reveals an already-granted destination after redirects. Otherwise the popup
+  // can only offer the original site. A grant resumes the tab after a live URL check.
+  const attachOpened = async (tab: TabInfo, site?: string): Promise<LocalAttachedTab> => {
+    if (platform.tabAccess === "permanent") return attach(describeTab(tab));
+    if (tab.status === "loading") return attach(describeTab(tab), { stage: "loading", site });
+    if (tab.url && /^https?:\/\//i.test(tab.url)) return attach(describeTab(tab));
+
+    let stage: "toolbar" | "requested" = "toolbar";
+    if (platform.tabs.requestSiteAccess) {
+      try {
+        await platform.tabs.requestSiteAccess(tab.tabId);
+        stage = "requested";
+      } catch {
+        // Chrome can still show our popup when the native toolbar request is unavailable.
+      }
+    }
+    const paused = await attach(describeTab(tab), { stage, site });
+    // Persist first so the popup can identify the tab immediately. A blocked popup
+    // must neither fail the open command nor cause a second tab to be created.
+    if (site && tab.active) {
+      void platform.tabs.showSiteAccessPopup?.(tab.tabId).catch(() => undefined);
+    }
+    return paused;
   };
 
   /** Forgets a tab that closed or that the user stopped sharing; returns whether it was shared. */
@@ -175,6 +215,7 @@ export function createSharedTabs(
     const { attachedTabs, e2eeOnly } = await store.read();
     const existing = attachedTabs.find((t) => t.tabId === tabId);
     if (!existing) return false;
+    cancelRequest(existing);
     await store.saveAttachedTabs(attachedTabs.filter((t) => t.tabId !== tabId));
     if (!e2eeOnly) connection.send(detachedMessage(existing, reason));
     return true;
@@ -195,6 +236,11 @@ export function createSharedTabs(
     if (!target) {
       // A tab opened (or the agent missed it): on `"everyTab"` hosts, share it.
       if (sharesEveryTab && session) await attach(describeTab(tab));
+      return;
+    }
+    if (target.pendingSiteAccess?.stage === "loading" && change.status === "complete") {
+      const live = await platform.tabs.get(tabId).catch(() => null);
+      if (live) await attachOpened(live, target.pendingSiteAccess.site);
       return;
     }
     if (!target.activeTabGranted) return;
@@ -264,6 +310,7 @@ export function createSharedTabs(
       title: replacement.title ?? existing.title,
       favIconUrl: replacement.favIconUrl ?? existing.favIconUrl,
       activeTabGranted,
+      pendingSiteAccess: undefined,
       blockedIframeOrigins: undefined,
     };
     const next = attachedTabs
@@ -280,7 +327,33 @@ export function createSharedTabs(
   return {
     update: (tabId, updater) => exclusive(() => update(tabId, updater)),
 
-    attach: (tab) => exclusive(() => attach(tab)),
+    attach: (tab) =>
+      exclusive(async () => {
+        await attach(tab);
+      }),
+
+    async open(url) {
+      // Register the tab before releasing the queue so Stop works even during its first load.
+      const opened = await exclusive(async () => {
+        if (!(await store.read()).session) return null;
+        const { protocol, hostname } = new URL(url);
+        // Match patterns cover all ports. Never turn a user-supplied wildcard into a host grant.
+        const site = hostname.includes("*") ? undefined : `${protocol}//${hostname}`;
+        return attachOpened(await platform.tabs.create(url), site);
+      });
+      if (opened?.pendingSiteAccess?.stage !== "loading") return opened;
+
+      await waitIfTabCurrentlyLoading(platform.tabs, opened.tabId);
+      return exclusive(async () => {
+        const { attachedTabs } = await store.read();
+        const tab = attachedTabs.find((t) => t.tabId === opened.tabId);
+        if (tab?.pendingSiteAccess?.stage !== "loading") return tab ?? null;
+        // A fast load may have finished before we subscribed. A slow load can still
+        // complete later through handleTabUpdated.
+        const live = await platform.tabs.get(tab.tabId);
+        return live.status === "complete" ? attachOpened(live, tab.pendingSiteAccess.site) : tab;
+      });
+    },
 
     detach: (tabId, { clearOverlay, reason = "user_stopped" }) =>
       exclusive(async () => {
@@ -295,6 +368,7 @@ export function createSharedTabs(
         indicators.forgetAll();
         const { attachedTabs, e2eeOnly } = await store.read();
         for (const tab of attachedTabs) {
+          cancelRequest(tab);
           onTabForgotten?.(tab.tabId);
           if (!e2eeOnly) connection.send(detachedMessage(tab, reason));
           void runtime.destroyOverlay(tab.tabId);
@@ -326,6 +400,7 @@ export function createSharedTabs(
         connection.send({ type: "tabs:clear_plaintext" });
         return;
       }
+      connection.send({ type: "browser:announce", browserName: platform.browserName });
       for (const tab of resetTabs) {
         connection.send(detachedMessage(tab, "extension_reloaded"));
       }
@@ -337,6 +412,7 @@ export function createSharedTabs(
         indicators.forgetAll();
         const { attachedTabs } = await store.read();
         for (const tab of attachedTabs) {
+          cancelRequest(tab);
           onTabForgotten?.(tab.tabId);
           void runtime.destroyOverlay(tab.tabId);
           await indicators.resetTab(tab.tabId);
@@ -366,7 +442,7 @@ export function createSharedTabs(
         }));
       }),
 
-    clearGrantedIframeOrigins: (patterns) =>
+    handleHostPermissionsAdded: (patterns) =>
       exclusive(async () => {
         if (patterns.length === 0) return;
         const { attachedTabs } = await store.read();
@@ -384,17 +460,27 @@ export function createSharedTabs(
           };
         });
         if (changed) await store.saveAttachedTabs(next);
+
+        for (const tab of next) {
+          if (!tab.pendingSiteAccess) continue;
+          const live = await platform.tabs.get(tab.tabId).catch(() => null);
+          const url = live?.url;
+          if (live && url && patterns.some((pattern) => originMatchesPattern(url, pattern))) {
+            await attach(describeTab(live));
+          }
+        }
       }),
 
     forgetClosed: () =>
       exclusive(async () => {
         const { attachedTabs } = await store.read();
-        for (const { tabId } of attachedTabs) {
-          const open = await platform.tabs.get(tabId).then(
-            () => true,
-            () => false,
-          );
-          if (!open) await forget(tabId, "tab_closed");
+        for (const tab of attachedTabs) {
+          const { tabId } = tab;
+          const live = await platform.tabs.get(tabId).catch(() => null);
+          if (!live) await forget(tabId, "tab_closed");
+          else if (tab.pendingSiteAccess && (live.url || tab.pendingSiteAccess.stage === "loading")) {
+            await attachOpened(live, tab.pendingSiteAccess.site);
+          }
         }
       }),
   };
