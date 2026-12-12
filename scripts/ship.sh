@@ -89,6 +89,13 @@ registry_pull() {
   docker logout "$registry" >/dev/null
 }
 
+verify_chrome_bundle() {
+  local dir=$1 f
+  for f in chrome icudtl.dat resources.pak v8_context_snapshot.bin libEGL.so libGLESv2.so; do
+    [[ -s "$dir/$f" ]] || die "Chrome bundle is missing or empty: $dir/$f"
+  done
+}
+
 # bin/: the files the browsish Dockerfiles copy in, built from this commit (see the header).
 stage_bin() {
   local live_image=$1 bin="$cf_dir/bin" cid
@@ -97,7 +104,9 @@ stage_bin() {
   if [[ -n $chrome ]]; then
     say "Staging the Chrome bundle from $chrome"
     cp -a "$chrome" "$bin/browsish-chrome"
+    (cd client && pnpm install --frozen-lockfile --silent && pnpm run build)
     rm -rf "$bin/browsish-chrome/client-dist"
+    cp -a client/dist "$bin/browsish-chrome/client-dist"
   else
     say "Staging the live image's Chrome bundle with this commit's web client"
     registry_pull "$live_image"
@@ -108,6 +117,7 @@ stage_bin() {
     rm -rf "$bin/browsish-chrome/client-dist"
     cp -a client/dist "$bin/browsish-chrome/client-dist"
   fi
+  verify_chrome_bundle "$bin/browsish-chrome"
   say "Staging DO static assets (client/dist + kitesurf fonts)"
   if [[ ! -d client/dist ]]; then
     (cd client && pnpm install --frozen-lockfile --silent && pnpm run build)
