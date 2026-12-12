@@ -54,6 +54,7 @@ interface StoredDeviceKeys {
   machineKeyHex: string;
   nodeKeyHex: string;
   discoKeyHex: string;
+  registered?: boolean;
 }
 
 interface PendingRequestEntry {
@@ -156,6 +157,8 @@ export class TailnetEgressManager {
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private tickMode: "none" | "active" | "idle" = "none";
   private lastError: string | null = null;
+  private failedAuthKey: string | null = null;
+  private activeKeys: StoredDeviceKeys | null = null;
   private lastDiscoveredSig = "";
 
   constructor(deps: TailnetEgressDeps) {
@@ -185,6 +188,9 @@ export class TailnetEgressManager {
       this.refreshConfig(false)
         .then((cfg) => {
           if (cfg?.configured && cfg.authKey) {
+            if (this.failedAuthKey && this.failedAuthKey === cfg.authKey) {
+              return;
+            }
             return this.ensureStarted(cfg);
           }
           if (this.engine) {
@@ -261,13 +267,16 @@ export class TailnetEgressManager {
 
     // No exit node selected: keep tailnet connected in the background for peer discovery +
     // direct tailnet routing, and tunnel only tailnet hosts.
-    if (!this.engine || this.activeAuthKey !== cfg.authKey || this.controlSocket === null) {
+    if (
+      (!this.engine || this.activeAuthKey !== cfg.authKey || this.controlSocket === null) &&
+      this.failedAuthKey !== cfg.authKey
+    ) {
       this.deps.waitUntil(
         this.ensureStarted(cfg).catch((err) => {
           console.warn("[browsish-do-ts] background connect failed:", err);
         }),
       );
-    } else if (this.activeExitNode !== "") {
+    } else if (this.engine && this.activeExitNode !== "") {
       this.activeExitNode = "";
       this.engine.set_exit_node("");
     }
@@ -281,6 +290,9 @@ export class TailnetEgressManager {
   }
 
   private async ensureStarted(cfg: AccountTailscaleInternalConfig): Promise<void> {
+    if (this.failedAuthKey && this.failedAuthKey === cfg.authKey) {
+      throw new Error(this.lastError || "tailscale auth key rejected");
+    }
     if (
       this.engine &&
       this.activeAuthKey === cfg.authKey &&
@@ -390,6 +402,9 @@ export class TailnetEgressManager {
     this.activeAuthKey = cfg.authKey;
     this.activeExitNode = cfg.exitNode;
     this.lastError = null;
+    if (this.failedAuthKey && this.failedAuthKey !== cfg.authKey) {
+      this.failedAuthKey = null;
+    }
 
     const [controlPubMkey, authKeyHash] = await Promise.all([
       fetchControlPublicKey(),
@@ -408,6 +423,7 @@ export class TailnetEgressManager {
         authKey: cfg.authKey,
         controlPubMkey,
         exitNode: cfg.exitNode,
+        registered: Boolean(saved?.registered),
         nowMs: Date.now(),
       }),
     );
@@ -416,10 +432,11 @@ export class TailnetEgressManager {
         StoredDeviceKeys,
         "authKeyHash"
       >;
-      this.deps.writeMeta(
-        META_KEYS_STORAGE,
-        JSON.stringify({ authKeyHash, ...exported }),
-      );
+      const stored: StoredDeviceKeys = { authKeyHash, ...exported, registered: false };
+      this.activeKeys = stored;
+      this.deps.writeMeta(META_KEYS_STORAGE, JSON.stringify(stored));
+    } else {
+      this.activeKeys = saved;
     }
 
     this.engine = engine;
@@ -604,6 +621,10 @@ export class TailnetEgressManager {
       return;
     }
     if (parsed.stage !== "mapped") return;
+    if (this.activeKeys && !this.activeKeys.registered) {
+      this.activeKeys = { ...this.activeKeys, registered: true };
+      this.deps.writeMeta(META_KEYS_STORAGE, JSON.stringify(this.activeKeys));
+    }
     const domain = parsed.domain || null;
     const rawNodes = Array.isArray(parsed.availableExitNodes) ? parsed.availableExitNodes : [];
     const sig = JSON.stringify({ domain, ids: rawNodes.map((n) => `${n.id}:${n.ip}:${n.online}`) });
@@ -710,6 +731,12 @@ export class TailnetEgressManager {
     if (gen !== this.generation) return;
     console.warn("[browsish-do-ts] tunnel error:", err.message);
     this.lastError = err.message;
+    if (
+      /register error:|not authorized|auth key rejected|invalid key/i.test(err.message) &&
+      this.activeAuthKey
+    ) {
+      this.failedAuthKey = this.activeAuthKey;
+    }
     this.teardown(err.message);
   }
 

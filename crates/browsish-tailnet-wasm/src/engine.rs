@@ -167,6 +167,8 @@ pub struct EngineInitConfig {
     #[serde(default)]
     pub exit_node: String,
     #[serde(default)]
+    pub registered: bool,
+    #[serde(default)]
     pub now_ms: u64,
 }
 
@@ -283,6 +285,7 @@ pub struct TailnetEngine {
     auth_key: String,
     control_pub: [u8; 32],
     desired_exit_node: String,
+    registered: bool,
 
     now_ms: Arc<AtomicU64>,
     tls_config: Arc<ClientConfig>,
@@ -373,6 +376,7 @@ impl TailnetEngine {
             auth_key: cfg.auth_key,
             control_pub,
             desired_exit_node: cfg.exit_node.trim().to_string(),
+            registered: cfg.registered,
             now_ms,
             tls_config: Arc::new(tls_cfg),
             control: None,
@@ -465,6 +469,10 @@ impl TailnetEngine {
                     if !ready {
                         return Ok(());
                     }
+                    if self.registered {
+                        self.open_map_stream()?;
+                        return Ok(());
+                    }
                     let req = RegisterRequest {
                         version: CAPABILITY_VERSION,
                         node_key: fmt_node_pub(self.node_key.public()),
@@ -542,31 +550,8 @@ impl TailnetEngine {
                     }
 
                     // Authorized: open streaming /machine/map.
-                    let map_req = MapRequest {
-                        version: CAPABILITY_VERSION,
-                        compress: String::new(),
-                        keep_alive: true,
-                        node_key: fmt_node_pub(self.node_key.public()),
-                        disco_key: fmt_disco_pub(self.disco_key.public()),
-                        stream: true,
-                        hostinfo: self.build_hostinfo(),
-                        endpoints: Vec::new(),
-                        omit_peers: false,
-                        read_only: false,
-                    };
-                    let body = serde_json::to_vec(&map_req)
-                        .map_err(|e| format!("encode map req: {e}"))?;
-                    let cc = self.control.as_mut().ok_or("control missing")?;
-                    let map_id = cc
-                        .request(
-                            "POST",
-                            "/machine/map",
-                            &[("content-type", "application/json")],
-                            &body,
-                        )
-                        .map_err(|e| format!("map request: {e}"))?;
-                    self.map_buf.clear();
-                    self.control_stage = ControlStage::Mapping(map_id);
+                    self.registered = true;
+                    self.open_map_stream()?;
                     return Ok(());
                 }
                 ControlStage::Mapping(map_id) => {
@@ -591,6 +576,13 @@ impl TailnetEngine {
                         return Ok(());
                     };
                     if status != 200 {
+                        cc.forget_stream(map_id);
+                        if (status == 401 || status == 403) && self.registered {
+                            // Previously registered node key was revoked/expired; re-register.
+                            self.registered = false;
+                            self.control_stage = ControlStage::Handshake;
+                            continue;
+                        }
                         let err = format!("map stream HTTP {status}");
                         self.last_error = Some(err.clone());
                         self.control_stage = ControlStage::Error(err.clone());
@@ -618,6 +610,34 @@ impl TailnetEngine {
                 }
             }
         }
+    }
+
+    fn open_map_stream(&mut self) -> Result<(), String> {
+        let map_req = MapRequest {
+            version: CAPABILITY_VERSION,
+            compress: String::new(),
+            keep_alive: true,
+            node_key: fmt_node_pub(self.node_key.public()),
+            disco_key: fmt_disco_pub(self.disco_key.public()),
+            stream: true,
+            hostinfo: self.build_hostinfo(),
+            endpoints: Vec::new(),
+            omit_peers: false,
+            read_only: false,
+        };
+        let body = serde_json::to_vec(&map_req).map_err(|e| format!("encode map req: {e}"))?;
+        let cc = self.control.as_mut().ok_or("control missing")?;
+        let map_id = cc
+            .request(
+                "POST",
+                "/machine/map",
+                &[("content-type", "application/json")],
+                &body,
+            )
+            .map_err(|e| format!("map request: {e}"))?;
+        self.map_buf.clear();
+        self.control_stage = ControlStage::Mapping(map_id);
+        Ok(())
     }
 
     fn drain_map_messages(&mut self) -> Result<(), String> {
@@ -832,8 +852,7 @@ impl TailnetEngine {
     /// `PreferredDERP` so the exit node knows where to send reply packets.
     pub fn start_derp(&mut self, region_id: i32, host: &str, port: u16, now_ms: u64) {
         self.now_ms.store(now_ms, Ordering::Relaxed);
-        let mut sess = DerpSession::new(host, &self.node_key);
-        sess.note_preferred(true);
+        let sess = DerpSession::new(host, &self.node_key);
         self.derp = Some(sess);
         self.derp_region = region_id;
         self.derp_host = Some(host.to_string());
@@ -900,8 +919,12 @@ impl TailnetEngine {
         }
         let now_ready = derp.is_ready();
 
-        // As soon as DERP finishes handshake, initiate WireGuard handshake with the exit node.
+        // As soon as DERP finishes handshake, mark as our preferred relay and initiate WireGuard
+        // handshake with the exit node.
         if !was_ready && now_ready {
+            if let Some(derp) = self.derp.as_mut() {
+                derp.note_preferred(true);
+            }
             if let Some(exit_key) = self.selected_exit_node_key {
                 self.ensure_wg_initiation(exit_key, now_ms);
             }
