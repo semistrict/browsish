@@ -515,11 +515,34 @@ export class BrowsishRenderer {
    * scratch surface so scrolling into unseen shapes, rounded-rect clips, images, gradients,
    * or SaveLayer blends never triggers 80-120ms synchronous shader-compile hitches mid-scroll.
    */
+  /**
+   * CanvasKit 0.40's `Surface.prototype.makeSurface` assigns `t.be = this.be` without
+   * null-checking `this._makeSurface(info)`, throwing `Cannot set properties of null (setting 'be')`
+   * whenever offscreen texture creation fails (e.g. oversized tile or transient WebGL failure).
+   */
+  private safeMakeSurface(info: Parameters<Surface["makeSurface"]>[0]): Surface | null {
+    if (
+      !Number.isFinite(info.width) ||
+      !Number.isFinite(info.height) ||
+      info.width <= 0 ||
+      info.height <= 0 ||
+      info.width > 8192 ||
+      info.height > 8192
+    ) {
+      return null;
+    }
+    try {
+      return this.surface.makeSurface(info) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   private prewarmShaders(): void {
     const ck = this.ck;
     let scratch: Surface | null = null;
     try {
-      scratch = this.surface.makeSurface({
+      scratch = this.safeMakeSurface({
         width: 32,
         height: 32,
         colorType: ck.ColorType.RGBA_8888,
@@ -1705,7 +1728,7 @@ export class BrowsishRenderer {
       alphaType: ck.AlphaType.Unpremul,
       colorSpace: ck.ColorSpace.SRGB,
     };
-    const offscreen = this.surface.makeSurface(info);
+    const offscreen = this.safeMakeSurface(info);
     if (!offscreen) return null;
     try {
       const canvas = offscreen.getCanvas();
@@ -1752,7 +1775,7 @@ export class BrowsishRenderer {
     const b = Math.min(H, Math.ceil(rect[3] * pxY));
     if (r <= l || b <= t) return [];
     const device: Rect = [l, t, r, b];
-    const surface = this.surface.makeSurface({
+    const surface = this.safeMakeSurface({
       width: W,
       height: H,
       colorType: ck.ColorType.RGBA_8888,
@@ -1863,7 +1886,7 @@ export class BrowsishRenderer {
     const scene = this.latestScene;
     if (!scene) return null;
     const ck = this.ck;
-    const offscreen = this.surface.makeSurface({
+    const offscreen = this.safeMakeSurface({
       width: this.canvasEl.width,
       height: this.canvasEl.height,
       colorType: ck.ColorType.RGBA_8888,
@@ -1944,6 +1967,7 @@ export class BrowsishRenderer {
     if (prev && prev !== pic) prev.delete();
     this.storePicture(id, pic, bandHashes, opCount);
     this.enqueuePictureDependents(id);
+    this.dirty = true;
   }
 
   private flushStagedResizedPictures(expiredBeforeMs?: number): boolean {
@@ -2314,7 +2338,9 @@ export class BrowsishRenderer {
     if (this.pendingDisplayLists.size > 0 || this.activeCompile !== null) {
       // While actively scrolling, compile only brand-new layers before composite()
       // so slow full-page recompiles never delay presenting the scrolled frame.
-      this.flushPendingDisplayLists(scrolling ? 3 : 6, scrolling);
+      if (this.flushPendingDisplayLists(scrolling ? 3 : 6, scrolling)) {
+        this.dirty = true;
+      }
     }
 
     let print: FramePrint | null = null;
@@ -2546,7 +2572,7 @@ export class BrowsishRenderer {
     const th = tilePxB - tilePxT;
     if (tw <= 0 || th <= 0) return null;
 
-    const tileSurf = this.surface.makeSurface({
+    const tileSurf = this.safeMakeSurface({
       width: tw,
       height: th,
       colorType: ck.ColorType.RGBA_8888,

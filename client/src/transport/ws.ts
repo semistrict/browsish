@@ -138,6 +138,12 @@ export class BvsWebSocket {
           credentials: "same-origin",
           signal: ctrl.signal,
         });
+        if (res.status === 204) {
+          // Server delivers media inline on the existing WebSocket; disable split media without reconnecting.
+          this.mediaSplitActive = false;
+          this.stopMediaStream();
+          return;
+        }
         if (res.status === 404 || res.status === 405) {
           // Older server without `/media-stream`: fall back to inline WS media cleanly.
           this.mediaSplitActive = false;

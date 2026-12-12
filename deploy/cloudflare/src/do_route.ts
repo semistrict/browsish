@@ -7,7 +7,7 @@ import type { BrowsishKitesurf } from "./kitesurf_do.ts";
 import { renderWaitlistPage } from "./ui";
 
 const DO_SESSION_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
-const RESERVED_SEGMENTS = new Set(["ws", "api", "assets", "fonts"]);
+const RESERVED_SEGMENTS = new Set(["ws", "api", "assets", "fonts", "media-stream"]);
 
 export interface DoRouteEnv {
   BROWSISH_DO: DurableObjectNamespace<BrowsishKitesurf>;
@@ -102,6 +102,27 @@ export async function handleDoRoute(
 
   if (innerPath === "/api/wt-info" && request.method === "GET") {
     return Response.json({ enabled: false });
+  }
+
+  // Return 204 directly on /media-stream so the BVS client cleanly disables split media
+  // on the first probe without closing/reconnecting the WebSocket.
+  if (innerPath === "/media-stream") {
+    return new Response(null, { status: 204 });
+  }
+
+  // Accept chrome UI's /api/events WebSocket as a quiet idle channel so it doesn't loop reconnecting.
+  if (
+    innerPath === "/api/events" &&
+    (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket"
+  ) {
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    server.accept();
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  if (innerPath === "/api/environment") {
+    return new Response(null, { status: 204 });
   }
 
   // Serve hashed CanvasKit JS/WASM bundles and fonts directly from static assets without

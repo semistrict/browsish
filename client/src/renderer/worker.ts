@@ -52,8 +52,17 @@ function handle(msg: MainToWorkerMsg, session: RemoteSession): void {
 }
 
 function report(err: unknown): void {
-  post({ type: "error", message: err instanceof Error ? err.message : String(err) });
+  const detail = err instanceof Error ? (err.stack || err.message) : String(err);
+  post({ type: "error", message: detail });
 }
+
+self.addEventListener("error", (ev) => {
+  report(ev.error ?? ev.message ?? "uncaught worker error");
+});
+
+self.addEventListener("unhandledrejection", (ev) => {
+  report(ev.reason ?? "unhandled worker rejection");
+});
 
 self.addEventListener("message", async (ev: MessageEvent<MainToWorkerMsg>) => {
   const msg = ev.data;

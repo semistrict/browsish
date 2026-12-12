@@ -44,6 +44,7 @@ export interface DoEnv {
   LOADER: WorkerLoader;
   FONT_ASSETS: Fetcher;
   BROWSISH_DEFAULT_URL?: string;
+  KITESURF_ALLOW_PRIVATE_NETWORK?: string;
 }
 
 interface ViewerState {
@@ -66,6 +67,8 @@ interface TabState {
   lastScrollX: number;
   lastScrollY: number;
   navigating: boolean;
+  navSeq: number;
+  renderedNavSeq: number;
 }
 
 const DEFAULT_VIEWPORT_W = 1280;
@@ -239,7 +242,7 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
       KITESURF_FONT_PROFILE: "",
       KITESURF_INSPECTOR_BASE_URL: "",
       KITESURF_INSPECTOR_FALLBACK_URL: "",
-      KITESURF_ALLOW_PRIVATE_NETWORK: "",
+      KITESURF_ALLOW_PRIVATE_NETWORK: this.env.KITESURF_ALLOW_PRIVATE_NETWORK ?? "",
       WEB_BOT_AUTH_SIGNATURE_AGENT: "",
     };
 
@@ -290,6 +293,8 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
           lastScrollX: 0,
           lastScrollY: 0,
           navigating: false,
+          navSeq: 0,
+          renderedNavSeq: 0,
         });
       }
       this.activeTabId = this.tabs.has(savedActive)
@@ -369,6 +374,8 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
       lastScrollX: 0,
       lastScrollY: 0,
       navigating: false,
+      navSeq: 0,
+      renderedNavSeq: 0,
     };
     this.tabs.set(tabId, tab);
     this.activeTabId = tabId;
@@ -384,6 +391,7 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
     const target = this.targetOf(tab);
     if (!target) return;
     const url = normalizeUrl(rawUrl);
+    const mySeq = ++tab.navSeq;
     tab.url = url;
     tab.isLoading = true;
     tab.navigating = true;
@@ -394,6 +402,7 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
 
     try {
       await this.sendCdp(target, "Page.navigate", { url });
+      if (tab.navSeq !== mySeq) return;
       tab.url = target.url || url;
       tab.title = target.title || tab.url;
       // Give pending critical resources (stylesheets, web fonts, images) a short drain window
@@ -403,19 +412,23 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
           timeoutMs: 2500,
           scope: { mode: "viewport" },
         }).catch(() => {});
+        if (tab.navSeq !== mySeq) return;
         const state = await stubQueryDom(target.pageScript, "getPageState", {}).catch(() => null);
+        if (tab.navSeq !== mySeq) return;
         if (state?.title) tab.title = state.title;
         if (state?.href) tab.url = state.href;
       }
     } catch (err) {
       console.error("[browsish-do] navigate failed:", url, err);
     } finally {
-      tab.isLoading = false;
-      tab.navigating = false;
-      this.persistTabs();
-      this.broadcastTabList();
-      this.broadcastPageMeta(tab);
-      this.scheduleFrame(true);
+      if (tab.navSeq === mySeq) {
+        tab.isLoading = false;
+        tab.navigating = false;
+        this.persistTabs();
+        this.broadcastTabList();
+        this.broadcastPageMeta(tab);
+        this.scheduleFrame(true);
+      }
     }
   }
 
@@ -659,6 +672,9 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
       tab.lastDlId = parsed.dlId;
       tab.lastScrollX = parsed.scrollX;
       tab.lastScrollY = parsed.scrollY;
+      if (!tab.navigating) {
+        tab.renderedNavSeq = tab.navSeq;
+      }
 
       // 4. Refresh interactive cursor regions so the client has 0-RTT hover cursors.
       const cursorReply = await stubQueryDom(ps, "bvsCursorRegions", {}).catch(() => null);
@@ -681,6 +697,10 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
       }
     } catch (err) {
       console.error("[browsish-do] renderAndBroadcastFrame error:", err);
+      // If the page isolate was evicted or crashed between frames, resurrect it automatically.
+      if (!tab.navigating && tab.url && tab.url !== "about:blank") {
+        this.ctx.waitUntil(this.navigateTab(tab, tab.url));
+      }
     } finally {
       this.frameInFlight = false;
       if (this.framePending) {
@@ -964,12 +984,22 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
     const url = new URL(request.url);
 
     if (url.pathname === "/api/status") {
+      let deliveredFrameSeq = 0;
+      for (const v of this.viewers) {
+        const n = Number(v.lastFrameSeq);
+        if (n > deliveredFrameSeq) deliveredFrameSeq = n;
+      }
+      const active = this.activeTab();
       return Response.json({
         engine: "kitesurf-do",
         protocol: "bvs-v1",
         activeTabId: this.activeTabId,
         tabs: this.buildTabEntries(),
         viewers: this.viewers.size,
+        frameSeq: Number(this.frameSeq),
+        deliveredFrameSeq,
+        activeNavSeq: active?.navSeq ?? 0,
+        activeRenderedNavSeq: active?.renderedNavSeq ?? 0,
         viewport: { width: this.viewportW, height: this.viewportH, dpr: this.dpr },
       });
     }

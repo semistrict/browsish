@@ -392,6 +392,11 @@ function createWorkerView(
     else worker.postMessage(msg);
   };
 
+  worker.addEventListener("error", (ev: ErrorEvent) => {
+    const detail = ev.message || (ev.error instanceof Error ? ev.error.stack || ev.error.message : String(ev.error ?? "worker error"));
+    console.error("[browsish] render worker error:", detail, ev.filename, ev.lineno);
+    onEvent({ type: "error", message: detail });
+  });
   worker.addEventListener("message", (ev: MessageEvent<WorkerToMainMsg>) => {
     const msg = ev.data;
     switch (msg.type) {

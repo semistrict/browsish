@@ -9,6 +9,7 @@ import {
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 const skipContainers = process.env.BROWSISH_SKIP_CONTAINERS === "1";
+const allowPrivateNetwork = process.env.KITESURF_ALLOW_PRIVATE_NETWORK === "1";
 const imageRef = process.env.BROWSISH_IMAGE_REF?.trim();
 
 const browsishContainer = defineContainer({
@@ -56,7 +57,7 @@ const worker = defineWorker({
   name: "browsish",
   entrypoint,
   compatibilityDate: "2026-12-01",
-  compatibilityFlags: ["global_fetch_strictly_public"],
+  ...(allowPrivateNetwork ? {} : { compatibilityFlags: ["global_fetch_strictly_public"] }),
   ...(customDomain ? { domains: [customDomain] } : {}),
   assets: {
     runWorkerFirst: true,
@@ -94,6 +95,7 @@ const worker = defineWorker({
     }),
     LOADER: bindings.workerLoader(),
     FONT_ASSETS: bindings.assets(),
+    ...(allowPrivateNetwork ? { KITESURF_ALLOW_PRIVATE_NETWORK: bindings.text("1") } : {}),
     BROWSISH_USERS: bindings.durableObject({
       worker: "browsish",
       exportName: "BrowsishUser",
