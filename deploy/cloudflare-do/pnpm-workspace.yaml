@@ -1,0 +1,14 @@
+packages:
+  - .
+  - ../../kitesurf/packages/*
+  - ../../kitesurf/packages/core/pkg
+
+onlyBuiltDependencies:
+  - esbuild
+  - sharp
+  - workerd
+
+allowBuilds:
+  esbuild: true
+  sharp: true
+  workerd: true

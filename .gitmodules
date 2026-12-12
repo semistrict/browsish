@@ -1,0 +1,4 @@
+[submodule "kitesurf"]
+	path = kitesurf
+	url = https://github.com/semistrict/kitesurf.git
+	branch = browsish
