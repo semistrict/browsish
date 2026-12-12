@@ -11,6 +11,7 @@ members = [
     "crates/browsish-ios",
     "crates/browsish-exitd",
 ]
+exclude = ["crates/browsish-tailnet-wasm"]
 
 [workspace.package]
 version = "0.1.0"

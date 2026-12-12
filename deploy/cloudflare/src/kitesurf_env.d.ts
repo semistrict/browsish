@@ -69,6 +69,14 @@ declare module "@kitesurf/engine/embed" {
     flatten: boolean;
   }
 
+  export interface ExternalOutbound {
+    fetch(request: Request): Promise<Response>;
+  }
+
+  export interface BrowserSessionOptions {
+    egress?: () => ExternalOutbound | undefined;
+  }
+
   export class BrowserSession {
     readonly id: string;
     readonly browser: BrowserState;
@@ -77,6 +85,7 @@ declare module "@kitesurf/engine/embed" {
       env: unknown,
       ctx: SessionContext,
       params: ConnectionParams,
+      opts?: BrowserSessionOptions,
     );
     makeCtx(
       client: CdpClientState,
@@ -140,4 +149,9 @@ declare module "@kitesurf/engine/embed" {
     method: K,
     params: QueryDomMap[K]["req"],
   ): Promise<QueryDomMap[K]["res"]>;
+}
+
+declare module "*.wasm" {
+  const mod: WebAssembly.Module;
+  export default mod;
 }

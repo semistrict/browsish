@@ -38,9 +38,12 @@ import {
   type ParsedBvsFontDesc,
   type ParsedBvsImageDesc,
 } from "./bvs_wire.ts";
+import { TailnetEgressManager } from "./tailnet_egress.ts";
+import type { BrowsishUser } from "./user_account.ts";
 
 export interface DoEnv {
   BROWSISH_DO: DurableObjectNamespace<BrowsishKitesurf>;
+  BROWSISH_USERS?: DurableObjectNamespace<BrowsishUser>;
   LOADER: WorkerLoader;
   FONT_ASSETS: Fetcher;
   BROWSISH_DEFAULT_URL?: string;
@@ -133,10 +136,27 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
   private framePending = false;
   private initialized = false;
   private bootPromise: Promise<void> | null = null;
+  private ownerSub = "";
+  private sessionName = "default";
+  private readonly tailnetEgress: TailnetEgressManager;
 
   constructor(ctx: DurableObjectState, env: DoEnv) {
     super(ctx, env);
     this.initSchema();
+    this.ownerSub = this.readMeta("owner_sub") ?? "";
+    this.sessionName = this.readMeta("session_name") ?? "default";
+    this.tailnetEgress = new TailnetEgressManager({
+      hostnameSeed: this.ctx.id.toString().slice(0, 12),
+      getAccountConfig: async () => {
+        if (!this.ownerSub || this.ownerSub === "local-dev" || !this.env.BROWSISH_USERS) {
+          return null;
+        }
+        return this.env.BROWSISH_USERS.getByName(this.ownerSub).getTailscaleInternalConfig();
+      },
+      readMeta: (key) => this.readMeta(key),
+      writeMeta: (key, value) => this.writeMeta(key, value),
+      waitUntil: (p) => this.ctx.waitUntil(p),
+    });
   }
 
   private initSchema(): void {
@@ -251,6 +271,9 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
       kitesurfEnv as unknown as ConstructorParameters<typeof BrowserSession>[1],
       sessionCtx,
       params,
+      {
+        egress: () => this.tailnetEgress,
+      },
     );
     session.browser.fontProfile = DEFAULT_FONT_PROFILE;
     session.browser.onPaintDirty = (targetId) => {
@@ -980,10 +1003,25 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
     }
   }
 
+  private recordOwnerHeaders(request: Request): void {
+    const sub = request.headers.get("X-Browsish-User-Sub");
+    if (sub && sub !== this.ownerSub) {
+      this.ownerSub = sub;
+      this.writeMeta("owner_sub", sub);
+    }
+    const sess = request.headers.get("X-Browsish-Session-Name");
+    if (sess && sess !== this.sessionName) {
+      this.sessionName = sess;
+      this.writeMeta("session_name", sess);
+    }
+  }
+
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    this.recordOwnerHeaders(request);
 
     if (url.pathname === "/api/status") {
+      await this.tailnetEgress.refreshConfig(false).catch(() => {});
       let deliveredFrameSeq = 0;
       for (const v of this.viewers) {
         const n = Number(v.lastFrameSeq);
@@ -1001,6 +1039,7 @@ export class BrowsishKitesurf extends DurableObject<DoEnv> {
         activeNavSeq: active?.navSeq ?? 0,
         activeRenderedNavSeq: active?.renderedNavSeq ?? 0,
         viewport: { width: this.viewportW, height: this.viewportH, dpr: this.dpr },
+        tailscale: this.tailnetEgress.getStatus(),
       });
     }
 

@@ -189,7 +189,10 @@ export async function handleDoRoute(
     const stub = env.BROWSISH_DO.get(env.BROWSISH_DO.idFromName(doKey));
     const doUrl = new URL(request.url);
     doUrl.pathname = innerPath;
-    const resp = await stub.fetch(new Request(doUrl, request));
+    const headers = new Headers(request.headers);
+    headers.set("X-Browsish-User-Sub", userSub);
+    headers.set("X-Browsish-Session-Name", sessionName);
+    const resp = await stub.fetch(new Request(doUrl, new Request(request, { headers })));
     return resp.status === 101 ? resp : appendSetCookie(resp, setCookie);
   }
 
