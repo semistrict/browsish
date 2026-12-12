@@ -7376,12 +7376,162 @@ function deviceTokenResponse(admission: Admission, fromCookies: boolean): Respon
   );
 }
 
-/** Answers a request under an opened link: edge-served PWA files, or the browser's own DO. */
+/**
+ * Serves /b/...: the signed-in owner's Chromium browser, authenticated strictly by the Bouncer
+ * session cookie (never a bearer capability token in the URL). Copying /b/ from the address bar
+ * cannot share the owner's session; explicit sharing happens only via the Share menu buttons
+ * (/_browsish/share-links), which mint tab-scoped /i/<token>/ links.
+ */
+async function serveOwnerBrowser(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  url: URL,
+  bouncer: BouncerClient,
+  issuerHost: string,
+): Promise<Response> {
+  if (url.pathname === "/b") {
+    const redirectUrl = new URL(request.url);
+    redirectUrl.pathname = "/b/";
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: redirectUrl.toString(),
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  }
+
+  const innerPath = url.pathname.slice(2) || "/";
+
+  // App icons are identical for every user and fetched outside the page's cookie context on iOS.
+  const iconMatch = /^\/icon-(180|192|512)\.png$/.exec(innerPath);
+  if (iconMatch) {
+    const png = await renderAppIconPng(Number(iconMatch[1]));
+    return new Response(png, {
+      status: 200,
+      headers: {
+        "Content-Type": "image/png",
+        "Cache-Control": "public, max-age=604800, immutable",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  }
+
+  const isPageLoad = innerPath === "/" && request.method === "GET";
+  const resolved = await bouncer.getSession(request, { refresh: isPageLoad });
+  const setCookies = [...resolved.setCookie];
+  if (!resolved.user) {
+    const isWsOrApi =
+      innerPath === "/ws" ||
+      innerPath === "/media-stream" ||
+      innerPath.startsWith("/api/") ||
+      innerPath.startsWith("/_browsish/") ||
+      (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
+    if (isWsOrApi || (!isPageLoad && innerPath !== "/u" && !innerPath.startsWith("/u/"))) {
+      return appendSetCookie(
+        new Response("Authentication required\n", {
+          status: 401,
+          headers: {
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+          },
+        }),
+        setCookies,
+      );
+    }
+    const loginUrl = new URL("/", url.origin);
+    loginUrl.searchParams.set("return_to", url.pathname + url.search);
+    return appendSetCookie(
+      new Response(null, {
+        status: 302,
+        headers: {
+          Location: loginUrl.toString(),
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        },
+      }),
+      setCookies,
+    );
+  }
+
+  if (resolved.user.waitlisted) {
+    return appendSetCookie(
+      isPageLoad
+        ? renderWaitlistPage({ session: resolved.user, issuerHost })
+        : new Response("Account is on the waitlist\n", {
+            status: 403,
+            headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
+          }),
+      setCookies,
+    );
+  }
+
+  if (isPageLoad) {
+    const quota = await ensureUserQuota(env, resolved.user);
+    if (quota.tier === "trial" && quota.exhausted) {
+      return appendSetCookie(renderQuotaExceededPage(quota), setCookies);
+    }
+  }
+
+  const userStub = env.BROWSISH_USERS.getByName(resolved.user.sub);
+  const ensured = await userStub.ensureBrowser({ userSub: resolved.user.sub });
+  if (!ensured.ok) {
+    return appendSetCookie(
+      new Response(ensured.error + "\n", {
+        status: ensured.status,
+        headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
+      }),
+      setCookies,
+    );
+  }
+  if (ensured.created) {
+    await bindInstanceOwner(env, ensured.instance.instance_id, resolved.user.sub);
+  }
+  if (isPageLoad) {
+    ctx.waitUntil(userStub.touchBrowser(resolved.user.sub).catch(() => null));
+  }
+
+  let res: Response;
+  try {
+    res = await serveInstance({
+      request,
+      env,
+      url,
+      basePath: "/b/",
+      token: null,
+      link: {
+        mode: "rw",
+        instanceId: ensured.instance.instance_id,
+        startUrl: ensured.instance.start_url,
+        tab: null,
+        site: null,
+      },
+      innerPath,
+      session: resolved.user,
+      ownedBySession: true,
+      issuerHost,
+      device: null,
+      accessExpiresAt: null,
+    });
+  } catch (err) {
+    console.error(`[${ensured.instance.instance_id}] Could not serve owner browser request:`, err);
+    res = new Response("The browser could not be reached. Try again shortly.\n", {
+      status: 502,
+      headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
+    });
+  }
+  return appendSetCookie(res, setCookies);
+}
+
+/** Answers a request under an opened link or /b/: edge-served PWA files, or the browser's own DO. */
 async function serveInstance(params: {
   request: Request;
   env: Env;
   url: URL;
-  token: string;
+  basePath?: string;
+  token: string | null;
   link: Capability;
   innerPath: string;
   /** The signed-in (not waitlisted) Bouncer user, if any. */
@@ -7395,7 +7545,7 @@ async function serveInstance(params: {
 }): Promise<Response> {
   const { request, env, url, token, innerPath, session, ownedBySession, issuerHost } = params;
   const { mode, instanceId, startUrl, tab, site } = params.link;
-  const basePath = `/i/${token}/`;
+  const basePath = params.basePath ?? `/i/${token}/`;
 
   // Block internal DO control routes from ever being reached via capability URLs.
   if (innerPath.startsWith("/_browsish/internal/")) {
@@ -7539,14 +7689,16 @@ async function serveInstance(params: {
         headers: { "Referrer-Policy": "no-referrer" },
       });
     }
-    const startUrl = await homeScreenStartUrl(
-      env.SHARED_SECRET,
-      token,
-      deviceGrantBackend(env, instanceId, async () => {}),
-      params.device,
-      request.headers.get("cookie"),
-    );
-    return new Response(renderManifest(basePath, instanceId, startUrl), {
+    const manifestStartUrl = token
+      ? await homeScreenStartUrl(
+          env.SHARED_SECRET,
+          token,
+          deviceGrantBackend(env, instanceId, async () => {}),
+          params.device,
+          request.headers.get("cookie"),
+        )
+      : basePath;
+    return new Response(renderManifest(basePath, instanceId, manifestStartUrl), {
       status: 200,
       headers: {
         "Content-Type": "application/manifest+json; charset=utf-8",
@@ -7674,7 +7826,7 @@ async function serveInstance(params: {
   }
   doRequest.headers.set("x-forwarded-proto", url.protocol.replace(/:$/, ""));
   doRequest.headers.set("x-forwarded-host", url.host);
-  doRequest.headers.set("x-forwarded-prefix", `/i/${token}`);
+  doRequest.headers.set("x-forwarded-prefix", basePath.replace(/\/$/, ""));
 
   // If a signed-in user opens a read-write browser, pass their account-wide Tailscale
   // config so every browser automatically inherits it without per-browser setup.
@@ -7805,7 +7957,7 @@ async function serveInstance(params: {
       tabLink: Boolean(tab),
       linkSite: tab ? site : null,
       linkTtlMinutes: LINK_TTL_SEC / 60,
-      tokenPath: `${basePath}${TOKEN_PATH.slice(1)}`,
+      tokenPath: token ? `${basePath}${TOKEN_PATH.slice(1)}` : "",
       accessExpiresIn:
         params.accessExpiresAt === null
           ? null
@@ -7978,9 +8130,7 @@ async function serveAdminReports(
     const ensured = await env.BROWSISH_USERS.getByName(user.sub).ensureBrowser({ userSub: user.sub });
     if (!ensured.ok) return reply(new Response(`${ensured.error}\n`, { status: ensured.status }));
     if (ensured.created) await bindInstanceOwner(env, ensured.instance.instance_id, user.sub);
-    const urls = await buildInstanceUrls(env, url.origin, ensured.instance);
-    const viewer = new URL(urls.readWriteUrl);
-    viewer.pathname = `${viewer.pathname.replace(/\/?$/, "/")}replay.html`;
+    const viewer = new URL("/b/replay.html", url.origin);
     viewer.searchParams.set("src", `${base}/files/recording.brec.gz`);
     // Open on the frame the viewer marked, with the region outlined, and Chromium's frames.
     const report = await getReport(bucket, id);
@@ -8128,10 +8278,7 @@ export default {
             }),
           );
         },
-        buildOpenUrl: async (instance) => {
-          const urls = await buildInstanceUrls(env, url.origin, instance);
-          return urls.readWriteUrl;
-        },
+        buildOpenUrl: async () => `${url.origin}/b/`,
       };
 
       return handleHandoffRequest(request, {
@@ -8195,6 +8342,11 @@ export default {
       });
     }
 
+    // --- Signed-in owner's Chromium browser (/b, /b/...) — session-authenticated, never a bearer URL ---
+    if (url.pathname === "/b" || url.pathname.startsWith("/b/")) {
+      return serveOwnerBrowser(request, env, ctx, url, bouncer, issuerHost);
+    }
+
     // --- Experimental Durable Object browser runtime (/do, /do/<name>/) — zero container boot ---
     if (url.pathname === "/do" || url.pathname.startsWith("/do/") || url.pathname === "/api/wt-info") {
       const doResp = await handleDoRoute(request, env, url, bouncer, issuerHost);
@@ -8218,7 +8370,7 @@ export default {
       if (!resolved.user) {
         if (isUrlShortcut) {
           const loginUrl = new URL("/", url.origin);
-          loginUrl.searchParams.set("return_to", `/?url=${encodeURIComponent(targetUrl!)}`);
+          loginUrl.searchParams.set("return_to", `/b/?url=${encodeURIComponent(targetUrl!)}`);
           return appendSetCookie(
             new Response(null, {
               status: 302,
@@ -8242,7 +8394,7 @@ export default {
             ),
             returnTo:
               url.searchParams.get("return_to") ??
-              (targetUrl ? `/?url=${encodeURIComponent(targetUrl)}` : undefined),
+              (targetUrl ? `/b/?url=${encodeURIComponent(targetUrl)}` : undefined),
           }),
           resolved.setCookie,
         );
@@ -8274,8 +8426,7 @@ export default {
         await bindInstanceOwner(env, ensured.instance.instance_id, resolved.user.sub);
       }
       await userStub.touchBrowser(resolved.user.sub).catch(() => null);
-      const urls = await buildInstanceUrls(env, url.origin, ensured.instance);
-      const dest = new URL(urls.readWriteUrl);
+      const dest = new URL("/b/", url.origin);
       if (targetUrl) {
         dest.searchParams.set("url", targetUrl);
       }
@@ -8648,10 +8799,7 @@ export default {
           await bindInstanceOwner(env, ensured.instance.instance_id, resolved.user!.sub);
         }
         const record = ensured.instance;
-        const [status, urls] = await Promise.all([
-          fetchContainerStatus(env, record.instance_id),
-          buildInstanceUrls(env, url.origin, record),
-        ]);
+        const status = await fetchContainerStatus(env, record.instance_id);
         return {
           slug: record.slug,
           instanceId: record.instance_id,
@@ -8664,8 +8812,8 @@ export default {
           needsUpgrade: status.needsUpgrade,
           snapshotSizeBytes: status.snapshotSizeBytes,
           activeClients: status.activeClients,
-          readWriteUrl: urls.readWriteUrl,
-          readUrl: urls.readUrl,
+          readWriteUrl: `${url.origin}/b/`,
+          readUrl: null,
         };
       };
 
@@ -8712,11 +8860,10 @@ export default {
         if (ensured.created) {
           await bindInstanceOwner(env, ensured.instance.instance_id, resolved.user.sub);
         }
-        const updated = (await userStub.touchBrowser(resolved.user.sub)) ?? ensured.instance;
-        const urls = await buildInstanceUrls(env, url.origin, updated);
+        await userStub.touchBrowser(resolved.user.sub);
         return appendSetCookie(
           Response.json(
-            { ok: true, readWriteUrl: urls.readWriteUrl, readUrl: urls.readUrl },
+            { ok: true, readWriteUrl: `${url.origin}/b/`, readUrl: null },
             {
               headers: {
                 "Cache-Control": "no-store",

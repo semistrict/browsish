@@ -542,8 +542,8 @@ export class ChromeUiController {
   private setupServiceWorkerAndPush(): void {
     if (!("serviceWorker" in navigator)) return;
     const basePath = getBasePath();
-    // Register scoped SW when served under /i/<token>/ (Cloudflare PWA) or if /sw.js exists.
-    if (basePath.startsWith("/i/")) {
+    // Register scoped SW when served under /b/ or /i/<token>/ (Cloudflare PWA).
+    if (basePath.startsWith("/i/") || basePath === "/b/") {
       this.pushSupported =
         window.isSecureContext && "PushManager" in window && "Notification" in window;
       navigator.serviceWorker

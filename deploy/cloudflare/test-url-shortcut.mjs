@@ -87,6 +87,13 @@ test("parseShortcutTargetUrl extracts target URL including query params across a
   );
   assert.equal(
     parseShortcutTargetUrl(
+      new URL("https://browsish.semistrict.com/b/u/https://news.ycombinator.com/item?id=50860580"),
+      "/b/u/",
+    ),
+    "https://news.ycombinator.com/item?id=50860580",
+  );
+  assert.equal(
+    parseShortcutTargetUrl(
       new URL("https://browsish.semistrict.com/i/abc123/u/https%3A%2F%2Fexample.org%2Ffoo%3Fa%3D1"),
       "/i/abc123/u/",
     ),

@@ -31,6 +31,12 @@ assert.ok(sw.includes('BASE_PATH = "/i/tok123/"'));
 assert.ok(sw.includes("showNotification"));
 assert.ok(sw.includes("notificationclick"));
 
+const ownerManifest = JSON.parse(renderManifest("/b/", "owner-inst", "/b/"));
+assert.equal(ownerManifest.start_url, "/b/");
+assert.equal(ownerManifest.scope, "/b/");
+const ownerSw = renderServiceWorker("/b/");
+assert.ok(ownerSw.includes('BASE_PATH = "/b/"'));
+
 // 3. Verify VAPID ES256 JWT + RFC 8291 aes128gcm roundtrip encryption/decryption
 const vapid = await generateVapidKeyPair();
 assert.ok(vapid.publicKeyB64.length >= 86);
