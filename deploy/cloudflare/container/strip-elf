@@ -10,7 +10,9 @@ before=0 after=0
 for f in $(find "$@" -type f); do
   [ "$(head -c 4 "$f" | od -An -c | tr -d ' ')" = '177ELF' ] || continue
   size="$(stat -c %s "$f")"
-  strip --strip-all "$f"
+  if readelf -S "$f" 2>/dev/null | grep -qE 'SYMTAB|\.debug_'; then
+    strip --strip-all "$f"
+  fi
   before=$((before + size))
   after=$((after + $(stat -c %s "$f")))
 done
