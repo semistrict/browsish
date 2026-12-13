@@ -96,6 +96,8 @@ export function mountPopup(host: PopupHost): void {
   const connLabel = el<HTMLSpanElement>("conn-label");
 
   const viewSignedOut = el<HTMLElement>("view-signed-out");
+  const setupLink = el<HTMLAnchorElement>("setup-link");
+  const welcomeText = el<HTMLParagraphElement>("welcome-text");
   const welcomeState = el<HTMLDivElement>("welcome-state");
   const deviceState = el<HTMLDivElement>("device-state");
   const loginBtn = el<HTMLButtonElement>("login-btn");
@@ -151,6 +153,7 @@ export function mountPopup(host: PopupHost): void {
 
   const e2eeSummaryTag = el<HTMLSpanElement>("e2ee-summary-tag");
   const e2eeSwitch = el<HTMLButtonElement>("e2ee-switch");
+  const hostedEndpoint = el<HTMLElement>("hosted-endpoint");
   const e2eeSub = el<HTMLDivElement>("e2ee-sub");
   const certSub = el<HTMLDivElement>("cert-sub");
   const manageDevicesLink = el<HTMLAnchorElement>("manage-devices-link");
@@ -326,6 +329,13 @@ export function mountPopup(host: PopupHost): void {
 
   function renderSignedOut(state: AgentStateSnapshot): void {
     const pending = state.pendingDeviceLogin;
+    setupLink.href = `${state.backendUrl.replace(/\/+$/, "")}/#connect`;
+    const scope = state.tabSharing === "everyTab"
+      ? "Signing in shares every Loopin tab with your agent."
+      : "Choose which tabs to share after signing in.";
+    welcomeText.textContent = scope + (state.e2eeOnly
+      ? " Run loopin login for end-to-end encrypted access."
+      : " Hosted MCP is enabled and can read shared tab data.");
     welcomeState.classList.toggle("hidden", Boolean(pending));
     deviceState.classList.toggle("hidden", !pending);
     if (pending) {
@@ -477,11 +487,13 @@ export function mountPopup(host: PopupHost): void {
       newDeviceText.textContent = `${unseenDevices.length} new Bouncer-certified devices connected`;
     }
 
-    e2eeSummaryTag.textContent = state.e2eeOnly ? "CLI only · PQ" : "PQ · ML-KEM-1024";
+    e2eeSummaryTag.textContent = state.e2eeOnly ? "CLI only · PQ" : "Hosted MCP on";
     e2eeSwitch.setAttribute("aria-checked", String(state.e2eeOnly));
     e2eeSub.textContent = state.e2eeOnly
-      ? "Hosted MCP blocked · relay is blind"
-      : "Hosted MCP + encrypted CLI";
+      ? "Includes local stdio (loopin mcp). Turn off only if your agent can’t run the CLI. Hosted MCP can then read shared URLs, titles, commands and results."
+      : "Hosted MCP can read shared URLs, titles, commands and results. Turn on to block it. The CLI stays encrypted.";
+    hostedEndpoint.hidden = state.e2eeOnly;
+    hostedEndpoint.textContent = state.e2eeOnly ? "" : state.mcpUrl;
 
     certSub.textContent = state.deviceCertified
       ? state.browserFingerprint
@@ -492,7 +504,7 @@ export function mountPopup(host: PopupHost): void {
     const count = state.pairedClients.length;
     pairSub.textContent =
       count === 0
-        ? "Optional offline fallback"
+        ? "Optional encrypted setup"
         : `${count} manually paired CLI${count === 1 ? "" : "s"}`;
 
     const pairing = state.activePairing;
@@ -657,7 +669,7 @@ export function mountPopup(host: PopupHost): void {
       if (last.seeded.indexedDbDatabases > 0) parts.push(`${last.seeded.indexedDbDatabases} IDB`);
       browsishSub.textContent = parts.length > 0 ? `Opened · ${parts.join(" · ")}` : "Opened in Browsish";
     } else {
-      browsishSub.textContent = "Cookies, storage & IndexedDB · E2EE";
+      browsishSub.textContent = "Sends encrypted cookies & site storage";
     }
   }
 
@@ -794,7 +806,8 @@ export function mountPopup(host: PopupHost): void {
   });
 
   e2eeSwitch.addEventListener("click", () => {
-    const enabled = !(currentState?.e2eeOnly ?? false);
+    if (!currentState) return;
+    const enabled = !currentState.e2eeOnly;
     act(() => sendRequest({ type: "set_e2ee_only", enabled }));
   });
 

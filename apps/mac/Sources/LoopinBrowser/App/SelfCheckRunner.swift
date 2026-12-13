@@ -154,8 +154,6 @@ final class SelfCheckRunner {
         guard let point = cssPoint(check["copyButton"]), let expected = check["expectedCopy"]?.stringValue else {
             return ["ok": false, "error": "the popup check reported no Copy button", "check": check]
         }
-        let saved = PasteboardSnapshot(NSPasteboard.general)
-        defer { saved.restore(to: NSPasteboard.general) }
         let written = NextEvent(on: environment.clipboard.writes)
         let closed = NextEvent(on: environment.popup.closes)
         click(popupView, at: point)
@@ -164,7 +162,7 @@ final class SelfCheckRunner {
             return ["ok": false, "error": "no clipboard.writeText after clicking Copy"]
         }
         let didClose = await closed.value(within: Self.deadline) != nil
-        let pasteboard = NSPasteboard.general.string(forType: .string) ?? ""
+        let pasteboard = environment.clipboard.pasteboard.string(forType: .string) ?? ""
         return ["ok": .bool(pasteboard == text && text.contains(expected) && didClose && !environment.popup.isShown),
                 "pasteboard": .string(pasteboard), "expectedToContain": .string(expected),
                 "popoverClosed": .bool(didClose)]
@@ -371,28 +369,23 @@ final class SelfCheckRunner {
         guard let controller = focusedController, let window = controller.window,
               let split = controller.splitViewController
         else { return ["error": "no browser window"] }
-        // Activation can complete on a later turn of the run loop. Menu shortcuts sent
-        // before that point can reach the app delegate instead of the browser window.
-        let focus = Observers<Void>()
-        let ready = NextEvent(on: focus)
-        let center = NotificationCenter.default
-        let observers = [NSApplication.didBecomeActiveNotification, NSWindow.didBecomeKeyNotification].map { name in
-            center.addObserver(forName: name, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated {
-                    if NSApp.isActive && window.isKeyWindow { focus.notify(()) }
-                }
+        // An inactive app has no key window. Keep the real menu and key equivalents,
+        // but route browser commands to this window without activating Loopin.
+        var targeted: [NSMenuItem] = []
+        for item in NSApp.mainMenu?.items.flatMap({ $0.submenu?.items ?? [] }) ?? [] {
+            guard item.target == nil, let action = item.action else { continue }
+            if action == #selector(NSSplitViewController.toggleSidebar(_:)) {
+                item.target = split
+            } else if controller.responds(to: action) {
+                item.target = controller
+            } else {
+                continue
             }
+            targeted.append(item)
         }
-        defer { observers.forEach { center.removeObserver($0) } }
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
-        if !NSApp.isActive || !window.isKeyWindow {
-            _ = await ready.value(within: Self.deadline)
-        }
-        guard NSApp.isActive && window.isKeyWindow else {
-            return ["ok": false, "error": "The self-check browser window could not become key."]
-        }
+        defer { targeted.forEach { $0.target = nil } }
 
+        let initiallyCollapsed = split.isSidebarCollapsed
         var report: [String: JSONValue] = [
             "initial": ["collapsed": .bool(split.isSidebarCollapsed), "width": .number(Double(split.sidebarWidth))],
             "appActive": .bool(NSApp.isActive), "windowIsKey": .bool(window.isKeyWindow),
@@ -410,14 +403,14 @@ final class SelfCheckRunner {
         let model = controller.model
         let start = (count: model.order.count, selected: model.order.selected.flatMap(model.order.index(of:)) ?? -1)
         var shortcuts: [String: JSONValue] = [:]
-        var expectations: [Bool] = [collapsed != nil]
+        var expectations: [Bool] = [handled && collapsed == !initiallyCollapsed]
         /// Presses a shortcut and records the tab count and selected index it leaves.
         func press(_ name: String, _ key: String, _ modifiers: NSEvent.ModifierFlags, expect: (Int, Int) -> Bool) {
-            _ = pressKey(key, modifiers: modifiers, in: window)
+            let handled = pressKey(key, modifiers: modifiers, in: window)
             let count = model.order.count
             let selected = model.order.selected.flatMap(model.order.index(of:)) ?? -1
             shortcuts[name] = ["count": .number(Double(count)), "selectedIndex": .number(Double(selected))]
-            expectations.append(expect(count, selected))
+            expectations.append(handled && expect(count, selected))
         }
         shortcuts["start"] = ["count": .number(Double(start.count)), "selectedIndex": .number(Double(start.selected))]
         press("cmdT", "t", .command) { count, selected in count == start.count + 1 && selected == start.count }
@@ -469,6 +462,7 @@ final class SelfCheckRunner {
     }
 
     private func finish(_ report: [String: JSONValue]) {
+        environment.clipboard.pasteboard.releaseGlobally()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         do {
@@ -481,27 +475,5 @@ final class SelfCheckRunner {
         if !ProcessInfo.processInfo.arguments.contains("--self-check-keep-open") {
             NSApp.terminate(nil)
         }
-    }
-}
-
-/// The general pasteboard's contents, so a self-check's Copy click leaves the user's clipboard as it was.
-@MainActor
-private struct PasteboardSnapshot {
-    private let items: [[NSPasteboard.PasteboardType: Data]]
-
-    init(_ pasteboard: NSPasteboard) {
-        items = (pasteboard.pasteboardItems ?? []).map { item in
-            Dictionary(uniqueKeysWithValues: item.types.compactMap { type in item.data(forType: type).map { (type, $0) } })
-        }
-    }
-
-    func restore(to pasteboard: NSPasteboard) {
-        pasteboard.clearContents()
-        let restored = items.map { contents in
-            let item = NSPasteboardItem()
-            for (type, data) in contents { item.setData(data, forType: type) }
-            return item
-        }
-        if !restored.isEmpty { pasteboard.writeObjects(restored) }
     }
 }

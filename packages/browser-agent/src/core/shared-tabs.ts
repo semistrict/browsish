@@ -37,6 +37,8 @@ export interface SharedTabs {
   shareOpenTabs(): Promise<void>;
   /** Tells the server about every shared tab, or, in E2EE-only mode, to forget their metadata. */
   announceAll(): Promise<void>;
+  /** Serialize privacy changes with tab events so queued updates cannot republish cleared tabs. */
+  setE2eeOnly(enabled: boolean): Promise<void>;
   /** Forgets every shared tab locally and removes their overlays (the user signed out). */
   clear(): Promise<void>;
   handleTabUpdated(tabId: number, change: TabChangeInfo, tab: TabInfo): Promise<void>;
@@ -359,6 +361,19 @@ export function createSharedTabs(
     await indicators.refresh();
   };
 
+  const shareOpenTabs = async () => {
+    if (!sharesEveryTab) return;
+    const { attachedTabs, session } = await store.read();
+    if (!session) return;
+    const shared = new Set(attachedTabs.map((t) => t.tabId));
+    const opened = (await platform.tabs.list())
+      .filter((tab) => !shared.has(tab.tabId))
+      .map((tab): LocalAttachedTab => ({ ...describeTab(tab), activeTabGranted: true }));
+    if (opened.length === 0) return;
+    await store.saveAttachedTabs([...attachedTabs, ...opened]);
+    await indicators.refresh();
+  };
+
   return {
     inventory: () => exclusive(() => readInventory(ctx)),
     tracking,
@@ -418,21 +433,12 @@ export function createSharedTabs(
         await indicators.refresh();
       }),
 
-    shareOpenTabs: () =>
-      exclusive(async () => {
-        if (!sharesEveryTab) return;
-        const { attachedTabs, session } = await store.read();
-        if (!session) return;
-        const shared = new Set(attachedTabs.map((t) => t.tabId));
-        const opened = (await platform.tabs.list())
-          .filter((tab) => !shared.has(tab.tabId))
-          .map((tab): LocalAttachedTab => ({ ...describeTab(tab), activeTabGranted: true }));
-        if (opened.length === 0) return;
-        await store.saveAttachedTabs([...attachedTabs, ...opened]);
-        await indicators.refresh();
-      }),
+    shareOpenTabs: () => exclusive(shareOpenTabs),
 
-    announceAll: async () => {
+    setE2eeOnly: (enabled) => exclusive(() => store.saveE2eeOnly(enabled)),
+
+    announceAll: () => exclusive(async () => {
+      await shareOpenTabs();
       const { attachedTabs, e2eeOnly } = await store.read();
       const resetTabs = store.consumeSessionResetTabs();
       const evaluationApi = platform.evaluateSnapshot ? SANDBOX_API_ID : "native";
@@ -446,7 +452,7 @@ export function createSharedTabs(
         connection.send(detachedMessage(tab, "extension_reloaded"));
       }
       for (const tab of attachedTabs) connection.send(attachedMessage(tab));
-    },
+    }),
 
     clear: () =>
       exclusive(async () => {

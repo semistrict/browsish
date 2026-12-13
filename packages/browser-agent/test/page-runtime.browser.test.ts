@@ -172,6 +172,18 @@ describe("page runtime & on-page visual indicator", () => {
     await page.close();
   });
 
+  it("ships live evaluation in the Mac page runtime", async () => {
+    const page = await browser.newPage();
+    try {
+      await page.setContent("<title>Native tab</title>");
+      await page.addScriptTag({ content: everyTabRuntimeJs });
+      expect(await page.evaluate(() => window.__loopin!.evaluate("() => document.title", null)))
+        .toEqual({ ok: true, valueJson: '"Native tab"' });
+    } finally {
+      await page.close();
+    }
+  });
+
   it("has no Stop button where every tab is shared", async () => {
     const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
     await page.setContent(`<!doctype html><html><body><button>Go</button></body></html>`);

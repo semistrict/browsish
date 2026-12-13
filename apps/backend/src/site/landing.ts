@@ -1,3 +1,4 @@
+import { CLI_FROM_SOURCE } from "@loopin/mcp-tools";
 import { EXTENSION_STORE_URL } from "@loopin/protocol";
 import { brandMark, escapeHtml, GITHUB_URL, MAC_DOWNLOAD_URL, renderPage, trimOrigin } from "./page";
 
@@ -248,6 +249,9 @@ p { text-wrap: pretty; }
   padding: 8px 8px 8px 14px; border-radius: 11px; background: #07080a; border: 1px solid var(--line);
 }
 .code-row code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; color: var(--ink); font-size: 12.5px; scrollbar-width: none; }
+#cli-source { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+.hosted { grid-column: 1 / -1; }
+.hosted > summary { padding: 16px 22px; font-size: 15px; color: var(--ink-2); }
 .code-row code::-webkit-scrollbar { display: none; }
 .copy {
   flex-shrink: 0; padding: 6px 12px; border-radius: 8px; cursor: pointer;
@@ -418,20 +422,19 @@ export function renderLandingHtml(origin: string): string {
       <section class="hero">
         <div class="shell hero-grid">
           <div>
-            <a class="eyebrow rise" style="--d:0.05s" href="${EXTENSION_STORE_URL}"><i class="live"></i>Chrome Web Store · zero permissions${icon.arrow}</a>
+            <a class="eyebrow rise" style="--d:0.05s" href="${EXTENSION_STORE_URL}"><i class="live"></i>Chrome Web Store · no site access at install${icon.arrow}</a>
             <h1 class="rise" style="--d:0.12s">Put your agent <span class="loop-word">in the loop<svg viewBox="0 0 330 40" aria-hidden="true"><path d="M6 24 C 90 40, 220 38, 304 12" /><circle cx="318" cy="9" r="7.5" /></svg></span>.</h1>
             <p class="lead rise" style="--d:0.24s">
-              Share the browser tab you're on (or several, even across browsers) with Claude Code,
-              Codex, Cursor or any MCP client. loopin installs with zero permissions, sees only the
-              tabs you switch on, and can encrypt everything end to end so even our relay can't
-              read it.
+              Share a Chrome tab with your agent or use Loopin for Mac to share every tab.
+              The open-source CLI encrypts commands and results end to end by default,
+              including when your agent uses local stdio MCP.
             </p>
             <div class="cta rise" style="--d:0.34s">
               ${chromeButton("Add to Chrome")}
               ${macButton("Download for Mac")}
             </div>
             <ul class="proof rise" style="--d:0.42s">
-              <li>${icon.check}<a href="#zero">Zero permissions</a></li>
+              <li>${icon.check}<a href="#zero">No site access at install</a></li>
               <li>${icon.check}<a href="#e2ee">End-to-end encrypted</a></li>
               <li>${icon.check}<a href="${GITHUB_URL}">Open source</a></li>
             </ul>
@@ -442,21 +445,18 @@ export function renderLandingHtml(origin: string): string {
 
       <section id="why" class="shell section">
         <p class="kicker">Why loopin</p>
-        <h2>Nothing to grant. Nothing to read.</h2>
+        <h2>Control what you share.</h2>
         <div class="features">
           <article id="zero" class="feature">
             <div class="feature-copy">
-              <h3><span class="zero">0</span> permissions.</h3>
+              <h3><span class="zero">0</span> sites at install.</h3>
               <p>
-                Open loopin on the Chrome Web Store and the install dialog has nothing to warn you
-                about. No “read and change all your data on all websites”, no browsing history, no
-                native helper app.
+                Chrome gives loopin no access to websites at install time. Click the toolbar
+                icon and switch on <strong>This tab</strong> to share an existing page.
               </p>
               <p class="note">
-                loopin works through Chrome's <code>activeTab</code>: access to one tab, granted when
-                you click the loopin icon on it and paused when the tab moves to another site. Its
-                only other permissions, <code>scripting</code> and <code>storage</code>, carry no
-                install warning either.
+                Chrome’s <code>activeTab</code> grant lasts on the same origin. You can also approve
+                ongoing access to a site, or allow access to embedded frames when needed.
               </p>
               <a class="link" href="${EXTENSION_STORE_URL}">See for yourself on the Chrome Web Store${icon.arrow}</a>
             </div>
@@ -485,17 +485,17 @@ export function renderLandingHtml(origin: string): string {
             <div class="feature-copy">
               <h3>End-to-end <span class="enc">encrypted</span>.</h3>
               <p>
-                With the open-source <code>loopin</code> CLI, every command and every response is
-                encrypted between your agent's machine and your browser. Our relay forwards
-                ciphertext it has no key for: never your URLs, titles, page content, screenshots or
-                commands.
+                With <strong>Encrypted CLI only</strong> on by default, the relay can’t read
+                your commands or results, including tab URLs, titles, snapshots and screenshots.
+                Your CLI decrypts results locally for your agent.
               </p>
               <div class="algos"><code>ML-KEM-1024 + P-384</code><code>ML-DSA-87</code><code>HKDF-SHA-384</code><code>AES-256-GCM</code></div>
               <p class="note">
-                Post-quantum hybrid key exchange and signatures. Switch on
-                <strong>Encrypted CLI only</strong> in the popup and hosted access is turned off
-                entirely, so no tab metadata ever reaches Cloudflare.
+                The relay sees routing metadata such as account and device IDs, message sizes
+                and timing. Your saved connection setting survives updates.
               </p>
+              <p class="note">Only <strong>Open in Browsish</strong> sends a copy of your site session to Browsish.
+                It decrypts the transfer to restore cookies and site storage.</p>
               <a class="link" href="#connect">Set up the encrypted CLI${icon.arrow}</a>
             </div>
             <div class="pipe" aria-hidden="true">
@@ -526,8 +526,8 @@ export function renderLandingHtml(origin: string): string {
           <div class="step">
             <span class="num">02</span>
             <h3>Connect your agent</h3>
-            <p>Add the hosted MCP server to your agent, or use the open-source CLI to encrypt everything end to end.</p>
-            <a class="link" href="#connect">Pick a connection${icon.arrow}</a>
+            <p>Run <code>loopin login</code> on your agent’s machine. Use the CLI directly or through local stdio MCP.</p>
+            <a class="link" href="#connect">Get the CLI${icon.arrow}</a>
           </div>
           <div class="step">
             <span class="num">03</span>
@@ -539,38 +539,45 @@ export function renderLandingHtml(origin: string): string {
 
       <section id="connect" class="shell section">
         <p class="kicker">Connect</p>
-        <h2>Two ways in: convenience, or a blind relay.</h2>
+        <h2>Start with the encrypted CLI.</h2>
         <div class="panels">
-          <div class="panel">
-            <div class="panel-head"><h3>Hosted MCP</h3><span class="tag">zero install · OAuth 2.1</span></div>
-            <p>Add the server to any MCP client. It signs you in through your browser the first time it connects.</p>
-            <p class="label">Server URL</p>
-            ${copyRow("mcp-url", mcpUrl, "the MCP server URL")}
-            <p class="label">Claude Code</p>
-            ${copyRow("claude-cmd", claudeCmd, "the Claude Code command")}
-            <details>
-              <summary>JSON configuration</summary>
-              <pre><code>${escapeHtml(jsonConfig)}</code></pre>
-            </details>
-          </div>
           <div class="panel panel-e2ee">
-            <div class="panel-head"><h3>Encrypted CLI</h3><span class="tag">post-quantum E2EE</span></div>
-            <p>
-              Use the open-source <code>loopin</code> CLI, directly or as a local stdio MCP server,
-              and loopin's backend only forwards ciphertext. It never sees your URLs, titles,
-              snapshots, screenshots or commands.
-            </p>
-            <p class="label">Sign in, then add it to Claude Code</p>
+            <div class="panel-head"><h3>Encrypted CLI</h3><span class="tag">default</span></div>
+            <p>Sign in with the same account as your browser. Confirm the code and device fingerprint on Bouncer.</p>
+            <p class="label">Installed CLI or Loopin.app</p>
             ${copyRow("cli-login", "loopin login", "the login command")}
-            ${copyRow("cli-mcp", "claude mcp add loopin -- loopin mcp", "the CLI MCP command")}
-            <div class="algos"><code>ML-KEM-1024 + P-384</code><code>ML-DSA-87</code><code>HKDF-SHA-384</code><code>AES-256-GCM</code></div>
-            <p class="note">
-              Bouncer certifies each device's keys when you sign in, so there's no manual pairing,
-              and you can revoke any device under <strong>Your devices</strong>. Switch on
-              <strong>Encrypted CLI only</strong> in the popup to turn off hosted <code>/mcp</code>
-              and keep all tab metadata off Cloudflare.
-            </p>
+            <p class="label">Run with Node 22+</p>
+            ${copyRow("cli-npx", "npx @semistrict/loopin login", "the package command")}
+            <p class="label">Or build from <a href="${GITHUB_URL}">source</a> with Node 22.12+ and pnpm</p>
+            ${copyRow("cli-source", CLI_FROM_SOURCE, "the checkout and build commands")}
           </div>
+          <div class="panel">
+            <div class="panel-head"><h3>Connect your agent</h3></div>
+            <p>Use CLI commands directly or configure a local stdio MCP server. Both use the same encrypted connection.</p>
+            ${copyRow("cli-tabs", "loopin tabs", "the tab list command")}
+            ${copyRow("cli-mcp", "loopin mcp", "the local stdio command")}
+            <p>For the package, replace <code>loopin</code> with <code>npx @semistrict/loopin</code>.
+              For a checkout, use <code>node apps/cli/dist/cli.js</code> from the repo root.
+              Use an absolute path in your MCP client.</p>
+            <p class="label">Claude Code with the installed CLI</p>
+            ${copyRow("cli-claude", "claude mcp add loopin -- loopin mcp", "the local Claude Code command")}
+          </div>
+          <details class="hosted">
+            <summary>Hosted MCP backup · only if your agent can’t run the CLI</summary>
+            <div class="panel">
+              <p>Hosted MCP can read shared tab URLs and titles, commands and results, including screenshots.
+                The CLI stays encrypted and never switches to hosted MCP automatically.</p>
+              <p>To opt in, open the browser popup, expand <strong>End-to-end encryption</strong> and turn off
+                <strong>Encrypted CLI only</strong>. Add this Streamable HTTP server to your agent and sign in.
+                Turn the switch back on to block hosted access.</p>
+              ${copyRow("mcp-url", mcpUrl, "the hosted MCP server URL")}
+              ${copyRow("claude-cmd", claudeCmd, "the hosted Claude Code command")}
+              <details>
+                <summary>JSON configuration</summary>
+                <pre><code>${escapeHtml(jsonConfig)}</code></pre>
+              </details>
+            </div>
+          </details>
         </div>
       </section>
 
@@ -580,13 +587,13 @@ export function renderLandingHtml(origin: string): string {
         <div class="trust">
           <div class="trust-item">
             ${icon.window}
-            <h3>Only the tabs you choose</h3>
-            <p>Your agent sees the tabs you switch on, and nothing else: not your other tabs, your history or your bookmarks.</p>
+            <h3>Control Chrome access</h3>
+            <p>Your agent can use shared tabs. Inventory shows the position and active state of unshared tabs without their URLs or titles.</p>
           </div>
           <div class="trust-item">
             ${icon.pause}
             <h3>Pauses when the site changes</h3>
-            <p>Same-site navigation keeps working. If the tab jumps to another site, access stops until you click loopin again.</p>
+            <p>Temporary Chrome access pauses on a new origin unless you’ve already granted access there.</p>
           </div>
           <div class="trust-item">
             ${icon.key}
@@ -615,7 +622,7 @@ export function renderLandingHtml(origin: string): string {
           <div class="get-card">
             <span class="big-ico">${icon.laptop}</span>
             <h3>Loopin for Mac</h3>
-            <p>A native browser with loopin built in. Every tab is shared with your agents, and it installs the <code>loopin</code> CLI and agent skills for you.</p>
+            <p>A native browser with loopin built in. Every tab is shared while signed in. The app offers to install the <code>loopin</code> CLI and agent skills.</p>
             <p class="fine">Notarized · Apple silicon · macOS 15+</p>
             ${macButton("Download for Mac")}
           </div>
@@ -641,7 +648,7 @@ export function renderLandingHtml(origin: string): string {
     path: "/",
     title: "loopin: put your AI agent in the loop",
     description:
-      "Share the browser tab you're on with Claude Code, Codex, Cursor or any MCP client. One tab and nothing else, with optional post-quantum end-to-end encryption.",
+      "Share Chrome tabs or use Loopin for Mac with the open-source CLI and local stdio MCP. End-to-end encrypted by default.",
     styles: STYLES,
     body,
     script: SCRIPT,

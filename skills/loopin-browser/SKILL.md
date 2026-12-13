@@ -5,7 +5,9 @@ description: Loopin — open and drive pages in the user's own browser through l
 
 # loopin-browser
 
-Before any loopin task, run:
+Use the end-to-end encrypted CLI by default. Local stdio MCP (`loopin mcp`) uses the same encrypted connection.
+
+Before any loopin task, run
 
 ```bash
 loopin skill
@@ -18,4 +20,16 @@ The guide ends with a line starting `[loopin:skill] end of guide`. If that line 
 ## When `loopin` is not found
 
 1. Try `~/.local/bin/loopin skill`: Loopin.app installs the command there, and `~/.local/bin` may be missing from this shell's `PATH`.
-2. Otherwise ask the user to open Loopin.app and choose **Loopin → Install Command-Line Tool & Agent Skills…**. If Loopin.app isn't installed, it is built from the loopin repository with `pnpm bundle:mac` (`apps/mac/build/Loopin.app`).
+2. Loopin.app offers **Loopin → Install Command-Line Tool & Agent Skills…**. You can also run `npx -y @semistrict/loopin skill` with Node 22+ or use the source checkout with Node 22.12+ and pnpm.
+
+```sh
+git clone https://github.com/semistrict/loopin
+cd loopin
+pnpm install --frozen-lockfile
+pnpm --filter @semistrict/loopin build
+node apps/cli/dist/cli.js skill
+```
+
+Replace `skill` with `login` to sign in with the browser account or `mcp` to run local stdio.
+
+Only if the CLI cannot run and the user explicitly opts in, use hosted MCP. The user can turn off **Encrypted CLI only** under **End-to-end encryption** in the popup and connect to `https://loopin.semistrict.com/mcp`. Hosted MCP can read shared URLs, titles, commands and results. Never switch automatically.

@@ -237,6 +237,9 @@ describe("popup", () => {
     expect(await page.locator("#others-list").isVisible()).toBe(false);
 
     expect(await page.locator("#others-label").textContent()).toBe("Other shared tabs · 2");
+    expect(await page.locator("#e2ee-summary-tag").textContent()).toBe("Hosted MCP on");
+    expect(await page.locator("#hosted-endpoint").textContent()).toBe(`${BACKEND}/mcp`);
+    expect(await page.locator("#e2ee-switch").getAttribute("aria-checked")).toBe("false");
 
     // Clicking "Stop all" inside the summary triggers detach_all without expanding #others
     await page.locator("#stop-all-btn").click();
@@ -339,11 +342,13 @@ describe("popup", () => {
 
   it.each(["light", "dark"] as const)("shows the sign-in prompt when signed out (%s)", async (scheme) => {
     const page = await openPopup(
-      { activeTab: ACTIVE_TAB, state: snapshot({ session: null, wsStatus: "disconnected" }) },
+      { activeTab: ACTIVE_TAB, state: snapshot({ session: null, wsStatus: "disconnected", e2eeOnly: true }) },
       scheme,
       "signed-out",
     );
 
+    expect(await page.locator("#welcome-text").textContent()).toContain("loopin login for end-to-end encrypted access");
+    expect(await page.locator("#setup-link").getAttribute("href")).toBe(`${BACKEND}/#connect`);
     expect(await page.locator("#welcome-state h1").textContent()).toBe("Share tabs with your AI agent");
     expect(await page.locator("#conn").isHidden()).toBe(true);
     await page.close();
@@ -396,7 +401,8 @@ describe("popup", () => {
     expect(await page.locator("#e2ee-section").getAttribute("open")).not.toBeNull();
     expect(await page.locator("#e2ee-switch").isVisible()).toBe(true);
     expect(await page.locator("#e2ee-switch").getAttribute("aria-checked")).toBe("true");
-    expect(await page.locator("#e2ee-sub").textContent()).toBe("Hosted MCP blocked · relay is blind");
+    expect(await page.locator("#e2ee-sub").textContent()).toContain("Hosted MCP can then read");
+    expect(await page.locator("#hosted-endpoint").isHidden()).toBe(true);
     expect(await page.locator("#pair-cmd").textContent()).toBe("loopin pair lp2.k.testkeyid.testsecret");
     expect(await page.locator("#pair-sub").textContent()).toBe("1 manually paired CLI");
     expect(await page.locator("#cert-sub").textContent()).toBe("Certified · 3f9a-1c07-b2e4-90dd-5a61");

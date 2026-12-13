@@ -277,6 +277,8 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     expect(code).toBe(0);
     const guide = out.join("\n");
     expect(guide).toMatch(/^# loopin browser guide/);
+    expect(guide).toContain("Encrypted CLI only");
+    expect(guide).toContain("local stdio");
     expect(guide).toContain("open -b com.semistrict.loopin.browser");
     expect(guide.trimEnd().endsWith(SKILL_GUIDE_END)).toBe(true);
     expect(fetchImpl).not.toHaveBeenCalled();
@@ -510,6 +512,30 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     expect(unpair.stdout).toContain("Unpaired browser(s): k");
   });
 
+  it("reports a relay failure without retrying the command through hosted MCP", async () => {
+    const { pairingToken, mockFetch } = await createMockDumbRelayAndBrowser();
+    const store = makeSignedInStore();
+    await new LoopinRelayClient({ store, fetchImpl: mockFetch }).pair(pairingToken);
+    const paths: string[] = [];
+    const bodies: string[] = [];
+    const errors: string[] = [];
+    const result = await runCli(["type", "e1", "private text", "--tab", "kb"], {
+      store,
+      fetchImpl: async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        paths.push(url.pathname);
+        bodies.push(String(init?.body ?? ""));
+        if (url.pathname === "/relay/peers") return mockFetch(input, init);
+        return new Response("unavailable", { status: 503 });
+      },
+      io: { stdout: () => {}, stderr: (text) => errors.push(text) },
+    });
+    expect(result).toBe(1);
+    expect(errors.join("")).toContain("503");
+    expect(paths).toEqual(["/relay/peers", "/relay/send"]);
+    expect(bodies.join("")).not.toContain("private text");
+  });
+
   it("exposes Playwright-MCP tools over local MCP server backed by PQ E2EE relay", async () => {
     const { pairingToken, mockFetch, relayInterceptedBodies } = await createMockDumbRelayAndBrowser();
     const store = makeSignedInStore();
@@ -569,7 +595,7 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     }
   });
 
-  it("establishes zero-pairing PQ E2EE via Bouncer Device Certificates and rejects cross-user certs", async () => {
+  it("signs in without opening a browser, establishes zero-pairing PQ E2EE and rejects cross-user certs", async () => {
     const encoder = new TextEncoder();
     const origin = "https://loopin.example.test";
     const issuer = "https://bouncer.example.test";
@@ -590,9 +616,9 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       ],
     };
 
-    const signDeviceCert = (payload: Record<string, unknown>): string => {
+    const signFixture = (payload: Record<string, unknown>, typ: string = DEVICE_CERT_TYP): string => {
       const h = base64UrlEncode(
-        encoder.encode(JSON.stringify({ alg: "ML-DSA-65", typ: DEVICE_CERT_TYP, kid })),
+        encoder.encode(JSON.stringify({ alg: "ML-DSA-65", typ, kid })),
       );
       const p = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
       const sig = ml_dsa65.sign(encoder.encode(`${h}.${p}`), bouncerSig.secretKey);
@@ -603,7 +629,7 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     const browserIdentity = await generateBrowserIdentity();
     const browserKeys = buildBrowserDeviceKeys(browserIdentity);
     const browserDeviceId = "dev_browser_aaaaaaaaaaaaaaaaaaaa";
-    const browserCert = signDeviceCert({
+    const browserCert = signFixture({
       iss: issuer,
       sub: userSub,
       client_id: origin,
@@ -618,7 +644,7 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     const cliKeys = buildCliDeviceKeys(cliIdentity);
     const cliDeviceId = "dev_cli_bbbbbbbbbbbbbbbbbbbbbbbb";
     const cliFingerprint = await deviceKeysFingerprint(cliKeys);
-    const cliCert = signDeviceCert({
+    const cliCert = signFixture({
       iss: issuer,
       sub: userSub,
       client_id: origin,
@@ -631,7 +657,7 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
 
     // Cross-user browser cert (Bob) must NEVER be trusted by Alice's CLI!
     const bobBrowser = await generateBrowserIdentity();
-    const bobCert = signDeviceCert({
+    const bobCert = signFixture({
       iss: issuer,
       sub: "usr_evil_bob",
       client_id: origin,
@@ -647,6 +673,32 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     const mockFetch: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const parsedUrl = new URL(url);
+
+      if (parsedUrl.origin === issuer && parsedUrl.pathname === "/oauth/device_authorization") {
+        const form = new URLSearchParams(String(init?.body));
+        expect(JSON.parse(form.get("device_keys")!)).toEqual(cliKeys);
+        return Response.json({
+          device_code: "fixture-device",
+          user_code: "TEST-ONLY",
+          verification_uri: issuer + "/device",
+          device_fingerprint: cliFingerprint,
+          expires_in: 600,
+        });
+      }
+
+      if (parsedUrl.origin === issuer && parsedUrl.pathname === "/oauth/token") {
+        expect(new URLSearchParams(String(init?.body)).get("device_code")).toBe("fixture-device");
+        return Response.json({
+          access_token: "bat_alice_device",
+          refresh_token: "brt_alice_device",
+          expires_in: 3600,
+          device_cert: cliCert,
+          id_token: signFixture({
+            iss: issuer, aud: origin, sub: userSub, device_id: cliDeviceId,
+            iat: nowSec, exp: nowSec + 3600, role: "member", roles: ["member"], permissions: [],
+          }, "JWT"),
+        });
+      }
 
       if (parsedUrl.origin === issuer && parsedUrl.pathname === "/.well-known/jwks.json") {
         return Response.json(jwks);
@@ -732,32 +784,19 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       return new Response("Not found", { status: 404 });
     };
 
-    // Note: pairedBrowsers is EMPTY — zero manual `loopin pair`!
-    const store = createMemoryConfigStore({
-      origin,
-      issuer,
-      identity: cliIdentity,
-      pairedBrowsers: {},
-      session: {
-        kind: "device",
-        accessToken: "bat_alice_device",
-        refreshToken: "brt_alice_device",
-        expiresAt: Date.now() + 3600_000,
-        deviceCert: cliCert,
-        deviceId: cliDeviceId,
-        deviceCertExp: nowSec + 86400,
-        fingerprint: cliFingerprint,
-        user: {
-          sub: userSub,
-          role: "member",
-          roles: ["member"],
-          permissions: [],
-          appRole: "member",
-          isAdmin: false,
-          waitlisted: false,
-        },
-      },
+    const store = createMemoryConfigStore({ origin, issuer, identity: cliIdentity });
+    const loginOutput: string[] = [];
+    const openBrowser = vi.fn(() => false);
+    const login = await runCli(["login", "--no-open"], {
+      store, fetchImpl: mockFetch, openBrowser,
+      io: { stdout: (s) => loginOutput.push(s), stderr: (s) => loginOutput.push(s) },
     });
+    expect(login, loginOutput.join("\n")).toBe(0);
+    expect(openBrowser).not.toHaveBeenCalled();
+    expect(store.load().session).toMatchObject({
+      kind: "device", deviceId: cliDeviceId, fingerprint: cliFingerprint,
+    });
+    expect(store.load().pairedBrowsers).toEqual({});
 
     const out: string[] = [];
     const err: string[] = [];
@@ -804,6 +843,10 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       }),
     ).toBe(0);
     expect(outNpx.join("\n")).toContain("npx @semistrict/loopin login");
+    expect(outNpx.join("\n")).toContain("git clone https://github.com/semistrict/loopin");
+    expect(outNpx.join("\n")).toContain("pnpm --filter @semistrict/loopin build");
+    expect(outNpx.join("\n")).toContain("node apps/cli/dist/cli.js login");
+    expect(outNpx.join("\n")).toContain("no automatic hosted fallback");
     expect(outNpx.join("\n")).not.toContain("  loopin login");
 
     const outLoopin: string[] = [];

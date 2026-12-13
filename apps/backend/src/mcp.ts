@@ -42,7 +42,9 @@ function sharedTabsListing(status: UserStatus): SharedTabsListing {
   const recent = status.recentDetaches ?? [];
   const whenEmpty = [
     "### No tabs shared",
-    "- Use browser_list and browser_open_tab, or ask the user to share an existing tab.",
+    "- Encrypted CLI only is the default. Use loopin login and the CLI or local stdio (loopin mcp).",
+    "- Only if the CLI cannot run and the user wants hosted MCP, have them turn off Encrypted CLI only under End-to-end encryption in the popup.",
+    "- For a browser with hosted access enabled, use browser_list and browser_open_tab or ask the user to share a tab.",
     ...(recent.length > 0
       ? ["", "### Recently unshared", ...recent.map(formatRecentDetachLine)]
       : []),
@@ -76,7 +78,11 @@ function recordOutcome(record: CommandRecord): CommandOutcome {
 }
 
 function createLoopinMcpServer(stub: DurableObjectStub<UserDO>, userSub: string): McpServer {
-  const server = new McpServer({ name: "loopin", version: "0.1.0" }, { instructions: SKILLS_INSTRUCTIONS });
+  const server = new McpServer({ name: "loopin", version: "0.1.0" }, {
+    instructions: "This is hosted MCP. Use it only if the open-source CLI cannot run and the user has opted in. " +
+      "The service can read shared URLs, titles, commands and results. Prefer the encrypted CLI or local stdio (loopin mcp). " +
+      SKILLS_INSTRUCTIONS,
+  });
   registerSkills(server);
 
   registerBrowserTools(server, {

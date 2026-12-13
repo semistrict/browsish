@@ -103,7 +103,7 @@ export function createRequestHandler(
 
   const setE2eeOnly = async (enabled: boolean): Promise<void> => {
     const { session: current } = await store.read();
-    await store.saveE2eeOnly(enabled);
+    await sharedTabs.setE2eeOnly(enabled);
     if (!current) return;
     await connection.ensureConnected();
     await sharedTabs.announceAll();

@@ -64,7 +64,7 @@ async function connectedAgent(
 ) {
   const browser = new FakeBrowser(tabAccess, PAGE_RUNTIME_VERSION, { tabSharing: options.tabSharing });
   browser.storageData.set("loopin_bouncer_session", deviceSession());
-  if (options.e2eeOnly) browser.storageData.set("loopin_e2ee_only", true);
+  if (options.e2eeOnly !== undefined) browser.storageData.set("loopin_e2ee_only", options.e2eeOnly);
   browser.openTab(TAB, TAB_URL, "GitHub Settings");
 
   agent = startAgent(browser.platform, { backendUrl: "https://loopin.example.com/" });
@@ -98,7 +98,7 @@ describe("agent core", () => {
   });
 
   it("shares a tab: stores it, tells the server, renders the toolbar and reports the host's access model", async () => {
-    const { browser, socket } = await connectedAgent("permanent");
+    const { browser, socket } = await connectedAgent("permanent", { e2eeOnly: false });
     const state = await shareTab(browser);
 
     expect(state.tabAccess).toBe("permanent");
@@ -123,7 +123,7 @@ describe("agent core", () => {
   });
 
   it("runs hosted MCP commands from the backend and answers with the result", async () => {
-    const { browser, socket } = await connectedAgent("permanent");
+    const { browser, socket } = await connectedAgent("permanent", { e2eeOnly: false });
     await shareTab(browser);
 
     socket.serverSends({
@@ -145,9 +145,9 @@ describe("agent core", () => {
     await vi.waitFor(() => expect(browser.lastRender(TAB)).toMatchObject({ mode: "recent-query" }));
   });
 
-  it("refuses hosted commands in E2EE-only mode and never sends plaintext tab metadata", async () => {
-    const { browser, socket } = await connectedAgent("permanent", { e2eeOnly: true });
-    await shareTab(browser);
+  it.each(["activeTab", "permanent"] as const)("refuses hosted commands and hides tab data by default on %s", async (access) => {
+    const { browser, socket } = await connectedAgent(access);
+    expect((await shareTab(browser)).e2eeOnly).toBe(true);
     socket.serverSends({
       type: "command:dispatch",
       commandId: "cmd1",
@@ -166,7 +166,7 @@ describe("agent core", () => {
   });
 
   it("detaches a tab whose page Stop button was pressed, leaving the already-removed overlay alone", async () => {
-    const { browser, socket } = await connectedAgent("permanent");
+    const { browser, socket } = await connectedAgent("permanent", { e2eeOnly: false });
     await shareTab(browser);
 
     browser.pressStop(TAB);
@@ -182,7 +182,7 @@ describe("agent core", () => {
   });
 
   it("forgets a shared tab when it closes", async () => {
-    const { browser, socket } = await connectedAgent("permanent");
+    const { browser, socket } = await connectedAgent("permanent", { e2eeOnly: false });
     await shareTab(browser);
     browser.closeTab(TAB);
     await vi.waitFor(() =>
@@ -194,7 +194,7 @@ describe("agent core", () => {
   });
 
   it("follows title and URL changes of a shared tab", async () => {
-    const { browser, socket } = await connectedAgent("permanent");
+    const { browser, socket } = await connectedAgent("permanent", { e2eeOnly: false });
     await shareTab(browser);
 
     browser.navigateTab(TAB, "https://github.com/settings/keys", "SSH keys");
@@ -213,7 +213,7 @@ describe("agent core", () => {
   });
 
   it("revokes sandbox operations when sharing stops, even if the same tab is re-shared", async () => {
-    const { browser, socket } = await connectedAgent("activeTab");
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
     await shareTab(browser);
     browser.runtime.captureEvaluation = () => ({
       ok: true, documentId: "original", snapshot: { url: TAB_URL, html: "<h1>Title</h1>", target: null },
@@ -239,8 +239,26 @@ describe("agent core", () => {
     expect(JSON.stringify(browser.runtimeCalls)).not.toContain(fn);
   });
 
+  it("withholds a hosted result when encrypted-only mode is restored during evaluation", async () => {
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
+    await shareTab(browser);
+    browser.runtime.captureEvaluation = () => ({
+      ok: true, documentId: "original", snapshot: { url: TAB_URL, html: "<h1>Title</h1>", target: null },
+    });
+    browser.platform.evaluateSnapshot = async () => {
+      await browser.request({ type: "set_e2ee_only", enabled: true });
+      return { valueJson: '"private result"', highlights: [] };
+    };
+    socket.serverSends({ type: "command:dispatch", commandId: "eval", tabId: TAB,
+      command: { type: "browser_evaluate", function: "() => document.title" } });
+    await vi.waitFor(() => expect(socket.messages().find((msg) => msg.commandId === "eval"))
+      .toMatchObject({ type: "command:error", error: { code: "E2EE_REQUIRED" } }));
+    expect(socket.messages()).toContainEqual({ type: "tabs:clear_plaintext", evaluationApi: expect.any(String) });
+    expect(JSON.stringify(socket.messages())).not.toContain("private result");
+  });
+
   it("runs browser_done: shows the agent's summary on the page and reads as finished", async () => {
-    const { browser, socket } = await connectedAgent("permanent");
+    const { browser, socket } = await connectedAgent("permanent", { e2eeOnly: false });
     await shareTab(browser);
 
     socket.serverSends({
@@ -382,7 +400,7 @@ describe("shared tabs across browser sessions", () => {
   });
 
   it("forgets shared tabs recorded in an earlier browser session, whose tab IDs were reissued", async () => {
-    const { browser } = await connectedAgent("permanent");
+    const { browser } = await connectedAgent("permanent", { e2eeOnly: false });
     await shareTab(browser);
     agent?.stop();
 
@@ -413,7 +431,7 @@ describe("shared tabs across browser sessions", () => {
   });
 
   it("migrates a shared tab when Chrome replaces its tab ID (e.g. Memory Saver discard)", async () => {
-    const { browser, socket } = await connectedAgent("activeTab");
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
     await shareTab(browser);
 
     browser.replaceTab(TAB, 99, { granted: false });
@@ -487,7 +505,7 @@ describe("opening a new tab", () => {
   };
 
   it("reports current grants, redacts unshared and paused pages, and records only actual shared closures", async () => {
-    const { browser, socket } = await connectedAgent("activeTab");
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
     browser.platform.tabs.grantedOrigins = async () => ["https://docs.test/*", "https://docs.test/*"];
     await shareTab(browser);
     await open(socket, false);
@@ -523,7 +541,7 @@ describe("opening a new tab", () => {
   });
 
   it("announces the browser and opens with no shares, leaving existing tabs private", async () => {
-    const { browser, socket } = await connectedAgent("activeTab");
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
     await vi.waitFor(() =>
       expect(socket.messages()).toContainEqual({ type: "browser:announce", browserName: "FakeBrowser", evaluationApi: "native" }),
     );
@@ -535,7 +553,7 @@ describe("opening a new tab", () => {
   });
 
   it("shows the approval once after loading, with only the requested scheme and host stored locally", async () => {
-    const { browser, socket } = await connectedAgent("activeTab");
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
     const popup = vi.fn(async () => {});
     browser.platform.tabs.showSiteAccessPopup = popup;
     browser.platform.tabs.create = async (url) => {
@@ -560,7 +578,7 @@ describe("opening a new tab", () => {
   });
 
   it("opens through the encrypted browser route without exposing the tab or URL to the relay", async () => {
-    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: true });
+    const { browser, socket } = await connectedAgent("activeTab");
     const identity = await generateBrowserIdentity();
     const cli = await generateCliIdentity();
     browser.storageData.set("loopin_e2ee_identity", identity);
@@ -595,7 +613,7 @@ describe("opening a new tab", () => {
   });
 
   it("rejects hosted opening in encrypted-only mode and restores discovery when enabled", async () => {
-    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: true });
+    const { browser, socket } = await connectedAgent("activeTab");
     expect(socket.messages().some((msg) => msg.type === "browser:announce")).toBe(false);
     socket.serverSends({ type: "browser:command", commandId: "blocked", command: { type: "browser_open_tab", url } });
     await vi.waitFor(() => expect(socket.messages().find((m) => m.commandId === "blocked"))
@@ -606,7 +624,7 @@ describe("opening a new tab", () => {
   });
 
   it("resumes only the requested tab on a matching grant, using the final site after a redirect", async () => {
-    const { browser, socket } = await connectedAgent("activeTab");
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
     await shareTab(browser);
     await open(socket, false);
     expect(browser.siteRequests).toEqual(new Set([8]));
@@ -630,7 +648,7 @@ describe("opening a new tab", () => {
   });
 
   it("never resumes a stopped request, even when access subsequently arrives", async () => {
-    const { browser, socket } = await connectedAgent("activeTab");
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
     await shareTab(browser);
     await open(socket, false);
     await browser.request({ type: "tab_detach", tabId: 8 });
@@ -642,7 +660,7 @@ describe("opening a new tab", () => {
   });
 
   it("respects Stop during the first load and never asks for site access afterward", async () => {
-    const { browser, socket } = await connectedAgent("activeTab");
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
     await shareTab(browser);
     browser.platform.tabs.create = async (url) => {
       const child = browser.openTab(8, url);
@@ -666,7 +684,7 @@ describe("opening a new tab", () => {
   });
 
   it("falls back to the toolbar when native requests are unavailable", async () => {
-    const { browser, socket } = await connectedAgent("activeTab");
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
     await shareTab(browser);
     browser.platform.tabs.requestSiteAccess = async () => { throw new Error("Rate limited"); };
     await open(socket, false);
@@ -676,6 +694,7 @@ describe("opening a new tab", () => {
 
   it.each(["activeTab", "permanent"] as const)("attaches an accessible site without prompting on %s", async (access) => {
     const { browser, socket } = await connectedAgent(access, {
+      e2eeOnly: false,
       tabSharing: access === "permanent" ? "everyTab" : "chosen",
     });
     if (access === "activeTab") await shareTab(browser);
@@ -693,7 +712,7 @@ describe("opening a new tab", () => {
 
 describe("tab access model", () => {
   it("activeTab host: a cross-origin navigation revokes access and pauses the tab", async () => {
-    const { browser, socket } = await connectedAgent("activeTab");
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
     await shareTab(browser);
 
     socket.serverSends({
@@ -733,7 +752,7 @@ describe("tab access model", () => {
   });
 
   it("permanent host: a cross-origin navigation returns a fresh snapshot and access stays", async () => {
-    const { browser, socket } = await connectedAgent("permanent");
+    const { browser, socket } = await connectedAgent("permanent", { e2eeOnly: false });
     await shareTab(browser);
 
     socket.serverSends({
@@ -757,7 +776,7 @@ describe("tab access model", () => {
   });
 
   it("permanent host: a completed load without a URL never revokes access", async () => {
-    const { browser, socket } = await connectedAgent("permanent");
+    const { browser, socket } = await connectedAgent("permanent", { e2eeOnly: false });
     await shareTab(browser);
 
     browser.emitRawUpdate(TAB, { status: "complete" }, { tabId: TAB, windowId: 1, status: "complete", active: true });
@@ -782,7 +801,7 @@ describe("every-tab sharing (the Mac app)", () => {
     socket.messages().flatMap((m) => (m.type === "tab:attached" ? [(m.tab as { tabId: number }).tabId] : []));
 
   it("shares every open tab once connected, and says so in its state", async () => {
-    const { browser, socket } = await everyTabAgent();
+    const { browser, socket } = await everyTabAgent({ e2eeOnly: false });
 
     await vi.waitFor(() => expect(attachedIds(browser)).toEqual([TAB]));
     await vi.waitFor(() => expect(announcedIds(socket)).toEqual([TAB]));
@@ -794,7 +813,7 @@ describe("every-tab sharing (the Mac app)", () => {
   });
 
   it("shares a tab as it opens, once, however many events it reports", async () => {
-    const { browser, socket } = await everyTabAgent();
+    const { browser, socket } = await everyTabAgent({ e2eeOnly: false });
     await vi.waitFor(() => expect(attachedIds(browser)).toEqual([TAB]));
 
     browser.createTab(OTHER, OTHER_URL, "Example Domain");
@@ -809,7 +828,7 @@ describe("every-tab sharing (the Mac app)", () => {
   });
 
   it("runs commands in a tab nobody switched on", async () => {
-    const { browser, socket } = await everyTabAgent();
+    const { browser, socket } = await everyTabAgent({ e2eeOnly: false });
     browser.createTab(OTHER, OTHER_URL, "Example Domain");
     await vi.waitFor(() => expect(attachedIds(browser)).toContain(OTHER));
 
@@ -823,7 +842,7 @@ describe("every-tab sharing (the Mac app)", () => {
   });
 
   it("forgets a tab when it closes", async () => {
-    const { browser, socket } = await everyTabAgent();
+    const { browser, socket } = await everyTabAgent({ e2eeOnly: false });
     await vi.waitFor(() => expect(attachedIds(browser)).toEqual([TAB]));
 
     browser.closeTab(TAB);
@@ -860,8 +879,8 @@ describe("every-tab sharing (the Mac app)", () => {
     expect(state).toMatchObject({ ok: true, data: { session: null, attachedTabs: [] } });
   });
 
-  it("keeps tab metadata off the server in E2EE-only mode", async () => {
-    const { browser, socket } = await everyTabAgent({ e2eeOnly: true });
+  it("keeps every tab private from hosted MCP by default", async () => {
+    const { browser, socket } = await everyTabAgent();
     await vi.waitFor(() => expect(attachedIds(browser)).toEqual([TAB]));
     browser.createTab(OTHER, OTHER_URL);
     await vi.waitFor(() => expect(attachedIds(browser)).toEqual([TAB, OTHER]));

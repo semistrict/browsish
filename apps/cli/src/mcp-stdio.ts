@@ -8,20 +8,17 @@ import {
   registerSkills,
   SKILLS_INSTRUCTIONS,
 } from "@loopin/mcp-tools";
-import type { LoopinRelayClient, TabsListOutcome } from "./client";
+import { NO_ENCRYPTED_BROWSER, type LoopinRelayClient, type TabsListOutcome } from "./client";
 import { registerSiteSkills } from "./site-skill-commands";
 import pkg from "../package.json";
 
 function sharedTabsListing(outcome: TabsListOutcome): SharedTabsListing {
   const browsers = outcome.onlinePairedBrowsers;
   return {
-    heading: `### Shared tabs (${browsers} paired browser${browsers === 1 ? "" : "s"} online · PQ E2EE)`,
+    heading: `### Shared tabs (${browsers} browser${browsers === 1 ? "" : "s"} online · PQ E2EE)`,
     whenEmpty:
       browsers === 0
-        ? [
-            "### No paired browsers connected",
-            "- Open the loopin Chrome extension popup, click 'Pair CLI', and run `loopin pair <token>`.",
-          ]
+        ? [NO_ENCRYPTED_BROWSER]
         : ["### No tabs shared", "- Open a new tab or ask the user to share an existing tab."],
     tabs: outcome.tabs.map((tab) => ({
       index: tab.index,
@@ -40,7 +37,9 @@ export function formatTabsListMarkdown(outcome: TabsListOutcome): string {
 }
 
 export function createLocalE2eeMcpServer(client: LoopinRelayClient): McpServer {
-  const server = new McpServer({ name: "loopin-e2ee", version: pkg.version }, { instructions: SKILLS_INSTRUCTIONS });
+  const server = new McpServer({ name: "loopin-e2ee", version: pkg.version }, {
+    instructions: "This local stdio server uses the end-to-end encrypted CLI. " + SKILLS_INSTRUCTIONS,
+  });
   registerSkills(server);
   registerSiteSkills(server, client);
 
@@ -65,7 +64,7 @@ export function createLocalE2eeMcpServer(client: LoopinRelayClient): McpServer {
         return {
           header: [
             "### loopin (post-quantum E2EE)",
-            `- Paired browsers online: ${listed.onlinePairedBrowsers}`,
+            `- Connected browsers: ${listed.onlinePairedBrowsers}`,
           ],
           listing: sharedTabsListing(listed),
         };

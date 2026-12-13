@@ -4,7 +4,8 @@
  * (`public/fonts`) so a visit to a privacy-focused product never reaches a third-party font CDN.
  */
 
-export const GITHUB_URL = "https://github.com/semistrict/loopin";
+import { LOOPIN_REPOSITORY as GITHUB_URL } from "@loopin/mcp-tools";
+export { GITHUB_URL };
 /** Redirects to the newest notarized Loopin for Mac DMG. */
 export const MAC_DOWNLOAD_URL = `${GITHUB_URL}/releases/latest`;
 

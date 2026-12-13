@@ -23,7 +23,8 @@
   <section id="view-signed-out" class="signed-out hidden">
     <div id="welcome-state" class="group intro">
       <h1 class="intro-title">Share tabs with your AI agent</h1>
-      <p class="intro-text">Your agent can view and use only the tabs you switch on.</p>
+      <p id="welcome-text" class="intro-text"></p>
+      <a id="setup-link" class="inline-action" target="_blank" rel="noreferrer">Set up the encrypted CLI</a>
       <button id="login-btn" class="btn btn-primary" type="button">Sign in</button>
     </div>
 
@@ -96,7 +97,7 @@
       <div id="browsish-row" class="row row-sep browsish-row hidden">
         <div class="row-text">
           <div class="row-title browsish-title">Open in Browsish</div>
-          <div id="browsish-sub" class="row-sub">Cookies, storage &amp; IndexedDB · E2EE</div>
+          <div id="browsish-sub" class="row-sub">Sends encrypted cookies &amp; site storage</div>
         </div>
         <button id="browsish-btn" class="btn btn-sm btn-secondary" type="button">Open</button>
       </div>
@@ -142,15 +143,16 @@
           <span class="chevron" aria-hidden="true"></span>
           <span>End-to-end encryption</span>
         </span>
-        <span id="e2ee-summary-tag" class="suite-tag">PQ · ML-KEM-1024</span>
+        <span id="e2ee-summary-tag" class="suite-tag">CLI only · PQ</span>
       </summary>
       <div class="group">
         <div class="row">
           <div class="row-text">
             <div class="row-title">Encrypted CLI only</div>
-            <div id="e2ee-sub" class="row-sub">Hosted MCP + encrypted CLI</div>
+            <div id="e2ee-sub" class="row-sub">Hosted MCP blocked</div>
+            <code id="hosted-endpoint" hidden></code>
           </div>
-          <button id="e2ee-switch" class="switch small" type="button" role="switch" aria-checked="false" aria-label="Encrypted CLI only"></button>
+          <button id="e2ee-switch" class="switch small" type="button" role="switch" aria-checked="true" aria-label="Encrypted CLI only" aria-describedby="e2ee-sub"></button>
         </div>
         <div class="row row-sep">
           <div class="row-text">
@@ -162,7 +164,7 @@
         <div class="row row-sep">
           <div class="row-text">
             <div class="row-title">Manual CLI pairing</div>
-            <div id="pair-sub" class="row-sub">Optional offline fallback</div>
+            <div id="pair-sub" class="row-sub">Optional encrypted setup</div>
           </div>
           <button id="pair-btn" class="btn btn-sm btn-secondary" type="button">Pair CLI</button>
         </div>

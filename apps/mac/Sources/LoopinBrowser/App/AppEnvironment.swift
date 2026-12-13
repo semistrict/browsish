@@ -15,11 +15,12 @@ final class AppEnvironment {
     let broadcaster: BridgeEventBroadcaster
     let indicator: IndicatorController
     let popup: PopupController
-    let clipboard = PasteboardClipboard()
+    let clipboard: PasteboardClipboard
     let router: BridgeRouter
     let windows: WindowCoordinator
 
-    init(webRoot: URL, storageURL: URL) {
+    init(webRoot: URL, storageURL: URL, background: Bool) {
+        clipboard = PasteboardClipboard(pasteboard: background ? NSPasteboard.withUniqueName() : .general)
         store = KeyValueStore(fileURL: storageURL)
         let browser = Browser(configuration: BrowsingConfiguration())
         self.browser = browser
@@ -30,7 +31,7 @@ final class AppEnvironment {
         router = BridgeRouter(storage: store, tabs: BrowserTabsService(browser: browser), indicator: indicator,
                               core: agent, popup: popup, clipboard: clipboard, events: broadcaster)
         popup.router = router
-        windows = WindowCoordinator(browser: browser, indicator: indicator, popup: popup)
+        windows = WindowCoordinator(browser: browser, indicator: indicator, popup: popup, background: background)
         pages.onOpenWebLink = { [weak self] url, source in self?.openWebLink(url, from: source) }
     }
 
@@ -53,8 +54,7 @@ final class AppEnvironment {
         for url in urls {
             browser.openTabInFocusedWindow(url)
         }
-        frontWindow?.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        if let window = browser.focusedWindow { windows.bringToFront(window.id) }
     }
 
     /// The AppKit window of the browser window the user last focused, whether or not the app is

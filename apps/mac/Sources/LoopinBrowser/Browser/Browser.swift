@@ -34,6 +34,7 @@ final class BrowserWindowModel {
 /// Supplies the AppKit windows that present window models.
 @MainActor
 protocol BrowserPresenter: AnyObject {
+    func bringToFront(_ windowID: WindowID)
     func browser(_ browser: Browser, didOpenWindow window: BrowserWindowModel)
     func browser(_ browser: Browser, nsWindowFor windowID: WindowID) -> NSWindow?
 }

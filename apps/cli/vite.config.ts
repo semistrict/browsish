@@ -6,7 +6,7 @@ const nodeBuiltins = [...builtinModules, ...builtinModules.map((m) => `node:${m}
 
 /**
  * The `loopin` executable (src/bin.ts) as one self-contained ES module with all JS dependencies
- * bundled in (zero runtime npm dependencies, so `npx @semistrict/loopin` works without needing the
+ * bundled in (zero runtime dependencies, so the published CLI works without needing the
  * private workspace packages or the `@bouncer` custom registry).
  *
  * - `pnpm build`: `dist/cli.js`, the npm `bin` (`loopin`) with a node shebang.

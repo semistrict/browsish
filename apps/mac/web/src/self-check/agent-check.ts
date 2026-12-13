@@ -143,6 +143,7 @@ export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }:
   // ---------------------------------------------------------------------------
   const initial = await checks.run("state.signedOut", async () => {
     const state = await request({ type: "get_state" });
+    assert(state.e2eeOnly, "fresh storage defaults to encrypted CLI only");
     assert(state.session === null, "fresh storage has no session");
     assert(state.browserName === "Loopin", `browserName ${state.browserName}`);
     assert(state.tabAccess === "permanent", `tabAccess ${state.tabAccess}`);
@@ -210,6 +211,15 @@ export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }:
     if (!fixtureUrl) checks.results["commands"] = { ok: false, error: "no fixtureUrl option: run via scripts/self-check.mjs" };
     return finish();
   }
+
+  await checks.run("fakeBackend.hostedOptIn", async () => {
+    const answer = await backend.dispatch({ type: "browser:command", command: { type: "browser_inventory" } });
+    assert(answer.type === "command:error" && answer.error.code === "E2EE_REQUIRED", "hosted inventory blocked");
+    assert(!backend.received.some((m) => m.type === "tab:attached" || m.type === "browser:announce"), "no hosted announcements");
+    const state = await request({ type: "set_e2ee_only", enabled: false });
+    assert(!state.e2eeOnly, "enabled hosted commands for the fake backend");
+    return "hosted MCP explicitly enabled";
+  });
 
   /** Resolves once the agent has told the backend that `tabId` is shared. */
   const announced = (tabId: number) => {
@@ -501,6 +511,12 @@ export async function runAgentSelfCheck({ agent, bridge, diagnostics, options }:
     const outcome = await dispatch(tabA.tabId, { type: "browser_evaluate", function: "() => { throw new Error('boom'); }" });
     assert(!outcome.ok && outcome.error.code === "EVAL_ERROR" && outcome.error.message.includes("boom"), JSON.stringify(outcome));
     return outcome.error;
+  });
+
+  await checks.run("fakeBackend.restoreEncryption", async () => {
+    const state = await request({ type: "set_e2ee_only", enabled: true });
+    assert(state.e2eeOnly, "restored encrypted CLI only");
+    return "hosted MCP disabled";
   });
 
   await checks.run("fakeBackend.protocol", () => {

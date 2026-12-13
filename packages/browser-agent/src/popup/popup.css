@@ -349,6 +349,17 @@ button.row-text:hover .row-title {
   color: var(--text-secondary);
 }
 
+#hosted-endpoint {
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  user-select: text;
+}
+
+#e2ee-sub {
+  white-space: normal;
+  line-height: 1.35;
+}
+
 .list .row-sub {
   font-size: 10.5px;
   color: var(--text-tertiary);

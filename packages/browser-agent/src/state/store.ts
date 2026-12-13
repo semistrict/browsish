@@ -295,7 +295,8 @@ export function createAgentStore(
         pendingBrowsishLogin,
         attachedTabs,
         browserPrefix: (raw[STORAGE_KEYS.browserPrefix] as string | undefined) ?? null,
-        e2eeOnly: raw[STORAGE_KEYS.e2eeOnly] === true,
+        // Only an explicit opt-in permits hosted MCP, including on upgrades.
+        e2eeOnly: raw[STORAGE_KEYS.e2eeOnly] !== false,
         pairedClients,
         knownCertifiedDevices,
         pendingPairing,

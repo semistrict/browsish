@@ -100,9 +100,10 @@ export async function runPopupSelfCheck({ bridge, diagnostics, options }: PopupS
       );
       const hint = element("current-hint").textContent ?? "";
       assert(
-        hint === "Every Loopin tab is shared with your agent. Paste the link to point your agent at this one.",
+        hint === "Every Loopin tab is shared with your agent, end-to-end encrypted via CLI. Paste the link to point your agent at this one.",
         `hint: ${hint}`,
       );
+      assert(element("share-url").textContent?.endsWith("?e2ee=1"), "encrypted share link");
       assert(element("browser-label").textContent === "Loopin", "footer names Loopin");
       // Every tab is shared: there is no switch to turn this one off, nor a Stop all.
       assert(!isShown("current-switch"), "no switch for this tab");

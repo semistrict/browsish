@@ -7,9 +7,13 @@ import LoopinBrowserCore
 final class PasteboardClipboard: ClipboardService {
     /// Announces each text written, after it is on the pasteboard.
     let writes = Observers<String>()
+    let pasteboard: NSPasteboard
+
+    init(pasteboard: NSPasteboard) {
+        self.pasteboard = pasteboard
+    }
 
     func writeText(_ text: String) {
-        let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         writes.notify(text)

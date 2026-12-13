@@ -48,7 +48,8 @@ final class AgentToolsInstaller {
             Loopin can install the loopin command (in ~/.local/bin) and the loopin-browser skill \
             for Claude Code and other agents, so you can ask them to “open example.com in Loopin”.
 
-            You can also do this later from the Loopin menu.
+            Sign in to Loopin and run “loopin login” for end-to-end encrypted access to every Loopin tab. \
+            You can install the tools later from the Loopin menu.
             """
         alert.addButton(withTitle: "Install")
         alert.addButton(withTitle: "Not Now")
@@ -114,7 +115,7 @@ final class AgentToolsInstaller {
             lines += report.failures.map { "  \(tilde($0.path)): \($0.error)" }
         }
         lines.append("")
-        lines.append("Agents start with “loopin skill”. If your shell can’t find loopin, add ~/.local/bin to your PATH.")
+        lines.append("Run “loopin login” with the same account you use in Loopin. Agents start with “loopin skill”. If your shell can’t find loopin, add ~/.local/bin to your PATH.")
         return lines.joined(separator: "\n")
     }
 

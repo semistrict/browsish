@@ -35,6 +35,25 @@ function storageFrom(initial: Record<string, unknown>): { store: AgentStore; dat
   return { store: createAgentStore(storage, async () => SESSION), data, storage };
 }
 
+describe("encrypted CLI preference", () => {
+  it("requires a literal false to opt in to hosted MCP", async () => {
+    for (const value of [undefined, null, "false", 0, true]) {
+      const { store } = storageFrom(value === undefined ? {} : { loopin_e2ee_only: value });
+      expect((await store.read()).e2eeOnly).toBe(true);
+    }
+  });
+
+  it.each([true, false])("preserves a saved %s across sign-out and restarts", async (enabled) => {
+    const { store, storage } = storageFrom({ loopin_e2ee_only: enabled });
+    expect((await store.read()).e2eeOnly).toBe(enabled);
+    await store.saveSession(null);
+    const restart = () => createAgentStore(storage, async () => SESSION);
+    expect((await restart().read()).e2eeOnly).toBe(enabled);
+    await store.saveE2eeOnly(!enabled);
+    expect((await restart().read()).e2eeOnly).toBe(!enabled);
+  });
+});
+
 it("keeps only the last 20 closures through worker restarts and clears them at privacy boundaries", async () => {
   const local = storageFrom({});
   const session = storageFrom({});
@@ -151,7 +170,7 @@ describe("Chrome Web Store upgrade storage backwards compatibility", () => {
     expect(await store.getOrCreateBrowserId()).toBe("11111111-1111-4111-8111-111111111111");
     expect(state.attachedTabs).toEqual([]);
     expect(state.browserPrefix).toBe("m");
-    expect(state.e2eeOnly).toBe(false);
+    expect(state.e2eeOnly).toBe(true);
     expect(state.pairedClients).toEqual([]);
     expect(state.knownCertifiedDevices).toEqual([]);
   });

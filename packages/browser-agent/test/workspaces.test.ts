@@ -27,7 +27,7 @@ async function setup(tabSharing: "chosen" | "everyTab") {
   const sharedTabs = createSharedTabs(ctx, { connection, indicators, runtime });
   const executor = createTabCommandExecutor(platform, runtime);
   const runner = createCommandRunner(ctx, { connection, indicators, sharedTabs, executor });
-  return { browser, connection, sharedTabs, indicators, run: runner.executeEncryptedRpc };
+  return { browser, store, connection, sharedTabs, indicators, run: runner.executeEncryptedRpc };
 }
 
 const open = { type: "browser:command", command: { type: "browser_open_tab", url: "https://example.com/" }, agent: "frontend" } as const;
@@ -44,7 +44,7 @@ describe("agent workspaces", () => {
   });
 
   it("tracks reloads privately and invalidates watches on cross-origin navigation and re-sharing", async () => {
-    const { browser, run, sharedTabs, connection, indicators } = await setup("everyTab");
+    const { browser, store, run, sharedTabs, connection, indicators } = await setup("everyTab");
     try {
       await run(open);
       const listing = async () => {
@@ -71,6 +71,7 @@ describe("agent workspaces", () => {
         type: "tab:command", tabId: 1, shareEpoch: next.shareEpoch, command: { type: "browser_evaluate", function: "() => 1" },
       })).toMatchObject({ type: "tab:command:error", error: { code: "TAB_NOT_FOUND" } });
       expect(browser.callsTo("evaluate")).toHaveLength(0);
+      await store.saveE2eeOnly(false);
       await sharedTabs.announceAll();
       expect(JSON.stringify(vi.mocked(connection.send).mock.calls)).not.toMatch(/shareEpoch|loadRevision/);
     } finally {
@@ -94,7 +95,7 @@ describe("agent workspaces", () => {
   });
 
   it("distinguishes equal URLs, colors each workspace locally, and rejects recycled IDs", async () => {
-    const { browser, connection, sharedTabs, indicators, run } = await setup("everyTab");
+    const { browser, store, connection, sharedTabs, indicators, run } = await setup("everyTab");
     try {
       const [a, b] = await Promise.all([run(open), run({ ...open, agent: "research" })]);
       expect(a).toMatchObject({ type: "tab_opened", shareId: "k1", browserSessionId: "session-1" });
@@ -115,6 +116,7 @@ describe("agent workspaces", () => {
           agent: name, title: expect.stringContaining(name), dot: { color: agentColor(name) },
         });
       }
+      await store.saveE2eeOnly(false);
       await sharedTabs.announceAll();
       const hosted = JSON.stringify(vi.mocked(connection.send).mock.calls);
       expect(hosted).toContain("tab:attached");

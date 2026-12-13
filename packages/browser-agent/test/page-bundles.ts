@@ -3,16 +3,18 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { build, type Rollup } from "vite";
-import { PAGE_RUNTIME_FILE_NAME, pageRuntimeViteConfig } from "../build/page-runtime-vite";
+import { PAGE_RUNTIME_FILE_NAME } from "../build/page-runtime-vite";
 import type { TabSharingModel } from "../src/platform";
 
 /** `page-runtime.js` exactly as a host of the given sharing model builds it. */
 export async function buildPageRuntime(tabSharing: TabSharingModel): Promise<string> {
   const outDir = mkdtempSync(join(tmpdir(), "loopin-runtime-"));
   try {
+    // Use each shipping config so the tests catch a missing host-specific build option.
+    const host = tabSharing === "everyTab" ? "mac" : "extension";
     await build({
-      ...pageRuntimeViteConfig({ outDir, emptyOutDir: true, tabSharing, nativeEvaluation: tabSharing === "everyTab" }),
-      configFile: false,
+      configFile: join(import.meta.dirname, "../../../apps", host, "vite.page-runtime.config.ts"),
+      build: { outDir, emptyOutDir: true },
       logLevel: "silent",
     });
     return readFileSync(join(outDir, PAGE_RUNTIME_FILE_NAME), "utf8");

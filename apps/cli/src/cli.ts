@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { evaluationReference, formatBrowserInventory, formatBrowsers, skillGuide } from "@loopin/mcp-tools";
+import { CLI_FROM_SOURCE, evaluationReference, formatBrowserInventory, formatBrowsers, skillGuide } from "@loopin/mcp-tools";
 import {
   agentColor,
   BrowserOpenTabCommandSchema,
@@ -54,12 +54,25 @@ function defaultOpenBrowser(url: string): boolean {
   }
 }
 
+const sourceHelp = `Run from source (Node 22.12+ and pnpm):
+  ${CLI_FROM_SOURCE.split("\n").join("\n  ")}
+  node apps/cli/dist/cli.js tabs`;
+
 function formatHelpText(cmd: string): string {
   return `${cmd} ${VERSION} — Post-quantum end-to-end encrypted CLI & local MCP bridge
 Suite: ${PQ_RPC_SUITE} (ML-KEM-1024 + P-384 + ML-DSA-87 + HKDF-SHA-384 + AES-256-GCM)
 
 Usage:
   ${cmd} [--session <name>] <command> [options]
+
+Chrome and Loopin for Mac default to Encrypted CLI only. Sign in with the same
+account in the browser and CLI. The relay sees routing IDs, sizes and timing.
+Local stdio uses the encrypted CLI. There is no automatic hosted fallback.
+Only if the CLI cannot run, turn off Encrypted CLI only under End-to-end encryption
+in the popup to allow hosted MCP. The service can read shared URLs, titles,
+commands and results.
+
+${sourceHelp}
 
 Parallel agents:
   ${cmd} session create <name>          Create a session (optional before selecting a tab)
@@ -70,7 +83,7 @@ Setup & Auth:
   ${cmd} login [--origin <url>] [--name <label>] [--no-open] Sign in & certify keys via Bouncer
   ${cmd} logout                                  Revoke device session and sign out
   ${cmd} status                                  Show login, fingerprint, and connected browsers
-  ${cmd} pair <lp2...> [--name <label>]          Optional manual offline pairing fallback
+  ${cmd} pair <lp2...> [--name <label>]          Optional manual encrypted pairing
   ${cmd} unpair <prefix | --all>                 Remove a manually paired browser locally
 
 Agents:
@@ -87,11 +100,11 @@ Local website skills:
 Local E2EE MCP Bridge:
   ${cmd} mcp                            Run a local stdio MCP server (Playwright-MCP tools over PQ E2EE)
 
-Browser Commands (all encrypted end-to-end; Cloudflare acts strictly as a dumb relay):
+Browser Commands (end-to-end encrypted):
   ${cmd} inventory [--browser <id>]     List site grants, open tabs and recently closed shares
   ${cmd} browsers                       List available browsers and their IDs
   ${cmd} open <url> [--browser <id>]      Open and select a new tab, even with no shared tabs
-  ${cmd} tabs                           List shared tabs across paired browsers
+  ${cmd} tabs                           List shared tabs across connected browsers
   ${cmd} select <index | shareId>       Select a tab and print its snapshot
   ${cmd} snapshot [--tab <id>] [--interactive] [--include <pat>...]
   ${cmd} click <ref> [--element <desc>] [--double] [--tab <id>]
@@ -244,6 +257,7 @@ export async function runCli(
       }),
     });
     io.stdout(`Usage: ${cmd} eval <js-fn> [--ref <ref>] [--element <desc>] [--tab <id>] [--json]\n\n` +
+      (cmd.startsWith("npx ") ? `${sourceHelp}\n\n` : "") +
       await evaluationReference(() => client.listBrowsers()));
     return 0;
   }

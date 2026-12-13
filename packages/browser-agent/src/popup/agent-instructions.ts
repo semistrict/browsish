@@ -8,7 +8,7 @@ export function buildTabShareUrl(
   options: TabShareOptions = {},
 ): string {
   const base = `${backendUrl.replace(/\/+$/, "")}/tab/${shareId}`;
-  return options.e2eeOnly ? `${base}?e2ee=1` : base;
+  return options.e2eeOnly !== false ? `${base}?e2ee=1` : base;
 }
 
 export function buildTabShareMessage(

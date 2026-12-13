@@ -275,7 +275,7 @@ async function signInBrowser(
   ctx: BrowserContext,
   sw: Worker,
   extId: string,
-  opts: { sub: string; wsAccessToken: string; tab?: { tabId: number; url: string; title: string } },
+  opts: { sub: string; wsAccessToken: string; hosted?: boolean; tab?: { tabId: number; url: string; title: string } },
 ): Promise<void> {
   await sw.evaluate(
     async ({ sub, accessToken }) => {
@@ -308,6 +308,12 @@ async function signInBrowser(
   const helperPage = await ctx.newPage();
   try {
     await helperPage.goto(`chrome-extension://${extId}/popup.html`, { waitUntil: "domcontentloaded" });
+    const initial = await helperPage.evaluate(() => chrome.runtime.sendMessage({ type: "get_state" }));
+    expect(initial).toMatchObject({ ok: true, data: { e2eeOnly: true } });
+    if (opts.hosted) {
+      const enabled = await helperPage.evaluate(() => chrome.runtime.sendMessage({ type: "set_e2ee_only", enabled: false }));
+      expect(enabled).toMatchObject({ ok: true, data: { e2eeOnly: false } });
+    }
     const attachResp = await helperPage.evaluate(
       (tab) => chrome.runtime.sendMessage(tab ? { type: "tab_attach", tab } : { type: "get_state" }),
       opts.tab,
@@ -382,7 +388,7 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
       const page = await ctx.newPage();
       const topUrl = fixtures.topOrigin + "/";
       await page.goto(topUrl);
-      await signInBrowser(ctx, sw, extId, { sub, wsAccessToken: bouncer.signAccessToken(sub, BOUNCER_ORIGIN) });
+      await signInBrowser(ctx, sw, extId, { hosted: true, sub, wsAccessToken: bouncer.signAccessToken(sub, BOUNCER_ORIGIN) });
       const list = async () => (await callMcpTool(mcpClient, "browser_list")).text;
       await expect.poll(list, { timeout: 15_000 }).toContain("browser=");
       const browser = /browser=(\w)/.exec(await list())![1]!;
@@ -473,8 +479,6 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
       const popup = await ctx.newPage();
       await popup.goto(`chrome-extension://${extId}/popup.html`);
       const token = await popup.evaluate(async () => {
-        const enabled = await chrome.runtime.sendMessage({ type: "set_e2ee_only", enabled: true });
-        if (!enabled.ok || !enabled.data.e2eeOnly) throw new Error("Could not enable encrypted-only mode");
         return (await chrome.runtime.sendMessage({ type: "pair_start" })).data.activePairing.token;
       });
       await popup.close();
@@ -487,6 +491,28 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
       expect(browser).toMatchObject({ ok: true, evaluationApi: expect.stringMatching(/^sandbox-/) });
       const shareId = browser.openTabs.find((tab: { access: string }) => tab.access === "live").shareId;
       expect(help).toContain(`browser=${shareId[0]} — sandbox`);
+
+      // The same login can see this browser over hosted MCP only while the user allows it.
+      const hosted = await createMcpClient(workerOrigin, bouncer.signAccessToken(sub, `${BOUNCER_ORIGIN}/mcp`));
+      try {
+        const tabs = async () => (await callMcpTool(hosted, "browser_tabs")).text;
+        expect(await tabs()).toContain("No tabs shared");
+        expect((await callMcpTool(hosted, "browser_list")).text).not.toContain("browser=");
+        const settings = await ctx.newPage();
+        await settings.goto(`chrome-extension://${extId}/popup.html`);
+        await settings.locator("#e2ee-summary").click();
+        const toggle = settings.locator("#e2ee-switch");
+        expect(await toggle.getAttribute("aria-checked")).toBe("true");
+        await toggle.click();
+        await expect.poll(tabs).toContain(page.url());
+        await expect.poll(() => toggle.getAttribute("aria-checked")).toBe("false");
+        await toggle.click();
+        await expect.poll(tabs).toContain("No tabs shared");
+        expect(await tabs()).not.toContain(page.url());
+        await settings.close();
+      } finally {
+        await hosted.close();
+      }
       const read = 'async () => { const h = await page.querySelector("h1"); return await h.textContent() }';
       expect(await cli("eval", read, "--tab", shareId)).toBe('"Support"');
       await cli("skills", "init", "outline", fixtures.topOrigin);
@@ -544,6 +570,7 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
       expect(typeof tabId).toBe("number");
 
       await signInBrowser(ctx, sw, extId, {
+        hosted: true,
         sub,
         wsAccessToken: bouncer.signAccessToken(sub, BOUNCER_ORIGIN),
         tab: { tabId: tabId!, url: topUrl, title: "Cloud Console" },
@@ -688,6 +715,7 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
         expect(typeof tabId).toBe("number");
 
         await signInBrowser(ctx, sw, extId, {
+          hosted: true,
           sub,
           wsAccessToken: bouncer.signAccessToken(sub, BOUNCER_ORIGIN),
           tab: { tabId: tabId!, url: topUrl, title: "Cloud Console" },

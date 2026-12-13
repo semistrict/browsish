@@ -153,8 +153,7 @@ export function createCommandRunner(
   return {
     async handleHostedCommand(message) {
       const { commandId } = message;
-      const { e2eeOnly } = await store.read();
-      if (e2eeOnly) {
+      const refuseHosted = () => {
         connection.send({
           type: "command:error",
           commandId,
@@ -162,15 +161,17 @@ export function createCommandRunner(
           error: {
             code: "E2EE_REQUIRED",
             message:
-              "This browser is in end-to-end encrypted mode and refuses unencrypted hosted MCP commands. Use a paired loopin CLI instead.",
+              "Encrypted CLI only is on. Use loopin login and the CLI or its local stdio server (loopin mcp).",
           },
         });
-        return;
-      }
+      };
+      if ((await store.read()).e2eeOnly) return refuseHosted();
 
       const outcome = message.type === "browser:command"
         ? await runBrowser(message.command)
         : await runTracked(message.tabId, message.command);
+      // A long-running command may finish after the user has disabled hosted access.
+      if ((await store.read()).e2eeOnly) return refuseHosted();
       if (outcome.ok) {
         connection.send({ type: "command:response", commandId, ok: true, result: outcome.result });
       } else {

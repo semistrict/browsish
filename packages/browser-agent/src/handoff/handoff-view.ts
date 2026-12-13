@@ -307,9 +307,9 @@ export function mountHandoffPage(host: HandoffPageHost): { unmount(): void } {
 
     cancelBtn.classList.toggle("hidden", !isActive);
     footNote.textContent = isActive
-      ? "Encrypted end-to-end · only your container can decrypt"
+      ? "Encrypted for your Browsish container"
       : progress.stage === "done"
-        ? "Session transferred end-to-end"
+        ? "Session transferred to Browsish"
         : "Encrypted end-to-end · ECDH P-256 + AES-256-GCM";
 
     if (isActive) {

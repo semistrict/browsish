@@ -51,7 +51,6 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
         if (current && isDeviceSession(current)) {
           connection.send({ type: "peer:announce", deviceCert: current.deviceCert });
         }
-        await sharedTabs.shareOpenTabs();
         await sharedTabs.announceAll();
         await indicators.refresh();
       })();

@@ -543,61 +543,45 @@ describe("loopin MCP server & per-user UserDO", () => {
     expect(tabDocRes.status).toBe(200);
     expect(tabDocRes.headers.get("content-type")).toContain("text/markdown");
     const tabDocText = await tabDocRes.text();
-    expect(tabDocText).toContain(`tab=${chromeShareId}`);
-    expect(tabDocText).toContain("npx -y mcporter call");
-    expect(tabDocText).toContain(`npx -y @semistrict/loopin snapshot --tab ${chromeShareId}`);
+    expect(tabDocText).toContain(`loopin snapshot --tab ${chromeShareId}`);
+    expect(tabDocText).toContain(`{"tab":"${chromeShareId}"}`);
     expect(tabDocText).toContain(`${env.BOUNCER_ORIGIN}/skill.md`);
 
-    // GET /tab/<shareId>?e2ee=1 presents only the CLI option and hides all mention of MCP
-    const e2eeTabDocRes = await handler.fetch!(
-      new Request(`http://127.0.0.1:8787/tab/${chromeShareId}?e2ee=1`),
-      env,
-      ctx,
-    );
-    expect(e2eeTabDocRes.status).toBe(200);
-    expect(e2eeTabDocRes.headers.get("content-type")).toContain("text/markdown");
-    const e2eeTabDocText = await e2eeTabDocRes.text();
-    expect(e2eeTabDocText).toContain(`npx -y @semistrict/loopin snapshot --tab ${chromeShareId}`);
-    expect(e2eeTabDocText).toContain("npx -y @semistrict/loopin login");
-    expect(e2eeTabDocText).toContain(`${env.BOUNCER_ORIGIN}/skill.md?e2ee=1`);
-    expect(e2eeTabDocText).not.toMatch(/\bmcp\b/i);
-    expect(e2eeTabDocText).not.toMatch(/mcporter/i);
-    expect(e2eeTabDocText).not.toContain("/mcp");
-
-    // GET /skill.md serves the full agent guide so repeated /tab/<id> links stay concise
-    const skillRes = await handler.fetch!(
-      new Request(`http://127.0.0.1:8787/skill.md`),
-      env,
-      ctx,
-    );
-    expect(skillRes.status).toBe(200);
-    expect(skillRes.headers.get("content-type")).toContain("text/markdown");
-    const skillText = await skillRes.text();
-    expect(skillText).toContain("Stick with what is already set up");
-    expect(skillText).toContain("npx -y @semistrict/loopin pair");
-    expect(skillText).toContain("npx -y @semistrict/loopin mcp");
-    expect(skillText).toContain("E2EE_REQUIRED");
-    expect(skillText).toContain("Same-origin navigations keep access automatically");
-    expect(skillText).toContain("Stop");
-    expect(skillText).toContain("ACTIVE_TAB_REQUIRED");
-
-    // GET /skill.md?e2ee=1 presents only the CLI guide and hides all mention of MCP
-    const e2eeSkillRes = await handler.fetch!(
-      new Request(`http://127.0.0.1:8787/skill.md?e2ee=1`),
-      env,
-      ctx,
-    );
-    expect(e2eeSkillRes.status).toBe(200);
-    expect(e2eeSkillRes.headers.get("content-type")).toContain("text/markdown");
-    const e2eeSkillText = await e2eeSkillRes.text();
-    expect(e2eeSkillText).toContain("npx -y @semistrict/loopin login");
-    expect(e2eeSkillText).toContain("npx -y @semistrict/loopin snapshot --tab <shareId>");
-    expect(e2eeSkillText).toContain("Same-origin navigations keep access automatically");
-    expect(e2eeSkillText).toContain("Stop");
-    expect(e2eeSkillText).toContain("ACTIVE_TAB_REQUIRED");
-    expect(e2eeSkillText).not.toMatch(/\bmcp\b/i);
-    expect(e2eeSkillText).not.toMatch(/mcporter/i);
-    expect(e2eeSkillText).not.toContain("/mcp");
+    const getInstructions = async (path: string) => {
+      const res = await handler.fetch!(new Request(`http://127.0.0.1:8787${path}`), env, ctx);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("text/markdown");
+      return res.text();
+    };
+    const strictTab = await getInstructions(`/tab/${chromeShareId}?e2ee=1`);
+    expect(strictTab).toContain(`node apps/cli/dist/cli.js snapshot --tab ${chromeShareId}`);
+    expect(strictTab).toContain(`${env.BOUNCER_ORIGIN}/skill.md?e2ee=1`);
+    const guide = await getInstructions("/skill.md");
+    const strictGuide = await getInstructions("/skill.md?e2ee=1");
+    for (const text of [tabDocText, strictTab, guide, strictGuide]) {
+      expect(text).toContain("Encrypted CLI only");
+      expect(text).toContain("loopin mcp");
+      expect(text).toContain("npx -y @semistrict/loopin login");
+      expect(text).toContain("git clone https://github.com/semistrict/loopin");
+      expect(text).toContain("pnpm install --frozen-lockfile");
+      expect(text).toContain("pnpm --filter @semistrict/loopin build");
+      expect(text).toContain("node apps/cli/dist/cli.js login");
+    }
+    for (const text of [guide, strictGuide]) {
+      expect(text).toContain("Same-origin navigations keep access automatically");
+      expect(text).toContain("Stop");
+      expect(text).toContain("ACTIVE_TAB_REQUIRED");
+    }
+    for (const text of [tabDocText, guide]) {
+      expect(text.indexOf("loopin mcp")).toBeLessThan(text.indexOf("Hosted MCP backup"));
+      expect(text).toContain("Only if the CLI cannot run and the user explicitly opts in");
+      expect(text).toContain("turn off **Encrypted CLI only**");
+      expect(text).toContain(`${env.BOUNCER_ORIGIN}/mcp`);
+      expect(text).toContain("E2EE_REQUIRED");
+    }
+    for (const text of [strictTab, strictGuide]) {
+      expect(text).not.toMatch(/hosted MCP|mcporter|\/mcp/i);
+    }
 
     for (const invalid of ["not-a-valid-id", "01m93gnm95f0ervcmmmmpcmnh4"]) {
       const invalidTabDocRes = await handler.fetch!(

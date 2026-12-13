@@ -41,8 +41,7 @@ final class BrowserTabsService: TabsService {
     func activate(_ tabId: TabID) throws {
         let (_, window) = try lookup(tabId)
         browser.selectTab(tabId)
-        browser.presenter?.browser(browser, nsWindowFor: window.id)?.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        browser.presenter?.bringToFront(window.id)
     }
 
     func frames(_ tabId: TabID) throws -> [Int] {

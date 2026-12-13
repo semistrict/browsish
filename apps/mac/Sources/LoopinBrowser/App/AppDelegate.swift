@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let storageURL = reportPath == nil
             ? AppEnvironment.defaultStorageURL()
             : FileManager.default.temporaryDirectory.appendingPathComponent("loopin-self-check-\(UUID().uuidString).json")
-        let environment = AppEnvironment(webRoot: webRoot, storageURL: storageURL)
+        let environment = AppEnvironment(webRoot: webRoot, storageURL: storageURL, background: reportPath != nil)
         self.environment = environment
         environment.start(opening: urlsToOpenAtLaunch)
         urlsToOpenAtLaunch = []

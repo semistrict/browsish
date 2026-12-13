@@ -52,6 +52,9 @@ import { agentName, type CurrentTabRef } from "./sessions";
 const SESSION_REFRESH_MARGIN_MS = 60_000;
 const CERT_REFRESH_MARGIN_MS = 60 * 60_000;
 
+export const NO_ENCRYPTED_BROWSER =
+  "No certified or paired browser is connected. Sign in to the Chrome extension or Loopin for Mac and run 'loopin login' with the same account.";
+
 export interface ListedTab extends EncryptedTabInfo {
   browserSessionId?: string;
   browserKeyId: string;
@@ -698,7 +701,7 @@ export class LoopinRelayClient {
         message:
           listed.tabs.length === 0
             ? listed.onlinePairedBrowsers === 0
-              ? "No certified or paired browsers are connected. Sign in to loopin in Chrome (or run 'loopin pair <token>')."
+              ? NO_ENCRYPTED_BROWSER
               : "No shared tabs available."
             : `Tab ${JSON.stringify(target)} not found among ${listed.tabs.length} shared tab(s).`,
       };
@@ -793,8 +796,7 @@ export class LoopinRelayClient {
             listed.onlinePairedBrowsers === 0
               ? {
                   code: "EXTENSION_OFFLINE",
-                  message:
-                    "No certified or paired browser extension is connected. Sign in to loopin in Chrome (or run 'loopin pair <token>').",
+                  message: NO_ENCRYPTED_BROWSER,
                 }
               : {
                   code: "TAB_NOT_FOUND",
@@ -814,7 +816,7 @@ export class LoopinRelayClient {
         ok: false,
         error: {
           code: "EXTENSION_OFFLINE",
-          message: "No certified or paired browser available.",
+          message: NO_ENCRYPTED_BROWSER,
         },
       };
     }

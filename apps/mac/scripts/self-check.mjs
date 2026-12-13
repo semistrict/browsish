@@ -92,11 +92,10 @@ mkdirSync(outDir, { recursive: true });
 
 console.log(`self-check: ${app}\n  fixture ${fixtureUrl}\n  report  ${reportPath}`);
 const exitCode = await new Promise((done, fail) => {
-  // Through LaunchServices, as a user opens it, so the app comes to the front: the self-check
-  // drives keyboard shortcuts, which act on the key window of the active app.
+  // Keep the user's active application in front while exercising the bundled app.
   const child = spawn(
     "open",
-    ["-W", "-n", app, "--args", "--self-check", reportPath, "--self-check-fixture", fixtureUrl],
+    ["-g", "-W", "-n", app, "--args", "--self-check", reportPath, "--self-check-fixture", fixtureUrl],
     { stdio: "inherit" },
   );
   child.on("error", fail);

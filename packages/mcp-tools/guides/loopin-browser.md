@@ -1,8 +1,26 @@
 # loopin browser guide
 
+Chrome and Loopin for Mac default to **Encrypted CLI only**. Use the open-source CLI directly or run `loopin mcp` for local stdio MCP. Both encrypt commands and results end to end. Sign in to the browser and run `loopin login` with the same account. Confirm the code and device fingerprint on Bouncer.
+
+If the CLI is missing, use `npx -y @semistrict/loopin login` with Node 22+ or run from source with Node 22.12+ and pnpm.
+
+```sh
+git clone https://github.com/semistrict/loopin
+cd loopin
+pnpm install --frozen-lockfile
+pnpm --filter @semistrict/loopin build
+node apps/cli/dist/cli.js login
+```
+
+In the commands below, substitute `npx -y @semistrict/loopin` or `node apps/cli/dist/cli.js` from the checkout root for `loopin`.
+
+**Hosted MCP is a backup only if the CLI cannot run.** Never switch automatically after an error or because a server is configured. Only the user should opt in by turning off **Encrypted CLI only** under **End-to-end encryption** in the popup. Hosted MCP can read shared URLs, titles, commands and results. For `E2EE_REQUIRED`, return to the CLI or its local stdio server.
+
+## Find the browser
+
 Use `loopin browsers` or the MCP tool `browser_list` to find connected browsers, even when no tabs are shared. Each browser has a short ID such as `k`. The tab share IDs for that browser start with the same character.
 
-- Use **Loopin.app** by default. Every tab in the app is shared. If the app is closed, launch it with `open -b com.semistrict.loopin.browser` and list browsers again.
+- Use **Loopin.app** by default. Every tab in the app is shared while signed in. There is no per-tab Stop button. If the app is closed, launch it with `open -b com.semistrict.loopin.browser` and list browsers again.
 - Use the **Chrome extension** when the user asks for Chrome or an existing Chrome tab. Existing tabs stay private until the user shares them.
 
 Run `loopin inventory --json` or call `browser_inventory` with `{}` for a read-only report by browser. Filter with `--browser k` or `{"browser":"k"}`. Saved site grants allow access on that site. Only live shared tabs can take commands. Paused shares need approval. Unshared tabs show their window, position and active state only. Recent closures cover up to 20 shared tabs this browser session. An older browser reports shares only, with unknown grants and history.
@@ -40,7 +58,7 @@ For live actions, await each operation. For example, `async () => { const field 
 
 Run `loopin tabs` or call `browser_tabs` to list shared tabs. In Chrome, if the desired page is missing, ask the user to click the loopin icon on it and enable **This tab**. Select it with `loopin select <shareId>` or `browser_snapshot` with the `tab` argument. Use `loopin navigate "<url>"` to reuse the selected tab.
 
-Same-origin navigation keeps access. A cross-origin jump to a site without permission pauses access with `ACTIVE_TAB_REQUIRED`. Ask the user to click the loopin icon on that tab once to resume. The page overlay has a **Stop** button: after the user presses it, commands fail with `TAB_NOT_FOUND`. Treat that as the user taking the tab back.
+In Chrome, same-origin navigation keeps access. A cross-origin jump to a site without permission pauses access with `ACTIVE_TAB_REQUIRED`. Ask the user to click the loopin icon on that tab once to resume. The page overlay has a **Stop** button: after the user presses it, commands fail with `TAB_NOT_FOUND`. Treat that as the user taking the tab back.
 
 ## Working in a tab
 

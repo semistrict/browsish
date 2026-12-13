@@ -30,9 +30,9 @@ export function renderPrivacyHtml(origin: string): string {
         <section>
           <h2>Overview</h2>
           <p>
-            <strong>loopin</strong> is a Chrome extension and MCP relay service that lets you
-            give your own authenticated AI assistant access to individual browser tabs.
-            loopin requires no host permissions at installation. You can grant temporary access
+            <strong>loopin</strong> connects your AI assistant to shared browser tabs.
+            Loopin for Mac shares every tab while signed in. In Chrome, you choose which
+            existing tabs to share. The extension requires no host permissions at installation. You can grant temporary access
             to one tab with <code>activeTab</code> or approve ongoing access to an individual site.
             Loopin is open source. You can inspect the
             <a href="https://github.com/semistrict/loopin">extension and CLI</a> and the
@@ -44,8 +44,10 @@ export function renderPrivacyHtml(origin: string): string {
           <h2>Who Can Read Your Tab Data</h2>
           <ul>
             <li>
-              <strong>Encrypted CLI only.</strong> Turn on this setting to disable hosted MCP
-              access for this browser. The extension and your connected CLI encrypt commands
+              <strong>Encrypted CLI only.</strong> This is the default in Chrome and Loopin for Mac.
+              Updates preserve your saved choice. This setting blocks hosted MCP and allows
+              the open-source CLI, including its local stdio MCP server (<code>loopin mcp</code>).
+              Your browser and CLI encrypt commands
               and results end to end. The loopin relay cannot read your tab URLs, titles,
               page content, screenshots, browser inventory, commands or results. The CLI
               decrypts results locally for your assistant. Using the CLI sends no tab data to Browsish.
@@ -59,7 +61,9 @@ export function renderPrivacyHtml(origin: string): string {
               but it cannot tell which page you read from the encrypted messages.
             </li>
             <li>
-              <strong>Hosted MCP.</strong> When hosted access is enabled, loopin processes
+              <strong>Hosted MCP.</strong> This backup is for agents that cannot run the CLI.
+              To allow it, turn off <strong>Encrypted CLI only</strong> under
+              <strong>End-to-end encryption</strong> in the browser popup. When enabled, loopin processes
               the URLs and titles of tabs you authorize. It can read commands and results,
               including page snapshots and screenshots, to serve your connected assistant.
               CLI traffic remains encrypted end to end, but using the CLI alone does not
@@ -130,12 +134,13 @@ export function renderPrivacyHtml(origin: string): string {
           <h2>Your Controls</h2>
           <ul>
             <li>
-              <strong>Pause on navigation.</strong> When a tab navigates to another origin, temporary
+              <strong>Pause on navigation.</strong> When a Chrome tab navigates to another origin, temporary
               access ends. You can revoke saved site access in Chrome’s extension settings.
             </li>
             <li>
-              <strong>Revoke access.</strong> Use the loopin popup to turn off access to one tab,
-              stop all tabs, or sign out to revoke your session and clear local extension storage.
+              <strong>Revoke access.</strong> Use the Chrome popup to turn off access to one tab,
+              stop all Chrome tabs, or sign out to end sharing. Signing out preserves your
+              connection preference and device keys.
             </li>
           </ul>
         </section>
@@ -154,7 +159,7 @@ export function renderPrivacyHtml(origin: string): string {
     origin,
     path: "/privacy",
     title: "loopin: Privacy Policy",
-    description: "How loopin handles your data: shared tabs, optional site grants, optional end-to-end encryption.",
+    description: "How loopin handles your data: shared tabs, optional site grants, end-to-end encryption by default and optional hosted access.",
     styles: STYLES,
     body,
   });

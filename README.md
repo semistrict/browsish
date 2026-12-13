@@ -1,16 +1,51 @@
 # loopin
 
-Modern TypeScript pnpm monorepo for a Playwright-MCP-compatible AI agent browser-tab controller:
+Loopin lets an agent work in your browser. In Chrome, switch on **This tab** to share an existing tab. Loopin for Mac shares every tab while signed in. Both default to **Encrypted CLI only**. Updates preserve your explicit choice.
 
-- **Chrome MV3 Extension (`apps/extension`)**: uses `activeTab` and optional per-site grants with **zero install-time host permissions**, a sandboxed iframe for `browser_evaluate`, and an optional **End-to-end encrypted (CLI only)** mode.
-- **Open-Source Post-Quantum E2EE CLI & Local MCP Bridge (`apps/cli`)**: optional local CLI (`loopin snapshot`, `loopin click`, `loopin tabs`, etc.) and local stdio MCP server (`loopin mcp`). Uses CNSA 2.0 Level 5 + hybrid post-quantum E2EE (**ML-KEM-1024 + P-384** hybrid KEM, **ML-DSA-87** mutual signatures, **HKDF-SHA-384**, **AES-256-GCM**) with out-of-band pairing (`lp2.<prefix>.<keyId>.<secret>`), turning the Cloudflare backend into a blind ciphertext relay.
-- **Cloudflare Workers + Per-User Durable Object (`apps/backend`)**: Streamable HTTP MCP server (`POST /mcp`) + blind E2EE relay (`GET /relay/peers`, `POST /relay/send`) + RFC 9728 Protected Resource metadata (`/.well-known/oauth-protected-resource`) backed by a per-user SQLite `UserDO` with WebSocket Hibernation.
+## Connect your agent
+
+Sign in from the browser toolbar. Use the open-source CLI on your agent’s machine and sign in to the same account. Confirm the code and device fingerprint on Bouncer. Loopin.app offers to install `loopin`, so you can run `loopin login` directly.
+
+With Node 22+, run `npx @semistrict/loopin login`. To build and run from [source](https://github.com/semistrict/loopin), use Node 22.12+ and pnpm.
+
+```sh
+git clone https://github.com/semistrict/loopin
+cd loopin
+pnpm install --frozen-lockfile
+pnpm --filter @semistrict/loopin build
+node apps/cli/dist/cli.js login
+```
+
+Use the installed command below, or replace `loopin` with `npx @semistrict/loopin` or `node apps/cli/dist/cli.js` from the checkout root.
+
+```sh
+loopin browsers
+loopin inventory --json
+loopin open https://example.com/
+loopin tabs
+loopin snapshot
+loopin mcp    # Local stdio server for an MCP client
+```
+
+For local stdio, configure your client to launch `loopin mcp` (for example, `claude mcp add loopin -- loopin mcp`). From source, launch `node` with the absolute path to `apps/cli/dist/cli.js` and `mcp` as arguments. Both direct commands and local stdio encrypt commands and results end to end between the CLI and browser. Bouncer certifies device keys at sign-in. Manage devices under **Your devices** on [Bouncer](https://bouncer.semistrict.com/). Manual pairing with `loopin pair` is optional.
+
+With **Encrypted CLI only** on, the relay cannot read shared URLs, titles, inventory, page content, commands, snapshots or screenshots. It sees routing metadata including account and browser IDs, device certificates or key IDs, versions, message sizes and timing. Your CLI decrypts results for your agent. **Open in Browsish** is a separate, optional Chrome handoff. Browsish decrypts the transferred session, which can include the URL, title, cookies, local and session storage and IndexedDB.
+
+### Hosted MCP backup
+
+Only use hosted MCP if your agent cannot run the CLI. In the browser popup, expand **End-to-end encryption** and turn off **Encrypted CLI only**. Add `https://loopin.semistrict.com/mcp` as a Streamable HTTP server and sign in. This allows the service to read shared tab URLs and titles, hosted commands and results. Turn the switch back on to block access. CLI traffic stays encrypted and never falls back to hosted MCP.
+
+## Architecture
+
+- **Chrome MV3 Extension (`apps/extension`)** uses `activeTab` and optional per-site grants with zero install-time host permissions, and a sandboxed iframe for `browser_evaluate`.
+- **CLI and local stdio MCP (`apps/cli`)** use hybrid post-quantum encryption (ML-KEM-1024 + P-384, ML-DSA-87, HKDF-SHA-384, AES-256-GCM).
+- **Cloudflare Workers + Per-User Durable Object (`apps/backend`)**: Streamable HTTP MCP server (`POST /mcp`) + E2EE relay (`GET /relay/peers`, `POST /relay/send`) + RFC 9728 Protected Resource metadata (`/.well-known/oauth-protected-resource`) backed by a per-user SQLite `UserDO` with WebSocket Hibernation.
 - **Bouncer OAuth 2.1 Authentication (`https://bouncer.semistrict.com`)**:
   - Extension signs in via RFC 8628 Device Flow (`@bouncer/client`).
-  - MCP clients (Claude Code, Cursor, Codex, etc.) authenticate via Bouncer OAuth 2.1 (DCR / CIMD / static `client_credentials`) and send ML-DSA-65 `at+jwt` access tokens verified via `verifyAccessToken()` from `@bouncer/client`.
+  - Hosted MCP clients authenticate via Bouncer OAuth 2.1 (DCR / CIMD / static `client_credentials`) and send ML-DSA-65 `at+jwt` access tokens verified via `verifyAccessToken()` from `@bouncer/client`.
 - **Shared Protocol (`packages/protocol`)**: Zod schemas & discriminated TypeScript types shared between the extension and backend.
 - **Host-independent Browser Agent (`packages/browser-agent`)**: the browser-side agent core (session, WebSocket, hosted commands, PQ E2EE relay), the in-page runtime (`page-runtime.js`) and the popup UI, written against a `BrowserPlatform` interface (`src/platform.ts`) that each host implements: the Chrome extension (`activeTab` access) and the Mac browser (permanent access).
-- **Loopin for Mac (`apps/mac`)**: a native Swift/WKWebView tabbed browser with loopin built in, in which every tab is shared with your agents. A hidden agent page runs `@loopin/browser-agent` over a native bridge (`web/src/host-bridge.ts`); the toolbar button opens the shared popup in a popover. It ships the `loopin` CLI (as a standalone binary) and the agent skills in `skills/`.
+- **Loopin for Mac (`apps/mac`)**: a native Swift/WKWebView tabbed browser with loopin built in, in which every tab is shared while signed in. A hidden agent page runs `@loopin/browser-agent` over a native bridge (`web/src/host-bridge.ts`); the toolbar button opens the shared popup in a popover. It ships the `loopin` CLI (as a standalone binary) and the agent skills in `skills/`.
 
 ## Monorepo Layout
 
@@ -20,8 +55,8 @@ packages/
   browser-agent/  # @loopin/browser-agent — host-independent agent core, page runtime, and popup UI
   mcp-tools/      # @loopin/mcp-tools — MCP tools, result formatting and agent skills shared by the hosted and CLI MCP servers
 apps/
-  backend/      # @loopin/backend — Cloudflare Worker MCP server + blind E2EE relay + per-user SQLite UserDO
-  cli/          # @semistrict/loopin — open-source post-quantum E2EE CLI (`loopin` / `npx @semistrict/loopin`) and local stdio MCP bridge (`loopin mcp`)
+  backend/      # @loopin/backend — Cloudflare Worker MCP server + E2EE relay + per-user SQLite UserDO
+  cli/          # @semistrict/loopin — open-source post-quantum E2EE CLI (`loopin`) and local stdio MCP bridge (`loopin mcp`)
   extension/    # @loopin/extension — Chrome MV3 host of @loopin/browser-agent (activeTab and optional site access)
   mac/          # @loopin/mac — Mac browser (Swift package + web/ agent and popup pages) hosting @loopin/browser-agent
 ```
@@ -53,8 +88,8 @@ pnpm test
    ```
 
 3. Load `~/.loopin/extension` once as an unpacked extension at `chrome://extensions`. To update it, run the command again from any worktree and reload loopin there. The manifest's `key` gives the build the published extension's ID wherever its directory is: the one origin the backend's `/auth` routes answer (`EXTENSION_ORIGINS`). `pnpm dev:extension` watches into `apps/extension/dist` instead, for a build you load from the worktree you are working in.
-4. Open the loopin popup on any webpage, click **Sign in**, then switch on **This tab**.
-5. Click **Copy** and paste the short share link (e.g. `https://loopin.semistrict.com/tab/k3v`) into your agent. The link serves agent instructions; its ID is this browser's one-character prefix plus the Chrome tab ID in base32.
+4. Open the loopin popup on a webpage, click **Sign in**, then switch on **This tab**. [Sign in to the CLI](#connect-your-agent) with the same account.
+5. Click **Copy** and paste the short share link (e.g. `https://loopin.semistrict.com/tab/k3v?e2ee=1`) into your agent. The link serves agent instructions; its ID is this browser's one-character prefix plus the Chrome tab ID in base32.
 
 Run `LOOPIN_E2E_CHROME=1 pnpm --filter @loopin/e2e test` to test the unpacked extension in installed Google Chrome. The suite uses disposable headless profiles, local test accounts and a local Worker. Omit the environment variable to use Playwright Chromium.
 
@@ -144,34 +179,7 @@ The `loopin-browser` skill is a stub that runs `loopin skill`, which prints the 
 
 Both MCP servers (hosted `/mcp` and the local `loopin mcp`) serve the same skills through the [MCP Skills Extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills) (`io.modelcontextprotocol/skills`): they declare it, answer `skills/list` and `skills/get`, and serve `skill://loopin-browser/SKILL.md` through `resources/read`. Over MCP the SKILL.md carries the guide itself under the installable skill's frontmatter, and the servers' `instructions` point at it for clients without the extension. `@loopin/mcp-tools` generates `src/skills.generated.ts` (contents, sizes, `sha256` digests) from `guides/` and `skills/`: after editing either, run `pnpm --filter @loopin/mcp-tools generate` (a test fails while it is stale).
 
-The self-check (`apps/mac/scripts/self-check.mjs`) launches the app with throwaway storage and `--self-check`: the agent page boots the core, starts and cancels a Bouncer device login, then, signed in with a stand-in session against an in-page fake backend, checks that every tab is shared and nothing can stop sharing one, and runs every agent command through the core's WebSocket dispatch on a local fixture page, example.com and github.com; the app clicks the popover's Copy button and a link like a user. A URL is also handed to the app as `open` does (a GetURL Apple event), which must open in a selected tab that the agent shares. It prints each check and writes `apps/mac/self-check/out/report.json` with popover, tab and toolbar images. It needs network access.
-
-### Optional Post-Quantum End-to-End Encrypted CLI (Blind Relay Mode)
-
-If you want the Cloudflare backend to act strictly as a blind ciphertext proxy (unable to read URLs, titles, snapshots, screenshots, clicks, or typed text):
-
-1. Run directly via `npx` (Node 22+) or build from source, and sign in with the open-source CLI (Bouncer certifies your CLI's post-quantum keys directly — confirm the displayed fingerprint on Bouncer before approving):
-
-   ```bash
-   npx @semistrict/loopin login
-   # or from this repo:
-   pnpm --filter @semistrict/loopin build
-   node apps/cli/dist/cli.js login
-   ```
-
-2. Sign in to the loopin Chrome extension (`0.6.0+`, which also certifies its `ML-KEM-1024 + P-384` + `ML-DSA-87` keys directly with Bouncer). No manual `loopin pair` step is required! Optionally switch on **Encrypted CLI only** in the extension popup to block hosted `/mcp` commands and stop sending plaintext tab URLs/titles to Cloudflare.
-3. Use either direct CLI subcommands or the local stdio MCP server:
-
-   ```bash
-   loopin browsers
-   loopin inventory --json
-   loopin open https://example.com/
-   loopin tabs
-   loopin snapshot
-   loopin mcp    # Local stdio Playwright-MCP server over PQ E2EE (e.g. `claude mcp add loopin -- loopin mcp`)
-   ```
-
-   Manage or revoke any certified device anytime under **Your devices** on Bouncer (`https://bouncer.semistrict.com/`). Manual out-of-band pairing (`loopin pair lp2....`) remains available as an optional fallback.
+The self-check (`apps/mac/scripts/self-check.mjs`) launches the app with throwaway storage and `--self-check`: the agent page boots the core, starts and cancels a Bouncer device login, then, signed in with a stand-in session against an in-page fake backend, verifies hosted access is blocked by default, opts in for the command checks, verifies every tab is shared without a per-tab switch, and runs every agent command through the core's WebSocket dispatch on a local fixture page, example.com and github.com. It restores encrypted-only mode before the app clicks the popover's Copy button and a link like a user. A URL is also handed to the app as `open` does (a GetURL Apple event), which must open in a selected tab that the agent shares. It prints each check and writes `apps/mac/self-check/out/report.json` with popover, tab and toolbar images. It needs network access.
 
 ### Deploying Everything
 

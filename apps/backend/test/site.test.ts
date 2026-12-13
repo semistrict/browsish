@@ -25,8 +25,17 @@ describe("landing page", () => {
     expect(html).toContain(`href="${MAC_DOWNLOAD_URL}"`);
   });
 
-  it("shows this deployment's MCP endpoint", async () => {
+  it("puts the encrypted CLI and source build before the opt-in hosted backup", async () => {
     const html = await (await get("/")).text();
+    expect(html).toContain("npx @semistrict/loopin login");
+    expect(html).toContain("git clone https://github.com/semistrict/loopin");
+    expect(html).toContain("pnpm --filter @semistrict/loopin build");
+    expect(html).toContain("node apps/cli/dist/cli.js login");
+    expect(html).toContain("loopin mcp");
+    expect(html.indexOf("loopin mcp")).toBeLessThan(html.indexOf("Hosted MCP backup"));
+    expect(html).toMatch(/turn off\s+<strong>Encrypted CLI only<\/strong>/);
+    expect(html).toContain("routing metadata");
+    expect(html).toContain("Open in Browsish");
     expect(html).toContain(`<code id="mcp-url">${env.BOUNCER_ORIGIN}/mcp</code>`);
     expect(html).toContain(`claude mcp add --transport http loopin ${env.BOUNCER_ORIGIN}/mcp`);
   });
@@ -56,6 +65,9 @@ describe("privacy page", () => {
     const html = await res.text();
     expect(html).toContain("<h1>Privacy Policy</h1>");
     expect(html).toContain("The loopin relay cannot read");
+    expect(html).toContain("default in Chrome and Loopin for Mac");
+    expect(html).toContain("message’s ID, size, timing and type");
+    expect(html).toContain("decrypts it to restore the session");
     expect(html).toContain("https://github.com/semistrict/loopin/tree/main/apps/backend");
     expect(html).toContain("Hosted MCP");
     expect(html).toContain("Open in Browsish");
