@@ -371,9 +371,27 @@ final class SelfCheckRunner {
         guard let controller = focusedController, let window = controller.window,
               let split = controller.splitViewController
         else { return ["error": "no browser window"] }
-        // Menu key equivalents act on the key window, which only the active app has.
+        // Activation can complete on a later turn of the run loop. Menu shortcuts sent
+        // before that point can reach the app delegate instead of the browser window.
+        let focus = Observers<Void>()
+        let ready = NextEvent(on: focus)
+        let center = NotificationCenter.default
+        let observers = [NSApplication.didBecomeActiveNotification, NSWindow.didBecomeKeyNotification].map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated {
+                    if NSApp.isActive && window.isKeyWindow { focus.notify(()) }
+                }
+            }
+        }
+        defer { observers.forEach { center.removeObserver($0) } }
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
+        if !NSApp.isActive || !window.isKeyWindow {
+            _ = await ready.value(within: Self.deadline)
+        }
+        guard NSApp.isActive && window.isKeyWindow else {
+            return ["ok": false, "error": "The self-check browser window could not become key."]
+        }
 
         var report: [String: JSONValue] = [
             "initial": ["collapsed": .bool(split.isSidebarCollapsed), "width": .number(Double(split.sidebarWidth))],
