@@ -50,7 +50,10 @@ export const AgentNameSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}
 export function agentColor(name: string): string {
   let hash = 0;
   for (const char of name) hash = (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0;
-  const palette = ["#2563eb", "#0d9488", "#9333ea", "#db2777", "#d97706", "#0284c7", "#65a30d", "#dc2626", "#4f46e5"];
+  const palette = [
+    "#2563eb", "#0d9488", "#9333ea", "#db2777", "#d97706", "#0284c7", "#65a30d",
+    "#dc2626", "#4f46e5", "#0e7490", "#15803d", "#c2410c", "#a21caf",
+  ];
   return palette[hash % palette.length]!;
 }
 
