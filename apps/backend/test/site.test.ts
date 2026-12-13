@@ -53,6 +53,11 @@ describe("privacy page", () => {
     const res = await get("/privacy");
     expect(res.status).toBe(200);
     expect(res.headers.get("Cache-Control")).toBe("public, max-age=300");
-    expect(await res.text()).toContain("<h1>Privacy Policy</h1>");
+    const html = await res.text();
+    expect(html).toContain("<h1>Privacy Policy</h1>");
+    expect(html).toContain("The loopin relay cannot read");
+    expect(html).toContain("https://github.com/semistrict/loopin/tree/main/apps/backend");
+    expect(html).toContain("Hosted MCP");
+    expect(html).toContain("Open in Browsish");
   });
 });
