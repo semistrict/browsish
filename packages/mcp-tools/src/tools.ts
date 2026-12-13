@@ -12,7 +12,9 @@ import {
   BrowserOpenTabCommandSchema,
   BrowserPrefixSchema,
   ConnectedBrowserSchema,
-  type BrowserCommand,
+  type BrowserOpenTabCommand,
+  type BrowserInventoryReport,
+  BrowserInventoryReportSchema,
   type ConnectedBrowser,
   BrowserPressKeyCommandSchema,
   BrowserSelectOptionCommandSchema,
@@ -30,9 +32,11 @@ import {
   errorResult,
   formatCommandOutcome,
   formatBrowsers,
+  formatBrowserInventory,
   formatSharedTabs,
   textResult,
 } from "./format";
+import { EVALUATION_API_URI, evaluationReference } from "./evaluation";
 
 interface CommandToolSpec {
   /** The MCP tool name is the protocol command type. */
@@ -130,7 +134,10 @@ const COMMAND_TOOLS: readonly CommandToolSpec[] = [
     schema: BrowserEvaluateCommandSchema,
     title: "Evaluate JavaScript",
     description:
-      "Evaluate JavaScript expression on page or element using loopin's CSP-safe JS-in-JS AST interpreter",
+      `Read ${EVALUATION_API_URI} for the connected browsers’ APIs and examples. Chrome 0.12+ runs functions in a sandbox. document and optional ref are a snapshot. ` +
+      "For live elements use await page.querySelector(css) or await page.querySelectorAll(css), then await " +
+      "textContent(), getAttribute(name), value(), fill(text), click(), focus(), scrollIntoView() or highlight(color). " +
+      "No direct page JS, network or extension APIs in the sandbox. Native Loopin uses the live page.",
     readOnly: false,
   },
   {
@@ -145,7 +152,8 @@ const COMMAND_TOOLS: readonly CommandToolSpec[] = [
 export interface BrowserToolsOptions {
   browsers: {
     list(): Promise<ConnectedBrowser[]>;
-    open(command: BrowserCommand, browser?: string): Promise<CommandOutcome>;
+    inventory(browser?: string): Promise<BrowserInventoryReport>;
+    open(command: BrowserOpenTabCommand, browser?: string): Promise<CommandOutcome>;
   };
   /** Runs a validated command, on `tab` when the agent named one. */
   runCommand(command: TabCommand, tab?: string): Promise<CallToolResult>;
@@ -174,6 +182,15 @@ function describeIssues(error: z.ZodError): string {
 }
 
 export function registerBrowserTools(server: McpServer, options: BrowserToolsOptions): void {
+  server.registerResource(
+    "loopin-evaluation-api",
+    EVALUATION_API_URI,
+    { mimeType: "text/markdown", description: "Current browser_evaluate capabilities, TypeScript declarations and examples." },
+    async (uri) => ({
+      contents: [{ uri: uri.href, mimeType: "text/markdown", text: await evaluationReference(() => options.browsers.list()) }],
+    }),
+  );
+
   server.registerTool(
     "browser_list",
     {
@@ -186,6 +203,27 @@ export function registerBrowserTools(server: McpServer, options: BrowserToolsOpt
     async () => {
       const browsers = await options.browsers.list();
       return { ...textResult(formatBrowsers(browsers)), structuredContent: { browsers } };
+    },
+  );
+
+  server.registerTool(
+    "browser_inventory",
+    {
+      title: "Inspect browser access and open tabs",
+      description: "List connected browsers, saved site grants, live domains, open tabs and recently closed shared tabs. Unshared tabs show position only. Does not change tab selection.",
+      inputSchema: z.strictObject({
+        browser: BrowserPrefixSchema.optional().describe("ID from browser_list. Omit for all connected browsers."),
+      }),
+      outputSchema: BrowserInventoryReportSchema.shape,
+      annotations: annotationsFor(true),
+    },
+    async ({ browser }) => {
+      try {
+        const report = await options.browsers.inventory(browser);
+        return { ...textResult(formatBrowserInventory(report)), structuredContent: report };
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
     },
   );
 

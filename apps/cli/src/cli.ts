@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { formatBrowsers, skillGuide } from "@loopin/mcp-tools";
+import { evaluationReference, formatBrowserInventory, formatBrowsers, skillGuide } from "@loopin/mcp-tools";
 import {
   agentColor,
   BrowserOpenTabCommandSchema,
@@ -88,6 +88,7 @@ Local E2EE MCP Bridge:
   ${cmd} mcp                            Run a local stdio MCP server (Playwright-MCP tools over PQ E2EE)
 
 Browser Commands (all encrypted end-to-end; Cloudflare acts strictly as a dumb relay):
+  ${cmd} inventory [--browser <id>]     List site grants, open tabs and recently closed shares
   ${cmd} browsers                       List available browsers and their IDs
   ${cmd} open <url> [--browser <id>]      Open and select a new tab, even with no shared tabs
   ${cmd} tabs                           List shared tabs across paired browsers
@@ -105,6 +106,7 @@ Browser Commands (all encrypted end-to-end; Cloudflare acts strictly as a dumb r
   ${cmd} screenshot [--ref <ref>] [--element <desc>] [--raw] [--out <file>] [--tab <id>]
   ${cmd} wait [--time <sec>] [--text <str>] [--text-gone <str>] [--tab <id>]
   ${cmd} eval <js-fn> [--ref <ref>] [--element <desc>] [--tab <id>]
+  ${cmd} eval --help                     Show connected browser APIs, TypeScript signatures and examples
   ${cmd} done [<summary>] [--tab <id>]  Tell the user you have finished in this tab
 
 Global Options:
@@ -230,6 +232,21 @@ export async function runCli(
     },
   });
 
+  const originOpt = typeof parsed.values.origin === "string" ? parsed.values.origin : undefined;
+  const issuerOpt = typeof parsed.values.issuer === "string" ? parsed.values.issuer : undefined;
+  if (parsed.positionals[0] === "eval" && parsed.values.help) {
+    // A slow relay must not prevent agents from reading the bundled reference.
+    const deadline = AbortSignal.timeout(3000);
+    const client = new LoopinRelayClient({
+      store, origin: originOpt, issuer: issuerOpt,
+      fetchImpl: (input, init) => (deps.fetchImpl ?? fetch)(input, {
+        ...init, signal: init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline,
+      }),
+    });
+    io.stdout(`Usage: ${cmd} eval <js-fn> [--ref <ref>] [--element <desc>] [--tab <id>] [--json]\n\n` +
+      await evaluationReference(() => client.listBrowsers()));
+    return 0;
+  }
   if (argv.length === 0 || parsed.values.help) {
     io.stdout(formatHelpText(cmd));
     return 0;
@@ -247,13 +264,11 @@ export async function runCli(
     return 0;
   }
 
-  if (parsed.values.browser !== undefined && command !== "open") {
-    io.stderr("Only open accepts --browser. Use --tab <shareId> to target a shared tab.");
+  if (parsed.values.browser !== undefined && command !== "open" && command !== "inventory") {
+    io.stderr("Only open and inventory accept --browser. Use --tab <shareId> to target a shared tab.");
     return 1;
   }
 
-  const originOpt = typeof parsed.values.origin === "string" ? parsed.values.origin : undefined;
-  const issuerOpt = typeof parsed.values.issuer === "string" ? parsed.values.issuer : undefined;
   const jsonOpt = parsed.values.json === true;
   const tabOpt = typeof parsed.values.tab === "string" ? parsed.values.tab : undefined;
 
@@ -474,6 +489,16 @@ export async function runCli(
         return 0;
       }
 
+      case "inventory": {
+        const browser = BrowserPrefixSchema.optional().safeParse(parsed.values.browser);
+        if (!browser.success || pos.length || parsed.values.tab !== undefined) {
+          io.stderr(`Usage: ${cmd} inventory [--browser <id>] [--json]`);
+          return 1;
+        }
+        const report = await client.inventory(browser.data);
+        io.stdout(jsonOpt ? JSON.stringify(report, null, 2) : formatBrowserInventory(report));
+        return report.browsers.length && !report.browsers.some((b) => b.ok) ? 1 : 0;
+      }
       case "browsers": {
         const browsers = await client.listBrowsers();
         io.stdout(jsonOpt ? JSON.stringify({ browsers }, null, 2) : formatBrowsers(browsers));

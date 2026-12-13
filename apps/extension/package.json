@@ -1,6 +1,6 @@
 {
   "name": "@loopin/extension",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "license": "BSD-3-Clause",
   "private": true,
   "type": "module",
@@ -16,7 +16,9 @@
   },
   "dependencies": {
     "@loopin/browser-agent": "workspace:*",
-    "@loopin/protocol": "workspace:*"
+    "@loopin/protocol": "workspace:*",
+    "capnweb": "0.13.1",
+    "linkedom": "^0.18.15"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.312",

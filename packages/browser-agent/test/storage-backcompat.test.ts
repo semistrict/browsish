@@ -17,7 +17,7 @@ import { createAgentStore, isDeviceSession, type AgentStore } from "../src/state
 const SESSION = "browser-session-now";
 
 /** The extension's `chrome.storage.local` as a prior release left it, behind the platform's storage seam. */
-function storageFrom(initial: Record<string, unknown>): { store: AgentStore; data: Map<string, unknown> } {
+function storageFrom(initial: Record<string, unknown>): { store: AgentStore; data: Map<string, unknown>; storage: KeyValueStorage } {
   const data = new Map<string, unknown>(Object.entries(initial));
   const storage: KeyValueStorage = {
     async get(keys) {
@@ -32,8 +32,25 @@ function storageFrom(initial: Record<string, unknown>): { store: AgentStore; dat
       for (const k of keys) data.delete(k);
     },
   };
-  return { store: createAgentStore(storage, async () => SESSION), data };
+  return { store: createAgentStore(storage, async () => SESSION), data, storage };
 }
+
+it("keeps only the last 20 closures through worker restarts and clears them at privacy boundaries", async () => {
+  const local = storageFrom({});
+  const session = storageFrom({});
+  const boot = () => createAgentStore(local.storage, async () => SESSION, session.storage);
+  const store = boot();
+  for (let i = 1; i <= 22; i++) await store.recordClosed({ closedAt: i });
+  expect(local.data.size).toBe(0);
+  const restarted = boot();
+  expect((await restarted.recentlyClosed()).map((tab) => tab.closedAt))
+    .toEqual(Array.from({ length: 20 }, (_, i) => 22 - i));
+  await restarted.saveE2eeOnly(true);
+  expect(await restarted.recentlyClosed()).toEqual([]);
+  await restarted.recordClosed({ closedAt: 23 });
+  await restarted.saveSession(null);
+  expect(await boot().recentlyClosed()).toEqual([]);
+});
 
 describe("Chrome Web Store upgrade storage backwards compatibility", () => {
   it("upgrades CWS 0.1.0 storage (legacy loopin_session, single loopin_attached_tab, pre-0.6.0 pendingDeviceLogin)", async () => {

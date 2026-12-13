@@ -5,9 +5,13 @@ import { isBrowserPrefix } from "./ids";
 /** The browser's short address is also the first character of its tab share IDs. */
 export const BrowserPrefixSchema = z.string().trim().toLowerCase().refine(isBrowserPrefix, "Invalid browser ID");
 
+/** Absent on clients that predate evaluation discovery. */
+export const EvaluationApiSchema = z.string().regex(/^[a-z0-9-]{1,64}$/);
+
 export const ConnectedBrowserSchema = z.object({
   browserPrefix: BrowserPrefixSchema,
   browserName: z.string().min(1),
+  evaluationApi: EvaluationApiSchema.optional(),
 });
 export type ConnectedBrowser = z.infer<typeof ConnectedBrowserSchema>;
 

@@ -5,6 +5,8 @@ Use `loopin browsers` or the MCP tool `browser_list` to find connected browsers,
 - Use **Loopin.app** by default. Every tab in the app is shared. If the app is closed, launch it with `open -b com.semistrict.loopin.browser` and list browsers again.
 - Use the **Chrome extension** when the user asks for Chrome or an existing Chrome tab. Existing tabs stay private until the user shares them.
 
+Run `loopin inventory --json` or call `browser_inventory` with `{}` for a read-only report by browser. Filter with `--browser k` or `{"browser":"k"}`. Saved site grants allow access on that site. Only live shared tabs can take commands. Paused shares need approval. Unshared tabs show their window, position and active state only. Recent closures cover up to 20 shared tabs this browser session. An older browser reports shares only, with unknown grants and history.
+
 ## Parallel agents
 
 Use a distinct name per CLI agent. Set `LOOPIN_SESSION=frontend` in that agent's environment or pass `--session frontend` on every command. A local MCP server can start with `loopin mcp --session frontend`. Keep using the name assigned to you.
@@ -12,6 +14,14 @@ Use a distinct name per CLI agent. Set `LOOPIN_SESSION=frontend` in that agent's
 - Start with `loopin --session frontend select <shareId>`, `snapshot --tab <shareId>` or `open <url>`. A named session never guesses a tab. Use `loopin sessions` to see local selections.
 - Use separate tabs. Sessions share browser data and access rights. The last agent to use a tab determines its workspace.
 - A closed or stale selection needs an explicit new selection. Respect a user's decision to stop sharing.
+
+## Evaluate JavaScript
+
+Run `loopin eval --help` or read the MCP resource `loopin://evaluation/api` before writing a function. It lists the API reported by each connected browser, TypeScript signatures and JavaScript examples. Match the first character of the share ID to the browser. If its API is unknown, do not assume sandbox isolation or live element handles.
+
+In Chrome 0.12+, `loopin eval`, `browser_evaluate` and website skills run in a fresh sandbox. Read a snapshot with `() => document.title` or `(el) => el.value` with a ref. The snapshot belongs to the selected frame. Page globals, direct network access, cookies and extension APIs are unavailable. Changes to the snapshot stay local except for supported background highlights.
+
+For live actions, await each operation. For example, `async () => { const field = await page.querySelector("#search"); if (field) await field.fill("release notes"); }`. Use `await page.querySelectorAll(css)` for multiple matches. Element methods include `textContent()`, `getAttribute(name)`, `value()`, `highlight(color)`, `scrollIntoView()`, `focus()`, `click()` and `fill(text)`. Handles expire when evaluation ends, the document changes, the element is replaced or sharing stops. Prefer the built-in browser commands for navigation and actions across browsers. Native Loopin and older Chrome agents use a live page interpreter.
 
 ## Local website skills
 

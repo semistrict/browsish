@@ -12,6 +12,7 @@ import {
   type ToolbarIndicator,
 } from "@loopin/browser-agent";
 import { EXTENSION_STORE_URL } from "@loopin/protocol";
+import { evaluateSnapshot } from "./evaluation/host";
 import { detectBrowserName } from "./browser-name";
 import { classifyChromeError, isTransientNavigationError } from "./chrome-errors";
 import { BROWSISH_HANDOFF_PROGRESS_MESSAGE } from "./chrome-messages";
@@ -34,6 +35,12 @@ function installStopBridgeInPage(eventName: string, messageType: string): void {
       // Extension may have been reloaded
     }
   });
+}
+
+// Native hosts can run "evaluate" in their page runtime. Never put function
+// source on Chrome's scripting channel, including when an older runtime is present.
+function requirePackagedAction(method: string) {
+  if (method === "evaluate") throw new Error("Chrome evaluation requires the sandbox.");
 }
 
 const chromeScripting: PageScripting = {
@@ -92,6 +99,7 @@ const chromeScripting: PageScripting = {
   },
 
   async callRuntime(tabId, method, args, whenMissing, frameId) {
+    requirePackagedAction(method);
     const [res] = await chrome.scripting.executeScript({
       target: frameId !== undefined ? { tabId, frameIds: [frameId] } : { tabId },
       world: "MAIN",
@@ -102,6 +110,7 @@ const chromeScripting: PageScripting = {
   },
 
   async callAllFramesIfPresent(tabId, method, args) {
+    requirePackagedAction(method);
     const results = await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       world: "MAIN",
@@ -170,24 +179,31 @@ export const CHROME_WEB_STORE_DISTRIBUTION: HostDistribution = {
   usesBackendUpgradePrompt: true,
 };
 
+function storageArea(area: chrome.storage.StorageArea): BrowserPlatform["storage"] {
+  return {
+    get: (keys) => area.get([...keys]),
+    set: (items) => area.set(items),
+    remove: (keys) => area.remove([...keys]),
+  };
+}
+
 export function createChromePlatform(): BrowserPlatform {
   return {
     browserName: detectBrowserName(),
     distribution: CHROME_WEB_STORE_DISTRIBUTION,
     tabAccess: "activeTab",
     tabSharing: "chosen",
+    evaluateSnapshot,
 
-    storage: {
-      get: (keys) => chrome.storage.local.get([...keys]),
-      set: (items) => chrome.storage.local.set(items),
-      remove: (keys) => chrome.storage.local.remove([...keys]),
-    },
+    storage: storageArea(chrome.storage.local),
+    sessionStorage: storageArea(chrome.storage.session),
 
     tabs: {
       sessionId: browserSessionId,
+      grantedOrigins: async () => (await chrome.permissions.getAll()).origins ?? [],
       async list() {
         const tabs = await chrome.tabs.query({});
-        return tabs.flatMap((tab) => (tab.id === undefined ? [] : [toTabInfo({ ...tab, id: tab.id })]));
+        return tabs.flatMap((tab) => (tab.id === undefined || tab.incognito ? [] : [toTabInfo({ ...tab, id: tab.id })]));
       },
       async get(tabId) {
         const tab = await chrome.tabs.get(tabId);

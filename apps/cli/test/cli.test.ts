@@ -13,6 +13,7 @@ import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import {
   EncryptedRpcRequestSchema,
   RelaySendRequestSchema,
+  SANDBOX_API_ID,
   base64UrlEncode,
   buildBrowserDeviceKeys,
   buildCliDeviceKeys,
@@ -55,7 +56,7 @@ async function createMockDumbRelayAndBrowser() {
 
     if (pathname === "/relay/peers") {
       return new Response(
-        JSON.stringify({ peers: [{ browserPrefix, connectionId: "conn_1" }] }),
+        JSON.stringify({ peers: [{ browserPrefix, connectionId: "conn_1", evaluationApi: SANDBOX_API_ID }] }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
     }
@@ -138,6 +139,15 @@ async function createMockDumbRelayAndBrowser() {
               activeTabGranted: true,
             },
           ],
+        };
+      } else if (rpc.type === "browser:command" && rpc.command.type === "browser_inventory") {
+        responsePayload = {
+          type: "browser_inventory", siteAccess: "per-site", grantedOrigins: ["https://allowed.test/*"],
+          openTabs: [
+            { access: "live", shareId: "kb", url: "https://live.test/path" },
+            { access: "paused", shareId: "kc" }, { access: "unshared", position: 3 },
+          ],
+          recentlyClosed: [{ title: "Closed", closedAt: 123 }],
         };
       } else if (rpc.type === "browser:command") {
         expect(opened.payload).toEqual({ type: "browser:command", ...(rpc.agent && { agent: rpc.agent }), command: { type: "browser_open_tab", url: "https://new.test/page" } });
@@ -242,6 +252,19 @@ function makeSignedInStore() {
 }
 
 describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
+  it("shows the bundled evaluation API before sign-in without contacting a browser", async () => {
+    const out: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>();
+    const code = await runCli(["eval", "-h"], {
+      store: createMemoryConfigStore(), fetchImpl,
+      io: { stdout: (t) => out.push(t), stderr: (t) => out.push(t) },
+    });
+    expect(code).toBe(0);
+    expect(out.join("\n")).toContain("Browser discovery unavailable");
+    expect(out.join("\n")).toContain("interface ElementHandle");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("prints the agent guide, ending with the line the skill checks for, before any setup", async () => {
     const out: string[] = [];
     const fetchImpl = vi.fn<typeof fetch>();
@@ -408,9 +431,24 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     expect(tabs.stdout).toContain("Top Secret Roadmap");
     expect(tabs.stdout).toContain("tab=kb");
 
+    const inventory = await run(["inventory", "--browser", "k", "--json"]);
+    expect(inventory.code).toBe(0);
+    expect(JSON.parse(inventory.stdout)).toMatchObject({ browsers: [{
+      browserPrefix: "k", ok: true, liveDomains: ["live.test"], grantedOrigins: ["https://allowed.test/*"],
+      openTabs: [{ access: "live" }, { access: "paused" }, { access: "unshared" }],
+      recentlyClosed: [{ title: "Closed" }],
+    }] });
+    expect(relayInterceptedBodies.join("")).not.toContain("allowed.test");
     const before = relayInterceptedBodies.length;
+    const help = await run(["eval", "--help"]);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain("Brave browser=k — sandbox");
+    expect(help.stdout).toContain("querySelectorAll(selector: string): Promise<ElementHandle[]>");
+    expect(help.stdout).not.toContain("Top Secret Roadmap");
+    expect((await run(["inventory", "--browser", "x"])).code).toBe(1);
+    expect((await run(["inventory", "--tab", "kb"])).code).toBe(1);
     const browsers = await run(["browsers", "--json"]);
-    expect(JSON.parse(browsers.stdout)).toEqual({ browsers: [{ browserName: "Brave", browserPrefix: "k" }] });
+    expect(JSON.parse(browsers.stdout)).toEqual({ browsers: [{ browserName: "Brave", browserPrefix: "k", evaluationApi: SANDBOX_API_ID }] });
     expect((await run(["open", "https://new.test/page", "--browser", "x"])).code).toBe(1);
     expect((await run(["open", "https://new.test/page", "--tab", "kb"])).code).toBe(1);
     expect(await run(["snapshot", "--browser", "x"])).toMatchObject({
@@ -492,6 +530,9 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       expect(names).toContain("browser_tabs");
       expect(names).toContain("browser_done");
       expect(names).toContain("browser_list");
+      const inventory = await mcpClient.callTool({ name: "browser_inventory", arguments: {} });
+      expect(inventory.structuredContent).toMatchObject({ browsers: [{ browserPrefix: "k", liveDomains: ["live.test"] }] });
+      expect(JSON.stringify(inventory.content)).toContain("Saved site grants: https://allowed.test/*");
       const opened = await mcpClient.callTool({ name: "browser_open_tab", arguments: { url: "https://new.test/page" } });
       expect(opened.isError).not.toBe(true);
       expect(store.load().currentTab?.shareId).toBe("kc");

@@ -2,7 +2,8 @@ import type { CommandError } from "@loopin/protocol";
 import { InjectedScript, type PlaywrightInjectedScriptInstance } from "virtual:playwright-injected-script";
 import type { TabSharingModel } from "../platform";
 import { prefixYamlRefs } from "../tabs/frame-snapshot";
-import { evaluateJsInJs } from "./js-interpreter";
+import { createSnapshotCapture } from "./evaluation-snapshot";
+import { evaluateJsInJs } from "virtual:loopin-native-evaluator";
 import { createPageIndicator } from "./page-indicator";
 import {
   PAGE_RUNTIME_VERSION,
@@ -203,6 +204,7 @@ function createRuntime(): LoopinPageRuntime {
   let injected: PlaywrightInjectedScriptInstance | null = null;
   let lastRefs = new Map<string, Element>();
   let stopGeneration = 0;
+  const snapshots = createSnapshotCapture();
   const isSubframe = (() => {
     try {
       return window !== window.top;
@@ -599,7 +601,32 @@ function createRuntime(): LoopinPageRuntime {
       return { ok: true };
     },
 
+    async captureEvaluation(ref, label) {
+      const target = ref ? resolveRef(ref) : null;
+      if (ref && !target) return notFound(ref);
+      const activity = { kind: "mutation" as const, label: label || "Running script" };
+      if (target) await indicator.pointAt(target, activity);
+      else indicator.showActivity(activity);
+      return { ok: true, ...snapshots.capture(target) };
+    },
+
+    queryElements(documentId, selector, all) {
+      return { ok: true, ids: snapshots.query(documentId, selector, all) };
+    },
+
+    actOnElement(documentId, id, action) {
+      return { ok: true, value: snapshots.act(documentId, id, action) };
+    },
+
+    highlight(documentId, changes) {
+      snapshots.highlight(documentId, changes);
+      return { ok: true };
+    },
+
     async evaluate(fnSource, ref, label) {
+      if (!evaluateJsInJs) {
+        return { ok: false, error: { code: "EVAL_ERROR", message: "Live evaluation is disabled." } };
+      }
       let args: unknown[] = [];
       let target: HTMLElement | null = null;
       if (ref) {

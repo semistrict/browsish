@@ -1,5 +1,5 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import type { AgentCommandResult, CommandError, ConnectedBrowser } from "@loopin/protocol";
+import type { AgentCommandResult, BrowserInventoryReport, CommandError, ConnectedBrowser } from "@loopin/protocol";
 
 /** Result of running one browser or tab command, however it travelled (hosted relay or E2EE CLI). */
 export type CommandOutcome =
@@ -39,6 +39,38 @@ export function formatBrowsers(browsers: readonly ConnectedBrowser[]): string {
   ].join("\n");
 }
 
+export function formatBrowserInventory({ browsers }: BrowserInventoryReport): string {
+  if (!browsers.length) return formatBrowsers([]);
+  return browsers.map((browser) => {
+    const lines = [`### ${browser.browserName} browser=${browser.browserPrefix}`];
+    if (!browser.ok) return [...lines, browser.error].join("\n");
+    const { siteAccess, grantedOrigins, liveDomains, openTabs, recentlyClosed } = browser;
+    if (siteAccess === "unknown") lines.push("Shared tabs only. Full inventory requires loopin 0.12.0 or later.");
+    if (siteAccess === "permanent") lines.push("Permanent browser access");
+    if (siteAccess === "per-site") {
+      const grants = grantedOrigins === null ? "unavailable" : grantedOrigins.join(", ") || "none";
+      lines.push(`Saved site grants: ${grants}`);
+    }
+    lines.push(`Live domains: ${liveDomains.join(", ") || "none"}`);
+    lines.push(`${siteAccess === "unknown" ? "Shared" : "Open"} tabs (${openTabs.length})`);
+    for (const tab of openTabs) {
+      const fields = ["-", tab.windowId != null && `window=${tab.windowId}`, tab.position && `#${tab.position}`,
+        tab.active && "active", tab.access];
+      if (tab.access !== "unshared") fields.push(`tab=${tab.shareId}`, tab.agent && `agent=${tab.agent}`);
+      if (tab.access === "live") fields.push(tab.title, tab.url);
+      if (tab.access === "paused" && tab.requestedSite) fields.push(`requested=${tab.requestedSite}`);
+      lines.push(fields.filter(Boolean).join(" "));
+    }
+    if (recentlyClosed) {
+      lines.push(`Recently closed shared tabs this session (${recentlyClosed.length})`);
+      for (const tab of recentlyClosed) {
+        lines.push(["-", new Date(tab.closedAt).toISOString(), tab.title, tab.url, tab.agent && `agent=${tab.agent}`].filter(Boolean).join(" "));
+      }
+    }
+    return lines.join("\n");
+  }).join("\n\n");
+}
+
 export function formatSharedTabs(listing: SharedTabsListing): string {
   if (listing.tabs.length === 0) return listing.whenEmpty.join("\n");
   const lines = listing.tabs.map((tab) => {
@@ -64,6 +96,9 @@ export function formatCommandOutcome(
 
   const res = outcome.result;
   switch (res.type) {
+    case "browser_inventory":
+      return textResult(JSON.stringify(res));
+
     case "snapshot": {
       const lines: string[] = [];
       if (listing && listing.tabs.length > 1) {

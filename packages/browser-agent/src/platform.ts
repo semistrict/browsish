@@ -8,6 +8,7 @@
  */
 import type { CommandError, SessionHandoffPayload } from "@loopin/protocol";
 import type { AgentRequest, AgentResponse, BrowsishHandoffProgress } from "./agent-api";
+import type { EvaluationSnapshot, EvaluationOutput, EvaluationBridge } from "./page/evaluation-snapshot";
 import type { ToolbarVisualState } from "./state/activity";
 import type { TabDescriptor } from "./state/store";
 
@@ -59,6 +60,7 @@ export interface KeyValueStorage {
 export type TabLoadStatus = "loading" | "complete";
 
 export interface TabInfo {
+  index?: number;
   tabId: number;
   windowId: number;
   /** Absent while the host withholds it, i.e. on `activeTab` hosts once access is revoked. */
@@ -86,6 +88,7 @@ export interface BrowserTabs {
   sessionId(): Promise<string>;
   /** Every open tab. On `activeTab` hosts, tabs without a live grant come without `url` and `title`. */
   list(): Promise<TabInfo[]>;
+  grantedOrigins?(): Promise<string[]>;
   /** Rejects when the tab no longer exists. */
   get(tabId: number): Promise<TabInfo>;
   /** Opens a tab. Native workspaces may request a background tab. Creation alone does not share the tab. */
@@ -229,8 +232,12 @@ export interface BrowserPlatform {
   readonly tabAccess: TabAccessModel;
   readonly tabSharing: TabSharingModel;
   readonly storage: KeyValueStorage;
+  /** Survives worker suspension, cleared when the browser session ends. */
+  readonly sessionStorage?: KeyValueStorage;
   readonly tabs: BrowserTabs;
   readonly scripting: PageScripting;
+  /** Hosts with a sandbox keep the entire function source outside the shared tab. */
+  evaluateSnapshot?(source: string, snapshot: EvaluationSnapshot, bridge: EvaluationBridge): Promise<EvaluationOutput>;
   readonly toolbar: ToolbarIndicator;
   readonly channel: AgentChannel;
   /**

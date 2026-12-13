@@ -11,6 +11,7 @@ function toLoadStatus(status: string | undefined): TabLoadStatus {
 export function toTabInfo(tab: chrome.tabs.Tab & { id: number }): TabInfo {
   return {
     tabId: tab.id,
+    index: tab.index,
     windowId: tab.windowId,
     url: tab.url,
     title: tab.title,

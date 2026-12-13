@@ -4,7 +4,7 @@ import { defineConfig } from "vite";
 
 /**
  * `page-runtime.js` next to the pages, which the agent page fetches to inject into tabs. Every tab
- * is shared (`tabSharing: "everyTab"` in mac-platform.ts), so the page overlay has no Stop button.
+ * is shared (`tabSharing: "everyTab", nativeEvaluation: true` in mac-platform.ts), so the page overlay has no Stop button.
  */
 export default defineConfig(
   pageRuntimeViteConfig({ outDir: resolve(import.meta.dirname, "web/dist"), tabSharing: "everyTab" }),

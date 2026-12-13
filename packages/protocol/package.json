@@ -11,9 +11,10 @@
     }
   },
   "scripts": {
+    "generate": "node scripts/generate-evaluation.mjs",
     "build": "tsc -p tsconfig.json --noEmit",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "node scripts/generate-evaluation.mjs --check && vitest run"
   },
   "dependencies": {
     "@bouncer/client": "^0.8.0",

@@ -8,6 +8,7 @@ import {
   type CapturedFrameSnapshot,
   type FrameAncestorLink,
 } from "./frame-snapshot";
+import { evaluateInSandbox } from "./sandbox-evaluation";
 import type { PageRuntimeClient } from "./page-runtime-client";
 import { createTabLoadWatcher, NAV_WAIT_TIMEOUT_MS, type TabLoadWatcher } from "./tab-load-watcher";
 import { cropToElement, IMAGE_MIME_TYPES, type CropToElement, type ImageEncoding } from "./viewport-image";
@@ -21,7 +22,7 @@ export type TabActionOutcome =
 /** The part of the platform that executing tab commands needs. */
 export type TabActionPlatform = Pick<
   BrowserPlatform,
-  "tabAccess" | "tabs" | "showForCapture" | "captureScreenshot" | "classifyError" | "isTransientNavigationError"
+  "tabAccess" | "tabs" | "evaluateSnapshot" | "showForCapture" | "captureScreenshot" | "classifyError" | "isTransientNavigationError"
 >;
 
 export interface TabCommandExecutorOptions {
@@ -621,6 +622,9 @@ export function createTabCommandExecutor(
           targetFrameId = resolved.frameId;
         }
         await notifyTopFrameIfSubframe(tabId, targetFrameId, kind, label);
+        if (platform.evaluateSnapshot) {
+          return evaluateInSandbox(platform.evaluateSnapshot, runtime, tabId, targetFrameId, command, label, validateShare);
+        }
         const res = await runtime.callInFrame(tabId, targetFrameId, "evaluate", [
           command.function,
           command.ref ?? null,

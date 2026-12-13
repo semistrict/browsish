@@ -1,5 +1,7 @@
 import {
   formatTabShareId,
+  type BrowserCommand,
+  type BrowserInventoryResult,
   type CommandError,
   type EncryptedRpcRequest,
   type EncryptedRpcResponse,
@@ -34,11 +36,12 @@ export function createCommandRunner(
   const { store, platform } = ctx;
   const { connection, indicators, sharedTabs, executor } = deps;
 
-  const openTab = async (url: string, agent?: string): Promise<
-    { ok: true; result: TabOpenedResult } | { ok: false; error: CommandError }
+  const runBrowser = async (command: BrowserCommand, agent?: string): Promise<
+    { ok: true; result: TabOpenedResult | BrowserInventoryResult } | { ok: false; error: CommandError }
   > => {
     try {
-      const tab = await sharedTabs.open(url, agent);
+      if (command.type === "browser_inventory") return { ok: true, result: await sharedTabs.inventory() };
+      const tab = await sharedTabs.open(command.url, agent);
       if (!tab) {
         return {
           ok: false,
@@ -72,11 +75,17 @@ export function createCommandRunner(
   const runTracked = async (
     tabId: number, command: TabCommand, agent?: string, validateShare?: () => CommandError | undefined,
   ): Promise<TabActionOutcome> => {
+    if (command.type === "browser_evaluate" && platform.evaluateSnapshot && !validateShare) {
+      const { shareEpoch } = sharedTabs.tracking(tabId);
+      validateShare = () => sharedTabs.isCurrentShare(tabId, shareEpoch) ? undefined : {
+        code: "TAB_NOT_FOUND", message: "The original tab share ended or changed origin.",
+      };
+    }
     const { kind, label } = classifyCommand(command);
     const startedAt = Date.now();
 
     indicators.begin(tabId, kind, label);
-    await sharedTabs.update(tabId, (tab) => ({
+    const current = await sharedTabs.update(tabId, (tab) => ({
       ...tab,
       agent,
       activity: recordCommandActivity(tab.activity, kind, label, startedAt),
@@ -85,7 +94,9 @@ export function createCommandRunner(
 
     let outcome: TabActionOutcome;
     try {
-      const error = validateShare?.();
+      const error = !current
+        ? { code: "TAB_NOT_FOUND" as const, message: "The tab is no longer shared." }
+        : validateShare?.();
       outcome = error ? { ok: false, error } : await executor.execute(tabId, command, validateShare);
     } finally {
       indicators.end(tabId);
@@ -158,7 +169,7 @@ export function createCommandRunner(
       }
 
       const outcome = message.type === "browser:command"
-        ? await openTab(message.command.url)
+        ? await runBrowser(message.command)
         : await runTracked(message.tabId, message.command);
       if (outcome.ok) {
         connection.send({ type: "command:response", commandId, ok: true, result: outcome.result });
@@ -170,8 +181,10 @@ export function createCommandRunner(
     async executeEncryptedRpc(rpc) {
       const browserSessionId = await store.tabSession();
       if (rpc.type === "browser:command") {
-        const outcome = await openTab(rpc.command.url, rpc.agent);
-        return outcome.ok ? { ...outcome.result, browserSessionId } : { type: "browser:command:error", error: outcome.error };
+        const outcome = await runBrowser(rpc.command, rpc.agent);
+        if (!outcome.ok) return { type: "browser:command:error", error: outcome.error };
+        const { result } = outcome;
+        return result.type === "browser_inventory" ? result : { ...result, browserSessionId };
       }
 
       const { attachedTabs, browserPrefix: storedPrefix } = await store.read();

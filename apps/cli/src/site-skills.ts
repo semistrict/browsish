@@ -104,7 +104,7 @@ export class SiteSkills {
 
 export type SiteAction = ReturnType<SiteSkills["action"]>;
 
-// Only the page interpreter evaluates the function. Arguments travel as data, even for "__proto__".
+// The browser evaluates the function. Arguments travel as data, even for "__proto__".
 export function pageFunction({ origin, source }: SiteAction, args: Record<string, unknown>) {
   return `async () => {
     if (location.origin !== ${JSON.stringify(origin)}) throw new Error("Website skill origin changed");

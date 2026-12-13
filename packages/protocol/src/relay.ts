@@ -6,6 +6,8 @@ import {
   TabCommandSchema,
   TabOpenedResultSchema,
 } from "./commands";
+import { EvaluationApiSchema } from "./browsers";
+import { BrowserInventoryResultSchema } from "./inventory";
 import { EncryptedEnvelopeSchema } from "./e2ee";
 
 export const RelayErrorCodeSchema = z.enum([
@@ -90,6 +92,7 @@ export const EncryptedRpcRequestSchema = z.discriminatedUnion("type", [
 export type EncryptedRpcRequest = z.infer<typeof EncryptedRpcRequestSchema>;
 
 export const EncryptedRpcResponseSchema = z.discriminatedUnion("type", [
+  BrowserInventoryResultSchema,
   TabOpenedResultSchema.extend({ browserSessionId: z.string().optional() }),
   z.object({
     type: z.literal("browser:command:error"),
@@ -119,6 +122,7 @@ export const EncryptedRpcResponseSchema = z.discriminatedUnion("type", [
 export type EncryptedRpcResponse = z.infer<typeof EncryptedRpcResponseSchema>;
 
 export const RelayPeerInfoSchema = z.object({
+  evaluationApi: EvaluationApiSchema.optional(),
   browserPrefix: z.string().length(1),
   connectionId: z.string().min(1),
   /** Bouncer-signed device certificate (bouncer-device-cert+jwt) announced by the browser. */

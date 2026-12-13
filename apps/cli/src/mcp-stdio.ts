@@ -47,6 +47,7 @@ export function createLocalE2eeMcpServer(client: LoopinRelayClient): McpServer {
   registerBrowserTools(server, {
     browsers: {
       list: () => client.listBrowsers(),
+      inventory: (prefix) => client.inventory(prefix),
       open: (command, browser) => client.openTab(command, browser),
     },
     tabParamDescription: "Optional target tab share ID (e.g. k3v), index, or URL to choose the shared tab for this command",

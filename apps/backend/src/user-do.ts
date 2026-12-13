@@ -37,6 +37,7 @@ interface SocketAttachment {
   deviceCert?: string;
   /** Present only while this connection advertises hosted browser commands. */
   hostedName?: string;
+  evaluationApi?: string;
   extensionVersion?: string;
   extensionVersionExplicit?: boolean;
 }
@@ -367,6 +368,7 @@ export class UserDO extends DurableObject<Env> {
       browserPrefix: attachment.browserPrefix,
       connectionId: attachment.connectionId,
       ...(attachment.deviceCert ? { deviceCert: attachment.deviceCert } : {}),
+      ...(attachment.evaluationApi && { evaluationApi: attachment.evaluationApi }),
     }));
   }
 
@@ -448,8 +450,8 @@ export class UserDO extends DurableObject<Env> {
   }
 
   private hostedBrowsers(connections: Map<string, BrowserConnection>): ConnectedBrowser[] {
-    return Array.from(connections.values()).flatMap(({ attachment: { browserPrefix, hostedName } }) =>
-      hostedName ? [{ browserPrefix, browserName: hostedName }] : [],
+    return Array.from(connections.values()).flatMap(({ attachment: { browserPrefix, hostedName, evaluationApi } }) =>
+      hostedName ? [{ browserPrefix, browserName: hostedName, evaluationApi }] : [],
     );
   }
 
@@ -673,6 +675,7 @@ export class UserDO extends DurableObject<Env> {
     switch (msg.type) {
       case "browser:announce": {
         attachment.hostedName = msg.browserName;
+        attachment.evaluationApi = msg.evaluationApi;
         ws.serializeAttachment(attachment);
         return;
       }
@@ -762,6 +765,7 @@ export class UserDO extends DurableObject<Env> {
 
       case "tabs:clear_plaintext": {
         delete attachment.hostedName;
+        attachment.evaluationApi = msg.evaluationApi;
         ws.serializeAttachment(attachment);
         this.ctx.storage.sql.exec(
           `DELETE FROM attached_tabs WHERE connection_id = ?`,
@@ -826,7 +830,8 @@ export class UserDO extends DurableObject<Env> {
         `UPDATE commands
          SET status = 'completed', result_json = ?, error_code = NULL, error_message = NULL, completed_at = ?
          WHERE id = ?`,
-        JSON.stringify(result),
+        // Return live grants and recent tabs only to the caller, never persist the inventory.
+        result.type === "browser_inventory" ? null : JSON.stringify(result),
         completedAt,
         commandId,
       );
@@ -882,7 +887,7 @@ export class UserDO extends DurableObject<Env> {
         )
         .toArray()[0];
       if (updated) {
-        waiter.resolve(this.rowToCommandRecord(updated));
+        waiter.resolve({ ...this.rowToCommandRecord(updated), result });
       }
     }
   }

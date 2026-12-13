@@ -11,6 +11,8 @@ export default defineConfig({
     sourcemap: true,
     rollupOptions: {
       input: {
+        offscreen: resolve(import.meta.dirname, "offscreen.html"),
+        sandbox: resolve(import.meta.dirname, "sandbox.html"),
         popup: resolve(import.meta.dirname, "popup.html"),
         handoff: resolve(import.meta.dirname, "handoff.html"),
         background: resolve(import.meta.dirname, "src/background.ts"),

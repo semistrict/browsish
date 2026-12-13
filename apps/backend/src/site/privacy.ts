@@ -25,15 +25,15 @@ export function renderPrivacyHtml(origin: string): string {
       </header>
       <main>
         <h1>Privacy Policy</h1>
-        <p class="meta">Last updated: December 4, 2026 · ${escapeHtml(trimOrigin(origin))}</p>
+        <p class="meta">Last updated: December 13, 2026 · ${escapeHtml(trimOrigin(origin))}</p>
 
         <section>
           <h2>Overview</h2>
           <p>
             <strong>loopin</strong> is a Chrome extension and MCP relay service that lets you
             explicitly share individual browser tabs with your own authenticated AI assistant.
-            loopin requests Chrome’s <code>activeTab</code> permission only and declares zero host
-            permissions—it cannot read or access any tab you have not explicitly chosen to share.
+            loopin requires no host permissions at installation. You can grant temporary access
+            to one tab with <code>activeTab</code> or approve ongoing access to an individual site.
           </p>
         </section>
 
@@ -46,10 +46,25 @@ export function renderPrivacyHtml(origin: string): string {
               identifier and OAuth tokens. loopin never receives or stores your email address.
             </li>
             <li>
-              <strong>Shared tab content (only when explicitly enabled):</strong> When you click
-              <strong>Share this tab</strong> and your authenticated MCP client issues a tool call,
-              loopin transmits only the requested data from that shared tab (such as page URL, title,
+              <strong>Shared tab content.</strong> When you share a tab or ask your assistant to
+              open one, loopin can send data from the shared tab (such as page URL, title,
               accessibility snapshot, viewport screenshot, or command output) to your connected client.
+            </li>
+            <li>
+              <strong>Script evaluation.</strong> When your assistant runs a function, the Chrome
+              extension makes a temporary copy of the shared frame for a local sandbox. A function
+              may read that copy, interact with live elements through supported controls, and return
+              results to your assistant. The extension discards the sandbox when the call ends.
+            </li>
+            <li>
+              <strong>Browser inventory.</strong> On request, your authenticated assistant can see
+              saved site grants, shared tab access, and open tab positions, windows and active states.
+              Unshared tabs have no titles or URLs in this report. It also includes up to 20 recently
+              closed shared tabs from this browser session. Chrome keeps these records in
+              <code>chrome.storage.session</code>, including the time of closure and, when available,
+              the last shared title, URL without query or fragment, and workspace name. Signing out
+              or switching encryption modes clears this list. The hosted service excludes the
+              inventory response from its command history.
             </li>
             <li>
               <strong>Optional post-quantum end-to-end encrypted mode:</strong> When you enable
@@ -91,8 +106,8 @@ export function renderPrivacyHtml(origin: string): string {
           <h2>Your Controls</h2>
           <ul>
             <li>
-              <strong>Pause on navigation:</strong> Whenever a shared tab navigates to a new page,
-              Chrome revokes <code>activeTab</code> access automatically until you click loopin again.
+              <strong>Pause on navigation.</strong> When a tab navigates to another origin, temporary
+              access ends. You can revoke saved site access in Chrome’s extension settings.
             </li>
             <li>
               <strong>Stop sharing or sign out:</strong> You can stop sharing any individual tab, stop
@@ -116,7 +131,7 @@ export function renderPrivacyHtml(origin: string): string {
     origin,
     path: "/privacy",
     title: "loopin: Privacy Policy",
-    description: "How loopin handles your data: one shared tab, no host permissions, optional end-to-end encryption.",
+    description: "How loopin handles your data: shared tabs, optional site grants, optional end-to-end encryption.",
     styles: STYLES,
     body,
   });

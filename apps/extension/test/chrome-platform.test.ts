@@ -229,6 +229,16 @@ describe("Chrome platform", () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  it("keeps agent function source out of every Chrome scripting channel", async () => {
+    const { chromeStub } = stubChrome();
+    const { scripting, evaluateSnapshot } = createChromePlatform();
+    expect(evaluateSnapshot).toBeTypeOf("function");
+    const args = ["() => document.title", null];
+    await expect(scripting.callRuntime(7, "evaluate", args, "error")).rejects.toThrow("sandbox");
+    await expect(scripting.callAllFramesIfPresent!(7, "evaluate", args)).rejects.toThrow("sandbox");
+    expect(chromeStub.scripting.executeScript).not.toHaveBeenCalled();
+  });
+
   it("ensures page-runtime.js across all accessible frames and targets specific frameIds for calls", async () => {
     const { chromeStub } = stubChrome();
     chromeStub.scripting.executeScript

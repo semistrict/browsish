@@ -7,6 +7,7 @@ import {
   TabCommandSchema,
 } from "./commands";
 import { EncryptedEnvelopeSchema } from "./e2ee";
+import { EvaluationApiSchema } from "./browsers";
 import { RelayErrorCodeSchema } from "./relay";
 
 export const AttachedTabSchema = z.object({
@@ -77,6 +78,7 @@ export type UserStatus = z.infer<typeof UserStatusSchema>;
 export const ExtensionToServerMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("browser:announce"),
+    evaluationApi: EvaluationApiSchema.optional(),
     browserName: z.string().min(1).max(128),
   }),
   z.object({
@@ -117,6 +119,7 @@ export const ExtensionToServerMessageSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("tabs:clear_plaintext"),
+    evaluationApi: EvaluationApiSchema.optional(),
   }),
   z.object({
     type: z.literal("peer:announce"),

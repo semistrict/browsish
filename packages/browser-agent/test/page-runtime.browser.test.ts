@@ -23,6 +23,39 @@ afterAll(async () => {
 });
 
 describe("page runtime & on-page visual indicator", () => {
+  it("ships no interpreter in Chrome and never retargets a handle to a replacement element", async () => {
+    expect(runtimeJs).not.toMatch(/Evaluation exceeded step limit|\.acorn=/);
+    const page = await browser.newPage();
+    try {
+      await page.setContent(`<button>Old</button><input type="password" value="private-value">
+        <input type="hidden" value="private-field"><script>window.pageOnly = true</script>`);
+      await page.addScriptTag({ content: runtimeJs });
+      const result = await page.evaluate(async () => {
+        const runtime = window.__loopin!;
+        const captured = await runtime.captureEvaluation(null, "Test");
+        if (!captured.ok) throw new Error(captured.error.message);
+        const { documentId, snapshot } = captured;
+        const buttons = runtime.queryElements(documentId, "button", false);
+        if (!buttons.ok) throw new Error(buttons.error.message);
+        const button = document.querySelector("button")!;
+        button.replaceWith(button.cloneNode(true));
+        const errors: string[] = [];
+        for (const id of [documentId, "different-document"]) {
+          try {
+            runtime.actOnElement(id, buttons.ids[0]!, { type: "highlight", color: "red" });
+          } catch (err) { errors.push(String(err)); }
+        }
+        return { errors, html: snapshot.html, live: await runtime.evaluate("() => 42", null) };
+      });
+      expect(result.live).toMatchObject({ ok: false, error: { code: "EVAL_ERROR" } });
+      expect(result.html).not.toMatch(/private-value|private-field|pageOnly|data-loopin-overlay/);
+      expect(result.errors).toEqual([expect.stringContaining("no longer available"), expect.stringContaining("page changed")]);
+      expect(await page.locator("button").evaluate((el) => el.style.backgroundColor)).toBe("");
+    } finally {
+      await page.close();
+    }
+  });
+
   it("keeps the overlay out of ARIA snapshots and document.body.innerText, glides on click, and detaches on Stop", async () => {
     const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
     await page.setContent(`
@@ -404,7 +437,7 @@ describe("page runtime & on-page visual indicator", () => {
       const scripting = createEvaluatePageScripting({
         evaluate,
         listFrames: async () => assignFrames(allowCrossOrigin),
-        runtimeSource: async () => runtimeJs,
+        runtimeSource: async () => everyTabRuntimeJs,
       });
 
       const tabPlatform: TabActionPlatform = {

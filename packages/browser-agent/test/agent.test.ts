@@ -2,6 +2,7 @@
 import { deviceKeysFingerprint } from "@bouncer/client/device";
 import {
   BrowserIdentitySchema,
+  BrowserInventoryResultSchema,
   EncryptedEnvelopeSchema,
   WS_CLOSE_UPGRADE_REQUIRED,
   buildBrowserDeviceKeys,
@@ -160,7 +161,7 @@ describe("agent core", () => {
       ),
     );
     expect(socket.messages().map((m) => m.type)).not.toContain("tab:attached");
-    expect(socket.messages()).toContainEqual({ type: "tabs:clear_plaintext" });
+    expect(socket.messages()).toContainEqual({ type: "tabs:clear_plaintext", evaluationApi: "native" });
     expect(browser.callsTo("snapshot")).toEqual([]);
   });
 
@@ -209,6 +210,33 @@ describe("agent core", () => {
   it("reports its agent release to the backend for the minimum-version ratchet", async () => {
     const { socket } = await connectedAgent("permanent");
     expect(new URL(socket.url).searchParams.get("v")).toBe(AGENT_VERSION);
+  });
+
+  it("revokes sandbox operations when sharing stops, even if the same tab is re-shared", async () => {
+    const { browser, socket } = await connectedAgent("activeTab");
+    await shareTab(browser);
+    browser.runtime.captureEvaluation = () => ({
+      ok: true, documentId: "original", snapshot: { url: TAB_URL, html: "<h1>Title</h1>", target: null },
+    });
+    browser.runtime.queryElements = () => ({ ok: true, ids: [1] });
+    const fn = "async () => (await page.querySelector('h1')).click()";
+    const reached = vi.fn();
+    browser.platform.evaluateSnapshot = async (source, _, bridge) => {
+      const ids = await bridge.query("h1", false);
+      reached(source, ids);
+      await browser.request({ type: "tab_detach", tabId: TAB });
+      await shareTab(browser);
+      await bridge.act(1, { type: "click" });
+      return { valueJson: "null", highlights: [] };
+    };
+    socket.serverSends({ type: "command:dispatch", commandId: "eval", tabId: TAB,
+      command: { type: "browser_evaluate", function: fn } });
+    await vi.waitFor(() => expect(socket.messages().find((msg) => msg.commandId === "eval"))
+      .toMatchObject({ type: "command:error", error: { code: "TAB_NOT_FOUND" } }));
+    expect(reached).toHaveBeenCalledWith(fn, [1]);
+    expect(browser.callsTo("actOnElement")).toHaveLength(0);
+    expect(browser.callsTo("evaluate")).toHaveLength(0);
+    expect(JSON.stringify(browser.runtimeCalls)).not.toContain(fn);
   });
 
   it("runs browser_done: shows the agent's summary on the page and reads as finished", async () => {
@@ -458,10 +486,46 @@ describe("opening a new tab", () => {
     }));
   };
 
+  it("reports current grants, redacts unshared and paused pages, and records only actual shared closures", async () => {
+    const { browser, socket } = await connectedAgent("activeTab");
+    browser.platform.tabs.grantedOrigins = async () => ["https://docs.test/*", "https://docs.test/*"];
+    await shareTab(browser);
+    await open(socket, false);
+    browser.openTab(9, "https://docs.test/private", "Private");
+    const inventory = async (commandId: string) => {
+      socket.serverSends({ type: "browser:command", commandId, command: { type: "browser_inventory" } });
+      const message = () => socket.messages().find((msg) => msg.commandId === commandId);
+      await vi.waitFor(() => expect(message()?.ok).toBe(true));
+      const result = message()?.result;
+      expect(JSON.stringify(result)).not.toContain("private");
+      expect(JSON.stringify(result)).not.toContain("Private");
+      return BrowserInventoryResultSchema.parse(result);
+    };
+    const first = await inventory("first");
+    expect(first.grantedOrigins).toEqual(["https://docs.test/*"]);
+    expect(first.openTabs).toMatchObject([
+      { access: "live", position: 1, shareId: "k7", url: TAB_URL },
+      { access: "paused", position: 2, shareId: "k8", requestedSite: "https://new.test" },
+      { access: "unshared", position: 3 },
+    ]);
+    expect(first.openTabs[1]).not.toHaveProperty("url");
+    expect(first.openTabs[2]).not.toHaveProperty("shareId");
+    await browser.request({ type: "tab_detach", tabId: 8 });
+    browser.closeTab(8);
+    browser.closeTab(9);
+    browser.closeTab(TAB);
+    await vi.waitFor(() => expect(storedTab(browser)).toBeUndefined());
+    expect(await inventory("second")).toMatchObject({
+      openTabs: [],
+      recentlyClosed: [{ title: "GitHub Settings", url: TAB_URL, closedAt: expect.any(Number) }],
+    });
+    expect(browser.storageData.has("loopin_recently_closed")).toBe(false);
+  });
+
   it("announces the browser and opens with no shares, leaving existing tabs private", async () => {
     const { browser, socket } = await connectedAgent("activeTab");
     await vi.waitFor(() =>
-      expect(socket.messages()).toContainEqual({ type: "browser:announce", browserName: "FakeBrowser" }),
+      expect(socket.messages()).toContainEqual({ type: "browser:announce", browserName: "FakeBrowser", evaluationApi: "native" }),
     );
     await open(socket, false);
     expect(browser.storageData.get("loopin_attached_tabs")).toMatchObject([{ tabId: 8, activeTabGranted: false }]);
@@ -538,7 +602,7 @@ describe("opening a new tab", () => {
       .toMatchObject({ type: "command:error", error: { code: "E2EE_REQUIRED" } }));
     expect(browser.createdTabs).toEqual([]);
     await browser.request({ type: "set_e2ee_only", enabled: false });
-    expect(socket.messages()).toContainEqual({ type: "browser:announce", browserName: "FakeBrowser" });
+    expect(socket.messages()).toContainEqual({ type: "browser:announce", browserName: "FakeBrowser", evaluationApi: "native" });
   });
 
   it("resumes only the requested tab on a matching grant, using the final site after a redirect", async () => {

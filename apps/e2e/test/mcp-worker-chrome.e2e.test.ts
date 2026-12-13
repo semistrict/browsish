@@ -3,19 +3,22 @@
  *   Real MCP Client (@modelcontextprotocol/sdk)
  *     → HTTP /mcp on Real Cloudflare Worker (apps/backend via wrangler unstable_startWorker + UserDO)
  *     → Real WebSocket (/ws)
- *     → Real Chrome Extension MV3 Service Worker running in headless Chromium (--load-extension)
+ *     → Real Chrome Extension MV3 Service Worker running in headless Chromium or installed Google Chrome
  *     → Real chrome.scripting.executeScript({ allFrames: true }) on live same-origin & nested cross-origin iframes
  *     → Real chrome.tabs.onRemoved detach reason surfaced back via MCP browser_tabs.
  */
 import { base64UrlEncode, generateOriginKeyPair, type JwksDocument } from "@bouncer/client";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
+import { execFile } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { chromium, type BrowserContext, type Worker } from "playwright-core";
 import { build } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -209,35 +212,42 @@ async function callMcpTool(
   return { text, images, isError: Boolean(result.isError) };
 }
 
+async function readEvaluationApi(client: Client) {
+  const uri = "loopin://evaluation/api";
+  expect((await client.listResources()).resources.map((r) => r.uri)).toContain(uri);
+  const [content] = (await client.readResource({ uri })).contents;
+  if (!content || !("text" in content)) throw new Error("Expected evaluation reference as text");
+  return content.text;
+}
+
 async function launchExtension(extPath: string): Promise<{
   ctx: BrowserContext;
   sw: Worker;
   extId: string;
   cleanup: () => Promise<void>;
 }> {
-  const userDataDir = mkdtempSync(join(tmpdir(), "loopin-e2e-profile-"));
-  const ctx = await chromium.launchPersistentContext(userDataDir, {
-    channel: "chromium",
+  const installed = process.env.LOOPIN_E2E_CHROME === "1";
+  const ctx = await chromium.launchPersistentContext("", {
+    channel: installed ? "chrome" : "chromium",
     headless: true,
-    args: [
-      `--disable-extensions-except=${extPath}`,
-      `--load-extension=${extPath}`,
-      "--enable-unsafe-extension-debugging",
-      "--no-sandbox",
-    ],
+    ignoreDefaultArgs: ["--disable-extensions"],
+    args: ["--enable-unsafe-extension-debugging"],
   });
-  let [sw] = ctx.serviceWorkers();
-  if (!sw) sw = await ctx.waitForEvent("serviceworker", { timeout: 15_000 });
-  const extId = new URL(sw.url()).host;
-  return {
-    ctx,
-    sw,
-    extId,
-    async cleanup() {
-      await ctx.close();
-      rmSync(userDataDir, { recursive: true, force: true });
-    },
-  };
+  try {
+    // Branded Chrome ignores --load-extension. Load only into this disposable profile.
+    const browser = ctx.browser()!;
+    const cdp = await browser.newBrowserCDPSession();
+    const { id: extId } = await cdp.send("Extensions.loadUnpacked", { path: extPath });
+    await cdp.detach();
+    console.info(`Testing ${installed ? "Google Chrome" : "Chromium"} ${browser.version()}`);
+    const matches = (worker: Worker) => new URL(worker.url()).host === extId;
+    const sw = ctx.serviceWorkers().find(matches)
+      ?? await ctx.waitForEvent("serviceworker", { predicate: matches, timeout: 15_000 });
+    return { ctx, sw, extId, cleanup: () => ctx.close() };
+  } catch (error) {
+    await ctx.close();
+    throw error;
+  }
 }
 
 async function triggerRealActiveTab(ctx: BrowserContext, extId: string, pageUrl: string): Promise<void> {
@@ -376,6 +386,10 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
       const list = async () => (await callMcpTool(mcpClient, "browser_list")).text;
       await expect.poll(list, { timeout: 15_000 }).toContain("browser=");
       const browser = /browser=(\w)/.exec(await list())![1]!;
+      const reference = await readEvaluationApi(mcpClient);
+      expect(reference).toContain(`browser=${browser} — sandbox`);
+      expect(reference).toContain("querySelector(selector: string): Promise<ElementHandle | null>");
+      expect(reference).toContain("fill(value: string)");
       expect((await callMcpTool(mcpClient, "browser_tabs")).text).toContain("No tabs shared");
 
       // Chrome withholds the destination URL until a grant. The native request only
@@ -394,13 +408,115 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
       const paused = await callMcpTool(mcpClient, "browser_snapshot");
       expect(paused.isError).toBe(true);
       expect(paused.text).toContain("ACTIVE_TAB_REQUIRED");
+      const inventory = async () => (await callMcpTool(mcpClient, "browser_inventory", { browser })).text;
+      const before = await inventory();
+      expect(before).toContain("unshared");
+      expect(before).toContain("paused tab=");
+      expect(before).not.toContain(topUrl);
+      expect(before).not.toContain(target);
       await triggerRealActiveTab(ctx, extId, target);
       await expect.poll(async () => (await callMcpTool(mcpClient, "browser_snapshot")).text)
         .toContain(`Page URL: ${target}`);
       expect((await callMcpTool(mcpClient, "browser_tabs")).text).not.toContain(topUrl);
+      expect(await inventory()).toContain("Live domains: localhost");
+      await ctx.pages().find((p) => p.url() === target)!.close();
+      await expect.poll(inventory).toContain("Recently closed shared tabs this session (1)");
+      expect(await inventory()).toContain(target);
     } finally {
       await mcpClient.close();
       await cleanup();
+    }
+  });
+
+  it("discovers and uses the sandbox through the encrypted CLI, stdio MCP and website skills", async () => {
+    const sub = "usr_e2e_cli";
+    const { ctx, sw, extId, cleanup } = await launchExtension(builtExtDir);
+    const dir = mkdtempSync(join(tmpdir(), "loopin-e2e-cli-"));
+    const client = new Client({ name: "local-agent", version: "1" });
+    try {
+      const root = resolve(REPO_ROOT, "apps/cli");
+      await build({
+        root,
+        configFile: join(root, "vite.config.ts"),
+        logLevel: "silent",
+        build: { outDir: join(dir, "dist"), emptyOutDir: true },
+      });
+      const bin = join(dir, "dist/cli.js");
+      const env = { LOOPIN_CONFIG_DIR: dir, LOOPIN_ORIGIN: workerOrigin, BOUNCER_ISSUER: bouncer.issuer };
+      writeFileSync(join(dir, "config.json"), JSON.stringify({
+        origin: workerOrigin, issuer: bouncer.issuer,
+        session: {
+          token: bouncer.signAccessToken(sub, BOUNCER_ORIGIN),
+          refreshAt: Math.floor(Date.now() / 1000) + 3600,
+          user: { sub },
+        },
+      }), { mode: 0o600 });
+      async function cli(...args: string[]) {
+        try {
+          const result = await promisify(execFile)(process.execPath, [bin, ...args], { env, timeout: 15_000 });
+          return result.stdout.trim();
+        } catch (error) {
+          // Avoid printing the pairing token from the subprocess command line.
+          throw new Error(`loopin ${args[0]} failed: ${(error as { stderr?: string }).stderr}`);
+        }
+      }
+
+      const page = await ctx.newPage();
+      await page.goto(fixtures.topOrigin + "/");
+      await page.bringToFront();
+      await triggerRealActiveTab(ctx, extId, page.url());
+      const tabId = await sw.evaluate(async () => (await chrome.tabs.query({ active: true, currentWindow: true }))[0]!.id!);
+      await signInBrowser(ctx, sw, extId, {
+        sub, wsAccessToken: bouncer.signAccessToken(sub, BOUNCER_ORIGIN),
+        tab: { tabId, url: page.url(), title: "Cloud Console" },
+      });
+      const popup = await ctx.newPage();
+      await popup.goto(`chrome-extension://${extId}/popup.html`);
+      const token = await popup.evaluate(async () => {
+        const enabled = await chrome.runtime.sendMessage({ type: "set_e2ee_only", enabled: true });
+        if (!enabled.ok || !enabled.data.e2eeOnly) throw new Error("Could not enable encrypted-only mode");
+        return (await chrome.runtime.sendMessage({ type: "pair_start" })).data.activePairing.token;
+      });
+      await popup.close();
+      await cli("pair", token);
+      const help = await cli("eval", "--help");
+      expect(help).toContain("— sandbox");
+      expect(help).toContain("interface ElementHandle");
+      const report = JSON.parse(await cli("inventory", "--json"));
+      const browser = report.browsers[0];
+      expect(browser).toMatchObject({ ok: true, evaluationApi: expect.stringMatching(/^sandbox-/) });
+      const shareId = browser.openTabs.find((tab: { access: string }) => tab.access === "live").shareId;
+      expect(help).toContain(`browser=${shareId[0]} — sandbox`);
+      const read = 'async () => { const h = await page.querySelector("h1"); return await h.textContent() }';
+      expect(await cli("eval", read, "--tab", shareId)).toBe('"Support"');
+      await cli("skills", "init", "outline", fixtures.topOrigin);
+      expect(await cli("skills", "run", "outline", "--tab", shareId)).toContain("Support");
+      await cli("skills", "run", "outline", "highlight", "--tab", shareId);
+      expect(await page.locator("h1").evaluate((h) => h.style.backgroundColor)).toBe("gold");
+
+      await client.connect(new StdioClientTransport({ command: process.execPath, args: [bin, "mcp"], env }));
+      const reference = await readEvaluationApi(client);
+      expect(reference).toContain(`browser=${shareId[0]} — sandbox`);
+      expect(help).toContain(reference);
+      // Run the agent-facing live examples verbatim against the shared document.
+      await page.evaluate(() => {
+        const input = document.createElement("input");
+        input.type = "search";
+        document.body.append(input);
+      });
+      const examples = Array.from(reference.matchAll(/```js\n(async [^]*?)\n```/g), (match) => match[1]!);
+      const results = [];
+      for (const source of examples) {
+        const result = await callMcpTool(client, "browser_evaluate", { tab: shareId, function: source });
+        expect(result.isError, result.text).toBe(false);
+        results.push(JSON.parse(result.text.slice("- Result: ".length)));
+      }
+      expect(results).toEqual([["Support"], "release notes"]);
+      expect(await page.locator('input[type="search"]').inputValue()).toBe("release notes");
+    } finally {
+      await client.close();
+      await cleanup();
+      rmSync(dir, { force: true, recursive: true });
     }
   });
 
@@ -449,6 +565,51 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
       expect(snap.text).toContain(`[cross-origin=${fixtures.midOrigin}, inaccessible]`);
       expect(snap.text).toContain("activeTab");
 
+      const evaluate = (source: string) => callMcpTool(mcpClient, "browser_evaluate", { function: source });
+      const isolated = await evaluate(`async () => {
+        const heading = document.querySelector("h1");
+        const result = [document.title, heading.textContent, location.origin,
+          window.location.origin, typeof globalThis.chrome?.runtime, typeof globalThis.document, typeof globalThis.__loopin];
+        heading.style.backgroundColor = "gold";
+        heading.textContent = "snapshot only";
+        const blocked = await fetch("data:text/plain,probe").then(() => false, () => true);
+        return { result, blocked };
+      }`);
+      expect(isolated.isError, isolated.text).toBe(false);
+      expect(JSON.parse(isolated.text.slice("- Result: ".length))).toEqual({
+        result: ["Cloud Console", "Support", fixtures.topOrigin, fixtures.topOrigin, "undefined", "undefined", "undefined"],
+        blocked: true,
+      });
+      expect(await page.locator("h1").textContent()).toBe("Support");
+      expect(await page.locator("h1").evaluate((node) => node.style.backgroundColor)).toBe("gold");
+
+      const live = await evaluate(`async () => {
+        const heading = await page.querySelector("h1");
+        await heading.scrollIntoView();
+        await heading.highlight("lime");
+        const frames = await page.querySelectorAll("iframe");
+        return [await heading.textContent(), await frames[0].getAttribute("id"), frames.length,
+          await page.querySelector(".does-not-exist")];
+      }`);
+      expect(live.isError, live.text).toBe(false);
+      expect(JSON.parse(live.text.slice("- Result: ".length))).toEqual(["Support", "same-frame", 2, null]);
+      expect(await page.locator("h1").evaluate((node) => node.style.backgroundColor)).toBe("lime");
+      const error = await evaluate(`() => { throw new Error("script failed") }`);
+      expect(error.isError).toBe(true);
+      expect(error.text).toContain("script failed");
+      const concurrent = await Promise.all(["first", "second"].map((name) =>
+        evaluate(`async () => {
+          globalThis.marker = "${name}";
+          await new Promise(resolve => setTimeout(resolve, 100));
+          return globalThis.marker;
+        }`)));
+      expect(concurrent.map((response) => response.text)).toEqual(['- Result: "first"', '- Result: "second"']);
+      const stuck = await evaluate("() => { while (true) {} }");
+      expect(stuck.isError).toBe(true);
+      expect(stuck.text).toContain("Sandbox evaluation timed out");
+      const recovered = await evaluate("() => document.title");
+      expect(recovered.text).toContain('"Cloud Console"');
+
       // Click the button inside the same-origin iframe through MCP using its f1e... ref.
       const pingRef = /button "Same-Origin Ping" \[ref=(f\d+e\d+)\]/.exec(snap.text)?.[1];
       expect(pingRef).toBeTruthy();
@@ -459,6 +620,20 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
       });
       expect(clicked.isError, clicked.text).toBe(false);
       expect(clicked.text).toContain("pong");
+      const output = page.frameLocator("#same-frame").locator("#same-out");
+      await output.evaluate((el) => { el.textContent = "waiting"; });
+      expect(await output.textContent()).toBe("waiting");
+      const proxyClick = await callMcpTool(mcpClient, "browser_evaluate", {
+        ref: pingRef!, element: "Same-Origin Ping",
+        function: `async () => {
+          const button = await page.querySelector("#same-btn");
+          await button.click();
+          return (await page.querySelector("#same-out")).textContent();
+        }`,
+      });
+      expect(proxyClick.isError, proxyClick.text).toBe(false);
+      expect(proxyClick.text).toContain('"pong"');
+      expect(await output.textContent()).toBe("pong");
 
       // Verify the extension recorded the blocked cross-origin iframe locally for the popup opt-in UI.
       await expect
@@ -559,9 +734,23 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
           ref: clusterRef!,
           function: "(el) => ({ value: el.value, origin: location.origin })",
         });
-        expect(evaluated.isError).toBe(false);
+        expect(evaluated.isError, evaluated.text).toBe(false);
         expect(evaluated.text).toContain('"prod-us-central"');
         expect(evaluated.text).toContain(fixtures.innerOrigin);
+        const edited = await callMcpTool(mcpClient, "browser_evaluate", {
+          element: "GKE Cluster Name",
+          ref: clusterRef!,
+          function: `async (element) => {
+            const field = await page.querySelector("#cluster");
+            await field.focus();
+            await field.fill("edited");
+            const value = await field.value();
+            await field.fill(element.value);
+            return [value, await field.value(), await page.querySelector("h1")];
+          }`,
+        });
+        expect(edited.isError, edited.text).toBe(false);
+        expect(JSON.parse(edited.text.slice("- Result: ".length))).toEqual(["edited", "prod-us-central", null]);
 
         const clicked = await callMcpTool(mcpClient, "browser_click", {
           element: "Create Case",

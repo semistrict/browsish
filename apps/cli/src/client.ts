@@ -16,8 +16,11 @@ import {
   commandRequirement,
   selectBrowser,
   upgradeRequiredError,
-  type AgentCommandResult,
-  type BrowserCommand,
+  collectBrowserInventory,
+  sharedOnlyInventory,
+  type TabCommandResult,
+  type TabOpenedResult,
+  type BrowserOpenTabCommand,
   type ConnectedBrowser,
   extractCertifiedBrowserPeer,
   formatKeyFingerprint,
@@ -81,7 +84,7 @@ export type ExecuteCommandOutcome =
       browserPrefix: string;
       tabId: number;
       shareId: string;
-      result: AgentCommandResult;
+      result: TabCommandResult | TabOpenedResult;
     }
   | {
       ok: false;
@@ -315,6 +318,7 @@ export class LoopinRelayClient {
             authMode: "bouncer-cert",
             browserPrefix: peer.browserPrefix,
             browserName: certified.deviceName,
+            evaluationApi: peer.evaluationApi,
             browserKeyId: certified.keyId,
             browserKemPublicKey: certified.kemPublicKey,
             browserSignPublicKey: certified.signPublicKey,
@@ -334,6 +338,7 @@ export class LoopinRelayClient {
           authMode: "manual-pair",
           browserPrefix: manual.browserPrefix,
           browserName: manual.browserName,
+          evaluationApi: peer.evaluationApi,
           browserKeyId: manual.browserKeyId,
           browserKemPublicKey: manual.browserKemPublicKey,
           browserSignPublicKey: manual.browserSignPublicKey,
@@ -558,10 +563,25 @@ export class LoopinRelayClient {
 
   async listBrowsers(): Promise<ConnectedBrowser[]> {
     const { browsers } = await this.resolveOnlineBrowsers();
-    return Array.from(browsers.values(), ({ browserPrefix, browserName }) => ({ browserPrefix, browserName }));
+    return Array.from(browsers.values(), ({ browserPrefix, browserName, evaluationApi }) => ({ browserPrefix, browserName, evaluationApi }));
   }
 
-  async openTab(command: BrowserCommand, browserPrefix?: string): Promise<ExecuteCommandOutcome> {
+  async inventory(prefix?: string) {
+    const { browsers } = await this.resolveOnlineBrowsers();
+    return collectBrowserInventory([...browsers.values()], prefix, async (browser) => {
+      const response = await this.sendEncryptedRpc(browser, {
+        type: "browser:command", command: { type: "browser_inventory" },
+      });
+      if (response.type === "browser_inventory") return response;
+      if (response.type === "tab:command:error" && response.error.code === "INVALID_COMMAND") {
+        const fallback = await this.sendEncryptedRpc(browser, { type: "tabs:list" });
+        if (fallback.type === "tabs:list") return sharedOnlyInventory(fallback.tabs);
+      }
+      throw new Error("error" in response ? response.error.message : "Unexpected browser inventory response.");
+    });
+  }
+
+  async openTab(command: BrowserOpenTabCommand, browserPrefix?: string): Promise<ExecuteCommandOutcome> {
     const { browsers } = await this.resolveOnlineBrowsers();
     const selected = selectBrowser([...browsers.values()], browserPrefix);
     if (!selected.ok) return selected;

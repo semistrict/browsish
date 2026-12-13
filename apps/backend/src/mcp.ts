@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { collectBrowserInventory, sharedOnlyInventory } from "@loopin/protocol";
 import type { CommandRecord, RecentTabDetach, TabDetachReason, UserStatus } from "@loopin/protocol";
 import {
   type CommandOutcome,
@@ -81,6 +82,15 @@ function createLoopinMcpServer(stub: DurableObjectStub<UserDO>, userSub: string)
   registerBrowserTools(server, {
     browsers: {
       list: () => stub.listBrowsers(),
+      inventory: async (prefix) => collectBrowserInventory(await stub.listBrowsers(), prefix, async ({ browserPrefix }) => {
+        const record = await stub.executeBrowserCommand({ type: "browser_inventory" }, browserPrefix);
+        if (record.result?.type === "browser_inventory") return record.result;
+        if (record.error?.code === "UPGRADE_REQUIRED") {
+          const tabs = await stub.listTabs();
+          return sharedOnlyInventory(tabs.filter((tab) => tab.shareId.startsWith(browserPrefix)));
+        }
+        throw new Error(record.error?.message ?? "Browser inventory unavailable.");
+      }),
       open: async (command, browser) => recordOutcome(await stub.executeBrowserCommand(command, browser)),
     },
     tabParamDescription:

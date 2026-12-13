@@ -2,6 +2,8 @@ import type { BouncerUser } from "@bouncer/client/device";
 import type { TokenSession } from "@bouncer/client/token";
 import {
   BrowserIdentitySchema,
+  type ClosedTab,
+  RECENT_TAB_LIMIT,
   generateBrowserIdentity,
   type BrowserIdentity,
 } from "@loopin/protocol";
@@ -26,7 +28,7 @@ export interface LocalAttachedTab extends TabDescriptor {
    * `activeTab` hosts it turns false when a cross-origin navigation revokes the grant.
    */
   activeTabGranted: boolean;
-  /** Local-only state for an agent-created tab awaiting its first load or per-site approval. */
+  /** Pending approval for an agent-created tab. Inventory reports only the requested site. */
   pendingSiteAccess?: {
     stage: "loading" | "requested" | "toolbar";
     /** Exact scheme and host requested by the agent. Chrome may hide a redirect destination. */
@@ -147,6 +149,8 @@ const STORAGE_KEYS = {
 /** The agent's persisted state, read and written through a host's key/value storage. */
 export interface AgentStore {
   tabSession(): Promise<string>;
+  recentlyClosed(): Promise<ClosedTab[]>;
+  recordClosed(tab: ClosedTab): Promise<void>;
   read(): Promise<AgentState>;
   /** Random per-install ID; the server maps it to this browser's share ID prefix. */
   getOrCreateBrowserId(): Promise<string>;
@@ -173,7 +177,22 @@ export interface AgentStore {
  * @param tabSessionId the current browser session (`BrowserTabs.sessionId`). Shared tabs recorded
  * in another session are forgotten on read: their IDs may now name no tab, or a different one.
  */
-export function createAgentStore(storage: KeyValueStorage, tabSessionId: () => Promise<string>): AgentStore {
+export function createAgentStore(
+  storage: KeyValueStorage,
+  tabSessionId: () => Promise<string>,
+  sessionStorage?: KeyValueStorage,
+): AgentStore {
+  const recentKey = "loopin_recently_closed";
+  let inMemory: ClosedTab[] = [];
+  const recentlyClosed = async (): Promise<ClosedTab[]> => {
+    if (!sessionStorage) return inMemory;
+    return ((await sessionStorage.get([recentKey]))[recentKey] as ClosedTab[] | undefined) ?? [];
+  };
+  const clearRecent = async () => {
+    inMemory = [];
+    await sessionStorage?.remove([recentKey]);
+  };
+
   /** Writes `value`, or removes the key when there is nothing worth keeping. */
   const put = async (key: string, value: unknown, empty: boolean): Promise<void> => {
     if (empty) {
@@ -194,6 +213,12 @@ export function createAgentStore(storage: KeyValueStorage, tabSessionId: () => P
 
   return {
     tabSession,
+    recentlyClosed,
+    async recordClosed(tab) {
+      const recent = [tab, ...(await recentlyClosed())].slice(0, RECENT_TAB_LIMIT);
+      if (sessionStorage) await sessionStorage.set({ [recentKey]: recent });
+      else inMemory = recent;
+    },
     async read() {
       const raw = await storage.get([
         STORAGE_KEYS.session,
@@ -304,7 +329,10 @@ export function createAgentStore(storage: KeyValueStorage, tabSessionId: () => P
     },
 
     saveBrowserPrefix: (prefix) => putOptional(STORAGE_KEYS.browserPrefix, prefix),
-    saveSession: (session) => putOptional(STORAGE_KEYS.session, session),
+    async saveSession(session) {
+      if (!session) await clearRecent();
+      await putOptional(STORAGE_KEYS.session, session);
+    },
     savePendingDeviceLogin: (pending) => putOptional(STORAGE_KEYS.pendingDeviceLogin, pending),
     saveBrowsishSession: (session) => putOptional(STORAGE_KEYS.browsishSession, session),
     savePendingBrowsishLogin: (pending) => putOptional(STORAGE_KEYS.pendingBrowsishLogin, pending),
@@ -318,7 +346,10 @@ export function createAgentStore(storage: KeyValueStorage, tabSessionId: () => P
         });
       }
     },
-    saveE2eeOnly: (enabled) => storage.set({ [STORAGE_KEYS.e2eeOnly]: enabled }),
+    async saveE2eeOnly(enabled) {
+      await clearRecent();
+      await storage.set({ [STORAGE_KEYS.e2eeOnly]: enabled });
+    },
     savePairedClients: (clients) => putList(STORAGE_KEYS.pairedClients, clients),
     saveKnownCertifiedDevices: (devices) => putList(STORAGE_KEYS.knownCertifiedDevices, devices),
     savePendingPairing: (pending) => putOptional(STORAGE_KEYS.pendingPairing, pending),

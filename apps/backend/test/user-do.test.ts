@@ -359,6 +359,8 @@ describe("loopin MCP server & per-user UserDO", () => {
     const second = await connect("Loopin", crypto.randomUUID());
     await expect.poll(() => stub.listBrowsers()).toHaveLength(2);
     expect((await stub.executeBrowserCommand(command)).error?.code).toBe("INVALID_COMMAND");
+    const unsupported = await stub.executeBrowserCommand({ type: "browser_inventory" }, first.prefix);
+    expect(unsupported.error?.code).toBe("UPGRADE_REQUIRED");
     expect(opens).toEqual([]);
     const result = await stub.executeBrowserCommand(command, second.prefix);
     expect(result).toMatchObject({ tabId: null, tabKey: null, error: { message: "Reached Loopin" } });

@@ -6,6 +6,7 @@
  * the built in-page runtime (`@loopin/browser-agent/page-runtime.js`, or
  * `pageRuntimeViteConfig` from `@loopin/browser-agent/vite`) through its `PageScripting`.
  */
+export type { EvaluationSnapshot, EvaluationOutput, EvaluationBridge, ElementAction } from "./page/evaluation-snapshot";
 export type { TabDescriptor } from "./state/store";
 export type {
   AgentChannel,

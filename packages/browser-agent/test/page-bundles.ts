@@ -11,7 +11,7 @@ export async function buildPageRuntime(tabSharing: TabSharingModel): Promise<str
   const outDir = mkdtempSync(join(tmpdir(), "loopin-runtime-"));
   try {
     await build({
-      ...pageRuntimeViteConfig({ outDir, emptyOutDir: true, tabSharing }),
+      ...pageRuntimeViteConfig({ outDir, emptyOutDir: true, tabSharing, nativeEvaluation: tabSharing === "everyTab" }),
       configFile: false,
       logLevel: "silent",
     });

@@ -3,10 +3,11 @@
  * itself as `window.__loopin` in a tab's page world.
  */
 import type { CommandError, TabCommandResult } from "@loopin/protocol";
+import type { EvaluationOutput, EvaluationSnapshot, ElementAction } from "./evaluation-snapshot";
 import type { ActivityKind } from "../state/activity";
 
 /** Bump whenever {@link LoopinPageRuntime} changes, so stale runtimes in open tabs get replaced. */
-export const PAGE_RUNTIME_VERSION = 8;
+export const PAGE_RUNTIME_VERSION = 9;
 
 /**
  * DOM event the runtime dispatches on `window` when the user presses Stop in the page overlay.
@@ -98,6 +99,12 @@ export interface LoopinPageRuntime {
   /** Whether this frame currently holds keyboard focus on a non-iframe element. */
   hasFocus(): boolean;
   historyNav(direction: "back" | "forward"): RuntimeActionResult;
+  captureEvaluation(ref: string | null, label: string): Promise<RuntimeActionResult<{
+    ok: true; documentId: string; snapshot: EvaluationSnapshot;
+  }>>;
+  queryElements(documentId: string, selector: string, all: boolean): RuntimeActionResult<{ ok: true; ids: number[] }>;
+  actOnElement(documentId: string, id: number, action: ElementAction): RuntimeActionResult<{ ok: true; value: string | null }>;
+  highlight(documentId: string, changes: EvaluationOutput["highlights"]): RuntimeActionResult;
   evaluate(
     fnSource: string,
     ref: string | null,

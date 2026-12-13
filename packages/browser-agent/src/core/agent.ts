@@ -28,7 +28,7 @@ export interface Agent {
  * service worker requires, so call it at the top level of the host's background entry point.
  */
 export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfig> = {}): Agent {
-  const store = createAgentStore(platform.storage, () => platform.tabs.sessionId());
+  const store = createAgentStore(platform.storage, () => platform.tabs.sessionId(), platform.sessionStorage);
   const ctx: AgentContext = { platform, config: resolveAgentConfig(config), store, lastError: null };
 
   const runtime = createPageRuntimeClient(platform);

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { BrowserInventoryResultSchema } from "./inventory";
 
 // Field descriptions double as the MCP tool input docs (see @loopin/mcp-tools), so every
 // transport documents a command the same way.
@@ -174,15 +175,20 @@ export const TabCommandSchema = z.discriminatedUnion("type", [
 
 export type TabCommand = z.infer<typeof TabCommandSchema>;
 
-export type BrowserCommand = z.infer<typeof BrowserOpenTabCommandSchema>;
+export type BrowserOpenTabCommand = z.infer<typeof BrowserOpenTabCommandSchema>;
+export const BrowserCommandSchema = z.discriminatedUnion("type", [
+  BrowserOpenTabCommandSchema,
+  z.object({ type: z.literal("browser_inventory") }),
+]);
+export type BrowserCommand = z.infer<typeof BrowserCommandSchema>;
 export const BrowserCommandRequestSchema = z.object({
   type: z.literal("browser:command"),
-  command: BrowserOpenTabCommandSchema,
+  command: BrowserCommandSchema,
 });
 
 export const AgentCommandSchema = z.discriminatedUnion("type", [
   ...TabCommandSchema.options,
-  BrowserOpenTabCommandSchema,
+  ...BrowserCommandSchema.options,
 ]);
 export type AgentCommand = z.infer<typeof AgentCommandSchema>;
 
@@ -241,6 +247,7 @@ export type TabOpenedResult = z.infer<typeof TabOpenedResultSchema>;
 export const AgentCommandResultSchema = z.discriminatedUnion("type", [
   ...TabCommandResultSchema.options,
   TabOpenedResultSchema,
+  BrowserInventoryResultSchema,
 ]);
 export type AgentCommandResult = z.infer<typeof AgentCommandResultSchema>;
 

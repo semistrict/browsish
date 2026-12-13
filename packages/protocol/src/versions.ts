@@ -273,6 +273,8 @@ export interface CommandRequirement {
  */
 export function commandRequirement(command: AgentCommand): CommandRequirement | null {
   switch (command.type) {
+    case "browser_inventory":
+      return { version: "0.12.0", feature: "browser_inventory" };
     case "browser_open_tab":
       return { version: "0.11.0", feature: "browser_open_tab" };
     case "browser_done":

@@ -80,6 +80,8 @@ export interface PageRuntimeBuildOptions {
    * `"chosen"` hosts: on `"everyTab"` hosts there is no sharing to stop.
    */
   tabSharing: TabSharingModel;
+  /** Only native hosts can opt into an interpreter running in the live page. */
+  nativeEvaluation?: boolean;
 }
 
 /** Vite config that builds `page-runtime.js` into `outDir`. */
@@ -87,10 +89,25 @@ export function pageRuntimeViteConfig({
   outDir,
   emptyOutDir = false,
   tabSharing,
+  nativeEvaluation = false,
 }: PageRuntimeBuildOptions): UserConfig {
   return {
     publicDir: false,
-    plugins: [playwrightInjectedScriptPlugin()],
+    plugins: [
+      playwrightInjectedScriptPlugin(),
+      {
+        name: "loopin-native-evaluator",
+        resolveId(id) {
+          if (id !== "virtual:loopin-native-evaluator") return;
+          return nativeEvaluation
+            ? resolve(import.meta.dirname, "../src/page/js-interpreter.ts")
+            : "\0loopin-no-live-evaluator";
+        },
+        load(id) {
+          if (id === "\0loopin-no-live-evaluator") return "export const evaluateJsInJs = undefined;";
+        },
+      },
+    ],
     define: { __LOOPIN_TAB_SHARING__: JSON.stringify(tabSharing) },
     build: {
       outDir,

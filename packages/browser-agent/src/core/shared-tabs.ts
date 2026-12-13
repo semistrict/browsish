@@ -1,4 +1,5 @@
-import type { ExtensionToServerMessage, TabDetachReason } from "@loopin/protocol";
+import { closedTab, readInventory } from "./inventory";
+import { SANDBOX_API_ID, type BrowserInventoryResult, type ExtensionToServerMessage, type TabDetachReason } from "@loopin/protocol";
 import type { TabChangeInfo, TabInfo } from "../platform";
 import { getRecentActivityKind } from "../state/activity";
 import type { LocalAttachedTab, TabDescriptor } from "../state/store";
@@ -15,6 +16,7 @@ import type { ActivityIndicators } from "./indicators";
  * signed in: tabs are added as they open and only leave when they close or the user signs out.
  */
 export interface SharedTabs {
+  inventory(): Promise<BrowserInventoryResult>;
   /** Ephemeral identity for encrypted clients following a continuous, same-origin share. */
   tracking(tabId: number): { shareEpoch: string; loadRevision: number };
   isCurrentShare(tabId: number, epoch: string): boolean;
@@ -245,6 +247,7 @@ export function createSharedTabs(
     cancelRequest(existing);
     await store.saveAttachedTabs(attachedTabs.filter((t) => t.tabId !== tabId));
     if (!e2eeOnly) connection.send(detachedMessage(existing, reason));
+    if (reason === "tab_closed") await store.recordClosed(closedTab(existing));
     return true;
   };
 
@@ -357,6 +360,7 @@ export function createSharedTabs(
   };
 
   return {
+    inventory: () => exclusive(() => readInventory(ctx)),
     tracking,
     isCurrentShare: (tabId, epoch) => tracked.get(tabId)?.shareEpoch === epoch,
     update: (tabId, updater) => exclusive(() => update(tabId, updater)),
@@ -431,12 +435,13 @@ export function createSharedTabs(
     announceAll: async () => {
       const { attachedTabs, e2eeOnly } = await store.read();
       const resetTabs = store.consumeSessionResetTabs();
+      const evaluationApi = platform.evaluateSnapshot ? SANDBOX_API_ID : "native";
       if (e2eeOnly) {
         // Strict E2EE-only mode: never send plaintext tab metadata to Cloudflare.
-        connection.send({ type: "tabs:clear_plaintext" });
+        connection.send({ type: "tabs:clear_plaintext", evaluationApi });
         return;
       }
-      connection.send({ type: "browser:announce", browserName: platform.browserName });
+      connection.send({ type: "browser:announce", browserName: platform.browserName, evaluationApi });
       for (const tab of resetTabs) {
         connection.send(detachedMessage(tab, "extension_reloaded"));
       }

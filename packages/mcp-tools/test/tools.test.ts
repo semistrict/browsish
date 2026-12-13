@@ -1,7 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { AgentCommandSchema, type AgentCommand } from "@loopin/protocol";
+import { AgentCommandSchema, SANDBOX_API_ID, type AgentCommand, type ConnectedBrowser } from "@loopin/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   type BrowserToolsOptions,
@@ -29,6 +29,10 @@ async function connect(overrides: Partial<BrowserToolsOptions> = {}) {
     browsers: {
       async list() {
         return [{ browserPrefix: "k", browserName: "Chrome" }];
+      },
+      async inventory(browser) {
+        calls.push({ command: { type: "browser_inventory" }, browser });
+        return { browsers: [] };
       },
       async open(command, browser) {
         calls.push({ command, browser });
@@ -71,6 +75,50 @@ describe("registerBrowserTools", () => {
     const names = (await client.listTools()).tools.map((tool) => tool.name).sort();
     const commandTypes = AgentCommandSchema.options.map((schema) => schema.shape.type.value);
     expect(names).toEqual([...commandTypes, "browser_list", "browser_tabs"].sort());
+  });
+
+  it("reports the current API per browser without touching tabs or assuming older agents are sandboxed", async () => {
+    const browsers: ConnectedBrowser[] = [];
+    const { client, calls } = await connect({
+      browsers: {
+        async list() { return browsers; },
+        async inventory() { throw new Error("Unexpected inventory"); },
+        async open() { throw new Error("Unexpected open"); },
+      },
+    });
+    const uri = "loopin://evaluation/api";
+    const evaluate = (await client.listTools()).tools.find((tool) => tool.name === "browser_evaluate");
+    expect(evaluate?.description).toContain(uri);
+    async function read() {
+      const [resource] = (await client.readResource({ uri })).contents;
+      if (!resource || !("text" in resource)) throw new Error("Expected text");
+      return resource.text;
+    }
+    expect(await read()).toContain("No connected browsers");
+    browsers.push(
+      { browserName: "Chrome", browserPrefix: "k", evaluationApi: SANDBOX_API_ID },
+      { browserName: "Loopin", browserPrefix: "m", evaluationApi: "native" },
+      { browserName: "Older", browserPrefix: "a" },
+      { browserName: "Newer", browserPrefix: "b", evaluationApi: "sandbox-unknown" },
+    );
+    const reference = await read();
+    expect(reference).toContain("browser=k — sandbox");
+    expect(reference).toContain("browser=m — live page interpreter");
+    expect(reference).toContain("browser=a — API unknown");
+    expect(reference).toContain("browser=b — different API version");
+    expect(reference).toContain("querySelector(selector: string): Promise<ElementHandle | null>");
+    expect(reference).toContain("await field.fill(");
+    expect(reference).not.toContain("#act");
+    expect(calls).toEqual([]);
+  });
+
+  it("accepts a browser filter on the read-only inventory without selecting a tab", async () => {
+    const { client, calls } = await connect();
+    const tool = (await client.listTools()).tools.find((t) => t.name === "browser_inventory");
+    expect(tool?.annotations?.readOnlyHint).toBe(true);
+    const report = await client.callTool({ name: "browser_inventory", arguments: { browser: "k" } });
+    expect(report.structuredContent).toEqual({ browsers: [] });
+    expect(calls).toEqual([{ browser: "k", command: { type: "browser_inventory" } }]);
   });
 
   it("documents tool inputs with the protocol's field descriptions", async () => {

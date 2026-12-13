@@ -2,7 +2,7 @@
 
 Modern TypeScript pnpm monorepo for a Playwright-MCP-compatible AI agent browser-tab controller:
 
-- **Chrome MV3 Extension (`apps/extension`)**: uses `activeTab` and optional per-site grants with **zero install-time host permissions**, a pure-JS AST interpreter (`acorn`) for CSP-safe `browser_evaluate`, and an optional **End-to-end encrypted (CLI only)** mode.
+- **Chrome MV3 Extension (`apps/extension`)**: uses `activeTab` and optional per-site grants with **zero install-time host permissions**, a sandboxed iframe for `browser_evaluate`, and an optional **End-to-end encrypted (CLI only)** mode.
 - **Open-Source Post-Quantum E2EE CLI & Local MCP Bridge (`apps/cli`)**: optional local CLI (`loopin snapshot`, `loopin click`, `loopin tabs`, etc.) and local stdio MCP server (`loopin mcp`). Uses CNSA 2.0 Level 5 + hybrid post-quantum E2EE (**ML-KEM-1024 + P-384** hybrid KEM, **ML-DSA-87** mutual signatures, **HKDF-SHA-384**, **AES-256-GCM**) with out-of-band pairing (`lp2.<prefix>.<keyId>.<secret>`), turning the Cloudflare backend into a blind ciphertext relay.
 - **Cloudflare Workers + Per-User Durable Object (`apps/backend`)**: Streamable HTTP MCP server (`POST /mcp`) + blind E2EE relay (`GET /relay/peers`, `POST /relay/send`) + RFC 9728 Protected Resource metadata (`/.well-known/oauth-protected-resource`) backed by a per-user SQLite `UserDO` with WebSocket Hibernation.
 - **Bouncer OAuth 2.1 Authentication (`https://bouncer.semistrict.com`)**:
@@ -56,6 +56,8 @@ pnpm test
 4. Open the loopin popup on any webpage, click **Sign in**, then switch on **This tab**.
 5. Click **Copy** and paste the short share link (e.g. `https://loopin.semistrict.com/tab/k3v`) into your agent. The link serves agent instructions; its ID is this browser's one-character prefix plus the Chrome tab ID in base32.
 
+Run `LOOPIN_E2E_CHROME=1 pnpm --filter @loopin/e2e test` to test the unpacked extension in installed Google Chrome. The suite uses disposable headless profiles, local test accounts and a local Worker. Omit the environment variable to use Playwright Chromium.
+
 ### Loopin for Mac
 
 Download the notarized app (Apple silicon, macOS 15+) from [Releases](https://github.com/semistrict/loopin/releases), or build it yourself. Building requires macOS 15+, a Swift 6 toolchain (Xcode or the command line tools) and Node 25.5+ to build the bundled CLI (`node --build-sea`).
@@ -107,10 +109,30 @@ loopin skills enable outline
 ```
 
 - Edit `~/.config/loopin/skills/outline/` (or `skills/` under your Loopin config directory). `skill.json` sets one exact HTTP(S) origin including the port. Put site instructions in `SKILL.md` and one page function per `<action>.js`. Remove all actions to keep just the guide. Use lowercase letters, digits, hyphens and underscores in names, starting with a letter or digit.
-- `run.js` is the default action. Functions receive the JSON object from `--args` and can return a value or promise. They use the same in-page interpreter as `loopin eval`. For example, a `count.js` containing `({ selector = "a" }) => document.querySelectorAll(selector).length` adds `loopin skills run outline count`.
-- Review scripts before use. They can read and change the page with your existing access. The CLI checks the origin before sending the encrypted command and the page checks it again before running the action. Use your session's selected tab or pass `--tab <shareId>`. Neither command changes your selection.
+- `run.js` is the default action. Functions receive the JSON object from `--args` and can return a value or promise. They use the same execution environment as `loopin eval`. For example, a `count.js` containing `({ selector = "a" }) => document.querySelectorAll(selector).length` adds `loopin skills run outline count`.
+- Review scripts before use. They can read and change the page with your existing access. The CLI checks the origin before sending the encrypted command and the action checks the selected frame’s origin again before running. Use your session's selected tab or pass `--tab <shareId>`. Neither command changes your selection.
 - `watch` requires an updated browser agent and interactive terminal approval. It runs immediately and polls every three seconds for completed page loads in that one tab. Use idempotent actions. Rapid loads may be combined and in-page DOM changes alone do not trigger runs. Stop with Ctrl+C. A change of origin, end of sharing, browser agent restart, disabled skill, changed action or failed run ends the watch. Stopping does not undo changes already made to the page.
 - Local stdio MCP offers `website_skills`, `website_skill_inspect` and `website_skill_run` for one-off actions. Watching is CLI-only. The hosted MCP service has no access to your local skill directory.
+
+#### Chrome evaluation
+
+Run `loopin eval --help` or read the MCP resource `loopin://evaluation/api` for each connected browser’s API, TypeScript declarations and JavaScript examples. Both work without a shared tab. Offline help shows the bundled reference. After changing the Cap’n Web targets in `apps/extension/src/evaluation/page.ts`, run `pnpm --filter @loopin/protocol generate` to update the declarations and API identifier.
+
+Starting in extension 0.12.0, `loopin eval`, `browser_evaluate` and website skills execute in a disposable worker owned by a sandboxed iframe in a Chrome offscreen document. The extension passes a fresh MessagePort to the iframe. Cap’n Web exposes a small set of operations on the original shared frame. The worker has no direct access to extension APIs, the live window, cookies or the network. The Mac app retains its native host’s live page interpreter.
+
+```bash
+loopin eval '() => document.title'
+loopin eval 'async () => {
+  const heading = await page.querySelector("h1")
+  if (!heading) return null
+  await heading.highlight("gold")
+  return await heading.textContent()
+}'
+```
+
+- `document`, `window`, `location` and an optional element argument describe the frame at capture time. The DOM copy omits scripts, embedded documents and sensitive input values. It has no layout engine. Changes to the copy stay local except for `style.backgroundColor`, which preserves the starter highlight skill.
+- Use `await page.querySelector(css)` or `await page.querySelectorAll(css)` for live handles. Await each call to `textContent()`, `value()`, `getAttribute(name)`, `highlight(color)`, `focus()`, `scrollIntoView()`, `fill(text)` or `click()`. A stale handle fails instead of selecting a replacement. Use the standard browser commands for navigation or interactions that span evaluations.
+- Each evaluation has an eight-second deadline, a budget of 500 live calls, and up to 500 matches per query. Sharing must stay active. The browser discards the sandbox after the call.
 
 #### Agent tools
 
@@ -142,6 +164,7 @@ If you want the Cloudflare backend to act strictly as a blind ciphertext proxy (
 
    ```bash
    loopin browsers
+   loopin inventory --json
    loopin open https://example.com/
    loopin tabs
    loopin snapshot
@@ -170,11 +193,12 @@ pnpm run deploy:extension # Build dist + .zip/.crx + upload & submit to CWS
 - `browser_type` — Type text into an editable element (`submit`, `slowly`)
 - `browser_press_key` — Press a keyboard key
 - `browser_list` — List connected browsers by name and short ID, including browsers with no shared tabs (`loopin browsers`). The ID is the first character of that browser’s tab share IDs.
+- `browser_inventory` — Inspect all connected browsers, or pass `browser` to inspect one (`loopin inventory [--browser <id>] [--json]`). Lists saved host grants separately from live shared domains, open tabs by window and position, and the last 20 shared tabs closed this browser session. Unshared Chrome tabs expose only their position, window and active state. Paused tabs omit page details. Older agents return shared tabs only, with unknown permissions and recent closures. Inventory leaves the current selection alone.
 - `browser_open_tab` — Open and select an HTTP(S) URL in a connected browser (`loopin open <url> [--browser <id>]`). Supply the `browser` ID when several browsers are available. No shared tab is needed. Chrome reuses existing site grants. For a new site, choose **Allow this site** in the loopin popup and confirm in Chrome to save access. **Cancel** stops sharing the new tab. For temporary access, use **Extensions → loopin** on that tab.
 - `browser_navigate` / `browser_navigate_back` / `browser_navigate_forward` — Navigate the shared tab (same-origin navigations keep Chrome's `activeTab` grant and return a fresh snapshot; cross-origin navigations pause access unless the destination already has a site grant)
 - `browser_take_screenshot` — Capture the visible viewport, or one element by `ref` (scrolled into view), as an MCP image (`png` or `jpeg`)
 - `browser_wait_for` — Wait for time, text to appear, or text to disappear
-- `browser_evaluate` — Evaluate JavaScript on the page or a target `ref` using loopin's zero-`eval` JS-in-JS AST interpreter
+- `browser_evaluate` — Run a function on the selected frame or a target `ref`. See Chrome evaluation above.
 - `browser_done` — Tell the user you have finished in the tab: the page shows a green ✓ with your optional `message` (e.g. "Token created") and the toolbar badge reads `DONE`; any later command clears it
 - `browser_tabs` — Inspect extension connection status and shared tab state
 

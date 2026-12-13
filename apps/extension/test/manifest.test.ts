@@ -14,6 +14,9 @@ import { describe, expect, it } from "vitest";
 
 interface ChromeManifest {
   manifest_version: number;
+  sandbox?: { pages: string[] };
+  content_security_policy?: { sandbox?: string; extension_pages?: string };
+  web_accessible_resources?: unknown[];
   version: string;
   key?: string;
   permissions?: string[];
@@ -36,10 +39,20 @@ describe("Chrome MV3 manifest constraints", () => {
 
   it("uses MV3 with activeTab and strictly zero install-time host permissions", () => {
     expect(manifest.manifest_version).toBe(3);
-    expect(manifest.permissions?.toSorted()).toEqual(["activeTab", "cookies", "scripting", "storage"]);
+    expect(manifest.permissions?.toSorted()).toEqual(["activeTab", "cookies", "offscreen", "scripting", "storage"]);
     expect(manifest.host_permissions).toBeUndefined();
     expect(manifest.optional_host_permissions).toEqual(["*://*/*"]);
     expect(manifest.background?.service_worker).toBe("background.js");
+  });
+
+  it("keeps dynamic code inside an opaque sandbox without network or public resources", () => {
+    expect(manifest.sandbox?.pages).toEqual(["sandbox.html"]);
+    expect(manifest.web_accessible_resources).toBeUndefined();
+    expect(manifest.content_security_policy?.extension_pages ?? "").not.toContain("unsafe-eval");
+    const directives = manifest.content_security_policy?.sandbox?.split(";").map((d) => d.trim());
+    expect(directives).toEqual(expect.arrayContaining([
+      "sandbox allow-scripts", "default-src 'none'", "connect-src 'none'", "worker-src blob:",
+    ]));
   });
 
   // With no host permissions the extension reaches /auth only through CORS, which the backend
