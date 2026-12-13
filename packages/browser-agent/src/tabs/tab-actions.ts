@@ -31,7 +31,7 @@ export interface TabCommandExecutorOptions {
 }
 
 export interface TabCommandExecutor {
-  execute(tabId: number, command: TabCommand): Promise<TabActionOutcome>;
+  execute(tabId: number, command: TabCommand, validateShare?: () => CommandError | undefined): Promise<TabActionOutcome>;
   /** Clears cached frame mappings for a tab that closed or detached. */
   forgetTab?(tabId: number): void;
 }
@@ -469,7 +469,7 @@ export function createTabCommandExecutor(
     return { ok: true };
   };
 
-  const run = async (tabId: number, command: TabCommand): Promise<TabActionOutcome> => {
+  const run = async (tabId: number, command: TabCommand, validateShare?: () => CommandError | undefined): Promise<TabActionOutcome> => {
     const { kind, label } = classifyCommand(command);
 
     switch (command.type) {
@@ -625,7 +625,7 @@ export function createTabCommandExecutor(
           command.function,
           command.ref ?? null,
           label,
-        ]);
+        ], validateShare);
         if (!res.ok) return res;
         return { ok: true, result: { type: "evaluate", valueJson: res.valueJson } };
       }
@@ -639,9 +639,9 @@ export function createTabCommandExecutor(
   };
 
   return {
-    async execute(tabId, command) {
+    async execute(tabId, command, validateShare) {
       try {
-        return await run(tabId, command);
+        return await run(tabId, command, validateShare);
       } catch (err) {
         return failure(err);
       }

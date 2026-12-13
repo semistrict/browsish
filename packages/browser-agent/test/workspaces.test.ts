@@ -43,6 +43,56 @@ describe("agent workspaces", () => {
     expect(EncryptedRpcRequestSchema.safeParse({ ...open, agent: "../bad" }).success).toBe(false);
   });
 
+  it("tracks reloads privately and invalidates watches on cross-origin navigation and re-sharing", async () => {
+    const { browser, run, sharedTabs, connection, indicators } = await setup("everyTab");
+    try {
+      await run(open);
+      const listing = async () => {
+        const result = await run({ type: "tabs:list" });
+        if (result.type !== "tabs:list") throw new Error("Expected tabs");
+        return result.tabs[0]!;
+      };
+      const first = await listing();
+      expect(first).toMatchObject({ shareEpoch: expect.any(String), loadRevision: 0 });
+      const live = await browser.platform.tabs.get(1);
+      await sharedTabs.handleTabUpdated(1, { title: "new" }, live);
+      expect((await listing()).loadRevision).toBe(0);
+      await sharedTabs.handleTabUpdated(1, { status: "complete" }, live);
+      expect(await listing()).toMatchObject({ shareEpoch: first.shareEpoch, loadRevision: 1 });
+      const url = "https://other.example/";
+      await sharedTabs.handleTabUpdated(1, { url }, { ...live, url });
+      await sharedTabs.handleTabUpdated(1, { url: live.url }, live);
+      const next = await listing();
+      expect(next.shareEpoch).not.toBe(first.shareEpoch);
+      await sharedTabs.detach(1, { clearOverlay: false });
+      await sharedTabs.attach(live);
+      expect((await listing()).shareEpoch).not.toBe(next.shareEpoch);
+      expect(await run({
+        type: "tab:command", tabId: 1, shareEpoch: next.shareEpoch, command: { type: "browser_evaluate", function: "() => 1" },
+      })).toMatchObject({ type: "tab:command:error", error: { code: "TAB_NOT_FOUND" } });
+      expect(browser.callsTo("evaluate")).toHaveLength(0);
+      await sharedTabs.announceAll();
+      expect(JSON.stringify(vi.mocked(connection.send).mock.calls)).not.toMatch(/shareEpoch|loadRevision/);
+    } finally {
+      indicators.stop();
+    }
+  });
+
+  it("cancels an approved action if sharing stops while the command is starting", async () => {
+    const { browser, run, sharedTabs, indicators } = await setup("everyTab");
+    try {
+      await run(open);
+      const { shareEpoch } = sharedTabs.tracking(1);
+      vi.spyOn(indicators, "refresh").mockImplementationOnce(() => sharedTabs.detach(1, { clearOverlay: false }));
+      expect(await run({
+        type: "tab:command", tabId: 1, shareEpoch, command: { type: "browser_evaluate", function: "() => 1" },
+      })).toMatchObject({ type: "tab:command:error", error: { code: "TAB_NOT_FOUND" } });
+      expect(browser.callsTo("evaluate")).toHaveLength(0);
+    } finally {
+      indicators.stop();
+    }
+  });
+
   it("distinguishes equal URLs, colors each workspace locally, and rejects recycled IDs", async () => {
     const { browser, connection, sharedTabs, indicators, run } = await setup("everyTab");
     try {

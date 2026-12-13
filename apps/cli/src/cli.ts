@@ -14,6 +14,7 @@ import pkg from "../package.json";
 import { LoopinRelayClient, type ExecuteCommandOutcome } from "./client";
 import { createFileConfigStore, isCliDeviceSession, type ConfigStore } from "./config";
 import { formatTabsListMarkdown, runStdioMcpServer } from "./mcp-stdio";
+import { siteSkillCommand } from "./site-skill-commands";
 import { agentName } from "./sessions";
 
 const VERSION = pkg.version;
@@ -74,6 +75,14 @@ Setup & Auth:
 
 Agents:
   ${cmd} skill                          Print the agent guide for this version (the loopin-browser skill)
+
+Local website skills:
+  ${cmd} skills init <name> <origin>     Create an editable guide and example page actions
+  ${cmd} skills list                     List local skills and actions
+  ${cmd} skills inspect <name>           Show guide and scripts
+  ${cmd} skills enable|disable <name>    Allow or block runs
+  ${cmd} skills run <name> [action] [--tab <shareId>] [--args '<JSON object>']
+  ${cmd} skills watch <name> [action]    Approve repeat runs on reload (same options as run)
 
 Local E2EE MCP Bridge:
   ${cmd} mcp                            Run a local stdio MCP server (Playwright-MCP tools over PQ E2EE)
@@ -202,6 +211,7 @@ export async function runCli(
       "no-open": { type: "boolean", default: false },
       all: { type: "boolean", default: false },
       tab: { type: "string" },
+      args: { type: "string" },
       browser: { type: "string" },
       interactive: { type: "boolean", default: false },
       include: { type: "string", multiple: true },
@@ -259,6 +269,10 @@ export async function runCli(
     });
 
     switch (command) {
+      case "skills":
+        if (parsed.values.tab !== undefined && !tabOpt) throw new Error("Pass a share ID to --tab.");
+        return await siteSkillCommand(client, pos, { json: jsonOpt, tab: tabOpt, args: parsed.values.args }, io,
+          (result) => printCommandOutcome(result, { json: jsonOpt }, io));
       case "session":
       case "sessions": {
         const action = command === "sessions" ? "list" : pos[0];

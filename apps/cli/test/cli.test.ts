@@ -132,6 +132,7 @@ async function createMockDumbRelayAndBrowser() {
             {
               tabId: 11,
               shareId: formatTabShareId(browserPrefix, 11),
+              shareEpoch: "epoch1", loadRevision: 0,
               url: "https://private.acme.internal/secrets",
               title: "Top Secret Roadmap",
               activeTabGranted: true,
@@ -321,6 +322,57 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       expect((await run("click", "e1")).code).toBe(1);
       expect(calls.slice(afterOpen)).toMatchObject([{ type: "tab:command", tabId: 12 }]);
     } finally {
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("shares local website skills between CLI and stdio MCP and sends only encrypted actions", async () => {
+    const { pairingToken, mockFetch, relayInterceptedBodies, calls } = await createMockDumbRelayAndBrowser();
+    const dir = mkdtempSync(join(tmpdir(), "loopin-sites-"));
+    vi.stubEnv("LOOPIN_CONFIG_DIR", dir);
+    const store = makeSignedInStore();
+    const client = new LoopinRelayClient({ store, fetchImpl: mockFetch, agent: "docs" });
+    const server = createLocalE2eeMcpServer(client);
+    const mcp = new Client({ name: "test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const run = async (...args: string[]) => {
+      const output: string[] = [];
+      const log = (line: string) => output.push(line);
+      const code = await runCli(["--session", "docs", "skills", ...args], {
+        store, fetchImpl: mockFetch, io: { stdout: log, stderr: log },
+      });
+      return { code, text: output.join("\n") };
+    };
+    try {
+      expect((await run("init", "outline", "https://private.acme.internal")).code).toBe(0);
+      expect(JSON.parse((await run("list", "--json")).text)).toMatchObject([{ name: "outline", enabled: true }]);
+      expect((await run("inspect", "outline")).text).toContain("highlight.js");
+      expect((await run("run", "outline")).code).toBe(1);
+      expect(calls).toHaveLength(0);
+      await client.pair(pairingToken, "test");
+      expect((await run("run", "outline", "highlight", "--tab", "kb", "--args", '{"color":"orchid"}')).code).toBe(0);
+      expect(calls.at(-1)).toMatchObject({
+        type: "tab:command", agent: "docs", tabId: 11, shareEpoch: "epoch1", browserSessionId: "run1",
+        command: { type: "browser_evaluate", function: expect.stringContaining("orchid") },
+      });
+      expect(client.currentTab).toBeNull();
+      await client.selectTab("kb");
+      await server.connect(a);
+      await mcp.connect(b);
+      const tool = (name: string) => mcp.callTool({ name, arguments: name === "website_skills" ? {} : { name: "outline" } });
+      expect(JSON.stringify(await tool("website_skills"))).toContain("outline");
+      expect(JSON.stringify(await tool("website_skill_inspect"))).toContain("querySelectorAll");
+      expect((await run("disable", "outline")).code).toBe(0);
+      const before = calls.length;
+      expect((await tool("website_skill_run")).isError).toBe(true);
+      expect(calls).toHaveLength(before);
+      expect((await run("enable", "outline")).code).toBe(0);
+      expect(JSON.stringify(await tool("website_skill_run"))).toContain("Top Secret Roadmap");
+      expect(relayInterceptedBodies.join("")).not.toMatch(/querySelectorAll|orchid|private.acme.internal|outline/);
+    } finally {
+      await mcp.close();
+      await server.close();
       vi.unstubAllEnvs();
       rmSync(dir, { recursive: true, force: true });
     }

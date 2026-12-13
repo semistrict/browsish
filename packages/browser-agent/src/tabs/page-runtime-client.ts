@@ -1,3 +1,4 @@
+import type { CommandError } from "@loopin/protocol";
 import type { ActivityKind } from "../state/activity";
 import type { BrowserTabs, FrameCallResult, PageScripting } from "../platform";
 import {
@@ -33,6 +34,7 @@ export interface PageRuntimeClient {
     frameId: number,
     method: M,
     args: Parameters<LoopinPageRuntime[M]>,
+    validateShare?: () => CommandError | undefined,
   ): Promise<RuntimeResult<M>>;
   /** Calls `method` in every accessible frame that already holds a runtime. Best-effort. */
   callAllFramesIfPresent<M extends PageRuntimeMethod>(
@@ -92,10 +94,14 @@ export function createPageRuntimeClient(platform: {
     frameId: number,
     method: M,
     args: Parameters<LoopinPageRuntime[M]>,
+    validateShare?: () => CommandError | undefined,
   ): Promise<RuntimeResult<M>> => {
     if (frameId === 0) {
       await ensureRuntime(tabId);
     }
+    // Waiting for the document may have outlived the original share.
+    const error = validateShare?.();
+    if (error) return { ok: false, error } as RuntimeResult<M>;
     const result = await scripting.callRuntime(
       tabId,
       method,

@@ -15,6 +15,9 @@ import type { ActivityIndicators } from "./indicators";
  * signed in: tabs are added as they open and only leave when they close or the user signs out.
  */
 export interface SharedTabs {
+  /** Ephemeral identity for encrypted clients following a continuous, same-origin share. */
+  tracking(tabId: number): { shareEpoch: string; loadRevision: number };
+  isCurrentShare(tabId: number, epoch: string): boolean;
   /** Applies `updater` to the stored record of `tabId`; null if that tab is not shared. */
   update(tabId: number, updater: (tab: LocalAttachedTab) => LocalAttachedTab): Promise<LocalAttachedTab | null>;
   /** Shares (or re-shares, restoring access to) a tab. */
@@ -53,6 +56,14 @@ const describeTab = (tab: TabInfo): TabDescriptor => ({
   title: tab.title,
   favIconUrl: tab.favIconUrl,
 });
+
+function sameOrigin(a?: string, b?: string): boolean {
+  try {
+    return new URL(a ?? "").origin === new URL(b ?? "").origin;
+  } catch {
+    return false;
+  }
+}
 
 function sameStringList(a: readonly string[] | undefined, b: readonly string[]): boolean {
   const left = a ?? [];
@@ -98,6 +109,17 @@ export function createSharedTabs(
   const { connection, indicators, runtime, onTabForgotten } = deps;
   const sharesEveryTab = platform.tabSharing === "everyTab";
 
+  // A worker restart invalidates watches. Never resume a watch across a gap in tab events.
+  const tracked = new Map<number, { shareEpoch: string; loadRevision: number }>();
+  const tracking: SharedTabs["tracking"] = (tabId) => {
+    let state = tracked.get(tabId);
+    if (!state) {
+      state = { shareEpoch: crypto.randomUUID(), loadRevision: 0 };
+      tracked.set(tabId, state);
+    }
+    return state;
+  };
+
   /**
    * Runs read-modify-write sequences on the stored tabs one at a time. Tab events arrive in bursts
    * (an opening tab reports loading, URL, title and completion), and on `"everyTab"` hosts each may
@@ -142,6 +164,7 @@ export function createSharedTabs(
     const next = attachedTabs.map((t) => {
       if (t.tabId !== tabId) return t;
       updated = updater(t);
+      if (!updated.activeTabGranted || (updated.url !== t.url && !sameOrigin(t.url, updated.url))) tracked.delete(tabId);
       return updated;
     });
     if (updated) await store.saveAttachedTabs(next);
@@ -163,6 +186,7 @@ export function createSharedTabs(
     const existingIdx = attachedTabs.findIndex((t) => t.tabId === tab.tabId);
     const existing = existingIdx >= 0 ? attachedTabs[existingIdx] : undefined;
     if (existing) cancelRequest(existing);
+    tracked.delete(tab.tabId);
     const sameUrl = existing?.url && tab.url && existing.url === tab.url;
     const attached: LocalAttachedTab = {
       ...tab,
@@ -212,6 +236,7 @@ export function createSharedTabs(
 
   /** Forgets a tab that closed or that the user stopped sharing; returns whether it was shared. */
   const forget = async (tabId: number, reason: TabDetachReason): Promise<boolean> => {
+    tracked.delete(tabId);
     indicators.forget(tabId);
     onTabForgotten?.(tabId);
     const { attachedTabs, e2eeOnly } = await store.read();
@@ -246,6 +271,9 @@ export function createSharedTabs(
       return;
     }
     if (!target.activeTabGranted) return;
+
+    const state = tracked.get(tabId);
+    if (state && change.status === "complete") state.loadRevision++;
 
     if (change.status === "complete") {
       // Chrome keeps `activeTab` across same-origin navigations and revokes it on cross-origin
@@ -290,6 +318,8 @@ export function createSharedTabs(
     const existing = attachedTabs.find((t) => t.tabId === removedTabId);
     if (!existing) return;
 
+    tracked.delete(removedTabId);
+    tracked.delete(addedTabId);
     indicators.forget(removedTabId);
     onTabForgotten?.(removedTabId);
 
@@ -327,6 +357,8 @@ export function createSharedTabs(
   };
 
   return {
+    tracking,
+    isCurrentShare: (tabId, epoch) => tracked.get(tabId)?.shareEpoch === epoch,
     update: (tabId, updater) => exclusive(() => update(tabId, updater)),
 
     attach: (tab) =>
@@ -368,6 +400,7 @@ export function createSharedTabs(
 
     detachAll: (reason = "user_stopped") =>
       exclusive(async () => {
+        tracked.clear();
         indicators.forgetAll();
         const { attachedTabs, e2eeOnly } = await store.read();
         for (const tab of attachedTabs) {
@@ -412,6 +445,7 @@ export function createSharedTabs(
 
     clear: () =>
       exclusive(async () => {
+        tracked.clear();
         indicators.forgetAll();
         const { attachedTabs } = await store.read();
         for (const tab of attachedTabs) {

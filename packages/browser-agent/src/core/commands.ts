@@ -69,7 +69,9 @@ export function createCommandRunner(
   };
 
   /** Executes a command while showing it as in flight, then records what it did to the tab. */
-  const runTracked = async (tabId: number, command: TabCommand, agent?: string): Promise<TabActionOutcome> => {
+  const runTracked = async (
+    tabId: number, command: TabCommand, agent?: string, validateShare?: () => CommandError | undefined,
+  ): Promise<TabActionOutcome> => {
     const { kind, label } = classifyCommand(command);
     const startedAt = Date.now();
 
@@ -83,7 +85,8 @@ export function createCommandRunner(
 
     let outcome: TabActionOutcome;
     try {
-      outcome = await executor.execute(tabId, command);
+      const error = validateShare?.();
+      outcome = error ? { ok: false, error } : await executor.execute(tabId, command, validateShare);
     } finally {
       indicators.end(tabId);
     }
@@ -183,6 +186,7 @@ export function createCommandRunner(
           tabs: attachedTabs.map((tab) => ({
             tabId: tab.tabId,
             agent: tab.agent,
+            ...sharedTabs.tracking(tab.tabId),
             shareId: formatTabShareId(browserPrefix, tab.tabId),
             windowId: tab.windowId,
             url: tab.url,
@@ -209,6 +213,14 @@ export function createCommandRunner(
         return { type: "tab:command:error", tabId: rpc.tabId, error };
       }
 
+      const epoch = rpc.shareEpoch;
+      const validateShare = epoch === undefined ? undefined : (): CommandError | undefined =>
+        sharedTabs.isCurrentShare(target.tabId, epoch) ? undefined : {
+          code: "TAB_NOT_FOUND", message: "The original tab share ended or changed origin.",
+        };
+      const error = validateShare?.();
+      if (error) return { type: "tab:command:error", tabId: target.tabId, error };
+
       if (rpc.command.type !== "browser_navigate" && !target.activeTabGranted) {
         return {
           type: "tab:command:error",
@@ -221,7 +233,7 @@ export function createCommandRunner(
         };
       }
 
-      const outcome = await runTracked(target.tabId, rpc.command, rpc.agent);
+      const outcome = await runTracked(target.tabId, rpc.command, rpc.agent, validateShare);
       if (outcome.ok) {
         const { tabId } = target;
         return {

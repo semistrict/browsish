@@ -13,6 +13,12 @@ Use a distinct name per CLI agent. Set `LOOPIN_SESSION=frontend` in that agent's
 - Use separate tabs. Sessions share browser data and access rights. The last agent to use a tab determines its workspace.
 - A closed or stale selection needs an explicit new selection. Respect a user's decision to stop sharing.
 
+## Local website skills
+
+- Use `loopin skills list` or local MCP `website_skills` to find a skill for the exact site origin. Read its guide and code with `loopin skills inspect <name>` or `website_skill_inspect`. Only use trusted actions within the user's request.
+- Use `loopin skills run <name> [action] --tab <shareId> --args '{"key":"value"}'` or `website_skill_run`. The default action is `run`. Omit the arguments for an empty object and the tab to use the session's explicit selection.
+- When asked to save a workflow, use `loopin skills init <name> <origin>`. Edit the local SKILL.md and replace the example scripts with one page function per action, e.g. `({ selector }) => document.querySelectorAll(selector).length`. Delete unused examples. Leave approval of `loopin skills watch` to the user in their terminal.
+
 ## Open a new tab
 
 1. Choose the intended browser. If several are connected, specify its ID. When only one is connected, you can omit the ID.

@@ -585,10 +585,11 @@ export class LoopinRelayClient {
   private selectResult(
     { browserPrefix, browserKeyId }: ResolvedBrowserPeer,
     response: Extract<EncryptedRpcResponse, { type: "tab_opened" | "tab:command:result" }>,
+    preserveSelection = false,
   ): ExecuteCommandOutcome {
     const { tabId, shareId } = response;
     const result = response.type === "tab_opened" ? response : response.result;
-    this.select({ browserPrefix, tabId, shareId, browserKeyId, browserSessionId: response.browserSessionId });
+    if (!preserveSelection) this.select({ browserPrefix, tabId, shareId, browserKeyId, browserSessionId: response.browserSessionId });
     return { ok: true, browserPrefix, tabId, shareId, result };
   }
 
@@ -698,7 +699,7 @@ export class LoopinRelayClient {
 
   async executeCommand(
     command: TabCommand,
-    options: { tab?: string; timeoutMs?: number; selection?: ListedTab } = {},
+    options: { tab?: string; timeoutMs?: number; selection?: ListedTab; preserveSelection?: boolean } = {},
   ): Promise<ExecuteCommandOutcome> {
     const current = options.selection ?? this.currentTab;
     if (this.agent && !options.tab && !current) {
@@ -805,6 +806,7 @@ export class LoopinRelayClient {
         tabId: targetTabId,
         agent: this.agent,
         browserSessionId,
+        shareEpoch: options.selection?.shareEpoch,
         command,
       },
       options.timeoutMs,
@@ -814,7 +816,7 @@ export class LoopinRelayClient {
       // The relay is blind, so no one checked the browser's release before sending.
       const outdated = outdatedAgentError(command, rpcRes.result);
       if (outdated) return { ok: false, error: outdated };
-      return this.selectResult(targetBrowser, rpcRes);
+      return this.selectResult(targetBrowser, rpcRes, options.preserveSelection);
     }
 
     if (rpcRes.type === "tab:command:error") {

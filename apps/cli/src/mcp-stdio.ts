@@ -9,6 +9,7 @@ import {
   SKILLS_INSTRUCTIONS,
 } from "@loopin/mcp-tools";
 import type { LoopinRelayClient, TabsListOutcome } from "./client";
+import { registerSiteSkills } from "./site-skill-commands";
 import pkg from "../package.json";
 
 function sharedTabsListing(outcome: TabsListOutcome): SharedTabsListing {
@@ -41,6 +42,7 @@ export function formatTabsListMarkdown(outcome: TabsListOutcome): string {
 export function createLocalE2eeMcpServer(client: LoopinRelayClient): McpServer {
   const server = new McpServer({ name: "loopin-e2ee", version: pkg.version }, { instructions: SKILLS_INSTRUCTIONS });
   registerSkills(server);
+  registerSiteSkills(server, client);
 
   registerBrowserTools(server, {
     browsers: {

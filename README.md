@@ -91,6 +91,27 @@ loopin mcp --session research
 - Updated browser hosts display a colored agent name in the popup and a matching toolbar dot. In the Mac sidebar use the workspace menu to switch between agents or show all tabs. Each tab follows the last agent to use it. An unnamed command returns it to the ungrouped list.
 - Session names travel inside the encrypted command. Sessions share a login, browser profile and permissions. Use separate tabs for concurrent work. This feature is for the CLI and local MCP bridge. Older hosts lack the workspace UI and browser restart check.
 
+#### Website skills
+
+Save a site's instructions and reusable page actions in a local directory. For example, select a shared tab on `https://example.com`, then try the two starter actions.
+
+```bash
+loopin skills init outline https://example.com
+loopin skills list
+loopin skills inspect outline
+loopin skills run outline --args '{"selector":"h1"}'
+loopin skills run outline highlight --args '{"color":"gold"}'
+loopin skills watch outline highlight
+loopin skills disable outline
+loopin skills enable outline
+```
+
+- Edit `~/.config/loopin/skills/outline/` (or `skills/` under your Loopin config directory). `skill.json` sets one exact HTTP(S) origin including the port. Put site instructions in `SKILL.md` and one page function per `<action>.js`. Remove all actions to keep just the guide. Use lowercase letters, digits, hyphens and underscores in names, starting with a letter or digit.
+- `run.js` is the default action. Functions receive the JSON object from `--args` and can return a value or promise. They use the same in-page interpreter as `loopin eval`. For example, a `count.js` containing `({ selector = "a" }) => document.querySelectorAll(selector).length` adds `loopin skills run outline count`.
+- Review scripts before use. They can read and change the page with your existing access. The CLI checks the origin before sending the encrypted command and the page checks it again before running the action. Use your session's selected tab or pass `--tab <shareId>`. Neither command changes your selection.
+- `watch` requires an updated browser agent and interactive terminal approval. It runs immediately and polls every three seconds for completed page loads in that one tab. Use idempotent actions. Rapid loads may be combined and in-page DOM changes alone do not trigger runs. Stop with Ctrl+C. A change of origin, end of sharing, browser agent restart, disabled skill, changed action or failed run ends the watch. Stopping does not undo changes already made to the page.
+- Local stdio MCP offers `website_skills`, `website_skill_inspect` and `website_skill_run` for one-off actions. Watching is CLI-only. The hosted MCP service has no access to your local skill directory.
+
 #### Agent tools
 
 Loopin.app carries everything a coding agent needs: `Contents/Helpers/loopin` is the CLI built as a Node single executable (`pnpm --filter @semistrict/loopin build:sea`), and `Contents/Resources/skills/` holds the repository's `skills/`. At startup the app offers to install them (and **Loopin → Install Command-Line Tool & Agent Skills…** does it any time) as symlinks into the app: `~/.local/bin/loopin`, `~/.agents/skills/<name>`, and `~/.claude/skills/<name>` when Claude Code is set up. It never replaces a file or link that isn't its own.
