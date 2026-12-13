@@ -6,4 +6,4 @@
  * host running it (the Mac app) speaks the same wire protocol, so they report the same release.
  * The extension's manifest test pins `manifest.json`'s version to this constant; bump both together.
  */
-export const AGENT_VERSION = "0.12.0";
+export const AGENT_VERSION = "0.13.0";
