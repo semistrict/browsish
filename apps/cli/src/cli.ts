@@ -3,6 +3,7 @@ import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { formatBrowsers, skillGuide } from "@loopin/mcp-tools";
 import {
+  agentColor,
   BrowserOpenTabCommandSchema,
   BrowserPrefixSchema,
   formatKeyFingerprint,
@@ -13,6 +14,7 @@ import pkg from "../package.json";
 import { LoopinRelayClient, type ExecuteCommandOutcome } from "./client";
 import { createFileConfigStore, isCliDeviceSession, type ConfigStore } from "./config";
 import { formatTabsListMarkdown, runStdioMcpServer } from "./mcp-stdio";
+import { agentName } from "./sessions";
 
 const VERSION = pkg.version;
 
@@ -56,7 +58,12 @@ function formatHelpText(cmd: string): string {
 Suite: ${PQ_RPC_SUITE} (ML-KEM-1024 + P-384 + ML-DSA-87 + HKDF-SHA-384 + AES-256-GCM)
 
 Usage:
-  ${cmd} <command> [options]
+  ${cmd} [--session <name>] <command> [options]
+
+Parallel agents:
+  ${cmd} session create <name>          Create a session (optional before selecting a tab)
+  ${cmd} sessions                       List local sessions and selected tabs
+  ${cmd} session remove <name>          Forget a selection without closing its tabs
 
 Setup & Auth:
   ${cmd} login [--origin <url>] [--name <label>] [--no-open] Sign in & certify keys via Bouncer
@@ -92,6 +99,7 @@ Browser Commands (all encrypted end-to-end; Cloudflare acts strictly as a dumb r
   ${cmd} done [<summary>] [--tab <id>]  Tell the user you have finished in this tab
 
 Global Options:
+  --session <name>                      Separate tab selection for CLI or mcp (env: LOOPIN_SESSION)
   --origin <url>                        Override relay origin (default: https://loopin.semistrict.com)
   --json                                Print raw JSON output
   -h, --help                            Show this help message
@@ -179,29 +187,13 @@ export async function runCli(
   const cmd = deps.programName ?? "loopin";
   const openBrowser = deps.openBrowser ?? defaultOpenBrowser;
 
-  if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help") {
-    io.stdout(formatHelpText(cmd));
-    return 0;
-  }
-  if (argv[0] === "-v" || argv[0] === "--version") {
-    io.stdout(VERSION);
-    return 0;
-  }
-
-  const command = argv[0]!;
-
-  // Needs no session, config or network: agents run it first, before anything is set up.
-  if (command === "skill") {
-    io.stdout(`${skillGuide("loopin-browser").trimEnd()}\n\n${SKILL_GUIDE_END}`);
-    return 0;
-  }
-  const rest = argv.slice(1);
-
   const parsed = parseArgs({
-    args: rest,
+    args: argv,
     allowPositionals: true,
     strict: false,
     options: {
+      session: { type: "string" },
+      version: { type: "boolean", short: "v" },
       origin: { type: "string" },
       issuer: { type: "string" },
       json: { type: "boolean", default: false },
@@ -228,8 +220,20 @@ export async function runCli(
     },
   });
 
-  if (parsed.values.help) {
+  if (argv.length === 0 || parsed.values.help) {
     io.stdout(formatHelpText(cmd));
+    return 0;
+  }
+  if (parsed.values.version) {
+    io.stdout(VERSION);
+    return 0;
+  }
+
+  const [command, ...pos] = parsed.positionals;
+
+  // Needs no session, config or network: agents run it first, before anything is set up.
+  if (command === "skill") {
+    io.stdout(`${skillGuide("loopin-browser").trimEnd()}\n\n${SKILL_GUIDE_END}`);
     return 0;
   }
 
@@ -242,17 +246,47 @@ export async function runCli(
   const issuerOpt = typeof parsed.values.issuer === "string" ? parsed.values.issuer : undefined;
   const jsonOpt = parsed.values.json === true;
   const tabOpt = typeof parsed.values.tab === "string" ? parsed.values.tab : undefined;
-  const pos = parsed.positionals;
-
-  const client = new LoopinRelayClient({
-    store,
-    origin: originOpt,
-    issuer: issuerOpt,
-    fetchImpl: deps.fetchImpl,
-  });
 
   try {
+    const name = parsed.values.session ?? process.env.LOOPIN_SESSION;
+    const agent = name === undefined ? undefined : agentName(name);
+    const client = new LoopinRelayClient({
+      store,
+      agent,
+      origin: originOpt,
+      issuer: issuerOpt,
+      fetchImpl: deps.fetchImpl,
+    });
+
     switch (command) {
+      case "session":
+      case "sessions": {
+        const action = command === "sessions" ? "list" : pos[0];
+        if (action === "list") {
+          const sessions = store.agents.names().map((name) => ({
+            name, color: agentColor(name), tab: store.agents.current(name)?.shareId ?? null,
+          }));
+          if (jsonOpt) io.stdout(JSON.stringify(sessions, null, 2));
+          else if (!sessions.length) io.stdout("No named sessions.");
+          else for (const s of sessions) io.stdout(`${s.name}  ${s.color}  ${s.tab ?? "(no tab)"}`);
+          return 0;
+        }
+        if ((action !== "create" && action !== "remove") || pos.length !== 2) {
+          throw new Error(`Usage: ${cmd} session <create|remove> <name>`);
+        }
+        const target = agentName(pos[1]);
+        const exists = store.agents.names().includes(target);
+        if (action === "create") {
+          if (!exists) store.agents.set(target, null);
+        } else {
+          if (!exists) throw new Error(`Unknown session: ${target}`);
+          store.agents.remove(target);
+        }
+        io.stdout(jsonOpt ? JSON.stringify({ ok: true, name: target }) :
+          action === "create" ? `Session ready: ${target}` : `Removed session: ${target}`);
+        return 0;
+      }
+
       case "login": {
         const nameOpt = typeof parsed.values.name === "string" ? parsed.values.name : undefined;
         const noOpen = parsed.values["no-open"] === true;
@@ -392,7 +426,8 @@ export async function runCli(
           deviceId: deviceSession ? deviceSession.deviceId : null,
           suite: PQ_RPC_SUITE,
           cliFingerprint: fp,
-          currentTab: cfg.currentTab,
+          agent,
+          currentTab: client.currentTab,
           browsers: resolvedBrowsers,
           onlineUnpairedPrefixes: unpairedOnlinePrefixes,
         };
@@ -403,7 +438,8 @@ export async function runCli(
           io.stdout(`Signed in: ${info.signedIn ? (certified ? "yes (Bouncer device cert)" : `yes (legacy session — re-run '${cmd} login')`) : "no"}`);
           io.stdout(`PQ Suite: ${info.suite}`);
           if (fp) io.stdout(`CLI Fingerprint: ${fp}`);
-          if (cfg.currentTab) io.stdout(`Current Tab: ${cfg.currentTab.shareId}`);
+          if (agent) io.stdout(`Session: ${agent}`);
+          if (info.currentTab) io.stdout(`Current Tab: ${info.currentTab.shareId}`);
           if (resolvedBrowsers.length === 0) {
             io.stdout("Browsers: none connected");
           } else {
@@ -451,10 +487,7 @@ export async function runCli(
           io.stderr(`Error: ${selected.message}`);
           return 1;
         }
-        const snap = await client.executeCommand(
-          { type: "browser_snapshot" },
-          { tab: selected.tab.shareId },
-        );
+        const snap = await client.snapshotSelected(selected.tab);
         return printCommandOutcome(snap, { json: jsonOpt }, io);
       }
 

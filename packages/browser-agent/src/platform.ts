@@ -88,8 +88,8 @@ export interface BrowserTabs {
   list(): Promise<TabInfo[]>;
   /** Rejects when the tab no longer exists. */
   get(tabId: number): Promise<TabInfo>;
-  /** Opens a foreground tab. Creation alone does not share the tab. */
-  create(url: string): Promise<TabInfo>;
+  /** Opens a tab. Native workspaces may request a background tab. Creation alone does not share the tab. */
+  create(url: string, options?: { background: boolean }): Promise<TabInfo>;
   /** Signal a request for the tab's current top-level site, if supported. */
   requestSiteAccess?(tabId: number): Promise<void>;
   /** Open the extension's permission UI only if this tab is still active. */

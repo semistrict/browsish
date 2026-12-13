@@ -28,7 +28,7 @@ function sharedTabsListing(outcome: TabsListOutcome): SharedTabsListing {
       shareId: tab.shareId,
       title: tab.title,
       url: tab.url,
-      browserName: tab.browserName,
+      browserName: tab.agent ? `${tab.browserName} · ${tab.agent}` : tab.browserName,
       activeTabGranted: tab.activeTabGranted,
     })),
   };
@@ -70,10 +70,7 @@ export function createLocalE2eeMcpServer(client: LoopinRelayClient): McpServer {
       async select(index) {
         const selected = await client.selectTab(index);
         if (!selected.ok) return selected;
-        const snapshot = await client.executeCommand(
-          { type: "browser_snapshot" },
-          { tab: selected.tab.shareId },
-        );
+        const snapshot = await client.snapshotSelected(selected.tab);
         return { ok: true, snapshot, listing: sharedTabsListing(selected.tabsOutcome) };
       },
     },

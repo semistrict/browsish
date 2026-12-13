@@ -22,6 +22,9 @@ protocol TabSidebarDelegate: AnyObject {
 final class TabSidebarViewController: NSViewController {
     weak var delegate: TabSidebarDelegate?
 
+    private var allItems: [TabListItem] = []
+    private var workspaces = Workspaces()
+    private let workspacePicker = NSPopUpButton()
     private var items: [TabListItem] = []
     private var selectedID: TabID?
     private let tableView = NSTableView()
@@ -58,16 +61,29 @@ final class TabSidebarViewController: NSViewController {
         newTabButton.alignment = .left
         newTabButton.toolTip = "New Tab (⌘T)"
 
+        workspacePicker.target = self
+        workspacePicker.action = #selector(chooseWorkspace)
+        workspacePicker.setAccessibilityLabel("Agent workspace")
+        workspacePicker.toolTip = "Filter tabs by agent. All tabs remain shared."
+        workspacePicker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let stack = NSStackView(views: [workspacePicker, scrollView])
+        stack.detachesHiddenViews = false
+        workspacePicker.isHidden = true
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 6
         let root = NSView()
-        for view in [scrollView, newTabButton] as [NSView] {
+        for view in [stack, newTabButton] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(view)
         }
         NSLayoutConstraint.activate([
-            scrollView.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            newTabButton.topAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: 6),
+            stack.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            workspacePicker.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -20),
+            scrollView.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            newTabButton.topAnchor.constraint(equalTo: stack.bottomAnchor, constant: 6),
             newTabButton.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
             newTabButton.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -12),
             newTabButton.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10),
@@ -76,6 +92,39 @@ final class TabSidebarViewController: NSViewController {
     }
 
     func update(items newItems: [TabListItem], selected: TabID?) {
+        allItems = newItems
+        let previous = workspaces.names
+        let agents = Dictionary(uniqueKeysWithValues: newItems.compactMap { item in
+            item.sharing?.agent.map { (item.id, $0) }
+        })
+        workspaces.update(agents: agents, selected: selected)
+        if previous != workspaces.names {
+            workspacePicker.removeAllItems()
+            workspacePicker.addItem(withTitle: "All tabs")
+            for name in workspaces.names {
+                workspacePicker.addItem(withTitle: name)
+                let image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)
+                let dot = newItems.first { $0.sharing?.agent == name }?.sharing?.dot
+                let color = dot.flatMap(NSColor.init(css:)) ?? .controlAccentColor
+                workspacePicker.lastItem?.image = image?.withSymbolConfiguration(.init(paletteColors: [color]))
+            }
+            workspacePicker.isHidden = workspaces.names.isEmpty
+        }
+        workspacePicker.selectItem(withTitle: workspaces.active ?? "All tabs")
+        displayTabs(selected: selected)
+    }
+
+    @objc private func chooseWorkspace() {
+        let name = workspacePicker.indexOfSelectedItem == 0 ? nil : workspacePicker.titleOfSelectedItem
+        if let id = workspaces.choose(name, order: allItems.map(\.id)), id != selectedID {
+            delegate?.tabSidebar(self, didSelect: id)
+        } else {
+            displayTabs(selected: selectedID)
+        }
+    }
+
+    private func displayTabs(selected: TabID?) {
+        let newItems = allItems.filter { workspaces.includes($0.id) }
         let structureChanged = newItems.map(\.id) != items.map(\.id)
         items = newItems
         selectedID = selected

@@ -20,7 +20,7 @@ export interface SharedTabs {
   /** Shares (or re-shares, restoring access to) a tab. */
   attach(tab: TabDescriptor): Promise<void>;
   /** Open and share only the newly created tab, even when the browser has no shares. */
-  open(url: string): Promise<LocalAttachedTab | null>;
+  open(url: string, agent?: string): Promise<LocalAttachedTab | null>;
   /** Stops sharing a tab, optionally removing its page overlay too. */
   detach(tabId: number, options: { clearOverlay: boolean; reason?: TabDetachReason }): Promise<void>;
   detachAll(reason?: TabDetachReason): Promise<void>;
@@ -157,6 +157,7 @@ export function createSharedTabs(
   const attach = async (
     tab: TabDescriptor,
     pendingSiteAccess?: LocalAttachedTab["pendingSiteAccess"],
+    agent?: string,
   ): Promise<LocalAttachedTab> => {
     const { attachedTabs, e2eeOnly } = await store.read();
     const existingIdx = attachedTabs.findIndex((t) => t.tabId === tab.tabId);
@@ -168,6 +169,7 @@ export function createSharedTabs(
       activeTabGranted: !pendingSiteAccess,
       ...(pendingSiteAccess ? { pendingSiteAccess } : {}),
       activity: existing?.activity,
+      agent: agent ?? existing?.agent,
       ...(sameUrl && existing?.blockedIframeOrigins?.length
         ? { blockedIframeOrigins: existing.blockedIframeOrigins }
         : {}),
@@ -185,10 +187,10 @@ export function createSharedTabs(
 
   // Chrome reveals an already-granted destination after redirects. Otherwise the popup
   // can only offer the original site. A grant resumes the tab after a live URL check.
-  const attachOpened = async (tab: TabInfo, site?: string): Promise<LocalAttachedTab> => {
-    if (platform.tabAccess === "permanent") return attach(describeTab(tab));
-    if (tab.status === "loading") return attach(describeTab(tab), { stage: "loading", site });
-    if (tab.url && /^https?:\/\//i.test(tab.url)) return attach(describeTab(tab));
+  const attachOpened = async (tab: TabInfo, site?: string, agent?: string): Promise<LocalAttachedTab> => {
+    if (platform.tabAccess === "permanent") return attach(describeTab(tab), undefined, agent);
+    if (tab.status === "loading") return attach(describeTab(tab), { stage: "loading", site }, agent);
+    if (tab.url && /^https?:\/\//i.test(tab.url)) return attach(describeTab(tab), undefined, agent);
 
     let stage: "toolbar" | "requested" = "toolbar";
     if (platform.tabs.requestSiteAccess) {
@@ -199,7 +201,7 @@ export function createSharedTabs(
         // Chrome can still show our popup when the native toolbar request is unavailable.
       }
     }
-    const paused = await attach(describeTab(tab), { stage, site });
+    const paused = await attach(describeTab(tab), { stage, site }, agent);
     // Persist first so the popup can identify the tab immediately. A blocked popup
     // must neither fail the open command nor cause a second tab to be created.
     if (site && tab.active) {
@@ -332,14 +334,15 @@ export function createSharedTabs(
         await attach(tab);
       }),
 
-    async open(url) {
+    async open(url, agent) {
       // Register the tab before releasing the queue so Stop works even during its first load.
       const opened = await exclusive(async () => {
         if (!(await store.read()).session) return null;
         const { protocol, hostname } = new URL(url);
         // Match patterns cover all ports. Never turn a user-supplied wildcard into a host grant.
         const site = hostname.includes("*") ? undefined : `${protocol}//${hostname}`;
-        return attachOpened(await platform.tabs.create(url), site);
+        const options = agent && sharesEveryTab ? { background: true } : undefined;
+        return attachOpened(await platform.tabs.create(url, options), site, agent);
       });
       if (opened?.pendingSiteAccess?.stage !== "loading") return opened;
 

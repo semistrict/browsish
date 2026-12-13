@@ -37,6 +37,7 @@ export interface TabInfo {
  * as shared in the tab sidebar.
  */
 export interface IndicatorState {
+  agent?: string;
   /** CSS hex color of the activity dot on the icon, or null for none. */
   dot: string | null;
   badgeText: string;

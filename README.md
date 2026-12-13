@@ -73,6 +73,24 @@ In the app, click the loopin toolbar button and **Sign in** (Bouncer opens in a 
 
 Other apps (and agents) open pages in Loopin like in any browser: `open -b com.semistrict.loopin.browser https://example.com` opens a new selected tab, which the agent then finds with `loopin tabs`. Loopin also offers itself as a default browser for `http`/`https` links.
 
+#### Parallel agents
+
+Give each CLI agent or local stdio MCP server a distinct session name. The first selection creates the session automatically.
+
+```bash
+loopin --session frontend open http://localhost:3000
+loopin --session research select k3v
+loopin --session frontend snapshot
+loopin sessions
+loopin mcp --session research
+```
+
+- Use `--session <name>` on each invocation or set `LOOPIN_SESSION` per agent. The flag wins. Names are case-sensitive and can contain up to 48 letters, digits, underscores and hyphens, starting with a letter or digit.
+- Run `loopin session create <name>` to start empty. Select explicitly with `select`, `--tab` or `open`. If a selected tab disappears, both named and default sessions stop and require a new selection. `loopin session remove <name>` forgets the local selection and leaves browser tabs open.
+- When several browsers are connected, use `--browser <prefix>` to select one. Named sessions open background tabs in the updated Mac app. Chrome follows the normal site-approval flow.
+- Updated browser hosts display a colored agent name in the popup and a matching toolbar dot. In the Mac sidebar use the workspace menu to switch between agents or show all tabs. Each tab follows the last agent to use it. An unnamed command returns it to the ungrouped list.
+- Session names travel inside the encrypted command. Sessions share a login, browser profile and permissions. Use separate tabs for concurrent work. This feature is for the CLI and local MCP bridge. Older hosts lack the workspace UI and browser restart check.
+
 #### Agent tools
 
 Loopin.app carries everything a coding agent needs: `Contents/Helpers/loopin` is the CLI built as a Node single executable (`pnpm --filter @semistrict/loopin build:sea`), and `Contents/Resources/skills/` holds the repository's `skills/`. At startup the app offers to install them (and **Loopin → Install Command-Line Tool & Agent Skills…** does it any time) as symlinks into the app: `~/.local/bin/loopin`, `~/.agents/skills/<name>`, and `~/.claude/skills/<name>` when Claude Code is set up. It never replaces a file or link that isn't its own.

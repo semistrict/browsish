@@ -5,6 +5,14 @@ Use `loopin browsers` or the MCP tool `browser_list` to find connected browsers,
 - Use **Loopin.app** by default. Every tab in the app is shared. If the app is closed, launch it with `open -b com.semistrict.loopin.browser` and list browsers again.
 - Use the **Chrome extension** when the user asks for Chrome or an existing Chrome tab. Existing tabs stay private until the user shares them.
 
+## Parallel agents
+
+Use a distinct name per CLI agent. Set `LOOPIN_SESSION=frontend` in that agent's environment or pass `--session frontend` on every command. A local MCP server can start with `loopin mcp --session frontend`. Keep using the name assigned to you.
+
+- Start with `loopin --session frontend select <shareId>`, `snapshot --tab <shareId>` or `open <url>`. A named session never guesses a tab. Use `loopin sessions` to see local selections.
+- Use separate tabs. Sessions share browser data and access rights. The last agent to use a tab determines its workspace.
+- A closed or stale selection needs an explicit new selection. Respect a user's decision to stop sharing.
+
 ## Open a new tab
 
 1. Choose the intended browser. If several are connected, specify its ID. When only one is connected, you can omit the ID.

@@ -354,6 +354,26 @@ button.row-text:hover .row-title {
   color: var(--text-tertiary);
 }
 
+.agent-name {
+  display: inline-block;
+  vertical-align: bottom;
+  max-width: 12ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.agent-name::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--agent-color);
+  margin-right: 4px;
+}
+
 .status-live {
   color: var(--success-text);
   font-weight: 500;

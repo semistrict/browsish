@@ -1,4 +1,4 @@
-import type { TabCommand } from "@loopin/protocol";
+import { agentColor, type TabCommand } from "@loopin/protocol";
 import type { LocalAttachedTab } from "./store";
 
 /**
@@ -42,6 +42,7 @@ export interface IconDotSpec {
 }
 
 export interface ToolbarVisualState {
+  agent?: string;
   mode: VisualActivityMode;
   badgeText: string;
   badgeColor: string;
@@ -244,6 +245,22 @@ function recentState(kind: ActivityKind, ageMs: number, subject: string, detail?
 }
 
 export function getTabVisualState(
+  tab: LocalAttachedTab,
+  wsStatus: BadgeConnectionStatus,
+  inFlight: InFlightActivity | undefined,
+  now: number,
+): ToolbarVisualState {
+  const state = tabVisualState(tab, wsStatus, inFlight, now);
+  if (!tab.agent) return state;
+  return {
+    ...state,
+    agent: tab.agent,
+    title: `${tab.agent} · ${state.title}`,
+    dot: { ...state.dot, color: agentColor(tab.agent), pulse: state.dot?.pulse ?? false },
+  };
+}
+
+function tabVisualState(
   tab: LocalAttachedTab,
   wsStatus: BadgeConnectionStatus,
   inFlight: InFlightActivity | undefined,

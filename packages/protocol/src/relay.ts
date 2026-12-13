@@ -44,9 +44,20 @@ export const PairAckPayloadSchema = z.object({
 
 export type PairAckPayload = z.infer<typeof PairAckPayloadSchema>;
 
+export const AgentNameSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/);
+
+/** Stable device-independent color for each named agent. Names are labels, not credentials. */
+export function agentColor(name: string): string {
+  let hash = 0;
+  for (const char of name) hash = (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0;
+  const palette = ["#2563eb", "#0d9488", "#9333ea", "#db2777", "#d97706", "#0284c7", "#65a30d", "#dc2626", "#4f46e5"];
+  return palette[hash % palette.length]!;
+}
+
 export const EncryptedTabInfoSchema = z.object({
   tabId: z.number().int().positive(),
   shareId: z.string().min(2),
+  agent: AgentNameSchema.optional(),
   windowId: z.number().int().optional(),
   url: z.string().optional(),
   title: z.string().optional(),
@@ -56,12 +67,14 @@ export const EncryptedTabInfoSchema = z.object({
 export type EncryptedTabInfo = z.infer<typeof EncryptedTabInfoSchema>;
 
 export const EncryptedRpcRequestSchema = z.discriminatedUnion("type", [
-  BrowserCommandRequestSchema,
+  BrowserCommandRequestSchema.extend({ agent: AgentNameSchema.optional() }),
   z.object({
     type: z.literal("tabs:list"),
   }),
   z.object({
     type: z.literal("tab:command"),
+    agent: AgentNameSchema.optional(),
+    browserSessionId: z.string().optional(),
     tabId: z.number().int().positive().optional(),
     tabUrl: z.string().optional(),
     command: TabCommandSchema,
@@ -71,7 +84,7 @@ export const EncryptedRpcRequestSchema = z.discriminatedUnion("type", [
 export type EncryptedRpcRequest = z.infer<typeof EncryptedRpcRequestSchema>;
 
 export const EncryptedRpcResponseSchema = z.discriminatedUnion("type", [
-  TabOpenedResultSchema,
+  TabOpenedResultSchema.extend({ browserSessionId: z.string().optional() }),
   z.object({
     type: z.literal("browser:command:error"),
     error: CommandErrorSchema,
@@ -81,9 +94,11 @@ export const EncryptedRpcResponseSchema = z.discriminatedUnion("type", [
     browserPrefix: z.string().length(1),
     browserName: z.string(),
     tabs: z.array(EncryptedTabInfoSchema),
+    browserSessionId: z.string().optional(),
   }),
   z.object({
     type: z.literal("tab:command:result"),
+    browserSessionId: z.string().optional(),
     tabId: z.number().int().positive(),
     shareId: z.string().min(2),
     result: TabCommandResultSchema,

@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { BouncerUser } from "@bouncer/client/device";
@@ -9,6 +9,8 @@ import {
   type CliIdentity,
 } from "@loopin/protocol";
 import { z } from "zod";
+import { CurrentTabRefSchema, fileSessions, memorySessions, writePrivateJson, type AgentSessions, type CurrentTabRef } from "./sessions";
+export { CurrentTabRefSchema, type CurrentTabRef } from "./sessions";
 
 export const DEFAULT_ORIGIN = "https://loopin.semistrict.com";
 export const DEFAULT_BOUNCER_ISSUER = "https://bouncer.semistrict.com";
@@ -48,14 +50,6 @@ export const PairedBrowserSchema = z.object({
 
 export type PairedBrowser = z.infer<typeof PairedBrowserSchema>;
 
-export const CurrentTabRefSchema = z.object({
-  browserPrefix: z.string().length(1),
-  tabId: z.number().int().positive(),
-  shareId: z.string().min(2),
-});
-
-export type CurrentTabRef = z.infer<typeof CurrentTabRefSchema>;
-
 export interface LoopinCliConfig {
   origin: string;
   issuer: string;
@@ -66,6 +60,7 @@ export interface LoopinCliConfig {
 }
 
 export interface ConfigStore {
+  agents: AgentSessions;
   load(): LoopinCliConfig;
   save(config: LoopinCliConfig): void;
   getOrCreateIdentity(): Promise<CliIdentity>;
@@ -131,17 +126,7 @@ export function createFileConfigStore(configPath = defaultConfigPath()): ConfigS
   };
 
   const save = (config: LoopinCliConfig): void => {
-    const dir = dirname(configPath);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    try {
-      chmodSync(configPath, 0o600);
-    } catch {
-      // Best-effort on platforms where chmod is a no-op
-    }
+    writePrivateJson(configPath, config);
   };
 
   const getOrCreateIdentity = async (): Promise<CliIdentity> => {
@@ -152,7 +137,7 @@ export function createFileConfigStore(configPath = defaultConfigPath()): ConfigS
     return identity;
   };
 
-  return { load, save, getOrCreateIdentity };
+  return { load, save, getOrCreateIdentity, agents: fileSessions(join(dirname(configPath), "sessions")) };
 }
 
 export function createMemoryConfigStore(initial?: Partial<LoopinCliConfig>): ConfigStore {
@@ -162,6 +147,7 @@ export function createMemoryConfigStore(initial?: Partial<LoopinCliConfig>): Con
     pairedBrowsers: { ...(initial?.pairedBrowsers ?? {}) },
   };
   return {
+    agents: memorySessions(),
     load: () => ({
       ...state,
       pairedBrowsers: { ...state.pairedBrowsers },

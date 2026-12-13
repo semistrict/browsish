@@ -44,11 +44,14 @@ import {
   type ConfigStore,
   type PairedBrowser,
 } from "./config";
+import { agentName, type CurrentTabRef } from "./sessions";
 
 const SESSION_REFRESH_MARGIN_MS = 60_000;
 const CERT_REFRESH_MARGIN_MS = 60 * 60_000;
 
 export interface ListedTab extends EncryptedTabInfo {
+  browserSessionId?: string;
+  browserKeyId: string;
   index: number;
   browserPrefix: string;
   browserName: string;
@@ -87,6 +90,7 @@ export type ExecuteCommandOutcome =
 
 export interface LoopinRelayClientOptions {
   store: ConfigStore;
+  agent?: string;
   origin?: string;
   issuer?: string;
   fetchImpl?: typeof fetch;
@@ -111,6 +115,7 @@ function authResultToCliDeviceSession(result: BouncerAuthResult): CliDeviceSessi
 
 export class LoopinRelayClient {
   private readonly store: ConfigStore;
+  readonly agent?: string;
   private readonly originOverride?: string;
   private readonly issuerOverride?: string;
   private readonly fetchImpl: typeof fetch;
@@ -119,6 +124,7 @@ export class LoopinRelayClient {
 
   constructor(options: LoopinRelayClientOptions) {
     this.store = options.store;
+    this.agent = options.agent === undefined ? undefined : agentName(options.agent);
     this.originOverride = options.origin?.replace(/\/+$/, "");
     this.issuerOverride = options.issuer?.replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
@@ -536,6 +542,20 @@ export class LoopinRelayClient {
     return EncryptedRpcResponseSchema.parse(opened.payload);
   }
 
+  get currentTab(): CurrentTabRef | null {
+    return this.agent ? this.store.agents.current(this.agent) : this.store.load().currentTab;
+  }
+
+  private select(tab: CurrentTabRef): void {
+    const { browserPrefix, tabId, shareId, browserKeyId, browserSessionId } = tab;
+    const ref = { browserPrefix, tabId, shareId, browserKeyId, browserSessionId };
+    if (this.agent) {
+      this.store.agents.set(this.agent, ref);
+    } else {
+      this.store.save({ ...this.store.load(), currentTab: ref });
+    }
+  }
+
   async listBrowsers(): Promise<ConnectedBrowser[]> {
     const { browsers } = await this.resolveOnlineBrowsers();
     return Array.from(browsers.values(), ({ browserPrefix, browserName }) => ({ browserPrefix, browserName }));
@@ -547,7 +567,7 @@ export class LoopinRelayClient {
     if (!selected.ok) return selected;
 
     // Browser commands never enumerate tabs or retry against a different browser.
-    const response = await this.sendEncryptedRpc(selected.browser, { type: "browser:command", command });
+    const response = await this.sendEncryptedRpc(selected.browser, { type: "browser:command", command, agent: this.agent });
     if (response.type === "tab_opened") {
       return this.selectResult(selected.browser, response);
     }
@@ -563,19 +583,17 @@ export class LoopinRelayClient {
   }
 
   private selectResult(
-    { browserPrefix }: ConnectedBrowser,
+    { browserPrefix, browserKeyId }: ResolvedBrowserPeer,
     response: Extract<EncryptedRpcResponse, { type: "tab_opened" | "tab:command:result" }>,
   ): ExecuteCommandOutcome {
     const { tabId, shareId } = response;
     const result = response.type === "tab_opened" ? response : response.result;
-    const latest = this.store.load();
-    latest.currentTab = { browserPrefix, tabId, shareId };
-    this.store.save(latest);
+    this.select({ browserPrefix, tabId, shareId, browserKeyId, browserSessionId: response.browserSessionId });
     return { ok: true, browserPrefix, tabId, shareId, result };
   }
 
   async listTabs(): Promise<TabsListOutcome> {
-    const cfg = this.store.load();
+    const current = this.currentTab;
     const { onlinePeers, browsers, unpairedOnlinePrefixes } = await this.resolveOnlineBrowsers();
     const onlineBrowsers = Array.from(browsers.values());
 
@@ -587,7 +605,7 @@ export class LoopinRelayClient {
     );
 
     const tabs: ListedTab[] = [];
-    for (const { res } of results) {
+    for (const { res, browser } of results) {
       if (res.type !== "tabs:list") continue;
       for (const tab of res.tabs) {
         tabs.push({
@@ -595,15 +613,18 @@ export class LoopinRelayClient {
           index: tabs.length,
           browserPrefix: res.browserPrefix,
           browserName: res.browserName,
+          browserSessionId: res.browserSessionId,
+          browserKeyId: browser.browserKeyId,
         });
       }
     }
 
-    let currentShareId = cfg.currentTab?.shareId ?? null;
-    if (currentShareId && !tabs.some((t) => t.shareId === currentShareId)) {
-      currentShareId = null;
-    }
-    if (!currentShareId && tabs.length > 0) {
+    let currentShareId = tabs.find((t) =>
+      t.shareId === current?.shareId &&
+      (!current.browserKeyId || current.browserKeyId === t.browserKeyId) &&
+      (!current.browserSessionId || current.browserSessionId === t.browserSessionId)
+    )?.shareId ?? null;
+    if (!this.agent && !current && tabs.length > 0) {
       const fallback = tabs.find((t) => t.activeTabGranted) ?? tabs[0]!;
       currentShareId = fallback.shareId;
     }
@@ -662,13 +683,7 @@ export class LoopinRelayClient {
       };
     }
 
-    const cfg = this.store.load();
-    cfg.currentTab = {
-      browserPrefix: chosen.browserPrefix,
-      tabId: chosen.tabId,
-      shareId: chosen.shareId,
-    };
-    this.store.save(cfg);
+    this.select(chosen);
 
     return {
       ok: true,
@@ -677,16 +692,29 @@ export class LoopinRelayClient {
     };
   }
 
+  snapshotSelected(tab: ListedTab): Promise<ExecuteCommandOutcome> {
+    return this.executeCommand({ type: "browser_snapshot" }, { selection: tab });
+  }
+
   async executeCommand(
     command: TabCommand,
-    options: { tab?: string; timeoutMs?: number } = {},
+    options: { tab?: string; timeoutMs?: number; selection?: ListedTab } = {},
   ): Promise<ExecuteCommandOutcome> {
-    const cfg = this.store.load();
+    const current = options.selection ?? this.currentTab;
+    if (this.agent && !options.tab && !current) {
+      return {
+        ok: false,
+        error: {
+          code: "TAB_NOT_FOUND",
+          message: `Session ${this.agent} has no tab. Use select, open or --tab first.`,
+        },
+      };
+    }
     const { browsers } = await this.resolveOnlineBrowsers();
 
     let targetBrowser: ResolvedBrowserPeer | undefined;
     let targetTabId: number | undefined;
-    let targetTabUrl: string | undefined;
+    let browserSessionId: string | undefined;
 
     if (options.tab) {
       const trimmed = options.tab.trim();
@@ -720,10 +748,21 @@ export class LoopinRelayClient {
         }
         targetBrowser = browsers.get(matched.browserPrefix);
         targetTabId = matched.tabId;
+        browserSessionId = matched.browserSessionId;
       }
-    } else if (cfg.currentTab && browsers.has(cfg.currentTab.browserPrefix)) {
-      targetBrowser = browsers.get(cfg.currentTab.browserPrefix);
-      targetTabId = cfg.currentTab.tabId;
+    } else if (current) {
+      targetBrowser = browsers.get(current.browserPrefix);
+      if (current.browserKeyId && current.browserKeyId !== targetBrowser?.browserKeyId) {
+        return {
+          ok: false,
+          error: {
+            code: "EXTENSION_OFFLINE",
+            message: "The selected browser is unavailable. Reconnect it or explicitly select another tab.",
+          },
+        };
+      }
+      targetTabId = current.tabId;
+      browserSessionId = current.browserSessionId;
     } else {
       const listed = await this.listTabs();
       if (listed.tabs.length === 0) {
@@ -746,6 +785,7 @@ export class LoopinRelayClient {
       const chosen = listed.tabs.find((t) => t.activeTabGranted) ?? listed.tabs[0]!;
       targetBrowser = browsers.get(chosen.browserPrefix);
       targetTabId = chosen.tabId;
+      browserSessionId = chosen.browserSessionId;
     }
 
     if (!targetBrowser) {
@@ -763,7 +803,8 @@ export class LoopinRelayClient {
       {
         type: "tab:command",
         tabId: targetTabId,
-        tabUrl: targetTabUrl,
+        agent: this.agent,
+        browserSessionId,
         command,
       },
       options.timeoutMs,
@@ -777,12 +818,6 @@ export class LoopinRelayClient {
     }
 
     if (rpcRes.type === "tab:command:error") {
-      if (!options.tab && cfg.currentTab && rpcRes.error.code === "TAB_NOT_FOUND") {
-        const latest = this.store.load();
-        latest.currentTab = null;
-        this.store.save(latest);
-        return this.executeCommand(command, { timeoutMs: options.timeoutMs });
-      }
       return { ok: false, error: rpcRes.error };
     }
 

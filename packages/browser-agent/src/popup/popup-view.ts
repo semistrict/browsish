@@ -1,4 +1,4 @@
-import { formatTabShareId } from "@loopin/protocol";
+import { agentColor, formatTabShareId } from "@loopin/protocol";
 import type { AgentRequest, AgentStateSnapshot, BrowsishHandoffStage } from "../agent-api";
 import type { TabInfo } from "../platform";
 import { describeRecentActivity, getRecentActivityKind } from "../state/activity";
@@ -294,6 +294,14 @@ export function mountPopup(host: PopupHost): void {
       }
     }
     target.replaceChildren(status, ` · ${host}`);
+    if (entry.agent) {
+      const name = document.createElement("span");
+      name.className = "agent-name";
+      name.textContent = entry.agent;
+      name.title = entry.agent;
+      name.style.setProperty("--agent-color", agentColor(entry.agent));
+      status.after(" · ", name);
+    }
   }
 
   function renderConnection(state: AgentStateSnapshot): void {

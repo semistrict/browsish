@@ -47,9 +47,10 @@ import Testing
         #expect(try decode("indicator.set", ["tabId": nil, "state": nil]) == .indicatorSet(tabId: nil, state: nil))
         #expect(try decode("indicator.set", [
             "tabId": 4,
-            "state": ["dot": "#a855f7", "badgeText": "ACT", "badgeColor": "#7c3aed", "title": "t", "pulsePhase": 1],
+            "state": ["dot": "#a855f7", "badgeText": "ACT", "badgeColor": "#7c3aed", "title": "t", "pulsePhase": 1,
+                      "agent": "frontend"],
         ]) == .indicatorSet(tabId: 4, state: IndicatorState(dot: "#a855f7", badgeText: "ACT", badgeColor: "#7c3aed",
-                                                             title: "t", pulsePhase: 1)))
+                                                             title: "t", pulsePhase: 1, agent: "frontend")))
         #expect(try decode("core.request", ["request": ["type": "ping"]]) == .coreRequest(request: ["type": "ping"]))
         #expect(try decode("clipboard.writeText", ["text": "hi"]) == .clipboardWriteText(text: "hi"))
         #expect(try decode("popup.close") == .popupClose)

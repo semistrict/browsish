@@ -217,6 +217,6 @@ private struct Params {
         let phase = try state.optionalNumber("pulsePhase") ?? 0
         return IndicatorState(dot: dot, badgeText: try state.string("badgeText"),
                               badgeColor: try state.string("badgeColor"), title: try state.string("title"),
-                              pulsePhase: Int(exactly: phase.rounded()) ?? 0)
+                              pulsePhase: Int(exactly: phase.rounded()) ?? 0, agent: state.field("agent")?.stringValue)
     }
 }

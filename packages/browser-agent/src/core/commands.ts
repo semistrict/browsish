@@ -34,11 +34,11 @@ export function createCommandRunner(
   const { store, platform } = ctx;
   const { connection, indicators, sharedTabs, executor } = deps;
 
-  const openTab = async (url: string): Promise<
+  const openTab = async (url: string, agent?: string): Promise<
     { ok: true; result: TabOpenedResult } | { ok: false; error: CommandError }
   > => {
     try {
-      const tab = await sharedTabs.open(url);
+      const tab = await sharedTabs.open(url, agent);
       if (!tab) {
         return {
           ok: false,
@@ -69,13 +69,14 @@ export function createCommandRunner(
   };
 
   /** Executes a command while showing it as in flight, then records what it did to the tab. */
-  const runTracked = async (tabId: number, command: TabCommand): Promise<TabActionOutcome> => {
+  const runTracked = async (tabId: number, command: TabCommand, agent?: string): Promise<TabActionOutcome> => {
     const { kind, label } = classifyCommand(command);
     const startedAt = Date.now();
 
     indicators.begin(tabId, kind, label);
     await sharedTabs.update(tabId, (tab) => ({
       ...tab,
+      agent,
       activity: recordCommandActivity(tab.activity, kind, label, startedAt),
     }));
     await indicators.refresh();
@@ -164,9 +165,10 @@ export function createCommandRunner(
     },
 
     async executeEncryptedRpc(rpc) {
+      const browserSessionId = await store.tabSession();
       if (rpc.type === "browser:command") {
-        const outcome = await openTab(rpc.command.url);
-        return outcome.ok ? outcome.result : { type: "browser:command:error", error: outcome.error };
+        const outcome = await openTab(rpc.command.url, rpc.agent);
+        return outcome.ok ? { ...outcome.result, browserSessionId } : { type: "browser:command:error", error: outcome.error };
       }
 
       const { attachedTabs, browserPrefix: storedPrefix } = await store.read();
@@ -175,10 +177,12 @@ export function createCommandRunner(
       if (rpc.type === "tabs:list") {
         return {
           type: "tabs:list",
+          browserSessionId,
           browserPrefix,
           browserName: platform.browserName,
           tabs: attachedTabs.map((tab) => ({
             tabId: tab.tabId,
+            agent: tab.agent,
             shareId: formatTabShareId(browserPrefix, tab.tabId),
             windowId: tab.windowId,
             url: tab.url,
@@ -188,6 +192,11 @@ export function createCommandRunner(
         };
       }
 
+      if (rpc.browserSessionId !== undefined && rpc.browserSessionId !== browserSessionId) {
+        return { type: "tab:command:error", error: {
+          code: "TAB_NOT_FOUND", message: "Browser restarted. Explicitly select a tab again.",
+        } };
+      }
       const target = resolveRpcTarget(rpc, attachedTabs);
       if (!target) {
         const error: CommandError = {
@@ -212,11 +221,12 @@ export function createCommandRunner(
         };
       }
 
-      const outcome = await runTracked(target.tabId, rpc.command);
+      const outcome = await runTracked(target.tabId, rpc.command, rpc.agent);
       if (outcome.ok) {
         const { tabId } = target;
         return {
           type: "tab:command:result",
+          browserSessionId,
           tabId,
           shareId: formatTabShareId(browserPrefix, tabId),
           result: outcome.result,

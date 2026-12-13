@@ -35,13 +35,15 @@ public struct RGBAColor: Sendable, Equatable {
 public struct IndicatorState: Sendable, Equatable {
     /// CSS color of the activity dot on the icon, or `nil` for no dot.
     public var dot: String?
+    public var agent: String?
     public var badgeText: String
     public var badgeColor: String
     public var title: String
     /// Alternates 0/1 while a dot pulses; odd phases draw the expanded dot.
     public var pulsePhase: Int
 
-    public init(dot: String?, badgeText: String, badgeColor: String, title: String, pulsePhase: Int) {
+    public init(dot: String?, badgeText: String, badgeColor: String, title: String, pulsePhase: Int, agent: String? = nil) {
+        self.agent = agent
         self.dot = dot
         self.badgeText = badgeText
         self.badgeColor = badgeColor

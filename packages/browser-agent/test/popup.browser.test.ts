@@ -205,6 +205,23 @@ describe("popup", () => {
     await page.close();
   });
 
+  it("identifies agents on the current tab and other tabs while keeping the sharing status visible", async () => {
+    const page = await openPopup({
+      activeTab: ACTIVE_TAB,
+      state: snapshot({ attachedTabs: [
+        { ...ACTIVE_TAB, activeTabGranted: true, agent: "frontend" },
+        { ...FIGMA_BROKEN_ICON, agent: "research" },
+      ] }),
+    }, "dark", "workspaces");
+    expect(await page.locator("#current-sub").textContent()).toBe("Live · frontend · app.acme.dev");
+    await page.locator("#others-label").click();
+    expect(await page.locator("#others-list .row-sub").textContent()).toContain("Paused · research");
+    const colors = await page.locator(".agent-name").evaluateAll((nodes) =>
+      nodes.map((node) => getComputedStyle(node, "::before").backgroundColor));
+    expect(new Set(colors).size).toBe(2);
+    await page.close();
+  });
+
   it("shows the shared current tab with its favicon, share link, and other shared tabs", async () => {
     const page = await openPopup(sharingWithOthers, "light", "sharing-detail");
 

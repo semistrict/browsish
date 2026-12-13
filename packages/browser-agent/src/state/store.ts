@@ -19,6 +19,8 @@ export interface TabDescriptor {
 }
 
 export interface LocalAttachedTab extends TabDescriptor {
+  /** Last named workspace to use the tab. Never included in hosted tab announcements. */
+  agent?: string;
   /**
    * Whether loopin can still script the tab. Always true on hosts with permanent tab access; on
    * `activeTab` hosts it turns false when a cross-origin navigation revokes the grant.
@@ -144,6 +146,7 @@ const STORAGE_KEYS = {
 
 /** The agent's persisted state, read and written through a host's key/value storage. */
 export interface AgentStore {
+  tabSession(): Promise<string>;
   read(): Promise<AgentState>;
   /** Random per-install ID; the server maps it to this browser's share ID prefix. */
   getOrCreateBrowserId(): Promise<string>;
@@ -190,6 +193,7 @@ export function createAgentStore(storage: KeyValueStorage, tabSessionId: () => P
   let sessionResetTabs: LocalAttachedTab[] = [];
 
   return {
+    tabSession,
     async read() {
       const raw = await storage.get([
         STORAGE_KEYS.session,

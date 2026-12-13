@@ -96,6 +96,17 @@ describe("Mac platform", () => {
     expect(bridge.tabs.get(1)?.url).toBe("https://c.test/");
   });
 
+  it("opens distinct background workspace tabs without changing the foreground tab", async () => {
+    const { bridge, platform } = setup();
+    bridge.openTab(1, "https://a.test/");
+    bridge.activeTabId = 1;
+    const url = "https://same.test/";
+    const tabs = await Promise.all([platform.tabs.create(url, { background: true }), platform.tabs.create(url, { background: true })]);
+    expect(tabs.map((tab) => tab.tabId)).toEqual([2, 3]);
+    expect(bridge.activeTabId).toBe(1);
+    expect(bridge.callsTo("tabs.create")).toEqual([{ url, active: false }, { url, active: false }]);
+  });
+
   it("injects the page runtime into the page world once per document, loading its source once", async () => {
     const { bridge, platform, loadPageRuntime } = setup();
     const tab = bridge.openTab(1, "https://a.test/");
@@ -130,6 +141,7 @@ describe("Mac platform", () => {
     bridge.openTab(4, "https://a.test/");
     await platform.toolbar.render(4, {
       mode: "active-mutation",
+      agent: "research",
       badgeText: "ACT",
       badgeColor: "#7c3aed",
       title: "loopin — Agent acting: Clicking",
@@ -138,6 +150,7 @@ describe("Mac platform", () => {
     });
     await platform.toolbar.render(null, null);
     expect(bridge.indicators.get(4)).toEqual({
+      agent: "research",
       dot: "#a855f7",
       badgeText: "ACT",
       badgeColor: "#7c3aed",

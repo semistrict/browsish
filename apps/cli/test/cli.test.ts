@@ -31,7 +31,7 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { detectProgramName, runCli, SKILL_GUIDE_END } from "../src/cli";
 import { LoopinRelayClient } from "../src/client";
-import { createMemoryConfigStore } from "../src/config";
+import { createFileConfigStore, createMemoryConfigStore } from "../src/config";
 import { createLocalE2eeMcpServer } from "../src/mcp-stdio";
 
 async function createMockDumbRelayAndBrowser() {
@@ -46,7 +46,8 @@ async function createMockDumbRelayAndBrowser() {
   const pairedClients = new Map<string, string>();
   const relayInterceptedBodies: string[] = [];
   /** Set to act like an agent before 0.8.0, whose schema strips options it does not know. */
-  const agent = { stripsElementRef: false };
+  const agent = { stripsElementRef: false, closed: false };
+  const calls: Array<{ type: string; tabId?: number; agent?: string; browserSessionId?: string }> = [];
 
   const mockFetch: typeof fetch = async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -119,12 +120,14 @@ async function createMockDumbRelayAndBrowser() {
       });
       const rpc = EncryptedRpcRequestSchema.parse(opened.payload);
 
+      calls.push(rpc);
       let responsePayload: unknown;
       if (rpc.type === "tabs:list") {
         responsePayload = {
           type: "tabs:list",
           browserPrefix,
           browserName: "Brave",
+          browserSessionId: "run1",
           tabs: [
             {
               tabId: 11,
@@ -136,19 +139,23 @@ async function createMockDumbRelayAndBrowser() {
           ],
         };
       } else if (rpc.type === "browser:command") {
-        expect(opened.payload).toEqual({ type: "browser:command", command: { type: "browser_open_tab", url: "https://new.test/page" } });
+        expect(opened.payload).toEqual({ type: "browser:command", ...(rpc.agent && { agent: rpc.agent }), command: { type: "browser_open_tab", url: "https://new.test/page" } });
         responsePayload = {
           type: "tab_opened",
+          browserSessionId: "run1",
           tabId: 12,
           shareId: formatTabShareId(browserPrefix, 12),
           activeTabGranted: false,
           note: "Awaiting site access.",
         };
+      } else if (agent.closed && rpc.tabId === 12) {
+        responsePayload = { type: "tab:command:error", error: { code: "TAB_NOT_FOUND", message: "Closed" } };
       } else if (rpc.command.type === "browser_snapshot") {
         responsePayload = {
           type: "tab:command:result",
-          tabId: 11,
-          shareId: formatTabShareId(browserPrefix, 11),
+          tabId: rpc.tabId ?? 11,
+          shareId: formatTabShareId(browserPrefix, rpc.tabId ?? 11),
+          browserSessionId: "run1",
           result: {
             type: "snapshot",
             url: "https://private.acme.internal/secrets",
@@ -211,7 +218,7 @@ async function createMockDumbRelayAndBrowser() {
     return new Response("Not found", { status: 404 });
   };
 
-  return { pairingToken, browserPrefix, mockFetch, relayInterceptedBodies, agent };
+  return { pairingToken, browserPrefix, mockFetch, relayInterceptedBodies, agent, calls };
 }
 
 function makeSignedInStore() {
@@ -249,6 +256,74 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     expect(guide).toContain("open -b com.semistrict.loopin.browser");
     expect(guide.trimEnd().endsWith(SKILL_GUIDE_END)).toBe(true);
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("keeps named CLI and MCP selections independent across config stores and never retargets a closed tab", async () => {
+    const { pairingToken, mockFetch, relayInterceptedBodies, agent, calls } = await createMockDumbRelayAndBrowser();
+    const dir = mkdtempSync(join(tmpdir(), "loopin-sessions-"));
+    const config = join(dir, "config.json");
+    const store = createFileConfigStore(config);
+    store.save(makeSignedInStore().load());
+    const run = async (...args: string[]) => {
+      const output: string[] = [];
+      const code = await runCli(args, {
+        store: createFileConfigStore(config), fetchImpl: mockFetch,
+        io: { stdout: (text) => output.push(text), stderr: (text) => output.push(text) },
+      });
+      return { code, text: output.join("\n") };
+    };
+    try {
+      expect((await run("pair", pairingToken)).code).toBe(0);
+      const original = readFileSync(config, "utf8");
+      expect((await run("session", "create", "../bad")).code).toBe(1);
+      expect((await run("session", "create", "research")).code).toBe(0);
+      expect((await run("--session", "research", "click", "e1")).code).toBe(1);
+      expect(calls).toHaveLength(0);
+      const results = await Promise.all([
+        run("--session", "frontend", "select", "kb"),
+        run("open", "https://new.test/page", "--session", "research"),
+      ]);
+      expect(results.map((r) => r.code)).toEqual([0, 0]);
+      expect(calls).toContainEqual(expect.objectContaining({ type: "browser:command", agent: "research" }));
+      expect((await run("session", "create", "frontend")).code).toBe(0);
+      expect(JSON.parse((await run("sessions", "--json")).text)).toMatchObject([
+        { name: "frontend", tab: "kb" }, { name: "research", tab: "kc" },
+      ]);
+      vi.stubEnv("LOOPIN_SESSION", "research");
+      expect((await run("snapshot")).text).toContain("Tab: kc");
+      expect((await run("snapshot", "--session", "frontend")).text).toContain("Tab: kb");
+      expect(calls.at(-1)).toMatchObject({ agent: "frontend", tabId: 11, browserSessionId: "run1" });
+      expect(readFileSync(config, "utf8")).toBe(original);
+      expect(relayInterceptedBodies.join("")).not.toContain("frontend");
+      const client = new LoopinRelayClient({ store, agent: "research", fetchImpl: mockFetch });
+      const server = createLocalE2eeMcpServer(client);
+      const mcp = new Client({ name: "agent", version: "1" });
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await server.connect(a);
+      await mcp.connect(b);
+      try {
+        await mcp.callTool({ name: "browser_snapshot", arguments: {} });
+        expect(calls.filter((c) => c.type === "tab:command").at(-1)).toMatchObject({ agent: "research", tabId: 12 });
+      } finally {
+        await mcp.close();
+        await server.close();
+      }
+      agent.closed = true;
+      const before = calls.length;
+      expect((await run("click", "e1")).code).toBe(1);
+      expect(calls.slice(before)).toMatchObject([{ type: "tab:command", tabId: 12, agent: "research" }]);
+      expect((await run("session", "remove", "research")).code).toBe(0);
+      expect(store.agents.names()).toEqual(["frontend"]);
+      expect(store.load().currentTab).toBeNull();
+      vi.stubEnv("LOOPIN_SESSION", undefined);
+      expect((await run("open", "https://new.test/page")).code).toBe(0);
+      const afterOpen = calls.length;
+      expect((await run("click", "e1")).code).toBe(1);
+      expect(calls.slice(afterOpen)).toMatchObject([{ type: "tab:command", tabId: 12 }]);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("pairs, lists tabs, snapshots, evaluates, saves screenshots, and keeps relay completely blind", async () => {

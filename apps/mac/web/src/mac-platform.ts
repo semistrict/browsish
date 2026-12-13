@@ -66,8 +66,8 @@ export function createMacPlatform({ bridge, coreSlot, loadPageRuntime }: MacPlat
       sessionId: () => call("tabs.sessionId"),
       list: async () => (await call("tabs.list")).map(toTabInfo),
       get: async (tabId) => toTabInfo(await call("tabs.get", { tabId })),
-      async create(url) {
-        return toTabInfo(await call("tabs.create", { url }));
+      async create(url, options) {
+        return toTabInfo(await call("tabs.create", options?.background ? { url, active: false } : { url }));
       },
       async navigate(tabId, url) {
         await call("tabs.navigate", { tabId, url });
@@ -94,6 +94,7 @@ export function createMacPlatform({ bridge, coreSlot, loadPageRuntime }: MacPlat
         await call("indicator.set", {
           tabId,
           state: state && {
+            ...(state.agent && { agent: state.agent }),
             dot: state.dot?.color ?? null,
             badgeText: state.badgeText,
             badgeColor: state.badgeColor,
