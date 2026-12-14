@@ -62,6 +62,7 @@ export async function runPopupSelfCheck({ bridge, diagnostics, options }: PopupS
     );
     return {
       signedIn: s.session !== null,
+      e2eeOnly: s.e2eeOnly,
       browserName: s.browserName,
       tabAccess: s.tabAccess,
       tabSharing: s.tabSharing,
@@ -103,7 +104,8 @@ export async function runPopupSelfCheck({ bridge, diagnostics, options }: PopupS
         hint === "Every Loopin tab is shared with your agent, end-to-end encrypted via CLI. Paste the link to point your agent at this one.",
         `hint: ${hint}`,
       );
-      assert(element("share-url").textContent?.endsWith("?e2ee=1"), "encrypted share link");
+      assert(state.e2eeOnly, "encrypted CLI only");
+      assert(/\/tab\/[a-z0-9]+$/.test(element("share-url").textContent ?? ""), "short tab link");
       assert(element("browser-label").textContent === "Loopin", "footer names Loopin");
       // Every tab is shared: there is no switch to turn this one off, nor a Stop all.
       assert(!isShown("current-switch"), "no switch for this tab");

@@ -89,7 +89,7 @@ pnpm test
 
 3. Load `~/.loopin/extension` once as an unpacked extension at `chrome://extensions`. To update it, run the command again from any worktree and reload loopin there. The manifest's `key` gives the build the published extension's ID wherever its directory is: the one origin the backend's `/auth` routes answer (`EXTENSION_ORIGINS`). `pnpm dev:extension` watches into `apps/extension/dist` instead, for a build you load from the worktree you are working in.
 4. Open the loopin popup on a webpage, click **Sign in**, then switch on **This tab**. [Sign in to the CLI](#connect-your-agent) with the same account.
-5. Click **Copy** and paste the short share link (e.g. `https://loopin.semistrict.com/tab/k3v?e2ee=1`) into your agent. The link serves agent instructions; its ID is this browser's one-character prefix plus the Chrome tab ID in base32.
+5. Click **Copy** and paste the short share link (e.g. `https://loopin.semistrict.com/tab/k3v`) into your agent. The link serves agent instructions; its ID is this browser's one-character prefix plus the Chrome tab ID in base32.
 
 Run `LOOPIN_E2E_CHROME=1 pnpm --filter @loopin/e2e test` to test the unpacked extension in installed Google Chrome. The suite uses disposable headless profiles, local test accounts and a local Worker. Omit the environment variable to use Playwright Chromium.
 

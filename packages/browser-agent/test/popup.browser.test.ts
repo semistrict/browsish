@@ -383,7 +383,7 @@ describe("popup", () => {
       "e2ee-mode",
     );
 
-    expect(await page.locator("#share-url").textContent()).toBe(`loopin.example.com/tab/${SHARE_ID}?e2ee=1`);
+    expect(await page.locator("#share-url").textContent()).toBe(`loopin.example.com/tab/${SHARE_ID}`);
     expect(await page.locator("#current-hint").textContent()).toBe(
       "Paste the link into your agent. End-to-end encrypted via CLI; stays active on this site.",
     );
@@ -394,7 +394,7 @@ describe("popup", () => {
     await page.locator("#copy-btn").click();
     await expect.poll(() => closeCount(page)).toBe(1);
     expect(await page.evaluate(() => (window as unknown as { __clipboard: string[] }).__clipboard)).toEqual([
-      `User has shared tab ${BACKEND}/tab/${SHARE_ID}?e2ee=1`,
+      `User has shared tab ${BACKEND}/tab/${SHARE_ID}`,
     ]);
 
     await page.locator("#e2ee-summary").click();
@@ -608,6 +608,7 @@ describe("popup", () => {
     await page.close();
 
     const encrypted = await openPopup(everyTab({ e2eeOnly: true }), "light", "every-tab-e2ee");
+    expect(await encrypted.locator("#share-url").textContent()).toBe(`loopin.example.com/tab/${SHARE_ID}`);
     expect(await encrypted.locator("#current-hint").textContent()).toBe(
       "Every Loopin tab is shared with your agent, end-to-end encrypted via CLI. Paste the link to point your agent at this one.",
     );

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "loopin",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw0IorWPZIxWvWPqBudf/60NEOEwujJU1hDbIeQM50qDt+Au/MONfdci5X3qsvMoyEgO+kaxF3stP0HsFdGAHRI2VOM+l0lkAmojES374lgXXjAMsApe9e8NiSI9cpXFQ+lcSpsf7VlbRzzX8eqz6X0Sfy1nSlv4hh7aJhYJoMQhWtcJRcd3Y+MtlxLnBP/zglgqmX7QE6x1ZYaIvsxXJi7e/Yo73ljYD/AY/lqlLAiJJz77Bx3zqqTYM1YSLqAFLCWp8bHzmN0hNXPKz7jnL+LFaXAONoYxqerxoBvx2/r7tW6zKN/b9gMkjyouBD5F67rMYBz98eEKrBH7ajV/wMwIDAQAB",
   "description": "Allow an AI agent to control your active browser tab using activeTab with zero install-time host permissions.",
   "permissions": ["activeTab", "scripting", "storage", "cookies", "offscreen"],

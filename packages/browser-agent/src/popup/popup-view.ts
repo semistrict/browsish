@@ -375,10 +375,7 @@ export function mountPopup(host: PopupHost): void {
     } else if (entry.activeTabGranted) {
       const shareId = shareIdFor(state, entry);
       shareUrl.textContent = shareId
-        ? buildTabShareUrl(state.backendUrl, shareId, { e2eeOnly: state.e2eeOnly }).replace(
-            /^https?:\/\//,
-            "",
-          )
+        ? buildTabShareUrl(state.backendUrl, shareId).replace(/^https?:\/\//, "")
         : "Connecting…";
       copyBtn.disabled = !shareId;
       currentHint.textContent = state.e2eeOnly ? hints.sharedEncrypted : hints.shared;
@@ -999,9 +996,7 @@ export function mountPopup(host: PopupHost): void {
     const entry = currentState?.attachedTabs.find((t) => t.tabId === currentActiveTab?.tabId);
     const shareId = currentState && entry ? shareIdFor(currentState, entry) : null;
     if (!currentState || !shareId) return;
-    const text = buildTabShareMessage(currentState.backendUrl, shareId, {
-      e2eeOnly: currentState.e2eeOnly,
-    });
+    const text = buildTabShareMessage(currentState.backendUrl, shareId);
     void host
       .copyText(text)
       .then(() => {
