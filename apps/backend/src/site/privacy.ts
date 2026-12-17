@@ -110,6 +110,15 @@ export function renderPrivacyHtml(origin: string): string {
               local encryption keys, device information, preferences and the list of
               authorized tabs in <code>chrome.storage.local</code> to maintain your connection.
             </li>
+            <li>
+              <strong>Problem reports.</strong> Only when you or your assistant explicitly run
+              <code>loopin report</code> or the MCP <code>report_problem</code> tool does loopin
+              send a problem report to our server. By default, a report includes your description
+              and basic diagnostics (versions, OS, error code and connected browser names) without
+              page URLs, titles, snapshots or screenshots. Page context is attached only when you
+              explicitly opt in. Problem reports are stored on Cloudflare Workers and are readable
+              only by loopin administrators to diagnose and fix issues.
+            </li>
           </ul>
         </section>
 

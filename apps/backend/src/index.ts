@@ -13,12 +13,18 @@ import { renderLandingHtml } from "./site/landing";
 import { renderPrivacyHtml } from "./site/privacy";
 import { handleMcpRequest } from "./mcp";
 import {
+  handleAdminReportsWebRoute,
+  handleReportsApiRoute,
+  type AuthenticatedApiUser,
+} from "./reports-routes";
+import {
   isE2eeOnlyQuery,
   renderLoopinSkillMarkdown,
   renderTabInstructionsMarkdown,
 } from "./tab-instructions";
 
 export { UserDO } from "./user-do";
+export { ReportsDO } from "./reports-do";
 
 /** Random per-install ID the extension sends as `?browser=` on /ws. */
 const BROWSER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -50,7 +56,7 @@ function corsHeaders(request: Request): Headers {
   const origin = request.headers.get("Origin");
   const headers = new Headers();
   headers.set("Access-Control-Allow-Origin", origin ?? "*");
-  headers.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+  headers.set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
   headers.set(
     "Access-Control-Allow-Headers",
     "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
@@ -106,7 +112,7 @@ function extractBearerOrQueryToken(request: Request, allowQueryToken: boolean): 
 }
 
 /**
- * Authenticates `/ws` and `/relay/*` requests from either:
+ * Authenticates `/ws`, `/relay/*`, and `/reports/*` requests from either:
  * 1. Direct `BouncerDeviceClient` native access tokens (`bat_...` / JWT for `aud = origin`), or
  * 2. Legacy web-layer token-mode sessions (`bws1....`).
  */
@@ -114,7 +120,7 @@ async function authenticateDeviceOrSession(
   bouncer: BouncerClient,
   request: Request,
   options: { allowQueryToken?: boolean } = {},
-): Promise<{ sub: string; authMode: "session-token" | "access-token" } | null> {
+): Promise<AuthenticatedApiUser | null> {
   const token = extractBearerOrQueryToken(request, options.allowQueryToken ?? false);
   if (!token) return null;
 
@@ -122,12 +128,14 @@ async function authenticateDeviceOrSession(
     const { user } = await bouncer.getSession(request, {
       allowQueryToken: options.allowQueryToken,
     });
-    return user ? { sub: user.sub, authMode: "session-token" } : null;
+    return user ? { sub: user.sub, authMode: "session-token", isAdmin: user.isAdmin } : null;
   }
 
   try {
     const claims = await bouncer.verifyAccessToken(token);
-    return claims.sub ? { sub: claims.sub, authMode: "access-token" } : null;
+    return claims.sub
+      ? { sub: claims.sub, authMode: "access-token", isAdmin: claims.app_role === "admin" }
+      : null;
   } catch (err) {
     if (err instanceof BouncerError) {
       return null;
@@ -272,9 +280,33 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
           if (!auth.ok) return withCors(request, auth.response);
 
           const stub = env.USER_DO.getByName(auth.user.sub);
-          const mcpResponse = await handleMcpRequest(request, stub, auth.user.sub);
+          const reportsStub = env.REPORTS_DO.getByName("global");
+          const mcpResponse = await handleMcpRequest(request, stub, auth.user.sub, {
+            reportsStub,
+            isAdmin: auth.user.isAdmin,
+            origin: env.BOUNCER_ORIGIN,
+          });
           return withCors(request, mcpResponse);
         }
+
+        // ---------------------------------------------------------------------
+        // Problem Reports API (/reports*) & Admin Web UI (/admin/reports*)
+        // ---------------------------------------------------------------------
+        const reportsApiResponse = await handleReportsApiRoute(request, url, {
+          bouncer,
+          reportsStub: env.REPORTS_DO.getByName("global"),
+          origin: env.BOUNCER_ORIGIN,
+          authenticateApi: () => authenticateDeviceOrSession(bouncer, request),
+          json: (body, status, extraHeaders) => jsonResponse(request, body, status, extraHeaders),
+        });
+        if (reportsApiResponse) return reportsApiResponse;
+
+        const adminReportsResponse = await handleAdminReportsWebRoute(request, url, {
+          bouncer,
+          reportsStub: env.REPORTS_DO.getByName("global"),
+          origin: env.BOUNCER_ORIGIN,
+        });
+        if (adminReportsResponse) return adminReportsResponse;
 
         // ---------------------------------------------------------------------
         // End-to-End Encrypted Dumb Relay Endpoints (CLI <-> Extension)

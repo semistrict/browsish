@@ -190,14 +190,17 @@ describe("extension token-mode session", () => {
     expect(other.headers.get("Access-Control-Allow-Origin")).toBeNull();
   });
 
-  it("serves no cookie sign-in routes", async () => {
+  it("serves cookie sign-in routes for admin web pages", async () => {
     const bouncer = await createTestBouncerIdentity();
     const handler = createAppHandler({ fetchImpl: bouncer.mockFetch });
 
-    for (const path of ["/auth/login", "/auth/callback"]) {
-      const res = await handler.fetch!(new Request(`${env.BOUNCER_ORIGIN}${path}`), env, ctx);
-      expect(res.status).toBe(404);
-    }
+    const loginRes = await handler.fetch!(
+      new Request(`${env.BOUNCER_ORIGIN}/auth/login?return_to=%2Fadmin%2Freports`),
+      env,
+      ctx,
+    );
+    expect(loginRes.status).toBe(302);
+    expect(loginRes.headers.get("Location")).toContain(`${env.BOUNCER_ISSUER}/oauth/authorize`);
   });
 
   it("signs in through device login as loopin's native client, with CORS for the extension", async () => {

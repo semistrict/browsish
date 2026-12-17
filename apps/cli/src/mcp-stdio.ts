@@ -5,10 +5,17 @@ import {
   formatCommandOutcome,
   formatSharedTabs,
   registerBrowserTools,
+  registerProblemReportTools,
   registerSkills,
   SKILLS_INSTRUCTIONS,
 } from "@loopin/mcp-tools";
 import { NO_ENCRYPTED_BROWSER, type LoopinRelayClient, type TabsListOutcome } from "./client";
+import {
+  getProblemReport,
+  listProblemReports,
+  submitProblemReport,
+  updateProblemReport,
+} from "./reports";
 import { registerSiteSkills } from "./site-skill-commands";
 import pkg from "../package.json";
 
@@ -42,6 +49,17 @@ export function createLocalE2eeMcpServer(client: LoopinRelayClient): McpServer {
   });
   registerSkills(server);
   registerSiteSkills(server, client);
+  registerProblemReportTools(server, {
+    submit: (input) =>
+      submitProblemReport(client, input, { source: "mcp-stdio", cliVersion: pkg.version }),
+    admin: client.isAdmin()
+      ? {
+          list: (opts) => listProblemReports(client, opts),
+          get: (report) => getProblemReport(client, report, { includeScreenshot: true }),
+          update: (report, update) => updateProblemReport(client, report, update),
+        }
+      : undefined,
+  });
 
   registerBrowserTools(server, {
     browsers: {

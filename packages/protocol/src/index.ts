@@ -7,5 +7,6 @@ export * from "./ids";
 export * from "./inventory";
 export * from "./messages";
 export * from "./relay";
+export * from "./reports";
 export * from "./versions";
 

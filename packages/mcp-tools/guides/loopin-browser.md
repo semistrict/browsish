@@ -76,4 +76,8 @@ Run these checks only when a step above fails:
 - **`open -b` can't find the app:** Loopin.app isn't installed or has never been opened. Ask the user to install and open it, or offer the Chrome extension.
 - **`loopin browsers` shows no Loopin browser after launch:** check that the app is signed in. Ask the user to click the loopin toolbar button in Loopin and **Sign in**.
 
+## Reporting a loopin problem
+
+If loopin itself misbehaves (unexpected errors, broken commands, hangs, or protocol/extension issues), submit a report with `loopin report "<summary>" -m "<details>"` or the MCP tool `report_problem`. By default this sends only your description and safe diagnostics (versions, OS, error code, connected browser names) without page URLs, titles, snapshots, or screenshots. Only pass `--include-url`, `--include-snapshot`, or `--include-screenshot` (or the corresponding MCP booleans) when the user explicitly wants page context attached.
+
 When the user states a lasting preference ("always use Chrome for loopin"), save it to memory and follow it from then on.

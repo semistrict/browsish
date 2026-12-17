@@ -1,15 +1,27 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { collectBrowserInventory, sharedOnlyInventory } from "@loopin/protocol";
-import type { CommandRecord, RecentTabDetach, TabDetachReason, UserStatus } from "@loopin/protocol";
+import {
+  collectBrowserInventory,
+  MAX_REPORT_SCREENSHOT_BASE64_CHARS,
+  MAX_REPORT_SNAPSHOT_CHARS,
+  sharedOnlyInventory,
+  type CommandRecord,
+  type ProblemReportAttachmentsInput,
+  type ProblemReportBrowserInfo,
+  type RecentTabDetach,
+  type TabDetachReason,
+  type UserStatus,
+} from "@loopin/protocol";
 import {
   type CommandOutcome,
   type SharedTabsListing,
   formatCommandOutcome,
   registerBrowserTools,
+  registerProblemReportTools,
   registerSkills,
   SKILLS_INSTRUCTIONS,
 } from "@loopin/mcp-tools";
+import type { ReportsDO } from "./reports-do";
 import type { UserDO } from "./user-do";
 
 function describeDetachReason(reason: TabDetachReason): string {
@@ -77,13 +89,148 @@ function recordOutcome(record: CommandRecord): CommandOutcome {
   };
 }
 
-function createLoopinMcpServer(stub: DurableObjectStub<UserDO>, userSub: string): McpServer {
+export interface HostedMcpOptions {
+  reportsStub?: DurableObjectStub<ReportsDO>;
+  isAdmin?: boolean;
+  origin?: string;
+}
+
+function resolveHostedTab(status: UserStatus, tabArg?: string) {
+  if (tabArg !== undefined) {
+    const trimmed = tabArg.trim();
+    const byKeyOrShare = status.tabs.find(
+      (t) => t.shareId === trimmed || t.tabKey === trimmed || t.url === trimmed,
+    );
+    if (byKeyOrShare) return byKeyOrShare;
+    const idx = Number(trimmed);
+    if (Number.isInteger(idx) && idx >= 0 && idx < status.tabs.length) {
+      return status.tabs[idx];
+    }
+    return undefined;
+  }
+  if (status.currentTabKey) {
+    const current = status.tabs.find((t) => t.tabKey === status.currentTabKey);
+    if (current) return current;
+  }
+  return status.tabs.length === 1 ? status.tabs[0] : undefined;
+}
+
+function createLoopinMcpServer(
+  stub: DurableObjectStub<UserDO>,
+  userSub: string,
+  options: HostedMcpOptions = {},
+): McpServer {
   const server = new McpServer({ name: "loopin", version: "0.1.0" }, {
     instructions: "This is hosted MCP. Use it only if the open-source CLI cannot run and the user has opted in. " +
       "The service can read shared URLs, titles, commands and results. Prefer the encrypted CLI or local stdio (loopin mcp). " +
       SKILLS_INSTRUCTIONS,
   });
   registerSkills(server);
+
+  if (options.reportsStub) {
+    const reportsStub = options.reportsStub;
+    registerProblemReportTools(server, {
+      async submit(input) {
+        let browsers: ProblemReportBrowserInfo[] | undefined;
+        try {
+          const list = await stub.listBrowsers();
+          browsers = list.map((b) => ({
+            prefix: b.browserPrefix,
+            name: b.browserName,
+            authMode: "hosted" as const,
+            evaluationApi: b.evaluationApi,
+            online: true,
+          }));
+        } catch {
+          // Safe diagnostics are best-effort so reporting still works if browsers are unreachable.
+        }
+
+        const wantPageContext = Boolean(
+          input.includeTabUrl || input.includeSnapshot || input.includeScreenshot,
+        );
+        let attachments: ProblemReportAttachmentsInput | undefined;
+
+        if (wantPageContext) {
+          const status = await stub.getStatus(userSub);
+          const tab = resolveHostedTab(status, input.tab);
+          if (!tab) {
+            throw new Error(
+              input.tab !== undefined
+                ? `Cannot attach page context: no shared tab matches "${input.tab}".`
+                : "Cannot attach page context: no shared tab is currently selected.",
+            );
+          }
+          attachments = {
+            ...(tab.url ? { tabUrl: tab.url.slice(0, 4096) } : {}),
+            ...(tab.title ? { tabTitle: tab.title.slice(0, 512) } : {}),
+            tabShareId: tab.shareId,
+          };
+
+          if (input.includeSnapshot) {
+            const snap = await stub.executeCommand({
+              tabKey: tab.tabKey,
+              command: { type: "browser_snapshot" },
+            });
+            if (snap.status !== "completed" || snap.result?.type !== "snapshot") {
+              throw new Error(
+                `Cannot attach snapshot: ${snap.error?.message ?? "snapshot command did not complete"}`,
+              );
+            }
+            attachments.snapshotYaml = snap.result.yaml.slice(0, MAX_REPORT_SNAPSHOT_CHARS);
+            if (snap.result.url) attachments.tabUrl = snap.result.url.slice(0, 4096);
+            if (snap.result.title) attachments.tabTitle = snap.result.title.slice(0, 512);
+          }
+
+          if (input.includeScreenshot) {
+            const shot = await stub.executeCommand({
+              tabKey: tab.tabKey,
+              command: { type: "browser_take_screenshot" },
+            });
+            if (shot.status !== "completed" || shot.result?.type !== "screenshot") {
+              throw new Error(
+                `Cannot attach screenshot: ${shot.error?.message ?? "screenshot command did not complete"}`,
+              );
+            }
+            if (shot.result.base64.length > MAX_REPORT_SCREENSHOT_BASE64_CHARS) {
+              throw new Error("Cannot attach screenshot: image exceeds maximum report size (4 MB).");
+            }
+            attachments.screenshot = {
+              mimeType: shot.result.mimeType,
+              base64: shot.result.base64,
+            };
+          }
+        }
+
+        const created = await reportsStub.createReport(userSub, {
+          summary: input.summary,
+          details: input.details,
+          source: "mcp-hosted",
+          diagnostics: {
+            origin: options.origin,
+            authMode: "hosted-oauth",
+            command: input.command,
+            errorCode: input.errorCode,
+            errorMessage: input.errorMessage,
+            browsers,
+          },
+          attachments,
+        });
+        if (!created.ok) {
+          throw new Error(
+            `Rate limit exceeded: too many problem reports submitted in the last hour. Try again in ${created.retryAfterSec}s.`,
+          );
+        }
+        return created.report;
+      },
+      admin: options.isAdmin
+        ? {
+            list: (opts) => reportsStub.listReports(opts),
+            get: (report) => reportsStub.getReport(report, { includeScreenshot: true }),
+            update: (report, update) => reportsStub.updateReport(report, userSub, update),
+          }
+        : undefined,
+    });
+  }
 
   registerBrowserTools(server, {
     browsers: {
@@ -136,8 +283,9 @@ export async function handleMcpRequest(
   request: Request,
   stub: DurableObjectStub<UserDO>,
   userSub: string,
+  options: HostedMcpOptions = {},
 ): Promise<Response> {
-  const server = createLoopinMcpServer(stub, userSub);
+  const server = createLoopinMcpServer(stub, userSub, options);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,

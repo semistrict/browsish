@@ -7,12 +7,14 @@ interface __BaseEnv_Env {
 	EXTENSION_ORIGINS: "chrome-extension://bckkdkglbcghhkppcpdigcpgjccdggig";
 	MIN_EXTENSION_VERSION: "0.3.0";
 	BOUNCER_ORIGIN_SEED: string;
+	BOUNCER_ADMINS?: string;
 	USER_DO: DurableObjectNamespace<import("./src/index").UserDO>;
+	REPORTS_DO: DurableObjectNamespace<import("./src/index").ReportsDO>;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {
 		mainModule: typeof import("./src/index");
-		durableNamespaces: "UserDO";
+		durableNamespaces: "UserDO" | "ReportsDO";
 	}
 	interface Env extends __BaseEnv_Env {}
 }

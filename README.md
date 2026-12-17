@@ -209,6 +209,7 @@ pnpm run deploy:extension # Build dist + .zip/.crx + upload & submit to CWS
 - `browser_evaluate` — Run a function on the selected frame or a target `ref`. See Chrome evaluation above.
 - `browser_done` — Tell the user you have finished in the tab: the page shows a green ✓ with your optional `message` (e.g. "Token created") and the toolbar badge reads `DONE`; any later command clears it
 - `browser_tabs` — Inspect extension connection status and shared tab state
+- `report_problem` — Submit a loopin problem report (`loopin report "<summary>" -m "<details>"`). Sends safe diagnostics only by default; page URL, snapshot, and screenshot are strictly opt-in (`--include-url`, `--include-snapshot`, `--include-screenshot`). Loopin admins can list, inspect, and resolve reports via `loopin reports`, MCP (`loopin_list_reports`, `loopin_get_report`, `loopin_update_report`), or `/admin/reports`.
 
 ## License
 

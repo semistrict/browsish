@@ -60,6 +60,21 @@ export function mcpResourceUri(env: Env): string {
   return `${env.BOUNCER_ORIGIN.replace(/\/+$/, "")}/mcp`;
 }
 
+function configuredAdmins(env: Env): string[] {
+  const raw = (env as { BOUNCER_ADMINS?: string }).BOUNCER_ADMINS;
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const admins: string[] = [];
+  for (const part of raw.split(/[\s,;]+/)) {
+    const email = part.trim().toLowerCase();
+    if (email && !seen.has(email)) {
+      seen.add(email);
+      admins.push(email);
+    }
+  }
+  return admins;
+}
+
 /**
  * Loopin's Bouncer login & consent appearance: matches the site's dark obsidian/blue/green brand
  * (`src/site/page.ts`, `Bricolage Grotesque` + `JetBrains Mono` + ambient blue/green mesh) and the
@@ -141,9 +156,11 @@ export async function handleWellKnownBouncerRequest(
     throw new BouncerError("jwks_error", "Bouncer JWKS does not publish an ML-KEM-768 policy encryption key");
   }
 
+  const admins = configuredAdmins(env);
   const policy: BouncerPolicy & { appearance: BouncerAppearancePolicy } = {
     v: 1,
     name: "loopin",
+    ...(admins.length > 0 ? { admins } : {}),
     native_clients: true,
     appearance: serializeAppearancePolicy(loopinBouncerAppearance(origin)),
   };
@@ -176,23 +193,24 @@ export async function handleWellKnownBouncerRequest(
 /**
  * loopin's Bouncer client. Holding the origin key makes it the web app: `handleRequest` serves
  * `/.well-known/bouncer.json` (loopin's policy sealed to Bouncer), the MCP protected resource
- * metadata, and the extension's token-mode device login, refresh, and logout routes under
- * `/auth`. `nativeClients` lets that device login run under loopin's origin as `client_id`.
- * loopin has no browser sign-in, so cookie sessions are off; the extension calls the routes
- * cross-origin from the origins in `EXTENSION_ORIGINS`.
+ * metadata, browser cookie sign-in for `/admin/reports`, and the extension's token-mode device
+ * login, refresh, and logout routes under `/auth`. `nativeClients` lets device login run under
+ * loopin's origin as `client_id`.
  */
 export function createBouncerClient(
   env: Env,
   options: { fetch?: typeof fetch; cache?: BouncerClientCache } = {},
 ): BouncerClient {
+  const admins = configuredAdmins(env);
   return new BouncerClient({
     issuer: env.BOUNCER_ISSUER,
     origin: env.BOUNCER_ORIGIN,
     originKey: { seed: env.BOUNCER_ORIGIN_SEED },
     name: "loopin",
+    ...(admins.length > 0 ? { admins } : {}),
     nativeClients: true,
     web: {
-      cookieSessions: false,
+      cookieSessions: true,
       deviceLogin: true,
       corsOrigins: env.EXTENSION_ORIGINS.split(",").map((origin) => origin.trim()).filter(Boolean),
       protectedResource: { resource: mcpResourceUri(env), scopesSupported: ["openid"] },

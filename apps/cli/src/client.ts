@@ -144,6 +144,26 @@ export class LoopinRelayClient {
     return this.issuerOverride ?? this.store.load().issuer;
   }
 
+  isAdmin(): boolean {
+    return Boolean(this.store.load().session?.user?.isAdmin);
+  }
+
+  getAuthMode(): "bouncer-cert" | "session-token" | "none" {
+    const session = this.store.load().session;
+    if (!session) return "none";
+    return isCliDeviceSession(session) ? "bouncer-cert" : "session-token";
+  }
+
+  async authorizedFetch(path: string, init: RequestInit = {}): Promise<Response> {
+    const session = await this.ensureValidSession();
+    const headers = new Headers(init.headers);
+    headers.set("Authorization", `Bearer ${this.bearerFor(session)}`);
+    return this.fetchImpl(`${this.getOrigin()}${path}`, {
+      ...init,
+      headers,
+    });
+  }
+
   private deviceBouncer(): BouncerDeviceClient {
     const key = `${this.getOrigin()}|${this.getIssuer()}`;
     if (!this.cachedDeviceBouncer || this.cachedDeviceBouncerKey !== key) {

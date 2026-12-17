@@ -71,5 +71,7 @@ describe("privacy page", () => {
     expect(html).toContain("https://github.com/semistrict/loopin/tree/main/apps/backend");
     expect(html).toContain("Hosted MCP");
     expect(html).toContain("Open in Browsish");
+    expect(html).toContain("Problem reports");
+    expect(html).toContain("report_problem");
   });
 });

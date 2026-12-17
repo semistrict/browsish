@@ -70,7 +70,11 @@ export async function createTestBouncerIdentity(
     );
   }
 
-  function signAccessToken(sub: string, actorType: "user" | "agent" = "user"): string {
+  function signAccessToken(
+    sub: string,
+    actorType: "user" | "agent" = "user",
+    extraClaims: Record<string, unknown> = {},
+  ): string {
     const nowSec = Math.floor(Date.now() / 1000);
     return signJwt(
       { alg: "ML-DSA-65", typ: "at+jwt" },
@@ -84,8 +88,10 @@ export async function createTestBouncerIdentity(
         role: "member",
         roles: ["member"],
         permissions: [],
+        app_role: "member",
         iat: nowSec,
         exp: nowSec + 3600,
+        ...extraClaims,
       },
     );
   }
@@ -124,7 +130,11 @@ export async function createTestBouncerIdentity(
   const introspectionRequests: Array<{ authorization: string | null; form: URLSearchParams }> = [];
 
   /** Mints an opaque `bat_` access token for `sub` (defaults to loopin's MCP resource). */
-  function issueOpaqueAccessToken(sub: string, aud = `${env.BOUNCER_ORIGIN}/mcp`): string {
+  function issueOpaqueAccessToken(
+    sub: string,
+    aud = `${env.BOUNCER_ORIGIN}/mcp`,
+    extraClaims: Record<string, unknown> = {},
+  ): string {
     const nowSec = Math.floor(Date.now() / 1000);
     const token = `bat_${crypto.randomUUID()}`;
     opaqueTokens.set(token, {
@@ -140,25 +150,32 @@ export async function createTestBouncerIdentity(
       app_role: "member",
       iat: nowSec,
       exp: nowSec + 3600,
+      ...extraClaims,
     });
     return token;
   }
 
-  /** user_code -> device_code for every device login started, and device_code -> approving sub. */
+  /** user_code -> device_code for every device login started, and device_code -> approving sub/claims. */
   const deviceCodes = new Map<string, string>();
-  const approvals = new Map<string, string>();
+  const approvals = new Map<string, { sub: string; extraClaims?: Record<string, unknown> }>();
 
   /** Approves the device login showing `userCode` as `sub`. */
-  function approveDevice(userCode: string, sub: string): void {
+  function approveDevice(
+    userCode: string,
+    sub: string,
+    extraClaims?: Record<string, unknown>,
+  ): void {
     const deviceCode = deviceCodes.get(userCode);
     if (!deviceCode) throw new Error(`no device login with user code ${userCode}`);
-    approvals.set(deviceCode, sub);
+    approvals.set(deviceCode, { sub, extraClaims });
   }
 
   function token(form: URLSearchParams): Response | Promise<Response> {
     if (form.get("grant_type") === DEVICE_GRANT) {
-      const sub = approvals.get(form.get("device_code") ?? "");
-      return sub ? tokenResponse(signIdToken(sub), `rt_${sub}`) : oauthError("authorization_pending");
+      const approved = approvals.get(form.get("device_code") ?? "");
+      return approved
+        ? tokenResponse(signIdToken(approved.sub, approved.extraClaims), `rt_${approved.sub}`)
+        : oauthError("authorization_pending");
     }
     if (form.get("grant_type") === "client_credentials") {
       return Response.json({ access_token: APP_TOKEN, token_type: "Bearer", expires_in: 600 });
