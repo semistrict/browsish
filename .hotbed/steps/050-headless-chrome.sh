@@ -9,7 +9,12 @@ v=159.0.8154.59
 dir="${XDG_DATA_HOME:?}/chrome-for-testing"
 bin="$dir/chrome/linux-$v/chrome-linux64/chrome"
 if [ ! -x "$bin" ]; then
-  npx -y @puppeteer/browsers@3.3.1 install "chrome@$v" --path "$dir" >/dev/null
+  pnpm dlx @puppeteer/browsers@3.3.1 install "chrome@$v" --path "$dir" >/dev/null
+fi
+# Chrome for Testing ships its Debian runtime requirements alongside the binary.
+if ldd "$bin" | grep '=> not found'; then
+  sudo apt-get update -qq
+  sudo apt-get satisfy -y --no-install-recommends "$(paste -sd, "${bin%/*}/deb.deps")"
 fi
 mkdir -p "${HOTBED_BIN:?}"
 ln -sf "$bin" "$HOTBED_BIN/chrome"
