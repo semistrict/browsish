@@ -5,6 +5,7 @@ import type { BouncerUser } from "@bouncer/client/device";
 import type { TokenSession } from "@bouncer/client/token";
 import {
   CliIdentitySchema,
+  DEFAULT_BROWSISH_URL,
   generateCliIdentity,
   type CliIdentity,
 } from "@loopin/protocol";
@@ -19,6 +20,7 @@ export { CurrentTabRefSchema, type CurrentTabRef } from "./sessions";
 
 export const DEFAULT_ORIGIN = "https://loopin.semistrict.com";
 export const DEFAULT_BOUNCER_ISSUER = "https://bouncer.semistrict.com";
+export { DEFAULT_BROWSISH_URL };
 
 export interface CliDeviceSession {
   kind: "device";
@@ -35,6 +37,8 @@ export interface CliDeviceSession {
   deviceCertExp: number;
   /** 80-bit JCS fingerprint matching Bouncer's approval & "Your devices" pages. */
   fingerprint: string;
+  /** Additional Bouncer target app origins approved for RFC 8693 token exchange (e.g. Browsish). */
+  delegatedResources?: string[];
 }
 
 export type CliSession = CliDeviceSession | TokenSession;
@@ -58,6 +62,7 @@ export type PairedBrowser = z.infer<typeof PairedBrowserSchema>;
 export interface LoopinCliConfig {
   origin: string;
   issuer: string;
+  browsishUrl?: string;
   session: CliSession | null;
   identity: CliIdentity | null;
   pairedBrowsers: Record<string, PairedBrowser>;
@@ -81,10 +86,11 @@ export function defaultConfigPath(): string {
   return join(base, "loopin", "config.json");
 }
 
-function emptyConfig(origin?: string, issuer?: string): LoopinCliConfig {
+function emptyConfig(origin?: string, issuer?: string, browsishUrl?: string): LoopinCliConfig {
   return {
     origin: (origin || process.env.LOOPIN_ORIGIN || DEFAULT_ORIGIN).replace(/\/+$/, ""),
     issuer: (issuer || process.env.BOUNCER_ISSUER || DEFAULT_BOUNCER_ISSUER).replace(/\/+$/, ""),
+    browsishUrl: (browsishUrl || process.env.BROWSISH_URL || DEFAULT_BROWSISH_URL).replace(/\/+$/, ""),
     session: null,
     identity: null,
     pairedBrowsers: {},
@@ -121,6 +127,11 @@ export function createFileConfigStore(configPath = defaultConfigPath()): ConfigS
             ? raw.issuer
             : process.env.BOUNCER_ISSUER || DEFAULT_BOUNCER_ISSUER
         ).replace(/\/+$/, ""),
+        browsishUrl: (
+          typeof raw.browsishUrl === "string" && raw.browsishUrl.trim()
+            ? raw.browsishUrl
+            : process.env.BROWSISH_URL || DEFAULT_BROWSISH_URL
+        ).replace(/\/+$/, ""),
         session: raw.session ?? null,
         identity: parsedIdentity.success ? parsedIdentity.data : null,
         pairedBrowsers,
@@ -154,7 +165,7 @@ export function createFileConfigStore(configPath = defaultConfigPath()): ConfigS
 
 export function createMemoryConfigStore(initial?: Partial<LoopinCliConfig>): ConfigStore {
   let state: LoopinCliConfig = {
-    ...emptyConfig(initial?.origin, initial?.issuer),
+    ...emptyConfig(initial?.origin, initial?.issuer, initial?.browsishUrl),
     ...initial,
     pairedBrowsers: { ...(initial?.pairedBrowsers ?? {}) },
   };

@@ -101,7 +101,7 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
     }
 
     const { session } = await ctx.store.read();
-    if (!session) {
+    if (!session && !ctx.platform.externalAuth) {
       disconnect();
       return;
     }

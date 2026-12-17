@@ -22,6 +22,7 @@ import {
   type CommandManifestEntry,
 } from "@loopin/protocol";
 import pkg from "../package.json";
+import { runBrowsishCommand } from "./browsish-commands";
 import { LoopinRelayClient, type ExecuteCommandOutcome } from "./client";
 import { createFileConfigStore, isCliDeviceSession, type ConfigStore } from "./config";
 import { getCachedRemoteCommands, resolveManifestCommand } from "./manifest-cache";
@@ -130,7 +131,10 @@ Local website skills:
 Local E2EE MCP Bridge:
   ${cmd} mcp                            Run a local stdio MCP server (Playwright-MCP tools over PQ E2EE)
 
-Browser Commands (end-to-end encrypted):
+Browsish Cloud Browser (same Bouncer login):
+  ${cmd} browsish <status|wake|sleep|snapshot|reset|record|tailscale|tool>
+
+Browser Commands (end-to-end encrypted + Browsish):
   ${cmd} browsers                       List available browsers and their IDs
   ${cmd} tabs                           List shared tabs across connected browsers
   ${cmd} select <index | shareId>       Select a tab and print its snapshot
@@ -632,6 +636,9 @@ export async function runCli(
         case "mcp":
           await runStdioMcpServer(client);
           return 0;
+
+        case "browsish":
+          return await runBrowsishCommand(client, rest, { cmd, json: globals.json, io });
 
         case "browsers": {
           const browsers = await client.listBrowsers();

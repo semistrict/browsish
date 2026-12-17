@@ -1,5 +1,10 @@
 /** The popup's requests to the agent, each answered with a fresh state snapshot. */
-import { formatKeyFingerprint, formatPairingToken, generatePairingSecret } from "@loopin/protocol";
+import {
+  formatKeyFingerprint,
+  formatPairingToken,
+  generatePairingSecret,
+  hasDelegatedResource,
+} from "@loopin/protocol";
 import type {
   ActivePairingSnapshot,
   AgentRequest,
@@ -65,7 +70,10 @@ export function createRequestHandler(
       backendUrl: config.backendUrl,
       bouncerIssuer: config.bouncerIssuer,
       browsishUrl: config.browsishUrl,
-      browsishSignedIn: Boolean(browsishSession),
+      browsishSignedIn:
+        Boolean(browsishSession) ||
+        (isDeviceSession(state.session) &&
+          hasDelegatedResource(state.session.delegatedResources, config.browsishUrl)),
       lastBrowsishHandoff: browsish.lastHandoff,
       activeBrowsishHandoff: browsish.activeHandoff,
       ...(requestedHandoff !== undefined ? { browsishHandoff: requestedHandoff } : {}),

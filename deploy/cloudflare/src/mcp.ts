@@ -2,12 +2,17 @@
 // Combines per-user browser instance management tools with the real
 // @playwright/mcp browser automation & screenshot tools.
 
+import { BROWSISH_INSTANCE_TOOLS as SHARED_BROWSISH_INSTANCE_TOOLS } from "@loopin/mcp-tools/browsish-tools";
+import { SERVED_SKILLS } from "@loopin/mcp-tools/skills-data";
 import {
   CONTAINER_MCP_TOOLS,
   PLAYWRIGHT_MCP_VERSION,
   CONTAINER_TOOL_NAMES,
   type McpToolDefinition,
 } from "./container_tools.ts";
+
+const MCP_SKILLS_EXTENSION = "io.modelcontextprotocol/skills";
+const MCP_SKILLS_CACHE = { ttlMs: 3_600_000, cacheScope: "public" } as const;
 
 export const MCP_SUPPORTED_PROTOCOL_VERSIONS = [
   "2025-11-25",
@@ -30,295 +35,7 @@ export const MCP_INSTRUCTIONS = [
   "Use browsish_get_collab, browsish_inspect_elements_at, and browsish_collab_action to read multiplayer page markup (comment pins, arrows, rectangles, pen/highlighter strokes, text labels) and tab chat, inspect exact shape dimensions and the live DOM elements underneath comment points or arrow tips, and reply to or resolve comments.",
 ].join(" ");
 
-export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = [
-  {
-    name: "browsish_get_browser",
-    description:
-      "Inspect the authenticated user's persistent Browsish browser, including running state, open tabs (when running), active viewer count, saved profile size, and fresh read/write + read-only URLs. A URL opens on a new device only within 10 minutes, then keeps working on the devices that opened it in time; call again for fresh ones.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        wake: {
-          type: "boolean",
-          description: "Whether to boot the container immediately if it is sleeping (default: false).",
-        },
-      },
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Get browser status",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "browsish_snapshot_browser",
-    description:
-      "Capture an immediate live profile checkpoint (cookies, tabs, storage) to R2 without stopping the running browser container.",
-    inputSchema: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Snapshot browser profile",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "browsish_sleep_browser",
-    description:
-      "Cleanly quiesce Chromium, save the browser profile to R2, and stop the container immediately to save resources.",
-    inputSchema: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Sleep browser",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "browsish_reset_browser",
-    description:
-      "Stop the browser container and permanently wipe its saved data directory (cookies, logins, localStorage, extensions, history, and open tabs) so the next start begins with a fresh Chromium profile.",
-    inputSchema: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Reset browser data directory",
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "browsish_start_video_recording",
-    description:
-      "Start recording video (MP4 or WebM) of the active browser tab using Chrome DevTools screencast + ffmpeg. When finished, call browsish_stop_video_recording to upload the recording to R2 and get a signed download URL.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        format: {
-          type: "string",
-          enum: ["mp4", "webm"],
-          description: "Output video container format (default: 'mp4', H.264/yuv420p faststart).",
-        },
-        fps: {
-          type: "number",
-          description: "Frames per second (5-30, default: 15).",
-        },
-        quality: {
-          type: "number",
-          description: "JPEG screencast capture quality (30-100, default: 80).",
-        },
-        max_width: {
-          type: "number",
-          description: "Optional maximum video width in pixels (320-3840).",
-        },
-        max_height: {
-          type: "number",
-          description: "Optional maximum video height in pixels (240-2160).",
-        },
-        max_duration_sec: {
-          type: "number",
-          description: "Safety auto-stop duration in seconds (5-900, default: 300).",
-        },
-      },
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Start video recording",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "browsish_stop_video_recording",
-    description:
-      "Stop the active video recording on the browser, finalize encoding, upload the video to R2, and return its recordingId and time-limited signed download URL.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        recording_id: {
-          type: "string",
-          description: "Optional recordingId returned by browsish_start_video_recording to verify which recording is stopped.",
-        },
-        expires_in_seconds: {
-          type: "number",
-          description: "Signed download URL lifetime in seconds (60-604800, default: 3600 = 1 hour).",
-        },
-      },
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Stop video recording & upload to R2",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "browsish_list_recordings",
-    description:
-      "List the authenticated user's saved R2 video recordings (newest first) and any active recordings currently in progress.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        limit: {
-          type: "number",
-          description: "Maximum number of saved recordings to return (1-200, default: 20).",
-        },
-      },
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "List video recordings",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "browsish_get_recording_url",
-    description:
-      "Generate a fresh time-limited signed download/streaming URL for a previously captured video recording stored in R2.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        recording_id: {
-          type: "string",
-          description: "The recordingId returned by browsish_stop_video_recording or browsish_list_recordings.",
-        },
-        expires_in_seconds: {
-          type: "number",
-          description: "Signed URL lifetime in seconds (60-604800, default: 3600 = 1 hour).",
-        },
-        download: {
-          type: "boolean",
-          description: "If true, sets Content-Disposition: attachment so browsers download the file instead of playing inline (default: false).",
-        },
-      },
-      required: ["recording_id"],
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Get signed recording download URL",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "browsish_delete_recording",
-    description:
-      "Permanently delete a saved video recording from R2 and remove it from the user's recordings list.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        recording_id: {
-          type: "string",
-          description: "The recordingId to delete.",
-        },
-      },
-      required: ["recording_id"],
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Delete video recording",
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "browsish_tailscale_status",
-    description:
-      "Inspect the user's account-wide Tailscale configuration, connected tailnet, selected exit node, discovered residential/exit nodes, and optionally the live egress IP.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        check_egress_ip: {
-          type: "boolean",
-          description: "If true and a browser is running, also probe the live outbound egress IP address (default: false).",
-        },
-      },
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Get Tailscale status",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "browsish_tailscale_configure",
-    description:
-      "Configure or update Tailscale for the user's Browsish browser using a reusable/ephemeral Tailscale auth key (tskey-auth-...) and/or select an exit node (or pass empty string '' for direct Cloudflare egress).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        auth_key: {
-          type: "string",
-          description: "Reusable + ephemeral Tailscale auth key (starts with 'tskey-auth-'). Required on first setup; omit when only changing exit_node.",
-        },
-        exit_node: {
-          type: "string",
-          description: "Exit node IP, hostname, or MagicDNS name to route traffic through, or '' (empty string) for direct egress.",
-        },
-        wake_if_needed: {
-          type: "boolean",
-          description: "If true and the browser is currently sleeping, wake it so Tailscale connects and discovers available exit nodes immediately (default: false).",
-        },
-      },
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Configure Tailscale & exit node",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: true,
-    },
-  },
-  {
-    name: "browsish_tailscale_disconnect",
-    description:
-      "Disconnect Tailscale, clear the saved auth key, and switch the browser back to direct egress.",
-    inputSchema: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-    annotations: {
-      title: "Disconnect Tailscale",
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: true,
-      openWorldHint: true,
-    },
-  },
-];
+export const BROWSISH_INSTANCE_TOOLS: readonly McpToolDefinition[] = SHARED_BROWSISH_INSTANCE_TOOLS;
 
 export const ALL_MCP_TOOLS: readonly McpToolDefinition[] = [
   ...BROWSISH_INSTANCE_TOOLS,
@@ -753,6 +470,8 @@ async function handleSingleRpcMessage(
           protocolVersion,
           capabilities: {
             tools: { listChanged: false },
+            resources: { subscribe: false, listChanged: false },
+            extensions: { [MCP_SKILLS_EXTENSION]: {} },
           },
           serverInfo: {
             ...MCP_SERVER_INFO,
@@ -793,7 +512,75 @@ async function handleSingleRpcMessage(
     }
 
     case "resources/list": {
-      return { response: jsonRpcResult(id, { resources: [] }), isInitialize: false };
+      const resources = SERVED_SKILLS.flatMap((skill) =>
+        skill.files.map((file) => ({
+          uri: file.uri,
+          name: file.uri === skill.uri ? skill.frontmatter.name : file.uri,
+          mimeType: file.mimeType,
+          ...(file.uri === skill.uri ? { description: skill.frontmatter.description } : {}),
+        })),
+      );
+      return { response: jsonRpcResult(id, { resources }), isInitialize: false };
+    }
+
+    case "resources/read": {
+      const params = asObject(msg.params);
+      const uri = typeof params.uri === "string" ? params.uri : "";
+      for (const skill of SERVED_SKILLS) {
+        const file = skill.files.find((f) => f.uri === uri);
+        if (file) {
+          return {
+            response: jsonRpcResult(id, {
+              contents: [{ uri: file.uri, mimeType: file.mimeType, text: file.text }],
+            }),
+            isInitialize: false,
+          };
+        }
+      }
+      return {
+        response: jsonRpcError(id, -32602, `Resource not found: ${uri}`),
+        isInitialize: false,
+      };
+    }
+
+    case "skills/list": {
+      const skills = SERVED_SKILLS.map((skill) => ({
+        uri: skill.uri,
+        frontmatter: skill.frontmatter,
+        resources: skill.files.map(({ uri, digest, size }) => ({ uri, digest, size })),
+      }));
+      return {
+        response: jsonRpcResult(id, {
+          resultType: "complete",
+          skills,
+          ...MCP_SKILLS_CACHE,
+        }),
+        isInitialize: false,
+      };
+    }
+
+    case "skills/get": {
+      const params = asObject(msg.params);
+      const uri = typeof params.uri === "string" ? params.uri : "";
+      const skill = SERVED_SKILLS.find((s) => s.uri === uri);
+      if (!skill) {
+        return {
+          response: jsonRpcError(id, -32602, `No skill is served at ${uri}`),
+          isInitialize: false,
+        };
+      }
+      return {
+        response: jsonRpcResult(id, {
+          resultType: "complete",
+          skill: {
+            uri: skill.uri,
+            frontmatter: skill.frontmatter,
+            resources: skill.files.map(({ uri: fileUri, digest, size }) => ({ uri: fileUri, digest, size })),
+          },
+          ...MCP_SKILLS_CACHE,
+        }),
+        isInitialize: false,
+      };
     }
 
     case "resources/templates/list": {

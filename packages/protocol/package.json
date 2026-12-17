@@ -17,7 +17,7 @@
     "test": "node scripts/generate-evaluation.mjs --check && vitest run"
   },
   "dependencies": {
-    "@bouncer/client": "^0.8.0",
+    "@bouncer/client": "^0.20.0",
     "@noble/post-quantum": "^0.7.1",
     "zod": "^4.6.7"
   },

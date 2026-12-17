@@ -12,6 +12,7 @@ import {
   HandoffSessionResponseSchema,
   base64UrlDecode,
   buildBrowserDeviceKeys,
+  hasDelegatedResource,
   sealSessionHandoffEnvelope,
   type HandoffPubkeyResponse,
   type HandoffSessionResponse,
@@ -22,9 +23,9 @@ import type {
   BrowsishHandoffStage,
   LastBrowsishHandoff,
 } from "../agent-api";
-import type { DeviceSession, PendingDeviceLogin, TabDescriptor } from "../state/store";
+import { isDeviceSession, type DeviceSession, type PendingDeviceLogin, type TabDescriptor } from "../state/store";
 import type { AgentContext } from "./context";
-import { authResultToDeviceSession, isRefusal } from "./session";
+import { authResultToDeviceSession, isRefusal, type SessionManager } from "./session";
 
 const SESSION_REFRESH_MARGIN_MS = 60_000;
 const RESUME_POLL_DELAY_MS = 1_500;
@@ -152,7 +153,10 @@ async function readErrorBody(res: Response): Promise<{ error?: string; code?: st
   }
 }
 
-export function createBrowsishHandoff(ctx: AgentContext): BrowsishHandoff {
+export function createBrowsishHandoff(
+  ctx: AgentContext,
+  deps: { session?: SessionManager } = {},
+): BrowsishHandoff {
   const { store, config, platform } = ctx;
   const browsishBouncer = new BouncerDeviceClient({
     clientId: config.browsishUrl,
@@ -161,7 +165,8 @@ export function createBrowsishHandoff(ctx: AgentContext): BrowsishHandoff {
 
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let polling = false;
-  let refreshInFlight: Promise<DeviceSession | null> | null = null;
+  let refreshInFlight: Promise<string | null> | null = null;
+  let cachedDelegatedToken: { accessToken: string; expiresAt: number } | null = null;
   let lastHandoff: LastBrowsishHandoff | null = null;
   let cachedPubkey: { pubkey: HandoffPubkeyResponse; fetchedAt: number } | null = null;
   let warmPubkeyInFlight: Promise<HandoffPubkeyResponse> | null = null;
@@ -295,7 +300,39 @@ export function createBrowsishHandoff(ctx: AgentContext): BrowsishHandoff {
     scheduleNextPoll(nextDelayMs);
   };
 
-  const refreshSession = async (force: boolean): Promise<DeviceSession | null> => {
+  const exchangeDelegatedAccessToken = async (force: boolean): Promise<string | null> => {
+    if (!deps.session) return null;
+    if (!force && cachedDelegatedToken && cachedDelegatedToken.expiresAt - Date.now() > SESSION_REFRESH_MARGIN_MS) {
+      return cachedDelegatedToken.accessToken;
+    }
+    const { session: stored } = await store.read();
+    if (!isDeviceSession(stored) || !hasDelegatedResource(stored.delegatedResources, config.browsishUrl)) {
+      cachedDelegatedToken = null;
+      return null;
+    }
+    const live = (await deps.session.getValidSession()) ?? stored;
+    if (!isDeviceSession(live) || !hasDelegatedResource(live.delegatedResources, config.browsishUrl)) {
+      cachedDelegatedToken = null;
+      return null;
+    }
+    try {
+      const exchanged = await deps.session.deviceBouncer.exchangeForApp({
+        refreshToken: live.refreshToken,
+        resource: config.browsishUrl,
+      });
+      cachedDelegatedToken = {
+        accessToken: exchanged.accessToken,
+        expiresAt: Date.now() + exchanged.expiresIn * 1000,
+      };
+      return exchanged.accessToken;
+    } catch (err) {
+      cachedDelegatedToken = null;
+      if (isRefusal(err)) return null;
+      throw new Error("Unable to authenticate with Browsish. Please check your connection.");
+    }
+  };
+
+  const refreshLegacySession = async (force: boolean): Promise<DeviceSession | null> => {
     const { browsishSession } = await store.read();
     if (!browsishSession) return null;
     if (!force && browsishSession.expiresAt - Date.now() > SESSION_REFRESH_MARGIN_MS) {
@@ -319,13 +356,20 @@ export function createBrowsishHandoff(ctx: AgentContext): BrowsishHandoff {
     }
   };
 
-  const getValidSession = async (forceRefresh = false): Promise<DeviceSession> => {
+  const resolveAccessToken = async (force: boolean): Promise<string | null> => {
+    const delegated = await exchangeDelegatedAccessToken(force);
+    if (delegated) return delegated;
+    const legacy = await refreshLegacySession(force);
+    return legacy?.accessToken ?? null;
+  };
+
+  const getValidAccessToken = async (forceRefresh = false): Promise<string> => {
     if (!forceRefresh && refreshInFlight) {
       const existing = await refreshInFlight;
       if (!existing) throw new HandoffAuthError("Sign in to Browsish first to hand off this tab.");
       return existing;
     }
-    refreshInFlight = refreshSession(forceRefresh);
+    refreshInFlight = resolveAccessToken(forceRefresh);
     try {
       const result = await refreshInFlight;
       if (!result) throw new HandoffAuthError("Sign in to Browsish first to hand off this tab.");
@@ -439,22 +483,23 @@ export function createBrowsishHandoff(ctx: AgentContext): BrowsishHandoff {
     }
   };
 
-  /** Fetches a valid session + container pubkey, retrying once on 401 via token refresh. */
+  /** Fetches a valid access token + container pubkey, retrying once on 401 via token refresh. */
   const prepareSessionAndPubkey = async (
     options: { allowCache: boolean; signal?: AbortSignal },
-  ): Promise<{ session: DeviceSession; pubkey: HandoffPubkeyResponse }> => {
-    let session = await raceWithSignal(getValidSession(false), options.signal);
+  ): Promise<{ accessToken: string; pubkey: HandoffPubkeyResponse }> => {
+    let accessToken = await raceWithSignal(getValidAccessToken(false), options.signal);
     try {
-      const pubkey = await acquirePubkey(session.accessToken, options);
-      return { session, pubkey };
+      const pubkey = await acquirePubkey(accessToken, options);
+      return { accessToken, pubkey };
     } catch (err) {
       if (err instanceof HandoffAuthError) {
-        session = await raceWithSignal(getValidSession(true), options.signal);
+        accessToken = await raceWithSignal(getValidAccessToken(true), options.signal);
         try {
-          const pubkey = await fetchPubkey(session.accessToken, options.signal);
-          return { session, pubkey };
+          const pubkey = await fetchPubkey(accessToken, options.signal);
+          return { accessToken, pubkey };
         } catch (retryErr) {
           if (retryErr instanceof HandoffAuthError) {
+            cachedDelegatedToken = null;
             await store.saveBrowsishSession(null);
             throw new HandoffAuthError("Your Browsish session expired. Click Connect to sign in again.");
           }
@@ -465,10 +510,10 @@ export function createBrowsishHandoff(ctx: AgentContext): BrowsishHandoff {
     }
   };
 
-  /** Uploads a captured payload given an already-prepared session + pubkey, handling 409 and 401 retries. */
+  /** Uploads a captured payload given an already-prepared access token + pubkey, handling 409 and 401 retries. */
   const uploadPayload = async (
     payload: SessionHandoffPayload,
-    initial: { session: DeviceSession; pubkey: HandoffPubkeyResponse },
+    initial: { accessToken: string; pubkey: HandoffPubkeyResponse },
     signal?: AbortSignal,
   ): Promise<HandoffSessionResponse> => {
     const attemptWithPubkey = async (
@@ -491,15 +536,16 @@ export function createBrowsishHandoff(ctx: AgentContext): BrowsishHandoff {
     };
 
     try {
-      return await attemptWithPubkey(initial.session.accessToken, initial.pubkey, true);
+      return await attemptWithPubkey(initial.accessToken, initial.pubkey, true);
     } catch (err) {
       if (err instanceof HandoffAuthError) {
-        const refreshed = await raceWithSignal(getValidSession(true), signal);
+        const refreshedToken = await raceWithSignal(getValidAccessToken(true), signal);
         try {
-          const freshPubkey = await fetchPubkey(refreshed.accessToken, signal);
-          return await attemptWithPubkey(refreshed.accessToken, freshPubkey, true);
+          const freshPubkey = await fetchPubkey(refreshedToken, signal);
+          return await attemptWithPubkey(refreshedToken, freshPubkey, true);
         } catch (retryErr) {
           if (retryErr instanceof HandoffAuthError) {
+            cachedDelegatedToken = null;
             await store.saveBrowsishSession(null);
             throw new HandoffAuthError("Your Browsish session expired. Click Connect to sign in again.");
           }
@@ -781,6 +827,7 @@ export function createBrowsishHandoff(ctx: AgentContext): BrowsishHandoff {
     async signOut() {
       stop();
       cachedPubkey = null;
+      cachedDelegatedToken = null;
       warmPubkeyInFlight = null;
       const { browsishSession } = await store.read();
       if (browsishSession) {
@@ -798,11 +845,13 @@ export function createBrowsishHandoff(ctx: AgentContext): BrowsishHandoff {
     async warm() {
       if (cachedPubkey && Date.now() - cachedPubkey.fetchedAt < PUBKEY_CACHE_TTL_MS) return;
       if (warmPubkeyInFlight) return;
-      const { browsishSession } = await store.read();
-      if (!browsishSession) return;
+      const { session, browsishSession } = await store.read();
+      const canDelegate =
+        isDeviceSession(session) && hasDelegatedResource(session.delegatedResources, config.browsishUrl);
+      if (!browsishSession && !canDelegate) return;
       const work = (async () => {
-        const session = await getValidSession(false);
-        return fetchPubkey(session.accessToken);
+        const accessToken = await getValidAccessToken(false);
+        return fetchPubkey(accessToken);
       })();
       warmPubkeyInFlight = work;
       try {

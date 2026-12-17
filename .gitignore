@@ -9,6 +9,7 @@
 # Node / pnpm / Loopin
 node_modules/
 dist/
+dist-browsish/
 dist-sea/
 .wrangler/
 .dev.vars

@@ -21,6 +21,7 @@ In the commands below, substitute `npx -y @semistrict/loopin` or `node apps/cli/
 Use `loopin browsers` or the MCP tool `browser_list` to find connected browsers, even when no tabs are shared. Each browser has a short ID such as `k`. The tab share IDs for that browser start with the same character.
 
 - Use **Loopin.app** by default. Every tab in the app is shared while signed in. There is no per-tab Stop button. If the app is closed, launch it with `open -b com.semistrict.loopin.browser` and list browsers again.
+- Use **Browsish** (typically browser ID `b`) when the user asks for their cloud browser or headless remote tabs. Every tab in Browsish is accessible directly through `loopin tabs`, `loopin open --browser b`, `loopin snapshot`, etc. (waking automatically when sleeping), and cloud lifecycle/recording/Tailscale controls live under `loopin browsish <status|wake|sleep|snapshot|reset|record|tailscale>`.
 - Use the **Chrome extension** when the user asks for Chrome or an existing Chrome tab. Existing tabs stay private until the user shares them.
 
 Run `loopin inventory --json` or call `browser_inventory` with `{}` for a read-only report by browser. Filter with `--browser k` or `{"browser":"k"}`. Saved site grants allow access on that site. Only live shared tabs can take commands. Paused shares need approval. Unshared tabs show their window, position and active state only. Recent closures cover up to 20 shared tabs this browser session. An older browser reports shares only, with unknown grants and history.

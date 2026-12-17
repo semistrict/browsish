@@ -887,4 +887,30 @@ describe("every-tab sharing (the Mac app)", () => {
 
     expect(announcedIds(socket)).toEqual([]);
   });
+
+  it("auto-signs in via externalAuth (embedded Browsish) and shares open tabs with delegated access_token", async () => {
+    const browser = new FakeBrowser("permanent", PAGE_RUNTIME_VERSION, {
+      tabSharing: "everyTab",
+      externalAuth: {
+        async fetchSession() {
+          return {
+            kind: "delegated",
+            user: { id: "usr_browsish", email: "user@example.com", name: "User", avatarUrl: null },
+            accessToken: "bouncer-delegated-token",
+            expiresAt: Date.now() + 3600_000,
+          };
+        },
+      },
+    });
+    browser.openTab(TAB, TAB_URL, "Docs");
+    const agent = startAgent(browser.platform, { backendUrl: "https://loopin.example.com" });
+    agents.push(agent);
+    await agent.ready;
+
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+    const socket = sockets.at(-1)!;
+    const wsUrl = new URL(socket.url);
+    expect(wsUrl.searchParams.get("access_token")).toBe("bouncer-delegated-token");
+    expect(attachedIds(browser)).toEqual([TAB]);
+  });
 });

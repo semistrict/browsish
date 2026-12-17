@@ -9,7 +9,7 @@ import {
   type UpgradeRequiredMessage,
 } from "@loopin/protocol";
 import type { HostDistribution } from "../platform";
-import { isDeviceSession, type AgentSession } from "../state/store";
+import { isDelegatedSession, isDeviceSession, type AgentSession } from "../state/store";
 import { AGENT_VERSION } from "../version";
 
 /** The backend refuses this release; the user has to update loopin before it reconnects. */
@@ -29,7 +29,7 @@ export type ParsedServerFrame =
 export function buildWsUrl(backendUrl: string, session: AgentSession, browserId: string): string {
   const url = new URL(`${backendUrl}/ws`);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  if (isDeviceSession(session)) {
+  if (isDeviceSession(session) || isDelegatedSession(session)) {
     url.searchParams.set("access_token", session.accessToken);
   } else {
     url.searchParams.set("session_token", session.token);

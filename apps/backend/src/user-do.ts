@@ -1061,8 +1061,11 @@ export class UserDO extends DurableObject<Env> {
       .toArray();
     const takenPrefixes = new Set(taken.map((b) => b.prefix));
     const free = [...BASE32_ALPHABET].filter((p) => !takenPrefixes.has(p));
+    // Keep "b" free for Browsish whenever other prefixes are available.
+    const preferredFree = free.filter((p) => p !== "b");
+    const pool = preferredFree.length > 0 ? preferredFree : free;
 
-    let prefix = free[Math.floor(Math.random() * free.length)];
+    let prefix = pool[Math.floor(Math.random() * pool.length)];
     if (prefix === undefined) {
       const online = new Set(
         this.ctx

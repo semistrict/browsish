@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite build --config vite.page-runtime.config.ts && vite build --watch",
     "build": "vite build && vite build --config vite.page-runtime.config.ts",
+    "build:browsish": "node scripts/build-browsish.mjs",
     "install:local": "pnpm build && node scripts/install-local.mjs",
     "pack:crx": "pnpm build && node scripts/pack-crx.mjs",
     "cws": "node scripts/cws.mjs",

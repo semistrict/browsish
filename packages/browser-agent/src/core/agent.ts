@@ -73,7 +73,11 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     onStatusChange() {
       void indicators.refresh();
     },
-    shouldReconnect: async () => Boolean((await store.read()).session),
+    shouldReconnect: async () => {
+      if ((await store.read()).session) return true;
+      if (platform.externalAuth) startExternalAuthPoll();
+      return false;
+    },
   });
 
   const indicators = createActivityIndicators(ctx, () => connection.status);
@@ -90,7 +94,7 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     deviceBouncer: session.deviceBouncer,
     onApproved: () => connection.ensureConnected(),
   });
-  const browsish = createBrowsishHandoff(ctx);
+  const browsish = createBrowsishHandoff(ctx, { session });
   const requests = createRequestHandler(ctx, {
     connection,
     session,
@@ -139,18 +143,52 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     );
   }
 
+  let externalAuthPollTimer: ReturnType<typeof setInterval> | null = null;
+  const clearExternalAuthPoll = () => {
+    if (externalAuthPollTimer !== null) {
+      clearInterval(externalAuthPollTimer);
+      externalAuthPollTimer = null;
+    }
+  };
+
+  const startExternalAuthPoll = () => {
+    if (!platform.externalAuth || externalAuthPollTimer !== null) return;
+    externalAuthPollTimer = setInterval(() => {
+      void syncExternalAuth();
+    }, 5_000);
+  };
+
+  const syncExternalAuth = async (): Promise<boolean> => {
+    if (!platform.externalAuth) return false;
+    const valid = await session.getValidSession();
+    if (!valid) return false;
+    clearExternalAuthPoll();
+    await sharedTabs.shareOpenTabs();
+    await indicators.refresh();
+    await connection.ensureConnected();
+    return true;
+  };
+
   const ready = (async () => {
     await sharedTabs.forgetClosed();
+    if (platform.externalAuth) {
+      await session.getValidSession();
+    }
     await sharedTabs.shareOpenTabs();
     const state = await store.read();
     await indicators.refresh();
-    if (state.session) await connection.ensureConnected();
+    if (state.session) {
+      await connection.ensureConnected();
+    } else if (platform.externalAuth) {
+      startExternalAuthPoll();
+    }
   })();
 
   return {
     ready,
     handleRequest: requests.handle,
     stop() {
+      clearExternalAuthPoll();
       for (const unsubscribe of subscriptions) unsubscribe();
       deviceLogin.stop();
       browsish.stop();

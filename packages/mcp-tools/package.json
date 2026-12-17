@@ -8,6 +8,14 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./browsish-tools": {
+      "types": "./src/browsish-tools.ts",
+      "default": "./src/browsish-tools.ts"
+    },
+    "./skills-data": {
+      "types": "./src/skills.generated.ts",
+      "default": "./src/skills.generated.ts"
     }
   },
   "scripts": {

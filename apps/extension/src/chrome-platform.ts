@@ -7,6 +7,7 @@ import {
   type AgentResponse,
   type BrowserPlatform,
   type BrowsishHandoffProgress,
+  type DelegatedSession,
   type HostDistribution,
   type PageScripting,
   type ToolbarIndicator,
@@ -43,87 +44,93 @@ function requirePackagedAction(method: string) {
   if (method === "evaluate") throw new Error("Chrome evaluation requires the sandbox.");
 }
 
-const chromeScripting: PageScripting = {
-  async ensureRuntime(tabId, version) {
-    const [check] = await chrome.scripting.executeScript({
-      target: { tabId },
-      world: "MAIN",
-      func: isPageRuntimeCurrent,
-      args: [version],
-    });
-    if (check?.result !== true) {
-      await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", files: ["page-runtime.js"] });
-    }
-    // activeTab cannot register content scripts, so the Stop listener goes in with the runtime,
-    // once per document (it is idempotent).
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      world: "ISOLATED",
-      func: installStopBridgeInPage,
-      args: [STOP_EVENT_NAME, STOP_MESSAGE_TYPE],
-    });
-  },
-
-  async ensureAllFrames(tabId, version) {
-    const checks = await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      world: "MAIN",
-      func: isPageRuntimeCurrent,
-      args: [version],
-    });
-    const frameIds: number[] = [];
-    const staleFrameIds: number[] = [];
-    for (const entry of checks) {
-      if (typeof entry.frameId !== "number") continue;
-      if (!frameIds.includes(entry.frameId)) frameIds.push(entry.frameId);
-      if (entry.result !== true && !staleFrameIds.includes(entry.frameId)) {
-        staleFrameIds.push(entry.frameId);
-      }
-    }
-    if (staleFrameIds.length > 0) {
-      await chrome.scripting.executeScript({
-        target: { tabId, frameIds: staleFrameIds },
+function createChromeScripting(installStopBridge: boolean): PageScripting {
+  return {
+    async ensureRuntime(tabId, version) {
+      const [check] = await chrome.scripting.executeScript({
+        target: { tabId },
         world: "MAIN",
-        files: ["page-runtime.js"],
+        func: isPageRuntimeCurrent,
+        args: [version],
       });
-    }
-    // Stop overlay only lives on the top frame (frame 0).
-    await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [0] },
-      world: "ISOLATED",
-      func: installStopBridgeInPage,
-      args: [STOP_EVENT_NAME, STOP_MESSAGE_TYPE],
-    });
-    frameIds.sort((a, b) => (a === 0 ? -1 : b === 0 ? 1 : a - b));
-    return frameIds.length > 0 ? frameIds : [0];
-  },
+      if (check?.result !== true) {
+        await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", files: ["page-runtime.js"] });
+      }
+      if (installStopBridge) {
+        // activeTab cannot register content scripts, so the Stop listener goes in with the runtime,
+        // once per document (it is idempotent).
+        await chrome.scripting.executeScript({
+          target: { tabId },
+          world: "ISOLATED",
+          func: installStopBridgeInPage,
+          args: [STOP_EVENT_NAME, STOP_MESSAGE_TYPE],
+        });
+      }
+    },
 
-  async callRuntime(tabId, method, args, whenMissing, frameId) {
-    requirePackagedAction(method);
-    const [res] = await chrome.scripting.executeScript({
-      target: frameId !== undefined ? { tabId, frameIds: [frameId] } : { tabId },
-      world: "MAIN",
-      func: invokePageRuntime,
-      args: [method, args, whenMissing],
-    });
-    return res?.result;
-  },
+    async ensureAllFrames(tabId, version) {
+      const checks = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        world: "MAIN",
+        func: isPageRuntimeCurrent,
+        args: [version],
+      });
+      const frameIds: number[] = [];
+      const staleFrameIds: number[] = [];
+      for (const entry of checks) {
+        if (typeof entry.frameId !== "number") continue;
+        if (!frameIds.includes(entry.frameId)) frameIds.push(entry.frameId);
+        if (entry.result !== true && !staleFrameIds.includes(entry.frameId)) {
+          staleFrameIds.push(entry.frameId);
+        }
+      }
+      if (staleFrameIds.length > 0) {
+        await chrome.scripting.executeScript({
+          target: { tabId, frameIds: staleFrameIds },
+          world: "MAIN",
+          files: ["page-runtime.js"],
+        });
+      }
+      if (installStopBridge) {
+        // Stop overlay only lives on the top frame (frame 0).
+        await chrome.scripting.executeScript({
+          target: { tabId, frameIds: [0] },
+          world: "ISOLATED",
+          func: installStopBridgeInPage,
+          args: [STOP_EVENT_NAME, STOP_MESSAGE_TYPE],
+        });
+      }
+      frameIds.sort((a, b) => (a === 0 ? -1 : b === 0 ? 1 : a - b));
+      return frameIds.length > 0 ? frameIds : [0];
+    },
 
-  async callAllFramesIfPresent(tabId, method, args) {
-    requirePackagedAction(method);
-    const results = await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      world: "MAIN",
-      func: invokePageRuntime,
-      args: [method, args, "skip"],
-    });
-    return results
-      .filter((entry): entry is chrome.scripting.InjectionResult<unknown> & { frameId: number } =>
-        typeof entry.frameId === "number",
-      )
-      .map((entry) => ({ frameId: entry.frameId, result: entry.result }));
-  },
-};
+    async callRuntime(tabId, method, args, whenMissing, frameId) {
+      requirePackagedAction(method);
+      const [res] = await chrome.scripting.executeScript({
+        target: frameId !== undefined ? { tabId, frameIds: [frameId] } : { tabId },
+        world: "MAIN",
+        func: invokePageRuntime,
+        args: [method, args, whenMissing],
+      });
+      return res?.result;
+    },
+
+    async callAllFramesIfPresent(tabId, method, args) {
+      requirePackagedAction(method);
+      const results = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        world: "MAIN",
+        func: invokePageRuntime,
+        args: [method, args, "skip"],
+      });
+      return results
+        .filter((entry): entry is chrome.scripting.InjectionResult<unknown> & { frameId: number } =>
+          typeof entry.frameId === "number",
+        )
+        .map((entry) => ({ frameId: entry.frameId, result: entry.result }));
+    },
+  };
+}
 
 async function setBadgeTextColorSafe(tabId: number | undefined, color: string): Promise<void> {
   if (typeof chrome.action.setBadgeTextColor !== "function") return;
@@ -179,6 +186,68 @@ export const CHROME_WEB_STORE_DISTRIBUTION: HostDistribution = {
   usesBackendUpgradePrompt: true,
 };
 
+/** Pre-installed inside Browsish's cloud Chromium container. */
+export const BROWSISH_EMBEDDED_DISTRIBUTION: HostDistribution = {
+  productName: "Browsish",
+  shortProductName: "Browsish",
+  updateUrl: "https://browsish.semistrict.com",
+  usesBackendUpgradePrompt: false,
+};
+
+export const DEFAULT_BROWSISH_EXTERNAL_AUTH_URL = "http://127.0.0.1:4748/loopin-auth";
+
+export interface ChromePlatformOptions {
+  /** Built for and loaded inside Browsish's cloud Chromium container. */
+  embeddedBrowsish?: boolean;
+  /** Local container endpoint serving the user's delegated Loopin Bouncer token. */
+  externalAuthUrl?: string;
+}
+
+function createBrowsishExternalAuth(
+  authUrl: string,
+): NonNullable<BrowserPlatform["externalAuth"]> {
+  return {
+    async fetchSession(): Promise<DelegatedSession | null> {
+      try {
+        const response = await fetch(authUrl, { cache: "no-store" });
+        if (!response.ok || response.status === 204) return null;
+        const body = (await response.json()) as {
+          user?: unknown;
+          accessToken?: unknown;
+          expiresAt?: unknown;
+        };
+        if (
+          !body ||
+          typeof body.accessToken !== "string" ||
+          !body.accessToken ||
+          typeof body.expiresAt !== "number" ||
+          body.expiresAt <= Date.now() + 5_000 ||
+          !body.user ||
+          typeof body.user !== "object"
+        ) {
+          return null;
+        }
+        const rawUser = body.user as Record<string, unknown>;
+        const id = typeof rawUser.id === "string" ? rawUser.id : "";
+        if (!id) return null;
+        return {
+          kind: "delegated",
+          user: {
+            id,
+            email: typeof rawUser.email === "string" ? rawUser.email : null,
+            name: typeof rawUser.name === "string" ? rawUser.name : null,
+            avatarUrl: typeof rawUser.avatarUrl === "string" ? rawUser.avatarUrl : null,
+          },
+          accessToken: body.accessToken,
+          expiresAt: body.expiresAt,
+        };
+      } catch {
+        return null;
+      }
+    },
+  };
+}
+
 function storageArea(area: chrome.storage.StorageArea): BrowserPlatform["storage"] {
   return {
     get: (keys) => area.get([...keys]),
@@ -187,13 +256,20 @@ function storageArea(area: chrome.storage.StorageArea): BrowserPlatform["storage
   };
 }
 
-export function createChromePlatform(): BrowserPlatform {
+export function createChromePlatform(options: ChromePlatformOptions = {}): BrowserPlatform {
+  const embeddedBrowsish = options.embeddedBrowsish === true;
+  const externalAuthUrl = options.externalAuthUrl ?? DEFAULT_BROWSISH_EXTERNAL_AUTH_URL;
+  const chromeScripting = createChromeScripting(!embeddedBrowsish);
+
   return {
-    browserName: detectBrowserName(),
-    distribution: CHROME_WEB_STORE_DISTRIBUTION,
-    tabAccess: "activeTab",
-    tabSharing: "chosen",
+    browserName: embeddedBrowsish ? "Browsish" : detectBrowserName(),
+    distribution: embeddedBrowsish
+      ? BROWSISH_EMBEDDED_DISTRIBUTION
+      : CHROME_WEB_STORE_DISTRIBUTION,
+    tabAccess: embeddedBrowsish ? "permanent" : "activeTab",
+    tabSharing: embeddedBrowsish ? "everyTab" : "chosen",
     evaluateSnapshot,
+    ...(embeddedBrowsish ? { externalAuth: createBrowsishExternalAuth(externalAuthUrl) } : {}),
 
     storage: storageArea(chrome.storage.local),
     sessionStorage: storageArea(chrome.storage.session),
@@ -209,22 +285,26 @@ export function createChromePlatform(): BrowserPlatform {
         const tab = await chrome.tabs.get(tabId);
         return toTabInfo({ ...tab, id: tabId });
       },
-      async create(url) {
-        const tab = await chrome.tabs.create({ url, active: true });
+      async create(url, createOptions) {
+        const tab = await chrome.tabs.create({ url, active: !createOptions?.background });
         if (tab.id === undefined) throw new Error("Chrome did not return a new tab ID.");
         return toTabInfo({ ...tab, id: tab.id });
       },
-      // Chrome scopes this to the committed top origin and clears it on cross-origin navigation.
-      async requestSiteAccess(tabId) {
-        await chrome.permissions.addHostAccessRequest({ tabId });
-      },
-      async showSiteAccessPopup(tabId) {
-        const tab = await chrome.tabs.get(tabId);
-        if (tab.active && !tab.url) await chrome.action.openPopup({ windowId: tab.windowId });
-      },
-      async cancelSiteAccessRequest(tabId) {
-        await chrome.permissions.removeHostAccessRequest({ tabId });
-      },
+      ...(embeddedBrowsish
+        ? {}
+        : {
+            // Chrome scopes this to the committed top origin and clears it on cross-origin navigation.
+            async requestSiteAccess(tabId: number) {
+              await chrome.permissions.addHostAccessRequest({ tabId });
+            },
+            async showSiteAccessPopup(tabId: number) {
+              const tab = await chrome.tabs.get(tabId);
+              if (tab.active && !tab.url) await chrome.action.openPopup({ windowId: tab.windowId });
+            },
+            async cancelSiteAccessRequest(tabId: number) {
+              await chrome.permissions.removeHostAccessRequest({ tabId });
+            },
+          }),
       async navigate(tabId, url) {
         await chrome.tabs.update(tabId, { url });
       },
@@ -269,30 +349,34 @@ export function createChromePlatform(): BrowserPlatform {
         chrome.runtime.onMessage.addListener(onMessage);
         return () => chrome.runtime.onMessage.removeListener(onMessage);
       },
-      onStopRequested(listener) {
-        const onMessage = (
-          message: RuntimeMessage,
-          sender: chrome.runtime.MessageSender,
-          sendResponse: (response: { ok: true }) => void,
-        ) => {
-          if (message.type !== STOP_MESSAGE_TYPE) return false;
-          if (sender.tab?.id !== undefined) listener(sender.tab.id);
-          sendResponse({ ok: true });
-          return false;
-        };
-        chrome.runtime.onMessage.addListener(onMessage);
-        return () => chrome.runtime.onMessage.removeListener(onMessage);
-      },
-      onBrowsishHandoffReady(listener) {
-        if (!chrome.permissions?.onAdded) return () => undefined;
-        const onAdded = () => {
-          void claimPendingBrowsishHandoff({ requireGranted: true }).then((pending) => {
-            if (pending) listener(pending.tab, pending.handoffId);
-          });
-        };
-        chrome.permissions.onAdded.addListener(onAdded);
-        return () => chrome.permissions.onAdded.removeListener(onAdded);
-      },
+      ...(embeddedBrowsish
+        ? {}
+        : {
+            onStopRequested(listener: (tabId: number) => void) {
+              const onMessage = (
+                message: RuntimeMessage,
+                sender: chrome.runtime.MessageSender,
+                sendResponse: (response: { ok: true }) => void,
+              ) => {
+                if (message.type !== STOP_MESSAGE_TYPE) return false;
+                if (sender.tab?.id !== undefined) listener(sender.tab.id);
+                sendResponse({ ok: true });
+                return false;
+              };
+              chrome.runtime.onMessage.addListener(onMessage);
+              return () => chrome.runtime.onMessage.removeListener(onMessage);
+            },
+            onBrowsishHandoffReady(listener: (tab: import("@loopin/browser-agent").TabDescriptor, handoffId: string) => void) {
+              if (!chrome.permissions?.onAdded) return () => undefined;
+              const onAdded = () => {
+                void claimPendingBrowsishHandoff({ requireGranted: true }).then((pending) => {
+                  if (pending) listener(pending.tab, pending.handoffId);
+                });
+              };
+              chrome.permissions.onAdded.addListener(onAdded);
+              return () => chrome.permissions.onAdded.removeListener(onAdded);
+            },
+          }),
       onHostPermissionsAdded(listener) {
         if (!chrome.permissions?.onAdded) return () => undefined;
         const onAdded = (permissions: chrome.permissions.Permissions) => {
@@ -320,40 +404,48 @@ export function createChromePlatform(): BrowserPlatform {
       return commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
     },
 
-    captureTabSession: (tab) => captureChromeTabSession(tab),
+    ...(embeddedBrowsish
+      ? {}
+      : {
+          captureTabSession: (tab: import("@loopin/browser-agent").TabDescriptor) =>
+            captureChromeTabSession(tab),
 
-    async openBrowsishHandoffTab(handoffId, sourceTab) {
-      const url = chrome.runtime.getURL(`handoff.html?id=${encodeURIComponent(handoffId)}`);
-      let index: number | undefined;
-      let windowId = sourceTab?.windowId;
-      if (sourceTab) {
-        try {
-          const live = await chrome.tabs.get(sourceTab.tabId);
-          index = typeof live.index === "number" ? live.index + 1 : undefined;
-          windowId = live.windowId;
-        } catch {
-          // Source tab metadata unavailable; open at default position
-        }
-      }
-      const created = await chrome.tabs.create({
-        url,
-        active: true,
-        ...(windowId !== undefined ? { windowId } : {}),
-        ...(index !== undefined ? { index } : {}),
-      });
-      if (created?.id === undefined) return null;
-      return { tabId: created.id, windowId: created.windowId };
-    },
+          async openBrowsishHandoffTab(
+            handoffId: string,
+            sourceTab?: import("@loopin/browser-agent").TabDescriptor,
+          ) {
+            const url = chrome.runtime.getURL(`handoff.html?id=${encodeURIComponent(handoffId)}`);
+            let index: number | undefined;
+            let windowId = sourceTab?.windowId;
+            if (sourceTab) {
+              try {
+                const live = await chrome.tabs.get(sourceTab.tabId);
+                index = typeof live.index === "number" ? live.index + 1 : undefined;
+                windowId = live.windowId;
+              } catch {
+                // Source tab metadata unavailable; open at default position
+              }
+            }
+            const created = await chrome.tabs.create({
+              url,
+              active: true,
+              ...(windowId !== undefined ? { windowId } : {}),
+              ...(index !== undefined ? { index } : {}),
+            });
+            if (created?.id === undefined) return null;
+            return { tabId: created.id, windowId: created.windowId };
+          },
 
-    notifyBrowsishHandoffProgress(progress) {
-      try {
-        void chrome.runtime
-          .sendMessage({ type: BROWSISH_HANDOFF_PROGRESS_MESSAGE, progress })
-          .catch(() => undefined);
-      } catch {
-        // Ignore when no extension page is listening
-      }
-    },
+          notifyBrowsishHandoffProgress(progress: BrowsishHandoffProgress) {
+            try {
+              void chrome.runtime
+                .sendMessage({ type: BROWSISH_HANDOFF_PROGRESS_MESSAGE, progress })
+                .catch(() => undefined);
+            } catch {
+              // Ignore when no extension page is listening
+            }
+          },
+        }),
 
     classifyError: classifyChromeError,
     isTransientNavigationError,

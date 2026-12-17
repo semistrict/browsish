@@ -46,6 +46,7 @@ describe("/.well-known/bouncer.json", () => {
       v: 1,
       name: "loopin",
       native_clients: true,
+      trusted_clients: ["https://browsish.semistrict.com"],
       appearance: {
         style: "clean",
         radius: "lg",

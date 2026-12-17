@@ -1,8 +1,11 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z, type ZodTypeAny } from "zod";
 import type { CommandManifestEntry } from "@loopin/protocol";
 import {
+  BROWSISH_INSTANCE_TOOLS,
   BUILTIN_MANIFEST,
+  type BrowsishMcpToolDefinition,
   type SharedTabsListing,
   formatCommandOutcome,
   formatSharedTabs,
@@ -50,6 +53,54 @@ function sharedTabsListing(outcome: TabsListOutcome): SharedTabsListing {
 
 export function formatTabsListMarkdown(outcome: TabsListOutcome): string {
   return formatSharedTabs(sharedTabsListing(outcome));
+}
+
+function jsonSchemaToZodShape(
+  schema: BrowsishMcpToolDefinition["inputSchema"],
+): Record<string, ZodTypeAny> {
+  const required = new Set(schema.required ?? []);
+  const shape: Record<string, ZodTypeAny> = {};
+  for (const [key, raw] of Object.entries(schema.properties)) {
+    const prop = raw as { type?: string; enum?: readonly string[]; description?: string };
+    let field: ZodTypeAny;
+    if (prop.type === "string" && Array.isArray(prop.enum) && prop.enum.length > 0) {
+      field = z.enum(prop.enum as [string, ...string[]]);
+    } else if (prop.type === "number") {
+      field = z.number();
+    } else if (prop.type === "boolean") {
+      field = z.boolean();
+    } else {
+      field = z.string();
+    }
+    if (prop.description) field = field.describe(prop.description);
+    shape[key] = required.has(key) ? field : field.optional();
+  }
+  return shape;
+}
+
+function registerBrowsishCloudTools(server: McpServer, client: LoopinRelayClient): void {
+  for (const tool of BROWSISH_INSTANCE_TOOLS) {
+    server.registerTool(
+      tool.name,
+      {
+        title: tool.annotations?.title ?? tool.name,
+        description: tool.description,
+        inputSchema: jsonSchemaToZodShape(tool.inputSchema),
+        annotations: tool.annotations,
+      },
+      async (args: Record<string, unknown>) => {
+        const res = await client.callBrowsishMcpTool(tool.name, args ?? {});
+        return {
+          content: res.content.map((item) =>
+            item.type === "image" && item.data
+              ? { type: "image" as const, data: item.data, mimeType: item.mimeType ?? "image/png" }
+              : { type: "text" as const, text: item.text ?? "" },
+          ),
+          ...(res.isError ? { isError: true } : {}),
+        };
+      },
+    );
+  }
 }
 
 export function createLocalE2eeMcpServer(
@@ -114,6 +165,10 @@ export function createLocalE2eeMcpServer(
       },
     },
   });
+
+  if (client.hasBrowsishAccess()) {
+    registerBrowsishCloudTools(server, client);
+  }
 
   if (options.extraManifestEntries && options.extraManifestEntries.length > 0) {
     registerManifestTools(server, options.extraManifestEntries, {

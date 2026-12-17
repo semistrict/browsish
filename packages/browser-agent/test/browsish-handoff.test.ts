@@ -621,4 +621,78 @@ describe("Browsish E2EE session handoff", () => {
     expect(openBrowsishHandoffTab).toHaveBeenCalledTimes(1);
     expect(browser.createdTabs).toEqual([]);
   });
+
+  it("exchanges the primary Loopin refresh token via RFC 8693 without a second Browsish login", async () => {
+    const serverKey = await generateHandoffKeyPair();
+    const browser = new FakeBrowser("activeTab", PAGE_RUNTIME_VERSION);
+    const delegatedLoopinSession: DeviceSession = {
+      ...makeDeviceSession("bat_loopin"),
+      refreshToken: "brt_loopin_shared",
+      delegatedResources: [BROWSISH_URL],
+    };
+    browser.storageData.set("loopin_bouncer_session", delegatedLoopinSession);
+    // No separate loopin_browsish_session stored!
+
+    const exchangeForms: URLSearchParams[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "https://bouncer.example.com/oauth/token") {
+          const form = new URLSearchParams(String(init?.body ?? ""));
+          exchangeForms.push(form);
+          expect(form.get("grant_type")).toBe("urn:ietf:params:oauth:grant-type:token-exchange");
+          expect(form.get("client_id")).toBe("https://loopin.example.com");
+          expect(form.get("subject_token")).toBe("brt_loopin_shared");
+          expect(form.get("resource")).toBe(BROWSISH_URL);
+          return Response.json({
+            access_token: "bat_delegated_browsish",
+            issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+            token_type: "Bearer",
+            expires_in: 3600,
+            scope: "openid",
+          });
+        }
+        const auth = new Headers(init?.headers).get("Authorization");
+        if (url === `${BROWSISH_URL}/api/handoff/pubkey`) {
+          expect(auth).toBe("Bearer bat_delegated_browsish");
+          return Response.json({
+            v: HANDOFF_PROTOCOL_VERSION,
+            suite: HANDOFF_CRYPTO_SUITE,
+            keyId: serverKey.keyId,
+            publicKey: serverKey.publicKey,
+          });
+        }
+        if (url === `${BROWSISH_URL}/api/handoff/session`) {
+          expect(auth).toBe("Bearer bat_delegated_browsish");
+          return Response.json({
+            ok: true,
+            tabId: 42,
+            url: "https://app.example.com/inbox",
+            openUrl: `${BROWSISH_URL}/i/tok_sso/`,
+            seeded: { cookies: 1, localStorage: 1, sessionStorage: 1, indexedDbDatabases: 1 },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    agent = startAgent(browser.platform(), {
+      backendUrl: "https://loopin.example.com",
+      bouncerIssuer: "https://bouncer.example.com",
+      browsishUrl: BROWSISH_URL,
+    });
+    await agent.ready;
+
+    const state = await browser.request({ type: "get_state" });
+    expect(state.ok).toBe(true);
+    if (state.ok) {
+      expect(state.data.browsishSignedIn).toBe(true);
+    }
+
+    const res = await browser.request({ type: "browsish_handoff", payload: samplePayload() });
+    expect(res.ok).toBe(true);
+    expect(exchangeForms).toHaveLength(1);
+    expect(browser.createdTabs).toEqual([`${BROWSISH_URL}/i/tok_sso/`]);
+  });
 });

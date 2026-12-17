@@ -18,6 +18,7 @@ import {
   CONTAINER_TOOL_NAMES,
 } from "./src/container_tools.ts";
 import { COLLAB_TOOLS, callCollabTool } from "./container/mcp/collab_tools.mjs";
+import { createLoopinAuthStore, handleLoopinAuthRequest } from "./container/mcp/loopin-auth.mjs";
 import {
   FakeBouncer,
   generateMlDsa65KeyPair,
@@ -845,4 +846,101 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
   });
 }
 
-console.log("ALL MCP + Bouncer OAuth 2.1 + Playwright + Recording + Tailscale + Collab tests passed!");
+// 7. Shared MCP Skills Extension (io.modelcontextprotocol/skills) on /mcp
+{
+  const rpc = async (method, params = {}) => {
+    const res = await handleMcpHttpRequest(
+      new Request("https://browsish.example.com/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      }),
+      { backend: {} },
+    );
+    assert.equal(res.status, 200);
+    return await res.json();
+  };
+
+  const init = await rpc("initialize", { protocolVersion: "2025-11-25" });
+  assert.ok(init.result.capabilities.extensions?.["io.modelcontextprotocol/skills"]);
+
+  const listed = await rpc("skills/list");
+  assert.equal(listed.result.resultType, "complete");
+  assert.ok(listed.result.skills.some((s) => s.uri === "skill://loopin-browser/SKILL.md"));
+
+  const got = await rpc("skills/get", { uri: "skill://loopin-browser/SKILL.md" });
+  assert.equal(got.result.skill.frontmatter.name, "loopin-browser");
+
+  const resources = await rpc("resources/list");
+  assert.ok(resources.result.resources.some((r) => r.uri === "skill://loopin-browser/SKILL.md"));
+
+  const read = await rpc("resources/read", { uri: "skill://loopin-browser/SKILL.md" });
+  assert.ok(read.result.contents[0].text.includes("loopin browser guide"));
+}
+
+// 8. Embedded Loopin extension local auth endpoint (/loopin-auth) security & lifecycle
+{
+  const store = createLoopinAuthStore();
+  const now = 1_800_000_000_000;
+  const empty = await handleLoopinAuthRequest({
+    method: "GET",
+    headers: { origin: "chrome-extension://abcdefghijklmnop" },
+    readBody: async () => ({}),
+    store,
+    now,
+  });
+  assert.equal(empty.status, 204);
+
+  const evilPost = await handleLoopinAuthRequest({
+    method: "POST",
+    headers: { origin: "https://evil.example" },
+    readBody: async () => ({ user: { id: "u1" }, accessToken: "tok", expiresAt: now + 60_000 }),
+    store,
+    now,
+  });
+  assert.equal(evilPost.status, 403);
+
+  const okPost = await handleLoopinAuthRequest({
+    method: "POST",
+    headers: {},
+    readBody: async () => ({
+      user: { id: "usr_1", email: "user@example.com", name: "User", avatarUrl: null },
+      accessToken: "delegated-tok",
+      expiresAt: now + 3_600_000,
+    }),
+    store,
+    now,
+  });
+  assert.equal(okPost.status, 200);
+
+  const evilGet = await handleLoopinAuthRequest({
+    method: "GET",
+    headers: { origin: "https://evil.example" },
+    readBody: async () => ({}),
+    store,
+    now,
+  });
+  assert.equal(evilGet.status, 403);
+
+  const extGet = await handleLoopinAuthRequest({
+    method: "GET",
+    headers: { origin: "chrome-extension://abcdefghijklmnop" },
+    readBody: async () => ({}),
+    store,
+    now,
+  });
+  assert.equal(extGet.status, 200);
+  assert.equal(extGet.body.accessToken, "delegated-tok");
+  assert.equal(extGet.body.user.id, "usr_1");
+
+  const expiredGet = await handleLoopinAuthRequest({
+    method: "GET",
+    headers: { origin: "chrome-extension://abcdefghijklmnop" },
+    readBody: async () => ({}),
+    store,
+    now: now + 3_600_000,
+  });
+  assert.equal(expiredGet.status, 204);
+}
+
+console.log("ALL MCP + Bouncer OAuth 2.1 + Playwright + Recording + Tailscale + Collab + Skills + Loopin Auth tests passed!");

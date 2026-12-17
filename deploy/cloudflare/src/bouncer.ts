@@ -20,11 +20,18 @@ export interface BouncerEnv {
   BOUNCER_WAITLIST_MODE?: string;
   BOUNCER_ADMINS?: string;
   /**
+   * Origin of the Loopin backend allowed to exchange user sessions into Browsish via Bouncer
+   * cross-app delegation (`trusted_clients`). Defaults to `https://loopin.semistrict.com`.
+   */
+  LOOPIN_ORIGIN?: string;
+  /**
    * ML-DSA-65 origin key seed (`bqs_...`). Secret. Its public key is published in
    * `/.well-known/bouncer.json`, and it signs the client assertion on every token request.
    */
   BOUNCER_ORIGIN_SEED?: string;
 }
+
+export const DEFAULT_LOOPIN_ORIGIN = "https://loopin.semistrict.com";
 
 /** Plain, structured-cloneable client config (what `BouncerClient.toConfig()` returns). */
 export type BouncerConfig = Omit<BouncerClientConfig, "fetch">;
@@ -130,6 +137,20 @@ export function resolveBrowsishAppearance(
  * key: the SDK then refuses every Bouncer route and session read loudly, while routes that need
  * no Bouncer (signed instance URLs) keep working.
  */
+function resolveTrustedClients(env: BouncerEnv, normalizedOrigin: string, privateApp: boolean): string[] {
+  if (privateApp) return [];
+  const raw = (env.LOOPIN_ORIGIN ?? "").trim() || DEFAULT_LOOPIN_ORIGIN;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" || parsed.port !== "" || parsed.origin === normalizedOrigin) {
+      return [];
+    }
+    return [parsed.origin];
+  } catch {
+    return [];
+  }
+}
+
 export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerConfig {
   const seed = env.BOUNCER_ORIGIN_SEED?.trim();
   const url = new URL(origin);
@@ -137,6 +158,7 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
   const privateApp = isPrivateOrigin(url);
   const waitlistMode: WaitlistMode =
     env.BOUNCER_WAITLIST_MODE?.trim().toLowerCase() === "app" ? "app" : "bouncer";
+  const trustedClients = resolveTrustedClients(env, normalizedOrigin, privateApp);
   return {
     issuer: resolveIssuer(env),
     origin: normalizedOrigin,
@@ -155,6 +177,7 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
     // (see DEVICE_SIGN_IN_SCRIPT in ui.ts); Bouncer allows device login only for native clients.
     nativeClients: true,
     deviceReturnUris: [DESKTOP_APP_RETURN_URI],
+    ...(trustedClients.length > 0 ? { trustedClients } : {}),
     web: {
       basePath: AUTH_BASE_PATH,
       errorPath: SIGN_IN_ERROR_PATH,

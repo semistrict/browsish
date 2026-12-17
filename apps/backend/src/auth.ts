@@ -1,60 +1,11 @@
 import {
   BouncerClient,
-  BouncerError,
-  WELL_KNOWN_BOUNCER_PATH,
-  bouncerJwksUri,
-  fetchJwks,
-  findPolicyEncryptionKey,
-  generateOriginKeyPair,
-  sealPolicy,
   type BouncerClientCache,
-  type BouncerPolicy,
-  type BouncerWellKnownDocument,
+  type BouncerClientConfig,
 } from "@bouncer/client";
+import { DEFAULT_BROWSISH_URL, delegationResourcesFor } from "@loopin/protocol";
 
-export interface BouncerAppearancePalette {
-  background?: string;
-  card?: string;
-  primary?: string;
-  accent?: string;
-  border?: string;
-}
-
-export interface BouncerAppearanceFonts {
-  display?: string;
-  sans?: string;
-  mono?: string;
-}
-
-/**
- * Bouncer per-app login & consent UI `appearance` configuration (`BouncerClientConfig.appearance`).
- * Kept locally until `@bouncer/client` publishes native `appearance` support in its SDK types and
- * policy serializer.
- */
-export interface BouncerAppearance {
-  style?: "brutal" | "clean" | "flat";
-  radius?: "none" | "sm" | "md" | "lg" | "full";
-  colorScheme?: "auto" | "light" | "dark";
-  backgroundStyle?: "solid" | "gradient" | "mesh";
-  fonts?: BouncerAppearanceFonts;
-  light?: BouncerAppearancePalette;
-  dark?: BouncerAppearancePalette;
-  iconUrl?: string;
-  backgroundImageUrl?: string;
-}
-
-/** Wire format of `appearance` inside the sealed `/.well-known/bouncer.json` policy. */
-export interface BouncerAppearancePolicy {
-  style?: "brutal" | "clean" | "flat";
-  radius?: "none" | "sm" | "md" | "lg" | "full";
-  color_scheme?: "auto" | "light" | "dark";
-  background_style?: "solid" | "gradient" | "mesh";
-  fonts?: BouncerAppearanceFonts;
-  light?: BouncerAppearancePalette;
-  dark?: BouncerAppearancePalette;
-  icon_url?: string;
-  background_image_url?: string;
-}
+export type BouncerAppearance = NonNullable<BouncerClientConfig["appearance"]>;
 
 export function mcpResourceUri(env: Env): string {
   return `${env.BOUNCER_ORIGIN.replace(/\/+$/, "")}/mcp`;
@@ -73,6 +24,12 @@ function configuredAdmins(env: Env): string[] {
     }
   }
   return admins;
+}
+
+function configuredTrustedClients(env: Env): string[] {
+  const browsishOrigin =
+    (env as { BROWSISH_ORIGIN?: string }).BROWSISH_ORIGIN?.trim() || DEFAULT_BROWSISH_URL;
+  return delegationResourcesFor(env.BOUNCER_ORIGIN, browsishOrigin);
 }
 
 /**
@@ -110,104 +67,28 @@ export function loopinBouncerAppearance(origin: string): BouncerAppearance {
   };
 }
 
-function serializeAppearancePolicy(appearance: BouncerAppearance): BouncerAppearancePolicy {
-  const wire: BouncerAppearancePolicy = {};
-  if (appearance.style !== undefined) wire.style = appearance.style;
-  if (appearance.radius !== undefined) wire.radius = appearance.radius;
-  if (appearance.colorScheme !== undefined) wire.color_scheme = appearance.colorScheme;
-  if (appearance.backgroundStyle !== undefined) wire.background_style = appearance.backgroundStyle;
-  if (appearance.fonts !== undefined) wire.fonts = appearance.fonts;
-  if (appearance.light !== undefined) wire.light = appearance.light;
-  if (appearance.dark !== undefined) wire.dark = appearance.dark;
-  if (appearance.iconUrl !== undefined) wire.icon_url = appearance.iconUrl;
-  if (appearance.backgroundImageUrl !== undefined) wire.background_image_url = appearance.backgroundImageUrl;
-  return wire;
-}
-
-/**
- * Serves `/.well-known/bouncer.json` with Loopin's `appearance` included in the sealed policy.
- * Once `@bouncer/client` publishes `BouncerClientConfig.appearance`, remove this wrapper and pass
- * `appearance: loopinBouncerAppearance(env.BOUNCER_ORIGIN)` directly to `new BouncerClient(...)`.
- */
-export async function handleWellKnownBouncerRequest(
-  request: Request,
-  env: Env,
-  options: { fetch?: typeof fetch; cache?: BouncerClientCache } = {},
-): Promise<Response | null> {
-  if (new URL(request.url).pathname !== WELL_KNOWN_BOUNCER_PATH) return null;
-
-  const origin = env.BOUNCER_ORIGIN.replace(/\/+$/, "");
-  const issuer = env.BOUNCER_ISSUER.replace(/\/+$/, "");
-  if (!env.BOUNCER_ORIGIN_SEED) {
-    throw new BouncerError("invalid_config", "ML-DSA-65 seed must be exactly 32 bytes");
-  }
-  const originKey = await generateOriginKeyPair({ seed: env.BOUNCER_ORIGIN_SEED });
-
-  if (request.method !== "GET" && request.method !== "HEAD") {
-    return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
-  }
-
-  const jwks = await fetchJwks(bouncerJwksUri(issuer), {
-    fetch: options.fetch,
-    cache: options.cache?.jwks,
-  });
-  const encryptionKey = findPolicyEncryptionKey(jwks);
-  if (!encryptionKey) {
-    throw new BouncerError("jwks_error", "Bouncer JWKS does not publish an ML-KEM-768 policy encryption key");
-  }
-
-  const admins = configuredAdmins(env);
-  const policy: BouncerPolicy & { appearance: BouncerAppearancePolicy } = {
-    v: 1,
-    name: "loopin",
-    ...(admins.length > 0 ? { admins } : {}),
-    native_clients: true,
-    appearance: serializeAppearancePolicy(loopinBouncerAppearance(origin)),
-  };
-
-  const cacheKey = [
-    issuer,
-    origin,
-    originKey.kid,
-    originKey.wellKnownKey.public_key,
-    encryptionKey.kid,
-    JSON.stringify(policy),
-  ].join(" ");
-
-  let document = options.cache?.wellKnown.get(cacheKey);
-  if (!document) {
-    const sealed = await sealPolicy({ clientId: origin, policy, key: encryptionKey });
-    document = { origin, keys: [originKey.wellKnownKey], policy: sealed };
-    options.cache?.wellKnown.set(cacheKey, document);
-  }
-
-  return new Response(request.method === "HEAD" ? null : JSON.stringify(document), {
-    status: 200,
-    headers: {
-      "Content-Type": "application/json",
-      "Cache-Control": "public, max-age=300",
-    },
-  });
-}
-
 /**
  * loopin's Bouncer client. Holding the origin key makes it the web app: `handleRequest` serves
- * `/.well-known/bouncer.json` (loopin's policy sealed to Bouncer), the MCP protected resource
- * metadata, browser cookie sign-in for `/admin/reports`, and the extension's token-mode device
- * login, refresh, and logout routes under `/auth`. `nativeClients` lets device login run under
- * loopin's origin as `client_id`.
+ * `/.well-known/bouncer.json` (loopin's policy sealed to Bouncer, including `appearance` and
+ * `trusted_clients` for Browsish cross-app delegation), the MCP protected resource metadata,
+ * browser cookie sign-in for `/admin/reports`, and the extension's token-mode device login,
+ * refresh, and logout routes under `/auth`.
  */
 export function createBouncerClient(
   env: Env,
   options: { fetch?: typeof fetch; cache?: BouncerClientCache } = {},
 ): BouncerClient {
   const admins = configuredAdmins(env);
+  const trustedClients = configuredTrustedClients(env);
+  const seed = env.BOUNCER_ORIGIN_SEED?.trim();
   return new BouncerClient({
     issuer: env.BOUNCER_ISSUER,
     origin: env.BOUNCER_ORIGIN,
-    originKey: { seed: env.BOUNCER_ORIGIN_SEED },
+    ...(seed ? { originKey: { seed } } : {}),
     name: "loopin",
+    appearance: loopinBouncerAppearance(env.BOUNCER_ORIGIN),
     ...(admins.length > 0 ? { admins } : {}),
+    ...(trustedClients.length > 0 ? { trustedClients } : {}),
     nativeClients: true,
     web: {
       cookieSessions: true,

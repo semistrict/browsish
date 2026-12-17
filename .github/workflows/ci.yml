@@ -63,7 +63,9 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
       - name: Build
-        run: pnpm build
+        run: |
+          pnpm build
+          pnpm --filter @loopin/extension run build:browsish
 
   test-browsish-workers:
     name: Test Browsish Workers

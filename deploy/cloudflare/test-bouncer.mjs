@@ -722,6 +722,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   assert.equal(openedDocPolicy.request_name, true);
   assert.equal(openedDocPolicy.native_clients, true);
   assert.deepEqual(openedDocPolicy.device_return_uris, ["browsish://signed-in"]);
+  assert.deepEqual(openedDocPolicy.trusted_clients, ["https://loopin.semistrict.com"]);
   assert.equal(openedDocPolicy.appearance?.style, "clean");
   assert.deepEqual(openedDocPolicy.avatar, {
     style: "critter",

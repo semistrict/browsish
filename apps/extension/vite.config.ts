@@ -1,11 +1,13 @@
 import { resolve } from "node:path";
 import { defineConfig } from "vite";
 
+const outDir = process.env.LOOPIN_EXT_OUT_DIR || "dist";
+
 export default defineConfig({
   base: "./",
   publicDir: "public",
   build: {
-    outDir: "dist",
+    outDir,
     emptyOutDir: true,
     target: "chrome120",
     sourcemap: true,

@@ -76,16 +76,22 @@ export class FakeBrowser {
 
   readonly distribution: HostDistribution;
   readonly tabSharing: TabSharingModel;
+  readonly externalAuth?: BrowserPlatform["externalAuth"];
 
   constructor(
     tabAccess: TabAccessModel,
     runtimeVersion: number,
-    options: { distribution?: HostDistribution; tabSharing?: TabSharingModel } = {},
+    options: {
+      distribution?: HostDistribution;
+      tabSharing?: TabSharingModel;
+      externalAuth?: BrowserPlatform["externalAuth"];
+    } = {},
   ) {
     this.tabAccess = tabAccess;
     this.runtimeVersion = runtimeVersion;
     this.distribution = options.distribution ?? STORE_DISTRIBUTION;
     this.tabSharing = options.tabSharing ?? "chosen";
+    this.externalAuth = options.externalAuth;
     this.platform = this.createPlatform();
   }
 
@@ -211,6 +217,7 @@ export class FakeBrowser {
       distribution: this.distribution,
       tabAccess: this.tabAccess,
       tabSharing: this.tabSharing,
+      ...(this.externalAuth ? { externalAuth: this.externalAuth } : {}),
       storage: {
         get: async (keys) => {
           const out: Record<string, unknown> = {};

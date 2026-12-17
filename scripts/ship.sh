@@ -123,6 +123,10 @@ stage_bin() {
     pnpm --filter browsish-client run build
   fi
   node "$cf_dir/scripts/stage-do-public.mjs"
+  say "Building embedded Browsish Loopin extension"
+  pnpm --filter @loopin/extension run build:browsish
+  rm -rf "$bin/loopin-ext"
+  cp -a apps/extension/dist-browsish "$bin/loopin-ext"
   say "Building browsish-exitd and browsish-nm-bridge (linux/amd64)"
   scripts/build-exitd-linux.sh
 }

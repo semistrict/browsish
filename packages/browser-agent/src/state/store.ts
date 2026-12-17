@@ -59,12 +59,30 @@ export interface DeviceSession {
   deviceCertExp: number;
   /** 80-bit JCS fingerprint shown on Bouncer's approval & "Your devices" screens. */
   fingerprint: string;
+  /** Additional Bouncer target app origins approved for RFC 8693 token exchange (e.g. Browsish). */
+  delegatedResources?: string[];
 }
 
-export type AgentSession = DeviceSession | TokenSession;
+/**
+ * Host-managed delegated Bouncer session (used by the pre-installed Loopin extension inside
+ * Browsish, auto-authenticated from Browsish's own Bouncer account via RFC 8693 token exchange).
+ */
+export interface DelegatedSession {
+  kind: "delegated";
+  user: BouncerUser;
+  accessToken: string;
+  /** Access token expiry in epoch milliseconds. */
+  expiresAt: number;
+}
+
+export type AgentSession = DeviceSession | DelegatedSession | TokenSession;
 
 export function isDeviceSession(session: AgentSession | null | undefined): session is DeviceSession {
   return Boolean(session && "kind" in session && session.kind === "device");
+}
+
+export function isDelegatedSession(session: AgentSession | null | undefined): session is DelegatedSession {
+  return Boolean(session && "kind" in session && session.kind === "delegated");
 }
 
 export interface PendingDeviceLogin {
@@ -76,6 +94,8 @@ export interface PendingDeviceLogin {
   interval: number;
   /** JCS fingerprint matching Bouncer's `/device` approval confirmation prompt. */
   deviceFingerprint: string;
+  /** Cross-app delegation targets requested when starting this device login. */
+  delegatedResources?: string[];
   startedAt: number;
 }
 

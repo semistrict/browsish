@@ -5,7 +5,7 @@ import {
   type BouncerAuthResult,
 } from "@bouncer/client/device";
 import { BouncerTokenClient } from "@bouncer/client/token";
-import { isDeviceSession, type AgentSession, type DeviceSession } from "../state/store";
+import { isDelegatedSession, isDeviceSession, type AgentSession, type DeviceSession } from "../state/store";
 import type { AgentContext } from "./context";
 
 /** Refresh this long before the session's access token expires. */
@@ -21,7 +21,10 @@ export function isRefusal(err: unknown): boolean {
   return err instanceof BouncerError && err.status !== undefined && err.status < 500;
 }
 
-export function authResultToDeviceSession(result: BouncerAuthResult): DeviceSession {
+export function authResultToDeviceSession(
+  result: BouncerAuthResult,
+  delegatedResources?: readonly string[],
+): DeviceSession {
   if (!result.deviceCert || !result.device || !result.refreshToken) {
     throw new Error("Bouncer response missing device certificate or refresh token");
   }
@@ -35,6 +38,9 @@ export function authResultToDeviceSession(result: BouncerAuthResult): DeviceSess
     deviceId: result.device.deviceId,
     deviceCertExp: result.device.exp,
     fingerprint: result.device.fingerprint,
+    ...(delegatedResources && delegatedResources.length > 0
+      ? { delegatedResources: [...delegatedResources] }
+      : {}),
   };
 }
 
@@ -89,7 +95,34 @@ export function createSessionManager(
 
   const refresh = async (): Promise<AgentSession | null> => {
     const { session } = await store.read();
-    if (!session) return null;
+    const externalAuth = ctx.platform.externalAuth;
+
+    if (!session) {
+      if (!externalAuth) return null;
+      try {
+        const fetched = await externalAuth.fetchSession();
+        if (fetched) {
+          await store.saveSession(fetched);
+          ctx.lastError = null;
+        }
+        return fetched;
+      } catch {
+        return null;
+      }
+    }
+
+    if (isDelegatedSession(session)) {
+      if (session.expiresAt - Date.now() > SESSION_REFRESH_MARGIN_MS) return session;
+      if (!externalAuth) return null;
+      try {
+        const fetched = await externalAuth.fetchSession();
+        await store.saveSession(fetched);
+        if (fetched) ctx.lastError = null;
+        return fetched;
+      } catch {
+        return session.expiresAt > Date.now() ? session : null;
+      }
+    }
 
     if (isDeviceSession(session)) {
       if (!deviceSessionDue(session, Date.now())) return session;
@@ -99,7 +132,7 @@ export function createSessionManager(
           refreshToken: session.refreshToken,
           deviceKeys: buildBrowserDeviceKeys(identity),
         });
-        return authResultToDeviceSession(refreshed);
+        return authResultToDeviceSession(refreshed, session.delegatedResources);
       }, "Your loopin device session ended. Please sign in again.");
       if (next && isDeviceSession(next)) onDeviceSessionRefreshed(next);
       return next;
@@ -131,12 +164,19 @@ export function createSessionManager(
 
     async refreshIfDue() {
       const { session } = await store.read();
-      if (session && isDeviceSession(session) && deviceSessionDue(session, Date.now())) {
+      if (!session) return;
+      if (isDeviceSession(session) && deviceSessionDue(session, Date.now())) {
+        await getValidSession();
+      } else if (
+        isDelegatedSession(session) &&
+        session.expiresAt - Date.now() <= SESSION_REFRESH_MARGIN_MS
+      ) {
         await getValidSession();
       }
     },
 
     async revoke(session) {
+      if (isDelegatedSession(session)) return;
       try {
         if (isDeviceSession(session)) {
           await deviceBouncer.revoke(session.refreshToken);

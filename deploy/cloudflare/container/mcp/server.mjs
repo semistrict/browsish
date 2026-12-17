@@ -6,6 +6,7 @@ import fs from "node:fs/promises";
 import { createReadStream } from "node:fs";
 
 import { callTool, config, listTools, resetConnection } from "./bridge.mjs";
+import { createLoopinAuthStore, handleLoopinAuthRequest } from "./loopin-auth.mjs";
 import {
   abortVideoRecording,
   completedRecordings,
@@ -17,6 +18,7 @@ import {
 const PORT = Number(process.env.BROWSISH_MCP_PORT || 4748);
 const HOST = process.env.BROWSISH_MCP_HOST || "0.0.0.0";
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
+const loopinAuthStore = createLoopinAuthStore(process.env.BROWSISH_LOOPIN_AUTH_JSON);
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -63,6 +65,22 @@ const httpServer = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && url.pathname === "/healthz") {
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (url.pathname === "/loopin-auth") {
+      const result = await handleLoopinAuthRequest({
+        method: req.method || "GET",
+        headers: req.headers,
+        readBody: () => readJsonBody(req),
+        store: loopinAuthStore,
+      });
+      if (result.status === 204 || result.body === null) {
+        res.writeHead(result.status, { "Cache-Control": "no-store" });
+        res.end();
+        return;
+      }
+      sendJson(res, result.status, result.body);
       return;
     }
 

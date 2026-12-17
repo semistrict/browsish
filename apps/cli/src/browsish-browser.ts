@@ -1,0 +1,521 @@
+import {
+  BASE32_ALPHABET,
+  formatTabShareId,
+  type BrowserInventory,
+  type CommandError,
+  type ConnectedBrowser,
+  type TabCommand,
+  type TabCommandResult,
+} from "@loopin/protocol";
+import type { ExecuteCommandOutcome, ListedTab } from "./client";
+
+export interface BrowsishMcpContentItem {
+  type: "text" | "image" | "audio" | "resource";
+  text?: string;
+  data?: string;
+  mimeType?: string;
+}
+
+export interface BrowsishMcpToolResult {
+  content: BrowsishMcpContentItem[];
+  isError?: boolean;
+}
+
+export interface BrowsishTabSummary {
+  tab_id: number;
+  title: string;
+  url: string;
+  is_loading?: boolean;
+}
+
+export interface BrowsishStatusPayload {
+  browser: {
+    slug: string;
+    instanceId: string;
+    label: string;
+    running: boolean;
+    activeClients?: number;
+    readWriteUrl?: string;
+    readUrl?: string;
+  };
+  idleMs: number | null;
+  tabs: BrowsishTabSummary[];
+  activeTabId: number;
+}
+
+export const BROWSISH_PREFERRED_PREFIX = "b";
+
+/** Picks `"b"` when unused by online Loopin relay peers, else the first free base32 prefix. */
+export function pickBrowsishPrefix(takenPrefixes: ReadonlySet<string>): string {
+  if (!takenPrefixes.has(BROWSISH_PREFERRED_PREFIX)) {
+    return BROWSISH_PREFERRED_PREFIX;
+  }
+  for (const ch of BASE32_ALPHABET) {
+    if (!takenPrefixes.has(ch)) return ch;
+  }
+  return BROWSISH_PREFERRED_PREFIX;
+}
+
+function extractText(result: BrowsishMcpToolResult): string {
+  return result.content
+    .filter((item) => item.type === "text" && typeof item.text === "string")
+    .map((item) => item.text!)
+    .join("\n")
+    .trim();
+}
+
+function extractImage(result: BrowsishMcpToolResult): { data: string; mimeType: "image/png" | "image/jpeg" } | null {
+  for (const item of result.content) {
+    if (item.type === "image" && typeof item.data === "string") {
+      const mimeType = item.mimeType === "image/jpeg" ? "image/jpeg" : "image/png";
+      return { data: item.data, mimeType };
+    }
+  }
+  return null;
+}
+
+/** Extracts the YAML accessibility tree block from @playwright/mcp's Markdown response. */
+export function extractSnapshotYaml(text: string): string {
+  const yamlFence = text.match(/```yaml\s*\n([\s\S]*?)```/i);
+  if (yamlFence?.[1] !== undefined) {
+    return yamlFence[1].trimEnd();
+  }
+  const anyFence = text.match(/```\s*\n([\s\S]*?)```/);
+  if (anyFence?.[1] !== undefined) {
+    return anyFence[1].trimEnd();
+  }
+  return text.trim();
+}
+
+/** Extracts the Result section from @playwright/mcp's browser_evaluate text output. */
+function extractEvaluateValue(text: string): unknown {
+  const section = text.match(/###\s*Result\s*\n([\s\S]*?)(?:\n###\s|$)/i);
+  const raw = (section?.[1] ?? text).trim();
+  if (!raw || raw === "undefined") return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function filterSnapshotYaml(
+  yaml: string,
+  onlyInteractive?: boolean,
+  includePatterns?: readonly string[],
+): string {
+  const lines = yaml.split("\n");
+  const patterns = (includePatterns ?? []).map((p) => p.toLowerCase()).filter(Boolean);
+  if (!onlyInteractive && patterns.length === 0) return yaml;
+
+  const interactiveRole =
+    /\b(button|link|textbox|searchbox|combobox|listbox|option|checkbox|radio|switch|tab|menuitem|slider|spinbutton)\b/i;
+
+  const filtered = lines.filter((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return false;
+    const matchesInteractive = !onlyInteractive || (trimmed.includes("[ref=") && interactiveRole.test(trimmed));
+    const matchesPattern =
+      patterns.length === 0 || patterns.some((pat) => trimmed.toLowerCase().includes(pat));
+    return matchesInteractive && matchesPattern;
+  });
+  return filtered.length > 0 ? filtered.join("\n") : yaml;
+}
+
+function errorOutcome(code: CommandError["code"], message: string): ExecuteCommandOutcome {
+  return { ok: false, error: { code, message } };
+}
+
+export class BrowsishBrowserBridge {
+  private rpcId = 1;
+
+  constructor(
+    private readonly fetchMcp: (body: string) => Promise<Response>,
+  ) {}
+
+  async callTool(name: string, args: Record<string, unknown> = {}): Promise<BrowsishMcpToolResult> {
+    const id = this.rpcId++;
+    const res = await this.fetchMcp(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+    );
+    if (res.status === 401) {
+      throw new Error("Browsish rejected the delegated token. Run 'loopin login' again.");
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`Browsish MCP failed with HTTP ${res.status}${text ? `: ${text}` : ""}`);
+    }
+    const payload = (await res.json()) as {
+      result?: BrowsishMcpToolResult;
+      error?: { code?: number; message?: string };
+    };
+    if (payload.error) {
+      throw new Error(payload.error.message || `Browsish MCP error (${payload.error.code ?? "unknown"})`);
+    }
+    if (!payload.result || !Array.isArray(payload.result.content)) {
+      throw new Error(`Browsish MCP returned an invalid response for ${name}`);
+    }
+    return payload.result;
+  }
+
+  async getStatus(wake = false): Promise<BrowsishStatusPayload> {
+    const res = await this.callTool("browsish_get_browser", { wake });
+    const text = extractText(res);
+    if (res.isError) {
+      throw new Error(text || "Failed to query Browsish browser status");
+    }
+    return JSON.parse(text) as BrowsishStatusPayload;
+  }
+
+  async describeConnectedBrowser(prefix: string): Promise<{
+    browser: ConnectedBrowser;
+    status: BrowsishStatusPayload;
+  }> {
+    const status = await this.getStatus(false);
+    const label = status.browser.running ? "Browsish" : "Browsish (sleeping)";
+    return {
+      status,
+      browser: {
+        browserPrefix: prefix,
+        browserName: label,
+        evaluationApi: "browsish-cdp",
+      },
+    };
+  }
+
+  async listTabs(prefix: string, startIndex = 0): Promise<{
+    status: BrowsishStatusPayload;
+    tabs: ListedTab[];
+  }> {
+    const status = await this.getStatus(false);
+    const browserName = status.browser.running ? "Browsish" : "Browsish (sleeping)";
+    const browserKeyId = `browsish:${status.browser.instanceId}`;
+    const tabs: ListedTab[] = status.tabs.map((tab, i) => ({
+      tabId: tab.tab_id,
+      shareId: formatTabShareId(prefix, tab.tab_id),
+      url: tab.url || "about:blank",
+      title: tab.title || tab.url || "Untitled",
+      activeTabGranted: true,
+      index: startIndex + i,
+      browserPrefix: prefix,
+      browserName,
+      browserSessionId: status.browser.instanceId,
+      browserKeyId,
+    }));
+    return { status, tabs };
+  }
+
+  async inventory(prefix: string): Promise<BrowserInventory> {
+    const status = await this.getStatus(false);
+    const browserName = status.browser.running ? "Browsish" : "Browsish (sleeping)";
+    return {
+      browserPrefix: prefix,
+      browserName,
+      permissions: {
+        model: "permanent",
+        grantedOrigins: [],
+      },
+      tabs: status.tabs.map((tab, index) => ({
+        windowId: 1,
+        index,
+        active: tab.tab_id === status.activeTabId,
+        shared: true,
+        shareId: formatTabShareId(prefix, tab.tab_id),
+        tabId: tab.tab_id,
+        url: tab.url || "about:blank",
+        title: tab.title || tab.url || "Untitled",
+        activeTabGranted: true,
+      })),
+      recentClosed: [],
+    };
+  }
+
+  async openTab(prefix: string, url: string): Promise<ExecuteCommandOutcome> {
+    try {
+      const before = await this.getStatus(true);
+      const beforeIds = new Set(before.tabs.map((t) => t.tab_id));
+
+      const created = await this.callTool("browser_tabs", { action: "new" });
+      if (created.isError) {
+        return errorOutcome("EXECUTION_FAILED", extractText(created) || "Failed to open tab in Browsish");
+      }
+
+      const nav = await this.callTool("browser_navigate", { url });
+      if (nav.isError) {
+        return errorOutcome("EXECUTION_FAILED", extractText(nav) || `Failed to navigate Browsish tab to ${url}`);
+      }
+
+      const after = await this.getStatus(true);
+      const createdTab =
+        after.tabs.find((t) => !beforeIds.has(t.tab_id)) ??
+        after.tabs.find((t) => t.tab_id === after.activeTabId) ??
+        after.tabs[after.tabs.length - 1];
+      const tabId = createdTab?.tab_id ?? after.activeTabId ?? 1;
+      const shareId = formatTabShareId(prefix, tabId);
+      return {
+        ok: true,
+        browserPrefix: prefix,
+        tabId,
+        shareId,
+        result: {
+          type: "tab_opened",
+          tabId,
+          shareId,
+          browserSessionId: after.browser.instanceId,
+          url: createdTab?.url || url,
+          title: createdTab?.title || url,
+          activeTabGranted: true,
+        },
+      };
+    } catch (err) {
+      return errorOutcome("EXECUTION_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async executeTabCommand(
+    prefix: string,
+    requestedTabId: number | undefined,
+    command: TabCommand | { type: string; [key: string]: unknown },
+  ): Promise<ExecuteCommandOutcome> {
+    try {
+      const status = await this.getStatus(true);
+      const targetTab =
+        requestedTabId !== undefined
+          ? status.tabs.find((t) => t.tab_id === requestedTabId)
+          : status.tabs.find((t) => t.tab_id === status.activeTabId) ?? status.tabs[0];
+
+      if (requestedTabId !== undefined && !targetTab) {
+        return errorOutcome(
+          "TAB_NOT_FOUND",
+          `Browsish tab ${formatTabShareId(prefix, requestedTabId)} is no longer open.`,
+        );
+      }
+
+      const tabId = targetTab?.tab_id ?? status.activeTabId ?? 1;
+      const shareId = formatTabShareId(prefix, tabId);
+
+      // Select the requested tab in Playwright when multiple tabs exist.
+      if (targetTab && status.tabs.length > 1) {
+        const idx = status.tabs.findIndex((t) => t.tab_id === targetTab.tab_id);
+        if (idx >= 0) {
+          const sel = await this.callTool("browser_tabs", { action: "select", index: idx });
+          if (sel.isError) {
+            return errorOutcome("EXECUTION_FAILED", extractText(sel) || "Failed to select Browsish tab");
+          }
+        }
+      }
+
+      const cmd = command as TabCommand;
+      const result = await this.dispatchTabCommand(cmd, targetTab);
+      if ("code" in result) {
+        return { ok: false, error: result };
+      }
+      return {
+        ok: true,
+        browserPrefix: prefix,
+        tabId,
+        shareId,
+        result,
+      };
+    } catch (err) {
+      return errorOutcome("EXECUTION_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async dispatchTabCommand(
+    command: TabCommand,
+    tab?: BrowsishTabSummary,
+  ): Promise<TabCommandResult | CommandError> {
+    const fallbackUrl = tab?.url || "about:blank";
+    const fallbackTitle = tab?.title || fallbackUrl;
+
+    switch (command.type) {
+      case "browser_snapshot": {
+        const res = await this.callTool("browser_snapshot", {});
+        const text = extractText(res);
+        if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Snapshot failed" };
+        const yaml = filterSnapshotYaml(
+          extractSnapshotYaml(text),
+          command.onlyInteractive,
+          command.includePatterns,
+        );
+        return {
+          type: "snapshot",
+          url: fallbackUrl,
+          title: fallbackTitle,
+          yaml,
+        };
+      }
+
+      case "browser_click": {
+        const res = await this.callTool("browser_click", {
+          element: command.element,
+          ref: command.ref,
+          ...(command.doubleClick ? { doubleClick: true } : {}),
+        });
+        const text = extractText(res);
+        if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Click failed" };
+        return { type: "action", message: text || `Clicked ${command.element}` };
+      }
+
+      case "browser_hover": {
+        const res = await this.callTool("browser_hover", {
+          element: command.element,
+          ref: command.ref,
+        });
+        const text = extractText(res);
+        if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Hover failed" };
+        return { type: "action", message: text || `Hovered ${command.element}` };
+      }
+
+      case "browser_drag": {
+        const res = await this.callTool("browser_drag", {
+          startElement: command.startElement,
+          startRef: command.startRef,
+          endElement: command.endElement,
+          endRef: command.endRef,
+        });
+        const text = extractText(res);
+        if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Drag failed" };
+        return { type: "action", message: text || `Dragged ${command.startElement} to ${command.endElement}` };
+      }
+
+      case "browser_select_option": {
+        const res = await this.callTool("browser_select_option", {
+          element: command.element,
+          ref: command.ref,
+          values: command.values,
+        });
+        const text = extractText(res);
+        if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Select option failed" };
+        return { type: "action", message: text || `Selected option in ${command.element}` };
+      }
+
+      case "browser_type": {
+        const res = await this.callTool("browser_type", {
+          element: command.element,
+          ref: command.ref,
+          text: command.text,
+          ...(command.submit ? { submit: true } : {}),
+          ...(command.slowly ? { slowly: true } : {}),
+        });
+        const text = extractText(res);
+        if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Type failed" };
+        return { type: "action", message: text || `Typed into ${command.element}` };
+      }
+
+      case "browser_press_key": {
+        const res = await this.callTool("browser_press_key", { key: command.key });
+        const text = extractText(res);
+        if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Key press failed" };
+        return { type: "action", message: text || `Pressed ${command.key}` };
+      }
+
+      case "browser_navigate": {
+        const res = await this.callTool("browser_navigate", { url: command.url });
+        const text = extractText(res);
+        if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Navigation failed" };
+        const yaml = extractSnapshotYaml(text);
+        return {
+          type: "snapshot",
+          url: command.url,
+          title: fallbackTitle,
+          yaml,
+        };
+      }
+
+      case "browser_navigate_back": {
+        const res = await this.callTool("browser_navigate_back", {});
+        const text = extractText(res);
+        if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Navigate back failed" };
+        return {
+          type: "snapshot",
+          url: fallbackUrl,
+          title: fallbackTitle,
+          yaml: extractSnapshotYaml(text),
+        };
+      }
+
+      case "browser_navigate_forward": {
+        const res = await this.callTool("browser_run_code_unsafe", {
+          code: "async (page) => { await page.goForward(); return { url: page.url(), title: await page.title() }; }",
+        });
+        const text = extractText(res);
+        if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Navigate forward failed" };
+        const snap = await this.callTool("browser_snapshot", {});
+        const snapText = extractText(snap);
+        if (snap.isError) return { code: "EXECUTION_FAILED", message: snapText || "Snapshot failed" };
+        return {
+          type: "snapshot",
+          url: fallbackUrl,
+          title: fallbackTitle,
+          yaml: extractSnapshotYaml(snapText),
+        };
+      }
+
+      case "browser_take_screenshot": {
+        const format = command.raw ? "png" : "jpeg";
+        const res = await this.callTool("browser_take_screenshot", {
+          type: format,
+          ...(command.ref ? { ref: command.ref, element: command.element ?? `element ${command.ref}` } : {}),
+        });
+        if (res.isError) {
+          return { code: "EXECUTION_FAILED", message: extractText(res) || "Screenshot failed" };
+        }
+        const img = extractImage(res);
+        if (!img) {
+          return { code: "EXECUTION_FAILED", message: "Browsish screenshot response contained no image data" };
+        }
+        return {
+          type: "screenshot",
+          mimeType: img.mimeType,
+          dataBase64: img.data,
+          url: fallbackUrl,
+          title: fallbackTitle,
+        };
+      }
+
+      case "browser_wait_for": {
+        const res = await this.callTool("browser_wait_for", {
+          ...(command.time !== undefined ? { time: command.time } : {}),
+          ...(command.text !== undefined ? { text: command.text } : {}),
+          ...(command.textGone !== undefined ? { textGone: command.textGone } : {}),
+        });
+        const text = extractText(res);
+        if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Wait failed" };
+        return { type: "action", message: text || "Wait completed" };
+      }
+
+      case "browser_evaluate": {
+        const res = await this.callTool("browser_evaluate", {
+          function: command.function,
+          ...(command.ref ? { ref: command.ref, element: command.element ?? `element ${command.ref}` } : {}),
+        });
+        const text = extractText(res);
+        if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Evaluation failed" };
+        return {
+          type: "evaluate",
+          value: extractEvaluateValue(text),
+        };
+      }
+
+      case "browser_done": {
+        return {
+          type: "done",
+          ...(command.message ? { message: command.message } : {}),
+        };
+      }
+
+      default:
+        return {
+          code: "INVALID_COMMAND",
+          message: `Unsupported Browsish tab command: ${(command as { type: string }).type}`,
+        };
+    }
+  }
+}

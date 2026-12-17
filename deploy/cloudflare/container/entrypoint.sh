@@ -131,9 +131,17 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
     CLIENT_ARGS=(--client-dir /opt/browsish/client-dist)
   fi
 
-  EXT_ARGS=()
+  EXT_LIST=()
   if [ -f /opt/browsish/webauthn-ext/manifest.json ]; then
-    EXT_ARGS=(--load-extension=/opt/browsish/webauthn-ext)
+    EXT_LIST+=(/opt/browsish/webauthn-ext)
+  fi
+  if [ -f /opt/browsish-loopin-ext/manifest.json ]; then
+    EXT_LIST+=(/opt/browsish-loopin-ext)
+  fi
+  EXT_ARGS=()
+  if [ "${#EXT_LIST[@]}" -gt 0 ]; then
+    EXT_JOINED="$(IFS=,; echo "${EXT_LIST[*]}")"
+    EXT_ARGS=(--load-extension="$EXT_JOINED")
   fi
 
   # With the tailnet enabled, Chrome's traffic follows its routes (an exit node, if one is

@@ -677,6 +677,7 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       if (parsedUrl.origin === issuer && parsedUrl.pathname === "/oauth/device_authorization") {
         const form = new URLSearchParams(String(init?.body));
         expect(JSON.parse(form.get("device_keys")!)).toEqual(cliKeys);
+        expect(form.get("additional_resources")).toBe("https://browsish.semistrict.com");
         return Response.json({
           device_code: "fixture-device",
           user_code: "TEST-ONLY",
@@ -687,7 +688,19 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       }
 
       if (parsedUrl.origin === issuer && parsedUrl.pathname === "/oauth/token") {
-        expect(new URLSearchParams(String(init?.body)).get("device_code")).toBe("fixture-device");
+        const form = new URLSearchParams(String(init?.body));
+        if (form.get("grant_type") === "urn:ietf:params:oauth:grant-type:token-exchange") {
+          expect(form.get("subject_token")).toBe("brt_alice_device");
+          expect(form.get("resource")).toBe("https://browsish.semistrict.com/mcp");
+          return Response.json({
+            access_token: "bat_browsish_mcp_delegated",
+            issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+            token_type: "Bearer",
+            expires_in: 3600,
+            scope: "openid",
+          });
+        }
+        expect(form.get("device_code")).toBe("fixture-device");
         return Response.json({
           access_token: "bat_alice_device",
           refresh_token: "brt_alice_device",
@@ -794,9 +807,18 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     expect(login, loginOutput.join("\n")).toBe(0);
     expect(openBrowser).not.toHaveBeenCalled();
     expect(store.load().session).toMatchObject({
-      kind: "device", deviceId: cliDeviceId, fingerprint: cliFingerprint,
+      kind: "device",
+      deviceId: cliDeviceId,
+      fingerprint: cliFingerprint,
+      delegatedResources: ["https://browsish.semistrict.com"],
     });
     expect(store.load().pairedBrowsers).toEqual({});
+
+    const relayClient = new LoopinRelayClient({ store, origin, issuer, fetchImpl: mockFetch });
+    expect(relayClient.hasBrowsishAccess()).toBe(true);
+    expect(
+      await relayClient.getBrowsishAccessToken({ resource: "https://browsish.semistrict.com/mcp" }),
+    ).toBe("bat_browsish_mcp_delegated");
 
     const out: string[] = [];
     const err: string[] = [];

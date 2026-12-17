@@ -10,7 +10,7 @@ import type { CommandError, SessionHandoffPayload } from "@loopin/protocol";
 import type { AgentRequest, AgentResponse, BrowsishHandoffProgress } from "./agent-api";
 import type { EvaluationSnapshot, EvaluationOutput, EvaluationBridge } from "./page/evaluation-snapshot";
 import type { ToolbarVisualState } from "./state/activity";
-import type { TabDescriptor } from "./state/store";
+import type { DelegatedSession, TabDescriptor } from "./state/store";
 
 export type Unsubscribe = () => void;
 
@@ -271,6 +271,13 @@ export interface BrowserPlatform {
    * extension pages (the handoff tab and popup).
    */
   notifyBrowsishHandoffProgress?(progress: BrowsishHandoffProgress): void;
+  /**
+   * Optional (embedded hosts like Browsish): supplies a host-managed delegated Bouncer session so
+   * the agent signs in automatically to the host's account without a separate device login.
+   */
+  readonly externalAuth?: {
+    fetchSession(): Promise<DelegatedSession | null>;
+  };
   /** Maps an error thrown by this platform's tab, scripting or capture calls to a command error. */
   classifyError(err: unknown): CommandError;
   /** Whether `err` came from a document being replaced mid-call, so a retry after load may work. */

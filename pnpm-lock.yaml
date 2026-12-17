@@ -15,8 +15,8 @@ importers:
   apps/backend:
     dependencies:
       '@bouncer/client':
-        specifier: ^0.8.0
-        version: 0.8.0
+        specifier: ^0.20.0
+        version: 0.20.0
       '@loopin/mcp-tools':
         specifier: workspace:*
         version: link:../../packages/mcp-tools
@@ -52,8 +52,8 @@ importers:
   apps/cli:
     devDependencies:
       '@bouncer/client':
-        specifier: ^0.8.0
-        version: 0.8.0
+        specifier: ^0.20.0
+        version: 0.20.0
       '@loopin/mcp-tools':
         specifier: workspace:*
         version: link:../../packages/mcp-tools
@@ -85,8 +85,8 @@ importers:
   apps/e2e:
     devDependencies:
       '@bouncer/client':
-        specifier: ^0.8.0
-        version: 0.8.0
+        specifier: ^0.20.0
+        version: 0.20.0
       '@loopin/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -180,8 +180,8 @@ importers:
   client:
     dependencies:
       '@bouncer/client':
-        specifier: 0.19.0
-        version: 0.19.0
+        specifier: ^0.20.0
+        version: 0.20.0
       canvaskit-wasm:
         specifier: ^0.40.0
         version: 0.40.0
@@ -202,8 +202,11 @@ importers:
   deploy/cloudflare:
     dependencies:
       '@bouncer/client':
-        specifier: ^0.19.0
-        version: 0.19.0
+        specifier: ^0.20.0
+        version: 0.20.0
+      '@loopin/mcp-tools':
+        specifier: workspace:*
+        version: link:../../packages/mcp-tools
       es-module-lexer:
         specifier: ^2.1.0
         version: 2.3.2
@@ -287,8 +290,8 @@ importers:
   packages/browser-agent:
     dependencies:
       '@bouncer/client':
-        specifier: ^0.8.0
-        version: 0.8.0
+        specifier: ^0.20.0
+        version: 0.20.0
       '@loopin/protocol':
         specifier: workspace:*
         version: link:../protocol
@@ -337,8 +340,8 @@ importers:
   packages/protocol:
     dependencies:
       '@bouncer/client':
-        specifier: ^0.8.0
-        version: 0.8.0
+        specifier: ^0.20.0
+        version: 0.20.0
       '@noble/post-quantum':
         specifier: ^0.7.1
         version: 0.7.1
@@ -370,11 +373,8 @@ packages:
   '@blazediff/core@1.10.0':
     resolution: {integrity: sha512-AOQff0zgR7cGsZL+4E7hVkmujoPUpm0J9xzWGWZj5wCjd3gmxESXAPfKyuzs93VdpQNFhHlBhfOjrcZ+XTERtQ==}
 
-  '@bouncer/client@0.19.0':
-    resolution: {integrity: sha512-PIKgGFO92XpVUhlcREDW6yS6I4ejkMtXfbMjUjlk38wwW1ylUZoTr2OECTT4UpJayo8sjBYSrAIzxBJlYrDrjQ==}
-
-  '@bouncer/client@0.8.0':
-    resolution: {integrity: sha512-nihUr1Ge6v3C+p4MNeJj4Hs3JABUQyOKoT5qvESZNVqkozqQUKJq3L34yTfwlyzX7viFTEFtkhFN5gQZ/EzV8A==}
+  '@bouncer/client@0.20.0':
+    resolution: {integrity: sha512-F/6sEAY+anU2bN5/VYYzsXxSO5A0ag2mHuqs3BhsXdRtGxDURzr7V7h4Ijb55s+Arr5BUx8pZl9CBNh42adG8Q==}
 
   '@cloudflare/build-output-utils@1.0.3':
     resolution: {integrity: sha512-TuRPmLu2D9aVwgla6i1piOjbtLn6Za/U84km4Gw+9AV7VKlZ3PNSehEUtt/WTmmLg2ZbjVXYC+bjNkjA5NYXqg==}
@@ -2745,11 +2745,7 @@ snapshots:
 
   '@blazediff/core@1.10.0': {}
 
-  '@bouncer/client@0.19.0':
-    dependencies:
-      '@noble/post-quantum': 0.7.1
-
-  '@bouncer/client@0.8.0':
+  '@bouncer/client@0.20.0':
     dependencies:
       '@noble/post-quantum': 0.7.1
 

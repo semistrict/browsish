@@ -2954,12 +2954,27 @@ function buildInjectedClientSnippet(params: {
 
 const MAX_PUSH_SUBSCRIPTIONS = 16;
 
+export interface LoopinDelegatedAuth {
+  user: {
+    id: string;
+    email: string | null;
+    name: string | null;
+    avatarUrl: string | null;
+  };
+  accessToken: string;
+  expiresAt: number;
+}
+
+const LOOPIN_AUTH_REFRESH_MARGIN_MS = 15 * 60_000;
+
 export class BrowsishContainer extends DurableObject<Env> {
   private queue: Promise<unknown> = Promise.resolve();
   private exclusiveDepth = 0;
   private startingPromise: Promise<void> | null = null;
   private mcpStartingPromise: Promise<void> | null = null;
   private vapidInitPromise: Promise<VapidKeys> | null = null;
+  private loopinAuth: LoopinDelegatedAuth | null = null;
+  private loopinAuthPushedToken: string | null = null;
   private readonly rwViewports = new RwViewportTracker<WebSocket>();
   /** Active whole-browser RW viewer sockets for same-user multi-device conflict & takeover. */
   private readonly ownerSessions = new OwnerSessionTracker<{
@@ -3987,6 +4002,65 @@ export class BrowsishContainer extends DurableObject<Env> {
     await startTask;
   }
 
+  async needsLoopinAuth(userId: string): Promise<boolean> {
+    if (!this.loopinAuth) return true;
+    if (this.loopinAuth.user.id !== userId) return true;
+    return this.loopinAuth.expiresAt - Date.now() <= LOOPIN_AUTH_REFRESH_MARGIN_MS;
+  }
+
+  async setLoopinAuth(auth: LoopinDelegatedAuth | null): Promise<{ pushed: boolean }> {
+    this.loopinAuth = auth;
+    this.loopinAuthPushedToken = null;
+    const container = this.ctx.container;
+    if (!container?.running || !this.getState("active_image_ref") || this.getState("volume_stopping") === "1") {
+      return { pushed: false };
+    }
+    if (!auth) {
+      try {
+        const res = await container.getTcpPort(BROWSISH_MCP_PORT).fetch("http://container/loopin-auth", {
+          method: "DELETE",
+          signal: AbortSignal.timeout(1500),
+        });
+        await res.body?.cancel();
+      } catch {
+        // Bridge may not be running; nothing to clear.
+      }
+      return { pushed: false };
+    }
+    const pushed = await this.pushLoopinAuthToContainer().catch(() => false);
+    return { pushed };
+  }
+
+  private scheduleLoopinAuthPush(): void {
+    if (
+      this.loopinAuth &&
+      this.loopinAuth.expiresAt > Date.now() + 5_000 &&
+      this.loopinAuthPushedToken !== this.loopinAuth.accessToken
+    ) {
+      this.ctx.waitUntil(this.pushLoopinAuthToContainer().catch(() => {}));
+    }
+  }
+
+  private async pushLoopinAuthToContainer(): Promise<boolean> {
+    const auth = this.loopinAuth;
+    if (!auth || auth.expiresAt <= Date.now() + 5_000) return false;
+    const container = this.ctx.container;
+    if (!container?.running) return false;
+    await this.ensureMcpBridgeRunning();
+    const res = await container.getTcpPort(BROWSISH_MCP_PORT).fetch("http://container/loopin-auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(auth),
+      signal: AbortSignal.timeout(3000),
+    });
+    await res.body?.cancel();
+    if (res.ok) {
+      this.loopinAuthPushedToken = auth.accessToken;
+      return true;
+    }
+    return false;
+  }
+
   /**
    * The browser's activity for idle_policy.ts: the container's clocks merged with the Worker's
    * own (what happened through it), the newer of each kept.
@@ -4029,6 +4103,7 @@ export class BrowsishContainer extends DurableObject<Env> {
   }
 
   private async destroyAndWait(reason: string): Promise<void> {
+    this.loopinAuthPushedToken = null;
     const container = this.requireContainer();
     if (!container.running) {
       return;
@@ -4288,6 +4363,7 @@ export class BrowsishContainer extends DurableObject<Env> {
           this.setBootProgress("launching", "Checking Chromium health…");
           await this.waitForHealthz();
           this.setBootProgress("ready", "Browser ready!");
+        this.scheduleLoopinAuthPush();
           return;
         }
 
@@ -4302,6 +4378,7 @@ export class BrowsishContainer extends DurableObject<Env> {
             this.setBootProgress("launching", "Connecting to running browser…");
             await this.waitForHealthz();
             this.setBootProgress("ready", "Browser ready!");
+        this.scheduleLoopinAuthPush();
             return;
           }
         } else if (container.running && !activeImage) {
@@ -4451,6 +4528,7 @@ export class BrowsishContainer extends DurableObject<Env> {
           await this.ensureAlarmScheduled();
         }
         this.setBootProgress("ready", "Browser ready!");
+        this.scheduleLoopinAuthPush();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         this.setBootProgress("starting", "Startup failed", msg);
@@ -5932,6 +6010,7 @@ export class BrowsishContainer extends DurableObject<Env> {
               );
             }
             this.setBootProgress("ready", "Browser ready!");
+        this.scheduleLoopinAuthPush();
             this.recordInput();
             await this.ensureAlarmScheduled();
           })

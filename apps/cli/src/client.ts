@@ -8,12 +8,15 @@ import {
 } from "@bouncer/client/device";
 import { BouncerTokenClient } from "@bouncer/client/token";
 import {
+  DEFAULT_BROWSISH_URL,
   EncryptedRpcResponseSchema,
   RelayPeersResponseSchema,
   RelaySendResponseSchema,
   base64UrlDecode,
   buildCliDeviceKeys,
   commandRequirement,
+  delegationResourcesFor,
+  hasDelegatedResource,
   selectBrowser,
   upgradeRequiredError,
   collectBrowserInventory,
@@ -40,6 +43,11 @@ import {
   type RelaySendResponse,
   type TabCommand,
 } from "@loopin/protocol";
+import {
+  BrowsishBrowserBridge,
+  pickBrowsishPrefix,
+  type BrowsishMcpToolResult,
+} from "./browsish-browser";
 import {
   isCliDeviceSession,
   type CliDeviceSession,
@@ -99,10 +107,14 @@ export interface LoopinRelayClientOptions {
   agent?: string;
   origin?: string;
   issuer?: string;
+  browsishUrl?: string;
   fetchImpl?: typeof fetch;
 }
 
-function authResultToCliDeviceSession(result: BouncerAuthResult): CliDeviceSession {
+function authResultToCliDeviceSession(
+  result: BouncerAuthResult,
+  delegatedResources?: readonly string[],
+): CliDeviceSession {
   if (!result.deviceCert || !result.device || !result.refreshToken) {
     throw new Error("Bouncer response missing device certificate or refresh token");
   }
@@ -116,6 +128,9 @@ function authResultToCliDeviceSession(result: BouncerAuthResult): CliDeviceSessi
     deviceId: result.device.deviceId,
     deviceCertExp: result.device.exp,
     fingerprint: result.device.fingerprint,
+    ...(delegatedResources && delegatedResources.length > 0
+      ? { delegatedResources: [...delegatedResources] }
+      : {}),
   };
 }
 
@@ -124,15 +139,19 @@ export class LoopinRelayClient {
   readonly agent?: string;
   private readonly originOverride?: string;
   private readonly issuerOverride?: string;
+  private readonly browsishUrlOverride?: string;
   private readonly fetchImpl: typeof fetch;
   private cachedDeviceBouncer: BouncerDeviceClient | null = null;
   private cachedDeviceBouncerKey = "";
+  private readonly cachedBrowsishTokens = new Map<string, { accessToken: string; expiresAt: number }>();
+  private cachedBrowsishBridge: BrowsishBrowserBridge | null = null;
 
   constructor(options: LoopinRelayClientOptions) {
     this.store = options.store;
     this.agent = options.agent === undefined ? undefined : agentName(options.agent);
     this.originOverride = options.origin?.replace(/\/+$/, "");
     this.issuerOverride = options.issuer?.replace(/\/+$/, "");
+    this.browsishUrlOverride = options.browsishUrl?.replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   }
 
@@ -142,6 +161,117 @@ export class LoopinRelayClient {
 
   getIssuer(): string {
     return this.issuerOverride ?? this.store.load().issuer;
+  }
+
+  getBrowsishOrigin(): string {
+    return (
+      this.browsishUrlOverride ??
+      this.store.load().browsishUrl ??
+      process.env.BROWSISH_URL ??
+      DEFAULT_BROWSISH_URL
+    ).replace(/\/+$/, "");
+  }
+
+  hasBrowsishAccess(): boolean {
+    const session = this.store.load().session;
+    return isCliDeviceSession(session) && hasDelegatedResource(session.delegatedResources, this.getBrowsishOrigin());
+  }
+
+  async getBrowsishAccessToken(
+    options: { resource?: string; forceRefresh?: boolean } = {},
+  ): Promise<string | null> {
+    const origin = this.getBrowsishOrigin();
+    const resource = (options.resource ?? origin).replace(/\/+$/, "");
+    const cached = this.cachedBrowsishTokens.get(resource);
+    if (!options.forceRefresh && cached && cached.expiresAt - Date.now() > SESSION_REFRESH_MARGIN_MS) {
+      return cached.accessToken;
+    }
+    const session = await this.ensureValidSession(false);
+    if (!isCliDeviceSession(session) || !hasDelegatedResource(session.delegatedResources, origin)) {
+      this.cachedBrowsishTokens.delete(resource);
+      return null;
+    }
+    try {
+      const exchanged = await this.deviceBouncer().exchangeForApp({
+        refreshToken: session.refreshToken,
+        resource,
+      });
+      this.cachedBrowsishTokens.set(resource, {
+        accessToken: exchanged.accessToken,
+        expiresAt: Date.now() + exchanged.expiresIn * 1000,
+      });
+      return exchanged.accessToken;
+    } catch (err) {
+      this.cachedBrowsishTokens.delete(resource);
+      if (err instanceof BouncerError && err.status !== undefined && err.status < 500) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  async browsishFetch(
+    path: string,
+    init: RequestInit & { resource?: string } = {},
+  ): Promise<Response> {
+    const { resource, ...fetchInit } = init;
+    const targetResource = resource ?? this.getBrowsishOrigin();
+    const token = await this.getBrowsishAccessToken({ resource: targetResource });
+    if (!token) {
+      throw new Error(
+        "Browsish access is not authorized on this login. Run 'loopin login' to enable single sign-on with Browsish.",
+      );
+    }
+    const run = (bearer: string) => {
+      const headers = new Headers(fetchInit.headers);
+      headers.set("Authorization", `Bearer ${bearer}`);
+      return this.fetchImpl(`${this.getBrowsishOrigin()}${path}`, {
+        ...fetchInit,
+        headers,
+      });
+    };
+    const first = await run(token);
+    if (first.status !== 401) return first;
+    const refreshed = await this.getBrowsishAccessToken({
+      resource: targetResource,
+      forceRefresh: true,
+    });
+    if (!refreshed) return first;
+    return run(refreshed);
+  }
+
+  private browsishBridge(): BrowsishBrowserBridge {
+    if (!this.cachedBrowsishBridge) {
+      this.cachedBrowsishBridge = new BrowsishBrowserBridge((body) =>
+        this.browsishFetch("/mcp", {
+          method: "POST",
+          resource: `${this.getBrowsishOrigin()}/mcp`,
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body,
+        }),
+      );
+    }
+    return this.cachedBrowsishBridge;
+  }
+
+  callBrowsishMcpTool(name: string, args: Record<string, unknown> = {}): Promise<BrowsishMcpToolResult> {
+    return this.browsishBridge().callTool(name, args);
+  }
+
+  private async resolveBrowsishEntry(
+    relayBrowsers: ReadonlyMap<string, ResolvedBrowserPeer>,
+  ): Promise<{ prefix: string; browser: ConnectedBrowser; instanceId: string } | null> {
+    if (!this.hasBrowsishAccess()) return null;
+    const prefix = pickBrowsishPrefix(new Set(relayBrowsers.keys()));
+    try {
+      const { browser, status } = await this.browsishBridge().describeConnectedBrowser(prefix);
+      return { prefix, browser, instanceId: status.browser.instanceId };
+    } catch {
+      return null;
+    }
   }
 
   isAdmin(): boolean {
@@ -205,10 +335,12 @@ export class LoopinRelayClient {
     const label = (cliName?.trim() || hostname() || "loopin-cli").slice(0, 128);
     const bouncer = this.deviceBouncer();
 
+    const additionalResources = delegationResourcesFor(this.getOrigin(), this.getBrowsishOrigin());
     const start = await bouncer.startDeviceLogin({
       deviceName: label,
       deviceKeys,
       signDeviceProof: mlDsaDeviceProofSigner("ML-DSA-87", base64UrlDecode(identity.signSecretKey)),
+      ...(additionalResources.length > 0 ? { additionalResources } : {}),
     });
     const deviceFingerprint = start.device_fingerprint ?? (await deviceKeysFingerprint(deviceKeys));
 
@@ -223,14 +355,16 @@ export class LoopinRelayClient {
       intervalSec: start.interval,
       deviceKeys,
     });
-    const session = authResultToCliDeviceSession(auth);
+    const session = authResultToCliDeviceSession(auth, additionalResources);
     const cfg = this.store.load();
     this.store.save({
       ...cfg,
       origin: this.getOrigin(),
       issuer: this.getIssuer(),
+      browsishUrl: this.getBrowsishOrigin(),
       session,
     });
+    this.cachedBrowsishTokens.clear();
     return session;
   }
 
@@ -247,6 +381,7 @@ export class LoopinRelayClient {
         // Best-effort remote revocation
       }
     }
+    this.cachedBrowsishTokens.clear();
     this.store.save({ ...cfg, session: null });
   }
 
@@ -271,12 +406,13 @@ export class LoopinRelayClient {
           refreshToken: session.refreshToken,
           deviceKeys,
         });
-        const nextSession = authResultToCliDeviceSession(refreshed);
+        const nextSession = authResultToCliDeviceSession(refreshed, session.delegatedResources);
         this.store.save({ ...cfg, session: nextSession });
         return nextSession;
       } catch (err) {
         if (err instanceof BouncerError && err.status !== undefined && err.status < 500) {
-          this.store.save({ ...cfg, session: null });
+          this.cachedBrowsishTokens.clear();
+    this.store.save({ ...cfg, session: null });
           throw new Error("Your loopin device session expired or was revoked. Run 'loopin login' again.");
         }
         throw err;
@@ -293,7 +429,8 @@ export class LoopinRelayClient {
       return refreshed;
     } catch (err) {
       if (err instanceof BouncerError && err.status !== undefined && err.status < 500) {
-        this.store.save({ ...cfg, session: null });
+        this.cachedBrowsishTokens.clear();
+    this.store.save({ ...cfg, session: null });
         throw new Error("Your loopin session expired. Run 'loopin login' again.");
       }
       throw err;
@@ -594,18 +731,41 @@ export class LoopinRelayClient {
 
   async listBrowsers(): Promise<ConnectedBrowser[]> {
     const { browsers } = await this.resolveOnlineBrowsers();
-    return Array.from(browsers.values(), ({ browserPrefix, browserName, evaluationApi }) => ({ browserPrefix, browserName, evaluationApi }));
+    const relayList = Array.from(browsers.values(), ({ browserPrefix, browserName, evaluationApi }) => ({
+      browserPrefix,
+      browserName,
+      evaluationApi,
+    }));
+    const browsish = await this.resolveBrowsishEntry(browsers);
+    if (!browsish) return relayList;
+    // Deduplicate if the embedded Browsish agent is also connected over the relay.
+    const filtered = relayList.filter((b) => b.browserName !== "Browsish");
+    return [...filtered, browsish.browser];
   }
 
   async inventory(prefix?: string) {
     const { browsers } = await this.resolveOnlineBrowsers();
-    return collectBrowserInventory([...browsers.values()], prefix, async (browser) => {
-      const response = await this.sendEncryptedRpc(browser, {
+    const browsish = await this.resolveBrowsishEntry(browsers);
+    const candidates: ConnectedBrowser[] = [
+      ...Array.from(browsers.values())
+        .filter((b) => !browsish || b.browserName !== "Browsish")
+        .map(({ browserPrefix, browserName, evaluationApi }) => ({ browserPrefix, browserName, evaluationApi })),
+      ...(browsish ? [browsish.browser] : []),
+    ];
+    return collectBrowserInventory(candidates, prefix, async (candidate) => {
+      if (browsish && candidate.browserPrefix === browsish.prefix) {
+        return this.browsishBridge().inventory(browsish.prefix);
+      }
+      const peer = browsers.get(candidate.browserPrefix);
+      if (!peer) {
+        throw new Error(`Browser '${candidate.browserPrefix}' is offline.`);
+      }
+      const response = await this.sendEncryptedRpc(peer, {
         type: "browser:command", command: { type: "browser_inventory" },
       });
       if (response.type === "browser_inventory") return response;
       if (response.type === "tab:command:error" && response.error.code === "INVALID_COMMAND") {
-        const fallback = await this.sendEncryptedRpc(browser, { type: "tabs:list" });
+        const fallback = await this.sendEncryptedRpc(peer, { type: "tabs:list" });
         if (fallback.type === "tabs:list") return sharedOnlyInventory(fallback.tabs);
       }
       throw new Error("error" in response ? response.error.message : "Unexpected browser inventory response.");
@@ -614,13 +774,42 @@ export class LoopinRelayClient {
 
   async openTab(command: BrowserOpenTabCommand, browserPrefix?: string): Promise<ExecuteCommandOutcome> {
     const { browsers } = await this.resolveOnlineBrowsers();
-    const selected = selectBrowser([...browsers.values()], browserPrefix);
+    const browsish = await this.resolveBrowsishEntry(browsers);
+    const candidates: ConnectedBrowser[] = [
+      ...Array.from(browsers.values())
+        .filter((b) => !browsish || b.browserName !== "Browsish")
+        .map(({ browserPrefix: p, browserName, evaluationApi }) => ({ browserPrefix: p, browserName, evaluationApi })),
+      ...(browsish ? [browsish.browser] : []),
+    ];
+    const selected = selectBrowser(candidates, browserPrefix);
     if (!selected.ok) return selected;
 
+    if (browsish && selected.browser.browserPrefix === browsish.prefix) {
+      const outcome = await this.browsishBridge().openTab(browsish.prefix, command.url);
+      if (outcome.ok) {
+        this.select({
+          browserPrefix: outcome.browserPrefix,
+          tabId: outcome.tabId,
+          shareId: outcome.shareId,
+          browserKeyId: `browsish:${browsish.instanceId}`,
+          browserSessionId: browsish.instanceId,
+        });
+      }
+      return outcome;
+    }
+
+    const peer = browsers.get(selected.browser.browserPrefix);
+    if (!peer) {
+      return {
+        ok: false,
+        error: { code: "EXTENSION_OFFLINE", message: `Browser '${selected.browser.browserPrefix}' is offline.` },
+      };
+    }
+
     // Browser commands never enumerate tabs or retry against a different browser.
-    const response = await this.sendEncryptedRpc(selected.browser, { type: "browser:command", command, agent: this.agent });
+    const response = await this.sendEncryptedRpc(peer, { type: "browser:command", command, agent: this.agent });
     if (response.type === "tab_opened") {
-      return this.selectResult(selected.browser, response);
+      return this.selectResult(peer, response);
     }
     if (response.type === "tab:command:error" || response.type === "browser:command:error") {
       // Pre-0.11 agents decode unknown encrypted RPCs as an invalid tab command.
@@ -647,7 +836,10 @@ export class LoopinRelayClient {
   async listTabs(): Promise<TabsListOutcome> {
     const current = this.currentTab;
     const { onlinePeers, browsers, unpairedOnlinePrefixes } = await this.resolveOnlineBrowsers();
-    const onlineBrowsers = Array.from(browsers.values());
+    const browsish = await this.resolveBrowsishEntry(browsers);
+    const onlineBrowsers = Array.from(browsers.values()).filter(
+      (b) => !browsish || b.browserName !== "Browsish",
+    );
 
     const results = await Promise.all(
       onlineBrowsers.map(async (browser) => {
@@ -671,6 +863,15 @@ export class LoopinRelayClient {
       }
     }
 
+    if (browsish) {
+      try {
+        const browsishTabs = await this.browsishBridge().listTabs(browsish.prefix, tabs.length);
+        tabs.push(...browsishTabs.tabs);
+      } catch {
+        // Non-fatal: keep relay tabs if Browsish status failed.
+      }
+    }
+
     let currentShareId = tabs.find((t) =>
       t.shareId === current?.shareId &&
       (!current.browserKeyId || current.browserKeyId === t.browserKeyId) &&
@@ -683,7 +884,7 @@ export class LoopinRelayClient {
 
     return {
       onlinePeers,
-      onlinePairedBrowsers: onlineBrowsers.length,
+      onlinePairedBrowsers: onlineBrowsers.length + (browsish ? 1 : 0),
       unpairedOnlinePrefixes,
       currentShareId,
       tabs,
@@ -763,8 +964,10 @@ export class LoopinRelayClient {
       };
     }
     const { browsers } = await this.resolveOnlineBrowsers();
+    const browsish = await this.resolveBrowsishEntry(browsers);
 
     let targetBrowser: ResolvedBrowserPeer | undefined;
+    let targetIsBrowsish = false;
     let targetTabId: number | undefined;
     let browserSessionId: string | undefined;
 
@@ -772,17 +975,22 @@ export class LoopinRelayClient {
       const trimmed = options.tab.trim();
       const shareRef = parseTabShareId(trimmed);
       if (shareRef) {
-        targetBrowser = browsers.get(shareRef.browserPrefix);
-        if (!targetBrowser) {
-          return {
-            ok: false,
-            error: {
-              code: "EXTENSION_OFFLINE",
-              message: `Browser '${shareRef.browserPrefix}' is not online with a verified Bouncer device certificate or manual pairing.`,
-            },
-          };
+        if (browsish && shareRef.browserPrefix === browsish.prefix) {
+          targetIsBrowsish = true;
+          targetTabId = shareRef.tabId;
+        } else {
+          targetBrowser = browsers.get(shareRef.browserPrefix);
+          if (!targetBrowser) {
+            return {
+              ok: false,
+              error: {
+                code: "EXTENSION_OFFLINE",
+                message: `Browser '${shareRef.browserPrefix}' is not online with a verified Bouncer device certificate or manual pairing.`,
+              },
+            };
+          }
+          targetTabId = shareRef.tabId;
         }
-        targetTabId = shareRef.tabId;
       } else {
         const listed = await this.listTabs();
         const asIndex = /^\d+$/.test(trimmed) ? Number(trimmed) : null;
@@ -798,23 +1006,33 @@ export class LoopinRelayClient {
             },
           };
         }
-        targetBrowser = browsers.get(matched.browserPrefix);
+        if (browsish && matched.browserPrefix === browsish.prefix) {
+          targetIsBrowsish = true;
+        } else {
+          targetBrowser = browsers.get(matched.browserPrefix);
+        }
         targetTabId = matched.tabId;
         browserSessionId = matched.browserSessionId;
       }
     } else if (current) {
-      targetBrowser = browsers.get(current.browserPrefix);
-      if (current.browserKeyId && current.browserKeyId !== targetBrowser?.browserKeyId) {
-        return {
-          ok: false,
-          error: {
-            code: "EXTENSION_OFFLINE",
-            message: "The selected browser is unavailable. Reconnect it or explicitly select another tab.",
-          },
-        };
+      if (browsish && (current.browserPrefix === browsish.prefix || current.browserKeyId?.startsWith("browsish:"))) {
+        targetIsBrowsish = true;
+        targetTabId = current.tabId;
+        browserSessionId = current.browserSessionId;
+      } else {
+        targetBrowser = browsers.get(current.browserPrefix);
+        if (current.browserKeyId && current.browserKeyId !== targetBrowser?.browserKeyId) {
+          return {
+            ok: false,
+            error: {
+              code: "EXTENSION_OFFLINE",
+              message: "The selected browser is unavailable. Reconnect it or explicitly select another tab.",
+            },
+          };
+        }
+        targetTabId = current.tabId;
+        browserSessionId = current.browserSessionId;
       }
-      targetTabId = current.tabId;
-      browserSessionId = current.browserSessionId;
     } else {
       const listed = await this.listTabs();
       if (listed.tabs.length === 0) {
@@ -834,9 +1052,27 @@ export class LoopinRelayClient {
         };
       }
       const chosen = listed.tabs.find((t) => t.activeTabGranted) ?? listed.tabs[0]!;
-      targetBrowser = browsers.get(chosen.browserPrefix);
+      if (browsish && chosen.browserPrefix === browsish.prefix) {
+        targetIsBrowsish = true;
+      } else {
+        targetBrowser = browsers.get(chosen.browserPrefix);
+      }
       targetTabId = chosen.tabId;
       browserSessionId = chosen.browserSessionId;
+    }
+
+    if (targetIsBrowsish && browsish) {
+      const outcome = await this.browsishBridge().executeTabCommand(browsish.prefix, targetTabId, command);
+      if (outcome.ok && !options.preserveSelection) {
+        this.select({
+          browserPrefix: outcome.browserPrefix,
+          tabId: outcome.tabId,
+          shareId: outcome.shareId,
+          browserKeyId: `browsish:${browsish.instanceId}`,
+          browserSessionId: browsish.instanceId,
+        });
+      }
+      return outcome;
     }
 
     if (!targetBrowser) {

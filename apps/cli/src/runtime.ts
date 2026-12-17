@@ -17,6 +17,7 @@ export const LOCAL_ONLY_CLI_COMMANDS: ReadonlySet<string> = new Set([
   "browsers",
   "tabs",
   "select",
+  "browsish",
 ]);
 
 function encodeQueryParams(path: string, params: Record<string, unknown>): string {

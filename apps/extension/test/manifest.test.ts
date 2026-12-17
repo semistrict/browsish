@@ -11,6 +11,8 @@ import {
 } from "@loopin/protocol";
 import { AGENT_VERSION } from "@loopin/browser-agent";
 import { describe, expect, it } from "vitest";
+// @ts-expect-error ESM build script without d.ts
+import { transformBrowsishManifest } from "../scripts/build-browsish.mjs";
 
 interface ChromeManifest {
   manifest_version: number;
@@ -84,5 +86,19 @@ describe("Chrome MV3 manifest constraints", () => {
 
     const latestRecordedCws = CWS_RELEASE_HISTORY.at(-1)!;
     expect(compareSemver(manifest.version, latestRecordedCws.version)).toBeGreaterThanOrEqual(0);
+  });
+
+  it("derives the embedded Browsish manifest with every-tab & localhost auth permissions without mutating the CWS manifest", () => {
+    const browsish = transformBrowsishManifest(manifest) as ChromeManifest & { name: string };
+    expect(browsish.name).toBe("loopin (Browsish)");
+    expect(browsish.permissions?.toSorted()).toEqual(["offscreen", "scripting", "storage", "tabs"]);
+    expect(browsish.host_permissions).toEqual(["*://*/*", "http://127.0.0.1:4748/*"]);
+    expect(browsish.optional_host_permissions).toBeUndefined();
+    expect(browsish.key).toBe(manifest.key);
+    expect(chromeExtensionId(browsish.key ?? "")).toBe(EXTENSION_ID);
+    expect(browsish.sandbox?.pages).toEqual(["sandbox.html"]);
+    // Public CWS manifest stays untouched
+    expect(manifest.host_permissions).toBeUndefined();
+    expect(manifest.optional_host_permissions).toEqual(["*://*/*"]);
   });
 });

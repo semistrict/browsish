@@ -1,5 +1,5 @@
 /** Bouncer RFC 8628 device login: start, poll until approved, denied or expired. */
-import { base64UrlDecode, buildBrowserDeviceKeys } from "@loopin/protocol";
+import { base64UrlDecode, buildBrowserDeviceKeys, delegationResourcesFor } from "@loopin/protocol";
 import {
   deviceKeysFingerprint,
   mlDsaDeviceProofSigner,
@@ -78,7 +78,7 @@ export function createDeviceLogin(
         deviceKeys: buildBrowserDeviceKeys(identity),
       });
       if (poll.status === "approved") {
-        await store.saveSession(authResultToDeviceSession(poll.result));
+        await store.saveSession(authResultToDeviceSession(poll.result, pending.delegatedResources));
         await store.savePendingDeviceLogin(null);
         ctx.lastError = null;
         stop();
@@ -107,10 +107,12 @@ export function createDeviceLogin(
     async start() {
       const identity = await store.getOrCreateBrowserIdentity();
       const deviceKeys = buildBrowserDeviceKeys(identity);
+      const additionalResources = delegationResourcesFor(ctx.config.backendUrl, ctx.config.browsishUrl);
       const res = await deviceBouncer.startDeviceLogin({
         deviceName: platform.browserName,
         deviceKeys,
         signDeviceProof: mlDsaDeviceProofSigner("ML-DSA-87", base64UrlDecode(identity.signSecretKey)),
+        ...(additionalResources.length > 0 ? { additionalResources } : {}),
       });
       const pending: PendingDeviceLogin = {
         deviceCode: res.device_code,
@@ -120,6 +122,7 @@ export function createDeviceLogin(
         expiresIn: res.expires_in,
         interval: res.interval,
         deviceFingerprint: res.device_fingerprint ?? (await deviceKeysFingerprint(deviceKeys)),
+        ...(additionalResources.length > 0 ? { delegatedResources: additionalResources } : {}),
         startedAt: Date.now(),
       };
 
