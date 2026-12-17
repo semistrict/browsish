@@ -243,8 +243,12 @@ describe("Native Browsish browser access in loopin CLI", () => {
     });
     const inv = await client.inventory("b");
     expect(inv.browsers).toHaveLength(1);
-    expect(inv.browsers[0]?.permissions.model).toBe("permanent");
-    expect(inv.browsers[0]?.tabs.map((t) => t.shareId)).toEqual(["b1", "b2", "b3"]);
+    const browsishInv = inv.browsers[0];
+    expect(browsishInv?.ok).toBe(true);
+    if (browsishInv?.ok) {
+      expect(browsishInv.siteAccess).toBe("permanent");
+      expect(browsishInv.openTabs.map((t) => ("shareId" in t ? t.shareId : null))).toEqual(["b1", "b2", "b3"]);
+    }
     expect(mcpCalls.some((c) => c.name === "browser_tabs" && c.arguments.action === "select" && c.arguments.index === 1)).toBe(true);
 
     // 7. `loopin browsish status` and `loopin browsish wake` forward through the shared Browsish MCP bridge.

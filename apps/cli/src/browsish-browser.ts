@@ -1,7 +1,7 @@
 import {
   BASE32_ALPHABET,
   formatTabShareId,
-  type BrowserInventory,
+  type BrowserInventoryResult,
   type CommandError,
   type ConnectedBrowser,
   type TabCommand,
@@ -210,28 +210,22 @@ export class BrowsishBrowserBridge {
     return { status, tabs };
   }
 
-  async inventory(prefix: string): Promise<BrowserInventory> {
+  async inventory(prefix: string): Promise<BrowserInventoryResult> {
     const status = await this.getStatus(false);
-    const browserName = status.browser.running ? "Browsish" : "Browsish (sleeping)";
     return {
-      browserPrefix: prefix,
-      browserName,
-      permissions: {
-        model: "permanent",
-        grantedOrigins: [],
-      },
-      tabs: status.tabs.map((tab, index) => ({
+      type: "browser_inventory",
+      siteAccess: "permanent",
+      grantedOrigins: null,
+      openTabs: status.tabs.map((tab, index) => ({
         windowId: 1,
-        index,
+        position: index + 1,
         active: tab.tab_id === status.activeTabId,
-        shared: true,
         shareId: formatTabShareId(prefix, tab.tab_id),
-        tabId: tab.tab_id,
+        access: "live",
         url: tab.url || "about:blank",
         title: tab.title || tab.url || "Untitled",
-        activeTabGranted: true,
       })),
-      recentClosed: [],
+      recentlyClosed: [],
     };
   }
 
