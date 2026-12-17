@@ -11,7 +11,16 @@ jobs:
   typecheck-and-build:
     name: Typecheck & Build
     runs-on: ubuntu-24.04
+    outputs:
+      deploy_owner: ${{ steps.provider.outputs.deploy_owner }}
     steps:
+      # Hotbed mirrors GitHub events. Its runner marker is only available inside steps.
+      - name: Identify production deploy owner
+        id: provider
+        run: |
+          if [ "${HOTBED_CI:-}" != "true" ]; then
+            echo "deploy_owner=github" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -172,7 +181,9 @@ jobs:
   deploy-backend:
     name: Deploy Backend
     needs: [typecheck-and-build, test-protocol, test-backend]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: >-
+      needs.typecheck-and-build.outputs.deploy_owner == 'github' &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
