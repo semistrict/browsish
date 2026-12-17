@@ -1,6 +1,3 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
@@ -279,7 +276,7 @@ describe("CLI problem reporting", () => {
     expect(submitted[0]!.diagnostics?.browsers).toEqual([]);
   });
 
-  it("attaches opt-in URL, snapshot, and screenshot without changing tab selection, and supports admin triage commands", async () => {
+  it("attaches opt-in URL, snapshot, and screenshot without changing tab selection, and omits admin-only CLI commands", async () => {
     const { store, mockFetch, submitted } = await createReportTestHarness({ isAdmin: true });
     const out: string[] = [];
     const err: string[] = [];
@@ -296,40 +293,10 @@ describe("CLI problem reporting", () => {
     expect(submitted[0]!.attachments?.snapshotYaml).toContain('heading "Account"');
     expect(submitted[0]!.attachments?.screenshot?.mimeType).toBe("image/png");
 
-    // Admin lists reports
-    out.length = 0;
-    expect(await runCli(["reports", "list"], { store, fetchImpl: mockFetch, io })).toBe(0);
-    expect(out.join("\n")).toContain("R-TEST0001");
-    expect(out.join("\n")).toContain("attachments=url,snapshot,screenshot");
-
-    // Admin fetches report and writes screenshot to disk
-    const dir = mkdtempSync(join(tmpdir(), "loopin-report-"));
-    try {
-      const shotPath = join(dir, "shot.png");
-      out.length = 0;
-      expect(
-        await runCli(["reports", "get", "R-TEST0001", "--screenshot-out", shotPath], {
-          store,
-          fetchImpl: mockFetch,
-          io,
-        }),
-      ).toBe(0);
-      expect(readFileSync(shotPath, "utf8")).toBe("png-data");
-      expect(out.join("\n")).toContain("Saved screenshot");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-
-    // Admin resolves and reopens report
-    out.length = 0;
-    expect(
-      await runCli(["reports", "resolve", "R-TEST0001", "Fixed in 0.4.0"], {
-        store,
-        fetchImpl: mockFetch,
-        io,
-      }),
-    ).toBe(0);
-    expect(out.join("\n")).toContain("Updated R-TEST0001 to resolved: Fixed in 0.4.0");
+    // Admin triage lives in the webapp/MCP, not as CLI subcommands.
+    err.length = 0;
+    expect(await runCli(["reports", "list"], { store, fetchImpl: mockFetch, io })).toBe(1);
+    expect(err.join("\n")).toContain("Unknown command: reports");
   });
 
   it("wires report_problem on local stdio MCP and exposes admin triage tools only when signed in as admin", async () => {
@@ -367,6 +334,17 @@ describe("CLI problem reporting", () => {
         "loopin_update_report",
       ]),
     );
+    await adminClient.callTool({
+      name: "report_problem",
+      arguments: { summary: "Admin stdio test" },
+    });
+    const listed = await adminClient.callTool({ name: "loopin_list_reports", arguments: {} });
+    expect(JSON.stringify(listed.structuredContent)).toContain("R-TEST0001");
+    const updated = await adminClient.callTool({
+      name: "loopin_update_report",
+      arguments: { report: "R-TEST0001", status: "resolved", note: "Triaged via MCP" },
+    });
+    expect(JSON.stringify(updated.structuredContent)).toContain("Triaged via MCP");
     await adminClient.close();
   });
 });

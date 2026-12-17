@@ -348,6 +348,18 @@ describe("problem reporting API, hosted MCP, and /admin/reports", () => {
     expect(listHtml).toContain("&lt;script&gt;alert(1)&lt;/script&gt; bug");
     expect(listHtml).not.toContain("<script>alert(1)</script>");
 
+    // Reference lookup jumps straight to the report detail page.
+    const lookupRes = await handler.fetch!(
+      new Request(
+        `${env.BOUNCER_ORIGIN}/admin/reports?ref=${encodeURIComponent(created.reference.toLowerCase())}`,
+        { headers: { Cookie: adminCookie } },
+      ),
+      env,
+      ctx,
+    );
+    expect(lookupRes.status).toBe(302);
+    expect(lookupRes.headers.get("Location")).toBe(`/admin/reports/${created.id}`);
+
     const detailRes = await handler.fetch!(
       new Request(`${env.BOUNCER_ORIGIN}/admin/reports/${created.id}`, {
         headers: { Cookie: adminCookie },
@@ -358,6 +370,20 @@ describe("problem reporting API, hosted MCP, and /admin/reports", () => {
     expect(detailRes.status).toBe(200);
     const detailHtml = await detailRes.text();
     expect(detailHtml).toContain("&lt;img src=x onerror=alert(2)&gt;");
+    expect(detailHtml).toContain("Download JSON");
+
+    // Admin can download the full report JSON from the webapp.
+    const jsonDownloadRes = await handler.fetch!(
+      new Request(`${env.BOUNCER_ORIGIN}/admin/reports/${created.id}?format=json`, {
+        headers: { Cookie: adminCookie },
+      }),
+      env,
+      ctx,
+    );
+    expect(jsonDownloadRes.status).toBe(200);
+    expect(jsonDownloadRes.headers.get("Content-Disposition")).toContain(`${created.reference}.json`);
+    const downloaded = (await jsonDownloadRes.json()) as ProblemReportDetail;
+    expect(downloaded.id).toBe(created.id);
 
     // Cross-origin POST is rejected (CSRF protection).
     const crossOriginForm = new FormData();

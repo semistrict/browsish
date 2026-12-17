@@ -7,8 +7,6 @@ import {
   formatBrowserInventory,
   formatBrowsers,
   formatReportCreated,
-  formatReportDetail,
-  formatReportsList,
   skillGuide,
 } from "@loopin/mcp-tools";
 import {
@@ -17,19 +15,13 @@ import {
   BrowserPrefixSchema,
   formatKeyFingerprint,
   PQ_RPC_SUITE,
-  ProblemReportStatusFilterSchema,
   type TabCommand,
 } from "@loopin/protocol";
 import pkg from "../package.json";
 import { LoopinRelayClient, type ExecuteCommandOutcome } from "./client";
 import { createFileConfigStore, isCliDeviceSession, type ConfigStore } from "./config";
 import { formatTabsListMarkdown, runStdioMcpServer } from "./mcp-stdio";
-import {
-  getProblemReport,
-  listProblemReports,
-  submitProblemReport,
-  updateProblemReport,
-} from "./reports";
+import { submitProblemReport } from "./reports";
 import { siteSkillCommand } from "./site-skill-commands";
 import { agentName } from "./sessions";
 
@@ -109,12 +101,6 @@ Problem reporting:
   ${cmd} report "<summary>" [-m <details>] [--command <name>] [--error-code <code>] [--error-message <msg>]
                                         Report a loopin problem (diagnostics only by default; opt-in:
                                         --include-url, --include-snapshot, --include-screenshot, --tab <id>)
-  ${cmd} reports [list] [--status open|resolved|all] [--limit <n>] [--cursor <c>]
-                                        List submitted problem reports (admins only)
-  ${cmd} reports get <ref|id> [--screenshot-out <file>]
-                                        Read one problem report (admins only)
-  ${cmd} reports resolve|reopen <ref|id> [<note>]
-                                        Update problem report status (admins only)
 
 Local website skills:
   ${cmd} skills init <name> <origin>     Create an editable guide and example page actions
@@ -277,11 +263,6 @@ export async function runCli(
       "include-url": { type: "boolean", default: false },
       "include-snapshot": { type: "boolean", default: false },
       "include-screenshot": { type: "boolean", default: false },
-      status: { type: "string" },
-      limit: { type: "string" },
-      cursor: { type: "string" },
-      note: { type: "string" },
-      "screenshot-out": { type: "string" },
     },
   });
 
@@ -858,102 +839,6 @@ export async function runCli(
         );
         io.stdout(jsonOpt ? JSON.stringify(created, null, 2) : formatReportCreated(created));
         return 0;
-      }
-
-      case "reports": {
-        const action = pos[0] ?? "list";
-        if (action === "list") {
-          const statusRaw = typeof parsed.values.status === "string" ? parsed.values.status : "open";
-          const statusParsed = ProblemReportStatusFilterSchema.safeParse(statusRaw);
-          if (!statusParsed.success) {
-            io.stderr("Invalid --status value. Use open, resolved, or all.");
-            return 1;
-          }
-          const limit =
-            typeof parsed.values.limit === "string" ? Number(parsed.values.limit) : undefined;
-          if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) {
-            io.stderr("Invalid --limit value. Use an integer between 1 and 100.");
-            return 1;
-          }
-          const cursor = typeof parsed.values.cursor === "string" ? parsed.values.cursor : undefined;
-          const listed = await listProblemReports(client, {
-            status: statusParsed.data,
-            limit,
-            cursor,
-          });
-          io.stdout(jsonOpt ? JSON.stringify(listed, null, 2) : formatReportsList(listed));
-          return 0;
-        }
-
-        if (action === "get") {
-          const target = pos[1];
-          if (!target) {
-            io.stderr(`Usage: ${cmd} reports get <reference | id> [--screenshot-out <file>] [--json]`);
-            return 1;
-          }
-          const screenshotOut =
-            typeof parsed.values["screenshot-out"] === "string"
-              ? parsed.values["screenshot-out"]
-              : undefined;
-          const report = await getProblemReport(client, target, {
-            includeScreenshot: Boolean(screenshotOut || jsonOpt),
-          });
-          if (!report) {
-            io.stderr(`No problem report matching "${target}".`);
-            return 1;
-          }
-          if (screenshotOut) {
-            if (!report.attachments.screenshot?.base64) {
-              io.stderr(`Report ${report.reference} does not have an attached screenshot.`);
-              return 1;
-            }
-            writeFileSync(screenshotOut, Buffer.from(report.attachments.screenshot.base64, "base64"));
-          }
-          if (jsonOpt) {
-            io.stdout(JSON.stringify(report, null, 2));
-          } else {
-            io.stdout(formatReportDetail(report));
-            if (screenshotOut) {
-              io.stdout(`\nSaved screenshot to ${screenshotOut}`);
-            }
-          }
-          return 0;
-        }
-
-        if (action === "resolve" || action === "reopen") {
-          const target = pos[1];
-          if (!target) {
-            io.stderr(`Usage: ${cmd} reports ${action} <reference | id> [<note>] [--note <text>] [--json]`);
-            return 1;
-          }
-          const noteFromPos = pos.slice(2).join(" ").trim();
-          const note =
-            typeof parsed.values.note === "string"
-              ? parsed.values.note
-              : noteFromPos || undefined;
-          const status = action === "resolve" ? "resolved" : "open";
-          const updated = await updateProblemReport(client, target, {
-            status,
-            resolutionNote: note,
-          });
-          if (!updated) {
-            io.stderr(`No problem report matching "${target}".`);
-            return 1;
-          }
-          if (jsonOpt) {
-            io.stdout(JSON.stringify({ report: updated }, null, 2));
-          } else {
-            io.stdout(
-              `Updated ${updated.reference} to ${updated.status}${updated.resolutionNote ? `: ${updated.resolutionNote}` : ""}.`,
-            );
-          }
-          return 0;
-        }
-
-        io.stderr(
-          `Usage: ${cmd} reports <list|get|resolve|reopen> ...`,
-        );
-        return 1;
       }
 
       default:

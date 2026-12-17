@@ -94,67 +94,6 @@ export function formatReportsList(response: ListProblemReportsResponse): string 
   return lines.join("\n");
 }
 
-export function formatReportDetail(report: ProblemReportDetail): string {
-  const lines: string[] = [
-    `# ${report.reference} (${report.id}) [${report.status}]`,
-    `Created: ${report.createdAt}`,
-    `Updated: ${report.updatedAt}`,
-    `Source: ${report.source}`,
-    `Reporter: ${report.reporterSub}`,
-    `Summary: ${report.summary}`,
-  ];
-  if (report.details) {
-    lines.push("", "## Details", report.details);
-  }
-  const diag = report.diagnostics;
-  const diagLines = [
-    diag.cliVersion ? `- CLI version: ${diag.cliVersion}` : null,
-    diag.nodeVersion ? `- Node version: ${diag.nodeVersion}` : null,
-    diag.os ? `- OS: ${diag.os}` : null,
-    diag.origin ? `- Origin: ${diag.origin}` : null,
-    diag.authMode ? `- Auth mode: ${diag.authMode}` : null,
-    diag.sessionName ? `- Session: ${diag.sessionName}` : null,
-    diag.command ? `- Command: ${diag.command}` : null,
-    diag.errorCode ? `- Error code: ${diag.errorCode}` : null,
-    diag.errorMessage ? `- Error message: ${diag.errorMessage}` : null,
-  ].filter((line): line is string => Boolean(line));
-  if (diag.browsers && diag.browsers.length > 0) {
-    diagLines.push(
-      "- Browsers:",
-      ...diag.browsers.map(
-        (b) =>
-          `  - ${b.prefix}: ${b.name}${b.authMode ? ` [${b.authMode}]` : ""}${b.extensionVersion ? ` v${b.extensionVersion}` : ""}${b.evaluationApi ? ` eval=${b.evaluationApi}` : ""}${b.online === false ? " (offline)" : ""}`,
-      ),
-    );
-  }
-  if (diagLines.length > 0) {
-    lines.push("", "## Diagnostics", ...diagLines);
-  }
-
-  const att = report.attachments;
-  if (report.hasUrl || report.hasSnapshot || report.hasScreenshot) {
-    lines.push("", "## Opt-in page attachments");
-    if (att.tabShareId) lines.push(`- Tab share ID: ${att.tabShareId}`);
-    if (att.tabTitle) lines.push(`- Tab title: ${att.tabTitle}`);
-    if (att.tabUrl) lines.push(`- Tab URL: ${att.tabUrl}`);
-    if (att.screenshot) {
-      lines.push(`- Screenshot: ${att.screenshot.mimeType} (${att.screenshot.sizeBytes} bytes)`);
-    }
-    if (att.snapshotYaml) {
-      lines.push("", "```yaml", att.snapshotYaml, "```");
-    }
-  }
-
-  if (report.resolvedAt || report.resolutionNote) {
-    lines.push("", "## Triage");
-    if (report.resolvedAt) lines.push(`- Resolved at: ${report.resolvedAt}`);
-    if (report.resolvedBy) lines.push(`- Resolved by: ${report.resolvedBy}`);
-    if (report.resolutionNote) lines.push(`- Resolution note: ${report.resolutionNote}`);
-  }
-
-  return lines.join("\n");
-}
-
 function buildAdminGetReportResult(report: ProblemReportDetail): CallToolResult {
   const { diagnostics, attachments } = report;
   const payload = {

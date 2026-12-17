@@ -21,7 +21,10 @@ const STYLES = `
 h1 { margin: 32px 0 6px; font-size: clamp(26px, 4vw, 38px); font-weight: 720; letter-spacing: -0.035em; line-height: 1.1; }
 h2 { margin: 28px 0 10px; font-size: 12px; font-family: var(--mono); text-transform: uppercase; letter-spacing: 0.12em; color: var(--ink-3); }
 .sub { color: var(--ink-2); font-size: 14.5px; margin: 0; }
-.filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 20px 0 18px; }
+.filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 20px 0 18px; }
+.lookup { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; flex-direction: row; }
+.lookup input { width: 170px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line-strong); background: #07080a; color: var(--ink); font: 12.5px var(--mono); }
+.notice { padding: 10px 14px; margin: 0 0 16px; border-radius: 10px; border: 1px solid rgba(252, 211, 77, 0.35); background: rgba(252, 211, 77, 0.08); color: #fcd34d; font-size: 13.5px; }
 .btn { display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; border-radius: 999px; font: 560 13px/1 var(--display); text-decoration: none; border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink-2); cursor: pointer; }
 .btn:hover { color: var(--ink); border-color: rgba(255, 255, 255, 0.28); }
 .btn-active, .btn-primary { background: var(--ink); color: #0a0b0e; border-color: transparent; }
@@ -139,9 +142,11 @@ export function renderAdminReportsListResponse(
     reports: ProblemReportSummary[];
     filter: ProblemReportStatusFilter;
     nextCursor: string | null;
+    lookupQuery?: string;
+    lookupError?: string;
   },
 ): Response {
-  const { reports, filter, nextCursor } = params;
+  const { reports, filter, nextCursor, lookupQuery, lookupError } = params;
   const filterLink = (value: ProblemReportStatusFilter, label: string) =>
     `<a class="btn${filter === value ? " btn-active" : ""}" href="${ADMIN_REPORTS_PATH}?status=${value}">${label}</a>`;
 
@@ -190,7 +195,12 @@ export function renderAdminReportsListResponse(
           ${filterLink("open", "Open")}
           ${filterLink("resolved", "Resolved")}
           ${filterLink("all", "All")}
+          <form class="lookup" method="GET" action="${ADMIN_REPORTS_PATH}">
+            <input type="search" name="ref" placeholder="Jump to R-..." aria-label="Jump to report reference or ID" value="${escapeHtml(lookupQuery ?? "")}" />
+            <button type="submit" class="btn">Open</button>
+          </form>
         </div>
+        ${lookupError ? `<div class="notice">${escapeHtml(lookupError)}</div>` : ""}
         ${rows ? `<div class="list">${rows}</div>` : '<div class="empty">No matching problem reports.</div>'}
         ${pager}
       </main>
@@ -238,7 +248,10 @@ export function renderAdminReportDetailResponse(
             ${
               attachments.screenshot
                 ? `<div style="margin-top:16px">
-                    <p class="untrusted-note">Screenshot (${escapeHtml(attachments.screenshot.mimeType)}, ${Math.round(attachments.screenshot.sizeBytes / 1024)} KB)</p>
+                    <div class="actions" style="margin:0 0 10px">
+                      <span class="untrusted-note" style="margin:0">Screenshot (${escapeHtml(attachments.screenshot.mimeType)}, ${Math.round(attachments.screenshot.sizeBytes / 1024)} KB)</span>
+                      <a class="btn" href="${ADMIN_REPORTS_PATH}/${encodeURIComponent(report.id)}/screenshot" download="${escapeHtml(report.reference)}.${attachments.screenshot.mimeType === "image/jpeg" ? "jpg" : "png"}">Download screenshot</a>
+                    </div>
                     <img class="shot" src="${ADMIN_REPORTS_PATH}/${encodeURIComponent(report.id)}/screenshot" alt="Attached tab screenshot" />
                   </div>`
                 : ""
@@ -269,7 +282,10 @@ export function renderAdminReportDetailResponse(
             <div class="ref">${escapeHtml(report.reference)} <span class="when">(${escapeHtml(report.id)})</span></div>
             <h1 style="margin-top:8px">${escapeHtml(report.summary)}</h1>
           </div>
-          <div>${statusPill(report.status)}</div>
+          <div class="actions" style="margin-top:0">
+            <a class="btn" href="${ADMIN_REPORTS_PATH}/${encodeURIComponent(report.id)}?format=json" download="${escapeHtml(report.reference)}.json">Download JSON</a>
+            ${statusPill(report.status)}
+          </div>
         </div>
 
         <section>

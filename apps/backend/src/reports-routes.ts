@@ -311,6 +311,27 @@ export async function handleAdminReportsWebRoute(
   }
 
   if (pathname === ADMIN_REPORTS_PATH && (request.method === "GET" || request.method === "HEAD")) {
+    const refQuery = url.searchParams.get("ref")?.trim() ?? "";
+    let lookupError: string | undefined;
+    if (refQuery) {
+      const normalizedRef = normalizeReportIdentifier(refQuery);
+      const match = normalizedRef
+        ? await deps.reportsStub.getReport(normalizedRef, { includeScreenshot: false })
+        : null;
+      if (match) {
+        return withSetCookies(
+          new Response(null, {
+            status: 302,
+            headers: {
+              Location: `${ADMIN_REPORTS_PATH}/${encodeURIComponent(match.id)}`,
+              "Cache-Control": "no-store",
+            },
+          }),
+          setCookie,
+        );
+      }
+      lookupError = `No problem report matches "${refQuery}".`;
+    }
     const statusParsed = ProblemReportStatusFilterSchema.safeParse(url.searchParams.get("status") ?? "open");
     const filter = statusParsed.success ? statusParsed.data : "open";
     const cursor = url.searchParams.get("cursor") ?? undefined;
@@ -319,6 +340,8 @@ export async function handleAdminReportsWebRoute(
       reports: listed.reports,
       filter,
       nextCursor: listed.nextCursor,
+      lookupQuery: refQuery || undefined,
+      lookupError,
     });
     return withSetCookies(
       request.method === "HEAD" ? new Response(null, { status: res.status, headers: res.headers }) : res,
@@ -352,9 +375,25 @@ export async function handleAdminReportsWebRoute(
   }
 
   if (request.method === "GET" || request.method === "HEAD") {
-    const report = await deps.reportsStub.getReport(normalized, { includeScreenshot: false });
+    const wantsJson = url.searchParams.get("format") === "json";
+    const report = await deps.reportsStub.getReport(normalized, { includeScreenshot: wantsJson });
     if (!report) {
       return withSetCookies(renderAdminNotFoundResponse(deps.origin, sub.idOrRef), setCookie);
+    }
+    if (wantsJson) {
+      const jsonBody = JSON.stringify(report, null, 2);
+      return withSetCookies(
+        new Response(request.method === "HEAD" ? null : jsonBody, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Content-Disposition": `attachment; filename="${report.reference}.json"`,
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          },
+        }),
+        setCookie,
+      );
     }
     const res = renderAdminReportDetailResponse(deps.origin, report);
     return withSetCookies(
