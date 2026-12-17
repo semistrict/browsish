@@ -2956,10 +2956,17 @@ const MAX_PUSH_SUBSCRIPTIONS = 16;
 
 export interface LoopinDelegatedAuth {
   user: {
-    id: string;
-    email: string | null;
-    name: string | null;
-    avatarUrl: string | null;
+    sub: string;
+    email?: string;
+    name?: string;
+    avatarUrl?: string;
+    role: string;
+    roles: string[];
+    permissions: string[];
+    appRole: "admin" | "member";
+    isAdmin: boolean;
+    waitlisted: boolean;
+    act: null;
   };
   accessToken: string;
   expiresAt: number;
@@ -4002,9 +4009,9 @@ export class BrowsishContainer extends DurableObject<Env> {
     await startTask;
   }
 
-  async needsLoopinAuth(userId: string): Promise<boolean> {
+  async needsLoopinAuth(userSub: string): Promise<boolean> {
     if (!this.loopinAuth) return true;
-    if (this.loopinAuth.user.id !== userId) return true;
+    if (this.loopinAuth.user.sub !== userSub) return true;
     return this.loopinAuth.expiresAt - Date.now() <= LOOPIN_AUTH_REFRESH_MARGIN_MS;
   }
 

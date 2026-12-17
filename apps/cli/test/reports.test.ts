@@ -207,6 +207,7 @@ async function createReportTestHarness(options: { isAdmin?: boolean; browserOnli
         appRole: options.isAdmin ? "admin" : "member",
         isAdmin: Boolean(options.isAdmin),
         waitlisted: false,
+        act: null,
       },
       accessToken: "bat_test_cli",
       refreshToken: "rt_test_cli",

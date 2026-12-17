@@ -10,6 +10,7 @@ import {
   type DelegatedSession,
   type HostDistribution,
   type PageScripting,
+  type TabDescriptor,
   type ToolbarIndicator,
 } from "@loopin/browser-agent";
 import { EXTENSION_STORE_URL } from "@loopin/protocol";
@@ -228,15 +229,34 @@ function createBrowsishExternalAuth(
           return null;
         }
         const rawUser = body.user as Record<string, unknown>;
-        const id = typeof rawUser.id === "string" ? rawUser.id : "";
-        if (!id) return null;
+        const sub =
+          typeof rawUser.sub === "string"
+            ? rawUser.sub
+            : typeof rawUser.id === "string"
+              ? rawUser.id
+              : "";
+        if (!sub) return null;
+        const roles = Array.isArray(rawUser.roles)
+          ? rawUser.roles.filter((r): r is string => typeof r === "string")
+          : ["member"];
+        const permissions = Array.isArray(rawUser.permissions)
+          ? rawUser.permissions.filter((p): p is string => typeof p === "string")
+          : [];
+        const appRole = rawUser.appRole === "admin" ? "admin" : "member";
         return {
           kind: "delegated",
           user: {
-            id,
-            email: typeof rawUser.email === "string" ? rawUser.email : null,
-            name: typeof rawUser.name === "string" ? rawUser.name : null,
-            avatarUrl: typeof rawUser.avatarUrl === "string" ? rawUser.avatarUrl : null,
+            sub,
+            ...(typeof rawUser.email === "string" ? { email: rawUser.email } : {}),
+            ...(typeof rawUser.name === "string" ? { name: rawUser.name } : {}),
+            ...(typeof rawUser.avatarUrl === "string" ? { avatarUrl: rawUser.avatarUrl } : {}),
+            role: typeof rawUser.role === "string" ? rawUser.role : "member",
+            roles,
+            permissions,
+            appRole,
+            isAdmin: rawUser.isAdmin === true || appRole === "admin",
+            waitlisted: rawUser.waitlisted === true,
+            act: null,
           },
           accessToken: body.accessToken,
           expiresAt: body.expiresAt,
@@ -366,7 +386,7 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
               chrome.runtime.onMessage.addListener(onMessage);
               return () => chrome.runtime.onMessage.removeListener(onMessage);
             },
-            onBrowsishHandoffReady(listener: (tab: import("@loopin/browser-agent").TabDescriptor, handoffId: string) => void) {
+            onBrowsishHandoffReady(listener: (tab: TabDescriptor, handoffId: string) => void) {
               if (!chrome.permissions?.onAdded) return () => undefined;
               const onAdded = () => {
                 void claimPendingBrowsishHandoff({ requireGranted: true }).then((pending) => {
@@ -407,12 +427,12 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
     ...(embeddedBrowsish
       ? {}
       : {
-          captureTabSession: (tab: import("@loopin/browser-agent").TabDescriptor) =>
+          captureTabSession: (tab: TabDescriptor) =>
             captureChromeTabSession(tab),
 
           async openBrowsishHandoffTab(
             handoffId: string,
-            sourceTab?: import("@loopin/browser-agent").TabDescriptor,
+            sourceTab?: TabDescriptor,
           ) {
             const url = chrome.runtime.getURL(`handoff.html?id=${encodeURIComponent(handoffId)}`);
             let index: number | undefined;

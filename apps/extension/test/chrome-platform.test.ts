@@ -299,7 +299,7 @@ describe("Chrome platform", () => {
     const fetchMock = vi.fn(async () =>
       new Response(
         JSON.stringify({
-          user: { id: "usr_1", email: "user@example.com", name: "User", avatarUrl: null },
+          user: { sub: "usr_1", email: "user@example.com", name: "User" },
           accessToken: "delegated-loopin-tok",
           expiresAt,
         }),
@@ -321,7 +321,18 @@ describe("Chrome platform", () => {
     expect(fetchMock).toHaveBeenCalledWith("http://127.0.0.1:4748/loopin-auth", { cache: "no-store" });
     expect(session).toEqual({
       kind: "delegated",
-      user: { id: "usr_1", email: "user@example.com", name: "User", avatarUrl: null },
+      user: {
+        sub: "usr_1",
+        email: "user@example.com",
+        name: "User",
+        role: "member",
+        roles: ["member"],
+        permissions: [],
+        appRole: "member",
+        isAdmin: false,
+        waitlisted: false,
+        act: null,
+      },
       accessToken: "delegated-loopin-tok",
       expiresAt,
     });

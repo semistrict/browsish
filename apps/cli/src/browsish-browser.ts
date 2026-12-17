@@ -87,15 +87,15 @@ export function extractSnapshotYaml(text: string): string {
   return text.trim();
 }
 
-/** Extracts the Result section from @playwright/mcp's browser_evaluate text output. */
-function extractEvaluateValue(text: string): unknown {
+/** Extracts the Result section from @playwright/mcp's browser_evaluate text output as JSON. */
+function extractEvaluateValueJson(text: string): string {
   const section = text.match(/###\s*Result\s*\n([\s\S]*?)(?:\n###\s|$)/i);
   const raw = (section?.[1] ?? text).trim();
-  if (!raw || raw === "undefined") return undefined;
+  if (!raw || raw === "undefined") return "null";
   try {
-    return JSON.parse(raw);
+    return JSON.stringify(JSON.parse(raw));
   } catch {
-    return raw;
+    return JSON.stringify(raw);
   }
 }
 
@@ -334,6 +334,14 @@ export class BrowsishBrowserBridge {
     const fallbackUrl = tab?.url || "about:blank";
     const fallbackTitle = tab?.title || fallbackUrl;
 
+    const actionSnapshot = (text: string, fallbackNote: string): TabCommandResult => ({
+      type: "snapshot",
+      url: fallbackUrl,
+      title: fallbackTitle,
+      yaml: extractSnapshotYaml(text),
+      ...(text ? {} : { note: fallbackNote }),
+    });
+
     switch (command.type) {
       case "browser_snapshot": {
         const res = await this.callTool("browser_snapshot", {});
@@ -360,7 +368,7 @@ export class BrowsishBrowserBridge {
         });
         const text = extractText(res);
         if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Click failed" };
-        return { type: "action", message: text || `Clicked ${command.element}` };
+        return actionSnapshot(text, `Clicked ${command.element}`);
       }
 
       case "browser_hover": {
@@ -370,7 +378,7 @@ export class BrowsishBrowserBridge {
         });
         const text = extractText(res);
         if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Hover failed" };
-        return { type: "action", message: text || `Hovered ${command.element}` };
+        return actionSnapshot(text, `Hovered ${command.element}`);
       }
 
       case "browser_drag": {
@@ -382,7 +390,7 @@ export class BrowsishBrowserBridge {
         });
         const text = extractText(res);
         if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Drag failed" };
-        return { type: "action", message: text || `Dragged ${command.startElement} to ${command.endElement}` };
+        return actionSnapshot(text, `Dragged ${command.startElement} to ${command.endElement}`);
       }
 
       case "browser_select_option": {
@@ -393,7 +401,7 @@ export class BrowsishBrowserBridge {
         });
         const text = extractText(res);
         if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Select option failed" };
-        return { type: "action", message: text || `Selected option in ${command.element}` };
+        return actionSnapshot(text, `Selected option in ${command.element}`);
       }
 
       case "browser_type": {
@@ -406,14 +414,14 @@ export class BrowsishBrowserBridge {
         });
         const text = extractText(res);
         if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Type failed" };
-        return { type: "action", message: text || `Typed into ${command.element}` };
+        return actionSnapshot(text, `Typed into ${command.element}`);
       }
 
       case "browser_press_key": {
         const res = await this.callTool("browser_press_key", { key: command.key });
         const text = extractText(res);
         if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Key press failed" };
-        return { type: "action", message: text || `Pressed ${command.key}` };
+        return actionSnapshot(text, `Pressed ${command.key}`);
       }
 
       case "browser_navigate": {
@@ -474,9 +482,8 @@ export class BrowsishBrowserBridge {
         return {
           type: "screenshot",
           mimeType: img.mimeType,
-          dataBase64: img.data,
-          url: fallbackUrl,
-          title: fallbackTitle,
+          base64: img.data,
+          ...(command.ref ? { ref: command.ref } : {}),
         };
       }
 
@@ -488,7 +495,7 @@ export class BrowsishBrowserBridge {
         });
         const text = extractText(res);
         if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Wait failed" };
-        return { type: "action", message: text || "Wait completed" };
+        return actionSnapshot(text, "Wait completed");
       }
 
       case "browser_evaluate": {
@@ -500,14 +507,13 @@ export class BrowsishBrowserBridge {
         if (res.isError) return { code: "EXECUTION_FAILED", message: text || "Evaluation failed" };
         return {
           type: "evaluate",
-          value: extractEvaluateValue(text),
+          valueJson: extractEvaluateValueJson(text),
         };
       }
 
       case "browser_done": {
         return {
           type: "done",
-          ...(command.message ? { message: command.message } : {}),
         };
       }
 

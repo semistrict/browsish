@@ -175,6 +175,7 @@ describe("@loopin/cli backwards compatibility with prior CWS releases", () => {
           appRole: "member",
           isAdmin: false,
           waitlisted: false,
+          act: null,
         },
       },
     });
@@ -230,6 +231,7 @@ describe("@loopin/cli backwards compatibility with prior CWS releases", () => {
               appRole: "member",
               isAdmin: false,
               waitlisted: false,
+              act: null,
             },
           },
           identity: cliIdentity,

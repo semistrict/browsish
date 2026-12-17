@@ -7,14 +7,33 @@ export function normalizeLoopinAuth(raw, now = Date.now()) {
   const expiresAt =
     typeof raw.expiresAt === "number" && Number.isFinite(raw.expiresAt) ? raw.expiresAt : 0;
   const userObj = raw.user && typeof raw.user === "object" ? raw.user : null;
-  const userId = userObj && typeof userObj.id === "string" ? userObj.id.trim() : "";
-  if (!accessToken || !userId || expiresAt <= now + 5_000) return null;
+  const sub =
+    userObj && typeof userObj.sub === "string"
+      ? userObj.sub.trim()
+      : userObj && typeof userObj.id === "string"
+        ? userObj.id.trim()
+        : "";
+  if (!accessToken || !sub || expiresAt <= now + 5_000) return null;
+  const roles = Array.isArray(userObj.roles)
+    ? userObj.roles.filter((r) => typeof r === "string")
+    : ["member"];
+  const permissions = Array.isArray(userObj.permissions)
+    ? userObj.permissions.filter((p) => typeof p === "string")
+    : [];
+  const appRole = userObj.appRole === "admin" ? "admin" : "member";
   return {
     user: {
-      id: userId,
-      email: typeof userObj.email === "string" ? userObj.email : null,
-      name: typeof userObj.name === "string" ? userObj.name : null,
-      avatarUrl: typeof userObj.avatarUrl === "string" ? userObj.avatarUrl : null,
+      sub,
+      ...(typeof userObj.email === "string" ? { email: userObj.email } : {}),
+      ...(typeof userObj.name === "string" ? { name: userObj.name } : {}),
+      ...(typeof userObj.avatarUrl === "string" ? { avatarUrl: userObj.avatarUrl } : {}),
+      role: typeof userObj.role === "string" ? userObj.role : "member",
+      roles,
+      permissions,
+      appRole,
+      isAdmin: userObj.isAdmin === true || appRole === "admin",
+      waitlisted: userObj.waitlisted === true,
+      act: null,
     },
     accessToken,
     expiresAt,

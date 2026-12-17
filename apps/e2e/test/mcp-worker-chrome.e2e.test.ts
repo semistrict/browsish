@@ -290,6 +290,7 @@ async function signInBrowser(
             appRole: "member",
             isAdmin: false,
             waitlisted: false,
+            act: null,
           },
           accessToken,
           refreshToken: "e2e-refresh-token",

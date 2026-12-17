@@ -1,3 +1,4 @@
+import type { TabDescriptor } from "@loopin/browser-agent";
 import { mountPopup, type AgentResponse } from "@loopin/browser-agent/popup";
 import { BROWSISH_HANDOFF_PROGRESS_MESSAGE } from "./chrome-messages";
 import { queryActiveTab } from "./chrome-tabs";
@@ -53,7 +54,7 @@ mountPopup({
           checkPermission: checkChromeCookiePermission,
           stagePendingHandoff: (
             handoffId: string,
-            tab: import("@loopin/browser-agent").TabDescriptor,
+            tab: TabDescriptor,
             pattern: string,
             siteDomain: string,
           ) =>

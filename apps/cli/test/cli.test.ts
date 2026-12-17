@@ -246,6 +246,7 @@ function makeSignedInStore() {
         appRole: "member",
         isAdmin: false,
         waitlisted: false,
+        act: null,
       },
     },
   });
@@ -907,6 +908,7 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
             appRole: "member",
             isAdmin: false,
             waitlisted: false,
+            act: null,
           },
         };
       });

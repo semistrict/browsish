@@ -18,6 +18,7 @@ function makeDelegatedSession(): CliDeviceSession {
       appRole: "member",
       isAdmin: false,
       waitlisted: false,
+      act: null,
     },
     accessToken: "bat_loopin_live",
     refreshToken: "brt_loopin_live",

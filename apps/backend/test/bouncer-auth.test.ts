@@ -50,7 +50,6 @@ describe("/.well-known/bouncer.json", () => {
       appearance: {
         style: "clean",
         radius: "lg",
-        color_scheme: "auto",
         background_style: "mesh",
         fonts: {
           display: "Bricolage Grotesque",

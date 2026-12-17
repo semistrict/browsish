@@ -167,6 +167,7 @@ async function createDynamicManifestHarness() {
         appRole: "member",
         isAdmin: false,
         waitlisted: false,
+        act: null,
       },
       accessToken: "bat_test_cli",
       refreshToken: "rt_test_cli",

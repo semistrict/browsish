@@ -27,6 +27,7 @@ const makeDeviceSession = (accessToken = "bat_browsish_1"): DeviceSession => ({
     appRole: "member",
     isAdmin: false,
     waitlisted: false,
+    act: null,
   },
   accessToken,
   refreshToken: "brt_browsish_1",
@@ -677,7 +678,7 @@ describe("Browsish E2EE session handoff", () => {
       }),
     );
 
-    agent = startAgent(browser.platform(), {
+    agent = startAgent(browser.platform, {
       backendUrl: "https://loopin.example.com",
       bouncerIssuer: "https://bouncer.example.com",
       browsishUrl: BROWSISH_URL,

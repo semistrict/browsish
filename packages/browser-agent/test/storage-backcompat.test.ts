@@ -142,6 +142,7 @@ describe("Chrome Web Store upgrade storage backwards compatibility", () => {
         appRole: "member",
         isAdmin: false,
         waitlisted: false,
+        act: null,
       },
     };
     const { store, data } = storageFrom({
@@ -193,6 +194,7 @@ describe("Chrome Web Store upgrade storage backwards compatibility", () => {
           appRole: "member",
           isAdmin: false,
           waitlisted: false,
+          act: null,
         },
       },
       loopin_browser_prefix: "p",
@@ -249,6 +251,7 @@ describe("Chrome Web Store upgrade storage backwards compatibility", () => {
         appRole: "member",
         isAdmin: false,
         waitlisted: false,
+        act: null,
       },
       accessToken: "bat_070",
       refreshToken: "brt_070",

@@ -87,6 +87,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     offlineAccess: true,
     nativeClients: true,
     deviceReturnUris: ["browsish://signed-in"],
+    trustedClients: ["https://loopin.semistrict.com"],
     web: {
       basePath: "/auth",
       errorPath: "/",

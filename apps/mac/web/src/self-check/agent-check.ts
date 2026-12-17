@@ -44,6 +44,7 @@ function standInDeviceSession() {
       appRole: "member",
       isAdmin: false,
       waitlisted: false,
+      act: null,
     },
     accessToken: "self-check-access-token",
     refreshToken: "self-check-refresh-token",

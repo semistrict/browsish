@@ -34,6 +34,7 @@ const deviceSession = (): DeviceSession => ({
     appRole: "member",
     isAdmin: false,
     waitlisted: false,
+    act: null,
   },
   accessToken: "bat_test",
   refreshToken: "brt_test",
@@ -895,20 +896,30 @@ describe("every-tab sharing (the Mac app)", () => {
         async fetchSession() {
           return {
             kind: "delegated",
-            user: { id: "usr_browsish", email: "user@example.com", name: "User", avatarUrl: null },
+            user: {
+              sub: "usr_browsish",
+              email: "user@example.com",
+              name: "User",
+              role: "member",
+              roles: ["member"],
+              permissions: [],
+              appRole: "member",
+              isAdmin: false,
+              waitlisted: false,
+              act: null,
+            },
             accessToken: "bouncer-delegated-token",
-            expiresAt: Date.now() + 3600_000,
+            expiresAt: Date.now() + 3_600_000,
           };
         },
       },
     });
     browser.openTab(TAB, TAB_URL, "Docs");
-    const agent = startAgent(browser.platform, { backendUrl: "https://loopin.example.com" });
-    agents.push(agent);
+    agent = startAgent(browser.platform, { backendUrl: "https://loopin.example.com" });
     await agent.ready;
 
-    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(0));
-    const socket = sockets.at(-1)!;
+    await vi.waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0));
+    const socket = FakeWebSocket.latest();
     const wsUrl = new URL(socket.url);
     expect(wsUrl.searchParams.get("access_token")).toBe("bouncer-delegated-token");
     expect(attachedIds(browser)).toEqual([TAB]);

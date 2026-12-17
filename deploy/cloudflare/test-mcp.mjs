@@ -904,7 +904,7 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
     method: "POST",
     headers: {},
     readBody: async () => ({
-      user: { id: "usr_1", email: "user@example.com", name: "User", avatarUrl: null },
+      user: { sub: "usr_1", email: "user@example.com", name: "User" },
       accessToken: "delegated-tok",
       expiresAt: now + 3_600_000,
     }),
@@ -931,7 +931,7 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
   });
   assert.equal(extGet.status, 200);
   assert.equal(extGet.body.accessToken, "delegated-tok");
-  assert.equal(extGet.body.user.id, "usr_1");
+  assert.equal(extGet.body.user.sub, "usr_1");
 
   const expiredGet = await handleLoopinAuthRequest({
     method: "GET",

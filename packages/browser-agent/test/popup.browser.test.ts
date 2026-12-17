@@ -81,6 +81,7 @@ function snapshot(overrides: Partial<AgentStateSnapshot>): AgentStateSnapshot {
         appRole: "member",
         isAdmin: false,
         waitlisted: false,
+        act: null,
       },
     },
     pendingDeviceLogin: null,
