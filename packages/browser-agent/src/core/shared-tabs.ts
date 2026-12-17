@@ -1,0 +1,535 @@
+import { closedTab, readInventory } from "./inventory";
+import { SANDBOX_API_ID, type BrowserInventoryResult, type ExtensionToServerMessage, type TabDetachReason } from "@loopin/protocol";
+import type { TabChangeInfo, TabInfo } from "../platform";
+import { getRecentActivityKind } from "../state/activity";
+import type { LocalAttachedTab, TabDescriptor } from "../state/store";
+import type { PageRuntimeClient } from "../tabs/page-runtime-client";
+import { waitIfTabCurrentlyLoading } from "../tabs/tab-load-watcher";
+import type { Connection } from "./connection";
+import type { AgentContext } from "./context";
+import type { ActivityIndicators } from "./indicators";
+
+/**
+ * The tabs the user shared: their records, what the server is told, and their lifecycle.
+ *
+ * On `"everyTab"` hosts (`BrowserPlatform.tabSharing`) every open tab is shared while the user is
+ * signed in: tabs are added as they open and only leave when they close or the user signs out.
+ */
+export interface SharedTabs {
+  inventory(): Promise<BrowserInventoryResult>;
+  /** Ephemeral identity for encrypted clients following a continuous, same-origin share. */
+  tracking(tabId: number): { shareEpoch: string; loadRevision: number };
+  isCurrentShare(tabId: number, epoch: string): boolean;
+  /** Applies `updater` to the stored record of `tabId`; null if that tab is not shared. */
+  update(tabId: number, updater: (tab: LocalAttachedTab) => LocalAttachedTab): Promise<LocalAttachedTab | null>;
+  /** Shares (or re-shares, restoring access to) a tab. */
+  attach(tab: TabDescriptor): Promise<void>;
+  /** Open and share only the newly created tab, even when the browser has no shares. */
+  open(url: string, agent?: string): Promise<LocalAttachedTab | null>;
+  /** Stops sharing a tab, optionally removing its page overlay too. */
+  detach(tabId: number, options: { clearOverlay: boolean; reason?: TabDetachReason }): Promise<void>;
+  detachAll(reason?: TabDetachReason): Promise<void>;
+  /**
+   * On `"everyTab"` hosts, records every open tab that is not shared yet (at startup, and when
+   * the connection opens, e.g. after sign-in) without telling the server: `announceAll` does, once
+   * connected. Does nothing on `"chosen"` hosts or while signed out.
+   */
+  shareOpenTabs(): Promise<void>;
+  /** Tells the server about every shared tab, or, in E2EE-only mode, to forget their metadata. */
+  announceAll(): Promise<void>;
+  /** Serialize privacy changes with tab events so queued updates cannot republish cleared tabs. */
+  setE2eeOnly(enabled: boolean): Promise<void>;
+  /** Forgets every shared tab locally and removes their overlays (the user signed out). */
+  clear(): Promise<void>;
+  handleTabUpdated(tabId: number, change: TabChangeInfo, tab: TabInfo): Promise<void>;
+  handleTabRemoved(tabId: number): Promise<void>;
+  /** Migrates or detaches a shared tab whose ID was replaced by the browser (e.g. discard/prerender). */
+  handleTabReplaced(addedTabId: number, removedTabId: number): Promise<void>;
+  /** Updates the tab's local list of inaccessible cross-origin iframe origins from the latest snapshot. */
+  setBlockedIframeOrigins(tabId: number, origins: readonly string[]): Promise<void>;
+  /** Resume pending new tabs and clear iframe notices covered by a new site grant. */
+  handleHostPermissionsAdded(patterns: readonly string[]): Promise<void>;
+  /** Forgets shared tabs that closed while the agent was not running to hear about it. */
+  forgetClosed(): Promise<void>;
+}
+
+const describeTab = (tab: TabInfo): TabDescriptor => ({
+  tabId: tab.tabId,
+  windowId: tab.windowId,
+  url: tab.url,
+  title: tab.title,
+  favIconUrl: tab.favIconUrl,
+});
+
+function sameOrigin(a?: string, b?: string): boolean {
+  try {
+    return new URL(a ?? "").origin === new URL(b ?? "").origin;
+  } catch {
+    return false;
+  }
+}
+
+function sameStringList(a: readonly string[] | undefined, b: readonly string[]): boolean {
+  const left = a ?? [];
+  if (left.length !== b.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+// Whether a Chrome host-permission pattern (e.g. `https://support.cloud.google.com/*` or `*://*/*`) covers `origin`.
+function originMatchesPattern(origin: string, pattern: string): boolean {
+  if (pattern === "<all_urls>" || pattern === "*://*/*") return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  const match = /^(\*|https?):\/\/(\*|\*\.[^/]+|[^/]+)\//.exec(pattern);
+  if (!match) return false;
+  const [, scheme, hostPattern] = match;
+  if (scheme !== "*" && `${scheme}:` !== parsed.protocol) return false;
+  if (hostPattern === "*") return true;
+  if (hostPattern?.startsWith("*.")) {
+    const suffix = hostPattern.slice(2).toLowerCase();
+    const host = parsed.hostname.toLowerCase();
+    return host === suffix || host.endsWith(`.${suffix}`);
+  }
+  return hostPattern?.toLowerCase() === parsed.host.toLowerCase() || hostPattern?.toLowerCase() === parsed.hostname.toLowerCase();
+}
+
+export function createSharedTabs(
+  ctx: AgentContext,
+  deps: {
+    connection: Connection;
+    indicators: ActivityIndicators;
+    runtime: PageRuntimeClient;
+    onTabForgotten?: (tabId: number) => void;
+  },
+): SharedTabs {
+  const { store, platform } = ctx;
+  const { connection, indicators, runtime, onTabForgotten } = deps;
+  const sharesEveryTab = platform.tabSharing === "everyTab";
+
+  // A worker restart invalidates watches. Never resume a watch across a gap in tab events.
+  const tracked = new Map<number, { shareEpoch: string; loadRevision: number }>();
+  const tracking: SharedTabs["tracking"] = (tabId) => {
+    let state = tracked.get(tabId);
+    if (!state) {
+      state = { shareEpoch: crypto.randomUUID(), loadRevision: 0 };
+      tracked.set(tabId, state);
+    }
+    return state;
+  };
+
+  /**
+   * Runs read-modify-write sequences on the stored tabs one at a time. Tab events arrive in bursts
+   * (an opening tab reports loading, URL, title and completion), and on `"everyTab"` hosts each may
+   * share the tab: interleaved, two of them would both find it unshared and store it twice.
+   */
+  let queue: Promise<unknown> = Promise.resolve();
+  const exclusive = <T>(task: () => Promise<T>): Promise<T> => {
+    const run = queue.then(task, task);
+    queue = run.catch(() => undefined);
+    return run;
+  };
+
+  const attachedMessage = (tab: LocalAttachedTab): ExtensionToServerMessage => ({
+    type: "tab:attached",
+    tab: {
+      tabId: tab.tabId,
+      browserName: platform.browserName,
+      windowId: tab.windowId,
+      url: tab.url,
+      title: tab.title,
+      activeTabGranted: tab.activeTabGranted,
+    },
+  });
+
+  const detachedMessage = (
+    tab: Pick<LocalAttachedTab, "tabId" | "url" | "title">,
+    reason: TabDetachReason,
+  ): ExtensionToServerMessage => ({
+    type: "tab:detached",
+    tabId: tab.tabId,
+    reason,
+    browserName: platform.browserName,
+    ...(tab.url ? { url: tab.url } : {}),
+    ...(tab.title ? { title: tab.title } : {}),
+  });
+
+  // The helpers below assume they run inside `exclusive`; the returned methods take it.
+
+  const update: SharedTabs["update"] = async (tabId, updater) => {
+    const { attachedTabs } = await store.read();
+    let updated: LocalAttachedTab | null = null;
+    const next = attachedTabs.map((t) => {
+      if (t.tabId !== tabId) return t;
+      updated = updater(t);
+      if (!updated.activeTabGranted || (updated.url !== t.url && !sameOrigin(t.url, updated.url))) tracked.delete(tabId);
+      return updated;
+    });
+    if (updated) await store.saveAttachedTabs(next);
+    return updated;
+  };
+
+  const cancelRequest = (tab: LocalAttachedTab) => {
+    if (tab.pendingSiteAccess?.stage === "requested") {
+      void platform.tabs.cancelSiteAccessRequest?.(tab.tabId).catch(() => undefined);
+    }
+  };
+
+  const attach = async (
+    tab: TabDescriptor,
+    pendingSiteAccess?: LocalAttachedTab["pendingSiteAccess"],
+    agent?: string,
+  ): Promise<LocalAttachedTab> => {
+    const { attachedTabs, e2eeOnly } = await store.read();
+    const existingIdx = attachedTabs.findIndex((t) => t.tabId === tab.tabId);
+    const existing = existingIdx >= 0 ? attachedTabs[existingIdx] : undefined;
+    if (existing) cancelRequest(existing);
+    tracked.delete(tab.tabId);
+    const sameUrl = existing?.url && tab.url && existing.url === tab.url;
+    const attached: LocalAttachedTab = {
+      ...tab,
+      activeTabGranted: !pendingSiteAccess,
+      ...(pendingSiteAccess ? { pendingSiteAccess } : {}),
+      activity: existing?.activity,
+      agent: agent ?? existing?.agent,
+      ...(sameUrl && existing?.blockedIframeOrigins?.length
+        ? { blockedIframeOrigins: existing.blockedIframeOrigins }
+        : {}),
+    };
+    await store.saveAttachedTabs(
+      existingIdx >= 0
+        ? attachedTabs.map((t, i) => (i === existingIdx ? attached : t))
+        : [...attachedTabs, attached],
+    );
+    await connection.ensureConnected();
+    if (!e2eeOnly) connection.send(attachedMessage(attached));
+    await indicators.refresh();
+    return attached;
+  };
+
+  // Chrome reveals an already-granted destination after redirects. Otherwise the popup
+  // can only offer the original site. A grant resumes the tab after a live URL check.
+  const attachOpened = async (tab: TabInfo, site?: string, agent?: string): Promise<LocalAttachedTab> => {
+    if (platform.tabAccess === "permanent") return attach(describeTab(tab), undefined, agent);
+    if (tab.status === "loading") return attach(describeTab(tab), { stage: "loading", site }, agent);
+    if (tab.url && /^https?:\/\//i.test(tab.url)) return attach(describeTab(tab), undefined, agent);
+
+    let stage: "toolbar" | "requested" = "toolbar";
+    if (platform.tabs.requestSiteAccess) {
+      try {
+        await platform.tabs.requestSiteAccess(tab.tabId);
+        stage = "requested";
+      } catch {
+        // Chrome can still show our popup when the native toolbar request is unavailable.
+      }
+    }
+    const paused = await attach(describeTab(tab), { stage, site }, agent);
+    // Persist first so the popup can identify the tab immediately. A blocked popup
+    // must neither fail the open command nor cause a second tab to be created.
+    if (site && tab.active) {
+      void platform.tabs.showSiteAccessPopup?.(tab.tabId).catch(() => undefined);
+    }
+    return paused;
+  };
+
+  /** Forgets a tab that closed or that the user stopped sharing; returns whether it was shared. */
+  const forget = async (tabId: number, reason: TabDetachReason): Promise<boolean> => {
+    tracked.delete(tabId);
+    indicators.forget(tabId);
+    onTabForgotten?.(tabId);
+    const { attachedTabs, e2eeOnly } = await store.read();
+    const existing = attachedTabs.find((t) => t.tabId === tabId);
+    if (!existing) return false;
+    cancelRequest(existing);
+    await store.saveAttachedTabs(attachedTabs.filter((t) => t.tabId !== tabId));
+    if (!e2eeOnly) connection.send(detachedMessage(existing, reason));
+    if (reason === "tab_closed") await store.recordClosed(closedTab(existing));
+    return true;
+  };
+
+  /** On `activeTab` hosts, a completed load that withholds the URL means access was revoked. */
+  const revokeAccess = async (tabId: number, e2eeOnly: boolean): Promise<void> => {
+    await update(tabId, (t) => ({ ...t, activeTabGranted: false, blockedIframeOrigins: undefined }));
+    if (!e2eeOnly) {
+      connection.send({ type: "tab:grant_revoked", tabId, reason: "cross_origin_navigation" });
+    }
+    await indicators.refresh();
+  };
+
+  const handleTabUpdated: SharedTabs["handleTabUpdated"] = async (tabId, change, tab) => {
+    const { attachedTabs, e2eeOnly, session } = await store.read();
+    const target = attachedTabs.find((t) => t.tabId === tabId);
+    if (!target) {
+      // A tab opened (or the agent missed it): on `"everyTab"` hosts, share it.
+      if (sharesEveryTab && session) await attach(describeTab(tab));
+      return;
+    }
+    if (target.pendingSiteAccess?.stage === "loading" && change.status === "complete") {
+      const live = await platform.tabs.get(tabId).catch(() => null);
+      if (live) await attachOpened(live, target.pendingSiteAccess.site);
+      return;
+    }
+    if (!target.activeTabGranted) return;
+
+    const state = tracked.get(tabId);
+    if (state && change.status === "complete") state.loadRevision++;
+
+    if (change.status === "complete") {
+      // Chrome keeps `activeTab` across same-origin navigations and revokes it on cross-origin
+      // ones (or browser pages); with no host or `tabs` permission it then withholds `tab.url`.
+      if (!tab.url && platform.tabAccess === "activeTab") {
+        await revokeAccess(tabId, e2eeOnly);
+        return;
+      }
+
+      const recent = getRecentActivityKind(target.activity, Date.now());
+      if (recent) {
+        void runtime.syncRecentActivity(tabId, recent.kind, recent.at, target.activity?.lastCommandLabel);
+      }
+    }
+
+    if (
+      tab.url &&
+      (change.url !== undefined ||
+        change.title !== undefined ||
+        change.favIconUrl !== undefined ||
+        change.status === "complete")
+    ) {
+      const nextUrl = tab.url;
+      const nextTitle = tab.title ?? target.title;
+      const nextFavIcon = tab.favIconUrl ?? target.favIconUrl;
+      if (nextUrl !== target.url || nextTitle !== target.title || nextFavIcon !== target.favIconUrl) {
+        const urlChanged = nextUrl !== target.url;
+        const updated = await update(tabId, (t) => ({
+          ...t,
+          url: nextUrl,
+          title: nextTitle,
+          favIconUrl: nextFavIcon,
+          ...(urlChanged ? { blockedIframeOrigins: undefined } : {}),
+        }));
+        if (updated && !e2eeOnly) connection.send(attachedMessage(updated));
+      }
+    }
+  };
+
+  const handleTabReplaced: SharedTabs["handleTabReplaced"] = async (addedTabId, removedTabId) => {
+    const { attachedTabs, e2eeOnly } = await store.read();
+    const existing = attachedTabs.find((t) => t.tabId === removedTabId);
+    if (!existing) return;
+
+    tracked.delete(removedTabId);
+    tracked.delete(addedTabId);
+    indicators.forget(removedTabId);
+    onTabForgotten?.(removedTabId);
+
+    const replacement = await platform.tabs.get(addedTabId).catch(() => null);
+    if (!replacement) {
+      await store.saveAttachedTabs(attachedTabs.filter((t) => t.tabId !== removedTabId));
+      if (!e2eeOnly) connection.send(detachedMessage(existing, "tab_replaced"));
+      await indicators.refresh();
+      return;
+    }
+
+    // Migrate the shared tab to its new ID. On activeTab hosts, if Chrome withheld the URL
+    // (e.g. after Memory Saver discarded the tab), keep it listed as paused so the user can resume.
+    const activeTabGranted = platform.tabAccess === "permanent" || Boolean(replacement.url);
+    const migrated: LocalAttachedTab = {
+      ...existing,
+      tabId: addedTabId,
+      windowId: replacement.windowId,
+      url: replacement.url ?? existing.url,
+      title: replacement.title ?? existing.title,
+      favIconUrl: replacement.favIconUrl ?? existing.favIconUrl,
+      activeTabGranted,
+      pendingSiteAccess: undefined,
+      blockedIframeOrigins: undefined,
+    };
+    const next = attachedTabs
+      .filter((t) => t.tabId !== removedTabId && t.tabId !== addedTabId)
+      .concat(migrated);
+    await store.saveAttachedTabs(next);
+    if (!e2eeOnly) {
+      connection.send(detachedMessage(existing, "tab_replaced"));
+      connection.send(attachedMessage(migrated));
+    }
+    await indicators.refresh();
+  };
+
+  const shareOpenTabs = async () => {
+    if (!sharesEveryTab) return;
+    const { attachedTabs, session } = await store.read();
+    if (!session) return;
+    const shared = new Set(attachedTabs.map((t) => t.tabId));
+    const opened = (await platform.tabs.list())
+      .filter((tab) => !shared.has(tab.tabId))
+      .map((tab): LocalAttachedTab => ({ ...describeTab(tab), activeTabGranted: true }));
+    if (opened.length === 0) return;
+    await store.saveAttachedTabs([...attachedTabs, ...opened]);
+    await indicators.refresh();
+  };
+
+  return {
+    inventory: () => exclusive(() => readInventory(ctx)),
+    tracking,
+    isCurrentShare: (tabId, epoch) => tracked.get(tabId)?.shareEpoch === epoch,
+    update: (tabId, updater) => exclusive(() => update(tabId, updater)),
+
+    attach: (tab) =>
+      exclusive(async () => {
+        await attach(tab);
+      }),
+
+    async open(url, agent) {
+      // Register the tab before releasing the queue so Stop works even during its first load.
+      const opened = await exclusive(async () => {
+        if (!(await store.read()).session) return null;
+        const { protocol, hostname } = new URL(url);
+        // Match patterns cover all ports. Never turn a user-supplied wildcard into a host grant.
+        const site = hostname.includes("*") ? undefined : `${protocol}//${hostname}`;
+        const options = agent && sharesEveryTab ? { background: true } : undefined;
+        return attachOpened(await platform.tabs.create(url, options), site, agent);
+      });
+      if (opened?.pendingSiteAccess?.stage !== "loading") return opened;
+
+      await waitIfTabCurrentlyLoading(platform.tabs, opened.tabId);
+      return exclusive(async () => {
+        const { attachedTabs } = await store.read();
+        const tab = attachedTabs.find((t) => t.tabId === opened.tabId);
+        if (tab?.pendingSiteAccess?.stage !== "loading") return tab ?? null;
+        // A fast load may have finished before we subscribed. A slow load can still
+        // complete later through handleTabUpdated.
+        const live = await platform.tabs.get(tab.tabId);
+        return live.status === "complete" ? attachOpened(live, tab.pendingSiteAccess.site) : tab;
+      });
+    },
+
+    detach: (tabId, { clearOverlay, reason = "user_stopped" }) =>
+      exclusive(async () => {
+        await forget(tabId, reason);
+        if (clearOverlay) void runtime.destroyOverlay(tabId);
+        await indicators.resetTab(tabId);
+        await indicators.refresh();
+      }),
+
+    detachAll: (reason = "user_stopped") =>
+      exclusive(async () => {
+        tracked.clear();
+        indicators.forgetAll();
+        const { attachedTabs, e2eeOnly } = await store.read();
+        for (const tab of attachedTabs) {
+          cancelRequest(tab);
+          onTabForgotten?.(tab.tabId);
+          if (!e2eeOnly) connection.send(detachedMessage(tab, reason));
+          void runtime.destroyOverlay(tab.tabId);
+          await indicators.resetTab(tab.tabId);
+        }
+        await store.saveAttachedTabs([]);
+        await indicators.refresh();
+      }),
+
+    shareOpenTabs: () => exclusive(shareOpenTabs),
+
+    setE2eeOnly: (enabled) => exclusive(() => store.saveE2eeOnly(enabled)),
+
+    announceAll: () => exclusive(async () => {
+      await shareOpenTabs();
+      const { attachedTabs, e2eeOnly } = await store.read();
+      const resetTabs = store.consumeSessionResetTabs();
+      const evaluationApi = platform.evaluateSnapshot ? SANDBOX_API_ID : "native";
+      if (e2eeOnly) {
+        // Strict E2EE-only mode: never send plaintext tab metadata to Cloudflare.
+        connection.send({ type: "tabs:clear_plaintext", evaluationApi });
+        return;
+      }
+      connection.send({ type: "browser:announce", browserName: platform.browserName, evaluationApi });
+      for (const tab of resetTabs) {
+        connection.send(detachedMessage(tab, "extension_reloaded"));
+      }
+      for (const tab of attachedTabs) connection.send(attachedMessage(tab));
+    }),
+
+    clear: () =>
+      exclusive(async () => {
+        tracked.clear();
+        indicators.forgetAll();
+        const { attachedTabs } = await store.read();
+        for (const tab of attachedTabs) {
+          cancelRequest(tab);
+          onTabForgotten?.(tab.tabId);
+          void runtime.destroyOverlay(tab.tabId);
+          await indicators.resetTab(tab.tabId);
+        }
+        await store.saveAttachedTabs([]);
+      }),
+
+    handleTabUpdated: (tabId, change, tab) => exclusive(() => handleTabUpdated(tabId, change, tab)),
+
+    handleTabRemoved: (tabId) =>
+      exclusive(async () => {
+        if (await forget(tabId, "tab_closed")) await indicators.refresh();
+      }),
+
+    handleTabReplaced: (addedTabId, removedTabId) =>
+      exclusive(() => handleTabReplaced(addedTabId, removedTabId)),
+
+    setBlockedIframeOrigins: (tabId, origins) =>
+      exclusive(async () => {
+        const { attachedTabs } = await store.read();
+        const target = attachedTabs.find((t) => t.tabId === tabId);
+        if (!target) return;
+        if (sameStringList(target.blockedIframeOrigins, origins)) return;
+        await update(tabId, (t) => ({
+          ...t,
+          blockedIframeOrigins: origins.length > 0 ? [...origins] : undefined,
+        }));
+      }),
+
+    handleHostPermissionsAdded: (patterns) =>
+      exclusive(async () => {
+        if (patterns.length === 0) return;
+        const { attachedTabs } = await store.read();
+        let changed = false;
+        const next = attachedTabs.map((tab) => {
+          if (!tab.blockedIframeOrigins?.length) return tab;
+          const remaining = tab.blockedIframeOrigins.filter(
+            (origin) => !patterns.some((pattern) => originMatchesPattern(origin, pattern)),
+          );
+          if (remaining.length === tab.blockedIframeOrigins.length) return tab;
+          changed = true;
+          return {
+            ...tab,
+            blockedIframeOrigins: remaining.length > 0 ? remaining : undefined,
+          };
+        });
+        if (changed) await store.saveAttachedTabs(next);
+
+        for (const tab of next) {
+          if (!tab.pendingSiteAccess) continue;
+          const live = await platform.tabs.get(tab.tabId).catch(() => null);
+          const url = live?.url;
+          if (live && url && patterns.some((pattern) => originMatchesPattern(url, pattern))) {
+            await attach(describeTab(live));
+          }
+        }
+      }),
+
+    forgetClosed: () =>
+      exclusive(async () => {
+        const { attachedTabs } = await store.read();
+        for (const tab of attachedTabs) {
+          const { tabId } = tab;
+          const live = await platform.tabs.get(tabId).catch(() => null);
+          if (!live) await forget(tabId, "tab_closed");
+          else if (tab.pendingSiteAccess && (live.url || tab.pendingSiteAccess.stage === "loading")) {
+            await attachOpened(live, tab.pendingSiteAccess.site);
+          }
+        }
+      }),
+  };
+}

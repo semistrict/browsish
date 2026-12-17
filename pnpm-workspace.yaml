@@ -1,0 +1,11 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+  - "client"
+  - "deploy/cloudflare"
+  - "deploy/cloudflare/cladefs-gc"
+  - "deploy/cloudflare/cladefs-probe"
+
+onlyBuiltDependencies:
+  - esbuild
+  - workerd

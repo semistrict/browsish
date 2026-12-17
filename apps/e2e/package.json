@@ -1,0 +1,25 @@
+{
+  "name": "@loopin/e2e",
+  "version": "0.1.0",
+  "license": "BSD-3-Clause",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@bouncer/client": "^0.8.0",
+    "@loopin/protocol": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@noble/post-quantum": "^0.7.1",
+    "@types/chrome": "^0.0.312",
+    "@types/node": "^22.15.0",
+    "playwright-core": "^1.65.2",
+    "typescript": "^5.8.3",
+    "vite": "^8.4.1",
+    "vitest": "^4.1.0",
+    "wrangler": "^4.171.0"
+  }
+}

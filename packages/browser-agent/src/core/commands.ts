@@ -1,0 +1,264 @@
+import {
+  formatTabShareId,
+  type BrowserCommand,
+  type BrowserInventoryResult,
+  type CommandError,
+  type EncryptedRpcRequest,
+  type EncryptedRpcResponse,
+  type HostedCommand,
+  type TabCommand,
+  type TabOpenedResult,
+} from "@loopin/protocol";
+import { classifyCommand, recordCommandActivity } from "../state/activity";
+import type { LocalAttachedTab } from "../state/store";
+import type { TabActionOutcome, TabCommandExecutor } from "../tabs/tab-actions";
+import type { Connection } from "./connection";
+import type { AgentContext } from "./context";
+import type { ActivityIndicators } from "./indicators";
+import type { SharedTabs } from "./shared-tabs";
+
+/** Runs commands on the browser and its shared tabs, for hosted MCP (plaintext) and for E2EE CLIs. */
+export interface CommandRunner {
+  handleHostedCommand(message: HostedCommand): Promise<void>;
+  /** A decrypted RPC from a paired or certified CLI. */
+  executeEncryptedRpc(rpc: EncryptedRpcRequest): Promise<EncryptedRpcResponse>;
+}
+
+export function createCommandRunner(
+  ctx: AgentContext,
+  deps: {
+    connection: Connection;
+    indicators: ActivityIndicators;
+    sharedTabs: SharedTabs;
+    executor: TabCommandExecutor;
+  },
+): CommandRunner {
+  const { store, platform } = ctx;
+  const { connection, indicators, sharedTabs, executor } = deps;
+
+  const runBrowser = async (command: BrowserCommand, agent?: string): Promise<
+    { ok: true; result: TabOpenedResult | BrowserInventoryResult } | { ok: false; error: CommandError }
+  > => {
+    try {
+      if (command.type === "browser_inventory") return { ok: true, result: await sharedTabs.inventory() };
+      const tab = await sharedTabs.open(command.url, agent);
+      if (!tab) {
+        return {
+          ok: false,
+          error: { code: "TAB_NOT_FOUND", message: "The new tab was closed or sharing stopped." },
+        };
+      }
+      const { browserPrefix } = await store.read();
+      const pending = tab.pendingSiteAccess;
+      const note = !pending
+        ? "Ready for a snapshot."
+        : pending.stage === "loading"
+          ? "The page is still loading. Check the tab list for access before taking a snapshot."
+          : "Wait for the user to choose Allow this site in the loopin popup and confirm in Chrome. " +
+            "If the popup is missing, click the loopin icon under Extensions (puzzle piece) for temporary access.";
+      return {
+        ok: true,
+        result: {
+          type: "tab_opened",
+          tabId: tab.tabId,
+          shareId: formatTabShareId(browserPrefix ?? "0", tab.tabId),
+          activeTabGranted: tab.activeTabGranted,
+          note,
+        },
+      };
+    } catch (err) {
+      return { ok: false, error: platform.classifyError(err) };
+    }
+  };
+
+  /** Executes a command while showing it as in flight, then records what it did to the tab. */
+  const runTracked = async (
+    tabId: number, command: TabCommand, agent?: string, validateShare?: () => CommandError | undefined,
+  ): Promise<TabActionOutcome> => {
+    if (command.type === "browser_evaluate" && platform.evaluateSnapshot && !validateShare) {
+      const { shareEpoch } = sharedTabs.tracking(tabId);
+      validateShare = () => sharedTabs.isCurrentShare(tabId, shareEpoch) ? undefined : {
+        code: "TAB_NOT_FOUND", message: "The original tab share ended or changed origin.",
+      };
+    }
+    const { kind, label } = classifyCommand(command);
+    const startedAt = Date.now();
+
+    indicators.begin(tabId, kind, label);
+    const current = await sharedTabs.update(tabId, (tab) => ({
+      ...tab,
+      agent,
+      activity: recordCommandActivity(tab.activity, kind, label, startedAt),
+    }));
+    await indicators.refresh();
+
+    let outcome: TabActionOutcome;
+    try {
+      const error = !current
+        ? { code: "TAB_NOT_FOUND" as const, message: "The tab is no longer shared." }
+        : validateShare?.();
+      outcome = error ? { ok: false, error } : await executor.execute(tabId, command, validateShare);
+    } finally {
+      indicators.end(tabId);
+    }
+
+    const completedAt = Date.now();
+    const withActivity = (t: LocalAttachedTab): LocalAttachedTab => ({
+      ...t,
+      activity: recordCommandActivity(t.activity, kind, label, completedAt),
+    });
+
+    if (outcome.ok) {
+      const { result } = outcome;
+      if (result.type === "navigated") {
+        // Only `activeTab` hosts answer with `navigated`: the navigation revoked access.
+        await sharedTabs.update(tabId, (t) => ({
+          ...withActivity(t),
+          url: result.url ?? t.url,
+          activeTabGranted: false,
+        }));
+      } else if (result.type === "snapshot") {
+        await sharedTabs.update(tabId, (t) => ({
+          ...withActivity(t),
+          url: result.url,
+          title: result.title,
+          activeTabGranted: true,
+        }));
+      } else {
+        await sharedTabs.update(tabId, withActivity);
+      }
+    } else if (outcome.error.code === "ACTIVE_TAB_REQUIRED" && platform.tabAccess === "activeTab") {
+      await sharedTabs.update(tabId, (t) => ({ ...t, activeTabGranted: false }));
+    }
+
+    await indicators.refresh();
+    return outcome;
+  };
+
+  /** The tab an encrypted RPC addresses: by ID, by URL, or the first accessible shared tab. */
+  const resolveRpcTarget = (
+    rpc: Extract<EncryptedRpcRequest, { type: "tab:command" }>,
+    attachedTabs: LocalAttachedTab[],
+  ): LocalAttachedTab | undefined => {
+    if (rpc.tabId !== undefined) return attachedTabs.find((t) => t.tabId === rpc.tabId);
+    if (rpc.tabUrl !== undefined) {
+      return (
+        attachedTabs.find((t) => t.url === rpc.tabUrl && t.activeTabGranted) ??
+        attachedTabs.find((t) => t.url === rpc.tabUrl)
+      );
+    }
+    return attachedTabs.find((t) => t.activeTabGranted) ?? attachedTabs[0];
+  };
+
+  return {
+    async handleHostedCommand(message) {
+      const { commandId } = message;
+      const refuseHosted = () => {
+        connection.send({
+          type: "command:error",
+          commandId,
+          ok: false,
+          error: {
+            code: "E2EE_REQUIRED",
+            message:
+              "Encrypted CLI only is on. Use loopin login and the CLI or its local stdio server (loopin mcp).",
+          },
+        });
+      };
+      if ((await store.read()).e2eeOnly) return refuseHosted();
+
+      const outcome = message.type === "browser:command"
+        ? await runBrowser(message.command)
+        : await runTracked(message.tabId, message.command);
+      // A long-running command may finish after the user has disabled hosted access.
+      if ((await store.read()).e2eeOnly) return refuseHosted();
+      if (outcome.ok) {
+        connection.send({ type: "command:response", commandId, ok: true, result: outcome.result });
+      } else {
+        connection.send({ type: "command:error", commandId, ok: false, error: outcome.error });
+      }
+    },
+
+    async executeEncryptedRpc(rpc) {
+      const browserSessionId = await store.tabSession();
+      if (rpc.type === "browser:command") {
+        const outcome = await runBrowser(rpc.command, rpc.agent);
+        if (!outcome.ok) return { type: "browser:command:error", error: outcome.error };
+        const { result } = outcome;
+        return result.type === "browser_inventory" ? result : { ...result, browserSessionId };
+      }
+
+      const { attachedTabs, browserPrefix: storedPrefix } = await store.read();
+      const browserPrefix = storedPrefix ?? "0";
+
+      if (rpc.type === "tabs:list") {
+        return {
+          type: "tabs:list",
+          browserSessionId,
+          browserPrefix,
+          browserName: platform.browserName,
+          tabs: attachedTabs.map((tab) => ({
+            tabId: tab.tabId,
+            agent: tab.agent,
+            ...sharedTabs.tracking(tab.tabId),
+            shareId: formatTabShareId(browserPrefix, tab.tabId),
+            windowId: tab.windowId,
+            url: tab.url,
+            title: tab.title,
+            activeTabGranted: tab.activeTabGranted,
+          })),
+        };
+      }
+
+      if (rpc.browserSessionId !== undefined && rpc.browserSessionId !== browserSessionId) {
+        return { type: "tab:command:error", error: {
+          code: "TAB_NOT_FOUND", message: "Browser restarted. Explicitly select a tab again.",
+        } };
+      }
+      const target = resolveRpcTarget(rpc, attachedTabs);
+      if (!target) {
+        const error: CommandError = {
+          code: "TAB_NOT_FOUND",
+          message:
+            rpc.tabId !== undefined
+              ? `Tab ${formatTabShareId(browserPrefix, rpc.tabId)} is not shared in this browser.`
+              : `No tab is shared in ${platform.browserName}. Use browser_open_tab to open a page.`,
+        };
+        return { type: "tab:command:error", tabId: rpc.tabId, error };
+      }
+
+      const epoch = rpc.shareEpoch;
+      const validateShare = epoch === undefined ? undefined : (): CommandError | undefined =>
+        sharedTabs.isCurrentShare(target.tabId, epoch) ? undefined : {
+          code: "TAB_NOT_FOUND", message: "The original tab share ended or changed origin.",
+        };
+      const error = validateShare?.();
+      if (error) return { type: "tab:command:error", tabId: target.tabId, error };
+
+      if (rpc.command.type !== "browser_navigate" && !target.activeTabGranted) {
+        return {
+          type: "tab:command:error",
+          tabId: target.tabId,
+          error: {
+            code: "ACTIVE_TAB_REQUIRED",
+            message:
+              "Tab access is paused. Ask the user to approve the loopin popup or click Extensions (puzzle piece) → loopin on this tab for temporary access.",
+          },
+        };
+      }
+
+      const outcome = await runTracked(target.tabId, rpc.command, rpc.agent, validateShare);
+      if (outcome.ok) {
+        const { tabId } = target;
+        return {
+          type: "tab:command:result",
+          browserSessionId,
+          tabId,
+          shareId: formatTabShareId(browserPrefix, tabId),
+          result: outcome.result,
+        };
+      }
+      return { type: "tab:command:error", tabId: target.tabId, error: outcome.error };
+    },
+  };
+}

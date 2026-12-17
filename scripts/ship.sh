@@ -104,7 +104,7 @@ stage_bin() {
   if [[ -n $chrome ]]; then
     say "Staging the Chrome bundle from $chrome"
     cp -a "$chrome" "$bin/browsish-chrome"
-    (cd client && pnpm install --frozen-lockfile --silent && pnpm run build)
+    pnpm --filter browsish-client run build
     rm -rf "$bin/browsish-chrome/client-dist"
     cp -a client/dist "$bin/browsish-chrome/client-dist"
   else
@@ -113,14 +113,14 @@ stage_bin() {
     cid="$(docker create --platform linux/amd64 "$live_image" true)"
     docker cp -q "$cid:/opt/browsish" "$bin/browsish-chrome"
     docker rm "$cid" >/dev/null
-    (cd client && pnpm install --frozen-lockfile --silent && pnpm run build)
+    pnpm --filter browsish-client run build
     rm -rf "$bin/browsish-chrome/client-dist"
     cp -a client/dist "$bin/browsish-chrome/client-dist"
   fi
   verify_chrome_bundle "$bin/browsish-chrome"
   say "Staging DO static assets (client/dist + kitesurf fonts)"
   if [[ ! -d client/dist ]]; then
-    (cd client && pnpm install --frozen-lockfile --silent && pnpm run build)
+    pnpm --filter browsish-client run build
   fi
   node "$cf_dir/scripts/stage-do-public.mjs"
   say "Building browsish-exitd and browsish-nm-bridge (linux/amd64)"
@@ -131,10 +131,11 @@ ship_cloudflare() {
   : "${CLOUDFLARE_ACCOUNT_ID:?set CLOUDFLARE_ACCOUNT_ID (environment or $ship_env)}"
   export CLOUDFLARE_ACCOUNT_ID
 
-  say "Typechecking and testing the Workers"
-  (cd "$cf_dir" && pnpm install --frozen-lockfile --silent && pnpm run typecheck && pnpm test)
-  (cd "$cf_dir/cladefs-gc" && pnpm install --frozen-lockfile --silent && pnpm run typecheck && pnpm test)
-  (cd "$cf_dir/cladefs-probe" && pnpm install --frozen-lockfile --silent && pnpm run typecheck)
+  say "Installing workspace dependencies and checking the Workers"
+  pnpm install --frozen-lockfile --silent
+  (cd "$cf_dir" && pnpm run typecheck && pnpm test)
+  (cd "$cf_dir/cladefs-gc" && pnpm run typecheck && pnpm test)
+  (cd "$cf_dir/cladefs-probe" && pnpm run typecheck)
 
   say "Reading the live browsish deployment"
   local live after

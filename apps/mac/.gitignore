@@ -1,0 +1,6 @@
+.build/
+build/
+# The built agent/popup pages (pnpm build), which scripts/bundle.sh copies into the app.
+web/dist/
+# Self-check reports and images (scripts/self-check.mjs).
+self-check/out/

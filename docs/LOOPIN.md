@@ -1,0 +1,222 @@
+# Loopin
+
+Loopin lets an agent work in your browser. In Chrome, switch on **This tab** to share an existing tab. Loopin for Mac shares every tab while signed in. Both default to **Encrypted CLI only**. Updates preserve your explicit choice.
+
+Loopin lives in the `browsish` PNPM workspace (`packages/*`, `apps/*`, `skills/`), while continuing to publish the public Chrome Web Store extension (`@loopin/extension`), the npm CLI (`@semistrict/loopin`), the `loopin.semistrict.com` Cloudflare Worker (`@loopin/backend`), and the standalone Loopin for Mac app (`@loopin/mac`).
+
+## Connect your agent
+
+Sign in from the browser toolbar. Use the open-source CLI on your agent’s machine and sign in to the same account. Confirm the code and device fingerprint on Bouncer. Loopin.app offers to install `loopin`, so you can run `loopin login` directly.
+
+With Node 22+, run `npx @semistrict/loopin login`. To build and run from [source](https://github.com/semistrict/browsish), use Node 22.12+ and pnpm.
+
+```sh
+git clone https://github.com/semistrict/browsish
+cd browsish
+pnpm install --frozen-lockfile
+pnpm --filter @semistrict/loopin build
+node apps/cli/dist/cli.js login
+```
+
+Use the installed command below, or replace `loopin` with `npx @semistrict/loopin` or `node apps/cli/dist/cli.js` from the checkout root.
+
+```sh
+loopin browsers
+loopin inventory --json
+loopin open https://example.com/
+loopin tabs
+loopin snapshot
+loopin mcp    # Local stdio server for an MCP client
+```
+
+For local stdio, configure your client to launch `loopin mcp` (for example, `claude mcp add loopin -- loopin mcp`). From source, launch `node` with the absolute path to `apps/cli/dist/cli.js` and `mcp` as arguments. Both direct commands and local stdio encrypt commands and results end to end between the CLI and browser. Bouncer certifies device keys at sign-in. Manage devices under **Your devices** on [Bouncer](https://bouncer.semistrict.com/). Manual pairing with `loopin pair` is optional.
+
+With **Encrypted CLI only** on, the relay cannot read shared URLs, titles, inventory, page content, commands, snapshots or screenshots. It sees routing metadata including account and browser IDs, device certificates or key IDs, versions, message sizes and timing. Your CLI decrypts results for your agent. **Open in Browsish** is a separate, optional Chrome handoff. Browsish decrypts the transferred session, which can include the URL, title, cookies, local and session storage and IndexedDB.
+
+### Hosted MCP backup
+
+Only use hosted MCP if your agent cannot run the CLI. In the browser popup, expand **End-to-end encryption** and turn off **Encrypted CLI only**. Add `https://loopin.semistrict.com/mcp` as a Streamable HTTP server and sign in. This allows the service to read shared tab URLs and titles, hosted commands and results. Turn the switch back on to block access. CLI traffic stays encrypted and never falls back to hosted MCP.
+
+## Architecture
+
+- **Chrome MV3 Extension (`apps/extension`)** uses `activeTab` and optional per-site grants with zero install-time host permissions, and a sandboxed iframe for `browser_evaluate`.
+- **CLI and local stdio MCP (`apps/cli`)** use hybrid post-quantum encryption (ML-KEM-1024 + P-384, ML-DSA-87, HKDF-SHA-384, AES-256-GCM).
+- **Cloudflare Workers + Per-User Durable Object (`apps/backend`)**: Streamable HTTP MCP server (`POST /mcp`) + E2EE relay (`GET /relay/peers`, `POST /relay/send`) + RFC 9728 Protected Resource metadata (`/.well-known/oauth-protected-resource`) backed by a per-user SQLite `UserDO` with WebSocket Hibernation.
+- **Bouncer OAuth 2.1 Authentication (`https://bouncer.semistrict.com`)**:
+  - Extension signs in via RFC 8628 Device Flow (`@bouncer/client`).
+  - Hosted MCP clients authenticate via Bouncer OAuth 2.1 (DCR / CIMD / static `client_credentials`) and send ML-DSA-65 `at+jwt` access tokens verified via `verifyAccessToken()` from `@bouncer/client`.
+- **Shared Protocol (`packages/protocol`)**: Zod schemas & discriminated TypeScript types shared between the extension, CLI, and backend, including the declarative command manifest schema (`CommandManifest`).
+- **Unified Command & MCP Layer (`packages/mcp-tools`)**: One declarative command catalog (`BUILTIN_MANIFEST`) and shared arg-parser/executor driving the CLI, local stdio MCP (`loopin mcp`), hosted `/mcp`, and the backend's `GET /cli/manifest.json` endpoint. When the CLI encounters an unknown command, it automatically fetches `/cli/manifest.json` (ETag-cached, zero remote code execution, same-origin HTTP or E2EE browser RPC only) and executes newly shipped server/browser commands without a CLI release.
+- **Host-independent Browser Agent (`packages/browser-agent`)**: the browser-side agent core (session, WebSocket, hosted commands, PQ E2EE relay), the in-page runtime (`page-runtime.js`) and the popup UI, written against a `BrowserPlatform` interface (`src/platform.ts`) that each host implements: the Chrome extension (`activeTab` access) and the Mac browser (permanent access).
+- **Loopin for Mac (`apps/mac`)**: a native Swift/WKWebView tabbed browser with loopin built in, in which every tab is shared while signed in. A hidden agent page runs `@loopin/browser-agent` over a native bridge (`web/src/host-bridge.ts`); the toolbar button opens the shared popup in a popover. It ships the `loopin` CLI (as a standalone binary) and the agent skills in `skills/`.
+
+## Workspace Layout
+
+```text
+packages/
+  protocol/       # @loopin/protocol — shared Playwright-MCP command, PQ E2EE crypto, relay, WS, and auth schemas
+  browser-agent/  # @loopin/browser-agent — host-independent agent core, page runtime, and popup UI
+  mcp-tools/      # @loopin/mcp-tools — MCP tools, result formatting and agent skills shared by the hosted and CLI MCP servers
+apps/
+  backend/      # @loopin/backend — Cloudflare Worker MCP server + E2EE relay + per-user SQLite UserDO
+  cli/          # @semistrict/loopin — open-source post-quantum E2EE CLI (`loopin`) and local stdio MCP bridge (`loopin mcp`)
+  extension/    # @loopin/extension — Chrome MV3 host of @loopin/browser-agent (activeTab and optional site access)
+  mac/          # @loopin/mac — Mac browser (Swift package + web/ agent and popup pages) hosting @loopin/browser-agent
+  e2e/          # @loopin/e2e — full-stack MCP → Worker → Chrome extension end-to-end tests
+```
+
+`pnpm build`, `pnpm typecheck` and `pnpm test` cover only TypeScript, so they also run on Linux; the Mac app's Swift build, tests and bundling have their own scripts (below).
+
+## Quick Start
+
+```bash
+pnpm install
+pnpm cf-typegen
+pnpm build
+pnpm typecheck
+pnpm test
+```
+
+### Local Development
+
+1. Start the Cloudflare Workers MCP backend:
+
+   ```bash
+   pnpm dev:backend
+   ```
+
+2. Build the Chrome extension into `~/.loopin/extension`, one directory for every checkout and worktree:
+
+   ```bash
+   pnpm install:extension
+   ```
+
+3. Load `~/.loopin/extension` once as an unpacked extension at `chrome://extensions`. To update it, run the command again from any worktree and reload loopin there. The manifest's `key` gives the build the published extension's ID wherever its directory is: the one origin the backend's `/auth` routes answer (`EXTENSION_ORIGINS`). `pnpm dev:extension` watches into `apps/extension/dist` instead, for a build you load from the worktree you are working in.
+4. Open the loopin popup on a webpage, click **Sign in**, then switch on **This tab**. [Sign in to the CLI](#connect-your-agent) with the same account.
+5. Click **Copy** and paste the short share link (e.g. `https://loopin.semistrict.com/tab/k3v`) into your agent. The link serves agent instructions; its ID is this browser's one-character prefix plus the Chrome tab ID in base32.
+
+Run `LOOPIN_E2E_CHROME=1 pnpm --filter @loopin/e2e test` to test the unpacked extension in installed Google Chrome. The suite uses disposable headless profiles, local test accounts and a local Worker. Omit the environment variable to use Playwright Chromium.
+
+### Loopin for Mac
+
+Download the notarized app (Apple silicon, macOS 15+) from [Releases](https://github.com/semistrict/browsish/releases?q=Loopin+for+Mac), or build it yourself. Building requires macOS 15+, a Swift 6 toolchain (Xcode or the command line tools) and Node 25.5+ to build the bundled CLI (`node --build-sea`).
+
+```bash
+pnpm start:mac        # build the web pages and Loopin.app (apps/mac/build/), then open it
+pnpm bundle:mac       # just build apps/mac/build/Loopin.app
+pnpm test:swift       # Swift unit tests (bridge contract, storage, tab order, address bar)
+pnpm self-check:mac   # bundle, then drive the real agent core in the real app (below)
+NOTARY_KEYCHAIN_PROFILE=<profile> pnpm --filter @loopin/mac package
+                      # Developer ID-signed, notarized Loopin-<version>-macOS-<arch>.dmg in apps/mac/build/
+```
+
+When publishing a `mac-vX.Y.Z` GitHub release in `semistrict/browsish`, pass `--latest=false` so `releases/latest` continues to serve Browsish's macOS DMG.
+
+In the app, click the loopin toolbar button and **Sign in** (Bouncer opens in a new tab). From then on every tab is shared with your agents, from the moment it opens: there is no per-tab switch and no Stop button, and the sidebar marks every tab. Tab IDs start over on every launch.
+
+Other apps (and agents) open pages in Loopin like in any browser: `open -b com.semistrict.loopin.browser https://example.com` opens a new selected tab, which the agent then finds with `loopin tabs`. Loopin also offers itself as a default browser for `http`/`https` links.
+
+#### Parallel agents
+
+Give each CLI agent or local stdio MCP server a distinct session name. The first selection creates the session automatically.
+
+```bash
+loopin --session frontend open http://localhost:3000
+loopin --session research select k3v
+loopin --session frontend snapshot
+loopin sessions
+loopin mcp --session research
+```
+
+- Use `--session <name>` on each invocation or set `LOOPIN_SESSION` per agent. The flag wins. Names are case-sensitive and can contain up to 48 letters, digits, underscores and hyphens, starting with a letter or digit.
+- Run `loopin session create <name>` to start empty. Select explicitly with `select`, `--tab` or `open`. If a selected tab disappears, both named and default sessions stop and require a new selection. `loopin session remove <name>` forgets the local selection and leaves browser tabs open.
+- When several browsers are connected, use `--browser <prefix>` to select one. Named sessions open background tabs in the updated Mac app. Chrome follows the normal site-approval flow.
+- Updated browser hosts display a colored agent name in the popup and a matching toolbar dot. In the Mac sidebar use the workspace menu to switch between agents or show all tabs. Each tab follows the last agent to use it. An unnamed command returns it to the ungrouped list.
+- Session names travel inside the encrypted command. Sessions share a login, browser profile and permissions. Use separate tabs for concurrent work. This feature is for the CLI and local MCP bridge. Older hosts lack the workspace UI and browser restart check.
+
+#### Website skills
+
+Save a site's instructions and reusable page actions in a local directory. For example, select a shared tab on `https://example.com`, then try the two starter actions.
+
+```bash
+loopin skills init outline https://example.com
+loopin skills list
+loopin skills inspect outline
+loopin skills run outline --args '{"selector":"h1"}'
+loopin skills run outline highlight --args '{"color":"gold"}'
+loopin skills watch outline highlight
+loopin skills disable outline
+loopin skills enable outline
+```
+
+- Edit `~/.config/loopin/skills/outline/` (or `skills/` under your Loopin config directory). `skill.json` sets one exact HTTP(S) origin including the port. Put site instructions in `SKILL.md` and one page function per `<action>.js`. Remove all actions to keep just the guide. Use lowercase letters, digits, hyphens and underscores in names, starting with a letter or digit.
+- `run.js` is the default action. Functions receive the JSON object from `--args` and can return a value or promise. They use the same execution environment as `loopin eval`. For example, a `count.js` containing `({ selector = "a" }) => document.querySelectorAll(selector).length` adds `loopin skills run outline count`.
+- Review scripts before use. They can read and change the page with your existing access. The CLI checks the origin before sending the encrypted command and the action checks the selected frame’s origin again before running. Use your session's selected tab or pass `--tab <shareId>`. Neither command changes your selection.
+- `watch` requires an updated browser agent and interactive terminal approval. It runs immediately and polls every three seconds for completed page loads in that one tab. Use idempotent actions. Rapid loads may be combined and in-page DOM changes alone do not trigger runs. Stop with Ctrl+C. A change of origin, end of sharing, browser agent restart, disabled skill, changed action or failed run ends the watch. Stopping does not undo changes already made to the page.
+- Local stdio MCP offers `website_skills`, `website_skill_inspect` and `website_skill_run` for one-off actions. Watching is CLI-only. The hosted MCP service has no access to your local skill directory.
+
+#### Chrome evaluation
+
+Run `loopin eval --help` or read the MCP resource `loopin://evaluation/api` for each connected browser’s API, TypeScript declarations and JavaScript examples. Both work without a shared tab. Offline help shows the bundled reference. After changing the Cap’n Web targets in `apps/extension/src/evaluation/page.ts`, run `pnpm --filter @loopin/protocol generate` to update the declarations and API identifier.
+
+Starting in extension 0.12.0, `loopin eval`, `browser_evaluate` and website skills execute in a disposable worker owned by a sandboxed iframe in a Chrome offscreen document. The extension passes a fresh MessagePort to the iframe. Cap’n Web exposes a small set of operations on the original shared frame. The worker has no direct access to extension APIs, the live window, cookies or the network. The Mac app retains its native host’s live page interpreter.
+
+```bash
+loopin eval '() => document.title'
+loopin eval 'async () => {
+  const heading = await page.querySelector("h1")
+  if (!heading) return null
+  await heading.highlight("gold")
+  return await heading.textContent()
+}'
+```
+
+- `document`, `window`, `location` and an optional element argument describe the frame at capture time. The DOM copy omits scripts, embedded documents and sensitive input values. It has no layout engine. Changes to the copy stay local except for `style.backgroundColor`, which preserves the starter highlight skill.
+- Use `await page.querySelector(css)` or `await page.querySelectorAll(css)` for live handles. Await each call to `textContent()`, `value()`, `getAttribute(name)`, `highlight(color)`, `focus()`, `scrollIntoView()`, `fill(text)` or `click()`. A stale handle fails instead of selecting a replacement. Use the standard browser commands for navigation or interactions that span evaluations.
+- Each evaluation has an eight-second deadline, a budget of 500 live calls, and up to 500 matches per query. Sharing must stay active. The browser discards the sandbox after the call.
+
+#### Agent tools
+
+Loopin.app carries everything a coding agent needs: `Contents/Helpers/loopin` is the CLI built as a Node single executable (`pnpm --filter @semistrict/loopin build:sea`), and `Contents/Resources/skills/` holds the repository's `skills/`. At startup the app offers to install them (and **Loopin → Install Command-Line Tool & Agent Skills…** does it any time) as symlinks into the app: `~/.local/bin/loopin`, `~/.agents/skills/<name>`, and `~/.claude/skills/<name>` when Claude Code is set up. It never replaces a file or link that isn't its own.
+
+The `loopin-browser` skill is a stub that runs `loopin skill`, which prints the guide built into that CLI version (`packages/mcp-tools/guides/loopin-browser.md`), so the instructions always match the installed app. Then "open example.com in Loopin" is all an agent needs to hear.
+
+#### Skills over MCP
+
+Both MCP servers (hosted `/mcp` and the local `loopin mcp`) serve the same skills through the [MCP Skills Extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills) (`io.modelcontextprotocol/skills`): they declare it, answer `skills/list` and `skills/get`, and serve `skill://loopin-browser/SKILL.md` through `resources/read`. Over MCP the SKILL.md carries the guide itself under the installable skill's frontmatter, and the servers' `instructions` point at it for clients without the extension. `@loopin/mcp-tools` generates `src/skills.generated.ts` (contents, sizes, `sha256` digests) from `guides/` and `skills/`: after editing either, run `pnpm --filter @loopin/mcp-tools generate` (a test fails while it is stale).
+
+The self-check (`apps/mac/scripts/self-check.mjs`) launches the app with throwaway storage and `--self-check`: the agent page boots the core, starts and cancels a Bouncer device login, then, signed in with a stand-in session against an in-page fake backend, verifies hosted access is blocked by default, opts in for the command checks, verifies every tab is shared without a per-tab switch, and runs every agent command through the core's WebSocket dispatch on a local fixture page, example.com and github.com. It restores encrypted-only mode before the app clicks the popover's Copy button and a link like a user. A URL is also handed to the app as `open` does (a GetURL Apple event), which must open in a selected tab that the agent shares. It prints each check and writes `apps/mac/self-check/out/report.json` with popover, tab and toolbar images. It needs network access.
+
+### Deploying Loopin
+
+Redeploy both the Loopin Cloudflare Worker backend and the Chrome Web Store extension in one command (uses keyless `gcloud` service-account impersonation configured in gitignored `apps/extension/.env.cws`):
+
+```bash
+pnpm run deploy:loopin    # Backend Worker + Chrome Web Store extension
+pnpm run deploy:backend   # Cloudflare Worker only (also auto-deployed on push to main)
+pnpm run deploy:extension # Build dist + .zip/.crx + upload & submit to CWS
+```
+
+## Playwright-MCP-Compatible Tools
+
+- `browser_snapshot` — YAML accessibility tree snapshot with `[ref=eN]` element refs (`onlyInteractive`, `includePatterns`)
+- `browser_click` — Click or double-click an element by `ref`
+- `browser_hover` — Hover over an element by `ref`
+- `browser_drag` — Drag and drop between `startRef` and `endRef`
+- `browser_select_option` — Select dropdown option(s) by value or label
+- `browser_type` — Type text into an editable element (`submit`, `slowly`)
+- `browser_press_key` — Press a keyboard key
+- `browser_list` — List connected browsers by name and short ID, including browsers with no shared tabs (`loopin browsers`). The ID is the first character of that browser’s tab share IDs.
+- `browser_inventory` — Inspect all connected browsers, or pass `browser` to inspect one (`loopin inventory [--browser <id>] [--json]`). Lists saved host grants separately from live shared domains, open tabs by window and position, and the last 20 shared tabs closed this browser session. Unshared Chrome tabs expose only their position, window and active state. Paused tabs omit page details. Older agents return shared tabs only, with unknown permissions and recent closures. Inventory leaves the current selection alone.
+- `browser_open_tab` — Open and select an HTTP(S) URL in a connected browser (`loopin open <url> [--browser <id>]`). Supply the `browser` ID when several browsers are available. No shared tab is needed. Chrome reuses existing site grants. For a new site, choose **Allow this site** in the loopin popup and confirm in Chrome to save access. **Cancel** stops sharing the new tab. For temporary access, use **Extensions → loopin** on that tab.
+- `browser_navigate` / `browser_navigate_back` / `browser_navigate_forward` — Navigate the shared tab (same-origin navigations keep Chrome's `activeTab` grant and return a fresh snapshot; cross-origin navigations pause access unless the destination already has a site grant)
+- `browser_take_screenshot` — Capture the visible viewport, or one element by `ref` (scrolled into view), as an MCP image (`png` or `jpeg`)
+- `browser_wait_for` — Wait for time, text to appear, or text to disappear
+- `browser_evaluate` — Run a function on the selected frame or a target `ref`. See Chrome evaluation above.
+- `browser_done` — Tell the user you have finished in the tab: the page shows a green ✓ with your optional `message` (e.g. "Token created") and the toolbar badge reads `DONE`; any later command clears it
+- `browser_tabs` — Inspect extension connection status and shared tab state
+- `report_problem` — Submit a loopin problem report (`loopin report "<summary>" -m "<details>"`). Sends safe diagnostics only by default; page URL, snapshot, and screenshot are strictly opt-in (`--include-url`, `--include-snapshot`, `--include-screenshot`). Loopin admins can review and resolve reports in the webapp at `/admin/reports` or via MCP (`loopin_list_reports`, `loopin_get_report`, `loopin_update_report`).
+
+## License
+
+BSD 3-Clause. See [LICENSE](../LICENSE).

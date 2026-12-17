@@ -1,0 +1,161 @@
+import { resolveAgentConfig, type AgentConfig } from "../config";
+import type { BrowserPlatform, Unsubscribe } from "../platform";
+import { createAgentStore, isDeviceSession } from "../state/store";
+import { createPageRuntimeClient } from "../tabs/page-runtime-client";
+import { createTabCommandExecutor } from "../tabs/tab-actions";
+import { BrowsishHandoffCancelledError, createBrowsishHandoff } from "./browsish";
+import { createCommandRunner } from "./commands";
+import { createConnection } from "./connection";
+import type { AgentContext } from "./context";
+import { createDeviceLogin } from "./device-login";
+import { createActivityIndicators } from "./indicators";
+import { createRelayHandler } from "./relay";
+import { createRequestHandler, type RequestHandler } from "./requests";
+import { createSessionManager } from "./session";
+import { createSharedTabs } from "./shared-tabs";
+
+export interface Agent {
+  /** Settles once the agent has rendered its indicators and, if needed, started connecting. */
+  readonly ready: Promise<void>;
+  /** Answers a popup request directly (hosts normally route requests through `AgentChannel`). */
+  handleRequest: RequestHandler["handle"];
+  /** Unsubscribes from the platform, closes the connection and clears every timer. */
+  stop(): void;
+}
+
+/**
+ * Boots the loopin agent on a host. Subscribes to every platform event synchronously, as an MV3
+ * service worker requires, so call it at the top level of the host's background entry point.
+ */
+export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfig> = {}): Agent {
+  const store = createAgentStore(platform.storage, () => platform.tabs.sessionId(), platform.sessionStorage);
+  const ctx: AgentContext = { platform, config: resolveAgentConfig(config), store, lastError: null };
+
+  const runtime = createPageRuntimeClient(platform);
+  let sharedTabsRef: ReturnType<typeof createSharedTabs> | null = null;
+  const executor = createTabCommandExecutor(platform, runtime, {
+    onBlockedIframes(tabId, origins) {
+      void sharedTabsRef?.setBlockedIframeOrigins(tabId, origins);
+    },
+  });
+
+  const session = createSessionManager(ctx, (refreshed) => {
+    connection.send({ type: "peer:announce", deviceCert: refreshed.deviceCert });
+  });
+
+  const connection = createConnection(ctx, {
+    getValidSession: () => session.getValidSession(),
+    onOpen() {
+      void (async () => {
+        const { session: current } = await store.read();
+        if (current && isDeviceSession(current)) {
+          connection.send({ type: "peer:announce", deviceCert: current.deviceCert });
+        }
+        await sharedTabs.announceAll();
+        await indicators.refresh();
+      })();
+    },
+    onMessage(message) {
+      if (message.type === "connected") {
+        void store.saveBrowserPrefix(message.browserPrefix);
+      } else if (message.type === "command:dispatch" || message.type === "browser:command") {
+        void commands.handleHostedCommand(message);
+      } else if (message.type === "relay:request") {
+        void relay.handleRelayRequest(message.envelope);
+      }
+    },
+    onHeartbeat() {
+      void (async () => {
+        await indicators.refresh();
+        await session.refreshIfDue();
+      })();
+    },
+    onStatusChange() {
+      void indicators.refresh();
+    },
+    shouldReconnect: async () => Boolean((await store.read()).session),
+  });
+
+  const indicators = createActivityIndicators(ctx, () => connection.status);
+  const sharedTabs = createSharedTabs(ctx, {
+    connection,
+    indicators,
+    runtime,
+    onTabForgotten: (tabId) => executor.forgetTab?.(tabId),
+  });
+  sharedTabsRef = sharedTabs;
+  const commands = createCommandRunner(ctx, { connection, indicators, sharedTabs, executor });
+  const relay = createRelayHandler(ctx, { connection, commands, deviceBouncer: session.deviceBouncer });
+  const deviceLogin = createDeviceLogin(ctx, {
+    deviceBouncer: session.deviceBouncer,
+    onApproved: () => connection.ensureConnected(),
+  });
+  const browsish = createBrowsishHandoff(ctx);
+  const requests = createRequestHandler(ctx, {
+    connection,
+    session,
+    deviceLogin,
+    browsish,
+    indicators,
+    sharedTabs,
+  });
+
+  const subscriptions: Unsubscribe[] = [
+    platform.tabs.onRemoved((tabId) => {
+      browsish.handleTabRemoved(tabId);
+      void sharedTabs.handleTabRemoved(tabId);
+    }),
+    platform.tabs.onUpdated((tabId, change, tab) => void sharedTabs.handleTabUpdated(tabId, change, tab)),
+    platform.channel.onRequest((request) => requests.handle(request)),
+  ];
+  if (platform.tabs.onReplaced) {
+    subscriptions.push(
+      platform.tabs.onReplaced((addedTabId, removedTabId) => void sharedTabs.handleTabReplaced(addedTabId, removedTabId)),
+    );
+  }
+  if (platform.channel.onStopRequested) {
+    subscriptions.push(
+      // The page already removed its overlay when the user pressed Stop.
+      platform.channel.onStopRequested((tabId) =>
+        void sharedTabs.detach(tabId, { clearOverlay: false, reason: "user_stopped" }),
+      ),
+    );
+  }
+  if (platform.channel.onBrowsishHandoffReady) {
+    subscriptions.push(
+      platform.channel.onBrowsishHandoffReady((tab, handoffId) => {
+        void browsish.handoffTab(tab, handoffId).catch((err: unknown) => {
+          if (err instanceof BrowsishHandoffCancelledError) return;
+          ctx.lastError = err instanceof Error ? err.message : String(err);
+        });
+      }),
+    );
+  }
+  if (platform.channel.onHostPermissionsAdded) {
+    subscriptions.push(
+      platform.channel.onHostPermissionsAdded((origins) => {
+        void sharedTabs.handleHostPermissionsAdded(origins);
+      }),
+    );
+  }
+
+  const ready = (async () => {
+    await sharedTabs.forgetClosed();
+    await sharedTabs.shareOpenTabs();
+    const state = await store.read();
+    await indicators.refresh();
+    if (state.session) await connection.ensureConnected();
+  })();
+
+  return {
+    ready,
+    handleRequest: requests.handle,
+    stop() {
+      for (const unsubscribe of subscriptions) unsubscribe();
+      deviceLogin.stop();
+      browsish.stop();
+      connection.disconnect();
+      indicators.stop();
+    },
+  };
+}

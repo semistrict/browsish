@@ -1,0 +1,78 @@
+<main class="handoff-shell">
+  <section class="handoff-card" aria-live="polite">
+    <div class="progress-track" aria-hidden="true">
+      <div id="progress-fill" class="progress-fill"></div>
+    </div>
+
+    <header class="handoff-head">
+      <div class="brand">
+        <img id="brand-icon" width="20" height="20" alt="" aria-hidden="true" />
+        <span class="brand-name">loopin</span>
+        <span class="brand-arrow" aria-hidden="true">→</span>
+        <span class="brand-target">Browsish</span>
+      </div>
+      <span id="elapsed" class="elapsed">0:00</span>
+    </header>
+
+    <div id="site-card" class="site-card">
+      <span id="site-icon" class="site-icon" aria-hidden="true"></span>
+      <div class="site-meta">
+        <div id="site-title" class="site-title">Preparing tab…</div>
+        <div id="site-host" class="site-host"></div>
+      </div>
+      <span class="e2ee-pill" title="End-to-end encrypted with ECDH P-256 + AES-256-GCM">E2EE</span>
+    </div>
+
+    <ol id="steps" class="steps">
+      <li class="step" data-step="capturing" data-status="pending">
+        <span class="step-marker" aria-hidden="true"></span>
+        <div class="step-body">
+          <div class="step-title">Capturing tab session</div>
+          <div class="step-sub">Cookies, storage &amp; IndexedDB</div>
+        </div>
+      </li>
+      <li class="step" data-step="connecting" data-status="pending">
+        <span class="step-marker" aria-hidden="true"></span>
+        <div class="step-body">
+          <div class="step-title">Connecting to Browsish</div>
+          <div class="step-sub">Waking remote browser &amp; verifying key</div>
+        </div>
+      </li>
+      <li class="step" data-step="uploading" data-status="pending">
+        <span class="step-marker" aria-hidden="true"></span>
+        <div class="step-body">
+          <div class="step-title">Encrypting &amp; transferring</div>
+          <div class="step-sub">Sealing session end-to-end</div>
+        </div>
+      </li>
+      <li class="step" data-step="opening" data-status="pending">
+        <span class="step-marker" aria-hidden="true"></span>
+        <div class="step-body">
+          <div class="step-title">Opening in Browsish</div>
+          <div class="step-sub">Launching your remote tab</div>
+        </div>
+      </li>
+    </ol>
+
+    <p id="slow-note" class="slow-note hidden" role="status"></p>
+
+    <div id="error-panel" class="error-panel hidden" role="alert">
+      <div id="error-title" class="error-title">Couldn’t open in Browsish</div>
+      <p id="error-message" class="error-message"></p>
+      <div class="error-actions">
+        <button id="retry-btn" class="btn btn-primary" type="button">Try again</button>
+        <button id="connect-btn" class="btn btn-primary hidden" type="button">Connect Browsish</button>
+        <button id="close-error-btn" class="btn btn-secondary" type="button">Close tab</button>
+      </div>
+    </div>
+
+    <div id="done-panel" class="done-panel hidden">
+      <a id="open-link" class="btn btn-primary" rel="noreferrer">Open Browsish now</a>
+    </div>
+
+    <footer id="handoff-foot" class="handoff-foot">
+      <span id="foot-note" class="foot-note">Encrypted for your Browsish container</span>
+      <button id="cancel-btn" class="label-action muted" type="button">Cancel</button>
+    </footer>
+  </section>
+</main>

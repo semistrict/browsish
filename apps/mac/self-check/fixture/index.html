@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>loopin self-check</title>
+    <style>
+      body { font: 15px -apple-system, sans-serif; margin: 24px; }
+      section { margin: 0 0 14px; }
+      #drag-source, #drop-zone { display: inline-block; padding: 10px 14px; border: 1px dashed #888; margin-right: 12px; }
+    </style>
+  </head>
+  <body>
+    <h1>Self-check fixture</h1>
+    <section><button id="press">Press me</button> <span id="pressed-status">Not pressed yet</span></section>
+    <section><span id="hover-target" role="button" tabindex="0">Hover target</span> <span id="hover-status">Not hovered yet</span></section>
+    <section>
+      <label>Fruit <select id="fruit"><option value="apple">Apple</option><option value="banana">Banana</option><option value="cherry">Cherry</option></select></label>
+      <span id="fruit-status">No fruit chosen</span>
+    </section>
+    <section><label>Notes <input id="notes" /></label> <span id="key-status">No key pressed</span></section>
+    <section>
+      <div id="drag-source" role="button" draggable="true">Drag source</div><div id="drop-zone" role="region" aria-label="Drop zone">Drop zone</div>
+      <span id="drop-status">Nothing dropped</span>
+    </section>
+    <section><button id="reveal">Reveal later</button> <span id="late-status"></span></section>
+    <section>
+      <form action="result.html" method="get"><label>Search <input name="q" /></label></form>
+    </section>
+    <script>
+      const set = (id, text) => (document.getElementById(id).textContent = text);
+      document.getElementById("press").addEventListener("click", () => set("pressed-status", "Button was pressed"));
+      document.getElementById("hover-target").addEventListener("mouseover", () => set("hover-status", "Target was hovered"));
+      document.getElementById("fruit").addEventListener("change", (e) => set("fruit-status", `Chose ${e.target.value}`));
+      document.getElementById("notes").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") set("key-status", "Enter key reached the notes field");
+      });
+      document.getElementById("drag-source").addEventListener("dragstart", (e) => e.dataTransfer.setData("text/plain", "source"));
+      const zone = document.getElementById("drop-zone");
+      zone.addEventListener("dragover", (e) => e.preventDefault());
+      zone.addEventListener("drop", (e) => {
+        e.preventDefault();
+        set("drop-status", `Dropped ${e.dataTransfer.getData("text/plain") || "something"} on the zone`);
+      });
+      document.getElementById("reveal").addEventListener("click", () =>
+        setTimeout(() => set("late-status", "Revealed after a delay"), 600),
+      );
+    </script>
+  </body>
+</html>

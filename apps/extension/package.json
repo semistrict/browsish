@@ -1,0 +1,32 @@
+{
+  "name": "@loopin/extension",
+  "version": "0.13.1",
+  "license": "BSD-3-Clause",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite build --config vite.page-runtime.config.ts && vite build --watch",
+    "build": "vite build && vite build --config vite.page-runtime.config.ts",
+    "install:local": "pnpm build && node scripts/install-local.mjs",
+    "pack:crx": "pnpm build && node scripts/pack-crx.mjs",
+    "cws": "node scripts/cws.mjs",
+    "deploy": "pnpm pack:crx && node scripts/cws.mjs release",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@loopin/browser-agent": "workspace:*",
+    "@loopin/protocol": "workspace:*",
+    "capnweb": "0.13.1",
+    "linkedom": "^0.18.15"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.312",
+    "@types/node": "^22.15.0",
+    "crx3": "^2.0.0",
+    "playwright-core": "^1.65.2",
+    "typescript": "^5.8.3",
+    "vite": "^8.4.1",
+    "vitest": "^4.1.0"
+  }
+}

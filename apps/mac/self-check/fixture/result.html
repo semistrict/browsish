@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>loopin self-check results</title>
+  </head>
+  <body>
+    <h1 id="heading">Results</h1>
+    <script>
+      const q = new URLSearchParams(location.search).get("q") ?? "";
+      document.getElementById("heading").textContent = `Results for ${q}`;
+    </script>
+  </body>
+</html>

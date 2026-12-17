@@ -1,0 +1,6 @@
+{
+  "main": "dist-sea/loopin.mjs",
+  "mainFormat": "module",
+  "output": "dist-sea/loopin",
+  "disableExperimentalSEAWarning": true
+}

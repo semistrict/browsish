@@ -1,0 +1,28 @@
+{
+  "name": "@loopin/mac",
+  "version": "0.3.2",
+  "license": "BSD-3-Clause",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build && vite build --config vite.page-runtime.config.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "swift:build": "swift build",
+    "swift:test": "swift test",
+    "bundle": "pnpm build && scripts/bundle.sh",
+    "start": "pnpm bundle && open build/Loopin.app",
+    "package": "pnpm bundle && scripts/package.sh",
+    "self-check": "pnpm bundle && node scripts/self-check.mjs"
+  },
+  "dependencies": {
+    "@loopin/browser-agent": "workspace:*",
+    "@loopin/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vite": "^8.4.1",
+    "vitest": "^4.1.0"
+  }
+}
