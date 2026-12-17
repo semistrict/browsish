@@ -9,6 +9,11 @@ import {
   type CliIdentity,
 } from "@loopin/protocol";
 import { z } from "zod";
+import {
+  fileManifestCache,
+  memoryManifestCache,
+  type ManifestCacheStore,
+} from "./manifest-cache";
 import { CurrentTabRefSchema, fileSessions, memorySessions, writePrivateJson, type AgentSessions, type CurrentTabRef } from "./sessions";
 export { CurrentTabRefSchema, type CurrentTabRef } from "./sessions";
 
@@ -61,6 +66,7 @@ export interface LoopinCliConfig {
 
 export interface ConfigStore {
   agents: AgentSessions;
+  manifest: ManifestCacheStore;
   load(): LoopinCliConfig;
   save(config: LoopinCliConfig): void;
   getOrCreateIdentity(): Promise<CliIdentity>;
@@ -137,7 +143,13 @@ export function createFileConfigStore(configPath = defaultConfigPath()): ConfigS
     return identity;
   };
 
-  return { load, save, getOrCreateIdentity, agents: fileSessions(join(dirname(configPath), "sessions")) };
+  return {
+    load,
+    save,
+    getOrCreateIdentity,
+    agents: fileSessions(join(dirname(configPath), "sessions")),
+    manifest: fileManifestCache(join(dirname(configPath), "manifest.json")),
+  };
 }
 
 export function createMemoryConfigStore(initial?: Partial<LoopinCliConfig>): ConfigStore {
@@ -148,6 +160,7 @@ export function createMemoryConfigStore(initial?: Partial<LoopinCliConfig>): Con
   };
   return {
     agents: memorySessions(),
+    manifest: memoryManifestCache(),
     load: () => ({
       ...state,
       pairedBrowsers: { ...state.pairedBrowsers },

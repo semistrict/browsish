@@ -1,153 +1,26 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
-  BrowserClickCommandSchema,
-  BrowserDoneCommandSchema,
-  BrowserDragCommandSchema,
-  BrowserEvaluateCommandSchema,
-  BrowserHoverCommandSchema,
-  BrowserNavigateBackCommandSchema,
-  BrowserNavigateCommandSchema,
-  BrowserNavigateForwardCommandSchema,
-  BrowserOpenTabCommandSchema,
-  BrowserPrefixSchema,
   ConnectedBrowserSchema,
-  type BrowserOpenTabCommand,
-  type BrowserInventoryReport,
-  BrowserInventoryReportSchema,
-  type ConnectedBrowser,
-  BrowserPressKeyCommandSchema,
-  BrowserSelectOptionCommandSchema,
-  BrowserSnapshotCommandSchema,
-  BrowserTakeScreenshotCommandSchema,
-  BrowserTypeCommandSchema,
-  BrowserWaitForCommandSchema,
   TabCommandSchema,
+  type BrowserInventoryReport,
+  type BrowserOpenTabCommand,
+  type ConnectedBrowser,
   type TabCommand,
 } from "@loopin/protocol";
 import { z } from "zod";
+import { EVALUATION_API_URI, evaluationReference } from "./evaluation";
 import {
   type CommandOutcome,
   type SharedTabsListing,
   errorResult,
-  formatCommandOutcome,
   formatBrowsers,
-  formatBrowserInventory,
+  formatCommandOutcome,
   formatSharedTabs,
   textResult,
 } from "./format";
-import { EVALUATION_API_URI, evaluationReference } from "./evaluation";
-
-interface CommandToolSpec {
-  /** The MCP tool name is the protocol command type. */
-  schema: z.ZodObject<{ type: z.ZodLiteral<TabCommand["type"]> } & z.ZodRawShape>;
-  title: string;
-  description: string;
-  readOnly: boolean;
-  /** Accepts a `tab` argument choosing (and selecting) which shared tab to act on. */
-  targetsTab?: boolean;
-}
-
-/**
- * Every tab command exposed as an MCP tool. Inputs come straight from the protocol schemas
- * (including their field descriptions), so adding a command to the protocol and a row here is
- * all it takes to expose it on both the hosted and the E2EE CLI MCP servers.
- */
-const COMMAND_TOOLS: readonly CommandToolSpec[] = [
-  {
-    schema: BrowserSnapshotCommandSchema,
-    title: "Page snapshot",
-    description:
-      "Capture accessibility snapshot of a shared tab (defaults to the current shared tab), this is better than screenshot",
-    readOnly: true,
-    targetsTab: true,
-  },
-  {
-    schema: BrowserClickCommandSchema,
-    title: "Click",
-    description: "Perform click on a web page",
-    readOnly: false,
-  },
-  {
-    schema: BrowserHoverCommandSchema,
-    title: "Hover mouse",
-    description: "Hover over element on page",
-    readOnly: true,
-  },
-  {
-    schema: BrowserDragCommandSchema,
-    title: "Drag mouse",
-    description: "Perform drag and drop between two elements",
-    readOnly: false,
-  },
-  {
-    schema: BrowserSelectOptionCommandSchema,
-    title: "Select option",
-    description: "Select an option in a dropdown",
-    readOnly: false,
-  },
-  {
-    schema: BrowserTypeCommandSchema,
-    title: "Type text",
-    description: "Type text into editable element",
-    readOnly: false,
-  },
-  {
-    schema: BrowserPressKeyCommandSchema,
-    title: "Press a key",
-    description: "Press a key on the keyboard",
-    readOnly: false,
-  },
-  {
-    schema: BrowserNavigateCommandSchema,
-    title: "Navigate to a URL",
-    description:
-      "Navigate the shared tab to an http(s) URL (same-origin navigations keep activeTab access and return a fresh snapshot; cross-origin navigations pause access unless the destination has a site grant)",
-    readOnly: false,
-  },
-  {
-    schema: BrowserNavigateBackCommandSchema,
-    title: "Go back",
-    description: "Go back to the previous page",
-    readOnly: true,
-  },
-  {
-    schema: BrowserNavigateForwardCommandSchema,
-    title: "Go forward",
-    description: "Go forward to the next page",
-    readOnly: true,
-  },
-  {
-    schema: BrowserTakeScreenshotCommandSchema,
-    title: "Take a screenshot",
-    description:
-      "Take a screenshot of the current shared tab viewport, or of one element when given its ref. You can't perform actions based on the screenshot, use browser_snapshot for actions.",
-    readOnly: true,
-  },
-  {
-    schema: BrowserWaitForCommandSchema,
-    title: "Wait for",
-    description: "Wait for text to appear or disappear or a specified time to pass",
-    readOnly: true,
-  },
-  {
-    schema: BrowserEvaluateCommandSchema,
-    title: "Evaluate JavaScript",
-    description:
-      `Read ${EVALUATION_API_URI} for the connected browsers’ APIs and examples. Chrome 0.12+ runs functions in a sandbox. document and optional ref are a snapshot. ` +
-      "For live elements use await page.querySelector(css) or await page.querySelectorAll(css), then await " +
-      "textContent(), getAttribute(name), value(), fill(text), click(), focus(), scrollIntoView() or highlight(color). " +
-      "No direct page JS, network or extension APIs in the sandbox. Native Loopin uses the live page.",
-    readOnly: false,
-  },
-  {
-    schema: BrowserDoneCommandSchema,
-    title: "Done",
-    description:
-      "Tell the user you have finished in this tab: their page shows a Done message (with your optional summary) and the cursor stops working. Call it once when you have completed what the user asked for here; your next command in the tab clears it.",
-    readOnly: true,
-  },
-];
+import { BROWSER_MANIFEST_ENTRIES } from "./manifest-catalog";
+import { registerManifestTools } from "./manifest-runtime";
 
 export interface BrowserToolsOptions {
   browsers: {
@@ -171,16 +44,6 @@ export interface BrowserToolsOptions {
   };
 }
 
-function annotationsFor(readOnly: boolean) {
-  return readOnly
-    ? { readOnlyHint: true, destructiveHint: false }
-    : { readOnlyHint: false, destructiveHint: true };
-}
-
-function describeIssues(error: z.ZodError): string {
-  return error.issues.map((issue) => issue.message).join("; ");
-}
-
 export function registerBrowserTools(server: McpServer, options: BrowserToolsOptions): void {
   server.registerResource(
     "loopin-evaluation-api",
@@ -198,7 +61,7 @@ export function registerBrowserTools(server: McpServer, options: BrowserToolsOpt
       description: "List browsers and their IDs, including browsers with no shared tabs.",
       inputSchema: {},
       outputSchema: { browsers: z.array(ConnectedBrowserSchema) },
-      annotations: annotationsFor(true),
+      annotations: { readOnlyHint: true, destructiveHint: false },
     },
     async () => {
       const browsers = await options.browsers.list();
@@ -206,71 +69,25 @@ export function registerBrowserTools(server: McpServer, options: BrowserToolsOpt
     },
   );
 
-  server.registerTool(
-    "browser_inventory",
-    {
-      title: "Inspect browser access and open tabs",
-      description: "List connected browsers, saved site grants, live domains, open tabs and recently closed shared tabs. Unshared tabs show position only. Does not change tab selection.",
-      inputSchema: z.strictObject({
-        browser: BrowserPrefixSchema.optional().describe("ID from browser_list. Omit for all connected browsers."),
-      }),
-      outputSchema: BrowserInventoryReportSchema.shape,
-      annotations: annotationsFor(true),
-    },
-    async ({ browser }) => {
-      try {
-        const report = await options.browsers.inventory(browser);
-        return { ...textResult(formatBrowserInventory(report)), structuredContent: report };
-      } catch (err) {
-        return errorResult(err instanceof Error ? err.message : String(err));
-      }
-    },
-  );
-
-  server.registerTool(
-    "browser_open_tab",
-    {
-      title: "Open a new tab",
-      description:
-        "Open and select a new HTTP(S) tab in a connected browser. No shared tab is needed. Wait for site approval if prompted, then take a snapshot.",
-      inputSchema: z.strictObject({
-        url: BrowserOpenTabCommandSchema.shape.url,
-        browser: BrowserPrefixSchema.optional().describe("ID from browser_list. Required when multiple browsers are connected."),
-      }),
-      annotations: { readOnlyHint: false, destructiveHint: false },
-    },
-    async ({ url, browser }) =>
-      formatCommandOutcome(await options.browsers.open({ type: "browser_open_tab", url }, browser)),
-  );
-
-  for (const spec of COMMAND_TOOLS) {
-    const type = spec.schema.shape.type.value;
-    const { type: _type, ...fields } = spec.schema.shape;
-    const inputSchema: z.ZodRawShape = spec.targetsTab
-      ? {
-          tab: z.union([z.string(), z.number()]).optional().describe(options.tabParamDescription),
-          ...fields,
+  registerManifestTools(server, BROWSER_MANIFEST_ENTRIES, {
+    tabParamDescription: options.tabParamDescription,
+    runtime: {
+      async runTabRpc(command, tab) {
+        const parsed = TabCommandSchema.safeParse(command);
+        if (!parsed.success) {
+          return {
+            mcpResult: errorResult(
+              `Error: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+            ),
+          };
         }
-      : fields;
-
-    server.registerTool(
-      type,
-      {
-        title: spec.title,
-        description: spec.description,
-        inputSchema,
-        annotations: annotationsFor(spec.readOnly),
+        return { mcpResult: await options.runCommand(parsed.data, tab) };
       },
-      async (params: Record<string, unknown>) => {
-        const { tab, ...args } = params;
-        // Full protocol validation catches cross-field rules the per-field input schema can't
-        // express (e.g. browser_wait_for needs at least one condition).
-        const parsed = TabCommandSchema.safeParse({ ...args, type });
-        if (!parsed.success) return errorResult(`Error: ${describeIssues(parsed.error)}`);
-        return options.runCommand(parsed.data, tab === undefined ? undefined : String(tab));
-      },
-    );
-  }
+      runBrowserInventory: (browser) => options.browsers.inventory(browser),
+      runBrowserOpenTab: (url, browser) =>
+        options.browsers.open({ type: "browser_open_tab", url }, browser),
+    },
+  });
 
   server.registerTool(
     "browser_tabs",

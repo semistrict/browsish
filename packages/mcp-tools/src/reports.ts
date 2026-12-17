@@ -1,12 +1,8 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
-  CreateProblemReportResponseSchema,
   ListProblemReportsResponseSchema,
-  MAX_REPORT_DETAILS_CHARS,
-  MAX_REPORT_ERROR_MESSAGE_CHARS,
   MAX_REPORT_RESOLUTION_NOTE_CHARS,
-  MAX_REPORT_SUMMARY_CHARS,
   ProblemReportStatusFilterSchema,
   ProblemReportStatusSchema,
   UpdateProblemReportResponseSchema,
@@ -20,6 +16,8 @@ import {
 } from "@loopin/protocol";
 import { z } from "zod";
 import { errorResult, textResult } from "./format";
+import { REPORT_PROBLEM_MANIFEST_ENTRY } from "./manifest-catalog";
+import { registerManifestTools } from "./manifest-runtime";
 
 export interface ReportProblemInput {
   summary: string;
@@ -156,84 +154,22 @@ export function registerProblemReportTools(
   server: McpServer,
   options: ProblemReportToolsOptions,
 ): void {
-  server.registerTool(
-    "report_problem",
-    {
-      title: "Report a loopin problem",
-      description:
-        "Submit a bug or problem report about loopin itself (unexpected errors, broken commands, hangs, or protocol/extension issues) to the loopin server. " +
-        "By default this sends only your summary/details and safe diagnostics (versions, OS, error code, connected browser names) without page URLs, titles, snapshots, or screenshots. " +
-        "Only set includeTabUrl, includeSnapshot, or includeScreenshot when the user wants page context attached.",
-      inputSchema: z.strictObject({
-        summary: z
-          .string()
-          .trim()
-          .min(1)
-          .max(MAX_REPORT_SUMMARY_CHARS)
-          .describe("Short one-line summary of the loopin problem."),
-        details: z
-          .string()
-          .trim()
-          .max(MAX_REPORT_DETAILS_CHARS)
-          .optional()
-          .describe("What you tried, what happened, and what you expected."),
-        command: z
-          .string()
-          .trim()
-          .max(64)
-          .optional()
-          .describe("Tool or CLI command that failed (e.g. browser_type, browser_evaluate)."),
-        errorCode: z
-          .string()
-          .trim()
-          .max(64)
-          .optional()
-          .describe("Error code returned by loopin, if any."),
-        errorMessage: z
-          .string()
-          .trim()
-          .max(MAX_REPORT_ERROR_MESSAGE_CHARS)
-          .optional()
-          .describe("Exact error message returned by loopin, if any."),
-        tab: z
-          .union([z.string(), z.number()])
-          .optional()
-          .describe("Optional tab share ID or index to inspect when opt-in page attachments are enabled."),
-        includeTabUrl: z
-          .boolean()
-          .default(false)
-          .describe("Opt-in: attach the selected tab's URL and title to the report."),
-        includeSnapshot: z
-          .boolean()
-          .default(false)
-          .describe("Opt-in: capture and attach the selected tab's accessibility snapshot (also includes URL and title)."),
-        includeScreenshot: z
-          .boolean()
-          .default(false)
-          .describe("Opt-in: capture and attach a screenshot of the selected tab (also includes URL and title)."),
-      }),
-      outputSchema: CreateProblemReportResponseSchema.shape,
-      annotations: { readOnlyHint: false, destructiveHint: false },
+  registerManifestTools(server, [REPORT_PROBLEM_MANIFEST_ENTRY], {
+    tabParamDescription:
+      "Optional tab share ID or index to inspect when opt-in page attachments are enabled.",
+    runtime: {
+      runTabRpc: async () => {
+        throw new Error("Unexpected tab RPC");
+      },
+      runBrowserInventory: async () => {
+        throw new Error("Unexpected browser inventory");
+      },
+      runBrowserOpenTab: async () => {
+        throw new Error("Unexpected browser open");
+      },
+      submitProblemReport: options.submit,
     },
-    async (args) => {
-      try {
-        const created = await options.submit({
-          summary: args.summary,
-          details: args.details,
-          command: args.command,
-          errorCode: args.errorCode,
-          errorMessage: args.errorMessage,
-          tab: args.tab === undefined ? undefined : String(args.tab),
-          includeTabUrl: args.includeTabUrl,
-          includeSnapshot: args.includeSnapshot,
-          includeScreenshot: args.includeScreenshot,
-        });
-        return { ...textResult(formatReportCreated(created)), structuredContent: created };
-      } catch (err) {
-        return errorResult(err instanceof Error ? err.message : String(err));
-      }
-    },
-  );
+  });
 
   if (!options.admin) return;
   const admin = options.admin;

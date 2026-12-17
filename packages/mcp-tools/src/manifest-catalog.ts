@@ -1,0 +1,551 @@
+import {
+  COMMAND_MANIFEST_VERSION,
+  DONE_MESSAGE_MAX_LENGTH,
+  MAX_REPORT_DETAILS_CHARS,
+  MAX_REPORT_ERROR_MESSAGE_CHARS,
+  MAX_REPORT_SUMMARY_CHARS,
+  type CommandManifest,
+  type CommandManifestEntry,
+  type CommandParamSpec,
+} from "@loopin/protocol";
+import { EVALUATION_API_URI } from "./evaluation";
+
+const elementParam = (
+  name: string,
+  what = "element",
+  flag = "element",
+  refVar = "ref",
+  required = true,
+): CommandParamSpec => ({
+  name,
+  type: "string",
+  description: `Human-readable ${what} description, shown to the user next to the cursor (e.g. "Generate token")`,
+  required,
+  minLength: 1,
+  cli: {
+    flag,
+    placeholder: "<desc>",
+    ...(required ? { defaultTemplate: `element \${${refVar}}` } : {}),
+  },
+});
+
+const refParam = (
+  name: string,
+  what = "target",
+  positional?: number,
+  required = true,
+): CommandParamSpec => ({
+  name,
+  type: "string",
+  description: `Exact ${what} element reference from the page snapshot`,
+  required,
+  minLength: 1,
+  cli: {
+    flag: name === "ref" ? "ref" : undefined,
+    positional,
+    placeholder: `<${name}>`,
+  },
+});
+
+export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
+  {
+    id: "browser_inventory",
+    cli: "inventory",
+    category: "browser",
+    title: "Inspect browser access and open tabs",
+    description:
+      "List connected browsers, saved site grants, live domains, open tabs and recently closed shared tabs. Unshared tabs show position only. Does not change tab selection.",
+    readOnly: true,
+    destructive: false,
+    params: [
+      {
+        name: "browser",
+        type: "string",
+        description: "ID from browser_list. Omit for all connected browsers.",
+        format: "browser_prefix",
+        cli: { flag: "browser", placeholder: "<id>" },
+      },
+    ],
+    execution: { kind: "browser_rpc", commandType: "browser_inventory", acceptsBrowserArg: true },
+  },
+  {
+    id: "browser_open_tab",
+    cli: "open",
+    category: "browser",
+    title: "Open a new tab",
+    description:
+      "Open and select a new HTTP(S) tab in a connected browser. No shared tab is needed. Wait for site approval if prompted, then take a snapshot.",
+    readOnly: false,
+    destructive: false,
+    params: [
+      {
+        name: "url",
+        type: "string",
+        description: "The http(s) URL to navigate to",
+        required: true,
+        format: "http_url",
+        cli: { positional: 0, placeholder: "<url>" },
+      },
+      {
+        name: "browser",
+        type: "string",
+        description: "ID from browser_list. Required when multiple browsers are connected.",
+        format: "browser_prefix",
+        cli: { flag: "browser", placeholder: "<id>" },
+      },
+    ],
+    execution: { kind: "browser_rpc", commandType: "browser_open_tab", acceptsBrowserArg: true },
+  },
+  {
+    id: "browser_snapshot",
+    cli: "snapshot",
+    category: "browser",
+    title: "Page snapshot",
+    description:
+      "Capture accessibility snapshot of a shared tab (defaults to the current shared tab), this is better than screenshot",
+    readOnly: true,
+    destructive: false,
+    params: [
+      {
+        name: "onlyInteractive",
+        type: "boolean",
+        description: "Only include interactive elements like buttons, links, inputs (default: false)",
+        cli: { flag: "interactive" },
+      },
+      {
+        name: "includePatterns",
+        type: "string[]",
+        description: 'Only include lines matching these patterns (e.g., ["button", "link", "textbox"])',
+        cli: { flag: "include", placeholder: "<pat>" },
+      },
+    ],
+    execution: { kind: "tab_rpc", commandType: "browser_snapshot", mcpTargetsTab: true },
+    cliExtras: { tabPositionalFallback: 0 },
+  },
+  {
+    id: "browser_click",
+    cli: "click",
+    category: "browser",
+    title: "Click",
+    description: "Perform click on a web page",
+    readOnly: false,
+    destructive: true,
+    params: [
+      elementParam("element"),
+      refParam("ref", "target", 0),
+      {
+        name: "doubleClick",
+        type: "boolean",
+        description: "Whether to perform a double click instead of a single click",
+        cli: { flag: "double" },
+      },
+    ],
+    execution: { kind: "tab_rpc", commandType: "browser_click" },
+  },
+  {
+    id: "browser_hover",
+    cli: "hover",
+    category: "browser",
+    title: "Hover mouse",
+    description: "Hover over element on page",
+    readOnly: true,
+    destructive: false,
+    params: [elementParam("element"), refParam("ref", "target", 0)],
+    execution: { kind: "tab_rpc", commandType: "browser_hover" },
+  },
+  {
+    id: "browser_drag",
+    cli: "drag",
+    category: "browser",
+    title: "Drag mouse",
+    description: "Perform drag and drop between two elements",
+    readOnly: false,
+    destructive: true,
+    params: [
+      elementParam("startElement", "source element", "start-element", "startRef"),
+      refParam("startRef", "source", 0),
+      elementParam("endElement", "target element", "end-element", "endRef"),
+      refParam("endRef", "target", 1),
+    ],
+    execution: { kind: "tab_rpc", commandType: "browser_drag" },
+  },
+  {
+    id: "browser_select_option",
+    cli: "select-option",
+    category: "browser",
+    title: "Select option",
+    description: "Select an option in a dropdown",
+    readOnly: false,
+    destructive: true,
+    params: [
+      elementParam("element"),
+      refParam("ref", "target", 0),
+      {
+        name: "values",
+        type: "string[]",
+        description: "Array of values to select in the dropdown. This can be a single value or multiple values.",
+        required: true,
+        cli: { positional: 1, variadic: "array", placeholder: "<val...>" },
+      },
+    ],
+    execution: { kind: "tab_rpc", commandType: "browser_select_option" },
+  },
+  {
+    id: "browser_type",
+    cli: "type",
+    category: "browser",
+    title: "Type text",
+    description: "Type text into editable element",
+    readOnly: false,
+    destructive: true,
+    params: [
+      elementParam("element"),
+      refParam("ref", "target", 0),
+      {
+        name: "text",
+        type: "string",
+        description: "Text to type into the element",
+        required: true,
+        cli: { positional: 1, variadic: "join", placeholder: "<text>" },
+      },
+      {
+        name: "submit",
+        type: "boolean",
+        description: "Whether to submit entered text (press Enter after)",
+        cli: { flag: "submit" },
+      },
+      {
+        name: "slowly",
+        type: "boolean",
+        description: "Whether to type one character at a time. Useful for triggering key handlers in the page.",
+        cli: { flag: "slowly" },
+      },
+    ],
+    execution: { kind: "tab_rpc", commandType: "browser_type" },
+  },
+  {
+    id: "browser_press_key",
+    cli: "press",
+    category: "browser",
+    title: "Press a key",
+    description: "Press a key on the keyboard",
+    readOnly: false,
+    destructive: true,
+    params: [
+      {
+        name: "key",
+        type: "string",
+        description: "Name of the key to press or a character to generate, such as `ArrowLeft` or `a`",
+        required: true,
+        minLength: 1,
+        cli: { positional: 0, placeholder: "<key>" },
+      },
+    ],
+    execution: { kind: "tab_rpc", commandType: "browser_press_key" },
+  },
+  {
+    id: "browser_navigate",
+    cli: "navigate",
+    category: "browser",
+    title: "Navigate to a URL",
+    description:
+      "Navigate the shared tab to an http(s) URL (same-origin navigations keep activeTab access and return a fresh snapshot; cross-origin navigations pause access unless the destination has a site grant)",
+    readOnly: false,
+    destructive: true,
+    params: [
+      {
+        name: "url",
+        type: "string",
+        description: "The http(s) URL to navigate to",
+        required: true,
+        format: "http_url",
+        cli: { positional: 0, placeholder: "<url>" },
+      },
+    ],
+    execution: { kind: "tab_rpc", commandType: "browser_navigate" },
+  },
+  {
+    id: "browser_navigate_back",
+    cli: "back",
+    category: "browser",
+    title: "Go back",
+    description: "Go back to the previous page",
+    readOnly: true,
+    destructive: false,
+    params: [],
+    execution: { kind: "tab_rpc", commandType: "browser_navigate_back" },
+  },
+  {
+    id: "browser_navigate_forward",
+    cli: "forward",
+    category: "browser",
+    title: "Go forward",
+    description: "Go forward to the next page",
+    readOnly: true,
+    destructive: false,
+    params: [],
+    execution: { kind: "tab_rpc", commandType: "browser_navigate_forward" },
+  },
+  {
+    id: "browser_take_screenshot",
+    cli: "screenshot",
+    category: "browser",
+    title: "Take a screenshot",
+    description:
+      "Take a screenshot of the current shared tab viewport, or of one element when given its ref. You can't perform actions based on the screenshot, use browser_snapshot for actions.",
+    readOnly: true,
+    destructive: false,
+    params: [
+      {
+        name: "raw",
+        type: "boolean",
+        description: "Whether to return without compression (PNG format). Default is false (JPEG).",
+        cli: { flag: "raw" },
+      },
+      elementParam("element", "element", "element", "ref", false),
+      {
+        name: "ref",
+        type: "string",
+        description:
+          "Exact element reference from the page snapshot. If provided, the screenshot shows only that element (scrolled into view); otherwise the whole viewport.",
+        minLength: 1,
+        cli: { flag: "ref", placeholder: "<ref>" },
+      },
+    ],
+    rules: [
+      {
+        kind: "requires",
+        field: "element",
+        requires: "ref",
+        message: "element requires ref: pass the ref of the element to capture",
+      },
+    ],
+    execution: { kind: "tab_rpc", commandType: "browser_take_screenshot" },
+    cliExtras: { outFileFlag: "out" },
+  },
+  {
+    id: "browser_wait_for",
+    cli: "wait",
+    category: "browser",
+    title: "Wait for",
+    description: "Wait for text to appear or disappear or a specified time to pass",
+    readOnly: true,
+    destructive: false,
+    params: [
+      {
+        name: "time",
+        type: "number",
+        description: "The time to wait in seconds",
+        min: 0,
+        max: 30,
+        cli: { flag: "time", placeholder: "<sec>" },
+      },
+      {
+        name: "text",
+        type: "string",
+        description: "The text to wait for",
+        minLength: 1,
+        cli: { flag: "text", placeholder: "<str>" },
+      },
+      {
+        name: "textGone",
+        type: "string",
+        description: "The text to wait for to disappear",
+        minLength: 1,
+        cli: { flag: "text-gone", placeholder: "<str>" },
+      },
+    ],
+    rules: [
+      {
+        kind: "require_any",
+        fields: ["time", "text", "textGone"],
+        message: "Either time, text, or textGone must be provided",
+      },
+    ],
+    execution: { kind: "tab_rpc", commandType: "browser_wait_for" },
+  },
+  {
+    id: "browser_evaluate",
+    cli: "eval",
+    category: "browser",
+    title: "Evaluate JavaScript",
+    description:
+      `Read ${EVALUATION_API_URI} for the connected browsers’ APIs and examples. Chrome 0.12+ runs functions in a sandbox. document and optional ref are a snapshot. ` +
+      "For live elements use await page.querySelector(css) or await page.querySelectorAll(css), then await " +
+      "textContent(), getAttribute(name), value(), fill(text), click(), focus(), scrollIntoView() or highlight(color). " +
+      "No direct page JS, network or extension APIs in the sandbox. Native Loopin uses the live page.",
+    readOnly: false,
+    destructive: true,
+    params: [
+      {
+        name: "function",
+        type: "string",
+        description: "() => { /* code */ } or (element) => { /* code */ } when ref is provided",
+        required: true,
+        minLength: 1,
+        cli: { positional: 0, variadic: "join", placeholder: "<js-fn>" },
+      },
+      elementParam("element", "element", "element", "ref", false),
+      {
+        name: "ref",
+        type: "string",
+        description: "Exact target element reference from the page snapshot",
+        minLength: 1,
+        cli: { flag: "ref", placeholder: "<ref>" },
+      },
+    ],
+    execution: { kind: "tab_rpc", commandType: "browser_evaluate" },
+    cliExtras: { helpKind: "evaluation_api" },
+  },
+  {
+    id: "browser_done",
+    cli: "done",
+    category: "browser",
+    title: "Done",
+    description:
+      "Tell the user you have finished in this tab: their page shows a Done message (with your optional summary) and the cursor stops working. Call it once when you have completed what the user asked for here; your next command in the tab clears it.",
+    readOnly: true,
+    destructive: false,
+    params: [
+      {
+        name: "message",
+        type: "string",
+        description: 'Optional short summary shown to the user, e.g. "Token created" or "Draft saved"',
+        minLength: 1,
+        maxLength: DONE_MESSAGE_MAX_LENGTH,
+        cli: { positional: 0, variadic: "join", placeholder: "[<summary>]" },
+      },
+    ],
+    execution: { kind: "tab_rpc", commandType: "browser_done" },
+  },
+];
+
+export const REPORT_PROBLEM_MANIFEST_ENTRY: CommandManifestEntry = {
+  id: "report_problem",
+  cli: "report",
+  category: "reporting",
+  title: "Report a loopin problem",
+  description:
+    "Submit a bug or problem report about loopin itself (unexpected errors, broken commands, hangs, or protocol/extension issues) to the loopin server. " +
+    "By default this sends only your summary/details and safe diagnostics (versions, OS, error code, connected browser names) without page URLs, titles, snapshots, or screenshots. " +
+    "Only set includeTabUrl, includeSnapshot, or includeScreenshot when the user wants page context attached.",
+  readOnly: false,
+  destructive: false,
+  params: [
+    {
+      name: "summary",
+      type: "string",
+      description: "Short one-line summary of the loopin problem.",
+      required: true,
+      trim: true,
+      minLength: 1,
+      maxLength: MAX_REPORT_SUMMARY_CHARS,
+      cli: { positional: 0, variadic: "join", placeholder: "<summary>" },
+    },
+    {
+      name: "details",
+      type: "string",
+      description: "What you tried, what happened, and what you expected.",
+      trim: true,
+      maxLength: MAX_REPORT_DETAILS_CHARS,
+      cli: { flag: "details", short: "m", aliases: ["message"], placeholder: "<details>", allowStdin: true },
+    },
+    {
+      name: "command",
+      type: "string",
+      description: "Tool or CLI command that failed (e.g. browser_type, browser_evaluate).",
+      trim: true,
+      maxLength: 64,
+      cli: { flag: "command", placeholder: "<name>" },
+    },
+    {
+      name: "errorCode",
+      type: "string",
+      description: "Error code returned by loopin, if any.",
+      trim: true,
+      maxLength: 64,
+      cli: { flag: "error-code", placeholder: "<code>" },
+    },
+    {
+      name: "errorMessage",
+      type: "string",
+      description: "Exact error message returned by loopin, if any.",
+      trim: true,
+      maxLength: MAX_REPORT_ERROR_MESSAGE_CHARS,
+      cli: { flag: "error-message", placeholder: "<msg>" },
+    },
+    {
+      name: "includeTabUrl",
+      type: "boolean",
+      description: "Opt-in: attach the selected tab's URL and title to the report.",
+      default: false,
+      cli: { flag: "include-url" },
+    },
+    {
+      name: "includeSnapshot",
+      type: "boolean",
+      description: "Opt-in: capture and attach the selected tab's accessibility snapshot (also includes URL and title).",
+      default: false,
+      cli: { flag: "include-snapshot" },
+    },
+    {
+      name: "includeScreenshot",
+      type: "boolean",
+      description: "Opt-in: capture and attach a screenshot of the selected tab (also includes URL and title).",
+      default: false,
+      cli: { flag: "include-screenshot" },
+    },
+  ],
+  execution: {
+    kind: "http",
+    method: "POST",
+    path: "/reports",
+    auth: "bearer",
+    bodyMode: "problem_report",
+  },
+};
+
+/** Built-in declarative manifest shipped by both the CLI and the backend `/cli/manifest.json`. */
+export const BUILTIN_MANIFEST: CommandManifest = {
+  version: COMMAND_MANIFEST_VERSION,
+  commands: [...BROWSER_MANIFEST_ENTRIES, REPORT_PROBLEM_MANIFEST_ENTRY],
+};
+
+export function findManifestEntryByCli(
+  manifest: CommandManifest,
+  cliName: string,
+): CommandManifestEntry | undefined {
+  return manifest.commands.find((entry) => entry.cli === cliName);
+}
+
+export function findManifestEntryById(
+  manifest: CommandManifest,
+  id: string,
+): CommandManifestEntry | undefined {
+  return manifest.commands.find((entry) => entry.id === id);
+}
+
+/**
+ * Merges a downloaded server manifest onto the built-in manifest.
+ * Built-in entries and reserved local CLI command names can never be shadowed by remote entries.
+ */
+export function mergeManifests(
+  builtin: CommandManifest,
+  remote: CommandManifest | null | undefined,
+  reservedCliNames: ReadonlySet<string> = new Set(),
+): CommandManifest {
+  if (!remote) return builtin;
+  const knownIds = new Set(builtin.commands.map((c) => c.id));
+  const knownCli = new Set([...builtin.commands.map((c) => c.cli), ...reservedCliNames]);
+  const extras: CommandManifestEntry[] = [];
+  for (const entry of remote.commands) {
+    if (knownIds.has(entry.id) || knownCli.has(entry.cli)) continue;
+    knownIds.add(entry.id);
+    knownCli.add(entry.cli);
+    extras.push(entry);
+  }
+  return {
+    version: builtin.version,
+    commands: [...builtin.commands, ...extras],
+  };
+}

@@ -1,4 +1,5 @@
 import { BouncerError, createBouncerClientCache, type BouncerClient } from "@bouncer/client";
+import { BUILTIN_MANIFEST } from "@loopin/mcp-tools";
 import {
   DEFAULT_MIN_EXTENSION_VERSION,
   RelaySendRequestSchema,
@@ -28,6 +29,20 @@ export { ReportsDO } from "./reports-do";
 
 /** Random per-install ID the extension sends as `?browser=` on /ws. */
 const BROWSER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const MANIFEST_BODY = JSON.stringify(BUILTIN_MANIFEST);
+let cachedManifestEtag: string | null = null;
+
+async function manifestEtag(): Promise<string> {
+  if (cachedManifestEtag) return cachedManifestEtag;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(MANIFEST_BODY));
+  const hex = [...new Uint8Array(digest)]
+    .slice(0, 16)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  cachedManifestEtag = `"${hex}"`;
+  return cachedManifestEtag;
+}
 
 /** The human-facing HTML pages, and how long a shared cache may keep each (seconds). */
 function renderSitePage(pathname: string, origin: string): { html: string; maxAge: number } | null {
@@ -259,6 +274,21 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
               "Content-Type": "text/markdown; charset=utf-8",
               "Cache-Control": "public, max-age=60",
             },
+          });
+        }
+
+        if ((request.method === "GET" || request.method === "HEAD") && pathname === "/cli/manifest.json") {
+          const etag = await manifestEtag();
+          const headers = corsHeaders(request);
+          headers.set("Content-Type", "application/json; charset=utf-8");
+          headers.set("Cache-Control", "public, max-age=60");
+          headers.set("ETag", etag);
+          if (request.headers.get("If-None-Match") === etag) {
+            return new Response(null, { status: 304, headers });
+          }
+          return new Response(request.method === "HEAD" ? null : MANIFEST_BODY, {
+            status: 200,
+            headers,
           });
         }
 

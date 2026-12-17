@@ -154,6 +154,14 @@ export class LoopinRelayClient {
     return isCliDeviceSession(session) ? "bouncer-cert" : "session-token";
   }
 
+  getManifestCache() {
+    return this.store.manifest;
+  }
+
+  publicFetch(path: string, init: RequestInit = {}): Promise<Response> {
+    return this.fetchImpl(`${this.getOrigin()}${path}`, init);
+  }
+
   async authorizedFetch(path: string, init: RequestInit = {}): Promise<Response> {
     const session = await this.ensureValidSession();
     const headers = new Headers(init.headers);
@@ -741,7 +749,7 @@ export class LoopinRelayClient {
   }
 
   async executeCommand(
-    command: TabCommand,
+    command: TabCommand | { type: string; [key: string]: unknown },
     options: { tab?: string; timeoutMs?: number; selection?: ListedTab; preserveSelection?: boolean } = {},
   ): Promise<ExecuteCommandOutcome> {
     const current = options.selection ?? this.currentTab;
@@ -849,14 +857,14 @@ export class LoopinRelayClient {
         agent: this.agent,
         browserSessionId,
         shareEpoch: options.selection?.shareEpoch,
-        command,
+        command: command as TabCommand,
       },
       options.timeoutMs,
     );
 
     if (rpcRes.type === "tab:command:result") {
       // The relay is blind, so no one checked the browser's release before sending.
-      const outdated = outdatedAgentError(command, rpcRes.result);
+      const outdated = outdatedAgentError(command as TabCommand, rpcRes.result);
       if (outdated) return { ok: false, error: outdated };
       return this.selectResult(targetBrowser, rpcRes, options.preserveSelection);
     }

@@ -1,4 +1,4 @@
-import { EXTENSION_STORE_URL } from "@loopin/protocol";
+import { CommandManifestSchema, EXTENSION_STORE_URL } from "@loopin/protocol";
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { createAppHandler } from "../src/index";
@@ -73,5 +73,38 @@ describe("privacy page", () => {
     expect(html).toContain("Open in Browsish");
     expect(html).toContain("Problem reports");
     expect(html).toContain("report_problem");
+  });
+});
+
+describe("CLI manifest endpoint", () => {
+  it("serves a valid declarative command manifest with ETag and 304 support", async () => {
+    const bouncer = await createTestBouncerIdentity();
+    const handler = createAppHandler({ fetchImpl: bouncer.mockFetch });
+
+    const res = await handler.fetch!(
+      new Request(`${env.BOUNCER_ORIGIN}/cli/manifest.json`),
+      env,
+      ctx,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toContain("application/json");
+    const etag = res.headers.get("ETag");
+    expect(etag).toMatch(/^"[0-9a-f]{32}"$/);
+
+    const parsed = CommandManifestSchema.safeParse(await res.json());
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.commands.some((c) => c.cli === "report" && c.id === "report_problem")).toBe(true);
+      expect(parsed.data.commands.some((c) => c.cli === "snapshot" && c.id === "browser_snapshot")).toBe(true);
+    }
+
+    const notModified = await handler.fetch!(
+      new Request(`${env.BOUNCER_ORIGIN}/cli/manifest.json`, {
+        headers: { "If-None-Match": etag! },
+      }),
+      env,
+      ctx,
+    );
+    expect(notModified.status).toBe(304);
   });
 });

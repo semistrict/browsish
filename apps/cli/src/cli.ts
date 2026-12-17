@@ -2,26 +2,31 @@ import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
+  BUILTIN_MANIFEST,
   CLI_FROM_SOURCE,
   evaluationReference,
+  executeManifestEntry,
   formatBrowserInventory,
   formatBrowsers,
+  formatCliCommandHelp,
+  formatCliUsageLine,
   formatReportCreated,
+  parseCliArgsForEntry,
   skillGuide,
+  type UnifiedExecutionResult,
 } from "@loopin/mcp-tools";
 import {
   agentColor,
-  BrowserOpenTabCommandSchema,
-  BrowserPrefixSchema,
   formatKeyFingerprint,
   PQ_RPC_SUITE,
-  type TabCommand,
+  type CommandManifestEntry,
 } from "@loopin/protocol";
 import pkg from "../package.json";
 import { LoopinRelayClient, type ExecuteCommandOutcome } from "./client";
 import { createFileConfigStore, isCliDeviceSession, type ConfigStore } from "./config";
+import { getCachedRemoteCommands, resolveManifestCommand } from "./manifest-cache";
 import { formatTabsListMarkdown, runStdioMcpServer } from "./mcp-stdio";
-import { submitProblemReport } from "./reports";
+import { createCliManifestRuntime, LOCAL_ONLY_CLI_COMMANDS } from "./runtime";
 import { siteSkillCommand } from "./site-skill-commands";
 import { agentName } from "./sessions";
 
@@ -66,7 +71,21 @@ const sourceHelp = `Run from source (Node 22.12+ and pnpm):
   ${CLI_FROM_SOURCE.split("\n").join("\n  ")}
   node apps/cli/dist/cli.js tabs`;
 
-function formatHelpText(cmd: string): string {
+function formatManifestLines(cmd: string, entries: readonly CommandManifestEntry[]): string[] {
+  return entries.map((entry) => {
+    const usage = formatCliUsageLine(cmd, entry);
+    return usage.length <= 36 ? `  ${usage.padEnd(38)} ${entry.title}` : `  ${usage}`;
+  });
+}
+
+function formatHelpText(cmd: string, cachedRemoteCommands: readonly CommandManifestEntry[] = []): string {
+  const browserEntries = BUILTIN_MANIFEST.commands.filter((c) => c.category === "browser");
+  const reportEntries = BUILTIN_MANIFEST.commands.filter((c) => c.category === "reporting");
+  const remoteSection =
+    cachedRemoteCommands.length > 0
+      ? `\n\nServer Commands (downloaded manifest):\n${formatManifestLines(cmd, cachedRemoteCommands).join("\n")}`
+      : "";
+
   return `${cmd} ${VERSION} — Post-quantum end-to-end encrypted CLI & local MCP bridge
 Suite: ${PQ_RPC_SUITE} (ML-KEM-1024 + P-384 + ML-DSA-87 + HKDF-SHA-384 + AES-256-GCM)
 
@@ -98,9 +117,7 @@ Agents:
   ${cmd} skill                          Print the agent guide for this version (the loopin-browser skill)
 
 Problem reporting:
-  ${cmd} report "<summary>" [-m <details>] [--command <name>] [--error-code <code>] [--error-message <msg>]
-                                        Report a loopin problem (diagnostics only by default; opt-in:
-                                        --include-url, --include-snapshot, --include-screenshot, --tab <id>)
+${formatManifestLines(cmd, reportEntries).join("\n")}
 
 Local website skills:
   ${cmd} skills init <name> <origin>     Create an editable guide and example page actions
@@ -114,32 +131,17 @@ Local E2EE MCP Bridge:
   ${cmd} mcp                            Run a local stdio MCP server (Playwright-MCP tools over PQ E2EE)
 
 Browser Commands (end-to-end encrypted):
-  ${cmd} inventory [--browser <id>]     List site grants, open tabs and recently closed shares
   ${cmd} browsers                       List available browsers and their IDs
-  ${cmd} open <url> [--browser <id>]      Open and select a new tab, even with no shared tabs
   ${cmd} tabs                           List shared tabs across connected browsers
   ${cmd} select <index | shareId>       Select a tab and print its snapshot
-  ${cmd} snapshot [--tab <id>] [--interactive] [--include <pat>...]
-  ${cmd} click <ref> [--element <desc>] [--double] [--tab <id>]
-  ${cmd} hover <ref> [--element <desc>] [--tab <id>]
-  ${cmd} drag <startRef> <endRef> [--start-element <d>] [--end-element <d>] [--tab <id>]
-  ${cmd} select-option <ref> <val...> [--element <desc>] [--tab <id>]
-  ${cmd} type <ref> <text> [--element <desc>] [--submit] [--slowly] [--tab <id>]
-  ${cmd} press <key> [--tab <id>]
-  ${cmd} navigate <url> [--tab <id>]
-  ${cmd} back [--tab <id>]
-  ${cmd} forward [--tab <id>]
-  ${cmd} screenshot [--ref <ref>] [--element <desc>] [--raw] [--out <file>] [--tab <id>]
-  ${cmd} wait [--time <sec>] [--text <str>] [--text-gone <str>] [--tab <id>]
-  ${cmd} eval <js-fn> [--ref <ref>] [--element <desc>] [--tab <id>]
-  ${cmd} eval --help                     Show connected browser APIs, TypeScript signatures and examples
-  ${cmd} done [<summary>] [--tab <id>]  Tell the user you have finished in this tab
+${formatManifestLines(cmd, browserEntries).join("\n")}
+  ${cmd} eval --help                    Show connected browser APIs, TypeScript signatures and examples${remoteSection}
 
 Global Options:
   --session <name>                      Separate tab selection for CLI or mcp (env: LOOPIN_SESSION)
   --origin <url>                        Override relay origin (default: https://loopin.semistrict.com)
   --json                                Print raw JSON output
-  -h, --help                            Show this help message
+  -h, --help                            Show this help message (or \`${cmd} <command> --help\`)
   -v, --version                         Show version`;
 }
 
@@ -209,6 +211,120 @@ function printCommandOutcome(
   }
 }
 
+function printUnifiedOutcome(
+  result: UnifiedExecutionResult,
+  options: { json?: boolean; outFile?: string },
+  io: CliIo,
+): number {
+  switch (result.kind) {
+    case "command": {
+      const outcome: ExecuteCommandOutcome = result.outcome.ok
+        ? {
+            ok: true,
+            browserPrefix: "",
+            tabId: 0,
+            shareId: result.shareId ?? "",
+            result: result.outcome.result as Exclude<typeof result.outcome.result, { type: "browser_inventory" }>,
+          }
+        : { ok: false, error: result.outcome.error };
+      return printCommandOutcome(outcome, options, io);
+    }
+    case "inventory":
+      io.stdout(
+        options.json
+          ? JSON.stringify(result.report, null, 2)
+          : formatBrowserInventory(result.report),
+      );
+      return result.report.browsers.length && !result.report.browsers.some((b) => b.ok) ? 1 : 0;
+    case "report_created":
+      io.stdout(
+        options.json
+          ? JSON.stringify(result.report, null, 2)
+          : formatReportCreated(result.report),
+      );
+      return 0;
+    case "http_json":
+      io.stdout(options.json ? JSON.stringify(result.data, null, 2) : result.text);
+      return 0;
+    case "mcp_result":
+      io.stdout(JSON.stringify(result.result, null, 2));
+      return result.result.isError ? 1 : 0;
+  }
+}
+
+interface GlobalCliFlags {
+  session?: string;
+  origin?: string;
+  issuer?: string;
+  json: boolean;
+  help: boolean;
+  version: boolean;
+  command?: string;
+  commandArgv: string[];
+}
+
+/**
+ * Extracts global options (`--session`, `--origin`, `--issuer`, `--json`, `-h`/`--help`, `-v`/`--version`)
+ * while leaving all command-specific flags untouched so dynamically downloaded manifest commands can
+ * define arbitrary flags unknown at CLI build time.
+ */
+function extractGlobalFlags(argv: readonly string[]): GlobalCliFlags {
+  const out: GlobalCliFlags = {
+    json: false,
+    help: false,
+    version: false,
+    commandArgv: [],
+  };
+  const rest: string[] = [];
+  let endOfFlags = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (!endOfFlags && token === "--") {
+      endOfFlags = true;
+      rest.push(token);
+      continue;
+    }
+    if (!endOfFlags) {
+      if (token === "--json") {
+        out.json = true;
+        continue;
+      }
+      if (token === "-h" || token === "--help") {
+        out.help = true;
+        continue;
+      }
+      if (token === "-v" || token === "--version") {
+        out.version = true;
+        continue;
+      }
+      let matchedGlobal = false;
+      for (const flag of ["session", "origin", "issuer"] as const) {
+        if (token === `--${flag}`) {
+          out[flag] = argv[++i];
+          matchedGlobal = true;
+          break;
+        }
+        if (token.startsWith(`--${flag}=`)) {
+          out[flag] = token.slice(`--${flag}=`.length);
+          matchedGlobal = true;
+          break;
+        }
+      }
+      if (matchedGlobal) continue;
+    }
+    rest.push(token);
+  }
+
+  if (rest.length > 0 && !rest[0]!.startsWith("-")) {
+    out.command = rest[0];
+    out.commandArgv = rest.slice(1);
+  } else {
+    out.commandArgv = rest;
+  }
+  return out;
+}
+
 export async function runCli(
   argv: string[],
   deps: {
@@ -224,74 +340,31 @@ export async function runCli(
   const cmd = deps.programName ?? "loopin";
   const openBrowser = deps.openBrowser ?? defaultOpenBrowser;
 
-  const parsed = parseArgs({
-    args: argv,
-    allowPositionals: true,
-    strict: false,
-    options: {
-      session: { type: "string" },
-      version: { type: "boolean", short: "v" },
-      origin: { type: "string" },
-      issuer: { type: "string" },
-      json: { type: "boolean", default: false },
-      help: { type: "boolean", short: "h", default: false },
-      name: { type: "string" },
-      "no-open": { type: "boolean", default: false },
-      all: { type: "boolean", default: false },
-      tab: { type: "string" },
-      args: { type: "string" },
-      browser: { type: "string" },
-      interactive: { type: "boolean", default: false },
-      include: { type: "string", multiple: true },
-      element: { type: "string" },
-      double: { type: "boolean", default: false },
-      "start-element": { type: "string" },
-      "end-element": { type: "string" },
-      submit: { type: "boolean", default: false },
-      slowly: { type: "boolean", default: false },
-      raw: { type: "boolean", default: false },
-      out: { type: "string" },
-      time: { type: "string" },
-      text: { type: "string" },
-      "text-gone": { type: "string" },
-      ref: { type: "string" },
-      details: { type: "string", short: "m" },
-      message: { type: "string" },
-      command: { type: "string" },
-      "error-code": { type: "string" },
-      "error-message": { type: "string" },
-      "include-url": { type: "boolean", default: false },
-      "include-snapshot": { type: "boolean", default: false },
-      "include-screenshot": { type: "boolean", default: false },
-    },
-  });
+  const globals = extractGlobalFlags(argv);
 
-  const originOpt = typeof parsed.values.origin === "string" ? parsed.values.origin : undefined;
-  const issuerOpt = typeof parsed.values.issuer === "string" ? parsed.values.issuer : undefined;
-  if (parsed.positionals[0] === "eval" && parsed.values.help) {
-    // A slow relay must not prevent agents from reading the bundled reference.
-    const deadline = AbortSignal.timeout(3000);
-    const client = new LoopinRelayClient({
-      store, origin: originOpt, issuer: issuerOpt,
-      fetchImpl: (input, init) => (deps.fetchImpl ?? fetch)(input, {
-        ...init, signal: init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline,
-      }),
-    });
-    io.stdout(`Usage: ${cmd} eval <js-fn> [--ref <ref>] [--element <desc>] [--tab <id>] [--json]\n\n` +
-      (cmd.startsWith("npx ") ? `${sourceHelp}\n\n` : "") +
-      await evaluationReference(() => client.listBrowsers()));
-    return 0;
-  }
-  if (argv.length === 0 || parsed.values.help) {
-    io.stdout(formatHelpText(cmd));
-    return 0;
-  }
-  if (parsed.values.version) {
+  if (globals.version && !globals.command) {
     io.stdout(VERSION);
     return 0;
   }
 
-  const [command, ...pos] = parsed.positionals;
+  const baseClient = () =>
+    new LoopinRelayClient({
+      store,
+      origin: globals.origin,
+      issuer: globals.issuer,
+      fetchImpl: deps.fetchImpl,
+    });
+
+  if (argv.length === 0 || (globals.help && !globals.command)) {
+    io.stdout(formatHelpText(cmd, getCachedRemoteCommands(baseClient(), LOCAL_ONLY_CLI_COMMANDS)));
+    return 0;
+  }
+
+  const command = globals.command;
+  if (!command) {
+    io.stdout(formatHelpText(cmd, getCachedRemoteCommands(baseClient(), LOCAL_ONLY_CLI_COMMANDS)));
+    return 0;
+  }
 
   // Needs no session, config or network: agents run it first, before anything is set up.
   if (command === "skill") {
@@ -299,552 +372,349 @@ export async function runCli(
     return 0;
   }
 
-  if (parsed.values.browser !== undefined && command !== "open" && command !== "inventory") {
-    io.stderr("Only open and inventory accept --browser. Use --tab <shareId> to target a shared tab.");
-    return 1;
+  if (globals.help && LOCAL_ONLY_CLI_COMMANDS.has(command)) {
+    io.stdout(formatHelpText(cmd, getCachedRemoteCommands(baseClient(), LOCAL_ONLY_CLI_COMMANDS)));
+    return 0;
   }
 
-  const jsonOpt = parsed.values.json === true;
-  const tabOpt = typeof parsed.values.tab === "string" ? parsed.values.tab : undefined;
-
   try {
-    const name = parsed.values.session ?? process.env.LOOPIN_SESSION;
+    const name = globals.session ?? process.env.LOOPIN_SESSION;
     const agent = name === undefined ? undefined : agentName(name);
     const client = new LoopinRelayClient({
       store,
       agent,
-      origin: originOpt,
-      issuer: issuerOpt,
+      origin: globals.origin,
+      issuer: globals.issuer,
       fetchImpl: deps.fetchImpl,
     });
 
-    switch (command) {
-      case "skills":
-        if (parsed.values.tab !== undefined && !tabOpt) throw new Error("Pass a share ID to --tab.");
-        return await siteSkillCommand(client, pos, { json: jsonOpt, tab: tabOpt, args: parsed.values.args }, io,
-          (result) => printCommandOutcome(result, { json: jsonOpt }, io));
-      case "session":
-      case "sessions": {
-        const action = command === "sessions" ? "list" : pos[0];
-        if (action === "list") {
-          const sessions = store.agents.names().map((name) => ({
-            name, color: agentColor(name), tab: store.agents.current(name)?.shareId ?? null,
-          }));
-          if (jsonOpt) io.stdout(JSON.stringify(sessions, null, 2));
-          else if (!sessions.length) io.stdout("No named sessions.");
-          else for (const s of sessions) io.stdout(`${s.name}  ${s.color}  ${s.tab ?? "(no tab)"}`);
+    // Local-only CLI commands (auth, pairing, sessions, local skills, stdio MCP, tab discovery).
+    if (LOCAL_ONLY_CLI_COMMANDS.has(command)) {
+      const localParsed = parseArgs({
+        args: globals.commandArgv,
+        allowPositionals: true,
+        strict: false,
+        options: {
+          name: { type: "string" },
+          "no-open": { type: "boolean", default: false },
+          all: { type: "boolean", default: false },
+          tab: { type: "string" },
+          args: { type: "string" },
+          browser: { type: "string" },
+        },
+      });
+      if (localParsed.values.browser !== undefined) {
+        io.stderr("Only open and inventory accept --browser. Use --tab <shareId> to target a shared tab.");
+        return 1;
+      }
+      const pos = localParsed.positionals;
+      const tabOpt = typeof localParsed.values.tab === "string" ? localParsed.values.tab : undefined;
+
+      switch (command) {
+        case "skills":
+          if (localParsed.values.tab !== undefined && !tabOpt) throw new Error("Pass a share ID to --tab.");
+          return await siteSkillCommand(
+            client,
+            pos,
+            {
+              json: globals.json,
+              tab: tabOpt,
+              args: typeof localParsed.values.args === "string" ? localParsed.values.args : undefined,
+            },
+            io,
+            (result) => printCommandOutcome(result, { json: globals.json }, io),
+          );
+
+        case "session":
+        case "sessions": {
+          const action = command === "sessions" ? "list" : pos[0];
+          if (action === "list") {
+            const sessions = store.agents.names().map((n) => ({
+              name: n,
+              color: agentColor(n),
+              tab: store.agents.current(n)?.shareId ?? null,
+            }));
+            if (globals.json) io.stdout(JSON.stringify(sessions, null, 2));
+            else if (!sessions.length) io.stdout("No named sessions.");
+            else for (const s of sessions) io.stdout(`${s.name}  ${s.color}  ${s.tab ?? "(no tab)"}`);
+            return 0;
+          }
+          if ((action !== "create" && action !== "remove") || pos.length !== 2) {
+            throw new Error(`Usage: ${cmd} session <create|remove> <name>`);
+          }
+          const target = agentName(pos[1]!);
+          const exists = store.agents.names().includes(target);
+          if (action === "create") {
+            if (!exists) store.agents.set(target, null);
+          } else {
+            if (!exists) throw new Error(`Unknown session: ${target}`);
+            store.agents.remove(target);
+          }
+          io.stdout(
+            globals.json
+              ? JSON.stringify({ ok: true, name: target })
+              : action === "create"
+                ? `Session ready: ${target}`
+                : `Removed session: ${target}`,
+          );
           return 0;
         }
-        if ((action !== "create" && action !== "remove") || pos.length !== 2) {
-          throw new Error(`Usage: ${cmd} session <create|remove> <name>`);
-        }
-        const target = agentName(pos[1]);
-        const exists = store.agents.names().includes(target);
-        if (action === "create") {
-          if (!exists) store.agents.set(target, null);
-        } else {
-          if (!exists) throw new Error(`Unknown session: ${target}`);
-          store.agents.remove(target);
-        }
-        io.stdout(jsonOpt ? JSON.stringify({ ok: true, name: target }) :
-          action === "create" ? `Session ready: ${target}` : `Removed session: ${target}`);
-        return 0;
-      }
 
-      case "login": {
-        const nameOpt = typeof parsed.values.name === "string" ? parsed.values.name : undefined;
-        const noOpen = parsed.values["no-open"] === true;
-        const session = await client.login(
-          ({ userCode, verificationUriComplete, deviceFingerprint }) => {
-            const opened = !noOpen && openBrowser(verificationUriComplete) !== false;
-            io.stderr(
-              opened
-                ? `Opening browser to approve sign-in:\n  ${verificationUriComplete}`
-                : `Open this URL to approve sign-in:\n  ${verificationUriComplete}`,
-            );
-            io.stderr(`Code:        ${userCode}`);
-            io.stderr(`Fingerprint: ${deviceFingerprint}`);
-            io.stderr("Confirm this fingerprint on Bouncer before clicking Approve.\nWaiting for approval...");
-          },
-          nameOpt,
-        );
-        if (jsonOpt) {
-          io.stdout(
-            JSON.stringify(
-              {
-                ok: true,
-                userSub: session.user.sub,
-                deviceId: session.deviceId,
-                fingerprint: session.fingerprint,
-              },
-              null,
-              2,
-            ),
-          );
-        } else {
-          io.stdout(
-            `Signed in & certified on ${client.getOrigin()} (device=${session.deviceId}, fingerprint=${session.fingerprint})`,
-          );
-        }
-        return 0;
-      }
-
-      case "logout": {
-        await client.logout();
-        io.stdout("Signed out.");
-        return 0;
-      }
-
-      case "pair": {
-        const tokenArg = pos.join(" ").trim();
-        if (!tokenArg) {
-          io.stderr(`Usage: ${cmd} pair <lp2.prefix.keyId.secret> [--name <label>]`);
-          return 1;
-        }
-        const nameOpt = typeof parsed.values.name === "string" ? parsed.values.name : undefined;
-        const paired = await client.pair(tokenArg, nameOpt);
-        if (jsonOpt) {
-          io.stdout(JSON.stringify({ ok: true, browser: paired }, null, 2));
-        } else {
-          io.stdout(
-            `Paired with ${paired.browserName} (prefix=${paired.browserPrefix}, fingerprint=${paired.fingerprint}) using ${PQ_RPC_SUITE}`,
-          );
-        }
-        return 0;
-      }
-
-      case "unpair": {
-        const target = parsed.values.all === true ? "all" : pos[0];
-        if (!target) {
-          io.stderr(`Usage: ${cmd} unpair <browserPrefix | --all>`);
-          return 1;
-        }
-        const removed = client.unpair(target);
-        if (jsonOpt) {
-          io.stdout(JSON.stringify({ removed }, null, 2));
-        } else if (removed.length === 0) {
-          io.stdout("No matching paired browsers found.");
-        } else {
-          io.stdout(`Unpaired browser(s): ${removed.join(", ")}`);
-        }
-        return 0;
-      }
-
-      case "status": {
-        const cfg = store.load();
-        const deviceSession = isCliDeviceSession(cfg.session) ? cfg.session : null;
-        const certified = Boolean(deviceSession);
-        const fp = deviceSession
-          ? deviceSession.fingerprint
-          : cfg.identity
-            ? await formatKeyFingerprint(cfg.identity.keyId)
-            : null;
-        let resolvedBrowsers: Array<{
-          prefix: string;
-          name: string;
-          fingerprint: string;
-          authMode: "bouncer-cert" | "manual-pair";
-          online: boolean;
-        }> = [];
-        let unpairedOnlinePrefixes: string[] = [];
-        if (cfg.session) {
-          try {
-            const resolved = await client.resolveOnlineBrowsers();
-            unpairedOnlinePrefixes = resolved.unpairedOnlinePrefixes;
-            const seen = new Set<string>();
-            for (const b of resolved.browsers.values()) {
-              seen.add(b.browserPrefix);
-              resolvedBrowsers.push({
-                prefix: b.browserPrefix,
-                name: b.browserName,
-                fingerprint: b.fingerprint,
-                authMode: b.authMode,
-                online: true,
-              });
-            }
-            for (const b of Object.values(cfg.pairedBrowsers)) {
-              if (seen.has(b.browserPrefix)) continue;
-              resolvedBrowsers.push({
-                prefix: b.browserPrefix,
-                name: b.browserName,
-                fingerprint: b.fingerprint,
-                authMode: "manual-pair",
-                online: false,
-              });
-            }
-          } catch {
-            resolvedBrowsers = Object.values(cfg.pairedBrowsers).map((b) => ({
-              prefix: b.browserPrefix,
-              name: b.browserName,
-              fingerprint: b.fingerprint,
-              authMode: "manual-pair" as const,
-              online: false,
-            }));
-          }
-        }
-        const info = {
-          origin: client.getOrigin(),
-          issuer: client.getIssuer(),
-          signedIn: Boolean(cfg.session),
-          deviceCertified: certified,
-          deviceId: deviceSession ? deviceSession.deviceId : null,
-          suite: PQ_RPC_SUITE,
-          cliFingerprint: fp,
-          agent,
-          currentTab: client.currentTab,
-          browsers: resolvedBrowsers,
-          onlineUnpairedPrefixes: unpairedOnlinePrefixes,
-        };
-        if (jsonOpt) {
-          io.stdout(JSON.stringify(info, null, 2));
-        } else {
-          io.stdout(`Origin: ${info.origin}`);
-          io.stdout(`Signed in: ${info.signedIn ? (certified ? "yes (Bouncer device cert)" : `yes (legacy session — re-run '${cmd} login')`) : "no"}`);
-          io.stdout(`PQ Suite: ${info.suite}`);
-          if (fp) io.stdout(`CLI Fingerprint: ${fp}`);
-          if (agent) io.stdout(`Session: ${agent}`);
-          if (info.currentTab) io.stdout(`Current Tab: ${info.currentTab.shareId}`);
-          if (resolvedBrowsers.length === 0) {
-            io.stdout("Browsers: none connected");
-          } else {
-            io.stdout("Browsers:");
-            for (const b of resolvedBrowsers) {
-              const mode = b.authMode === "bouncer-cert" ? "Bouncer-certified" : "manually paired";
-              io.stdout(
-                `  - ${b.prefix}: ${b.name} (${b.fingerprint}) [${b.online ? "online" : "offline"}, ${mode}]`,
+        case "login": {
+          const nameOpt = typeof localParsed.values.name === "string" ? localParsed.values.name : undefined;
+          const noOpen = localParsed.values["no-open"] === true;
+          const session = await client.login(
+            ({ userCode, verificationUriComplete, deviceFingerprint }) => {
+              const opened = !noOpen && openBrowser(verificationUriComplete) !== false;
+              io.stderr(
+                opened
+                  ? `Opening browser to approve sign-in:\n  ${verificationUriComplete}`
+                  : `Open this URL to approve sign-in:\n  ${verificationUriComplete}`,
               );
+              io.stderr(`Code:        ${userCode}`);
+              io.stderr(`Fingerprint: ${deviceFingerprint}`);
+              io.stderr("Confirm this fingerprint on Bouncer before clicking Approve.\nWaiting for approval...");
+            },
+            nameOpt,
+          );
+          if (globals.json) {
+            io.stdout(
+              JSON.stringify(
+                {
+                  ok: true,
+                  userSub: session.user.sub,
+                  deviceId: session.deviceId,
+                  fingerprint: session.fingerprint,
+                },
+                null,
+                2,
+              ),
+            );
+          } else {
+            io.stdout(
+              `Signed in & certified on ${client.getOrigin()} (device=${session.deviceId}, fingerprint=${session.fingerprint})`,
+            );
+          }
+          return 0;
+        }
+
+        case "logout":
+          await client.logout();
+          io.stdout("Signed out.");
+          return 0;
+
+        case "pair": {
+          const tokenArg = pos.join(" ").trim();
+          if (!tokenArg) {
+            io.stderr(`Usage: ${cmd} pair <lp2.prefix.keyId.secret> [--name <label>]`);
+            return 1;
+          }
+          const nameOpt = typeof localParsed.values.name === "string" ? localParsed.values.name : undefined;
+          const paired = await client.pair(tokenArg, nameOpt);
+          if (globals.json) {
+            io.stdout(JSON.stringify({ ok: true, browser: paired }, null, 2));
+          } else {
+            io.stdout(
+              `Paired with ${paired.browserName} (prefix=${paired.browserPrefix}, fingerprint=${paired.fingerprint}) using ${PQ_RPC_SUITE}`,
+            );
+          }
+          return 0;
+        }
+
+        case "unpair": {
+          const target = localParsed.values.all === true ? "all" : pos[0];
+          if (!target) {
+            io.stderr(`Usage: ${cmd} unpair <browserPrefix | --all>`);
+            return 1;
+          }
+          const removed = client.unpair(target);
+          if (globals.json) {
+            io.stdout(JSON.stringify({ removed }, null, 2));
+          } else if (removed.length === 0) {
+            io.stdout("No matching paired browsers found.");
+          } else {
+            io.stdout(`Unpaired browser(s): ${removed.join(", ")}`);
+          }
+          return 0;
+        }
+
+        case "status": {
+          const cfg = store.load();
+          const deviceSession = isCliDeviceSession(cfg.session) ? cfg.session : null;
+          const certified = Boolean(deviceSession);
+          const fp = deviceSession
+            ? deviceSession.fingerprint
+            : cfg.identity
+              ? await formatKeyFingerprint(cfg.identity.keyId)
+              : null;
+          let resolvedBrowsers: Array<{
+            prefix: string;
+            name: string;
+            fingerprint: string;
+            authMode: "bouncer-cert" | "manual-pair";
+            online: boolean;
+          }> = [];
+          let unpairedOnlinePrefixes: string[] = [];
+          if (cfg.session) {
+            try {
+              const resolved = await client.resolveOnlineBrowsers();
+              unpairedOnlinePrefixes = resolved.unpairedOnlinePrefixes;
+              const seen = new Set<string>();
+              for (const b of resolved.browsers.values()) {
+                seen.add(b.browserPrefix);
+                resolvedBrowsers.push({
+                  prefix: b.browserPrefix,
+                  name: b.browserName,
+                  fingerprint: b.fingerprint,
+                  authMode: b.authMode,
+                  online: true,
+                });
+              }
+              for (const b of Object.values(cfg.pairedBrowsers)) {
+                if (seen.has(b.browserPrefix)) continue;
+                resolvedBrowsers.push({
+                  prefix: b.browserPrefix,
+                  name: b.browserName,
+                  fingerprint: b.fingerprint,
+                  authMode: "manual-pair",
+                  online: false,
+                });
+              }
+            } catch {
+              resolvedBrowsers = Object.values(cfg.pairedBrowsers).map((b) => ({
+                prefix: b.browserPrefix,
+                name: b.browserName,
+                fingerprint: b.fingerprint,
+                authMode: "manual-pair" as const,
+                online: false,
+              }));
             }
           }
+          const info = {
+            origin: client.getOrigin(),
+            issuer: client.getIssuer(),
+            signedIn: Boolean(cfg.session),
+            deviceCertified: certified,
+            deviceId: deviceSession ? deviceSession.deviceId : null,
+            suite: PQ_RPC_SUITE,
+            cliFingerprint: fp,
+            agent,
+            currentTab: client.currentTab,
+            browsers: resolvedBrowsers,
+            onlineUnpairedPrefixes: unpairedOnlinePrefixes,
+          };
+          if (globals.json) {
+            io.stdout(JSON.stringify(info, null, 2));
+          } else {
+            io.stdout(`Origin: ${info.origin}`);
+            io.stdout(
+              `Signed in: ${info.signedIn ? (certified ? "yes (Bouncer device cert)" : `yes (legacy session — re-run '${cmd} login')`) : "no"}`,
+            );
+            io.stdout(`PQ Suite: ${info.suite}`);
+            if (fp) io.stdout(`CLI Fingerprint: ${fp}`);
+            if (agent) io.stdout(`Session: ${agent}`);
+            if (info.currentTab) io.stdout(`Current Tab: ${info.currentTab.shareId}`);
+            if (resolvedBrowsers.length === 0) {
+              io.stdout("Browsers: none connected");
+            } else {
+              io.stdout("Browsers:");
+              for (const b of resolvedBrowsers) {
+                const mode = b.authMode === "bouncer-cert" ? "Bouncer-certified" : "manually paired";
+                io.stdout(
+                  `  - ${b.prefix}: ${b.name} (${b.fingerprint}) [${b.online ? "online" : "offline"}, ${mode}]`,
+                );
+              }
+            }
+          }
+          return 0;
         }
-        return 0;
-      }
 
-      case "mcp": {
-        await runStdioMcpServer(client);
-        return 0;
-      }
+        case "mcp":
+          await runStdioMcpServer(client);
+          return 0;
 
-      case "inventory": {
-        const browser = BrowserPrefixSchema.optional().safeParse(parsed.values.browser);
-        if (!browser.success || pos.length || parsed.values.tab !== undefined) {
-          io.stderr(`Usage: ${cmd} inventory [--browser <id>] [--json]`);
-          return 1;
+        case "browsers": {
+          const browsers = await client.listBrowsers();
+          io.stdout(globals.json ? JSON.stringify({ browsers }, null, 2) : formatBrowsers(browsers));
+          return 0;
         }
-        const report = await client.inventory(browser.data);
-        io.stdout(jsonOpt ? JSON.stringify(report, null, 2) : formatBrowserInventory(report));
-        return report.browsers.length && !report.browsers.some((b) => b.ok) ? 1 : 0;
-      }
-      case "browsers": {
-        const browsers = await client.listBrowsers();
-        io.stdout(jsonOpt ? JSON.stringify({ browsers }, null, 2) : formatBrowsers(browsers));
-        return 0;
-      }
 
-      case "tabs": {
-        const listed = await client.listTabs();
-        if (jsonOpt) {
-          io.stdout(JSON.stringify(listed, null, 2));
-        } else {
-          io.stdout(formatTabsListMarkdown(listed));
+        case "tabs": {
+          const listed = await client.listTabs();
+          io.stdout(globals.json ? JSON.stringify(listed, null, 2) : formatTabsListMarkdown(listed));
+          return 0;
         }
-        return 0;
-      }
 
-      case "select": {
-        const target = pos[0];
-        if (!target) {
-          io.stderr(`Usage: ${cmd} select <index | shareId>`);
-          return 1;
+        case "select": {
+          const target = pos[0];
+          if (!target) {
+            io.stderr(`Usage: ${cmd} select <index | shareId>`);
+            return 1;
+          }
+          const selected = await client.selectTab(target);
+          if (!selected.ok) {
+            io.stderr(`Error: ${selected.message}`);
+            return 1;
+          }
+          const snap = await client.snapshotSelected(selected.tab);
+          return printCommandOutcome(snap, { json: globals.json }, io);
         }
-        const selected = await client.selectTab(target);
-        if (!selected.ok) {
-          io.stderr(`Error: ${selected.message}`);
-          return 1;
-        }
-        const snap = await client.snapshotSelected(selected.tab);
-        return printCommandOutcome(snap, { json: jsonOpt }, io);
       }
-
-      case "snapshot": {
-        const includePatterns = Array.isArray(parsed.values.include)
-          ? parsed.values.include.filter((v): v is string => typeof v === "string")
-          : undefined;
-        const cmd: TabCommand = {
-          type: "browser_snapshot",
-          onlyInteractive: parsed.values.interactive === true ? true : undefined,
-          includePatterns: includePatterns && includePatterns.length > 0 ? includePatterns : undefined,
-        };
-        return printCommandOutcome(
-          await client.executeCommand(cmd, { tab: tabOpt ?? pos[0] }),
-          { json: jsonOpt },
-          io,
-        );
-      }
-
-      case "click": {
-        const ref = pos[0];
-        if (!ref) {
-          io.stderr(`Usage: ${cmd} click <ref> [--element <desc>] [--double] [--tab <id>]`);
-          return 1;
-        }
-        const element =
-          typeof parsed.values.element === "string" ? parsed.values.element : `element ${ref}`;
-        return printCommandOutcome(
-          await client.executeCommand(
-            {
-              type: "browser_click",
-              element,
-              ref,
-              doubleClick: parsed.values.double === true ? true : undefined,
-            },
-            { tab: tabOpt },
-          ),
-          { json: jsonOpt },
-          io,
-        );
-      }
-
-      case "hover": {
-        const ref = pos[0];
-        if (!ref) {
-          io.stderr(`Usage: ${cmd} hover <ref> [--element <desc>] [--tab <id>]`);
-          return 1;
-        }
-        const element =
-          typeof parsed.values.element === "string" ? parsed.values.element : `element ${ref}`;
-        return printCommandOutcome(
-          await client.executeCommand({ type: "browser_hover", element, ref }, { tab: tabOpt }),
-          { json: jsonOpt },
-          io,
-        );
-      }
-
-      case "drag": {
-        const [startRef, endRef] = pos;
-        if (!startRef || !endRef) {
-          io.stderr(`Usage: ${cmd} drag <startRef> <endRef> [--tab <id>]`);
-          return 1;
-        }
-        const startElement =
-          typeof parsed.values["start-element"] === "string"
-            ? parsed.values["start-element"]
-            : `element ${startRef}`;
-        const endElement =
-          typeof parsed.values["end-element"] === "string"
-            ? parsed.values["end-element"]
-            : `element ${endRef}`;
-        return printCommandOutcome(
-          await client.executeCommand(
-            { type: "browser_drag", startElement, startRef, endElement, endRef },
-            { tab: tabOpt },
-          ),
-          { json: jsonOpt },
-          io,
-        );
-      }
-
-      case "select-option": {
-        const [ref, ...values] = pos;
-        if (!ref || values.length === 0) {
-          io.stderr(`Usage: ${cmd} select-option <ref> <value...> [--element <desc>] [--tab <id>]`);
-          return 1;
-        }
-        const element =
-          typeof parsed.values.element === "string" ? parsed.values.element : `element ${ref}`;
-        return printCommandOutcome(
-          await client.executeCommand(
-            { type: "browser_select_option", element, ref, values },
-            { tab: tabOpt },
-          ),
-          { json: jsonOpt },
-          io,
-        );
-      }
-
-      case "type": {
-        const [ref, ...textParts] = pos;
-        if (!ref || textParts.length === 0) {
-          io.stderr(`Usage: ${cmd} type <ref> <text> [--element <desc>] [--submit] [--slowly] [--tab <id>]`);
-          return 1;
-        }
-        const element =
-          typeof parsed.values.element === "string" ? parsed.values.element : `element ${ref}`;
-        return printCommandOutcome(
-          await client.executeCommand(
-            {
-              type: "browser_type",
-              element,
-              ref,
-              text: textParts.join(" "),
-              submit: parsed.values.submit === true ? true : undefined,
-              slowly: parsed.values.slowly === true ? true : undefined,
-            },
-            { tab: tabOpt },
-          ),
-          { json: jsonOpt },
-          io,
-        );
-      }
-
-      case "press": {
-        const key = pos[0];
-        if (!key) {
-          io.stderr(`Usage: ${cmd} press <key> [--tab <id>]`);
-          return 1;
-        }
-        return printCommandOutcome(
-          await client.executeCommand({ type: "browser_press_key", key }, { tab: tabOpt }),
-          { json: jsonOpt },
-          io,
-        );
-      }
-
-      case "open": {
-        const request = BrowserOpenTabCommandSchema.safeParse({ type: "browser_open_tab", url: pos[0] });
-        const browser = BrowserPrefixSchema.optional().safeParse(parsed.values.browser);
-        if (!request.success || !browser.success || pos.length !== 1 || parsed.values.tab !== undefined) {
-          io.stderr(`Usage: ${cmd} open <http(s) URL> [--browser <id>]`);
-          return 1;
-        }
-        return printCommandOutcome(await client.openTab(request.data, browser.data), { json: jsonOpt }, io);
-      }
-
-      case "navigate": {
-        const url = pos[0];
-        if (!url) {
-          io.stderr(`Usage: ${cmd} navigate <url> [--tab <id>]`);
-          return 1;
-        }
-        return printCommandOutcome(
-          await client.executeCommand({ type: "browser_navigate", url }, { tab: tabOpt }),
-          { json: jsonOpt },
-          io,
-        );
-      }
-
-      case "back":
-        return printCommandOutcome(
-          await client.executeCommand({ type: "browser_navigate_back" }, { tab: tabOpt }),
-          { json: jsonOpt },
-          io,
-        );
-
-      case "forward":
-        return printCommandOutcome(
-          await client.executeCommand({ type: "browser_navigate_forward" }, { tab: tabOpt }),
-          { json: jsonOpt },
-          io,
-        );
-
-      case "screenshot": {
-        const outFile = typeof parsed.values.out === "string" ? parsed.values.out : undefined;
-        return printCommandOutcome(
-          await client.executeCommand(
-            {
-              type: "browser_take_screenshot",
-              raw: parsed.values.raw === true ? true : undefined,
-              ref: typeof parsed.values.ref === "string" ? parsed.values.ref : undefined,
-              element: typeof parsed.values.element === "string" ? parsed.values.element : undefined,
-            },
-            { tab: tabOpt },
-          ),
-          { json: jsonOpt, outFile },
-          io,
-        );
-      }
-
-      case "wait": {
-        const time =
-          typeof parsed.values.time === "string" ? Number(parsed.values.time) : undefined;
-        const text = typeof parsed.values.text === "string" ? parsed.values.text : undefined;
-        const textGone =
-          typeof parsed.values["text-gone"] === "string" ? parsed.values["text-gone"] : undefined;
-        if (time === undefined && !text && !textGone) {
-          io.stderr(`Usage: ${cmd} wait [--time <sec>] [--text <str>] [--text-gone <str>] [--tab <id>]`);
-          return 1;
-        }
-        return printCommandOutcome(
-          await client.executeCommand(
-            { type: "browser_wait_for", time, text, textGone },
-            { tab: tabOpt },
-          ),
-          { json: jsonOpt },
-          io,
-        );
-      }
-
-      case "eval": {
-        const fn = pos.join(" ").trim();
-        if (!fn) {
-          io.stderr(`Usage: ${cmd} eval <js-function> [--ref <ref>] [--element <desc>] [--tab <id>]`);
-          return 1;
-        }
-        const ref = typeof parsed.values.ref === "string" ? parsed.values.ref : undefined;
-        const element =
-          typeof parsed.values.element === "string" ? parsed.values.element : undefined;
-        return printCommandOutcome(
-          await client.executeCommand(
-            { type: "browser_evaluate", function: fn, ref, element },
-            { tab: tabOpt },
-          ),
-          { json: jsonOpt },
-          io,
-        );
-      }
-
-      case "done": {
-        const message = pos.join(" ").trim() || undefined;
-        return printCommandOutcome(
-          await client.executeCommand({ type: "browser_done", message }, { tab: tabOpt }),
-          { json: jsonOpt },
-          io,
-        );
-      }
-
-      case "report": {
-        const summary = pos.join(" ").trim();
-        if (!summary) {
-          io.stderr(
-            `Usage: ${cmd} report "<summary>" [-m <details>] [--command <name>] [--error-code <code>] [--error-message <msg>] [--include-url] [--include-snapshot] [--include-screenshot] [--tab <id>] [--json]`,
-          );
-          return 1;
-        }
-        const rawDetails =
-          typeof parsed.values.details === "string"
-            ? parsed.values.details
-            : typeof parsed.values.message === "string"
-              ? parsed.values.message
-              : undefined;
-        const details = rawDetails === "-" ? readFileSync(0, "utf8").trim() : rawDetails;
-        const created = await submitProblemReport(
-          client,
-          {
-            summary,
-            details,
-            command: typeof parsed.values.command === "string" ? parsed.values.command : undefined,
-            errorCode:
-              typeof parsed.values["error-code"] === "string"
-                ? parsed.values["error-code"]
-                : undefined,
-            errorMessage:
-              typeof parsed.values["error-message"] === "string"
-                ? parsed.values["error-message"]
-                : undefined,
-            tab: tabOpt,
-            includeTabUrl: parsed.values["include-url"] === true,
-            includeSnapshot: parsed.values["include-snapshot"] === true,
-            includeScreenshot: parsed.values["include-screenshot"] === true,
-          },
-          { source: "cli", cliVersion: VERSION },
-        );
-        io.stdout(jsonOpt ? JSON.stringify(created, null, 2) : formatReportCreated(created));
-        return 0;
-      }
-
-      default:
-        io.stderr(`Unknown command: ${command}\nRun '${cmd} --help' for usage.`);
-        return 1;
     }
+
+    // Unified manifest commands: check built-in manifest first; on unknown command, download
+    // `/cli/manifest.json` from the server and execute declaratively.
+    const resolved = await resolveManifestCommand(client, command, LOCAL_ONLY_CLI_COMMANDS);
+    if (!resolved) {
+      io.stderr(`Unknown command: ${command}\nRun '${cmd} --help' for usage.`);
+      return 1;
+    }
+
+    const { entry } = resolved;
+
+    if (globals.help) {
+      if (entry.cliExtras?.helpKind === "evaluation_api") {
+        // A slow relay must not prevent agents from reading the bundled reference.
+        const deadline = AbortSignal.timeout(3000);
+        const evalClient = new LoopinRelayClient({
+          store,
+          origin: globals.origin,
+          issuer: globals.issuer,
+          fetchImpl: (input, init) =>
+            (deps.fetchImpl ?? fetch)(input, {
+              ...init,
+              signal: init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline,
+            }),
+        });
+        io.stdout(
+          `Usage: ${cmd} eval <js-fn> [--ref <ref>] [--element <desc>] [--tab <id>] [--json]\n\n` +
+            (cmd.startsWith("npx ") ? `${sourceHelp}\n\n` : "") +
+            (await evaluationReference(() => evalClient.listBrowsers())),
+        );
+        return 0;
+      }
+      io.stdout(formatCliCommandHelp(cmd, entry));
+      return 0;
+    }
+
+    const parsed = parseCliArgsForEntry(entry, globals.commandArgv, {
+      readStdin: () => readFileSync(0, "utf8"),
+    });
+    if (!parsed.ok) {
+      io.stderr(`${parsed.message}\nUsage: ${formatCliUsageLine(cmd, entry)}`);
+      return 1;
+    }
+
+    const runtime = createCliManifestRuntime(client, {
+      source: "cli",
+      cliVersion: VERSION,
+    });
+    const outcome = await executeManifestEntry(
+      entry,
+      { params: parsed.value.params, tab: parsed.value.tab },
+      runtime,
+    );
+    return printUnifiedOutcome(outcome, { json: globals.json, outFile: parsed.value.outFile }, io);
   } catch (err) {
     io.stderr(err instanceof Error ? err.message : String(err));
     return 1;
