@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="4" y1="4" x2="124" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1d212b" />
+      <stop offset="100%" stop-color="#0b0d12" />
+    </linearGradient>
+    <linearGradient id="rim" x1="4" y1="4" x2="124" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.26" />
+    </linearGradient>
+    <linearGradient id="ring" x1="24" y1="24" x2="104" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="50%" stop-color="#3b82f6" />
+      <stop offset="100%" stop-color="#6366f1" />
+    </linearGradient>
+    <linearGradient id="spark" x1="80" y1="22" x2="106" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4ade80" />
+      <stop offset="100%" stop-color="#16a34a" />
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed squircle (4px margin instead of 16px CWS padding) for crisp full-size toolbar appearance -->
+  <rect x="4" y="4" width="120" height="120" rx="30" fill="url(#bg)" />
+  <rect x="6" y="6" width="116" height="116" rx="28" stroke="url(#rim)" stroke-width="3" />
+
+  <!-- Bold 270-degree open loop ring -->
+  <path
+    d="M 64 28 A 36 36 0 1 0 100 64"
+    stroke="url(#ring)"
+    stroke-width="14.5"
+    stroke-linecap="round"
+  />
+
+  <!-- Center core -->
+  <circle cx="64" cy="64" r="6.5" fill="#e4e4e7" />
+
+  <!-- Live emerald node looping into the open quadrant -->
+  <circle cx="92" cy="36" r="12.5" fill="url(#spark)" />
+</svg>

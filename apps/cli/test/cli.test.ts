@@ -1,0 +1,919 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import {
+  DEVICE_CERT_TYP,
+  deviceKeysFingerprint,
+  verifyDeviceCertWithJwks,
+  type JwksDocument,
+} from "@bouncer/client/device";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import {
+  EncryptedRpcRequestSchema,
+  RelaySendRequestSchema,
+  SANDBOX_API_ID,
+  base64UrlEncode,
+  buildBrowserDeviceKeys,
+  buildCliDeviceKeys,
+  extractCertifiedCliPeer,
+  formatPairingToken,
+  formatTabShareId,
+  generateBrowserIdentity,
+  generateCliIdentity,
+  generatePairingSecret,
+  openPairHelloEnvelope,
+  openRpcRequestEnvelope,
+  sealPairAckEnvelope,
+  sealRpcResponseEnvelope,
+  type RelaySendResponse,
+} from "@loopin/protocol";
+import { describe, expect, it, vi } from "vitest";
+import { detectProgramName, runCli, SKILL_GUIDE_END } from "../src/cli";
+import { LoopinRelayClient } from "../src/client";
+import { createFileConfigStore, createMemoryConfigStore } from "../src/config";
+import { createLocalE2eeMcpServer } from "../src/mcp-stdio";
+
+async function createMockDumbRelayAndBrowser() {
+  const browserPrefix = "k";
+  const browserIdentity = await generateBrowserIdentity();
+  let pairingSecret: string | null = generatePairingSecret();
+  const pairingToken = formatPairingToken({
+    browserPrefix,
+    browserKeyId: browserIdentity.keyId,
+    pairingSecret,
+  });
+  const pairedClients = new Map<string, string>();
+  const relayInterceptedBodies: string[] = [];
+  /** Set to act like an agent before 0.8.0, whose schema strips options it does not know. */
+  const agent = { stripsElementRef: false, closed: false };
+  const calls: Array<{ type: string; tabId?: number; agent?: string; browserSessionId?: string }> = [];
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const pathname = new URL(url).pathname;
+
+    if (pathname === "/relay/peers") {
+      return new Response(
+        JSON.stringify({ peers: [{ browserPrefix, connectionId: "conn_1", evaluationApi: SANDBOX_API_ID }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (pathname === "/relay/send") {
+      const rawBody = String(init?.body ?? "");
+      relayInterceptedBodies.push(rawBody);
+      const req = RelaySendRequestSchema.parse(JSON.parse(rawBody));
+
+      if (req.browserPrefix !== browserPrefix) {
+        const res: RelaySendResponse = {
+          ok: false,
+          error: { code: "PEER_OFFLINE", message: "Offline" },
+        };
+        return new Response(JSON.stringify(res), { status: 200 });
+      }
+
+      if (req.envelope.kind === "pair:hello") {
+        if (!pairingSecret) {
+          const res: RelaySendResponse = {
+            ok: false,
+            error: { code: "PAIRING_NOT_ACTIVE", message: "No active pairing" },
+          };
+          return new Response(JSON.stringify(res), { status: 200 });
+        }
+        const opened = await openPairHelloEnvelope({
+          envelope: req.envelope,
+          browserIdentity,
+          pairingSecret,
+        });
+        pairingSecret = null;
+        pairedClients.set(opened.cliKeyId, opened.cliSignPublicKey);
+        const ack = await sealPairAckEnvelope({
+          envelopeId: req.envelope.envelopeId,
+          browserIdentity,
+          cliKeyId: opened.cliKeyId,
+          browserPrefix,
+          browserName: "Brave",
+          responseKey: opened.responseKey,
+        });
+        const resText = JSON.stringify({ ok: true, envelope: ack } satisfies RelaySendResponse);
+        relayInterceptedBodies.push(resText);
+        return new Response(resText, { status: 200 });
+      }
+
+      const cliSignPub = pairedClients.get(req.envelope.senderKeyId);
+      if (!cliSignPub) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: { code: "UNPAIRED_CLIENT", message: "Not paired" },
+          } satisfies RelaySendResponse),
+          { status: 200 },
+        );
+      }
+
+      const opened = await openRpcRequestEnvelope({
+        envelope: req.envelope,
+        browserIdentity,
+        cliSignPublicKey: cliSignPub,
+        expectedSenderKeyId: req.envelope.senderKeyId,
+      });
+      const rpc = EncryptedRpcRequestSchema.parse(opened.payload);
+
+      calls.push(rpc);
+      let responsePayload: unknown;
+      if (rpc.type === "tabs:list") {
+        responsePayload = {
+          type: "tabs:list",
+          browserPrefix,
+          browserName: "Brave",
+          browserSessionId: "run1",
+          tabs: [
+            {
+              tabId: 11,
+              shareId: formatTabShareId(browserPrefix, 11),
+              shareEpoch: "epoch1", loadRevision: 0,
+              url: "https://private.acme.internal/secrets",
+              title: "Top Secret Roadmap",
+              activeTabGranted: true,
+            },
+          ],
+        };
+      } else if (rpc.type === "browser:command" && rpc.command.type === "browser_inventory") {
+        responsePayload = {
+          type: "browser_inventory", siteAccess: "per-site", grantedOrigins: ["https://allowed.test/*"],
+          openTabs: [
+            { access: "live", shareId: "kb", url: "https://live.test/path" },
+            { access: "paused", shareId: "kc" }, { access: "unshared", position: 3 },
+          ],
+          recentlyClosed: [{ title: "Closed", closedAt: 123 }],
+        };
+      } else if (rpc.type === "browser:command") {
+        expect(opened.payload).toEqual({ type: "browser:command", ...(rpc.agent && { agent: rpc.agent }), command: { type: "browser_open_tab", url: "https://new.test/page" } });
+        responsePayload = {
+          type: "tab_opened",
+          browserSessionId: "run1",
+          tabId: 12,
+          shareId: formatTabShareId(browserPrefix, 12),
+          activeTabGranted: false,
+          note: "Awaiting site access.",
+        };
+      } else if (agent.closed && rpc.tabId === 12) {
+        responsePayload = { type: "tab:command:error", error: { code: "TAB_NOT_FOUND", message: "Closed" } };
+      } else if (rpc.command.type === "browser_snapshot") {
+        responsePayload = {
+          type: "tab:command:result",
+          tabId: rpc.tabId ?? 11,
+          shareId: formatTabShareId(browserPrefix, rpc.tabId ?? 11),
+          browserSessionId: "run1",
+          result: {
+            type: "snapshot",
+            url: "https://private.acme.internal/secrets",
+            title: "Top Secret Roadmap",
+            yaml: '- heading "Top Secret Roadmap" [ref=e1]\n- button "Deploy" [ref=e2]',
+          },
+        };
+      } else if (rpc.command.type === "browser_evaluate") {
+        responsePayload = {
+          type: "tab:command:result",
+          tabId: 11,
+          shareId: formatTabShareId(browserPrefix, 11),
+          result: {
+            type: "evaluate",
+            valueJson: '"Top Secret Roadmap"',
+          },
+        };
+      } else if (rpc.command.type === "browser_take_screenshot") {
+        responsePayload = {
+          type: "tab:command:result",
+          tabId: 11,
+          shareId: formatTabShareId(browserPrefix, 11),
+          result: (() => {
+            const ref = agent.stripsElementRef ? undefined : rpc.command.ref;
+            return {
+              type: "screenshot",
+              mimeType: "image/png",
+              base64: Buffer.from(ref ? `PNG_OF_${ref}` : "PNG_BYTES").toString("base64"),
+              ...(ref && { ref }),
+            };
+          })(),
+        };
+      } else {
+        responsePayload = {
+          type: "tab:command:result",
+          tabId: 11,
+          shareId: formatTabShareId(browserPrefix, 11),
+          result: {
+            type: "snapshot",
+            url: "https://private.acme.internal/secrets",
+            title: "Top Secret Roadmap",
+            yaml: '- heading "Clicked" [ref=e1]',
+          },
+        };
+      }
+
+      const resEnv = await sealRpcResponseEnvelope({
+        envelopeId: req.envelope.envelopeId,
+        browserIdentity,
+        cliKeyId: req.envelope.senderKeyId,
+        kemCiphertextHashB64u: opened.kemCiphertextHashB64u,
+        responseKey: opened.responseKey,
+        payload: responsePayload,
+      });
+      const resText = JSON.stringify({ ok: true, envelope: resEnv } satisfies RelaySendResponse);
+      relayInterceptedBodies.push(resText);
+      return new Response(resText, { status: 200 });
+    }
+
+    return new Response("Not found", { status: 404 });
+  };
+
+  return { pairingToken, browserPrefix, mockFetch, relayInterceptedBodies, agent, calls };
+}
+
+function makeSignedInStore() {
+  return createMemoryConfigStore({
+    origin: "https://loopin.example.test",
+    session: {
+      token: "bws1.test-session",
+      refreshAt: Math.floor(Date.now() / 1000) + 3600,
+      user: {
+        sub: "usr_test",
+        role: "member",
+        roles: ["member"],
+        permissions: [],
+        appRole: "member",
+        isAdmin: false,
+        waitlisted: false,
+      },
+    },
+  });
+}
+
+describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
+  it("shows the bundled evaluation API before sign-in without contacting a browser", async () => {
+    const out: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>();
+    const code = await runCli(["eval", "-h"], {
+      store: createMemoryConfigStore(), fetchImpl,
+      io: { stdout: (t) => out.push(t), stderr: (t) => out.push(t) },
+    });
+    expect(code).toBe(0);
+    expect(out.join("\n")).toContain("Browser discovery unavailable");
+    expect(out.join("\n")).toContain("interface ElementHandle");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("prints the agent guide, ending with the line the skill checks for, before any setup", async () => {
+    const out: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>();
+    const code = await runCli(["skill"], {
+      store: createMemoryConfigStore(),
+      fetchImpl,
+      io: { stdout: (t) => out.push(t), stderr: (t) => out.push(t) },
+    });
+
+    expect(code).toBe(0);
+    const guide = out.join("\n");
+    expect(guide).toMatch(/^# loopin browser guide/);
+    expect(guide).toContain("Encrypted CLI only");
+    expect(guide).toContain("local stdio");
+    expect(guide).toContain("open -b com.semistrict.loopin.browser");
+    expect(guide.trimEnd().endsWith(SKILL_GUIDE_END)).toBe(true);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("keeps named CLI and MCP selections independent across config stores and never retargets a closed tab", async () => {
+    const { pairingToken, mockFetch, relayInterceptedBodies, agent, calls } = await createMockDumbRelayAndBrowser();
+    const dir = mkdtempSync(join(tmpdir(), "loopin-sessions-"));
+    const config = join(dir, "config.json");
+    const store = createFileConfigStore(config);
+    store.save(makeSignedInStore().load());
+    const run = async (...args: string[]) => {
+      const output: string[] = [];
+      const code = await runCli(args, {
+        store: createFileConfigStore(config), fetchImpl: mockFetch,
+        io: { stdout: (text) => output.push(text), stderr: (text) => output.push(text) },
+      });
+      return { code, text: output.join("\n") };
+    };
+    try {
+      expect((await run("pair", pairingToken)).code).toBe(0);
+      const original = readFileSync(config, "utf8");
+      expect((await run("session", "create", "../bad")).code).toBe(1);
+      expect((await run("session", "create", "research")).code).toBe(0);
+      expect((await run("--session", "research", "click", "e1")).code).toBe(1);
+      expect(calls).toHaveLength(0);
+      const results = await Promise.all([
+        run("--session", "frontend", "select", "kb"),
+        run("open", "https://new.test/page", "--session", "research"),
+      ]);
+      expect(results.map((r) => r.code)).toEqual([0, 0]);
+      expect(calls).toContainEqual(expect.objectContaining({ type: "browser:command", agent: "research" }));
+      expect((await run("session", "create", "frontend")).code).toBe(0);
+      expect(JSON.parse((await run("sessions", "--json")).text)).toMatchObject([
+        { name: "frontend", tab: "kb" }, { name: "research", tab: "kc" },
+      ]);
+      vi.stubEnv("LOOPIN_SESSION", "research");
+      expect((await run("snapshot")).text).toContain("Tab: kc");
+      expect((await run("snapshot", "--session", "frontend")).text).toContain("Tab: kb");
+      expect(calls.at(-1)).toMatchObject({ agent: "frontend", tabId: 11, browserSessionId: "run1" });
+      expect(readFileSync(config, "utf8")).toBe(original);
+      expect(relayInterceptedBodies.join("")).not.toContain("frontend");
+      const client = new LoopinRelayClient({ store, agent: "research", fetchImpl: mockFetch });
+      const server = createLocalE2eeMcpServer(client);
+      const mcp = new Client({ name: "agent", version: "1" });
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await server.connect(a);
+      await mcp.connect(b);
+      try {
+        await mcp.callTool({ name: "browser_snapshot", arguments: {} });
+        expect(calls.filter((c) => c.type === "tab:command").at(-1)).toMatchObject({ agent: "research", tabId: 12 });
+      } finally {
+        await mcp.close();
+        await server.close();
+      }
+      agent.closed = true;
+      const before = calls.length;
+      expect((await run("click", "e1")).code).toBe(1);
+      expect(calls.slice(before)).toMatchObject([{ type: "tab:command", tabId: 12, agent: "research" }]);
+      expect((await run("session", "remove", "research")).code).toBe(0);
+      expect(store.agents.names()).toEqual(["frontend"]);
+      expect(store.load().currentTab).toBeNull();
+      vi.stubEnv("LOOPIN_SESSION", undefined);
+      expect((await run("open", "https://new.test/page")).code).toBe(0);
+      const afterOpen = calls.length;
+      expect((await run("click", "e1")).code).toBe(1);
+      expect(calls.slice(afterOpen)).toMatchObject([{ type: "tab:command", tabId: 12 }]);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("shares local website skills between CLI and stdio MCP and sends only encrypted actions", async () => {
+    const { pairingToken, mockFetch, relayInterceptedBodies, calls } = await createMockDumbRelayAndBrowser();
+    const dir = mkdtempSync(join(tmpdir(), "loopin-sites-"));
+    vi.stubEnv("LOOPIN_CONFIG_DIR", dir);
+    const store = makeSignedInStore();
+    const client = new LoopinRelayClient({ store, fetchImpl: mockFetch, agent: "docs" });
+    const server = createLocalE2eeMcpServer(client);
+    const mcp = new Client({ name: "test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const run = async (...args: string[]) => {
+      const output: string[] = [];
+      const log = (line: string) => output.push(line);
+      const code = await runCli(["--session", "docs", "skills", ...args], {
+        store, fetchImpl: mockFetch, io: { stdout: log, stderr: log },
+      });
+      return { code, text: output.join("\n") };
+    };
+    try {
+      expect((await run("init", "outline", "https://private.acme.internal")).code).toBe(0);
+      expect(JSON.parse((await run("list", "--json")).text)).toMatchObject([{ name: "outline", enabled: true }]);
+      expect((await run("inspect", "outline")).text).toContain("highlight.js");
+      expect((await run("run", "outline")).code).toBe(1);
+      expect(calls).toHaveLength(0);
+      await client.pair(pairingToken, "test");
+      expect((await run("run", "outline", "highlight", "--tab", "kb", "--args", '{"color":"orchid"}')).code).toBe(0);
+      expect(calls.at(-1)).toMatchObject({
+        type: "tab:command", agent: "docs", tabId: 11, shareEpoch: "epoch1", browserSessionId: "run1",
+        command: { type: "browser_evaluate", function: expect.stringContaining("orchid") },
+      });
+      expect(client.currentTab).toBeNull();
+      await client.selectTab("kb");
+      await server.connect(a);
+      await mcp.connect(b);
+      const tool = (name: string) => mcp.callTool({ name, arguments: name === "website_skills" ? {} : { name: "outline" } });
+      expect(JSON.stringify(await tool("website_skills"))).toContain("outline");
+      expect(JSON.stringify(await tool("website_skill_inspect"))).toContain("querySelectorAll");
+      expect((await run("disable", "outline")).code).toBe(0);
+      const before = calls.length;
+      expect((await tool("website_skill_run")).isError).toBe(true);
+      expect(calls).toHaveLength(before);
+      expect((await run("enable", "outline")).code).toBe(0);
+      expect(JSON.stringify(await tool("website_skill_run"))).toContain("Top Secret Roadmap");
+      expect(relayInterceptedBodies.join("")).not.toMatch(/querySelectorAll|orchid|private.acme.internal|outline/);
+    } finally {
+      await mcp.close();
+      await server.close();
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("pairs, lists tabs, snapshots, evaluates, saves screenshots, and keeps relay completely blind", async () => {
+    const { pairingToken, mockFetch, relayInterceptedBodies, agent } = await createMockDumbRelayAndBrowser();
+    const store = makeSignedInStore();
+
+    const run = async (argv: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli(argv, {
+        store,
+        fetchImpl: mockFetch,
+        io: { stdout: (s) => out.push(s), stderr: (s) => err.push(s) },
+      });
+      return { code, stdout: out.join("\n"), stderr: err.join("\n") };
+    };
+
+    const pair = await run(["pair", pairingToken, "--name", "dev-laptop"]);
+    expect(pair.code).toBe(0);
+    expect(pair.stdout).toContain("Paired with Brave");
+    expect(pair.stdout).toContain("MLKEM1024-P384+MLDSA87+AES256GCM");
+
+    const status = await run(["status"]);
+    expect(status.code).toBe(0);
+    expect(status.stdout).toContain("Brave");
+    expect(status.stdout).toContain("[online, manually paired]");
+
+    const tabs = await run(["tabs"]);
+    expect(tabs.code).toBe(0);
+    expect(tabs.stdout).toContain("Top Secret Roadmap");
+    expect(tabs.stdout).toContain("tab=kb");
+
+    const inventory = await run(["inventory", "--browser", "k", "--json"]);
+    expect(inventory.code).toBe(0);
+    expect(JSON.parse(inventory.stdout)).toMatchObject({ browsers: [{
+      browserPrefix: "k", ok: true, liveDomains: ["live.test"], grantedOrigins: ["https://allowed.test/*"],
+      openTabs: [{ access: "live" }, { access: "paused" }, { access: "unshared" }],
+      recentlyClosed: [{ title: "Closed" }],
+    }] });
+    expect(relayInterceptedBodies.join("")).not.toContain("allowed.test");
+    const before = relayInterceptedBodies.length;
+    const help = await run(["eval", "--help"]);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain("Brave browser=k — sandbox");
+    expect(help.stdout).toContain("querySelectorAll(selector: string): Promise<ElementHandle[]>");
+    expect(help.stdout).not.toContain("Top Secret Roadmap");
+    expect((await run(["inventory", "--browser", "x"])).code).toBe(1);
+    expect((await run(["inventory", "--tab", "kb"])).code).toBe(1);
+    const browsers = await run(["browsers", "--json"]);
+    expect(JSON.parse(browsers.stdout)).toEqual({ browsers: [{ browserName: "Brave", browserPrefix: "k", evaluationApi: SANDBOX_API_ID }] });
+    expect((await run(["open", "https://new.test/page", "--browser", "x"])).code).toBe(1);
+    expect((await run(["open", "https://new.test/page", "--tab", "kb"])).code).toBe(1);
+    expect(await run(["snapshot", "--browser", "x"])).toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("--tab <shareId>"),
+    });
+    expect(relayInterceptedBodies).toHaveLength(before);
+    const opened = await run(["open", "https://new.test/page", "--browser", "k"]);
+    expect(relayInterceptedBodies).toHaveLength(before + 2);
+    expect(opened.code).toBe(0);
+    expect(opened.stdout).toBe("Opened tab=kc. Awaiting site access.");
+    expect(store.load().currentTab?.shareId).toBe("kc");
+    expect(relayInterceptedBodies.join("")).not.toContain("new.test");
+    expect((await run(["open", "chrome://settings"])).code).toBe(1);
+
+    const snap = await run(["snapshot", "--tab", "kb"]);
+    expect(snap.code).toBe(0);
+    expect(snap.stdout).toContain("https://private.acme.internal/secrets");
+    expect(snap.stdout).toContain('button "Deploy" [ref=e2]');
+
+    const evalRes = await run(["eval", "() => document.title"]);
+    expect(evalRes.code).toBe(0);
+    expect(evalRes.stdout).toBe('"Top Secret Roadmap"');
+
+    const tmp = mkdtempSync(join(tmpdir(), "loopin-cli-test-"));
+    try {
+      const shotPath = join(tmp, "shot.png");
+      const shot = await run(["screenshot", "--raw", "--out", shotPath]);
+      expect(shot.code).toBe(0);
+      expect(readFileSync(shotPath, "utf8")).toBe("PNG_BYTES");
+
+      const elementShotPath = join(tmp, "button.png");
+      const elementShot = await run(["screenshot", "--ref", "e2", "--element", "Deploy", "--raw", "--out", elementShotPath]);
+      expect(elementShot.code).toBe(0);
+      expect(readFileSync(elementShotPath, "utf8")).toBe("PNG_OF_e2");
+
+      // A browser too old for element screenshots answers with the whole viewport: refuse it.
+      agent.stripsElementRef = true;
+      const outdatedPath = join(tmp, "outdated.png");
+      const outdated = await run(["screenshot", "--ref", "e2", "--out", outdatedPath]);
+      expect(outdated.code).not.toBe(0);
+      expect(outdated.stderr).toContain("UPGRADE_REQUIRED");
+      expect(existsSync(outdatedPath)).toBe(false);
+      agent.stripsElementRef = false;
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // Prove the dumb relay never saw ANY plaintext URL, title, DOM, command, or screenshot bytes
+    const allRelayTraffic = relayInterceptedBodies.join("\n");
+    expect(allRelayTraffic).not.toContain("private.acme.internal");
+    expect(allRelayTraffic).not.toContain("Top Secret Roadmap");
+    expect(allRelayTraffic).not.toContain("document.title");
+    expect(allRelayTraffic).not.toContain("Deploy");
+    expect(allRelayTraffic).not.toContain(Buffer.from("PNG_BYTES").toString("base64"));
+
+    const unpair = await run(["unpair", "k"]);
+    expect(unpair.code).toBe(0);
+    expect(unpair.stdout).toContain("Unpaired browser(s): k");
+  });
+
+  it("reports a relay failure without retrying the command through hosted MCP", async () => {
+    const { pairingToken, mockFetch } = await createMockDumbRelayAndBrowser();
+    const store = makeSignedInStore();
+    await new LoopinRelayClient({ store, fetchImpl: mockFetch }).pair(pairingToken);
+    const paths: string[] = [];
+    const bodies: string[] = [];
+    const errors: string[] = [];
+    const result = await runCli(["type", "e1", "private text", "--tab", "kb"], {
+      store,
+      fetchImpl: async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        paths.push(url.pathname);
+        bodies.push(String(init?.body ?? ""));
+        if (url.pathname === "/relay/peers") return mockFetch(input, init);
+        return new Response("unavailable", { status: 503 });
+      },
+      io: { stdout: () => {}, stderr: (text) => errors.push(text) },
+    });
+    expect(result).toBe(1);
+    expect(errors.join("")).toContain("503");
+    expect(paths).toEqual(["/relay/peers", "/relay/send"]);
+    expect(bodies.join("")).not.toContain("private text");
+  });
+
+  it("exposes Playwright-MCP tools over local MCP server backed by PQ E2EE relay", async () => {
+    const { pairingToken, mockFetch, relayInterceptedBodies } = await createMockDumbRelayAndBrowser();
+    const store = makeSignedInStore();
+    const relayClient = new LoopinRelayClient({ store, fetchImpl: mockFetch });
+    await relayClient.pair(pairingToken, "claude-code-local");
+
+    const server = createLocalE2eeMcpServer(relayClient);
+    const mcpClient = new Client({ name: "test-agent", version: "0.1.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+    await Promise.all([server.connect(serverTransport), mcpClient.connect(clientTransport)]);
+    try {
+      const tools = await mcpClient.listTools();
+      const names = tools.tools.map((t) => t.name);
+      expect(names).toContain("browser_snapshot");
+      expect(names).toContain("browser_click");
+      expect(names).toContain("browser_evaluate");
+      expect(names).toContain("browser_tabs");
+      expect(names).toContain("browser_done");
+      expect(names).toContain("browser_list");
+      const inventory = await mcpClient.callTool({ name: "browser_inventory", arguments: {} });
+      expect(inventory.structuredContent).toMatchObject({ browsers: [{ browserPrefix: "k", liveDomains: ["live.test"] }] });
+      expect(JSON.stringify(inventory.content)).toContain("Saved site grants: https://allowed.test/*");
+      const opened = await mcpClient.callTool({ name: "browser_open_tab", arguments: { url: "https://new.test/page" } });
+      expect(opened.isError).not.toBe(true);
+      expect(store.load().currentTab?.shareId).toBe("kc");
+
+      // The loopin-browser skill, over the Skills Extension and as a plain resource.
+      expect(mcpClient.getServerCapabilities()?.extensions).toHaveProperty(["io.modelcontextprotocol/skills"]);
+      expect(mcpClient.getInstructions()).toContain("skill://loopin-browser/SKILL.md");
+      const skill = await mcpClient.readResource({ uri: "skill://loopin-browser/SKILL.md" });
+      expect((skill.contents[0] as { text: string }).text).toMatch(/^---\nname: loopin-browser\n/);
+
+      const snap = await mcpClient.callTool({
+        name: "browser_snapshot",
+        arguments: { tab: "kb" },
+      });
+      const text = (snap.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
+      expect(text).toContain("https://private.acme.internal/secrets");
+      expect(text).toContain('heading "Top Secret Roadmap"');
+
+      const evalResult = await mcpClient.callTool({
+        name: "browser_evaluate",
+        arguments: { function: "() => document.title" },
+      });
+      expect((evalResult.content as Array<{ type: string; text?: string }>)[0]?.text).toBe(
+        '- Result: "Top Secret Roadmap"',
+      );
+
+      // Relay still saw zero plaintext!
+      const allRelayTraffic = relayInterceptedBodies.join("\n");
+      expect(allRelayTraffic).not.toContain("Top Secret Roadmap");
+      expect(allRelayTraffic).not.toContain("private.acme.internal");
+    } finally {
+      await mcpClient.close();
+      await server.close();
+    }
+  });
+
+  it("signs in without opening a browser, establishes zero-pairing PQ E2EE and rejects cross-user certs", async () => {
+    const encoder = new TextEncoder();
+    const origin = "https://loopin.example.test";
+    const issuer = "https://bouncer.example.test";
+    const userSub = "usr_zero_pair_alice";
+
+    // Mock Bouncer ML-DSA-65 signing key + JWKS
+    const bouncerSig = ml_dsa65.keygen(crypto.getRandomValues(new Uint8Array(32)));
+    const kid = "bouncer-test-kid-1";
+    const jwks: JwksDocument = {
+      keys: [
+        {
+          kty: "AKP",
+          alg: "ML-DSA-65",
+          use: "sig",
+          kid,
+          pub: base64UrlEncode(bouncerSig.publicKey),
+        },
+      ],
+    };
+
+    const signFixture = (payload: Record<string, unknown>, typ: string = DEVICE_CERT_TYP): string => {
+      const h = base64UrlEncode(
+        encoder.encode(JSON.stringify({ alg: "ML-DSA-65", typ, kid })),
+      );
+      const p = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
+      const sig = ml_dsa65.sign(encoder.encode(`${h}.${p}`), bouncerSig.secretKey);
+      return `${h}.${p}.${base64UrlEncode(sig)}`;
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const browserIdentity = await generateBrowserIdentity();
+    const browserKeys = buildBrowserDeviceKeys(browserIdentity);
+    const browserDeviceId = "dev_browser_aaaaaaaaaaaaaaaaaaaa";
+    const browserCert = signFixture({
+      iss: issuer,
+      sub: userSub,
+      client_id: origin,
+      device_id: browserDeviceId,
+      device_name: "Chrome",
+      device_keys: browserKeys,
+      iat: nowSec,
+      exp: nowSec + 86400,
+    });
+
+    const cliIdentity = await generateCliIdentity();
+    const cliKeys = buildCliDeviceKeys(cliIdentity);
+    const cliDeviceId = "dev_cli_bbbbbbbbbbbbbbbbbbbbbbbb";
+    const cliFingerprint = await deviceKeysFingerprint(cliKeys);
+    const cliCert = signFixture({
+      iss: issuer,
+      sub: userSub,
+      client_id: origin,
+      device_id: cliDeviceId,
+      device_name: "macbook",
+      device_keys: cliKeys,
+      iat: nowSec,
+      exp: nowSec + 86400,
+    });
+
+    // Cross-user browser cert (Bob) must NEVER be trusted by Alice's CLI!
+    const bobBrowser = await generateBrowserIdentity();
+    const bobCert = signFixture({
+      iss: issuer,
+      sub: "usr_evil_bob",
+      client_id: origin,
+      device_id: "dev_bob_cccccccccccccccccccccccc",
+      device_name: "BobChrome",
+      device_keys: buildBrowserDeviceKeys(bobBrowser),
+      iat: nowSec,
+      exp: nowSec + 86400,
+    });
+
+    const relayInterceptedBodies: string[] = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const parsedUrl = new URL(url);
+
+      if (parsedUrl.origin === issuer && parsedUrl.pathname === "/oauth/device_authorization") {
+        const form = new URLSearchParams(String(init?.body));
+        expect(JSON.parse(form.get("device_keys")!)).toEqual(cliKeys);
+        return Response.json({
+          device_code: "fixture-device",
+          user_code: "TEST-ONLY",
+          verification_uri: issuer + "/device",
+          device_fingerprint: cliFingerprint,
+          expires_in: 600,
+        });
+      }
+
+      if (parsedUrl.origin === issuer && parsedUrl.pathname === "/oauth/token") {
+        expect(new URLSearchParams(String(init?.body)).get("device_code")).toBe("fixture-device");
+        return Response.json({
+          access_token: "bat_alice_device",
+          refresh_token: "brt_alice_device",
+          expires_in: 3600,
+          device_cert: cliCert,
+          id_token: signFixture({
+            iss: issuer, aud: origin, sub: userSub, device_id: cliDeviceId,
+            iat: nowSec, exp: nowSec + 3600, role: "member", roles: ["member"], permissions: [],
+          }, "JWT"),
+        });
+      }
+
+      if (parsedUrl.origin === issuer && parsedUrl.pathname === "/.well-known/jwks.json") {
+        return Response.json(jwks);
+      }
+
+      if (parsedUrl.origin === origin && parsedUrl.pathname === "/relay/peers") {
+        return Response.json({
+          peers: [
+            { browserPrefix: "m", connectionId: "conn_m", deviceCert: browserCert },
+            { browserPrefix: "x", connectionId: "conn_x", deviceCert: bobCert },
+          ],
+        });
+      }
+
+      if (parsedUrl.origin === origin && parsedUrl.pathname === "/relay/send") {
+        const rawBody = String(init?.body ?? "");
+        relayInterceptedBodies.push(rawBody);
+        const req = RelaySendRequestSchema.parse(JSON.parse(rawBody));
+        expect(req.browserPrefix).toBe("m");
+        expect(req.envelope.senderCert).toBe(cliCert);
+
+        // Simulated browser extension verifies CLI's Bouncer cert offline with expectedSub!
+        const verifiedCli = await verifyDeviceCertWithJwks(req.envelope.senderCert!, jwks, {
+          issuer,
+          clientId: origin,
+          expectedSub: userSub,
+        });
+        const cliPeer = await extractCertifiedCliPeer(verifiedCli);
+
+        const opened = await openRpcRequestEnvelope({
+          envelope: req.envelope,
+          browserIdentity,
+          cliSignPublicKey: cliPeer.signPublicKey,
+          expectedSenderKeyId: cliPeer.keyId,
+          expectedSenderDeviceId: cliPeer.deviceId,
+          expectedRecipientDeviceId: browserDeviceId,
+        });
+        const rpc = EncryptedRpcRequestSchema.parse(opened.payload);
+
+        const responsePayload =
+          rpc.type === "tabs:list"
+            ? {
+                type: "tabs:list",
+                browserPrefix: "m",
+                browserName: "Chrome",
+                tabs: [
+                  {
+                    tabId: 7,
+                    shareId: formatTabShareId("m", 7),
+                    url: "https://zero-pair.internal/vault",
+                    title: "Zero-Pairing PQ Vault",
+                    activeTabGranted: true,
+                  },
+                ],
+              }
+            : {
+                type: "tab:command:result",
+                tabId: 7,
+                shareId: formatTabShareId("m", 7),
+                result: {
+                  type: "snapshot",
+                  url: "https://zero-pair.internal/vault",
+                  title: "Zero-Pairing PQ Vault",
+                  yaml: '- heading "Zero-Pairing PQ Vault" [ref=e1]',
+                },
+              };
+
+        const resEnv = await sealRpcResponseEnvelope({
+          envelopeId: req.envelope.envelopeId,
+          browserIdentity,
+          cliKeyId: cliPeer.keyId,
+          senderDeviceId: browserDeviceId,
+          recipientDeviceId: cliPeer.deviceId,
+          kemCiphertextHashB64u: opened.kemCiphertextHashB64u,
+          responseKey: opened.responseKey,
+          payload: responsePayload,
+        });
+        const resText = JSON.stringify({ ok: true, envelope: resEnv } satisfies RelaySendResponse);
+        relayInterceptedBodies.push(resText);
+        return new Response(resText, { status: 200 });
+      }
+
+      return new Response("Not found", { status: 404 });
+    };
+
+    const store = createMemoryConfigStore({ origin, issuer, identity: cliIdentity });
+    const loginOutput: string[] = [];
+    const openBrowser = vi.fn(() => false);
+    const login = await runCli(["login", "--no-open"], {
+      store, fetchImpl: mockFetch, openBrowser,
+      io: { stdout: (s) => loginOutput.push(s), stderr: (s) => loginOutput.push(s) },
+    });
+    expect(login, loginOutput.join("\n")).toBe(0);
+    expect(openBrowser).not.toHaveBeenCalled();
+    expect(store.load().session).toMatchObject({
+      kind: "device", deviceId: cliDeviceId, fingerprint: cliFingerprint,
+    });
+    expect(store.load().pairedBrowsers).toEqual({});
+
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(["snapshot", "--tab", "m7"], {
+      store,
+      fetchImpl: mockFetch,
+      io: { stdout: (s) => out.push(s), stderr: (s) => err.push(s) },
+    });
+    expect(code).toBe(0);
+    expect(out.join("\n")).toContain("Zero-Pairing PQ Vault");
+
+    // Cross-user peer "x" (Bob's cert) must be rejected and never trusted
+    const badOut: string[] = [];
+    const badErr: string[] = [];
+    const badCode = await runCli(["snapshot", "--tab", "x7"], {
+      store,
+      fetchImpl: mockFetch,
+      io: { stdout: (s) => badOut.push(s), stderr: (s) => badErr.push(s) },
+    });
+    expect(badCode).toBe(1);
+    expect(badErr.join("\n")).toContain("EXTENSION_OFFLINE");
+
+    // Relay never saw plaintext URL or title
+    const allWire = relayInterceptedBodies.join("\n");
+    expect(allWire).not.toContain("zero-pair.internal");
+    expect(allWire).not.toContain("Zero-Pairing PQ Vault");
+  });
+
+  it("detects npx @semistrict/loopin vs loopin in help and opens browser on login", async () => {
+    expect(
+      detectProgramName(["node", "/Users/dev/.npm/_npx/123/node_modules/.bin/loopin"], {}),
+    ).toBe("npx @semistrict/loopin");
+    expect(
+      detectProgramName(["node", "/Users/dev/apps/cli/dist/cli.js"], { npm_command: "exec" }),
+    ).toBe("npx @semistrict/loopin");
+    expect(detectProgramName(["node", "/Users/dev/.local/bin/loopin"], {})).toBe("loopin");
+
+    const outNpx: string[] = [];
+    expect(
+      await runCli(["--help"], {
+        store: createMemoryConfigStore(),
+        programName: "npx @semistrict/loopin",
+        io: { stdout: (s) => outNpx.push(s), stderr: () => {} },
+      }),
+    ).toBe(0);
+    expect(outNpx.join("\n")).toContain("npx @semistrict/loopin login");
+    expect(outNpx.join("\n")).toContain("git clone https://github.com/semistrict/browsish");
+    expect(outNpx.join("\n")).toContain("pnpm --filter @semistrict/loopin build");
+    expect(outNpx.join("\n")).toContain("node apps/cli/dist/cli.js login");
+    expect(outNpx.join("\n")).toContain("no automatic hosted fallback");
+    expect(outNpx.join("\n")).not.toContain("  loopin login");
+
+    const outLoopin: string[] = [];
+    expect(
+      await runCli(["--help"], {
+        store: createMemoryConfigStore(),
+        io: { stdout: (s) => outLoopin.push(s), stderr: () => {} },
+      }),
+    ).toBe(0);
+    expect(outLoopin.join("\n")).toContain("  loopin login");
+
+    const openedUrls: string[] = [];
+    const errLogin: string[] = [];
+    const loginSpy = vi
+      .spyOn(LoopinRelayClient.prototype, "login")
+      .mockImplementation(async (onDeviceCode) => {
+        onDeviceCode({
+          userCode: "ABCD-EFGH",
+          verificationUriComplete: "https://bouncer.example.test/device?code=ABCD-EFGH",
+          deviceFingerprint: "fp-1234",
+        });
+        return {
+          kind: "device",
+          accessToken: "at",
+          refreshToken: "rt",
+          expiresAt: Date.now() + 60_000,
+          deviceCert: "cert",
+          deviceId: "dev_1",
+          deviceCertExp: Math.floor(Date.now() / 1000) + 3600,
+          fingerprint: "fp-1234",
+          user: {
+            sub: "u1",
+            role: "member",
+            roles: ["member"],
+            permissions: [],
+            appRole: "member",
+            isAdmin: false,
+            waitlisted: false,
+          },
+        };
+      });
+    try {
+      const code = await runCli(["login"], {
+        store: createMemoryConfigStore(),
+        io: { stdout: () => {}, stderr: (s) => errLogin.push(s) },
+        openBrowser: (url) => {
+          openedUrls.push(url);
+          return true;
+        },
+      });
+      expect(code).toBe(0);
+      expect(openedUrls).toEqual(["https://bouncer.example.test/device?code=ABCD-EFGH"]);
+      expect(errLogin.join("\n")).toContain("Opening browser to approve sign-in:");
+
+      openedUrls.length = 0;
+      const noOpenCode = await runCli(["login", "--no-open"], {
+        store: createMemoryConfigStore(),
+        io: { stdout: () => {}, stderr: () => {} },
+        openBrowser: (url) => {
+          openedUrls.push(url);
+          return true;
+        },
+      });
+      expect(noOpenCode).toBe(0);
+      expect(openedUrls).toEqual([]);
+    } finally {
+      loginSpy.mockRestore();
+    }
+  });
+});

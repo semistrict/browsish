@@ -2,9 +2,33 @@
   "name": "browsish",
   "license": "BSD-3-Clause",
   "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "dev:client": "pnpm --filter browsish-client dev",
+    "dev:cloudflare": "pnpm --filter browsish-cloudflare dev",
+    "dev:backend": "pnpm --filter @loopin/backend dev",
+    "dev:extension": "pnpm --filter @loopin/extension dev",
+    "install:extension": "pnpm --filter @loopin/extension run install:local",
+    "bundle:mac": "pnpm --filter @loopin/mac bundle",
+    "start:mac": "pnpm --filter @loopin/mac start",
+    "self-check:mac": "pnpm --filter @loopin/mac self-check",
+    "test:swift": "pnpm --filter @loopin/mac swift:test",
+    "deploy:backend": "pnpm --filter @loopin/backend run deploy",
+    "deploy:extension": "pnpm --filter @loopin/extension run deploy",
+    "deploy:loopin": "pnpm run deploy:backend && pnpm run deploy:extension",
+    "cf-typegen": "pnpm --filter @loopin/backend cf-typegen",
     "mint": "node ./deploy/cloudflare/mint.mjs",
     "capture-fixture": "node ./scripts/capture-fixture.mjs",
     "record-frames": "node ./scripts/record-frames.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3"
   }
 }

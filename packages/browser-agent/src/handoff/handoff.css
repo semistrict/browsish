@@ -1,0 +1,506 @@
+:root {
+  color-scheme: light dark;
+
+  --bg: #f2f2f5;
+  --surface: #ffffff;
+  --surface-sunken: #f7f7fa;
+  --text: #1d1d1f;
+  --text-secondary: #6e6e73;
+  --text-tertiary: #8e8e93;
+  --separator: rgba(0, 0, 0, 0.09);
+  --card-shadow:
+    0 0 0 0.5px rgba(0, 0, 0, 0.08),
+    0 12px 32px rgba(0, 0, 0, 0.07),
+    0 2px 6px rgba(0, 0, 0, 0.04);
+  --accent: #007aff;
+  --accent-hover: #0068d9;
+  --accent-soft: rgba(0, 122, 255, 0.12);
+  --on-accent: #ffffff;
+  --success: #28a745;
+  --success-soft: rgba(40, 167, 69, 0.14);
+  --danger: #e5352b;
+  --danger-surface: rgba(255, 59, 48, 0.1);
+  --focus: rgba(0, 122, 255, 0.45);
+
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #151517;
+    --surface: #202023;
+    --surface-sunken: #19191c;
+    --text: #f5f5f7;
+    --text-secondary: #a1a1a6;
+    --text-tertiary: #7c7c82;
+    --separator: rgba(255, 255, 255, 0.09);
+    --card-shadow:
+      0 0 0 0.5px rgba(255, 255, 255, 0.08),
+      0 16px 40px rgba(0, 0, 0, 0.45);
+    --accent: #0a84ff;
+    --accent-hover: #3396ff;
+    --accent-soft: rgba(10, 132, 255, 0.18);
+    --success: #30d158;
+    --success-soft: rgba(48, 209, 88, 0.16);
+    --danger: #ff6961;
+    --danger-surface: rgba(255, 69, 58, 0.14);
+    --focus: rgba(10, 132, 255, 0.6);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.hidden {
+  display: none !important;
+}
+
+.handoff-shell {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+}
+
+.handoff-card {
+  position: relative;
+  width: 100%;
+  max-width: 440px;
+  background: var(--surface);
+  border-radius: 16px;
+  box-shadow: var(--card-shadow);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Progress bar across top edge */
+.progress-track {
+  height: 3px;
+  width: 100%;
+  background: var(--surface-sunken);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  width: 18%;
+  background: var(--accent);
+  border-radius: 0 2px 2px 0;
+  transition: width 380ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms ease;
+}
+
+.progress-fill[data-state="active"] {
+  background-image: linear-gradient(
+    90deg,
+    var(--accent) 0%,
+    rgba(255, 255, 255, 0.35) 50%,
+    var(--accent) 100%
+  );
+  background-size: 200% 100%;
+  animation: handoff-shimmer 1.6s ease-in-out infinite;
+}
+
+.progress-fill[data-state="done"] {
+  background: var(--success);
+}
+
+.progress-fill[data-state="error"] {
+  background: var(--danger);
+}
+
+.progress-fill[data-state="cancelled"] {
+  background: var(--text-tertiary);
+}
+
+/* Header */
+.handoff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 20px 14px;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.brand-arrow {
+  color: var(--text-tertiary);
+  font-weight: 400;
+}
+
+.brand-target {
+  color: var(--accent);
+}
+
+.elapsed {
+  font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Source tab preview */
+.site-card {
+  margin: 0 20px 16px;
+  padding: 11px 12px;
+  border-radius: 11px;
+  background: var(--surface-sunken);
+  box-shadow: inset 0 0 0 0.5px var(--separator);
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.site-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 0.5px var(--separator);
+}
+
+.site-icon img {
+  width: 18px;
+  height: 18px;
+}
+
+.site-icon.monogram {
+  background: hsl(var(--hue) 60% 50%);
+  box-shadow: none;
+  color: #ffffff;
+  font-weight: 700;
+  font-size: 13px;
+}
+
+.site-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.site-title,
+.site-host {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.site-title {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.site-host {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.e2ee-pill {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+/* Steps timeline */
+.steps {
+  list-style: none;
+  margin: 0;
+  padding: 4px 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.step {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.step:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 9.5px;
+  top: 23px;
+  bottom: -11px;
+  width: 1.5px;
+  background: var(--separator);
+  transition: background-color 220ms ease;
+}
+
+.step[data-status="done"]:not(:last-child)::before {
+  background: var(--success);
+  opacity: 0.45;
+}
+
+.step-marker {
+  position: relative;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  flex: none;
+  border-radius: 50%;
+  border: 1.5px solid var(--separator);
+  background: var(--surface);
+  display: grid;
+  place-items: center;
+  transition: border-color 180ms ease, background-color 180ms ease;
+}
+
+.step[data-status="active"] .step-marker {
+  border-color: var(--accent-soft);
+  border-top-color: var(--accent);
+  border-width: 2px;
+  animation: handoff-spin 850ms linear infinite;
+}
+
+.step[data-status="done"] .step-marker {
+  border-color: var(--success);
+  background: var(--success-soft);
+}
+
+.step[data-status="done"] .step-marker::after {
+  content: "";
+  width: 5px;
+  height: 9px;
+  border-right: 2px solid var(--success);
+  border-bottom: 2px solid var(--success);
+  transform: translateY(-1px) rotate(42deg);
+}
+
+.step[data-status="error"] .step-marker {
+  border-color: var(--danger);
+  background: var(--danger-surface);
+}
+
+.step[data-status="error"] .step-marker::before,
+.step[data-status="error"] .step-marker::after {
+  content: "";
+  position: absolute;
+  width: 9px;
+  height: 1.75px;
+  border-radius: 1px;
+  background: var(--danger);
+}
+
+.step[data-status="error"] .step-marker::before {
+  transform: rotate(45deg);
+}
+
+.step[data-status="error"] .step-marker::after {
+  transform: rotate(-45deg);
+}
+
+.step-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.step-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+  transition: color 180ms ease;
+}
+
+.step[data-status="active"] .step-title {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.step[data-status="done"] .step-title {
+  color: var(--text);
+}
+
+.step[data-status="error"] .step-title {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.step-sub {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+.step[data-status="active"] .step-sub,
+.step[data-status="done"] .step-sub {
+  color: var(--text-secondary);
+}
+
+/* Contextual reassurance for cold starts */
+.slow-note {
+  margin: 0 20px 16px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--surface-sunken);
+  box-shadow: inset 0 0 0 0.5px var(--separator);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* Error panel */
+.error-panel {
+  margin: 0 20px 16px;
+  padding: 13px 14px;
+  border-radius: 11px;
+  background: var(--danger-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.error-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--danger);
+}
+
+.error-message {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.error-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.done-panel {
+  padding: 0 20px 16px;
+  display: flex;
+}
+
+.done-panel .btn {
+  width: 100%;
+}
+
+/* Buttons */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 34px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  font: 500 13px/1 inherit;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.btn:focus-visible,
+.label-action:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.btn-primary:hover {
+  background: var(--accent-hover);
+}
+
+.btn-secondary {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: inset 0 0 0 0.5px var(--separator);
+}
+
+.btn-secondary:hover {
+  background: var(--surface-sunken);
+}
+
+.label-action {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: 500 12px/1 inherit;
+  cursor: pointer;
+  color: var(--danger);
+}
+
+.label-action.muted {
+  color: var(--text-secondary);
+}
+
+.label-action:hover {
+  text-decoration: underline;
+}
+
+/* Footer */
+.handoff-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  border-top: 0.5px solid var(--separator);
+  background: var(--surface-sunken);
+}
+
+.foot-note {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+@keyframes handoff-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes handoff-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .step[data-status="active"] .step-marker,
+  .progress-fill[data-state="active"] {
+    animation: none;
+  }
+}

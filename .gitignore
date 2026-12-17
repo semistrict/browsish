@@ -1,18 +1,28 @@
+# Rust / Chromium / Browsish
 /target
 /crates/browsish-tailnet-wasm/target
 /crates/browsish-tailnet-wasm/pkg
-/client/node_modules
-/client/dist
 /vendor/chromium
 /deploy/cloudflare/bin
-/deploy/cloudflare/node_modules
 /deploy/cloudflare/.cloudflare
+
+# Node / pnpm / Loopin
+node_modules/
+dist/
+dist-sea/
 .wrangler/
+.dev.vars
 .env
 .env.*
+*.tsbuildinfo
+coverage/
 *.pem
 *.key
+*.crx
+*.zip
+.keys/
+
+# OS / Misc
 .DS_Store
 *.log
 __pycache__/
-dist/

@@ -1,0 +1,190 @@
+<!-- The popup body; mountPopup() renders it into a host's popup page. -->
+<main class="popover">
+  <header class="head">
+    <div class="brand">
+      <img id="brand-icon" width="18" height="18" alt="" aria-hidden="true" />
+      <span>loopin</span>
+    </div>
+    <div id="conn" class="conn hidden">
+      <span class="conn-dot"></span>
+      <span id="conn-label">Connecting…</span>
+    </div>
+  </header>
+
+  <div id="error-banner" class="error hidden" role="alert"></div>
+
+  <div id="upgrade-banner" class="upgrade-banner hidden" role="alert">
+    <div class="upgrade-title">Update required</div>
+    <div id="upgrade-text" class="upgrade-text"></div>
+    <a id="upgrade-link" class="btn btn-primary btn-sm" target="_blank" rel="noreferrer">Update loopin</a>
+  </div>
+
+  <!-- Signed-out view -->
+  <section id="view-signed-out" class="signed-out hidden">
+    <div id="welcome-state" class="group intro">
+      <h1 class="intro-title">Share tabs with your AI agent</h1>
+      <p id="welcome-text" class="intro-text"></p>
+      <a id="setup-link" class="inline-action" target="_blank" rel="noreferrer">Set up the encrypted CLI</a>
+      <button id="login-btn" class="btn btn-primary" type="button">Sign in</button>
+    </div>
+
+    <div id="device-state" class="group intro hidden">
+      <h1 class="intro-title">Approve sign-in</h1>
+      <p class="intro-text">Confirm this code and device fingerprint in the Bouncer tab.</p>
+      <div id="device-code" class="device-code">----</div>
+      <div id="device-fp-wrap" class="device-fp-wrap hidden">
+        <span class="device-fp-label">Device fingerprint</span>
+        <code id="device-fingerprint" class="device-fp"></code>
+      </div>
+      <div class="btn-row">
+        <a id="device-link" class="btn btn-primary" target="_blank" rel="noreferrer">Open Bouncer</a>
+        <button id="cancel-device-btn" class="btn btn-plain" type="button">Cancel</button>
+      </div>
+      <p class="intro-hint">Waiting for approval…</p>
+    </div>
+  </section>
+
+  <section id="site-access" class="group intro hidden" aria-labelledby="site-access-heading">
+    <h1 id="site-access-heading" class="intro-title">Your agent wants access to</h1>
+    <bdi id="site-access-site" dir="ltr"></bdi>
+    <p class="intro-text">Allow loopin to read and change pages on this site now and on future visits.</p>
+    <div class="btn-row">
+      <button id="site-access-cancel" class="btn btn-plain" type="button">Cancel</button>
+      <button id="site-access-allow" class="btn btn-primary" type="button">Allow this site</button>
+    </div>
+  </section>
+
+  <!-- Signed-in view -->
+  <section id="view-signed-in" class="signed-in hidden">
+    <div id="new-device-banner" class="notice hidden" role="status">
+      <div class="notice-body">
+        <div id="new-device-text" class="notice-title"></div>
+        <div class="notice-links">
+          <a id="new-device-bouncer-link" class="inline-action" target="_blank" rel="noreferrer">Manage on Bouncer</a>
+          <button id="dismiss-device-btn" class="label-action muted" type="button">Dismiss</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="section-label">This tab</div>
+    <div class="group">
+      <div class="row">
+        <span id="current-icon" class="tab-icon"></span>
+        <div class="row-text">
+          <div id="current-title" class="row-title">Current tab</div>
+          <div id="current-sub" class="row-sub"></div>
+        </div>
+        <button id="current-switch" class="switch" type="button" role="switch" aria-checked="false" aria-label="Share this tab"></button>
+      </div>
+      <div id="share-row" class="share-row hidden">
+        <code id="share-url" class="share-url"></code>
+        <button id="copy-btn" class="btn btn-primary btn-sm" type="button" title="Copy the link with instructions for your agent">Copy</button>
+      </div>
+      <div id="iframe-row" class="row row-sep hidden">
+        <div class="row-text">
+          <div id="iframe-title" class="row-title">Embedded frame</div>
+          <div id="iframe-sub" class="row-sub"></div>
+        </div>
+        <button id="iframe-allow-btn" class="btn btn-sm btn-secondary" type="button">Allow…</button>
+      </div>
+      <div id="iframe-confirm-panel" class="pair-panel hidden">
+        <p id="iframe-confirm-text" class="browsish-confirm-text"></p>
+        <div class="pair-foot">
+          <button id="iframe-confirm-continue" class="btn btn-primary btn-sm" type="button">Continue</button>
+          <button id="iframe-confirm-cancel" class="label-action muted" type="button">Cancel</button>
+        </div>
+      </div>
+      <div id="browsish-row" class="row row-sep browsish-row hidden">
+        <div class="row-text">
+          <div class="row-title browsish-title">Open in Browsish</div>
+          <div id="browsish-sub" class="row-sub">Sends encrypted cookies &amp; site storage</div>
+        </div>
+        <button id="browsish-btn" class="btn btn-sm btn-secondary" type="button">Open</button>
+      </div>
+      <div id="browsish-confirm-panel" class="pair-panel hidden">
+        <p id="browsish-confirm-text" class="browsish-confirm-text"></p>
+        <p class="browsish-confirm-note">Sites using a separate login domain (like ChatGPT) may still ask for a quick sign-in click in Browsish.</p>
+        <div class="pair-foot">
+          <button id="browsish-confirm-continue" class="btn btn-primary btn-sm" type="button">Continue</button>
+          <button id="browsish-confirm-cancel" class="label-action muted" type="button">Cancel</button>
+        </div>
+      </div>
+      <div id="browsish-device-panel" class="pair-panel hidden">
+        <div class="browsish-code-row">
+          <span class="device-fp-label">Browsish code</span>
+          <code id="browsish-device-code" class="browsish-code">----</code>
+        </div>
+        <div id="browsish-fp-wrap" class="browsish-code-row hidden">
+          <span class="device-fp-label">Fingerprint</span>
+          <code id="browsish-device-fp" class="paired-fp"></code>
+        </div>
+        <div class="pair-foot">
+          <a id="browsish-device-link" class="inline-action" target="_blank" rel="noreferrer">Open Bouncer</a>
+          <button id="browsish-device-cancel" class="label-action muted" type="button">Cancel</button>
+        </div>
+      </div>
+    </div>
+    <p id="current-hint" class="hint"></p>
+
+    <details id="others" class="collapsible hidden">
+      <summary id="others-summary" class="section-label collapsible-summary">
+        <span class="summary-title">
+          <span class="chevron" aria-hidden="true"></span>
+          <span id="others-label">Other shared tabs</span>
+        </span>
+        <button id="stop-all-btn" class="label-action" type="button">Stop all</button>
+      </summary>
+      <ul id="others-list" class="group list"></ul>
+    </details>
+
+    <details id="e2ee-section" class="collapsible e2ee-section">
+      <summary id="e2ee-summary" class="section-label collapsible-summary">
+        <span class="summary-title">
+          <span class="chevron" aria-hidden="true"></span>
+          <span>End-to-end encryption</span>
+        </span>
+        <span id="e2ee-summary-tag" class="suite-tag">CLI only · PQ</span>
+      </summary>
+      <div class="group">
+        <div class="row">
+          <div class="row-text">
+            <div class="row-title">Encrypted CLI only</div>
+            <div id="e2ee-sub" class="row-sub">Hosted MCP blocked</div>
+            <code id="hosted-endpoint" hidden></code>
+          </div>
+          <button id="e2ee-switch" class="switch small" type="button" role="switch" aria-checked="true" aria-label="Encrypted CLI only" aria-describedby="e2ee-sub"></button>
+        </div>
+        <div class="row row-sep">
+          <div class="row-text">
+            <div class="row-title">Bouncer device cert</div>
+            <div id="cert-sub" class="row-sub">Auto-trusts your Bouncer devices</div>
+          </div>
+          <a id="manage-devices-link" class="label-action muted" target="_blank" rel="noreferrer">Your devices</a>
+        </div>
+        <div class="row row-sep">
+          <div class="row-text">
+            <div class="row-title">Manual CLI pairing</div>
+            <div id="pair-sub" class="row-sub">Optional encrypted setup</div>
+          </div>
+          <button id="pair-btn" class="btn btn-sm btn-secondary" type="button">Pair CLI</button>
+        </div>
+        <div id="pair-panel" class="pair-panel hidden">
+          <div class="pair-cmd-row">
+            <code id="pair-cmd" class="share-url"></code>
+            <button id="pair-copy-btn" class="btn btn-primary btn-sm" type="button">Copy</button>
+          </div>
+          <div class="pair-foot">
+            <span class="pair-hint">Run in terminal · single-use (5 min)</span>
+            <button id="pair-cancel-btn" class="label-action muted" type="button">Cancel</button>
+          </div>
+        </div>
+        <ul id="paired-list" class="list paired-list hidden"></ul>
+      </div>
+    </details>
+
+    <footer class="foot">
+      <span id="browser-label"></span>
+      <button id="logout-btn" class="label-action muted" type="button">Sign out</button>
+    </footer>
+  </section>
+</main>

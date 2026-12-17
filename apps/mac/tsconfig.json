@@ -1,0 +1,9 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["node", "vite/client"],
+    "noEmit": true
+  },
+  "include": ["web/src", "web/test", "scripts", "vite.config.ts", "vite.page-runtime.config.ts", "vitest.config.ts"]
+}

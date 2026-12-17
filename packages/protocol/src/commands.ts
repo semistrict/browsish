@@ -1,0 +1,284 @@
+import { z } from "zod";
+import { BrowserInventoryResultSchema } from "./inventory";
+
+// Field descriptions double as the MCP tool input docs (see @loopin/mcp-tools), so every
+// transport documents a command the same way.
+const elementField = (what = "element") =>
+  z
+    .string()
+    .min(1)
+    .describe(
+      `Human-readable ${what} description, shown to the user next to the cursor (e.g. "Generate token")`,
+    );
+const refField = (what = "target") =>
+  z.string().min(1).describe(`Exact ${what} element reference from the page snapshot`);
+
+export const BrowserSnapshotCommandSchema = z.object({
+  type: z.literal("browser_snapshot"),
+  onlyInteractive: z
+    .boolean()
+    .optional()
+    .describe("Only include interactive elements like buttons, links, inputs (default: false)"),
+  includePatterns: z
+    .array(z.string())
+    .optional()
+    .describe('Only include lines matching these patterns (e.g., ["button", "link", "textbox"])'),
+});
+
+export const BrowserClickCommandSchema = z.object({
+  type: z.literal("browser_click"),
+  element: elementField(),
+  ref: refField(),
+  doubleClick: z
+    .boolean()
+    .optional()
+    .describe("Whether to perform a double click instead of a single click"),
+});
+
+export const BrowserHoverCommandSchema = z.object({
+  type: z.literal("browser_hover"),
+  element: elementField(),
+  ref: refField(),
+});
+
+export const BrowserDragCommandSchema = z.object({
+  type: z.literal("browser_drag"),
+  startElement: elementField("source element"),
+  startRef: refField("source"),
+  endElement: elementField("target element"),
+  endRef: refField("target"),
+});
+
+export const BrowserSelectOptionCommandSchema = z.object({
+  type: z.literal("browser_select_option"),
+  element: elementField(),
+  ref: refField(),
+  values: z
+    .array(z.string())
+    .describe("Array of values to select in the dropdown. This can be a single value or multiple values."),
+});
+
+export const BrowserTypeCommandSchema = z.object({
+  type: z.literal("browser_type"),
+  element: elementField(),
+  ref: refField(),
+  text: z.string().describe("Text to type into the element"),
+  submit: z.boolean().optional().describe("Whether to submit entered text (press Enter after)"),
+  slowly: z
+    .boolean()
+    .optional()
+    .describe("Whether to type one character at a time. Useful for triggering key handlers in the page."),
+});
+
+export const BrowserPressKeyCommandSchema = z.object({
+  type: z.literal("browser_press_key"),
+  key: z
+    .string()
+    .min(1)
+    .describe("Name of the key to press or a character to generate, such as `ArrowLeft` or `a`"),
+});
+
+export const BrowserNavigateCommandSchema = z.object({
+  type: z.literal("browser_navigate"),
+  url: z
+    .string()
+    .url()
+    .refine((value) => {
+      const parsed = new URL(value);
+      return parsed.protocol === "https:" || parsed.protocol === "http:";
+    }, "Only http: and https: URLs are allowed")
+    .describe("The http(s) URL to navigate to"),
+});
+
+export const BrowserOpenTabCommandSchema = BrowserNavigateCommandSchema.extend({
+  type: z.literal("browser_open_tab"),
+});
+
+export const BrowserNavigateBackCommandSchema = z.object({
+  type: z.literal("browser_navigate_back"),
+});
+
+export const BrowserNavigateForwardCommandSchema = z.object({
+  type: z.literal("browser_navigate_forward"),
+});
+
+export const BrowserTakeScreenshotCommandSchema = z
+  .object({
+    type: z.literal("browser_take_screenshot"),
+    raw: z
+      .boolean()
+      .optional()
+      .describe("Whether to return without compression (PNG format). Default is false (JPEG)."),
+    element: elementField().optional(),
+    ref: z
+      .string()
+      .min(1)
+      .optional()
+      .describe(
+        "Exact element reference from the page snapshot. If provided, the screenshot shows only that element (scrolled into view); otherwise the whole viewport.",
+      ),
+  })
+  .refine((val) => val.element === undefined || val.ref !== undefined, {
+    message: "element requires ref: pass the ref of the element to capture",
+  });
+
+export const BrowserWaitForCommandSchema = z
+  .object({
+    type: z.literal("browser_wait_for"),
+    time: z.number().min(0).max(30).optional().describe("The time to wait in seconds"),
+    text: z.string().min(1).optional().describe("The text to wait for"),
+    textGone: z.string().min(1).optional().describe("The text to wait for to disappear"),
+  })
+  .refine((val) => val.time !== undefined || Boolean(val.text) || Boolean(val.textGone), {
+    message: "Either time, text, or textGone must be provided",
+  });
+
+export const BrowserEvaluateCommandSchema = z.object({
+  type: z.literal("browser_evaluate"),
+  function: z
+    .string()
+    .min(1)
+    .describe("() => { /* code */ } or (element) => { /* code */ } when ref is provided"),
+  element: elementField().optional(),
+  ref: refField().optional(),
+});
+
+/** Max length of the summary shown to the user when the agent marks its work done. */
+export const DONE_MESSAGE_MAX_LENGTH = 80;
+
+export const BrowserDoneCommandSchema = z.object({
+  type: z.literal("browser_done"),
+  message: z
+    .string()
+    .min(1)
+    .max(DONE_MESSAGE_MAX_LENGTH)
+    .optional()
+    .describe('Optional short summary shown to the user, e.g. "Token created" or "Draft saved"'),
+});
+
+export const TabCommandSchema = z.discriminatedUnion("type", [
+  BrowserSnapshotCommandSchema,
+  BrowserClickCommandSchema,
+  BrowserHoverCommandSchema,
+  BrowserDragCommandSchema,
+  BrowserSelectOptionCommandSchema,
+  BrowserTypeCommandSchema,
+  BrowserPressKeyCommandSchema,
+  BrowserNavigateCommandSchema,
+  BrowserNavigateBackCommandSchema,
+  BrowserNavigateForwardCommandSchema,
+  BrowserTakeScreenshotCommandSchema,
+  BrowserWaitForCommandSchema,
+  BrowserEvaluateCommandSchema,
+  BrowserDoneCommandSchema,
+]);
+
+export type TabCommand = z.infer<typeof TabCommandSchema>;
+
+export type BrowserOpenTabCommand = z.infer<typeof BrowserOpenTabCommandSchema>;
+export const BrowserCommandSchema = z.discriminatedUnion("type", [
+  BrowserOpenTabCommandSchema,
+  z.object({ type: z.literal("browser_inventory") }),
+]);
+export type BrowserCommand = z.infer<typeof BrowserCommandSchema>;
+export const BrowserCommandRequestSchema = z.object({
+  type: z.literal("browser:command"),
+  command: BrowserCommandSchema,
+});
+
+export const AgentCommandSchema = z.discriminatedUnion("type", [
+  ...TabCommandSchema.options,
+  ...BrowserCommandSchema.options,
+]);
+export type AgentCommand = z.infer<typeof AgentCommandSchema>;
+
+export const SnapshotResultSchema = z.object({
+  type: z.literal("snapshot"),
+  url: z.string(),
+  title: z.string(),
+  yaml: z.string(),
+  note: z.string().optional(),
+});
+
+export const ScreenshotResultSchema = z.object({
+  type: z.literal("screenshot"),
+  mimeType: z.enum(["image/png", "image/jpeg"]),
+  base64: z.string(),
+  /** The element shown, when the command named one; agents before 0.8.0 never set it. */
+  ref: z.string().optional(),
+  note: z.string().optional(),
+});
+
+export const EvaluateResultSchema = z.object({
+  type: z.literal("evaluate"),
+  valueJson: z.string(),
+});
+
+export const NavigatedResultSchema = z.object({
+  type: z.literal("navigated"),
+  url: z.string().optional(),
+  activeTabGrantRevoked: z.literal(true),
+  note: z.string(),
+});
+
+export const TabOpenedResultSchema = z.object({
+  type: z.literal("tab_opened"),
+  tabId: z.number().int().positive(),
+  shareId: z.string().min(2),
+  activeTabGranted: z.boolean(),
+  note: z.string(),
+});
+
+export const DoneResultSchema = z.object({
+  type: z.literal("done"),
+});
+
+export const TabCommandResultSchema = z.discriminatedUnion("type", [
+  SnapshotResultSchema,
+  ScreenshotResultSchema,
+  EvaluateResultSchema,
+  NavigatedResultSchema,
+  DoneResultSchema,
+]);
+
+export type TabCommandResult = z.infer<typeof TabCommandResultSchema>;
+
+export type TabOpenedResult = z.infer<typeof TabOpenedResultSchema>;
+export const AgentCommandResultSchema = z.discriminatedUnion("type", [
+  ...TabCommandResultSchema.options,
+  TabOpenedResultSchema,
+  BrowserInventoryResultSchema,
+]);
+export type AgentCommandResult = z.infer<typeof AgentCommandResultSchema>;
+
+export const CommandErrorCodeSchema = z.enum([
+  "ACTIVE_TAB_REQUIRED",
+  "E2EE_REQUIRED",
+  "UPGRADE_REQUIRED",
+  "RESTRICTED_URL",
+  "TAB_NOT_FOUND",
+  "ELEMENT_NOT_FOUND",
+  "EXTENSION_OFFLINE",
+  "EXTENSION_DISCONNECTED",
+  "COMMAND_TIMEOUT",
+  "INVALID_COMMAND",
+  "EVAL_ERROR",
+  "EXECUTION_FAILED",
+]);
+
+export type CommandErrorCode = z.infer<typeof CommandErrorCodeSchema>;
+
+export const CommandErrorSchema = z.object({
+  code: CommandErrorCodeSchema,
+  message: z.string(),
+});
+
+export type CommandError = z.infer<typeof CommandErrorSchema>;
+
+export const ExecuteCommandRequestSchema = z.object({
+  tabKey: z.string().min(1).optional(),
+  timeoutMs: z.number().int().min(1_000).max(60_000).optional(),
+  command: TabCommandSchema,
+});
+
+export type ExecuteCommandRequest = z.infer<typeof ExecuteCommandRequestSchema>;

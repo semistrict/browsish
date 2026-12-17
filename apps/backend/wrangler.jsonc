@@ -1,0 +1,61 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "loopin-backend",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-05",
+  "compatibility_flags": ["nodejs_compat"],
+  // Self-hosted fonts for the landing and privacy pages; every other path reaches the Worker.
+  "assets": {
+    "directory": "./public"
+  },
+  "routes": [
+    {
+      "pattern": "loopin.semistrict.com",
+      "custom_domain": true
+    }
+  ],
+  "vars": {
+    "BOUNCER_ISSUER": "https://bouncer.semistrict.com",
+    "BOUNCER_ORIGIN": "https://loopin.semistrict.com",
+    // Comma-separated origins allowed to call the /auth routes cross-origin (the published extension).
+    "EXTENSION_ORIGINS": "chrome-extension://bckkdkglbcghhkppcpdigcpgjccdggig",
+    // Minimum Chrome extension version accepted on /ws (ratchet floor; older builds get Upgrade Required).
+    "MIN_EXTENSION_VERSION": "0.3.0"
+  },
+  "secrets": {
+    "required": ["BOUNCER_ORIGIN_SEED"]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "USER_DO",
+        "class_name": "UserDO"
+      },
+      {
+        "name": "REPORTS_DO",
+        "class_name": "ReportsDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["UserDO"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["ReportsDO"]
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  }
+}
