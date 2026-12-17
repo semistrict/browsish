@@ -3,6 +3,10 @@
 set -euo pipefail
 
 cargo fetch --locked
-# browsish-desktop is the macOS app (and browsish-fidelity renders through it): on Linux its Skia
-# needs a from-source build (ninja, no prebuilt binaries for its features), so bases build the rest.
-cargo build --workspace --exclude browsish-desktop --exclude browsish-fidelity --tests --locked
+# The shared native core and both Apple clients depend on Skia Metal. Fidelity
+# pulls it in through desktop. Keep all other workspace test targets warm on Linux.
+cargo build --workspace --tests --locked \
+    --exclude browsish-native-core \
+    --exclude browsish-ios \
+    --exclude browsish-desktop \
+    --exclude browsish-fidelity
