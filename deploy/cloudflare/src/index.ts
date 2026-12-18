@@ -144,6 +144,17 @@ import {
   type UserQuotaSummary,
 } from "./quota";
 import {
+  ISP_EGRESS_MODE_AUTO,
+  ISP_EGRESS_MODE_DIRECT,
+  parseIspEgressPool,
+  parseWireGuardCtlStatus,
+  selectIspPeerForUser,
+  serializePeerForContainer,
+  toPublicIspPeer,
+  validateIspEgressMode,
+  type WireGuardCtlStatus,
+} from "./isp_egress";
+import {
   isTailscaleSessionHealthy,
   needsTailscaleAccountSync,
   parseTailscaleCtlStatus,
@@ -242,6 +253,8 @@ export interface Env extends BouncerEnv, ProfileVolumeEnv, PrivacyMailEnv, Priva
   BROWSISH_PUBLIC_ORIGIN?: string;
   BROWSISH_NEW_USER_LIMIT_MINUTES?: string;
   HANDOFF_CORS_ORIGINS?: string;
+  /** Optional operator-managed WireGuard ISP egress pool (JSON or WireGuard .conf secret). */
+  ISP_EGRESS_POOL?: string;
 }
 
 /**
@@ -273,6 +286,7 @@ const TRUSTED_BASE_PATH_HEADER = "x-browsish-base-path";
 const TRUSTED_TS_VERSION_HEADER = "x-browsish-ts-version";
 const TRUSTED_TS_AUTHKEY_HEADER = "x-browsish-ts-authkey";
 const TRUSTED_TS_EXIT_NODE_HEADER = "x-browsish-ts-exit-node";
+const TRUSTED_ISP_MODE_HEADER = "x-browsish-isp-mode";
 const TRUSTED_OWNER_SUB_HEADER = "x-browsish-owner-sub";
 /** A tab link's tab (`<boot id>.<tab id>`); the container reads it too (tab_link.rs). */
 const TRUSTED_TAB_HEADER = "x-browsish-tab";
@@ -1902,6 +1916,9 @@ function buildInjectedClientSnippet(params: {
       let tsError = null;
       let tsBusy = false;
       let tsPollTimer = null;
+      let ispState = null;
+      let ispError = null;
+      let ispBusy = false;
 
       function stopTsPoll() {
         if (tsPollTimer) {
@@ -1920,27 +1937,111 @@ function buildInjectedClientSnippet(params: {
         const connected = isAccount
           ? Boolean(st && st.configured)
           : Boolean(st && st.backendState === "Running" && !st.authUrl);
-        if (!connected) {
-          tsBtn.classList.remove("ts-active");
-          tsBtn.textContent = st && st.authUrl ? "tailnet (login)" : "tailnet";
-          return;
-        }
-        const degraded = Boolean(
-          st.warning ||
-            (isAccount && st.runningBrowsers > 0 && st.exitNode && !st.activeExitNode),
+        const tsHasExit = Boolean(
+          connected &&
+            ((st && st.activeExitNode && st.activeExitNode.hostName) ||
+              (isAccount && st && st.exitNode)),
         );
-        if (degraded) {
+        const tsDegraded = Boolean(
+          connected &&
+            (st.warning ||
+              (isAccount && st.runningBrowsers > 0 && st.exitNode && !st.activeExitNode)),
+        );
+
+        if (tsDegraded) {
           tsBtn.classList.remove("ts-active");
           const label = (st.activeExitNode && st.activeExitNode.hostName) || st.exitNode || "tailnet";
           tsBtn.textContent = "⚠ " + label;
           return;
         }
+        if (tsHasExit) {
+          tsBtn.classList.add("ts-active");
+          const activeName =
+            (st.activeExitNode && st.activeExitNode.hostName) ||
+            (isAccount && st.exitNode) ||
+            "";
+          tsBtn.textContent = "● " + activeName;
+          return;
+        }
+        if (ispState && ispState.available && ispState.selectedPeer) {
+          const ispDegraded = Boolean(
+            ispState.warning ||
+              (ispState.runningBrowsers > 0 &&
+                ispState.liveStatus &&
+                !ispState.liveStatus.chromeRouted),
+          );
+          if (ispDegraded) {
+            tsBtn.classList.remove("ts-active");
+            tsBtn.textContent = "⚠ " + ispState.selectedPeer.label;
+          } else {
+            tsBtn.classList.add("ts-active");
+            tsBtn.textContent = "● " + ispState.selectedPeer.label;
+          }
+          return;
+        }
+        if (!connected) {
+          tsBtn.classList.remove("ts-active");
+          tsBtn.textContent = st && st.authUrl ? "tailnet (login)" : "tailnet";
+          return;
+        }
         tsBtn.classList.add("ts-active");
-        const activeName =
-          (st.activeExitNode && st.activeExitNode.hostName) ||
-          (isAccount && st.exitNode) ||
-          "";
-        tsBtn.textContent = activeName ? "● " + activeName : "● tailnet";
+        tsBtn.textContent = "● tailnet";
+      }
+
+      async function ispApi(subpath, init) {
+        const url = subpath === "ip" ? "/api/isp-egress/ip" : "/api/isp-egress";
+        const res = await origFetch(url, init);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || "ISP egress request failed (" + res.status + ")");
+        }
+        return data;
+      }
+
+      async function refreshIspStatus(silent) {
+        if (!CFG.hasDashboard) return;
+        if (!silent) {
+          ispError = null;
+        }
+        try {
+          const data = await ispApi("status", { cache: "no-store" });
+          ispState = data;
+          if (data.egressIp) tsEgressIp = data.egressIp;
+          ispError = data.warning || null;
+          if (data.available) {
+            tsTitle.textContent = "Egress & exit node";
+          }
+          updateTsButtonBadge(tsState);
+        } catch (err) {
+          if (!silent) {
+            ispError = err && err.message ? err.message : String(err);
+          }
+        }
+        if (tsPopover.classList.contains("open")) {
+          renderTsBody();
+        }
+      }
+
+      async function selectIspMode(mode) {
+        ispBusy = true;
+        ispError = null;
+        renderTsBody();
+        try {
+          const data = await ispApi("set", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode }),
+          });
+          ispState = data;
+          if (data.egressIp !== undefined) tsEgressIp = data.egressIp || null;
+          if (data.warning) ispError = data.warning;
+          updateTsButtonBadge(tsState);
+        } catch (err) {
+          ispError = err && err.message ? err.message : String(err);
+        } finally {
+          ispBusy = false;
+          renderTsBody();
+        }
       }
 
       async function tsApi(subpath, init) {
@@ -1974,6 +2075,9 @@ function buildInjectedClientSnippet(params: {
           tsError = null;
           renderTsBody();
         }
+        if (CFG.hasDashboard) {
+          refreshIspStatus(silent);
+        }
         try {
           const data = await tsApi("status", { cache: "no-store" });
           tsState = data;
@@ -1983,7 +2087,7 @@ function buildInjectedClientSnippet(params: {
           const connected = CFG.hasDashboard
             ? Boolean(data.configured)
             : data.backendState === "Running" && !data.authUrl;
-          if (connected) {
+          if (connected || (ispState && ispState.available && ispState.selectedPeer)) {
             stopTsPoll();
             if (!tsEgressIp) {
               fetchTsIp();
@@ -2085,6 +2189,127 @@ function buildInjectedClientSnippet(params: {
 
       function renderTsBody() {
         tsBody.textContent = "";
+
+        if (CFG.hasDashboard && ispState && ispState.available) {
+          const ispSec = document.createElement("div");
+          ispSec.className = "bts-section-label";
+          ispSec.textContent = "Built-in ISP IP";
+          tsBody.appendChild(ispSec);
+
+          if (ispError) {
+            const errEl = document.createElement("div");
+            errEl.className = "bts-err";
+            errEl.textContent = ispError;
+            tsBody.appendChild(errEl);
+          }
+
+          const ispCard = document.createElement("div");
+          ispCard.className = "bts-card";
+          const addIspKv = (k, v) => {
+            const row = document.createElement("div");
+            row.className = "bts-kv";
+            const kEl = document.createElement("span");
+            kEl.className = "bts-k";
+            kEl.textContent = k;
+            const vEl = document.createElement("span");
+            vEl.className = "bts-v";
+            vEl.textContent = v;
+            row.appendChild(kEl);
+            row.appendChild(vEl);
+            ispCard.appendChild(row);
+          };
+          const activePeer = ispState.selectedPeer;
+          const live = ispState.liveStatus;
+          addIspKv(
+            "Status",
+            !activePeer
+              ? "Direct (datacenter IP)"
+              : live && live.chromeRouted
+                ? "Active · WireGuard" + (live.backend ? " (" + live.backend + ")" : "")
+                : ispState.runningBrowsers > 0
+                  ? "Connecting / fallback"
+                  : "Ready on boot",
+          );
+          if (activePeer) {
+            addIspKv(
+              "Assigned ISP",
+              activePeer.region ? activePeer.label + " · " + activePeer.region : activePeer.label,
+            );
+          }
+          const ipRow = document.createElement("div");
+          ipRow.className = "bts-kv";
+          const ipK = document.createElement("span");
+          ipK.className = "bts-k";
+          ipK.textContent = "Egress IP";
+          const ipRight = document.createElement("span");
+          ipRight.className = "bts-row";
+          const ipV = document.createElement("span");
+          ipV.className = "bts-v";
+          ipV.textContent = tsEgressIp || (activePeer && activePeer.publicIp) || "—";
+          const ipBtn = document.createElement("button");
+          ipBtn.type = "button";
+          ipBtn.className = "bts-btn bts-btn-sm";
+          ipBtn.textContent = "Check";
+          ipBtn.addEventListener("click", () => {
+            ipBtn.disabled = true;
+            ipBtn.textContent = "…";
+            fetchTsIp();
+          });
+          ipRight.appendChild(ipV);
+          ipRight.appendChild(ipBtn);
+          ipRow.appendChild(ipK);
+          ipRow.appendChild(ipRight);
+          ispCard.appendChild(ipRow);
+          tsBody.appendChild(ispCard);
+
+          const ispNodesWrap = document.createElement("div");
+          ispNodesWrap.className = "bts-nodes";
+          const addIspBtn = (modeVal, titleText, metaText, isActive) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "bts-node" + (isActive ? " active" : "");
+            btn.disabled = ispBusy;
+            const left = document.createElement("span");
+            const strong = document.createElement("strong");
+            strong.textContent = titleText;
+            const meta = document.createElement("span");
+            meta.className = "bts-node-meta";
+            meta.textContent = metaText;
+            left.appendChild(strong);
+            left.appendChild(meta);
+            btn.appendChild(left);
+            if (isActive) {
+              const tag = document.createElement("span");
+              tag.className = "bsw-tag";
+              tag.textContent = "active";
+              btn.appendChild(tag);
+            }
+            btn.addEventListener("click", () => selectIspMode(modeVal));
+            ispNodesWrap.appendChild(btn);
+          };
+
+          const curMode = ispState.mode || "auto";
+          const autoMeta =
+            activePeer && curMode === "auto"
+              ? "Sticky · " + activePeer.label
+              : "Automatic sticky ISP IP (default)";
+          addIspBtn("auto", "Built-in ISP (Auto)", autoMeta, curMode === "auto");
+          if (Array.isArray(ispState.peers) && ispState.peers.length > 1) {
+            for (const p of ispState.peers) {
+              const metaParts = [p.region, p.publicIp].filter(Boolean);
+              addIspBtn(p.id, p.label, metaParts.join(" · ") || p.id, curMode === p.id);
+            }
+          }
+          addIspBtn("direct", "Direct", "Cloudflare datacenter IP", curMode === "direct");
+          tsBody.appendChild(ispNodesWrap);
+
+          const tsSecLabel = document.createElement("div");
+          tsSecLabel.className = "bts-section-label";
+          tsSecLabel.style.marginTop = "12px";
+          tsSecLabel.textContent = "Tailscale (optional · overrides ISP when exit node set)";
+          tsBody.appendChild(tsSecLabel);
+        }
+
         if (tsError) {
           const errEl = document.createElement("div");
           errEl.className = "bts-err";
@@ -3978,6 +4203,57 @@ export class BrowsishContainer extends DurableObject<Env> {
     return ip && /^[0-9a-fA-F:.]{3,64}$/.test(ip) ? ip : null;
   }
 
+  private async getIspEgressStatus(): Promise<WireGuardCtlStatus> {
+    const res = await this.execCtl(["wg-status"]);
+    return parseWireGuardCtlStatus(res.stdout);
+  }
+
+  private async applyIspEgressConfig(
+    instanceId: string,
+    userKey: string,
+    mode: string,
+  ): Promise<{
+    ok: boolean;
+    status: WireGuardCtlStatus;
+    selectedPeer: ReturnType<typeof toPublicIspPeer> | null;
+    egressIp: string | null;
+    error?: string;
+  }> {
+    this.setState("isp_egress_mode", mode);
+    const pool = parseIspEgressPool(this.env.ISP_EGRESS_POOL);
+    const peer = selectIspPeerForUser(pool, userKey || instanceId, mode);
+    return await this.exclusive(async () => {
+      const container = this.requireContainer();
+      if (!container.running) {
+        return {
+          ok: true,
+          status: parseWireGuardCtlStatus(""),
+          selectedPeer: peer ? toPublicIspPeer(peer) : null,
+          egressIp: null,
+        };
+      }
+      if (!peer) {
+        const res = await this.execCtl(["wg-down"]);
+        const status = parseWireGuardCtlStatus(res.stdout);
+        const egressIp = await this.getTailscaleEgressIp().catch(() => null);
+        return { ok: true, status, selectedPeer: null, egressIp };
+      }
+      const res = await this.execCtl(["wg-up"], `${serializePeerForContainer(peer)}\n`);
+      const status = parseWireGuardCtlStatus(res.stdout);
+      if (res.exitCode !== 0) {
+        return {
+          ok: false,
+          status,
+          selectedPeer: toPublicIspPeer(peer),
+          egressIp: null,
+          error: res.stderr.trim() || "Failed to connect built-in ISP WireGuard egress",
+        };
+      }
+      const egressIp = await this.getTailscaleEgressIp().catch(() => null);
+      return { ok: true, status, selectedPeer: toPublicIspPeer(peer), egressIp };
+    });
+  }
+
   private async ensureMcpBridgeRunning(): Promise<void> {
     const container = this.requireContainer();
     const port = container.getTcpPort(BROWSISH_MCP_PORT);
@@ -4380,6 +4656,15 @@ export class BrowsishContainer extends DurableObject<Env> {
           envMap.BROWSISH_TS_HOSTNAME = sanitizeTailscaleHostname(instanceId);
           if (accountTs.exitNode) {
             envMap.BROWSISH_TS_EXIT_NODE = accountTs.exitNode;
+          }
+        }
+        const ispPool = parseIspEgressPool(this.env.ISP_EGRESS_POOL);
+        if (ispPool.peers.length > 0) {
+          const ispUserKey = this.getState("owner_sub") || instanceId;
+          const ispMode = this.getState("isp_egress_mode") || ISP_EGRESS_MODE_AUTO;
+          const ispPeer = selectIspPeerForUser(ispPool, ispUserKey, ispMode);
+          if (ispPeer) {
+            envMap.BROWSISH_WG_CONFIG = serializePeerForContainer(ispPeer);
           }
         }
         const containerEnv = Object.keys(envMap).length > 0 ? envMap : undefined;
@@ -4985,6 +5270,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     const publicOrigin = request.headers.get(TRUSTED_ORIGIN_HEADER);
     const basePath = request.headers.get(TRUSTED_BASE_PATH_HEADER);
     const ownerSubHeader = request.headers.get(TRUSTED_OWNER_SUB_HEADER);
+    const ispModeHeader = request.headers.get(TRUSTED_ISP_MODE_HEADER);
     const tab = request.headers.get(TRUSTED_TAB_HEADER);
     const site = tab ? request.headers.get(TRUSTED_SITE_HEADER) : null;
     const viewerName = request.headers.get(TRUSTED_VIEWER_NAME_HEADER);
@@ -4995,6 +5281,9 @@ export class BrowsishContainer extends DurableObject<Env> {
     }
     if (ownerSubHeader && mode === "rw") {
       this.setState("owner_sub", ownerSubHeader);
+    }
+    if (ispModeHeader && mode === "rw" && !tab) {
+      this.setState("isp_egress_mode", ispModeHeader);
     }
     // Where notifications open: the browser's own read/write link, never a tab link.
     if (basePath && mode === "rw" && !tab) {
@@ -5167,6 +5456,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         forwarded.headers.delete(TRUSTED_TS_VERSION_HEADER);
         forwarded.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
         forwarded.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
+        forwarded.headers.delete(TRUSTED_ISP_MODE_HEADER);
         forwarded.headers.delete(TRUSTED_OWNER_SUB_HEADER);
         return this.proxyExitNodeWebSocket(forwarded);
       }
@@ -5228,6 +5518,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         forwarded.headers.delete(TRUSTED_TS_VERSION_HEADER);
         forwarded.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
         forwarded.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
+        forwarded.headers.delete(TRUSTED_ISP_MODE_HEADER);
         forwarded.headers.delete(TRUSTED_OWNER_SUB_HEADER);
         return this.proxyExitNodeWebSocket(forwarded);
       }
@@ -5583,6 +5874,74 @@ export class BrowsishContainer extends DurableObject<Env> {
           { status: 500 },
         );
       }
+    }
+
+    if (url.pathname === "/_browsish/isp-egress/status" && request.method === "GET") {
+      if (mode !== "rw") {
+        return new Response("Forbidden\n", { status: 403 });
+      }
+      const container = this.requireContainer();
+      if (!container.running || this.isAsleepUntilWoken()) {
+        return Response.json(parseWireGuardCtlStatus(""), {
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
+      const status = await this.getIspEgressStatus();
+      return Response.json(status, {
+        headers: { "Cache-Control": "no-store" },
+      });
+    }
+
+    if (url.pathname === "/_browsish/internal/isp-egress/sync" && request.method === "POST") {
+      if (mode !== "rw") {
+        return new Response("Forbidden\n", { status: 403 });
+      }
+      let body: {
+        userKey?: string;
+        mode?: string;
+        wake?: boolean;
+        publicOrigin?: string;
+        startUrl?: string | null;
+      };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+      }
+      const ispMode = typeof body.mode === "string" && body.mode.trim()
+        ? body.mode.trim()
+        : ISP_EGRESS_MODE_AUTO;
+      const userKey =
+        (typeof body.userKey === "string" && body.userKey.trim()) ||
+        this.getState("owner_sub") ||
+        instanceId;
+      this.setState("isp_egress_mode", ispMode);
+
+      const container = this.requireContainer();
+      if (!container.running) {
+        if (!body.wake) {
+          return Response.json({ ok: true, skipped: true });
+        }
+        try {
+          await this.ensureRunning(
+            instanceId,
+            typeof body.startUrl === "string" ? body.startUrl : null,
+            typeof body.publicOrigin === "string" ? body.publicOrigin : null,
+          );
+          this.recordInput();
+          await this.ensureAlarmScheduled();
+        } catch (err) {
+          return Response.json(
+            { ok: false, error: err instanceof Error ? err.message : String(err) },
+            { status: 500 },
+          );
+        }
+      }
+      const applied = await this.applyIspEgressConfig(instanceId, userKey, ispMode);
+      return Response.json(applied, {
+        status: applied.ok ? 200 : 500,
+        headers: { "Cache-Control": "no-store" },
+      });
     }
 
     if (url.pathname === "/_browsish/internal/tabs" && request.method === "GET") {
@@ -6119,6 +6478,7 @@ export class BrowsishContainer extends DurableObject<Env> {
     forwarded.headers.delete(TRUSTED_TS_VERSION_HEADER);
     forwarded.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
     forwarded.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
+    forwarded.headers.delete(TRUSTED_ISP_MODE_HEADER);
     forwarded.headers.delete(TRUSTED_OWNER_SUB_HEADER);
     forwarded.headers.delete(TRUSTED_TAB_HEADER);
     forwarded.headers.delete(TRUSTED_SITE_HEADER);
@@ -7895,6 +8255,7 @@ async function serveInstance(params: {
   doRequest.headers.delete(TRUSTED_TS_VERSION_HEADER);
   doRequest.headers.delete(TRUSTED_TS_AUTHKEY_HEADER);
   doRequest.headers.delete(TRUSTED_TS_EXIT_NODE_HEADER);
+  doRequest.headers.delete(TRUSTED_ISP_MODE_HEADER);
   doRequest.headers.delete(TRUSTED_OWNER_SUB_HEADER);
   doRequest.headers.delete(TRUSTED_VIEWER_NAME_HEADER);
   doRequest.headers.delete(TRUSTED_VIEWER_AVATAR_HEADER);
@@ -7951,12 +8312,17 @@ async function serveInstance(params: {
       innerPath === "/_browsish/boot" ||
       innerPath === "/_browsish/update")
   ) {
-    const acctTs = await env.BROWSISH_USERS.getByName(session.sub)
-      .getTailscaleInternalConfig()
-      .catch(() => null);
+    const userAccountStub = env.BROWSISH_USERS.getByName(session.sub);
+    const [acctTs, acctIsp] = await Promise.all([
+      userAccountStub.getTailscaleInternalConfig().catch(() => null),
+      userAccountStub.getIspEgressConfig().catch(() => null),
+    ]);
     if (ownedBySession) {
       await ensureUserQuota(env, session).catch(() => {});
       doRequest.headers.set(TRUSTED_OWNER_SUB_HEADER, session.sub);
+    }
+    if (acctIsp) {
+      doRequest.headers.set(TRUSTED_ISP_MODE_HEADER, acctIsp.mode);
     }
     if (acctTs && acctTs.version > 0) {
       doRequest.headers.set(TRUSTED_TS_VERSION_HEADER, String(acctTs.version));
@@ -8861,6 +9227,283 @@ export default {
               syncedRunning: synced.syncedCount,
               backendState: "Disconnected",
               egressIp: null,
+            },
+            { headers: { "Cache-Control": "no-store" } },
+          ),
+          resolved.setCookie,
+        );
+      }
+
+      return appendSetCookie(
+        Response.json({ error: "Method not allowed" }, { status: 405 }),
+        resolved.setCookie,
+      );
+    }
+
+    // --- Built-in WireGuard ISP egress API (zero per-user setup when ISP_EGRESS_POOL is set) ---
+    if (url.pathname === "/api/isp-egress" || url.pathname === "/api/isp-egress/ip") {
+      const resolved = await bouncer.getSession(request);
+      if (!resolved.user) {
+        return appendSetCookie(
+          Response.json(
+            { error: "Authentication required" },
+            { status: 401, headers: { "Cache-Control": "no-store" } },
+          ),
+          resolved.setCookie,
+        );
+      }
+      if (resolved.user.waitlisted) {
+        return appendSetCookie(
+          Response.json(
+            { error: "Account is on the waitlist" },
+            { status: 403, headers: { "Cache-Control": "no-store" } },
+          ),
+          resolved.setCookie,
+        );
+      }
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        if (!isSameOriginMutation(request, url)) {
+          return appendSetCookie(
+            Response.json({ error: "Cross-origin request rejected" }, { status: 403 }),
+            resolved.setCookie,
+          );
+        }
+      }
+
+      const pool = parseIspEgressPool(env.ISP_EGRESS_POOL);
+      const userStub = env.BROWSISH_USERS.getByName(resolved.user.sub);
+      const [pref, browser] = await Promise.all([
+        userStub.getIspEgressConfig(),
+        userStub.getBrowser(resolved.user.sub),
+      ]);
+
+      if (url.pathname === "/api/isp-egress/ip" && request.method === "GET") {
+        let ip: string | null = null;
+        if (browser) {
+          const st = await fetchContainerStatus(env, browser.instance_id);
+          if (st.running && !st.needsUpgrade) {
+            const stub = env.BROWSISH.getByName(browser.instance_id);
+            const res = await stub
+              .fetch(
+                new Request("http://container/_browsish/tailscale/ip", {
+                  method: "GET",
+                  headers: {
+                    [TRUSTED_INSTANCE_HEADER]: browser.instance_id,
+                    [TRUSTED_MODE_HEADER]: "rw",
+                  },
+                }),
+              )
+              .catch(() => null);
+            if (res && res.ok) {
+              const data = (await res.json().catch(() => ({}))) as { ip?: string | null };
+              ip = data.ip ?? null;
+            }
+          }
+        }
+        return appendSetCookie(
+          Response.json(
+            { ip, available: pool.peers.length > 0, mode: pref.mode },
+            { headers: { "Cache-Control": "no-store" } },
+          ),
+          resolved.setCookie,
+        );
+      }
+
+      if (url.pathname === "/api/isp-egress" && request.method === "GET") {
+        if (pool.peers.length === 0) {
+          return appendSetCookie(
+            Response.json(
+              {
+                available: false,
+                mode: pref.mode,
+                selectedPeer: null,
+                peers: [],
+                runningBrowsers: 0,
+                liveStatus: null,
+                egressIp: null,
+              },
+              { headers: { "Cache-Control": "no-store" } },
+            ),
+            resolved.setCookie,
+          );
+        }
+
+        const selectedPeer = selectIspPeerForUser(pool, resolved.user.sub, pref.mode);
+        const isRunning = browser
+          ? await fetchContainerStatus(env, browser.instance_id).then(
+              (s) => s.running && !s.needsUpgrade,
+            )
+          : false;
+
+        let liveStatus: WireGuardCtlStatus | null = null;
+        let egressIp: string | null = null;
+        let warning: string | null = null;
+
+        if (isRunning && browser) {
+          const stub = env.BROWSISH.getByName(browser.instance_id);
+          const statusRes = await stub
+            .fetch(
+              new Request("http://container/_browsish/isp-egress/status", {
+                method: "GET",
+                headers: {
+                  [TRUSTED_INSTANCE_HEADER]: browser.instance_id,
+                  [TRUSTED_MODE_HEADER]: "rw",
+                },
+              }),
+            )
+            .catch(() => null);
+          if (statusRes && statusRes.ok) {
+            liveStatus = (await statusRes.json().catch(() => null)) as WireGuardCtlStatus | null;
+          }
+          const needsLiveSync =
+            !liveStatus ||
+            (selectedPeer !== null &&
+              (!liveStatus.chromeRouted || liveStatus.peerId !== selectedPeer.id)) ||
+            (selectedPeer === null && liveStatus.chromeRouted);
+          if (needsLiveSync) {
+            const syncRes = await stub
+              .fetch(
+                new Request("http://container/_browsish/internal/isp-egress/sync", {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    [TRUSTED_INSTANCE_HEADER]: browser.instance_id,
+                    [TRUSTED_MODE_HEADER]: "rw",
+                  },
+                  body: JSON.stringify({
+                    userKey: resolved.user.sub,
+                    mode: pref.mode,
+                  }),
+                }),
+              )
+              .catch(() => null);
+            if (syncRes) {
+              const syncData = (await syncRes.json().catch(() => ({}))) as {
+                ok?: boolean;
+                status?: WireGuardCtlStatus;
+                egressIp?: string | null;
+                error?: string;
+              };
+              if (syncData.status) liveStatus = syncData.status;
+              if (syncData.egressIp !== undefined) egressIp = syncData.egressIp ?? null;
+              if (!syncRes.ok || syncData.ok === false) {
+                warning = syncData.error || "Built-in ISP egress handshake failed";
+              }
+            }
+          }
+        }
+
+        return appendSetCookie(
+          Response.json(
+            {
+              available: true,
+              mode: pref.mode,
+              selectedPeer: selectedPeer ? toPublicIspPeer(selectedPeer) : null,
+              peers: pool.peers.map(toPublicIspPeer),
+              runningBrowsers: isRunning ? 1 : 0,
+              liveStatus,
+              egressIp,
+              ...(warning ? { warning } : {}),
+            },
+            { headers: { "Cache-Control": "no-store" } },
+          ),
+          resolved.setCookie,
+        );
+      }
+
+      if (url.pathname === "/api/isp-egress" && request.method === "POST") {
+        if (pool.peers.length === 0) {
+          return appendSetCookie(
+            Response.json(
+              { error: "Built-in ISP egress pool is not configured on this deployment" },
+              { status: 400 },
+            ),
+            resolved.setCookie,
+          );
+        }
+        let body: { mode?: unknown } = {};
+        try {
+          body = (await request.json()) as { mode?: unknown };
+        } catch {
+          return appendSetCookie(
+            Response.json({ error: "Invalid JSON body" }, { status: 400 }),
+            resolved.setCookie,
+          );
+        }
+        const modeCheck = validateIspEgressMode(body.mode);
+        if (!modeCheck.ok) {
+          return appendSetCookie(
+            Response.json({ error: modeCheck.error }, { status: 400 }),
+            resolved.setCookie,
+          );
+        }
+        if (
+          modeCheck.value !== ISP_EGRESS_MODE_AUTO &&
+          modeCheck.value !== ISP_EGRESS_MODE_DIRECT &&
+          !pool.peers.some((p) => p.id === modeCheck.value)
+        ) {
+          return appendSetCookie(
+            Response.json({ error: `Unknown ISP egress peer '${modeCheck.value}'` }, { status: 400 }),
+            resolved.setCookie,
+          );
+        }
+
+        const updatedPref = await userStub.setIspEgressConfig(modeCheck.value);
+        const selectedPeer = selectIspPeerForUser(pool, resolved.user.sub, updatedPref.mode);
+        const isRunning = browser
+          ? await fetchContainerStatus(env, browser.instance_id).then(
+              (s) => s.running && !s.needsUpgrade,
+            )
+          : false;
+
+        let liveStatus: WireGuardCtlStatus | null = null;
+        let egressIp: string | null = null;
+        let warning: string | null = null;
+
+        if (isRunning && browser) {
+          const stub = env.BROWSISH.getByName(browser.instance_id);
+          const syncRes = await stub
+            .fetch(
+              new Request("http://container/_browsish/internal/isp-egress/sync", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  [TRUSTED_INSTANCE_HEADER]: browser.instance_id,
+                  [TRUSTED_MODE_HEADER]: "rw",
+                },
+                body: JSON.stringify({
+                  userKey: resolved.user.sub,
+                  mode: updatedPref.mode,
+                }),
+              }),
+            )
+            .catch(() => null);
+          if (syncRes) {
+            const syncData = (await syncRes.json().catch(() => ({}))) as {
+              ok?: boolean;
+              status?: WireGuardCtlStatus;
+              egressIp?: string | null;
+              error?: string;
+            };
+            if (syncData.status) liveStatus = syncData.status;
+            if (syncData.egressIp !== undefined) egressIp = syncData.egressIp ?? null;
+            if (!syncRes.ok || syncData.ok === false) {
+              warning = syncData.error || "Failed to apply built-in ISP egress";
+            }
+          }
+        }
+
+        return appendSetCookie(
+          Response.json(
+            {
+              available: true,
+              mode: updatedPref.mode,
+              selectedPeer: selectedPeer ? toPublicIspPeer(selectedPeer) : null,
+              peers: pool.peers.map(toPublicIspPeer),
+              runningBrowsers: isRunning ? 1 : 0,
+              liveStatus,
+              egressIp,
+              ...(warning ? { warning } : {}),
             },
             { headers: { "Cache-Control": "no-store" } },
           ),

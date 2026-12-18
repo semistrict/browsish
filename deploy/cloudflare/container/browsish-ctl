@@ -33,6 +33,18 @@ MCP_OUTPUT_DIR="/tmp/playwright-mcp"
 EXITD_PID_FILE="$RUN_DIR/exitd.pid"
 EXITD_PORT="${BROWSISH_EXIT_NODE_PORT:-4749}"
 
+WG_RUN_DIR="${BROWSISH_WG_RUN_DIR:-/run/wireguard}"
+WG_IFACE="${BROWSISH_WG_IFACE:-wg0}"
+WG_TABLE="54"
+WG_FWMARK="0xca6c"
+WG_FWMARK_PREF="4989"
+WG_ROUTE_PREF="5300"
+WG_BIN="${BROWSISH_WG_BIN:-wg}"
+WG_GO_BIN="${BROWSISH_WG_GO_BIN:-wireguard-go}"
+WG_PID_FILE="$WG_RUN_DIR/wireguard-go.pid"
+WG_META_FILE="$WG_RUN_DIR/meta.json"
+WG_CONF_FILE="$WG_RUN_DIR/$WG_IFACE.conf"
+
 stop_chrome() {
   if [ -f "$PID_FILE" ]; then
     local pid
@@ -164,9 +176,13 @@ ts_route_chrome() {
 ts_unroute_chrome() {
   local fam pref
   for fam in -4 -6; do
-    for pref in $TS_RULE_PREFS; do
-      while "$IP_BIN" "$fam" rule del pref "$pref" 2>/dev/null; do :; done
-    done
+    while "$IP_BIN" "$fam" rule del pref "$TS_BYPASS_PREF" 2>/dev/null; do :; done
+    # Keep shared non-Chrome base rules (4980-4990) if built-in WireGuard egress is still active.
+    if ! is_wg_routed; then
+      for pref in $TS_BASE_RULE_PREFS; do
+        while "$IP_BIN" "$fam" rule del pref "$pref" 2>/dev/null; do :; done
+      done
+    fi
   done
   "$IP_BIN" route flush cache 2>/dev/null || true
 }
@@ -617,6 +633,303 @@ exitd_stop() {
   done
 }
 
+is_wg_routed() {
+  "$IP_BIN" -4 rule show pref "$WG_ROUTE_PREF" 2>/dev/null | grep -q uidrange
+}
+
+wg_is_installed() {
+  command -v "$WG_BIN" >/dev/null 2>&1 || [ -x "$WG_BIN" ]
+}
+
+wg_iface_exists() {
+  "$IP_BIN" link show dev "$WG_IFACE" >/dev/null 2>&1
+}
+
+wg_stop_userspace() {
+  if [ -f "$WG_PID_FILE" ]; then
+    local pid
+    pid="$(cat "$WG_PID_FILE" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+          break
+        fi
+        sleep 0.1
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    fi
+  fi
+  rm -f "$WG_PID_FILE" "/var/run/wireguard/$WG_IFACE.sock" "$WG_RUN_DIR/$WG_IFACE.sock"
+}
+
+wg_down() {
+  local fam pref
+  for fam in -4 -6; do
+    while "$IP_BIN" "$fam" rule del pref "$WG_ROUTE_PREF" 2>/dev/null; do :; done
+    while "$IP_BIN" "$fam" rule del pref "$WG_FWMARK_PREF" 2>/dev/null; do :; done
+    "$IP_BIN" "$fam" route flush table "$WG_TABLE" 2>/dev/null || true
+  done
+  "$IP_BIN" link del dev "$WG_IFACE" 2>/dev/null || true
+  wg_stop_userspace
+  rm -f "$WG_CONF_FILE" "$WG_META_FILE"
+  if ! is_ts_running; then
+    for fam in -4 -6; do
+      for pref in $TS_BASE_RULE_PREFS; do
+        while "$IP_BIN" "$fam" rule del pref "$pref" 2>/dev/null; do :; done
+      done
+    done
+  fi
+  "$IP_BIN" route flush cache 2>/dev/null || true
+}
+
+# Read a WireGuard peer JSON payload on stdin, bring up wg0 (native kernel module first, falling
+# back to wireguard-go over /dev/net/tun), verify the cryptographic handshake completes before
+# adding pref 5300 -> table 54 so Chrome can never be blackholed.
+wg_up() {
+  local raw_json="$1"
+  wg_is_installed || { echo "wireguard-tools (wg) not installed" >&2; return 1; }
+  [ -n "$NODE_BIN" ] && [ -x "$NODE_BIN" ] || { echo "node not installed" >&2; return 1; }
+  mkdir -p "$WG_RUN_DIR"
+  wg_down
+  ts_install_base_rules
+
+  local parsed
+  parsed="$(printf '%s' "$raw_json" | "$NODE_BIN" -e '
+    const fs = require("node:fs");
+    let cfg = null;
+    try { cfg = JSON.parse(fs.readFileSync(0, "utf8")); } catch {}
+    if (!cfg || typeof cfg !== "object") process.exit(2);
+    const str = (v) => (typeof v === "string" ? v.trim() : "");
+    const clean = (v) => str(v).replace(/[|\r\n]/g, "");
+    const privateKey = str(cfg.privateKey);
+    const peerPublicKey = str(cfg.peerPublicKey);
+    const presharedKey = str(cfg.presharedKey);
+    const endpoint = str(cfg.endpoint);
+    const addresses = Array.isArray(cfg.addresses)
+      ? cfg.addresses.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())
+      : (typeof cfg.address === "string" ? cfg.address.split(",").map((x) => x.trim()).filter(Boolean) : []);
+    const allowedIps = Array.isArray(cfg.allowedIps) && cfg.allowedIps.length
+      ? cfg.allowedIps.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())
+      : ["0.0.0.0/0", "::/0"];
+    if (!privateKey || !peerPublicKey || !endpoint || addresses.length === 0) process.exit(2);
+    const mtu = Number.isInteger(cfg.mtu) && cfg.mtu >= 576 && cfg.mtu <= 1500 ? cfg.mtu : 1280;
+    const keepalive = Number.isInteger(cfg.persistentKeepalive) && cfg.persistentKeepalive >= 5 ? cfg.persistentKeepalive : 25;
+    const id = clean(cfg.id || "isp-default");
+    const label = clean(cfg.label || id);
+    const region = clean(cfg.region || "");
+    process.stdout.write([
+      id,
+      label,
+      region,
+      privateKey,
+      peerPublicKey,
+      presharedKey,
+      endpoint,
+      addresses.join(","),
+      allowedIps.join(","),
+      String(mtu),
+      String(keepalive),
+    ].join("|") + "\n");
+  ' 2>/dev/null)" || { echo "invalid WireGuard ISP egress configuration" >&2; return 1; }
+
+  local wg_id wg_label wg_region wg_priv wg_pub wg_psk wg_endpoint wg_addrs wg_allowed wg_mtu wg_keepalive
+  IFS='|' read -r wg_id wg_label wg_region wg_priv wg_pub wg_psk wg_endpoint wg_addrs wg_allowed wg_mtu wg_keepalive <<<"$parsed"
+
+  local backend="kernel"
+  if ! "$IP_BIN" link add dev "$WG_IFACE" type wireguard 2>/dev/null; then
+    backend="userspace"
+    if ! command -v "$WG_GO_BIN" >/dev/null 2>&1 && [ ! -x "$WG_GO_BIN" ]; then
+      echo "kernel wireguard unavailable and wireguard-go not installed" >&2
+      wg_down
+      return 1
+    fi
+    if [ "$WG_GO_BIN" = "wireguard-go" ] && [ ! -c /dev/net/tun ]; then
+      mkdir -p /dev/net && mknod /dev/net/tun c 10 200 2>/dev/null || true
+    fi
+    nohup "$WG_GO_BIN" -f "$WG_IFACE" </dev/null >"$WG_RUN_DIR/wireguard-go.log" 2>&1 &
+    printf '%s\n' "$!" > "$WG_PID_FILE"
+    local i ready=0
+    for i in $(seq 1 30); do
+      if wg_iface_exists; then
+        ready=1
+        break
+      fi
+      sleep 0.1
+    done
+    if [ "$ready" -ne 1 ]; then
+      echo "wireguard-go failed to bring up $WG_IFACE" >&2
+      wg_down
+      return 1
+    fi
+  fi
+
+  local fam
+  if [ "$backend" = "kernel" ]; then
+    for fam in -4 -6; do
+      while "$IP_BIN" "$fam" rule del pref "$WG_FWMARK_PREF" 2>/dev/null; do :; done
+      "$IP_BIN" "$fam" rule add pref "$WG_FWMARK_PREF" fwmark "$WG_FWMARK" lookup main 2>/dev/null || [ "$fam" = -6 ]
+    done
+  fi
+
+  (
+    umask 077
+    {
+      printf '[Interface]\n'
+      printf 'PrivateKey = %s\n' "$wg_priv"
+      if [ "$backend" = "kernel" ]; then
+        printf 'FwMark = %s\n' "$WG_FWMARK"
+      fi
+      printf '\n[Peer]\n'
+      printf 'PublicKey = %s\n' "$wg_pub"
+      if [ -n "$wg_psk" ]; then
+        printf 'PresharedKey = %s\n' "$wg_psk"
+      fi
+      printf 'Endpoint = %s\n' "$wg_endpoint"
+      printf 'AllowedIPs = %s\n' "$wg_allowed"
+      printf 'PersistentKeepalive = %s\n' "$wg_keepalive"
+    } > "$WG_CONF_FILE"
+  )
+
+  if ! "$WG_BIN" setconf "$WG_IFACE" "$WG_CONF_FILE" 2>"$WG_RUN_DIR/wg-setconf.err"; then
+    local set_err
+    set_err="$(tail -c 300 "$WG_RUN_DIR/wg-setconf.err" 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//' || true)"
+    rm -f "$WG_CONF_FILE"
+    wg_down
+    echo "${set_err:-wg setconf failed}" >&2
+    return 1
+  fi
+  rm -f "$WG_CONF_FILE"
+
+  local has_v4=0 has_v6=0 addr
+  IFS=',' read -r -a addr_list <<<"$wg_addrs"
+  for addr in "${addr_list[@]}"; do
+    if [[ "$addr" == *:* ]]; then
+      "$IP_BIN" -6 addr replace "$addr" dev "$WG_IFACE" 2>/dev/null && has_v6=1 || true
+    else
+      "$IP_BIN" -4 addr replace "$addr" dev "$WG_IFACE"
+      has_v4=1
+    fi
+  done
+
+  "$IP_BIN" link set dev "$WG_IFACE" mtu "$wg_mtu" up
+  if [ "$has_v4" -eq 1 ]; then
+    "$IP_BIN" -4 route replace default dev "$WG_IFACE" table "$WG_TABLE"
+  fi
+  if [ "$has_v6" -eq 1 ]; then
+    "$IP_BIN" -6 route replace default dev "$WG_IFACE" table "$WG_TABLE" 2>/dev/null || true
+  else
+    # Avoid IPv6 leaking around an IPv4-only ISP tunnel.
+    "$IP_BIN" -6 route replace unreachable default table "$WG_TABLE" 2>/dev/null || true
+  fi
+
+  # PersistentKeepalive triggers an immediate handshake initiation; wait up to 5s to prove
+  # bidirectional connectivity before routing Chrome (uid 1000) into table 54.
+  local hs=0 i line peer_hs
+  for i in $(seq 1 25); do
+    hs=0
+    while IFS=$'\t' read -r _pk peer_hs; do
+      if [ -n "${peer_hs:-}" ] && [ "$peer_hs" -gt 0 ] 2>/dev/null; then
+        hs="$peer_hs"
+        break
+      fi
+    done < <("$WG_BIN" show "$WG_IFACE" latest-handshakes 2>/dev/null || true)
+    if [ "$hs" -gt 0 ] 2>/dev/null; then
+      break
+    fi
+    sleep 0.2
+  done
+
+  if [ "$hs" -le 0 ] 2>/dev/null; then
+    wg_down
+    echo "WireGuard handshake timed out with ${wg_endpoint}; keeping direct egress" >&2
+    return 1
+  fi
+
+  local uid
+  uid="$(id -u "$CHROME_USER")"
+  for fam in -4 -6; do
+    while "$IP_BIN" "$fam" rule del pref "$WG_ROUTE_PREF" 2>/dev/null; do :; done
+    "$IP_BIN" "$fam" rule add pref "$WG_ROUTE_PREF" uidrange "$uid-$uid" lookup "$WG_TABLE" 2>/dev/null || [ "$fam" = -6 ]
+  done
+  "$IP_BIN" route flush cache 2>/dev/null || true
+
+  "$NODE_BIN" -e '
+    const fs = require("node:fs");
+    const [outPath, id, label, region, backend] = process.argv.slice(1);
+    fs.writeFileSync(outPath, JSON.stringify({
+      id,
+      label,
+      region: region || null,
+      backend,
+    }) + "\n");
+  ' "$WG_META_FILE" "$wg_id" "$wg_label" "$wg_region" "$backend"
+  return 0
+}
+
+wg_emit_status() {
+  local installed="false"
+  local running="false"
+  local chrome_routed="false"
+  local dump=""
+
+  if wg_is_installed; then
+    installed="true"
+  fi
+  if wg_iface_exists; then
+    running="true"
+    dump="$("$WG_BIN" show "$WG_IFACE" dump 2>/dev/null || true)"
+  fi
+  if [ "$running" = "true" ] && is_wg_routed; then
+    chrome_routed="true"
+  fi
+
+  if [ -n "$NODE_BIN" ] && [ -x "$NODE_BIN" ]; then
+    printf '%s' "$dump" | "$NODE_BIN" -e '
+      const fs = require("node:fs");
+      const [installed, running, chromeRouted, metaPath] = process.argv.slice(1);
+      let meta = {};
+      try { meta = JSON.parse(fs.readFileSync(metaPath, "utf8")); } catch {}
+      let dumpText = "";
+      try { dumpText = fs.readFileSync(0, "utf8"); } catch {}
+      let latestHandshake = null;
+      let rxBytes = 0;
+      let txBytes = 0;
+      const lines = dumpText.split(/\r?\n/).filter(Boolean);
+      // `wg show <iface> dump`: first line is interface, subsequent lines are peers:
+      // pubkey psk endpoint allowed-ips latest-handshake rx-bytes tx-bytes keepalive
+      for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].split("\t");
+        const hs = Number(cols[4] || 0);
+        const rx = Number(cols[5] || 0);
+        const tx = Number(cols[6] || 0);
+        if (Number.isFinite(hs) && hs > 0 && (latestHandshake === null || hs > latestHandshake)) {
+          latestHandshake = hs;
+        }
+        if (Number.isFinite(rx) && rx > 0) rxBytes += rx;
+        if (Number.isFinite(tx) && tx > 0) txBytes += tx;
+      }
+      process.stdout.write(JSON.stringify({
+        installed: installed === "true",
+        running: running === "true",
+        backend: running === "true" ? (meta.backend || null) : null,
+        chromeRouted: chromeRouted === "true",
+        peerId: running === "true" ? (meta.id || null) : null,
+        label: running === "true" ? (meta.label || null) : null,
+        region: running === "true" ? (meta.region || null) : null,
+        latestHandshake,
+        rxBytes,
+        txBytes,
+      }) + "\n");
+    ' "$installed" "$running" "$chrome_routed" "$WG_META_FILE"
+  else
+    printf '{"installed":%s,"running":%s,"backend":null,"chromeRouted":%s,"peerId":null,"label":null,"region":null,"latestHandshake":null,"rxBytes":0,"txBytes":0}\n' \
+      "$installed" "$running" "$chrome_routed"
+  fi
+}
+
 case "${1:-}" in
   quiesce)
     mkdir -p "$RUN_DIR"
@@ -625,6 +938,7 @@ case "${1:-}" in
     stop_chrome
     exitd_stop
     ts_stop_daemon
+    wg_down
     sync
     ;;
   exitd-stop)
@@ -758,8 +1072,39 @@ case "${1:-}" in
     rm -f "$TS_PROXY_MARKER" "$TS_STATE"
     ts_emit_status
     ;;
+  wg-up)
+    WG_PAYLOAD=""
+    if [ ! -t 0 ]; then
+      WG_PAYLOAD="$(cat)"
+    fi
+    if [ -z "$WG_PAYLOAD" ]; then
+      echo "missing WireGuard config JSON on stdin" >&2
+      wg_emit_status
+      exit 1
+    fi
+    if wg_up "$WG_PAYLOAD"; then
+      wg_emit_status
+    else
+      rc=$?
+      wg_emit_status
+      exit "$rc"
+    fi
+    ;;
+  wg-down)
+    wg_down
+    wg_emit_status
+    ;;
+  wg-status)
+    wg_emit_status
+    ;;
+  wg-ip)
+    IP="$(setpriv --reuid="$CHROME_USER" --regid="$CHROME_USER" --init-groups -- \
+      sh -c 'curl -fsS --max-time 8 https://api.ipify.org || curl -fsS --max-time 8 https://ifconfig.me/ip' \
+      2>/dev/null || true)"
+    printf '%s\n' "$IP"
+    ;;
   *)
-    echo "usage: browsish-ctl {quiesce|resume|mcp-ensure|mcp-stop|ts-ensure|ts-stop-daemon|ts-status|ts-connect|ts-sync-proxy|ts-exit-node|ts-ip|ts-disconnect}" >&2
+    echo "usage: browsish-ctl {quiesce|resume|mcp-ensure|mcp-stop|ts-ensure|ts-stop-daemon|ts-status|ts-connect|ts-sync-proxy|ts-exit-node|ts-ip|ts-disconnect|wg-up|wg-down|wg-status|wg-ip}" >&2
     exit 2
     ;;
 esac

@@ -66,11 +66,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tar \
     gzip \
     iproute2 \
+    wireguard-tools \
+    wireguard-go \
     xfsprogs \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd -r -g 1000 browsish \
   && useradd -r -u 1000 -g browsish -m -d /home/browsish -s /usr/sbin/nologin browsish \
-  && mkdir -p /data/profile /data/tailscale /run/browsish /run/tailscale /opt/browsish /opt/browsish-mcp /tmp/playwright-mcp /home/browsish/.config /home/browsish/.cache \
+  && mkdir -p /data/profile /data/tailscale /run/browsish /run/tailscale /run/wireguard /opt/browsish /opt/browsish-mcp /tmp/playwright-mcp /home/browsish/.config /home/browsish/.cache \
   && chown -R browsish:browsish /data/profile /tmp/playwright-mcp /home/browsish
 
 COPY --from=binaries /out/tools/ /usr/local/bin/

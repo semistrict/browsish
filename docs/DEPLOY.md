@@ -183,3 +183,34 @@ Per-instance control endpoints (under `/i/<token>/`):
 - `POST /_browsish/snapshot` (`rw` only) — capture an immediate live checkpoint snapshot
 - `POST /_browsish/sleep` (`rw` only) — cleanly quiesce Chromium, snapshot, and stop the container immediately
 - `GET /_browsish/tailscale/status`, `POST /_browsish/tailscale/connect`, `POST /_browsish/tailscale/exit-node`, `GET /_browsish/tailscale/ip`, `POST /_browsish/tailscale/disconnect` (`rw` only) — attach the browser container to a Tailscale tailnet and route browsing through a residential exit node. `tailscaled` runs in kernel networking mode (a `tailscale0` device): policy rules on Chrome's user send only Chrome's traffic (TCP, QUIC, DNS, WebRTC) through the exit node, so sites see a Linux kernel's TCP/IP stack, while cladefs' R2 traffic and the Worker's connections keep the container's own route (`container/browsish-ctl`)
+- `GET /api/isp-egress`, `POST /api/isp-egress`, `GET /api/isp-egress/ip` — operator-managed built-in WireGuard ISP egress (`ISP_EGRESS_POOL` optional Worker secret). When set, every browser automatically brings up `wg0` on boot (kernel WireGuard when available, falling back to `wireguard-go` over `/dev/net/tun`) and routes Chrome (`uid 1000`) through table 54 (`pref 5300`, below Desktop Exit Node `5050` and Tailscale `5210–5270`) only after verifying the WireGuard handshake completes, so an unreachable gateway fails safely back to direct egress.
+
+### Built-in ISP WireGuard Egress (`ISP_EGRESS_POOL`)
+
+To give every signed-in user a sticky ISP IP with zero per-user Tailscale setup, store an optional `ISP_EGRESS_POOL` secret on the `browsish` Worker (never commit keys to the repo). It accepts either:
+
+1. A standard WireGuard `.conf` file (quickest for a single ISP exit box or static residential WireGuard provider), or
+2. A JSON array (or `{ "peers": [...], "defaultId": "..." }`) of peer objects for multi-region or `/24` pools:
+
+```json
+[
+  {
+    "id": "us-east-isp",
+    "label": "US East (ISP)",
+    "region": "New York, US",
+    "publicIp": "203.0.113.10",
+    "privateKey": "<client-base64-private-key>",
+    "address": "10.66.0.2/32",
+    "peerPublicKey": "<server-base64-public-key>",
+    "endpoint": "203.0.113.10:51820"
+  }
+]
+```
+
+Upload it to the deployed Worker (takes effect on the next container boot or live via the Egress panel):
+
+```bash
+cd deploy/cloudflare
+PAYLOAD="$(cat /path/to/isp-egress-pool.json)" # or wg0.conf
+pnpm exec cf workers secrets update --worker browsish --name ISP_EGRESS_POOL --type secret_text --text "$PAYLOAD"
+```

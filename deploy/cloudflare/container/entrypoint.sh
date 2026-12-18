@@ -16,7 +16,7 @@ PORT="${BROWSISH_PORT:-4747}"
 EXITD_PORT="${BROWSISH_EXIT_NODE_PORT:-4749}"
 EXITD_PID_FILE="$RUN_DIR/exitd.pid"
 
-mkdir -p "$PROFILE_DIR" "$TS_DIR" "$RUN_DIR" "$CACHE_DIR" /run/tailscale /home/browsish/.config /home/browsish/.cache
+mkdir -p "$PROFILE_DIR" "$TS_DIR" "$RUN_DIR" "$CACHE_DIR" /run/tailscale /run/wireguard /home/browsish/.config /home/browsish/.cache
 chown -R browsish:browsish "$PROFILE_DIR" "$CACHE_DIR" /home/browsish
 # Always clear quiesce marker on container boot (e.g. when restored from an idle snapshot).
 rm -f "$QUIESCE_FILE" "$PID_FILE"
@@ -46,6 +46,18 @@ if [ "${BROWSISH_WAIT_FOR_MIGRATION:-0}" = "1" ]; then
   done
   rm -f "$MIGRATION_READY_FILE"
 fi
+
+# Built-in ISP WireGuard egress (zero user setup when ISP_EGRESS_POOL is configured on the Worker).
+# Runs before Chrome launches; if the handshake fails, wg-up cleans up and leaves Chrome on direct
+# egress. Unset BROWSISH_WG_CONFIG immediately so Chrome never inherits the private key.
+if [ -n "${BROWSISH_WG_CONFIG:-}" ] && command -v wg >/dev/null 2>&1; then
+  if printf '%s\n' "$BROWSISH_WG_CONFIG" | /usr/local/bin/browsish-ctl wg-up >/dev/null; then
+    echo "Built-in ISP WireGuard egress connected on boot" >&2
+  else
+    echo "warning: Built-in ISP WireGuard egress failed on boot; continuing with direct egress" >&2
+  fi
+fi
+unset BROWSISH_WG_CONFIG
 
 # Auto-attach account-wide Tailscale before first Chrome launch if configured via env.
 # Always run ts-boot-connect when BROWSISH_TS_AUTHKEY is present (even if /data/tailscale has
@@ -89,6 +101,7 @@ on_term() {
   stop_child
   /usr/local/bin/browsish-ctl exitd-stop 2>/dev/null || true
   /usr/local/bin/browsish-ctl ts-stop-daemon 2>/dev/null || true
+  /usr/local/bin/browsish-ctl wg-down >/dev/null 2>&1 || true
   sync || true
   # Stopped without the Worker detaching the volume first (the host stopping the container), or
   # after a detach whose upload failed: unmount it and upload what is left, so the next

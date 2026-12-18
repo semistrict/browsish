@@ -62,6 +62,12 @@ export type AccountTailscalePublicConfig = {
   updatedAt: number;
 };
 
+export type AccountIspEgressConfig = {
+  mode: string;
+  version: number;
+  updatedAt: number;
+};
+
 function maskTailscaleKey(authKey: string): string | null {
   if (!authKey) return null;
   if (authKey.length <= 14) return `${authKey.slice(0, 6)}••••`;
@@ -519,6 +525,40 @@ export class BrowsishUser extends DurableObject<Record<string, unknown>> {
     };
     this.setAuthValue("tailscale_config", JSON.stringify(next));
     return this.toPublicTailscale(next);
+  }
+
+  async getIspEgressConfig(): Promise<AccountIspEgressConfig> {
+    const raw = this.getAuthValue("isp_egress_config");
+    if (!raw) {
+      return { mode: "auto", version: 0, updatedAt: 0 };
+    }
+    try {
+      const parsed = JSON.parse(raw) as Partial<AccountIspEgressConfig>;
+      const mode = typeof parsed.mode === "string" && parsed.mode.trim() ? parsed.mode.trim() : "auto";
+      const version =
+        typeof parsed.version === "number" && Number.isFinite(parsed.version)
+          ? Math.max(0, Math.floor(parsed.version))
+          : 0;
+      const updatedAt =
+        typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt)
+          ? parsed.updatedAt
+          : 0;
+      return { mode, version, updatedAt };
+    } catch {
+      return { mode: "auto", version: 0, updatedAt: 0 };
+    }
+  }
+
+  async setIspEgressConfig(mode: string): Promise<AccountIspEgressConfig> {
+    const current = await this.getIspEgressConfig();
+    const cleaned = mode.trim() || "auto";
+    const next: AccountIspEgressConfig = {
+      mode: cleaned,
+      version: current.version + 1,
+      updatedAt: Date.now(),
+    };
+    this.setAuthValue("isp_egress_config", JSON.stringify(next));
+    return next;
   }
 
   async saveRecording(record: UserRecordingRecord): Promise<UserRecordingRecord> {
