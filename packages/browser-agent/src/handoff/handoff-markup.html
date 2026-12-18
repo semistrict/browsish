@@ -54,7 +54,12 @@
       </li>
     </ol>
 
-    <p id="slow-note" class="slow-note hidden" role="status"></p>
+    <div id="status-slot" class="handoff-slot">
+      <p id="slow-note" class="slow-note hidden" role="status"></p>
+      <div id="done-panel" class="done-panel hidden">
+        <a id="open-link" class="btn btn-primary" rel="noreferrer">Open Browsish now</a>
+      </div>
+    </div>
 
     <div id="error-panel" class="error-panel hidden" role="alert">
       <div id="error-title" class="error-title">Couldn’t open in Browsish</div>
@@ -64,10 +69,6 @@
         <button id="connect-btn" class="btn btn-primary hidden" type="button">Connect Browsish</button>
         <button id="close-error-btn" class="btn btn-secondary" type="button">Close tab</button>
       </div>
-    </div>
-
-    <div id="done-panel" class="done-panel hidden">
-      <a id="open-link" class="btn btn-primary" rel="noreferrer">Open Browsish now</a>
     </div>
 
     <footer id="handoff-foot" class="handoff-foot">

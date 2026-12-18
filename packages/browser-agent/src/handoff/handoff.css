@@ -69,9 +69,10 @@ body {
 
 .handoff-shell {
   min-height: 100vh;
-  display: grid;
-  place-items: center;
-  padding: 24px 16px;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: clamp(40px, 14vh, 140px) 16px 32px;
 }
 
 .handoff-card {
@@ -212,11 +213,15 @@ body {
 
 .site-title {
   font-size: 13.5px;
+  line-height: 20px;
+  min-height: 20px;
   font-weight: 600;
 }
 
 .site-host {
   font-size: 12px;
+  line-height: 17px;
+  min-height: 17px;
   color: var(--text-secondary);
 }
 
@@ -332,6 +337,8 @@ body {
 
 .step-title {
   font-size: 13.5px;
+  line-height: 20px;
+  min-height: 20px;
   font-weight: 500;
   color: var(--text-tertiary);
   transition: color 180ms ease;
@@ -353,6 +360,11 @@ body {
 
 .step-sub {
   font-size: 12px;
+  line-height: 17px;
+  min-height: 17px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-tertiary);
 }
 
@@ -361,14 +373,28 @@ body {
   color: var(--text-secondary);
 }
 
+/* Reserved slot for cold-start hints and completion CTA so progress transitions never shift layout */
+.handoff-slot {
+  margin: 0 20px 16px;
+  min-height: 56px;
+  display: flex;
+  align-items: center;
+}
+
+.handoff-slot:has(+ .error-panel:not(.hidden)) {
+  display: none;
+}
+
 /* Contextual reassurance for cold starts */
 .slow-note {
-  margin: 0 20px 16px;
+  width: 100%;
+  margin: 0;
   padding: 9px 12px;
   border-radius: 10px;
   background: var(--surface-sunken);
   box-shadow: inset 0 0 0 0.5px var(--separator);
   font-size: 12px;
+  line-height: 1.45;
   color: var(--text-secondary);
 }
 
@@ -402,7 +428,8 @@ body {
 }
 
 .done-panel {
-  padding: 0 20px 16px;
+  width: 100%;
+  padding: 0;
   display: flex;
 }
 
@@ -473,6 +500,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-height: 41px;
   padding: 12px 20px;
   border-top: 0.5px solid var(--separator);
   background: var(--surface-sunken);

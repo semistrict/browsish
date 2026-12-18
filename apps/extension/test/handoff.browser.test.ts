@@ -179,7 +179,12 @@ describe("extension handoff page in Chromium", () => {
     expect(await page.locator('.step[data-step="capturing"]').getAttribute("data-status")).toBe("active");
     expect(await page.locator("#slow-note").isVisible()).toBe(false);
 
-    // Move to connecting with a 5-second stage duration -> cold-start note appears!
+    const cardBoxInitial = await page.locator(".handoff-card").boundingBox();
+    const stepsBoxInitial = await page.locator("#steps").boundingBox();
+    expect(cardBoxInitial).not.toBeNull();
+    expect(stepsBoxInitial).not.toBeNull();
+
+    // Move to connecting with a 5-second stage duration -> cold-start note appears with zero layout shift!
     await pushProgress(page, {
       ...initial,
       stage: "connecting",
@@ -195,8 +200,10 @@ describe("extension handoff page in Chromium", () => {
     expect(await page.locator("#slow-note").isVisible()).toBe(true);
     expect(await page.locator("#slow-note").textContent()).toContain("cold starts usually take 15–30 seconds");
     expect(await page.title()).toContain("Starting Browsish");
+    expect(await page.locator(".handoff-card").boundingBox()).toEqual(cardBoxInitial);
+    expect(await page.locator("#steps").boundingBox()).toEqual(stepsBoxInitial);
 
-    // Move to uploading -> connecting becomes done
+    // Move to uploading -> connecting becomes done, slow-note hides with zero layout shift
     await pushProgress(page, {
       ...initial,
       stage: "uploading",
@@ -206,8 +213,10 @@ describe("extension handoff page in Chromium", () => {
     });
     expect(await page.locator('.step[data-step="connecting"]').getAttribute("data-status")).toBe("done");
     expect(await page.locator('.step[data-step="uploading"]').getAttribute("data-status")).toBe("active");
+    expect(await page.locator(".handoff-card").boundingBox()).toEqual(cardBoxInitial);
+    expect(await page.locator("#steps").boundingBox()).toEqual(stepsBoxInitial);
 
-    // Move to opening -> open link is populated
+    // Move to opening -> open link is populated with zero layout shift
     await pushProgress(page, {
       ...initial,
       stage: "opening",
@@ -218,6 +227,8 @@ describe("extension handoff page in Chromium", () => {
     });
     expect(await page.locator("#done-panel").isVisible()).toBe(true);
     expect(await page.locator("#open-link").getAttribute("href")).toBe("https://browsish.example.com/i/tok_ok/");
+    expect(await page.locator(".handoff-card").boundingBox()).toEqual(cardBoxInitial);
+    expect(await page.locator("#steps").boundingBox()).toEqual(stepsBoxInitial);
     await page.close();
   });
 
