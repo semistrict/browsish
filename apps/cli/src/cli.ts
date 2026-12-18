@@ -638,7 +638,7 @@ export async function runCli(
           return 0;
 
         case "browsish":
-          return await runBrowsishCommand(client, rest, { cmd, json: globals.json, io });
+          return await runBrowsishCommand(client, globals.commandArgv, { cmd, json: globals.json, io });
 
         case "browsers": {
           const browsers = await client.listBrowsers();

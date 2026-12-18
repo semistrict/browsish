@@ -21,7 +21,7 @@ async function setup(tabSharing: "chosen" | "everyTab") {
   const runtime = createPageRuntimeClient(platform);
   const connection: Connection = {
     status: "connected", upgradeRequired: null, ensureConnected: async () => {},
-    disconnect() {}, send: vi.fn(() => true),
+    checkHealth() {}, disconnect() {}, send: vi.fn(() => true),
   };
   const indicators = createActivityIndicators(ctx, () => "connected");
   const sharedTabs = createSharedTabs(ctx, { connection, indicators, runtime });

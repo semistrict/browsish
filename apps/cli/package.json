@@ -1,6 +1,6 @@
 {
   "name": "@semistrict/loopin",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Open-source post-quantum end-to-end encrypted CLI and local stdio MCP bridge for loopin",
   "license": "BSD-3-Clause",
   "publishConfig": {

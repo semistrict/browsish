@@ -212,7 +212,7 @@ export class FakeBrowser {
     };
   }
 
-  private emitUpdated(tab: FakeTab, change: TabChangeInfo): void {
+  emitUpdated(tab: FakeTab, change: TabChangeInfo): void {
     for (const listener of this.updatedListeners) listener(tab.tabId, change, this.info(tab));
   }
 

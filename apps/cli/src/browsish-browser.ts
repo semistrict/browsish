@@ -260,10 +260,8 @@ export class BrowsishBrowserBridge {
           type: "tab_opened",
           tabId,
           shareId,
-          browserSessionId: after.browser.instanceId,
-          url: createdTab?.url || url,
-          title: createdTab?.title || url,
           activeTabGranted: true,
+          note: "Ready for a snapshot.",
         },
       };
     } catch (err) {
