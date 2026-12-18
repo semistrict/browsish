@@ -94,7 +94,7 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     deviceBouncer: session.deviceBouncer,
     onApproved: () => connection.ensureConnected(),
   });
-  const browsish = createBrowsishHandoff(ctx, { session });
+  const browsish = createBrowsishHandoff(ctx, { session, deviceLogin });
   const requests = createRequestHandler(ctx, {
     connection,
     session,

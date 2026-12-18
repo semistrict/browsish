@@ -646,6 +646,15 @@ describe("Browsish E2EE session handoff", () => {
           expect(form.get("client_id")).toBe("https://loopin.example.com");
           expect(form.get("subject_token")).toBe("brt_loopin_shared");
           expect(form.get("resource")).toBe(BROWSISH_URL);
+          if (form.get("requested_token_type") === "urn:bouncer:token-type:handoff_code") {
+            return Response.json({
+              access_token: "bhc_web_handoff_123",
+              issued_token_type: "urn:bouncer:token-type:handoff_code",
+              token_type: "N_A",
+              expires_in: 60,
+              scope: "openid offline_access",
+            });
+          }
           return Response.json({
             access_token: "bat_delegated_browsish",
             issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
@@ -670,7 +679,7 @@ describe("Browsish E2EE session handoff", () => {
             ok: true,
             tabId: 42,
             url: "https://app.example.com/inbox",
-            openUrl: `${BROWSISH_URL}/i/tok_sso/`,
+            openUrl: `${BROWSISH_URL}/b/`,
             seeded: { cookies: 1, localStorage: 1, sessionStorage: 1, indexedDbDatabases: 1 },
           });
         }
@@ -693,7 +702,11 @@ describe("Browsish E2EE session handoff", () => {
 
     const res = await browser.request({ type: "browsish_handoff", payload: samplePayload() });
     expect(res.ok).toBe(true);
-    expect(exchangeForms).toHaveLength(1);
-    expect(browser.createdTabs).toEqual([`${BROWSISH_URL}/i/tok_sso/`]);
+    expect(exchangeForms).toHaveLength(2);
+    expect(exchangeForms[0]!.get("requested_token_type")).toBeNull();
+    expect(exchangeForms[1]!.get("requested_token_type")).toBe("urn:bouncer:token-type:handoff_code");
+    expect(browser.createdTabs).toEqual([
+      `${BROWSISH_URL}/auth/handoff?code=bhc_web_handoff_123&return_to=%2Fb%2F`,
+    ]);
   });
 });

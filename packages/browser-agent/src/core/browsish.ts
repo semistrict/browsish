@@ -25,6 +25,7 @@ import type {
 } from "../agent-api";
 import { isDeviceSession, type DeviceSession, type PendingDeviceLogin, type TabDescriptor } from "../state/store";
 import type { AgentContext } from "./context";
+import type { DeviceLogin } from "./device-login";
 import { authResultToDeviceSession, isRefusal, type SessionManager } from "./session";
 
 const SESSION_REFRESH_MARGIN_MS = 60_000;
@@ -155,7 +156,7 @@ async function readErrorBody(res: Response): Promise<{ error?: string; code?: st
 
 export function createBrowsishHandoff(
   ctx: AgentContext,
-  deps: { session?: SessionManager } = {},
+  deps: { session?: SessionManager; deviceLogin?: DeviceLogin } = {},
 ): BrowsishHandoff {
   const { store, config, platform } = ctx;
   const browsishBouncer = new BouncerDeviceClient({
@@ -329,6 +330,56 @@ export function createBrowsishHandoff(
       cachedDelegatedToken = null;
       if (isRefusal(err)) return null;
       throw new Error("Unable to authenticate with Browsish. Please check your connection.");
+    }
+  };
+
+  /**
+   * Turns a Browsish `openUrl` (e.g. `https://browsish.semistrict.com/b/`) into a single-use
+   * authenticated `/auth/handoff?code=bhc_...&return_to=...` launch URL using the user's unified
+   * Loopin session, so opening the tab signs the browser directly into Browsish without a second
+   * login screen. Falls back to `openUrl` if no delegated Loopin session is present or minting
+   * fails for a non-cancellation reason.
+   */
+  const buildAuthenticatedOpenUrl = async (
+    openUrl: string,
+    signal?: AbortSignal,
+  ): Promise<string> => {
+    if (!deps.session) return openUrl;
+    let parsedOpen: URL;
+    let browsishOrigin: string;
+    try {
+      parsedOpen = new URL(openUrl);
+      browsishOrigin = new URL(config.browsishUrl).origin;
+    } catch {
+      return openUrl;
+    }
+    if (parsedOpen.origin !== browsishOrigin) return openUrl;
+
+    const { session: stored } = await store.read();
+    if (!isDeviceSession(stored) || !hasDelegatedResource(stored.delegatedResources, config.browsishUrl)) {
+      return openUrl;
+    }
+    const live = (await deps.session.getValidSession()) ?? stored;
+    if (!isDeviceSession(live) || !hasDelegatedResource(live.delegatedResources, config.browsishUrl)) {
+      return openUrl;
+    }
+
+    try {
+      const { code } = await deps.session.deviceBouncer.createHandoffCode({
+        refreshToken: live.refreshToken,
+        resource: browsishOrigin,
+        signal,
+      });
+      const returnTo = `${parsedOpen.pathname}${parsedOpen.search}${parsedOpen.hash}` || "/b/";
+      const handoffUrl = new URL("/auth/handoff", browsishOrigin);
+      handoffUrl.searchParams.set("code", code);
+      handoffUrl.searchParams.set("return_to", returnTo);
+      return handoffUrl.toString();
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err)) {
+        throw new BrowsishHandoffCancelledError();
+      }
+      return openUrl;
     }
   };
 
@@ -713,6 +764,9 @@ export function createBrowsishHandoff(
       const response = await uploadPayload(captureOutcome.payload, pubkeyOutcome.value, controller.signal);
       if (controller.signal.aborted) throw new BrowsishHandoffCancelledError();
 
+      const launchUrl = await buildAuthenticatedOpenUrl(response.openUrl, controller.signal);
+      if (controller.signal.aborted) throw new BrowsishHandoffCancelledError();
+
       const completed: LastBrowsishHandoff = {
         url: captureOutcome.payload.url,
         openUrl: response.openUrl,
@@ -724,7 +778,7 @@ export function createBrowsishHandoff(
 
       setProgress(handoffId, {
         stage: "opening",
-        openUrl: response.openUrl,
+        openUrl: launchUrl,
         seeded: response.seeded,
         warnings: captureOutcome.payload.warnings ?? [],
       });
@@ -734,14 +788,14 @@ export function createBrowsishHandoff(
 
       if (handoffTabId !== undefined) {
         try {
-          await platform.tabs.navigate(handoffTabId, response.openUrl);
+          await platform.tabs.navigate(handoffTabId, launchUrl);
         } catch {
           if (!controller.signal.aborted) {
-            await platform.tabs.create(response.openUrl);
+            await platform.tabs.create(launchUrl);
           }
         }
       } else {
-        await platform.tabs.create(response.openUrl);
+        await platform.tabs.create(launchUrl);
       }
 
       if (!controller.signal.aborted) {
@@ -791,6 +845,15 @@ export function createBrowsishHandoff(
     },
 
     async startLogin() {
+      // Unified auth: always run the single Loopin+Browsish Bouncer login so the user never has
+      // two separate accounts or device sessions.
+      if (deps.deviceLogin) {
+        cachedDelegatedToken = null;
+        await store.saveBrowsishSession(null);
+        await store.savePendingBrowsishLogin(null);
+        await deps.deviceLogin.start();
+        return;
+      }
       const identity = await store.getOrCreateBrowserIdentity();
       const deviceKeys = buildBrowserDeviceKeys(identity);
       const res = await browsishBouncer.startDeviceLogin({
@@ -817,6 +880,9 @@ export function createBrowsishHandoff(
     async cancelLogin() {
       stop();
       await store.savePendingBrowsishLogin(null);
+      if (deps.deviceLogin) {
+        await deps.deviceLogin.cancel();
+      }
     },
 
     async resumeLoginIfPending() {
@@ -867,6 +933,7 @@ export function createBrowsishHandoff(
       ctx.lastError = null;
       const prepared = await prepareSessionAndPubkey({ allowCache: false });
       const response = await uploadPayload(payload, prepared);
+      const launchUrl = await buildAuthenticatedOpenUrl(response.openUrl);
 
       lastHandoff = {
         url: payload.url,
@@ -875,7 +942,7 @@ export function createBrowsishHandoff(
         warnings: payload.warnings ?? [],
         at: Date.now(),
       };
-      await platform.tabs.create(response.openUrl);
+      await platform.tabs.create(launchUrl);
       return lastHandoff;
     },
 

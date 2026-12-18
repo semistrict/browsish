@@ -137,17 +137,25 @@ export function resolveBrowsishAppearance(
  * key: the SDK then refuses every Bouncer route and session read loudly, while routes that need
  * no Bouncer (signed instance URLs) keep working.
  */
-function resolveTrustedClients(env: BouncerEnv, normalizedOrigin: string, privateApp: boolean): string[] {
-  if (privateApp) return [];
+/**
+ * The Loopin origin Browsish delegates to and trusts (`LOOPIN_ORIGIN`, default
+ * `https://loopin.semistrict.com`), or `null` for private apps or invalid/self origins.
+ */
+export function resolveLoopinOrigin(
+  env: BouncerEnv,
+  normalizedOrigin: string,
+  privateApp: boolean,
+): string | null {
+  if (privateApp) return null;
   const raw = (env.LOOPIN_ORIGIN ?? "").trim() || DEFAULT_LOOPIN_ORIGIN;
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== "https:" || parsed.port !== "" || parsed.origin === normalizedOrigin) {
-      return [];
+      return null;
     }
-    return [parsed.origin];
+    return parsed.origin;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -158,7 +166,8 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
   const privateApp = isPrivateOrigin(url);
   const waitlistMode: WaitlistMode =
     env.BOUNCER_WAITLIST_MODE?.trim().toLowerCase() === "app" ? "app" : "bouncer";
-  const trustedClients = resolveTrustedClients(env, normalizedOrigin, privateApp);
+  const loopinOrigin = resolveLoopinOrigin(env, normalizedOrigin, privateApp);
+  const trustedClients = loopinOrigin ? [loopinOrigin] : [];
   return {
     issuer: resolveIssuer(env),
     origin: normalizedOrigin,
@@ -182,6 +191,7 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
       basePath: AUTH_BASE_PATH,
       errorPath: SIGN_IN_ERROR_PATH,
       deviceLogin: true,
+      ...(trustedClients.length > 0 ? { additionalResources: trustedClients } : {}),
       ...(privateApp
         ? {}
         : {

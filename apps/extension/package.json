@@ -1,6 +1,6 @@
 {
   "name": "@loopin/extension",
-  "version": "0.13.3",
+  "version": "0.13.4",
   "license": "BSD-3-Clause",
   "private": true,
   "type": "module",

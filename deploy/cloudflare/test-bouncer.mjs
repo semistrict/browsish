@@ -92,6 +92,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
       basePath: "/auth",
       errorPath: "/",
       deviceLogin: true,
+      additionalResources: ["https://loopin.semistrict.com"],
       protectedResource: {
         resource: `${ORIGIN}/mcp`,
         scopesSupported: ["openid", "offline_access"],
@@ -746,6 +747,59 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   const post = await client.handleRequest(new Request(url, { method: "POST" }));
   assert.equal(post.status, 405);
   assert.equal(post.headers.get("Allow"), "GET, HEAD");
+}
+
+// 8. Cross-app delegation + seamless web handoff (/auth/handoff)
+{
+  const bouncer = new FakeBouncer();
+  const cfg = resolveBouncerConfig(envWith(), ORIGIN);
+  assert.deepEqual(cfg.web?.additionalResources, ["https://loopin.semistrict.com"]);
+  const client = new BouncerClient({ ...cfg, fetch: bouncer.fetch, cache: createBouncerClientCache() });
+  const nowSec = Math.floor(Date.now() / 1000);
+  let handoffForm = null;
+  bouncer.onToken = (form) => {
+    handoffForm = Object.fromEntries(form.entries());
+    return Response.json({
+      access_token: "at_handoff",
+      id_token: bouncer.signIdToken({
+        aud: ORIGIN,
+        sub: "usr_handoff",
+        iat: nowSec,
+        exp: nowSec + 3600,
+        app_role: "member",
+        role: "member",
+        roles: ["member"],
+        waitlisted: false,
+        given_name: "Ada",
+        family_name: "Lovelace",
+        name: "Ada Lovelace",
+      }),
+      refresh_token: "rt_handoff",
+      expires_in: 3600,
+    });
+  };
+  const handoff = await client.handleRequest(
+    new Request(`${ORIGIN}/auth/handoff?code=bhc_loopin_123&return_to=%2Fb%2F`, {
+      headers: { "Sec-Fetch-Dest": "document" },
+    }),
+  );
+  assert.equal(handoff.status, 302);
+  assert.equal(handoff.headers.get("Location"), `${ORIGIN}/b/`);
+  assert.equal(handoff.headers.get("Referrer-Policy"), "no-referrer");
+  assert.equal(handoffForm.grant_type, "urn:bouncer:grant-type:handoff_code");
+  assert.equal(handoffForm.code, "bhc_loopin_123");
+  assert.equal(handoffForm.additional_resources, "https://loopin.semistrict.com");
+  const sessionCookie = handoff.headers
+    .getSetCookie()
+    .find((c) => c.startsWith("__Host-bouncer_session="));
+  assert.ok(sessionCookie, "expected __Host-bouncer_session cookie from /auth/handoff");
+  const session = await client.getSession(
+    new Request(`${ORIGIN}/b/`, { headers: { cookie: sessionCookie.split(";")[0] } }),
+  );
+  assert.equal(session.user?.sub, "usr_handoff");
+  assert.equal(session.user?.firstName, "Ada");
+  assert.equal(session.user?.lastName, "Lovelace");
+  assert.equal(session.user?.name, "Ada Lovelace");
 }
 
 console.log("ALL Bouncer OIDC + auth + UI tests passed!");

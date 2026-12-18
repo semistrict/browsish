@@ -82,6 +82,7 @@ import {
   formatBouncerDisplayName,
   mcpBearerResource,
   MCP_RESOURCE_PATH,
+  resolveLoopinOrigin,
   type BouncerEnv,
 } from "./bouncer";
 import {
@@ -8048,6 +8049,40 @@ async function serveOwnerBrowser(
   }
   if (isPageLoad) {
     ctx.waitUntil(userStub.touchBrowser(resolved.user.sub).catch(() => null));
+    const loopinOrigin = resolveLoopinOrigin(env, url.origin, bouncer.privateApp);
+    if (loopinOrigin && !resolved.actor) {
+      const containerStub = env.BROWSISH.getByName(ensured.instance.instance_id);
+      const user = resolved.user;
+      ctx.waitUntil(
+        (async () => {
+          try {
+            if (!(await containerStub.needsLoopinAuth(user.sub))) return;
+            const exchanged = await bouncer.exchangeSessionForApp(request, {
+              resource: loopinOrigin,
+            });
+            await containerStub.setLoopinAuth({
+              user: {
+                sub: user.sub,
+                ...(user.name ? { name: user.name } : {}),
+                ...(user.avatar?.url ? { avatarUrl: user.avatar.url } : {}),
+                role: user.role,
+                roles: user.roles,
+                permissions: user.permissions,
+                appRole: user.appRole,
+                isAdmin: user.isAdmin,
+                waitlisted: user.waitlisted,
+                act: null,
+              },
+              accessToken: exchanged.accessToken,
+              expiresAt: Date.now() + exchanged.expiresIn * 1000,
+            });
+          } catch {
+            // Best-effort: sessions signed in before unified delegation or transient Bouncer
+            // outages never block loading /b/.
+          }
+        })(),
+      );
+    }
   }
 
   let res: Response;

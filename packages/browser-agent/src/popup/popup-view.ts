@@ -673,7 +673,7 @@ export function mountPopup(host: PopupHost): void {
       Boolean(entry?.activeTabGranted) &&
       isScriptableUrl(tab?.url);
     browsishRow.classList.toggle("hidden", !supported);
-    const pending = state.pendingBrowsishLogin;
+    const pending = state.pendingBrowsishLogin ?? state.pendingDeviceLogin;
     browsishDevicePanel.classList.toggle("hidden", !supported || !pending);
     const activeHandoff =
       state.activeBrowsishHandoff && state.activeBrowsishHandoff.sourceTab.tabId === tab?.tabId
@@ -760,7 +760,7 @@ export function mountPopup(host: PopupHost): void {
     renderUpgradeRequired(state);
     renderConnection(state);
     manageDevicePollTimer(
-      (!state.session && Boolean(state.pendingDeviceLogin)) || Boolean(state.pendingBrowsishLogin),
+      Boolean(state.pendingDeviceLogin) || Boolean(state.pendingBrowsishLogin),
     );
 
     viewSignedOut.classList.toggle("hidden", Boolean(state.session));
