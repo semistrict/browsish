@@ -32,6 +32,8 @@ have=$(shasum -a 256 "$tmp/$asset" | awk '{ print $1 }')
 [[ $want == "$have" ]] || { echo "update-cladefs.sh: $asset is $have, SHA256SUMS says $want" >&2; exit 1; }
 mkdir "$tmp/vendor"
 tar -xzf "$tmp/$asset" -C "$tmp/vendor"
+find "$tmp/vendor" -type d -exec chmod 0755 {} +
+find "$tmp/vendor" -type f -exec chmod 0644 {} +
 for f in collector.ts r2-bridge.ts wasm/gc_wasm.js wasm/gc_wasm_bg.wasm; do
   [[ -f $tmp/vendor/$f ]] || { echo "update-cladefs.sh: $asset holds no $f" >&2; exit 1; }
 done

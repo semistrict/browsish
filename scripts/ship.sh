@@ -147,6 +147,11 @@ ship_cloudflare() {
   echo "live: version $(jq -r .number <<<"$live") ($(jq -r '.annotations["workers/message"] // ""' <<<"$live"))"
   stage_bin "$(jq -r '.containers[0].images.browsish' <<<"$live")"
 
+  # Deploy the collector before browsish so it can already read any newer cladefs bucket
+  # metadata/gates before new browsish containers boot and upgrade the shared bucket.
+  say "Deploying browsish-cladefs-gc"
+  (cd "$cf_dir/cladefs-gc" && pnpm exec cf deploy --message "$message")
+
   say "Deploying browsish"
   (
     # Every plain-text setting as the environment variable of the same name that
@@ -170,8 +175,6 @@ ship_cloudflare() {
   fi
   jq -r '.containers[0].images | to_entries[] | "  \(.key): \(.value)"' <<<"$after"
 
-  say "Deploying browsish-cladefs-gc"
-  (cd "$cf_dir/cladefs-gc" && pnpm exec cf deploy --message "$message")
   say "Deploying browsish-cladefs-probe"
   (cd "$cf_dir/cladefs-probe" && pnpm exec cf deploy --message "$message")
 
