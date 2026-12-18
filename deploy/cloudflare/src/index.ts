@@ -146,13 +146,21 @@ import {
 import {
   ISP_EGRESS_MODE_AUTO,
   ISP_EGRESS_MODE_DIRECT,
+  deriveWireGuardPublicKey,
+  generateWireGuardKeypair,
+  isValidWgKey,
   parseIspEgressPool,
   parseWireGuardCtlStatus,
+  releaseIspHubLease,
+  resolveIspPeerForContainer,
   selectIspPeerForUser,
   serializePeerForContainer,
   toPublicIspPeer,
   validateIspEgressMode,
+  type IspEgressPeer,
+  type IspEgressStaticPeer,
   type WireGuardCtlStatus,
+  type WireGuardKeypair,
 } from "./isp_egress";
 import {
   isTailscaleSessionHealthy,
@@ -4208,6 +4216,59 @@ export class BrowsishContainer extends DurableObject<Env> {
     return parseWireGuardCtlStatus(res.stdout);
   }
 
+  private getOrCreateWgKeypair(): WireGuardKeypair {
+    const existingPriv = this.getState("wg_client_privkey");
+    if (existingPriv && isValidWgKey(existingPriv)) {
+      const existingPub = this.getState("wg_client_pubkey");
+      try {
+        const derivedPub = deriveWireGuardPublicKey(existingPriv);
+        if (existingPub !== derivedPub) {
+          this.setState("wg_client_pubkey", derivedPub);
+        }
+        return { privateKey: existingPriv, publicKey: derivedPub };
+      } catch {
+        // Regenerate if persisted key is corrupt.
+      }
+    }
+    const fresh = generateWireGuardKeypair();
+    this.setState("wg_client_privkey", fresh.privateKey);
+    this.setState("wg_client_pubkey", fresh.publicKey);
+    return fresh;
+  }
+
+  private async releaseActiveIspHubLease(
+    instanceId: string,
+    keepHubId?: string | null,
+  ): Promise<void> {
+    const activeHubId = this.getState("wg_active_hub_id");
+    if (!activeHubId || (keepHubId && activeHubId === keepHubId)) {
+      return;
+    }
+    this.deleteState("wg_active_hub_id");
+    const pool = parseIspEgressPool(this.env.ISP_EGRESS_POOL);
+    const hub = pool.peers.find((p) => p.kind === "hub" && p.id === activeHubId);
+    if (hub && hub.kind === "hub") {
+      await releaseIspHubLease(hub, instanceId);
+    }
+  }
+
+  private async resolveIspPeerForBootOrSync(
+    instanceId: string,
+    peer: IspEgressPeer,
+  ): Promise<IspEgressStaticPeer> {
+    const resolved = await resolveIspPeerForContainer(peer, {
+      clientId: instanceId,
+      getOrCreateKeypair: () => this.getOrCreateWgKeypair(),
+    });
+    if (peer.kind === "hub") {
+      this.ctx.waitUntil(this.releaseActiveIspHubLease(instanceId, peer.id));
+      this.setState("wg_active_hub_id", peer.id);
+    } else {
+      this.ctx.waitUntil(this.releaseActiveIspHubLease(instanceId, null));
+    }
+    return resolved;
+  }
+
   private async applyIspEgressConfig(
     instanceId: string,
     userKey: string,
@@ -4225,6 +4286,9 @@ export class BrowsishContainer extends DurableObject<Env> {
     return await this.exclusive(async () => {
       const container = this.requireContainer();
       if (!container.running) {
+        if (!peer) {
+          this.ctx.waitUntil(this.releaseActiveIspHubLease(instanceId, null));
+        }
         return {
           ok: true,
           status: parseWireGuardCtlStatus(""),
@@ -4234,11 +4298,25 @@ export class BrowsishContainer extends DurableObject<Env> {
       }
       if (!peer) {
         const res = await this.execCtl(["wg-down"]);
+        this.ctx.waitUntil(this.releaseActiveIspHubLease(instanceId, null));
         const status = parseWireGuardCtlStatus(res.stdout);
         const egressIp = await this.getTailscaleEgressIp().catch(() => null);
         return { ok: true, status, selectedPeer: null, egressIp };
       }
-      const res = await this.execCtl(["wg-up"], `${serializePeerForContainer(peer)}\n`);
+      let concretePeer: IspEgressStaticPeer;
+      try {
+        concretePeer = await this.resolveIspPeerForBootOrSync(instanceId, peer);
+      } catch (err) {
+        const currentRes = await this.execCtl(["wg-status"]).catch(() => ({ stdout: "" }));
+        return {
+          ok: false,
+          status: parseWireGuardCtlStatus(currentRes.stdout),
+          selectedPeer: toPublicIspPeer(peer),
+          egressIp: null,
+          error: err instanceof Error ? err.message : "Failed to provision ISP WireGuard lease",
+        };
+      }
+      const res = await this.execCtl(["wg-up"], `${serializePeerForContainer(concretePeer)}\n`);
       const status = parseWireGuardCtlStatus(res.stdout);
       if (res.exitCode !== 0) {
         return {
@@ -4443,6 +4521,7 @@ export class BrowsishContainer extends DurableObject<Env> {
         return await this.stopVolumeContainer(volumeCell, reason);
       } finally {
         if (!this.requireContainer().running) {
+          this.ctx.waitUntil(this.releaseActiveIspHubLease(instanceId, null));
           await this.endOwnerQuotaLease(instanceId);
         }
       }
@@ -4450,6 +4529,7 @@ export class BrowsishContainer extends DurableObject<Env> {
 
     await this.destroyAndWait(`Stopped container without volume (${reason})`);
     this.deleteState("active_image_ref");
+    this.ctx.waitUntil(this.releaseActiveIspHubLease(instanceId, null));
     await this.endOwnerQuotaLease(instanceId);
     return null;
   }
@@ -4664,7 +4744,12 @@ export class BrowsishContainer extends DurableObject<Env> {
           const ispMode = this.getState("isp_egress_mode") || ISP_EGRESS_MODE_AUTO;
           const ispPeer = selectIspPeerForUser(ispPool, ispUserKey, ispMode);
           if (ispPeer) {
-            envMap.BROWSISH_WG_CONFIG = serializePeerForContainer(ispPeer);
+            try {
+              const concretePeer = await this.resolveIspPeerForBootOrSync(instanceId, ispPeer);
+              envMap.BROWSISH_WG_CONFIG = serializePeerForContainer(concretePeer);
+            } catch (err) {
+              console.warn(`[${instanceId}] ISP WireGuard hub lease failed (booting direct):`, err);
+            }
           }
         }
         const containerEnv = Object.keys(envMap).length > 0 ? envMap : undefined;

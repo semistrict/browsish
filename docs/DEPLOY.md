@@ -187,30 +187,34 @@ Per-instance control endpoints (under `/i/<token>/`):
 
 ### Built-in ISP WireGuard Egress (`ISP_EGRESS_POOL`)
 
-To give every signed-in user a sticky ISP IP with zero per-user Tailscale setup, store an optional `ISP_EGRESS_POOL` secret on the `browsish` Worker (never commit keys to the repo). It accepts either:
+To give every signed-in user a sticky ISP IP with zero per-user Tailscale setup, store an optional `ISP_EGRESS_POOL` secret on the `browsish` Worker (never commit keys to the repo). It accepts:
 
-1. A standard WireGuard `.conf` file (quickest for a single ISP exit box or static residential WireGuard provider), or
-2. A JSON array (or `{ "peers": [...], "defaultId": "..." }`) of peer objects for multi-region or `/24` pools:
-
-```json
-[
-  {
-    "id": "us-east-isp",
-    "label": "US East (ISP)",
-    "region": "New York, US",
-    "publicIp": "203.0.113.10",
-    "privateKey": "<client-base64-private-key>",
-    "address": "10.66.0.2/32",
-    "peerPublicKey": "<server-base64-public-key>",
-    "endpoint": "203.0.113.10:51820"
-  }
-]
-```
+1. A **Dynamic WireGuard Hub** JSON array (recommended for production — supports up to 65,533 concurrent Browsish containers per Linux ISP VPS, minting a unique client X25519 keypair and `/32` tunnel IP per container without ever transmitting private keys):
+   ```bash
+   # Provision any Ubuntu/Debian ISP/residential Linux VPS in one command:
+   tar -C deploy/wg-hub -cf - . | ssh root@<vps-ip> 'mkdir -p /tmp/wg-hub && tar -C /tmp/wg-hub -xf - && bash /tmp/wg-hub/install.sh'
+   ```
+   `install.sh` installs kernel WireGuard (`wg0`), `browsish-wg-hub` (`deploy/wg-hub/browsish-wg-hub.py`), and Caddy automatic HTTPS, and prints the ready-to-upload `ISP_EGRESS_POOL` JSON:
+   ```json
+   [
+     {
+       "id": "us-ny-isp",
+       "label": "US East · New York (ISP)",
+       "region": "New York, US",
+       "publicIp": "203.0.113.10",
+       "hubUrl": "https://198-51-100-42.sslip.io",
+       "hubToken": "<bearer-token>",
+       "endpoint": "198.51.100.42:51820",
+       "peerPublicKey": "<server-base64-public-key>"
+     }
+   ]
+   ```
+2. A static WireGuard JSON array (`{ id, label, privateKey, address, peerPublicKey, endpoint }`) or raw WireGuard `.conf` file for single-container testing.
 
 Upload it to the deployed Worker (takes effect on the next container boot or live via the Egress panel):
 
 ```bash
 cd deploy/cloudflare
 PAYLOAD="$(cat /path/to/isp-egress-pool.json)" # or wg0.conf
-pnpm exec cf workers secrets update --worker browsish --name ISP_EGRESS_POOL --type secret_text --text "$PAYLOAD"
+pnpm exec cf workers secrets update ISP_EGRESS_POOL --worker browsish --type secret_text --text "$PAYLOAD"
 ```
