@@ -60,9 +60,26 @@ class Evaluator extends RpcTarget {
     const fn = compile(page, document, window, location);
     if (typeof fn !== "function") throw new Error("Expected a JavaScript function.");
     const result = await fn(...(target ? [target] : []));
+    const seen = new WeakSet<object>();
+    const replacer = (_key: string, val: unknown): unknown => {
+      if (val && typeof val === "object") {
+        if (seen.has(val)) return "[Circular]";
+        const rec = val as { nodeType?: unknown; tagName?: unknown; id?: unknown; className?: unknown; textContent?: unknown };
+        if (rec.nodeType === 1 && typeof rec.tagName === "string") {
+          return {
+            tag: rec.tagName.toLowerCase(),
+            ...(typeof rec.id === "string" && rec.id ? { id: rec.id } : {}),
+            ...(typeof rec.className === "string" && rec.className ? { className: rec.className } : {}),
+            text: typeof rec.textContent === "string" ? rec.textContent.trim().slice(0, 120) : "",
+          };
+        }
+        seen.add(val);
+      }
+      return val;
+    };
     let valueJson: string;
     try {
-      valueJson = JSON.stringify(result, null, 2) ?? "undefined";
+      valueJson = JSON.stringify(result, replacer, 2) ?? "undefined";
     } catch {
       valueJson = String(result);
     }

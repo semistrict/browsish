@@ -7,7 +7,7 @@ import type { EvaluationOutput, EvaluationSnapshot, ElementAction } from "./eval
 import type { ActivityKind } from "../state/activity";
 
 /** Bump whenever {@link LoopinPageRuntime} changes, so stale runtimes in open tabs get replaced. */
-export const PAGE_RUNTIME_VERSION = 10;
+export const PAGE_RUNTIME_VERSION = 11;
 
 /**
  * DOM event the runtime dispatches on `window` when the user presses Stop in the page overlay.

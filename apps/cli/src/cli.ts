@@ -23,7 +23,7 @@ import {
 } from "@loopin/protocol";
 import pkg from "../package.json";
 import { runBrowsishCommand } from "./browsish-commands";
-import { LoopinRelayClient, type ExecuteCommandOutcome } from "./client";
+import { LoopinRelayClient, type ExecuteCommandOutcome, type LoopinRelayClientOptions } from "./client";
 import { createFileConfigStore, isCliDeviceSession, type ConfigStore } from "./config";
 import { getCachedRemoteCommands, resolveManifestCommand } from "./manifest-cache";
 import { formatTabsListMarkdown, runStdioMcpServer } from "./mcp-stdio";
@@ -337,14 +337,21 @@ export async function runCli(
     io?: CliIo;
     programName?: string;
     openBrowser?: (url: string) => boolean | void;
+    env?: Record<string, string | undefined>;
+    getClient?: (opts: LoopinRelayClientOptions) => LoopinRelayClient;
   } = {},
 ): Promise<number> {
   const io = deps.io ?? defaultIo;
   const store = deps.store ?? createFileConfigStore();
   const cmd = deps.programName ?? "loopin";
   const openBrowser = deps.openBrowser ?? defaultOpenBrowser;
+  const env = deps.env ?? process.env;
+  const createClient = deps.getClient ?? ((opts: LoopinRelayClientOptions) => new LoopinRelayClient(opts));
 
   const globals = extractGlobalFlags(argv);
+  const originOpt = globals.origin ?? env.LOOPIN_ORIGIN;
+  const issuerOpt = globals.issuer ?? env.BOUNCER_ISSUER;
+  const browsishOpt = env.BROWSISH_URL;
 
   if (globals.version && !globals.command) {
     io.stdout(VERSION);
@@ -352,10 +359,11 @@ export async function runCli(
   }
 
   const baseClient = () =>
-    new LoopinRelayClient({
+    createClient({
       store,
-      origin: globals.origin,
-      issuer: globals.issuer,
+      origin: originOpt,
+      issuer: issuerOpt,
+      browsishUrl: browsishOpt,
       fetchImpl: deps.fetchImpl,
     });
 
@@ -382,13 +390,14 @@ export async function runCli(
   }
 
   try {
-    const name = globals.session ?? process.env.LOOPIN_SESSION;
+    const name = globals.session ?? env.LOOPIN_SESSION;
     const agent = name === undefined ? undefined : agentName(name);
-    const client = new LoopinRelayClient({
+    const client = createClient({
       store,
       agent,
-      origin: globals.origin,
-      issuer: globals.issuer,
+      origin: originOpt,
+      issuer: issuerOpt,
+      browsishUrl: browsishOpt,
       fetchImpl: deps.fetchImpl,
     });
 

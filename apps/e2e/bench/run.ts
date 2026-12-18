@@ -86,8 +86,8 @@ function parseCliFlags(argv: readonly string[]): {
 
   let tasks: BenchTask[];
   if (tasksArg === "all") {
-    tasks = [...BENCH_TASKS];
-  } else if (tasksArg === "miniwob" || tasksArg === "spa") {
+    tasks = BENCH_TASKS.filter((t) => t.suite !== "live");
+  } else if (tasksArg === "miniwob" || tasksArg === "spa" || tasksArg === "live") {
     tasks = BENCH_TASKS.filter((t) => t.suite === tasksArg);
   } else {
     const wanted = new Set(tasksArg.split(",").map((s) => s.trim()));
@@ -365,7 +365,7 @@ async function runClaudeArm(opts: {
       costUsd = Number(ev.total_cost_usd ?? 0);
       durationMs = Number(ev.duration_ms ?? wallMs);
       apiDurationMs = Number(ev.duration_api_ms ?? 0);
-      finalText = typeof ev.result === "string" ? ev.result.slice(0, 300) : "";
+      finalText = typeof ev.result === "string" ? ev.result.slice(0, 1200) : "";
       const usage = (ev.usage ?? {}) as Record<string, unknown>;
       inputTokens = Number(usage.input_tokens ?? 0);
       cacheCreationTokens = Number(usage.cache_creation_input_tokens ?? 0);
@@ -538,7 +538,9 @@ async function main(): Promise<void> {
   try {
     if (needsLoopin) {
       console.log("Booting self-contained Loopin stack (FakeBouncer + Worker/UserDO + MV3 Extension + E2EE CLI)...");
-      loopinEnv = await startLoopinBenchEnv(server.origin);
+      loopinEnv = await startLoopinBenchEnv(server.origin, {
+        allowAllWebOrigins: tasks.some((t) => t.suite === "live"),
+      });
       const wrapperPath = join(wrapperBinDir, "loopin");
       const envExports = Object.entries(loopinEnv.cliEnv)
         .map(([k, v]) => `export ${k}=${JSON.stringify(v)}`)
@@ -592,11 +594,23 @@ async function main(): Promise<void> {
         await new Promise((r) => setTimeout(r, 250));
         const benchRes: BenchResult | undefined = server.getResult(runId);
 
+        let passed = Boolean(benchRes?.passed);
+        let rawReward = benchRes?.rawReward ?? 0;
+        let reason = benchRes?.reason ?? "no_result_submitted";
+
+        if (task.suite === "live" && task.expectedPatterns && task.expectedPatterns.length > 0) {
+          const lowerFinal = metrics.finalText.toLowerCase();
+          const missing = task.expectedPatterns.filter((pat) => !lowerFinal.includes(pat.toLowerCase()));
+          passed = missing.length === 0;
+          rawReward = passed ? 1 : -1;
+          reason = passed ? "matched_all_facts" : `missing: ${missing.join(", ")}`;
+        }
+
         const full: RunMetrics = {
           ...metrics,
-          passed: Boolean(benchRes?.passed),
-          rawReward: benchRes?.rawReward ?? 0,
-          reason: benchRes?.reason ?? "no_result_submitted",
+          passed,
+          rawReward,
+          reason,
           benchDetails: benchRes?.details,
         };
         runs.push(full);

@@ -374,7 +374,8 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
       {
         name: "time",
         type: "number",
-        description: "The time to wait in seconds",
+        description:
+          "Time to wait in seconds when used alone, or timeout in seconds when combined with text/textGone (default 8s)",
         min: 0,
         max: 30,
         cli: { flag: "time", placeholder: "<sec>" },

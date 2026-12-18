@@ -482,11 +482,15 @@ export function createTabCommandExecutor(
     text: string | null,
     textGone: string | null,
   ): Promise<TabActionOutcome | { ok: true }> => {
-    if (time !== null && time > 0) {
-      const waitRes = await runtime.call(tabId, "waitFor", [time, null, null]);
-      if (!waitRes.ok) return waitRes;
+    // Only sleep unconditionally when `time` is given without `text`/`textGone`.
+    // When combined with `text`/`textGone`, `time` acts as the timeout in seconds.
+    if (!text && !textGone) {
+      if (time !== null && time > 0) {
+        const waitRes = await runtime.call(tabId, "waitFor", [time, null, null]);
+        if (!waitRes.ok) return waitRes;
+      }
+      return { ok: true };
     }
-    if (!text && !textGone) return { ok: true };
 
     const waitLabel = text
       ? `Waiting for "${text.slice(0, 18)}${text.length > 18 ? "…" : ""}"`
@@ -497,33 +501,37 @@ export function createTabCommandExecutor(
       // Best-effort
     }
 
-    const deadline = Date.now() + 12_000;
+    const timeoutSec = time !== null && time > 0 ? Math.min(30, time) : 8;
+    const deadline = Date.now() + timeoutSec * 1_000;
+    const timeoutWithContext = async (baseMessage: string): Promise<TabActionOutcome> => {
+      const snap = await freshSnapshot(tabId, "diff").catch(() => null);
+      const preview =
+        snap && snap.ok && snap.result.type === "snapshot" && snap.result.yaml
+          ? `\nCurrent page state:\n${snap.result.yaml.slice(0, 2000)}`
+          : "";
+      return {
+        ok: false,
+        error: {
+          code: "COMMAND_TIMEOUT",
+          message: `${baseMessage}${preview}`,
+        },
+      };
+    };
+
     if (textGone) {
       while (await anyFrameHasText(tabId, textGone)) {
         if (Date.now() > deadline) {
-          return {
-            ok: false,
-            error: {
-              code: "COMMAND_TIMEOUT",
-              message: `Timed out waiting for text to disappear: "${textGone}"`,
-            },
-          };
+          return timeoutWithContext(`Timed out after ${timeoutSec}s waiting for text to disappear: "${textGone}"`);
         }
-        await sleep(150);
+        await sleep(100);
       }
     }
     if (text) {
       while (!(await anyFrameHasText(tabId, text))) {
         if (Date.now() > deadline) {
-          return {
-            ok: false,
-            error: {
-              code: "COMMAND_TIMEOUT",
-              message: `Timed out waiting for text to appear: "${text}"`,
-            },
-          };
+          return timeoutWithContext(`Timed out after ${timeoutSec}s waiting for text to appear: "${text}"`);
         }
-        await sleep(150);
+        await sleep(100);
       }
     }
     return { ok: true };

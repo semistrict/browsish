@@ -4,9 +4,9 @@ import { extname, join, normalize, resolve } from "node:path";
 
 export interface BenchTask {
   id: string;
-  suite: "miniwob" | "spa";
+  suite: "miniwob" | "spa" | "live";
   title: string;
-  /** Path under the benchmark server origin (without query string). */
+  /** Path under the benchmark server origin (without query string), or full https:// URL for live tasks. */
   path: string;
   /** Deterministic seed passed to MiniWoB++ or SPA generator. */
   seed: string;
@@ -14,6 +14,8 @@ export interface BenchTask {
   prompt: string;
   /** Max agent turns allowed for this task. */
   maxTurns: number;
+  /** Optional deterministic regex checks applied to the agent's final response for live-web tasks. */
+  expectedPatterns?: readonly string[];
 }
 
 export interface BenchResult {
@@ -131,6 +133,52 @@ export const BENCH_TASKS: readonly BenchTask[] = [
     prompt:
       'Open the URL. Across the "Storage" and "Networking" tabs (ignore Compute), find every SKU that has Region "eu-west", Tier "HA", and Status "GA". Then open the "Audit Submission" tab, enter the matching SKU codes sorted alphabetically and comma-separated (e.g. "NET-101, STR-202"), enter their exact combined Monthly USD total (integer), and click "Submit Audit".',
     maxTurns: 20,
+  },
+
+  // --- Part C: Real Public Live-Web Tasks (messy production DOMs, zero mocks) ---
+  {
+    id: "live-wiki",
+    suite: "live",
+    title: "Live Wikipedia: Playwright (software) infobox & facts",
+    path: "https://en.wikipedia.org/wiki/Playwright_(software)",
+    seed: "live-1",
+    prompt:
+      "Open the URL (a large real Wikipedia article). From the page, find: (1) the original author/developer organization, (2) the initial release year, and (3) the software license. Reply concisely with those three exact facts.",
+    maxTurns: 12,
+    expectedPatterns: ["microsoft", "2020", "apache"],
+  },
+  {
+    id: "live-mdn",
+    suite: "live",
+    title: "Live MDN: AbortController -> AbortSignal.timeout()",
+    path: "https://developer.mozilla.org/en-US/docs/Web/API/AbortController",
+    seed: "live-2",
+    prompt:
+      "Open the URL on MDN, navigate to the AbortSignal documentation linked on the page, and report: (1) the static method name on AbortSignal that returns a signal that aborts after a specified time in milliseconds, and (2) the static method name that combines multiple abort signals into one. Reply concisely.",
+    maxTurns: 15,
+    expectedPatterns: ["timeout", "any"],
+  },
+  {
+    id: "live-github",
+    suite: "live",
+    title: "Live GitHub: semistrict/browsish repo navigation",
+    path: "https://github.com/semistrict/browsish",
+    seed: "live-3",
+    prompt:
+      "Open the GitHub repository URL, click into the `packages` directory, and list the exact subdirectory names inside `packages/` along with the repository's license shown on the repo page. Reply concisely.",
+    maxTurns: 15,
+    expectedPatterns: ["browser-agent", "mcp-tools", "protocol", "bsd"],
+  },
+  {
+    id: "live-httpbin-form",
+    suite: "live",
+    title: "Live httpbin.org: Multi-field HTML form submission",
+    path: "https://httpbin.org/forms/post",
+    seed: "live-4",
+    prompt:
+      'Open the URL, fill Customer name "Ramon Tester", Telephone "555-0199", E-mail address "ramon@example.com", select Pizza Size "Large", check toppings "Bacon" and "Mushroom", enter Delivery instructions "Leave at front desk", click "Submit order", and report the echoed JSON values from the resulting page.',
+    maxTurns: 15,
+    expectedPatterns: ["ramon tester", "555-0199", "large", "bacon", "mushroom"],
   },
 ];
 
@@ -1014,7 +1062,9 @@ export async function startBenchServer(): Promise<BenchServer> {
     createRun(task: BenchTask) {
       runSeq += 1;
       const runId = `${task.id}-${runSeq}-${Date.now().toString(36)}`;
-      const url = `${origin}${task.path}?runId=${encodeURIComponent(runId)}&seed=${encodeURIComponent(task.seed)}`;
+      const url = /^https?:\/\//i.test(task.path)
+        ? task.path
+        : `${origin}${task.path}?runId=${encodeURIComponent(runId)}&seed=${encodeURIComponent(task.seed)}`;
       return { runId, url };
     },
     getResult(runId: string) {

@@ -200,6 +200,52 @@ function collectChildIframes(refsByKey: ReadonlyMap<string, Element>): ChildIfra
   return iframes;
 }
 
+const UNNAMED_LEAF_REF_LINE =
+  /^(\s*-\s*(?:generic|button|link|img|menuitem|tab)\s+\[ref=([^\]]+)\](?:\s+\[[^\]]+\])*)$/;
+
+function domHintForElement(el: Element): string | null {
+  const direct =
+    el.getAttribute("aria-label") ||
+    el.getAttribute("title") ||
+    el.getAttribute("alt") ||
+    el.getAttribute("data-testid") ||
+    el.getAttribute("data-action");
+  if (direct && direct.trim()) return direct.trim().slice(0, 48);
+
+  const id = el.id?.trim();
+  if (id && id.length <= 40 && !/^[0-9a-f-]{16,}$/i.test(id)) {
+    return id;
+  }
+
+  const rawClass = typeof el.className === "string" ? el.className.trim() : "";
+  if (rawClass) {
+    const tokens = rawClass
+      .split(/\s+/)
+      .filter((t) => t.length >= 2 && t.length <= 32 && !/^(?:active|hover|focus|hide|hidden|show|open|selected|disabled|clicked)$/.test(t));
+    if (tokens.length > 0 && tokens.length <= 3) {
+      const joined = tokens.join(" ");
+      if (joined.length <= 40) return joined;
+    }
+  }
+  return null;
+}
+
+function annotateUnnamedRefs(yaml: string, refsByKey: ReadonlyMap<string, Element>): string {
+  if (!yaml || refsByKey.size === 0) return yaml;
+  return yaml
+    .split("\n")
+    .map((line) => {
+      const match = UNNAMED_LEAF_REF_LINE.exec(line);
+      if (!match) return line;
+      const el = refsByKey.get(match[2]!);
+      if (!el) return line;
+      const hint = domHintForElement(el);
+      if (!hint) return line;
+      return `${line} [hint=${JSON.stringify(hint)}]`;
+    })
+    .join("\n");
+}
+
 function createRuntime(): LoopinPageRuntime {
   let injected: PlaywrightInjectedScriptInstance | null = null;
   let lastRefs = new Map<string, Element>();
@@ -273,7 +319,7 @@ function createRuntime(): LoopinPageRuntime {
       }
     }
     lastRefs = nextRefs;
-    const yaml = prefixYamlRefs(ariaSnapshot, frameSeq, rawRefs);
+    const yaml = annotateUnnamedRefs(prefixYamlRefs(ariaSnapshot, frameSeq, rawRefs), nextRefs);
     return {
       yaml,
       iframes: collectChildIframes(nextRefs),
@@ -649,14 +695,18 @@ function createRuntime(): LoopinPageRuntime {
       });
 
       try {
-        if (timeSec !== null && timeSec > 0) {
-          const endAt = Date.now() + Math.min(30_000, timeSec * 1_000);
-          while (Date.now() < endAt) {
-            if (stopGeneration !== startGen) return stoppedError();
-            await new Promise((resolve) => setTimeout(resolve, Math.min(150, endAt - Date.now())));
+        if (!text && !textGone) {
+          if (timeSec !== null && timeSec > 0) {
+            const endAt = Date.now() + Math.min(30_000, timeSec * 1_000);
+            while (Date.now() < endAt) {
+              if (stopGeneration !== startGen) return stoppedError();
+              await new Promise((resolve) => setTimeout(resolve, Math.min(100, endAt - Date.now())));
+            }
           }
+          return { ok: true };
         }
-        const deadline = Date.now() + 12_000;
+        const timeoutSec = timeSec !== null && timeSec > 0 ? Math.min(30, timeSec) : 8;
+        const deadline = Date.now() + timeoutSec * 1_000;
         const bodyHas = (needle: string): boolean => (document.body?.innerText || "").includes(needle);
 
         if (textGone) {
@@ -667,11 +717,11 @@ function createRuntime(): LoopinPageRuntime {
                 ok: false,
                 error: {
                   code: "COMMAND_TIMEOUT",
-                  message: `Timed out waiting for text to disappear: "${textGone}"`,
+                  message: `Timed out after ${timeoutSec}s waiting for text to disappear: "${textGone}"`,
                 },
               };
             }
-            await new Promise((resolve) => setTimeout(resolve, 150));
+            await new Promise((resolve) => setTimeout(resolve, 100));
           }
         }
 
@@ -683,11 +733,11 @@ function createRuntime(): LoopinPageRuntime {
                 ok: false,
                 error: {
                   code: "COMMAND_TIMEOUT",
-                  message: `Timed out waiting for text to appear: "${text}"`,
+                  message: `Timed out after ${timeoutSec}s waiting for text to appear: "${text}"`,
                 },
               };
             }
-            await new Promise((resolve) => setTimeout(resolve, 150));
+            await new Promise((resolve) => setTimeout(resolve, 100));
           }
         }
 

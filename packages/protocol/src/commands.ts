@@ -161,7 +161,14 @@ export const BrowserTakeScreenshotCommandSchema = z
 export const BrowserWaitForCommandSchema = z
   .object({
     type: z.literal("browser_wait_for"),
-    time: z.number().min(0).max(30).optional().describe("The time to wait in seconds"),
+    time: z
+      .number()
+      .min(0)
+      .max(30)
+      .optional()
+      .describe(
+        "Time to wait in seconds when used alone, or timeout in seconds when combined with text/textGone (default 8s)",
+      ),
     text: z.string().min(1).optional().describe("The text to wait for"),
     textGone: z.string().min(1).optional().describe("The text to wait for to disappear"),
   })

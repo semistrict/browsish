@@ -88,7 +88,10 @@ export interface LoopinBenchEnv {
   close(): Promise<void>;
 }
 
-export async function startLoopinBenchEnv(benchOrigin: string): Promise<LoopinBenchEnv> {
+export async function startLoopinBenchEnv(
+  benchOrigin: string,
+  options: { allowAllWebOrigins?: boolean } = {},
+): Promise<LoopinBenchEnv> {
   const bouncer = await startFakeBouncer();
   const { seed } = await generateOriginKeyPair();
   const worker = await unstable_startWorker({
@@ -131,10 +134,12 @@ export async function startLoopinBenchEnv(benchOrigin: string): Promise<LoopinBe
     build: { outDir: extDir, emptyOutDir: false, sourcemap: false },
   });
 
-  // Grant host permission for the local benchmark server origin (mirrors "Always allow this site")
+  // Grant host permission for the local benchmark server origin (and public web if running live suite)
   const manifestPath = join(extDir, "manifest.json");
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
-  manifest.host_permissions = [`${benchOrigin}/*`];
+  manifest.host_permissions = options.allowAllWebOrigins
+    ? [`${benchOrigin}/*`, "https://*/*", "http://*/*"]
+    : [`${benchOrigin}/*`];
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 
   const cliRoot = resolve(REPO_ROOT, "apps/cli");
@@ -329,6 +334,7 @@ export async function startLoopinBenchEnv(benchOrigin: string): Promise<LoopinBe
     resetForTask,
     runCli,
     async close() {
+      await runCli("daemon", "stop").catch(() => {});
       await ctx.close().catch(() => {});
       await worker.dispose().catch(() => {});
       bouncer.close();
