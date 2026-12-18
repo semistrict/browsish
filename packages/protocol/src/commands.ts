@@ -25,15 +25,26 @@ export const BrowserSnapshotCommandSchema = z.object({
     .describe('Only include lines matching these patterns (e.g., ["button", "link", "textbox"])'),
 });
 
-export const BrowserClickCommandSchema = z.object({
-  type: z.literal("browser_click"),
-  element: elementField(),
-  ref: refField(),
-  doubleClick: z
-    .boolean()
-    .optional()
-    .describe("Whether to perform a double click instead of a single click"),
-});
+export const BrowserClickCommandSchema = z
+  .object({
+    type: z.literal("browser_click"),
+    element: elementField(),
+    ref: refField().optional(),
+    selector: z
+      .string()
+      .min(1)
+      .optional()
+      .describe(
+        "Optional CSS selector fallback when an element is not exposed in the ARIA snapshot (e.g. icon-only buttons). Pass ref when available.",
+      ),
+    doubleClick: z
+      .boolean()
+      .optional()
+      .describe("Whether to perform a double click instead of a single click"),
+  })
+  .refine((val) => Boolean(val.ref || val.selector), {
+    message: "Either ref or selector must be provided",
+  });
 
 export const BrowserHoverCommandSchema = z.object({
   type: z.literal("browser_hover"),
@@ -62,12 +73,37 @@ export const BrowserTypeCommandSchema = z.object({
   type: z.literal("browser_type"),
   element: elementField(),
   ref: refField(),
-  text: z.string().describe("Text to type into the element"),
+  text: z
+    .string()
+    .describe(
+      "Text to set in the element (automatically focuses and replaces existing text; pass slowly=true to append character by character)",
+    ),
   submit: z.boolean().optional().describe("Whether to submit entered text (press Enter after)"),
   slowly: z
     .boolean()
     .optional()
-    .describe("Whether to type one character at a time. Useful for triggering key handlers in the page."),
+    .describe("Whether to type one character at a time (appends to existing text). Useful for triggering key handlers in the page."),
+});
+
+export const FormFieldSchema = z.object({
+  name: z.string().min(1).optional().describe("Human-readable field name shown to the user"),
+  ref: refField("field"),
+  type: z
+    .enum(["textbox", "checkbox", "radio", "combobox", "slider"])
+    .describe("Field type: textbox, checkbox, radio, combobox, or slider"),
+  value: z
+    .union([z.string(), z.boolean(), z.number()])
+    .describe("Value to set: string for textbox/combobox, boolean (or 'true'/'false') for checkbox/radio, number/string for slider"),
+});
+export type FormField = z.infer<typeof FormFieldSchema>;
+
+export const BrowserFillFormCommandSchema = z.object({
+  type: z.literal("browser_fill_form"),
+  fields: z
+    .array(FormFieldSchema)
+    .min(1)
+    .max(50)
+    .describe("List of form fields (textboxes, checkboxes, radios, comboboxes, sliders) to fill in a single round-trip"),
 });
 
 export const BrowserPressKeyCommandSchema = z.object({
@@ -163,6 +199,7 @@ export const TabCommandSchema = z.discriminatedUnion("type", [
   BrowserDragCommandSchema,
   BrowserSelectOptionCommandSchema,
   BrowserTypeCommandSchema,
+  BrowserFillFormCommandSchema,
   BrowserPressKeyCommandSchema,
   BrowserNavigateCommandSchema,
   BrowserNavigateBackCommandSchema,

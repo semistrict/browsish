@@ -8,6 +8,12 @@ import {
   type CapturedFrameSnapshot,
   type FrameAncestorLink,
 } from "./frame-snapshot";
+import {
+  compactSnapshotYaml,
+  DEFAULT_SNAPSHOT_MAX_CHARS,
+  diffSnapshotYaml,
+  FILTERED_SNAPSHOT_MAX_CHARS,
+} from "./snapshot-diff";
 import { evaluateInSandbox } from "./sandbox-evaluation";
 import type { PageRuntimeClient } from "./page-runtime-client";
 import { createTabLoadWatcher, NAV_WAIT_TIMEOUT_MS, type TabLoadWatcher } from "./tab-load-watcher";
@@ -56,6 +62,7 @@ export function createTabCommandExecutor(
     typeof cropOrOptions === "function" ? { crop: cropOrOptions } : cropOrOptions;
   const crop = options.crop ?? cropToElement;
   const frameTables = new Map<number, TabFrameTable>();
+  const lastSnapshotByTab = new Map<number, { url: string; fullYaml: string }>();
 
   const getFrameTable = (tabId: number): TabFrameTable => {
     let table = frameTables.get(tabId);
@@ -145,9 +152,50 @@ export function createTabCommandExecutor(
     onlyInteractive: boolean,
     includePatterns: string[] | null,
     showIndicator: boolean,
+    snapshotMode: "full" | "diff" = "full",
   ): Promise<TabActionOutcome> => {
+    const isFiltered = onlyInteractive || Boolean(includePatterns && includePatterns.length > 0);
+    const finalizeSnapshot = (
+      url: string,
+      title: string,
+      rawYaml: string,
+      note?: string,
+    ): TabActionOutcome => {
+      const prev = lastSnapshotByTab.get(tabId);
+      if (!isFiltered) {
+        lastSnapshotByTab.set(tabId, { url, fullYaml: rawYaml });
+      }
+      if (snapshotMode === "diff" && !isFiltered && prev && prev.url === url) {
+        const diff = diffSnapshotYaml(prev.fullYaml, rawYaml);
+        return {
+          ok: true,
+          result: {
+            type: "snapshot",
+            url,
+            title,
+            yaml: diff.yaml,
+            ...(note ? { note } : {}),
+          },
+        };
+      }
+      const maxChars = isFiltered ? FILTERED_SNAPSHOT_MAX_CHARS : DEFAULT_SNAPSHOT_MAX_CHARS;
+      const compacted = compactSnapshotYaml(rawYaml, maxChars);
+      return {
+        ok: true,
+        result: {
+          type: "snapshot",
+          url,
+          title,
+          yaml: compacted.yaml,
+          ...(note ? { note } : {}),
+        },
+      };
+    };
+
     if (!runtime.supportsMultiFrame) {
-      return runtime.call(tabId, "snapshot", [onlyInteractive, includePatterns, showIndicator]);
+      const single = await runtime.call(tabId, "snapshot", [onlyInteractive, includePatterns, showIndicator]);
+      if (!single.ok || single.result.type !== "snapshot") return single;
+      return finalizeSnapshot(single.result.url, single.result.title, single.result.yaml, single.result.note);
     }
 
     const frameIds = await runtime.ensureAllFrames(tabId);
@@ -194,36 +242,31 @@ export function createTabCommandExecutor(
     table.ancestorsByFrameId = stitched.ancestorsByFrameId;
     options.onBlockedIframes?.(tabId, stitched.blockedOrigins);
 
-    return {
-      ok: true,
-      result: {
-        type: "snapshot",
-        url: stitched.url,
-        title: stitched.title,
-        yaml: stitched.yaml,
-        ...(stitched.note ? { note: stitched.note } : {}),
-      },
-    };
+    return finalizeSnapshot(stitched.url, stitched.title, stitched.yaml, stitched.note);
   };
 
-  const freshSnapshot = async (tabId: number): Promise<TabActionOutcome> => {
+  const freshSnapshot = async (tabId: number, mode: "full" | "diff" = "full"): Promise<TabActionOutcome> => {
     try {
-      return await takeSnapshot(tabId, false, null, false);
+      return await takeSnapshot(tabId, false, null, false, mode);
     } catch (err) {
       return failure(err);
     }
   };
 
   /** Snapshot after a page action, retrying once if the document was replaced mid-call. */
-  const snapshotAfterAction = async (tabId: number, watcher: TabLoadWatcher): Promise<TabActionOutcome> => {
+  const snapshotAfterAction = async (
+    tabId: number,
+    watcher: TabLoadWatcher,
+    mode: "full" | "diff",
+  ): Promise<TabActionOutcome> => {
     try {
-      return await takeSnapshot(tabId, false, null, false);
+      return await takeSnapshot(tabId, false, null, false, mode);
     } catch (err) {
       if (!platform.isTransientNavigationError(err)) return failure(err);
     }
     await watcher.waitIfLoading(NAV_WAIT_TIMEOUT_MS);
-    await sleep(100);
-    return freshSnapshot(tabId);
+    await sleep(60);
+    return freshSnapshot(tabId, "full");
   };
 
   const afterActionSnapshot = async (
@@ -232,11 +275,11 @@ export function createTabCommandExecutor(
     actionKind: ActivityKind,
     actionLabel: string,
   ): Promise<TabActionOutcome> => {
-    await sleep(120);
+    await sleep(40);
     const waitedForLoad = await watcher.waitIfLoading(NAV_WAIT_TIMEOUT_MS);
     const navigatedSamePage = waitedForLoad || watcher.didStartLoading();
 
-    const snap = await snapshotAfterAction(tabId, watcher);
+    const snap = await snapshotAfterAction(tabId, watcher, navigatedSamePage ? "full" : "diff");
     if (snap.ok && navigatedSamePage) {
       // Re-sync the top pill on the newly loaded document so recent activity stays visible.
       await runtime.syncRecentActivity(tabId, actionKind, Date.now(), actionLabel);
@@ -390,10 +433,26 @@ export function createTabCommandExecutor(
 
   const screenshot = async (tabId: number, command: ScreenshotCommand, label: string): Promise<TabActionOutcome> => {
     const encoding: ImageEncoding = command.raw ? { format: "png" } : { format: "jpeg", quality: 50 };
-    const outcome =
-      command.ref === undefined
-        ? await captureViewport(tabId, encoding)
-        : await captureElement(tabId, command.ref, encoding);
+    let outcome: TabActionOutcome;
+    try {
+      outcome =
+        command.ref === undefined
+          ? await captureViewport(tabId, encoding)
+          : await captureElement(tabId, command.ref, encoding);
+    } catch (err) {
+      const classified = platform.classifyError(err);
+      if (classified.code === "ACTIVE_TAB_REQUIRED") {
+        return {
+          ok: false,
+          error: {
+            code: "ACTIVE_TAB_REQUIRED",
+            message:
+              "Screenshots require clicking the loopin extension icon on this tab (Chrome activeTab permission). DOM commands (browser_snapshot, browser_click, browser_evaluate) still work without it.",
+          },
+        };
+      }
+      return { ok: false, error: classified };
+    }
     if (!outcome.ok) return outcome;
     try {
       await runtime.call(tabId, "indicate", ["query", label]);
@@ -488,14 +547,19 @@ export function createTabCommandExecutor(
 
       case "browser_click":
         return pageAction(tabId, kind, label, async () => {
-          const resolved = resolveFrameForRef(tabId, command.ref);
-          if (!resolved.ok) return resolved;
-          recordActiveFrame(tabId, resolved.frameId);
-          await notifyTopFrameIfSubframe(tabId, resolved.frameId, kind, label);
-          return runtime.callInFrame(tabId, resolved.frameId, "click", [
-            command.ref,
+          let targetFrameId = 0;
+          if (command.ref) {
+            const resolved = resolveFrameForRef(tabId, command.ref);
+            if (!resolved.ok) return resolved;
+            targetFrameId = resolved.frameId;
+          }
+          recordActiveFrame(tabId, targetFrameId);
+          await notifyTopFrameIfSubframe(tabId, targetFrameId, kind, label);
+          return runtime.callInFrame(tabId, targetFrameId, "click", [
+            command.ref ?? null,
             command.doubleClick ?? false,
             label,
+            command.selector ?? null,
           ]);
         });
 
@@ -560,6 +624,29 @@ export function createTabCommandExecutor(
           ]);
         });
 
+      case "browser_fill_form":
+        return pageAction(tabId, kind, label, async () => {
+          // Group contiguous fields by frame so each frame executes in a single round-trip while preserving order.
+          const groups: Array<{ frameId: number; fields: typeof command.fields }> = [];
+          for (const field of command.fields) {
+            const resolved = resolveFrameForRef(tabId, field.ref);
+            if (!resolved.ok) return resolved;
+            const prevGroup = groups[groups.length - 1];
+            if (prevGroup && prevGroup.frameId === resolved.frameId) {
+              prevGroup.fields.push(field);
+            } else {
+              groups.push({ frameId: resolved.frameId, fields: [field] });
+            }
+          }
+          for (const group of groups) {
+            recordActiveFrame(tabId, group.frameId);
+            await notifyTopFrameIfSubframe(tabId, group.frameId, kind, label);
+            const res = await runtime.callInFrame(tabId, group.frameId, "fillForm", [group.fields, label]);
+            if (!res.ok) return res;
+          }
+          return { ok: true };
+        });
+
       case "browser_press_key":
         return pageAction(tabId, kind, label, async () => {
           let targetFrameId = 0;
@@ -611,7 +698,7 @@ export function createTabCommandExecutor(
               command.textGone ?? null,
             ]);
         if (!res.ok) return res;
-        return freshSnapshot(tabId);
+        return freshSnapshot(tabId, "diff");
       }
 
       case "browser_evaluate": {
@@ -652,6 +739,7 @@ export function createTabCommandExecutor(
     },
     forgetTab(tabId) {
       frameTables.delete(tabId);
+      lastSnapshotByTab.delete(tabId);
     },
   };
 }

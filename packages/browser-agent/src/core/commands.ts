@@ -142,9 +142,13 @@ export function createCommandRunner(
       } else {
         await sharedTabs.update(tabId, withActivity);
       }
-    } else if (outcome.error.code === "ACTIVE_TAB_REQUIRED" && platform.tabAccess === "activeTab") {
-      // Only pause the tab if Chrome actually revoked access on this tab; a raced
-      // captureVisibleTab when the user switched tabs must not poison a live share.
+    } else if (
+      outcome.error.code === "ACTIVE_TAB_REQUIRED" &&
+      platform.tabAccess === "activeTab" &&
+      command.type !== "browser_take_screenshot"
+    ) {
+      // Only pause the tab if Chrome actually revoked access on this tab; a screenshot
+      // captureVisibleTab failure must not poison a live per-site share.
       const live = await platform.tabs.get(tabId).catch(() => null);
       if (!live?.url || !/^https?:\/\//i.test(live.url)) {
         await sharedTabs.update(tabId, (t) => ({

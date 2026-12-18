@@ -127,17 +127,33 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
     cli: "click",
     category: "browser",
     title: "Click",
-    description: "Perform click on a web page",
+    description:
+      "Perform click on a web page using a snapshot ref (preferred) or a CSS selector fallback when an element is not exposed in the ARIA snapshot",
     readOnly: false,
     destructive: true,
     params: [
       elementParam("element"),
-      refParam("ref", "target", 0),
+      refParam("ref", "target", 0, false),
+      {
+        name: "selector",
+        type: "string",
+        description:
+          "Optional CSS selector fallback when an element has no ARIA snapshot ref (e.g. icon-only buttons). Pass ref when available.",
+        minLength: 1,
+        cli: { flag: "selector", placeholder: "<css>" },
+      },
       {
         name: "doubleClick",
         type: "boolean",
         description: "Whether to perform a double click instead of a single click",
         cli: { flag: "double" },
+      },
+    ],
+    rules: [
+      {
+        kind: "require_any",
+        fields: ["ref", "selector"],
+        message: "Either ref or selector must be provided",
       },
     ],
     execution: { kind: "tab_rpc", commandType: "browser_click" },
@@ -195,7 +211,8 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
     cli: "type",
     category: "browser",
     title: "Type text",
-    description: "Type text into editable element",
+    description:
+      "Replace text in an editable element (automatically focuses and clears existing text; pass slowly=true to append character by character)",
     readOnly: false,
     destructive: true,
     params: [
@@ -204,7 +221,8 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
       {
         name: "text",
         type: "string",
-        description: "Text to type into the element",
+        description:
+          "Text to set in the element (replaces existing value unless slowly=true)",
         required: true,
         cli: { positional: 1, variadic: "join", placeholder: "<text>" },
       },
@@ -217,11 +235,32 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
       {
         name: "slowly",
         type: "boolean",
-        description: "Whether to type one character at a time. Useful for triggering key handlers in the page.",
+        description: "Whether to type one character at a time (appends to existing text). Useful for triggering key handlers in the page.",
         cli: { flag: "slowly" },
       },
     ],
     execution: { kind: "tab_rpc", commandType: "browser_type" },
+  },
+  {
+    id: "browser_fill_form",
+    cli: "fill-form",
+    category: "browser",
+    title: "Fill multiple form fields",
+    description:
+      "Fill multiple form fields (textboxes, checkboxes, radios, comboboxes, sliders) in one round-trip and return a single post-action snapshot diff. Much faster than calling click/type/select one by one.",
+    readOnly: false,
+    destructive: true,
+    params: [
+      {
+        name: "fields",
+        type: "form_fields",
+        description:
+          'Array of form fields to fill: [{ ref, type: "textbox"|"checkbox"|"radio"|"combobox"|"slider", value, name? }]',
+        required: true,
+        cli: { positional: 0, variadic: "join", placeholder: "<json-fields>", allowStdin: true },
+      },
+    ],
+    execution: { kind: "tab_rpc", commandType: "browser_fill_form" },
   },
   {
     id: "browser_press_key",

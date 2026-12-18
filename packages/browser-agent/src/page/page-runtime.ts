@@ -319,9 +319,42 @@ function createRuntime(): LoopinPageRuntime {
       };
     },
 
-    async click(ref, doubleClick, label) {
-      const target = resolveRef(ref);
-      if (!target) return notFound(ref);
+    async click(ref, doubleClick, label, selector) {
+      let target: HTMLElement | null = null;
+      if (ref) {
+        target = resolveRef(ref);
+        if (!target) return notFound(ref);
+      } else if (selector) {
+        try {
+          const matched = document.querySelector(selector);
+          target = matched instanceof HTMLElement ? matched : null;
+        } catch (err) {
+          return {
+            ok: false,
+            error: {
+              code: "EXECUTION_FAILED",
+              message: `Invalid CSS selector ${JSON.stringify(selector)}: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          };
+        }
+        if (!target) {
+          return {
+            ok: false,
+            error: {
+              code: "ELEMENT_NOT_FOUND",
+              message: `No element matched CSS selector ${JSON.stringify(selector)}.`,
+            },
+          };
+        }
+      } else {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_COMMAND",
+            message: "Either ref or selector is required for click.",
+          },
+        };
+      }
       target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
       await indicator.pointAt(target, {
         kind: "mutation",
@@ -491,16 +524,106 @@ function createRuntime(): LoopinPageRuntime {
       }
     },
 
+    async fillForm(fields, label) {
+      indicator.showActivity({
+        kind: "mutation",
+        label: label || `Filling ${fields.length} field${fields.length === 1 ? "" : "s"}`,
+      });
+      const setNativeInputValue = (el: HTMLInputElement | HTMLTextAreaElement, val: string): void => {
+        const proto =
+          el instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        if (setter) setter.call(el, val);
+        else el.value = val;
+      };
+
+      for (const field of fields) {
+        const target = resolveRef(field.ref);
+        if (!target) return notFound(field.ref);
+        target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+
+        if (field.type === "checkbox" || field.type === "radio") {
+          const wantChecked =
+            typeof field.value === "boolean"
+              ? field.value
+              : String(field.value).trim().toLowerCase() !== "false";
+          if (target instanceof HTMLInputElement && (target.type === "checkbox" || target.type === "radio")) {
+            if (target.checked !== wantChecked) {
+              target.focus({ preventScroll: true });
+              target.click();
+            }
+          } else {
+            const current = target.getAttribute("aria-checked") === "true";
+            if (current !== wantChecked) {
+              target.focus({ preventScroll: true });
+              target.click();
+            }
+          }
+          continue;
+        }
+
+        if (field.type === "combobox") {
+          if (!(target instanceof HTMLSelectElement)) {
+            return {
+              ok: false,
+              error: {
+                code: "EXECUTION_FAILED",
+                message: `Ref "${field.ref}" is <${target.tagName.toLowerCase()}>, not a <select> dropdown.`,
+              },
+            };
+          }
+          const want = String(field.value);
+          let matchedValue: string | null = null;
+          for (const opt of Array.from(target.options)) {
+            if (opt.value === want || opt.text.trim() === want) {
+              opt.selected = true;
+              matchedValue = opt.value;
+              break;
+            }
+          }
+          if (matchedValue === null) {
+            return {
+              ok: false,
+              error: {
+                code: "ELEMENT_NOT_FOUND",
+                message: `No option matching ${JSON.stringify(want)} found in dropdown "${field.ref}".`,
+              },
+            };
+          }
+          const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+          if (setter) setter.call(target, matchedValue);
+          else target.value = matchedValue;
+          target.dispatchEvent(new Event("input", { bubbles: true }));
+          target.dispatchEvent(new Event("change", { bubbles: true }));
+          continue;
+        }
+
+        // textbox or slider
+        const strVal = String(field.value);
+        target.focus({ preventScroll: true });
+        if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+          setNativeInputValue(target, strVal);
+          target.dispatchEvent(new InputEvent("input", { bubbles: true, data: strVal }));
+          target.dispatchEvent(new Event("change", { bubbles: true }));
+        } else if (target.isContentEditable) {
+          target.textContent = strVal;
+          target.dispatchEvent(new InputEvent("input", { bubbles: true, data: strVal }));
+        } else {
+          return {
+            ok: false,
+            error: {
+              code: "EXECUTION_FAILED",
+              message: `Ref "${field.ref}" (<${target.tagName.toLowerCase()}>) is not editable.`,
+            },
+          };
+        }
+      }
+      return { ok: true };
+    },
+
     async pressKey(key) {
       const active = (document.activeElement as HTMLElement | null) ?? document.body;
-      if (active && active !== document.body) {
-        await indicator.pointAt(active, {
-          kind: "mutation",
-          label: `Pressing ${key}`,
-        });
-      } else {
-        indicator.showActivity({ kind: "mutation", label: `Pressing ${key}` });
-      }
+      indicator.showActivity({ kind: "mutation", label: `Pressing ${key}` });
       const init: KeyboardEventInit = { key, bubbles: true, cancelable: true };
       active.dispatchEvent(new KeyboardEvent("keydown", init));
       active.dispatchEvent(new KeyboardEvent("keypress", init));

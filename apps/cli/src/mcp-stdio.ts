@@ -131,37 +131,46 @@ export function createLocalE2eeMcpServer(
       : undefined,
   });
 
+  let cachedTabsListing: SharedTabsListing | undefined;
+
   registerBrowserTools(server, {
     browsers: {
       list: () => client.listBrowsers(),
       inventory: (prefix) => client.inventory(prefix),
-      open: (command, browser) => client.openTab(command, browser),
+      open: async (command, browser) => {
+        cachedTabsListing = undefined;
+        return client.openTab(command, browser);
+      },
     },
     tabParamDescription: TAB_PARAM_DESCRIPTION,
     async runCommand(command, tab) {
       const outcome = await client.executeCommand(command, { tab });
       const listing =
-        outcome.ok && outcome.result.type === "snapshot"
-          ? sharedTabsListing(await client.listTabs())
+        outcome.ok && outcome.result.type === "snapshot" && cachedTabsListing && cachedTabsListing.tabs.length > 1
+          ? cachedTabsListing
           : undefined;
       return formatCommandOutcome(outcome, listing);
     },
     tabs: {
       async list() {
         const listed = await client.listTabs();
+        const listing = sharedTabsListing(listed);
+        cachedTabsListing = listing;
         return {
           header: [
             "### loopin (post-quantum E2EE)",
             `- Connected browsers: ${listed.onlinePairedBrowsers}`,
           ],
-          listing: sharedTabsListing(listed),
+          listing,
         };
       },
       async select(index) {
         const selected = await client.selectTab(index);
         if (!selected.ok) return selected;
         const snapshot = await client.snapshotSelected(selected.tab);
-        return { ok: true, snapshot, listing: sharedTabsListing(selected.tabsOutcome) };
+        const listing = sharedTabsListing(selected.tabsOutcome);
+        cachedTabsListing = listing;
+        return { ok: true, snapshot, listing };
       },
     },
   });

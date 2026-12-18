@@ -4,6 +4,7 @@ import {
   BrowserInventoryReportSchema,
   BrowserPrefixSchema,
   CreateProblemReportResponseSchema,
+  FormFieldSchema,
   type BrowserInventoryReport,
   type CommandManifestEntry,
   type CommandParamSpec,
@@ -57,6 +58,8 @@ function zodForParam(param: CommandParamSpec): z.ZodTypeAny {
     schema = num;
   } else if (param.type === "boolean") {
     schema = z.boolean();
+  } else if (param.type === "form_fields") {
+    schema = z.array(FormFieldSchema).min(1).max(50);
   } else {
     schema = z.array(z.string());
   }
@@ -206,6 +209,21 @@ export function parseCliArgsForEntry(
       rawValues[param.name] = existing;
       return { ok: true };
     }
+    if (param.type === "form_fields") {
+      try {
+        const parsed = JSON.parse(resolved) as unknown;
+        rawValues[param.name] =
+          parsed && typeof parsed === "object" && !Array.isArray(parsed) && "fields" in parsed
+            ? (parsed as { fields: unknown }).fields
+            : parsed;
+      } catch (err) {
+        return {
+          ok: false,
+          message: `--${cliFlagName(param)} expects valid JSON array of form fields: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      return { ok: true };
+    }
     rawValues[param.name] = resolved;
     return { ok: true };
   };
@@ -301,7 +319,8 @@ export function parseCliArgsForEntry(
     } else if (param.cli?.variadic === "join") {
       const joined = positionals.slice(slot).join(" ").trim();
       if (joined.length > 0) {
-        rawValues[param.name] = joined;
+        const set = setFlagValue(param, joined);
+        if (!set.ok) return set;
         consumedPositionals = positionals.length;
       }
     } else if (positionals[slot] !== undefined) {

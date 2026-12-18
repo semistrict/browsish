@@ -2,12 +2,12 @@
  * Contract between the agent core and the in-page runtime (`page-runtime.js`), which installs
  * itself as `window.__loopin` in a tab's page world.
  */
-import type { CommandError, TabCommandResult } from "@loopin/protocol";
+import type { CommandError, FormField, TabCommandResult } from "@loopin/protocol";
 import type { EvaluationOutput, EvaluationSnapshot, ElementAction } from "./evaluation-snapshot";
 import type { ActivityKind } from "../state/activity";
 
 /** Bump whenever {@link LoopinPageRuntime} changes, so stale runtimes in open tabs get replaced. */
-export const PAGE_RUNTIME_VERSION = 9;
+export const PAGE_RUNTIME_VERSION = 10;
 
 /**
  * DOM event the runtime dispatches on `window` when the user presses Stop in the page overlay.
@@ -81,7 +81,7 @@ export interface LoopinPageRuntime {
     frameSeq: number,
     showIndicator?: boolean,
   ): RuntimeActionResult<{ ok: true; frame: FrameSnapshotData }>;
-  click(ref: string, doubleClick: boolean, label?: string): Promise<RuntimeActionResult>;
+  click(ref: string | null, doubleClick: boolean, label?: string, selector?: string | null): Promise<RuntimeActionResult>;
   hover(ref: string, label?: string): Promise<RuntimeActionResult>;
   drag(startRef: string, endRef: string, label?: string): Promise<RuntimeActionResult>;
   selectOption(ref: string, values: string[], label?: string): Promise<RuntimeActionResult>;
@@ -92,6 +92,7 @@ export interface LoopinPageRuntime {
     slowly: boolean,
     label?: string,
   ): Promise<RuntimeActionResult>;
+  fillForm(fields: readonly FormField[], label?: string): Promise<RuntimeActionResult>;
   pressKey(key: string): Promise<RuntimeActionResult>;
   waitFor(timeSec: number | null, text: string | null, textGone: string | null): Promise<RuntimeActionResult>;
   /** Whether this frame's rendered body text contains `needle`. */

@@ -7,6 +7,32 @@ class Evaluator extends RpcTarget {
   async run(source: string, snapshot: EvaluationSnapshot): Promise<EvaluationOutput> {
     const { document } = parseHTML(snapshot.html);
     const location = new URL(snapshot.url);
+    const view = document.defaultView! as unknown as Record<string, unknown>;
+    const elemProto =
+      (view.HTMLElement as { prototype?: Record<string, unknown> } | undefined)?.prototype ??
+      (view.Element as { prototype?: Record<string, unknown> } | undefined)?.prototype;
+    if (elemProto) {
+      const readonlyAction = (method: string) => () => {
+        throw new Error(
+          `Cannot call .${method}() on a read-only document snapshot node. Use the live async page API instead: ` +
+            `async () => { const el = await page.querySelector(selector); if (el) await el.click(); }`,
+        );
+      };
+      for (const method of ["click", "focus", "blur", "dispatchEvent", "submit"]) {
+        Object.defineProperty(elemProto, method, {
+          configurable: true,
+          value: readonlyAction(method),
+        });
+      }
+      if (!("innerText" in elemProto)) {
+        Object.defineProperty(elemProto, "innerText", {
+          configurable: true,
+          get(this: Element) {
+            return this.textContent ?? "";
+          },
+        });
+      }
+    }
     const window = new Proxy(document.defaultView!, {
       get(view, key) {
         if (key === "location") return location;

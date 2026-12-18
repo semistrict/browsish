@@ -145,6 +145,14 @@ export class LoopinRelayClient {
   private cachedDeviceBouncerKey = "";
   private readonly cachedBrowsishTokens = new Map<string, { accessToken: string; expiresAt: number }>();
   private cachedBrowsishBridge: BrowsishBrowserBridge | null = null;
+  private cachedOnlineBrowsers: {
+    expiresAt: number;
+    value: {
+      onlinePeers: RelayPeerInfo[];
+      browsers: Map<string, ResolvedBrowserPeer>;
+      unpairedOnlinePrefixes: string[];
+    };
+  } | null = null;
 
   constructor(options: LoopinRelayClientOptions) {
     this.store = options.store;
@@ -470,11 +478,14 @@ export class LoopinRelayClient {
    * 1. Zero-pairing Bouncer-certified browsers (verifying `peer.deviceCert` offline with `expectedSub`),
    * 2. Manually paired browsers (`lp2` out-of-band pairing fallback).
    */
-  async resolveOnlineBrowsers(): Promise<{
+  async resolveOnlineBrowsers(options: { useCache?: boolean } = {}): Promise<{
     onlinePeers: RelayPeerInfo[];
     browsers: Map<string, ResolvedBrowserPeer>;
     unpairedOnlinePrefixes: string[];
   }> {
+    if (options.useCache && this.cachedOnlineBrowsers && Date.now() < this.cachedOnlineBrowsers.expiresAt) {
+      return this.cachedOnlineBrowsers.value;
+    }
     const session = await this.ensureValidSession();
     const cfg = this.store.load();
     const onlinePeers = await this.listOnlinePeers();
@@ -524,7 +535,9 @@ export class LoopinRelayClient {
       unpairedOnlinePrefixes.push(peer.browserPrefix);
     }
 
-    return { onlinePeers, browsers, unpairedOnlinePrefixes };
+    const value = { onlinePeers, browsers, unpairedOnlinePrefixes };
+    this.cachedOnlineBrowsers = { expiresAt: Date.now() + 15_000, value };
+    return value;
   }
 
   private async sendRelayEnvelope(
@@ -603,10 +616,12 @@ export class LoopinRelayClient {
     const cfg = this.store.load();
     cfg.pairedBrowsers[paired.browserPrefix] = paired;
     this.store.save(cfg);
+    this.cachedOnlineBrowsers = null;
     return paired;
   }
 
   unpair(target: string | "all"): string[] {
+    this.cachedOnlineBrowsers = null;
     const cfg = this.store.load();
     if (target === "all") {
       const removed = Object.keys(cfg.pairedBrowsers);
@@ -975,7 +990,7 @@ export class LoopinRelayClient {
         },
       };
     }
-    const { browsers } = await this.resolveOnlineBrowsers();
+    const { browsers } = await this.resolveOnlineBrowsers({ useCache: true });
     const browsish = await this.resolveBrowsishEntry(browsers);
 
     let targetBrowser: ResolvedBrowserPeer | undefined;
@@ -1118,6 +1133,9 @@ export class LoopinRelayClient {
     }
 
     if (rpcRes.type === "tab:command:error") {
+      if (rpcRes.error.code === "EXTENSION_OFFLINE") {
+        this.cachedOnlineBrowsers = null;
+      }
       return { ok: false, error: rpcRes.error };
     }
 

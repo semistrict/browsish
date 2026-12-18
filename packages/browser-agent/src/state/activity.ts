@@ -91,6 +91,11 @@ export function classifyCommand(command: TabCommand): { kind: ActivityKind; labe
       };
     case "browser_type":
       return { kind: "mutation", label: `Typing in "${truncateLabel(command.element, 20)}"` };
+    case "browser_fill_form":
+      return {
+        kind: "mutation",
+        label: `Filling ${command.fields.length} field${command.fields.length === 1 ? "" : "s"}`,
+      };
     case "browser_select_option":
       return { kind: "mutation", label: `Selecting in "${truncateLabel(command.element, 20)}"` };
     case "browser_drag":

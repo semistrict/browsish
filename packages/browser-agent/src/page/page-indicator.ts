@@ -38,9 +38,9 @@ const HIGHLIGHT_MS = 1_100;
 const GLOW_SETTLE_MS = 950;
 const AGE_REFRESH_MS = 15_000;
 
-const GLIDE_MIN_MS = 280;
-const GLIDE_MAX_MS = 680;
-const GLIDE_MS_PER_PX = 0.45;
+const GLIDE_MIN_MS = 60;
+const GLIDE_MAX_MS = 160;
+const GLIDE_MS_PER_PX = 0.15;
 /** easeOutBack strength: ~2% overshoot past the target before settling, like a real hand. */
 const GLIDE_OVERSHOOT = 0.8;
 const MAX_TILT_DEG = 14;

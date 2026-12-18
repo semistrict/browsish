@@ -15,8 +15,8 @@ describe("ghost cursor glide motion", () => {
   });
 
   it("scales glide duration with distance within readable bounds", () => {
-    expect(cursorGlideDurationMs(0)).toBe(280);
+    expect(cursorGlideDurationMs(0)).toBe(60);
     expect(cursorGlideDurationMs(300)).toBeGreaterThan(cursorGlideDurationMs(100));
-    expect(cursorGlideDurationMs(5_000)).toBe(680);
+    expect(cursorGlideDurationMs(5_000)).toBe(160);
   });
 });
