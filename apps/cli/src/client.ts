@@ -442,13 +442,19 @@ export class LoopinRelayClient {
   }
 
   async listOnlinePeers(): Promise<RelayPeerInfo[]> {
-    const session = await this.ensureValidSession();
-    const res = await this.fetchImpl(`${this.getOrigin()}/relay/peers`, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${this.bearerFor(session)}`,
-      },
-    });
+    const fetchPeers = async (forceRefresh: boolean) => {
+      const session = await this.ensureValidSession(forceRefresh);
+      return this.fetchImpl(`${this.getOrigin()}/relay/peers`, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${this.bearerFor(session)}`,
+        },
+      });
+    };
+    let res = await fetchPeers(false);
+    if (res.status === 401) {
+      res = await fetchPeers(true);
+    }
     if (res.status === 401) {
       throw new Error("Session rejected by relay. Run 'loopin login' again.");
     }
@@ -526,15 +532,21 @@ export class LoopinRelayClient {
     envelope: EncryptedEnvelope,
     timeoutMs?: number,
   ): Promise<RelaySendResponse> {
-    const session = await this.ensureValidSession();
-    const res = await this.fetchImpl(`${this.getOrigin()}/relay/send`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.bearerFor(session)}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ browserPrefix, envelope, timeoutMs }),
-    });
+    const send = async (forceRefresh: boolean) => {
+      const session = await this.ensureValidSession(forceRefresh);
+      return this.fetchImpl(`${this.getOrigin()}/relay/send`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.bearerFor(session)}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ browserPrefix, envelope, timeoutMs }),
+      });
+    };
+    let res = await send(false);
+    if (res.status === 401) {
+      res = await send(true);
+    }
     if (res.status === 401) {
       throw new Error("Session rejected by relay. Run 'loopin login' again.");
     }

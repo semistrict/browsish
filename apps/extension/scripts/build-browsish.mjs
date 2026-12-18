@@ -19,7 +19,7 @@ export function transformBrowsishManifest(baseManifest) {
   next.name = "loopin (Browsish)";
   next.description =
     "Built-in Loopin browser agent for Browsish — automatically signed in to your Browsish account with access to every tab.";
-  next.permissions = ["tabs", "scripting", "storage", "offscreen"];
+  next.permissions = ["alarms", "tabs", "scripting", "storage", "offscreen"];
   next.host_permissions = ["*://*/*", "http://127.0.0.1:4748/*"];
   delete next.optional_host_permissions;
   if (next.action && typeof next.action === "object") {

@@ -10,6 +10,8 @@ export type {
   IframeOriginPermission,
   IframePermissionsPopupBridge,
   PopupHost,
+  SitePermissionStatus,
+  SitePermissionsPopupBridge,
 } from "./popup-host";
 export type { AgentRequest, AgentResponse, AgentStateSnapshot } from "../agent-api";
 export type { TabInfo } from "../platform";

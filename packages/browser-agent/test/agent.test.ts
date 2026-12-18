@@ -925,3 +925,150 @@ describe("every-tab sharing (the Mac app)", () => {
     expect(attachedIds(browser)).toEqual([TAB]);
   });
 });
+
+describe("access recovery and connection resilience", () => {
+  it("auto-resumes a paused tab when a completed navigation returns to an accessible site", async () => {
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
+    await shareTab(browser);
+
+    // Cross-origin navigation pauses the tab.
+    browser.navigateTab(TAB, "https://accounts.other.test/login", "Login");
+    await vi.waitFor(() => expect(storedTab(browser)?.activeTabGranted).toBe(false));
+
+    // Returning to a site with permanent host permission reveals tab.url on load completion.
+    const tab = browser.tabsById.get(TAB)!;
+    tab.url = TAB_URL;
+    tab.title = "Profile";
+    tab.granted = true;
+    tab.status = "complete";
+    browser.emitUpdated(tab, { status: "complete", url: TAB_URL });
+
+    await vi.waitFor(() => expect(storedTab(browser)?.activeTabGranted).toBe(true));
+    expect(socket.messages()).toContainEqual(
+      expect.objectContaining({
+        type: "tab:attached",
+        tab: expect.objectContaining({ tabId: TAB, url: TAB_URL, activeTabGranted: true }),
+      }),
+    );
+  });
+
+  it("resumes an existing paused tab (without pendingSiteAccess) when matching host permission is granted", async () => {
+    const { browser } = await connectedAgent("activeTab", { e2eeOnly: false });
+    await shareTab(browser);
+
+    browser.navigateTab(TAB, "https://docs.other.test/guide", "Guide");
+    await vi.waitFor(() => expect(storedTab(browser)?.activeTabGranted).toBe(false));
+    expect(storedTab(browser)?.pendingSiteAccess).toBeUndefined();
+
+    browser.tabsById.get(TAB)!.granted = true;
+    browser.emitHostPermissionsAdded(["*://docs.other.test/*"]);
+
+    await vi.waitFor(() => expect(storedTab(browser)?.activeTabGranted).toBe(true));
+    expect(storedTab(browser)?.url).toBe("https://docs.other.test/guide");
+  });
+
+  it("pauses a live tab immediately when its host permission is removed", async () => {
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
+    await shareTab(browser);
+    expect(storedTab(browser)?.activeTabGranted).toBe(true);
+
+    browser.tabsById.get(TAB)!.granted = false;
+    browser.emitHostPermissionsRemoved(["*://github.com/*"]);
+
+    await vi.waitFor(() => expect(storedTab(browser)?.activeTabGranted).toBe(false));
+    expect(socket.messages()).toContainEqual(
+      expect.objectContaining({ type: "tab:grant_revoked", tabId: TAB, reason: "permission_removed" }),
+    );
+  });
+
+  it("does not pause a live tab when a screenshot fails with ACTIVE_TAB_REQUIRED while the tab itself is still accessible", async () => {
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
+    await shareTab(browser);
+    // Simulate a raced captureVisibleTab failing because another tab became active momentarily.
+    browser.platform.captureScreenshot = async () => {
+      throw new Error("Either the '<all_urls>' or 'activeTab' permission is required.");
+    };
+
+    socket.serverSends({
+      type: "command:dispatch",
+      commandId: "cmd_ss",
+      tabId: TAB,
+      command: { type: "browser_take_screenshot" },
+    });
+
+    await vi.waitFor(() =>
+      expect(socket.messages()).toContainEqual(
+        expect.objectContaining({ type: "command:error", commandId: "cmd_ss" }),
+      ),
+    );
+    // The shared tab itself still has live access (tab.url is visible), so it must remain granted.
+    expect(storedTab(browser)?.activeTabGranted).toBe(true);
+  });
+
+  it("keeps reconnecting after a transient network error during token refresh", async () => {
+    vi.useFakeTimers();
+    try {
+      const browser = new FakeBrowser("activeTab", PAGE_RUNTIME_VERSION);
+      browser.openTab(TAB, TAB_URL, "Profile");
+      browser.storageData.set("loopin_bouncer_session", {
+        ...deviceSession(),
+        expiresAt: Date.now() - 10_000,
+      });
+      // First refresh attempt fails with a transient network error (not a 4xx Bouncer refusal).
+      const fetchMock = vi.fn(async () => {
+        throw new TypeError("Failed to fetch");
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      agent = startAgent(browser.platform, { backendUrl: "https://loopin.example.com" });
+      await agent.ready;
+      expect(FakeWebSocket.instances.length).toBe(0);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(browser.storageData.get("loopin_bouncer_session")).toBeTruthy();
+
+      // Simulate token/network recovery before the scheduled backoff fires (no popup needed).
+      browser.storageData.set("loopin_bouncer_session", {
+        ...deviceSession(),
+        expiresAt: Date.now() + 3_600_000,
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(FakeWebSocket.instances.length).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("closes and reconnects a half-open WebSocket when server pongs stop arriving", async () => {
+    vi.useFakeTimers();
+    try {
+      const browser = new FakeBrowser("activeTab", PAGE_RUNTIME_VERSION);
+      browser.openTab(TAB, TAB_URL, "Profile");
+      browser.storageData.set("loopin_bouncer_session", deviceSession());
+
+      agent = startAgent(browser.platform, { backendUrl: "https://loopin.example.com" });
+      await agent.ready;
+      expect(FakeWebSocket.instances.length).toBe(1);
+      const first = FakeWebSocket.latest();
+      first.serverOpens();
+
+      // Advance past 3 heartbeats (60s) with zero pongs from the server, plus reconnect backoff.
+      await vi.advanceTimersByTimeAsync(62_000);
+      expect(first.readyState).toBe(FakeWebSocket.CLOSED);
+      expect(FakeWebSocket.instances.length).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reconciles tab access and reconnects when onWake fires", async () => {
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
+    await shareTab(browser);
+    browser.tabsById.get(TAB)!.granted = false;
+    socket.serverCloses(1011, "network drop");
+
+    browser.emitWake();
+
+    await vi.waitFor(() => expect(storedTab(browser)?.activeTabGranted).toBe(false));
+    await vi.waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(2));
+  });
+});

@@ -24,6 +24,9 @@ import { applyToolbarIcon } from "./toolbar-icon";
 
 /** What the stop bridge sends from a tab's isolated world when the user presses Stop. */
 const STOP_MESSAGE_TYPE = "tab_detach_self";
+/** Periodic MV3 alarm that wakes a suspended service worker to reconcile tabs & reconnect. */
+const KEEPALIVE_ALARM_NAME = "loopin_keepalive";
+const KEEPALIVE_PERIOD_MINUTES = 1;
 
 /** Runs in the tab's isolated world, so the page cannot fake a Stop. Must stay self-contained. */
 function installStopBridgeInPage(eventName: string, messageType: string): void {
@@ -407,6 +410,46 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
         chrome.permissions.onAdded.addListener(onAdded);
         return () => chrome.permissions.onAdded.removeListener(onAdded);
       },
+      onHostPermissionsRemoved(listener) {
+        if (!chrome.permissions?.onRemoved) return () => undefined;
+        const onRemoved = (permissions: chrome.permissions.Permissions) => {
+          if (permissions.origins && permissions.origins.length > 0) {
+            listener(permissions.origins);
+          }
+        };
+        chrome.permissions.onRemoved.addListener(onRemoved);
+        return () => chrome.permissions.onRemoved.removeListener(onRemoved);
+      },
+      onWake(listener) {
+        const cleanups: Array<() => void> = [];
+        if (chrome.runtime?.onStartup) {
+          const onStartup = () => listener();
+          chrome.runtime.onStartup.addListener(onStartup);
+          cleanups.push(() => chrome.runtime.onStartup.removeListener(onStartup));
+        }
+        if (chrome.runtime?.onInstalled) {
+          const onInstalled = () => listener();
+          chrome.runtime.onInstalled.addListener(onInstalled);
+          cleanups.push(() => chrome.runtime.onInstalled.removeListener(onInstalled));
+        }
+        if (chrome.alarms?.onAlarm) {
+          const onAlarm = (alarm: chrome.alarms.Alarm) => {
+            if (alarm.name === KEEPALIVE_ALARM_NAME) listener();
+          };
+          chrome.alarms.onAlarm.addListener(onAlarm);
+          cleanups.push(() => chrome.alarms.onAlarm.removeListener(onAlarm));
+          try {
+            void chrome.alarms.create(KEEPALIVE_ALARM_NAME, {
+              periodInMinutes: KEEPALIVE_PERIOD_MINUTES,
+            });
+          } catch {
+            // Ignore when alarms API is stubbed or unavailable
+          }
+        }
+        return () => {
+          for (const cleanup of cleanups) cleanup();
+        };
+      },
     },
 
     // Chrome captures what a window shows: select the tab (without focusing the window).
@@ -415,11 +458,23 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
     },
 
     async captureScreenshot(tabId, format, quality) {
-      const { windowId } = await chrome.tabs.get(tabId);
-      const dataUrl = await chrome.tabs.captureVisibleTab(
-        windowId,
-        format === "png" ? { format } : { format, quality },
-      );
+      const tab = await chrome.tabs.get(tabId);
+      if (!tab.active) {
+        await chrome.tabs.update(tabId, { active: true });
+      }
+      let dataUrl: string;
+      try {
+        dataUrl = await chrome.tabs.captureVisibleTab(
+          tab.windowId,
+          format === "png" ? { format } : { format, quality },
+        );
+      } catch (err) {
+        const latest = await chrome.tabs.get(tabId).catch(() => null);
+        if (latest && !latest.active) {
+          throw new Error("Target tab switched away before screenshot completed. Retry the screenshot.");
+        }
+        throw err;
+      }
       const commaIdx = dataUrl.indexOf(",");
       return commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
     },

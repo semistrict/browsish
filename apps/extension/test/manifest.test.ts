@@ -41,7 +41,7 @@ describe("Chrome MV3 manifest constraints", () => {
 
   it("uses MV3 with activeTab and strictly zero install-time host permissions", () => {
     expect(manifest.manifest_version).toBe(3);
-    expect(manifest.permissions?.toSorted()).toEqual(["activeTab", "cookies", "offscreen", "scripting", "storage"]);
+    expect(manifest.permissions?.toSorted()).toEqual(["activeTab", "alarms", "cookies", "offscreen", "scripting", "storage"]);
     expect(manifest.host_permissions).toBeUndefined();
     expect(manifest.optional_host_permissions).toEqual(["*://*/*"]);
     expect(manifest.background?.service_worker).toBe("background.js");
@@ -91,7 +91,7 @@ describe("Chrome MV3 manifest constraints", () => {
   it("derives the embedded Browsish manifest with every-tab & localhost auth permissions without mutating the CWS manifest", () => {
     const browsish = transformBrowsishManifest(manifest) as ChromeManifest & { name: string };
     expect(browsish.name).toBe("loopin (Browsish)");
-    expect(browsish.permissions?.toSorted()).toEqual(["offscreen", "scripting", "storage", "tabs"]);
+    expect(browsish.permissions?.toSorted()).toEqual(["alarms", "offscreen", "scripting", "storage", "tabs"]);
     expect(browsish.host_permissions).toEqual(["*://*/*", "http://127.0.0.1:4748/*"]);
     expect(browsish.optional_host_permissions).toBeUndefined();
     expect(browsish.key).toBe(manifest.key);

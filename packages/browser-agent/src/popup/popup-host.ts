@@ -34,6 +34,25 @@ export interface IframeOriginPermission {
   granted: boolean;
 }
 
+export interface SitePermissionStatus {
+  host: string;
+  origins: string[];
+  granted: boolean;
+}
+
+/**
+ * Chrome-specific popup bridge for opting a shared tab's site into persistent host permission
+ * so access survives OAuth bounces, redirects, and Memory Saver reloads.
+ */
+export interface SitePermissionsPopupBridge {
+  /** Checks whether persistent host permission is already granted for `url`. Never prompts. */
+  check(url: string): Promise<SitePermissionStatus>;
+  /** Must be invoked synchronously inside the user's click gesture (no preceding await). */
+  request(origins: readonly string[]): Promise<boolean>;
+  /** Revokes persistent host permission for `origins`. */
+  remove(origins: readonly string[]): Promise<boolean>;
+}
+
 /**
  * Chrome-specific popup bridge for opting into cross-origin embedded frame access on a shared tab.
  * Never opens Chrome's permission prompt automatically — the popup always renders its own inline
@@ -64,6 +83,8 @@ export interface PopupHost {
   onStateChanged(listener: () => void): void;
   /** Request one site synchronously from the user's Allow click. Chrome can dismiss the popup during confirmation. */
   requestSiteAccess?(site: string): Promise<boolean>;
+  /** Optional (Chrome extension): enables persistent per-site host access toggle for shared tabs. */
+  sitePermissions?: SitePermissionsPopupBridge;
   /** Optional (Chrome extension): enables the "Open in Browsish" handoff row for shared tabs. */
   browsishHandoff?: BrowsishPopupBridge;
   /** Optional (Chrome extension): enables opt-in host permission grants for blocked cross-origin iframes. */

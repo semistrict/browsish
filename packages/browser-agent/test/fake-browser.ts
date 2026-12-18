@@ -69,6 +69,8 @@ export class FakeBrowser {
   private requestHandler: ((request: AgentRequest) => Promise<AgentResponse>) | null = null;
   private readonly stopListeners = new Set<(tabId: number) => void>();
   private readonly hostPermissionsAddedListeners = new Set<(origins: string[]) => void>();
+  private readonly hostPermissionsRemovedListeners = new Set<(origins: string[]) => void>();
+  private readonly wakeListeners = new Set<() => void>();
 
   readonly tabAccess: TabAccessModel;
   readonly runtimeVersion: number;
@@ -159,6 +161,14 @@ export class FakeBrowser {
 
   emitHostPermissionsAdded(origins: string[]): void {
     for (const listener of this.hostPermissionsAddedListeners) listener(origins);
+  }
+
+  emitHostPermissionsRemoved(origins: string[]): void {
+    for (const listener of this.hostPermissionsRemovedListeners) listener(origins);
+  }
+
+  emitWake(): void {
+    for (const listener of this.wakeListeners) listener();
   }
 
   pressStop(tabId: number): void {
@@ -300,6 +310,14 @@ export class FakeBrowser {
         onHostPermissionsAdded: (listener: (origins: string[]) => void) => {
           this.hostPermissionsAddedListeners.add(listener);
           return () => this.hostPermissionsAddedListeners.delete(listener);
+        },
+        onHostPermissionsRemoved: (listener: (origins: string[]) => void) => {
+          this.hostPermissionsRemovedListeners.add(listener);
+          return () => this.hostPermissionsRemovedListeners.delete(listener);
+        },
+        onWake: (listener: () => void) => {
+          this.wakeListeners.add(listener);
+          return () => this.wakeListeners.delete(listener);
         },
       },
       showForCapture: async (tabId) => {

@@ -847,7 +847,7 @@ export class UserDO extends DurableObject<Env> {
         );
       } else if (result.type === "snapshot" && row.tab_key) {
         this.ctx.storage.sql.exec(
-          `UPDATE attached_tabs SET url = ?, title = ?, updated_at = ? WHERE tab_key = ?`,
+          `UPDATE attached_tabs SET active_tab_granted = 1, url = ?, title = ?, updated_at = ? WHERE tab_key = ?`,
           result.url,
           result.title,
           completedAt,

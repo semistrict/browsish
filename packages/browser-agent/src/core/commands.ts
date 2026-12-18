@@ -118,17 +118,44 @@ export function createCommandRunner(
           activeTabGranted: false,
         }));
       } else if (result.type === "snapshot") {
-        await sharedTabs.update(tabId, (t) => ({
+        const wasGranted = current?.activeTabGranted ?? true;
+        const updated = await sharedTabs.update(tabId, (t) => ({
           ...withActivity(t),
           url: result.url,
           title: result.title,
           activeTabGranted: true,
+          pendingSiteAccess: undefined,
         }));
+        if (updated && !wasGranted && !(await store.read()).e2eeOnly) {
+          connection.send({
+            type: "tab:attached",
+            tab: {
+              tabId: updated.tabId,
+              browserName: platform.browserName,
+              windowId: updated.windowId,
+              url: updated.url,
+              title: updated.title,
+              activeTabGranted: true,
+            },
+          });
+        }
       } else {
         await sharedTabs.update(tabId, withActivity);
       }
     } else if (outcome.error.code === "ACTIVE_TAB_REQUIRED" && platform.tabAccess === "activeTab") {
-      await sharedTabs.update(tabId, (t) => ({ ...t, activeTabGranted: false }));
+      // Only pause the tab if Chrome actually revoked access on this tab; a raced
+      // captureVisibleTab when the user switched tabs must not poison a live share.
+      const live = await platform.tabs.get(tabId).catch(() => null);
+      if (!live?.url || !/^https?:\/\//i.test(live.url)) {
+        await sharedTabs.update(tabId, (t) => ({
+          ...t,
+          activeTabGranted: false,
+          blockedIframeOrigins: undefined,
+        }));
+        if (!(await store.read()).e2eeOnly) {
+          connection.send({ type: "tab:grant_revoked", tabId, reason: "cross_origin_navigation" });
+        }
+      }
     }
 
     await indicators.refresh();
@@ -236,15 +263,28 @@ export function createCommandRunner(
       if (error) return { type: "tab:command:error", tabId: target.tabId, error };
 
       if (rpc.command.type !== "browser_navigate" && !target.activeTabGranted) {
-        return {
-          type: "tab:command:error",
-          tabId: target.tabId,
-          error: {
-            code: "ACTIVE_TAB_REQUIRED",
-            message:
-              "Tab access is paused. Ask the user to approve the loopin popup or click Extensions (puzzle piece) → loopin on this tab for temporary access.",
-          },
-        };
+        const reconciled = await sharedTabs.reconcileTab(target.tabId);
+        if (!reconciled) {
+          return {
+            type: "tab:command:error",
+            tabId: target.tabId,
+            error: {
+              code: "TAB_NOT_FOUND",
+              message: `Tab ${formatTabShareId(browserPrefix, target.tabId)} is no longer open.`,
+            },
+          };
+        }
+        if (!reconciled.activeTabGranted) {
+          return {
+            type: "tab:command:error",
+            tabId: target.tabId,
+            error: {
+              code: "ACTIVE_TAB_REQUIRED",
+              message:
+                "Tab access is paused. Ask the user to approve the loopin popup or click Extensions (puzzle piece) → loopin on this tab for temporary access.",
+            },
+          };
+        }
       }
 
       const outcome = await runTracked(target.tabId, rpc.command, rpc.agent, validateShare);

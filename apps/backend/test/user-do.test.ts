@@ -709,4 +709,75 @@ describe("loopin MCP server & per-user UserDO", () => {
 
     sock.close(1000, "done");
   });
+
+  it("marks a paused tab active again when browser_navigate returns a snapshot", async () => {
+    const bouncer = await createTestBouncerIdentity();
+    const { mockFetch } = bouncer;
+    const handler = createAppHandler({ fetchImpl: mockFetch });
+    const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+    const userSub = "usr_nav_recover";
+    const session = await signInExtension(handler, bouncer, userSub);
+
+    const wsRes = await handler.fetch!(
+      new Request(
+        `http://127.0.0.1:8787/ws?session_token=${encodeURIComponent(session)}&browser=${crypto.randomUUID()}`,
+        { headers: { Upgrade: "websocket" } },
+      ),
+      env,
+      ctx,
+    );
+    const sock = wsRes.webSocket!;
+    sock.accept();
+    sock.addEventListener("message", (event) => {
+      if (typeof event.data !== "string" || event.data === "pong") return;
+      const msg = JSON.parse(event.data) as {
+        type: string;
+        commandId?: string;
+        command?: { type: string };
+      };
+      if (msg.type === "command:dispatch" && msg.commandId) {
+        sock.send(
+          JSON.stringify({
+            type: "command:response",
+            commandId: msg.commandId,
+            ok: true,
+            result: {
+              type: "snapshot",
+              url: "https://granted.example.com/home",
+              title: "Granted Home",
+              yaml: '- heading "Home" [ref=e1]',
+            },
+          }),
+        );
+      }
+    });
+
+    sock.send(
+      JSON.stringify({
+        type: "tab:attached",
+        tab: {
+          tabId: 55,
+          browserName: "Chrome",
+          windowId: 1,
+          url: "https://other.example.com/",
+          title: "Paused",
+          activeTabGranted: false,
+        },
+      }),
+    );
+
+    const stub = env.USER_DO.getByName(userSub);
+    await expect.poll(async () => (await stub.listTabs())[0]?.activeTabGranted).toBe(false);
+
+    const nav = await stub.executeCommand({
+      command: { type: "browser_navigate", url: "https://granted.example.com/home" },
+    });
+    expect(nav.status).toBe("completed");
+    expect((await stub.listTabs())[0]?.activeTabGranted).toBe(true);
+
+    // Subsequent snapshot must succeed instead of failing with ACTIVE_TAB_REQUIRED.
+    const snap = await stub.executeCommand({ command: { type: "browser_snapshot" } });
+    expect(snap.status).toBe("completed");
+    sock.close(1000, "done");
+  });
 });

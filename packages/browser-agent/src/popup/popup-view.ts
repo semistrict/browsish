@@ -5,7 +5,7 @@ import { describeRecentActivity, getRecentActivityKind } from "../state/activity
 import type { LocalAttachedTab, PairedCliClient, TabDescriptor } from "../state/store";
 import { buildTabShareMessage, buildTabShareUrl } from "./agent-instructions";
 import markup from "./popup-markup.html?raw";
-import type { IframeOriginPermission, PopupHost } from "./popup-host";
+import type { IframeOriginPermission, PopupHost, SitePermissionStatus } from "./popup-host";
 import { formatHost, isScriptableUrl, monogramFor } from "./tab-display";
 import "./popup.css";
 
@@ -123,6 +123,9 @@ export function mountPopup(host: PopupHost): void {
   const shareRow = el<HTMLDivElement>("share-row");
   const shareUrl = el<HTMLElement>("share-url");
   const copyBtn = el<HTMLButtonElement>("copy-btn");
+  const sitePermRow = el<HTMLDivElement>("site-perm-row");
+  const sitePermSub = el<HTMLDivElement>("site-perm-sub");
+  const sitePermSwitch = el<HTMLButtonElement>("site-perm-switch");
   const iframeRow = el<HTMLDivElement>("iframe-row");
   const iframeTitle = el<HTMLDivElement>("iframe-title");
   const iframeSub = el<HTMLDivElement>("iframe-sub");
@@ -190,6 +193,9 @@ export function mountPopup(host: PopupHost): void {
   let pendingIframeOrigins: IframeOriginPermission[] = [];
   let iframeCheckGeneration = 0;
   let iframeConfirm: { tabId: number; item: IframeOriginPermission } | null = null;
+  let currentSitePermission: { url: string; status: SitePermissionStatus } | null = null;
+  let sitePermCheckGeneration = 0;
+  let sitePermPending = false;
 
   // -----------------------------------------------------------------------------
   // Background actions
@@ -378,7 +384,15 @@ export function mountPopup(host: PopupHost): void {
         ? buildTabShareUrl(state.backendUrl, shareId).replace(/^https?:\/\//, "")
         : "Connecting…";
       copyBtn.disabled = !shareId;
-      currentHint.textContent = state.e2eeOnly ? hints.sharedEncrypted : hints.shared;
+      const savedSite =
+        currentSitePermission?.url === tab?.url && currentSitePermission?.status.granted
+          ? currentSitePermission.status.host
+          : null;
+      currentHint.textContent = savedSite
+        ? `Paste the link into your agent. Saved for ${savedSite} — stays active across redirects and reloads.`
+        : state.e2eeOnly
+          ? hints.sharedEncrypted
+          : hints.shared;
     } else {
       const resume = document.createElement("button");
       resume.type = "button";
@@ -515,6 +529,65 @@ export function mountPopup(host: PopupHost): void {
     if (count > 0) {
       pairedList.replaceChildren(...state.pairedClients.map(renderPairedClient));
     }
+  }
+
+  function renderSitePermission(state: AgentStateSnapshot): void {
+    const tab = currentActiveTab;
+    const entry = state.attachedTabs.find((t) => t.tabId === tab?.tabId);
+    const bridge = host.sitePermissions;
+    const supported =
+      Boolean(bridge) &&
+      state.tabAccess === "activeTab" &&
+      Boolean(entry?.activeTabGranted) &&
+      isScriptableUrl(tab?.url);
+
+    if (!supported || !tab?.url || currentSitePermission?.url !== tab.url) {
+      sitePermRow.classList.add("hidden");
+      return;
+    }
+
+    const { status } = currentSitePermission;
+    sitePermRow.classList.remove("hidden");
+    sitePermSwitch.setAttribute("aria-checked", String(status.granted));
+    sitePermSwitch.disabled = sitePermPending;
+    sitePermSub.textContent = status.granted
+      ? `Saved for ${status.host} · survives redirects & reloads`
+      : `Temporary on ${status.host} · resets if you leave`;
+  }
+
+  function syncSitePermission(state: AgentStateSnapshot): void {
+    const tab = currentActiveTab;
+    const entry = state.attachedTabs.find((t) => t.tabId === tab?.tabId);
+    const bridge = host.sitePermissions;
+    const supported =
+      Boolean(bridge) &&
+      state.tabAccess === "activeTab" &&
+      Boolean(entry?.activeTabGranted) &&
+      isScriptableUrl(tab?.url);
+
+    if (!supported || !tab?.url || !bridge) {
+      currentSitePermission = null;
+      renderSitePermission(state);
+      return;
+    }
+
+    const url = tab.url;
+    const gen = ++sitePermCheckGeneration;
+    void bridge
+      .check(url)
+      .then((status) => {
+        if (gen !== sitePermCheckGeneration) return;
+        currentSitePermission = { url, status };
+        if (currentState) {
+          renderCurrentTab(currentState);
+          renderSitePermission(currentState);
+        }
+      })
+      .catch(() => {
+        if (gen !== sitePermCheckGeneration) return;
+        currentSitePermission = null;
+        if (currentState) renderSitePermission(currentState);
+      });
   }
 
   function renderIframePermissions(state: AgentStateSnapshot): void {
@@ -706,6 +779,8 @@ export function mountPopup(host: PopupHost): void {
 
     browserLabel.textContent = state.browserName;
     renderCurrentTab(state);
+    renderSitePermission(state);
+    syncSitePermission(state);
     renderIframePermissions(state);
     syncIframePermissions(state);
     renderBrowsish(state);
@@ -768,6 +843,13 @@ export function mountPopup(host: PopupHost): void {
           showError("Access was declined. The tab is still paused.");
           return;
         }
+        const refreshedTab = await host.getActiveTab();
+        if (refreshedTab && refreshedTab.tabId === approval.tabId && !refreshedTab.url) {
+          showError(
+            `Allowed ${formatHost(approval.site) || approval.site}, but this tab redirected to another site. Click the loopin toolbar icon on this tab to allow the current page.`,
+          );
+          return;
+        }
       } else {
         await detachTab(approval.tabId);
       }
@@ -781,6 +863,36 @@ export function mountPopup(host: PopupHost): void {
 
   siteAllow.addEventListener("click", () => void respondToSiteRequest(true));
   siteCancel.addEventListener("click", () => void respondToSiteRequest(false));
+
+  sitePermSwitch.addEventListener("click", () => {
+    const bridge = host.sitePermissions;
+    const perm = currentSitePermission;
+    if (!bridge || !perm || sitePermPending || !currentState) return;
+    const { url, status } = perm;
+    sitePermPending = true;
+    sitePermSwitch.disabled = true;
+    showError(null);
+    // Invoke chrome.permissions.request synchronously inside the user's click gesture.
+    const action = status.granted
+      ? bridge.remove(status.origins).then((removed) => (removed ? false : status.granted))
+      : bridge.request(status.origins);
+    void action
+      .then((granted) => {
+        sitePermPending = false;
+        if (currentSitePermission?.url === url) {
+          currentSitePermission = { url, status: { ...status, granted } };
+        }
+        if (currentState) {
+          renderCurrentTab(currentState);
+          renderSitePermission(currentState);
+        }
+      })
+      .catch((err: unknown) => {
+        sitePermPending = false;
+        if (currentState) renderSitePermission(currentState);
+        showError(err instanceof Error ? err.message : String(err));
+      });
+  });
 
   loginBtn.addEventListener("click", () => {
     showError(null);

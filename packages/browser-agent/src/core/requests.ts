@@ -134,7 +134,10 @@ export function createRequestHandler(
         await deviceLogin.resumeIfPending();
         await browsish.resumeLoginIfPending();
         const { session: current } = await store.read();
-        if (current && connection.status === "disconnected") void connection.ensureConnected();
+        if (current) {
+          if (connection.status === "disconnected") void connection.ensureConnected();
+          else connection.checkHealth();
+        }
         return;
       }
       case "auth_start_device":

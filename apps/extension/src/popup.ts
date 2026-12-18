@@ -10,20 +10,69 @@ import {
 
 const embeddedBrowsish = import.meta.env.VITE_LOOPIN_EMBEDDED_BROWSISH === "1";
 
+/** Multi-part public suffixes where 2 labels are NOT a single site (never pair with `www.`). */
+const SHARED_TWO_LABEL_SUFFIXES = new Set([
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz",
+  "co.jp", "ne.jp", "or.jp", "co.kr", "com.br", "com.mx", "com.cn", "com.hk",
+  "com.sg", "com.tw", "co.in", "co.za", "co.il", "com.tr", "com.ar", "com.pl",
+  "com.es", "co.id", "com.my", "com.ph", "com.vn", "com.ua", "com.fr", "co.at",
+  "github.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app",
+  "herokuapp.com", "fly.dev", "onrender.com", "web.app", "firebaseapp.com",
+  "appspot.com", "cloudfront.net",
+]);
+
+function isIpOrLocalhost(hostname: string): boolean {
+  if (hostname === "localhost" || hostname.endsWith(".localhost")) return true;
+  if (hostname.startsWith("[") && hostname.endsWith("]")) return true;
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname);
+}
+
+/**
+ * Computes narrow, redirect-resilient Chrome match patterns for a single website:
+ * - Covers both `http://` and `https://` (`*://host/*`) so HTTP->HTTPS upgrades never strand a tab.
+ * - Pairs apex domains (`example.com`) with `www.example.com` (and vice versa) so `apex <-> www`
+ *   redirects work without over-reaching into unrelated subdomains (e.g. `mail.google.com`).
+ * - Rejects wildcards or non-HTTP(S) schemes.
+ */
+export function siteAccessOriginsFor(
+  rawUrl: string,
+  options: { requireExactSiteString?: boolean } = {},
+): { host: string; originPattern: string; origins: string[] } {
+  const parsed = new URL(rawUrl);
+  const { protocol, hostname } = parsed;
+  if (
+    (protocol !== "https:" && protocol !== "http:") ||
+    hostname.includes("*") ||
+    (options.requireExactSiteString && rawUrl !== `${protocol}//${hostname}`)
+  ) {
+    throw new Error("Choose a single website to allow access.");
+  }
+  const host = hostname.toLowerCase();
+  const originPattern = `${parsed.origin}/*`;
+  if (isIpOrLocalhost(host) || !host.includes(".")) {
+    return { host, originPattern, origins: [`*://${host}/*`] };
+  }
+  if (host.startsWith("www.")) {
+    const apex = host.slice(4);
+    const apexLabels = apex.split(".");
+    if (apexLabels.length === 2 && !SHARED_TWO_LABEL_SUFFIXES.has(apex)) {
+      return { host, originPattern, origins: [`*://${host}/*`, `*://${apex}/*`] };
+    }
+  }
+  const labels = host.split(".");
+  if (labels.length === 2 && !SHARED_TWO_LABEL_SUFFIXES.has(host)) {
+    return { host, originPattern, origins: [`*://${host}/*`, `*://www.${host}/*`] };
+  }
+  return { host, originPattern, origins: [`*://${host}/*`] };
+}
+
 mountPopup({
   brandIconUrl: "icons/icon-48.png",
   request: (request) => chrome.runtime.sendMessage<typeof request, AgentResponse>(request),
   getActiveTab: queryActiveTab,
   async requestSiteAccess(site) {
-    const { protocol, hostname } = new URL(site);
-    if (
-      (protocol !== "https:" && protocol !== "http:") ||
-      hostname.includes("*") ||
-      site !== `${protocol}//${hostname}`
-    ) {
-      throw new Error("Choose a single website to allow access.");
-    }
-    return chrome.permissions.request({ origins: [`${site}/*`] });
+    const { origins } = siteAccessOriginsFor(site, { requireExactSiteString: true });
+    return chrome.permissions.request({ origins });
   },
   async showTab(tabId, windowId) {
     await chrome.tabs.update(tabId, { active: true });
@@ -50,6 +99,26 @@ mountPopup({
   ...(embeddedBrowsish
     ? {}
     : {
+        sitePermissions: {
+          async check(url: string) {
+            const { host, originPattern, origins } = siteAccessOriginsFor(url);
+            const granted = await chrome.permissions.contains({ origins: [originPattern] });
+            return { host, origins, granted };
+          },
+          request: (origins: readonly string[]) =>
+            chrome.permissions.request({ origins: [...origins] }),
+          async remove(origins: readonly string[]) {
+            const toRemove = new Set(origins);
+            for (const pattern of origins) {
+              if (pattern.startsWith("*://")) {
+                const rest = pattern.slice(4);
+                toRemove.add(`https://${rest}`);
+                toRemove.add(`http://${rest}`);
+              }
+            }
+            return chrome.permissions.remove({ origins: [...toRemove] });
+          },
+        },
         browsishHandoff: {
           checkPermission: checkChromeCookiePermission,
           stagePendingHandoff: (

@@ -11,6 +11,9 @@ import {
 } from "./ws-protocol";
 
 const HEARTBEAT_INTERVAL_MS = 20_000;
+/** Force-close and reconnect if the server stays silent across 2+ heartbeats (half-open socket). */
+const PONG_TIMEOUT_MS = 45_000;
+const HEALTH_PROBE_IDLE_MS = 5_000;
 const RECONNECT_BASE_MS = 1_500;
 const RECONNECT_MAX_MS = 30_000;
 
@@ -37,6 +40,8 @@ export interface Connection {
   /** Set while the backend refuses this release; the popup asks the user to update. */
   readonly upgradeRequired: UpgradeRequiredInfo | null;
   ensureConnected(): Promise<void>;
+  /** Probes an apparently open socket and recovers immediately if it is half-open or stale. */
+  checkHealth(): void;
   /** Closes the socket and forgets any upgrade requirement, so the next connect tries again. */
   disconnect(): void;
   /** Sends if open; returns whether it was sent. */
@@ -49,6 +54,7 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectAttempt = 0;
+  let lastActivityAt = 0;
   let upgradeRequired: UpgradeRequiredInfo | null = null;
   const { distribution } = ctx.platform;
 
@@ -71,6 +77,7 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
   const disconnect = () => {
     clearTimers();
     reconnectAttempt = 0;
+    lastActivityAt = 0;
     upgradeRequired = null;
     if (ws) {
       const old = ws;
@@ -94,10 +101,66 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
     }, delay);
   };
 
+  const forceReconnectZombie = (socket: WebSocket) => {
+    if (ws !== socket) return;
+    ws = null;
+    clearTimers();
+    try {
+      socket.close(4000, "Heartbeat timeout");
+    } catch {
+      // ignore close errors on a dead socket
+    }
+    setStatus("disconnected");
+    void hooks.shouldReconnect().then((reconnect) => {
+      if (reconnect) scheduleReconnect();
+    });
+  };
+
+  const checkHealth = () => {
+    if (upgradeRequired) return;
+    if (!ws) return;
+    if (ws.readyState === WebSocket.OPEN) {
+      const idleMs = Date.now() - lastActivityAt;
+      if (lastActivityAt > 0 && idleMs > PONG_TIMEOUT_MS) {
+        forceReconnectZombie(ws);
+        return;
+      }
+      if (idleMs > HEALTH_PROBE_IDLE_MS) {
+        try {
+          ws.send("ping");
+        } catch {
+          forceReconnectZombie(ws);
+        }
+      }
+      return;
+    }
+    if (ws.readyState !== WebSocket.CONNECTING) {
+      forceReconnectZombie(ws);
+    }
+  };
+
   const ensureConnected = async (): Promise<void> => {
     if (upgradeRequired) return;
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-      return;
+    if (ws) {
+      if (ws.readyState === WebSocket.OPEN) {
+        if (lastActivityAt > 0 && Date.now() - lastActivityAt > PONG_TIMEOUT_MS) {
+          const dead = ws;
+          ws = null;
+          clearTimers();
+          try {
+            dead.close(4000, "Heartbeat timeout");
+          } catch {
+            // ignore close errors
+          }
+        } else {
+          return;
+        }
+      } else if (ws.readyState === WebSocket.CONNECTING) {
+        return;
+      } else {
+        ws = null;
+        clearTimers();
+      }
     }
 
     const { session } = await ctx.store.read();
@@ -108,7 +171,15 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
 
     const validSession = await hooks.getValidSession();
     if (!validSession) {
-      disconnect();
+      // Keep retrying on transient network/5xx refresh errors (e.g. waking from sleep before Wi-Fi
+      // reconnects). Only stop when the session was actually cleared (signed out or refused).
+      const stillHasSession = Boolean((await ctx.store.read()).session);
+      if (stillHasSession || ctx.platform.externalAuth) {
+        setStatus("disconnected");
+        scheduleReconnect();
+      } else {
+        disconnect();
+      }
       return;
     }
 
@@ -124,12 +195,23 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
       if (ws !== socket) return;
       status = "connected";
       reconnectAttempt = 0;
+      lastActivityAt = Date.now();
       ctx.lastError = null;
 
       if (heartbeatTimer !== null) clearInterval(heartbeatTimer);
       heartbeatTimer = setInterval(() => {
+        if (ws !== socket) return;
+        if (lastActivityAt > 0 && Date.now() - lastActivityAt > PONG_TIMEOUT_MS) {
+          forceReconnectZombie(socket);
+          return;
+        }
         if (socket.readyState === WebSocket.OPEN) {
-          socket.send("ping");
+          try {
+            socket.send("ping");
+          } catch {
+            forceReconnectZombie(socket);
+            return;
+          }
         }
         hooks.onHeartbeat();
       }, HEARTBEAT_INTERVAL_MS);
@@ -139,6 +221,7 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
 
     socket.addEventListener("message", (event) => {
       if (ws !== socket) return;
+      lastActivityAt = Date.now();
       const frame = parseServerFrame(event.data, distribution);
       if (frame.kind === "pong" || frame.kind === "ignore") return;
 
@@ -201,6 +284,7 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
       return upgradeRequired;
     },
     ensureConnected,
+    checkHealth,
     disconnect,
     send,
   };

@@ -46,10 +46,12 @@ function installChromeStub({
   state,
   permissionGranted,
   withholdUrl,
+  keepWithheldAfterGrant,
 }: {
   state: AgentStateSnapshot;
   permissionGranted: boolean;
   withholdUrl: boolean;
+  keepWithheldAfterGrant: boolean;
 }): void {
   const w = window as unknown as {
     __calls: unknown[];
@@ -57,6 +59,8 @@ function installChromeStub({
     __sessionStorage: Record<string, unknown>;
     chrome: unknown;
   };
+  let urlHidden = withholdUrl;
+  let granted = permissionGranted;
   w.__calls = [];
   w.__stateListeners = [];
   w.__sessionStorage = {};
@@ -75,7 +79,7 @@ function installChromeStub({
       query: async () => [
         {
           id: 11, windowId: 1, active: true, status: "complete",
-          ...(!withholdUrl && { url: "https://app.acme.dev/", title: "Acme" }),
+          ...(!urlHidden && { url: "https://app.acme.dev/", title: "Acme" }),
         },
       ],
       update: async (tabId: number, props: unknown) => void w.__calls.push(["tabs.update", tabId, props]),
@@ -100,14 +104,17 @@ function installChromeStub({
     permissions: {
       contains: async (opts: unknown) => {
         w.__calls.push(["permissions.contains", opts]);
-        return permissionGranted;
+        return granted;
       },
       request: async (opts: unknown) => {
         w.__calls.push(["permissions.request", opts]);
+        granted = true;
+        if (!keepWithheldAfterGrant) urlHidden = false;
         return true;
       },
       remove: async (opts: unknown) => {
         w.__calls.push(["permissions.remove", opts]);
+        granted = false;
         return true;
       },
     },
@@ -143,7 +150,7 @@ const CONTENT_TYPES: Record<string, string> = {
 
 async function openPopup(
   state: AgentStateSnapshot = STATE,
-  options: { permissionGranted?: boolean; withholdUrl?: boolean } = {},
+  options: { permissionGranted?: boolean; withholdUrl?: boolean; keepWithheldAfterGrant?: boolean } = {},
 ): Promise<Page> {
   const page = await browser.newPage({ viewport: { width: 320, height: 200 } });
   await page.route(`${ORIGIN}/**`, (route) => {
@@ -157,6 +164,7 @@ async function openPopup(
     state,
     permissionGranted: options.permissionGranted ?? false,
     withholdUrl: options.withholdUrl ?? false,
+    keepWithheldAfterGrant: options.keepWithheldAfterGrant ?? false,
   });
   await page.goto(`${ORIGIN}/popup.html`);
   await page.locator("#view-signed-in:not(.hidden), #site-access:not(.hidden)").waitFor();
@@ -174,7 +182,7 @@ describe("extension popup on Chrome APIs", () => {
     ],
   });
 
-  it("requests only the displayed site, and only on an explicit click", async () => {
+  it("requests only the displayed site (both schemes), and only on an explicit click", async () => {
     const page = await openPopup(pendingSite("https://app.acme.dev"), { withholdUrl: true });
     expect(await page.locator("#site-access-site").textContent()).toBe("https://app.acme.dev");
     expect(await page.locator("#view-signed-in").isVisible()).toBe(false);
@@ -182,8 +190,56 @@ describe("extension popup on Chrome APIs", () => {
     await page.getByRole("button", { name: "Allow this site" }).click();
     await expect.poll(() => calls(page)).toEqual([
       ["sendMessage", { type: "get_state" }],
-      ["permissions.request", { origins: ["https://app.acme.dev/*"] }],
+      ["permissions.request", { origins: ["*://app.acme.dev/*"] }],
       ["window.close"],
+    ]);
+    await page.close();
+  });
+
+  it("pairs apex domains with www so http/www redirects resolve cleanly", async () => {
+    const page = await openPopup(pendingSite("http://acme.dev"), { withholdUrl: true });
+    await page.getByRole("button", { name: "Allow this site" }).click();
+    await expect.poll(() => calls(page)).toEqual([
+      ["sendMessage", { type: "get_state" }],
+      ["permissions.request", { origins: ["*://acme.dev/*", "*://www.acme.dev/*"] }],
+      ["window.close"],
+    ]);
+    await page.close();
+  });
+
+  it("explains when the tab redirected to a different host instead of silently closing", async () => {
+    const page = await openPopup(pendingSite("https://app.acme.dev"), {
+      withholdUrl: true,
+      keepWithheldAfterGrant: true,
+    });
+    await page.getByRole("button", { name: "Allow this site" }).click();
+    await page.locator("#error-banner:not(.hidden)").waitFor();
+    expect(await page.locator("#error-banner").textContent()).toContain("redirected to another site");
+    expect(await calls(page)).not.toContainEqual(["window.close"]);
+    await page.close();
+  });
+
+  it("lets the user toggle Always allow this site for a shared tab", async () => {
+    const sharedState: AgentStateSnapshot = {
+      ...STATE,
+      attachedTabs: [
+        { tabId: 11, windowId: 1, url: "https://app.acme.dev/", title: "Acme", activeTabGranted: true },
+      ],
+    };
+    const page = await openPopup(sharedState, { permissionGranted: false });
+    await page.locator("#site-perm-row:not(.hidden)").waitFor();
+    const toggle = page.locator("#site-perm-switch");
+    expect(await toggle.getAttribute("aria-checked")).toBe("false");
+
+    await toggle.click();
+    await expect.poll(() => toggle.getAttribute("aria-checked")).toBe("true");
+    expect(await calls(page)).toContainEqual(["permissions.request", { origins: ["*://app.acme.dev/*"] }]);
+
+    await toggle.click();
+    await expect.poll(() => toggle.getAttribute("aria-checked")).toBe("false");
+    expect(await calls(page)).toContainEqual([
+      "permissions.remove",
+      { origins: ["*://app.acme.dev/*", "https://app.acme.dev/*", "http://app.acme.dev/*"] },
     ]);
     await page.close();
   });

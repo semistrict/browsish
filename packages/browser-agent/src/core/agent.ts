@@ -104,12 +104,27 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     sharedTabs,
   });
 
+  const wakeConnection = async (): Promise<void> => {
+    const { session: current } = await store.read();
+    if (current) {
+      if (connection.status === "disconnected") await connection.ensureConnected();
+      else connection.checkHealth();
+    } else if (platform.externalAuth) {
+      await syncExternalAuth();
+    }
+  };
+
   const subscriptions: Unsubscribe[] = [
     platform.tabs.onRemoved((tabId) => {
       browsish.handleTabRemoved(tabId);
       void sharedTabs.handleTabRemoved(tabId);
     }),
-    platform.tabs.onUpdated((tabId, change, tab) => void sharedTabs.handleTabUpdated(tabId, change, tab)),
+    platform.tabs.onUpdated((tabId, change, tab) => {
+      void sharedTabs.handleTabUpdated(tabId, change, tab);
+      if (connection.status === "disconnected" && !connection.upgradeRequired) {
+        void wakeConnection();
+      }
+    }),
     platform.channel.onRequest((request) => requests.handle(request)),
   ];
   if (platform.tabs.onReplaced) {
@@ -139,6 +154,24 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     subscriptions.push(
       platform.channel.onHostPermissionsAdded((origins) => {
         void sharedTabs.handleHostPermissionsAdded(origins);
+      }),
+    );
+  }
+  if (platform.channel.onHostPermissionsRemoved) {
+    subscriptions.push(
+      platform.channel.onHostPermissionsRemoved((origins) => {
+        void sharedTabs.handleHostPermissionsRemoved(origins);
+      }),
+    );
+  }
+  if (platform.channel.onWake) {
+    subscriptions.push(
+      platform.channel.onWake(() => {
+        void (async () => {
+          await sharedTabs.reconcileAll();
+          await wakeConnection();
+          await indicators.refresh();
+        })();
       }),
     );
   }

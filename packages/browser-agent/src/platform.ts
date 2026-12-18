@@ -192,9 +192,19 @@ export interface AgentChannel {
    */
   onBrowsishHandoffReady?(listener: (tab: TabDescriptor, handoffId: string) => void): Unsubscribe;
   /**
-   * Optional site grants resume pending new tabs and clear blocked iframe notices.
+   * Optional site grants resume paused/pending tabs and clear blocked iframe notices.
    */
   onHostPermissionsAdded?(listener: (origins: string[]) => void): Unsubscribe;
+  /**
+   * Optional host-permission revocation notice (Chrome: `chrome.permissions.onRemoved`) so shared
+   * tabs that lost access are marked paused immediately instead of waiting for a failed command.
+   */
+  onHostPermissionsRemoved?(listener: (origins: string[]) => void): Unsubscribe;
+  /**
+   * Optional host wakeup signal (Chrome MV3: `onStartup`, `onInstalled`, and periodic `alarms`) so
+   * the agent reconciles tabs and reconnects after browser startup, extension updates, or sleep.
+   */
+  onWake?(listener: () => void): Unsubscribe;
 }
 
 // -----------------------------------------------------------------------------
