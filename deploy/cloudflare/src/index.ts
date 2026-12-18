@@ -144,6 +144,8 @@ import {
   type UserQuotaSummary,
 } from "./quota";
 import {
+  isTailscaleSessionHealthy,
+  needsTailscaleAccountSync,
   parseTailscaleCtlStatus,
   sanitizeTailscaleHostname,
   validateExitNodeTarget,
@@ -1917,10 +1919,20 @@ function buildInjectedClientSnippet(params: {
         const isAccount = Boolean(CFG.hasDashboard);
         const connected = isAccount
           ? Boolean(st && st.configured)
-          : Boolean(st && st.backendState === "Running");
+          : Boolean(st && st.backendState === "Running" && !st.authUrl);
         if (!connected) {
           tsBtn.classList.remove("ts-active");
           tsBtn.textContent = st && st.authUrl ? "tailnet (login)" : "tailnet";
+          return;
+        }
+        const degraded = Boolean(
+          st.warning ||
+            (isAccount && st.runningBrowsers > 0 && st.exitNode && !st.activeExitNode),
+        );
+        if (degraded) {
+          tsBtn.classList.remove("ts-active");
+          const label = (st.activeExitNode && st.activeExitNode.hostName) || st.exitNode || "tailnet";
+          tsBtn.textContent = "⚠ " + label;
           return;
         }
         tsBtn.classList.add("ts-active");
@@ -1965,11 +1977,12 @@ function buildInjectedClientSnippet(params: {
         try {
           const data = await tsApi("status", { cache: "no-store" });
           tsState = data;
-          if (data.egressIp) tsEgressIp = data.egressIp;
+          if (data.egressIp !== undefined) tsEgressIp = data.egressIp || null;
+          tsError = data.warning || null;
           updateTsButtonBadge(data);
           const connected = CFG.hasDashboard
             ? Boolean(data.configured)
-            : data.backendState === "Running";
+            : data.backendState === "Running" && !data.authUrl;
           if (connected) {
             stopTsPoll();
             if (!tsEgressIp) {
@@ -2014,7 +2027,7 @@ function buildInjectedClientSnippet(params: {
           if (data.egressIp !== undefined) tsEgressIp = data.egressIp;
           if (data.warning) tsError = data.warning;
           updateTsButtonBadge(data);
-          if (CFG.hasDashboard ? data.configured : data.backendState === "Running") {
+          if (CFG.hasDashboard ? data.configured : data.backendState === "Running" && !data.authUrl) {
             stopTsPoll();
             if (!tsEgressIp) fetchTsIp();
           } else if (data.authUrl) {
@@ -2097,7 +2110,7 @@ function buildInjectedClientSnippet(params: {
 
         const isConnected = CFG.hasDashboard
           ? Boolean(tsState.configured)
-          : tsState.backendState === "Running";
+          : tsState.backendState === "Running" && !tsState.authUrl;
 
         if (!isConnected) {
           const p = document.createElement("p");
@@ -2262,14 +2275,24 @@ function buildInjectedClientSnippet(params: {
         directBtn.addEventListener("click", () => selectExitNode(""));
         nodesWrap.appendChild(directBtn);
 
+        const hasLiveRunning = CFG.hasDashboard ? tsState.runningBrowsers > 0 : true;
         const nodes = Array.isArray(tsState.exitNodes) ? tsState.exitNodes : [];
         for (const node of nodes) {
-          const isNodeActive =
-            Boolean(node.active) ||
-            (selectedExit &&
+          const matchesSelected = Boolean(
+            selectedExit &&
               (selectedExit === node.ip ||
                 selectedExit === node.hostName ||
-                selectedExit === node.dnsName));
+                selectedExit === node.dnsName),
+          );
+          const matchesLiveActive = Boolean(
+            tsState.activeExitNode &&
+              (tsState.activeExitNode.id === node.id ||
+                tsState.activeExitNode.ip === node.ip),
+          );
+          const isNodeActive = hasLiveRunning
+            ? matchesLiveActive || (!CFG.hasDashboard && Boolean(node.active))
+            : Boolean(node.active) || matchesSelected;
+          const isNodePendingOrDegraded = hasLiveRunning && matchesSelected && !isNodeActive;
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "bts-node" + (isNodeActive ? " active" : "");
@@ -2293,10 +2316,10 @@ function buildInjectedClientSnippet(params: {
           left.appendChild(dot);
           left.appendChild(txt);
           btn.appendChild(left);
-          if (isNodeActive) {
+          if (isNodeActive || isNodePendingOrDegraded) {
             const tag = document.createElement("span");
             tag.className = "bsw-tag";
-            tag.textContent = "active";
+            tag.textContent = isNodeActive ? "active" : "inactive";
             btn.appendChild(tag);
           }
           btn.addEventListener("click", () => selectExitNode(node.ip || node.hostName));
@@ -3934,11 +3957,12 @@ export class BrowsishContainer extends DurableObject<Env> {
   private async getTailscaleStatus(): Promise<TailscaleSummary> {
     const res = await this.execCtl(["ts-status"]);
     let summary = parseTailscaleCtlStatus(res.stdout);
-    // If the user just completed interactive Tailscale login, route Chrome's traffic
-    // through the tailnet automatically.
+    const healthy = isTailscaleSessionHealthy(summary);
+    // Enable Chrome routing once a healthy session finishes login, and bypass Chrome
+    // immediately if a previously routed session has gone unhealthy/offline.
     if (
-      summary.backendState === "Running" &&
-      (!summary.proxyEnabled || !summary.chromeProxied)
+      (healthy && (!summary.proxyEnabled || !summary.chromeProxied)) ||
+      (!healthy && summary.chromeProxied)
     ) {
       const synced = await this.execCtl(["ts-sync-proxy"]);
       if (synced.exitCode === 0 && synced.stdout.trim()) {
@@ -4273,7 +4297,7 @@ export class BrowsishContainer extends DurableObject<Env> {
           ["ts-apply", hostname, accountTs.exitNode],
           `${accountTs.authKey}\n`,
         );
-        if (res.exitCode !== 0 && !res.stdout.trim()) {
+        if (res.exitCode !== 0) {
           const detail = res.stderr.trim() || (await this.readTailscaleFailureReason());
           throw new Error(detail || "Failed to apply account Tailscale settings");
         }
@@ -5287,12 +5311,15 @@ export class BrowsishContainer extends DurableObject<Env> {
         return await this.exclusive(async () => {
           const stdinPayload = keyCheck.value ? `${keyCheck.value}\n` : undefined;
           const res = await this.execCtl(["ts-connect", hostname], stdinPayload);
-          if (res.exitCode !== 0 && !res.stdout.trim()) {
-            const errDetail = res.stderr.trim() || "Failed to connect to Tailscale";
+          if (res.exitCode !== 0) {
+            const errDetail =
+              res.stderr.trim() ||
+              (await this.readTailscaleFailureReason()) ||
+              "Failed to connect to Tailscale";
             return Response.json({ error: errDetail }, { status: 500 });
           }
           let summary = parseTailscaleCtlStatus(res.stdout);
-          if (exitCheck.value && summary.backendState === "Running") {
+          if (exitCheck.value && isTailscaleSessionHealthy(summary)) {
             const exitRes = await this.execCtl(["ts-exit-node", exitCheck.value]);
             if (exitRes.exitCode === 0 && exitRes.stdout.trim()) {
               summary = parseTailscaleCtlStatus(exitRes.stdout);
@@ -5526,32 +5553,29 @@ export class BrowsishContainer extends DurableObject<Env> {
         const accountTs = { version, authKey, exitNode };
         const summary = await this.applyAccountTailscaleIfNeeded(instanceId, accountTs);
         let finalSummary = summary ?? (await this.getTailscaleStatus());
-        if (
-          authKey &&
-          version > 0 &&
-          (finalSummary.backendState !== "Running" ||
-            (exitNode !== "" && !finalSummary.activeExitNode))
-        ) {
+        if (authKey && version > 0 && needsTailscaleAccountSync(finalSummary, exitNode)) {
           const forced = await this.applyAccountTailscaleIfNeeded(instanceId, accountTs, {
             force: true,
           });
           finalSummary = forced ?? (await this.getTailscaleStatus());
         }
-        if (authKey && finalSummary.backendState !== "Running") {
+        if (authKey && !isTailscaleSessionHealthy(finalSummary)) {
           const detail = await this.readTailscaleFailureReason();
+          const reason = finalSummary.authUrl
+            ? "Tailscale session expired and needs re-authentication (check reusable auth key)"
+            : `Tailscale is ${finalSummary.backendState} (check auth key)`;
           return Response.json(
             {
               ok: false,
-              error: detail || `Tailscale is ${finalSummary.backendState} (check auth key)`,
+              error: detail || reason,
               summary: finalSummary,
             },
             { status: 500 },
           );
         }
-        const egressIp =
-          finalSummary.backendState === "Running"
-            ? await this.getTailscaleEgressIp().catch(() => null)
-            : null;
+        const egressIp = isTailscaleSessionHealthy(finalSummary)
+          ? await this.getTailscaleEgressIp().catch(() => null)
+          : null;
         return Response.json({ ok: true, summary: finalSummary, egressIp });
       } catch (err) {
         return Response.json(
@@ -6944,7 +6968,7 @@ function createUserMcpBackend(
           [browser],
           internalCfg,
         );
-        if (synced.summary && synced.summary.backendState === "Running") {
+        if (synced.summary && isTailscaleSessionHealthy(synced.summary)) {
           liveSummary = synced.summary;
           egressIp = synced.egressIp;
           latestPublic = await userStub.updateCachedTailscaleInfo({
@@ -7040,19 +7064,21 @@ function createUserMcpBackend(
         updatedInternal,
       );
       let latestPublic = await userStub.getTailscaleConfig();
-      if (synced.summary && synced.summary.backendState === "Running") {
+      const healthySummary =
+        synced.summary && isTailscaleSessionHealthy(synced.summary) ? synced.summary : null;
+      if (healthySummary) {
         latestPublic = await userStub.updateCachedTailscaleInfo({
-          tailnetName: synced.summary.tailnetName,
-          exitNodes: synced.summary.exitNodes,
+          tailnetName: healthySummary.tailnetName,
+          exitNodes: healthySummary.exitNodes,
         });
       }
       return {
         ...latestPublic,
         syncedRunning: synced.syncedCount,
         backendState:
-          synced.summary?.backendState ??
+          healthySummary?.backendState ??
           (latestPublic.configured ? "Configured" : "Disconnected"),
-        activeExitNode: synced.summary?.activeExitNode ?? null,
+        activeExitNode: healthySummary?.activeExitNode ?? null,
         egressIp: synced.egressIp,
         ...(synced.error ? { warning: synced.error } : {}),
       };
@@ -8604,7 +8630,7 @@ export default {
           if (synced.syncedCount > 0 && runningCount === 0) {
             runningCount = synced.syncedCount;
           }
-          if (synced.summary && synced.summary.backendState === "Running") {
+          if (synced.summary && isTailscaleSessionHealthy(synced.summary)) {
             liveSummary = synced.summary;
             egressIp = synced.egressIp;
             latestPublic = await userStub.updateCachedTailscaleInfo({
@@ -8617,10 +8643,16 @@ export default {
           }
         }
 
+        const exitNodesForResponse =
+          runningCount > 0 && !liveSummary
+            ? latestPublic.exitNodes.map((node) => ({ ...node, active: false }))
+            : latestPublic.exitNodes;
+
         return appendSetCookie(
           Response.json(
             {
               ...latestPublic,
+              exitNodes: exitNodesForResponse,
               runningBrowsers: runningCount,
               totalBrowsers: browser ? 1 : 0,
               backendState:
@@ -8688,7 +8720,7 @@ export default {
           );
           ip = synced.egressIp;
           warning = synced.error;
-          if (synced.summary && synced.summary.backendState === "Running") {
+          if (synced.summary && isTailscaleSessionHealthy(synced.summary)) {
             await userStub.updateCachedTailscaleInfo({
               tailnetName: synced.summary.tailnetName,
               exitNodes: synced.summary.exitNodes,
@@ -8777,24 +8809,32 @@ export default {
           );
         }
         let latestPublic = await userStub.getTailscaleConfig();
-        if (synced.summary && synced.summary.backendState === "Running") {
+        const healthySummary =
+          synced.summary && isTailscaleSessionHealthy(synced.summary) ? synced.summary : null;
+        if (healthySummary) {
           latestPublic = await userStub.updateCachedTailscaleInfo({
-            tailnetName: synced.summary.tailnetName,
-            exitNodes: synced.summary.exitNodes,
+            tailnetName: healthySummary.tailnetName,
+            exitNodes: healthySummary.exitNodes,
           });
         }
+
+        const exitNodesForResponse =
+          synced.syncedCount > 0 && !healthySummary
+            ? latestPublic.exitNodes.map((node) => ({ ...node, active: false }))
+            : latestPublic.exitNodes;
 
         return appendSetCookie(
           Response.json(
             {
               ...latestPublic,
+              exitNodes: exitNodesForResponse,
               runningBrowsers: synced.syncedCount,
               totalBrowsers: browser ? 1 : 0,
               syncedRunning: synced.syncedCount,
               backendState:
-                synced.summary?.backendState ??
+                healthySummary?.backendState ??
                 (latestPublic.configured ? "Configured" : "Disconnected"),
-              activeExitNode: synced.summary?.activeExitNode ?? null,
+              activeExitNode: healthySummary?.activeExitNode ?? null,
               egressIp: synced.egressIp,
               ...(synced.error ? { warning: synced.error } : {}),
             },

@@ -48,16 +48,19 @@ if [ "${BROWSISH_WAIT_FOR_MIGRATION:-0}" = "1" ]; then
 fi
 
 # Auto-attach account-wide Tailscale before first Chrome launch if configured via env.
+# Always run ts-boot-connect when BROWSISH_TS_AUTHKEY is present (even if /data/tailscale has
+# persisted state from an earlier boot): ephemeral nodes expire while a container sleeps, so
+# ts-boot-connect verifies the session is actually healthy and re-authenticates cleanly before
+# exposing Chrome to table 52.
 if [ -n "${BROWSISH_TS_AUTHKEY:-}" ] && command -v tailscaled >/dev/null 2>&1; then
-  if [ ! -f "$TS_PROXY_MARKER" ]; then
-    if printf '%s\n' "$BROWSISH_TS_AUTHKEY" | /usr/local/bin/browsish-ctl ts-boot-connect \
-      "${BROWSISH_TS_HOSTNAME:-browsish}" "${BROWSISH_TS_EXIT_NODE:-}"; then
-      echo "Tailscale account auto-connected on boot" >&2
-    else
-      echo "warning: Tailscale boot auto-connect failed; continuing with direct egress" >&2
-    fi
+  if printf '%s\n' "$BROWSISH_TS_AUTHKEY" | /usr/local/bin/browsish-ctl ts-boot-connect \
+    "${BROWSISH_TS_HOSTNAME:-browsish}" "${BROWSISH_TS_EXIT_NODE:-}"; then
+    echo "Tailscale account auto-connected on boot" >&2
+  else
+    echo "warning: Tailscale boot auto-connect failed; continuing with direct egress" >&2
   fi
 fi
+unset BROWSISH_TS_AUTHKEY BROWSISH_TS_HOSTNAME BROWSISH_TS_EXIT_NODE
 
 CHILD_PID=""
 SHUTTING_DOWN=0

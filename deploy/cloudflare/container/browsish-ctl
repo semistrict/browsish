@@ -7,13 +7,23 @@ QUIESCE_FILE="$RUN_DIR/quiesced"
 PROFILE_DIR="${BROWSISH_PROFILE_DIR:-/data/profile}"
 
 TS_DIR="${BROWSISH_TAILSCALE_DIR:-/data/tailscale}"
-TS_RUN_DIR="/run/tailscale"
+TS_RUN_DIR="${BROWSISH_TAILSCALE_RUN_DIR:-/run/tailscale}"
 TS_STATE="$TS_DIR/tailscaled.state"
 TS_SOCK="$TS_RUN_DIR/tailscaled.sock"
 TS_PID_FILE="$TS_RUN_DIR/tailscaled.pid"
 TS_PROXY_MARKER="$TS_DIR/proxy_enabled"
+TS_BIN="${BROWSISH_TAILSCALE_BIN:-/usr/local/bin/tailscale}"
+TSD_BIN="${BROWSISH_TAILSCALED_BIN:-/usr/local/bin/tailscaled}"
+IP_BIN="${BROWSISH_IP_BIN:-ip}"
+if [ -n "${BROWSISH_NODE_BIN:-}" ]; then
+  NODE_BIN="$BROWSISH_NODE_BIN"
+elif [ -x /usr/local/bin/node ]; then
+  NODE_BIN="/usr/local/bin/node"
+else
+  NODE_BIN="$(command -v node 2>/dev/null || true)"
+fi
 # Chrome (and the MCP bridge) run as this user; only its traffic takes the tailnet's routes.
-CHROME_USER="browsish"
+CHROME_USER="${BROWSISH_CHROME_USER:-browsish}"
 
 MCP_PID_FILE="$RUN_DIR/mcp.pid"
 MCP_LOG_FILE="$RUN_DIR/mcp.log"
@@ -64,10 +74,15 @@ is_ts_running() {
       return 0
     fi
   fi
-  pgrep -x tailscaled >/dev/null 2>&1
+  # Only fall back to process name lookup when using the real tailscaled binary.
+  if [ "$TSD_BIN" = "/usr/local/bin/tailscaled" ]; then
+    pgrep -x tailscaled >/dev/null 2>&1
+    return $?
+  fi
+  return 1
 }
 
-ts_stop_daemon() {
+ts_stop_daemon_only() {
   if [ -f "$TS_PID_FILE" ]; then
     local pid
     pid="$(cat "$TS_PID_FILE" 2>/dev/null || true)"
@@ -84,8 +99,14 @@ ts_stop_daemon() {
       fi
     fi
   fi
-  pkill -TERM -x tailscaled 2>/dev/null || true
+  if [ "$TSD_BIN" = "/usr/local/bin/tailscaled" ]; then
+    pkill -TERM -x tailscaled 2>/dev/null || true
+  fi
   rm -f "$TS_PID_FILE" "$TS_SOCK"
+}
+
+ts_stop_daemon() {
+  ts_stop_daemon_only
   ts_unroute_chrome
 }
 
@@ -94,63 +115,386 @@ ts_stop_daemon() {
 # QUIC. (Userspace networking behind a SOCKS proxy built every connection in gVisor's netstack,
 # whose SYNs look like no desktop OS, and ruled out QUIC; Google flagged that "Linux Chrome".)
 #
-# An exit node makes tailscaled route everything through table 52. These rules, ahead of
-# tailscaled's (5210-5270), keep all other users' traffic (cladefs' R2 uploads, browsish-ctl)
-# and replies from the Worker-facing ports on the container's own route, so only Chrome's
-# browsing goes through the exit node.
-TS_RULE_PREFS="4980 4981 4982 4990"
+# An exit node makes tailscaled route everything through table 52 (prefs 5210-5270).
+# - Prefs 4980-4982 & 4990 keep Worker-facing replies and all non-Chrome processes (cladefsd,
+#   tailscaled, browsish-ctl) permanently on table main.
+# - Pref 5050 belongs to browsish-exitd (desktop exit node, table 53).
+# - Pref 5150 bypasses Chrome (uid 1000) onto table main whenever tailscaled is starting,
+#   re-authenticating, disconnected, or pointing at an offline exit node, so Chrome can never
+#   be blackholed into a dead table 52 route. It is removed only after Tailscale (and any
+#   configured exit node) is verified healthy and online.
+TS_BASE_RULE_PREFS="4980 4981 4982 4990"
+TS_BYPASS_PREF="5150"
+TS_RULE_PREFS="$TS_BASE_RULE_PREFS $TS_BYPASS_PREF"
+
+ts_install_base_rules() {
+  local uid fam pref
+  uid="$(id -u "$CHROME_USER")"
+  for fam in -4 -6; do
+    for pref in $TS_BASE_RULE_PREFS; do
+      while "$IP_BIN" "$fam" rule del pref "$pref" 2>/dev/null; do :; done
+    done
+    "$IP_BIN" "$fam" rule add pref 4980 ipproto tcp sport "${BROWSISH_PORT:-4747}" lookup main 2>/dev/null || [ "$fam" = -6 ]
+    "$IP_BIN" "$fam" rule add pref 4981 ipproto tcp sport "$MCP_PORT" lookup main 2>/dev/null || [ "$fam" = -6 ]
+    "$IP_BIN" "$fam" rule add pref 4982 ipproto tcp sport "$EXITD_PORT" lookup main 2>/dev/null || [ "$fam" = -6 ]
+    "$IP_BIN" "$fam" rule add pref 4990 not uidrange "$uid-$uid" lookup main 2>/dev/null || [ "$fam" = -6 ]
+  done
+}
+
+ts_bypass_chrome() {
+  local uid fam
+  uid="$(id -u "$CHROME_USER")"
+  ts_install_base_rules
+  for fam in -4 -6; do
+    while "$IP_BIN" "$fam" rule del pref "$TS_BYPASS_PREF" 2>/dev/null; do :; done
+    "$IP_BIN" "$fam" rule add pref "$TS_BYPASS_PREF" uidrange "$uid-$uid" lookup main 2>/dev/null || [ "$fam" = -6 ]
+  done
+  "$IP_BIN" route flush cache 2>/dev/null || true
+}
 
 ts_route_chrome() {
-  local uid
-  uid="$(id -u "$CHROME_USER")"
-  ts_unroute_chrome
   local fam
+  ts_install_base_rules
   for fam in -4 -6; do
-    ip "$fam" rule add pref 4980 ipproto tcp sport "${BROWSISH_PORT:-4747}" lookup main 2>/dev/null || [ "$fam" = -6 ]
-    ip "$fam" rule add pref 4981 ipproto tcp sport "$MCP_PORT" lookup main 2>/dev/null || [ "$fam" = -6 ]
-    ip "$fam" rule add pref 4982 ipproto tcp sport "$EXITD_PORT" lookup main 2>/dev/null || [ "$fam" = -6 ]
-    ip "$fam" rule add pref 4990 not uidrange "$uid-$uid" lookup main 2>/dev/null || [ "$fam" = -6 ]
+    while "$IP_BIN" "$fam" rule del pref "$TS_BYPASS_PREF" 2>/dev/null; do :; done
   done
+  "$IP_BIN" route flush cache 2>/dev/null || true
 }
 
 ts_unroute_chrome() {
   local fam pref
   for fam in -4 -6; do
     for pref in $TS_RULE_PREFS; do
-      while ip "$fam" rule del pref "$pref" 2>/dev/null; do :; done
+      while "$IP_BIN" "$fam" rule del pref "$pref" 2>/dev/null; do :; done
     done
   done
+  "$IP_BIN" route flush cache 2>/dev/null || true
 }
 
 is_chrome_routed() {
-  ip -4 rule show pref 4990 2>/dev/null | grep -q uidrange
+  "$IP_BIN" -4 rule show pref 4990 2>/dev/null | grep -q uidrange || return 1
+  if "$IP_BIN" -4 rule show pref "$TS_BYPASS_PREF" 2>/dev/null | grep -q uidrange; then
+    return 1
+  fi
+  return 0
 }
 
-ts_ensure() {
-  command -v tailscaled >/dev/null 2>&1 || { echo "tailscaled not installed" >&2; return 1; }
+ts_raw_status() {
+  if [ -S "$TS_SOCK" ] || [ "$TS_BIN" != "/usr/local/bin/tailscale" ]; then
+    "$TS_BIN" --socket="$TS_SOCK" status --json 2>/dev/null || true
+  fi
+}
+
+# Inspect `tailscale status --json` from stdin and print pipe-separated fields:
+#   backend_state|needs_reauth|self_online|peer_count|active_exit_id|active_exit_online|healthy
+ts_inspect_json() {
+  if [ -n "$NODE_BIN" ] && [ -x "$NODE_BIN" ]; then
+    "$NODE_BIN" -e '
+      const fs = require("node:fs");
+      let raw = "";
+      try { raw = fs.readFileSync(0, "utf8"); } catch {}
+      let st = null;
+      try { st = JSON.parse(raw); } catch {}
+      if (!st || typeof st !== "object") {
+        process.stdout.write("Unknown|0|0|0||0|0\n");
+        process.exit(0);
+      }
+      const clean = (s) => String(s || "").replace(/[|\r\n]/g, "");
+      const backend = typeof st.BackendState === "string" && st.BackendState ? clean(st.BackendState) : "Unknown";
+      const authUrl = typeof st.AuthURL === "string" && st.AuthURL.trim().startsWith("https://") ? st.AuthURL.trim() : "";
+      const needsReauth = (authUrl !== "" || backend === "NeedsLogin" || backend === "NeedsMachineAuth") ? 1 : 0;
+      const selfOnline = st.Self && typeof st.Self === "object" && st.Self.Online === true ? 1 : 0;
+      const peers = st.Peer && typeof st.Peer === "object" ? Object.values(st.Peer) : [];
+      const peerCount = peers.length;
+      const ex = st.ExitNodeStatus && typeof st.ExitNodeStatus === "object" ? st.ExitNodeStatus : null;
+      const activeExitId = ex && typeof ex.ID === "string" ? clean(ex.ID.trim()) : "";
+      const activeExitOnline = ex && ex.Online === true ? 1 : 0;
+      const healthy = (backend === "Running" && !needsReauth && selfOnline === 1 && (!activeExitId || activeExitOnline === 1)) ? 1 : 0;
+      process.stdout.write([backend, needsReauth, selfOnline, peerCount, activeExitId, activeExitOnline, healthy].join("|") + "\n");
+    ' 2>/dev/null || printf 'Unknown|0|0|0||0|0\n'
+  else
+    printf 'Unknown|0|0|0||0|0\n'
+  fi
+}
+
+# Resolve an exit-node target (IP, node ID, hostname, or MagicDNS name) against `status --json`
+# on stdin. Prints: `<status>|<resolved_ip_or_target>|<hostName>`
+# where <status> is one of: ok, offline, not_exit, missing.
+ts_resolve_exit_target() {
+  local target="$1"
+  if [ -n "$NODE_BIN" ] && [ -x "$NODE_BIN" ]; then
+    "$NODE_BIN" -e '
+      const fs = require("node:fs");
+      const clean = (s) => String(s || "").replace(/[|\r\n]/g, "");
+      const targetRaw = (process.argv[1] || "").trim().replace(/\.$/, "");
+      const target = targetRaw.toLowerCase();
+      let raw = "";
+      try { raw = fs.readFileSync(0, "utf8"); } catch {}
+      let st = null;
+      try { st = JSON.parse(raw); } catch {}
+      const peers = st && st.Peer && typeof st.Peer === "object" ? Object.values(st.Peer) : [];
+      let match = null;
+      for (const p of peers) {
+        if (!p || typeof p !== "object") continue;
+        const id = typeof p.ID === "string" ? p.ID.trim() : "";
+        const host = typeof p.HostName === "string" ? p.HostName.trim() : "";
+        const dns = typeof p.DNSName === "string" ? p.DNSName.trim().replace(/\.$/, "") : "";
+        const dnsShort = dns.split(".")[0] || "";
+        const ips = Array.isArray(p.TailscaleIPs) ? p.TailscaleIPs.filter((x) => typeof x === "string") : [];
+        const matched =
+          (id && id.toLowerCase() === target) ||
+          (host && host.toLowerCase() === target) ||
+          (dns && dns.toLowerCase() === target) ||
+          (dnsShort && dnsShort.toLowerCase() === target) ||
+          ips.some((ip) => ip.toLowerCase() === target);
+        if (matched) {
+          match = p;
+          break;
+        }
+      }
+      if (!match) {
+        process.stdout.write("missing|" + clean(targetRaw) + "|\n");
+        process.exit(0);
+      }
+      const ips = Array.isArray(match.TailscaleIPs) ? match.TailscaleIPs.filter((x) => typeof x === "string") : [];
+      const ip = clean(ips.find((x) => !x.includes(":")) || ips[0] || targetRaw);
+      const host = clean((typeof match.HostName === "string" && match.HostName.trim()) || ip || targetRaw);
+      const isOption = Boolean(match.ExitNodeOption || match.ExitNode);
+      if (!isOption) {
+        process.stdout.write("not_exit|" + ip + "|" + host + "\n");
+      } else if (match.Online !== true) {
+        process.stdout.write("offline|" + ip + "|" + host + "\n");
+      } else {
+        process.stdout.write("ok|" + ip + "|" + host + "\n");
+      }
+    ' "$target" 2>/dev/null || printf 'missing|%s|\n' "$target"
+  else
+    printf 'missing|%s|\n' "$target"
+  fi
+}
+
+ts_is_session_healthy() {
+  local raw backend needs_reauth self_online peer_count active_exit_id active_exit_online healthy
+  raw="$(ts_raw_status)"
+  [ -n "$raw" ] || return 1
+  IFS='|' read -r backend needs_reauth self_online peer_count active_exit_id active_exit_online healthy \
+    <<<"$(printf '%s' "$raw" | ts_inspect_json)"
+  [ "${healthy:-0}" = "1" ]
+}
+
+ts_start_daemon() {
+  command -v "$TSD_BIN" >/dev/null 2>&1 || [ -x "$TSD_BIN" ] || { echo "tailscaled not installed" >&2; return 1; }
   mkdir -p "$TS_DIR" "$TS_RUN_DIR"
-  # Before tailscaled starts: a saved exit node takes effect the moment it does.
-  is_chrome_routed || ts_route_chrome
   if ! is_ts_running; then
+    # Always keep Chrome bypassed onto main while tailscaled starts and verifies its state;
+    # a persisted ExitNodeID from a dead ephemeral session must never blackhole Chrome.
+    ts_bypass_chrome
     rm -f "$TS_SOCK"
-    nohup /usr/local/bin/tailscaled \
+    nohup "$TSD_BIN" \
       --tun=tailscale0 \
       --state="$TS_STATE" \
       --socket="$TS_SOCK" \
       </dev/null >"$TS_RUN_DIR/tailscaled.log" 2>&1 &
     printf '%s\n' "$!" > "$TS_PID_FILE"
+  else
+    ts_install_base_rules
   fi
-  for _ in $(seq 1 50); do
-    if [ -S "$TS_SOCK" ] && /usr/local/bin/tailscale --socket="$TS_SOCK" status --json >/dev/null 2>&1; then
+  local i
+  for i in $(seq 1 50); do
+    if [ -n "$(ts_raw_status)" ]; then
       # Keep the container's own resolver (MagicDNS would make every process's DNS depend on
       # the exit node), and leave netfilter alone: a client needs no firewall rules.
-      /usr/local/bin/tailscale --socket="$TS_SOCK" set --accept-dns=false --netfilter-mode=off \
+      "$TS_BIN" --socket="$TS_SOCK" set --accept-dns=false --netfilter-mode=off \
         </dev/null >/dev/null 2>&1 || true
       return 0
     fi
     sleep 0.15
   done
   echo "tailscaled socket failed to become ready" >&2
+  return 1
+}
+
+ts_reset_state() {
+  ts_bypass_chrome
+  ts_stop_daemon_only
+  rm -f "$TS_STATE"
+  ts_start_daemon
+}
+
+# Wait until tailscaled is authenticated & online (and has peers if require_peers=1).
+# Returns 0 when ready, 2 immediately when re-authentication is required, 1 on timeout.
+ts_wait_authenticated() {
+  local max_iters="${1:-15}"
+  local require_peers="${2:-0}"
+  local raw backend needs_reauth self_online peer_count active_exit_id active_exit_online healthy
+  local i
+  for i in $(seq 1 "$max_iters"); do
+    raw="$(ts_raw_status)"
+    if [ -n "$raw" ]; then
+      IFS='|' read -r backend needs_reauth self_online peer_count active_exit_id active_exit_online healthy \
+        <<<"$(printf '%s' "$raw" | ts_inspect_json)"
+      if [ "${needs_reauth:-0}" = "1" ]; then
+        return 2
+      fi
+      if [ "${backend:-}" = "Running" ] && [ "${self_online:-0}" = "1" ]; then
+        if [ "$require_peers" = "0" ] || [ "${peer_count:-0}" -gt 0 ]; then
+          return 0
+        fi
+      fi
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
+ts_clear_exit_and_bypass() {
+  "$TS_BIN" --socket="$TS_SOCK" set --exit-node="" --exit-node-allow-lan-access=false \
+    </dev/null >/dev/null 2>&1 || true
+  ts_bypass_chrome
+}
+
+ts_apply_exit_node() {
+  local exit_node="${1:-}"
+  if [ -z "$exit_node" ]; then
+    "$TS_BIN" --socket="$TS_SOCK" set \
+      --exit-node="" \
+      --exit-node-allow-lan-access=false \
+      </dev/null >"$TS_RUN_DIR/tailscale-set.log" 2>&1
+    ts_route_chrome
+    touch "$TS_PROXY_MARKER"
+    return 0
+  fi
+
+  local raw status resolved_ip host_name i
+  status="missing"
+  resolved_ip="$exit_node"
+  host_name=""
+  for i in $(seq 1 30); do
+    raw="$(ts_raw_status)"
+    if [ -n "$raw" ]; then
+      IFS='|' read -r status resolved_ip host_name \
+        <<<"$(printf '%s' "$raw" | ts_resolve_exit_target "$exit_node")"
+      if [ "$status" != "missing" ]; then
+        break
+      fi
+    fi
+    sleep 0.2
+  done
+
+  if [ "$status" = "offline" ]; then
+    ts_clear_exit_and_bypass
+    echo "Exit node '${host_name:-$exit_node}' (${resolved_ip}) is offline; keeping direct egress" >&2
+    return 1
+  fi
+  if [ "$status" = "not_exit" ]; then
+    ts_clear_exit_and_bypass
+    echo "Tailscale peer '${host_name:-$exit_node}' is not advertising an exit node (approve it in Tailscale Admin)" >&2
+    return 1
+  fi
+
+  local target="$exit_node"
+  if [ "$status" = "ok" ] && [ -n "$resolved_ip" ]; then
+    target="$resolved_ip"
+  fi
+
+  if ! "$TS_BIN" --socket="$TS_SOCK" set \
+    --exit-node="$target" \
+    --exit-node-allow-lan-access=false \
+    </dev/null >"$TS_RUN_DIR/tailscale-set.log" 2>&1; then
+    ts_clear_exit_and_bypass
+    local set_err
+    set_err="$(tail -c 400 "$TS_RUN_DIR/tailscale-set.log" 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//' || true)"
+    echo "${set_err:-Failed to set exit node '$exit_node'}" >&2
+    return 1
+  fi
+
+  local backend needs_reauth self_online peer_count active_exit_id active_exit_online healthy
+  for i in $(seq 1 15); do
+    raw="$(ts_raw_status)"
+    if [ -n "$raw" ]; then
+      IFS='|' read -r backend needs_reauth self_online peer_count active_exit_id active_exit_online healthy \
+        <<<"$(printf '%s' "$raw" | ts_inspect_json)"
+      if [ "${healthy:-0}" = "1" ] && [ -n "${active_exit_id:-}" ] && [ "${active_exit_online:-0}" = "1" ]; then
+        ts_route_chrome
+        touch "$TS_PROXY_MARKER"
+        return 0
+      fi
+    fi
+    sleep 0.2
+  done
+
+  ts_clear_exit_and_bypass
+  echo "Exit node '${host_name:-$exit_node}' did not become active and online; keeping direct egress" >&2
+  return 1
+}
+
+ts_connect_and_apply() {
+  local hostname_arg="${1:-browsish}"
+  local exit_node="${2:-}"
+  local auth_key="${3:-}"
+  local require_peers=0
+  [ -n "$exit_node" ] && require_peers=1
+
+  ts_bypass_chrome
+  ts_start_daemon
+
+  if ! ts_wait_authenticated 15 "$require_peers"; then
+    if [ -z "$auth_key" ]; then
+      ts_clear_exit_and_bypass
+      echo "Tailscale session needs re-authentication and no auth key was supplied" >&2
+      return 1
+    fi
+    # Stale/expired ephemeral state on /data/tailscale: wipe it and register cleanly.
+    ts_reset_state
+    if ! "$TS_BIN" --socket="$TS_SOCK" up \
+      --authkey="$auth_key" \
+      --hostname="$hostname_arg" \
+      --accept-dns=false \
+      --netfilter-mode=off \
+      --accept-routes=false \
+      --timeout=20s \
+      </dev/null >"$TS_RUN_DIR/tailscale-up.log" 2>&1; then
+      ts_clear_exit_and_bypass
+      local up_err
+      up_err="$(tail -c 400 "$TS_RUN_DIR/tailscale-up.log" 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//' || true)"
+      echo "${up_err:-Tailscale authentication failed (check auth key)}" >&2
+      return 1
+    fi
+    if ! ts_wait_authenticated 30 "$require_peers"; then
+      ts_clear_exit_and_bypass
+      echo "Tailscale did not reach an online state after re-authentication" >&2
+      return 1
+    fi
+  fi
+
+  ts_apply_exit_node "$exit_node"
+}
+
+ts_ensure() {
+  if is_ts_running && ts_is_session_healthy; then
+    is_chrome_routed || ts_route_chrome
+    return 0
+  fi
+  ts_start_daemon
+  local i
+  for i in $(seq 1 20); do
+    local raw backend needs_reauth self_online peer_count active_exit_id active_exit_online healthy
+    raw="$(ts_raw_status)"
+    if [ -n "$raw" ]; then
+      IFS='|' read -r backend needs_reauth self_online peer_count active_exit_id active_exit_online healthy \
+        <<<"$(printf '%s' "$raw" | ts_inspect_json)"
+      if [ "${healthy:-0}" = "1" ]; then
+        ts_route_chrome
+        return 0
+      fi
+      if [ "${needs_reauth:-0}" = "1" ]; then
+        break
+      fi
+    fi
+    sleep 0.2
+  done
+  ts_bypass_chrome
+  echo "tailscaled is not healthy or its exit node is offline; keeping Chrome on direct egress" >&2
   return 1
 }
 
@@ -161,17 +505,16 @@ ts_emit_status() {
   local chrome_proxied="false"
   local status_json="null"
 
-  if command -v tailscaled >/dev/null 2>&1 && command -v tailscale >/dev/null 2>&1; then
+  if (command -v "$TSD_BIN" >/dev/null 2>&1 || [ -x "$TSD_BIN" ]) && \
+     (command -v "$TS_BIN" >/dev/null 2>&1 || [ -x "$TS_BIN" ]); then
     installed="true"
   fi
   if is_ts_running; then
     daemon_running="true"
-    if [ -S "$TS_SOCK" ]; then
-      local raw
-      raw="$(/usr/local/bin/tailscale --socket="$TS_SOCK" status --json 2>/dev/null || true)"
-      if [ -n "$raw" ]; then
-        status_json="$raw"
-      fi
+    local raw
+    raw="$(ts_raw_status)"
+    if [ -n "$raw" ]; then
+      status_json="$raw"
     fi
   fi
   if [ -f "$TS_PROXY_MARKER" ]; then
@@ -313,22 +656,7 @@ case "${1:-}" in
       IFS= read -r AUTH_KEY || true
     fi
     [ -n "$AUTH_KEY" ] || { echo "missing auth key" >&2; exit 1; }
-    ts_ensure
-    /usr/local/bin/tailscale --socket="$TS_SOCK" up \
-      --authkey="$AUTH_KEY" \
-      --hostname="$HOSTNAME_ARG" \
-      --accept-dns=false \
-      --netfilter-mode=off \
-      --accept-routes=false \
-      --timeout=25s \
-      </dev/null >"$TS_RUN_DIR/tailscale-up.log" 2>&1
-    if [ -n "$EXIT_NODE" ]; then
-      /usr/local/bin/tailscale --socket="$TS_SOCK" set \
-        --exit-node="$EXIT_NODE" \
-        --exit-node-allow-lan-access=false \
-        </dev/null >"$TS_RUN_DIR/tailscale-set.log" 2>&1 || true
-    fi
-    touch "$TS_PROXY_MARKER"
+    ts_connect_and_apply "$HOSTNAME_ARG" "$EXIT_NODE" "$AUTH_KEY"
     ;;
   ts-apply)
     HOSTNAME_ARG="${2:-browsish}"
@@ -337,32 +665,13 @@ case "${1:-}" in
     if [ ! -t 0 ]; then
       IFS= read -r AUTH_KEY || true
     fi
-    ts_ensure
-    RAW="$(/usr/local/bin/tailscale --socket="$TS_SOCK" status --json 2>/dev/null || true)"
-    ALREADY_RUNNING=0
-    if printf '%s' "$RAW" | grep -q '"BackendState"[[:space:]]*:[[:space:]]*"Running"'; then
-      ALREADY_RUNNING=1
+    if ts_connect_and_apply "$HOSTNAME_ARG" "$EXIT_NODE" "$AUTH_KEY"; then
+      ts_emit_status
+    else
+      rc=$?
+      ts_emit_status
+      exit "$rc"
     fi
-    if [ "$ALREADY_RUNNING" -eq 0 ]; then
-      if [ -z "$AUTH_KEY" ]; then
-        echo "Tailscale is not connected and no auth key was supplied" >&2
-        exit 1
-      fi
-      /usr/local/bin/tailscale --socket="$TS_SOCK" up \
-        --authkey="$AUTH_KEY" \
-        --hostname="$HOSTNAME_ARG" \
-        --accept-dns=false \
-        --netfilter-mode=off \
-        --accept-routes=false \
-        --timeout=25s \
-        </dev/null >"$TS_RUN_DIR/tailscale-up.log" 2>&1
-    fi
-    /usr/local/bin/tailscale --socket="$TS_SOCK" set \
-      --exit-node="$EXIT_NODE" \
-      --exit-node-allow-lan-access=false \
-      </dev/null >"$TS_RUN_DIR/tailscale-set.log" 2>&1
-    touch "$TS_PROXY_MARKER"
-    ts_emit_status
     ;;
   ts-connect)
     HOSTNAME_ARG="${2:-browsish}"
@@ -370,61 +679,68 @@ case "${1:-}" in
     if [ ! -t 0 ]; then
       IFS= read -r AUTH_KEY || true
     fi
-    ts_ensure
     if [ -n "$AUTH_KEY" ]; then
-      /usr/local/bin/tailscale --socket="$TS_SOCK" up \
-        --authkey="$AUTH_KEY" \
-        --hostname="$HOSTNAME_ARG" \
-        --accept-dns=false \
-        --netfilter-mode=off \
-        --accept-routes=false \
-        --timeout=25s \
-        </dev/null >"$TS_RUN_DIR/tailscale-up.log" 2>&1
-      touch "$TS_PROXY_MARKER"
+      if ts_connect_and_apply "$HOSTNAME_ARG" "" "$AUTH_KEY"; then
+        ts_emit_status
+      else
+        rc=$?
+        ts_emit_status
+        exit "$rc"
+      fi
     else
-      # Interactive browser login: detach `tailscale up` and wait briefly until AuthURL appears or Running.
+      # Interactive browser login: keep Chrome on direct egress while waiting for AuthURL or healthy Running.
+      ts_bypass_chrome
+      ts_start_daemon
       pkill -f "tailscale --socket=$TS_SOCK up" 2>/dev/null || true
-      nohup /usr/local/bin/tailscale --socket="$TS_SOCK" up \
+      nohup "$TS_BIN" --socket="$TS_SOCK" up \
         --hostname="$HOSTNAME_ARG" \
         --accept-dns=false \
         --netfilter-mode=off \
         --accept-routes=false \
         </dev/null >"$TS_RUN_DIR/tailscale-up.log" 2>&1 &
       for _ in $(seq 1 40); do
-        RAW="$(/usr/local/bin/tailscale --socket="$TS_SOCK" status --json 2>/dev/null || true)"
-        if printf '%s' "$RAW" | grep -q '"BackendState"[[:space:]]*:[[:space:]]*"Running"'; then
-          touch "$TS_PROXY_MARKER"
-          break
-        fi
-        if printf '%s' "$RAW" | grep -q '"AuthURL"[[:space:]]*:[[:space:]]*"https://'; then
-          break
+        RAW="$(ts_raw_status)"
+        if [ -n "$RAW" ]; then
+          IFS='|' read -r _backend _needs_reauth _self_online _peer_count _active_exit_id _active_exit_online _healthy \
+            <<<"$(printf '%s' "$RAW" | ts_inspect_json)"
+          if [ "${_healthy:-0}" = "1" ]; then
+            touch "$TS_PROXY_MARKER"
+            ts_route_chrome
+            break
+          fi
+          if [ "${_needs_reauth:-0}" = "1" ]; then
+            break
+          fi
         fi
         sleep 0.25
       done
+      ts_emit_status
     fi
-    ts_emit_status
     ;;
   ts-sync-proxy)
-    if is_ts_running && [ -S "$TS_SOCK" ]; then
-      RAW="$(/usr/local/bin/tailscale --socket="$TS_SOCK" status --json 2>/dev/null || true)"
-      if printf '%s' "$RAW" | grep -q '"BackendState"[[:space:]]*:[[:space:]]*"Running"'; then
+    if is_ts_running; then
+      if ts_is_session_healthy; then
         touch "$TS_PROXY_MARKER"
         is_chrome_routed || ts_route_chrome
+      else
+        ts_bypass_chrome
       fi
     fi
     ts_emit_status
     ;;
   ts-exit-node)
     EXIT_NODE="${2:-}"
-    ts_ensure
-    /usr/local/bin/tailscale --socket="$TS_SOCK" set \
-      --exit-node="$EXIT_NODE" \
-      --exit-node-allow-lan-access=false \
-      </dev/null >"$TS_RUN_DIR/tailscale-set.log" 2>&1
-    if [ -n "$EXIT_NODE" ]; then
-      touch "$TS_PROXY_MARKER"
+    if ! ts_ensure; then
+      ts_emit_status
+      exit 1
     fi
-    ts_emit_status
+    if ts_apply_exit_node "$EXIT_NODE"; then
+      ts_emit_status
+    else
+      rc=$?
+      ts_emit_status
+      exit "$rc"
+    fi
     ;;
   ts-ip)
     # The address sites see Chrome browse from: ask as Chrome's user, so it takes Chrome's routes.
@@ -435,8 +751,8 @@ case "${1:-}" in
     ;;
   ts-disconnect)
     pkill -f "tailscale --socket=$TS_SOCK up" 2>/dev/null || true
-    if is_ts_running && [ -S "$TS_SOCK" ]; then
-      /usr/local/bin/tailscale --socket="$TS_SOCK" logout </dev/null >/dev/null 2>&1 || true
+    if is_ts_running; then
+      "$TS_BIN" --socket="$TS_SOCK" logout </dev/null >/dev/null 2>&1 || true
     fi
     ts_stop_daemon
     rm -f "$TS_PROXY_MARKER" "$TS_STATE"

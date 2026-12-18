@@ -23,8 +23,10 @@ export interface TailscaleSummary {
     hostName: string;
     dnsName: string;
     tailscaleIps: string[];
+    online: boolean;
   } | null;
   activeExitNodeId: string | null;
+  activeExitNodeOnline: boolean | null;
   activeExitNode: TailscaleExitNode | null;
   exitNodes: TailscaleExitNode[];
 }
@@ -61,6 +63,7 @@ interface RawTailscaleStatus {
     HostName?: unknown;
     DNSName?: unknown;
     TailscaleIPs?: unknown;
+    Online?: unknown;
   } | null;
   Peer?: Record<string, RawTailscalePeer> | null;
 }
@@ -159,6 +162,7 @@ export function parseTailscaleCtlStatus(rawText: string): TailscaleSummary {
     tailnetName: null,
     self: null,
     activeExitNodeId: null,
+    activeExitNodeOnline: null,
     activeExitNode: null,
     exitNodes: [],
   };
@@ -201,10 +205,13 @@ export function parseTailscaleCtlStatus(rawText: string): TailscaleSummary {
           hostName: asString(st.Self.HostName),
           dnsName: asString(st.Self.DNSName).replace(/\.$/, ""),
           tailscaleIps: asStringArray(st.Self.TailscaleIPs),
+          online: st.Self.Online === undefined ? true : Boolean(st.Self.Online),
         }
       : null;
 
   const activeExitNodeId = asString(st.ExitNodeStatus?.ID).trim() || null;
+  const rawExitNodeOnline =
+    typeof st.ExitNodeStatus?.Online === "boolean" ? st.ExitNodeStatus.Online : null;
 
   const exitNodes: TailscaleExitNode[] = [];
   if (st.Peer && typeof st.Peer === "object") {
@@ -239,6 +246,8 @@ export function parseTailscaleCtlStatus(rawText: string): TailscaleSummary {
   });
 
   const activeExitNode = exitNodes.find((n) => n.active) ?? null;
+  const activeExitNodeOnline =
+    rawExitNodeOnline !== null ? rawExitNodeOnline : (activeExitNode?.online ?? null);
 
   return {
     installed,
@@ -250,7 +259,39 @@ export function parseTailscaleCtlStatus(rawText: string): TailscaleSummary {
     tailnetName,
     self,
     activeExitNodeId: activeExitNode?.id ?? activeExitNodeId,
+    activeExitNodeOnline,
     activeExitNode,
     exitNodes,
   };
+}
+
+/**
+ * True when tailscaled is genuinely authenticated, online, and not pointing at an offline exit node.
+ * A deleted ephemeral node restarted from persisted state can still report BackendState === "Running"
+ * while carrying an AuthURL and zero peers; this catches that zombie state.
+ */
+export function isTailscaleSessionHealthy(summary: TailscaleSummary): boolean {
+  if (summary.backendState !== "Running") return false;
+  if (summary.authUrl !== null) return false;
+  if (summary.self && summary.self.online === false) return false;
+  if (summary.activeExitNodeId !== null && summary.activeExitNodeOnline === false) return false;
+  return true;
+}
+
+/**
+ * True when an account-configured browser container needs a forced `ts-apply` resync to match
+ * the user's configured Tailscale auth key and desired exit node.
+ */
+export function needsTailscaleAccountSync(
+  summary: TailscaleSummary,
+  desiredExitNode: string,
+): boolean {
+  if (!isTailscaleSessionHealthy(summary)) return true;
+  if (!summary.chromeProxied) return true;
+  if (desiredExitNode !== "") {
+    if (!summary.activeExitNode || !summary.activeExitNode.online) return true;
+  } else if (summary.activeExitNodeId !== null) {
+    return true;
+  }
+  return false;
 }
