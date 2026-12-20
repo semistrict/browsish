@@ -7,7 +7,7 @@ FROM --platform=linux/amd64 node:22-slim AS deps
 WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@10.34.0 --activate
 
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json .npmrc ./
 COPY packages/protocol/package.json packages/protocol/
 COPY packages/mcp-tools/package.json packages/mcp-tools/
 COPY packages/control-plane/package.json packages/control-plane/
