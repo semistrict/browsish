@@ -10,8 +10,8 @@ const nodeBuiltins = [...builtinModules, ...builtinModules.map((m) => `node:${m}
  * private workspace packages or the `@bouncer` custom registry).
  *
  * - `pnpm build`: `dist/cli.js`, the npm `bin` (`loopin`) with a node shebang.
- * - `pnpm build:sea` (scripts/build-sea.sh): `dist-sea/loopin.mjs`, the source of the standalone
- *   binary Loopin.app ships.
+ * - `pnpm build:sea` (scripts/build-sea.sh): `dist-sea/loopin.mjs`, for optional standalone
+ *   single-executable packaging.
  */
 export function cliBuildConfig(target: "npm" | "sea"): UserConfig {
   const sea = target === "sea";

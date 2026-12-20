@@ -1,12 +1,12 @@
 # Loopin
 
-Loopin lets an agent work in your browser. In Chrome, switch on **This tab** to share an existing tab. Loopin for Mac shares every tab while signed in. Both default to **Encrypted CLI only**. Updates preserve your explicit choice.
+Loopin lets an agent work in your browser. In Chrome, switch on **This tab** to share an existing tab. Loopin Browser (`loopin browser`) shares every tab while signed in. Both default to **Encrypted CLI only**. Updates preserve your explicit choice.
 
-Loopin lives in the `browsish` PNPM workspace (`packages/*`, `apps/*`, `skills/`), while continuing to publish the public Chrome Web Store extension (`@loopin/extension`), the npm CLI (`@semistrict/loopin`), the `loopin.semistrict.com` Cloudflare Worker (`@loopin/backend`), and the standalone Loopin for Mac app (`@loopin/mac`).
+Loopin lives in the `browsish` PNPM/Cargo workspace (`packages/*`, `apps/*`, `skills/`, `crates/loopin-host`), while continuing to publish the public Chrome Web Store extension (`@loopin/extension`), the npm CLI and cross-platform desktop browser (`@semistrict/loopin`, `loopin browser`), and the `loopin.semistrict.com` Cloudflare Worker (`@loopin/backend`).
 
 ## Connect your agent
 
-Sign in from the browser toolbar. Use the open-source CLI on your agent’s machine and sign in to the same account. Confirm the code and device fingerprint on Bouncer. Loopin.app offers to install `loopin`, so you can run `loopin login` directly.
+Sign in from the browser toolbar. Use the open-source CLI on your agent’s machine and sign in to the same account. Confirm the code and device fingerprint on Bouncer. Run `npx @semistrict/loopin browser` (or `loopin browser`) to launch the standalone cross-platform Loopin browser directly from the CLI.
 
 With Node 22+, run `npx @semistrict/loopin login`. To build and run from [source](https://github.com/semistrict/browsish), use Node 22.12+ and pnpm.
 
@@ -47,8 +47,8 @@ Only use hosted MCP if your agent cannot run the CLI. In the browser popup, expa
   - Hosted MCP clients authenticate via Bouncer OAuth 2.1 (DCR / CIMD / static `client_credentials`) and send ML-DSA-65 `at+jwt` access tokens verified via `verifyAccessToken()` from `@bouncer/client`.
 - **Shared Protocol (`packages/protocol`)**: Zod schemas & discriminated TypeScript types shared between the extension, CLI, and backend, including the declarative command manifest schema (`CommandManifest`).
 - **Unified Command & MCP Layer (`packages/mcp-tools`)**: One declarative command catalog (`BUILTIN_MANIFEST`) and shared arg-parser/executor driving the CLI, local stdio MCP (`loopin mcp`), hosted `/mcp`, and the backend's `GET /cli/manifest.json` endpoint. When the CLI encounters an unknown command, it automatically fetches `/cli/manifest.json` (ETag-cached, zero remote code execution, same-origin HTTP or E2EE browser RPC only) and executes newly shipped server/browser commands without a CLI release.
-- **Host-independent Browser Agent (`packages/browser-agent`)**: the browser-side agent core (session, WebSocket, hosted commands, PQ E2EE relay), the in-page runtime (`page-runtime.js`) and the popup UI, written against a `BrowserPlatform` interface (`src/platform.ts`) that each host implements: the Chrome extension (`activeTab` access) and the Mac browser (permanent access).
-- **Loopin for Mac (`apps/mac`)**: a native Swift/WKWebView tabbed browser with loopin built in, in which every tab is shared while signed in. A hidden agent page runs `@loopin/browser-agent` over a native bridge (`web/src/host-bridge.ts`); the toolbar button opens the shared popup in a popover. It ships the `loopin` CLI (as a standalone binary) and the agent skills in `skills/`.
+- **Host-independent Browser Agent (`packages/browser-agent`)**: the browser-side agent core (session, WebSocket, hosted commands, PQ E2EE relay), the in-page runtime (`page-runtime.js`) and the popup UI, written against a `BrowserPlatform` interface (`src/platform.ts`) that each host implements: the Chrome extension (`activeTab` access) and the cross-platform desktop browser (permanent access).
+- **Loopin Desktop Browser (`apps/desktop` + `crates/loopin-host`)**: a lightweight, cross-platform native-webview browser (`WKWebView` on macOS, `WebView2` on Windows, `WebKitGTK` on Linux — zero Electron) launched directly via `npx @semistrict/loopin browser` (`loopin browser`). Node runs `@loopin/browser-agent` in-process over a stdio NDJSON-RPC bridge to `loopin-host`, with a dedicated persistent browser profile (cookies, logins, web storage, downloads, and restored tab sessions).
 
 ## Workspace Layout
 
@@ -59,13 +59,15 @@ packages/
   mcp-tools/      # @loopin/mcp-tools — MCP tools, result formatting and agent skills shared by the hosted and CLI MCP servers
 apps/
   backend/      # @loopin/backend — Cloudflare Worker MCP server + E2EE relay + per-user SQLite UserDO
-  cli/          # @semistrict/loopin — open-source post-quantum E2EE CLI (`loopin`) and local stdio MCP bridge (`loopin mcp`)
+  cli/          # @semistrict/loopin — open-source post-quantum E2EE CLI (`loopin`), desktop browser launcher (`loopin browser`), and local stdio MCP bridge (`loopin mcp`)
+  desktop/      # @loopin/desktop — cross-platform browser chrome, popup UI, page runtime, and Node host bridge
   extension/    # @loopin/extension — Chrome MV3 host of @loopin/browser-agent (activeTab and optional site access)
-  mac/          # @loopin/mac — Mac browser (Swift package + web/ agent and popup pages) hosting @loopin/browser-agent
   e2e/          # @loopin/e2e — full-stack MCP → Worker → Chrome extension end-to-end tests
+crates/
+  loopin-host/  # Lightweight Rust tao + wry native webview host (macOS WKWebView, Windows WebView2, Linux WebKitGTK)
 ```
 
-`pnpm build`, `pnpm typecheck` and `pnpm test` cover only TypeScript, so they also run on Linux; the Mac app's Swift build, tests and bundling have their own scripts (below).
+`pnpm build`, `pnpm typecheck` and `pnpm test` cover the TypeScript packages and apps; `cargo build --release -p loopin-host` builds the native desktop host binary.
 
 ## Quick Start
 
@@ -97,24 +99,24 @@ pnpm test
 
 Run `LOOPIN_E2E_CHROME=1 pnpm --filter @loopin/e2e test` to test the unpacked extension in installed Google Chrome. The suite uses disposable headless profiles, local test accounts and a local Worker. Omit the environment variable to use Playwright Chromium.
 
-### Loopin for Mac
+### Loopin Desktop Browser (`loopin browser`)
 
-Download the notarized app (Apple silicon, macOS 15+) from [Releases](https://github.com/semistrict/browsish/releases?q=Loopin+for+Mac), or build it yourself. Building requires macOS 15+, a Swift 6 toolchain (Xcode or the command line tools) and Node 25.5+ to build the bundled CLI (`node --build-sea`).
+Run the standalone cross-platform Loopin browser directly from the CLI (macOS `WKWebView`, Windows `WebView2`, Linux `WebKitGTK` — no Electron):
 
 ```bash
-pnpm start:mac        # build the web pages and Loopin.app (apps/mac/build/), then open it
-pnpm bundle:mac       # just build apps/mac/build/Loopin.app
-pnpm test:swift       # Swift unit tests (bridge contract, storage, tab order, address bar)
-pnpm self-check:mac   # bundle, then drive the real agent core in the real app (below)
-NOTARY_KEYCHAIN_PROFILE=<profile> pnpm --filter @loopin/mac package
-                      # Developer ID-signed, notarized Loopin-<version>-macOS-<arch>.dmg in apps/mac/build/
+npx @semistrict/loopin browser                # launch with persistent default profile
+loopin browser --profile work                 # separate persistent profile (cookies, logins, tabs)
+loopin browser https://example.com/           # open directly to a URL
 ```
 
-When publishing a `mac-vX.Y.Z` GitHub release in `semistrict/browsish`, pass `--latest=false` so `releases/latest` continues to serve Browsish's macOS DMG.
+From a source checkout:
 
-In the app, click the loopin toolbar button and **Sign in** (Bouncer opens in a new tab). From then on every tab is shared with your agents, from the moment it opens: there is no per-tab switch and no Stop button, and the sidebar marks every tab. Tab IDs start over on every launch.
+```bash
+pnpm start:browser      # builds crates/loopin-host, @loopin/desktop, and @semistrict/loopin, then launches
+pnpm build:desktop-host # release build of target/release/loopin-host
+```
 
-Other apps (and agents) open pages in Loopin like in any browser: `open -b com.semistrict.loopin.browser https://example.com` opens a new selected tab, which the agent then finds with `loopin tabs`. Loopin also offers itself as a default browser for `http`/`https` links.
+In the browser window, click the Loopin toolbar button and **Sign in** (Bouncer opens in a new tab). From then on every tab is shared with your agents from the moment it opens, and cookies, logins, web storage, and open tabs persist across restarts in your OS profile directory (`~/Library/Application Support/Loopin/browser`, `%LOCALAPPDATA%\Loopin\browser`, or `~/.local/share/loopin/browser`).
 
 #### Parallel agents
 
@@ -177,15 +179,11 @@ loopin eval 'async () => {
 
 #### Agent tools
 
-Loopin.app carries everything a coding agent needs: `Contents/Helpers/loopin` is the CLI built as a Node single executable (`pnpm --filter @semistrict/loopin build:sea`), and `Contents/Resources/skills/` holds the repository's `skills/`. At startup the app offers to install them (and **Loopin → Install Command-Line Tool & Agent Skills…** does it any time) as symlinks into the app: `~/.local/bin/loopin`, `~/.agents/skills/<name>`, and `~/.claude/skills/<name>` when Claude Code is set up. It never replaces a file or link that isn't its own.
-
-The `loopin-browser` skill is a stub that runs `loopin skill`, which prints the guide built into that CLI version (`packages/mcp-tools/guides/loopin-browser.md`), so the instructions always match the installed app. Then "open example.com in Loopin" is all an agent needs to hear.
+The `loopin-browser` skill in `skills/loopin-browser/` is a stub that runs `loopin skill`, which prints the guide built into that CLI version (`packages/mcp-tools/guides/loopin-browser.md`), so the instructions always match the installed CLI and desktop browser.
 
 #### Skills over MCP
 
 Both MCP servers (hosted `/mcp` and the local `loopin mcp`) serve the same skills through the [MCP Skills Extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills) (`io.modelcontextprotocol/skills`): they declare it, answer `skills/list` and `skills/get`, and serve `skill://loopin-browser/SKILL.md` through `resources/read`. Over MCP the SKILL.md carries the guide itself under the installable skill's frontmatter, and the servers' `instructions` point at it for clients without the extension. `@loopin/mcp-tools` generates `src/skills.generated.ts` (contents, sizes, `sha256` digests) from `guides/` and `skills/`: after editing either, run `pnpm --filter @loopin/mcp-tools generate` (a test fails while it is stale).
-
-The self-check (`apps/mac/scripts/self-check.mjs`) launches the app with throwaway storage and `--self-check`: the agent page boots the core, starts and cancels a Bouncer device login, then, signed in with a stand-in session against an in-page fake backend, verifies hosted access is blocked by default, opts in for the command checks, verifies every tab is shared without a per-tab switch, and runs every agent command through the core's WebSocket dispatch on a local fixture page, example.com and github.com. It restores encrypted-only mode before the app clicks the popover's Copy button and a link like a user. A URL is also handed to the app as `open` does (a GetURL Apple event), which must open in a selected tab that the agent shares. It prints each check and writes `apps/mac/self-check/out/report.json` with popover, tab and toolbar images. It needs network access.
 
 ### Deploying Loopin
 

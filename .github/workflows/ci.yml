@@ -155,8 +155,8 @@ jobs:
       - name: Run browser agent and extension tests
         run: pnpm --filter @loopin/browser-agent --filter @loopin/extension test
 
-  test-mac:
-    name: Test Loopin Mac App (TypeScript)
+  test-desktop:
+    name: Test Loopin Desktop Browser (TypeScript)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -172,9 +172,11 @@ jobs:
             echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
           pnpm install --frozen-lockfile
-      # The web side of the Mac app only: its Swift needs macOS (`swift test` in apps/mac).
-      - name: Run Mac app web tests
-        run: pnpm --filter @loopin/mac test
+      - name: Build, typecheck, and test desktop browser package
+        run: |
+          pnpm --filter @loopin/desktop build
+          pnpm --filter @loopin/desktop typecheck
+          pnpm --filter @loopin/desktop test
 
   test-cli:
     name: Test Loopin CLI

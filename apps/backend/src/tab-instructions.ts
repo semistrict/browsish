@@ -20,9 +20,9 @@ export function isE2eeOnlyQuery(searchParams: URLSearchParams): boolean {
 }
 
 const cliSetup = [
-  "Use the open-source `loopin` CLI. **Encrypted CLI only** is the default in Chrome and Loopin for Mac. Local stdio MCP (`loopin mcp`) uses the same end-to-end encryption. Never switch to plaintext on failure.",
+  "Use the open-source `loopin` CLI. **Encrypted CLI only** is the default in Chrome and Loopin Browser. Local stdio MCP (`loopin mcp`) uses the same end-to-end encryption. Never switch to plaintext on failure.",
   "",
-  "Sign in to the same account in the browser and CLI. Run `loopin login` if needed and confirm the code and device fingerprint on Bouncer. Loopin.app can install the CLI.",
+  "Sign in to the same account in the browser and CLI. Run `loopin login` if needed and confirm the code and device fingerprint on Bouncer. Run `loopin browser` to launch the standalone cross-platform Loopin browser.",
   "",
   "With Node 22+, you can use `npx -y @semistrict/loopin login`. To run from source with Node 22.12+ and pnpm, use this checkout instead.",
   "",

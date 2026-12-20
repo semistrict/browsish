@@ -544,7 +544,7 @@ export function renderLandingHtml(origin: string): string {
           <div class="panel panel-e2ee">
             <div class="panel-head"><h3>Encrypted CLI</h3><span class="tag">default</span></div>
             <p>Sign in with the same account as your browser. Confirm the code and device fingerprint on Bouncer.</p>
-            <p class="label">Installed CLI or Loopin.app</p>
+            <p class="label">Installed CLI</p>
             ${copyRow("cli-login", "loopin login", "the login command")}
             <p class="label">Run with Node 22+</p>
             ${copyRow("cli-npx", "npx @semistrict/loopin login", "the package command")}

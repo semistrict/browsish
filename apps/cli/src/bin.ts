@@ -1,4 +1,4 @@
-/** The `loopin` executable: the npm `bin` (dist/cli.js) and the standalone binary Loopin.app ships. */
+/** The `loopin` executable: the npm `bin` (dist/cli.js) and optional standalone SEA binary. */
 import { detectProgramName, runCli } from "./cli";
 import { startDaemonServer, stopDaemon, tryRunViaDaemon } from "./daemon";
 

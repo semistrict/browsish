@@ -1,0 +1,89 @@
+import { parseArgs } from "node:util";
+import { launchDesktopBrowser, type LaunchDesktopBrowserOptions } from "@loopin/desktop";
+import type { CliIo } from "./cli";
+
+export interface BrowserCommandOptions {
+  argv: string[];
+  cmd: string;
+  origin?: string;
+  issuer?: string;
+  io: CliIo;
+  launchImpl?: typeof launchDesktopBrowser;
+}
+
+export function formatBrowserHelp(cmd: string): string {
+  return `Usage:
+  ${cmd} browser [url...] [options]
+
+Launch the standalone cross-platform Loopin browser with its own persistent
+profile (cookies, logins, web storage, and restored tabs) connected to Loopin.
+
+Options:
+  --profile <name>         Named persistent browser profile (default: "default")
+  --profile-dir <path>     Explicit persistent profile directory
+  --no-restore             Do not restore tabs from the previous session
+  --origin <url>           Override relay origin
+  --issuer <url>           Override Bouncer issuer
+  -h, --help               Show this help message`;
+}
+
+export async function runBrowserCommand({
+  argv,
+  cmd,
+  origin,
+  issuer,
+  io,
+  launchImpl = launchDesktopBrowser,
+}: BrowserCommandOptions): Promise<number> {
+  const parsed = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    strict: false,
+    options: {
+      profile: { type: "string" },
+      "profile-dir": { type: "string" },
+      "no-restore": { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+
+  if (parsed.values.help === true) {
+    io.stdout(formatBrowserHelp(cmd));
+    return 0;
+  }
+
+  const profile = typeof parsed.values.profile === "string" ? parsed.values.profile : undefined;
+  const profileDir =
+    typeof parsed.values["profile-dir"] === "string" ? parsed.values["profile-dir"] : undefined;
+  const noRestore = parsed.values["no-restore"] === true;
+
+  const opts: LaunchDesktopBrowserOptions = {
+    urls: parsed.positionals,
+    profile,
+    profileDir,
+    noRestore,
+    backendUrl: origin,
+    bouncerIssuer: issuer,
+    resolveFromDir: import.meta.dirname,
+  };
+
+  const running = await launchImpl(opts);
+  io.stderr(`Loopin browser running (profile: ${running.profileDir})`);
+
+  let closing = false;
+  const onSignal = () => {
+    if (closing) return;
+    closing = true;
+    void running.close();
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  try {
+    const code = await running.closed;
+    return code ?? 0;
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  }
+}

@@ -1,6 +1,6 @@
 # browsish
 
-A remote Chromium browser that **renders locally in vectors** instead of streaming compressed video, together with **Loopin** — the end-to-end encrypted browser agent protocol, Chrome extension, CLI, local/hosted MCP bridge, and Mac browser.
+A remote Chromium browser that **renders locally in vectors** instead of streaming compressed video, together with **Loopin** — the end-to-end encrypted browser agent protocol, Chrome extension, CLI, local/hosted MCP bridge, and cross-platform desktop browser (`npx @semistrict/loopin browser`).
 
 `browsish` runs full Chromium remotely (keeping JS, cookies, auth, extensions, and tabs alive) and intercepts compositor display lists, subsetted fonts, encoded images, and scene trees before rasterization — streaming them over **BVS (Browsish Vector Stream)** to a thin local CanvasKit (Skia Wasm + WebGL2) client with 120fps local scroll and pinch-zoom.
 
@@ -10,7 +10,7 @@ A remote Chromium browser that **renders locally in vectors** instead of streami
 - **Zero-RTT local scroll & touch momentum** — Worker-thread `OffscreenCanvas` compositor with phase-locked inertial flings, pinch-zoom, and pinned `position: fixed` / `sticky` headers.
 - **Full Chrome runtime** — patched `//chrome --headless=new` with persistent profiles, tabs, extensions, downloads, prompts/permissions/notifications, OOPIF compositing, WebCodecs VP8 video, and Opus audio.
 - **Extension development** — load an unpacked extension (local folder or zip upload), reload after a rebuild, click its toolbar action for real (activeTab), and drive and inspect popups, side panels, service worker logs and badges over HTTP or MCP. See [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
-- **Loopin browser agent, CLI, extension & Mac app** — post-quantum E2EE CLI (`@semistrict/loopin`), local stdio and hosted MCP servers, public Chrome Web Store MV3 extension, and standalone Loopin for Mac browser. See [docs/LOOPIN.md](docs/LOOPIN.md).
+- **Loopin browser agent, CLI, extension & desktop browser** — post-quantum E2EE CLI (`@semistrict/loopin`), local stdio and hosted MCP servers, public Chrome Web Store MV3 extension, and cross-platform lightweight native-webview browser (`npx @semistrict/loopin browser`). See [docs/LOOPIN.md](docs/LOOPIN.md).
 - **Deploy anywhere** — standalone single binary or Cloudflare Containers (`deploy/cloudflare/`) with signed read/write & read-only capability URLs, snapshots, and iOS Home Screen PWA + Web Push.
 
 ## Repository Layout
@@ -34,7 +34,7 @@ A remote Chromium browser that **renders locally in vectors** instead of streami
 - [`apps/backend/`](apps/backend/) — `@loopin/backend` — Cloudflare Worker MCP server + E2EE relay + per-user SQLite `UserDO` (`loopin.semistrict.com`).
 - [`apps/cli/`](apps/cli/) — `@semistrict/loopin` — open-source post-quantum E2EE CLI (`loopin`) and local stdio MCP bridge (`loopin mcp`).
 - [`apps/extension/`](apps/extension/) — `@loopin/extension` — public Chrome MV3 extension hosting `@loopin/browser-agent` (`activeTab` and optional site access).
-- [`apps/mac/`](apps/mac/) — `@loopin/mac` — standalone Loopin for Mac browser (Swift package + web agent/popup pages) hosting `@loopin/browser-agent`.
+- [`apps/desktop/`](apps/desktop/) + [`crates/loopin-host/`](crates/loopin-host/) — `@loopin/desktop` — cross-platform lightweight native-webview Loopin browser (`WKWebView` / `WebView2` / `WebKitGTK`) launched via `npx @semistrict/loopin browser`.
 - [`apps/e2e/`](apps/e2e/) — `@loopin/e2e` — full-stack MCP → Worker → Chrome extension end-to-end tests.
 - [`skills/`](skills/) — installable agent skills (`loopin-browser`).
 

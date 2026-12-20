@@ -1,0 +1,28 @@
+{
+  "name": "@loopin/desktop",
+  "version": "0.3.4",
+  "license": "BSD-3-Clause",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "build": "vite build && vite build --config vite.page-runtime.config.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@loopin/browser-agent": "workspace:*",
+    "@loopin/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vite": "^8.4.1",
+    "vitest": "^4.1.0"
+  }
+}

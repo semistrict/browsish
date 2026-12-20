@@ -1,6 +1,6 @@
 # loopin browser guide
 
-Chrome and Loopin for Mac default to **Encrypted CLI only**. Use the open-source CLI directly or run `loopin mcp` for local stdio MCP. Both encrypt commands and results end to end. Sign in to the browser and run `loopin login` with the same account. Confirm the code and device fingerprint on Bouncer.
+Chrome and Loopin Browser default to **Encrypted CLI only**. Use the open-source CLI directly or run `loopin mcp` for local stdio MCP. Both encrypt commands and results end to end. Sign in to the browser and run `loopin login` with the same account. Confirm the code and device fingerprint on Bouncer.
 
 If the CLI is missing, use `npx -y @semistrict/loopin login` with Node 22+ or run from source with Node 22.12+ and pnpm.
 
@@ -20,7 +20,7 @@ In the commands below, substitute `npx -y @semistrict/loopin` or `node apps/cli/
 
 Use `loopin browsers` or the MCP tool `browser_list` to find connected browsers, even when no tabs are shared. Each browser has a short ID such as `k`. The tab share IDs for that browser start with the same character.
 
-- Use **Loopin.app** by default. Every tab in the app is shared while signed in. There is no per-tab Stop button. If the app is closed, launch it with `open -b com.semistrict.loopin.browser` and list browsers again.
+- Use **Loopin Browser** by default. Every tab in the browser is shared while signed in. There is no per-tab Stop button. If the browser is closed, launch it with `loopin browser` (or `npx -y @semistrict/loopin browser`) and list browsers again.
 - Use **Browsish** (typically browser ID `b`) when the user asks for their cloud browser or headless remote tabs. Every tab in Browsish is accessible directly through `loopin tabs`, `loopin open --browser b`, `loopin snapshot`, etc. (waking automatically when sleeping), and cloud lifecycle/recording/Tailscale controls live under `loopin browsish <status|wake|sleep|snapshot|reset|record|tailscale>`.
 - Use the **Chrome extension** when the user asks for Chrome or an existing Chrome tab. Existing tabs stay private until the user shares them.
 
@@ -74,8 +74,8 @@ In Chrome, same-origin navigation keeps access. A cross-origin jump to a site wi
 Run these checks only when a step above fails:
 
 - **Not signed in** (`loopin status` says so, or commands fail on auth): `loopin login`, then tell the user to confirm the code and fingerprint on Bouncer and approve.
-- **`open -b` can't find the app:** Loopin.app isn't installed or has never been opened. Ask the user to install and open it, or offer the Chrome extension.
-- **`loopin browsers` shows no Loopin browser after launch:** check that the app is signed in. Ask the user to click the loopin toolbar button in Loopin and **Sign in**.
+- **`loopin browser` can't find its host binary:** install `@semistrict/loopin` via npm/npx (which installs the platform binary) or build from source with `cargo build --release -p loopin-host`.
+- **`loopin browsers` shows no Loopin browser after launch:** check that the browser is signed in. Ask the user to click the loopin toolbar button in Loopin Browser and **Sign in**.
 
 ## Reporting a loopin problem
 

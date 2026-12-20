@@ -15,6 +15,7 @@ export const LOCAL_ONLY_CLI_COMMANDS: ReadonlySet<string> = new Set([
   "skill",
   "mcp",
   "browsers",
+  "browser",
   "tabs",
   "select",
   "daemon",

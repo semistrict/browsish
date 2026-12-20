@@ -22,6 +22,7 @@ import {
   type CommandManifestEntry,
 } from "@loopin/protocol";
 import pkg from "../package.json";
+import { formatBrowserHelp, runBrowserCommand } from "./browser-command";
 import { runBrowsishCommand } from "./browsish-commands";
 import { LoopinRelayClient, type ExecuteCommandOutcome, type LoopinRelayClientOptions } from "./client";
 import { createFileConfigStore, isCliDeviceSession, type ConfigStore } from "./config";
@@ -93,7 +94,7 @@ Suite: ${PQ_RPC_SUITE} (ML-KEM-1024 + P-384 + ML-DSA-87 + HKDF-SHA-384 + AES-256
 Usage:
   ${cmd} [--session <name>] <command> [options]
 
-Chrome and Loopin for Mac default to Encrypted CLI only. Sign in with the same
+Chrome and Loopin Browser default to Encrypted CLI only. Sign in with the same
 account in the browser and CLI. The relay sees routing IDs, sizes and timing.
 Local stdio uses the encrypted CLI. There is no automatic hosted fallback.
 Only if the CLI cannot run, turn off Encrypted CLI only under End-to-end encryption
@@ -101,6 +102,9 @@ in the popup to allow hosted MCP. The service can read shared URLs, titles,
 commands and results.
 
 ${sourceHelp}
+
+Desktop Browser (cross-platform native webview, persistent profile):
+  ${cmd} browser [url...] [--profile <name>] Launch the standalone Loopin browser window
 
 Parallel agents:
   ${cmd} session create <name>          Create a session (optional before selecting a tab)
@@ -382,6 +386,25 @@ export async function runCli(
   if (command === "skill") {
     io.stdout(`${skillGuide("loopin-browser").trimEnd()}\n\n${SKILL_GUIDE_END}`);
     return 0;
+  }
+
+  if (command === "browser") {
+    if (globals.help) {
+      io.stdout(formatBrowserHelp(cmd));
+      return 0;
+    }
+    try {
+      return await runBrowserCommand({
+        argv: globals.commandArgv,
+        cmd,
+        origin: originOpt,
+        issuer: issuerOpt,
+        io,
+      });
+    } catch (err) {
+      io.stderr(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
   }
 
   if (globals.help && LOCAL_ONLY_CLI_COMMANDS.has(command)) {

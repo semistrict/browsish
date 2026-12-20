@@ -32,7 +32,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "vite build && chmod +x dist/cli.js",
+    "build": "vite build && node scripts/copy-browser-ui.mjs && chmod +x dist/cli.js",
     "build:sea": "scripts/build-sea.sh",
     "prepublishOnly": "pnpm run build && pnpm run test",
     "typecheck": "tsc --noEmit",
@@ -40,6 +40,7 @@
   },
   "devDependencies": {
     "@bouncer/client": "^0.22.0",
+    "@loopin/desktop": "workspace:*",
     "@loopin/mcp-tools": "workspace:*",
     "@loopin/protocol": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.2",

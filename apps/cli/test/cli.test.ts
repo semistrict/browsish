@@ -280,7 +280,7 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     expect(guide).toMatch(/^# loopin browser guide/);
     expect(guide).toContain("Encrypted CLI only");
     expect(guide).toContain("local stdio");
-    expect(guide).toContain("open -b com.semistrict.loopin.browser");
+    expect(guide).toContain("loopin browser");
     expect(guide.trimEnd().endsWith(SKILL_GUIDE_END)).toBe(true);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
