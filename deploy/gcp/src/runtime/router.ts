@@ -787,6 +787,92 @@ export class GcpControlPlaneRouter {
       }
     }
 
+    // Single-browser account API (`/api/browser`, `/api/browser/open|sleep|update|reset`)
+    if (url.pathname === "/api/browser" || url.pathname.startsWith("/api/browser/")) {
+      const noStoreHeaders = { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" };
+      if (url.pathname === "/api/browser" && request.method === "GET") {
+        const [ensured, quota] = await Promise.all([
+          this.store.ensureBrowser({ userSub: user.sub }),
+          this.ensureUserQuota(user),
+        ]);
+        if (ensured.created) {
+          await this.instances.bindOwner(ensured.record.instance_id, user.sub);
+        }
+        const st = await this.instances.getStatus(ensured.record.instance_id);
+        const readWriteUrl = await mintShortLinkUrl(this.store.linkRegistry(), origin, {
+          instanceId: ensured.record.instance_id,
+          mode: "rw",
+          startUrl: ensured.record.start_url,
+          tab: null,
+          site: null,
+        });
+        return Response.json(
+          {
+            browser: {
+              slug: ensured.record.slug,
+              instanceId: ensured.record.instance_id,
+              label: ensured.record.label,
+              startUrl: ensured.record.start_url,
+              createdAt: ensured.record.created_at,
+              lastOpenedAt: ensured.record.last_opened_at,
+              owned: true,
+              running: st.running,
+              needsUpgrade: false,
+              snapshotSizeBytes: st.snapshot?.sizeBytes ?? null,
+              activeClients: st.activeClients,
+              readWriteUrl,
+              readUrl: null,
+            },
+            quota,
+          },
+          { headers: noStoreHeaders },
+        );
+      }
+      if (url.pathname === "/api/browser/open" && request.method === "POST") {
+        const ensured = await this.store.ensureBrowser({ userSub: user.sub });
+        if (ensured.created) {
+          await this.instances.bindOwner(ensured.record.instance_id, user.sub);
+        }
+        await this.store.touchInstanceOpened(user.sub, ensured.record.instance_id);
+        const readWriteUrl = await mintShortLinkUrl(this.store.linkRegistry(), origin, {
+          instanceId: ensured.record.instance_id,
+          mode: "rw",
+          startUrl: ensured.record.start_url,
+          tab: null,
+          site: null,
+        });
+        return Response.json({ ok: true, readWriteUrl, readUrl: null }, { headers: noStoreHeaders });
+      }
+      if (url.pathname === "/api/browser/sleep" && request.method === "POST") {
+        const record = await this.store.getBrowser(user.sub);
+        if (!record) return Response.json({ error: "Browser not found" }, { status: 404 });
+        const snapshot = await this.instances.sleepInstance(record.instance_id, "manual");
+        return Response.json({ ok: true, snapshot }, { headers: noStoreHeaders });
+      }
+      if (url.pathname === "/api/browser/update" && request.method === "POST") {
+        const ensured = await this.store.ensureBrowser({ userSub: user.sub });
+        if (ensured.created) {
+          await this.instances.bindOwner(ensured.record.instance_id, user.sub);
+        }
+        await this.instances.sleepInstance(ensured.record.instance_id, "upgrade");
+        await this.instances.ensureRunning(ensured.record.instance_id, {
+          ownerSub: user.sub,
+          startUrl: ensured.record.start_url,
+          origin,
+        });
+        return Response.json({ ok: true, updated: true }, { headers: noStoreHeaders });
+      }
+      if (url.pathname === "/api/browser/reset" && request.method === "POST") {
+        const record = await this.store.getBrowser(user.sub);
+        if (record) {
+          await this.instances.destroyInstance(record.instance_id);
+          await this.instances.bindOwner(record.instance_id, user.sub);
+        }
+        return Response.json({ ok: true, reset: true }, { headers: noStoreHeaders });
+      }
+      return Response.json({ error: "Not found" }, { status: 404 });
+    }
+
     const instMatch = /^\/api\/instances\/([^/]+)(?:\/(open|sleep))?$/.exec(url.pathname);
     if (instMatch) {
       const slug = decodeURIComponent(instMatch[1]);
@@ -822,11 +908,51 @@ export class GcpControlPlaneRouter {
       }
     }
 
-    // Account Tailscale
-    if (url.pathname === "/api/tailscale/status" && request.method === "GET") {
-      return Response.json(await this.store.getTailscalePublicConfig(user.sub));
+    // Account Tailscale (`/api/tailscale`, `/api/tailscale/ip`, plus legacy `/api/tailscale/status|connect|disconnect`)
+    if (
+      (url.pathname === "/api/tailscale" || url.pathname === "/api/tailscale/status") &&
+      request.method === "GET"
+    ) {
+      const [pub, browser] = await Promise.all([
+        this.store.getTailscalePublicConfig(user.sub),
+        this.store.getBrowser(user.sub),
+      ]);
+      const runningVm = browser ? await this.instances.getRunningVm(browser.instance_id) : null;
+      const live = runningVm && browser
+        ? await this.instances.getTailscaleStatus(browser.instance_id).catch(() => null)
+        : null;
+      return Response.json(
+        {
+          ...pub,
+          runningBrowsers: runningVm ? 1 : 0,
+          totalBrowsers: browser ? 1 : 0,
+          backendState:
+            (live as { backendState?: string } | null)?.backendState ??
+            (pub.configured ? "Configured" : "Disconnected"),
+          activeExitNode: (live as { activeExitNode?: string | null } | null)?.activeExitNode ?? null,
+          egressIp: (live as { egressIp?: string | null } | null)?.egressIp ?? null,
+        },
+        { headers: { "Cache-Control": "no-store" } },
+      );
     }
-    if (url.pathname === "/api/tailscale/connect" && request.method === "POST") {
+    if (url.pathname === "/api/tailscale/ip" && request.method === "GET") {
+      const browser = await this.store.getBrowser(user.sub);
+      const runningVm = browser ? await this.instances.getRunningVm(browser.instance_id) : null;
+      const live = runningVm && browser
+        ? await this.instances.getTailscaleStatus(browser.instance_id).catch(() => null)
+        : null;
+      return Response.json(
+        {
+          ip: (live as { egressIp?: string | null } | null)?.egressIp ?? null,
+          checkedRunning: Boolean(runningVm),
+        },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (
+      (url.pathname === "/api/tailscale" || url.pathname === "/api/tailscale/connect") &&
+      request.method === "POST"
+    ) {
       const body = (await request.json().catch(() => ({}))) as { authKey?: string; exitNode?: string };
       if (body.authKey !== undefined) {
         const v = validateTailscaleAuthKey(body.authKey);
@@ -844,18 +970,32 @@ export class GcpControlPlaneRouter {
       if (browser) {
         await this.instances.syncAccountTailscale(browser.instance_id, user.sub).catch(() => {});
       }
-      return Response.json(pub);
+      return Response.json(pub, { headers: { "Cache-Control": "no-store" } });
     }
-    if (url.pathname === "/api/tailscale/disconnect" && request.method === "POST") {
+    if (
+      (url.pathname === "/api/tailscale" && request.method === "DELETE") ||
+      (url.pathname === "/api/tailscale/disconnect" && request.method === "POST")
+    ) {
       const pub = await this.store.clearTailscaleConfig(user.sub);
       const browser = await this.store.getBrowser(user.sub);
       if (browser) {
         await this.instances.syncAccountTailscale(browser.instance_id, user.sub).catch(() => {});
       }
-      return Response.json(pub);
+      return Response.json(pub, { headers: { "Cache-Control": "no-store" } });
     }
 
-    // Account ISP Egress
+    // Account ISP Egress (`/api/isp-egress`, `/api/isp-egress/ip`)
+    if (url.pathname === "/api/isp-egress/ip" && request.method === "GET") {
+      const browser = await this.store.getBrowser(user.sub);
+      const runningVm = browser ? await this.instances.getRunningVm(browser.instance_id) : null;
+      const status = runningVm && browser
+        ? await this.instances.getIspEgressStatus(browser.instance_id).catch(() => null)
+        : null;
+      return Response.json(
+        { ip: (status as { egressIp?: string | null } | null)?.egressIp ?? null },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
     if (url.pathname === "/api/isp-egress") {
       const pool = parseIspEgressPool(this.config.ispEgressPool);
       if (request.method === "GET") {
@@ -1166,6 +1306,10 @@ export class GcpControlPlaneRouter {
     request.headers.forEach((v, k) => {
       if (!HOP_BY_HOP_HEADERS.has(k.toLowerCase())) fwdHeaders.set(k, v);
     });
+    const parsedOrigin = new URL(origin);
+    fwdHeaders.set("x-forwarded-host", parsedOrigin.host);
+    fwdHeaders.set("x-forwarded-proto", parsedOrigin.protocol.replace(":", ""));
+    fwdHeaders.set("x-forwarded-prefix", basePath.replace(/\/$/, ""));
     const strippedCookie = withoutDeviceCredentials(request.headers.get("cookie"));
     if (strippedCookie) fwdHeaders.set("cookie", strippedCookie);
     else fwdHeaders.delete("cookie");
@@ -1404,12 +1548,16 @@ export class GcpControlPlaneRouter {
       return this.handleAdminReports(request, url);
     }
 
-    // 10. Per-user account APIs (`/api/instances*`, `/api/tailscale/*`, `/api/isp-egress*`).
+    // 10. Per-user account APIs (`/api/browser*`, `/api/instances*`, `/api/tailscale*`, `/api/isp-egress*`).
     if (
+      url.pathname === "/api/browser" ||
+      url.pathname.startsWith("/api/browser/") ||
       url.pathname === "/api/instances" ||
       url.pathname.startsWith("/api/instances/") ||
+      url.pathname === "/api/tailscale" ||
       url.pathname.startsWith("/api/tailscale/") ||
-      url.pathname === "/api/isp-egress"
+      url.pathname === "/api/isp-egress" ||
+      url.pathname.startsWith("/api/isp-egress/")
     ) {
       return this.handleAccountApis(request, url);
     }
