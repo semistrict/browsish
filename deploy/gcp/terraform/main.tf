@@ -83,6 +83,20 @@ resource "google_compute_firewall" "allow_control_plane_to_browser_vms" {
   target_tags   = ["browsish-browser"]
 }
 
+# Allow IAP SSH tunneling strictly to temporary image-builder VMs during `vm/build-image.sh`.
+resource "google_compute_firewall" "allow_iap_ssh_builder" {
+  name    = "${var.name_prefix}-allow-iap-ssh-builder"
+  network = google_compute_network.vpc.name
+
+  allow {
+    protocol = "tcp"
+    ports    = ["22"]
+  }
+
+  source_ranges = ["35.235.240.0/20"]
+  target_tags   = ["browsish-img-builder"]
+}
+
 # ------------------------------------------------------------------------------
 # Private Services Access + Cloud SQL for PostgreSQL 16
 # ------------------------------------------------------------------------------

@@ -77,11 +77,38 @@ if (( !skip_tests )); then
   pnpm --filter browsish-gcp run test
 fi
 
+tf_dir="$root/deploy/gcp/terraform"
+ensure_tf_auth() {
+  if [[ -z ${GOOGLE_OAUTH_ACCESS_TOKEN:-} && -z ${GOOGLE_APPLICATION_CREDENTIALS:-} ]]; then
+    if ! gcloud auth application-default print-access-token >/dev/null 2>&1; then
+      export GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token)"
+    fi
+  fi
+}
+
 say "Configuring Docker authentication for ${GCP_REGION}-docker.pkg.dev"
 gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
 
-# Ensure Artifact Registry repo exists before pushing images on a fresh project.
-if ! gcloud artifacts repositories describe "$NAME_PREFIX" \
+# Ensure Artifact Registry repository exists (managed by Terraform when enabled).
+if (( !skip_terraform )); then
+  [[ -n $TF_BIN ]] || die "neither 'tofu' nor 'terraform' found in PATH (or pass --skip-terraform)"
+  [[ -f "$tf_dir/terraform.tfvars" ]] || die "missing $tf_dir/terraform.tfvars (copy from terraform.tfvars.example)"
+  ensure_tf_auth
+  say "Bootstrapping Artifact Registry via ${TF_BIN}"
+  (
+    cd "$tf_dir"
+    "$TF_BIN" init
+    "$TF_BIN" apply -auto-approve \
+      -target=google_project_service.enabled \
+      -target=google_artifact_registry_repository.browsish \
+      -var="project_id=${GCP_PROJECT}" \
+      -var="region=${GCP_REGION}" \
+      -var="zone=${GCP_ZONE}" \
+      -var="name_prefix=${NAME_PREFIX}" \
+      -var="control_plane_image=${cp_image}" \
+      -var="browser_chrome_image=${chrome_image}"
+  )
+elif ! gcloud artifacts repositories describe "$NAME_PREFIX" \
   --project="$GCP_PROJECT" --location="$GCP_REGION" >/dev/null 2>&1; then
   say "Creating Artifact Registry repository ${NAME_PREFIX} in ${GCP_REGION}"
   gcloud services enable artifactregistry.googleapis.com --project="$GCP_PROJECT"
@@ -96,13 +123,16 @@ if [[ -n $chrome_dir ]]; then
   say "Staging Chrome bundle and building browsish-chrome image (${chrome_image})"
   cf_dir="$root/deploy/cloudflare"
   bin_dir="$cf_dir/bin"
-  rm -rf "$bin_dir"
   mkdir -p "$bin_dir"
-  cp -a "$chrome_dir" "$bin_dir/browsish-chrome"
+  if [[ "$chrome_dir" != "$bin_dir/browsish-chrome" ]]; then
+    rm -rf "$bin_dir/browsish-chrome"
+    cp -a "$chrome_dir" "$bin_dir/browsish-chrome"
+  fi
   pnpm --filter browsish-client run build
   rm -rf "$bin_dir/browsish-chrome/client-dist"
   cp -a client/dist "$bin_dir/browsish-chrome/client-dist"
   pnpm --filter @loopin/extension run build:browsish
+  rm -rf "$bin_dir/loopin-ext"
   cp -a apps/extension/dist-browsish "$bin_dir/loopin-ext"
   scripts/build-exitd-linux.sh
   docker build --platform linux/amd64 -t "$chrome_image" -f "$cf_dir/Dockerfile" "$cf_dir"
@@ -113,15 +143,11 @@ say "Building and pushing Cloud Run control-plane image (${cp_image})"
 docker build --platform linux/amd64 -t "$cp_image" -f "$root/deploy/gcp/Dockerfile" "$root"
 docker push "$cp_image"
 
-tf_dir="$root/deploy/gcp/terraform"
 if (( !skip_terraform )); then
-  [[ -n $TF_BIN ]] || die "neither 'tofu' nor 'terraform' found in PATH (or pass --skip-terraform)"
-  [[ -f "$tf_dir/terraform.tfvars" ]] || die "missing $tf_dir/terraform.tfvars (copy from terraform.tfvars.example)"
-
+  ensure_tf_auth
   say "Applying Terraform/OpenTofu (${TF_BIN}) in deploy/gcp/terraform"
   (
     cd "$tf_dir"
-    "$TF_BIN" init -upgrade=false
     "$TF_BIN" apply -auto-approve \
       -var="project_id=${GCP_PROJECT}" \
       -var="region=${GCP_REGION}" \

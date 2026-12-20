@@ -54,6 +54,8 @@ CREATE_ARGS=(
   --boot-disk-type=pd-balanced
   --scopes=cloud-platform
   --network="$NETWORK"
+  --tags=browsish-img-builder
+  --no-address
 )
 if [[ -n "$SUBNET" ]]; then
   CREATE_ARGS+=(--subnet="$SUBNET")
@@ -63,9 +65,9 @@ if [[ -n "$SERVICE_ACCOUNT" ]]; then
 fi
 gcloud "${CREATE_ARGS[@]}"
 
-echo "==> Waiting for SSH on $BUILDER_VM"
-for _ in $(seq 1 30); do
-  if gcloud compute ssh "$BUILDER_VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" --command="true" >/dev/null 2>&1; then
+echo "==> Waiting for IAP SSH on $BUILDER_VM"
+for _ in $(seq 1 40); do
+  if gcloud compute ssh "$BUILDER_VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" --tunnel-through-iap --command="true" >/dev/null 2>&1; then
     break
   fi
   sleep 4
@@ -76,11 +78,11 @@ gcloud compute scp \
   "$SCRIPT_DIR/browsish-vm-agent.mjs" \
   "$SCRIPT_DIR/browsish-vm-agent.service" \
   "$BUILDER_VM:/tmp/" \
-  --project="$GCP_PROJECT" --zone="$GCP_ZONE"
+  --project="$GCP_PROJECT" --zone="$GCP_ZONE" --tunnel-through-iap
 
 echo "==> Installing Docker, Node 22, kernel tools, agent, and pre-pulling $BROWSISH_CHROME_IMAGE"
 REGISTRY="${BROWSISH_CHROME_IMAGE%%/*}"
-gcloud compute ssh "$BUILDER_VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" --command="sudo bash -euo pipefail -s" <<EOF
+gcloud compute ssh "$BUILDER_VM" --project="$GCP_PROJECT" --zone="$GCP_ZONE" --tunnel-through-iap --command="sudo bash -euo pipefail -s" <<EOF
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
