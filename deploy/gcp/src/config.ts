@@ -110,7 +110,9 @@ export function loadGcpConfig(env: NodeJS.ProcessEnv = process.env): GcpConfig {
     BOUNCER_WAITLIST: env.BOUNCER_WAITLIST?.trim() || "false",
     BOUNCER_WAITLIST_MODE: env.BOUNCER_WAITLIST_MODE?.trim() || "bouncer",
     BOUNCER_ADMINS: env.BOUNCER_ADMINS?.trim() || "",
-    LOOPIN_ORIGIN: env.LOOPIN_ORIGIN?.trim(),
+    // Standalone GCP deployments are not listed in loopin.semistrict.com's trusted_clients by default.
+    // Set LOOPIN_ORIGIN explicitly only when paired with a Loopin backend that trusts this deployment's origin.
+    LOOPIN_ORIGIN: env.LOOPIN_ORIGIN?.trim() || "none",
 
     // ProfileVolumeEnv (native gs:// GCS or S3-compatible cladefs)
     CLADEFS_BUCKET_URL: cladefsBucketUrl || undefined,

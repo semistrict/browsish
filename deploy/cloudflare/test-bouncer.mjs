@@ -132,6 +132,13 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   for (const seed of [undefined, "", "  "]) {
     assert.equal(resolveBouncerConfig({ BOUNCER_ORIGIN_SEED: seed }, ORIGIN).originKey, undefined);
   }
+
+  // Standalone deployments can disable Loopin cross-app delegation with LOOPIN_ORIGIN=none|off|false
+  for (const disabled of ["none", "NONE", "off", "false", "disabled"]) {
+    const standalone = resolveBouncerConfig(envWith({ LOOPIN_ORIGIN: disabled }), ORIGIN);
+    assert.equal(standalone.trustedClients, undefined, disabled);
+    assert.equal(standalone.web?.additionalResources, undefined, disabled);
+  }
 }
 
 // 1b. Without an origin seed: browsish's own routes still pass through, Bouncer routes fail loudly

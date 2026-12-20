@@ -134,6 +134,12 @@ variable "bouncer_admins" {
   default     = ""
 }
 
+variable "loopin_origin" {
+  description = "Optional Loopin backend origin for Bouncer cross-app delegation (only set if that Loopin backend trusts this deployment's origin)."
+  type        = string
+  default     = ""
+}
+
 variable "new_user_limit_minutes" {
   description = "Free trial minutes for new non-admin users (0 = unlimited)."
   type        = number

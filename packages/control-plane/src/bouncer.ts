@@ -137,9 +137,12 @@ export function resolveBrowsishAppearance(
  * key: the SDK then refuses every Bouncer route and session read loudly, while routes that need
  * no Bouncer (signed instance URLs) keep working.
  */
+const DISABLED_LOOPIN_VALUES = new Set(["none", "off", "false", "disabled"]);
+
 /**
  * The Loopin origin Browsish delegates to and trusts (`LOOPIN_ORIGIN`, default
- * `https://loopin.semistrict.com`), or `null` for private apps or invalid/self origins.
+ * `https://loopin.semistrict.com`), or `null` when explicitly disabled (`none`/`off`/`false`),
+ * for private apps, or for invalid/self origins.
  */
 export function resolveLoopinOrigin(
   env: BouncerEnv,
@@ -147,7 +150,11 @@ export function resolveLoopinOrigin(
   privateApp: boolean,
 ): string | null {
   if (privateApp) return null;
-  const raw = (env.LOOPIN_ORIGIN ?? "").trim() || DEFAULT_LOOPIN_ORIGIN;
+  const trimmed = env.LOOPIN_ORIGIN?.trim();
+  if (trimmed && DISABLED_LOOPIN_VALUES.has(trimmed.toLowerCase())) {
+    return null;
+  }
+  const raw = trimmed || DEFAULT_LOOPIN_ORIGIN;
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== "https:" || parsed.port !== "" || parsed.origin === normalizedOrigin) {

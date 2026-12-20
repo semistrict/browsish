@@ -483,6 +483,10 @@ resource "google_cloud_run_v2_service" "control_plane" {
         value = var.bouncer_admins
       }
       env {
+        name  = "LOOPIN_ORIGIN"
+        value = var.loopin_origin != "" ? var.loopin_origin : "none"
+      }
+      env {
         name  = "BROWSISH_NEW_USER_LIMIT_MINUTES"
         value = tostring(var.new_user_limit_minutes)
       }
