@@ -125,11 +125,11 @@ export class GceRestComputeApi implements ComputeApiClient {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const { status, data } = await this.request(
-        "POST",
-        `/projects/${encodeURIComponent(this.project)}/zones/${encodeURIComponent(zone)}/operations/${encodeURIComponent(opName)}/wait`,
+        "GET",
+        `/projects/${encodeURIComponent(this.project)}/zones/${encodeURIComponent(zone)}/operations/${encodeURIComponent(opName)}`,
       );
       if (status >= 400) {
-        throw new Error(`GCE operation ${opName} wait failed (${status}): ${JSON.stringify(data).slice(0, 300)}`);
+        throw new Error(`GCE operation ${opName} poll failed (${status}): ${JSON.stringify(data).slice(0, 300)}`);
       }
       if (data.status === "DONE") {
         if (data.error) {
@@ -137,7 +137,7 @@ export class GceRestComputeApi implements ComputeApiClient {
         }
         return;
       }
-      await new Promise((r) => setTimeout(r, 1000));
+      await new Promise((r) => setTimeout(r, 1500));
     }
     throw new Error(`Timed out waiting for GCE operation ${opName}`);
   }

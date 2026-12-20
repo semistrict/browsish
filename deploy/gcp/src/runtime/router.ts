@@ -1239,8 +1239,8 @@ export class GcpControlPlaneRouter {
     const url = new URL(request.url);
     const origin = this.originOf(request);
 
-    // 1. Health check for Cloud Run startup/liveness probes.
-    if (url.pathname === "/healthz" && request.method === "GET") {
+    // 1. Health check for Cloud Run startup/liveness probes (`/healthz`) and external checks (`/_browsish/health`).
+    if ((url.pathname === "/healthz" || url.pathname === "/_browsish/health") && request.method === "GET") {
       return Response.json({ ok: true, platform: "gcp" });
     }
 

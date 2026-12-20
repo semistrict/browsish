@@ -181,8 +181,8 @@ fi
 service_url="$(gcloud run services describe "$NAME_PREFIX" \
   --project="$GCP_PROJECT" --region="$GCP_REGION" --format='value(status.url)')"
 
-say "Verifying Cloud Run healthz at ${service_url}/healthz"
-curl -fsS --max-time 15 "${service_url}/healthz"
+say "Verifying Cloud Run health at ${service_url}/_browsish/health"
+curl -fsS --max-time 15 "${service_url}/_browsish/health"
 echo
 
 say "Shipped Browsish GCP (${sha}) -> ${service_url}"
