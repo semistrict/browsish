@@ -44,7 +44,7 @@ async function startMockBrowserAndAgent(agentToken) {
     }
     if (req.url === "/" || req.url === "/index.html") {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end("<!doctype html><html><body><div id='app'>browsish</div></body></html>");
+      res.end("<!doctype html><html><head></head><body><div id='app'>browsish</div></body></html>");
       return;
     }
     res.writeHead(404);
@@ -230,6 +230,28 @@ test("Cloud Run control plane E2E: capability links, agent guide, VM boot, HTML 
     assert.ok(rotJson.refresh_token);
     assert.notEqual(rotJson.refresh_token, deviceGrant);
 
+    // 3b. Browser navigation while asleep serves the booting page with trailing-slash basePath
+    const { status: bootPageStatus, body: bootPageHtml } = await new Promise((resolve, reject) => {
+      http
+        .get(
+          `${origin}/i/${rwToken}/?access_token=${accessToken}`,
+          { headers: { "Sec-Fetch-Mode": "navigate" } },
+          (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () =>
+              resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }),
+            );
+          },
+        )
+        .on("error", reject);
+    });
+    assert.equal(bootPageStatus, 200);
+    assert.ok(
+      bootPageHtml.includes(`"basePath":"/i/${rwToken}/"`),
+      "booting page basePath must end with trailing slash so _browsish/boot resolves cleanly",
+    );
+
     // 4. Boot the GCE browser VM via /_browsish/boot
     const bootRes = await fetch(`${origin}/i/${rwToken}/_browsish/boot?access_token=${accessToken}`, {
       method: "POST",
@@ -259,6 +281,12 @@ test("Cloud Run control plane E2E: capability links, agent guide, VM boot, HTML 
     assert.equal(htmlStatus, 200);
     assert.match(html, /browsish/);
     assert.match(html, /ownsBrowserControls/);
+    assert.ok(html.indexOf("ownsBrowserControls") < html.indexOf("</head>"), "client shim must inject inside <head>");
+    assert.ok(html.includes(`"basePath":"/i/${rwToken}/"`), "client shim basePath must end with trailing slash");
+    assert.ok(
+      html.includes(`"shareLinksPath":"/i/${rwToken}/_browsish/share-links"`),
+      "shareLinksPath must not contain double slash",
+    );
 
     // 6. WebSocket proxy forwards frames for RW viewer, then closes with 4011 on sleep
     const ws = new WebSocket(`ws://127.0.0.1:${port}/i/${rwToken}/ws?access_token=${accessToken}`);

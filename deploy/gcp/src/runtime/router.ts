@@ -121,7 +121,10 @@ import {
   parseShortcutTargetUrl,
   shortcutUsageResponse,
 } from "@browsish/control-plane/url_shortcut";
-import { RESIZE_SUGGESTION_COOLDOWN_MS } from "@browsish/control-plane/viewport_guard";
+import {
+  RESIZE_SUGGESTION_COOLDOWN_MS,
+  shimSoftwareCanvasFallback,
+} from "@browsish/control-plane/viewport_guard";
 import { validatePushSubscription } from "@browsish/control-plane/webpush";
 import type { GcpConfig } from "../config.ts";
 import type { ControlPlaneStore, GceVmRecord } from "../db/store.ts";
@@ -891,7 +894,7 @@ export class GcpControlPlaneRouter {
   }): Promise<Response> {
     const { request, url, link, token, innerPath, user, isOwner, admission } = params;
     const origin = this.originOf(request);
-    const basePath = `/i/${token}`;
+    const basePath = `/i/${token}/`;
     const mode = link.mode;
     const isTabLink = Boolean(link.tab);
     const tabId = link.tab ? Number(link.tab.split(".")[1]) : null;
@@ -913,7 +916,7 @@ export class GcpControlPlaneRouter {
 
     // PWA manifest, service worker, icons
     if (innerPath === "/manifest.webmanifest" && request.method === "GET") {
-      let startUrl = `${basePath}/`;
+      let startUrl = basePath;
       if (admission.device && this.config.sharedSecret) {
         startUrl = await homeScreenStartUrl(
           this.config.sharedSecret,
@@ -936,7 +939,7 @@ export class GcpControlPlaneRouter {
           status: 200,
           headers: {
             "Content-Type": "application/javascript; charset=utf-8",
-            "Service-Worker-Allowed": `${basePath}/`,
+            "Service-Worker-Allowed": basePath,
             "Cache-Control": "no-cache",
           },
         }),
@@ -1182,9 +1185,15 @@ export class GcpControlPlaneRouter {
     const outHeaders = new Headers(upstreamRes.headers);
     const ct = (outHeaders.get("content-type") || "").toLowerCase();
 
-    // Inject the shared Browsish client UI snippet into HTML responses.
+    // Inject the shared Browsish client UI snippet + PWA head tags into </head> (before client bundle runs).
     if (ct.includes("text/html") && (innerPath === "/" || innerPath === "/index.html")) {
       const html = await upstreamRes.text();
+      const pwaHeadTags =
+        (mode === "rw" && !isTabLink
+          ? `<link rel="manifest" href="${basePath}manifest.webmanifest" crossorigin="use-credentials" />\n` +
+            `<link rel="apple-touch-icon" sizes="180x180" href="${basePath}icon-180.png" />\n`
+          : "") +
+        `<style>@media (max-width: 600px), (pointer: coarse) and (max-height: 520px) { #app { padding-top: env(safe-area-inset-top, 0px); } }</style>\n`;
       const quota = user ? await this.store.getQuotaSummary(user.sub).catch(() => null) : null;
       const storedVp = await this.instances.getStoredViewportState(instanceId);
       const nowSec = Math.floor(Date.now() / 1000);
@@ -1192,12 +1201,12 @@ export class GcpControlPlaneRouter {
         basePath,
         mode,
         instanceId,
-        shareLinksPath: `${basePath}${SHARE_LINKS_PATH}`,
-        sharedTabsPath: isTabLink ? null : `${basePath}${SHARED_TABS_PATH}`,
+        shareLinksPath: `${basePath}${SHARE_LINKS_PATH.slice(1)}`,
+        sharedTabsPath: isTabLink ? null : `${basePath}${SHARED_TABS_PATH.slice(1)}`,
         tabLink: isTabLink,
         linkSite: link.site,
         linkTtlMinutes: Math.round(LINK_TTL_SEC / 60),
-        tokenPath: `${basePath}${TOKEN_PATH}`,
+        tokenPath: `${basePath}${TOKEN_PATH.slice(1)}`,
         accessExpiresIn:
           admission.accessExpiresAt !== null ? Math.max(0, admission.accessExpiresAt - nowSec) : null,
         accessRefreshLeadSec: ACCESS_REFRESH_LEAD_SEC,
@@ -1221,12 +1230,33 @@ export class GcpControlPlaneRouter {
         browserViewport: storedVp,
         resizeCooldownMs: RESIZE_SUGGESTION_COOLDOWN_MS,
       });
-      const injected = html.includes("</body>")
-        ? html.replace("</body>", `${snippet}\n</body>`)
-        : `${html}\n${snippet}`;
+      const bustHtml = html.replace(
+        /(<script\b[^>]*\bsrc="\.\/assets\/index-[^"?]+\.js)(")/,
+        "$1?v=sw1$2",
+      );
+      const injected = bustHtml.includes("</head>")
+        ? bustHtml.replace("</head>", `${pwaHeadTags}${snippet}\n</head>`)
+        : `${pwaHeadTags}${snippet}\n${bustHtml}`;
       outHeaders.delete("content-length");
+      outHeaders.set("referrer-policy", "no-referrer");
       outHeaders.set("cache-control", "no-store");
       return finalize(new Response(injected, { status: upstreamRes.status, headers: outHeaders }));
+    }
+
+    if (
+      innerPath.startsWith("/assets/index-") &&
+      innerPath.endsWith(".js") &&
+      upstreamRes.status === 200
+    ) {
+      const originalJs = await upstreamRes.text();
+      const patchedJs = shimSoftwareCanvasFallback(originalJs);
+      outHeaders.set("referrer-policy", "no-referrer");
+      if (patchedJs !== originalJs) {
+        outHeaders.delete("content-length");
+        outHeaders.delete("etag");
+        outHeaders.set("cache-control", "no-store");
+      }
+      return finalize(new Response(patchedJs, { status: upstreamRes.status, headers: outHeaders }));
     }
 
     return finalize(new Response(upstreamRes.body, { status: upstreamRes.status, headers: outHeaders }));
@@ -1437,7 +1467,7 @@ export class GcpControlPlaneRouter {
 
       const user = await this.getSessionUser(request);
       const isOwner = Boolean(user && (await isOwnedUserInstanceId(user.sub, link.instanceId)));
-      const basePath = `/i/${token}`;
+      const basePath = `/i/${token}/`;
       const isTokenEndpoint = rest === TOKEN_PATH;
       const bodyGrant = isTokenEndpoint ? await this.readBodyGrant(request) : null;
 
@@ -1494,7 +1524,7 @@ export class GcpControlPlaneRouter {
           );
         }
         return this.appendSetCookie(
-          renderExpiredLinkPage({ ttlMinutes: Math.round(LINK_TTL_SEC / 60), linkPath: `${basePath}/` }),
+          renderExpiredLinkPage({ ttlMinutes: Math.round(LINK_TTL_SEC / 60), linkPath: basePath }),
           admission.setCookies,
         );
       }

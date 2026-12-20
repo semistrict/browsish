@@ -391,7 +391,7 @@ export class GcpInstanceManager {
       origin?: string | null;
     },
   ): Promise<GceVmRecord> {
-    const fast = await this.getRunningVm(instanceId);
+    const fast = (await this.isWarmAndReady(instanceId)) ? await this.getRunningVm(instanceId) : null;
     if (fast) {
       try {
         const res = await this.fetchFn(`${this.vmHttpBase(fast)}/healthz`, {
