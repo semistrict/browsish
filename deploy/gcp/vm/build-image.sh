@@ -48,7 +48,7 @@ CREATE_ARGS=(
   --project="$GCP_PROJECT"
   --zone="$GCP_ZONE"
   --machine-type="$MACHINE_TYPE"
-  --image-family=debian-12
+  --image-family=debian-13
   --image-project=debian-cloud
   --boot-disk-size="${DISK_SIZE_GB}GB"
   --boot-disk-type=pd-balanced
@@ -92,7 +92,8 @@ apt-get install -y --no-install-recommends \
 install -m 0755 -d /etc/apt/keyrings
 curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
 chmod a+r /etc/apt/keyrings/docker.gpg
-echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian bookworm stable" \
+CODENAME="\$(. /etc/os-release && echo "\$VERSION_CODENAME")"
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian \${CODENAME} stable" \
   > /etc/apt/sources.list.d/docker.list
 
 # Node 22
@@ -103,6 +104,10 @@ echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.co
 apt-get update
 apt-get install -y --no-install-recommends docker-ce docker-ce-cli containerd.io nodejs
 rm -rf /var/lib/apt/lists/*
+
+# Raise vm.max_map_count for cladefsd memory-mapped extent windows
+printf 'vm.max_map_count = 1048576\n' > /etc/sysctl.d/99-browsish.conf
+sysctl --system >/dev/null 2>&1 || true
 
 systemctl enable docker
 systemctl start docker
