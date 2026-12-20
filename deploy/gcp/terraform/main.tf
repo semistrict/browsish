@@ -196,9 +196,9 @@ resource "google_storage_bucket_iam_member" "cladefs_bucket_admin" {
   member = "serviceAccount:${google_service_account.cladefs_storage.email}"
 }
 
-resource "google_storage_hmac_key" "cladefs" {
-  service_account_email = google_service_account.cladefs_storage.email
-  depends_on            = [google_storage_bucket_iam_member.cladefs_bucket_admin]
+resource "google_service_account_key" "cladefs" {
+  service_account_id = google_service_account.cladefs_storage.name
+  depends_on         = [google_storage_bucket_iam_member.cladefs_bucket_admin]
 }
 
 # ------------------------------------------------------------------------------
@@ -287,8 +287,7 @@ locals {
       "database-url",
       "shared-secret",
       "cladefs-master-key",
-      "cladefs-aws-access-key-id",
-      "cladefs-aws-secret-access-key",
+      "cladefs-gcp-sa-key",
       "vm-agent-token",
       "cron-secret",
     ],
@@ -298,13 +297,12 @@ locals {
 
   managed_secrets = merge(
     {
-      database-url                  = local.database_url
-      shared-secret                 = random_id.shared_secret.hex
-      cladefs-master-key            = random_id.cladefs_master_key.hex
-      cladefs-aws-access-key-id     = google_storage_hmac_key.cladefs.access_id
-      cladefs-aws-secret-access-key = google_storage_hmac_key.cladefs.secret
-      vm-agent-token                = random_id.vm_agent_token.hex
-      cron-secret                   = random_id.cron_secret.hex
+      database-url       = local.database_url
+      shared-secret      = random_id.shared_secret.hex
+      cladefs-master-key = random_id.cladefs_master_key.hex
+      cladefs-gcp-sa-key = base64decode(google_service_account_key.cladefs.private_key)
+      vm-agent-token     = random_id.vm_agent_token.hex
+      cron-secret        = random_id.cron_secret.hex
     },
     local.has_bouncer_origin_seed ? { bouncer-origin-seed = var.bouncer_origin_seed } : {},
     local.has_isp_egress_pool ? { isp-egress-pool = var.isp_egress_pool } : {},
@@ -412,11 +410,7 @@ resource "google_cloud_run_v2_service" "control_plane" {
       }
       env {
         name  = "CLADEFS_BUCKET_URL"
-        value = "s3://${google_storage_bucket.data.name}/cladefs"
-      }
-      env {
-        name  = "CLADEFS_S3_ENDPOINT"
-        value = "https://storage.googleapis.com"
+        value = "gs://${google_storage_bucket.data.name}/cladefs"
       }
       env {
         name  = "GCE_MACHINE_TYPE"
@@ -541,19 +535,10 @@ resource "google_cloud_run_v2_service" "control_plane" {
         }
       }
       env {
-        name = "CLADEFS_AWS_ACCESS_KEY_ID"
+        name = "CLADEFS_GCP_SERVICE_ACCOUNT_KEY"
         value_source {
           secret_key_ref {
-            secret  = google_secret_manager_secret.secrets["cladefs-aws-access-key-id"].secret_id
-            version = "latest"
-          }
-        }
-      }
-      env {
-        name = "CLADEFS_AWS_SECRET_ACCESS_KEY"
-        value_source {
-          secret_key_ref {
-            secret  = google_secret_manager_secret.secrets["cladefs-aws-secret-access-key"].secret_id
+            secret  = google_secret_manager_secret.secrets["cladefs-gcp-sa-key"].secret_id
             version = "latest"
           }
         }

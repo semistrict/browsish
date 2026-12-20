@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | Control plane (HTTP router, Bouncer OIDC, MCP, capability links, WebSocket proxy, UI injection) | **Cloud Run Service** (`deploy/gcp/Dockerfile`) | [`deploy/gcp/src/server.ts`](../deploy/gcp/src/server.ts), [`router.ts`](../deploy/gcp/src/runtime/router.ts), [`ws_proxy.ts`](../deploy/gcp/src/runtime/ws_proxy.ts) |
 | State (users, instances, trial quotas, short links, rotating device grants, VM pool, rate limits) | **Cloud SQL for PostgreSQL 16** (Private IP on VPC) | [`deploy/gcp/src/db/schema.ts`](../deploy/gcp/src/db/schema.ts), [`store.ts`](../deploy/gcp/src/db/store.ts) |
-| Object storage & cladefs profile volumes | **Cloud Storage (GCS)** + GCS S3 Interop HMAC key | [`deploy/gcp/src/storage/gcs.ts`](../deploy/gcp/src/storage/gcs.ts) + `cladefsd` against `https://storage.googleapis.com` |
+| Object storage & cladefs profile volumes | **Cloud Storage (GCS)** + scoped `browsish-cladefs` SA key | [`deploy/gcp/src/storage/gcs.ts`](../deploy/gcp/src/storage/gcs.ts) + native `gs://` `cladefsd` (GCS gRPC + conditional writes) |
 | Isolated browser runtimes (`browsish-chrome`) | **GCE VMs** (1 browser per VM, configurable warm standby pool) | [`deploy/gcp/src/compute/gce_pool.ts`](../deploy/gcp/src/compute/gce_pool.ts), [`deploy/gcp/vm/browsish-vm-agent.mjs`](../deploy/gcp/vm/browsish-vm-agent.mjs) |
 | Idle shutdown, cladefs checkpoints, warm-pool maintenance | **Cloud Scheduler** (`*/2 * * * *` → `POST /internal/cron/reconcile`) | [`deploy/gcp/src/runtime/instance_manager.ts`](../deploy/gcp/src/runtime/instance_manager.ts) |
 | Secrets | **Secret Manager** | Provisioned in [`deploy/gcp/terraform/main.tf`](../deploy/gcp/terraform/main.tf) |
@@ -17,7 +17,7 @@
 
 Each browser runs in its own GCE VM with a real Linux kernel inside a private VPC subnet (reached by Cloud Run over **Direct VPC Egress** on TCP `4747`/`4748`/`4749`/`4751`). This preserves full parity with Cloudflare Containers:
 
-- **cladefs profile volumes** (`/dev/fuse` + `losetup` + kernel XFS) backed by GCS via S3 Interoperability (`https://storage.googleapis.com`).
+- **cladefs profile volumes** (`/dev/fuse` + `losetup` + kernel XFS) backed natively by GCS (`gs://<bucket>/cladefs`, using `cladefsd`'s built-in GCS gRPC client and native conditional writes).
 - **Kernel WireGuard ISP egress** (`ISP_EGRESS_POOL`), **Tailscale kernel exit nodes**, and **`browsish-exitd`** desktop exit nodes (`/dev/net/tun` + `ip rule` policy routing on `uid 1000`).
 - **Fast launch via warm standby pool (`WARM_POOL_SIZE`):** defaults to `1` pre-booted GCE VM from a pre-baked image (containing Docker, `browsish-vm-agent`, and the pre-pulled `browsish-chrome` image), so opening a browser claims the warm VM immediately and starts Chromium in seconds while replenishing the standby VM asynchronously. Set `warm_pool_size = 0` to pay zero idle VM cost and cold-boot GCE VMs on demand.
 

@@ -74,9 +74,8 @@ export function loadGcpConfig(env: NodeJS.ProcessEnv = process.env): GcpConfig {
   const gcpRegion = (env.GCP_REGION || "us-central1").trim();
   const gcpZone = (env.GCP_ZONE || `${gcpRegion}-a`).trim();
   const cladefsBucketUrl =
-    (env.CLADEFS_BUCKET_URL || "").trim() || (gcsBucket ? `s3://${gcsBucket}/cladefs` : "");
-  const cladefsEndpoint =
-    (env.CLADEFS_S3_ENDPOINT || "").trim() || "https://storage.googleapis.com";
+    (env.CLADEFS_BUCKET_URL || "").trim() || (gcsBucket ? `gs://${gcsBucket}/cladefs` : "");
+  const cladefsEndpoint = (env.CLADEFS_S3_ENDPOINT || "").trim() || undefined;
 
   return {
     port: intEnv(env, "PORT", 8080, 1),
@@ -113,12 +112,13 @@ export function loadGcpConfig(env: NodeJS.ProcessEnv = process.env): GcpConfig {
     BOUNCER_ADMINS: env.BOUNCER_ADMINS?.trim() || "",
     LOOPIN_ORIGIN: env.LOOPIN_ORIGIN?.trim(),
 
-    // ProfileVolumeEnv (cladefs over GCS S3 Interoperability)
+    // ProfileVolumeEnv (native gs:// GCS or S3-compatible cladefs)
     CLADEFS_BUCKET_URL: cladefsBucketUrl || undefined,
     CLADEFS_S3_ENDPOINT: cladefsEndpoint,
     CLADEFS_AWS_REGION: env.CLADEFS_AWS_REGION?.trim() || "auto",
     CLADEFS_AWS_ACCESS_KEY_ID: env.CLADEFS_AWS_ACCESS_KEY_ID?.trim(),
     CLADEFS_AWS_SECRET_ACCESS_KEY: env.CLADEFS_AWS_SECRET_ACCESS_KEY?.trim(),
+    CLADEFS_GCP_SERVICE_ACCOUNT_KEY: env.CLADEFS_GCP_SERVICE_ACCOUNT_KEY?.trim(),
     CLADEFS_MASTER_KEY: env.CLADEFS_MASTER_KEY?.trim(),
 
     // PrivacyPolicyEnv

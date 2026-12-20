@@ -29,6 +29,7 @@ import {
   computeDirectBootBreakdown,
   formatLaunchIo,
   healthzProbeSchedule,
+  isProfileVolumeConfigured,
   ProfileVolume,
   profileVolumeBootEnv,
 } from "@browsish/control-plane/profile_volume";
@@ -319,13 +320,7 @@ export class GcpInstanceManager {
   }
 
   private hasCladefsConfig(): boolean {
-    return Boolean(
-      this.config.CLADEFS_BUCKET_URL &&
-        this.config.CLADEFS_S3_ENDPOINT &&
-        this.config.CLADEFS_AWS_ACCESS_KEY_ID &&
-        this.config.CLADEFS_AWS_SECRET_ACCESS_KEY &&
-        this.config.CLADEFS_MASTER_KEY,
-    );
+    return isProfileVolumeConfigured(this.config);
   }
 
   private async getOrCreateWgKeypair(instanceId: string): Promise<WireGuardKeypair> {

@@ -21,13 +21,15 @@ export function bootDiagnosticsKeys(instanceId: string): { bootLog: string; surv
 }
 
 export interface ProfileVolumeEnv {
-  /** `s3://BUCKET/PREFIX` of the cladefs bucket. */
+  /** `s3://BUCKET/PREFIX` (R2/S3) or `gs://BUCKET/PREFIX` (native GCS) of the cladefs bucket. */
   CLADEFS_BUCKET_URL?: string;
-  /** The bucket's S3 endpoint (R2: `https://ACCOUNT.r2.cloudflarestorage.com`, GCS: `https://storage.googleapis.com`). */
+  /** The bucket's S3 endpoint (required for `s3://`, e.g. R2 `https://ACCOUNT.r2.cloudflarestorage.com`). */
   CLADEFS_S3_ENDPOINT?: string;
   CLADEFS_AWS_REGION?: string;
   CLADEFS_AWS_ACCESS_KEY_ID?: string;
   CLADEFS_AWS_SECRET_ACCESS_KEY?: string;
+  /** Scoped GCP service-account JSON key for native `gs://` cladefs buckets. */
+  CLADEFS_GCP_SERVICE_ACCOUNT_KEY?: string;
   /** 64 hex digits: wraps every cell's keys; object storage never holds it. */
   CLADEFS_MASTER_KEY?: string;
 }
@@ -49,9 +51,22 @@ export interface ContainerExecRunner {
   ): Promise<ContainerExecProcess>;
 }
 
-type Configured = Required<Omit<ProfileVolumeEnv, "CLADEFS_AWS_REGION">> & {
-  CLADEFS_AWS_REGION: string;
-};
+type Configured =
+  | {
+      kind: "gs";
+      CLADEFS_BUCKET_URL: string;
+      CLADEFS_MASTER_KEY: string;
+      CLADEFS_GCP_SERVICE_ACCOUNT_KEY?: string;
+    }
+  | {
+      kind: "s3";
+      CLADEFS_BUCKET_URL: string;
+      CLADEFS_S3_ENDPOINT: string;
+      CLADEFS_AWS_REGION: string;
+      CLADEFS_AWS_ACCESS_KEY_ID: string;
+      CLADEFS_AWS_SECRET_ACCESS_KEY: string;
+      CLADEFS_MASTER_KEY: string;
+    };
 
 function configured(env: ProfileVolumeEnv): Configured | null {
   const {
@@ -60,18 +75,25 @@ function configured(env: ProfileVolumeEnv): Configured | null {
     CLADEFS_AWS_REGION,
     CLADEFS_AWS_ACCESS_KEY_ID,
     CLADEFS_AWS_SECRET_ACCESS_KEY,
+    CLADEFS_GCP_SERVICE_ACCOUNT_KEY,
     CLADEFS_MASTER_KEY,
   } = env;
-  if (
-    !CLADEFS_BUCKET_URL ||
-    !CLADEFS_S3_ENDPOINT ||
-    !CLADEFS_AWS_ACCESS_KEY_ID ||
-    !CLADEFS_AWS_SECRET_ACCESS_KEY ||
-    !CLADEFS_MASTER_KEY
-  ) {
+  if (!CLADEFS_BUCKET_URL || !CLADEFS_MASTER_KEY) {
+    return null;
+  }
+  if (CLADEFS_BUCKET_URL.startsWith("gs://")) {
+    return {
+      kind: "gs",
+      CLADEFS_BUCKET_URL,
+      CLADEFS_MASTER_KEY,
+      ...(CLADEFS_GCP_SERVICE_ACCOUNT_KEY ? { CLADEFS_GCP_SERVICE_ACCOUNT_KEY } : {}),
+    };
+  }
+  if (!CLADEFS_S3_ENDPOINT || !CLADEFS_AWS_ACCESS_KEY_ID || !CLADEFS_AWS_SECRET_ACCESS_KEY) {
     return null;
   }
   return {
+    kind: "s3",
     CLADEFS_BUCKET_URL,
     CLADEFS_S3_ENDPOINT,
     CLADEFS_AWS_REGION: CLADEFS_AWS_REGION?.trim() || "auto",
@@ -79,6 +101,10 @@ function configured(env: ProfileVolumeEnv): Configured | null {
     CLADEFS_AWS_SECRET_ACCESS_KEY,
     CLADEFS_MASTER_KEY,
   };
+}
+
+export function isProfileVolumeConfigured(env: ProfileVolumeEnv): boolean {
+  return configured(env) !== null;
 }
 
 /**
@@ -101,7 +127,7 @@ export function profileVolumeBootEnv(
   if (cell !== undefined) {
     checkCell(cell);
   }
-  return {
+  const common: Record<string, string> = {
     BROWSISH_VOLUME: "cladefs",
     ...(cell
       ? {
@@ -110,12 +136,23 @@ export function profileVolumeBootEnv(
         }
       : {}),
     CLADEFS_BUCKET_URL: c.CLADEFS_BUCKET_URL,
+    CLADEFS_MASTER_KEY: c.CLADEFS_MASTER_KEY,
+    CLADEFSD_TOKEN: String(token),
+  };
+  if (c.kind === "gs") {
+    return {
+      ...common,
+      ...(c.CLADEFS_GCP_SERVICE_ACCOUNT_KEY
+        ? { GOOGLE_SERVICE_ACCOUNT_KEY: c.CLADEFS_GCP_SERVICE_ACCOUNT_KEY }
+        : {}),
+    };
+  }
+  return {
+    ...common,
     AWS_ENDPOINT: c.CLADEFS_S3_ENDPOINT,
     AWS_REGION: c.CLADEFS_AWS_REGION,
     AWS_ACCESS_KEY_ID: c.CLADEFS_AWS_ACCESS_KEY_ID,
     AWS_SECRET_ACCESS_KEY: c.CLADEFS_AWS_SECRET_ACCESS_KEY,
-    CLADEFS_MASTER_KEY: c.CLADEFS_MASTER_KEY,
-    CLADEFSD_TOKEN: String(token),
   };
 }
 
