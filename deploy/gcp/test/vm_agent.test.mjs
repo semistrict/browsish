@@ -76,6 +76,11 @@ test("browsish-vm-agent enforces Bearer token auth and manages assign/exec/stop 
     const assignBody = await assignRes.json();
     assert.equal(assignBody.ok, true);
     assert.equal(assignBody.containerId, "cid-12345");
+    const runCall = calls.find((c) => c[0] === "docker" && c[1] === "run");
+    assert.ok(runCall, "expected docker run invocation");
+    assert.ok(runCall.includes("--dns=8.8.8.8"), "container must use public DNS so iptables metadata block does not break Chrome DNS");
+    assert.ok(runCall.includes("--dns=1.1.1.1"));
+    assert.ok(runCall.includes("--dns-search=."));
 
     // Rejects conflicting assignment to another instance
     const conflictRes = await fetch(`${agent.baseUrl}/agent/assign`, {

@@ -246,6 +246,13 @@ export function createVmAgentHandler(options = {}) {
             "--name",
             containerName,
             "--network=host",
+            // Chrome (uid 1000) is blocked by host iptables from reaching GCE metadata (169.254.169.254),
+            // which is also the GCE VM's default DNS resolver. Give the container public resolvers and
+            // clear GCE internal search domains so Chrome resolves internet hosts cleanly without touching
+            // 169.254.169.254.
+            "--dns=8.8.8.8",
+            "--dns=1.1.1.1",
+            "--dns-search=.",
             "--privileged",
             "--shm-size=1g",
             "--restart=no",
