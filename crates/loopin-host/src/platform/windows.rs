@@ -80,6 +80,8 @@ impl PlatformTabState {
     }
 }
 
+pub fn set_app_icon(_png_bytes: &[u8]) {}
+
 pub fn setup_app_activation(_hidden: bool) {}
 
 pub fn browser_user_agent() -> String {

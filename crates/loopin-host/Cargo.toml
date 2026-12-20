@@ -15,6 +15,7 @@ base64.workspace = true
 blake3.workspace = true
 clap.workspace = true
 muda = "0.22.3"
+png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tao = "0.38.0"

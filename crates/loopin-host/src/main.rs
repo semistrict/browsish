@@ -14,7 +14,30 @@ use std::path::PathBuf;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::WindowBuilder;
+use tao::window::{Icon, WindowBuilder};
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../apps/extension/assets/icon-512.png");
+
+fn decode_window_icon(png_bytes: &[u8]) -> Option<Icon> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for px in bytes.chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Icon::from_rgba(rgba, info.width, info.height).ok()
+}
 
 #[cfg(target_os = "windows")]
 use tao::platform::windows::WindowExtWindows;
@@ -65,13 +88,18 @@ fn main() {
     platform::setup_app_activation(args.hidden);
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    platform::set_app_icon(APP_ICON_PNG);
     let proxy = event_loop.create_proxy();
 
-    let window = WindowBuilder::new()
+    let mut win_builder = WindowBuilder::new()
         .with_title("Loopin")
         .with_inner_size(LogicalSize::new(args.width, args.height))
         .with_min_inner_size(LogicalSize::new(480.0, 360.0))
-        .with_visible(false)
+        .with_visible(false);
+    if let Some(icon) = decode_window_icon(APP_ICON_PNG) {
+        win_builder = win_builder.with_window_icon(Some(icon));
+    }
+    let window = win_builder
         .build(&event_loop)
         .expect("Failed to create Loopin window");
 

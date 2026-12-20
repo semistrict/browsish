@@ -4,7 +4,7 @@ use base64::Engine as _;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
+use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBitmapImageFileType,
     NSBitmapImageRep, NSImage, NSImageCompressionFactor, NSPasteboard, NSPasteboardTypeString,
@@ -221,6 +221,19 @@ impl PlatformTabState {
 
     pub fn set_zoom_value(&mut self, zoom: f64) {
         self.zoom = zoom;
+    }
+}
+
+pub fn set_app_icon(png_bytes: &[u8]) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let data = NSData::with_bytes(png_bytes);
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+        let app = NSApplication::sharedApplication(mtm);
+        unsafe {
+            app.setApplicationIconImage(Some(&image));
+        }
     }
 }
 
