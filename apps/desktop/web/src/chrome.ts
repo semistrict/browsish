@@ -306,7 +306,7 @@ function render(state: ChromeState): void {
     statusDot.style.background = state.indicator.dot;
   } else {
     loopinDot.hidden = true;
-    statusDot.style.background = "var(--fg-muted)";
+    statusDot.style.background = state.indicator?.badgeColor || "var(--fg-muted)";
   }
   if (state.indicator?.badgeText) {
     loopinBadge.hidden = false;

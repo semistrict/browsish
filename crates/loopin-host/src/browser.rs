@@ -1017,6 +1017,7 @@ impl BrowserHost {
                 return;
             }
             let _ = self.create_tab_internal("about:blank", true);
+            self.focus_address_bar();
         } else if self.active_tab_id == Some(tab_id) {
             let next_idx = pos.min(self.tab_order.len() - 1);
             let next_id = self.tab_order[next_idx];
@@ -1316,7 +1317,7 @@ return null;
             }
             "ui.closeTab" => {
                 if let Some(tab_id) = msg.get("tabId").and_then(Value::as_u64) {
-                    self.close_tab(tab_id, true);
+                    self.close_tab(tab_id, false);
                 }
             }
             "ui.selectTab" => {
@@ -1509,7 +1510,7 @@ return null;
             }
             MenuAction::CloseTab => {
                 if let Some(active) = self.active_tab_id {
-                    self.close_tab(active, true);
+                    self.close_tab(active, false);
                 }
             }
             MenuAction::FocusAddressBar => {

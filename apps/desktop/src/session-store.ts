@@ -6,7 +6,20 @@ export interface SavedBrowserSession {
 }
 
 function isRestorableUrl(url: string): boolean {
-  return /^https?:\/\//i.test(url);
+  if (!/^https?:\/\//i.test(url)) return false;
+  try {
+    const parsed = new URL(url);
+    // Never restore one-shot OAuth device authorization pages with expired codes.
+    if (
+      parsed.pathname === "/device" &&
+      (parsed.searchParams.has("code") || parsed.searchParams.has("user_code"))
+    ) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
 }
 
 /** Loads previously open HTTP(S) tabs so reopening `loopin browser` restores your session. */
