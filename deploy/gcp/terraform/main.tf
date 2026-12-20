@@ -278,6 +278,23 @@ resource "random_id" "cron_secret" {
 locals {
   database_url = "postgresql://${google_sql_user.browsish.name}:${random_password.db_password.result}@${google_sql_database_instance.postgres.private_ip_address}:5432/${google_sql_database.browsish.name}"
 
+  has_bouncer_origin_seed = nonsensitive(var.bouncer_origin_seed != "")
+  has_isp_egress_pool     = nonsensitive(var.isp_egress_pool != "")
+
+  secret_names = toset(concat(
+    [
+      "database-url",
+      "shared-secret",
+      "cladefs-master-key",
+      "cladefs-aws-access-key-id",
+      "cladefs-aws-secret-access-key",
+      "vm-agent-token",
+      "cron-secret",
+    ],
+    local.has_bouncer_origin_seed ? ["bouncer-origin-seed"] : [],
+    local.has_isp_egress_pool ? ["isp-egress-pool"] : [],
+  ))
+
   managed_secrets = merge(
     {
       database-url                  = local.database_url
@@ -288,13 +305,13 @@ locals {
       vm-agent-token                = random_id.vm_agent_token.hex
       cron-secret                   = random_id.cron_secret.hex
     },
-    var.bouncer_origin_seed != "" ? { bouncer-origin-seed = var.bouncer_origin_seed } : {},
-    var.isp_egress_pool != "" ? { isp-egress-pool = var.isp_egress_pool } : {},
+    local.has_bouncer_origin_seed ? { bouncer-origin-seed = var.bouncer_origin_seed } : {},
+    local.has_isp_egress_pool ? { isp-egress-pool = var.isp_egress_pool } : {},
   )
 }
 
 resource "google_secret_manager_secret" "secrets" {
-  for_each  = local.managed_secrets
+  for_each  = local.secret_names
   secret_id = "${var.name_prefix}-${each.key}"
 
   replication {
@@ -305,14 +322,14 @@ resource "google_secret_manager_secret" "secrets" {
 }
 
 resource "google_secret_manager_secret_version" "secret_versions" {
-  for_each    = local.managed_secrets
+  for_each    = local.secret_names
   secret      = google_secret_manager_secret.secrets[each.key].id
-  secret_data = each.value
+  secret_data = local.managed_secrets[each.key]
 }
 
 resource "google_secret_manager_secret_iam_member" "cp_secret_access" {
-  for_each  = google_secret_manager_secret.secrets
-  secret_id = each.value.secret_id
+  for_each  = local.secret_names
+  secret_id = google_secret_manager_secret.secrets[each.key].secret_id
   role      = "roles/secretmanager.secretAccessor"
   member    = "serviceAccount:${google_service_account.control_plane.email}"
 }
@@ -560,7 +577,7 @@ resource "google_cloud_run_v2_service" "control_plane" {
       }
 
       dynamic "env" {
-        for_each = var.bouncer_origin_seed != "" ? [1] : []
+        for_each = local.has_bouncer_origin_seed ? [1] : []
         content {
           name = "BOUNCER_ORIGIN_SEED"
           value_source {
@@ -573,7 +590,7 @@ resource "google_cloud_run_v2_service" "control_plane" {
       }
 
       dynamic "env" {
-        for_each = var.isp_egress_pool != "" ? [1] : []
+        for_each = local.has_isp_egress_pool ? [1] : []
         content {
           name = "ISP_EGRESS_POOL"
           value_source {
