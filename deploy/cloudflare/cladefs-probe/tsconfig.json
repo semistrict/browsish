@@ -11,5 +11,5 @@
     "isolatedModules": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["src/**/*.ts", "../src/profile_volume.ts", "cloudflare.config.ts"]
+  "include": ["src/**/*.ts", "cloudflare.config.ts"]
 }

@@ -3,7 +3,7 @@ import {
   ProfileVolume,
   profileVolumeBootEnv,
   type ProfileVolumeEnv,
-} from "../../src/profile_volume.ts";
+} from "@browsish/control-plane/profile_volume";
 
 // Instance type browsish runs on, so the probe sees the same kernel and disk.
 const INSTANCE_TYPE = "standard-4" as const;

@@ -270,6 +270,10 @@ importers:
         version: 1.11.0(@types/node@25.9.13)(@vitest/ui@5.1.2(vitest@5.1.2))(esbuild@0.28.2)(typescript@5.9.3)
 
   deploy/cloudflare/cladefs-probe:
+    dependencies:
+      '@browsish/control-plane':
+        specifier: workspace:*
+        version: link:../../../packages/control-plane
     devDependencies:
       '@cloudflare/vite-plugin':
         specifier: ^2.0.0-rc.9
