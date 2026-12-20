@@ -186,7 +186,7 @@ resource "google_storage_bucket" "data" {
 
 resource "google_service_account" "cladefs_storage" {
   account_id   = "${var.name_prefix}-cladefs"
-  display_name = "Browsish cladefs GCS S3 Interop SA"
+  display_name = "Browsish cladefs GCS Storage SA"
   depends_on   = [google_project_service.enabled]
 }
 
@@ -196,9 +196,19 @@ resource "google_storage_bucket_iam_member" "cladefs_bucket_admin" {
   member = "serviceAccount:${google_service_account.cladefs_storage.email}"
 }
 
+# cladefsd checks storage.buckets.get on startup to detect GCS zonal vs regional buckets.
+resource "google_storage_bucket_iam_member" "cladefs_bucket_reader" {
+  bucket = google_storage_bucket.data.name
+  role   = "roles/storage.legacyBucketReader"
+  member = "serviceAccount:${google_service_account.cladefs_storage.email}"
+}
+
 resource "google_service_account_key" "cladefs" {
   service_account_id = google_service_account.cladefs_storage.name
-  depends_on         = [google_storage_bucket_iam_member.cladefs_bucket_admin]
+  depends_on = [
+    google_storage_bucket_iam_member.cladefs_bucket_admin,
+    google_storage_bucket_iam_member.cladefs_bucket_reader,
+  ]
 }
 
 # ------------------------------------------------------------------------------
