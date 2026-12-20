@@ -605,7 +605,17 @@ export class GceVmPoolManager {
       }
     }
 
-    // 3. Promote ready warm VMs and replenish up to warmPoolSize.
+    // 3. Trim excess unassigned standby VMs when warmPoolSize was lowered (e.g. set to 0).
+    const idleStandby = (await this.store.listVms(["warm", "provisioning"])).filter(
+      (v) => v.instanceId === null,
+    );
+    const excessCount = Math.max(0, idleStandby.length - this.config.warmPoolSize);
+    for (const vm of idleStandby.slice(0, excessCount)) {
+      await this.forceDeleteVm(vm.vmName).catch(() => {});
+      deletedOrphans.push(vm.vmName);
+    }
+
+    // 4. Promote ready warm VMs and replenish up to warmPoolSize.
     const { created: createdWarm, promoted: promotedWarm } = await this.replenishWarmPool();
     return { deletedOrphans, prunedMissing, promotedWarm, createdWarm };
   }
