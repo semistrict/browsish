@@ -3,8 +3,8 @@ import {
   renderAppIconPng,
   renderManifest,
   renderServiceWorker,
-} from "./src/pwa.ts";
-import { generateVapidKeyPair, sendWebPush } from "./src/webpush.ts";
+} from "@browsish/control-plane/pwa";
+import { generateVapidKeyPair, sendWebPush } from "@browsish/control-plane/webpush";
 
 // 1. Verify PNG icon generation (180, 192, 512)
 for (const size of [180, 192, 512]) {

@@ -5,13 +5,13 @@ import {
   createBouncerClientCache,
   generateOriginKeyPair,
 } from "@bouncer/client";
-import { resolveBouncerConfig } from "./src/bouncer.ts";
+import { resolveBouncerConfig } from "@browsish/control-plane/bouncer";
 import {
   DEFAULT_HANDOFF_CORS_ORIGIN,
   HANDOFF_MAX_PAYLOAD_BYTES,
   handleHandoffRequest,
   parseHandoffCorsOrigins,
-} from "./src/handoff.ts";
+} from "@browsish/control-plane/handoff";
 import {
   generateMlDsa65KeyPair,
   signMlDsa65Jwt,

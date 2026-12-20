@@ -4,7 +4,7 @@ import {
   IDLE_SHUTDOWN_MS,
   INPUT_IDLE_SHUTDOWN_MS,
   idleVerdict,
-} from "./src/idle_policy.ts";
+} from "@browsish/control-plane/idle_policy";
 
 const NOW = 1_000_000_000_000;
 const MIN = 60 * 1000;

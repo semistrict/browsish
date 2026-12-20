@@ -47,8 +47,11 @@ async function sha256Bytes(value: string): Promise<Uint8Array> {
 
 export async function constantTimeEqual(a: string, b: string): Promise<boolean> {
   const [ha, hb] = await Promise.all([sha256Bytes(a), sha256Bytes(b)]);
-  if (typeof crypto.subtle.timingSafeEqual === "function") {
-    return crypto.subtle.timingSafeEqual(ha, hb);
+  const subtle = crypto.subtle as SubtleCrypto & {
+    timingSafeEqual?: (a: BufferSource, b: BufferSource) => boolean;
+  };
+  if (typeof subtle.timingSafeEqual === "function") {
+    return subtle.timingSafeEqual(ha as Uint8Array<ArrayBuffer>, hb as Uint8Array<ArrayBuffer>);
   }
   if (ha.byteLength !== hb.byteLength) return false;
   let diff = 0;

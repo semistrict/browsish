@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { memorySql } from "./test-sql.mjs";
-import { LINK_TTL_SEC, mintLinkToken, verifyLinkToken } from "./src/capability_link.ts";
+import { LINK_TTL_SEC, mintLinkToken, verifyLinkToken } from "@browsish/control-plane/capability_link";
 import {
   ACCESS_TTL_SEC,
   admitLink,
@@ -16,7 +16,7 @@ import {
   signLegacyAccess,
   signLegacyGrant,
   withoutDeviceCredentials,
-} from "./src/device_grants.ts";
+} from "@browsish/control-plane/device_grants";
 
 const SECRET = "test-shared-secret";
 const NOW = 1_700_000_000; // before LEGACY_GRANTS_ACCEPTED_UNTIL_SEC

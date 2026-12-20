@@ -8,7 +8,7 @@ import {
   RwViewportTracker,
   shimSoftwareCanvasFallback,
   shouldSuggestDeviceResize,
-} from "./src/viewport_guard.ts";
+} from "@browsish/control-plane/viewport_guard";
 
 function buildClientHello(w, h, dpr, name = "test") {
   const nameBytes = new TextEncoder().encode(name);

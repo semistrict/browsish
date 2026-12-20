@@ -7,7 +7,7 @@ import {
   sanitizeViewerId,
   WS_CLOSE_SESSION_CONFLICT,
   WS_CLOSE_SESSION_TAKEN_OVER,
-} from "./src/session_guard.ts";
+} from "@browsish/control-plane/session_guard";
 
 test("parseSessionJoinMode parses ask/takeover/share and defaults legacy callers to share", () => {
   assert.equal(parseSessionJoinMode("ask"), "ask");

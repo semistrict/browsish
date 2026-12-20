@@ -4,7 +4,7 @@ import {
   isOwnedUserInstanceId,
   isSameOriginMutation,
   normalizeInstanceSlug,
-} from "./src/auth.ts";
+} from "@browsish/control-plane/auth";
 import {
   BouncerClient,
   BouncerError,
@@ -19,14 +19,14 @@ import {
   handleBouncerRequest,
   mcpBearerResource,
   resolveBouncerConfig,
-} from "./src/bouncer.ts";
+} from "@browsish/control-plane/bouncer";
 import {
   friendlyAuthError,
   renderBootingPage,
   renderLoginPage,
   renderQuotaExceededPage,
   renderWaitlistPage,
-} from "./src/ui.ts";
+} from "@browsish/control-plane/ui";
 import {
   FakeBouncer,
   generateMlDsa65KeyPair,

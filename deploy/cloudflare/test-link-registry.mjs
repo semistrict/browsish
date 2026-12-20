@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { LINK_TTL_SEC } from "./src/capability_link.ts";
+import { LINK_TTL_SEC } from "@browsish/control-plane/capability_link";
 import {
   LinkStore,
   mintShortLinkUrl,
@@ -8,9 +8,9 @@ import {
   shardOfInstance,
   shardOfLink,
   UNOPENED_LINK_KEPT_SEC,
-} from "./src/link_registry.ts";
-import { lookupKey, lookupSpender, RateLimited } from "./src/lookup_guard.ts";
-import { randomBase62 } from "./src/short_token.ts";
+} from "@browsish/control-plane/link_registry";
+import { lookupKey, lookupSpender, RateLimited } from "@browsish/control-plane/lookup_guard";
+import { randomBase62 } from "@browsish/control-plane/short_token";
 import { memorySql } from "./test-sql.mjs";
 
 const NOW = 1_700_000_000;

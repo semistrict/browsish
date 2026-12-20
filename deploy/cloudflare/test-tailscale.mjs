@@ -11,7 +11,7 @@ import {
   sanitizeTailscaleHostname,
   validateExitNodeTarget,
   validateTailscaleAuthKey,
-} from "./src/tailscale.ts";
+} from "@browsish/control-plane/tailscale";
 
 // 1. Hostname sanitization
 {

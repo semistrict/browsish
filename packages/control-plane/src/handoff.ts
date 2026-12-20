@@ -1,6 +1,6 @@
 import { claimsToUser, type BouncerAccessTokenClaims, type BouncerUser } from "@bouncer/client";
 import type { UserQuotaSummary } from "./quota";
-import type { UserInstanceRecord } from "./user_account";
+import type { UserInstanceRecord } from "./account_types.ts";
 
 export const HANDOFF_PUBKEY_PATH = "/api/handoff/pubkey";
 export const HANDOFF_SESSION_PATH = "/api/handoff/session";

@@ -1,8 +1,8 @@
 // BrowsishLinks: one shard of the link registry (link_registry.ts), named by its shard character.
 
 import { DurableObject } from "cloudflare:workers";
-import type { Capability } from "./capability_link.ts";
-import { type LinkRecord, LinkStore, type SharedTabLinkSummary } from "./link_registry.ts";
+import type { Capability } from "@browsish/control-plane/capability_link";
+import { type LinkRecord, LinkStore, type SharedTabLinkSummary } from "@browsish/control-plane/link_registry";
 
 const COLLECT_EVERY_MS = 24 * 60 * 60 * 1000;
 

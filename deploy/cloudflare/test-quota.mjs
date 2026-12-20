@@ -6,7 +6,7 @@ import {
   parseNewUserLimitMinutes,
   resolveInitialQuotaTier,
   summarizeQuota,
-} from "./src/quota.ts";
+} from "@browsish/control-plane/quota";
 
 // 1. Env parsing
 assert.equal(parseNewUserLimitMinutes(undefined), 10);

@@ -1,0 +1,27 @@
+{
+  "name": "@browsish/control-plane",
+  "version": "0.1.0",
+  "license": "BSD-3-Clause",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./*": {
+      "types": "./src/*.ts",
+      "default": "./src/*.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@bouncer/client": "^0.22.0",
+    "@loopin/mcp-tools": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3"
+  }
+}

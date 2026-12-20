@@ -49,15 +49,21 @@ function concat(...arrays: Uint8Array[]): Uint8Array {
   return out;
 }
 
+function asBuffer(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  return bytes.buffer instanceof ArrayBuffer
+    ? (bytes as Uint8Array<ArrayBuffer>)
+    : new Uint8Array(bytes);
+}
+
 async function hmacSha256(keyBytes: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey(
     "raw",
-    keyBytes,
+    asBuffer(keyBytes),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
   );
-  const sig = await crypto.subtle.sign("HMAC", key, data);
+  const sig = await crypto.subtle.sign("HMAC", key, asBuffer(data));
   return new Uint8Array(sig);
 }
 
@@ -128,14 +134,14 @@ async function encryptRfc8291(
   );
   const uaPublicKey = await crypto.subtle.importKey(
     "raw",
-    uaPublicBytes,
+    asBuffer(uaPublicBytes),
     { name: "ECDH", namedCurve: "P-256" },
     false,
     [],
   );
   const ecdhSecret = new Uint8Array(
     await crypto.subtle.deriveBits(
-      { name: "ECDH", public: uaPublicKey } as unknown as SubtleCryptoDeriveKeyAlgorithm,
+      { name: "ECDH", public: uaPublicKey } as Parameters<SubtleCrypto["deriveBits"]>[0],
       asKeyPair.privateKey,
       256,
     ),
@@ -167,7 +173,7 @@ async function encryptRfc8291(
 
   const aesKey = await crypto.subtle.importKey(
     "raw",
-    cek,
+    asBuffer(cek),
     { name: "AES-GCM" },
     false,
     ["encrypt"],
@@ -176,9 +182,9 @@ async function encryptRfc8291(
   const paddedPlaintext = concat(plaintext, new Uint8Array([0x02]));
   const ciphertext = new Uint8Array(
     await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv: nonce, tagLength: 128 },
+      { name: "AES-GCM", iv: asBuffer(nonce), tagLength: 128 },
       aesKey,
-      paddedPlaintext,
+      asBuffer(paddedPlaintext),
     ),
   );
 
@@ -294,7 +300,7 @@ export async function sendWebPush(
       TTL: "3600",
       Urgency: "high",
     },
-    body,
+    body: asBuffer(body),
     redirect: "error",
     signal: AbortSignal.timeout(8_000),
   });

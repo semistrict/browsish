@@ -5,7 +5,7 @@
 
 import { connect } from "cloudflare:sockets";
 import type { AccountTailscaleInternalConfig } from "./user_account.ts";
-import { sanitizeTailscaleHostname, type TailscaleExitNode } from "./tailscale.ts";
+import { sanitizeTailscaleHostname, type TailscaleExitNode } from "@browsish/control-plane/tailscale";
 import wasmModule from "./tailnet_wasm/browsish_tailnet_wasm_bg.wasm";
 import { initSync, WasmTailnet } from "./tailnet_wasm/browsish_tailnet_wasm.js";
 

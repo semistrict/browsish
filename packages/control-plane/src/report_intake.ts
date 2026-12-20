@@ -2,6 +2,7 @@
 // Worker, so a large upload never sits in the browser's Durable Object beside its live session.
 // The Durable Object only admits it (the hourly limit) and adds the browser's side.
 
+import type { ObjectStore } from "./object_store.ts";
 import {
   MAX_REPORT_UPLOAD_BYTES,
   newReportId,
@@ -16,7 +17,7 @@ import {
 } from "./reports.ts";
 
 export interface ReportIntake {
-  bucket: R2Bucket;
+  bucket: ObjectStore;
   instance: StoredReport["instance"];
   /** The signed-in account sending it, if any. */
   reporter: string | null;

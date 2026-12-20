@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { normalizeShortcutUrl, parseShortcutTargetUrl } from "./src/url_shortcut.ts";
+import { normalizeShortcutUrl, parseShortcutTargetUrl } from "@browsish/control-plane/url_shortcut";
 
 test("normalizeShortcutUrl handles full http/https URLs", () => {
   assert.equal(

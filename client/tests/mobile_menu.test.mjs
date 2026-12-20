@@ -51,8 +51,8 @@ test("chrome_ui.ts wires #m-btn-menu to the unified menu and syncs update-availa
   assert.match(src, /const showDot = this\.unreadCount > 0 \|\| this\.updateAvailable;/);
 });
 
-test("Cloudflare Worker injects valid JS for unified menu with PWA update/sleep/sign-in parity", () => {
-  const workerSrc = readFileSync(path.join(root, "deploy/cloudflare/src/index.ts"), "utf8");
+test("Control plane injects valid JS for unified menu with PWA update/sleep/sign-in parity", () => {
+  const workerSrc = readFileSync(path.join(root, "packages/control-plane/src/client_snippet.ts"), "utf8");
 
   // Duplicated mobile drawer cloud card hack is gone.
   assert.doesNotMatch(workerSrc, /mountMobileDrawerCloudCard/);

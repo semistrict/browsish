@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { receivePrivacyMail } from "./src/privacy_mail.ts";
-import { renderPrivacyPage } from "./src/privacy_page.ts";
+import { renderPrivacyPage } from "@browsish/control-plane/privacy_page";
 
 const env = { PRIVACY_EMAIL: "privacy@example.com", PRIVACY_FORWARD_TO: "operator@example.net" };
 

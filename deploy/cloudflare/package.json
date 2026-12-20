@@ -25,6 +25,7 @@
   },
   "dependencies": {
     "@bouncer/client": "^0.22.0",
+    "@browsish/control-plane": "workspace:*",
     "@loopin/mcp-tools": "workspace:*",
     "es-module-lexer": "^2.1.0",
     "nanoid": "^6.0.1",

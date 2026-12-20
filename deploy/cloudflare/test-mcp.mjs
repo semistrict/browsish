@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { signRecordingDownloadToken, verifyRecordingDownloadToken } from "./src/auth.ts";
+import { signRecordingDownloadToken, verifyRecordingDownloadToken } from "@browsish/control-plane/auth";
 import {
   BouncerClient,
   BouncerError,
@@ -7,16 +7,16 @@ import {
   createBouncerClientCache,
   generateOriginKeyPair,
 } from "@bouncer/client";
-import { resolveBouncerConfig } from "./src/bouncer.ts";
+import { resolveBouncerConfig } from "@browsish/control-plane/bouncer";
 import {
   ALL_MCP_TOOLS,
   BROWSISH_INSTANCE_TOOLS,
   handleMcpHttpRequest,
-} from "./src/mcp.ts";
+} from "@browsish/control-plane/mcp";
 import {
   CONTAINER_MCP_TOOLS,
   CONTAINER_TOOL_NAMES,
-} from "./src/container_tools.ts";
+} from "@browsish/control-plane/container_tools";
 import { COLLAB_TOOLS, callCollabTool } from "./container/mcp/collab_tools.mjs";
 import { createLoopinAuthStore, handleLoopinAuthRequest } from "./container/mcp/loopin-auth.mjs";
 import {

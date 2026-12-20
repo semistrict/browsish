@@ -7,7 +7,7 @@ import {
   launchIoBetween,
   parseAttachTimingMs,
   ProfileVolume,
-} from "./src/profile_volume.ts";
+} from "@browsish/control-plane/profile_volume";
 
 test("parseAttachTimingMs sums recorded attach phases", () => {
   assert.equal(

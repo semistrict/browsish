@@ -22,7 +22,7 @@ import {
   toPublicIspPeer,
   validateIspEgressMode,
   x25519,
-} from "./src/isp_egress.ts";
+} from "@browsish/control-plane/isp_egress";
 
 const PRIV_A = "cGFzc3dvcmQta2V5LTAxMjM0NTY3ODlhYmNkZWZnaGk=";
 const PUB_A = "cHVibGljLWtleS0wMTIzNDU2Nzg5YWJjZGVmZ2hpams=";

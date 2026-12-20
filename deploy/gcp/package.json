@@ -1,0 +1,25 @@
+{
+  "name": "browsish-gcp",
+  "version": "0.1.0",
+  "license": "BSD-3-Clause",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node ./src/server.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test ./test/*.test.mjs"
+  },
+  "dependencies": {
+    "@bouncer/client": "^0.22.0",
+    "@browsish/control-plane": "workspace:*",
+    "@google-cloud/storage": "^7.16.0",
+    "pg": "^8.14.1",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/pg": "^8.11.11",
+    "@types/ws": "^8.18.0",
+    "typescript": "^5.8.3"
+  }
+}

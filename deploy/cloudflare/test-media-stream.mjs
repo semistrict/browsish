@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createAdaptiveMediaStream } from "./src/media_stream.ts";
+import { createAdaptiveMediaStream } from "@browsish/control-plane/media_stream";
 
 const BVS_MAGIC = 0x4256;
 const BVS_VERSION = 1;

@@ -5,6 +5,13 @@
 /vendor/chromium
 /deploy/cloudflare/bin
 /deploy/cloudflare/.cloudflare
+/deploy/gcp/terraform/.terraform
+/deploy/gcp/terraform/.terraform.lock.hcl
+/deploy/gcp/terraform/*.tfstate
+/deploy/gcp/terraform/*.tfstate.*
+/deploy/gcp/terraform/terraform.tfvars
+/deploy/gcp/terraform/*.auto.tfvars
+/deploy/gcp/secrets.env
 
 # Node / pnpm / Loopin
 node_modules/

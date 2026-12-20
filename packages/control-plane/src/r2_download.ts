@@ -1,5 +1,7 @@
-// Streams an R2 object to a signed download link: HEAD, Range requests, CORS for any origin
-// (the link is the credential), inline or as an attachment (`?download=1`).
+// Streams an object-store object (R2 or GCS) to a signed download link: HEAD, Range requests,
+// CORS for any origin (the link is the credential), inline or as an attachment (`?download=1`).
+
+import type { ObjectStore } from "./object_store.ts";
 
 const NOT_FOUND_HEADERS = { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" };
 
@@ -24,9 +26,9 @@ export interface SignedDownload {
   attachment?: boolean;
 }
 
-export async function serveR2Download(
+export async function serveObjectDownload(
   request: Request,
-  bucket: R2Bucket,
+  bucket: ObjectStore,
   file: SignedDownload,
 ): Promise<Response> {
   const { key } = file;
@@ -83,3 +85,5 @@ export async function serveR2Download(
   headers.set("Content-Length", String(obj.size));
   return new Response(obj.body, { status: 200, headers });
 }
+
+export const serveR2Download = serveObjectDownload;

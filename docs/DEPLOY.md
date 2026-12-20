@@ -218,3 +218,7 @@ cd deploy/cloudflare
 PAYLOAD="$(cat /path/to/isp-egress-pool.json)" # or wg0.conf
 pnpm exec cf workers secrets update ISP_EGRESS_POOL --worker browsish --type secret_text --text "$PAYLOAD"
 ```
+
+## 5. Google Cloud (`deploy/gcp/`)
+
+`deploy/gcp/` provides a full Google Cloud deployment (**Cloud Run** control plane + **Cloud SQL for PostgreSQL** + **Cloud Storage (GCS)** with cladefs S3 Interoperability + **GCE** per-browser VM pool with configurable warm standby) sharing `@browsish/control-plane` with Cloudflare. See [docs/DEPLOY_GCP.md](DEPLOY_GCP.md) and [`scripts/ship-gcp.sh`](../scripts/ship-gcp.sh).

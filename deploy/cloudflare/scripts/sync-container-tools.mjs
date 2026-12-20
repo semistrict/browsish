@@ -54,7 +54,7 @@ const normalized = [...tools, ...EXTENSION_TOOLS, ...COLLAB_TOOLS].map((tool) =>
   };
 });
 
-const outPath = path.join(cloudflareDir, "src", "container_tools.ts");
+const outPath = path.resolve(cloudflareDir, "../../packages/control-plane/src/container_tools.ts");
 const content = `// Auto-generated from @playwright/mcp@${pkgJson.version} (capabilities: core, vision),
 // container/mcp/extension_tools.mjs, and container/mcp/collab_tools.mjs.
 // Run \`node scripts/sync-container-tools.mjs\` to regenerate after changing any of them.

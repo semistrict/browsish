@@ -4,8 +4,8 @@
 
 import type { BouncerClient } from "@bouncer/client";
 import type { BrowsishKitesurf } from "./kitesurf_do.ts";
-import { renderWaitlistPage } from "./ui";
-import { parseShortcutTargetUrl, shortcutUsageResponse } from "./url_shortcut.ts";
+import { renderWaitlistPage } from "@browsish/control-plane/ui";
+import { parseShortcutTargetUrl, shortcutUsageResponse } from "@browsish/control-plane/url_shortcut";
 
 const DO_SESSION_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const RESERVED_SEGMENTS = new Set(["ws", "api", "assets", "fonts", "media-stream", "u"]);

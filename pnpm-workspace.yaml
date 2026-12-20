@@ -5,6 +5,7 @@ packages:
   - "deploy/cloudflare"
   - "deploy/cloudflare/cladefs-gc"
   - "deploy/cloudflare/cladefs-probe"
+  - "deploy/gcp"
 
 onlyBuiltDependencies:
   - esbuild

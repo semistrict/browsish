@@ -37,7 +37,7 @@ import {
   type ClientMessage,
   type ParsedBvsFontDesc,
   type ParsedBvsImageDesc,
-} from "./bvs_wire.ts";
+} from "@browsish/control-plane/bvs_wire";
 import { TailnetEgressManager } from "./tailnet_egress.ts";
 import type { BrowsishUser } from "./user_account.ts";
 

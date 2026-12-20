@@ -26,7 +26,9 @@ export class RateLimited extends Error {
  * given a whole /64, and could otherwise rotate through it).
  */
 export function lookupKey(request: Request): string {
-  const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+  const cfIp = request.headers.get("cf-connecting-ip")?.trim();
+  const xff = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  const ip = cfIp || xff || "unknown";
   if (!ip.includes(":")) return ip;
   const [left, right] = ip.split("::");
   const head = left ? left.split(":") : [];

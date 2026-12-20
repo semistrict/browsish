@@ -1,0 +1,16 @@
+[Unit]
+Description=Browsish GCE Browser VM Control Agent
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+EnvironmentFile=/run/browsish-agent/env
+ExecStart=/usr/bin/node /opt/browsish-vm-agent/browsish-vm-agent.mjs
+Restart=always
+RestartSec=1
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,12 +1,14 @@
 // Problem reports: what a viewer sends with "Report a problem" (client/src/report/report.ts),
-// the browser's own side added here, kept in R2 for admins to read (reports_admin.ts and the
-// admin MCP tools).
+// the browser's own side added here, kept in object storage (R2 / GCS) for admins to read
+// (reports_admin.ts and the admin MCP tools).
 //
-// R2 layout (in the PROFILE_MIGRATIONS bucket):
+// Bucket layout:
 //   reports/<id>/report.json         StoredReport
 //   reports/<id>/<file>              the files in REPORT_FILES that the report has
 //   reports-index/<id>               empty; customMetadata is the report's ReportSummary,
 //                                    so one list call lists reports, newest first
+
+import type { ObjectBody, ObjectStore } from "./object_store.ts";
 
 export const REPORT_FILES = {
   "screenshot.png": { contentType: "image/png", from: "viewer" },
@@ -300,7 +302,7 @@ function summarize(report: StoredReport): ReportSummary {
   };
 }
 
-async function writeIndex(bucket: R2Bucket, report: StoredReport): Promise<void> {
+async function writeIndex(bucket: ObjectStore, report: StoredReport): Promise<void> {
   await bucket.put(indexKey(report.id), "", {
     customMetadata: summarize(report) as unknown as Record<string, string>,
   });
@@ -308,10 +310,10 @@ async function writeIndex(bucket: R2Bucket, report: StoredReport): Promise<void>
 
 /**
  * Stores a report and `files`; `stored` lists files already in place (the browser's own,
- * which its Durable Object wrote).
+ * which its runtime wrote).
  */
 export async function storeReport(
-  bucket: R2Bucket,
+  bucket: ObjectStore,
   report: Omit<StoredReport, "files">,
   files: Partial<Record<ReportFileName, Blob>>,
   alreadyStored: Partial<Record<ReportFileName, { bytes: number }>> = {},
@@ -330,18 +332,18 @@ export async function storeReport(
   return stored;
 }
 
-export async function getReport(bucket: R2Bucket, id: string): Promise<StoredReport | null> {
+export async function getReport(bucket: ObjectStore, id: string): Promise<StoredReport | null> {
   if (!isReportId(id)) return null;
   const obj = await bucket.get(reportFileKey(id, "report.json"));
   return obj ? ((await obj.json()) as StoredReport) : null;
 }
 
 export async function getReportFile(
-  bucket: R2Bucket,
+  bucket: ObjectStore,
   id: string,
   name: ReportFileName,
   range?: Headers,
-): Promise<R2ObjectBody | null> {
+): Promise<ObjectBody | null> {
   if (!isReportId(id)) return null;
   return bucket.get(reportFileKey(id, name), range ? { range } : undefined);
 }
@@ -351,7 +353,7 @@ export async function getReportFile(
  * pass back the one a page returned (null: there are no more).
  */
 export async function listReports(
-  bucket: R2Bucket,
+  bucket: ObjectStore,
   options: { status?: ReportStatus; limit?: number; cursor?: string } = {},
 ): Promise<{ reports: ReportSummary[]; cursor: string | null }> {
   const asked = Number(options.limit ?? 50);
@@ -379,7 +381,7 @@ export async function listReports(
 
 /** Opens or resolves a report. */
 export async function setReportStatus(
-  bucket: R2Bucket,
+  bucket: ObjectStore,
   id: string,
   status: ReportStatus,
   note: string,

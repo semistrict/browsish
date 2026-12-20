@@ -23,20 +23,41 @@ export function bootDiagnosticsKeys(instanceId: string): { bootLog: string; surv
 export interface ProfileVolumeEnv {
   /** `s3://BUCKET/PREFIX` of the cladefs bucket. */
   CLADEFS_BUCKET_URL?: string;
-  /** The bucket's S3 endpoint (R2: `https://ACCOUNT.r2.cloudflarestorage.com`). */
+  /** The bucket's S3 endpoint (R2: `https://ACCOUNT.r2.cloudflarestorage.com`, GCS: `https://storage.googleapis.com`). */
   CLADEFS_S3_ENDPOINT?: string;
+  CLADEFS_AWS_REGION?: string;
   CLADEFS_AWS_ACCESS_KEY_ID?: string;
   CLADEFS_AWS_SECRET_ACCESS_KEY?: string;
-  /** 64 hex digits: wraps every cell's keys; R2 never holds it. */
+  /** 64 hex digits: wraps every cell's keys; object storage never holds it. */
   CLADEFS_MASTER_KEY?: string;
 }
 
-type Configured = Required<ProfileVolumeEnv>;
+export interface ContainerExecProcess {
+  readonly stdout?: ReadableStream<Uint8Array> | null;
+  readonly stderr?: ReadableStream<Uint8Array> | null;
+  readonly exitCode: Promise<number>;
+}
+
+export interface ContainerExecRunner {
+  exec(
+    args: string[],
+    options?: {
+      env?: Record<string, string>;
+      stdout?: "pipe" | "ignore";
+      stderr?: "pipe" | "ignore";
+    },
+  ): Promise<ContainerExecProcess>;
+}
+
+type Configured = Required<Omit<ProfileVolumeEnv, "CLADEFS_AWS_REGION">> & {
+  CLADEFS_AWS_REGION: string;
+};
 
 function configured(env: ProfileVolumeEnv): Configured | null {
   const {
     CLADEFS_BUCKET_URL,
     CLADEFS_S3_ENDPOINT,
+    CLADEFS_AWS_REGION,
     CLADEFS_AWS_ACCESS_KEY_ID,
     CLADEFS_AWS_SECRET_ACCESS_KEY,
     CLADEFS_MASTER_KEY,
@@ -53,6 +74,7 @@ function configured(env: ProfileVolumeEnv): Configured | null {
   return {
     CLADEFS_BUCKET_URL,
     CLADEFS_S3_ENDPOINT,
+    CLADEFS_AWS_REGION: CLADEFS_AWS_REGION?.trim() || "auto",
     CLADEFS_AWS_ACCESS_KEY_ID,
     CLADEFS_AWS_SECRET_ACCESS_KEY,
     CLADEFS_MASTER_KEY,
@@ -89,7 +111,7 @@ export function profileVolumeBootEnv(
       : {}),
     CLADEFS_BUCKET_URL: c.CLADEFS_BUCKET_URL,
     AWS_ENDPOINT: c.CLADEFS_S3_ENDPOINT,
-    AWS_REGION: "auto",
+    AWS_REGION: c.CLADEFS_AWS_REGION,
     AWS_ACCESS_KEY_ID: c.CLADEFS_AWS_ACCESS_KEY_ID,
     AWS_SECRET_ACCESS_KEY: c.CLADEFS_AWS_SECRET_ACCESS_KEY,
     CLADEFS_MASTER_KEY: c.CLADEFS_MASTER_KEY,
@@ -239,10 +261,10 @@ export function healthzProbeSchedule(elapsedMs: number): HealthzProbeSchedule {
  * commands do not inherit from the container's start: pass it as `bootEnv`.
  */
 export class ProfileVolume {
-  private readonly container: Container;
+  private readonly container: ContainerExecRunner;
   private readonly bootEnv?: Record<string, string>;
 
-  constructor(container: Container, bootEnv?: Record<string, string>) {
+  constructor(container: ContainerExecRunner, bootEnv?: Record<string, string>) {
     this.container = container;
     this.bootEnv = bootEnv;
   }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { shimKeyEvent } from "./src/key_event_shim.ts";
+import { shimKeyEvent } from "@browsish/control-plane/key_event_shim";
 
 // Mirrors client/src/bvs/codec.ts encodeKeyEvent.
 function keyEvent(kind, code, key, text) {

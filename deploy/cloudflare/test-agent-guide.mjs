@@ -6,7 +6,7 @@ import {
   renderAgentGuide,
   renderExpiredLinkText,
   renderLinkPreview,
-} from "./src/agent_guide.ts";
+} from "@browsish/control-plane/agent_guide";
 
 const LINK = {
   origin: "https://browsish.test",

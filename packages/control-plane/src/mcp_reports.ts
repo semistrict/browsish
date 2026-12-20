@@ -3,6 +3,7 @@
 
 import type { McpToolDefinition } from "./container_tools.ts";
 import type { McpContentItem, McpToolGroup, McpToolResult } from "./mcp.ts";
+import type { ObjectStore } from "./object_store.ts";
 import { chromiumFrameFor, chromiumFrameJpeg, parseChromiumFrames } from "./chromium_frames.ts";
 import { reportFileUrl } from "./report_links.ts";
 import { describeMark } from "./reports_admin.ts";
@@ -93,7 +94,7 @@ function base64(bytes: ArrayBuffer): string {
 }
 
 export function reportTools(deps: {
-  bucket: R2Bucket;
+  bucket: ObjectStore;
   secret: string;
   origin: string;
   /** Who acts, recorded on status changes. */

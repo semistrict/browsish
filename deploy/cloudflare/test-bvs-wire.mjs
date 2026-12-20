@@ -14,7 +14,7 @@ import {
   packU64Set,
   parseBvsFramePacket,
   sniffImageEncoding,
-} from "./src/bvs_wire.ts";
+} from "@browsish/control-plane/bvs_wire";
 import {
   decodeServerMessage,
   encodeA11yAction,

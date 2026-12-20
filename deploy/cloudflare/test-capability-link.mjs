@@ -8,7 +8,7 @@ import {
   tabLinkReaches,
   UNEXPIRING_LINKS_OPEN_UNTIL_SEC,
   verifyLinkToken,
-} from "./src/capability_link.ts";
+} from "@browsish/control-plane/capability_link";
 
 const SECRET = "test-shared-secret";
 const NOW = 1_800_000_000;

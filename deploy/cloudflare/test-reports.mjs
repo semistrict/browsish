@@ -4,12 +4,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { handleMcpHttpRequest } from "./src/mcp.ts";
-import { reportTools } from "./src/mcp_reports.ts";
-import { readCapped, receiveReport } from "./src/report_intake.ts";
-import { chromiumFrameFor, chromiumFrameJpeg, parseChromiumFrames } from "./src/chromium_frames.ts";
-import { renderReportDetail } from "./src/reports_admin.ts";
-import { REPORT_FILE_PATH, reportFileUrl, resolveReportFileLink } from "./src/report_links.ts";
+import { handleMcpHttpRequest } from "@browsish/control-plane/mcp";
+import { reportTools } from "@browsish/control-plane/mcp_reports";
+import { readCapped, receiveReport } from "@browsish/control-plane/report_intake";
+import { chromiumFrameFor, chromiumFrameJpeg, parseChromiumFrames } from "@browsish/control-plane/chromium_frames";
+import { renderReportDetail } from "@browsish/control-plane/reports_admin";
+import { REPORT_FILE_PATH, reportFileUrl, resolveReportFileLink } from "@browsish/control-plane/report_links";
 import {
   admitReport,
   getReport,
@@ -25,7 +25,7 @@ import {
   ReportUploadError,
   setReportStatus,
   storeReport,
-} from "./src/reports.ts";
+} from "@browsish/control-plane/reports";
 
 /** An in-memory R2 bucket with what reports use: put, get, list (prefix, startAfter, cursor). */
 class FakeR2 {
