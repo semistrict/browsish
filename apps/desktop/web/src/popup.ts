@@ -85,18 +85,21 @@ const host: PopupHost = {
   },
 };
 
-// Style the floating popup container nicely so it reads as an elevated popover over the active tab.
+// Keep popup flush to the 320px rounded native webview with crisp border and no clipping artifacts.
 document.documentElement.style.overflowX = "hidden";
-document.body.style.borderRadius = "10px";
-document.body.style.boxShadow = "0 12px 32px rgba(0, 0, 0, 0.28)";
-document.body.style.border = "1px solid rgba(128, 128, 128, 0.25)";
+document.documentElement.style.background = "transparent";
+document.body.style.width = "100%";
+document.body.style.borderRadius = "12px";
+document.body.style.border = "1px solid var(--separator)";
+document.body.style.overflowX = "hidden";
+document.body.style.overflowY = "auto";
 
 mountPopup(host);
 
-// Keep the native popup overlay sized to the rendered popup height.
+// Keep the native popup overlay sized tightly to the rendered popup content.
 let lastHeight = 0;
 function reportHeight(): void {
-  const height = Math.ceil(document.documentElement.scrollHeight);
+  const height = Math.ceil(document.body.getBoundingClientRect().height);
   if (height > 0 && height !== lastHeight) {
     lastHeight = height;
     window.ipc?.postMessage(JSON.stringify({ type: "popup.resize", height }));

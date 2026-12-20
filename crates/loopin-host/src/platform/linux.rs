@@ -42,6 +42,10 @@ pub fn browser_user_agent() -> String {
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15".to_string()
 }
 
+pub fn configure_chrome_webview(_webview: &WebView) {}
+
+pub fn configure_popup_webview(_webview: &WebView) {}
+
 pub fn configure_tab_webview(webview: &WebView) {
     let wk = webview.webview();
     if let Some(settings) = wk.settings() {

@@ -1,12 +1,31 @@
+import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { startAgent } from "@loopin/browser-agent";
+import { startAgent, type PendingDeviceLogin } from "@loopin/browser-agent";
 import { createDesktopPlatform } from "./desktop-platform";
 import { createFileKeyValueStorage } from "./file-storage";
 import { resolveHostBinary, resolveUiDir } from "./host-binary";
 import { LoopinHostClient } from "./host-client";
 import { defaultBrowserProfileDir } from "./profile";
 import { loadBrowserSession, saveBrowserSession } from "./session-store";
+
+export function openInSystemBrowser(url: string): boolean {
+  if (!/^https?:\/\//i.test(url)) return false;
+  const [command, args] =
+    process.platform === "darwin"
+      ? ["open", [url]]
+      : process.platform === "win32"
+        ? ["cmd", ["/c", "start", "", url]]
+        : ["xdg-open", [url]];
+  try {
+    const child = spawn(command, args, { stdio: "ignore", detached: true });
+    child.on("error", () => {});
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface LaunchDesktopBrowserOptions {
   /** Initial URL(s) to open. When omitted, restores the previous browsing session. */
@@ -21,6 +40,12 @@ export interface LaunchDesktopBrowserOptions {
   bouncerIssuer?: string;
   /** Do not restore previously open tabs when `urls` is empty. */
   noRestore?: boolean;
+  /** Disable automatic login at startup when signed out (defaults to automatic login on non-hidden runs). */
+  noAutoLogin?: boolean;
+  /** Override how auth URLs open in the user's real browser (defaults to OS `open`/`start`/`xdg-open`). */
+  openExternalUrl?: (url: string) => Promise<void> | void;
+  /** Called when automatic or manual device login begins. */
+  onDeviceLoginStarted?: (pending: PendingDeviceLogin) => void;
   /** Explicit host binary path override. */
   binaryPath?: string;
   /** Explicit browser UI asset directory override. */
@@ -74,10 +99,19 @@ export async function launchDesktopBrowser(
     void host.call("popup.notifyStateChanged").catch(() => {});
   });
 
+  const openExternal =
+    options.openExternalUrl ??
+    ((url: string) => {
+      openInSystemBrowser(url);
+    });
+
   const platform = createDesktopPlatform({
     bridge: host,
     storage,
     loadPageRuntime: () => readFile(join(uiDir, "page-runtime.js"), "utf8"),
+    openExternalUrl: openExternal,
+    autoLoginOnStart: !options.noAutoLogin && !options.hidden,
+    onDeviceLoginStarted: options.onDeviceLoginStarted,
   });
 
   await host.ready;

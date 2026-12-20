@@ -94,6 +94,9 @@ importers:
         specifier: workspace:*
         version: link:../../packages/protocol
     devDependencies:
+      '@bouncer/client':
+        specifier: ^0.22.0
+        version: 0.22.0
       '@types/node':
         specifier: ^22.15.0
         version: 22.20.7

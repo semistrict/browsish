@@ -20,6 +20,7 @@
     "@loopin/protocol": "workspace:*"
   },
   "devDependencies": {
+    "@bouncer/client": "^0.22.0",
     "@types/node": "^22.15.0",
     "typescript": "^5.8.3",
     "vite": "^8.4.1",

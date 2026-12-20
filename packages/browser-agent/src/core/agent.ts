@@ -92,7 +92,11 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
   const relay = createRelayHandler(ctx, { connection, commands, deviceBouncer: session.deviceBouncer });
   const deviceLogin = createDeviceLogin(ctx, {
     deviceBouncer: session.deviceBouncer,
-    onApproved: () => connection.ensureConnected(),
+    onApproved: async () => {
+      await sharedTabs.shareOpenTabs();
+      await indicators.refresh();
+      await connection.ensureConnected();
+    },
   });
   const browsish = createBrowsishHandoff(ctx, { session, deviceLogin });
   const requests = createRequestHandler(ctx, {
@@ -214,6 +218,13 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
       await connection.ensureConnected();
     } else if (platform.externalAuth) {
       startExternalAuthPoll();
+    } else if (platform.autoLoginOnStart) {
+      try {
+        await deviceLogin.start();
+      } catch (err) {
+        ctx.lastError = err instanceof Error ? err.message : "Could not start sign-in.";
+      }
+      await indicators.refresh();
     }
   })();
 

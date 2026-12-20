@@ -873,7 +873,11 @@ export function createBrowsishHandoff(
       };
       await store.savePendingBrowsishLogin(pending);
       ctx.lastError = null;
-      await platform.tabs.create(pending.verificationUriComplete);
+      if (platform.openExternalUrl) {
+        await platform.openExternalUrl(pending.verificationUriComplete);
+      } else {
+        await platform.tabs.create(pending.verificationUriComplete);
+      }
       startPolling(Math.max(2, pending.interval) * 1000);
     },
 

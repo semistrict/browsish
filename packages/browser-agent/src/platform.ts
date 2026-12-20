@@ -10,7 +10,7 @@ import type { CommandError, SessionHandoffPayload } from "@loopin/protocol";
 import type { AgentRequest, AgentResponse, BrowsishHandoffProgress } from "./agent-api";
 import type { EvaluationSnapshot, EvaluationOutput, EvaluationBridge } from "./page/evaluation-snapshot";
 import type { ToolbarVisualState } from "./state/activity";
-import type { DelegatedSession, TabDescriptor } from "./state/store";
+import type { DelegatedSession, PendingDeviceLogin, TabDescriptor } from "./state/store";
 
 export type Unsubscribe = () => void;
 
@@ -281,6 +281,19 @@ export interface BrowserPlatform {
    * extension pages (the handoff tab and popup).
    */
   notifyBrowsishHandoffProgress?(progress: BrowsishHandoffProgress): void;
+  /**
+   * Optional (standalone desktop host): opens an authentication or external URL in the user's
+   * system default browser (where their existing Bouncer cookies/passkeys live) instead of opening
+   * a tab inside this browser.
+   */
+  openExternalUrl?(url: string): Promise<void> | void;
+  /**
+   * Optional (standalone desktop host): automatically begins device login on startup whenever the
+   * browser is not yet signed in, using `openExternalUrl` so the user approves in their real browser.
+   */
+  readonly autoLoginOnStart?: boolean;
+  /** Optional notification fired when a device login starts (e.g. so a CLI can print code & URL). */
+  onDeviceLoginStarted?(pending: PendingDeviceLogin): void;
   /**
    * Optional (embedded hosts like Browsish): supplies a host-managed delegated Bouncer session so
    * the agent signs in automatically to the host's account without a separate device login.

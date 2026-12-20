@@ -5,6 +5,7 @@ import {
   type BrowserPlatform,
   type HostDistribution,
   type KeyValueStorage,
+  type PendingDeviceLogin,
 } from "@loopin/browser-agent";
 import { classifyDesktopError, isTransientDesktopNavigationError } from "./desktop-errors";
 import type { HostBridgeLike, JSONValue } from "./host-client";
@@ -24,6 +25,12 @@ export interface DesktopPlatformOptions {
   bridge: HostBridgeLike;
   storage: KeyValueStorage;
   loadPageRuntime(): Promise<string>;
+  /** Opens auth/external URLs in the user's real OS default browser (never inside Loopin Browser). */
+  openExternalUrl?(url: string): Promise<void> | void;
+  /** Automatically starts device login on startup when not signed in. */
+  autoLoginOnStart?: boolean;
+  /** Called whenever a device login begins so the CLI can print the URL/code/fingerprint. */
+  onDeviceLoginStarted?(pending: PendingDeviceLogin): void;
 }
 
 /**
@@ -33,6 +40,9 @@ export function createDesktopPlatform({
   bridge,
   storage,
   loadPageRuntime,
+  openExternalUrl,
+  autoLoginOnStart,
+  onDeviceLoginStarted,
 }: DesktopPlatformOptions): BrowserPlatform {
   let runtimeSource: Promise<string> | null = null;
   const pageRuntime = (): Promise<string> => {
@@ -117,6 +127,10 @@ export function createDesktopPlatform({
       );
       return base64;
     },
+
+    ...(openExternalUrl ? { openExternalUrl } : {}),
+    ...(autoLoginOnStart !== undefined ? { autoLoginOnStart } : {}),
+    ...(onDeviceLoginStarted ? { onDeviceLoginStarted } : {}),
 
     classifyError: classifyDesktopError,
     isTransientNavigationError: isTransientDesktopNavigationError,

@@ -305,6 +305,7 @@ pub struct ChromeState {
     pub can_go_forward: bool,
     pub indicator: Option<IndicatorState>,
     pub popup_open: bool,
+    pub sidebar_open: bool,
     pub downloads: Vec<DownloadNotice>,
     pub platform: &'static str,
 }

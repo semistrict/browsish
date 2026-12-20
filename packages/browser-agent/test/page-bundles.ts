@@ -11,7 +11,7 @@ export async function buildPageRuntime(tabSharing: TabSharingModel): Promise<str
   const outDir = mkdtempSync(join(tmpdir(), "loopin-runtime-"));
   try {
     // Use each shipping config so the tests catch a missing host-specific build option.
-    const host = tabSharing === "everyTab" ? "mac" : "extension";
+    const host = tabSharing === "everyTab" ? "desktop" : "extension";
     await build({
       configFile: join(import.meta.dirname, "../../../apps", host, "vite.page-runtime.config.ts"),
       build: { outDir, emptyOutDir: true },

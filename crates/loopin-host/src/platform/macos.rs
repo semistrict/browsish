@@ -6,9 +6,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBitmapImageFileType, NSBitmapImageRep,
-    NSImage, NSImageCompressionFactor, NSPasteboard, NSPasteboardTypeString, NSWindowOrderingMode,
-    NSWorkspace,
+    NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBitmapImageFileType,
+    NSBitmapImageRep, NSImage, NSImageCompressionFactor, NSPasteboard, NSPasteboardTypeString,
+    NSWindowOrderingMode, NSWorkspace,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSBundle, NSData, NSDictionary, NSError, NSJSONReadingOptions,
@@ -255,8 +255,37 @@ pub fn browser_user_agent() -> String {
     )
 }
 
+pub fn configure_chrome_webview(webview: &WebView) {
+    let wk = webview.webview();
+    wk.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    unsafe {
+        wk.setInspectable(true);
+    }
+}
+
+pub fn configure_popup_webview(webview: &WebView) {
+    let wk = webview.webview();
+    wk.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMinYMargin,
+    );
+    wk.setWantsLayer(true);
+    unsafe {
+        wk.setInspectable(true);
+        let layer: *mut AnyObject = msg_send![&*wk, layer];
+        if !layer.is_null() {
+            let _: () = msg_send![layer, setCornerRadius: 12.0f64];
+            let _: () = msg_send![layer, setMasksToBounds: true];
+        }
+    }
+}
+
 pub fn configure_tab_webview(webview: &WebView) {
     let wk = webview.webview();
+    wk.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
     unsafe {
         wk.setInspectable(true);
         wk.setAllowsMagnification(true);

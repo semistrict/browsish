@@ -2,9 +2,9 @@ use crate::assets::{internal_page_url, is_internal_url, serve_internal_asset};
 use crate::menu::MenuAction;
 use crate::platform::{
     self, PLATFORM_NAME, PlatformTabState, browser_user_agent, capture_tab_screenshot,
-    configure_tab_webview, downloads_dir, evaluate_in_tab, go_back, go_forward, nav_state,
-    open_external_url, profile_uuid, set_page_zoom, stop_loading, unique_download_path,
-    write_clipboard,
+    configure_chrome_webview, configure_popup_webview, configure_tab_webview, downloads_dir,
+    evaluate_in_tab, go_back, go_forward, nav_state, open_external_url, profile_uuid,
+    set_page_zoom, stop_loading, unique_download_path, write_clipboard,
 };
 use crate::protocol::{
     ChromeState, ChromeTabView, DownloadNotice, InboundMessage, IndicatorState, OutboundMessage,
@@ -50,11 +50,12 @@ use tao::platform::unix::WindowExtUnix;
 ))]
 use wry::WebViewBuilderExtUnix;
 
-pub const CHROME_HEIGHT: f64 = 82.0;
-const POPUP_WIDTH: f64 = 336.0;
-const POPUP_DEFAULT_HEIGHT: f64 = 420.0;
+pub const TOOLBAR_HEIGHT: f64 = 46.0;
+pub const SIDEBAR_WIDTH: f64 = 228.0;
+const POPUP_WIDTH: f64 = 320.0;
+const POPUP_DEFAULT_HEIGHT: f64 = 360.0;
 const POPUP_MAX_HEIGHT: f64 = 640.0;
-const POPUP_MIN_HEIGHT: f64 = 160.0;
+const POPUP_MIN_HEIGHT: f64 = 80.0;
 const POPUP_RIGHT_MARGIN: f64 = 10.0;
 const WINDOW_ID: u64 = 1;
 
@@ -154,6 +155,7 @@ pub struct BrowserHost {
     user_agent: String,
     chrome_webview: WebView,
     chrome_ready: bool,
+    sidebar_open: bool,
     popup_webview: Option<WebView>,
     popup_height: f64,
     tabs: HashMap<u64, TabEntry>,
@@ -214,7 +216,7 @@ impl BrowserHost {
         let chrome_builder = WebViewBuilder::new()
             .with_bounds(Rect {
                 position: LogicalPosition::new(0.0, 0.0).into(),
-                size: LogicalSize::new(size.width, CHROME_HEIGHT).into(),
+                size: LogicalSize::new(size.width, size.height).into(),
             })
             .with_custom_protocol("loopin".to_string(), move |_id, req| {
                 serve_internal_asset(&ui_dir_chrome, &req)
@@ -248,6 +250,8 @@ impl BrowserHost {
             .build_gtk(&gtk_fixed)
             .map_err(|e| format!("Failed to create chrome webview: {e}"))?;
 
+        configure_chrome_webview(&chrome_webview);
+
         let mut host = Self {
             window,
             #[cfg(any(
@@ -267,6 +271,7 @@ impl BrowserHost {
             user_agent: ua,
             chrome_webview,
             chrome_ready: false,
+            sidebar_open: true,
             popup_webview: None,
             popup_height: POPUP_DEFAULT_HEIGHT,
             tabs: HashMap::new(),
@@ -657,6 +662,10 @@ impl BrowserHost {
                     Err(err) => self.send_err(id, err),
                 }
             }
+            "popup.open" => {
+                self.open_popup();
+                self.send_ok(id, Value::Null);
+            }
             "popup.close" => {
                 self.close_popup();
                 self.send_ok(id, Value::Null);
@@ -664,6 +673,34 @@ impl BrowserHost {
             "popup.notifyStateChanged" => {
                 self.emit_popup_event("storage.changed", json!({}));
                 self.send_ok(id, Value::Null);
+            }
+            "debug.snapshotSurface" => {
+                let surface = params
+                    .get("surface")
+                    .and_then(Value::as_str)
+                    .unwrap_or("chrome");
+                let target = match surface {
+                    "chrome" => Some(&self.chrome_webview),
+                    "popup" => self.popup_webview.as_ref(),
+                    _ => None,
+                };
+                let Some(wv) = target else {
+                    self.send_err(id, format!("Surface {surface} is not open"));
+                    return;
+                };
+                let proxy = self.proxy.clone();
+                capture_tab_screenshot(
+                    wv,
+                    0,
+                    ScreenshotFormat::Png,
+                    None,
+                    Box::new(move |result| {
+                        let _ = proxy.send_event(UserEvent::ScreenshotCompleted {
+                            rpc_id: id,
+                            result,
+                        });
+                    }),
+                );
             }
             "host.quit" => {
                 self.send_ok(id, Value::Null);
@@ -685,24 +722,39 @@ impl BrowserHost {
             .collect()
     }
 
+    fn sidebar_width(&self) -> f64 {
+        if self.sidebar_open {
+            SIDEBAR_WIDTH
+        } else {
+            0.0
+        }
+    }
+
     fn content_rect(&self) -> Rect {
         let size = logical_window_size(&self.window);
+        let sw = self.sidebar_width();
         Rect {
-            position: LogicalPosition::new(0.0, CHROME_HEIGHT).into(),
-            size: LogicalSize::new(size.width.max(200.0), (size.height - CHROME_HEIGHT).max(100.0))
-                .into(),
+            position: LogicalPosition::new(sw, TOOLBAR_HEIGHT).into(),
+            size: LogicalSize::new(
+                (size.width - sw).max(200.0),
+                (size.height - TOOLBAR_HEIGHT).max(100.0),
+            )
+            .into(),
         }
     }
 
     fn popup_rect(&self) -> Rect {
         let size = logical_window_size(&self.window);
-        let h = self
-            .popup_height
-            .clamp(POPUP_MIN_HEIGHT, (size.height - CHROME_HEIGHT - 16.0).min(POPUP_MAX_HEIGHT).max(POPUP_MIN_HEIGHT));
+        let h = self.popup_height.clamp(
+            POPUP_MIN_HEIGHT,
+            (size.height - TOOLBAR_HEIGHT - 16.0)
+                .min(POPUP_MAX_HEIGHT)
+                .max(POPUP_MIN_HEIGHT),
+        );
         let w = POPUP_WIDTH.min((size.width - 20.0).max(260.0));
         let x = (size.width - w - POPUP_RIGHT_MARGIN).max(8.0);
         Rect {
-            position: LogicalPosition::new(x, CHROME_HEIGHT + 4.0).into(),
+            position: LogicalPosition::new(x, TOOLBAR_HEIGHT + 6.0).into(),
             size: LogicalSize::new(w, h).into(),
         }
     }
@@ -1083,7 +1135,7 @@ return null;
         let size = logical_window_size(&self.window);
         let _ = self.chrome_webview.set_bounds(Rect {
             position: LogicalPosition::new(0.0, 0.0).into(),
-            size: LogicalSize::new(size.width.max(200.0), CHROME_HEIGHT).into(),
+            size: LogicalSize::new(size.width.max(200.0), size.height.max(120.0)).into(),
         });
         let content = self.content_rect();
         for tab in self.tabs.values() {
@@ -1148,6 +1200,7 @@ return null;
             can_go_forward: active_tab.map(|t| t.can_go_forward).unwrap_or(false),
             indicator: active_indicator,
             popup_open: self.popup_webview.is_some(),
+            sidebar_open: self.sidebar_open,
             downloads: self.downloads.clone(),
             platform: PLATFORM_NAME,
         };
@@ -1182,10 +1235,26 @@ return null;
         let proxy = self.proxy.clone();
         let builder = WebViewBuilder::new()
             .with_bounds(rect)
+            .with_transparent(true)
             .with_custom_protocol("loopin".to_string(), move |_id, req| {
                 serve_internal_asset(&ui_dir, &req)
             })
             .with_url(internal_page_url("popup.html"))
+            .with_navigation_handler(|nav_url| {
+                if is_internal_url(&nav_url) {
+                    return true;
+                }
+                if nav_url.starts_with("http://") || nav_url.starts_with("https://") {
+                    open_external_url(&nav_url);
+                }
+                false
+            })
+            .with_new_window_req_handler(|target_url, _| {
+                if target_url.starts_with("http://") || target_url.starts_with("https://") {
+                    open_external_url(&target_url);
+                }
+                NewWindowResponse::Deny
+            })
             .with_ipc_handler(move |req| {
                 let _ = proxy.send_event(UserEvent::PopupIpc(req.into_body()));
             })
@@ -1206,6 +1275,7 @@ return null;
         let res = builder.build_gtk(&self.gtk_fixed);
 
         if let Ok(wv) = res {
+            configure_popup_webview(&wv);
             platform::bring_webview_to_front(&wv);
             let _ = wv.focus();
             self.popup_webview = Some(wv);
@@ -1289,6 +1359,11 @@ return null;
             }
             "ui.togglePopup" => self.toggle_popup(),
             "ui.closePopup" => self.close_popup(),
+            "ui.toggleSidebar" => {
+                self.sidebar_open = !self.sidebar_open;
+                self.layout_webviews();
+                self.push_chrome_state();
+            }
             "ui.openDevtools" => {
                 if let Some(tab) = self.active_tab_id.and_then(|id| self.tabs.get(&id)) {
                     tab.webview.open_devtools();
@@ -1445,6 +1520,11 @@ return null;
                 if let Some(tab) = self.active_tab_id.and_then(|id| self.tabs.get(&id)) {
                     let _ = tab.webview.reload();
                 }
+            }
+            MenuAction::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+                self.layout_webviews();
+                self.push_chrome_state();
             }
             MenuAction::ZoomIn => self.adjust_zoom(1.1),
             MenuAction::ZoomOut => self.adjust_zoom(1.0 / 1.1),

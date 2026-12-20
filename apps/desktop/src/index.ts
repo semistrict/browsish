@@ -25,6 +25,7 @@ export {
 } from "./host-client";
 export {
   launchDesktopBrowser,
+  openInSystemBrowser,
   type LaunchDesktopBrowserOptions,
   type RunningDesktopBrowser,
 } from "./launch";

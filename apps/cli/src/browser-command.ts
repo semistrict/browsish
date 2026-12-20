@@ -65,6 +65,12 @@ export async function runBrowserCommand({
     backendUrl: origin,
     bouncerIssuer: issuer,
     resolveFromDir: import.meta.dirname,
+    onDeviceLoginStarted(pending) {
+      io.stderr(`Signing in to Loopin in your browser: ${pending.verificationUriComplete}`);
+      io.stderr(
+        `Code: ${pending.userCode}${pending.deviceFingerprint ? ` · Fingerprint: ${pending.deviceFingerprint}` : ""}`,
+      );
+    },
   };
 
   const running = await launchImpl(opts);

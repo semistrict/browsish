@@ -33,8 +33,10 @@ export interface HostMethods {
   };
   "indicator.set": { params: { tabId: number | null; state: IndicatorState | null }; result: null };
   "clipboard.writeText": { params: { text: string }; result: null };
+  "popup.open": { params: Record<string, never>; result: null };
   "popup.close": { params: Record<string, never>; result: null };
   "popup.notifyStateChanged": { params: Record<string, never>; result: null };
+  "debug.snapshotSurface": { params: { surface: "chrome" | "popup" }; result: { base64: string } };
   "host.quit": { params: Record<string, never>; result: null };
 }
 

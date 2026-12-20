@@ -7,6 +7,7 @@ pub enum MenuAction {
     CloseTab,
     FocusAddressBar,
     Reload,
+    ToggleSidebar,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -99,6 +100,18 @@ impl AppMenu {
 
         // View
         let view = Submenu::new("View", true);
+        let sidebar_accel = if cfg!(target_os = "macos") {
+            Accelerator::new(Modifiers::META | Modifiers::CONTROL, Code::KeyS)
+        } else {
+            Accelerator::new(Modifiers::CONTROL, Code::KeyB)
+        };
+        let _ = view.append(&MenuItem::with_id(
+            "toggle_sidebar",
+            "Toggle Tab Sidebar",
+            true,
+            Some(sidebar_accel),
+        ));
+        let _ = view.append(&PredefinedMenuItem::separator());
         let _ = view.append(&MenuItem::with_id(
             "reload",
             "Reload Page",
@@ -212,6 +225,7 @@ impl AppMenu {
             "close_tab" => Some(MenuAction::CloseTab),
             "focus_address" => Some(MenuAction::FocusAddressBar),
             "reload" => Some(MenuAction::Reload),
+            "toggle_sidebar" => Some(MenuAction::ToggleSidebar),
             "zoom_in" => Some(MenuAction::ZoomIn),
             "zoom_out" => Some(MenuAction::ZoomOut),
             "zoom_reset" => Some(MenuAction::ZoomReset),

@@ -88,6 +88,10 @@ pub fn browser_user_agent() -> String {
     String::new()
 }
 
+pub fn configure_chrome_webview(_webview: &WebView) {}
+
+pub fn configure_popup_webview(_webview: &WebView) {}
+
 pub fn configure_tab_webview(_webview: &WebView) {}
 
 pub fn nav_state(webview: &WebView) -> NavState {
