@@ -1,12 +1,16 @@
 import { parseArgs } from "node:util";
 import { launchDesktopBrowser, type LaunchDesktopBrowserOptions } from "@loopin/desktop";
 import type { CliIo } from "./cli";
+import type { ConfigStore } from "./config";
+import { registerTrustedLocalBrowser } from "./local-state";
 
 export interface BrowserCommandOptions {
   argv: string[];
   cmd: string;
   origin?: string;
   issuer?: string;
+  local?: boolean;
+  store?: ConfigStore;
   io: CliIo;
   launchImpl?: typeof launchDesktopBrowser;
 }
@@ -22,6 +26,7 @@ Options:
   --profile <name>         Named persistent browser profile (default: "default")
   --profile-dir <path>     Explicit persistent profile directory
   --no-restore             Do not restore tabs from the previous session
+  --local                  Start in local mode (same-machine 127.0.0.1 relay, no Bouncer)
   --origin <url>           Override relay origin
   --issuer <url>           Override Bouncer issuer
   -h, --help               Show this help message`;
@@ -32,6 +37,8 @@ export async function runBrowserCommand({
   cmd,
   origin,
   issuer,
+  local,
+  store,
   io,
   launchImpl = launchDesktopBrowser,
 }: BrowserCommandOptions): Promise<number> {
@@ -43,6 +50,7 @@ export async function runBrowserCommand({
       profile: { type: "string" },
       "profile-dir": { type: "string" },
       "no-restore": { type: "boolean", default: false },
+      local: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
   });
@@ -56,6 +64,7 @@ export async function runBrowserCommand({
   const profileDir =
     typeof parsed.values["profile-dir"] === "string" ? parsed.values["profile-dir"] : undefined;
   const noRestore = parsed.values["no-restore"] === true;
+  const localMode = local === true || parsed.values.local === true;
 
   const opts: LaunchDesktopBrowserOptions = {
     urls: parsed.positionals,
@@ -64,6 +73,15 @@ export async function runBrowserCommand({
     noRestore,
     backendUrl: origin,
     bouncerIssuer: issuer,
+    localMode,
+    ...(store
+      ? {
+          localRelay: {
+            ensureReady: (request) =>
+              registerTrustedLocalBrowser(store, request, { configDir: store.configDir }),
+          },
+        }
+      : {}),
     resolveFromDir: import.meta.dirname,
     onDeviceLoginStarted(pending) {
       io.stderr(`Signing in to Loopin in your browser: ${pending.verificationUriComplete}`);

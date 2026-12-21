@@ -14,6 +14,8 @@ import { BROWSISH_HANDOFF_PROGRESS_MESSAGE } from "../src/chrome-messages";
 const ORIGIN = "http://handoff.test";
 
 const BASE_STATE: AgentStateSnapshot = {
+  connectionMode: "cloud",
+  localRelayUrl: "http://127.0.0.1:47821",
   backendUrl: "https://loopin.example.com",
   bouncerIssuer: "https://bouncer.example.com",
   browsishUrl: "https://browsish.example.com",

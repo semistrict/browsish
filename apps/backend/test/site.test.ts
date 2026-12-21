@@ -108,3 +108,22 @@ describe("CLI manifest endpoint", () => {
     expect(notModified.status).toBe(304);
   });
 });
+
+describe("local-mode tab and skill instruction docs", () => {
+  it("renders same-machine local instructions for /tab/:id?local=1 and /skill.md?local=1", async () => {
+    const tabRes = await get("/tab/k3v?local=1");
+    expect(tabRes.status).toBe(200);
+    const tabBody = await tabRes.text();
+    expect(tabBody).toContain("same machine only");
+    expect(tabBody).toContain("no Cloudflare proxy");
+    expect(tabBody).toContain("loopin snapshot --tab k3v --local");
+    expect(tabBody).toContain("#pair=lp2");
+    expect(tabBody).not.toContain("Hosted MCP backup");
+
+    const skillRes = await get("/skill.md?local=48000");
+    expect(skillRes.status).toBe(200);
+    const skillBody = await skillRes.text();
+    expect(skillBody).toContain("same machine only");
+    expect(skillBody).toContain("http://127.0.0.1:48000");
+  });
+});

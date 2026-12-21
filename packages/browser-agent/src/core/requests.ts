@@ -1,9 +1,11 @@
 /** The popup's requests to the agent, each answered with a fresh state snapshot. */
 import {
+  derivePreferredBrowserPrefix,
   formatKeyFingerprint,
   formatPairingToken,
   generatePairingSecret,
   hasDelegatedResource,
+  normalizeLocalRelayUrl,
 } from "@loopin/protocol";
 import type {
   ActivePairingSnapshot,
@@ -12,7 +14,7 @@ import type {
   AgentStateSnapshot,
   BrowsishHandoffProgress,
 } from "../agent-api";
-import { isDeviceSession } from "../state/store";
+import { isAgentActive, isDeviceSession } from "../state/store";
 import type { BrowsishHandoff } from "./browsish";
 import type { Connection } from "./connection";
 import type { AgentContext } from "./context";
@@ -41,6 +43,7 @@ export function createRequestHandler(
 ): RequestHandler {
   const { store, config, platform } = ctx;
   const { connection, session, deviceLogin, browsish, indicators, sharedTabs } = deps;
+  let returnToLocalOnCancel = false;
 
   const snapshot = async (
     requestedHandoff?: BrowsishHandoffProgress | null,
@@ -50,19 +53,27 @@ export function createRequestHandler(
 
     let browserFingerprint: string | null = null;
     let activePairing: ActivePairingSnapshot | null = null;
+    let effectivePrefix = state.browserPrefix;
 
-    if (state.session) {
+    if (state.connectionMode === "local" && !effectivePrefix) {
+      effectivePrefix = derivePreferredBrowserPrefix(await store.getOrCreateBrowserId());
+    }
+
+    if (isAgentActive(state)) {
       const identity = await store.getOrCreateBrowserIdentity();
-      browserFingerprint = isDeviceSession(state.session)
-        ? state.session.fingerprint
-        : await formatKeyFingerprint(identity.keyId);
-      if (pendingPairing && state.browserPrefix) {
+      browserFingerprint =
+        state.connectionMode === "cloud" && isDeviceSession(state.session)
+          ? state.session.fingerprint
+          : await formatKeyFingerprint(identity.keyId);
+      if (pendingPairing && effectivePrefix) {
         const token = formatPairingToken({
-          browserPrefix: state.browserPrefix,
+          browserPrefix: effectivePrefix,
           browserKeyId: identity.keyId,
           pairingSecret: pendingPairing.pairingSecret,
         });
-        activePairing = { token, command: `loopin pair ${token}`, expiresAt: pendingPairing.expiresAt };
+        const command =
+          state.connectionMode === "local" ? `loopin pair ${token} --local` : `loopin pair ${token}`;
+        activePairing = { token, command, expiresAt: pendingPairing.expiresAt };
       }
     }
 
@@ -82,19 +93,94 @@ export function createRequestHandler(
       tabAccess: platform.tabAccess,
       tabSharing: platform.tabSharing,
       ...rest,
+      browserPrefix: effectivePrefix,
       wsStatus: connection.status,
       lastError: ctx.lastError,
       upgradeRequired: connection.upgradeRequired,
-      deviceCertified: isDeviceSession(state.session),
+      deviceCertified: state.connectionMode === "cloud" && isDeviceSession(state.session),
       browserFingerprint,
       activePairing,
     };
   };
 
+  const disableLocal = async (): Promise<void> => {
+    connection.disconnect();
+    await store.saveConnectionMode("cloud");
+    await sharedTabs.clear();
+    await store.saveBrowserPrefix(null);
+    await store.savePendingPairing(null);
+    ctx.lastError = null;
+    await indicators.refresh();
+  };
+
+  const enableLocal = async (localRelayUrl?: string): Promise<void> => {
+    returnToLocalOnCancel = false;
+    deviceLogin.stop();
+    await store.savePendingDeviceLogin(null);
+    if (localRelayUrl !== undefined) {
+      await store.saveLocalRelayUrl(normalizeLocalRelayUrl(localRelayUrl));
+    }
+    const browserId = await store.getOrCreateBrowserId();
+    await store.getOrCreateBrowserIdentity();
+    await store.saveBrowserPrefix(derivePreferredBrowserPrefix(browserId));
+    await store.saveConnectionMode("local");
+    ctx.lastError = null;
+    connection.disconnect();
+    await sharedTabs.shareOpenTabs();
+    void connection.ensureConnected();
+    await indicators.refresh();
+  };
+
+  const enableCloud = async (): Promise<void> => {
+    const state = await store.read();
+    const wasLocal = state.connectionMode === "local";
+    if (state.session) {
+      returnToLocalOnCancel = false;
+      connection.disconnect();
+      await store.saveConnectionMode("cloud");
+      await store.saveBrowserPrefix(null);
+      await store.savePendingPairing(null);
+      ctx.lastError = null;
+      await sharedTabs.shareOpenTabs();
+      void connection.ensureConnected();
+      await indicators.refresh();
+      return;
+    }
+    // Not signed in yet: switch to cloud sign-in while preserving shared tabs, and remember
+    // to return to local mode if the user cancels the Bouncer approval flow.
+    returnToLocalOnCancel = wasLocal;
+    connection.disconnect();
+    await store.saveConnectionMode("cloud");
+    await store.saveBrowserPrefix(null);
+    await store.savePendingPairing(null);
+    ctx.lastError = null;
+    await deviceLogin.start();
+    await indicators.refresh();
+  };
+
+  const ensurePendingPairing = async (): Promise<void> => {
+    const state = await store.read();
+    if (state.pendingPairing && Date.now() < state.pendingPairing.expiresAt - 30_000) {
+      return;
+    }
+    await store.getOrCreateBrowserIdentity();
+    const now = Date.now();
+    await store.savePendingPairing({
+      pairingSecret: generatePairingSecret(),
+      createdAt: now,
+      expiresAt: now + PAIRING_TTL_MS,
+      failedAttempts: 0,
+    });
+  };
+
   const signOut = async (): Promise<void> => {
+    const state = await store.read();
+    if (state.connectionMode === "local") {
+      await disableLocal();
+      return;
+    }
     deviceLogin.stop();
     await browsish.signOut();
-    const state = await store.read();
     if (state.session) await session.revoke(state.session);
     connection.disconnect();
     // The session goes first: without it an `"everyTab"` host shares no newly opened tab, so
@@ -110,15 +196,15 @@ export function createRequestHandler(
   };
 
   const setE2eeOnly = async (enabled: boolean): Promise<void> => {
-    const { session: current } = await store.read();
+    const state = await store.read();
     await sharedTabs.setE2eeOnly(enabled);
-    if (!current) return;
+    if (!isAgentActive(state)) return;
     await connection.ensureConnected();
     await sharedTabs.announceAll();
   };
 
-  const requireSession = async (message: string): Promise<void> => {
-    if (!(await store.read()).session) throw new Error(message);
+  const requireActive = async (message: string): Promise<void> => {
+    if (!isAgentActive(await store.read())) throw new Error(message);
   };
 
   const requireChosenSharing = (): void => {
@@ -133,24 +219,58 @@ export function createRequestHandler(
       case "get_state": {
         await deviceLogin.resumeIfPending();
         await browsish.resumeLoginIfPending();
-        const { session: current } = await store.read();
-        if (current) {
+        const state = await store.read();
+        if (isAgentActive(state)) {
           if (connection.status === "disconnected") void connection.ensureConnected();
           else connection.checkHealth();
         }
         return;
       }
       case "auth_start_device":
+        returnToLocalOnCancel = false;
+        await store.saveConnectionMode("cloud");
         await deviceLogin.start();
         return;
-      case "auth_cancel_device":
+      case "auth_cancel_device": {
         await deviceLogin.cancel();
+        if (returnToLocalOnCancel) {
+          returnToLocalOnCancel = false;
+          await enableLocal();
+        }
         return;
+      }
       case "auth_logout":
+        returnToLocalOnCancel = false;
         await signOut();
         return;
+      case "local_enable":
+        await enableLocal(request.localRelayUrl);
+        return;
+      case "local_disable":
+        returnToLocalOnCancel = false;
+        await disableLocal();
+        return;
+      case "cloud_enable":
+        await enableCloud();
+        return;
+      case "local_set_url": {
+        const normalized = normalizeLocalRelayUrl(request.localRelayUrl);
+        await store.saveLocalRelayUrl(normalized);
+        if ((await store.read()).connectionMode === "local") {
+          connection.disconnect();
+          void connection.ensureConnected();
+        }
+        return;
+      }
+      case "local_prepare_copy": {
+        const state = await store.read();
+        if (state.connectionMode === "local" && state.pairedClients.length === 0) {
+          await ensurePendingPairing();
+        }
+        return;
+      }
       case "tab_attach":
-        await requireSession("Sign in first to share a tab.");
+        await requireActive("Sign in or enable local mode first to share a tab.");
         await sharedTabs.attach(request.tab);
         return;
       case "tab_detach":
@@ -165,9 +285,9 @@ export function createRequestHandler(
         await setE2eeOnly(request.enabled);
         return;
       case "pair_start": {
-        await requireSession("Sign in first to pair a CLI.");
+        await requireActive("Sign in or enable local mode first to pair a CLI.");
         await store.getOrCreateBrowserIdentity();
-        await connection.ensureConnected();
+        void connection.ensureConnected();
         const now = Date.now();
         await store.savePendingPairing({
           pairingSecret: generatePairingSecret(),

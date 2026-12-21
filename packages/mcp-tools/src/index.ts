@@ -5,5 +5,6 @@ export * from "./manifest-catalog";
 export * from "./manifest-runtime";
 export * from "./reports";
 export * from "./skills";
+export * from "./tab-instructions";
 export * from "./tools";
 export * from "./cli-setup";

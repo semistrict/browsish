@@ -16,8 +16,12 @@ import {
   type UnifiedExecutionResult,
 } from "@loopin/mcp-tools";
 import {
+  DEFAULT_LOCAL_RELAY_PORT,
+  LocalBridgeInitRequestSchema,
   agentColor,
   formatKeyFingerprint,
+  localRelayPortFromUrl,
+  normalizeLocalRelayUrl,
   PQ_RPC_SUITE,
   type CommandManifestEntry,
 } from "@loopin/protocol";
@@ -25,9 +29,26 @@ import pkg from "../package.json";
 import { formatBrowserHelp, runBrowserCommand } from "./browser-command";
 import { runBrowsishCommand } from "./browsish-commands";
 import { LoopinRelayClient, type ExecuteCommandOutcome, type LoopinRelayClientOptions } from "./client";
-import { createFileConfigStore, isCliDeviceSession, type ConfigStore } from "./config";
+import {
+  createFileConfigStore,
+  isCliDeviceSession,
+  resolveConfiguredLocalUrl,
+  type ConfigStore,
+} from "./config";
+import { createLocalRelayServer } from "./local-relay";
+import {
+  ensureLocalRelayDaemon,
+  installNativeMessagingHost,
+  probeLocalRelay,
+  readLocalRelayState,
+  registerTrustedLocalBrowser,
+  removeLocalRelayState,
+  stopLocalRelayDaemon,
+  writeLocalRelayState,
+} from "./local-state";
 import { getCachedRemoteCommands, resolveManifestCommand } from "./manifest-cache";
 import { formatTabsListMarkdown, runStdioMcpServer } from "./mcp-stdio";
+import { runNativeMessagingHost } from "./native-host";
 import { createCliManifestRuntime, LOCAL_ONLY_CLI_COMMANDS } from "./runtime";
 import { siteSkillCommand } from "./site-skill-commands";
 import { agentName } from "./sessions";
@@ -114,9 +135,17 @@ Parallel agents:
 Setup & Auth:
   ${cmd} login [--origin <url>] [--name <label>] [--no-open] Sign in & certify keys via Bouncer
   ${cmd} logout                                  Revoke device session and sign out
-  ${cmd} status                                  Show login, fingerprint, and connected browsers
+  ${cmd} status                                  Show login, mode, fingerprint, and connected browsers
   ${cmd} pair <lp2...> [--name <label>]          Optional manual encrypted pairing
   ${cmd} unpair <prefix | --all>                 Remove a manually paired browser locally
+
+Local Mode (same machine only — no Cloudflare proxy, no account):
+  ${cmd} local enable [--port <port>]            Use local loopback relay by default & start it
+  ${cmd} local disable                           Switch back to cloud mode (for remote agents)
+  ${cmd} local status                            Show local relay status and connected browsers
+  ${cmd} local relay [--port <port>]             Run the local loopback relay in the foreground
+  ${cmd} local stop                              Stop the background local relay daemon
+  ${cmd} local install                           Register Chrome native messaging host for auto-start
 
 Agents:
   ${cmd} skill                          Print the agent guide for this version (the loopin-browser skill)
@@ -147,6 +176,8 @@ ${formatManifestLines(cmd, browserEntries).join("\n")}
 
 Global Options:
   --session <name>                      Separate tab selection for CLI or mcp (env: LOOPIN_SESSION)
+  --local                               Use local same-machine relay (env: LOOPIN_LOCAL=1)
+  --cloud                               Force cloud relay (overrides local mode)
   --origin <url>                        Override relay origin (default: https://loopin.semistrict.com)
   --json                                Print raw JSON output
   -h, --help                            Show this help message (or \`${cmd} <command> --help\`)
@@ -264,6 +295,7 @@ interface GlobalCliFlags {
   session?: string;
   origin?: string;
   issuer?: string;
+  local?: boolean;
   json: boolean;
   help: boolean;
   version: boolean;
@@ -294,6 +326,14 @@ function extractGlobalFlags(argv: readonly string[]): GlobalCliFlags {
       continue;
     }
     if (!endOfFlags) {
+      if (token === "--local") {
+        out.local = true;
+        continue;
+      }
+      if (token === "--cloud") {
+        out.local = false;
+        continue;
+      }
       if (token === "--json") {
         out.json = true;
         continue;
@@ -368,6 +408,7 @@ export async function runCli(
       origin: originOpt,
       issuer: issuerOpt,
       browsishUrl: browsishOpt,
+      local: globals.local,
       fetchImpl: deps.fetchImpl,
     });
 
@@ -399,6 +440,8 @@ export async function runCli(
         cmd,
         origin: originOpt,
         issuer: issuerOpt,
+        local: globals.local,
+        store,
         io,
       });
     } catch (err) {
@@ -421,6 +464,7 @@ export async function runCli(
       origin: originOpt,
       issuer: issuerOpt,
       browsishUrl: browsishOpt,
+      local: globals.local,
       fetchImpl: deps.fetchImpl,
     });
 
@@ -437,6 +481,9 @@ export async function runCli(
           tab: { type: "string" },
           args: { type: "string" },
           browser: { type: "string" },
+          port: { type: "string" },
+          daemon: { type: "boolean", default: false },
+          "extension-id": { type: "string" },
         },
       });
       if (localParsed.values.browser !== undefined) {
@@ -447,6 +494,181 @@ export async function runCli(
       const tabOpt = typeof localParsed.values.tab === "string" ? localParsed.values.tab : undefined;
 
       switch (command) {
+        case "local": {
+          const action = pos[0] ?? "status";
+          const portRaw = typeof localParsed.values.port === "string" ? localParsed.values.port : undefined;
+          const parsedPort =
+            portRaw !== undefined
+              ? (() => {
+                  const n = Number(portRaw);
+                  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+                    throw new Error(`Invalid port: ${portRaw}`);
+                  }
+                  return n;
+                })()
+              : undefined;
+
+          if (action === "enable") {
+            const cfg = store.load();
+            const url = normalizeLocalRelayUrl(
+              parsedPort ? `http://127.0.0.1:${parsedPort}` : resolveConfiguredLocalUrl(cfg),
+            );
+            const port = localRelayPortFromUrl(url);
+            store.save({ ...cfg, mode: "local", localRelayUrl: url });
+            const relayState = await ensureLocalRelayDaemon({
+              configDir: store.configDir,
+              port,
+              fetchImpl: deps.fetchImpl,
+            });
+            if (globals.json) {
+              io.stdout(JSON.stringify({ ok: true, mode: "local", origin: relayState.origin, port: relayState.port }, null, 2));
+            } else {
+              io.stdout(`Local mode enabled (same machine only — no Cloudflare relay): ${relayState.origin}`);
+              io.stdout("In Chrome or Loopin Browser, open the loopin popup and choose 'Use locally (same machine)'.");
+            }
+            return 0;
+          }
+
+          if (action === "disable") {
+            const cfg = store.load();
+            store.save({ ...cfg, mode: "cloud" });
+            if (globals.json) {
+              io.stdout(JSON.stringify({ ok: true, mode: "cloud" }, null, 2));
+            } else {
+              io.stdout("Switched back to cloud mode (for remote agents or Bouncer sign-in).");
+            }
+            return 0;
+          }
+
+          if (action === "stop") {
+            const stopped = await stopLocalRelayDaemon(store.configDir, deps.fetchImpl);
+            if (globals.json) {
+              io.stdout(JSON.stringify({ ok: true, stopped }, null, 2));
+            } else {
+              io.stdout(stopped ? "Stopped local loopin relay." : "Local loopin relay is not running.");
+            }
+            return 0;
+          }
+
+          if (action === "install") {
+            const extId =
+              typeof localParsed.values["extension-id"] === "string"
+                ? localParsed.values["extension-id"].trim()
+                : undefined;
+            const installed = installNativeMessagingHost({
+              configDir: store.configDir,
+              ...(extId ? { extensionIds: [extId] } : {}),
+            });
+            if (globals.json) {
+              io.stdout(JSON.stringify({ ok: true, ...installed }, null, 2));
+            } else {
+              io.stdout(`Installed Chrome native messaging host launcher: ${installed.launcherPath}`);
+              for (const p of installed.manifestPaths) {
+                io.stdout(`  - ${p}`);
+              }
+              io.stdout("Chrome can now auto-start the local relay when local mode is enabled.");
+            }
+            return 0;
+          }
+
+          if (action === "native-host") {
+            await runNativeMessagingHost(store, { configDir: store.configDir });
+            return 0;
+          }
+
+          if (action === "bridge-init") {
+            const rawInput = readFileSync(0, "utf8");
+            const parsedReq = LocalBridgeInitRequestSchema.parse(JSON.parse(rawInput));
+            const res = await registerTrustedLocalBrowser(store, parsedReq, { configDir: store.configDir });
+            io.stdout(JSON.stringify(res));
+            return 0;
+          }
+
+          if (action === "relay") {
+            const isDaemon = localParsed.values.daemon === true;
+            const cfg = store.load();
+            const desiredPort = parsedPort ?? localRelayPortFromUrl(resolveConfiguredLocalUrl(cfg));
+            let relay: Awaited<ReturnType<typeof createLocalRelayServer>>;
+            try {
+              relay = await createLocalRelayServer({
+                port: desiredPort,
+                idleTimeoutMs: isDaemon ? 10 * 60_000 : undefined,
+                onIdleShutdown: () => {
+                  removeLocalRelayState(process.pid, store.configDir);
+                  process.exit(0);
+                },
+              });
+            } catch (err) {
+              // In daemon mode, if the default port is busy with another service, fall back to an ephemeral port.
+              if (isDaemon && desiredPort === DEFAULT_LOCAL_RELAY_PORT) {
+                relay = await createLocalRelayServer({
+                  port: 0,
+                  idleTimeoutMs: 10 * 60_000,
+                  onIdleShutdown: () => {
+                    removeLocalRelayState(process.pid, store.configDir);
+                    process.exit(0);
+                  },
+                });
+              } else {
+                throw err;
+              }
+            }
+
+            writeLocalRelayState(
+              {
+                pid: process.pid,
+                port: relay.port,
+                origin: relay.origin,
+                token: relay.token,
+                startedAt: Date.now(),
+              },
+              store.configDir,
+            );
+
+            if (!isDaemon) {
+              io.stdout(`loopin local relay listening on ${relay.origin} (same machine only — Ctrl+C to stop)`);
+            }
+
+            await new Promise<void>((resolve) => {
+              const shutdown = () => {
+                removeLocalRelayState(process.pid, store.configDir);
+                void relay.close().finally(resolve);
+              };
+              process.once("SIGINT", shutdown);
+              process.once("SIGTERM", shutdown);
+            });
+            return 0;
+          }
+
+          if (action === "status") {
+            const cfg = store.load();
+            const state = readLocalRelayState(store.configDir);
+            const health = state ? await probeLocalRelay(state, deps.fetchImpl) : null;
+            const info = {
+              mode: cfg.mode ?? "cloud",
+              configuredLocalUrl: resolveConfiguredLocalUrl(cfg),
+              relayRunning: Boolean(health),
+              origin: health?.origin ?? null,
+              port: health?.port ?? null,
+              pid: health && state ? state.pid : null,
+              connectedPeers: health?.peers ?? 0,
+            };
+            if (globals.json) {
+              io.stdout(JSON.stringify(info, null, 2));
+            } else {
+              io.stdout(`CLI mode: ${info.mode} (local mode is for agents on the same machine)`);
+              io.stdout(
+                info.relayRunning
+                  ? `Local relay: running on ${info.origin} (pid=${info.pid}, connected browsers=${info.connectedPeers})`
+                  : `Local relay: stopped (configured URL: ${info.configuredLocalUrl})`,
+              );
+            }
+            return 0;
+          }
+
+          throw new Error(`Usage: ${cmd} local <enable|disable|status|relay|stop|install>`);
+        }
+
         case "skills":
           if (localParsed.values.tab !== undefined && !tabOpt) throw new Error("Pass a share ID to --tab.");
           return await siteSkillCommand(
@@ -576,6 +798,13 @@ export async function runCli(
 
         case "status": {
           const cfg = store.load();
+          const localRelayState = store.configDir ? readLocalRelayState(store.configDir) : null;
+          const localRelayHealth = localRelayState
+            ? await probeLocalRelay(localRelayState, deps.fetchImpl)
+            : null;
+          const usingLocal =
+            client.isLocalMode() ||
+            (globals.local !== false && !globals.origin && cfg.mode !== "cloud" && !cfg.session && Boolean(localRelayHealth));
           const deviceSession = isCliDeviceSession(cfg.session) ? cfg.session : null;
           const certified = Boolean(deviceSession);
           const fp = deviceSession
@@ -591,7 +820,7 @@ export async function runCli(
             online: boolean;
           }> = [];
           let unpairedOnlinePrefixes: string[] = [];
-          if (cfg.session) {
+          if (usingLocal || cfg.session) {
             try {
               const resolved = await client.resolveOnlineBrowsers();
               unpairedOnlinePrefixes = resolved.unpairedOnlinePrefixes;
@@ -627,9 +856,11 @@ export async function runCli(
             }
           }
           const info = {
-            origin: client.getOrigin(),
+            mode: usingLocal ? ("local" as const) : ("cloud" as const),
+            origin: usingLocal ? (localRelayHealth?.origin ?? client.getLocalRelayUrl()) : client.getOrigin(),
             issuer: client.getIssuer(),
             signedIn: Boolean(cfg.session),
+            localRelayRunning: Boolean(localRelayHealth),
             deviceCertified: certified,
             deviceId: deviceSession ? deviceSession.deviceId : null,
             suite: PQ_RPC_SUITE,
@@ -642,10 +873,19 @@ export async function runCli(
           if (globals.json) {
             io.stdout(JSON.stringify(info, null, 2));
           } else {
-            io.stdout(`Origin: ${info.origin}`);
             io.stdout(
-              `Signed in: ${info.signedIn ? (certified ? "yes (Bouncer device cert)" : `yes (legacy session — re-run '${cmd} login')`) : "no"}`,
+              usingLocal
+                ? "Mode: local (same machine only — no Cloudflare relay)"
+                : "Mode: cloud (Bouncer + encrypted relay)",
             );
+            io.stdout(`Origin: ${info.origin}`);
+            if (!usingLocal) {
+              io.stdout(
+                `Signed in: ${info.signedIn ? (certified ? "yes (Bouncer device cert)" : `yes (legacy session — re-run '${cmd} login')`) : "no"}`,
+              );
+            } else {
+              io.stdout(`Local relay: ${info.localRelayRunning ? "running" : "stopped"}`);
+            }
             io.stdout(`PQ Suite: ${info.suite}`);
             if (fp) io.stdout(`CLI Fingerprint: ${fp}`);
             if (agent) io.stdout(`Session: ${agent}`);
@@ -655,7 +895,12 @@ export async function runCli(
             } else {
               io.stdout("Browsers:");
               for (const b of resolvedBrowsers) {
-                const mode = b.authMode === "bouncer-cert" ? "Bouncer-certified" : "manually paired";
+                const mode =
+                  b.authMode === "bouncer-cert"
+                    ? "Bouncer-certified"
+                    : usingLocal
+                      ? "local paired"
+                      : "manually paired";
                 io.stdout(
                   `  - ${b.prefix}: ${b.name} (${b.fingerprint}) [${b.online ? "online" : "offline"}, ${mode}]`,
                 );
@@ -680,7 +925,11 @@ export async function runCli(
 
         case "tabs": {
           const listed = await client.listTabs();
-          io.stdout(globals.json ? JSON.stringify(listed, null, 2) : formatTabsListMarkdown(listed));
+          io.stdout(
+            globals.json
+              ? JSON.stringify(listed, null, 2)
+              : formatTabsListMarkdown(listed, client.getAuthMode() === "local"),
+          );
           return 0;
         }
 
@@ -719,6 +968,7 @@ export async function runCli(
           store,
           origin: globals.origin,
           issuer: globals.issuer,
+          local: globals.local,
           fetchImpl: (input, init) =>
             (deps.fetchImpl ?? fetch)(input, {
               ...init,

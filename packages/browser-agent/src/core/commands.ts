@@ -196,13 +196,17 @@ export function createCommandRunner(
           },
         });
       };
-      if ((await store.read()).e2eeOnly) return refuseHosted();
+      const isHostedBlocked = async () => {
+        const s = await store.read();
+        return s.connectionMode === "local" || s.e2eeOnly;
+      };
+      if (await isHostedBlocked()) return refuseHosted();
 
       const outcome = message.type === "browser:command"
         ? await runBrowser(message.command)
         : await runTracked(message.tabId, message.command);
       // A long-running command may finish after the user has disabled hosted access.
-      if ((await store.read()).e2eeOnly) return refuseHosted();
+      if (await isHostedBlocked()) return refuseHosted();
       if (outcome.ok) {
         connection.send({ type: "command:response", commandId, ok: true, result: outcome.result });
       } else {

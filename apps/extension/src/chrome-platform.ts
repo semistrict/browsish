@@ -13,7 +13,11 @@ import {
   type TabDescriptor,
   type ToolbarIndicator,
 } from "@loopin/browser-agent";
-import { EXTENSION_STORE_URL } from "@loopin/protocol";
+import {
+  EXTENSION_STORE_URL,
+  LocalBridgeInitResponseSchema,
+  NATIVE_HOST_NAME,
+} from "@loopin/protocol";
 import { evaluateSnapshot } from "./evaluation/host";
 import { detectBrowserName } from "./browser-name";
 import { classifyChromeError, isTransientNavigationError } from "./chrome-errors";
@@ -352,6 +356,25 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
 
     scripting: chromeScripting,
     toolbar: chromeToolbar,
+
+    localRelay: {
+      async ensureReady(request) {
+        if (typeof chrome.runtime?.sendNativeMessage !== "function") return null;
+        try {
+          const granted = await chrome.permissions.contains({ permissions: ["nativeMessaging"] });
+          if (!granted) return null;
+          const raw = (await chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, {
+            type: "ensure_relay",
+            request,
+          })) as { ok?: unknown; data?: unknown } | undefined;
+          if (!raw || raw.ok !== true) return null;
+          const parsed = LocalBridgeInitResponseSchema.safeParse(raw.data);
+          return parsed.success ? parsed.data : null;
+        } catch {
+          return null;
+        }
+      },
+    },
 
     channel: {
       onRequest(handler) {

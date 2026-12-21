@@ -5,6 +5,7 @@ import {
   type BrowserPlatform,
   type HostDistribution,
   type KeyValueStorage,
+  type LocalRelayHost,
   type PendingDeviceLogin,
 } from "@loopin/browser-agent";
 import { classifyDesktopError, isTransientDesktopNavigationError } from "./desktop-errors";
@@ -31,6 +32,8 @@ export interface DesktopPlatformOptions {
   autoLoginOnStart?: boolean;
   /** Called whenever a device login begins so the CLI can print the URL/code/fingerprint. */
   onDeviceLoginStarted?(pending: PendingDeviceLogin): void;
+  /** Optional trusted local-relay bootstrapper (auto-starts 127.0.0.1 relay & pairs this browser). */
+  localRelay?: LocalRelayHost;
 }
 
 /**
@@ -43,6 +46,7 @@ export function createDesktopPlatform({
   openExternalUrl,
   autoLoginOnStart,
   onDeviceLoginStarted,
+  localRelay,
 }: DesktopPlatformOptions): BrowserPlatform {
   let runtimeSource: Promise<string> | null = null;
   const pageRuntime = (): Promise<string> => {
@@ -131,6 +135,7 @@ export function createDesktopPlatform({
     ...(openExternalUrl ? { openExternalUrl } : {}),
     ...(autoLoginOnStart !== undefined ? { autoLoginOnStart } : {}),
     ...(onDeviceLoginStarted ? { onDeviceLoginStarted } : {}),
+    ...(localRelay ? { localRelay } : {}),
 
     classifyError: classifyDesktopError,
     isTransientNavigationError: isTransientDesktopNavigationError,

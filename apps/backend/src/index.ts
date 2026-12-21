@@ -20,6 +20,7 @@ import {
 } from "./reports-routes";
 import {
   isE2eeOnlyQuery,
+  isLocalQuery,
   renderLoopinSkillMarkdown,
   renderTabInstructionsMarkdown,
 } from "./tab-instructions";
@@ -240,7 +241,12 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
 
         if ((request.method === "GET" || request.method === "HEAD") && pathname === "/skill.md") {
           const e2eeOnly = isE2eeOnlyQuery(url.searchParams);
-          const body = renderLoopinSkillMarkdown(env.BOUNCER_ORIGIN, { e2eeOnly });
+          const localQuery = isLocalQuery(url.searchParams);
+          const body = renderLoopinSkillMarkdown(env.BOUNCER_ORIGIN, {
+            e2eeOnly,
+            local: localQuery.local,
+            localPort: localQuery.port,
+          });
           return new Response(request.method === "HEAD" ? null : body, {
             status: 200,
             headers: {
@@ -261,7 +267,12 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
           }
           const shareId = formatTabShareId(ref.browserPrefix, ref.tabId);
           const e2eeOnly = isE2eeOnlyQuery(url.searchParams);
-          const body = renderTabInstructionsMarkdown(env.BOUNCER_ORIGIN, shareId, { e2eeOnly });
+          const localQuery = isLocalQuery(url.searchParams);
+          const body = renderTabInstructionsMarkdown(env.BOUNCER_ORIGIN, shareId, {
+            e2eeOnly,
+            local: localQuery.local,
+            localPort: localQuery.port,
+          });
           return new Response(request.method === "HEAD" ? null : body, {
             status: 200,
             headers: {

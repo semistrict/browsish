@@ -1,8 +1,14 @@
-import type { ExtensionToServerMessage, ServerToExtensionMessage } from "@loopin/protocol";
+import {
+  derivePreferredBrowserPrefix,
+  localRelayPortFromUrl,
+  type ExtensionToServerMessage,
+  type ServerToExtensionMessage,
+} from "@loopin/protocol";
 import type { WsConnectionStatus } from "../agent-api";
 import type { AgentSession } from "../state/store";
 import type { AgentContext } from "./context";
 import {
+  buildLocalWsUrl,
   buildWsUrl,
   extractUpgradeFromClose,
   parseServerFrame,
@@ -16,6 +22,8 @@ const PONG_TIMEOUT_MS = 45_000;
 const HEALTH_PROBE_IDLE_MS = 5_000;
 const RECONNECT_BASE_MS = 1_500;
 const RECONNECT_MAX_MS = 30_000;
+const LOCAL_RECONNECT_BASE_MS = 800;
+const LOCAL_RECONNECT_MAX_MS = 3_000;
 
 export interface ConnectionHooks {
   getValidSession(): Promise<AgentSession | null>;
@@ -55,6 +63,7 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectAttempt = 0;
   let lastActivityAt = 0;
+  let lastWasLocal = false;
   let upgradeRequired: UpgradeRequiredInfo | null = null;
   const { distribution } = ctx.platform;
 
@@ -91,9 +100,11 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
     setStatus("disconnected");
   };
 
-  const scheduleReconnect = () => {
+  const scheduleReconnect = (local: boolean) => {
     if (reconnectTimer !== null) return;
-    const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** reconnectAttempt);
+    const base = local ? LOCAL_RECONNECT_BASE_MS : RECONNECT_BASE_MS;
+    const max = local ? LOCAL_RECONNECT_MAX_MS : RECONNECT_MAX_MS;
+    const delay = Math.min(max, base * 2 ** reconnectAttempt);
     reconnectAttempt = Math.min(reconnectAttempt + 1, 6);
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
@@ -112,7 +123,7 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
     }
     setStatus("disconnected");
     void hooks.shouldReconnect().then((reconnect) => {
-      if (reconnect) scheduleReconnect();
+      if (reconnect) scheduleReconnect(lastWasLocal);
     });
   };
 
@@ -163,32 +174,88 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
       }
     }
 
-    const { session } = await ctx.store.read();
-    if (!session && !ctx.platform.externalAuth) {
-      disconnect();
-      return;
-    }
-
-    const validSession = await hooks.getValidSession();
-    if (!validSession) {
-      // Keep retrying on transient network/5xx refresh errors (e.g. waking from sleep before Wi-Fi
-      // reconnects). Only stop when the session was actually cleared (signed out or refused).
-      const stillHasSession = Boolean((await ctx.store.read()).session);
-      if (stillHasSession || ctx.platform.externalAuth) {
-        setStatus("disconnected");
-        scheduleReconnect();
-      } else {
-        disconnect();
-      }
-      return;
-    }
-
+    const state = await ctx.store.read();
+    const isLocal = state.connectionMode === "local";
+    lastWasLocal = isLocal;
     const browserId = await ctx.store.getOrCreateBrowserId();
+
+    let wsUrl: string;
+    if (isLocal) {
+      let localOrigin = state.localRelayUrl;
+      let wsToken: string | undefined;
+      const preferredPrefix = state.browserPrefix ?? derivePreferredBrowserPrefix(browserId);
+
+      if (ctx.platform.localRelay) {
+        try {
+          const identity = await ctx.store.getOrCreateBrowserIdentity();
+          const bridge = await ctx.platform.localRelay.ensureReady({
+            browserId,
+            preferredPrefix,
+            browserName: ctx.platform.browserName,
+            browserKeyId: identity.keyId,
+            browserKemPublicKey: identity.kemPublicKey,
+            browserSignPublicKey: identity.signPublicKey,
+            port: localRelayPortFromUrl(localOrigin),
+          });
+          if (bridge) {
+            localOrigin = bridge.origin;
+            wsToken = bridge.wsToken;
+            if (bridge.origin !== state.localRelayUrl) {
+              await ctx.store.saveLocalRelayUrl(bridge.origin);
+            }
+            const latest = await ctx.store.read();
+            const existingIdx = latest.pairedClients.findIndex((c) => c.keyId === bridge.cliClient.keyId);
+            const nextClient = {
+              keyId: bridge.cliClient.keyId,
+              signPublicKey: bridge.cliClient.signPublicKey,
+              name: bridge.cliClient.name,
+              fingerprint: bridge.cliClient.fingerprint,
+              pairedAt: existingIdx >= 0 ? latest.pairedClients[existingIdx]!.pairedAt : Date.now(),
+            };
+            if (
+              existingIdx < 0 ||
+              latest.pairedClients[existingIdx]!.signPublicKey !== nextClient.signPublicKey ||
+              latest.pairedClients[existingIdx]!.name !== nextClient.name
+            ) {
+              await ctx.store.savePairedClients(
+                existingIdx >= 0
+                  ? latest.pairedClients.map((c, i) => (i === existingIdx ? nextClient : c))
+                  : [...latest.pairedClients, nextClient],
+              );
+            }
+          }
+        } catch {
+          // Best-effort native auto-start; still attempt direct loopback WebSocket connection.
+        }
+      }
+
+      wsUrl = buildLocalWsUrl(localOrigin, browserId, preferredPrefix, wsToken);
+    } else {
+      if (!state.session && !ctx.platform.externalAuth) {
+        disconnect();
+        return;
+      }
+
+      const validSession = await hooks.getValidSession();
+      if (!validSession) {
+        // Keep retrying on transient network/5xx refresh errors (e.g. waking from sleep before Wi-Fi
+        // reconnects). Only stop when the session was actually cleared (signed out or refused).
+        const stillHasSession = Boolean((await ctx.store.read()).session);
+        if (stillHasSession || ctx.platform.externalAuth) {
+          setStatus("disconnected");
+          scheduleReconnect(false);
+        } else {
+          disconnect();
+        }
+        return;
+      }
+      wsUrl = buildWsUrl(ctx.config.backendUrl, validSession, browserId);
+    }
 
     ctx.lastError = null;
     setStatus("connecting");
 
-    const socket = new WebSocket(buildWsUrl(ctx.config.backendUrl, validSession, browserId));
+    const socket = new WebSocket(wsUrl);
     ws = socket;
 
     socket.addEventListener("open", () => {
@@ -260,13 +327,15 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
       if (upgradeRequired) return;
 
       void hooks.shouldReconnect().then((reconnect) => {
-        if (reconnect) scheduleReconnect();
+        if (reconnect) scheduleReconnect(isLocal);
       });
     });
 
     socket.addEventListener("error", () => {
       if (ws !== socket) return;
-      ctx.lastError = "Unable to connect to loopin service.";
+      if (!isLocal) {
+        ctx.lastError = "Unable to connect to loopin service.";
+      }
     });
   };
 

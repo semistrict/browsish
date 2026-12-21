@@ -14,6 +14,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 const ORIGIN = "http://popup.test";
 
 const STATE: AgentStateSnapshot = {
+  connectionMode: "cloud",
+  localRelayUrl: "http://127.0.0.1:47821",
   backendUrl: "https://loopin.example.com",
   bouncerIssuer: "https://bouncer.example.com",
   browsishUrl: "https://browsish.example.com",
@@ -302,7 +304,10 @@ describe("extension popup on Chrome APIs", () => {
     await page.locator("#copy-btn").click();
     await expect.poll(() => calls(page)).toContainEqual(["window.close"]);
     // BROWSER_PREFIX "k" + base32(tab 11) = "kb".
-    expect(await calls(page)).toContainEqual(["clipboard.writeText", "User has shared tab https://loopin.example.com/tab/kb"]);
+    expect(await calls(page)).toContainEqual([
+      "clipboard.writeText",
+      "[I have shared a tab with loopin](https://loopin.example.com/tab/kb)",
+    ]);
     await page.close();
   });
 

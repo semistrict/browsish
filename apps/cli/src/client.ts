@@ -27,6 +27,8 @@ import {
   type ConnectedBrowser,
   extractCertifiedBrowserPeer,
   formatKeyFingerprint,
+  isLoopbackOrigin,
+  localRelayPortFromUrl,
   openPairAckEnvelope,
   openRpcResponseEnvelope,
   outdatedAgentError,
@@ -50,11 +52,17 @@ import {
 } from "./browsish-browser";
 import {
   isCliDeviceSession,
+  resolveConfiguredLocalUrl,
   type CliDeviceSession,
   type CliSession,
   type ConfigStore,
   type PairedBrowser,
 } from "./config";
+import {
+  ensureLocalRelayDaemon,
+  probeLocalRelay,
+  readLocalRelayState,
+} from "./local-state";
 import { agentName, type CurrentTabRef } from "./sessions";
 
 const SESSION_REFRESH_MARGIN_MS = 60_000;
@@ -62,6 +70,9 @@ const CERT_REFRESH_MARGIN_MS = 60 * 60_000;
 
 export const NO_ENCRYPTED_BROWSER =
   "No certified or paired browser is connected. Sign in to the Chrome extension or Loopin for Mac and run 'loopin login' with the same account.";
+
+export const NO_LOCAL_BROWSER =
+  "No local browser is connected on 127.0.0.1 (local mode only works for agents on the same computer as the browser). If you are on a different computer, ask the user to open the loopin popup and click 'Another computer' (to sign in with Bouncer — their shared tabs stay shared), then run 'loopin login' here and use the new link. Otherwise open the loopin popup, choose 'Use locally (same machine)', and paste the shared tab link.";
 
 export interface ListedTab extends EncryptedTabInfo {
   browserSessionId?: string;
@@ -108,6 +119,12 @@ export interface LoopinRelayClientOptions {
   origin?: string;
   issuer?: string;
   browsishUrl?: string;
+  /** Force local (same-machine) mode (`true`) or cloud mode (`false`). */
+  local?: boolean;
+  /** Explicit local relay bearer token (primarily for in-memory tests). */
+  localToken?: string;
+  /** Custom local relay starter (defaults to spawning/probing the local daemon). */
+  ensureLocalRelay?: (port?: number) => Promise<{ origin: string; token: string }>;
   fetchImpl?: typeof fetch;
 }
 
@@ -140,9 +157,13 @@ export class LoopinRelayClient {
   private readonly originOverride?: string;
   private readonly issuerOverride?: string;
   private readonly browsishUrlOverride?: string;
+  private readonly localOverride?: boolean;
+  private readonly localTokenOverride?: string;
+  private readonly ensureLocalRelayOverride?: (port?: number) => Promise<{ origin: string; token: string }>;
   private readonly fetchImpl: typeof fetch;
   private cachedDeviceBouncer: BouncerDeviceClient | null = null;
   private cachedDeviceBouncerKey = "";
+  private resolvedLocal: { origin: string; token: string } | null = null;
   private readonly cachedBrowsishTokens = new Map<string, { accessToken: string; expiresAt: number }>();
   private cachedBrowsishBridge: BrowsishBrowserBridge | null = null;
   private cachedOnlineBrowsers: {
@@ -160,10 +181,30 @@ export class LoopinRelayClient {
     this.originOverride = options.origin?.replace(/\/+$/, "");
     this.issuerOverride = options.issuer?.replace(/\/+$/, "");
     this.browsishUrlOverride = options.browsishUrl?.replace(/\/+$/, "");
+    this.localOverride = options.local;
+    this.localTokenOverride = options.localToken;
+    this.ensureLocalRelayOverride = options.ensureLocalRelay;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   }
 
+  isLocalMode(): boolean {
+    if (this.localOverride !== undefined) return this.localOverride;
+    const envLocal = process.env.LOOPIN_LOCAL?.trim().toLowerCase();
+    if (envLocal === "1" || envLocal === "true") return true;
+    if (envLocal === "0" || envLocal === "false") return false;
+    return this.store.load().mode === "local";
+  }
+
+  getLocalRelayUrl(): string {
+    if (this.originOverride && isLoopbackOrigin(this.originOverride)) {
+      return this.originOverride;
+    }
+    return resolveConfiguredLocalUrl(this.store.load());
+  }
+
   getOrigin(): string {
+    if (this.resolvedLocal) return this.resolvedLocal.origin;
+    if (this.isLocalMode()) return this.getLocalRelayUrl();
     return this.originOverride ?? this.store.load().origin;
   }
 
@@ -181,6 +222,7 @@ export class LoopinRelayClient {
   }
 
   hasBrowsishAccess(): boolean {
+    if (this.isLocalMode() || this.resolvedLocal) return false;
     const session = this.store.load().session;
     return isCliDeviceSession(session) && hasDelegatedResource(session.delegatedResources, this.getBrowsishOrigin());
   }
@@ -283,13 +325,74 @@ export class LoopinRelayClient {
   }
 
   isAdmin(): boolean {
+    if (this.isLocalMode()) return false;
     return Boolean(this.store.load().session?.user?.isAdmin);
   }
 
-  getAuthMode(): "bouncer-cert" | "session-token" | "none" {
+  getAuthMode(): "bouncer-cert" | "session-token" | "local" | "none" {
+    if (this.isLocalMode() || this.resolvedLocal) return "local";
     const session = this.store.load().session;
     if (!session) return "none";
     return isCliDeviceSession(session) ? "bouncer-cert" : "session-token";
+  }
+
+  private async resolveLocalEndpoint(): Promise<{ origin: string; token: string }> {
+    if (this.localTokenOverride && this.originOverride) {
+      this.resolvedLocal = { origin: this.originOverride, token: this.localTokenOverride };
+      return this.resolvedLocal;
+    }
+    const desiredUrl = this.getLocalRelayUrl();
+    const desiredPort = localRelayPortFromUrl(desiredUrl);
+    if (this.ensureLocalRelayOverride) {
+      this.resolvedLocal = await this.ensureLocalRelayOverride(desiredPort);
+      return this.resolvedLocal;
+    }
+    if (!this.store.configDir) {
+      throw new Error("Local relay requires a file-backed config directory or explicit localToken.");
+    }
+    const state = await ensureLocalRelayDaemon({
+      configDir: this.store.configDir,
+      port: desiredPort,
+      fetchImpl: this.fetchImpl,
+    });
+    this.resolvedLocal = { origin: state.origin, token: state.token };
+    return this.resolvedLocal;
+  }
+
+  /**
+   * Resolves the active relay transport (local loopback or cloud Bouncer).
+   * If neither cloud nor local mode is explicitly forced and the user is not signed in to cloud,
+   * automatically detects a running local relay daemon on this machine.
+   */
+  private async resolveRelayTransport(): Promise<
+    { kind: "local"; origin: string; bearer: string } | { kind: "cloud"; origin: string; bearer: string; session: CliSession }
+  > {
+    if (this.isLocalMode()) {
+      const local = await this.resolveLocalEndpoint();
+      return { kind: "local", origin: local.origin, bearer: local.token };
+    }
+
+    const cfg = this.store.load();
+    if (
+      this.localOverride !== false &&
+      !this.originOverride &&
+      cfg.mode !== "cloud" &&
+      !cfg.session &&
+      this.store.configDir
+    ) {
+      const existing = readLocalRelayState(this.store.configDir);
+      if (existing && (await probeLocalRelay(existing, this.fetchImpl))) {
+        this.resolvedLocal = { origin: existing.origin, token: existing.token };
+        return { kind: "local", origin: existing.origin, bearer: existing.token };
+      }
+    }
+
+    const session = await this.ensureValidSession();
+    return { kind: "cloud", origin: this.getOrigin(), bearer: this.bearerFor(session), session };
+  }
+
+  private noBrowserMessage(): string {
+    return this.isLocalMode() || this.resolvedLocal ? NO_LOCAL_BROWSER : NO_ENCRYPTED_BROWSER;
   }
 
   getManifestCache() {
@@ -367,7 +470,8 @@ export class LoopinRelayClient {
     const cfg = this.store.load();
     this.store.save({
       ...cfg,
-      origin: this.getOrigin(),
+      mode: "cloud",
+      origin: this.originOverride ?? cfg.origin,
       issuer: this.getIssuer(),
       browsishUrl: this.getBrowsishOrigin(),
       session,
@@ -450,9 +554,18 @@ export class LoopinRelayClient {
   }
 
   async listOnlinePeers(): Promise<RelayPeerInfo[]> {
+    const transport = await this.resolveRelayTransport();
     const fetchPeers = async (forceRefresh: boolean) => {
-      const session = await this.ensureValidSession(forceRefresh);
-      return this.fetchImpl(`${this.getOrigin()}/relay/peers`, {
+      if (transport.kind === "local") {
+        return this.fetchImpl(`${transport.origin}/relay/peers`, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${transport.bearer}`,
+          },
+        });
+      }
+      const session = forceRefresh ? await this.ensureValidSession(true) : transport.session;
+      return this.fetchImpl(`${transport.origin}/relay/peers`, {
         method: "GET",
         headers: {
           Authorization: `Bearer ${this.bearerFor(session)}`,
@@ -460,11 +573,15 @@ export class LoopinRelayClient {
       });
     };
     let res = await fetchPeers(false);
-    if (res.status === 401) {
+    if (res.status === 401 && transport.kind === "cloud") {
       res = await fetchPeers(true);
     }
     if (res.status === 401) {
-      throw new Error("Session rejected by relay. Run 'loopin login' again.");
+      throw new Error(
+        transport.kind === "local"
+          ? "Local relay rejected auth token. Try 'loopin local stop' and retry."
+          : "Session rejected by relay. Run 'loopin login' again.",
+      );
     }
     if (!res.ok) {
       throw new Error(`Relay /relay/peers failed with HTTP ${res.status}`);
@@ -475,8 +592,8 @@ export class LoopinRelayClient {
 
   /**
    * Resolves all online browsers usable by this CLI:
-   * 1. Zero-pairing Bouncer-certified browsers (verifying `peer.deviceCert` offline with `expectedSub`),
-   * 2. Manually paired browsers (`lp2` out-of-band pairing fallback).
+   * 1. Zero-pairing Bouncer-certified browsers (cloud mode only, verifying `peer.deviceCert`),
+   * 2. Manually or locally paired browsers (PQ E2EE keys).
    */
   async resolveOnlineBrowsers(options: { useCache?: boolean } = {}): Promise<{
     onlinePeers: RelayPeerInfo[];
@@ -486,17 +603,17 @@ export class LoopinRelayClient {
     if (options.useCache && this.cachedOnlineBrowsers && Date.now() < this.cachedOnlineBrowsers.expiresAt) {
       return this.cachedOnlineBrowsers.value;
     }
-    const session = await this.ensureValidSession();
+    const transport = await this.resolveRelayTransport();
     const cfg = this.store.load();
     const onlinePeers = await this.listOnlinePeers();
     const browsers = new Map<string, ResolvedBrowserPeer>();
     const unpairedOnlinePrefixes: string[] = [];
 
     for (const peer of onlinePeers) {
-      if (peer.deviceCert && isCliDeviceSession(session)) {
+      if (transport.kind === "cloud" && peer.deviceCert && isCliDeviceSession(transport.session)) {
         try {
           const verified = await this.deviceBouncer().verifyDeviceCert(peer.deviceCert, {
-            expectedSub: session.user.sub,
+            expectedSub: transport.session.user.sub,
           });
           const certified = await extractCertifiedBrowserPeer(verified);
           browsers.set(peer.browserPrefix, {
@@ -545,9 +662,20 @@ export class LoopinRelayClient {
     envelope: EncryptedEnvelope,
     timeoutMs?: number,
   ): Promise<RelaySendResponse> {
+    const transport = await this.resolveRelayTransport();
     const send = async (forceRefresh: boolean) => {
-      const session = await this.ensureValidSession(forceRefresh);
-      return this.fetchImpl(`${this.getOrigin()}/relay/send`, {
+      if (transport.kind === "local") {
+        return this.fetchImpl(`${transport.origin}/relay/send`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${transport.bearer}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ browserPrefix, envelope, timeoutMs }),
+        });
+      }
+      const session = forceRefresh ? await this.ensureValidSession(true) : transport.session;
+      return this.fetchImpl(`${transport.origin}/relay/send`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${this.bearerFor(session)}`,
@@ -557,11 +685,15 @@ export class LoopinRelayClient {
       });
     };
     let res = await send(false);
-    if (res.status === 401) {
+    if (res.status === 401 && transport.kind === "cloud") {
       res = await send(true);
     }
     if (res.status === 401) {
-      throw new Error("Session rejected by relay. Run 'loopin login' again.");
+      throw new Error(
+        transport.kind === "local"
+          ? "Local relay rejected auth token. Try 'loopin local stop' and retry."
+          : "Session rejected by relay. Run 'loopin login' again.",
+      );
     }
     if (!res.ok) {
       const text = await res.text().catch(() => "");
@@ -570,12 +702,28 @@ export class LoopinRelayClient {
     return RelaySendResponseSchema.parse(await res.json());
   }
 
+  private async waitForLocalPeer(browserPrefix: string, waitMs = 8_000): Promise<void> {
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      const peers = await this.listOnlinePeers();
+      if (peers.some((p) => p.browserPrefix === browserPrefix)) return;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+
   async pair(tokenInput: string, cliName?: string): Promise<PairedBrowser> {
-    const parsed = parsePairingToken(tokenInput);
+    const cleanedToken = tokenInput.trim().replace(/^#?pair=/i, "");
+    const parsed = parsePairingToken(cleanedToken);
     if (!parsed) {
       throw new Error(
         "Invalid pairing token. Copy the 'loopin pair lp2....' command from the loopin browser popup.",
       );
+    }
+
+    // In local mode, ensure the local relay is up and give the browser a brief window to connect.
+    const transport = await this.resolveRelayTransport();
+    if (transport.kind === "local") {
+      await this.waitForLocalPeer(parsed.browserPrefix);
     }
 
     const identity = await this.store.getOrCreateIdentity();
@@ -615,6 +763,10 @@ export class LoopinRelayClient {
 
     const cfg = this.store.load();
     cfg.pairedBrowsers[paired.browserPrefix] = paired;
+    if (transport.kind === "local") {
+      cfg.mode = "local";
+      cfg.localRelayUrl = transport.origin;
+    }
     this.store.save(cfg);
     this.cachedOnlineBrowsers = null;
     return paired;
@@ -667,13 +819,19 @@ export class LoopinRelayClient {
       activeBrowser = updated;
     }
 
-    const session = await this.ensureValidSession();
+    const transport = await this.resolveRelayTransport();
     const identity = await this.store.getOrCreateIdentity();
 
-    const useBouncerCert = activeBrowser.authMode === "bouncer-cert" && isCliDeviceSession(session);
-    const senderDeviceId = useBouncerCert ? session.deviceId : undefined;
-    const recipientDeviceId = useBouncerCert ? activeBrowser.browserDeviceId : undefined;
-    const senderCert = useBouncerCert ? session.deviceCert : undefined;
+    const deviceSession =
+      transport.kind === "cloud" &&
+      activeBrowser.authMode === "bouncer-cert" &&
+      isCliDeviceSession(transport.session)
+        ? transport.session
+        : null;
+    const useBouncerCert = deviceSession !== null;
+    const senderDeviceId = deviceSession?.deviceId;
+    const recipientDeviceId = deviceSession ? activeBrowser.browserDeviceId : undefined;
+    const senderCert = deviceSession?.deviceCert;
 
     const { envelope, responseKey, kemCiphertextHashB64u } = await sealRpcRequestEnvelope({
       cliIdentity: identity,
@@ -957,7 +1115,7 @@ export class LoopinRelayClient {
         message:
           listed.tabs.length === 0
             ? listed.onlinePairedBrowsers === 0
-              ? NO_ENCRYPTED_BROWSER
+              ? this.noBrowserMessage()
               : "No shared tabs available."
             : `Tab ${JSON.stringify(target)} not found among ${listed.tabs.length} shared tab(s).`,
       };
@@ -1069,7 +1227,7 @@ export class LoopinRelayClient {
             listed.onlinePairedBrowsers === 0
               ? {
                   code: "EXTENSION_OFFLINE",
-                  message: NO_ENCRYPTED_BROWSER,
+                  message: this.noBrowserMessage(),
                 }
               : {
                   code: "TAB_NOT_FOUND",
@@ -1107,7 +1265,7 @@ export class LoopinRelayClient {
         ok: false,
         error: {
           code: "EXTENSION_OFFLINE",
-          message: NO_ENCRYPTED_BROWSER,
+          message: this.noBrowserMessage(),
         },
       };
     }

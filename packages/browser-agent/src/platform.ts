@@ -6,7 +6,12 @@
  * key/value storage, tab queries/updates/events, `callAsyncJavaScript`-style evaluation in a
  * tab's page world, viewport screenshots, and native toolbar rendering.
  */
-import type { CommandError, SessionHandoffPayload } from "@loopin/protocol";
+import type {
+  CommandError,
+  LocalBridgeInitRequest,
+  LocalBridgeInitResponse,
+  SessionHandoffPayload,
+} from "@loopin/protocol";
 import type { AgentRequest, AgentResponse, BrowsishHandoffProgress } from "./agent-api";
 import type { EvaluationSnapshot, EvaluationOutput, EvaluationBridge } from "./page/evaluation-snapshot";
 import type { ToolbarVisualState } from "./state/activity";
@@ -235,6 +240,15 @@ export interface HostDistribution {
 
 export type ScreenshotFormat = "png" | "jpeg";
 
+export interface LocalRelayHost {
+  /**
+   * Ensures the local loopback relay is running and registers this browser's public PQ identity
+   * with the local CLI (Mac Swift bridge or Chrome Native Messaging). Returns `null` when no
+   * native local bridge is available (Chrome falls back to WebSocket + `#pair=...`).
+   */
+  ensureReady(request: LocalBridgeInitRequest): Promise<LocalBridgeInitResponse | null>;
+}
+
 export interface BrowserPlatform {
   /** Shown to the user and sent to the relay and CLIs, e.g. "Chrome", "Brave", "Loopin". */
   readonly browserName: string;
@@ -250,6 +264,8 @@ export interface BrowserPlatform {
   evaluateSnapshot?(source: string, snapshot: EvaluationSnapshot, bridge: EvaluationBridge): Promise<EvaluationOutput>;
   readonly toolbar: ToolbarIndicator;
   readonly channel: AgentChannel;
+  /** Optional native bridge (Loopin.app or Chrome Native Messaging) to auto-start and auto-pair the local relay. */
+  readonly localRelay?: LocalRelayHost;
   /**
    * Makes `tabId` what its window shows, on hosts that can only capture that (Chrome). The agent
    * calls it before measuring anything a capture will show, since a page's layout can change as

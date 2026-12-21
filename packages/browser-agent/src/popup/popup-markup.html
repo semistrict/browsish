@@ -25,7 +25,9 @@
       <h1 class="intro-title">Share tabs with your AI agent</h1>
       <p id="welcome-text" class="intro-text"></p>
       <a id="setup-link" class="inline-action" target="_blank" rel="noreferrer">Set up the encrypted CLI</a>
-      <button id="login-btn" class="btn btn-primary" type="button">Sign in</button>
+      <button id="login-btn" class="btn btn-primary" type="button">Sign in (any computer)</button>
+      <button id="local-btn" class="btn btn-secondary" type="button">Use locally (same machine)</button>
+      <p class="intro-hint">Local mode is for agents on this machine only — no account or Cloudflare relay. Sign in to share with an agent on another computer.</p>
     </div>
 
     <div id="device-state" class="group intro hidden">
@@ -56,6 +58,11 @@
 
   <!-- Signed-in view -->
   <section id="view-signed-in" class="signed-in hidden">
+    <div id="mode-switch" class="mode-switch" role="group" aria-label="Agent location">
+      <button id="mode-local-btn" class="mode-pill" type="button" aria-pressed="false">This computer</button>
+      <button id="mode-cloud-btn" class="mode-pill" type="button" aria-pressed="true">Another computer</button>
+    </div>
+
     <div id="new-device-banner" class="notice hidden" role="status">
       <div class="notice-body">
         <div id="new-device-text" class="notice-title"></div>
@@ -148,12 +155,29 @@
       <summary id="e2ee-summary" class="section-label collapsible-summary">
         <span class="summary-title">
           <span class="chevron" aria-hidden="true"></span>
-          <span>End-to-end encryption</span>
+          <span id="e2ee-section-title">End-to-end encryption</span>
         </span>
         <span id="e2ee-summary-tag" class="suite-tag">CLI only · PQ</span>
       </summary>
       <div class="group">
-        <div class="row">
+        <div id="local-relay-row" class="row hidden">
+          <div class="row-text">
+            <div class="row-title">Same-machine relay</div>
+            <div id="local-relay-sub" class="row-sub">127.0.0.1:47821 · Same-machine agents only</div>
+          </div>
+          <button id="local-url-edit-btn" class="label-action muted" type="button">Port</button>
+        </div>
+        <div id="local-url-panel" class="pair-panel hidden">
+          <div class="pair-cmd-row">
+            <input id="local-url-input" class="local-url-input" type="text" inputmode="url" spellcheck="false" aria-label="Local relay URL" />
+            <button id="local-url-save-btn" class="btn btn-primary btn-sm" type="button">Save</button>
+          </div>
+          <div class="pair-foot">
+            <span class="pair-hint">Loopback only (127.0.0.1 / localhost)</span>
+            <button id="local-url-cancel-btn" class="label-action muted" type="button">Cancel</button>
+          </div>
+        </div>
+        <div id="e2ee-row" class="row">
           <div class="row-text">
             <div class="row-title">Encrypted CLI only</div>
             <div id="e2ee-sub" class="row-sub">Hosted MCP blocked</div>
@@ -161,14 +185,14 @@
           </div>
           <button id="e2ee-switch" class="switch small" type="button" role="switch" aria-checked="true" aria-label="Encrypted CLI only" aria-describedby="e2ee-sub"></button>
         </div>
-        <div class="row row-sep">
+        <div id="cert-row" class="row row-sep">
           <div class="row-text">
             <div class="row-title">Bouncer device cert</div>
             <div id="cert-sub" class="row-sub">Auto-trusts your Bouncer devices</div>
           </div>
           <a id="manage-devices-link" class="label-action muted" target="_blank" rel="noreferrer">Your devices</a>
         </div>
-        <div class="row row-sep">
+        <div id="pair-row" class="row row-sep">
           <div class="row-text">
             <div class="row-title">Manual CLI pairing</div>
             <div id="pair-sub" class="row-sub">Optional encrypted setup</div>

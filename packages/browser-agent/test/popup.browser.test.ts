@@ -54,6 +54,8 @@ const FIGMA_BROKEN_ICON = {
 
 function snapshot(overrides: Partial<AgentStateSnapshot>): AgentStateSnapshot {
   return {
+    connectionMode: "cloud",
+    localRelayUrl: "http://127.0.0.1:47821",
     backendUrl: BACKEND,
     bouncerIssuer: "https://bouncer.example.com",
     browsishUrl: "https://browsish.example.com",
@@ -270,7 +272,7 @@ describe("popup", () => {
     await page.locator("#copy-btn").click();
     await expect.poll(() => page.locator("#copy-btn").textContent()).toBe("Copied");
     expect(await page.evaluate(() => (window as unknown as { __clipboard: string[] }).__clipboard)).toEqual([
-      `User has shared tab ${BACKEND}/tab/${SHARE_ID}`,
+      `[I have shared a tab with loopin](${BACKEND}/tab/${SHARE_ID})`,
     ]);
     // Copying the link dismisses the popup so the user can paste it into their agent.
     expect(await closeCount(page)).toBe(1);
@@ -395,7 +397,7 @@ describe("popup", () => {
     await page.locator("#copy-btn").click();
     await expect.poll(() => closeCount(page)).toBe(1);
     expect(await page.evaluate(() => (window as unknown as { __clipboard: string[] }).__clipboard)).toEqual([
-      `User has shared tab ${BACKEND}/tab/${SHARE_ID}`,
+      `[I have shared a tab with loopin](${BACKEND}/tab/${SHARE_ID})`,
     ]);
 
     await page.locator("#e2ee-summary").click();
@@ -676,4 +678,54 @@ describe("popup", () => {
       await page.close();
     },
   );
+
+  it("offers same-machine local mode on the signed-out screen and hides cloud controls when active", async () => {
+    const signedOut = await openPopup(
+      {
+        activeTab: ACTIVE_TAB,
+        state: snapshot({ session: null, connectionMode: "cloud" }),
+      },
+      "light",
+      "local-signed-out",
+    );
+    expect(await signedOut.locator("#local-btn").textContent()).toBe("Use locally (same machine)");
+    expect(await signedOut.locator("#welcome-state").textContent()).toContain("agents on this machine only");
+    await signedOut.close();
+
+    const localActive = await openPopup(
+      {
+        activeTab: ACTIVE_TAB,
+        state: snapshot({
+          session: null,
+          connectionMode: "local",
+          localRelayUrl: "http://127.0.0.1:47821",
+          wsStatus: "connected",
+          attachedTabs: [
+            {
+              tabId: 11,
+              windowId: 1,
+              url: ACTIVE_TAB.url,
+              title: ACTIVE_TAB.title,
+              activeTabGranted: true,
+            },
+          ],
+        }),
+      },
+      "light",
+      "local-active",
+    );
+    expect(await localActive.locator("#conn-label").textContent()).toBe("Local");
+    expect(await localActive.locator("#browser-label").textContent()).toBe("Local · Chrome");
+    expect(await localActive.locator("#logout-btn").textContent()).toBe("Disconnect");
+    expect(await localActive.locator("#mode-local-btn").getAttribute("aria-pressed")).toBe("true");
+    expect(await localActive.locator("#mode-cloud-btn").textContent()).toBe("Another computer · Sign in");
+    expect(await localActive.locator("#share-url").textContent()).toBe("127.0.0.1:47821/tab/kb");
+    expect(await localActive.locator("#current-hint").textContent()).toContain("same machine only");
+    await localActive.locator("#e2ee-summary").click();
+    expect(await localActive.locator("#e2ee-row").isHidden()).toBe(true);
+    expect(await localActive.locator("#cert-row").isHidden()).toBe(true);
+    expect(await localActive.locator("#local-relay-row").isVisible()).toBe(true);
+    expect(await localActive.locator("#local-relay-sub").textContent()).toContain("agents on this machine only");
+    await localActive.close();
+  });
 });

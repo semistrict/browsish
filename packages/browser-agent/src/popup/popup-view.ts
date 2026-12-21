@@ -2,7 +2,7 @@ import { agentColor, formatTabShareId } from "@loopin/protocol";
 import type { AgentRequest, AgentStateSnapshot, BrowsishHandoffStage } from "../agent-api";
 import type { TabInfo } from "../platform";
 import { describeRecentActivity, getRecentActivityKind } from "../state/activity";
-import type { LocalAttachedTab, PairedCliClient, TabDescriptor } from "../state/store";
+import { isAgentActive, type LocalAttachedTab, type PairedCliClient, type TabDescriptor } from "../state/store";
 import { buildTabShareMessage, buildTabShareUrl } from "./agent-instructions";
 import markup from "./popup-markup.html?raw";
 import type { IframeOriginPermission, PopupHost, SitePermissionStatus } from "./popup-host";
@@ -14,6 +14,7 @@ interface CurrentTabHints {
   unshared: string;
   shared: string;
   sharedEncrypted: string;
+  sharedLocal: string;
 }
 
 /**
@@ -32,6 +33,7 @@ function currentTabHints({
       unshared: "Sharing this tab…",
       shared: `Every ${browserName} tab is shared with your agent. ${pointAt}`,
       sharedEncrypted: `Every ${browserName} tab is shared with your agent, end-to-end encrypted via CLI. ${pointAt}`,
+      sharedLocal: `Local mode (same machine only) — every ${browserName} tab is shared over 127.0.0.1. ${pointAt}`,
     };
   }
   if (tabAccess === "activeTab") {
@@ -41,6 +43,8 @@ function currentTabHints({
       unshared: `Switch on to let your agent see and use this tab. ${persistence}`,
       shared: `Paste the link into your agent. ${persistence}`,
       sharedEncrypted: "Paste the link into your agent. End-to-end encrypted via CLI; stays active on this site.",
+      sharedLocal:
+        "Local mode (same machine only) — paste the link into your local agent. No Cloudflare relay; stays active on this site.",
     };
   }
   return {
@@ -49,6 +53,8 @@ function currentTabHints({
     shared: "Paste the link into your agent. Stays active until you switch it off.",
     sharedEncrypted:
       "Paste the link into your agent. End-to-end encrypted via CLI; stays active until you switch it off.",
+    sharedLocal:
+      "Local mode (same machine only) — paste the link into your local agent. No Cloudflare relay.",
   };
 }
 
@@ -101,6 +107,7 @@ export function mountPopup(host: PopupHost): void {
   const welcomeState = el<HTMLDivElement>("welcome-state");
   const deviceState = el<HTMLDivElement>("device-state");
   const loginBtn = el<HTMLButtonElement>("login-btn");
+  const localBtn = el<HTMLButtonElement>("local-btn");
   const deviceCode = el<HTMLDivElement>("device-code");
   const deviceFpWrap = el<HTMLDivElement>("device-fp-wrap");
   const deviceFingerprint = el<HTMLElement>("device-fingerprint");
@@ -112,6 +119,8 @@ export function mountPopup(host: PopupHost): void {
   const siteAllow = el<HTMLButtonElement>("site-access-allow");
   const siteCancel = el<HTMLButtonElement>("site-access-cancel");
   const viewSignedIn = el<HTMLElement>("view-signed-in");
+  const modeLocalBtn = el<HTMLButtonElement>("mode-local-btn");
+  const modeCloudBtn = el<HTMLButtonElement>("mode-cloud-btn");
   const newDeviceBanner = el<HTMLDivElement>("new-device-banner");
   const newDeviceText = el<HTMLDivElement>("new-device-text");
   const newDeviceBouncerLink = el<HTMLAnchorElement>("new-device-bouncer-link");
@@ -154,7 +163,17 @@ export function mountPopup(host: PopupHost): void {
   const othersList = el<HTMLUListElement>("others-list");
   const stopAllBtn = el<HTMLButtonElement>("stop-all-btn");
 
+  const e2eeSectionTitle = el<HTMLSpanElement>("e2ee-section-title");
   const e2eeSummaryTag = el<HTMLSpanElement>("e2ee-summary-tag");
+  const localRelayRow = el<HTMLDivElement>("local-relay-row");
+  const localRelaySub = el<HTMLDivElement>("local-relay-sub");
+  const localUrlEditBtn = el<HTMLButtonElement>("local-url-edit-btn");
+  const localUrlPanel = el<HTMLDivElement>("local-url-panel");
+  const localUrlInput = el<HTMLInputElement>("local-url-input");
+  const localUrlSaveBtn = el<HTMLButtonElement>("local-url-save-btn");
+  const localUrlCancelBtn = el<HTMLButtonElement>("local-url-cancel-btn");
+  const e2eeRow = el<HTMLDivElement>("e2ee-row");
+  const certRow = el<HTMLDivElement>("cert-row");
   const e2eeSwitch = el<HTMLButtonElement>("e2ee-switch");
   const hostedEndpoint = el<HTMLElement>("hosted-endpoint");
   const e2eeSub = el<HTMLDivElement>("e2ee-sub");
@@ -196,6 +215,7 @@ export function mountPopup(host: PopupHost): void {
   let currentSitePermission: { url: string; status: SitePermissionStatus } | null = null;
   let sitePermCheckGeneration = 0;
   let sitePermPending = false;
+  let editingLocalUrl = false;
 
   // -----------------------------------------------------------------------------
   // Background actions
@@ -314,10 +334,16 @@ export function mountPopup(host: PopupHost): void {
   }
 
   function renderConnection(state: AgentStateSnapshot): void {
-    conn.classList.toggle("hidden", !state.session);
+    const active = isAgentActive(state);
+    conn.classList.toggle("hidden", !active);
     if (state.upgradeRequired) {
       conn.dataset.status = "disconnected";
       connLabel.textContent = "Update required";
+      return;
+    }
+    if (state.connectionMode === "local") {
+      conn.dataset.status = state.wsStatus === "connected" ? "connected" : "connecting";
+      connLabel.textContent = state.wsStatus === "connected" ? "Local" : "Local · waiting";
       return;
     }
     conn.dataset.status = state.wsStatus;
@@ -380,19 +406,29 @@ export function mountPopup(host: PopupHost): void {
       currentHint.textContent = hints.unshared;
     } else if (entry.activeTabGranted) {
       const shareId = shareIdFor(state, entry);
-      shareUrl.textContent = shareId
-        ? buildTabShareUrl(state.backendUrl, shareId).replace(/^https?:\/\//, "")
+      const isLocal = state.connectionMode === "local";
+      const displayUrl = shareId
+        ? buildTabShareUrl(state.backendUrl, shareId, {
+            local: isLocal,
+            localRelayUrl: state.localRelayUrl,
+            localRelayConnected: state.wsStatus === "connected",
+          }).replace(/^https?:\/\//, "")
         : "Connecting…";
+      shareUrl.textContent = displayUrl;
       copyBtn.disabled = !shareId;
       const savedSite =
         currentSitePermission?.url === tab?.url && currentSitePermission?.status.granted
           ? currentSitePermission.status.host
           : null;
-      currentHint.textContent = savedSite
-        ? `Paste the link into your agent. Saved for ${savedSite} — stays active across redirects and reloads.`
-        : state.e2eeOnly
-          ? hints.sharedEncrypted
-          : hints.shared;
+      currentHint.textContent = isLocal
+        ? savedSite
+          ? `Local mode (same machine only) — saved for ${savedSite}. Paste the link into your local agent.`
+          : hints.sharedLocal
+        : savedSite
+          ? `Paste the link into your agent. Saved for ${savedSite} — stays active across redirects and reloads.`
+          : state.e2eeOnly
+            ? hints.sharedEncrypted
+            : hints.shared;
     } else {
       const resume = document.createElement("button");
       resume.type = "button";
@@ -485,11 +521,12 @@ export function mountPopup(host: PopupHost): void {
   }
 
   function renderEncryption(state: AgentStateSnapshot): void {
+    const isLocal = state.connectionMode === "local";
     const bouncerHome = `${state.bouncerIssuer.replace(/\/+$/, "")}/`;
     manageDevicesLink.href = bouncerHome;
     newDeviceBouncerLink.href = bouncerHome;
 
-    const unseenDevices = state.knownCertifiedDevices.filter((d) => d.unseen);
+    const unseenDevices = isLocal ? [] : state.knownCertifiedDevices.filter((d) => d.unseen);
     newDeviceBanner.classList.toggle("hidden", unseenDevices.length === 0);
     if (unseenDevices.length === 1) {
       const dev = unseenDevices[0]!;
@@ -498,25 +535,45 @@ export function mountPopup(host: PopupHost): void {
       newDeviceText.textContent = `${unseenDevices.length} new Bouncer-certified devices connected`;
     }
 
-    e2eeSummaryTag.textContent = state.e2eeOnly ? "CLI only · PQ" : "Hosted MCP on";
-    e2eeSwitch.setAttribute("aria-checked", String(state.e2eeOnly));
-    e2eeSub.textContent = state.e2eeOnly
-      ? "Includes local stdio (loopin mcp). Turn off only if your agent can’t run the CLI. Hosted MCP can then read shared URLs, titles, commands and results."
-      : "Hosted MCP can read shared URLs, titles, commands and results. Turn on to block it. The CLI stays encrypted.";
-    hostedEndpoint.hidden = state.e2eeOnly;
-    hostedEndpoint.textContent = state.e2eeOnly ? "" : state.mcpUrl;
+    e2eeSectionTitle.textContent = isLocal ? "Local connection" : "End-to-end encryption";
+    localRelayRow.classList.toggle("hidden", !isLocal);
+    localUrlPanel.classList.toggle("hidden", !isLocal || !editingLocalUrl);
+    e2eeRow.classList.toggle("hidden", isLocal);
+    certRow.classList.toggle("hidden", isLocal);
 
-    certSub.textContent = state.deviceCertified
-      ? state.browserFingerprint
-        ? `Certified · ${state.browserFingerprint}`
-        : "Certified · zero-pairing E2EE active"
-      : "Sign out & back in for zero-pairing E2EE";
+    if (isLocal) {
+      const displayHost = state.localRelayUrl.replace(/^https?:\/\//, "");
+      localRelaySub.textContent =
+        `${displayHost} · For agents on this machine only. Disconnect and sign in for remote agents.`;
+      if (!editingLocalUrl) {
+        localUrlInput.value = state.localRelayUrl;
+      }
+      e2eeSummaryTag.textContent = "Local · PQ";
+    } else {
+      e2eeSummaryTag.textContent = state.e2eeOnly ? "CLI only · PQ" : "Hosted MCP on";
+      e2eeSwitch.setAttribute("aria-checked", String(state.e2eeOnly));
+      e2eeSub.textContent = state.e2eeOnly
+        ? "Includes local stdio (loopin mcp). Turn off only if your agent can’t run the CLI. Hosted MCP can then read shared URLs, titles, commands and results."
+        : "Hosted MCP can read shared URLs, titles, commands and results. Turn on to block it. The CLI stays encrypted.";
+      hostedEndpoint.hidden = state.e2eeOnly;
+      hostedEndpoint.textContent = state.e2eeOnly ? "" : state.mcpUrl;
+
+      certSub.textContent = state.deviceCertified
+        ? state.browserFingerprint
+          ? `Certified · ${state.browserFingerprint}`
+          : "Certified · zero-pairing E2EE active"
+        : "Sign out & back in for zero-pairing E2EE";
+    }
 
     const count = state.pairedClients.length;
     pairSub.textContent =
       count === 0
-        ? "Optional encrypted setup"
-        : `${count} manually paired CLI${count === 1 ? "" : "s"}`;
+        ? isLocal
+          ? "Auto-paired via link or local bridge"
+          : "Optional encrypted setup"
+        : isLocal
+          ? `${count} paired CLI${count === 1 ? "" : "s"}`
+          : `${count} manually paired CLI${count === 1 ? "" : "s"}`;
 
     const pairing = state.activePairing;
     pairPanel.classList.toggle("hidden", !pairing);
@@ -669,6 +726,7 @@ export function mountPopup(host: PopupHost): void {
     const tab = currentActiveTab;
     const entry = state.attachedTabs.find((t) => t.tabId === tab?.tabId);
     const supported =
+      state.connectionMode !== "local" &&
       Boolean(host.browsishHandoff) &&
       Boolean(entry?.activeTabGranted) &&
       isScriptableUrl(tab?.url);
@@ -746,7 +804,9 @@ export function mountPopup(host: PopupHost): void {
   // A programmatically opened popup has no activeTab grant. A toolbar click that
   // already revealed the URL takes the existing temporary-access path instead.
   function pendingSite(state: AgentStateSnapshot | null) {
-    if (!state?.session || !host.requestSiteAccess || !currentActiveTab || currentActiveTab.url) return null;
+    if (!state || !isAgentActive(state) || !host.requestSiteAccess || !currentActiveTab || currentActiveTab.url) {
+      return null;
+    }
     const { tabId } = currentActiveTab;
     const entry = state.attachedTabs.find((tab) => tab.tabId === tabId);
     const pending = entry?.pendingSiteAccess;
@@ -756,28 +816,41 @@ export function mountPopup(host: PopupHost): void {
 
   function renderState(state: AgentStateSnapshot): void {
     currentState = state;
+    const active = isAgentActive(state);
+    const isLocal = state.connectionMode === "local";
     showError(state.lastError);
     renderUpgradeRequired(state);
     renderConnection(state);
     manageDevicePollTimer(
-      Boolean(state.pendingDeviceLogin) || Boolean(state.pendingBrowsishLogin),
+      (!active && Boolean(state.pendingDeviceLogin)) ||
+        Boolean(state.pendingBrowsishLogin) ||
+        (isLocal && state.wsStatus !== "connected"),
     );
 
-    viewSignedOut.classList.toggle("hidden", Boolean(state.session));
+    viewSignedOut.classList.toggle("hidden", active);
     const approval = pendingSite(state);
     siteAccess.classList.toggle("hidden", !approval);
-    viewSignedIn.classList.toggle("hidden", !state.session || Boolean(approval));
+    viewSignedIn.classList.toggle("hidden", !active || Boolean(approval));
     if (approval) {
       siteLabel.textContent = approval.site;
       return;
     }
 
-    if (!state.session) {
+    if (!active) {
+      editingLocalUrl = false;
       renderSignedOut(state);
       return;
     }
 
-    browserLabel.textContent = state.browserName;
+    browserLabel.textContent = isLocal ? `Local · ${state.browserName}` : state.browserName;
+    logoutBtn.textContent = isLocal ? "Disconnect" : "Sign out";
+    modeLocalBtn.setAttribute("aria-pressed", String(isLocal));
+    modeCloudBtn.setAttribute("aria-pressed", String(!isLocal));
+    modeLocalBtn.title = "Local loopback relay — for agents on this computer only (no Cloudflare relay)";
+    modeCloudBtn.textContent = !state.session ? "Another computer · Sign in" : "Another computer";
+    modeCloudBtn.title = !state.session
+      ? "Sign in with Bouncer to share tabs with an agent on another computer (keeps your shared tabs)"
+      : "Encrypted cloud relay — share tabs with an agent on another computer";
     renderCurrentTab(state);
     renderSitePermission(state);
     syncSitePermission(state);
@@ -810,7 +883,7 @@ export function mountPopup(host: PopupHost): void {
       const entry = state.attachedTabs.find((t) => t.tabId === tab?.tabId);
       if (
         !autoRegrantAttempted &&
-        state.session &&
+        isAgentActive(state) &&
         entry &&
         !entry.activeTabGranted &&
         isScriptableUrl(tab?.url)
@@ -897,6 +970,50 @@ export function mountPopup(host: PopupHost): void {
   loginBtn.addEventListener("click", () => {
     showError(null);
     act(() => sendRequest({ type: "auth_start_device" }));
+  });
+
+  localBtn.addEventListener("click", () => {
+    showError(null);
+    act(() => sendRequest({ type: "local_enable" }));
+  });
+
+  modeLocalBtn.addEventListener("click", () => {
+    if (currentState?.connectionMode === "local") return;
+    showError(null);
+    act(() => sendRequest({ type: "local_enable" }));
+  });
+
+  modeCloudBtn.addEventListener("click", () => {
+    if (currentState?.connectionMode === "cloud" && currentState.session) return;
+    showError(null);
+    act(() => sendRequest({ type: "cloud_enable" }));
+  });
+
+  localUrlEditBtn.addEventListener("click", () => {
+    if (!currentState) return;
+    editingLocalUrl = !editingLocalUrl;
+    if (editingLocalUrl) {
+      localUrlInput.value = currentState.localRelayUrl;
+    }
+    renderEncryption(currentState);
+    if (editingLocalUrl) localUrlInput.focus();
+  });
+
+  localUrlCancelBtn.addEventListener("click", () => {
+    editingLocalUrl = false;
+    if (currentState) renderEncryption(currentState);
+  });
+
+  localUrlSaveBtn.addEventListener("click", () => {
+    const value = localUrlInput.value.trim();
+    if (!value) return;
+    showError(null);
+    void sendRequest({ type: "local_set_url", localRelayUrl: value })
+      .then((nextState) => {
+        editingLocalUrl = false;
+        renderState(nextState);
+      })
+      .catch((err: unknown) => showError(err instanceof Error ? err.message : String(err)));
   });
 
   cancelDeviceBtn.addEventListener("click", () => act(() => sendRequest({ type: "auth_cancel_device" })));
@@ -1105,19 +1222,37 @@ export function mountPopup(host: PopupHost): void {
   });
 
   copyBtn.addEventListener("click", () => {
-    const entry = currentState?.attachedTabs.find((t) => t.tabId === currentActiveTab?.tabId);
-    const shareId = currentState && entry ? shareIdFor(currentState, entry) : null;
-    if (!currentState || !shareId) return;
-    const text = buildTabShareMessage(currentState.backendUrl, shareId);
-    void host
-      .copyText(text)
-      .then(() => {
-        copyBtn.textContent = "Copied";
-        copyBtn.toggleAttribute("data-copied", true);
-        // The link is on the clipboard, headed for the agent: get out of the user's way.
-        return host.close();
-      })
-      .catch((err: unknown) => showError(err instanceof Error ? err.message : String(err)));
+    const state = currentState;
+    const entry = state?.attachedTabs.find((t) => t.tabId === currentActiveTab?.tabId);
+    const shareId = state && entry ? shareIdFor(state, entry) : null;
+    if (!state || !entry || !shareId) return;
+
+    void (async () => {
+      let effectiveState = state;
+      // In local mode with no paired CLI yet, mint a single-use pairing token so the agent reading
+      // the link can auto-start the local relay and pair without asking the user to open a terminal.
+      if (effectiveState.connectionMode === "local" && effectiveState.pairedClients.length === 0) {
+        effectiveState = await sendRequest({ type: "local_prepare_copy" });
+        currentState = effectiveState;
+      }
+      const nextEntry = effectiveState.attachedTabs.find((t) => t.tabId === currentActiveTab?.tabId) ?? entry;
+      const nextShareId = shareIdFor(effectiveState, nextEntry) ?? shareId;
+      const isLocal = effectiveState.connectionMode === "local";
+      const text = buildTabShareMessage(effectiveState.backendUrl, nextShareId, {
+        local: isLocal,
+        localRelayUrl: effectiveState.localRelayUrl,
+        localRelayConnected: effectiveState.wsStatus === "connected",
+        pairingToken:
+          isLocal && effectiveState.pairedClients.length === 0
+            ? effectiveState.activePairing?.token
+            : undefined,
+      });
+      await host.copyText(text);
+      copyBtn.textContent = "Copied";
+      copyBtn.toggleAttribute("data-copied", true);
+      // The link is on the clipboard, headed for the agent: get out of the user's way.
+      await host.close();
+    })().catch((err: unknown) => showError(err instanceof Error ? err.message : String(err)));
   });
 
   host.onStateChanged(() => void refreshAll());

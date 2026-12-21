@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { startAgent, type PendingDeviceLogin } from "@loopin/browser-agent";
+import { startAgent, type LocalRelayHost, type PendingDeviceLogin } from "@loopin/browser-agent";
 import { createDesktopPlatform } from "./desktop-platform";
 import { createFileKeyValueStorage } from "./file-storage";
 import { resolveHostBinary, resolveUiDir } from "./host-binary";
@@ -52,6 +52,10 @@ export interface LaunchDesktopBrowserOptions {
   uiDir?: string;
   /** Base directory used to resolve bundled assets (e.g. `import.meta.dirname` of CLI). */
   resolveFromDir?: string;
+  /** Start directly in local (same-machine) mode without Bouncer sign-in. */
+  localMode?: boolean;
+  /** Optional trusted local-relay bootstrapper (auto-starts 127.0.0.1 relay & pairs this browser). */
+  localRelay?: LocalRelayHost;
   /** Start hidden (used by automated tests). */
   hidden?: boolean;
 }
@@ -110,8 +114,9 @@ export async function launchDesktopBrowser(
     storage,
     loadPageRuntime: () => readFile(join(uiDir, "page-runtime.js"), "utf8"),
     openExternalUrl: openExternal,
-    autoLoginOnStart: !options.noAutoLogin && !options.hidden,
+    autoLoginOnStart: !options.localMode && !options.noAutoLogin && !options.hidden,
     onDeviceLoginStarted: options.onDeviceLoginStarted,
+    localRelay: options.localRelay,
   });
 
   await host.ready;
@@ -121,6 +126,11 @@ export async function launchDesktopBrowser(
     ...(options.backendUrl ? { backendUrl: options.backendUrl } : {}),
     ...(options.bouncerIssuer ? { bouncerIssuer: options.bouncerIssuer } : {}),
   });
+
+  if (options.localMode) {
+    await agent.ready;
+    await agent.handleRequest({ type: "local_enable" });
+  }
 
   // Persist open HTTP(S) tabs as the user browses so reopening restores their session.
   let saveTimer: ReturnType<typeof setTimeout> | null = null;

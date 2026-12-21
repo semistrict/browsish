@@ -146,12 +146,13 @@ export async function submitProblemReport(
   const browsers = await collectSafeBrowsers(client);
   const attachments = await collectOptInAttachments(client, input);
 
+  const rawAuthMode = client.getAuthMode();
   const diagnostics: ProblemReportDiagnostics = {
     cliVersion: options.cliVersion,
     nodeVersion: process.version,
     os: `${process.platform} ${process.arch}`,
     origin: client.getOrigin(),
-    authMode: client.getAuthMode(),
+    authMode: rawAuthMode === "local" ? "none" : rawAuthMode,
     sessionName: client.agent,
     command: input.command,
     errorCode: input.errorCode,

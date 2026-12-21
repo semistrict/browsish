@@ -54,6 +54,11 @@ export type AgentRequest =
   | { type: "auth_start_device" }
   | { type: "auth_cancel_device" }
   | { type: "auth_logout" }
+  | { type: "local_enable"; localRelayUrl?: string }
+  | { type: "local_disable" }
+  | { type: "cloud_enable" }
+  | { type: "local_set_url"; localRelayUrl: string }
+  | { type: "local_prepare_copy" }
   | { type: "tab_attach"; tab: TabDescriptor }
   | { type: "tab_detach"; tabId: number }
   | { type: "tab_detach_all" }

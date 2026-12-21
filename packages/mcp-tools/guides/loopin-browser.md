@@ -2,6 +2,8 @@
 
 Chrome and Loopin Browser default to **Encrypted CLI only**. Use the open-source CLI directly or run `loopin mcp` for local stdio MCP. Both encrypt commands and results end to end. Sign in to the browser and run `loopin login` with the same account. Confirm the code and device fingerprint on Bouncer.
 
+For agents running on the **same machine** as the browser, loopin also has an optional **Local mode** (no Cloudflare relay, no account): choose **Use locally (same machine)** in the browser popup and pass `--local` (or run `loopin local enable`). If a shared tab link includes `#pair=lp2...`, run `loopin pair "<token>" --local` first to auto-start the local relay and pair once. If you are running on a **different computer** (remote server, container, or cloud agent) and the user accidentally shared a local link or `loopin --local` finds no browser, tell the user to open the loopin popup and click **Another computer** (to sign in with Bouncer — their shared tabs stay shared), run `loopin login` on your machine, and use the new link instead.
+
 If the CLI is missing, use `npx -y @semistrict/loopin login` with Node 22+ or run from source with Node 22.12+ and pnpm.
 
 ```sh

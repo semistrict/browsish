@@ -3,8 +3,10 @@ import type { TokenSession } from "@bouncer/client/token";
 import {
   BrowserIdentitySchema,
   type ClosedTab,
+  DEFAULT_LOCAL_RELAY_URL,
   RECENT_TAB_LIMIT,
   generateBrowserIdentity,
+  isLoopbackOrigin,
   type BrowserIdentity,
 } from "@loopin/protocol";
 import type { KeyValueStorage } from "../platform";
@@ -127,7 +129,15 @@ export interface PendingPairing {
   failedAttempts: number;
 }
 
+export type ConnectionMode = "cloud" | "local";
+
+export function isAgentActive(state: Pick<AgentState, "connectionMode" | "session">): boolean {
+  return state.connectionMode === "local" || Boolean(state.session);
+}
+
 export interface AgentState {
+  connectionMode: ConnectionMode;
+  localRelayUrl: string;
   session: AgentSession | null;
   pendingDeviceLogin: PendingDeviceLogin | null;
   /** Bouncer device session scoped to Browsish for E2EE session handoff. */
@@ -146,6 +156,8 @@ export interface AgentState {
 
 /** The persisted keys, unchanged since the Chrome extension introduced them. */
 const STORAGE_KEYS = {
+  connectionMode: "loopin_connection_mode",
+  localRelayUrl: "loopin_local_relay_url",
   session: "loopin_bouncer_session",
   /** Pre-cutover session (Bouncer ID + refresh tokens); Bouncer no longer accepts it. */
   legacySession: "loopin_session",
@@ -176,6 +188,8 @@ export interface AgentStore {
   getOrCreateBrowserId(): Promise<string>;
   /** Long-term post-quantum identity (ML-KEM-1024+P-384 + ML-DSA-87), persisted locally only. */
   getOrCreateBrowserIdentity(): Promise<BrowserIdentity>;
+  saveConnectionMode(mode: ConnectionMode): Promise<void>;
+  saveLocalRelayUrl(url: string): Promise<void>;
   saveBrowserPrefix(prefix: string | null): Promise<void>;
   saveSession(session: AgentSession | null): Promise<void>;
   savePendingDeviceLogin(pending: PendingDeviceLogin | null): Promise<void>;
@@ -241,6 +255,8 @@ export function createAgentStore(
     },
     async read() {
       const raw = await storage.get([
+        STORAGE_KEYS.connectionMode,
+        STORAGE_KEYS.localRelayUrl,
         STORAGE_KEYS.session,
         STORAGE_KEYS.legacySession,
         STORAGE_KEYS.pendingDeviceLogin,
@@ -308,7 +324,17 @@ export function createAgentStore(
       const pendingBrowsishLogin =
         (raw[STORAGE_KEYS.pendingBrowsishLogin] as PendingDeviceLogin | undefined) ?? null;
 
+      const connectionMode: ConnectionMode =
+        raw[STORAGE_KEYS.connectionMode] === "local" ? "local" : "cloud";
+      const rawLocalUrl = raw[STORAGE_KEYS.localRelayUrl];
+      const localRelayUrl =
+        typeof rawLocalUrl === "string" && isLoopbackOrigin(rawLocalUrl.replace(/\/+$/, ""))
+          ? rawLocalUrl.replace(/\/+$/, "")
+          : DEFAULT_LOCAL_RELAY_URL;
+
       return {
+        connectionMode,
+        localRelayUrl,
         session: (raw[STORAGE_KEYS.session] as AgentSession | undefined) ?? null,
         pendingDeviceLogin,
         browsishSession,
@@ -349,6 +375,21 @@ export function createAgentStore(
       }
     },
 
+    async saveConnectionMode(mode) {
+      if (mode === "cloud") {
+        await storage.remove([STORAGE_KEYS.connectionMode]);
+      } else {
+        await storage.set({ [STORAGE_KEYS.connectionMode]: mode });
+      }
+    },
+    async saveLocalRelayUrl(url) {
+      const clean = url.replace(/\/+$/, "");
+      if (!clean || clean === DEFAULT_LOCAL_RELAY_URL) {
+        await storage.remove([STORAGE_KEYS.localRelayUrl]);
+      } else {
+        await storage.set({ [STORAGE_KEYS.localRelayUrl]: clean });
+      }
+    },
     saveBrowserPrefix: (prefix) => putOptional(STORAGE_KEYS.browserPrefix, prefix),
     async saveSession(session) {
       if (!session) await clearRecent();

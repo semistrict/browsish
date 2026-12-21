@@ -6,7 +6,9 @@ import type { TokenSession } from "@bouncer/client/token";
 import {
   CliIdentitySchema,
   DEFAULT_BROWSISH_URL,
+  DEFAULT_LOCAL_RELAY_URL,
   generateCliIdentity,
+  isLoopbackOrigin,
   type CliIdentity,
 } from "@loopin/protocol";
 import { z } from "zod";
@@ -59,7 +61,13 @@ export const PairedBrowserSchema = z.object({
 
 export type PairedBrowser = z.infer<typeof PairedBrowserSchema>;
 
+export type CliConnectionMode = "cloud" | "local";
+
 export interface LoopinCliConfig {
+  /** Explicit connection mode; when omitted, cloud is default (auto-detecting a running local relay if signed out). */
+  mode?: CliConnectionMode;
+  /** Loopback URL used in local mode (default `http://127.0.0.1:47821`). */
+  localRelayUrl?: string;
   origin: string;
   issuer: string;
   browsishUrl?: string;
@@ -70,6 +78,8 @@ export interface LoopinCliConfig {
 }
 
 export interface ConfigStore {
+  /** On-disk config directory (undefined for in-memory test stores). */
+  readonly configDir?: string;
   agents: AgentSessions;
   manifest: ManifestCacheStore;
   load(): LoopinCliConfig;
@@ -116,7 +126,15 @@ export function createFileConfigStore(configPath = defaultConfigPath()): ConfigS
         }
       }
       const parsedCurrentTab = CurrentTabRefSchema.safeParse(raw.currentTab);
+      const mode: CliConnectionMode | undefined =
+        raw.mode === "local" || raw.mode === "cloud" ? raw.mode : undefined;
+      const localRelayUrl =
+        typeof raw.localRelayUrl === "string" && isLoopbackOrigin(raw.localRelayUrl.replace(/\/+$/, ""))
+          ? raw.localRelayUrl.replace(/\/+$/, "")
+          : undefined;
       return {
+        ...(mode ? { mode } : {}),
+        ...(localRelayUrl ? { localRelayUrl } : {}),
         origin: (
           typeof raw.origin === "string" && raw.origin.trim()
             ? raw.origin
@@ -154,13 +172,19 @@ export function createFileConfigStore(configPath = defaultConfigPath()): ConfigS
     return identity;
   };
 
+  const configDir = dirname(configPath);
   return {
+    configDir,
     load,
     save,
     getOrCreateIdentity,
-    agents: fileSessions(join(dirname(configPath), "sessions")),
-    manifest: fileManifestCache(join(dirname(configPath), "manifest.json")),
+    agents: fileSessions(join(configDir, "sessions")),
+    manifest: fileManifestCache(join(configDir, "manifest.json")),
   };
+}
+
+export function resolveConfiguredLocalUrl(cfg: LoopinCliConfig): string {
+  return (cfg.localRelayUrl || DEFAULT_LOCAL_RELAY_URL).replace(/\/+$/, "");
 }
 
 export function createMemoryConfigStore(initial?: Partial<LoopinCliConfig>): ConfigStore {

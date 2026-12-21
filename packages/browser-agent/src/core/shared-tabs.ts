@@ -2,7 +2,7 @@ import { closedTab, readInventory } from "./inventory";
 import { SANDBOX_API_ID, type BrowserInventoryResult, type ExtensionToServerMessage, type TabDetachReason } from "@loopin/protocol";
 import type { TabChangeInfo, TabInfo } from "../platform";
 import { getRecentActivityKind } from "../state/activity";
-import type { LocalAttachedTab, TabDescriptor } from "../state/store";
+import { isAgentActive, type LocalAttachedTab, type TabDescriptor } from "../state/store";
 import type { PageRuntimeClient } from "../tabs/page-runtime-client";
 import { waitIfTabCurrentlyLoading } from "../tabs/tab-load-watcher";
 import type { Connection } from "./connection";
@@ -196,7 +196,9 @@ export function createSharedTabs(
     pendingSiteAccess?: LocalAttachedTab["pendingSiteAccess"],
     agent?: string,
   ): Promise<LocalAttachedTab> => {
-    const { attachedTabs, e2eeOnly } = await store.read();
+    const state = await store.read();
+    const { attachedTabs } = state;
+    const e2eeOnly = state.connectionMode === "local" || state.e2eeOnly;
     const existingIdx = attachedTabs.findIndex((t) => t.tabId === tab.tabId);
     const existing = existingIdx >= 0 ? attachedTabs[existingIdx] : undefined;
     if (existing) cancelRequest(existing);
@@ -253,7 +255,9 @@ export function createSharedTabs(
     tracked.delete(tabId);
     indicators.forget(tabId);
     onTabForgotten?.(tabId);
-    const { attachedTabs, e2eeOnly } = await store.read();
+    const state = await store.read();
+    const { attachedTabs } = state;
+    const e2eeOnly = state.connectionMode === "local" || state.e2eeOnly;
     const existing = attachedTabs.find((t) => t.tabId === tabId);
     if (!existing) return false;
     cancelRequest(existing);
@@ -314,11 +318,13 @@ export function createSharedTabs(
   };
 
   const handleTabUpdated: SharedTabs["handleTabUpdated"] = async (tabId, change, tab) => {
-    const { attachedTabs, e2eeOnly, session } = await store.read();
+    const state = await store.read();
+    const { attachedTabs } = state;
+    const e2eeOnly = state.connectionMode === "local" || state.e2eeOnly;
     const target = attachedTabs.find((t) => t.tabId === tabId);
     if (!target) {
       // A tab opened (or the agent missed it): on `"everyTab"` hosts, share it.
-      if (sharesEveryTab && session) await attach(describeTab(tab));
+      if (sharesEveryTab && isAgentActive(state)) await attach(describeTab(tab));
       return;
     }
     if (target.pendingSiteAccess?.stage === "loading") {
@@ -337,8 +343,8 @@ export function createSharedTabs(
       return;
     }
 
-    const state = tracked.get(tabId);
-    if (state && change.status === "complete") state.loadRevision++;
+    const trackedState = tracked.get(tabId);
+    if (trackedState && change.status === "complete") trackedState.loadRevision++;
 
     if (
       platform.tabAccess === "activeTab" &&
@@ -383,7 +389,9 @@ export function createSharedTabs(
   };
 
   const handleTabReplaced: SharedTabs["handleTabReplaced"] = async (addedTabId, removedTabId) => {
-    const { attachedTabs, e2eeOnly } = await store.read();
+    const state = await store.read();
+    const { attachedTabs } = state;
+    const e2eeOnly = state.connectionMode === "local" || state.e2eeOnly;
     const existing = attachedTabs.find((t) => t.tabId === removedTabId);
     if (!existing) return;
 
@@ -427,8 +435,9 @@ export function createSharedTabs(
 
   const shareOpenTabs = async () => {
     if (!sharesEveryTab) return;
-    const { attachedTabs, session } = await store.read();
-    if (!session) return;
+    const state = await store.read();
+    const { attachedTabs } = state;
+    if (!isAgentActive(state)) return;
     const shared = new Set(attachedTabs.map((t) => t.tabId));
     const opened = (await platform.tabs.list())
       .filter((tab) => !shared.has(tab.tabId))
@@ -452,7 +461,7 @@ export function createSharedTabs(
     async open(url, agent) {
       // Register the tab before releasing the queue so Stop works even during its first load.
       const opened = await exclusive(async () => {
-        if (!(await store.read()).session) return null;
+        if (!isAgentActive(await store.read())) return null;
         const { protocol, hostname } = new URL(url);
         // Match patterns cover all ports. Never turn a user-supplied wildcard into a host grant.
         const site = hostname.includes("*") ? undefined : `${protocol}//${hostname}`;
@@ -485,7 +494,9 @@ export function createSharedTabs(
       exclusive(async () => {
         tracked.clear();
         indicators.forgetAll();
-        const { attachedTabs, e2eeOnly } = await store.read();
+        const state = await store.read();
+        const { attachedTabs } = state;
+        const e2eeOnly = state.connectionMode === "local" || state.e2eeOnly;
         for (const tab of attachedTabs) {
           cancelRequest(tab);
           onTabForgotten?.(tab.tabId);
@@ -503,7 +514,9 @@ export function createSharedTabs(
 
     announceAll: () => exclusive(async () => {
       await shareOpenTabs();
-      const { attachedTabs, e2eeOnly } = await store.read();
+      const state = await store.read();
+      const { attachedTabs } = state;
+      const e2eeOnly = state.connectionMode === "local" || state.e2eeOnly;
       const resetTabs = store.consumeSessionResetTabs();
       const evaluationApi = platform.evaluateSnapshot ? SANDBOX_API_ID : "native";
       if (e2eeOnly) {

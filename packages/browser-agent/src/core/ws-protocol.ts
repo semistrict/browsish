@@ -39,6 +39,23 @@ export function buildWsUrl(backendUrl: string, session: AgentSession, browserId:
   return url.toString();
 }
 
+export function buildLocalWsUrl(
+  localRelayUrl: string,
+  browserId: string,
+  preferredPrefix: string,
+  wsToken?: string,
+): string {
+  const url = new URL(`${localRelayUrl.replace(/\/+$/, "")}/ws`);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.searchParams.set("browser", browserId);
+  url.searchParams.set("prefix", preferredPrefix);
+  url.searchParams.set("v", AGENT_VERSION);
+  if (wsToken) {
+    url.searchParams.set("access_token", wsToken);
+  }
+  return url.toString();
+}
+
 export function parseServerFrame(rawData: unknown, distribution: HostDistribution): ParsedServerFrame {
   if (typeof rawData !== "string") return { kind: "ignore" };
   if (rawData === "pong") return { kind: "pong" };

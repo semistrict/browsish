@@ -16,7 +16,7 @@ import {
   registerSkills,
   SKILLS_INSTRUCTIONS,
 } from "@loopin/mcp-tools";
-import { NO_ENCRYPTED_BROWSER, type LoopinRelayClient, type TabsListOutcome } from "./client";
+import { NO_ENCRYPTED_BROWSER, NO_LOCAL_BROWSER, type LoopinRelayClient, type TabsListOutcome } from "./client";
 import { fetchRemoteManifest } from "./manifest-cache";
 import {
   getProblemReport,
@@ -31,13 +31,13 @@ import pkg from "../package.json";
 const TAB_PARAM_DESCRIPTION =
   "Optional target tab share ID (e.g. k3v), index, or URL to choose the shared tab for this command";
 
-function sharedTabsListing(outcome: TabsListOutcome): SharedTabsListing {
+function sharedTabsListing(outcome: TabsListOutcome, local = false): SharedTabsListing {
   const browsers = outcome.onlinePairedBrowsers;
   return {
-    heading: `### Shared tabs (${browsers} browser${browsers === 1 ? "" : "s"} online · PQ E2EE)`,
+    heading: `### Shared tabs (${browsers} browser${browsers === 1 ? "" : "s"} online · ${local ? "Local PQ E2EE" : "PQ E2EE"})`,
     whenEmpty:
       browsers === 0
-        ? [NO_ENCRYPTED_BROWSER]
+        ? [local ? NO_LOCAL_BROWSER : NO_ENCRYPTED_BROWSER]
         : ["### No tabs shared", "- Open a new tab or ask the user to share an existing tab."],
     tabs: outcome.tabs.map((tab) => ({
       index: tab.index,
@@ -51,8 +51,8 @@ function sharedTabsListing(outcome: TabsListOutcome): SharedTabsListing {
   };
 }
 
-export function formatTabsListMarkdown(outcome: TabsListOutcome): string {
-  return formatSharedTabs(sharedTabsListing(outcome));
+export function formatTabsListMarkdown(outcome: TabsListOutcome, local = false): string {
+  return formatSharedTabs(sharedTabsListing(outcome, local));
 }
 
 function jsonSchemaToZodShape(
@@ -107,6 +107,7 @@ export function createLocalE2eeMcpServer(
   client: LoopinRelayClient,
   options: { extraManifestEntries?: readonly CommandManifestEntry[] } = {},
 ): McpServer {
+  const isLocal = () => client.getAuthMode() === "local";
   const server = new McpServer({ name: "loopin-e2ee", version: pkg.version }, {
     instructions: "This local stdio server uses the end-to-end encrypted CLI. " + SKILLS_INSTRUCTIONS,
   });
@@ -116,7 +117,7 @@ export function createLocalE2eeMcpServer(
   const runtime = createCliManifestRuntime(client, {
     source: "mcp-stdio",
     cliVersion: pkg.version,
-    buildTabsListing: sharedTabsListing,
+    buildTabsListing: (outcome) => sharedTabsListing(outcome, isLocal()),
   });
 
   registerProblemReportTools(server, {
@@ -154,11 +155,13 @@ export function createLocalE2eeMcpServer(
     tabs: {
       async list() {
         const listed = await client.listTabs();
-        const listing = sharedTabsListing(listed);
+        const listing = sharedTabsListing(listed, isLocal());
         cachedTabsListing = listing;
         return {
           header: [
-            "### loopin (post-quantum E2EE)",
+            isLocal()
+              ? "### loopin (local — same machine, post-quantum E2EE)"
+              : "### loopin (post-quantum E2EE)",
             `- Connected browsers: ${listed.onlinePairedBrowsers}`,
           ],
           listing,
@@ -168,7 +171,7 @@ export function createLocalE2eeMcpServer(
         const selected = await client.selectTab(index);
         if (!selected.ok) return selected;
         const snapshot = await client.snapshotSelected(selected.tab);
-        const listing = sharedTabsListing(selected.tabsOutcome);
+        const listing = sharedTabsListing(selected.tabsOutcome, isLocal());
         cachedTabsListing = listing;
         return { ok: true, snapshot, listing };
       },
@@ -197,6 +200,7 @@ export async function loadExtraManifestEntriesForMcp(
   client: LoopinRelayClient,
   timeoutMs = 2_000,
 ): Promise<CommandManifestEntry[]> {
+  if (client.isLocalMode()) return [];
   const remote = await fetchRemoteManifest(client, { timeoutMs });
   if (!remote) return [];
   const merged = mergeManifests(BUILTIN_MANIFEST, remote, LOCAL_ONLY_CLI_COMMANDS);

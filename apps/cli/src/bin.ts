@@ -33,7 +33,7 @@ async function main(): Promise<void> {
   }
 
   const code = await runCli(argv, { programName });
-  if (argv[0] === "pair" || argv[0] === "unpair" || argv[0] === "logout") {
+  if (argv[0] === "pair" || argv[0] === "unpair" || argv[0] === "logout" || argv[0] === "local") {
     await stopDaemon().catch(() => {});
   }
   if (code !== 0) process.exit(code);

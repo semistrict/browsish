@@ -1,6 +1,6 @@
 import { resolveAgentConfig, type AgentConfig } from "../config";
 import type { BrowserPlatform, Unsubscribe } from "../platform";
-import { createAgentStore, isDeviceSession } from "../state/store";
+import { createAgentStore, isAgentActive, isDeviceSession } from "../state/store";
 import { createPageRuntimeClient } from "../tabs/page-runtime-client";
 import { createTabCommandExecutor } from "../tabs/tab-actions";
 import { BrowsishHandoffCancelledError, createBrowsishHandoff } from "./browsish";
@@ -47,9 +47,9 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     getValidSession: () => session.getValidSession(),
     onOpen() {
       void (async () => {
-        const { session: current } = await store.read();
-        if (current && isDeviceSession(current)) {
-          connection.send({ type: "peer:announce", deviceCert: current.deviceCert });
+        const state = await store.read();
+        if (state.connectionMode === "cloud" && state.session && isDeviceSession(state.session)) {
+          connection.send({ type: "peer:announce", deviceCert: state.session.deviceCert });
         }
         await sharedTabs.announceAll();
         await indicators.refresh();
@@ -67,14 +67,17 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     onHeartbeat() {
       void (async () => {
         await indicators.refresh();
-        await session.refreshIfDue();
+        const state = await store.read();
+        if (state.connectionMode === "cloud") {
+          await session.refreshIfDue();
+        }
       })();
     },
     onStatusChange() {
       void indicators.refresh();
     },
     shouldReconnect: async () => {
-      if ((await store.read()).session) return true;
+      if (isAgentActive(await store.read())) return true;
       if (platform.externalAuth) startExternalAuthPoll();
       return false;
     },
@@ -109,8 +112,8 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
   });
 
   const wakeConnection = async (): Promise<void> => {
-    const { session: current } = await store.read();
-    if (current) {
+    const state = await store.read();
+    if (isAgentActive(state)) {
       if (connection.status === "disconnected") await connection.ensureConnected();
       else connection.checkHealth();
     } else if (platform.externalAuth) {
@@ -214,7 +217,7 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     await sharedTabs.shareOpenTabs();
     const state = await store.read();
     await indicators.refresh();
-    if (state.session) {
+    if (isAgentActive(state)) {
       await connection.ensureConnected();
     } else if (platform.externalAuth) {
       startExternalAuthPoll();

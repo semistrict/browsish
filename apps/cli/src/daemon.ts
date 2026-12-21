@@ -25,6 +25,8 @@ const SKIP_DAEMON_COMMANDS = new Set([
   "__daemon",
   "pair",
   "unpair",
+  "local",
+  "browser",
 ]);
 
 interface DaemonRequest {
@@ -78,7 +80,7 @@ function firstCommandToken(argv: readonly string[]): string | null {
     if (token.startsWith("--session=") || token.startsWith("--origin=") || token.startsWith("--issuer=")) {
       continue;
     }
-    if (token === "--json") continue;
+    if (token === "--json" || token === "--local" || token === "--cloud") continue;
     if (token === "-h" || token === "--help" || token === "-v" || token === "--version") {
       return null;
     }
@@ -195,6 +197,7 @@ export async function tryRunViaDaemon(
     env: {
       LOOPIN_SESSION: process.env.LOOPIN_SESSION,
       LOOPIN_ORIGIN: process.env.LOOPIN_ORIGIN,
+      LOOPIN_LOCAL: process.env.LOOPIN_LOCAL,
       BOUNCER_ISSUER: process.env.BOUNCER_ISSUER,
       BROWSISH_URL: process.env.BROWSISH_URL,
     },
@@ -266,7 +269,7 @@ export async function startDaemonServer(options: {
   let closed = false;
 
   const getClient = (opts: LoopinRelayClientOptions): LoopinRelayClient => {
-    const key = `${opts.origin ?? ""}|${opts.issuer ?? ""}|${opts.browsishUrl ?? ""}|${opts.agent ?? ""}`;
+    const key = `${opts.origin ?? ""}|${opts.issuer ?? ""}|${opts.browsishUrl ?? ""}|${opts.agent ?? ""}|${opts.local ?? ""}`;
     let client = clientPool.get(key);
     if (!client) {
       client = new LoopinRelayClient({

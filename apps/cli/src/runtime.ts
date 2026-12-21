@@ -4,6 +4,7 @@ import type { LoopinRelayClient, TabsListOutcome } from "./client";
 import { submitProblemReport } from "./reports";
 
 export const LOCAL_ONLY_CLI_COMMANDS: ReadonlySet<string> = new Set([
+  "local",
   "login",
   "logout",
   "pair",

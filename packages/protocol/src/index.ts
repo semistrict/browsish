@@ -6,6 +6,7 @@ export * from "./evaluation.generated";
 export * from "./handoff";
 export * from "./ids";
 export * from "./inventory";
+export * from "./local";
 export * from "./manifest";
 export * from "./messages";
 export * from "./relay";

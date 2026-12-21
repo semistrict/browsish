@@ -7,7 +7,7 @@
  * `pageRuntimeViteConfig` from `@loopin/browser-agent/vite`) through its `PageScripting`.
  */
 export type { EvaluationSnapshot, EvaluationOutput, EvaluationBridge, ElementAction } from "./page/evaluation-snapshot";
-export type { DelegatedSession, PendingDeviceLogin, TabDescriptor } from "./state/store";
+export type { ConnectionMode, DelegatedSession, PendingDeviceLogin, TabDescriptor } from "./state/store";
 export type {
   AgentChannel,
   BrowserPlatform,
@@ -15,6 +15,7 @@ export type {
   FrameCallResult,
   HostDistribution,
   KeyValueStorage,
+  LocalRelayHost,
   PageScripting,
   ScreenshotFormat,
   TabAccessModel,
