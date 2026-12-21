@@ -348,9 +348,10 @@ resource "google_secret_manager_secret_iam_member" "cp_secret_access" {
 # ------------------------------------------------------------------------------
 
 resource "google_cloud_run_v2_service" "control_plane" {
-  name     = var.name_prefix
-  location = var.region
-  ingress  = "INGRESS_TRAFFIC_ALL"
+  name                = var.name_prefix
+  location            = var.region
+  ingress             = "INGRESS_TRAFFIC_ALL"
+  deletion_protection = false
 
   template {
     service_account  = google_service_account.control_plane.email
