@@ -69,18 +69,12 @@ resolve_chromium_dir() {
 }
 
 resolve_cc_wrapper() {
-  if [ "${BROWSISH_CC_WRAPPER:-}" = "none" ]; then
+  # Default to no compiler wrapper so Chromium keeps Clang C++ modules and PCHs
+  # enabled; CladeFS bases/snapshots already preserve out/ for incremental Ninja builds.
+  if [ -z "${BROWSISH_CC_WRAPPER:-}" ] || [ "${BROWSISH_CC_WRAPPER}" = "none" ]; then
     return
   fi
-  if [ -n "${BROWSISH_CC_WRAPPER:-}" ]; then
-    printf '%s\n' "$BROWSISH_CC_WRAPPER"
-    return
-  fi
-  if command -v ccache >/dev/null 2>&1; then
-    printf 'ccache\n'
-  elif command -v sccache >/dev/null 2>&1; then
-    printf 'sccache\n'
-  fi
+  printf '%s\n' "$BROWSISH_CC_WRAPPER"
 }
 
 CHROOT="$(resolve_chromium_dir)"
@@ -103,15 +97,6 @@ elif [ "$COMPONENT_MODE" = "1" ]; then
   OUT_DIR="${BROWSISH_OUT_DIR:-out/Browsish}"
 else
   OUT_DIR="${BROWSISH_OUT_DIR:-out/BrowsishSingle}"
-fi
-
-# If reusing a pre-built out dir that was compiled without cc_wrapper,
-# don't flip cc_wrapper unexpectedly and trigger a full rebuild unless explicitly requested.
-if [ -z "${BROWSISH_CC_WRAPPER:-}" ] \
-  && [ -f "$SRC/$OUT_DIR/args.gn" ] \
-  && ! grep -q '^cc_wrapper\s*=' "$SRC/$OUT_DIR/args.gn"; then
-  CC_WRAPPER=""
-  echo "==> Preserving existing $OUT_DIR build without cc_wrapper (set BROWSISH_CC_WRAPPER=ccache to enable)"
 fi
 
 # 1. Build web client assets so build.rs embeds them into libbrowsish_server.a

@@ -310,7 +310,7 @@ index 6685f31..6974ab3 100644
      "//chrome/browser/google",
      "//chrome/browser/gpu",
      "//chrome/browser/headless",
-+    "//chrome/browser/ui/waap:window_creation",
++    "//chrome/browser/ui/initial_webui:window_creation",
 +    "//headless:browsish_mojom",
      "//chrome/browser/hid",
      "//chrome/browser/history",

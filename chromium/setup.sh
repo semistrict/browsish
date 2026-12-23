@@ -25,18 +25,12 @@ resolve_chromium_dir() {
 }
 
 resolve_cc_wrapper() {
-  if [ "${BROWSISH_CC_WRAPPER:-}" = "none" ]; then
+  # Default to no compiler wrapper so Chromium keeps Clang C++ modules and PCHs
+  # enabled; set BROWSISH_CC_WRAPPER=ccache to opt in explicitly.
+  if [ -z "${BROWSISH_CC_WRAPPER:-}" ] || [ "${BROWSISH_CC_WRAPPER}" = "none" ]; then
     return
   fi
-  if [ -n "${BROWSISH_CC_WRAPPER:-}" ]; then
-    printf '%s\n' "$BROWSISH_CC_WRAPPER"
-    return
-  fi
-  if command -v ccache >/dev/null 2>&1; then
-    printf 'ccache\n'
-  elif command -v sccache >/dev/null 2>&1; then
-    printf 'sccache\n'
-  fi
+  printf '%s\n' "$BROWSISH_CC_WRAPPER"
 }
 
 CHROOT="$(resolve_chromium_dir)"
