@@ -2,10 +2,10 @@ use crate::platform::{EvalCallback, NavState, ScreenshotCallback};
 use crate::protocol::ScreenshotFormat;
 use base64::Engine as _;
 use gtk::prelude::*;
-use javascriptcore_rs::ValueExt as _;
+use javascriptcore::ValueExt as _;
 use serde_json::{Map, Value};
 use std::sync::Mutex;
-use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebViewExt as _};
+use webkit2gtk::{SettingsExt as _, SnapshotOptions, SnapshotRegion, WebViewExt};
 use wry::{WebView, WebViewExtUnix};
 
 pub struct PlatformTabState {
@@ -50,7 +50,7 @@ pub fn configure_popup_webview(_webview: &WebView) {}
 
 pub fn configure_tab_webview(webview: &WebView) {
     let wk = webview.webview();
-    if let Some(settings) = wk.settings() {
+    if let Some(settings) = WebViewExt::settings(&wk) {
         settings.set_enable_developer_extras(true);
         settings.set_enable_fullscreen(true);
     }
@@ -152,15 +152,14 @@ pub fn platform_evaluate_in_tab(
                 Ok(val) => {
                     if val.is_null() || val.is_undefined() {
                         callback(Ok(Value::Null));
-                    } else if let Some(s) = val.to_str() {
+                    } else {
+                        let s = val.to_str();
                         match serde_json::from_str::<Value>(s.as_str()) {
                             Ok(v) => callback(Ok(v)),
                             Err(e) => callback(Err(format!(
                                 "The result in tab {tab_id} is not JSON-serializable: {e}"
                             ))),
                         }
-                    } else {
-                        callback(Ok(Value::Null));
                     }
                 }
                 Err(err) => callback(Err(format!("JavaScript exception in tab {tab_id}: {err}"))),
@@ -193,9 +192,18 @@ pub fn platform_capture_screenshot(
                     return;
                 }
             };
-            let width = surface.width();
-            let height = surface.height();
-            let Some(pixbuf) = gdk::pixbuf_get_from_surface(&surface, 0, 0, width, height) else {
+            let img = match gdk::cairo::ImageSurface::try_from(surface) {
+                Ok(img) => img,
+                Err(_) => {
+                    callback(Err(format!(
+                        "Screenshot surface was not an image surface for tab {tab_id}"
+                    )));
+                    return;
+                }
+            };
+            let width = img.width();
+            let height = img.height();
+            let Some(pixbuf) = gdk::pixbuf_get_from_surface(&img, 0, 0, width, height) else {
                 callback(Err(format!("Screenshot produced no image data for tab {tab_id}")));
                 return;
             };
