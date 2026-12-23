@@ -12,6 +12,7 @@ export type {
   AgentChannel,
   BrowserPlatform,
   BrowserTabs,
+  BrowsishWebAuthResult,
   FrameCallResult,
   HostDistribution,
   KeyValueStorage,

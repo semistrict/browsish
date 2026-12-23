@@ -25,6 +25,7 @@ import {
   handleBouncerRequest,
   MCP_RESOURCE_PATH,
   mcpBearerResource,
+  resolveLoopinOrigin,
 } from "@browsish/control-plane/bouncer";
 import {
   INSTANCE_ID_RE,
@@ -49,7 +50,11 @@ import {
   withoutDeviceCredentials,
   type Admission,
 } from "@browsish/control-plane/device_grants";
-import { handleHandoffRequest, isHandoffPath } from "@browsish/control-plane/handoff";
+import {
+  handleHandoffRequest,
+  isHandoffPath,
+  parseHandoffExtensionIds,
+} from "@browsish/control-plane/handoff";
 import {
   parseIspEgressPool,
   toPublicIspPeer,
@@ -1723,14 +1728,21 @@ export class GcpControlPlaneRouter {
       const issuerHost = new URL(this.config.BOUNCER_ISSUER || "https://bouncer.semistrict.com").host;
       const user = await this.getSessionUser(request);
       if (!user) {
-        const authErr = friendlyAuthError(url.searchParams.get("bouncer_error"));
+        const bouncerError = url.searchParams.get("bouncer_error");
+        const authErr = friendlyAuthError(bouncerError);
         const returnTo = url.searchParams.get("return_to") || "/";
+        const bouncer = bouncerClientFor(this.config, origin);
+        const extensionIds = resolveLoopinOrigin(this.config, origin, bouncer.privateApp)
+          ? parseHandoffExtensionIds(this.config.handoffCorsOrigins)
+          : [];
         return renderLoginPage({
           issuerHost,
           waitlist: (this.config.BOUNCER_WAITLIST || "").toLowerCase() === "true",
           newUserLimitMinutes: this.config.newUserLimitMinutes,
           errorMessage: authErr,
           returnTo,
+          extensionIds,
+          autoAuth: !bouncerError && !url.searchParams.has("signed_out"),
         });
       }
       if (user.waitlisted) {

@@ -97,6 +97,7 @@ import {
 import {
   handleHandoffRequest,
   isHandoffPath,
+  parseHandoffExtensionIds,
   type HandoffBackend,
 } from "@browsish/control-plane/handoff";
 import { downloadPreflight, serveR2Download, type SignedDownload } from "@browsish/control-plane/r2_download";
@@ -6005,6 +6006,11 @@ async function serveInstance(params: {
   });
 }
 
+function autoAuthExtensionIds(env: Env, url: URL, bouncer: BouncerClient): string[] {
+  if (!resolveLoopinOrigin(env, url.origin, bouncer.privateApp)) return [];
+  return parseHandoffExtensionIds(env.HANDOFF_CORS_ORIGINS);
+}
+
 /**
  * /admin/reports: the problem report list, one report, its files, its status, and a replay of
  * its recording in the admin's own browser (whose client serves replay.html). Admins only.
@@ -6027,6 +6033,8 @@ async function serveAdminReports(
         newUserLimitMinutes: parseNewUserLimitMinutes(env.BROWSISH_NEW_USER_LIMIT_MINUTES),
         errorMessage: null,
         returnTo: url.pathname + url.search,
+        extensionIds: autoAuthExtensionIds(env, url, bouncer),
+        autoAuth: !url.searchParams.has("bouncer_error") && !url.searchParams.has("signed_out"),
       }),
     );
   }
@@ -6373,6 +6381,7 @@ export default {
             resolved.setCookie,
           );
         }
+        const bouncerError = url.searchParams.get("bouncer_error");
         return appendSetCookie(
           renderLoginPage({
             issuerHost,
@@ -6380,11 +6389,13 @@ export default {
             newUserLimitMinutes: parseNewUserLimitMinutes(env.BROWSISH_NEW_USER_LIMIT_MINUTES),
             // A failed sign-in lands here (web.errorPath) with `bouncer_error` and `return_to`
             errorMessage: friendlyAuthError(
-              url.searchParams.get("bouncer_error") ?? (resolved.ended ? "session_ended" : null),
+              bouncerError ?? (resolved.ended ? "session_ended" : null),
             ),
             returnTo:
               url.searchParams.get("return_to") ??
               (targetUrl ? `/b/?url=${encodeURIComponent(targetUrl)}` : undefined),
+            extensionIds: autoAuthExtensionIds(env, url, bouncer),
+            autoAuth: !bouncerError && !url.searchParams.has("signed_out"),
           }),
           resolved.setCookie,
         );

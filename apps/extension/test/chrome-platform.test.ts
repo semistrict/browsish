@@ -1,13 +1,23 @@
 import { EXTENSION_STORE_URL } from "@loopin/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BROWSISH_HANDOFF_PROGRESS_MESSAGE } from "../src/chrome-messages";
+import {
+  BROWSISH_AUTH_HANDOFF_MESSAGE,
+  BROWSISH_HANDOFF_PROGRESS_MESSAGE,
+} from "../src/chrome-messages";
 import { createChromePlatform } from "../src/chrome-platform";
 import { PENDING_HANDOFF_STORAGE_KEY } from "../src/session-export";
 
-type MessageListener = (message: unknown, sender: { tab?: { id?: number } }, sendResponse: (r: unknown) => void) => unknown;
+type MessageSenderStub = {
+  tab?: { id?: number; incognito?: boolean };
+  origin?: string;
+  url?: string;
+  frameId?: number;
+};
+type MessageListener = (message: unknown, sender: MessageSenderStub, sendResponse: (r: unknown) => void) => unknown;
 
 function stubChrome() {
   const messageListeners = new Set<MessageListener>();
+  const externalMessageListeners = new Set<MessageListener>();
   const permissionAddedListeners = new Set<(permissions: { origins?: string[] }) => void>();
   const tabReplacedListeners = new Set<(addedTabId: number, removedTabId: number) => void>();
   const chromeStub = {
@@ -15,6 +25,10 @@ function stubChrome() {
       onMessage: {
         addListener: (l: MessageListener) => messageListeners.add(l),
         removeListener: (l: MessageListener) => messageListeners.delete(l),
+      },
+      onMessageExternal: {
+        addListener: (l: MessageListener) => externalMessageListeners.add(l),
+        removeListener: (l: MessageListener) => externalMessageListeners.delete(l),
       },
       getManifest: () => ({ action: { default_title: "loopin — Control Active Tab" } }),
       getURL: vi.fn((path: string) => `chrome-extension://ext-id/${path}`),
@@ -62,9 +76,14 @@ function stubChrome() {
   };
   vi.stubGlobal("chrome", chromeStub);
   /** Delivers a runtime message the way Chrome does: to every listener, collecting responses. */
-  const deliver = (message: unknown, sender: { tab?: { id?: number } } = {}) => {
+  const deliver = (message: unknown, sender: MessageSenderStub = {}) => {
     const responses: unknown[] = [];
     const keptOpen = [...messageListeners].map((l) => l(message, sender, (r) => responses.push(r)));
+    return { responses, keptOpen };
+  };
+  const deliverExternal = (message: unknown, sender: MessageSenderStub = {}) => {
+    const responses: unknown[] = [];
+    const keptOpen = [...externalMessageListeners].map((l) => l(message, sender, (r) => responses.push(r)));
     return { responses, keptOpen };
   };
   const emitPermissionsAdded = (origins: string[] = []) => {
@@ -73,7 +92,15 @@ function stubChrome() {
   const emitTabReplaced = (addedTabId: number, removedTabId: number) => {
     for (const l of tabReplacedListeners) l(addedTabId, removedTabId);
   };
-  return { chromeStub, deliver, messageListeners, emitPermissionsAdded, emitTabReplaced };
+  return {
+    chromeStub,
+    deliver,
+    deliverExternal,
+    messageListeners,
+    externalMessageListeners,
+    emitPermissionsAdded,
+    emitTabReplaced,
+  };
 }
 
 afterEach(() => {
@@ -315,6 +342,7 @@ describe("Chrome platform", () => {
     expect(platform.captureTabSession).toBeUndefined();
     expect(platform.openBrowsishHandoffTab).toBeUndefined();
     expect(platform.channel.onStopRequested).toBeUndefined();
+    expect(platform.channel.onBrowsishAuthRequest).toBeUndefined();
     expect(platform.externalAuth).toBeDefined();
 
     const session = await platform.externalAuth!.fetchSession();
@@ -336,5 +364,67 @@ describe("Chrome platform", () => {
       accessToken: "delegated-loopin-tok",
       expiresAt,
     });
+  });
+
+  it("handles external Browsish auth handoff messages from top-level non-incognito tabs only", async () => {
+    const { deliverExternal, externalMessageListeners } = stubChrome();
+    const platform = createChromePlatform();
+    const seenOrigins: string[] = [];
+    const unsubscribe = platform.channel.onBrowsishAuthRequest!(async (origin) => {
+      seenOrigins.push(origin);
+      return { ok: true, code: "bhc_ext_123" };
+    });
+
+    // Unrelated external messages are ignored
+    const unrelated = deliverExternal(
+      { type: "something_else" },
+      { origin: "https://browsish.semistrict.com", frameId: 0 },
+    );
+    expect(unrelated.keptOpen).toEqual([false]);
+    expect(unrelated.responses).toEqual([]);
+    expect(seenOrigins).toEqual([]);
+
+    // Incognito tabs are refused without invoking the handler
+    const incog = deliverExternal(
+      { type: BROWSISH_AUTH_HANDOFF_MESSAGE },
+      { origin: "https://browsish.semistrict.com", frameId: 0, tab: { id: 1, incognito: true } },
+    );
+    expect(incog.keptOpen).toEqual([false]);
+    expect(incog.responses).toEqual([{ ok: false, reason: "not_signed_in" }]);
+
+    // Non-top-level subframes are refused
+    const subframe = deliverExternal(
+      { type: BROWSISH_AUTH_HANDOFF_MESSAGE },
+      { origin: "https://browsish.semistrict.com", frameId: 2, tab: { id: 1, incognito: false } },
+    );
+    expect(subframe.keptOpen).toEqual([false]);
+    expect(subframe.responses).toEqual([{ ok: false, reason: "origin_mismatch" }]);
+
+    // Top-level Browsish tab forwards sender.origin and keeps channel open for async code
+    const ok = deliverExternal(
+      { type: BROWSISH_AUTH_HANDOFF_MESSAGE },
+      { origin: "https://browsish.semistrict.com", frameId: 0, tab: { id: 2, incognito: false } },
+    );
+    expect(ok.keptOpen).toEqual([true]);
+    await vi.waitFor(() => {
+      expect(ok.responses).toEqual([{ ok: true, code: "bhc_ext_123" }]);
+    });
+    expect(seenOrigins).toEqual(["https://browsish.semistrict.com"]);
+
+    // Falls back to sender.url when sender.origin is omitted
+    const fromUrl = deliverExternal(
+      { type: BROWSISH_AUTH_HANDOFF_MESSAGE },
+      { url: "https://browsish.semistrict.com/b/", frameId: 0 },
+    );
+    await vi.waitFor(() => {
+      expect(fromUrl.responses).toEqual([{ ok: true, code: "bhc_ext_123" }]);
+    });
+    expect(seenOrigins).toEqual([
+      "https://browsish.semistrict.com",
+      "https://browsish.semistrict.com",
+    ]);
+
+    unsubscribe();
+    expect(externalMessageListeners.size).toBe(0);
   });
 });

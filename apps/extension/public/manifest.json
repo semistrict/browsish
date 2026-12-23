@@ -10,6 +10,9 @@
     "sandbox": "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-eval'; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none';"
   },
   "optional_host_permissions": ["*://*/*"],
+  "externally_connectable": {
+    "matches": ["https://browsish.semistrict.com/*"]
+  },
   "action": {
     "default_title": "loopin — Control Active Tab",
     "default_popup": "popup.html",

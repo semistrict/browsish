@@ -91,6 +91,7 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     web: {
       basePath: "/auth",
       errorPath: "/",
+      afterLogoutPath: "/?signed_out=1",
       deviceLogin: true,
       additionalResources: ["https://loopin.semistrict.com"],
       protectedResource: {
@@ -363,7 +364,9 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
     new Request(`${ORIGIN}/auth/logout`, { method: "POST", headers: { cookie, origin: ORIGIN } }),
   );
   assert.equal(logout.status, 303);
-  assert.equal(new URL(logout.headers.get("Location"), ORIGIN).pathname, "/");
+  const logoutLocation = new URL(logout.headers.get("Location"), ORIGIN);
+  assert.equal(logoutLocation.pathname, "/");
+  assert.equal(logoutLocation.searchParams.get("signed_out"), "1");
   assert.deepEqual(bouncer.revoked, ["rt_1"]);
   assert.match(cookieHeader(logout), /__Host-bouncer_session=(;|$)/);
 }
@@ -658,6 +661,25 @@ const envWith = (extra = {}) => ({ BOUNCER_ORIGIN_SEED: originKey.seed, ...extra
   assert.ok(returnHtml.includes('data-return-to="https://browsish.example.com/i/b/?x=&quot;&gt;&lt;script&gt;"'));
   assert.equal(friendlyAuthError("expired_token"), "The sign-in code expired before it was approved. Please sign in again.");
   assert.equal(friendlyAuthError(null), null);
+
+  // Extension auto-auth script: embedded when extensionIds provided and autoAuth not disabled
+  assert.ok(!loginHtml.includes("browsish_auth_handoff"), "no auto-auth script when extensionIds omitted");
+  const autoAuthHtml = await renderLoginPage({
+    issuerHost: "bouncer.semistrict.com",
+    waitlist: false,
+    returnTo: "/b/",
+    extensionIds: ["bckkdkglbcghhkppcpdigcpgjccdggig"],
+  }).text();
+  assert.ok(autoAuthHtml.includes("browsish_auth_handoff"));
+  assert.ok(autoAuthHtml.includes("bckkdkglbcghhkppcpdigcpgjccdggig"));
+  assert.ok(autoAuthHtml.includes("/auth/handoff?"));
+  const disabledAutoAuthHtml = await renderLoginPage({
+    issuerHost: "bouncer.semistrict.com",
+    waitlist: false,
+    extensionIds: ["bckkdkglbcghhkppcpdigcpgjccdggig"],
+    autoAuth: false,
+  }).text();
+  assert.ok(!disabledAutoAuthHtml.includes("browsish_auth_handoff"));
 
   const session = {
     sub: "usr_1234567890abcdef",

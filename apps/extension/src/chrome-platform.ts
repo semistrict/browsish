@@ -7,6 +7,7 @@ import {
   type AgentResponse,
   type BrowserPlatform,
   type BrowsishHandoffProgress,
+  type BrowsishWebAuthResult,
   type DelegatedSession,
   type HostDistribution,
   type PageScripting,
@@ -21,7 +22,10 @@ import {
 import { evaluateSnapshot } from "./evaluation/host";
 import { detectBrowserName } from "./browser-name";
 import { classifyChromeError, isTransientNavigationError } from "./chrome-errors";
-import { BROWSISH_HANDOFF_PROGRESS_MESSAGE } from "./chrome-messages";
+import {
+  BROWSISH_AUTH_HANDOFF_MESSAGE,
+  BROWSISH_HANDOFF_PROGRESS_MESSAGE,
+} from "./chrome-messages";
 import { toTabChange, toTabInfo } from "./chrome-tabs";
 import { captureChromeTabSession, claimPendingBrowsishHandoff } from "./session-export";
 import { applyToolbarIcon } from "./toolbar-icon";
@@ -398,6 +402,54 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
       ...(embeddedBrowsish
         ? {}
         : {
+            onBrowsishAuthRequest(
+              handler: (origin: string) => Promise<BrowsishWebAuthResult>,
+            ) {
+              if (!chrome.runtime?.onMessageExternal) return () => undefined;
+              const onExternal = (
+                message: unknown,
+                sender: chrome.runtime.MessageSender,
+                sendResponse: (response: BrowsishWebAuthResult) => void,
+              ) => {
+                if (
+                  !message ||
+                  typeof message !== "object" ||
+                  (message as { type?: unknown }).type !== BROWSISH_AUTH_HANDOFF_MESSAGE
+                ) {
+                  return false;
+                }
+                if (sender.tab?.incognito) {
+                  sendResponse({ ok: false, reason: "not_signed_in" });
+                  return false;
+                }
+                if (sender.frameId !== undefined && sender.frameId !== 0) {
+                  sendResponse({ ok: false, reason: "origin_mismatch" });
+                  return false;
+                }
+                let senderOrigin: string | null = null;
+                if (typeof sender.origin === "string" && sender.origin && sender.origin !== "null") {
+                  senderOrigin = sender.origin;
+                } else if (typeof sender.url === "string") {
+                  try {
+                    const parsed = new URL(sender.url).origin;
+                    senderOrigin = parsed === "null" ? null : parsed;
+                  } catch {
+                    senderOrigin = null;
+                  }
+                }
+                if (!senderOrigin) {
+                  sendResponse({ ok: false, reason: "origin_mismatch" });
+                  return false;
+                }
+                void handler(senderOrigin).then(
+                  (result) => sendResponse(result),
+                  () => sendResponse({ ok: false, reason: "error" }),
+                );
+                return true;
+              };
+              chrome.runtime.onMessageExternal.addListener(onExternal);
+              return () => chrome.runtime.onMessageExternal.removeListener(onExternal);
+            },
             onStopRequested(listener: (tabId: number) => void) {
               const onMessage = (
                 message: RuntimeMessage,

@@ -6,6 +6,7 @@ export const HANDOFF_PUBKEY_PATH = "/api/handoff/pubkey";
 export const HANDOFF_SESSION_PATH = "/api/handoff/session";
 export const DEFAULT_HANDOFF_CORS_ORIGIN =
   "chrome-extension://bckkdkglbcghhkppcpdigcpgjccdggig";
+const CHROME_EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/([a-p]{32})$/;
 export const HANDOFF_MAX_PAYLOAD_BYTES = 32 * 1024 * 1024;
 
 export interface HandoffBouncerVerifier {
@@ -47,6 +48,16 @@ export function parseHandoffCorsOrigins(raw: string | undefined): string[] {
     }
   }
   return out.length > 0 ? out : [DEFAULT_HANDOFF_CORS_ORIGIN];
+}
+
+/** Extracts Chrome extension IDs from `HANDOFF_CORS_ORIGINS` (defaulting to the published Loopin extension). */
+export function parseHandoffExtensionIds(raw: string | undefined): string[] {
+  const ids: string[] = [];
+  for (const origin of parseHandoffCorsOrigins(raw)) {
+    const match = CHROME_EXTENSION_ORIGIN_RE.exec(origin);
+    if (match) ids.push(match[1]);
+  }
+  return ids;
 }
 
 export function handoffCorsHeaders(

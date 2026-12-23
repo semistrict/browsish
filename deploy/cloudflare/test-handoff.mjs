@@ -11,6 +11,7 @@ import {
   HANDOFF_MAX_PAYLOAD_BYTES,
   handleHandoffRequest,
   parseHandoffCorsOrigins,
+  parseHandoffExtensionIds,
 } from "@browsish/control-plane/handoff";
 import {
   generateMlDsa65KeyPair,
@@ -89,6 +90,13 @@ test("parseHandoffCorsOrigins defaults to Loopin extension and parses comma list
       "chrome-extension://aaa, https://dev.example.com , chrome-extension://aaa",
     ),
     ["chrome-extension://aaa", "https://dev.example.com"],
+  );
+  assert.deepEqual(parseHandoffExtensionIds(undefined), ["bckkdkglbcghhkppcpdigcpgjccdggig"]);
+  assert.deepEqual(
+    parseHandoffExtensionIds(
+      "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, https://dev.example.com, chrome-extension://notvalid",
+    ),
+    ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
   );
 });
 

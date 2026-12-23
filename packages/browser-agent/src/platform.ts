@@ -180,9 +180,21 @@ export interface ToolbarIndicator {
 // Messaging
 // -----------------------------------------------------------------------------
 
+export type BrowsishWebAuthResult =
+  | { ok: true; code: string }
+  | { ok: false; reason: "not_signed_in" | "not_delegated" | "origin_mismatch" | "error" };
+
 export interface AgentChannel {
   /** Routes every request from the popup UI to `handler` and delivers its response back. */
   onRequest(handler: (request: AgentRequest) => Promise<AgentResponse>): Unsubscribe;
+  /**
+   * Optional (Chrome extension): handles external web sign-in handoff requests from Browsish
+   * (`chrome.runtime.onMessageExternal` via `externally_connectable`). `origin` is the
+   * browser-verified top-level sender origin, never trusted from page message payloads.
+   */
+  onBrowsishAuthRequest?(
+    handler: (origin: string) => Promise<BrowsishWebAuthResult>,
+  ): Unsubscribe;
   /**
    * Fires when the user pressed Stop in the page overlay of `tabId`. Only `"chosen"` hosts have
    * one (see `pageRuntimeViteConfig`); `"everyTab"` hosts leave this out. The overlay dispatches

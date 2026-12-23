@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrowsishHandoffProgress } from "../src/agent-api";
 import { startAgent, type Agent } from "../src/core/agent";
 import { PAGE_RUNTIME_VERSION } from "../src/page/runtime-api";
+import type { BrowsishWebAuthResult } from "../src/platform";
 import type { DeviceSession } from "../src/state/store";
 import { FakeBrowser } from "./fake-browser";
 import { FakeWebSocket } from "./fake-websocket";
@@ -708,5 +709,94 @@ describe("Browsish E2EE session handoff", () => {
     expect(browser.createdTabs).toEqual([
       `${BROWSISH_URL}/auth/handoff?code=bhc_web_handoff_123&return_to=%2Fb%2F`,
     ]);
+  });
+
+  it("mints single-use web handoff codes for same-browser Browsish auto-auth and rejects invalid callers/states", async () => {
+    const browser = new FakeBrowser("activeTab", PAGE_RUNTIME_VERSION);
+    const delegatedLoopinSession: DeviceSession = {
+      ...makeDeviceSession("bat_loopin"),
+      refreshToken: "brt_loopin_auto",
+      delegatedResources: [BROWSISH_URL],
+    };
+    browser.storageData.set("loopin_bouncer_session", delegatedLoopinSession);
+
+    let authHandler: ((origin: string) => Promise<BrowsishWebAuthResult>) | null = null;
+    const platform = {
+      ...browser.platform,
+      channel: {
+        ...browser.platform.channel,
+        onBrowsishAuthRequest(handler: (origin: string) => Promise<BrowsishWebAuthResult>) {
+          authHandler = handler;
+          return () => {
+            authHandler = null;
+          };
+        },
+      },
+    };
+
+    let codeSeq = 0;
+    let failNextExchange = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "https://bouncer.example.com/oauth/token") {
+          if (failNextExchange) {
+            return Response.json({ error: "invalid_grant" }, { status: 400 });
+          }
+          const form = new URLSearchParams(String(init?.body ?? ""));
+          expect(form.get("grant_type")).toBe("urn:ietf:params:oauth:grant-type:token-exchange");
+          expect(form.get("client_id")).toBe("https://loopin.example.com");
+          expect(form.get("subject_token")).toBe("brt_loopin_auto");
+          expect(form.get("resource")).toBe(BROWSISH_URL);
+          expect(form.get("requested_token_type")).toBe("urn:bouncer:token-type:handoff_code");
+          codeSeq += 1;
+          return Response.json({
+            access_token: `bhc_auto_${codeSeq}`,
+            issued_token_type: "urn:bouncer:token-type:handoff_code",
+            token_type: "N_A",
+            expires_in: 60,
+            scope: "openid offline_access",
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    agent = startAgent(platform, {
+      backendUrl: "https://loopin.example.com",
+      bouncerIssuer: "https://bouncer.example.com",
+      browsishUrl: BROWSISH_URL,
+    });
+    await agent.ready;
+    expect(authHandler).not.toBeNull();
+
+    // Happy path: mints a fresh single-use code on each call
+    expect(await authHandler!(BROWSISH_URL)).toEqual({ ok: true, code: "bhc_auto_1" });
+    expect(await authHandler!(`${BROWSISH_URL}/`)).toEqual({ ok: true, code: "bhc_auto_2" });
+
+    // Origin mismatch is rejected before touching storage or Bouncer
+    expect(await authHandler!("https://evil.example.com")).toEqual({
+      ok: false,
+      reason: "origin_mismatch",
+    });
+
+    // Bouncer failure surfaces cleanly without throwing
+    failNextExchange = true;
+    expect(await authHandler!(BROWSISH_URL)).toEqual({ ok: false, reason: "error" });
+    failNextExchange = false;
+
+    // Local mode refuses cloud auto-auth even if a cloud session remains stored
+    browser.storageData.set("loopin_connection_mode", "local");
+    expect(await authHandler!(BROWSISH_URL)).toEqual({ ok: false, reason: "not_signed_in" });
+    browser.storageData.delete("loopin_connection_mode");
+
+    // Non-delegated session refuses cleanly
+    browser.storageData.set("loopin_bouncer_session", makeDeviceSession("bat_no_deleg"));
+    expect(await authHandler!(BROWSISH_URL)).toEqual({ ok: false, reason: "not_delegated" });
+
+    // Signed-out extension refuses cleanly
+    browser.storageData.delete("loopin_bouncer_session");
+    expect(await authHandler!(BROWSISH_URL)).toEqual({ ok: false, reason: "not_signed_in" });
   });
 });

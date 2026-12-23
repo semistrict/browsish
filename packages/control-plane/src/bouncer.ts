@@ -197,6 +197,7 @@ export function resolveBouncerConfig(env: BouncerEnv, origin: string): BouncerCo
     web: {
       basePath: AUTH_BASE_PATH,
       errorPath: SIGN_IN_ERROR_PATH,
+      afterLogoutPath: "/?signed_out=1",
       deviceLogin: true,
       ...(trustedClients.length > 0 ? { additionalResources: trustedClients } : {}),
       ...(privateApp

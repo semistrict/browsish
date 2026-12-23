@@ -482,4 +482,149 @@ describe("Real Chrome extension E2E (--load-extension in Chromium)", () => {
     },
     30_000,
   );
+
+  it(
+    "auto-authenticates a Browsish sign-in page opened in the same Chromium browser via externally_connectable",
+    async () => {
+      const tokenRequests: Array<Record<string, string>> = [];
+      const bouncerServer = createServer((req, res) => {
+        if (req.method === "POST" && req.url === "/oauth/token") {
+          const chunks: Buffer[] = [];
+          req.on("data", (chunk) => chunks.push(chunk as Buffer));
+          req.on("end", () => {
+            const form = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+            tokenRequests.push(Object.fromEntries(form.entries()));
+            res.writeHead(200, {
+              "content-type": "application/json",
+              "access-control-allow-origin": "*",
+            });
+            res.end(
+              JSON.stringify({
+                access_token: "bhc_e2e_auto_auth_1",
+                issued_token_type: "urn:bouncer:token-type:handoff_code",
+                token_type: "N_A",
+                expires_in: 60,
+                scope: "openid offline_access",
+              }),
+            );
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end("not found");
+      });
+      await new Promise<void>((r) => bouncerServer.listen(0, "127.0.0.1", r));
+      const bouncerAddr = bouncerServer.address();
+      if (!bouncerAddr || typeof bouncerAddr === "string") throw new Error("Expected numeric port");
+      const bouncerOrigin = `http://127.0.0.1:${bouncerAddr.port}`;
+
+      const handoffHits: Array<{ code: string | null; returnTo: string | null }> = [];
+      let extIdForPage = "";
+      const browsishServer = createServer((req, res) => {
+        const u = new URL(req.url ?? "/", "http://localhost");
+        if (u.pathname === "/auth/handoff") {
+          handoffHits.push({
+            code: u.searchParams.get("code"),
+            returnTo: u.searchParams.get("return_to"),
+          });
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.end(`<!doctype html><html><body><h1 id="result">Signed in</h1></body></html>`);
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html><body>
+          <a id="signin" href="/auth/login" data-return-to="/b/">Sign in</a>
+          <p id="signin-hint"></p>
+          <script>
+            (() => {
+              const params = new URLSearchParams(location.search);
+              if (params.has("signed_out") || params.has("bouncer_error")) return;
+              chrome.runtime.sendMessage(${JSON.stringify(extIdForPage)}, { type: "browsish_auth_handoff" }, (res) => {
+                if (chrome.runtime.lastError || !res || !res.ok || !res.code) return;
+                location.replace("/auth/handoff?" + new URLSearchParams({ code: res.code, return_to: "/b/" }));
+              });
+            })();
+          </script>
+        </body></html>`);
+      });
+      await new Promise<void>((r) => browsishServer.listen(0, "127.0.0.1", r));
+      const browsishAddr = browsishServer.address();
+      if (!browsishAddr || typeof browsishAddr === "string") throw new Error("Expected numeric port");
+      const browsishOrigin = `http://localhost:${browsishAddr.port}`;
+
+      const autoAuthExtDir = mkdtempSync(join(tmpdir(), "loopin-ext-auto-auth-"));
+      try {
+        const root = resolve(import.meta.dirname, "..");
+        await build({
+          root,
+          configFile: join(root, "vite.config.ts"),
+          logLevel: "silent",
+          define: {
+            "import.meta.env.VITE_BACKEND_URL": JSON.stringify("http://localhost:18787"),
+            "import.meta.env.VITE_BOUNCER_ISSUER": JSON.stringify(bouncerOrigin),
+            "import.meta.env.VITE_BROWSISH_URL": JSON.stringify(browsishOrigin),
+          },
+          build: { outDir: autoAuthExtDir, emptyOutDir: true, sourcemap: false },
+        });
+        const manifestPath = join(autoAuthExtDir, "manifest.json");
+        const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+        manifest.externally_connectable = { matches: ["http://localhost/*"] };
+        writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+        const { ctx, sw, extId, cleanup } = await launchExtension(autoAuthExtDir);
+        extIdForPage = extId;
+        try {
+          await sw.evaluate(
+            async ({ browsish }) => {
+              await chrome.storage.local.set({
+                loopin_bouncer_session: {
+                  kind: "device",
+                  user: {
+                    sub: "u_e2e_auto",
+                    role: "member",
+                    roles: ["member"],
+                    permissions: [],
+                    appRole: "member",
+                    isAdmin: false,
+                    waitlisted: false,
+                    act: null,
+                  },
+                  accessToken: "bat_e2e_auto",
+                  refreshToken: "brt_e2e_auto",
+                  expiresAt: Date.now() + 3_600_000,
+                  deviceCert: "mock.cert",
+                  deviceId: "dev_e2e_auto",
+                  deviceCertExp: Math.floor(Date.now() / 1000) + 86_400,
+                  fingerprint: "1111-2222-3333-4444-5555",
+                  delegatedResources: [browsish],
+                },
+              });
+            },
+            { browsish: browsishOrigin },
+          );
+
+          const page = await ctx.newPage();
+          await page.goto(`${browsishOrigin}/`, { waitUntil: "load" });
+          await page.locator("#result").waitFor({ timeout: 10_000 });
+          expect(await page.locator("#result").textContent()).toBe("Signed in");
+          expect(handoffHits).toEqual([{ code: "bhc_e2e_auto_auth_1", returnTo: "/b/" }]);
+          expect(tokenRequests).toEqual([
+            expect.objectContaining({
+              grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+              subject_token: "brt_e2e_auto",
+              resource: browsishOrigin,
+              requested_token_type: "urn:bouncer:token-type:handoff_code",
+            }),
+          ]);
+        } finally {
+          await cleanup();
+        }
+      } finally {
+        bouncerServer.close();
+        browsishServer.close();
+        rmSync(autoAuthExtDir, { recursive: true, force: true });
+      }
+    },
+    45_000,
+  );
 });

@@ -24,6 +24,7 @@ interface ChromeManifest {
   permissions?: string[];
   host_permissions?: string[];
   optional_host_permissions?: string[];
+  externally_connectable?: { matches?: string[] };
   background?: { service_worker?: string; type?: string };
 }
 
@@ -44,6 +45,9 @@ describe("Chrome MV3 manifest constraints", () => {
     expect(manifest.permissions?.toSorted()).toEqual(["activeTab", "alarms", "cookies", "offscreen", "scripting", "storage"]);
     expect(manifest.host_permissions).toBeUndefined();
     expect(manifest.optional_host_permissions).toEqual(["*://*/*"]);
+    expect(manifest.externally_connectable).toEqual({
+      matches: ["https://browsish.semistrict.com/*"],
+    });
     expect(manifest.background?.service_worker).toBe("background.js");
   });
 
@@ -94,6 +98,7 @@ describe("Chrome MV3 manifest constraints", () => {
     expect(browsish.permissions?.toSorted()).toEqual(["alarms", "offscreen", "scripting", "storage", "tabs"]);
     expect(browsish.host_permissions).toEqual(["*://*/*", "http://127.0.0.1:4748/*"]);
     expect(browsish.optional_host_permissions).toBeUndefined();
+    expect(browsish.externally_connectable).toBeUndefined();
     expect(browsish.key).toBe(manifest.key);
     expect(chromeExtensionId(browsish.key ?? "")).toBe(EXTENSION_ID);
     expect(browsish.sandbox?.pages).toEqual(["sandbox.html"]);

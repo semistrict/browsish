@@ -371,12 +371,108 @@ const DEVICE_SIGN_IN_SCRIPT = `
 })();
 `;
 
+/**
+ * Seamless sign-in via the Loopin Chrome extension when Browsish is opened in the same browser:
+ * asks the extension (`externally_connectable`, zero install-time host permissions) to mint a
+ * single-use Bouncer handoff code (`bhc_...`) from the user's existing Loopin session and
+ * redeems it at `/auth/handoff`. Silently falls back to the ordinary sign-in button whenever
+ * the extension is absent, signed out, not delegated, or after explicit sign-out / auth errors.
+ */
+function buildExtensionAutoAuthScript(extensionIds: readonly string[]): string {
+  const safeIdsJson = JSON.stringify([...extensionIds]).replace(/</g, "\\u003c");
+  return `
+(() => {
+  if (window.__BROWSISH_NATIVE__) return;
+  const runtime = window.chrome && window.chrome.runtime;
+  if (!runtime || typeof runtime.sendMessage !== "function") return;
+  const params = new URLSearchParams(location.search);
+  if (params.has("bouncer_error") || params.has("signed_out")) return;
+  const ATTEMPT_KEY = "browsish_ext_auto_auth_ts";
+  const COOLDOWN_MS = 15000;
+  try {
+    const prev = Number(sessionStorage.getItem(ATTEMPT_KEY) || "0");
+    if (prev && Date.now() - prev < COOLDOWN_MS) return;
+  } catch {}
+  const extIds = ${safeIdsJson};
+  if (!extIds.length) return;
+  const signIn = document.getElementById("signin");
+  const hint = document.getElementById("signin-hint");
+  const rawReturnTo = (signIn && signIn.dataset && signIn.dataset.returnTo) || "/";
+  function safeReturnTo(raw) {
+    try {
+      const u = new URL(raw || "/", location.origin);
+      if (u.origin !== location.origin) return "/";
+      return (u.pathname || "/") + u.search + u.hash;
+    } catch {
+      return "/";
+    }
+  }
+  let cancelled = false;
+  let showedHint = false;
+  if (signIn) {
+    signIn.addEventListener("click", () => { cancelled = true; });
+  }
+  const hintTimer = setTimeout(() => {
+    if (cancelled || !hint || hint.textContent) return;
+    hint.textContent = "Signing in via loopin extension…";
+    showedHint = true;
+  }, 120);
+  function clearHint() {
+    clearTimeout(hintTimer);
+    if (showedHint && hint) {
+      hint.textContent = "";
+      showedHint = false;
+    }
+  }
+  function ask(extId) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = setTimeout(() => finish(null), 5000);
+      try {
+        runtime.sendMessage(extId, { type: "browsish_auth_handoff" }, (res) => {
+          const _err = runtime.lastError;
+          if (_err) return finish(null);
+          finish(res && res.ok === true && typeof res.code === "string" && res.code ? res.code : null);
+        });
+      } catch {
+        finish(null);
+      }
+    });
+  }
+  (async () => {
+    for (const extId of extIds) {
+      if (cancelled) return clearHint();
+      const code = await ask(extId);
+      if (cancelled) return clearHint();
+      if (code) {
+        try { sessionStorage.setItem(ATTEMPT_KEY, String(Date.now())); } catch {}
+        location.replace("/auth/handoff?" + new URLSearchParams({
+          code,
+          return_to: safeReturnTo(rawReturnTo),
+        }));
+        return;
+      }
+    }
+    clearHint();
+  })();
+})();
+`;
+}
+
 export function renderLoginPage(params: {
   issuerHost: string;
   waitlist: boolean;
   newUserLimitMinutes?: number;
   errorMessage?: string | null;
   returnTo?: string;
+  extensionIds?: readonly string[];
+  autoAuth?: boolean;
 }): Response {
   const loginHref =
     params.returnTo && params.returnTo !== "/"
@@ -391,6 +487,10 @@ export function renderLoginPage(params: {
     : limitMins > 0
       ? `<p class="hint">Open access via ${escapeHtml(params.issuerHost)} — new accounts include ${limitMins} free browser minutes.</p>`
       : `<p class="hint">Passwordless email magic-link authentication via ${escapeHtml(params.issuerHost)}.</p>`;
+  const autoAuthScript =
+    params.autoAuth !== false && params.extensionIds && params.extensionIds.length > 0
+      ? `<script>${buildExtensionAutoAuthScript(params.extensionIds)}</script>`
+      : "";
 
   return renderCardPage({
     title: "sign in",
@@ -483,7 +583,7 @@ export function renderLoginPage(params: {
     </a>
     ${waitlistNote}
     <p class="hint"><a href="/privacy">Privacy</a></p>
-    <script>${DEVICE_SIGN_IN_SCRIPT}</script>`,
+    <script>${DEVICE_SIGN_IN_SCRIPT}</script>${autoAuthScript}`,
   });
 }
 

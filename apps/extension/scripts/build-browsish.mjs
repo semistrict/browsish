@@ -22,6 +22,7 @@ export function transformBrowsishManifest(baseManifest) {
   next.permissions = ["alarms", "tabs", "scripting", "storage", "offscreen"];
   next.host_permissions = ["*://*/*", "http://127.0.0.1:4748/*"];
   delete next.optional_host_permissions;
+  delete next.externally_connectable;
   if (next.action && typeof next.action === "object") {
     next.action.default_title = "loopin — Connected to Browsish";
   }
