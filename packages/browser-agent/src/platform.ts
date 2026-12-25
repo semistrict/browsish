@@ -109,6 +109,7 @@ export interface BrowserTabs {
   requestSiteAccess?(tabId: number): Promise<void>;
   /** Open the extension's permission UI only if this tab is still active. */
   showSiteAccessPopup?(tabId: number): Promise<void>;
+  /** Withdraws that request. Resolves too if there is none any more; rejects if it may still be shown. */
   cancelSiteAccessRequest?(tabId: number): Promise<void>;
   /** Loads `url` in the tab. Resolves once the navigation has started, not when it completes. */
   navigate(tabId: number, url: string): Promise<void>;
@@ -129,9 +130,9 @@ export interface CaptureStage {
    * Switches the tab's window to it, without focusing the window. This interrupts the user, so the
    * agent calls it only when asked to, and before measuring anything a capture will show, since a
    * page's layout can change as it becomes visible. Resolves to a function that switches back,
-   * unless the user has moved to another tab in the meantime.
+   * unless the user has moved to another tab in the meantime. Must not switch once `signal` aborts.
    */
-  show(tabId: number): Promise<() => Promise<void>>;
+  show(tabId: number, signal?: AbortSignal): Promise<() => Promise<void>>;
 }
 
 // -----------------------------------------------------------------------------
@@ -308,7 +309,7 @@ export interface BrowserPlatform {
    * where the host has a `captureStage`, it rejects unless the tab is on it. The agent hides its
    * overlay first. `quality` (0–100) applies to JPEG only.
    */
-  captureScreenshot(tabId: number, format: ScreenshotFormat, quality?: number): Promise<string>;
+  captureScreenshot(tabId: number, format: ScreenshotFormat, quality?: number, signal?: AbortSignal): Promise<string>;
   /**
    * Optional (Chrome extension): captures the tab's cookies, Web Storage, and IndexedDB in the
    * background once site permission is granted, so handoff survives popup dismissal.

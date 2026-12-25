@@ -124,6 +124,10 @@ export interface LoopinPageRuntime {
   done(label: string): RuntimeActionResult;
   syncRecent(kind: ActivityKind, at: number, label?: string, described?: boolean): RuntimeActionResult;
   setOverlayHidden(hidden: boolean): RuntimeActionResult;
+  /** Whether this frame's own site, which may differ from the tab's, is one of `hosts`. */
+  isOnSite(hosts: readonly string[]): boolean;
+  /** Fails what is under way in this frame with `reason`, before it does anything more. */
+  stopActions(reason: CommandError): RuntimeActionResult;
   /** Removes the overlay as sharing ends. The top frame says `farewell` to the user for a moment. */
   destroyOverlay(farewell?: string): RuntimeActionResult;
 }

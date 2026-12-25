@@ -48,6 +48,10 @@ export interface PageRuntimeClient {
   syncRecentActivity(tabId: number, kind: ActivityKind, at: number, label?: string, described?: boolean): Promise<void>;
   /** Hides or shows an overlay already on the page (across all frames), never injecting one. Best-effort. */
   setOverlayHidden(tabId: number, hidden: boolean): Promise<void>;
+  /** Whether any frame loopin has worked in is on one of `hosts`. Best-effort. */
+  hasFrameOn(tabId: number, hosts: readonly string[]): Promise<boolean>;
+  /** Fails what is under way in any frame with `reason`, before it does anything more. Best-effort. */
+  stopActions(tabId: number, reason: CommandError): Promise<void>;
   /**
    * Removes an overlay already on the page (across all frames) and ends what is waiting there. With
    * a `farewell`, the top frame shows that to the user for a moment, also if loopin never did
@@ -167,6 +171,15 @@ function bindToShare(
 
     async setOverlayHidden(tabId, hidden) {
       await callIfPresentAllFrames(tabId, "setOverlayHidden", [hidden]);
+    },
+
+    async hasFrameOn(tabId, hosts) {
+      const frames = await callIfPresentAllFrames(tabId, "isOnSite", [hosts]);
+      return frames.some(({ result }) => result === true);
+    },
+
+    async stopActions(tabId, reason) {
+      await callIfPresentAllFrames(tabId, "stopActions", [reason]);
     },
 
     async destroyOverlay(tabId, farewell) {

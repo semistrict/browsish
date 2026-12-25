@@ -2,7 +2,7 @@ import { formatTabShareId, type AccessRevokedResult, type CommandError } from "@
 import { grantsForSite, isOnHosts } from "../site-access";
 import type { AccessRemoval, LocalAttachedTab } from "../state/store";
 import type { AgentContext } from "./context";
-import type { DetachOptions, SharedTabs } from "./shared-tabs";
+import type { DetachOptions, DetachResult, SharedTabs } from "./shared-tabs";
 
 const MAX_REMEMBERED_REMOVALS = 5;
 
@@ -50,9 +50,16 @@ export function createAccessRevocation(
 
   const removed = async (
     what: Pick<AccessRevokedResult, "site" | "removedGrants">,
-    detached: readonly number[],
-    left: { savedGrants: string[]; tabs: readonly LocalAttachedTab[] },
+    { detached, stillAsking }: DetachResult,
+    grantsLeft: string[],
+    tabsLeft: readonly LocalAttachedTab[],
   ): Promise<RevocationOutcome> => {
+    if (stillAsking.length > 0) {
+      return refused(
+        "Access is removed, but the browser did not confirm that it withdrew its own request to the user for " +
+          "access, and accepting that would save a grant. Ask the user to dismiss the request in the toolbar.",
+      );
+    }
     const { browserPrefix } = await store.read();
     const shareId = (tabId: number) => formatTabShareId(browserPrefix ?? "0", tabId);
     return {
@@ -61,7 +68,7 @@ export function createAccessRevocation(
         type: "access_revoked",
         ...what,
         unsharedTabs: detached.map(shareId),
-        remaining: { savedGrants: left.savedGrants, sharedTabs: left.tabs.map((tab) => shareId(tab.tabId)) },
+        remaining: { savedGrants: grantsLeft, sharedTabs: tabsLeft.map((tab) => shareId(tab.tabId)) },
       },
     };
   };
@@ -104,36 +111,60 @@ export function createAccessRevocation(
 
         const isOnSite = (tab: LocalAttachedTab) =>
           isOnHosts(tab.url, hosts) || isOnHosts(tab.pendingSiteAccess?.site, hosts);
-        // Sharing ends first, so that commands under way fail with the reason rather than for want of access.
-        return sharedTabs.detachWhere(isOnSite, onBehalfOf(agent), async (detached, tabs) => {
-          // The user may have answered a prompt for the site meanwhile.
+        return sharedTabs.exclusively(async (tabs) => {
+          const gone: DetachResult = { detached: [], stillAsking: [] };
+          const detach = async (found: LocalAttachedTab[]) => {
+            const { detached, stillAsking } = await tabs.detach(found.map((tab) => tab.tabId), onBehalfOf(agent));
+            gone.detached.push(...detached);
+            gone.stillAsking.push(...stillAsking);
+          };
+
+          // Sharing ends first, so that commands under way fail with the reason rather than for want
+          // of access. Another tab may get to the site meanwhile, so this goes on until none is left.
+          let others = await tabs.list();
+          while (others.some(isOnSite)) {
+            await detach(others.filter(isOnSite));
+            others = await tabs.list();
+          }
+
+          // The user may have answered a request for the site by now, so the grants are read again.
           const { own } = grantsForSite(siteUrl, await savedGrants());
-          // The browser is asked below, whatever the removal itself says.
-          if (own.length > 0) await platform.tabs.removeGrantedOrigins?.(own).catch(() => undefined);
+          if (own.length > 0) {
+            await tabs.interruptOn(hosts);
+            // The browser is asked below, whatever the removal itself says.
+            await platform.tabs.removeGrantedOrigins?.(own).catch(() => undefined);
+            // A tab whose page the browser withholds only now may have got to the site just before.
+            const readable = new Set(others.filter((tab) => tab.readable).map((tab) => tab.tabId));
+            const arrived = (await tabs.list()).filter(
+              (tab) => isOnSite(tab) || (!tab.readable && readable.has(tab.tabId)),
+            );
+            if (arrived.length > 0) await detach(arrived);
+          }
 
           const left = await savedGrants();
           const after = grantsForSite(siteUrl, left);
           const held = [...after.own, ...after.wider];
           if (held.length > 0) {
-            if (detached.length > 0) await remember({ agent });
+            if (gone.detached.length > 0) await remember({ agent });
             return refused(
               `The browser still holds a saved grant for ${host} (${held.join(", ")}). No tab on it is shared any ` +
                 "more, but ask the user to remove the grant in the browser's extension settings for loopin.",
             );
           }
-          if (detached.length > 0 || own.length > 0) await remember({ agent, site: host });
-          return removed({ site: host, removedGrants: own }, detached, { savedGrants: left, tabs });
+          if (gone.detached.length > 0 || own.length > 0) await remember({ agent, site: host });
+          return removed({ site: host, removedGrants: own }, gone, left, await tabs.list());
         });
       }),
 
     unshareTab: (tabId, agent) =>
       unlessEveryTab(() =>
-        sharedTabs.detachWhere((tab) => tab.tabId === tabId, onBehalfOf(agent), async (detached, tabs) => {
-          if (detached.length === 0) {
+        sharedTabs.exclusively(async (tabs) => {
+          const gone = await tabs.detach([tabId], onBehalfOf(agent));
+          if (gone.detached.length === 0) {
             return refused("No tab with this ID is shared any more. List the shared tabs to see what is left.", "TAB_NOT_FOUND");
           }
           await remember({ agent });
-          return removed({ removedGrants: [] }, detached, { savedGrants: await savedGrants(), tabs });
+          return removed({ removedGrants: [] }, gone, await savedGrants(), await tabs.list());
         })),
   };
 }

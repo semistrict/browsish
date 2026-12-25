@@ -1,6 +1,6 @@
 import type { CommandError, PageCommand, TabCommandResult } from "@loopin/protocol";
 import type { ElementCapture } from "../page/runtime-api";
-import type { BrowserPlatform } from "../platform";
+import type { BrowserPlatform, ScreenshotFormat } from "../platform";
 import { createSerialQueue, type SerialQueue } from "../serial-queue";
 import { classifyCommand, type ActivityKind } from "../state/activity";
 import {
@@ -153,7 +153,9 @@ function createCommandRun(
 ) {
   const crop = options.crop ?? cropToElement;
 
+  // An interrupted command may still be running. It must leave nothing behind for the next share.
   const getFrameTable = (tabId: number): TabFrameTable => {
+    share.throwIfAborted();
     let table = frameTables.get(tabId);
     if (!table) {
       table = {
@@ -315,6 +317,7 @@ function createCommandRun(
     { url, title, yaml: rawYaml, grant, note }: CapturedPage,
     { mode = "full", filtered = false }: { mode?: "full" | "diff"; filtered?: boolean } = {},
   ): TabActionOutcome => {
+    share.throwIfAborted();
     const previous = lastSnapshotByTab.get(tabId);
     if (!filtered) lastSnapshotByTab.set(tabId, { url, fullYaml: rawYaml });
     const { yaml } =
@@ -420,7 +423,7 @@ function createCommandRun(
     return onCaptureStage(async () => {
       if (await stage.isShown(tabId)) return work();
       share.throwIfAborted();
-      const switchBack = await stage.show(tabId);
+      const switchBack = await stage.show(tabId, share);
       try {
         return await work();
       } finally {
@@ -439,9 +442,9 @@ function createCommandRun(
     }
   };
 
-  const capture: TabActionPlatform["captureScreenshot"] = async (...args) => {
+  const capture = async (tabId: number, format: ScreenshotFormat, quality?: number): Promise<string> => {
     share.throwIfAborted();
-    return platform.captureScreenshot(...args);
+    return platform.captureScreenshot(tabId, format, quality, share);
   };
 
   const captureViewport = (tabId: number, encoding: ImageEncoding): Promise<TabActionOutcome> =>

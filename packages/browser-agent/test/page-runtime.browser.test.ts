@@ -352,6 +352,29 @@ describe("page runtime & on-page visual indicator", () => {
     await page.close();
   });
 
+  it("stops an action with the reason given, and knows which site a frame is on", async () => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.route("https://frame.test/**", (route) => route.fulfill({
+      contentType: "text/html",
+      body: `<!doctype html><button style="margin: 300px" onclick="this.textContent = 'clicked'">Pay</button>`,
+    }));
+    await page.goto("https://frame.test/pay");
+    await page.addScriptTag({ content: runtimeJs });
+    const result = await page.evaluate(async () => {
+      const runtime = window.__loopin!;
+      const clicking = runtime.click(null, false, "Pay", "button");
+      runtime.stopActions({ code: "EXECUTION_FAILED", message: "Interrupted" });
+      return {
+        clicked: await clicking, text: document.querySelector("button")!.textContent,
+        on: [["frame.test"], ["other.test"]].map((hosts) => runtime.isOnSite(hosts)),
+      };
+    });
+    expect(result).toEqual({
+      clicked: { ok: false, error: { code: "EXECUTION_FAILED", message: "Interrupted" } }, text: "Pay", on: [true, false],
+    });
+    await page.close();
+  });
+
   it("replaces the overlay with a farewell, which goes away by itself", async () => {
     const page = await browser.newPage();
     await page.clock.install();

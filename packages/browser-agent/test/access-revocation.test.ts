@@ -30,6 +30,19 @@ async function setup(tabSharing: TabSharingModel = "chosen") {
   };
 }
 
+type Parts = Awaited<ReturnType<typeof setup>>;
+
+/** Starts a command that waits in the page of `tabId` until released. */
+async function waitIn(parts: Parts, tabId: number) {
+  let release!: () => void;
+  parts.browser.runtime.waitFor = () => new Promise((resolve) => { release = () => resolve({ ok: true }); });
+  const waiting: Promise<EncryptedRpcResponse> = parts.run({
+    type: "tab:command", tabId, agent: "research", command: { type: "browser_wait_for", text: "Ready" },
+  });
+  await vi.waitFor(() => expect(parts.browser.callsTo("waitFor")).toHaveLength(1));
+  return { waiting, release };
+}
+
 const failure = (code: string, message: string) => ({ error: { code, message: expect.stringContaining(message) } });
 
 describe("removing a site's saved grant", () => {
@@ -137,6 +150,51 @@ describe("removing a site's saved grant", () => {
     expect(await sharedIds()).toEqual([1, 4]);
   });
 
+  it.each([
+    ["as the page says goodbye", (arrive: () => void, { browser }: Parts) => {
+      browser.runtime.destroyOverlay = () => { arrive(); return { ok: true }; };
+    }],
+    ["just before the grant is gone, so that the browser withholds its page", (arrive: () => void, { browser }: Parts) => {
+      const remove = browser.platform.tabs.removeGrantedOrigins!;
+      vi.spyOn(browser.platform.tabs, "removeGrantedOrigins").mockImplementation(async (patterns) => {
+        arrive();
+        browser.tabsById.get(3)!.granted = false;
+        await remove(patterns);
+      });
+    }],
+  ] as const)("also unshares a tab that gets to the site %s", async (_when, prepare) => {
+    const parts = await setup();
+    prepare(() => { parts.browser.tabsById.get(3)!.url = "https://app.example.com/late"; }, parts);
+    expect(await parts.revoke("app.example.com")).toMatchObject({
+      type: "access_revoked", unsharedTabs: ["k1", "k2", "k3"], remaining: { sharedTabs: ["k4"] },
+    });
+    expect(await parts.sharedIds()).toEqual([4]);
+  });
+
+  it("interrupts a command in another tab that embeds the site, before the grant goes, and keeps that tab", async () => {
+    const parts = await setup();
+    const { browser, revoke, snapshot, sharedIds } = parts;
+    browser.runtime.isOnSite = (tab, [hosts]) => tab.tabId === 3 && (hosts as string[]).includes("app.example.com");
+    const { waiting } = await waitIn(parts, 3);
+    const stoppedFirst = vi.spyOn(browser.platform.tabs, "removeGrantedOrigins").mockImplementation(async () => {
+      expect(browser.callsTo("stopActions").map(({ tabId }) => tabId)).toEqual([3]);
+      browser.grantedOrigins.delete(SAVED);
+    });
+    expect(await revoke("app.example.com")).toMatchObject({ type: "access_revoked", unsharedTabs: ["k1", "k2"] });
+    expect(stoppedFirst).toHaveBeenCalledOnce();
+    expect(await waiting).toMatchObject(failure("EXECUTION_FAILED", "access to app.example.com, which this page embeds"));
+    expect(await sharedIds()).toEqual([3, 4]);
+    expect(await snapshot(3)).toMatchObject({ result: { type: "snapshot" } });
+  });
+
+  it("does not interrupt tabs that have nothing to do with the site", async () => {
+    const parts = await setup();
+    const { waiting, release } = await waitIn(parts, 3);
+    await parts.revoke("app.example.com");
+    release();
+    expect(await waiting).toMatchObject({ type: "tab:command:result" });
+  });
+
   it("still succeeds when the popup notice cannot be saved", async () => {
     const { store, revoke } = await setup();
     vi.spyOn(store, "saveAccessRemovals").mockRejectedValue(new Error("Storage is full"));
@@ -192,6 +250,18 @@ describe("unsharing a tab", () => {
     expect(await sharedIds()).toEqual([1, 2, 3]);
   });
 
+  it("does not claim success while the browser may still ask the user for access", async () => {
+    const { browser, run, unshare, revoke, sharedIds } = await setup();
+    for (const tabId of [5, 6]) {
+      await run({ type: "browser:command", command: { type: "browser_open_tab", url: "https://new.test/" } });
+      await vi.waitFor(() => expect(browser.siteRequests.has(tabId)).toBe(true));
+    }
+    vi.spyOn(browser.platform.tabs, "cancelSiteAccessRequest").mockRejectedValue(new Error("rate limiting"));
+    expect(await unshare(5)).toMatchObject(failure("EXECUTION_FAILED", "Ask the user to dismiss the request"));
+    expect(await revoke("new.test")).toMatchObject(failure("EXECUTION_FAILED", "Ask the user to dismiss the request"));
+    expect(await sharedIds()).toEqual([1, 2, 3, 4]);
+  });
+
   it("tells the server why, without the agent's name", async () => {
     const { store, connection, unshare } = await setup();
     await store.saveE2eeOnly(false);
@@ -204,15 +274,61 @@ describe("unsharing a tab", () => {
 });
 
 describe("commands under way in a tab that stops being shared", () => {
-  const waitIn = (parts: Awaited<ReturnType<typeof setup>>, tabId: number) => {
-    let release!: () => void;
-    parts.browser.runtime.waitFor = () => new Promise((resolve) => { release = () => resolve({ ok: true }); });
-    const waiting: Promise<EncryptedRpcResponse> = parts.run({
-      type: "tab:command", tabId, agent: "research", command: { type: "browser_wait_for", text: "Ready" },
+  it("stop in the page at once, without waiting for the cleanup of other tabs", async () => {
+    const parts = await setup();
+    const { browser, run, revoke } = parts;
+    await run({ type: "browser:command", command: { type: "browser_open_tab", url: "http://temporary.test/" } });
+    await vi.waitFor(() => expect(browser.siteRequests.has(5)).toBe(true));
+    const { waiting } = await waitIn(parts, 4);
+    let withdrawn!: () => void;
+    const withdraw = vi.spyOn(browser.platform.tabs, "cancelSiteAccessRequest")
+      .mockImplementation(() => new Promise((resolve) => { withdrawn = resolve; }));
+    const revoking = revoke("temporary.test");
+    await vi.waitFor(() => expect(withdraw).toHaveBeenCalled());
+    expect(browser.callsTo("stopActions").map(({ tabId }) => tabId)).toEqual([4]);
+    expect(await waiting).toMatchObject({ error: { code: "TAB_NOT_FOUND" } });
+    withdrawn();
+    expect(await revoking).toMatchObject({ unsharedTabs: ["k4", "k5"] });
+  });
+
+  it("return nothing they read, not even if they finish while the tab is being unshared", async () => {
+    const { browser, run, sharedTabs } = await setup();
+    let finish!: () => void;
+    browser.runtime.snapshot = (tab) => new Promise((resolve) => {
+      finish = () => resolve({ ok: true, result: { type: "snapshot", url: tab.url, title: "", yaml: "- text: Secret" } });
     });
-    return vi.waitFor(() => expect(parts.browser.callsTo("waitFor")).toHaveLength(1))
-      .then(() => ({ waiting, release }));
-  };
+    const reading = run({ type: "tab:command", tabId: 1, command: { type: "browser_snapshot" } });
+    await vi.waitFor(() => expect(browser.callsTo("snapshot")).toHaveLength(1));
+    await sharedTabs.exclusively(async (tabs) => {
+      finish();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await tabs.detach([1], { clearOverlay: false });
+    });
+    expect(await reading).toMatchObject({ type: "tab:command:error", error: { code: "TAB_NOT_FOUND" } });
+  });
+
+  it("leave nothing behind that the next share's commands could show", async () => {
+    const { browser, run, sharedTabs, unshare } = await setup();
+    const page = (yaml: string) => ({
+      ok: true, result: { type: "snapshot", url: "https://app.example.com/a", title: "", yaml },
+    });
+    let finish!: () => void;
+    browser.runtime.snapshot = () => new Promise((resolve) => {
+      finish = () => resolve(page("- text: Removed line\n- text: Ready"));
+    });
+    const reading = run({ type: "tab:command", tabId: 1, command: { type: "browser_snapshot" } });
+    await vi.waitFor(() => expect(browser.callsTo("snapshot")).toHaveLength(1));
+    await unshare(1);
+    await reading;
+    finish();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    browser.runtime.snapshot = () => page("- text: Ready");
+    await sharedTabs.attach(await browser.platform.tabs.get(1));
+    const next = await run({ type: "tab:command", tabId: 1, command: { type: "browser_wait_for", text: "Ready" } });
+    expect(next).toMatchObject({ result: { type: "snapshot", yaml: expect.stringContaining("Ready") } });
+    expect(JSON.stringify(next)).not.toContain("Removed line");
+  });
 
   it.each(["unshare", "revoke"] as const)("fail at once after %s, with the reason, and touch the page no more", async (how) => {
     const parts = await setup();
@@ -237,6 +353,8 @@ describe("commands under way in a tab that stops being shared", () => {
     const next = await waitIn(parts, 4);
     await parts.sharedTabs.detach(4, { clearOverlay: false });
     expect(await next.waiting).toMatchObject(failure("TAB_NOT_FOUND", "The user stopped sharing this tab"));
+    // The page's own Stop button reaches only its top frame, so this has to stop the others.
+    expect(parts.browser.callsTo("stopActions").at(-1)).toMatchObject({ tabId: 4 });
   });
 
   it("do not resume when the same tab is shared again", async () => {

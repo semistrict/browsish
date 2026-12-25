@@ -363,7 +363,11 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
               if (tab.active && !tab.url) await chrome.action.openPopup({ windowId: tab.windowId });
             },
             async cancelSiteAccessRequest(tabId: number) {
-              await chrome.permissions.removeHostAccessRequest({ tabId });
+              try {
+                await chrome.permissions.removeHostAccessRequest({ tabId });
+              } catch (err) {
+                if (!(err instanceof Error && err.message.includes("doesn't exist"))) throw err;
+              }
             },
           }),
       async navigate(tabId, url) {
@@ -565,9 +569,10 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
 
     captureStage: {
       isShown: async (tabId) => (await chrome.tabs.get(tabId)).active,
-      async show(tabId) {
+      async show(tabId, signal) {
         const { windowId } = await chrome.tabs.get(tabId);
         const [previous] = await chrome.tabs.query({ active: true, windowId });
+        signal?.throwIfAborted();
         await chrome.tabs.update(tabId, { active: true });
         return async () => {
           const shown = await chrome.tabs.get(tabId).catch(() => null);
@@ -578,9 +583,10 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
       },
     },
 
-    async captureScreenshot(tabId, format, quality) {
+    async captureScreenshot(tabId, format, quality, signal) {
       const tab = await chrome.tabs.get(tabId);
       if (!tab.active) throw new Error(SWITCHED_AWAY_MESSAGE);
+      signal?.throwIfAborted();
       let dataUrl: string;
       try {
         dataUrl = await chrome.tabs.captureVisibleTab(

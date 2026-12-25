@@ -131,9 +131,10 @@ export function createCommandRunner(
     const outcome: TabActionOutcome = error
       ? { ok: false, error }
       : await executor.execute(tabId, command, { share, validateShare });
-    // What the command found is about a share that is over, not about the tab's next one.
-    if (share.aborted) return { ok: false, error: share.reason as CommandError };
-
+    // What the command found is about its own share. If that is over, or ends while this waits for
+    // its turn, neither the tab's next share nor the agent gets to see it.
+    const record = (updater: (tab: LocalAttachedTab) => LocalAttachedTab): Promise<LocalAttachedTab | null> =>
+      sharedTabs.update(tabId, (tab) => (share.aborted ? tab : updater(tab)));
     const completedAt = Date.now();
     const withActivity = (t: LocalAttachedTab): LocalAttachedTab => ({
       ...t,
@@ -144,21 +145,21 @@ export function createCommandRunner(
       const { result } = outcome;
       if (result.type === "navigated") {
         // Only `activeTab` hosts answer with `navigated`: the navigation revoked access.
-        await sharedTabs.update(tabId, (t) => ({
+        await record((t) => ({
           ...withActivity(t),
           url: result.url ?? t.url,
           activeTabGranted: false,
         }));
       } else if (result.type === "snapshot") {
         const wasGranted = current.activeTabGranted;
-        const updated = await sharedTabs.update(tabId, (t) => ({
+        const updated = await record((t) => ({
           ...withActivity(t),
           url: result.url,
           title: result.title,
           activeTabGranted: true,
           pendingSiteAccess: undefined,
         }));
-        if (updated && !wasGranted && !(await store.read()).e2eeOnly) {
+        if (updated && !share.aborted && !wasGranted && !(await store.read()).e2eeOnly) {
           connection.send({
             type: "tab:attached",
             tab: {
@@ -173,7 +174,7 @@ export function createCommandRunner(
           });
         }
       } else {
-        await sharedTabs.update(tabId, withActivity);
+        await record(withActivity);
       }
     } else if (
       outcome.error.code === "ACTIVE_TAB_REQUIRED" &&
@@ -184,7 +185,7 @@ export function createCommandRunner(
       // captureVisibleTab failure must not poison a live per-site share.
       const live = await platform.tabs.get(tabId).catch(() => null);
       if (!live?.url || !/^https?:\/\//i.test(live.url)) {
-        await sharedTabs.update(tabId, (t) => ({
+        await record((t) => ({
           ...t,
           activeTabGranted: false,
           blockedIframeOrigins: undefined,
@@ -195,7 +196,7 @@ export function createCommandRunner(
       }
     }
 
-    return outcome;
+    return share.aborted ? { ok: false, error: share.reason as CommandError } : outcome;
   };
 
   const runOnTab = (
