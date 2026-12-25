@@ -173,6 +173,14 @@ function authResultToCliDeviceSession(
   };
 }
 
+/** What `LOOPIN_LOCAL` asks for, or undefined when it leaves the choice to the saved mode. */
+export function localModeFromEnv(env: Record<string, string | undefined>): boolean | undefined {
+  const value = env.LOOPIN_LOCAL?.trim().toLowerCase();
+  if (value === "1" || value === "true") return true;
+  if (value === "0" || value === "false") return false;
+  return undefined;
+}
+
 export class LoopinRelayClient {
   private readonly store: ConfigStore;
   readonly agent?: string;
@@ -211,10 +219,7 @@ export class LoopinRelayClient {
 
   isLocalMode(): boolean {
     if (this.localOverride !== undefined) return this.localOverride;
-    const envLocal = process.env.LOOPIN_LOCAL?.trim().toLowerCase();
-    if (envLocal === "1" || envLocal === "true") return true;
-    if (envLocal === "0" || envLocal === "false") return false;
-    return this.store.load().mode === "local";
+    return localModeFromEnv(process.env) ?? this.store.load().mode === "local";
   }
 
   getLocalRelayUrl(): string {

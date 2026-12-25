@@ -5,7 +5,7 @@
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import {
   DEFAULT_LOCAL_RELAY_PORT,
   NATIVE_HOST_NAME,
@@ -17,6 +17,7 @@ import {
 } from "@loopin/protocol";
 import { z } from "zod";
 import { defaultConfigPath, type ConfigStore, type PairedBrowser } from "./config";
+import { resolveSelfSpawnSpec } from "./self-spawn";
 import { writePrivateJson } from "./sessions";
 
 /** Published loopin Chrome extension ID (derived from manifest.json's `key`). */
@@ -106,23 +107,6 @@ export async function probeLocalRelay(
   } catch {
     return null;
   }
-}
-
-/**
- * Resolves how to re-invoke this CLI executable (works for both `node dist/cli.js` and a Node SEA
- * standalone executable such as `Loopin.app/Contents/Helpers/loopin`).
- */
-export function resolveSelfSpawnSpec(
-  argv: readonly string[] = process.argv,
-  execPath: string = process.execPath,
-): { command: string; prefixArgs: string[] } {
-  const script = argv[1];
-  // In a Node SEA binary, argv[1] is either undefined, matches execPath, or is a CLI subcommand
-  // rather than an existing .js/.mjs/.cjs/.ts file on disk.
-  if (script && /\.(?:m?js|cjs|ts)$/i.test(script) && existsSync(script)) {
-    return { command: execPath, prefixArgs: [resolve(script)] };
-  }
-  return { command: execPath, prefixArgs: [] };
 }
 
 /**
