@@ -1,0 +1,138 @@
+/**
+ * Navigations in real Chromium, run by the agent's own command executor in the extension's service
+ * worker: what `chrome.tabs` reports and when a page has really drawn are Chrome's to decide.
+ */
+import { rmSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { join } from "node:path";
+import type { PageCommand, TabCommandResult } from "@loopin/protocol";
+import type { Worker } from "playwright-core";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { buildPageScript } from "../../../packages/browser-agent/test/page-bundles";
+import { buildExtension, grantOrigins, launchExtension } from "./support/extension";
+import type * as TabExecutor from "./support/tab-executor";
+
+type Snapshot = Extract<TabCommandResult, { type: "snapshot" }>;
+type WorkerGlobal = typeof globalThis & { tabExecutor: typeof TabExecutor };
+
+const API_DELAY_MS = 400;
+
+/** An app the client draws in stages, as apps that fetch their data do: shell, title, content. */
+const APP_JS = `
+  const main = document.querySelector("main");
+  async function draw() {
+    document.title = "Loading | App";
+    main.textContent = "Loading";
+    await fetch("/api");
+    document.title = "Caches | App";
+    main.innerHTML = "<h1>Caches</h1>";
+    await fetch("/api");
+    main.innerHTML += "<button>Auth Tokens</button>";
+  }
+  document.querySelector("#route").onclick = () => { history.pushState({}, "", "/app/route"); draw(); };
+  addEventListener("popstate", draw);
+  draw();`;
+
+const PAGES: Record<string, string> = {
+  "/": `<title>Start</title><a href="/app">Open app</a>`,
+  "/app": `<title>App</title><button id="route">Open route</button><main></main><script type="module" src="/app.js"></script>`,
+  "/clock": `<title>Clock</title><h1>Clock</h1><p></p>
+    <script>setInterval(() => { document.querySelector("p").textContent = performance.now(); }, 50)</script>`,
+  "/endless": `<title>Endless</title><h1>Endless load</h1><img src="/never">`,
+};
+
+function startServer(): Promise<Server> {
+  const server = createServer((req, res) => {
+    const path = req.url ?? "/";
+    if (path === "/never") return;
+    if (path === "/api") {
+      setTimeout(() => res.end("{}"), API_DELAY_MS);
+      return;
+    }
+    const script = path === "/app.js";
+    res.writeHead(200, { "content-type": script ? "text/javascript" : "text/html" });
+    res.end(script ? APP_JS : `<!doctype html>${PAGES[path] ?? ""}`);
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server)));
+}
+
+describe("navigating in Chromium", () => {
+  let extDir: string;
+  let server: Server;
+  let origin: string;
+  let worker: Worker;
+  let tabId: number;
+  let cleanup: (() => Promise<void>) | undefined;
+
+  beforeAll(async () => {
+    server = await startServer();
+    origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    extDir = await buildExtension();
+    grantOrigins(extDir, [origin]);
+    const launched = await launchExtension(extDir);
+    ({ sw: worker, cleanup } = launched);
+    const script = await buildPageScript(join(import.meta.dirname, "support/tab-executor.ts"), "tabExecutor");
+    await worker.evaluate(`${script}\nglobalThis.tabExecutor = tabExecutor;`);
+    const page = await launched.ctx.newPage();
+    await page.goto(`${origin}/`);
+    tabId = await worker.evaluate(async () => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      return tab!.id!;
+    });
+  }, 60_000);
+
+  afterAll(async () => {
+    await cleanup?.();
+    server?.closeAllConnections();
+    server?.close();
+    if (extDir) rmSync(extDir, { recursive: true, force: true });
+  });
+
+  async function run(command: PageCommand): Promise<{ page: Snapshot; ms: number }> {
+    const startedAt = Date.now();
+    const outcome = await worker.evaluate(
+      (args) => (globalThis as WorkerGlobal).tabExecutor.execute(args.tabId, args.command),
+      { tabId, command },
+    );
+    if (!outcome.ok || outcome.result.type !== "snapshot") throw new Error(JSON.stringify(outcome));
+    return { page: outcome.result, ms: Date.now() - startedAt };
+  }
+
+  const navigate = (path: string) => run({ type: "browser_navigate", url: `${origin}${path}` });
+
+  const click = ({ yaml }: Snapshot, name: string) =>
+    run({ type: "browser_click", element: name, ref: new RegExp(`"${name}".*?\\[ref=(\\w+)\\]`).exec(yaml)![1]! });
+
+  function expectDrawn(page: Snapshot, path: string): void {
+    expect(page).toMatchObject({ url: `${origin}${path}`, title: "Caches | App" });
+    expect(page.yaml).toContain('button "Auth Tokens"');
+    expect(page.note).toBeUndefined();
+  }
+
+  it("returns a client-rendered page once its content is there, however the agent gets to it", async () => {
+    expectDrawn((await navigate("/app")).page, "/app");
+
+    const start = await navigate("/");
+    const app = await click(start.page, "Open app");
+    expectDrawn(app.page, "/app");
+
+    // A route change within the document, there and back.
+    expectDrawn((await click(app.page, "Open route")).page, "/app/route");
+    expectDrawn((await run({ type: "browser_navigate_back" })).page, "/app");
+  }, 30_000);
+
+  it("returns a page that never stops changing, with a note", async () => {
+    const { page, ms } = await navigate("/clock");
+    expect(page.yaml).toContain('heading "Clock"');
+    expect(page.note).toContain("still changing");
+    expect(ms).toBeLessThan(8_000);
+  }, 20_000);
+
+  it("returns a page whose load never ends within the relays' 20 s, then no longer waits for it", async () => {
+    const { page, ms } = await navigate("/endless");
+    expect(page.yaml).toContain('heading "Endless load"');
+    expect(ms).toBeLessThan(16_000);
+    expect((await run({ type: "browser_snapshot" })).ms).toBeLessThan(3_000);
+  }, 60_000);
+});

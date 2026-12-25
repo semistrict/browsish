@@ -6,12 +6,14 @@ import {
   type LoopinPageRuntime,
   type PageRuntimeMethod,
 } from "../page/runtime-api";
-import { waitIfTabCurrentlyLoading } from "./tab-load-watcher";
+import { createTabLoads, type TabLoads } from "./tab-loads";
 
 type RuntimeResult<M extends PageRuntimeMethod> = Awaited<ReturnType<LoopinPageRuntime[M]>>;
 
 /** Typed calls into a tab's `window.__loopin`, injecting the runtime when missing or stale. */
 export interface PageRuntimeClient {
+  /** The tabs' page loads, which every call below waits out first. */
+  readonly loads: TabLoads;
   /** Whether the underlying host supports scripting subframes. */
   readonly supportsMultiFrame: boolean;
   /** Waits out a load in progress, ensures a current runtime in the top frame, then calls `method`. */
@@ -55,15 +57,16 @@ export function createPageRuntimeClient(platform: {
   scripting: PageScripting;
 }): PageRuntimeClient {
   const { tabs, scripting } = platform;
+  const loads = createTabLoads(tabs);
   const supportsMultiFrame = typeof scripting.ensureAllFrames === "function";
 
   const ensureRuntime = async (tabId: number): Promise<void> => {
-    await waitIfTabCurrentlyLoading(tabs, tabId);
+    await loads.waitIfLoading(tabId);
     await scripting.ensureRuntime(tabId, PAGE_RUNTIME_VERSION);
   };
 
   const ensureAllFrames = async (tabId: number): Promise<number[]> => {
-    await waitIfTabCurrentlyLoading(tabs, tabId);
+    await loads.waitIfLoading(tabId);
     if (scripting.ensureAllFrames) {
       return scripting.ensureAllFrames(tabId, PAGE_RUNTIME_VERSION);
     }
@@ -122,6 +125,7 @@ export function createPageRuntimeClient(platform: {
   ): Promise<RuntimeResult<M>> => callInFrame(tabId, 0, method, args);
 
   const client: PageRuntimeClient = {
+    loads,
     supportsMultiFrame,
     call,
     ensureAllFrames,

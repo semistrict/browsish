@@ -310,7 +310,7 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
     category: "browser",
     title: "Navigate to a URL",
     description:
-      "Navigate the shared tab to an http(s) URL (same-origin navigations keep activeTab access and return a fresh snapshot; cross-origin navigations pause access unless the destination has a site grant)",
+      "Navigate the shared tab to an http(s) URL (same-origin navigations keep activeTab access and return a fresh snapshot once the page stops changing, or after a few seconds; cross-origin navigations pause access unless the destination has a site grant)",
     readOnly: false,
     destructive: true,
     params: [
