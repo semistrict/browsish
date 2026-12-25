@@ -11,6 +11,7 @@ import { createSerialQueue } from "../serial-queue";
 import { getRecentActivityKind } from "../state/activity";
 import { isAgentActive, type LocalAttachedTab, type TabDescriptor } from "../state/store";
 import type { PageRuntimeClient } from "../tabs/page-runtime-client";
+import { originMatchesPattern, readTabGrants } from "../tabs/tab-grants";
 import type { Connection } from "./connection";
 import type { AgentContext } from "./context";
 import type { ActivityIndicators } from "./indicators";
@@ -97,28 +98,6 @@ function sameStringList(a: readonly string[] | undefined, b: readonly string[]):
   return true;
 }
 
-// Whether a Chrome host-permission pattern (e.g. `https://support.cloud.google.com/*` or `*://*/*`) covers `origin`.
-function originMatchesPattern(origin: string, pattern: string): boolean {
-  if (pattern === "<all_urls>" || pattern === "*://*/*") return true;
-  let parsed: URL;
-  try {
-    parsed = new URL(origin);
-  } catch {
-    return false;
-  }
-  const match = /^(\*|https?):\/\/(\*|\*\.[^/]+|[^/]+)\//.exec(pattern);
-  if (!match) return false;
-  const [, scheme, hostPattern] = match;
-  if (scheme !== "*" && `${scheme}:` !== parsed.protocol) return false;
-  if (hostPattern === "*") return true;
-  if (hostPattern?.startsWith("*.")) {
-    const suffix = hostPattern.slice(2).toLowerCase();
-    const host = parsed.hostname.toLowerCase();
-    return host === suffix || host.endsWith(`.${suffix}`);
-  }
-  return hostPattern?.toLowerCase() === parsed.host.toLowerCase() || hostPattern?.toLowerCase() === parsed.hostname.toLowerCase();
-}
-
 export function createSharedTabs(
   ctx: AgentContext,
   deps: {
@@ -150,17 +129,27 @@ export function createSharedTabs(
    */
   const exclusive = createSerialQueue();
 
-  const attachedMessage = (tab: LocalAttachedTab): ExtensionToServerMessage => ({
-    type: "tab:attached",
-    tab: {
-      tabId: tab.tabId,
-      browserName: platform.browserName,
-      windowId: tab.windowId,
-      url: tab.url,
-      title: tab.title,
-      activeTabGranted: tab.activeTabGranted,
-    },
-  });
+  /** Tells the server about shared tabs, and what gives loopin access to each. */
+  const announce = async (...tabs: LocalAttachedTab[]): Promise<void> => {
+    const grantOf = await readTabGrants(platform);
+    for (const tab of tabs) {
+      const { tabId, windowId, url, title, activeTabGranted } = tab;
+      const { browserName } = platform;
+      const grant = activeTabGranted ? grantOf(url) : undefined;
+      connection.send({
+        type: "tab:attached",
+        tab: { tabId, browserName, windowId, url, title, activeTabGranted, ...(grant ? { grant } : {}) },
+      });
+    }
+  };
+
+  /** Re-announces the tabs in reach of saved grants that changed: what gives access to them may have too. */
+  const announceGrantChange = async (patterns: readonly string[]): Promise<void> => {
+    const { attachedTabs, connectionMode, e2eeOnly } = await store.read();
+    if (connectionMode === "local" || e2eeOnly) return;
+    await announce(...attachedTabs.filter(({ url, activeTabGranted }) =>
+      activeTabGranted && url && patterns.some((pattern) => originMatchesPattern(url, pattern))));
+  };
 
   const detachedMessage = (
     tab: Pick<LocalAttachedTab, "tabId" | "url" | "title">,
@@ -229,7 +218,7 @@ export function createSharedTabs(
         : [...attachedTabs, attached],
     );
     await connection.ensureConnected();
-    if (!e2eeOnly) connection.send(attachedMessage(attached));
+    if (!e2eeOnly) await announce(attached);
     await indicators.refresh();
     return attached;
   };
@@ -435,7 +424,7 @@ export function createSharedTabs(
           favIconUrl: nextFavIcon,
           ...(urlChanged ? { blockedIframeOrigins: undefined } : {}),
         }));
-        if (updated && !e2eeOnly) connection.send(attachedMessage(updated));
+        if (updated && !e2eeOnly) await announce(updated);
       }
     }
   };
@@ -480,7 +469,7 @@ export function createSharedTabs(
     await store.saveAttachedTabs(next);
     if (!e2eeOnly) {
       connection.send(detachedMessage(existing, "tab_replaced"));
-      connection.send(attachedMessage(migrated));
+      await announce(migrated);
     }
     await indicators.refresh();
   };
@@ -591,7 +580,7 @@ export function createSharedTabs(
       for (const tab of resetTabs) {
         connection.send(detachedMessage(tab, "extension_reloaded"));
       }
-      for (const tab of attachedTabs) connection.send(attachedMessage(tab));
+      await announce(...attachedTabs);
     }),
 
     clear: () =>
@@ -655,6 +644,7 @@ export function createSharedTabs(
           };
         });
         if (changed) await store.saveAttachedTabs(next);
+        await announceGrantChange(patterns);
 
         for (const tab of next) {
           if (tab.activeTabGranted) continue;
@@ -673,6 +663,7 @@ export function createSharedTabs(
         for (const tab of attachedTabs) {
           await reconcileOne(tab, e2eeOnly, "permission_removed");
         }
+        await announceGrantChange(patterns);
       }),
 
     reconcileTab: (tabId, revokeReason) =>

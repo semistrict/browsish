@@ -47,6 +47,7 @@ function sharedTabsListing(outcome: TabsListOutcome, local = false): SharedTabsL
       url: tab.url,
       browserName: tab.agent ? `${tab.browserName} · ${tab.agent}` : tab.browserName,
       activeTabGranted: tab.activeTabGranted,
+      grant: tab.grant,
     })),
   };
 }

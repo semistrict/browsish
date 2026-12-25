@@ -313,7 +313,9 @@ describe("reporting the page a navigation leads to", () => {
     const outcome = await executor.execute(TAB, { type: "browser_navigate", url: APP });
     expect(outcome).toEqual({
       ok: true,
-      result: { type: "snapshot", url: APP, title: "Caches | App", yaml: '- button "Auth Tokens" [ref=e1]' },
+      result: {
+        type: "snapshot", url: APP, title: "Caches | App", yaml: '- button "Auth Tokens" [ref=e1]', grant: "temporary",
+      },
     });
   });
 

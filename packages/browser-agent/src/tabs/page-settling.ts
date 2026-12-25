@@ -1,4 +1,4 @@
-import type { CommandError } from "@loopin/protocol";
+import type { CommandError, TabGrant } from "@loopin/protocol";
 
 /**
  * How long a page must read the same to count as drawn. Apps fetch their data after the browser
@@ -17,6 +17,8 @@ export interface CapturedPage {
   url: string;
   title: string;
   yaml: string;
+  /** What gave loopin access to the page when it was read. */
+  grant?: TabGrant;
   note?: string;
 }
 

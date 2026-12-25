@@ -7,10 +7,10 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import type { PageCommand, TabCommandResult } from "@loopin/protocol";
-import type { Worker } from "playwright-core";
+import type { BrowserContext, Worker } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildPageScript } from "../../../packages/browser-agent/test/page-bundles";
-import { buildExtension, grantOrigins, launchExtension } from "./support/extension";
+import { buildExtension, grantOrigins, launchExtension, triggerRealActiveTab } from "./support/extension";
 import type * as TabExecutor from "./support/tab-executor";
 
 type Snapshot = Extract<TabCommandResult, { type: "snapshot" }>;
@@ -62,6 +62,8 @@ describe("navigating in Chromium", () => {
   let server: Server;
   let origin: string;
   let worker: Worker;
+  let ctx: BrowserContext;
+  let extId: string;
   let tabId: number;
   let cleanup: (() => Promise<void>) | undefined;
 
@@ -71,10 +73,10 @@ describe("navigating in Chromium", () => {
     extDir = await buildExtension();
     grantOrigins(extDir, [origin]);
     const launched = await launchExtension(extDir);
-    ({ sw: worker, cleanup } = launched);
+    ({ sw: worker, ctx, extId, cleanup } = launched);
     const script = await buildPageScript(join(import.meta.dirname, "support/tab-executor.ts"), "tabExecutor");
     await worker.evaluate(`${script}\nglobalThis.tabExecutor = tabExecutor;`);
-    const page = await launched.ctx.newPage();
+    const page = await ctx.newPage();
     await page.goto(`${origin}/`);
     tabId = await worker.evaluate(async () => {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -135,4 +137,19 @@ describe("navigating in Chromium", () => {
     expect(ms).toBeLessThan(16_000);
     expect((await run({ type: "browser_snapshot" })).ms).toBeLessThan(3_000);
   }, 60_000);
+
+  it("tells access saved for the site from access to this tab only", async () => {
+    expect((await navigate("/")).page.grant).toBe("saved");
+
+    // The same server under a name the user never allowed: only clicking the icon gives access.
+    const url = `${origin.replace("127.0.0.1", "localhost")}/`;
+    const page = await ctx.newPage();
+    await page.goto(url);
+    await triggerRealActiveTab(ctx, extId, url);
+    const outcome = await worker.evaluate(async (sharedUrl) => {
+      const tab = (await chrome.tabs.query({})).find((t) => t.url === sharedUrl);
+      return (globalThis as WorkerGlobal).tabExecutor.execute(tab!.id!, { type: "browser_snapshot" });
+    }, url);
+    expect(outcome).toMatchObject({ ok: true, result: { type: "snapshot", url, grant: "temporary" } });
+  }, 30_000);
 });

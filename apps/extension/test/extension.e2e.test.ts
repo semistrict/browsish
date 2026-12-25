@@ -196,7 +196,7 @@ describe("Real Chrome extension E2E (--load-extension in Chromium)", () => {
           )
           .map((f) => ({ frameId: f.frameId, frameSeq: f.frameId === 0 ? 0 : seq++, data: f.raw.frame }));
 
-        const stitched = stitchFrameSnapshots(frames, { tabAccess: "activeTab" });
+        const stitched = stitchFrameSnapshots(frames, { grant: "temporary" });
         expect(stitched.yaml).toContain('button "Same-Origin Ping"');
         expect(stitched.yaml).toContain(`[cross-origin=${fixtures.midOrigin}, inaccessible]`);
         expect(stitched.blockedOrigins).toEqual([fixtures.midOrigin]);
@@ -355,7 +355,7 @@ describe("Real Chrome extension E2E (--load-extension in Chromium)", () => {
             )
             .map((f) => ({ frameId: f.frameId, frameSeq: frameSeqById.get(f.frameId) ?? 0, data: f.raw.frame }));
 
-          const stitched = stitchFrameSnapshots(frames, { tabAccess: "activeTab" });
+          const stitched = stitchFrameSnapshots(frames, { grant: "temporary" });
           expect(stitched.blockedOrigins).toEqual([]);
           expect(stitched.yaml).toContain('button "Same-Origin Ping"');
           expect(stitched.yaml).toContain('heading "Embedded Portal"');

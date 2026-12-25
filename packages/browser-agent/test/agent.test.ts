@@ -118,6 +118,7 @@ describe("agent core", () => {
         url: TAB_URL,
         title: "GitHub Settings",
         activeTabGranted: true,
+        grant: "permanent",
       },
     });
     expect(browser.lastRender(TAB)).toMatchObject({ mode: "idle", badgeText: "ON", pulsePhase: 0 });
@@ -139,7 +140,9 @@ describe("agent core", () => {
         type: "command:response",
         commandId: "cmd1",
         ok: true,
-        result: { type: "snapshot", url: TAB_URL, title: "GitHub Settings", yaml: '- button "Go" [ref=e1]' },
+        result: {
+          type: "snapshot", url: TAB_URL, title: "GitHub Settings", yaml: '- button "Go" [ref=e1]', grant: "permanent",
+        },
       }),
     );
     expect(storedTab(browser)?.activity).toMatchObject({ lastCommandKind: "query", lastCommandLabel: "Reading page" });
@@ -1011,6 +1014,24 @@ describe("access recovery and connection resilience", () => {
 
     await vi.waitFor(() => expect(storedTab(browser)?.activeTabGranted).toBe(true));
     expect(storedTab(browser)?.url).toBe("https://docs.other.test/guide");
+  });
+
+  it("tells the server when access to a shared tab becomes saved, and when it is temporary again", async () => {
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
+    await shareTab(browser);
+    const announced = () => socket.messages().filter((m) => m.type === "tab:attached").map((m) => (m.tab as { grant?: string }).grant);
+    expect(announced()).toEqual(["temporary"]);
+
+    browser.grantedOrigins.add(new URL(TAB_URL).origin);
+    browser.emitHostPermissionsAdded(["https://unrelated.test/*"]);
+    browser.emitHostPermissionsAdded(["https://github.com/*"]);
+    await vi.waitFor(() => expect(announced()).toEqual(["temporary", "saved"]));
+
+    // The user removed the grant, but had also shared this tab, so it stays accessible.
+    browser.grantedOrigins.clear();
+    browser.emitHostPermissionsRemoved(["https://github.com/*"]);
+    await vi.waitFor(() => expect(announced()).toEqual(["temporary", "saved", "temporary"]));
+    expect(storedTab(browser)?.activeTabGranted).toBe(true);
   });
 
   it("pauses a live tab immediately when its host permission is removed", async () => {

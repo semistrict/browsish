@@ -259,6 +259,7 @@ export class FakeBrowser {
       },
       tabs: {
         sessionId: async () => this.sessionId,
+        grantedOrigins: async () => [...this.grantedOrigins].map((origin) => `${origin}/*`),
         list: async () => [...this.tabsById.values()].map((tab) => this.info(tab)),
         get: async (tabId) => this.info(this.requireTab(tabId)),
         create: async (url, options) => {

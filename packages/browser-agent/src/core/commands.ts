@@ -14,6 +14,7 @@ import {
 import { classifyCommand, recordCommandActivity } from "../state/activity";
 import type { LocalAttachedTab } from "../state/store";
 import type { TabActionOutcome, TabCommandExecutor } from "../tabs/tab-actions";
+import { readTabGrants } from "../tabs/tab-grants";
 import type { Connection } from "./connection";
 import type { AgentContext } from "./context";
 import type { ActivityIndicators } from "./indicators";
@@ -151,6 +152,7 @@ export function createCommandRunner(
               url: updated.url,
               title: updated.title,
               activeTabGranted: true,
+              ...(result.grant ? { grant: result.grant } : {}),
             },
           });
         }
@@ -249,6 +251,7 @@ export function createCommandRunner(
       const browserPrefix = storedPrefix ?? "0";
 
       if (rpc.type === "tabs:list") {
+        const grantOf = await readTabGrants(platform);
         return {
           type: "tabs:list",
           browserSessionId,
@@ -263,6 +266,7 @@ export function createCommandRunner(
             url: tab.url,
             title: tab.title,
             activeTabGranted: tab.activeTabGranted,
+            grant: tab.activeTabGranted ? grantOf(tab.url) : undefined,
           })),
         };
       }

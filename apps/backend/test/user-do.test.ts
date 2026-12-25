@@ -595,6 +595,7 @@ describe("loopin MCP server & per-user UserDO", () => {
     expect(tabDocText).toContain(`loopin snapshot --tab ${chromeShareId}`);
     expect(tabDocText).toContain(`{"tab":"${chromeShareId}"}`);
     expect(tabDocText).toContain(`${env.BOUNCER_ORIGIN}/skill.md`);
+    expect(tabDocText).toContain("`saved for <site>`");
 
     const getInstructions = async (path: string) => {
       const res = await handler.fetch!(new Request(`http://127.0.0.1:8787${path}`), env, ctx);
@@ -795,6 +796,7 @@ describe("loopin MCP server & per-user UserDO", () => {
               url: "https://granted.example.com/home",
               title: "Granted Home",
               yaml: '- heading "Home" [ref=e1]',
+              grant: "saved",
             },
           }),
         );
@@ -822,11 +824,22 @@ describe("loopin MCP server & per-user UserDO", () => {
       command: { type: "browser_navigate", url: "https://granted.example.com/home" },
     });
     expect(nav.status).toBe("completed");
-    expect((await stub.listTabs())[0]?.activeTabGranted).toBe(true);
+    expect((await stub.listTabs())[0]).toMatchObject({ activeTabGranted: true, grant: "saved" });
 
     // Subsequent snapshot must succeed instead of failing with ACTIVE_TAB_REQUIRED.
     const snap = await stub.executeCommand({ command: { type: "browser_snapshot" } });
     expect(snap.status).toBe("completed");
+
+    // The browser announces the tab again when its access changes, and says when it ends.
+    const announce = (grant?: string) => sock.send(JSON.stringify({
+      type: "tab:attached",
+      tab: { tabId: 55, url: "https://granted.example.com/home", title: "Granted Home", activeTabGranted: true, grant },
+    }));
+    announce("temporary");
+    await expect.poll(async () => (await stub.listTabs())[0]?.grant).toBe("temporary");
+    sock.send(JSON.stringify({ type: "tab:grant_revoked", tabId: 55 }));
+    await expect.poll(async () => (await stub.listTabs())[0]?.activeTabGranted).toBe(false);
+    expect((await stub.listTabs())[0]?.grant).toBeUndefined();
     sock.close(1000, "done");
   });
 });

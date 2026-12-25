@@ -1,12 +1,13 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { AgentCommandSchema, SANDBOX_API_ID, type AgentCommand, type ConnectedBrowser } from "@loopin/protocol";
+import { AgentCommandSchema, SANDBOX_API_ID, type AgentCommand, type ConnectedBrowser, type TabGrant } from "@loopin/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   type BrowserToolsOptions,
   type SharedTabsListing,
   formatCommandOutcome,
+  formatSharedTabs,
   registerBrowserTools,
   textResult,
 } from "../src/index";
@@ -217,6 +218,31 @@ describe("formatCommandOutcome", () => {
     expect(multi?.type === "text" && multi.text).toContain("### Current tab");
     const single = formatCommandOutcome(snapshot, { ...LISTING, tabs: LISTING.tabs.slice(0, 1) }).content[0];
     expect(single?.type === "text" && single.text).not.toContain("### Current tab");
+  });
+
+  it("says which access the agent holds, for the page and for each tab", () => {
+    const text = (grant?: TabGrant) => {
+      const [content] = formatCommandOutcome({
+        ok: true,
+        result: { type: "snapshot", url: "https://app.a.test/x", title: "Settings", yaml: "- button", grant },
+      }).content;
+      return content?.type === "text" ? content.text : "";
+    };
+    expect(text("saved")).toContain("- Access: saved for app.a.test\n");
+    expect(text("temporary")).toContain("- Access: this tab only, until it leaves the site\n");
+    expect(text("permanent")).toContain("- Access: every site in this browser\n");
+    // Agents before 0.15.0 do not say.
+    expect(text()).not.toContain("Access");
+
+    const [granted, paused] = LISTING.tabs;
+    const tabs = formatSharedTabs({
+      ...LISTING,
+      tabs: [{ ...granted!, grant: "saved" }, { ...granted!, grant: "temporary" }, granted!, paused!],
+    }).split("\n");
+    expect(tabs[1]).toMatch(/tab=k3 — access: saved for a\.test$/);
+    expect(tabs[2]).toMatch(/tab=k3 — access: this tab only, until it leaves the site$/);
+    expect(tabs[3]).toMatch(/tab=k3$/);
+    expect(tabs[4]).toMatch(/tab=k4 — paused, user click needed$/);
   });
 
   it("returns a screenshot as an image, followed by its note when it has one", () => {

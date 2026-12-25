@@ -72,6 +72,7 @@ function sharedTabsListing(status: UserStatus): SharedTabsListing {
       url: tab.url,
       browserName: tab.browserName,
       activeTabGranted: tab.activeTabGranted,
+      grant: tab.grant,
     })),
   };
 }

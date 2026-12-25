@@ -7,9 +7,9 @@
  * cross-origin `WindowProxy` index path (`parent[i] === window`), requiring neither `postMessage`
  * nor extra browser permissions.
  */
+import type { TabGrant } from "@loopin/protocol";
 import type { FrameSnapshotData } from "../page/runtime-api";
 import { filterPlaywrightSnapshot, type SnapshotFilterOptions } from "../page/snapshot-filter";
-import type { TabAccessModel } from "../platform";
 
 export interface ParsedFrameRef {
   /** `0` for top-frame refs (`e12`); positive frame sequence for subframe refs (`f2e12` -> `2`). */
@@ -142,17 +142,21 @@ function formatHost(origin: string): string {
 
 export function buildBlockedIframesNote(
   blockedOrigins: readonly string[],
-  tabAccess: TabAccessModel,
+  grant: TabGrant | undefined,
 ): string | undefined {
   if (blockedOrigins.length === 0) return undefined;
   const hosts = blockedOrigins.map(formatHost);
   const originList = blockedOrigins.join(", ");
   const plural = blockedOrigins.length > 1;
 
-  if (tabAccess === "activeTab") {
+  if (grant !== "permanent") {
+    const reach =
+      grant === "saved"
+        ? "the user's saved access to this site does not cover other sites embedded in it"
+        : "Chrome's activeTab permission only covers the top-level site";
     return (
-      `Note: Cross-origin iframe content from ${originList} is not accessible because Chrome's ` +
-      `activeTab permission only covers the top-level site. If you need to read or interact with ` +
+      `Note: Cross-origin iframe content from ${originList} is not accessible because ` +
+      `${reach}. If you need to read or interact with ` +
       `${plural ? "these embedded frames" : "this embedded frame"}, ask the user to click the ` +
       `loopin extension icon on this tab and allow embedded frame access for ${hosts.join(", ")}.`
     );
@@ -169,7 +173,7 @@ export function buildBlockedIframesNote(
  */
 export function stitchFrameSnapshots(
   frames: readonly CapturedFrameSnapshot[],
-  options: SnapshotFilterOptions & { tabAccess?: TabAccessModel } = {},
+  options: SnapshotFilterOptions & { grant?: TabGrant } = {},
 ): StitchedSnapshotResult {
   const byPath = new Map<string, CapturedFrameSnapshot>();
   for (const frame of frames) {
@@ -257,7 +261,7 @@ export function stitchFrameSnapshots(
     includePatterns: options.includePatterns,
   });
   const blockedOrigins = [...blockedOriginSet];
-  const note = buildBlockedIframesNote(blockedOrigins, options.tabAccess ?? "activeTab");
+  const note = buildBlockedIframesNote(blockedOrigins, options.grant);
 
   return {
     url: top.data.url,

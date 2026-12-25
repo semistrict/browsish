@@ -94,6 +94,7 @@ describe("local loopback relay (same-machine mode)", () => {
     expect(tabMd).toContain("no Cloudflare proxy");
     expect(tabMd).toContain(`loopin snapshot --tab k3v --origin ${relay.origin}`);
     expect(tabMd).toContain(`${relay.origin}/skill.md`);
+    expect(tabMd).toContain("`saved for <site>`");
 
     const crossSiteTab = await fetch(`${relay.origin}/tab/k3v`, {
       headers: { "Sec-Fetch-Site": "cross-site" },

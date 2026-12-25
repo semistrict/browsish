@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { TabGrantSchema } from "./grants";
 import { BrowserInventoryResultSchema } from "./inventory";
 
 // Field descriptions double as the MCP tool input docs (see @loopin/mcp-tools), so every
@@ -282,6 +283,7 @@ export const SnapshotResultSchema = z.object({
   url: z.string(),
   title: z.string(),
   yaml: z.string(),
+  grant: TabGrantSchema.optional(),
   note: z.string().optional(),
 });
 

@@ -112,7 +112,7 @@ describe("frame-snapshot helpers", () => {
       },
     ];
 
-    const stitched = stitchFrameSnapshots(frames, { tabAccess: "activeTab" });
+    const stitched = stitchFrameSnapshots(frames, { grant: "temporary" });
     expect(stitched.blockedOrigins).toEqual([]);
     expect(stitched.note).toBeUndefined();
     expect(stitched.yaml).toBe(
@@ -133,7 +133,7 @@ describe("frame-snapshot helpers", () => {
     ]);
 
     // onlyInteractive filters AFTER stitching so nested interactive controls remain visible.
-    const interactive = stitchFrameSnapshots(frames, { onlyInteractive: true, tabAccess: "activeTab" });
+    const interactive = stitchFrameSnapshots(frames, { onlyInteractive: true, grant: "temporary" });
     expect(interactive.yaml).not.toContain('heading "Support"');
     expect(interactive.yaml).toContain('textbox "GKE Cluster Name" [ref=f1e1]');
     expect(interactive.yaml).toContain('button "Nested Submit" [ref=f2e1]');
@@ -163,11 +163,15 @@ describe("frame-snapshot helpers", () => {
       },
     ];
 
-    const stitched = stitchFrameSnapshots(frames, { tabAccess: "activeTab" });
+    const stitched = stitchFrameSnapshots(frames, { grant: "temporary" });
     expect(stitched.yaml).toContain("- iframe [ref=e286] [cross-origin=https://support.cloud.google.com, inaccessible]");
     expect(stitched.blockedOrigins).toEqual(["https://support.cloud.google.com"]);
     expect(stitched.note).toContain("https://support.cloud.google.com");
     expect(stitched.note).toContain("activeTab");
-    expect(stitched.note).toContain("support.cloud.google.com");
+
+    const saved = stitchFrameSnapshots(frames, { grant: "saved" });
+    expect(saved.note).toContain("saved access to this site does not cover other sites embedded in it");
+    expect(saved.note).not.toContain("activeTab");
+    expect(saved.note).toContain("allow embedded frame access for support.cloud.google.com");
   });
 });
