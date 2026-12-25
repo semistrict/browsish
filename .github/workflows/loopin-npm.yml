@@ -1,0 +1,107 @@
+# Builds the npm packages behind `npx @semistrict/loopin`, including the native browser host for
+# every platform, then installs and runs them on each one. Never publishes: a maintainer does that
+# with apps/cli/scripts/publish-npm.sh and the ID of a run on main.
+name: Loopin npm packages
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/loopin-npm.yml
+      - apps/cli/package.json
+      - apps/cli/scripts/**
+      - apps/desktop/**
+      - crates/loopin-host/**
+      - Cargo.lock
+      - rust-toolchain.toml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: loopin-npm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    name: Build host (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: darwin-arm64, runner: macos-15 }
+          - { target: darwin-x64, runner: macos-15-intel }
+          - { target: win32-x64, runner: windows-2025 }
+          # The oldest supported Ubuntu, so the host also runs on distributions with an older glibc.
+          - { target: linux-x64, runner: ubuntu-22.04 }
+          - { target: linux-arm64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK and WebKitGTK headers
+        if: runner.os == 'Linux'
+        run: .hotbed/steps/006-linux-gtk-deps.sh
+      - name: Build
+        run: cargo build --release --locked -p loopin-host
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            target/release/loopin-host
+            target/release/loopin-host.exe
+          if-no-files-found: error
+
+  package:
+    name: Pack
+    needs: host
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build the CLI and browser UI
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+          pnpm --filter @loopin/desktop build
+          pnpm --filter @semistrict/loopin build
+      - uses: actions/download-artifact@v4
+        with:
+          path: binaries
+      - name: Pack
+        run: node apps/cli/scripts/stage-npm-packages.mjs --binaries-dir binaries --out-dir npm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loopin-npm
+          path: npm/*.tgz
+          if-no-files-found: error
+
+  smoke:
+    name: Install and run (${{ matrix.runner }})
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel, windows-2025, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install WebKitGTK and a virtual display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libxdo3 xvfb xauth
+      - uses: actions/download-artifact@v4
+        with:
+          name: loopin-npm
+          path: npm
+      - name: Install from npm packages and use the browser
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; else run=""; fi
+          $run node apps/cli/scripts/smoke-npm-packages.mjs npm

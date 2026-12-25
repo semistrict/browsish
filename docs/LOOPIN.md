@@ -118,6 +118,14 @@ pnpm build:desktop-host # release build of target/release/loopin-host
 
 In the browser window, click the Loopin toolbar button and **Sign in** (Bouncer opens in a new tab). From then on every tab is shared with your agents from the moment it opens, and cookies, logins, web storage, and open tabs persist across restarts in your OS profile directory (`~/Library/Application Support/Loopin/browser`, `%LOCALAPPDATA%\Loopin\browser`, or `~/.local/share/loopin/browser`).
 
+#### Publishing the npm packages
+
+`npx @semistrict/loopin` installs the CLI and, as an optional dependency, the `@semistrict/loopin-host-<os>-<arch>` package with the native browser for that machine. All six packages share the version in `apps/cli/package.json`. `apps/cli` is private because publishing it directly would leave the browsers out.
+
+1. Raise the version in `apps/cli/package.json` and land it on `main`.
+2. Run `gh workflow run loopin-npm.yml --ref main`. It builds the browser on every platform, packs all six packages, and on each platform installs them and lets an agent use the browser. It does not publish.
+3. After `npm login`, run `apps/cli/scripts/publish-npm.sh <run-id>` to publish exactly what that run checked.
+
 #### Parallel agents
 
 Give each CLI agent or local stdio MCP server a distinct session name. The first selection creates the session automatically.
