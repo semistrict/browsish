@@ -323,6 +323,9 @@ export function commandRequirement(command: AgentCommand): CommandRequirement | 
       return { version: "0.11.0", feature: "browser_open_tab" };
     case "browser_close_tab":
       return { version: "0.15.0", feature: "browser_close_tab" };
+    case "browser_unshare_tab":
+    case "browser_revoke_site":
+      return { version: "0.15.0", feature: command.type };
     case "browser_done":
       return { version: "0.7.0", feature: "browser_done" };
     case "browser_take_screenshot":

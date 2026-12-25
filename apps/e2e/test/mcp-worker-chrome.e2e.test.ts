@@ -220,6 +220,46 @@ async function readEvaluationApi(client: Client) {
   return content.text;
 }
 
+/** Sets the sites an unpacked extension has access to from the start, which Chrome never takes away. */
+function requireSites(extPath: string, sites: readonly string[]): void {
+  const manifestPath = join(extPath, "manifest.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+  manifest.host_permissions = sites;
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+}
+
+/**
+ * Gives the extension a saved grant for `site`, such as the user gives in the popup with a prompt
+ * that a test cannot answer. Chrome keeps the access an extension had when its next version only
+ * asks for it optionally, and from then on it is a saved grant like any other.
+ */
+async function launchWithSavedSite(extPath: string, site: string, required: readonly string[]) {
+  requireSites(extPath, [site, ...required]);
+  const launched = await launchExtension(extPath);
+  requireSites(extPath, required);
+  const { ctx, extId } = launched;
+  const [sw] = await Promise.all([
+    ctx.waitForEvent("serviceworker", { predicate: (worker) => new URL(worker.url()).host === extId, timeout: 15_000 }),
+    loadUnpacked(ctx, extPath),
+  ]);
+  const access = await sw.evaluate(async () => ({
+    required: chrome.runtime.getManifest().host_permissions,
+    all: (await chrome.permissions.getAll()).origins ?? [],
+  }));
+  expect(access.required).toEqual(required);
+  expect(access.all.sort()).toEqual([site, ...required].sort());
+  return { ...launched, sw };
+}
+
+async function loadUnpacked(ctx: BrowserContext, path: string): Promise<string> {
+  const cdp = await ctx.browser()!.newBrowserCDPSession();
+  try {
+    return (await cdp.send("Extensions.loadUnpacked", { path })).id;
+  } finally {
+    await cdp.detach();
+  }
+}
+
 async function launchExtension(extPath: string): Promise<{
   ctx: BrowserContext;
   sw: Worker;
@@ -235,11 +275,8 @@ async function launchExtension(extPath: string): Promise<{
   });
   try {
     // Branded Chrome ignores --load-extension. Load only into this disposable profile.
-    const browser = ctx.browser()!;
-    const cdp = await browser.newBrowserCDPSession();
-    const { id: extId } = await cdp.send("Extensions.loadUnpacked", { path: extPath });
-    await cdp.detach();
-    console.info(`Testing ${installed ? "Google Chrome" : "Chromium"} ${browser.version()}`);
+    const extId = await loadUnpacked(ctx, extPath);
+    console.info(`Testing ${installed ? "Google Chrome" : "Chromium"} ${ctx.browser()!.version()}`);
     const matches = (worker: Worker) => new URL(worker.url()).host === extId;
     const sw = ctx.serviceWorkers().find(matches)
       ?? await ctx.waitForEvent("serviceworker", { predicate: matches, timeout: 15_000 });
@@ -713,14 +750,11 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
     const grantedExtDir = mkdtempSync(join(tmpdir(), "loopin-fullstack-granted-"));
     try {
       cpSync(builtExtDir, grantedExtDir, { recursive: true });
-      const manifestPath = join(grantedExtDir, "manifest.json");
-      const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
-      manifest.host_permissions = [
+      requireSites(grantedExtDir, [
         `${fixtures.topOrigin}/*`,
         `${fixtures.midOrigin}/*`,
         `${fixtures.innerOrigin}/*`,
-      ];
-      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+      ]);
 
       const sub = "usr_e2e_cross_origin";
       const mcpClient = await createMcpClient(
@@ -871,6 +905,80 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
       }
     } finally {
       rmSync(grantedExtDir, { recursive: true, force: true });
+    }
+  });
+
+  it("gives up a tab and a saved site in Chrome when an agent is told to, and reports what Chrome says", async () => {
+    const extDir = mkdtempSync(join(tmpdir(), "loopin-fullstack-revoke-"));
+    try {
+      cpSync(builtExtDir, extDir, { recursive: true });
+      const sub = "usr_e2e_revoke";
+      const mcpClient = await createMcpClient(workerOrigin, bouncer.signAccessToken(sub, `${BOUNCER_ORIGIN}/mcp`));
+      const saved = "*://127.0.0.1/*";
+      const required = "*://localhost/*";
+      const { ctx, sw, extId, cleanup } = await launchWithSavedSite(extDir, saved, [required]);
+      try {
+        const call = (name: string, args: Record<string, unknown> = {}) => callMcpTool(mcpClient, name, args);
+        const savedSites = () => sw.evaluate(async () => (await chrome.permissions.getAll()).origins ?? []);
+        const page = await ctx.newPage();
+        const topUrl = `${fixtures.topOrigin}/`;
+        await page.goto(topUrl);
+        const tabId = await sw.evaluate(
+          async (url) => (await chrome.tabs.query({})).find((tab) => tab.url === url)!.id!, topUrl,
+        );
+        await signInBrowser(ctx, sw, extId, {
+          hosted: true, sub, wsAccessToken: bouncer.signAccessToken(sub, BOUNCER_ORIGIN),
+          tab: { tabId, url: topUrl, title: "Cloud Console" },
+        });
+        await expect.poll(async () => (await call("browser_tabs")).text, { timeout: 15_000 }).toContain("Cloud Console");
+        const siteTab = /tab=(\w+)/.exec((await call("browser_tabs")).text)![1]!;
+        expect((await call("browser_snapshot")).text).toContain("- Access: saved for 127.0.0.1");
+
+        const other = `${topUrl.replace("127.0.0.1", "localhost")}same`;
+        const openedTab = /tab=(\w+)/.exec((await call("browser_open_tab", { url: other })).text)![1]!;
+        const unshared = await call("browser_unshare_tab", { tab: openedTab });
+        expect(unshared.isError, unshared.text).toBe(false);
+        expect(unshared.text).toContain(`Stopped sharing tab=${openedTab}.`);
+        expect(unshared.text).toContain(`Tabs still shared: tab=${siteTab}`);
+        expect((await savedSites()).sort()).toEqual([saved, required].sort());
+        expect(ctx.pages().some((p) => p.url() === other)).toBe(true);
+
+        // Nobody clicks anything here: the background removes the grant by itself, under a waiting command.
+        const waiting = call("browser_wait_for", { tab: siteTab, text: "Never shown" });
+        const lastCommand = () => sw.evaluate(async (id) => {
+          const { loopin_attached_tabs: tabs } = await chrome.storage.local.get("loopin_attached_tabs");
+          return (tabs as Array<{ tabId: number; activity?: { lastCommandLabel?: string } }>)
+            .find((tab) => tab.tabId === id)?.activity?.lastCommandLabel;
+        }, tabId);
+        await expect.poll(lastCommand).toContain("Never shown");
+        const revoked = await call("browser_revoke_site", { site: "127.0.0.1" });
+        expect(revoked.isError, revoked.text).toBe(false);
+        expect(revoked.text).toContain("Removed access to 127.0.0.1.");
+        expect(revoked.text).toContain(`Saved grants left: ${required}`);
+        expect(revoked.text).toContain("Tabs still shared: none");
+        const interrupted = await waiting;
+        expect(interrupted.isError).toBe(true);
+        expect(interrupted.text).toContain("removed access to this tab at the user's request");
+
+        expect(await savedSites()).toEqual([required]);
+        await expect(sw.evaluate(
+          (id) => chrome.scripting.executeScript({ target: { tabId: id }, func: () => document.title }), tabId,
+        )).rejects.toThrow(/Cannot access|must request permission/);
+        expect((await call("browser_tabs")).text).toMatch(/No tabs shared[\s\S]*Cloud Console[\s\S]*removed by an agent/);
+        const reopened = await call("browser_open_tab", { url: topUrl });
+        expect(reopened.text).toContain("Allow this site");
+
+        // Chrome refuses to take this one away, so the command must not claim that it is gone.
+        const held = await call("browser_revoke_site", { site: "localhost" });
+        expect(held.isError).toBe(true);
+        expect(held.text).toContain("still holds a saved grant for localhost");
+        expect(await savedSites()).toEqual([required]);
+      } finally {
+        await mcpClient.close();
+        await cleanup();
+      }
+    } finally {
+      rmSync(extDir, { recursive: true, force: true });
     }
   });
 });

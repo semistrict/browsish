@@ -191,6 +191,7 @@ export function createRequestHandler(
     await store.savePendingDeviceLogin(null);
     await store.savePendingPairing(null);
     await store.saveKnownCertifiedDevices([]);
+    await store.saveAccessRemovals([]);
     ctx.lastError = null;
     await indicators.refresh();
   };
@@ -273,6 +274,9 @@ export function createRequestHandler(
         await requireActive("Sign in or enable local mode first to share a tab.");
         await sharedTabs.attach(request.tab);
         return;
+      case "tab_resume":
+        await sharedTabs.reconcileTab(request.tabId);
+        return;
       case "tab_detach":
         requireChosenSharing();
         await sharedTabs.detach(request.tabId, { clearOverlay: true });
@@ -313,6 +317,9 @@ export function createRequestHandler(
         await store.saveKnownCertifiedDevices(knownCertifiedDevices.map((d) => ({ ...d, unseen: false })));
         return;
       }
+      case "dismiss_access_removals":
+        await store.saveAccessRemovals([]);
+        return;
       case "browsish_auth_start":
         await browsish.startLogin();
         return;

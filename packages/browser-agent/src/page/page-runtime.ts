@@ -1,10 +1,11 @@
 import type { CommandError } from "@loopin/protocol";
 import { InjectedScript, type PlaywrightInjectedScriptInstance } from "virtual:playwright-injected-script";
 import type { TabSharingModel } from "../platform";
+import { isOnHosts } from "../site-access";
 import { prefixYamlRefs } from "../tabs/frame-snapshot";
 import { createSnapshotCapture } from "./evaluation-snapshot";
 import { evaluateJsInJs } from "virtual:loopin-native-evaluator";
-import { createPageIndicator } from "./page-indicator";
+import { createPageIndicator, showFarewell } from "./page-indicator";
 import {
   PAGE_RUNTIME_VERSION,
   type ChildIframeInfo,
@@ -246,13 +247,17 @@ function annotateUnnamedRefs(yaml: string, refsByKey: ReadonlyMap<string, Elemen
     .join("\n");
 }
 
+const USER_STOPPED: CommandError = { code: "TAB_NOT_FOUND", message: "User stopped sharing this tab." };
+
 function createRuntime(): LoopinPageRuntime {
   let injected: PlaywrightInjectedScriptInstance | null = null;
   let lastRefs = new Map<string, Element>();
   let stopGeneration = 0;
   const stopListeners = new Set<() => void>();
-  const noteStopped = () => {
+  let stopReason: CommandError = USER_STOPPED;
+  const noteStopped = (reason: CommandError = USER_STOPPED) => {
     stopGeneration += 1;
+    stopReason = reason;
     for (const listener of stopListeners) listener();
   };
   /**
@@ -269,6 +274,13 @@ function createRuntime(): LoopinPageRuntime {
       const timer = setTimeout(finish, ms);
       stopListeners.add(finish);
     });
+  const stopped = () => ({ ok: false as const, error: stopReason });
+  /** Waits for the cursor to show what comes next; returns whether sharing ended meanwhile. */
+  const stoppedDuring = async (motion: Promise<void>): Promise<boolean> => {
+    const startGen = stopGeneration;
+    await motion;
+    return stopGeneration !== startGen;
+  };
   const snapshots = createSnapshotCapture();
   const isSubframe = (() => {
     try {
@@ -281,7 +293,7 @@ function createRuntime(): LoopinPageRuntime {
   // Only the top frame on `"chosen"` hosts mounts the top status bar with a Stop button.
   const indicator = createPageIndicator(
     !isSubframe && __LOOPIN_TAB_SHARING__ === "chosen"
-      ? noteStopped
+      ? () => noteStopped()
       : undefined,
     { subframe: isSubframe },
   );
@@ -419,11 +431,11 @@ function createRuntime(): LoopinPageRuntime {
         };
       }
       target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      await indicator.pointAt(target, {
+      if (await stoppedDuring(indicator.pointAt(target, {
         kind: "mutation",
         label: label || (doubleClick ? "Double-clicking" : "Clicking"),
         ripple: doubleClick ? "double" : "single",
-      });
+      }))) return stopped();
       target.focus({ preventScroll: true });
       target.click();
       if (doubleClick) {
@@ -437,10 +449,10 @@ function createRuntime(): LoopinPageRuntime {
       const target = resolveRef(ref);
       if (!target) return notFound(ref);
       target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      await indicator.pointAt(target, {
+      if (await stoppedDuring(indicator.pointAt(target, {
         kind: "query",
         label: label || "Hovering",
-      });
+      }))) return stopped();
       const rect = target.getBoundingClientRect();
       const init: MouseEventInit = {
         bubbles: true,
@@ -463,7 +475,7 @@ function createRuntime(): LoopinPageRuntime {
       if (!end) return notFound(endRef);
 
       start.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      await indicator.dragBetween(start, end, label || "Dragging");
+      if (await stoppedDuring(indicator.dragBetween(start, end, label || "Dragging"))) return stopped();
       const dataTransfer = new DataTransfer();
       start.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer }));
       end.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
@@ -487,10 +499,10 @@ function createRuntime(): LoopinPageRuntime {
         };
       }
       target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      await indicator.pointAt(target, {
+      if (await stoppedDuring(indicator.pointAt(target, {
         kind: "mutation",
         label: label || "Selecting option",
-      });
+      }))) return stopped();
       const wanted = new Set(values);
       let matched = 0;
       let firstMatchedValue: string | null = null;
@@ -525,11 +537,11 @@ function createRuntime(): LoopinPageRuntime {
       const target = resolveRef(ref);
       if (!target) return notFound(ref);
       target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      await indicator.pointAt(target, {
+      if (await stoppedDuring(indicator.pointAt(target, {
         kind: "mutation",
         label: label || "Typing",
         keepActive: slowly,
-      });
+      }))) return stopped();
       target.focus({ preventScroll: true });
 
       try {
@@ -703,19 +715,11 @@ function createRuntime(): LoopinPageRuntime {
           : "Waiting…";
       indicator.showActivity({ kind: "query", label: waitLabel, keepActive: true });
 
-      const stoppedError = (): { ok: false; error: CommandError } => ({
-        ok: false,
-        error: {
-          code: "TAB_NOT_FOUND",
-          message: "User stopped sharing this tab.",
-        },
-      });
-
       try {
         if (!text && !textGone) {
           if (timeSec !== null && timeSec > 0) {
             await sleepUnlessStopped(Math.min(30_000, timeSec * 1_000));
-            if (stopGeneration !== startGen) return stoppedError();
+            if (stopGeneration !== startGen) return stopped();
           }
           return { ok: true };
         }
@@ -725,7 +729,7 @@ function createRuntime(): LoopinPageRuntime {
 
         if (textGone) {
           while (bodyHas(textGone)) {
-            if (stopGeneration !== startGen) return stoppedError();
+            if (stopGeneration !== startGen) return stopped();
             if (Date.now() > deadline) {
               return {
                 ok: false,
@@ -741,7 +745,7 @@ function createRuntime(): LoopinPageRuntime {
 
         if (text) {
           while (!bodyHas(text)) {
-            if (stopGeneration !== startGen) return stoppedError();
+            if (stopGeneration !== startGen) return stopped();
             if (Date.now() > deadline) {
               return {
                 ok: false,
@@ -792,8 +796,8 @@ function createRuntime(): LoopinPageRuntime {
       const target = ref ? resolveRef(ref) : null;
       if (ref && !target) return notFound(ref);
       const activity = { kind: "mutation" as const, label: label || "Running script", hasScriptDescription: described };
-      if (target) await indicator.pointAt(target, activity);
-      else indicator.showActivity(activity);
+      if (!target) indicator.showActivity(activity);
+      else if (await stoppedDuring(indicator.pointAt(target, activity))) return stopped();
       return { ok: true, ...snapshots.capture(target) };
     },
 
@@ -828,8 +832,8 @@ function createRuntime(): LoopinPageRuntime {
         hasScriptDescription: described,
         keepActive: true,
       };
-      if (target) await indicator.pointAt(target, activity);
-      else indicator.showActivity(activity);
+      if (!target) indicator.showActivity(activity);
+      else if (await stoppedDuring(indicator.pointAt(target, activity))) return stopped();
 
       try {
         const result = await evaluateJsInJs(
@@ -977,9 +981,23 @@ function createRuntime(): LoopinPageRuntime {
       return { ok: true };
     },
 
-    destroyOverlay() {
+    isOnSite(hosts) {
+      // A frame without a URL of its own (`about:blank`, `srcdoc`) has the origin of its creator.
+      return isOnHosts(window.origin === "null" ? window.location.href : window.origin, hosts);
+    },
+
+    stopActions(reason) {
+      noteStopped(reason);
+      indicator.finishActivity();
+      // A screenshot that was interrupted can no longer bring the overlay back itself.
+      indicator.setHidden(false);
+      return { ok: true };
+    },
+
+    destroyOverlay(farewell) {
       noteStopped();
       indicator.destroy();
+      if (farewell && !isSubframe) showFarewell(farewell);
       return { ok: true };
     },
   };

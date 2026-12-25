@@ -121,6 +121,9 @@ export function mountPopup(host: PopupHost): void {
   const viewSignedIn = el<HTMLElement>("view-signed-in");
   const modeLocalBtn = el<HTMLButtonElement>("mode-local-btn");
   const modeCloudBtn = el<HTMLButtonElement>("mode-cloud-btn");
+  const accessRemovedBanner = el<HTMLDivElement>("access-removed-banner");
+  const accessRemovedText = el<HTMLDivElement>("access-removed-text");
+  const dismissAccessRemovedBtn = el<HTMLButtonElement>("dismiss-access-removed-btn");
   const newDeviceBanner = el<HTMLDivElement>("new-device-banner");
   const newDeviceText = el<HTMLDivElement>("new-device-text");
   const newDeviceBouncerLink = el<HTMLAnchorElement>("new-device-bouncer-link");
@@ -528,6 +531,17 @@ export function mountPopup(host: PopupHost): void {
     return li;
   }
 
+  function renderAccessRemovals({ accessRemovals }: AgentStateSnapshot): void {
+    accessRemovedBanner.classList.toggle("hidden", accessRemovals.length === 0);
+    accessRemovedText.replaceChildren(
+      ...accessRemovals.map(({ agent, site }) => {
+        const line = document.createElement("div");
+        line.textContent = `${agent ?? "Your agent"} removed loopin's access to ${site ?? "a tab"}`;
+        return line;
+      }),
+    );
+  }
+
   function renderEncryption(state: AgentStateSnapshot): void {
     const isLocal = state.connectionMode === "local";
     const bouncerHome = `${state.bouncerIssuer.replace(/\/+$/, "")}/`;
@@ -866,6 +880,7 @@ export function mountPopup(host: PopupHost): void {
     syncIframePermissions(state);
     renderBrowsish(state);
     renderOtherTabs(state);
+    renderAccessRemovals(state);
     renderEncryption(state);
   }
 
@@ -897,7 +912,8 @@ export function mountPopup(host: PopupHost): void {
         isScriptableUrl(tab?.url)
       ) {
         autoRegrantAttempted = true;
-        renderState(await attachActiveTab());
+        // By now the share may have ended, so this only resumes it if it is still there.
+        renderState(await sendRequest({ type: "tab_resume", tabId: entry.tabId }));
         return;
       }
 
@@ -1051,6 +1067,10 @@ export function mountPopup(host: PopupHost): void {
 
   pairCancelBtn.addEventListener("click", () => {
     act(() => sendRequest({ type: "pair_cancel" }));
+  });
+
+  dismissAccessRemovedBtn.addEventListener("click", () => {
+    act(() => sendRequest({ type: "dismiss_access_removals" }));
   });
 
   dismissDeviceBtn.addEventListener("click", () => {

@@ -1,5 +1,6 @@
 import { resolveAgentConfig, type AgentConfig } from "../config";
 import type { BrowserPlatform, Unsubscribe } from "../platform";
+import { createAccessRevocation } from "./access-revocation";
 import { createAgentStore, isAgentActive, isDeviceSession } from "../state/store";
 import { createPageRuntimeClient } from "../tabs/page-runtime-client";
 import { createTabCommandExecutor } from "../tabs/tab-actions";
@@ -89,9 +90,11 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     indicators,
     runtime,
     onTabForgotten: (tabId) => executor.forgetTab?.(tabId),
+    onSiteAccessRemoved: () => executor.forgetSnapshots?.(),
   });
   sharedTabsRef = sharedTabs;
-  const commands = createCommandRunner(ctx, { connection, indicators, sharedTabs, executor });
+  const revocation = createAccessRevocation(ctx, { sharedTabs });
+  const commands = createCommandRunner(ctx, { connection, indicators, sharedTabs, revocation, executor });
   const relay = createRelayHandler(ctx, { connection, commands, deviceBouncer: session.deviceBouncer });
   const deviceLogin = createDeviceLogin(ctx, {
     deviceBouncer: session.deviceBouncer,

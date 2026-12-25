@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z, type ZodTypeAny } from "zod";
-import type { CommandManifestEntry } from "@loopin/protocol";
+import { isPageCommand, type CommandManifestEntry } from "@loopin/protocol";
 import {
   BROWSISH_INSTANCE_TOOLS,
   BUILTIN_MANIFEST,
@@ -139,13 +139,15 @@ export function createLocalE2eeMcpServer(
     browsers: {
       list: () => client.listBrowsers(),
       inventory: (prefix) => client.inventory(prefix),
-      open: async (command, browser) => {
+      run: async (command, browser) => {
         cachedTabsListing = undefined;
-        return client.openTab(command, browser);
+        return client.runBrowserCommand(command, browser);
       },
     },
     tabParamDescription: TAB_PARAM_DESCRIPTION,
     async runCommand(command, tab) {
+      // Closing or unsharing a tab outdates the listing.
+      if (!isPageCommand(command)) cachedTabsListing = undefined;
       const outcome = await client.executeCommand(command, { tab });
       const listing =
         outcome.ok && outcome.result.type === "snapshot" && cachedTabsListing && cachedTabsListing.tabs.length > 1

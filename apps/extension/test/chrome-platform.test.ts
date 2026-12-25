@@ -43,6 +43,8 @@ function stubChrome() {
     },
     permissions: {
       contains: vi.fn(async () => true),
+      removeHostAccessRequest: vi.fn(async (_request: { tabId: number }) => undefined),
+      remove: vi.fn(async (_permissions: { origins?: string[] }) => true),
       onAdded: {
         addListener: (l: (p: { origins?: string[] }) => void) => permissionAddedListeners.add(l),
         removeListener: (l: (p: { origins?: string[] }) => void) => permissionAddedListeners.delete(l),
@@ -352,6 +354,42 @@ describe("Chrome platform", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("neither switches tabs nor captures once the signal aborts, even between Chrome's answers", async () => {
+    const { chromeStub } = stubChrome();
+    const platform = createChromePlatform();
+    const abortDuring = (method: { mockImplementationOnce(work: () => Promise<never>): unknown }, answer: unknown) => {
+      const share = new AbortController();
+      method.mockImplementationOnce(async () => { share.abort(new Error("Share ended")); return answer as never; });
+      return share.signal;
+    };
+    const duringQuery = abortDuring(chromeStub.tabs.query, [{ id: 1, windowId: 9, index: 0, active: true }]);
+    await expect(platform.captureStage!.show(4, duringQuery)).rejects.toThrow("Share ended");
+    expect(chromeStub.tabs.update).not.toHaveBeenCalled();
+    const duringGet = abortDuring(chromeStub.tabs.get, { id: 4, windowId: 9, index: 2, active: true, status: "complete" });
+    await expect(platform.captureScreenshot(4, "png", undefined, duringGet)).rejects.toThrow("Share ended");
+    expect(chromeStub.tabs.captureVisibleTab).not.toHaveBeenCalled();
+  });
+
+  it("counts a request for access as withdrawn only if Chrome has none any more", async () => {
+    const { chromeStub } = stubChrome();
+    const cancel = createChromePlatform().tabs.cancelSiteAccessRequest!;
+    await cancel(4);
+    expect(chromeStub.permissions.removeHostAccessRequest).toHaveBeenCalledWith({ tabId: 4 });
+    const fail = (message: string) =>
+      chromeStub.permissions.removeHostAccessRequest.mockRejectedValueOnce(new Error(message));
+    fail("Extension cannot remove a host access request that doesn't exist.");
+    await cancel(4);
+    fail("Extension cannot remove a host access request due to rate limiting.");
+    await expect(cancel(4)).rejects.toThrow("rate limiting");
+  });
+
+  it("removes saved grants through Chrome, but not for a browser embedding Browsish, which has none", async () => {
+    const { chromeStub } = stubChrome();
+    await createChromePlatform().tabs.removeGrantedOrigins!(["*://a.test/*"]);
+    expect(chromeStub.permissions.remove).toHaveBeenCalledWith({ origins: ["*://a.test/*"] });
+    expect(createChromePlatform({ embeddedBrowsish: true }).tabs.removeGrantedOrigins).toBeUndefined();
   });
 
   it("forwards chrome.tabs.onReplaced and chrome.permissions.onAdded origin grants", () => {

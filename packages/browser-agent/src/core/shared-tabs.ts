@@ -11,7 +11,8 @@ import { createSerialQueue } from "../serial-queue";
 import { getRecentActivityKind } from "../state/activity";
 import { isAgentActive, type LocalAttachedTab, type TabDescriptor } from "../state/store";
 import type { PageRuntimeClient } from "../tabs/page-runtime-client";
-import { originMatchesPattern, readTabGrants } from "../tabs/tab-grants";
+import { originMatchesPattern } from "../site-access";
+import { readTabGrants } from "../tabs/tab-grants";
 import type { Connection } from "./connection";
 import type { AgentContext } from "./context";
 import type { ActivityIndicators } from "./indicators";
@@ -38,8 +39,22 @@ export interface SharedTabs {
   open(tab: { url: string; foreground?: boolean }, agent?: string): Promise<LocalAttachedTab | null>;
   /** Closes a tab that `agent` opened; returns why not when it must stay open. */
   close(tabId: number, agent?: string): Promise<CommandError | null>;
-  /** Stops sharing a tab, optionally removing its page overlay too. */
-  detach(tabId: number, options: { clearOverlay: boolean; reason?: TabDetachReason }): Promise<void>;
+  /**
+   * Records in a shared tab that a command starts there. Returns the tab with its current share,
+   * which aborts with a `CommandError` once the tab stops being shared (a paused tab stays shared),
+   * or null when the tab is not shared.
+   */
+  startCommand(
+    tabId: number,
+    updater: (tab: LocalAttachedTab) => LocalAttachedTab,
+  ): Promise<{ tab: LocalAttachedTab; share: AbortSignal } | null>;
+  /** Stops sharing a tab, optionally removing its page overlay too, which can leave a `farewell`. */
+  detach(tabId: number, options: DetachOptions): Promise<void>;
+  /**
+   * Runs `work`, during which nothing else can share, replace or detach a tab, or start a command in
+   * one. Tabs can still navigate. `work` must use only `tabs`, since the other methods wait for it.
+   */
+  exclusively<T>(work: (tabs: ExclusiveTabs) => Promise<T>): Promise<T>;
   detachAll(reason?: TabDetachReason): Promise<void>;
   /**
    * On `"everyTab"` hosts, records every open tab that is not shared yet (at startup, and when
@@ -71,6 +86,50 @@ export interface SharedTabs {
   reconcileAll(revokeReason?: string): Promise<void>;
   /** Alias for `reconcileAll()` (forgets closed tabs and reconciles live access). */
   forgetClosed(): Promise<void>;
+}
+
+export interface ExclusiveTabs {
+  /** The shared tabs, with the page each shows now. The browser may withhold it: not `readable`. */
+  list(): Promise<Array<LocalAttachedTab & { readable: boolean }>>;
+  detach(tabIds: readonly number[], options: DetachOptions): Promise<DetachResult>;
+  /** Fails commands under way in tabs that embed a frame on one of `hosts`. The tabs stay shared. */
+  interruptOn(hosts: readonly string[]): Promise<void>;
+  /** Forgets what the tabs showed so far. To be called once access to a site is removed. */
+  forgetSnapshots(): void;
+}
+
+export interface DetachResult {
+  /** The tabs that were shared until now. */
+  detached: number[];
+  /** Those for which the browser may still show its own request for access. */
+  stillAsking: number[];
+}
+
+export interface DetachOptions {
+  clearOverlay: boolean;
+  reason?: TabDetachReason;
+  farewell?: string;
+}
+
+/** Why commands still under way in a tab fail once it is no longer shared. */
+const SHARE_ENDED: Record<TabDetachReason, string> = {
+  user_stopped: "The user stopped sharing this tab.",
+  agent_revoked: "An agent removed access to this tab at the user's request. Only the user can share it again.",
+  tab_closed: "The tab was closed.",
+  tab_replaced: "The browser replaced this tab. List the shared tabs to find it again.",
+  extension_reloaded: "The loopin extension was reloaded.",
+  signed_out: "The user signed out of loopin.",
+  e2ee_only: "The user turned on Encrypted CLI only.",
+};
+
+/** How long to wait for a page to answer: long enough for any live one, without waiting for a hung one. */
+const PAGE_ANSWER_MS = 500;
+
+function answerWithin<T>(answer: Promise<T>, otherwise: T): Promise<T> {
+  return Promise.race([
+    answer,
+    new Promise<T>((resolve) => setTimeout(() => resolve(otherwise), PAGE_ANSWER_MS)),
+  ]);
 }
 
 const describeTab = (tab: TabInfo): TabDescriptor => ({
@@ -105,10 +164,12 @@ export function createSharedTabs(
     indicators: ActivityIndicators;
     runtime: PageRuntimeClient;
     onTabForgotten?: (tabId: number) => void;
+    /** Access to a site ended, which any tab may have embedded. */
+    onSiteAccessRemoved?: () => void;
   },
 ): SharedTabs {
   const { store, platform } = ctx;
-  const { connection, indicators, runtime, onTabForgotten } = deps;
+  const { connection, indicators, runtime, onTabForgotten, onSiteAccessRemoved } = deps;
   const sharesEveryTab = platform.tabSharing === "everyTab";
 
   // A worker restart invalidates watches. Never resume a watch across a gap in tab events.
@@ -128,6 +189,25 @@ export function createSharedTabs(
    * share the tab: interleaved, two of them would both find it unshared and store it twice.
    */
   const exclusive = createSerialQueue();
+
+  /** The share of each tab that something runs in. Sharing a tab again makes a new one. */
+  const shares = new Map<number, AbortController>();
+  const currentShare = (tabId: number): AbortSignal => {
+    const share = shares.get(tabId) ?? new AbortController();
+    shares.set(tabId, share);
+    return share.signal;
+  };
+  /** Fails the commands under way in a tab, and stops what they are doing in the page right away. */
+  const interrupt = async (tabId: number, reason: CommandError): Promise<void> => {
+    const share = shares.get(tabId);
+    if (!share) return;
+    shares.delete(tabId);
+    share.abort(reason);
+    await runtime.stopActions(tabId, reason);
+  };
+  const endShare = (tabId: number, reason: TabDetachReason): void => {
+    void interrupt(tabId, { code: "TAB_NOT_FOUND", message: SHARE_ENDED[reason] });
+  };
 
   /** Tells the server about shared tabs, and what gives loopin access to each. */
   const announce = async (...tabs: LocalAttachedTab[]): Promise<void> => {
@@ -174,7 +254,7 @@ export function createSharedTabs(
     const next = attachedTabs.map((t) => {
       if (t.tabId !== tabId) return t;
       updated = updater(t);
-      if (t.pendingSiteAccess && !updated.pendingSiteAccess) cancelRequest(t);
+      if (t.pendingSiteAccess && !updated.pendingSiteAccess) void cancelRequest(t);
       if (!updated.activeTabGranted || (updated.url !== t.url && !sameOrigin(t.url, updated.url))) tracked.delete(tabId);
       return updated;
     });
@@ -182,9 +262,14 @@ export function createSharedTabs(
     return updated;
   };
 
-  const cancelRequest = (tab: LocalAttachedTab) => {
-    if (tab.pendingSiteAccess?.stage === "requested") {
-      void platform.tabs.cancelSiteAccessRequest?.(tab.tabId).catch(() => undefined);
+  /** Withdraws the browser's own request for access to a tab; returns whether it surely is gone. */
+  const cancelRequest = async (tab: LocalAttachedTab): Promise<boolean> => {
+    if (tab.pendingSiteAccess?.stage !== "requested") return true;
+    try {
+      await platform.tabs.cancelSiteAccessRequest?.(tab.tabId);
+      return true;
+    } catch {
+      return false;
     }
   };
 
@@ -198,7 +283,7 @@ export function createSharedTabs(
     const e2eeOnly = state.connectionMode === "local" || state.e2eeOnly;
     const existingIdx = attachedTabs.findIndex((t) => t.tabId === tab.tabId);
     const existing = existingIdx >= 0 ? attachedTabs[existingIdx] : undefined;
-    if (existing) cancelRequest(existing);
+    if (existing) void cancelRequest(existing);
     tracked.delete(tab.tabId);
     const sameUrl = existing?.url && tab.url && existing.url === tab.url;
     const attached: LocalAttachedTab = {
@@ -271,8 +356,11 @@ export function createSharedTabs(
     );
   };
 
-  /** Forgets a tab that closed or that the user stopped sharing; returns whether it was shared. */
-  const forget = async (tabId: number, reason: TabDetachReason): Promise<boolean> => {
+  /**
+   * Forgets a tab that closed or that the user stopped sharing. Returns null if it was not shared,
+   * and otherwise whether the browser may still ask the user for access to it.
+   */
+  const forget = async (tabId: number, reason: TabDetachReason): Promise<{ stillAsking: boolean } | null> => {
     tracked.delete(tabId);
     indicators.forget(tabId);
     onTabForgotten?.(tabId);
@@ -280,12 +368,61 @@ export function createSharedTabs(
     const { attachedTabs } = state;
     const e2eeOnly = state.connectionMode === "local" || state.e2eeOnly;
     const existing = attachedTabs.find((t) => t.tabId === tabId);
-    if (!existing) return false;
-    cancelRequest(existing);
+    if (!existing) return null;
+    endShare(tabId, reason);
     await store.saveAttachedTabs(attachedTabs.filter((t) => t.tabId !== tabId));
     if (!e2eeOnly) connection.send(detachedMessage(existing, reason));
-    if (reason === "tab_closed") await store.recordClosed(closedTab(existing));
-    return true;
+    if (reason === "tab_closed") {
+      await store.recordClosed(closedTab(existing));
+      return { stillAsking: false };
+    }
+    return { stillAsking: !(await cancelRequest(existing)) };
+  };
+
+  /** Stops sharing tabs. */
+  const detach = async (
+    tabIds: readonly number[],
+    { clearOverlay, reason = "user_stopped", farewell }: DetachOptions,
+  ): Promise<DetachResult> => {
+    // Before any cleanup, which takes a while: nothing may act on any of these pages any more.
+    for (const tabId of tabIds) endShare(tabId, reason);
+    const detached: number[] = [];
+    const stillAsking: number[] = [];
+    for (const tabId of tabIds) {
+      const forgotten = await forget(tabId, reason);
+      if (!forgotten) continue;
+      detached.push(tabId);
+      if (forgotten.stillAsking) stillAsking.push(tabId);
+    }
+    if (clearOverlay) {
+      const cleared = Promise.all(tabIds.map((tabId) => runtime.destroyOverlay(tabId, farewell)));
+      // Whoever removes access next must leave time for the farewell.
+      if (farewell) await answerWithin(cleared, []);
+    }
+    for (const tabId of tabIds) await indicators.resetTab(tabId);
+    await indicators.refresh();
+    return { detached, stillAsking };
+  };
+
+  const interruptOn: ExclusiveTabs["interruptOn"] = async (hosts) => {
+    await Promise.all([...shares.keys()].map(async (tabId) => {
+      if (!(await answerWithin(runtime.hasFrameOn(tabId, hosts), true))) return;
+      await answerWithin(interrupt(tabId, {
+        code: "EXECUTION_FAILED",
+        message:
+          `Interrupted: access to ${hosts[0]}, which this page embeds, was removed at the user's request. ` +
+          "What the command was doing may be half done, so take a fresh snapshot before you go on.",
+      }), undefined);
+    }));
+  };
+
+  /** The shared tabs with the page each shows now, which the store may not have heard of yet. */
+  const listLive: ExclusiveTabs["list"] = async () => {
+    const { attachedTabs } = await store.read();
+    return Promise.all(attachedTabs.map(async (tab) => {
+      const live = await platform.tabs.get(tab.tabId).catch(() => null);
+      return live?.url ? { ...tab, url: live.url, readable: true } : { ...tab, readable: false };
+    }));
   };
 
   /** Why `agent` may not close `tabId`, or null when it may. */
@@ -401,7 +538,7 @@ export function createSharedTabs(
     if (change.status === "complete") {
       const recent = getRecentActivityKind(target.activity, Date.now());
       if (recent) {
-        void runtime.syncRecentActivity(tabId, recent.kind, recent.at, target.activity?.lastCommandLabel, target.activity?.hasScriptDescription);
+        void runtime.during(currentShare(tabId)).syncRecentActivity(tabId, recent.kind, recent.at, target.activity?.lastCommandLabel, target.activity?.hasScriptDescription);
       }
     }
 
@@ -440,6 +577,7 @@ export function createSharedTabs(
     tracked.delete(addedTabId);
     indicators.forget(removedTabId);
     onTabForgotten?.(removedTabId);
+    endShare(removedTabId, "tab_replaced");
 
     const replacement = await platform.tabs.get(addedTabId).catch(() => null);
     if (!replacement) {
@@ -534,13 +672,21 @@ export function createSharedTabs(
         return null;
       }),
 
-    detach: (tabId, { clearOverlay, reason = "user_stopped" }) =>
+    startCommand: (tabId, updater) =>
       exclusive(async () => {
-        await forget(tabId, reason);
-        if (clearOverlay) void runtime.destroyOverlay(tabId);
-        await indicators.resetTab(tabId);
-        await indicators.refresh();
+        const tab = await update(tabId, updater);
+        return tab && { tab, share: currentShare(tabId) };
       }),
+
+    detach(tabId, options) {
+      // Commands stop at once, even if others are waiting for the queue.
+      endShare(tabId, options.reason ?? "user_stopped");
+      return exclusive(async () => {
+        await detach([tabId], options);
+      });
+    },
+
+    exclusively: (work) => exclusive(() => work({ list: listLive, detach, interruptOn, forgetSnapshots: () => onSiteAccessRemoved?.() })),
 
     detachAll: (reason = "user_stopped") =>
       exclusive(async () => {
@@ -550,8 +696,9 @@ export function createSharedTabs(
         const { attachedTabs } = state;
         const e2eeOnly = state.connectionMode === "local" || state.e2eeOnly;
         for (const tab of attachedTabs) {
-          cancelRequest(tab);
+          void cancelRequest(tab);
           onTabForgotten?.(tab.tabId);
+          endShare(tab.tabId, reason);
           if (!e2eeOnly) connection.send(detachedMessage(tab, reason));
           void runtime.destroyOverlay(tab.tabId);
           await indicators.resetTab(tab.tabId);
@@ -589,8 +736,9 @@ export function createSharedTabs(
         indicators.forgetAll();
         const { attachedTabs } = await store.read();
         for (const tab of attachedTabs) {
-          cancelRequest(tab);
+          void cancelRequest(tab);
           onTabForgotten?.(tab.tabId);
+          endShare(tab.tabId, "signed_out");
           void runtime.destroyOverlay(tab.tabId);
           await indicators.resetTab(tab.tabId);
         }
@@ -659,6 +807,7 @@ export function createSharedTabs(
     handleHostPermissionsRemoved: (patterns) =>
       exclusive(async () => {
         if (patterns.length === 0) return;
+        onSiteAccessRemoved?.();
         const { attachedTabs, e2eeOnly } = await store.read();
         for (const tab of attachedTabs) {
           await reconcileOne(tab, e2eeOnly, "permission_removed");

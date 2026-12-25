@@ -4,7 +4,7 @@ import {
   ConnectedBrowserSchema,
   TabCommandSchema,
   type BrowserInventoryReport,
-  type BrowserOpenTabCommand,
+  type BrowserActionCommand,
   type ConnectedBrowser,
   type TabCommand,
 } from "@loopin/protocol";
@@ -26,7 +26,7 @@ export interface BrowserToolsOptions {
   browsers: {
     list(): Promise<ConnectedBrowser[]>;
     inventory(browser?: string): Promise<BrowserInventoryReport>;
-    open(command: BrowserOpenTabCommand, browser?: string): Promise<CommandOutcome>;
+    run(command: BrowserActionCommand, browser?: string): Promise<CommandOutcome>;
   };
   /** Runs a validated command, on `tab` when the agent named one. */
   runCommand(command: TabCommand, tab?: string): Promise<CallToolResult>;
@@ -84,7 +84,7 @@ export function registerBrowserTools(server: McpServer, options: BrowserToolsOpt
         return { mcpResult: await options.runCommand(parsed.data, tab) };
       },
       runBrowserInventory: (browser) => options.browsers.inventory(browser),
-      runBrowserOpenTab: (command, browser) => options.browsers.open(command, browser),
+      runBrowserCommand: (command, browser) => options.browsers.run(command, browser),
     },
   });
 

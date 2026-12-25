@@ -39,6 +39,7 @@ const CURSOR_BUSY_MS = 1_400;
 const HIGHLIGHT_MS = 1_100;
 const GLOW_SETTLE_MS = 950;
 const AGE_REFRESH_MS = 15_000;
+const FAREWELL_MS = 8_000;
 
 const GLIDE_MIN_MS = 60;
 const GLIDE_MAX_MS = 160;
@@ -508,6 +509,53 @@ function elementCenter(el: Element): { x: number; y: number; rect: DOMRect } | n
   return { x, y, rect };
 }
 
+/** An empty overlay over the page, which the page's own styles and scripts cannot reach. */
+function createOverlay(): { host: HTMLDivElement; root: HTMLDivElement } {
+  const host = document.createElement("div");
+  host.setAttribute(HOST_ATTR, "");
+  host.setAttribute("aria-hidden", "true");
+  host.style.cssText =
+    "all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;";
+  const styleEl = document.createElement("style");
+  styleEl.textContent = STYLES;
+  const root = document.createElement("div");
+  root.className = "root";
+  root.dataset.kind = "query";
+  host.attachShadow({ mode: "closed" }).append(styleEl, root);
+  return { host, root };
+}
+
+function createTopBar(): { topBar: HTMLDivElement; barStatus: HTMLSpanElement } {
+  const topBar = document.createElement("div");
+  topBar.className = "top-bar";
+  topBar.dataset.barKind = "query";
+  const barDot = document.createElement("span");
+  barDot.className = "bar-dot";
+  const barBrand = document.createElement("span");
+  barBrand.className = "bar-brand";
+  barBrand.textContent = "loopin";
+  const barSep = document.createElement("span");
+  barSep.className = "bar-sep";
+  barSep.textContent = "·";
+  const barStatus = document.createElement("span");
+  barStatus.className = "bar-status";
+  topBar.append(barDot, barBrand, barSep, barStatus);
+  return { topBar, barStatus };
+}
+
+/** Tells the user why the overlay went away, then goes away too. */
+export function showFarewell(message: string): void {
+  const { host, root } = createOverlay();
+  const { topBar, barStatus } = createTopBar();
+  topBar.dataset.barKind = "done";
+  topBar.dataset.visible = "true";
+  topBar.style.paddingRight = "12px";
+  barStatus.textContent = message;
+  root.append(topBar);
+  document.documentElement.appendChild(host);
+  setTimeout(() => host.remove(), FAREWELL_MS);
+}
+
 /**
  * The on-page overlay. With `onStop`, its top bar has a Stop button that removes the overlay, calls
  * `onStop` and dispatches `STOP_EVENT_NAME` for the host; without it, the bar has no Stop button.
@@ -550,38 +598,13 @@ export function createPageIndicator(
       }
     }
 
-    host = document.createElement("div");
-    host.setAttribute(HOST_ATTR, "");
-    host.setAttribute("aria-hidden", "true");
-    host.style.cssText =
-      "all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;";
-
-    const shadow = host.attachShadow({ mode: "closed" });
-    const styleEl = document.createElement("style");
-    styleEl.textContent = STYLES;
-
-    root = document.createElement("div");
-    root.className = "root";
-    root.dataset.kind = "query";
+    ({ host, root } = createOverlay());
 
     if (!isSubframe) {
       edgeGlow = document.createElement("div");
       edgeGlow.className = "edge-glow";
 
-      topBar = document.createElement("div");
-      topBar.className = "top-bar";
-      topBar.dataset.barKind = "query";
-      const barDot = document.createElement("span");
-      barDot.className = "bar-dot";
-      const barBrand = document.createElement("span");
-      barBrand.className = "bar-brand";
-      barBrand.textContent = "loopin";
-      const barSep = document.createElement("span");
-      barSep.className = "bar-sep";
-      barSep.textContent = "·";
-      barStatus = document.createElement("span");
-      barStatus.className = "bar-status";
-      topBar.append(barDot, barBrand, barSep, barStatus);
+      ({ topBar, barStatus } = createTopBar());
       if (onStop) {
         const barStop = document.createElement("button");
         barStop.type = "button";
@@ -636,7 +659,6 @@ export function createPageIndicator(
     } else {
       root.append(targetBox, cursorWrap);
     }
-    shadow.append(styleEl, root);
     document.documentElement.appendChild(host);
     return true;
   };

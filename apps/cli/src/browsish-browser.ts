@@ -122,6 +122,11 @@ function filterSnapshotYaml(
   return filtered.length > 0 ? filtered.join("\n") : yaml;
 }
 
+/** Browsish has no site grants and no per-tab sharing, so there is no smaller piece of access to give up. */
+export const BROWSISH_SHARES_ALL =
+  "Browsish gives loopin every tab, so access to one site or tab cannot be removed. Tell the user " +
+  "that nothing was changed.";
+
 function errorOutcome(code: CommandError["code"], message: string): ExecuteCommandOutcome {
   return { ok: false, error: { code, message } };
 }
@@ -278,6 +283,7 @@ export class BrowsishBrowserBridge {
     if (command.type === "browser_close_tab") {
       return errorOutcome("TAB_NOT_OWNED", "Agents cannot close tabs in Browsish. Leave the tab open.");
     }
+    if (command.type === "browser_unshare_tab") return errorOutcome("EXECUTION_FAILED", BROWSISH_SHARES_ALL);
     try {
       const status = await this.getStatus(true);
       const targetTab =

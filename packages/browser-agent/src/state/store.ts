@@ -119,6 +119,15 @@ export interface KnownCertifiedDevice {
   unseen: boolean;
 }
 
+/** Access an agent gave up at the user's request, shown in the popup until the user dismisses it. */
+export interface AccessRemoval {
+  /** The agent's workspace name; absent for agents without one. */
+  agent?: string;
+  /** The site's host, or absent when only one tab was unshared. */
+  site?: string;
+  removedAt: number;
+}
+
 /** A manually paired CLI (`lp2` out-of-band pairing fallback). */
 export interface PairedCliClient {
   keyId: string;
@@ -158,6 +167,8 @@ export interface AgentState {
   pairedClients: PairedCliClient[];
   knownCertifiedDevices: KnownCertifiedDevice[];
   pendingPairing: PendingPairing | null;
+  /** Newest first. */
+  accessRemovals: AccessRemoval[];
 }
 
 
@@ -183,6 +194,7 @@ const STORAGE_KEYS = {
   pairedClients: "loopin_paired_clients",
   knownCertifiedDevices: "loopin_known_certified_devices",
   pendingPairing: "loopin_pending_pairing",
+  accessRemovals: "loopin_access_removals",
 } as const;
 
 /** The agent's persisted state, read and written through a host's key/value storage. */
@@ -204,6 +216,7 @@ export interface AgentStore {
   savePendingBrowsishLogin(pending: PendingDeviceLogin | null): Promise<void>;
   saveAttachedTabs(tabs: LocalAttachedTab[]): Promise<void>;
   saveE2eeOnly(enabled: boolean): Promise<void>;
+  saveAccessRemovals(removals: AccessRemoval[]): Promise<void>;
   savePairedClients(clients: PairedCliClient[]): Promise<void>;
   saveKnownCertifiedDevices(devices: KnownCertifiedDevice[]): Promise<void>;
   savePendingPairing(pending: PendingPairing | null): Promise<void>;
@@ -277,6 +290,7 @@ export function createAgentStore(
         STORAGE_KEYS.pairedClients,
         STORAGE_KEYS.knownCertifiedDevices,
         STORAGE_KEYS.pendingPairing,
+        STORAGE_KEYS.accessRemovals,
       ]);
 
       let attachedTabs: LocalAttachedTab[] = [];
@@ -353,6 +367,7 @@ export function createAgentStore(
         pairedClients,
         knownCertifiedDevices,
         pendingPairing,
+        accessRemovals: (raw[STORAGE_KEYS.accessRemovals] as AccessRemoval[] | undefined) ?? [],
       };
     },
 
@@ -415,6 +430,7 @@ export function createAgentStore(
         });
       }
     },
+    saveAccessRemovals: (removals) => put(STORAGE_KEYS.accessRemovals, removals, removals.length === 0),
     async saveE2eeOnly(enabled) {
       await clearRecent();
       await storage.set({ [STORAGE_KEYS.e2eeOnly]: enabled });

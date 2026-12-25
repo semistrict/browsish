@@ -90,6 +90,7 @@ function snapshot(overrides: Partial<AgentStateSnapshot>): AgentStateSnapshot {
     attachedTabs: [],
     browserPrefix: BROWSER_PREFIX,
     e2eeOnly: false,
+    accessRemovals: [],
     pairedClients: [],
     knownCertifiedDevices: [],
     deviceCertified: true,
@@ -554,6 +555,35 @@ describe("popup", () => {
       )
       .toEqual({ type: "dismiss_device_notices" });
     await noticePage.close();
+  });
+
+  it("tells the user which agent gave up access to what, until they dismiss it", async () => {
+    const page = await openPopup(
+      {
+        activeTab: ACTIVE_TAB,
+        state: snapshot({
+          accessRemovals: [
+            { agent: "frontend", site: "app.example.com", removedAt: Date.now() },
+            { removedAt: Date.now() },
+          ],
+        }),
+      },
+      "light",
+      "access-removed-notice",
+    );
+    expect(await page.locator("#access-removed-text > div").allTextContents()).toEqual([
+      "frontend removed loopin's access to app.example.com",
+      "Your agent removed loopin's access to a tab",
+    ]);
+    await page.locator("#dismiss-access-removed-btn").click();
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __requests: unknown[] }).__requests.at(-1)))
+      .toEqual({ type: "dismiss_access_removals" });
+    await page.close();
+
+    const quiet = await openPopup({ activeTab: ACTIVE_TAB, state: snapshot({}) }, "light", "no-access-removed-notice");
+    expect(await quiet.locator("#access-removed-banner").isVisible()).toBe(false);
+    await quiet.close();
   });
 
   it("brings another shared tab to the front through the host", async () => {

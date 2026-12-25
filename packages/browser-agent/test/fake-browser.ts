@@ -50,6 +50,8 @@ export class FakeBrowser {
   readonly createdTabs: string[] = [];
   readonly siteRequests = new Set<number>();
   readonly grantedOrigins = new Set<string>();
+  /** Saved grants the browser refuses to remove, as Chrome does with those its policy or a manifest sets. */
+  readonly fixedGrants = new Set<string>();
   /** What `tabs.sessionId()` answers; change it to simulate a browser restart. */
   sessionId = "session-1";
   readonly screenshots: Array<{ tabId: number; format: ScreenshotFormat; quality?: number }> = [];
@@ -260,6 +262,12 @@ export class FakeBrowser {
       tabs: {
         sessionId: async () => this.sessionId,
         grantedOrigins: async () => [...this.grantedOrigins].map((origin) => `${origin}/*`),
+        removeGrantedOrigins: async (patterns) => {
+          const origins = patterns.map((pattern) => pattern.replace(/\/\*$/, ""));
+          if (origins.some((origin) => this.fixedGrants.has(origin))) throw new Error("You cannot remove required permissions.");
+          for (const origin of origins) this.grantedOrigins.delete(origin);
+          this.emitHostPermissionsRemoved([...patterns]);
+        },
         list: async () => [...this.tabsById.values()].map((tab) => this.info(tab)),
         get: async (tabId) => this.info(this.requireTab(tabId)),
         create: async (url, options) => {

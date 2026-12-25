@@ -1,7 +1,7 @@
 import type { CommandError, PageCommand, TabCommandResult } from "@loopin/protocol";
 import type { ElementCapture } from "../page/runtime-api";
-import type { BrowserPlatform } from "../platform";
-import { createSerialQueue } from "../serial-queue";
+import type { BrowserPlatform, ScreenshotFormat } from "../platform";
+import { createSerialQueue, type SerialQueue } from "../serial-queue";
 import { classifyCommand, type ActivityKind } from "../state/activity";
 import {
   parseFrameRef,
@@ -41,9 +41,24 @@ export interface TabCommandExecutorOptions {
 }
 
 export interface TabCommandExecutor {
-  execute(tabId: number, command: PageCommand, validateShare?: () => CommandError | undefined): Promise<TabActionOutcome>;
+  execute(tabId: number, command: PageCommand, options?: ExecuteOptions): Promise<TabActionOutcome>;
   /** Clears cached frame mappings for a tab that closed or detached. */
   forgetTab?(tabId: number): void;
+  /**
+   * Forgets what every tab showed, which later snapshots are compared with. A page may have embedded
+   * a site that loopin may no longer read, and a comparison would still quote it.
+   */
+  forgetSnapshots?(): void;
+}
+
+export interface ExecuteOptions {
+  /**
+   * Aborts, with a `CommandError` as the reason, when the tab stops being shared. The command then
+   * fails with it at once, and does nothing more to the page or the browser.
+   */
+  share?: AbortSignal;
+  /** Why the command may not go on although the tab is still shared, e.g. on another origin. */
+  validateShare?: () => CommandError | undefined;
 }
 
 interface TabFrameTable {
@@ -77,6 +92,17 @@ const STILL_CHANGING_NOTE =
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** What the executor remembers between commands. */
+interface ExecutorState {
+  frameTables: Map<number, TabFrameTable>;
+  lastSnapshotByTab: Map<number, { url: string; fullYaml: string }>;
+  /**
+   * One tab is on the capture stage at a time, so each capture hands the window back to the tab the
+   * user was on and not to another agent's.
+   */
+  onCaptureStage: SerialQueue;
+}
+
 export function createTabCommandExecutor(
   platform: TabActionPlatform,
   runtime: PageRuntimeClient,
@@ -84,11 +110,60 @@ export function createTabCommandExecutor(
 ): TabCommandExecutor {
   const options: TabCommandExecutorOptions =
     typeof cropOrOptions === "function" ? { crop: cropOrOptions } : cropOrOptions;
-  const crop = options.crop ?? cropToElement;
-  const frameTables = new Map<number, TabFrameTable>();
-  const lastSnapshotByTab = new Map<number, { url: string; fullYaml: string }>();
+  const state: ExecutorState = {
+    frameTables: new Map(),
+    lastSnapshotByTab: new Map(),
+    onCaptureStage: createSerialQueue(),
+  };
 
+  return {
+    async execute(tabId, command, { share = new AbortController().signal, validateShare } = {}) {
+      const run = createCommandRun(platform, runtime.during(share), share, state, options);
+      return untilShareEnds(share, async () => {
+        try {
+          return await run(tabId, command, validateShare);
+        } catch (err) {
+          return { ok: false, error: platform.classifyError(err) };
+        }
+      });
+    },
+    forgetTab(tabId) {
+      state.frameTables.delete(tabId);
+      state.lastSnapshotByTab.delete(tabId);
+    },
+    forgetSnapshots() {
+      state.lastSnapshotByTab.clear();
+    },
+  };
+}
+
+/** Answers with the outcome of `work`, or with the reason as soon as `share` ends. */
+function untilShareEnds(share: AbortSignal, work: () => Promise<TabActionOutcome>): Promise<TabActionOutcome> {
+  const ended = (): TabActionOutcome => ({ ok: false, error: share.reason as CommandError });
+  if (share.aborted) return Promise.resolve(ended());
+  return new Promise((resolve, reject) => {
+    const onEnd = () => resolve(ended());
+    share.addEventListener("abort", onEnd, { once: true });
+    void work().then(resolve, reject).finally(() => share.removeEventListener("abort", onEnd));
+  });
+}
+
+/**
+ * How to run a command under one share. `runtime` is bound to that share already; what acts on the
+ * browser itself has to check `share` first.
+ */
+function createCommandRun(
+  platform: TabActionPlatform,
+  runtime: PageRuntimeClient,
+  share: AbortSignal,
+  { frameTables, lastSnapshotByTab, onCaptureStage }: ExecutorState,
+  options: TabCommandExecutorOptions,
+) {
+  const crop = options.crop ?? cropToElement;
+
+  // An interrupted command may still be running. It must leave nothing behind for the next share.
   const getFrameTable = (tabId: number): TabFrameTable => {
+    share.throwIfAborted();
     let table = frameTables.get(tabId);
     if (!table) {
       table = {
@@ -250,6 +325,7 @@ export function createTabCommandExecutor(
     { url, title, yaml: rawYaml, grant, note }: CapturedPage,
     { mode = "full", filtered = false }: { mode?: "full" | "diff"; filtered?: boolean } = {},
   ): TabActionOutcome => {
+    share.throwIfAborted();
     const previous = lastSnapshotByTab.get(tabId);
     if (!filtered) lastSnapshotByTab.set(tabId, { url, fullYaml: rawYaml });
     const { yaml } =
@@ -339,10 +415,6 @@ export function createTabCommandExecutor(
     }
   };
 
-  // One tab is on the capture stage at a time, so each capture hands the window back to the tab the
-  // user was on and not to another agent's.
-  const onCaptureStage = createSerialQueue();
-
   /**
    * Runs `work`, which captures the tab. Where the host can only capture the tab a window shows and
    * that is another one, this switches to the tab and back if `foreground` allows it, and refuses
@@ -358,7 +430,8 @@ export function createTabCommandExecutor(
     if (!foreground) return (await stage.isShown(tabId)) ? work() : backgroundCaptureRefused;
     return onCaptureStage(async () => {
       if (await stage.isShown(tabId)) return work();
-      const switchBack = await stage.show(tabId);
+      share.throwIfAborted();
+      const switchBack = await stage.show(tabId, share);
       try {
         return await work();
       } finally {
@@ -377,10 +450,15 @@ export function createTabCommandExecutor(
     }
   };
 
+  const capture = async (tabId: number, format: ScreenshotFormat, quality?: number): Promise<string> => {
+    share.throwIfAborted();
+    return platform.captureScreenshot(tabId, format, quality, share);
+  };
+
   const captureViewport = (tabId: number, encoding: ImageEncoding): Promise<TabActionOutcome> =>
     withoutOverlay(tabId, async () => {
       await sleep(60);
-      const base64 = await platform.captureScreenshot(tabId, encoding.format, encoding.quality);
+      const base64 = await capture(tabId, encoding.format, encoding.quality);
       return { ok: true, result: { type: "screenshot", mimeType: IMAGE_MIME_TYPES[encoding.format], base64 } };
     });
 
@@ -450,11 +528,11 @@ export function createTabCommandExecutor(
           : await translateSubframeCapture(tabId, resolved.frameId, ref, prepared.capture);
       if (!translated.ok) return translated;
 
-      const { capture } = translated;
+      const { capture: element } = translated;
       // Capture losslessly, so the crop is the only lossy encoding.
-      const png = await platform.captureScreenshot(tabId, "png");
-      const base64 = await crop(png, capture, encoding);
-      const note = capture.truncated
+      const png = await capture(tabId, "png");
+      const base64 = await crop(png, element, encoding);
+      const note = element.truncated
         ? "Part of the element is off screen or scrolled out of its container: the screenshot shows only its visible part."
         : undefined;
       return {
@@ -707,6 +785,7 @@ export function createTabCommandExecutor(
           kind,
           label,
           async () => {
+            share.throwIfAborted();
             await platform.tabs.navigate(tabId, command.url);
             return { ok: true };
           },
@@ -765,17 +844,5 @@ export function createTabCommandExecutor(
     }
   };
 
-  return {
-    async execute(tabId, command, validateShare) {
-      try {
-        return await run(tabId, command, validateShare);
-      } catch (err) {
-        return failure(err);
-      }
-    },
-    forgetTab(tabId) {
-      frameTables.delete(tabId);
-      lastSnapshotByTab.delete(tabId);
-    },
-  };
+  return run;
 }

@@ -32,6 +32,7 @@ const BASE_STATE: AgentStateSnapshot = {
   attachedTabs: [],
   browserPrefix: "k",
   e2eeOnly: false,
+  accessRemovals: [],
   pairedClients: [],
   knownCertifiedDevices: [],
   deviceCertified: false,

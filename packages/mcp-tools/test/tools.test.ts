@@ -1,11 +1,14 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { AgentCommandSchema, SANDBOX_API_ID, type AgentCommand, type ConnectedBrowser, type TabGrant } from "@loopin/protocol";
+import {
+  AgentCommandSchema, SANDBOX_API_ID, type AccessRevokedResult, type AgentCommand, type ConnectedBrowser, type TabGrant,
+} from "@loopin/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   type BrowserToolsOptions,
   type SharedTabsListing,
+  formatAccessRevoked,
   formatCommandOutcome,
   formatSharedTabs,
   registerBrowserTools,
@@ -35,8 +38,17 @@ async function connect(overrides: Partial<BrowserToolsOptions> = {}) {
         calls.push({ command: { type: "browser_inventory" }, browser });
         return { browsers: [] };
       },
-      async open(command, browser) {
+      async run(command, browser) {
         calls.push({ command, browser });
+        if (command.type === "browser_revoke_site") {
+          return {
+            ok: true,
+            result: {
+              type: "access_revoked", site: command.site, removedGrants: ["*://a.test/*"], unsharedTabs: ["k3"],
+              remaining: { savedGrants: [], sharedTabs: ["k4"] },
+            },
+          };
+        }
         return { ok: true, result: { type: "tab_opened", tabId: 3, shareId: "k3", activeTabGranted: true, note: "Ready." } };
       },
     },
@@ -84,7 +96,7 @@ describe("registerBrowserTools", () => {
       browsers: {
         async list() { return browsers; },
         async inventory() { throw new Error("Unexpected inventory"); },
-        async open() { throw new Error("Unexpected open"); },
+        async run() { throw new Error("Unexpected browser command"); },
       },
     });
     const uri = "loopin://evaluation/api";
@@ -158,6 +170,32 @@ describe("registerBrowserTools", () => {
       { command: { type: "browser_snapshot", onlyInteractive: true }, tab: "3" },
       { command: { type: "browser_close_tab" }, tab: "k3" },
     ]);
+  });
+
+  it("removes a site's access in the named browser and unshares a tab, saying what is gone and what is left", async () => {
+    const { client, calls } = await connect();
+    const revoked = await client.callTool({ name: "browser_revoke_site", arguments: { site: "a.test", browser: "k" } });
+    expect(text(revoked)).toBe([
+      "Removed access to a.test.",
+      "- Saved grants removed: *://a.test/*",
+      "- Tabs no longer shared: tab=k3",
+      "- Saved grants left: none",
+      "- Tabs still shared: tab=k4",
+    ].join("\n"));
+    await client.callTool({ name: "browser_unshare_tab", arguments: { tab: "k3" } });
+    expect(calls).toEqual([
+      { command: { type: "browser_revoke_site", site: "a.test" }, browser: "k" },
+      { command: { type: "browser_unshare_tab" }, tab: "k3" },
+    ]);
+  });
+
+  it("words what an agent gave up by what it was", () => {
+    const remaining = { savedGrants: ["*://a.test/*"], sharedTabs: [] };
+    const nothing: AccessRevokedResult = { type: "access_revoked", removedGrants: [], unsharedTabs: [], remaining };
+    expect(formatAccessRevoked({ ...nothing, site: "b.test" })).toMatch(/^There was no access to b\.test to remove\./);
+    expect(formatAccessRevoked({ ...nothing, unsharedTabs: ["k3"] })).toBe(
+      "Stopped sharing tab=k3.\n- Saved grants left: *://a.test/*\n- Tabs still shared: none",
+    );
   });
 
   it("rejects commands that fail cross-field protocol rules without running them", async () => {

@@ -60,6 +60,8 @@ export type AgentRequest =
   | { type: "local_set_url"; localRelayUrl: string }
   | { type: "local_prepare_copy" }
   | { type: "tab_attach"; tab: TabDescriptor }
+  /** Resumes a paused share if the browser gives access again. Never shares a tab anew. */
+  | { type: "tab_resume"; tabId: number }
   | { type: "tab_detach"; tabId: number }
   | { type: "tab_detach_all" }
   | { type: "set_e2ee_only"; enabled: boolean }
@@ -68,6 +70,7 @@ export type AgentRequest =
   | { type: "pair_revoke"; keyId: string }
   | { type: "pair_revoke_all" }
   | { type: "dismiss_device_notices" }
+  | { type: "dismiss_access_removals" }
   | { type: "browsish_auth_start" }
   | { type: "browsish_auth_cancel" }
   | { type: "browsish_auth_logout" }

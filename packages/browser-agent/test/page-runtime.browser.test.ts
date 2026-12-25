@@ -323,6 +323,103 @@ describe("page runtime & on-page visual indicator", () => {
     await page.close();
   });
 
+  it("does not act on an element when sharing ends while the cursor glides to it", async () => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.setContent(`<!doctype html><title>Stop</title>
+      <button id="a" style="margin: 20px 0 0 20px">First</button>
+      <button id="b" style="margin: 420px 0 0 600px" onclick="this.textContent = 'clicked'">Second</button>
+      <input id="c" aria-label="Name">`);
+    await page.addScriptTag({ content: runtimeJs });
+    const result = await page.evaluate(async () => {
+      const runtime = window.__loopin!;
+      const snap = runtime.snapshot(false, null);
+      const yaml = snap.ok && snap.result.type === "snapshot" ? snap.result.yaml : "";
+      const refOf = (name: string) => new RegExp(`"${name}" \\[ref=(e\\d+)\\]`).exec(yaml)![1]!;
+      await runtime.hover(refOf("First"));
+      const clicking = runtime.click(refOf("Second"), false);
+      runtime.destroyOverlay();
+      const clicked = await clicking;
+      await runtime.hover(refOf("First"));
+      const typing = runtime.type(refOf("Name"), "text", false, false);
+      runtime.destroyOverlay();
+      return {
+        clicked, typed: await typing, text: document.getElementById("b")!.textContent,
+        value: (document.getElementById("c") as HTMLInputElement).value,
+      };
+    });
+    const stopped = { ok: false, error: { code: "TAB_NOT_FOUND" } };
+    expect(result).toMatchObject({ clicked: stopped, typed: stopped, text: "Second", value: "" });
+    await page.close();
+  });
+
+  it("stops an action with the reason given, and knows which site a frame is on", async () => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.route("https://frame.test/**", (route) => route.fulfill({
+      contentType: "text/html",
+      body: `<!doctype html><button style="margin: 300px" onclick="this.textContent = 'clicked'">Pay</button>`,
+    }));
+    await page.goto("https://frame.test/pay");
+    await page.addScriptTag({ content: runtimeJs });
+    const result = await page.evaluate(async () => {
+      const runtime = window.__loopin!;
+      const clicking = runtime.click(null, false, "Pay", "button");
+      runtime.stopActions({ code: "EXECUTION_FAILED", message: "Interrupted" });
+      return {
+        clicked: await clicking, text: document.querySelector("button")!.textContent,
+        on: [["frame.test"], ["other.test"]].map((hosts) => runtime.isOnSite(hosts)),
+      };
+    });
+    expect(result).toEqual({
+      clicked: { ok: false, error: { code: "EXECUTION_FAILED", message: "Interrupted" } }, text: "Pay", on: [true, false],
+    });
+    await page.close();
+  });
+
+  it("shows the overlay again when it stops a screenshot, which had hidden it", async () => {
+    const page = await browser.newPage();
+    await page.setContent("<!doctype html><title>Screenshot</title>");
+    await page.evaluate(() => {
+      const attach = Element.prototype.attachShadow;
+      Element.prototype.attachShadow = function () { return attach.call(this, { mode: "open" }); };
+    });
+    await page.addScriptTag({ content: runtimeJs });
+    const hidden = await page.evaluate(() => {
+      const runtime = window.__loopin!;
+      runtime.indicate("query", "Reading", false);
+      const isHidden = () =>
+        document.querySelector("[data-loopin-overlay]")!.shadowRoot!.querySelector("[data-hidden='true']") !== null;
+      runtime.setOverlayHidden(true);
+      const during = isHidden();
+      runtime.stopActions({ code: "EXECUTION_FAILED", message: "Interrupted" });
+      return { during, after: isHidden() };
+    });
+    expect(hidden).toEqual({ during: true, after: false });
+    await page.close();
+  });
+
+  it("replaces the overlay with a farewell, which goes away by itself", async () => {
+    const page = await browser.newPage();
+    await page.clock.install();
+    await page.setContent("<!doctype html><title>Farewell</title>");
+    await page.evaluate(() => {
+      const attach = Element.prototype.attachShadow;
+      Element.prototype.attachShadow = function () { return attach.call(this, { mode: "open" }); };
+    });
+    await page.addScriptTag({ content: runtimeJs });
+    const overlays = () => page.evaluate(() =>
+      [...document.querySelectorAll("[data-loopin-overlay]")].map((host) => ({
+        status: host.shadowRoot!.querySelector(".bar-status")?.textContent,
+        stop: host.shadowRoot!.querySelectorAll("button").length,
+      })));
+    await page.evaluate(() => window.__loopin!.destroyOverlay("No longer shared: access removed by frontend"));
+    expect(await overlays()).toEqual([{ status: "No longer shared: access removed by frontend", stop: 0 }]);
+    await page.clock.runFor(10_000);
+    expect(await overlays()).toEqual([]);
+    await page.evaluate(() => window.__loopin!.destroyOverlay());
+    expect(await overlays()).toEqual([]);
+    await page.close();
+  });
+
   it("settles a glide that a newer glide interrupts, and leaves the cursor upright on its target", async () => {
     const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
     await page.setContent(`

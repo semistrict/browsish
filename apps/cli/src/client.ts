@@ -22,7 +22,9 @@ import {
   sharedOnlyInventory,
   type TabCommandResult,
   type TabOpenedResult,
+  type BrowserActionCommand,
   type BrowserOpenTabCommand,
+  type BrowserRevokeSiteCommand,
   type ConnectedBrowser,
   extractCertifiedBrowserPeer,
   formatKeyFingerprint,
@@ -43,7 +45,9 @@ import {
   type RelaySendResponse,
   type TabCommand,
 } from "@loopin/protocol";
+import type { CommandOutcome } from "@loopin/mcp-tools";
 import {
+  BROWSISH_SHARES_ALL,
   BrowsishBrowserBridge,
   pickBrowsishPrefix,
   type BrowsishMcpToolResult,
@@ -62,6 +66,26 @@ import {
   readLocalRelayState,
 } from "./local-state";
 import { agentName, type CurrentTabRef } from "./sessions";
+
+/** The browsers a command can go to. An embedded Browsish agent that is also on the relay counts once. */
+function browserCandidates(
+  relayBrowsers: ReadonlyMap<string, ResolvedBrowserPeer>,
+  browsish: { browser: ConnectedBrowser } | null,
+): ConnectedBrowser[] {
+  return [
+    ...Array.from(relayBrowsers.values())
+      .filter((b) => !browsish || b.browserName !== "Browsish")
+      .map(({ browserPrefix, browserName, evaluationApi }) => ({ browserPrefix, browserName, evaluationApi })),
+    ...(browsish ? [browsish.browser] : []),
+  ];
+}
+
+function browserCommandError(command: BrowserActionCommand, response: EncryptedRpcResponse): CommandError {
+  if (response.type === "browser:command:error") return response.error;
+  // Agents that predate a browser command decode it as an invalid tab command.
+  if (response.type === "tab:command:error") return explainInvalidCommand(command, response.error);
+  return { code: "EXECUTION_FAILED", message: `Unexpected response to ${command.type}.` };
+}
 
 const SESSION_REFRESH_MARGIN_MS = 60_000;
 const CERT_REFRESH_MARGIN_MS = 60 * 60_000;
@@ -911,28 +935,13 @@ export class LoopinRelayClient {
 
   async listBrowsers(): Promise<ConnectedBrowser[]> {
     const { browsers } = await this.resolveOnlineBrowsers();
-    const relayList = Array.from(browsers.values(), ({ browserPrefix, browserName, evaluationApi }) => ({
-      browserPrefix,
-      browserName,
-      evaluationApi,
-    }));
-    const browsish = await this.resolveBrowsishEntry(browsers);
-    if (!browsish) return relayList;
-    // Deduplicate if the embedded Browsish agent is also connected over the relay.
-    const filtered = relayList.filter((b) => b.browserName !== "Browsish");
-    return [...filtered, browsish.browser];
+    return browserCandidates(browsers, await this.resolveBrowsishEntry(browsers));
   }
 
   async inventory(prefix?: string) {
     const { browsers } = await this.resolveOnlineBrowsers();
     const browsish = await this.resolveBrowsishEntry(browsers);
-    const candidates: ConnectedBrowser[] = [
-      ...Array.from(browsers.values())
-        .filter((b) => !browsish || b.browserName !== "Browsish")
-        .map(({ browserPrefix, browserName, evaluationApi }) => ({ browserPrefix, browserName, evaluationApi })),
-      ...(browsish ? [browsish.browser] : []),
-    ];
-    return collectBrowserInventory(candidates, prefix, async (candidate) => {
+    return collectBrowserInventory(browserCandidates(browsers, browsish), prefix, async (candidate) => {
       if (browsish && candidate.browserPrefix === browsish.prefix) {
         return this.browsishBridge().inventory(browsish.prefix);
       }
@@ -952,19 +961,43 @@ export class LoopinRelayClient {
     });
   }
 
-  async openTab(command: BrowserOpenTabCommand, browserPrefix?: string): Promise<ExecuteCommandOutcome> {
+  /** The online browsers an agent can choose from, and how to reach each. */
+  private async chooseBrowser(prefix?: string) {
     const { browsers } = await this.resolveOnlineBrowsers();
     const browsish = await this.resolveBrowsishEntry(browsers);
-    const candidates: ConnectedBrowser[] = [
-      ...Array.from(browsers.values())
-        .filter((b) => !browsish || b.browserName !== "Browsish")
-        .map(({ browserPrefix: p, browserName, evaluationApi }) => ({ browserPrefix: p, browserName, evaluationApi })),
-      ...(browsish ? [browsish.browser] : []),
-    ];
-    const selected = selectBrowser(candidates, browserPrefix);
+    const candidates = browserCandidates(browsers, browsish);
+    const selected = selectBrowser(candidates, prefix);
     if (!selected.ok) return selected;
+    const { browserPrefix } = selected.browser;
+    if (browsish && browserPrefix === browsish.prefix) return { ok: true as const, browsish };
+    const peer = browsers.get(browserPrefix);
+    if (peer) return { ok: true as const, peer };
+    const error: CommandError = { code: "EXTENSION_OFFLINE", message: `Browser '${browserPrefix}' is offline.` };
+    return { ok: false as const, error };
+  }
 
-    if (browsish && selected.browser.browserPrefix === browsish.prefix) {
+  runBrowserCommand(command: BrowserActionCommand, browserPrefix?: string): Promise<CommandOutcome> {
+    return command.type === "browser_open_tab"
+      ? this.openTab(command, browserPrefix)
+      : this.revokeSite(command, browserPrefix);
+  }
+
+  /** Removes a site's saved grant and stops sharing its tabs, in one browser. */
+  async revokeSite(command: BrowserRevokeSiteCommand, browserPrefix?: string): Promise<CommandOutcome> {
+    const chosen = await this.chooseBrowser(browserPrefix);
+    if (!chosen.ok) return chosen;
+    if (!chosen.peer) return { ok: false, error: { code: "EXECUTION_FAILED", message: BROWSISH_SHARES_ALL } };
+    const response = await this.sendEncryptedRpc(chosen.peer, { type: "browser:command", command, agent: this.agent });
+    if (response.type === "access_revoked") return { ok: true, result: response };
+    return { ok: false, error: browserCommandError(command, response) };
+  }
+
+  async openTab(command: BrowserOpenTabCommand, browserPrefix?: string): Promise<ExecuteCommandOutcome> {
+    const chosen = await this.chooseBrowser(browserPrefix);
+    if (!chosen.ok) return chosen;
+
+    const { browsish, peer } = chosen;
+    if (!peer) {
       const outcome = await this.browsishBridge().openTab(browsish.prefix, command.url);
       if (outcome.ok) {
         this.select({
@@ -978,25 +1011,12 @@ export class LoopinRelayClient {
       return outcome;
     }
 
-    const peer = browsers.get(selected.browser.browserPrefix);
-    if (!peer) {
-      return {
-        ok: false,
-        error: { code: "EXTENSION_OFFLINE", message: `Browser '${selected.browser.browserPrefix}' is offline.` },
-      };
-    }
-
     // Browser commands never enumerate tabs or retry against a different browser.
     const response = await this.sendEncryptedRpc(peer, { type: "browser:command", command, agent: this.agent });
     if (response.type === "tab_opened") {
       return this.selectResult(peer, response);
     }
-    if (response.type === "tab:command:error" || response.type === "browser:command:error") {
-      // Pre-0.11 agents decode unknown encrypted RPCs as an invalid tab command.
-      const { error } = response;
-      return { ok: false, error: response.type === "tab:command:error" ? explainInvalidCommand(command, error) : error };
-    }
-    return { ok: false, error: { code: "EXECUTION_FAILED", message: "Unexpected response to open tab." } };
+    return { ok: false, error: browserCommandError(command, response) };
   }
 
   private selectResult(
@@ -1279,10 +1299,10 @@ export class LoopinRelayClient {
       // The relay is blind, so no one checked the browser's release before sending.
       const outdated = outdatedAgentError(command as TabCommand, rpcRes.result);
       if (outdated) return { ok: false, error: outdated };
-      // A closed tab is never selected. If it was, it stays so: the next command then fails
-      // instead of reaching another tab.
-      const closed = rpcRes.result.type === "tab_closed";
-      return this.selectResult(targetBrowser, rpcRes, options.preserveSelection || closed);
+      // A closed or unshared tab is never selected. If it was, it stays so: the next command then
+      // fails instead of reaching another tab.
+      const gone = rpcRes.result.type === "tab_closed" || rpcRes.result.type === "access_revoked";
+      return this.selectResult(targetBrowser, rpcRes, options.preserveSelection || gone);
     }
 
     if (rpcRes.type === "tab:command:error") {

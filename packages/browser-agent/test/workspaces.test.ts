@@ -1,35 +1,6 @@
 import { agentColor, EncryptedRpcRequestSchema } from "@loopin/protocol";
-import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { resolveAgentConfig } from "../src/config";
-import { createCommandRunner } from "../src/core/commands";
-import type { Connection } from "../src/core/connection";
-import { createActivityIndicators } from "../src/core/indicators";
-import { createSharedTabs } from "../src/core/shared-tabs";
-import { PAGE_RUNTIME_VERSION } from "../src/page/runtime-api";
-import { createAgentStore } from "../src/state/store";
-import { createPageRuntimeClient } from "../src/tabs/page-runtime-client";
-import { createTabCommandExecutor } from "../src/tabs/tab-actions";
-import { FakeBrowser } from "./fake-browser";
-
-async function setup(tabSharing: "chosen" | "everyTab") {
-  const browser = new FakeBrowser(tabSharing === "chosen" ? "activeTab" : "permanent", PAGE_RUNTIME_VERSION, { tabSharing });
-  const { platform } = browser;
-  const store = createAgentStore(platform.storage, platform.tabs.sessionId);
-  browser.storageData.set("loopin_bouncer_session", { kind: "device" });
-  await store.saveBrowserPrefix("k");
-  const ctx = { platform, store, config: resolveAgentConfig(), lastError: null };
-  const runtime = createPageRuntimeClient(platform);
-  const connection: Connection = {
-    status: "connected", upgradeRequired: null, ensureConnected: async () => {},
-    checkHealth() {}, disconnect() {}, send: vi.fn(() => true),
-  };
-  const indicators = createActivityIndicators(ctx, () => "connected");
-  onTestFinished(() => indicators.stop());
-  const sharedTabs = createSharedTabs(ctx, { connection, indicators, runtime });
-  const executor = createTabCommandExecutor(platform, runtime);
-  const runner = createCommandRunner(ctx, { connection, indicators, sharedTabs, executor });
-  return { browser, store, connection, sharedTabs, indicators, run: runner.executeEncryptedRpc };
-}
+import { describe, expect, it, vi } from "vitest";
+import { setupCommands as setup } from "./command-harness";
 
 const open = { type: "browser:command", command: { type: "browser_open_tab", url: "https://example.com/" }, agent: "frontend" } as const;
 

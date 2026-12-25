@@ -48,25 +48,52 @@ export interface PageRuntimeClient {
   syncRecentActivity(tabId: number, kind: ActivityKind, at: number, label?: string, described?: boolean): Promise<void>;
   /** Hides or shows an overlay already on the page (across all frames), never injecting one. Best-effort. */
   setOverlayHidden(tabId: number, hidden: boolean): Promise<void>;
-  /** Removes an overlay already on the page (across all frames), never injecting one. Best-effort. */
-  destroyOverlay(tabId: number): Promise<void>;
+  /** Whether any frame loopin has worked in is on one of `hosts`. Best-effort. */
+  hasFrameOn(tabId: number, hosts: readonly string[]): Promise<boolean>;
+  /** Fails what is under way in any frame with `reason`, before it does anything more. Best-effort. */
+  stopActions(tabId: number, reason: CommandError): Promise<void>;
+  /**
+   * Removes an overlay already on the page (across all frames) and ends what is waiting there. With
+   * a `farewell`, the top frame shows that to the user for a moment, also if loopin never did
+   * anything on the page. Best-effort.
+   */
+  destroyOverlay(tabId: number, farewell?: string): Promise<void>;
+  /**
+   * The same calls on behalf of one share: once `share` aborts, they reach no page any more, even
+   * if the user has shared the same tab again.
+   */
+  during(share: AbortSignal): PageRuntimeClient;
 }
 
 export function createPageRuntimeClient(platform: {
   tabs: BrowserTabs;
   scripting: PageScripting;
 }): PageRuntimeClient {
-  const { tabs, scripting } = platform;
-  const loads = createTabLoads(tabs);
+  const loads = createTabLoads(platform.tabs);
+  return bindToShare(platform, loads);
+}
+
+function bindToShare(
+  platform: { tabs: BrowserTabs; scripting: PageScripting },
+  loads: TabLoads,
+  share?: AbortSignal,
+): PageRuntimeClient {
+  const { scripting } = platform;
   const supportsMultiFrame = typeof scripting.ensureAllFrames === "function";
 
-  const ensureRuntime = async (tabId: number): Promise<void> => {
+  /** Waits out a load, during which sharing may have ended. */
+  const whenLoaded = async (tabId: number): Promise<void> => {
     await loads.waitIfLoading(tabId);
+    share?.throwIfAborted();
+  };
+
+  const ensureRuntime = async (tabId: number): Promise<void> => {
+    await whenLoaded(tabId);
     await scripting.ensureRuntime(tabId, PAGE_RUNTIME_VERSION);
   };
 
   const ensureAllFrames = async (tabId: number): Promise<number[]> => {
-    await loads.waitIfLoading(tabId);
+    await whenLoaded(tabId);
     if (scripting.ensureAllFrames) {
       return scripting.ensureAllFrames(tabId, PAGE_RUNTIME_VERSION);
     }
@@ -81,6 +108,7 @@ export function createPageRuntimeClient(platform: {
     args: unknown[],
   ): Promise<FrameCallResult[]> => {
     try {
+      share?.throwIfAborted();
       if (scripting.callAllFramesIfPresent) {
         return await scripting.callAllFramesIfPresent(tabId, method, args);
       }
@@ -102,6 +130,7 @@ export function createPageRuntimeClient(platform: {
     if (frameId === 0) {
       await ensureRuntime(tabId);
     }
+    share?.throwIfAborted();
     // Waiting for the document may have outlived the original share.
     const error = validateShare?.();
     if (error) return { ok: false, error } as RuntimeResult<M>;
@@ -144,9 +173,21 @@ export function createPageRuntimeClient(platform: {
       await callIfPresentAllFrames(tabId, "setOverlayHidden", [hidden]);
     },
 
-    async destroyOverlay(tabId) {
-      await callIfPresentAllFrames(tabId, "destroyOverlay", []);
+    async hasFrameOn(tabId, hosts) {
+      const frames = await callIfPresentAllFrames(tabId, "isOnSite", [hosts]);
+      return frames.some(({ result }) => result === true);
     },
+
+    async stopActions(tabId, reason) {
+      await callIfPresentAllFrames(tabId, "stopActions", [reason]);
+    },
+
+    async destroyOverlay(tabId, farewell) {
+      if (farewell) await scripting.ensureRuntime(tabId, PAGE_RUNTIME_VERSION).catch(() => undefined);
+      await callIfPresentAllFrames(tabId, "destroyOverlay", farewell ? [farewell] : []);
+    },
+
+    during: (nextShare) => bindToShare(platform, loads, nextShare),
   };
   return client;
 }

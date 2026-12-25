@@ -36,6 +36,8 @@ function describeDetachReason(reason: TabDetachReason): string {
       return "tab was discarded or replaced by the browser";
     case "signed_out":
       return "signed out";
+    case "agent_revoked":
+      return "access removed by an agent at the user's request";
     case "e2ee_only":
       return "switched to E2EE-only mode";
   }
@@ -245,7 +247,7 @@ function createLoopinMcpServer(
         }
         throw new Error(record.error?.message ?? "Browser inventory unavailable.");
       }),
-      open: async (command, browser) => recordOutcome(await stub.executeBrowserCommand(command, browser)),
+      run: async (command, browser) => recordOutcome(await stub.executeBrowserCommand(command, browser)),
     },
     tabParamDescription:
       "Optional target tab share ID (as in tab=… or a /tab/<id> link), tabKey, or URL to choose the shared tab for this command",

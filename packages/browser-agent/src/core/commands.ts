@@ -1,6 +1,8 @@
 import {
   formatTabShareId,
+  isPageCommand,
   needsPageAccess,
+  type AccessRevokedResult,
   type BrowserCommand,
   type BrowserInventoryResult,
   type CommandError,
@@ -18,6 +20,7 @@ import { readTabGrants } from "../tabs/tab-grants";
 import type { Connection } from "./connection";
 import type { AgentContext } from "./context";
 import type { ActivityIndicators } from "./indicators";
+import type { AccessRevocation } from "./access-revocation";
 import type { SharedTabs } from "./shared-tabs";
 
 /** Runs commands on the browser and its shared tabs, for hosted MCP (plaintext) and for E2EE CLIs. */
@@ -33,17 +36,19 @@ export function createCommandRunner(
     connection: Connection;
     indicators: ActivityIndicators;
     sharedTabs: SharedTabs;
+    revocation: AccessRevocation;
     executor: TabCommandExecutor;
   },
 ): CommandRunner {
   const { store, platform } = ctx;
-  const { connection, indicators, sharedTabs, executor } = deps;
+  const { connection, indicators, sharedTabs, revocation, executor } = deps;
 
   const runBrowser = async (command: BrowserCommand, agent?: string): Promise<
-    { ok: true; result: TabOpenedResult | BrowserInventoryResult } | { ok: false; error: CommandError }
+    { ok: true; result: TabOpenedResult | BrowserInventoryResult | AccessRevokedResult } | { ok: false; error: CommandError }
   > => {
     try {
       if (command.type === "browser_inventory") return { ok: true, result: await sharedTabs.inventory() };
+      if (command.type === "browser_revoke_site") return await revocation.revokeSite(command.site, agent);
       const tab = await sharedTabs.open(command, agent);
       if (!tab) {
         return {
@@ -86,7 +91,7 @@ export function createCommandRunner(
     }
   };
 
-  /** Executes a page command while showing it as in flight, then records what it did to the tab. */
+  /** Runs a page command while showing it as in flight. */
   const runTracked = async (
     tabId: number, command: PageCommand, agent?: string, validateShare?: () => CommandError | undefined,
   ): Promise<TabActionOutcome> => {
@@ -97,27 +102,39 @@ export function createCommandRunner(
       };
     }
     const { kind, label } = classifyCommand(command);
+    indicators.begin(tabId, kind, label);
+    try {
+      return await runRecorded(tabId, command, agent, validateShare);
+    } finally {
+      indicators.end(tabId);
+      await indicators.refresh();
+    }
+  };
+
+  /** Executes a page command under the tab's current share, and records in the tab what it did. */
+  const runRecorded = async (
+    tabId: number, command: PageCommand, agent?: string, validateShare?: () => CommandError | undefined,
+  ): Promise<TabActionOutcome> => {
+    const { kind, label } = classifyCommand(command);
     const described = command.type === "browser_evaluate" && !!command.description;
     const startedAt = Date.now();
-
-    indicators.begin(tabId, kind, label);
-    const current = await sharedTabs.update(tabId, (tab) => ({
+    const started = await sharedTabs.startCommand(tabId, (tab) => ({
       ...tab,
       agent,
       activity: recordCommandActivity(tab.activity, kind, label, startedAt, described),
     }));
     await indicators.refresh();
+    if (!started) return { ok: false, error: { code: "TAB_NOT_FOUND", message: "The tab is no longer shared." } };
 
-    let outcome: TabActionOutcome;
-    try {
-      const error = !current
-        ? { code: "TAB_NOT_FOUND" as const, message: "The tab is no longer shared." }
-        : validateShare?.();
-      outcome = error ? { ok: false, error } : await executor.execute(tabId, command, validateShare);
-    } finally {
-      indicators.end(tabId);
-    }
-
+    const { tab: current, share } = started;
+    const error = validateShare?.();
+    const outcome: TabActionOutcome = error
+      ? { ok: false, error }
+      : await executor.execute(tabId, command, { share, validateShare });
+    // What the command found is about its own share. If that is over, or ends while this waits for
+    // its turn, neither the tab's next share nor the agent gets to see it.
+    const record = (updater: (tab: LocalAttachedTab) => LocalAttachedTab): Promise<LocalAttachedTab | null> =>
+      sharedTabs.update(tabId, (tab) => (share.aborted ? tab : updater(tab)));
     const completedAt = Date.now();
     const withActivity = (t: LocalAttachedTab): LocalAttachedTab => ({
       ...t,
@@ -128,21 +145,21 @@ export function createCommandRunner(
       const { result } = outcome;
       if (result.type === "navigated") {
         // Only `activeTab` hosts answer with `navigated`: the navigation revoked access.
-        await sharedTabs.update(tabId, (t) => ({
+        await record((t) => ({
           ...withActivity(t),
           url: result.url ?? t.url,
           activeTabGranted: false,
         }));
       } else if (result.type === "snapshot") {
-        const wasGranted = current?.activeTabGranted ?? true;
-        const updated = await sharedTabs.update(tabId, (t) => ({
+        const wasGranted = current.activeTabGranted;
+        const updated = await record((t) => ({
           ...withActivity(t),
           url: result.url,
           title: result.title,
           activeTabGranted: true,
           pendingSiteAccess: undefined,
         }));
-        if (updated && !wasGranted && !(await store.read()).e2eeOnly) {
+        if (updated && !share.aborted && !wasGranted && !(await store.read()).e2eeOnly) {
           connection.send({
             type: "tab:attached",
             tab: {
@@ -157,7 +174,7 @@ export function createCommandRunner(
           });
         }
       } else {
-        await sharedTabs.update(tabId, withActivity);
+        await record(withActivity);
       }
     } else if (
       outcome.error.code === "ACTIVE_TAB_REQUIRED" &&
@@ -168,7 +185,7 @@ export function createCommandRunner(
       // captureVisibleTab failure must not poison a live per-site share.
       const live = await platform.tabs.get(tabId).catch(() => null);
       if (!live?.url || !/^https?:\/\//i.test(live.url)) {
-        await sharedTabs.update(tabId, (t) => ({
+        await record((t) => ({
           ...t,
           activeTabGranted: false,
           blockedIframeOrigins: undefined,
@@ -179,16 +196,15 @@ export function createCommandRunner(
       }
     }
 
-    await indicators.refresh();
-    return outcome;
+    return share.aborted ? { ok: false, error: share.reason as CommandError } : outcome;
   };
 
   const runOnTab = (
     tabId: number, command: TabCommand, agent?: string, validateShare?: () => CommandError | undefined,
-  ): Promise<TabActionOutcome> =>
-    command.type === "browser_close_tab"
-      ? closeTab(tabId, agent)
-      : runTracked(tabId, command, agent, validateShare);
+  ): Promise<TabActionOutcome> => {
+    if (isPageCommand(command)) return runTracked(tabId, command, agent, validateShare);
+    return command.type === "browser_close_tab" ? closeTab(tabId, agent) : revocation.unshareTab(tabId, agent);
+  };
 
   /** The tab an encrypted RPC addresses: by ID, by URL, or the first accessible shared tab. */
   const resolveRpcTarget = (
@@ -244,7 +260,7 @@ export function createCommandRunner(
         const outcome = await runBrowser(rpc.command, rpc.agent);
         if (!outcome.ok) return { type: "browser:command:error", error: outcome.error };
         const { result } = outcome;
-        return result.type === "browser_inventory" ? result : { ...result, browserSessionId };
+        return result.type === "tab_opened" ? { ...result, browserSessionId } : result;
       }
 
       const { attachedTabs, browserPrefix: storedPrefix } = await store.read();

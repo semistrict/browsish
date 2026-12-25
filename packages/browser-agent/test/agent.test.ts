@@ -185,6 +185,22 @@ describe("agent core", () => {
     await vi.waitFor(() => expect(browser.lastRender(null)).toBeNull());
   });
 
+  it("resumes a paused share for the popup, but never one that has ended", async () => {
+    const { browser } = await connectedAgent("activeTab", { e2eeOnly: false });
+    await shareTab(browser);
+    const tab = browser.tabsById.get(TAB)!;
+    tab.granted = false;
+    browser.emitUpdated(tab, { status: "complete" });
+    await vi.waitFor(() => expect(storedTab(browser)?.activeTabGranted).toBe(false));
+    tab.granted = true;
+    await browser.request({ type: "tab_resume", tabId: TAB });
+    expect(storedTab(browser)?.activeTabGranted).toBe(true);
+
+    await browser.request({ type: "tab_detach", tabId: TAB });
+    await browser.request({ type: "tab_resume", tabId: TAB });
+    expect(storedTab(browser)).toBeUndefined();
+  });
+
   it("forgets a shared tab when it closes", async () => {
     const { browser, socket } = await connectedAgent("permanent", { e2eeOnly: false });
     await shareTab(browser);
