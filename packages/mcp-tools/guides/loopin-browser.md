@@ -55,8 +55,8 @@ For live actions, await each operation. For example, `loopin eval --description 
 ## Open a new tab
 
 1. Choose the intended browser. If several are connected, specify its ID. When only one is connected, you can omit the ID.
-2. Run `loopin open "<url>" --browser k` or call `browser_open_tab` with `{"browser":"k","url":"https://example.com/"}`. Use the actual ID and URL. This selects the new tab and returns its share ID.
-3. If access is paused, wait for the user to choose **Allow this site** in the loopin popup and confirm in Chrome. For temporary access, use **Extensions** (puzzle piece) → **loopin** on the new tab. Continue in the same tab after approval. If the user cancels, stop.
+2. Run `loopin open "<url>" --browser k` or call `browser_open_tab` with `{"browser":"k","url":"https://example.com/"}`. Use the actual ID and URL. This makes the new tab your current tab and returns its share ID. It opens in the background, so the user keeps their place. Add `--foreground` (`"foreground":true`) only when the user asked to see the page.
+3. If access is paused, ask the user to switch to the new tab, then wait for them to choose **Allow this site** in the loopin popup and confirm in Chrome. For temporary access, use **Extensions** (puzzle piece) → **loopin** on the new tab. Continue in the same tab after approval. If the user cancels, stop.
 4. Run `loopin snapshot` or call `browser_snapshot` to read the selected page.
 5. When you no longer need a tab you opened, run `loopin close <shareId>` or call `browser_close_tab` with the `tab` argument. Keep it open if the user may want to see the result. You cannot close tabs that the user or another agent opened.
 
@@ -70,7 +70,7 @@ In Chrome, same-origin navigation keeps access. A cross-origin jump to a site wi
 
 - `loopin --help` lists every command. Read with `snapshot` (`--interactive` to trim it) and act on its `[ref=eN]` refs; refs go stale after the page changes, so take a fresh snapshot.
 - Give every action an `--element "<label>"` the user can read: it shows next to the cursor on their screen ("Generate token", not "e14").
-- To see how something looks, `loopin screenshot --ref <ref> --out <file>` captures just that element; without `--ref` it captures the viewport.
+- To see how something looks, `loopin screenshot --ref <ref> --out <file>` captures just that element; without `--ref` it captures the viewport. Chrome can capture only the tab the user is looking at, so a background tab fails unless you add `--foreground`, which briefly switches the user to it and back. Prefer `snapshot`, which never interrupts them.
 - Let the user complete passkeys, 2FA and payment confirmations themselves; wait with `loopin wait --text ...`.
 - When the task is done, `loopin done "<short summary>"`. The page shows a green check so the user knows they can take over.
 

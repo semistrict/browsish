@@ -250,6 +250,25 @@ function createRuntime(): LoopinPageRuntime {
   let injected: PlaywrightInjectedScriptInstance | null = null;
   let lastRefs = new Map<string, Element>();
   let stopGeneration = 0;
+  const stopListeners = new Set<() => void>();
+  const noteStopped = () => {
+    stopGeneration += 1;
+    for (const listener of stopListeners) listener();
+  };
+  /**
+   * Resolves after `ms`, or as soon as the user stops sharing. One timer, not a polling loop:
+   * browsers slow chained timers in background tabs down to one a minute.
+   */
+  const sleepUnlessStopped = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        stopListeners.delete(finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      stopListeners.add(finish);
+    });
   const snapshots = createSnapshotCapture();
   const isSubframe = (() => {
     try {
@@ -262,9 +281,7 @@ function createRuntime(): LoopinPageRuntime {
   // Only the top frame on `"chosen"` hosts mounts the top status bar with a Stop button.
   const indicator = createPageIndicator(
     !isSubframe && __LOOPIN_TAB_SHARING__ === "chosen"
-      ? () => {
-          stopGeneration += 1;
-        }
+      ? noteStopped
       : undefined,
     { subframe: isSubframe },
   );
@@ -697,11 +714,8 @@ function createRuntime(): LoopinPageRuntime {
       try {
         if (!text && !textGone) {
           if (timeSec !== null && timeSec > 0) {
-            const endAt = Date.now() + Math.min(30_000, timeSec * 1_000);
-            while (Date.now() < endAt) {
-              if (stopGeneration !== startGen) return stoppedError();
-              await new Promise((resolve) => setTimeout(resolve, Math.min(100, endAt - Date.now())));
-            }
+            await sleepUnlessStopped(Math.min(30_000, timeSec * 1_000));
+            if (stopGeneration !== startGen) return stoppedError();
           }
           return { ok: true };
         }
@@ -964,7 +978,7 @@ function createRuntime(): LoopinPageRuntime {
     },
 
     destroyOverlay() {
-      stopGeneration += 1;
+      noteStopped();
       indicator.destroy();
       return { ok: true };
     },

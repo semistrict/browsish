@@ -84,8 +84,7 @@ export function registerBrowserTools(server: McpServer, options: BrowserToolsOpt
         return { mcpResult: await options.runCommand(parsed.data, tab) };
       },
       runBrowserInventory: (browser) => options.browsers.inventory(browser),
-      runBrowserOpenTab: (url, browser) =>
-        options.browsers.open({ type: "browser_open_tab", url }, browser),
+      runBrowserOpenTab: (command, browser) => options.browsers.open(command, browser),
     },
   });
 

@@ -128,6 +128,12 @@ export const BrowserNavigateCommandSchema = z.object({
 
 export const BrowserOpenTabCommandSchema = BrowserNavigateCommandSchema.extend({
   type: z.literal("browser_open_tab"),
+  foreground: z
+    .boolean()
+    .optional()
+    .describe(
+      "Switch the user to the new tab. By default it opens in the background and the user keeps their place.",
+    ),
 });
 
 export const BrowserNavigateBackCommandSchema = z.object({
@@ -152,6 +158,12 @@ export const BrowserTakeScreenshotCommandSchema = z
       .optional()
       .describe(
         "Exact element reference from the page snapshot. If provided, the screenshot shows only that element (scrolled into view); otherwise the whole viewport.",
+      ),
+    foreground: z
+      .boolean()
+      .optional()
+      .describe(
+        "Allow briefly switching the user to this tab when the browser can only capture the visible tab (Chrome), then switching back. Without it, capturing a background tab in Chrome fails.",
       ),
   })
   .refine((val) => val.element === undefined || val.ref !== undefined, {

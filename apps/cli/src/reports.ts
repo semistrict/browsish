@@ -118,7 +118,7 @@ async function collectOptInAttachments(
 
   if (input.includeScreenshot) {
     const outcome = await client.executeCommand(
-      { type: "browser_take_screenshot" },
+      { type: "browser_take_screenshot", foreground: true },
       { selection: tab, preserveSelection: true },
     );
     if (!outcome.ok || outcome.result.type !== "screenshot") {

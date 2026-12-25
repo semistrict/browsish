@@ -299,6 +299,30 @@ describe("page runtime & on-page visual indicator", () => {
     await page.close();
   });
 
+  it("waits with a single timer, which background tabs do not slow down, and ends early on Stop", async () => {
+    const page = await browser.newPage();
+    await page.setContent("<!doctype html><title>Wait</title>");
+    await page.addScriptTag({ content: runtimeJs });
+    const result = await page.evaluate(async () => {
+      const runtime = window.__loopin!;
+      const realSetTimeout = window.setTimeout;
+      const longTimers: number[] = [];
+      window.setTimeout = ((handler: () => void, ms = 0) => {
+        if (ms >= 300) longTimers.push(ms);
+        return realSetTimeout(handler, ms);
+      }) as typeof window.setTimeout;
+      const waited = await runtime.waitFor(0.3, null, null);
+      window.setTimeout = realSetTimeout;
+      const stopped = runtime.waitFor(30, null, null);
+      runtime.destroyOverlay();
+      return { waited, longTimers, stopped: await stopped };
+    });
+    expect(result.waited).toEqual({ ok: true });
+    expect(result.longTimers).toContain(300);
+    expect(result.stopped).toMatchObject({ ok: false, error: { code: "TAB_NOT_FOUND" } });
+    await page.close();
+  });
+
   it("settles a glide that a newer glide interrupts, and leaves the cursor upright on its target", async () => {
     const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
     await page.setContent(`

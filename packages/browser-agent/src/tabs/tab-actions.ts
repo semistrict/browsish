@@ -1,6 +1,7 @@
 import type { CommandError, PageCommand, TabCommandResult } from "@loopin/protocol";
 import type { ElementCapture } from "../page/runtime-api";
 import type { BrowserPlatform } from "../platform";
+import { createSerialQueue } from "../serial-queue";
 import { classifyCommand, type ActivityKind } from "../state/activity";
 import {
   parseFrameRef,
@@ -28,7 +29,7 @@ export type TabActionOutcome =
 /** The part of the platform that executing tab commands needs. */
 export type TabActionPlatform = Pick<
   BrowserPlatform,
-  "tabAccess" | "tabs" | "evaluateSnapshot" | "showForCapture" | "captureScreenshot" | "classifyError" | "isTransientNavigationError"
+  "tabAccess" | "tabs" | "evaluateSnapshot" | "captureStage" | "captureScreenshot" | "classifyError" | "isTransientNavigationError"
 >;
 
 export interface TabCommandExecutorOptions {
@@ -50,6 +51,17 @@ interface TabFrameTable {
   ancestorsByFrameId: Map<number, FrameAncestorLink[]>;
   lastActiveFrameId: number;
 }
+
+const backgroundCaptureRefused: TabActionOutcome = {
+  ok: false,
+  error: {
+    code: "EXECUTION_FAILED",
+    message:
+      "This tab is in the background, and the browser can only capture the tab the user is looking at. " +
+      "Read the page with browser_snapshot instead. If you need the image, retry with foreground: true " +
+      "(CLI: --foreground), which briefly switches the user to this tab and back.",
+  },
+};
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -332,12 +344,36 @@ export function createTabCommandExecutor(
     }
   };
 
+  // One tab is on the capture stage at a time, so each capture hands the window back to the tab the
+  // user was on and not to another agent's.
+  const onCaptureStage = createSerialQueue();
+
   /**
-   * Runs `work`, which captures the tab, once the tab is on show (where the host can only capture
-   * that) and with loopin's own overlay hidden, so captures never show it over the page.
+   * Runs `work`, which captures the tab. Where the host can only capture the tab a window shows and
+   * that is another one, this switches to the tab and back if `foreground` allows it, and refuses
+   * otherwise: agents must not move the user around unasked.
    */
-  const whileCapturable = async <T>(tabId: number, work: () => Promise<T>): Promise<T> => {
-    await platform.showForCapture?.(tabId);
+  const whileShown = async (
+    tabId: number,
+    foreground: boolean,
+    work: () => Promise<TabActionOutcome>,
+  ): Promise<TabActionOutcome> => {
+    const stage = platform.captureStage;
+    if (!stage) return work();
+    if (!foreground) return (await stage.isShown(tabId)) ? work() : backgroundCaptureRefused;
+    return onCaptureStage(async () => {
+      if (await stage.isShown(tabId)) return work();
+      const switchBack = await stage.show(tabId);
+      try {
+        return await work();
+      } finally {
+        await switchBack();
+      }
+    });
+  };
+
+  /** Runs `work` with loopin's own overlay hidden, so captures never show it over the page. */
+  const withoutOverlay = async <T>(tabId: number, work: () => Promise<T>): Promise<T> => {
     await runtime.setOverlayHidden(tabId, true);
     try {
       return await work();
@@ -347,7 +383,7 @@ export function createTabCommandExecutor(
   };
 
   const captureViewport = (tabId: number, encoding: ImageEncoding): Promise<TabActionOutcome> =>
-    whileCapturable(tabId, async () => {
+    withoutOverlay(tabId, async () => {
       await sleep(60);
       const base64 = await platform.captureScreenshot(tabId, encoding.format, encoding.quality);
       return { ok: true, result: { type: "screenshot", mimeType: IMAGE_MIME_TYPES[encoding.format], base64 } };
@@ -405,7 +441,7 @@ export function createTabCommandExecutor(
   };
 
   const captureElement = (tabId: number, ref: string, encoding: ImageEncoding): Promise<TabActionOutcome> =>
-    whileCapturable(tabId, async () => {
+    withoutOverlay(tabId, async () => {
       const resolved = resolveFrameForRef(tabId, ref);
       if (!resolved.ok) return resolved;
       // The runtime measures once the page has settled (and repainted without the overlay):
@@ -434,12 +470,12 @@ export function createTabCommandExecutor(
 
   const screenshot = async (tabId: number, command: ScreenshotCommand, label: string): Promise<TabActionOutcome> => {
     const encoding: ImageEncoding = command.raw ? { format: "png" } : { format: "jpeg", quality: 50 };
+    const { ref, foreground = false } = command;
     let outcome: TabActionOutcome;
     try {
-      outcome =
-        command.ref === undefined
-          ? await captureViewport(tabId, encoding)
-          : await captureElement(tabId, command.ref, encoding);
+      outcome = await whileShown(tabId, foreground, () =>
+        ref === undefined ? captureViewport(tabId, encoding) : captureElement(tabId, ref, encoding),
+      );
     } catch (err) {
       const classified = platform.classifyError(err);
       if (classified.code === "ACTIVE_TAB_REQUIRED") {

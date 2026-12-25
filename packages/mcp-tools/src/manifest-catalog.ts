@@ -76,7 +76,7 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
     category: "browser",
     title: "Open a new tab",
     description:
-      "Open and select a new HTTP(S) tab in a connected browser. No shared tab is needed. Wait for site approval if prompted, then take a snapshot.",
+      "Open a new HTTP(S) tab in a connected browser and make it your current tab. It opens in the background, so the user keeps their place. No shared tab is needed. Wait for site approval if prompted, then take a snapshot.",
     readOnly: false,
     destructive: false,
     params: [
@@ -94,6 +94,13 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
         description: "ID from browser_list. Required when multiple browsers are connected.",
         format: "browser_prefix",
         cli: { flag: "browser", placeholder: "<id>" },
+      },
+      {
+        name: "foreground",
+        type: "boolean",
+        description:
+          "Switch the user to the new tab. Only when they asked to see it: it interrupts whatever they are doing (default: false)",
+        cli: { flag: "foreground" },
       },
     ],
     execution: { kind: "browser_rpc", commandType: "browser_open_tab", acceptsBrowserArg: true },
@@ -365,6 +372,13 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
         minLength: 1,
         cli: { flag: "ref", placeholder: "<ref>" },
       },
+      {
+        name: "foreground",
+        type: "boolean",
+        description:
+          "Allow briefly switching the user to this tab and back. Chrome can only capture the visible tab, so a background tab needs this. It interrupts the user: prefer browser_snapshot (default: false)",
+        cli: { flag: "foreground" },
+      },
     ],
     rules: [
       {
@@ -555,7 +569,7 @@ export const REPORT_PROBLEM_MANIFEST_ENTRY: CommandManifestEntry = {
     {
       name: "includeScreenshot",
       type: "boolean",
-      description: "Opt-in: capture and attach a screenshot of the selected tab (also includes URL and title).",
+      description: "Opt-in: capture and attach a screenshot of the selected tab (also includes URL and title). In Chrome this briefly switches the user to the tab if it is in the background.",
       default: false,
       cli: { flag: "include-screenshot" },
     },

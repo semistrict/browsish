@@ -35,6 +35,7 @@ const STOP_MESSAGE_TYPE = "tab_detach_self";
 /** Periodic MV3 alarm that wakes a suspended service worker to reconcile tabs & reconnect. */
 const KEEPALIVE_ALARM_NAME = "loopin_keepalive";
 const KEEPALIVE_PERIOD_MINUTES = 1;
+const SWITCHED_AWAY_MESSAGE = "Target tab switched away before screenshot completed. Retry the screenshot.";
 
 /** Runs in the tab's isolated world, so the page cannot fake a Stop. Must stay self-contained. */
 function installStopBridgeInPage(eventName: string, messageType: string): void {
@@ -336,8 +337,11 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
         return toTabInfo({ ...tab, id: tabId });
       },
       async create(url, createOptions) {
-        const tab = await chrome.tabs.create({ url, active: !createOptions?.background });
+        const background = createOptions?.background === true;
+        const tab = await chrome.tabs.create({ url, active: !background });
         if (tab.id === undefined) throw new Error("Chrome did not return a new tab ID.");
+        // Memory Saver would otherwise unload the page while the agent works in it unseen.
+        if (background) await chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => undefined);
         return toTabInfo({ ...tab, id: tab.id });
       },
       ...(embeddedBrowsish
@@ -369,6 +373,11 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
         const onRemoved = (tabId: number) => listener(tabId);
         chrome.tabs.onRemoved.addListener(onRemoved);
         return () => chrome.tabs.onRemoved.removeListener(onRemoved);
+      },
+      onActivated(listener) {
+        const onActivated = ({ tabId }: { tabId: number }) => listener(tabId);
+        chrome.tabs.onActivated.addListener(onActivated);
+        return () => chrome.tabs.onActivated.removeListener(onActivated);
       },
       onReplaced(listener) {
         if (!chrome.tabs.onReplaced) return () => undefined;
@@ -547,16 +556,24 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
       },
     },
 
-    // Chrome captures what a window shows: select the tab (without focusing the window).
-    async showForCapture(tabId) {
-      await chrome.tabs.update(tabId, { active: true });
+    captureStage: {
+      isShown: async (tabId) => (await chrome.tabs.get(tabId)).active,
+      async show(tabId) {
+        const { windowId } = await chrome.tabs.get(tabId);
+        const [previous] = await chrome.tabs.query({ active: true, windowId });
+        await chrome.tabs.update(tabId, { active: true });
+        return async () => {
+          const shown = await chrome.tabs.get(tabId).catch(() => null);
+          if (!shown?.active || previous?.id === undefined) return;
+          // The user may have closed the tab they were on.
+          await chrome.tabs.update(previous.id, { active: true }).catch(() => undefined);
+        };
+      },
     },
 
     async captureScreenshot(tabId, format, quality) {
       const tab = await chrome.tabs.get(tabId);
-      if (!tab.active) {
-        await chrome.tabs.update(tabId, { active: true });
-      }
+      if (!tab.active) throw new Error(SWITCHED_AWAY_MESSAGE);
       let dataUrl: string;
       try {
         dataUrl = await chrome.tabs.captureVisibleTab(
@@ -566,7 +583,7 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
       } catch (err) {
         const latest = await chrome.tabs.get(tabId).catch(() => null);
         if (latest && !latest.active) {
-          throw new Error("Target tab switched away before screenshot completed. Retry the screenshot.");
+          throw new Error(SWITCHED_AWAY_MESSAGE);
         }
         throw err;
       }
