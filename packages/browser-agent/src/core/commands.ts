@@ -1,6 +1,8 @@
 import {
   formatTabShareId,
+  isPageCommand,
   needsPageAccess,
+  type AccessRevokedResult,
   type BrowserCommand,
   type BrowserInventoryResult,
   type CommandError,
@@ -18,6 +20,7 @@ import { readTabGrants } from "../tabs/tab-grants";
 import type { Connection } from "./connection";
 import type { AgentContext } from "./context";
 import type { ActivityIndicators } from "./indicators";
+import type { AccessRevocation } from "./access-revocation";
 import type { SharedTabs } from "./shared-tabs";
 
 /** Runs commands on the browser and its shared tabs, for hosted MCP (plaintext) and for E2EE CLIs. */
@@ -33,17 +36,19 @@ export function createCommandRunner(
     connection: Connection;
     indicators: ActivityIndicators;
     sharedTabs: SharedTabs;
+    revocation: AccessRevocation;
     executor: TabCommandExecutor;
   },
 ): CommandRunner {
   const { store, platform } = ctx;
-  const { connection, indicators, sharedTabs, executor } = deps;
+  const { connection, indicators, sharedTabs, revocation, executor } = deps;
 
   const runBrowser = async (command: BrowserCommand, agent?: string): Promise<
-    { ok: true; result: TabOpenedResult | BrowserInventoryResult } | { ok: false; error: CommandError }
+    { ok: true; result: TabOpenedResult | BrowserInventoryResult | AccessRevokedResult } | { ok: false; error: CommandError }
   > => {
     try {
       if (command.type === "browser_inventory") return { ok: true, result: await sharedTabs.inventory() };
+      if (command.type === "browser_revoke_site") return await revocation.revokeSite(command.site, agent);
       const tab = await sharedTabs.open(command, agent);
       if (!tab) {
         return {
@@ -99,6 +104,10 @@ export function createCommandRunner(
     const { kind, label } = classifyCommand(command);
     const described = command.type === "browser_evaluate" && !!command.description;
     const startedAt = Date.now();
+    let stopListening = () => {};
+    const shareEnded = new Promise<TabActionOutcome>((resolve) => {
+      stopListening = sharedTabs.onShareEnded(tabId, (error) => resolve({ ok: false, error }));
+    });
 
     indicators.begin(tabId, kind, label);
     const current = await sharedTabs.update(tabId, (tab) => ({
@@ -113,8 +122,11 @@ export function createCommandRunner(
       const error = !current
         ? { code: "TAB_NOT_FOUND" as const, message: "The tab is no longer shared." }
         : validateShare?.();
-      outcome = error ? { ok: false, error } : await executor.execute(tabId, command, validateShare);
+      outcome = error
+        ? { ok: false, error }
+        : await Promise.race([shareEnded, executor.execute(tabId, command, validateShare)]);
     } finally {
+      stopListening();
       indicators.end(tabId);
     }
 
@@ -185,10 +197,10 @@ export function createCommandRunner(
 
   const runOnTab = (
     tabId: number, command: TabCommand, agent?: string, validateShare?: () => CommandError | undefined,
-  ): Promise<TabActionOutcome> =>
-    command.type === "browser_close_tab"
-      ? closeTab(tabId, agent)
-      : runTracked(tabId, command, agent, validateShare);
+  ): Promise<TabActionOutcome> => {
+    if (isPageCommand(command)) return runTracked(tabId, command, agent, validateShare);
+    return command.type === "browser_close_tab" ? closeTab(tabId, agent) : revocation.unshareTab(tabId, agent);
+  };
 
   /** The tab an encrypted RPC addresses: by ID, by URL, or the first accessible shared tab. */
   const resolveRpcTarget = (
@@ -244,7 +256,7 @@ export function createCommandRunner(
         const outcome = await runBrowser(rpc.command, rpc.agent);
         if (!outcome.ok) return { type: "browser:command:error", error: outcome.error };
         const { result } = outcome;
-        return result.type === "browser_inventory" ? result : { ...result, browserSessionId };
+        return result.type === "tab_opened" ? { ...result, browserSessionId } : result;
       }
 
       const { attachedTabs, browserPrefix: storedPrefix } = await store.read();

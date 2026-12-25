@@ -164,8 +164,8 @@ export function registerProblemReportTools(
       runBrowserInventory: async () => {
         throw new Error("Unexpected browser inventory");
       },
-      runBrowserOpenTab: async () => {
-        throw new Error("Unexpected browser open");
+      runBrowserCommand: async () => {
+        throw new Error("Unexpected browser command");
       },
       submitProblemReport: options.submit,
     },

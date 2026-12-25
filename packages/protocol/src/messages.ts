@@ -49,6 +49,7 @@ export const TabDetachReasonSchema = z.enum([
   "extension_reloaded",
   "signed_out",
   "e2ee_only",
+  "agent_revoked",
 ]);
 
 export type TabDetachReason = z.infer<typeof TabDetachReasonSchema>;

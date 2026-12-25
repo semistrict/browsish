@@ -7,7 +7,7 @@ import type { EvaluationOutput, EvaluationSnapshot, ElementAction } from "./eval
 import type { ActivityKind } from "../state/activity";
 
 /** Bump whenever {@link LoopinPageRuntime} changes, so stale runtimes in open tabs get replaced. */
-export const PAGE_RUNTIME_VERSION = 12;
+export const PAGE_RUNTIME_VERSION = 13;
 
 /**
  * DOM event the runtime dispatches on `window` when the user presses Stop in the page overlay.
@@ -124,7 +124,8 @@ export interface LoopinPageRuntime {
   done(label: string): RuntimeActionResult;
   syncRecent(kind: ActivityKind, at: number, label?: string, described?: boolean): RuntimeActionResult;
   setOverlayHidden(hidden: boolean): RuntimeActionResult;
-  destroyOverlay(): RuntimeActionResult;
+  /** Removes the overlay as sharing ends. The top frame says `farewell` to the user for a moment. */
+  destroyOverlay(farewell?: string): RuntimeActionResult;
 }
 
 export type PageRuntimeMethod = Exclude<keyof LoopinPageRuntime, "version">;

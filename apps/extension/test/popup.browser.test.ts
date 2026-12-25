@@ -33,6 +33,7 @@ const STATE: AgentStateSnapshot = {
   ],
   browserPrefix: "k",
   e2eeOnly: false,
+  accessRemovals: [],
   pairedClients: [],
   knownCertifiedDevices: [],
   deviceCertified: false,

@@ -6,6 +6,7 @@ import {
   LAST_UNVERSIONED_EXTENSION_VERSION,
   AgentCommandResultSchema,
   formatTabShareId,
+  isPageCommand,
   isSemverAtLeast,
   needsPageAccess,
   parseTabShareId,
@@ -493,9 +494,9 @@ export class UserDO extends DurableObject<Env> {
 
     const now = Date.now();
     const commandId = newCommandId();
-    // Closing another tab must not redirect the agent's next command.
+    // Closing or unsharing another tab must not redirect the agent's next command.
     const targetTab =
-      request.command.type === "browser_close_tab" && request.tabKey
+      !isPageCommand(request.command) && request.tabKey
         ? this.findTab(request.tabKey)
         : this.selectTargetTab(request.tabKey);
 

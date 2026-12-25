@@ -378,13 +378,31 @@ describe("loopin MCP server & per-user UserDO", () => {
     expect((await stub.executeBrowserCommand(command, first.prefix)).error?.code).toBe("EXTENSION_OFFLINE");
     expect((await stub.executeBrowserCommand(command)).error?.message).toBe("Reached Loopin");
     expect(opens).toEqual(["Loopin", "Loopin"]);
+    // Removing access goes to the named browser too, which must be new enough to know the command.
+    const revoke = { type: "browser_revoke_site", site: "app.test" } as const;
+    expect((await stub.executeBrowserCommand(revoke, second.prefix)).error?.code).toBe("UPGRADE_REQUIRED");
+    const current = await connect("Current", crypto.randomUUID(), "0.15.0");
+    current.ws.send(JSON.stringify({ type: "browser:announce", browserName: "Current" }));
+    await expect.poll(() => stub.listBrowsers()).toHaveLength(2);
+    expect((await stub.executeBrowserCommand(revoke)).error?.code).toBe("INVALID_COMMAND");
+    expect((await stub.executeBrowserCommand(revoke, current.prefix)).error?.message).toBe("Reached Current");
+    current.ws.close(1000, "done");
     const older = await connect("Legacy", crypto.randomUUID(), "0.10.0");
     expect((await stub.executeBrowserCommand(command, older.prefix)).error?.code).toBe("UPGRADE_REQUIRED");
     for (const browser of [first, second, replacement, older]) browser.ws.close(1000, "done");
   });
 
-  it("closes a paused tab without moving the agent's selection", async () => {
-    const sub = "usr_close_tab";
+  it.each([
+    { type: "browser_close_tab", reason: "tab_closed", result: { type: "tab_closed", shareId: "k3" } },
+    {
+      type: "browser_unshare_tab",
+      reason: "agent_revoked",
+      result: {
+        type: "access_revoked", removedGrants: [], unsharedTabs: ["k3"], remaining: { savedGrants: [], sharedTabs: [] },
+      },
+    },
+  ] as const)("runs $type on a paused tab without moving the agent's selection", async ({ type, reason, result }) => {
+    const sub = `usr_${type}`;
     const stub = env.USER_DO.getByName(sub);
     const connect = async (version: string) => {
       const response = await stub.fetch("https://user-do/ws", {
@@ -402,10 +420,9 @@ describe("loopin MCP server & per-user UserDO", () => {
           const msg = JSON.parse(String(data));
           if (msg.type === "connected") resolve(msg.browserPrefix);
           if (msg.type !== "command:dispatch") return;
-          const shareId = `closed-${msg.tabId}`;
-          ws.send(JSON.stringify({ type: "tab:detached", tabId: msg.tabId, reason: "tab_closed" }));
+          ws.send(JSON.stringify({ type: "tab:detached", tabId: msg.tabId, reason }));
           ws.send(JSON.stringify({
-            type: "command:response", commandId: msg.commandId, ok: true, result: { type: "tab_closed", shareId },
+            type: "command:response", commandId: msg.commandId, ok: true, result,
           }));
         });
       });
@@ -416,14 +433,14 @@ describe("loopin MCP server & per-user UserDO", () => {
       }
       return { ws, prefix };
     };
-    const command = { type: "browser_close_tab" } as const;
+    const command = { type };
 
     const current = await connect("0.15.0");
     await expect.poll(async () => (await stub.listTabs()).length).toBe(3);
     const second = (await stub.listTabs()).find((tab) => tab.tabId === 2)!;
     await stub.selectTab(sub, (await stub.listTabs()).findIndex((tab) => tab.tabId === 2));
     const closed = await stub.executeCommand({ tabKey: `${current.prefix}3`, command });
-    expect(closed).toMatchObject({ status: "completed", tabId: 3, result: { type: "tab_closed", shareId: "closed-3" } });
+    expect(closed).toMatchObject({ status: "completed", tabId: 3, result });
     expect((await stub.getStatus(sub)).currentTabKey).toBe(second.tabKey);
 
     const older = await connect("0.14.0");

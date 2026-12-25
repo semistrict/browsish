@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  AccessRevokedResultSchema,
   BrowserCommandRequestSchema,
   CommandErrorSchema,
   TabCommandResultSchema,
@@ -95,6 +96,7 @@ export type EncryptedRpcRequest = z.infer<typeof EncryptedRpcRequestSchema>;
 
 export const EncryptedRpcResponseSchema = z.discriminatedUnion("type", [
   BrowserInventoryResultSchema,
+  AccessRevokedResultSchema,
   TabOpenedResultSchema.extend({ browserSessionId: z.string().optional() }),
   z.object({
     type: z.literal("browser:command:error"),

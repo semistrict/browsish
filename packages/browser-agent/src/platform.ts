@@ -93,7 +93,10 @@ export interface BrowserTabs {
   sessionId(): Promise<string>;
   /** Every open tab. On `activeTab` hosts, tabs without a live grant come without `url` and `title`. */
   list(): Promise<TabInfo[]>;
+  /** The user's saved grants, as host patterns. Absent where the browser gives loopin every site. */
   grantedOrigins?(): Promise<string[]>;
+  /** Removes saved grants, exactly as `grantedOrigins` lists them. Nothing here can add one. */
+  removeGrantedOrigins?(patterns: readonly string[]): Promise<void>;
   /** Rejects when the tab no longer exists. */
   get(tabId: number): Promise<TabInfo>;
   /**

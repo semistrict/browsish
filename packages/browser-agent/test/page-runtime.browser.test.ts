@@ -323,6 +323,29 @@ describe("page runtime & on-page visual indicator", () => {
     await page.close();
   });
 
+  it("replaces the overlay with a farewell, which goes away by itself", async () => {
+    const page = await browser.newPage();
+    await page.clock.install();
+    await page.setContent("<!doctype html><title>Farewell</title>");
+    await page.evaluate(() => {
+      const attach = Element.prototype.attachShadow;
+      Element.prototype.attachShadow = function () { return attach.call(this, { mode: "open" }); };
+    });
+    await page.addScriptTag({ content: runtimeJs });
+    const overlays = () => page.evaluate(() =>
+      [...document.querySelectorAll("[data-loopin-overlay]")].map((host) => ({
+        status: host.shadowRoot!.querySelector(".bar-status")?.textContent,
+        stop: host.shadowRoot!.querySelectorAll("button").length,
+      })));
+    await page.evaluate(() => window.__loopin!.destroyOverlay("No longer shared: access removed by frontend"));
+    expect(await overlays()).toEqual([{ status: "No longer shared: access removed by frontend", stop: 0 }]);
+    await page.clock.runFor(10_000);
+    expect(await overlays()).toEqual([]);
+    await page.evaluate(() => window.__loopin!.destroyOverlay());
+    expect(await overlays()).toEqual([]);
+    await page.close();
+  });
+
   it("settles a glide that a newer glide interrupts, and leaves the cursor upright on its target", async () => {
     const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
     await page.setContent(`

@@ -328,6 +328,13 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
     tabs: {
       sessionId: browserSessionId,
       grantedOrigins: async () => (await chrome.permissions.getAll()).origins ?? [],
+      ...(embeddedBrowsish
+        ? {}
+        : {
+            async removeGrantedOrigins(patterns: readonly string[]) {
+              await chrome.permissions.remove({ origins: [...patterns] });
+            },
+          }),
       async list() {
         const tabs = await chrome.tabs.query({});
         return tabs.flatMap((tab) => (tab.id === undefined || tab.incognito ? [] : [toTabInfo({ ...tab, id: tab.id })]));

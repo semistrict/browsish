@@ -6,6 +6,7 @@ import {
   CLI_FROM_SOURCE,
   evaluationReference,
   executeManifestEntry,
+  formatAccessRevoked,
   formatBrowserInventory,
   formatBrowsers,
   formatCliCommandHelp,
@@ -248,6 +249,10 @@ function printCommandOutcome(
 
     case "tab_closed":
       io.stdout(`Closed tab=${res.shareId}.`);
+      return 0;
+
+    case "access_revoked":
+      io.stdout(formatAccessRevoked(res));
       return 0;
 
     case "done":

@@ -4,7 +4,7 @@ import type { TabSharingModel } from "../platform";
 import { prefixYamlRefs } from "../tabs/frame-snapshot";
 import { createSnapshotCapture } from "./evaluation-snapshot";
 import { evaluateJsInJs } from "virtual:loopin-native-evaluator";
-import { createPageIndicator } from "./page-indicator";
+import { createPageIndicator, showFarewell } from "./page-indicator";
 import {
   PAGE_RUNTIME_VERSION,
   type ChildIframeInfo,
@@ -977,9 +977,10 @@ function createRuntime(): LoopinPageRuntime {
       return { ok: true };
     },
 
-    destroyOverlay() {
+    destroyOverlay(farewell) {
       noteStopped();
       indicator.destroy();
+      if (farewell && !isSubframe) showFarewell(farewell);
       return { ok: true };
     },
   };

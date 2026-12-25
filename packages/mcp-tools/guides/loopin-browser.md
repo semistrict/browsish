@@ -68,6 +68,15 @@ The `Access` line of a snapshot says what access you hold. `saved for <site>` me
 
 In Chrome, same-origin navigation keeps access. A cross-origin jump to a site without permission pauses access with `ACTIVE_TAB_REQUIRED`. Ask the user to click the loopin icon on that tab once to resume. The page overlay has a **Stop** button: after the user presses it, commands fail with `TAB_NOT_FOUND`. Treat that as the user taking the tab back.
 
+## Give up access when the user asks
+
+Do this only when the user asks you to, for example "you're done with that site, remove your access".
+
+- `loopin revoke <site>` or `browser_revoke_site` removes the site's saved grant and stops sharing every tab on it. Add `--browser <id>` when several browsers are connected.
+- `loopin unshare <shareId>` or `browser_unshare_tab` stops sharing one tab. A saved grant of its site stays.
+
+Both take effect at once for every agent. The answer lists what was removed and what is left, read back from the browser: tell the user both. If the command fails, say that the access is still there. Only the user can give access again.
+
 ## Working in a tab
 
 - `loopin --help` lists every command. Read with `snapshot` (`--interactive` to trim it) and act on its `[ref=eN]` refs; refs go stale after the page changes, so take a fresh snapshot.

@@ -191,6 +191,7 @@ export function createRequestHandler(
     await store.savePendingDeviceLogin(null);
     await store.savePendingPairing(null);
     await store.saveKnownCertifiedDevices([]);
+    await store.saveAccessRemovals([]);
     ctx.lastError = null;
     await indicators.refresh();
   };
@@ -313,6 +314,9 @@ export function createRequestHandler(
         await store.saveKnownCertifiedDevices(knownCertifiedDevices.map((d) => ({ ...d, unseen: false })));
         return;
       }
+      case "dismiss_access_removals":
+        await store.saveAccessRemovals([]);
+        return;
       case "browsish_auth_start":
         await browsish.startLogin();
         return;

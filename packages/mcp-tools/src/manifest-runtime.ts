@@ -6,7 +6,7 @@ import {
   CreateProblemReportResponseSchema,
   FormFieldSchema,
   type BrowserInventoryReport,
-  type BrowserOpenTabCommand,
+  type BrowserActionCommand,
   type CommandManifestEntry,
   type CommandParamSpec,
   type CreateProblemReportResponse,
@@ -465,7 +465,7 @@ export interface ManifestExecutionRuntime {
     | { mcpResult: CallToolResult }
   >;
   runBrowserInventory(browser?: string): Promise<BrowserInventoryReport>;
-  runBrowserOpenTab(command: BrowserOpenTabCommand, browser?: string): Promise<CommandOutcome>;
+  runBrowserCommand(command: BrowserActionCommand, browser?: string): Promise<CommandOutcome>;
   submitProblemReport?(input: ReportProblemInput): Promise<CreateProblemReportResponse>;
   runHttpRequest?(options: {
     method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -490,18 +490,21 @@ export async function executeManifestEntry(
   }
 
   if (execution.kind === "browser_rpc") {
+    const browser = typeof input.params.browser === "string" ? input.params.browser : undefined;
     if (execution.commandType === "browser_inventory") {
-      const browser = typeof input.params.browser === "string" ? input.params.browser : undefined;
       return { kind: "inventory", report: await runtime.runBrowserInventory(browser) };
     }
     if (execution.commandType === "browser_open_tab") {
-      const command: BrowserOpenTabCommand = {
+      const command: BrowserActionCommand = {
         type: "browser_open_tab",
         url: String(input.params.url ?? ""),
         ...(input.params.foreground === true ? { foreground: true } : {}),
       };
-      const browser = typeof input.params.browser === "string" ? input.params.browser : undefined;
-      return { kind: "command", outcome: await runtime.runBrowserOpenTab(command, browser) };
+      return { kind: "command", outcome: await runtime.runBrowserCommand(command, browser) };
+    }
+    if (execution.commandType === "browser_revoke_site") {
+      const command: BrowserActionCommand = { type: "browser_revoke_site", site: String(input.params.site ?? "") };
+      return { kind: "command", outcome: await runtime.runBrowserCommand(command, browser) };
     }
     throw new Error(`Unsupported browser RPC command: ${execution.commandType}`);
   }

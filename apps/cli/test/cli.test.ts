@@ -47,7 +47,7 @@ async function createMockDumbRelayAndBrowser() {
   const pairedClients = new Map<string, string>();
   const relayInterceptedBodies: string[] = [];
   /** Set to act like an agent before 0.8.0, whose schema strips options it does not know. */
-  const agent = { stripsElementRef: false, closed: false };
+  const agent = { stripsElementRef: false, closed: false, predatesRevocation: false };
   const calls: Array<{ type: string; tabId?: number; agent?: string; browserSessionId?: string }> = [];
 
   const mockFetch: typeof fetch = async (input, init) => {
@@ -149,6 +149,16 @@ async function createMockDumbRelayAndBrowser() {
           ],
           recentlyClosed: [{ title: "Closed", closedAt: 123 }],
         };
+      } else if (rpc.type === "browser:command" && rpc.command.type === "browser_revoke_site") {
+        const { site } = rpc.command;
+        responsePayload = agent.predatesRevocation
+          ? { type: "tab:command:error", error: { code: "INVALID_COMMAND", message: "Invalid encrypted RPC payload" } }
+          : site === "held.test"
+            ? { type: "browser:command:error", error: { code: "EXECUTION_FAILED", message: "The browser still holds the saved grant for held.test." } }
+            : {
+                type: "access_revoked", site, removedGrants: [`*://${site}/*`], unsharedTabs: ["kb"],
+                remaining: { savedGrants: ["*://other.test/*"], sharedTabs: ["kc"] },
+              };
       } else if (rpc.type === "browser:command") {
         expect(opened.payload).toEqual({ type: "browser:command", ...(rpc.agent && { agent: rpc.agent }), command: { type: "browser_open_tab", url: "https://new.test/page" } });
         responsePayload = {
@@ -165,6 +175,16 @@ async function createMockDumbRelayAndBrowser() {
         const tabId = rpc.tabId ?? 11;
         const shareId = formatTabShareId(browserPrefix, tabId);
         responsePayload = { type: "tab:command:result", tabId, shareId, result: { type: "tab_closed", shareId } };
+      } else if (rpc.command.type === "browser_unshare_tab") {
+        const tabId = rpc.tabId ?? 11;
+        const shareId = formatTabShareId(browserPrefix, tabId);
+        responsePayload = {
+          type: "tab:command:result", tabId, shareId,
+          result: {
+            type: "access_revoked", removedGrants: [], unsharedTabs: [shareId],
+            remaining: { savedGrants: ["*://other.test/*"], sharedTabs: [] },
+          },
+        };
       } else if (rpc.command.type === "browser_snapshot") {
         responsePayload = {
           type: "tab:command:result",
@@ -358,6 +378,49 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       vi.unstubAllEnvs();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("gives up access when told to, and reports what the browser says is left", async () => {
+    const { pairingToken, mockFetch, relayInterceptedBodies, agent, calls } = await createMockDumbRelayAndBrowser();
+    const store = makeSignedInStore();
+    const run = async (...args: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli(args, {
+        store, fetchImpl: mockFetch, io: { stdout: (t) => out.push(t), stderr: (t) => err.push(t) },
+      });
+      return { code, out: out.join("\n"), err: err.join("\n") };
+    };
+    expect((await run("pair", pairingToken)).code).toBe(0);
+    expect((await run("select", "kb")).code).toBe(0);
+
+    expect(await run("revoke", "app.test")).toEqual({
+      code: 0,
+      err: "",
+      out: [
+        "Removed access to app.test.",
+        "- Saved grants removed: *://app.test/*",
+        "- Tabs no longer shared: tab=kb",
+        "- Saved grants left: *://other.test/*",
+        "- Tabs still shared: tab=kc",
+      ].join("\n"),
+    });
+    expect(calls.at(-1)).toMatchObject({ type: "browser:command", command: { type: "browser_revoke_site", site: "app.test" } });
+    expect(relayInterceptedBodies.join("")).not.toContain("app.test");
+
+    const held = await run("revoke", "held.test");
+    expect(held).toMatchObject({ code: 1, out: "" });
+    expect(held.err).toContain("still holds the saved grant");
+    agent.predatesRevocation = true;
+    expect((await run("revoke", "app.test")).err).toContain("v0.15.0 or newer");
+    expect((await run("revoke")).code).not.toBe(0);
+
+    // Unsharing another tab leaves the selection, and an unshared selected tab is never replaced by another.
+    expect((await run("unshare", "kd")).out).toContain("Stopped sharing tab=kd.");
+    expect(store.load().currentTab).toMatchObject({ tabId: 11 });
+    expect((await run("unshare")).out).toContain("Stopped sharing tab=kb.");
+    expect(calls.at(-1)).toMatchObject({ type: "tab:command", tabId: 11, command: { type: "browser_unshare_tab" } });
+    expect(store.load().currentTab).toMatchObject({ tabId: 11 });
   });
 
   it("shares local website skills between CLI and stdio MCP and sends only encrypted actions", async () => {

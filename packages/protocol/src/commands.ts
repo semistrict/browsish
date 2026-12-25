@@ -232,6 +232,11 @@ export const BrowserCloseTabCommandSchema = z.object({
   type: z.literal("browser_close_tab"),
 });
 
+/** Stops sharing the tab it targets, whoever shared it. Only the user can share it again. */
+export const BrowserUnshareTabCommandSchema = z.object({
+  type: z.literal("browser_unshare_tab"),
+});
+
 export const TabCommandSchema = z.discriminatedUnion("type", [
   BrowserSnapshotCommandSchema,
   BrowserClickCommandSchema,
@@ -249,24 +254,45 @@ export const TabCommandSchema = z.discriminatedUnion("type", [
   BrowserEvaluateCommandSchema,
   BrowserDoneCommandSchema,
   BrowserCloseTabCommandSchema,
+  BrowserUnshareTabCommandSchema,
 ]);
 
 export type TabCommand = z.infer<typeof TabCommandSchema>;
 
+/** A command after which the agent no longer has the tab it targets. */
+type EndingCommand = Extract<TabCommand, { type: "browser_close_tab" | "browser_unshare_tab" }>;
 /** A command that runs in the tab's page, rather than on the tab itself. */
-export type PageCommand = Exclude<TabCommand, { type: "browser_close_tab" }>;
+export type PageCommand = Exclude<TabCommand, EndingCommand>;
+
+export function isPageCommand(command: TabCommand): command is PageCommand {
+  return command.type !== "browser_close_tab" && command.type !== "browser_unshare_tab";
+}
 
 /** Whether `command` needs access to the tab's current page, and so fails while access is paused. */
 export function needsPageAccess(command: TabCommand): boolean {
-  return command.type !== "browser_navigate" && command.type !== "browser_close_tab";
+  return command.type !== "browser_navigate" && isPageCommand(command);
 }
 
 export type BrowserOpenTabCommand = z.infer<typeof BrowserOpenTabCommandSchema>;
+
+/**
+ * Removes the saved grant of one site and stops sharing every tab on it. There is no command that
+ * grants, restores or widens access: only the user does that, in the browser.
+ */
+export const BrowserRevokeSiteCommandSchema = z.object({
+  type: z.literal("browser_revoke_site"),
+  site: z.string().min(1).max(2_048),
+});
+export type BrowserRevokeSiteCommand = z.infer<typeof BrowserRevokeSiteCommandSchema>;
+
 export const BrowserCommandSchema = z.discriminatedUnion("type", [
   BrowserOpenTabCommandSchema,
+  BrowserRevokeSiteCommandSchema,
   z.object({ type: z.literal("browser_inventory") }),
 ]);
 export type BrowserCommand = z.infer<typeof BrowserCommandSchema>;
+/** A browser command that changes something, and so runs in one chosen browser. */
+export type BrowserActionCommand = Exclude<BrowserCommand, { type: "browser_inventory" }>;
 export const BrowserCommandRequestSchema = z.object({
   type: z.literal("browser:command"),
   command: BrowserCommandSchema,
@@ -325,6 +351,22 @@ export const TabClosedResultSchema = z.object({
   shareId: z.string().min(2),
 });
 
+/** What an agent gave up, and what it can still reach, as the browser reports it afterwards. */
+export const AccessRevokedResultSchema = z.object({
+  type: z.literal("access_revoked"),
+  /** The site's host, when access was removed for a site rather than for one tab. */
+  site: z.string().optional(),
+  /** Saved grants removed, as host patterns. */
+  removedGrants: z.array(z.string()),
+  /** Share IDs of the tabs no longer shared. */
+  unsharedTabs: z.array(z.string()),
+  remaining: z.object({
+    savedGrants: z.array(z.string()),
+    sharedTabs: z.array(z.string()),
+  }),
+});
+export type AccessRevokedResult = z.infer<typeof AccessRevokedResultSchema>;
+
 export const TabCommandResultSchema = z.discriminatedUnion("type", [
   SnapshotResultSchema,
   ScreenshotResultSchema,
@@ -332,6 +374,7 @@ export const TabCommandResultSchema = z.discriminatedUnion("type", [
   NavigatedResultSchema,
   DoneResultSchema,
   TabClosedResultSchema,
+  AccessRevokedResultSchema,
 ]);
 
 export type TabCommandResult = z.infer<typeof TabCommandResultSchema>;

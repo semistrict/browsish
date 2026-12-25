@@ -1,5 +1,5 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import type { AgentCommandResult, BrowserInventoryReport, CommandError, ConnectedBrowser, TabGrant } from "@loopin/protocol";
+import type { AccessRevokedResult, AgentCommandResult, BrowserInventoryReport, CommandError, ConnectedBrowser, TabGrant } from "@loopin/protocol";
 
 /** Result of running one browser or tab command, however it travelled (hosted relay or E2EE CLI). */
 export type CommandOutcome =
@@ -104,6 +104,25 @@ export function formatSharedTabs(listing: SharedTabsListing): string {
   return [listing.heading, ...lines].join("\n");
 }
 
+/** What access an agent gave up, and what the browser says it can still reach. */
+export function formatAccessRevoked({ site, removedGrants, unsharedTabs, remaining }: AccessRevokedResult): string {
+  const list = (items: readonly string[]) => items.join(", ") || "none";
+  const tabs = (ids: readonly string[]) => list(ids.map((id) => `tab=${id}`));
+  const nothing = removedGrants.length === 0 && unsharedTabs.length === 0;
+  return [
+    site
+      ? nothing
+        ? `There was no access to ${site} to remove.`
+        : `Removed access to ${site}.`
+      : `Stopped sharing ${tabs(unsharedTabs)}.`,
+    ...(site && !nothing
+      ? [`- Saved grants removed: ${list(removedGrants)}`, `- Tabs no longer shared: ${tabs(unsharedTabs)}`]
+      : []),
+    `- Saved grants left: ${list(remaining.savedGrants)}`,
+    `- Tabs still shared: ${tabs(remaining.sharedTabs)}`,
+  ].join("\n");
+}
+
 /**
  * Renders a command outcome for the agent. A snapshot is prefixed with the other shared tabs when
  * there is more than one, so the agent always knows which tab it is looking at.
@@ -157,6 +176,9 @@ export function formatCommandOutcome(
 
     case "tab_closed":
       return textResult(`Closed tab=${res.shareId}.`);
+
+    case "access_revoked":
+      return textResult(formatAccessRevoked(res));
 
     case "done":
       return textResult("- The user can see that you are done with this tab.");

@@ -48,8 +48,17 @@ export interface PageRuntimeClient {
   syncRecentActivity(tabId: number, kind: ActivityKind, at: number, label?: string, described?: boolean): Promise<void>;
   /** Hides or shows an overlay already on the page (across all frames), never injecting one. Best-effort. */
   setOverlayHidden(tabId: number, hidden: boolean): Promise<void>;
-  /** Removes an overlay already on the page (across all frames), never injecting one. Best-effort. */
-  destroyOverlay(tabId: number): Promise<void>;
+  /**
+   * Removes an overlay already on the page (across all frames), never injecting one, and ends what
+   * is waiting there. The top frame shows `farewell` to the user for a moment. Best-effort.
+   */
+  destroyOverlay(tabId: number, farewell?: string): Promise<void>;
+  /**
+   * Refuses every further call into a tab that is no longer shared, so that a command still under
+   * way there goes no further, until `unblock`.
+   */
+  block(tabId: number): void;
+  unblock(tabId: number): void;
 }
 
 export function createPageRuntimeClient(platform: {
@@ -60,13 +69,23 @@ export function createPageRuntimeClient(platform: {
   const loads = createTabLoads(tabs);
   const supportsMultiFrame = typeof scripting.ensureAllFrames === "function";
 
-  const ensureRuntime = async (tabId: number): Promise<void> => {
+  const blocked = new Set<number>();
+  const refuseBlocked = (tabId: number): void => {
+    if (blocked.has(tabId)) throw new Error("The tab is no longer shared.");
+  };
+  /** Waits out a load, during which sharing may have ended. */
+  const whenLoaded = async (tabId: number): Promise<void> => {
     await loads.waitIfLoading(tabId);
+    refuseBlocked(tabId);
+  };
+
+  const ensureRuntime = async (tabId: number): Promise<void> => {
+    await whenLoaded(tabId);
     await scripting.ensureRuntime(tabId, PAGE_RUNTIME_VERSION);
   };
 
   const ensureAllFrames = async (tabId: number): Promise<number[]> => {
-    await loads.waitIfLoading(tabId);
+    await whenLoaded(tabId);
     if (scripting.ensureAllFrames) {
       return scripting.ensureAllFrames(tabId, PAGE_RUNTIME_VERSION);
     }
@@ -102,6 +121,7 @@ export function createPageRuntimeClient(platform: {
     if (frameId === 0) {
       await ensureRuntime(tabId);
     }
+    refuseBlocked(tabId);
     // Waiting for the document may have outlived the original share.
     const error = validateShare?.();
     if (error) return { ok: false, error } as RuntimeResult<M>;
@@ -144,8 +164,15 @@ export function createPageRuntimeClient(platform: {
       await callIfPresentAllFrames(tabId, "setOverlayHidden", [hidden]);
     },
 
-    async destroyOverlay(tabId) {
-      await callIfPresentAllFrames(tabId, "destroyOverlay", []);
+    async destroyOverlay(tabId, farewell) {
+      await callIfPresentAllFrames(tabId, "destroyOverlay", farewell ? [farewell] : []);
+    },
+
+    block(tabId) {
+      blocked.add(tabId);
+    },
+    unblock(tabId) {
+      blocked.delete(tabId);
     },
   };
   return client;

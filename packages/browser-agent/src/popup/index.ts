@@ -4,6 +4,7 @@
  * script; the markup and styles come with this module.
  */
 export { mountPopup } from "./popup-view";
+export { siteAccessOriginsFor } from "../site-access";
 export type {
   BrowsishPermissionStatus,
   BrowsishPopupBridge,

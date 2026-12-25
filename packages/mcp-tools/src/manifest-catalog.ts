@@ -119,6 +119,47 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
     cliExtras: { tabPositionalFallback: 0 },
   },
   {
+    id: "browser_unshare_tab",
+    cli: "unshare",
+    category: "browser",
+    title: "Stop sharing a tab",
+    description:
+      "Stop sharing a tab with every agent, only when the user asks you to give up access to it (defaults to the current shared tab). The tab stays open. Only the user can share it again. A saved grant of its site stays: remove that with browser_revoke_site.",
+    readOnly: false,
+    destructive: true,
+    params: [],
+    execution: { kind: "tab_rpc", commandType: "browser_unshare_tab", mcpTargetsTab: true },
+    cliExtras: { tabPositionalFallback: 0 },
+  },
+  {
+    id: "browser_revoke_site",
+    cli: "revoke",
+    category: "browser",
+    title: "Remove access to a site",
+    description:
+      "Remove the user's saved grant for a site and stop sharing every tab on it, for every agent. Use it only when the user asks you to give up access. Only the user can grant it again. Fails if the browser still holds the grant.",
+    readOnly: false,
+    destructive: true,
+    params: [
+      {
+        name: "site",
+        type: "string",
+        description: "The site's host or URL, e.g. app.example.com",
+        required: true,
+        minLength: 1,
+        cli: { positional: 0, placeholder: "<site>" },
+      },
+      {
+        name: "browser",
+        type: "string",
+        description: "ID from browser_list. Required when multiple browsers are connected.",
+        format: "browser_prefix",
+        cli: { flag: "browser", placeholder: "<id>" },
+      },
+    ],
+    execution: { kind: "browser_rpc", commandType: "browser_revoke_site", acceptsBrowserArg: true },
+  },
+  {
     id: "browser_snapshot",
     cli: "snapshot",
     category: "browser",

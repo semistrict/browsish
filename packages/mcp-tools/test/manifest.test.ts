@@ -207,7 +207,7 @@ describe("unified command manifest", () => {
       runBrowserInventory: async () => {
         throw new Error("unused");
       },
-      runBrowserOpenTab: async () => {
+      runBrowserCommand: async () => {
         throw new Error("unused");
       },
       async runHttpRequest(opts: { method: string; path: string; auth: string; params: Record<string, unknown> }) {

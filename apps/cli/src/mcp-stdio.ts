@@ -139,9 +139,9 @@ export function createLocalE2eeMcpServer(
     browsers: {
       list: () => client.listBrowsers(),
       inventory: (prefix) => client.inventory(prefix),
-      open: async (command, browser) => {
+      run: async (command, browser) => {
         cachedTabsListing = undefined;
-        return client.openTab(command, browser);
+        return client.runBrowserCommand(command, browser);
       },
     },
     tabParamDescription: TAB_PARAM_DESCRIPTION,

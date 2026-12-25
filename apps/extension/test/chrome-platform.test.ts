@@ -43,6 +43,7 @@ function stubChrome() {
     },
     permissions: {
       contains: vi.fn(async () => true),
+      remove: vi.fn(async (_permissions: { origins?: string[] }) => true),
       onAdded: {
         addListener: (l: (p: { origins?: string[] }) => void) => permissionAddedListeners.add(l),
         removeListener: (l: (p: { origins?: string[] }) => void) => permissionAddedListeners.delete(l),
@@ -352,6 +353,13 @@ describe("Chrome platform", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("removes saved grants through Chrome, but not for a browser embedding Browsish, which has none", async () => {
+    const { chromeStub } = stubChrome();
+    await createChromePlatform().tabs.removeGrantedOrigins!(["*://a.test/*"]);
+    expect(chromeStub.permissions.remove).toHaveBeenCalledWith({ origins: ["*://a.test/*"] });
+    expect(createChromePlatform({ embeddedBrowsish: true }).tabs.removeGrantedOrigins).toBeUndefined();
   });
 
   it("forwards chrome.tabs.onReplaced and chrome.permissions.onAdded origin grants", () => {

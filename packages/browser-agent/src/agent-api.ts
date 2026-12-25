@@ -68,6 +68,7 @@ export type AgentRequest =
   | { type: "pair_revoke"; keyId: string }
   | { type: "pair_revoke_all" }
   | { type: "dismiss_device_notices" }
+  | { type: "dismiss_access_removals" }
   | { type: "browsish_auth_start" }
   | { type: "browsish_auth_cancel" }
   | { type: "browsish_auth_logout" }
