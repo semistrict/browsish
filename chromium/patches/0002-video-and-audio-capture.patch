@@ -191,7 +191,7 @@ index 06d92f6..f634eaf 100644
    AudioOutputDeviceThreadCallback(const AudioOutputDeviceThreadCallback&) =
        delete;
 @@ -59,6 +61,7 @@ class MEDIA_EXPORT AudioOutputDeviceThreadCallback
-   raw_ptr<media::AudioRendererSink::RenderCallback, DanglingUntriaged>
+   const raw_ptr<media::AudioRendererSink::RenderCallback, DanglingUntriaged>
        render_callback_;
    std::unique_ptr<media::AudioBus> output_bus_;
 +  const base::UnguessableToken browsish_frame_token_;
