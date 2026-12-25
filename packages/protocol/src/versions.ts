@@ -7,7 +7,7 @@
  * clean Upgrade Required response.
  */
 
-import type { AgentCommand, CommandError, TabCommand, TabCommandResult } from "./commands";
+import { pageTextWait, type AgentCommand, type CommandError, type TabCommand, type TabCommandResult } from "./commands";
 
 export const EXTENSION_ID = "bckkdkglbcghhkppcpdigcpgjccdggig" as const;
 
@@ -293,6 +293,17 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
     supportsDeviceCertE2ee: true,
     supportsBrowserDone: true,
   },
+  {
+    version: "0.15.0",
+    commit: "1ec9910",
+    wsAuthParam: "access_token",
+    sendsBrowserId: true,
+    sendsVersionParam: true,
+    supportsShortShareIds: true,
+    supportsManualE2ee: true,
+    supportsDeviceCertE2ee: true,
+    supportsBrowserDone: true,
+  },
 ] as const;
 
 /**
@@ -316,6 +327,9 @@ export interface CommandRequirement {
  * an element's). Callers that know the connected release refuse such commands up front.
  */
 export function commandRequirement(command: AgentCommand): CommandRequirement | null {
+  if (pageTextWait(command)) {
+    return { version: "0.16.0", feature: `${command.type} with text or textGone` };
+  }
   switch (command.type) {
     case "browser_inventory":
       return { version: "0.12.0", feature: "browser_inventory" };
@@ -358,11 +372,26 @@ export function explainInvalidCommand(command: AgentCommand, error: CommandError
 /**
  * Checks that `result` shows the agent ran `command` as sent, for callers that cannot tell the
  * agent's release beforehand (the end-to-end encrypted relay hides it): a release too old for an
- * option drops it and answers without it. Returns the error to report instead, or `null`.
+ * option drops it and answers without it. Returns the error to report instead, or `null`. `shareId`
+ * names the tab it ran in.
  */
-export function outdatedAgentError(command: TabCommand, result: TabCommandResult): CommandError | null {
+export function outdatedAgentError(
+  command: TabCommand,
+  result: TabCommandResult,
+  shareId: string,
+): CommandError | null {
   const requirement = commandRequirement(command);
   if (!requirement) return null;
+  if (pageTextWait(command)) {
+    if (result.type !== "snapshot" || result.textMatched !== undefined) return null;
+    const { code, message } = upgradeRequiredError(requirement);
+    return {
+      code,
+      message:
+        `${message} The command itself was carried out in tab=${shareId}, only without waiting, so do not repeat it. ` +
+        `Select that tab and wait for the text there: loopin wait --tab ${shareId} (browser_wait_for).`,
+    };
+  }
   const honored =
     command.type !== "browser_take_screenshot" || (result.type === "screenshot" && result.ref === command.ref);
   return honored ? null : upgradeRequiredError(requirement);

@@ -47,7 +47,7 @@ async function createMockDumbRelayAndBrowser() {
   const pairedClients = new Map<string, string>();
   const relayInterceptedBodies: string[] = [];
   /** Set to act like an agent before 0.8.0, whose schema strips options it does not know. */
-  const agent = { stripsElementRef: false, closed: false, predatesRevocation: false };
+  const agent = { stripsElementRef: false, closed: false, predatesRevocation: false, predatesTextWait: false };
   const calls: Array<{ type: string; tabId?: number; agent?: string; browserSessionId?: string }> = [];
 
   const mockFetch: typeof fetch = async (input, init) => {
@@ -196,6 +196,16 @@ async function createMockDumbRelayAndBrowser() {
             url: "https://private.acme.internal/secrets",
             title: "Top Secret Roadmap",
             yaml: '- heading "Top Secret Roadmap" [ref=e1]\n- button "Deploy" [ref=e2]',
+          },
+        };
+      } else if (rpc.command.type === "browser_navigate" || rpc.command.type === "browser_click") {
+        responsePayload = {
+          type: "tab:command:result",
+          tabId: 11,
+          shareId: formatTabShareId(browserPrefix, 11),
+          result: {
+            type: "snapshot", url: "https://private.acme.internal/next", title: "Next", yaml: "- text: Ready",
+            ...(!agent.predatesTextWait && { textMatched: true }),
           },
         };
       } else if (rpc.command.type === "browser_evaluate") {
@@ -421,6 +431,39 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     expect((await run("unshare")).out).toContain("Stopped sharing tab=kb.");
     expect(calls.at(-1)).toMatchObject({ type: "tab:command", tabId: 11, command: { type: "browser_unshare_tab" } });
     expect(store.load().currentTab).toMatchObject({ tabId: 11 });
+  });
+
+  it("waits for a text in the command that leads to it, and says when the browser is too old to", async () => {
+    const { pairingToken, mockFetch, agent, calls } = await createMockDumbRelayAndBrowser();
+    const store = makeSignedInStore();
+    const run = async (...args: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli(args, {
+        store, fetchImpl: mockFetch, io: { stdout: (t) => out.push(t), stderr: (t) => err.push(t) },
+      });
+      return { code, out: out.join("\n"), err: err.join("\n") };
+    };
+    expect((await run("pair", pairingToken)).code).toBe(0);
+
+    const url = "https://private.acme.internal/next";
+    const navigated = await run("navigate", url, "--text", "Ready", "--text-gone", "Loading", "--time", "5");
+    expect(navigated).toMatchObject({ code: 0, out: expect.stringContaining("Ready") });
+    expect(calls.at(-1)).toMatchObject({
+      command: { type: "browser_navigate", url, text: "Ready", textGone: "Loading", time: 5 },
+    });
+
+    const sent = calls.length;
+    const pointless = await run("navigate", url, "--time", "5");
+    expect(pointless).toMatchObject({ code: 1, err: expect.stringContaining("time requires text or textGone") });
+    expect(calls).toHaveLength(sent);
+
+    agent.predatesTextWait = true;
+    const outdated = await run("click", "e2", "--text", "Ready");
+    expect(outdated.code).toBe(1);
+    expect(outdated.err).toContain("v0.16.0 or newer");
+    expect(outdated.err).toContain("do not repeat it");
+    expect((await run("click", "e2")).code).toBe(0);
   });
 
   it("stops listing a tab over stdio once it is unshared", async () => {

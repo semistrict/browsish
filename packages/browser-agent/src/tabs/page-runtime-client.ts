@@ -60,9 +60,10 @@ export interface PageRuntimeClient {
   destroyOverlay(tabId: number, farewell?: string): Promise<void>;
   /**
    * The same calls on behalf of one share: once `share` aborts, they reach no page any more, even
-   * if the user has shared the same tab again.
+   * if the user has shared the same tab again. From `loadsUntil` on, neither they nor `loads` wait
+   * for a page that is loading any more: it is worked with as it is.
    */
-  during(share: AbortSignal): PageRuntimeClient;
+  during(share: AbortSignal, loadsUntil?: number): PageRuntimeClient;
 }
 
 export function createPageRuntimeClient(platform: {
@@ -187,7 +188,7 @@ function bindToShare(
       await callIfPresentAllFrames(tabId, "destroyOverlay", farewell ? [farewell] : []);
     },
 
-    during: (nextShare) => bindToShare(platform, loads, nextShare),
+    during: (nextShare, loadsUntil = Infinity) => bindToShare(platform, loads.until(loadsUntil), nextShare),
   };
   return client;
 }

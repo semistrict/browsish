@@ -4,6 +4,7 @@ import {
   MAX_REPORT_DETAILS_CHARS,
   MAX_REPORT_ERROR_MESSAGE_CHARS,
   MAX_REPORT_SUMMARY_CHARS,
+  PAGE_TEXT_WAIT_MAX_SEC,
   SCRIPT_DESCRIPTION_HELP,
   SCRIPT_DESCRIPTION_MAX_LENGTH,
   type CommandManifest,
@@ -48,6 +49,32 @@ const refParam = (
     placeholder: `<${name}>`,
   },
 });
+
+/** What a command that may lead to another page can wait for before it answers. */
+const pageTextParams: CommandParamSpec[] = [
+  {
+    name: "text",
+    type: "string",
+    description: "Answer as soon as the resulting page shows this text",
+    minLength: 1,
+    cli: { flag: "text", placeholder: "<str>" },
+  },
+  {
+    name: "textGone",
+    type: "string",
+    description: "Answer once this text is gone from the resulting page",
+    minLength: 1,
+    cli: { flag: "text-gone", placeholder: "<str>" },
+  },
+  {
+    name: "time",
+    type: "number",
+    description: "How long to wait for text/textGone, in seconds (default 8). Only together with one of them.",
+    min: 1,
+    max: PAGE_TEXT_WAIT_MAX_SEC,
+    cli: { flag: "time", placeholder: "<sec>" },
+  },
+];
 
 export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
   {
@@ -211,6 +238,7 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
         description: "Whether to perform a double click instead of a single click",
         cli: { flag: "double" },
       },
+      ...pageTextParams,
     ],
     rules: [
       {
@@ -363,6 +391,7 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
         format: "http_url",
         cli: { positional: 0, placeholder: "<url>" },
       },
+      ...pageTextParams,
     ],
     execution: { kind: "tab_rpc", commandType: "browser_navigate" },
   },
@@ -374,7 +403,7 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
     description: "Go back to the previous page",
     readOnly: true,
     destructive: false,
-    params: [],
+    params: pageTextParams,
     execution: { kind: "tab_rpc", commandType: "browser_navigate_back" },
   },
   {
@@ -385,7 +414,7 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
     description: "Go forward to the next page",
     readOnly: true,
     destructive: false,
-    params: [],
+    params: pageTextParams,
     execution: { kind: "tab_rpc", commandType: "browser_navigate_forward" },
   },
   {

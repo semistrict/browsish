@@ -17,6 +17,7 @@ import {
   explainInvalidCommand,
   delegationResourcesFor,
   hasDelegatedResource,
+  invalidTabCommand,
   selectBrowser,
   collectBrowserInventory,
   sharedOnlyInventory,
@@ -1155,6 +1156,8 @@ export class LoopinRelayClient {
     command: TabCommand | { type: string; [key: string]: unknown },
     options: { tab?: string; timeoutMs?: number; selection?: ListedTab; preserveSelection?: boolean } = {},
   ): Promise<ExecuteCommandOutcome> {
+    const invalid = invalidTabCommand(command);
+    if (invalid) return { ok: false, error: invalid };
     const current = options.selection ?? this.currentTab;
     if (this.agent && !options.tab && !current) {
       return {
@@ -1302,7 +1305,7 @@ export class LoopinRelayClient {
 
     if (rpcRes.type === "tab:command:result") {
       // The relay is blind, so no one checked the browser's release before sending.
-      const outdated = outdatedAgentError(command as TabCommand, rpcRes.result);
+      const outdated = outdatedAgentError(command as TabCommand, rpcRes.result, rpcRes.shareId);
       if (outdated) return { ok: false, error: outdated };
       // A closed or unshared tab is never selected. If it was, it stays so: the next command then
       // fails instead of reaching another tab.

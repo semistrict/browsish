@@ -345,6 +345,215 @@ describe("reporting the page a navigation leads to", () => {
     expect(browser.callsTo("snapshot")).toHaveLength(1);
   });
 
+  describe("with a text to wait for", () => {
+    /** A page whose visible text is `textAt(ms since it was asked for first)`, with a snapshot to match. */
+    function showText(browser: FakeBrowser, textAt: (age: number) => string): void {
+      let since: number | undefined;
+      const now = () => textAt(Date.now() - (since ??= Date.now()));
+      browser.runtime.hasText = (_tab, [needle]) => now().includes(needle as string);
+      browser.runtime.snapshot = (tab) => ({
+        ok: true, result: { type: "snapshot", url: tab.url, title: "App", yaml: `- text: ${now()}` },
+      });
+    }
+
+    it.each([
+      { type: "browser_navigate", url: APP },
+      { type: "browser_navigate_back" },
+      { type: "browser_navigate_forward" },
+      { type: "browser_click", element: "App", ref: "e1" },
+    ] as const)("answers $type as soon as the page shows it, also after a long silence", async (command) => {
+      const { browser, execute } = setup("activeTab");
+      // Long enough without a change for the page to count as drawn.
+      showText(browser, (age) => (age < 3_000 ? "Loading" : `Auth Tokens ${age}`));
+      browser.runtime.click = browser.runtime.historyNav = (tab) => {
+        browser.navigateTab(tab.tabId, APP);
+        return { ok: true };
+      };
+      const startedAt = Date.now();
+      const outcome = execute(TAB, { ...command, text: "Auth Tokens" });
+      await vi.advanceTimersByTimeAsync(3_700);
+      expect(await outcome).toMatchObject({
+        ok: true, result: { type: "snapshot", url: APP, yaml: expect.stringContaining("Auth Tokens"), textMatched: true },
+      });
+      expect((await outcome) as object).not.toHaveProperty("result.note");
+      expect(Date.now() - startedAt).toBeLessThan(4_000);
+    });
+
+    it("follows a click whose navigation starts late, and reports a click that stays as a change", async () => {
+      const { browser, executor } = setup("activeTab");
+      browser.runtime.hasText = (tab) => tab.url === APP;
+      browser.runtime.click = (tab) => {
+        setTimeout(() => browser.navigateTab(tab.tabId, APP), 2_000);
+        return { ok: true };
+      };
+      const click: PageCommand = { type: "browser_click", element: "Save", ref: "e1", text: "Saved" };
+      expectSnapshotOf(await executor.execute(TAB, click), APP);
+
+      const lines = Array.from({ length: 30 }, (_, i) => `- text: Row ${i}`).join("\n");
+      let saved = false;
+      browser.runtime.snapshot = (tab) => ({
+        ok: true,
+        result: { type: "snapshot", url: tab.url, title: "App", yaml: saved ? `${lines}\n- text: Saved` : lines },
+      });
+      browser.runtime.hasText = () => saved;
+      browser.runtime.click = () => {
+        setTimeout(() => { saved = true; }, 2_000);
+        return { ok: true };
+      };
+      await executor.execute(TAB, { type: "browser_snapshot" });
+      const outcome = await executor.execute(TAB, click);
+      expect(outcome).toMatchObject({ ok: true, result: { yaml: expect.stringContaining("Saved"), textMatched: true } });
+      expect(JSON.stringify(outcome)).not.toContain("Row 10");
+    });
+
+    it("waits for a text to go that shows up only after the page loaded, then for what replaces it", async () => {
+      const { browser, executor } = setup("activeTab");
+      showText(browser, (age) =>
+        age < 300 ? "" : age < 4_000 ? "Loading" : age < 4_400 ? "Caches" : "Caches, Auth Tokens");
+      const outcome = await executor.execute(TAB, { type: "browser_navigate", url: APP, textGone: "Loading" });
+      expect(outcome).toMatchObject({ ok: true, result: { yaml: "- text: Caches, Auth Tokens", textMatched: true } });
+    });
+
+    it.each([
+      { wait: { text: "Never" }, ms: 8_000, note: 'Waited 8s without success for text to appear: "Never"' },
+      { wait: { text: "Never", time: 3 }, ms: 3_000, note: "Waited 3s" },
+      { wait: { textGone: "Loading", time: 2 }, ms: 2_000, note: 'for text to disappear: "Loading"' },
+    ])("gives up after $ms ms, with the page as it is and a note", async ({ wait, ms, note }) => {
+      const { browser, executor } = setup("activeTab");
+      showText(browser, () => "Loading");
+      const startedAt = Date.now();
+      const outcome = await executor.execute(TAB, { type: "browser_navigate", url: APP, ...wait });
+      expect(outcome).toMatchObject({
+        ok: true, result: { yaml: "- text: Loading", textMatched: false, note: expect.stringContaining(note) },
+      });
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(ms);
+      expect(Date.now() - startedAt).toBeLessThan(ms + 1_000);
+    });
+
+    it("holds the page to the time given, also once the text was gone for a moment", async () => {
+      const { browser, executor } = setup("activeTab");
+      showText(browser, (age) => (age < 300 ? "" : age < 1_500 ? "Loading" : "Ready"));
+      const outcome = await executor.execute(TAB, { type: "browser_navigate", url: APP, textGone: "Loading", time: 1 });
+      expect(outcome).toMatchObject({ ok: true, result: { textMatched: false, yaml: "- text: Loading" } });
+    });
+
+    it("wants both texts as asked on the same page", async () => {
+      const { browser, executor } = setup("activeTab");
+      showText(browser, (age) => (age < 1_000 ? "Start" : age < 3_000 ? "Loading, Ready" : "Ready"));
+      const wait = { text: "Ready", textGone: "Loading" };
+      const outcome = await executor.execute(TAB, { type: "browser_click", element: "Go", ref: "e1", ...wait });
+      expect(outcome).toMatchObject({ ok: true, result: { textMatched: true, yaml: "- text: Ready" } });
+
+      showText(browser, () => "Loading, Ready");
+      const never = await executor.execute(TAB, { type: "browser_navigate", url: APP, ...wait });
+      expect(never).toMatchObject({ ok: true, result: { textMatched: false } });
+    });
+
+    it("does not take the text of a page that is replaced while it is captured for that of the next", async () => {
+      const { browser, executor } = setup("activeTab");
+      const NEXT = `${APP}/signing-in`;
+      browser.runtime.hasText = (tab) => tab.url === APP;
+      browser.runtime.snapshot = (tab) => {
+        if (tab.url === APP) browser.navigateTab(TAB, NEXT);
+        return { ok: true, result: { type: "snapshot", url: tab.url, title: "App", yaml: "- text: Signing in" } };
+      };
+      const outcome = await executor.execute(TAB, { type: "browser_navigate", url: APP, text: "Ready" });
+      expect(outcome).toMatchObject({ ok: true, result: { url: NEXT, textMatched: false } });
+    });
+
+    it.each(["browser_navigate", "browser_wait_for"] as const)("never takes a failure to ask for absence (%s)", async (type) => {
+      const { browser, executor } = setup("activeTab");
+      const askedAt = Date.now();
+      browser.runtime.hasText = () =>
+        Date.now() - askedAt < 1_000
+          ? { ok: false, error: { code: "EXECUTION_FAILED", message: "runtime missing" } }
+          : Date.now() - askedAt < 3_000;
+      browser.platform.scripting.ensureAllFrames = async (tabId, version) => {
+        await browser.platform.scripting.ensureRuntime(tabId, version);
+        return [0];
+      };
+      browser.runtime.snapshotFrame = (tab) => ({ ok: false, error: { code: "EXECUTION_FAILED", message: tab.url } });
+      await executor.execute(TAB, type === "browser_navigate" ? { type, url: APP, textGone: "Loading" } : { type, textGone: "Loading" });
+      expect(Date.now() - askedAt).toBeGreaterThanOrEqual(3_000);
+    });
+
+    it("answers in time when a page that never finishes loading arrives during the wait", async () => {
+      const { browser, tab, executor } = setup("activeTab");
+      showText(browser, () => "Loading");
+      browser.runtime.click = () => {
+        setTimeout(() => {
+          Object.assign(tab, { url: APP, status: "loading", runtimeVersion: null });
+          browser.emitUpdated(tab, { status: "loading", url: APP });
+        }, 12_000);
+        return { ok: true };
+      };
+      const startedAt = Date.now();
+      const outcome = await executor.execute(TAB, {
+        type: "browser_click", element: "Pay", ref: "e1", text: "Paid", time: 15,
+      });
+      expect(outcome).toMatchObject({ ok: true, result: { url: APP, textMatched: false } });
+      expect(Date.now() - startedAt).toBeLessThan(18_000);
+    });
+
+    it("ends a short wait on time when a page that never finishes loading arrives", async () => {
+      const { browser, tab, executor } = setup("activeTab");
+      showText(browser, () => "Loading");
+      browser.runtime.click = () => {
+        // After the click has stopped looking for a navigation, so that the wait itself meets the load.
+        setTimeout(() => {
+          Object.assign(tab, { url: APP, status: "loading", runtimeVersion: null });
+          browser.emitUpdated(tab, { status: "loading", url: APP });
+        }, 500);
+        return { ok: true };
+      };
+      const startedAt = Date.now();
+      const outcome = await executor.execute(TAB, {
+        type: "browser_click", element: "Pay", ref: "e1", text: "Paid", time: 1,
+      });
+      expect(outcome).toMatchObject({
+        ok: true, result: { url: APP, textMatched: false, note: expect.stringContaining("Waited 1s") },
+      });
+      expect(Date.now() - startedAt).toBeLessThan(2_500);
+    });
+
+    it("answers in time when a click on a tab that never finishes loading leads to another such page", async () => {
+      const { browser, tab, executor } = setup("activeTab");
+      showText(browser, () => "Loading");
+      tab.status = "loading";
+      browser.runtime.click = () => {
+        Object.assign(tab, { url: APP, status: "loading", runtimeVersion: null });
+        browser.emitUpdated(tab, { status: "loading", url: APP });
+        return { ok: true };
+      };
+      const startedAt = Date.now();
+      const outcome = await executor.execute(TAB, {
+        type: "browser_click", element: "Pay", ref: "e1", text: "Paid", time: 15,
+      });
+      expect(outcome).toMatchObject({ ok: true, result: { url: APP, textMatched: false } });
+      expect(Date.now() - startedAt).toBeLessThan(18_000);
+    });
+
+    it("answers within the relays' 20 s, however slow the page and long the wait", async () => {
+      const { browser, tab, executor } = setup("activeTab");
+      showText(browser, () => "Loading");
+      browser.platform.tabs.navigate = async (tabId, url) => {
+        tab.status = "loading";
+        setTimeout(() => browser.navigateTab(tabId, url), 9_000);
+      };
+      const startedAt = Date.now();
+      const outcome = await executor.execute(TAB, { type: "browser_navigate", url: APP, text: "Never", time: 15 });
+      expect(outcome).toMatchObject({ ok: true, result: { textMatched: false } });
+      expect(Date.now() - startedAt).toBeLessThan(17_000);
+    });
+
+    it("reports lost access when the page moves to another origin meanwhile", async () => {
+      const { browser, executor } = setup("activeTab");
+      showText(browser, () => "Redirecting");
+      setTimeout(() => browser.navigateTab(TAB, "https://login.example.com/"), 1_000);
+      expectGrantRevoked(await executor.execute(TAB, { type: "browser_navigate", url: APP, text: "Auth Tokens" }));
+    });
+  });
+
   it("returns a page that never stops changing, and says so", async () => {
     const { browser, executor } = setup("activeTab");
     browser.runtime.snapshot = (tab) => ({

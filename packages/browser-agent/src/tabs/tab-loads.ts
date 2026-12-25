@@ -26,6 +26,8 @@ export interface TabLoadWatcher {
 export interface TabLoads {
   watch(tabId: number): TabLoadWatcher;
   waitIfLoading(tabId: number): Promise<void>;
+  /** The same loads, for work that has to go on with a page as it is from `deadline` on. */
+  until(deadline: number): TabLoads;
 }
 
 export function createTabLoads(tabs: BrowserTabs): TabLoads {
@@ -67,7 +69,8 @@ export function createTabLoads(tabs: BrowserTabs): TabLoads {
     }
   };
 
-  const watch = (tabId: number): TabLoadWatcher => {
+  const watch = (tabId: number, deadline: number): TabLoadWatcher => {
+    const withinDeadline = (timeoutMs: number) => Math.max(0, Math.min(timeoutMs, deadline - Date.now()));
     /** The last status reported while watching. Chrome reports "loading" once the new page commits. */
     let status: TabLoadStatus | null = null;
     let navigated = false;
@@ -99,7 +102,7 @@ export function createTabLoads(tabs: BrowserTabs): TabLoads {
         const check = () => {
           if (condition()) finish(true);
         };
-        const timer = setTimeout(() => finish(false), timeoutMs);
+        const timer = setTimeout(() => finish(false), withinDeadline(timeoutMs));
         checks.add(check);
       });
     };
@@ -107,9 +110,10 @@ export function createTabLoads(tabs: BrowserTabs): TabLoads {
     const loaded = () => removed || status === "complete";
 
     const waitForLoad = async (): Promise<void> => {
+      const cutShort = withinDeadline(LOAD_TIMEOUT_MS) < LOAD_TIMEOUT_MS;
       if (await waitUntil(loaded, LOAD_TIMEOUT_MS)) return;
       // Without a commit, the tab still shows the previous page: the new one is late, not stalled.
-      if (status === "loading") markStalled(tabId);
+      if (status === "loading" && !cutShort) markStalled(tabId);
     };
 
     return {
@@ -138,19 +142,24 @@ export function createTabLoads(tabs: BrowserTabs): TabLoads {
     };
   };
 
-  return {
-    watch,
+  const loadsUntil = (deadline: number): TabLoads => ({
+    watch: (tabId) => watch(tabId, deadline),
 
     async waitIfLoading(tabId) {
-      if (stalled.has(tabId)) return;
-      const watcher = watch(tabId);
+      const remaining = deadline - Date.now();
+      if (stalled.has(tabId) || remaining <= 0) return;
+      const watcher = watch(tabId, deadline);
       try {
         await watcher.waitIfLoading();
+        if (remaining < LOAD_TIMEOUT_MS) return;
         // Whatever the tab shows by now is the page to work with, even if a new one is still due.
         if (watcher.didNavigate() && (await isLoading(tabId))) markStalled(tabId);
       } finally {
         watcher.dispose();
       }
     },
-  };
+
+    until: loadsUntil,
+  });
+  return loadsUntil(Infinity);
 }

@@ -17,6 +17,8 @@ type Snapshot = Extract<TabCommandResult, { type: "snapshot" }>;
 type WorkerGlobal = typeof globalThis & { tabExecutor: typeof TabExecutor };
 
 const API_DELAY_MS = 400;
+/** Longer than a page may be quiet before it counts as drawn. */
+const SLOW_API_DELAY_MS = 2_000;
 
 /** An app the client draws in stages, as apps that fetch their data do: shell, title, content. */
 const APP_JS = `
@@ -37,6 +39,8 @@ const APP_JS = `
 const PAGES: Record<string, string> = {
   "/": `<title>Start</title><a href="/app">Open app</a>`,
   "/app": `<title>App</title><button id="route">Open route</button><main></main><script type="module" src="/app.js"></script>`,
+  "/slow": `<title>Slow</title><main>Loading</main><button onclick="setTimeout(() => location.href = '/app', 1500)">Save</button>
+    <script>fetch("/api/slow").then(() => { document.querySelector("main").innerHTML = "<h1>Balance ready</h1>"; })</script>`,
   "/clock": `<title>Clock</title><h1>Clock</h1><p></p>
     <script>setInterval(() => { document.querySelector("p").textContent = performance.now(); }, 50)</script>`,
   "/endless": `<title>Endless</title><h1>Endless load</h1><img src="/never">`,
@@ -46,8 +50,8 @@ function startServer(): Promise<Server> {
   const server = createServer((req, res) => {
     const path = req.url ?? "/";
     if (path === "/never") return;
-    if (path === "/api") {
-      setTimeout(() => res.end("{}"), API_DELAY_MS);
+    if (path.startsWith("/api")) {
+      setTimeout(() => res.end("{}"), path === "/api" ? API_DELAY_MS : SLOW_API_DELAY_MS);
       return;
     }
     const script = path === "/app.js";
@@ -103,8 +107,10 @@ describe("navigating in Chromium", () => {
 
   const navigate = (path: string) => run({ type: "browser_navigate", url: `${origin}${path}` });
 
-  const click = ({ yaml }: Snapshot, name: string) =>
-    run({ type: "browser_click", element: name, ref: new RegExp(`"${name}".*?\\[ref=(\\w+)\\]`).exec(yaml)![1]! });
+  const click = ({ yaml }: Snapshot, name: string, wait: { text?: string } = {}) =>
+    run({
+      type: "browser_click", element: name, ref: new RegExp(`"${name}".*?\\[ref=(\\w+)\\]`).exec(yaml)![1]!, ...wait,
+    });
 
   function expectDrawn(page: Snapshot, path: string): void {
     expect(page).toMatchObject({ url: `${origin}${path}`, title: "Caches | App" });
@@ -123,6 +129,23 @@ describe("navigating in Chromium", () => {
     expectDrawn((await click(app.page, "Open route")).page, "/app/route");
     expectDrawn((await run({ type: "browser_navigate_back" })).page, "/app");
   }, 30_000);
+
+  it("waits for a text that comes after a long silence, on the page or on the one a click leads to", async () => {
+    const url = `${origin}/slow`;
+    const slow = await run({ type: "browser_navigate", url, text: "Balance ready" });
+    expect(slow.page).toMatchObject({ url, textMatched: true, yaml: expect.stringContaining('heading "Balance ready"') });
+    expect(slow.page.note).toBeUndefined();
+    const gone = await run({ type: "browser_navigate", url, textGone: "Loading" });
+    expect(gone.page).toMatchObject({ textMatched: true, yaml: expect.stringContaining('heading "Balance ready"') });
+
+    // The click navigates only after 1.5 s, and the page it leads to draws in steps.
+    const app = await click(gone.page, "Save", { text: "Auth Tokens" });
+    expectDrawn(app.page, "/app");
+    expect(app.page.textMatched).toBe(true);
+
+    const never = await run({ type: "browser_navigate_back", text: "Never shown", time: 1 });
+    expect(never.page).toMatchObject({ url, textMatched: false, note: expect.stringContaining('"Never shown"') });
+  }, 40_000);
 
   it("returns a page that never stops changing, with a note", async () => {
     const { page, ms } = await navigate("/clock");

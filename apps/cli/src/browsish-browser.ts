@@ -6,7 +6,11 @@ import {
   type ConnectedBrowser,
   type TabCommand,
   type TabCommandResult,
+  type TextWait,
+  pageTextWait,
+  TEXT_WAIT_DEFAULT_SEC,
 } from "@loopin/protocol";
+import { z } from "zod";
 import type { ExecuteCommandOutcome, ListedTab } from "./client";
 
 export interface BrowsishMcpContentItem {
@@ -44,6 +48,27 @@ export interface BrowsishStatusPayload {
 }
 
 export const BROWSISH_PREFERRED_PREFIX = "b";
+
+const TEXT_POLL_INTERVAL_MS = 250;
+/** How long a text has to stay away to count as gone. */
+const TEXT_GONE_QUIET_MS = 750;
+
+const PageTextReadingSchema = z.object({
+  shows: z.boolean(),
+  stillShows: z.boolean(),
+  url: z.string(),
+  title: z.string(),
+});
+
+/** The tab a command works on, and its place among those that Browsish's tools count. */
+interface SelectedTab {
+  tabId: number;
+  index: number;
+  shareId: string;
+}
+
+/** Browsish could not carry out a tool call, as opposed to not having been reached. */
+class BrowsishToolError extends Error {}
 
 /** Picks `"b"` when unused by online Loopin relay peers, else the first free base32 prefix. */
 export function pickBrowsishPrefix(takenPrefixes: ReadonlySet<string>): string {
@@ -302,18 +327,17 @@ export class BrowsishBrowserBridge {
       const shareId = formatTabShareId(prefix, tabId);
 
       // Select the requested tab in Playwright when multiple tabs exist.
-      if (targetTab && status.tabs.length > 1) {
-        const idx = status.tabs.findIndex((t) => t.tab_id === targetTab.tab_id);
-        if (idx >= 0) {
-          const sel = await this.callTool("browser_tabs", { action: "select", index: idx });
-          if (sel.isError) {
-            return errorOutcome("EXECUTION_FAILED", extractText(sel) || "Failed to select Browsish tab");
-          }
+      const index = targetTab ? status.tabs.indexOf(targetTab) : 0;
+      if (status.tabs.length > 1) {
+        const sel = await this.callTool("browser_tabs", { action: "select", index });
+        if (sel.isError) {
+          return errorOutcome("EXECUTION_FAILED", extractText(sel) || "Failed to select Browsish tab");
         }
       }
 
       const cmd = command as TabCommand;
-      const result = await this.dispatchTabCommand(cmd, targetTab);
+      const acted = await this.dispatchTabCommand(cmd, targetTab);
+      const result = "code" in acted ? acted : await this.awaitPageText(cmd, acted, { tabId, index, shareId });
       if ("code" in result) {
         return { ok: false, error: result };
       }
@@ -327,6 +351,111 @@ export class BrowsishBrowserBridge {
     } catch (err) {
       return errorOutcome("EXECUTION_FAILED", err instanceof Error ? err.message : String(err));
     }
+  }
+
+  /** Waits for the text that `command` expects on the page it led to, as `acted` reports it so far. */
+  private async awaitPageText(
+    command: TabCommand,
+    acted: TabCommandResult,
+    tab: SelectedTab,
+  ): Promise<TabCommandResult | CommandError> {
+    const wait = pageTextWait(command);
+    if (!wait || acted.type !== "snapshot") return acted;
+    try {
+      const shown = await this.captureWhenShown(wait);
+      await this.confirmSelected(tab);
+      return shown;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      return {
+        code: "EXECUTION_FAILED",
+        message: `The command itself was carried out, so do not repeat it. Waiting for its text failed: ${reason}`,
+      };
+    }
+  }
+
+  /**
+   * All sessions share the tab that Browsish's tools work on, and one may have selected another
+   * during a long wait. Selecting this one again would in turn pull it from under that session.
+   */
+  private async confirmSelected({ tabId, index, shareId }: SelectedTab): Promise<void> {
+    const [listed, status] = await Promise.all([this.callTool("browser_tabs", { action: "list" }), this.getStatus()]);
+    if (listed.isError) throw new Error(extractText(listed) || "Failed to list Browsish tabs");
+    const current = extractText(listed).match(/^- (\d+): \(current\)/m)?.[1];
+    // The next tab takes the place of one that is closed.
+    if (Number(current) === index && status.tabs.some((tab) => tab.tab_id === tabId)) return;
+    throw new Error(
+      `Browsish was switched to another tab meanwhile. Run 'loopin snapshot --tab ${shareId}' to see the page.`,
+    );
+  }
+
+  /** Captures the page once it is as `wait` asks, both before and after the capture, or when time is up. */
+  private async captureWhenShown(wait: TextWait): Promise<TabCommandResult> {
+    const timeoutSec = wait.time ?? TEXT_WAIT_DEFAULT_SEC;
+    const deadline = Date.now() + timeoutSec * 1_000;
+    let metSince: number | null = null;
+    for (;;) {
+      const last = Date.now() >= deadline;
+      try {
+        let page = await this.readPageText(wait);
+        metSince = page.unmet === null ? (metSince ?? Date.now()) : null;
+        // A text that should be gone may show up only a moment after the page loads.
+        if (metSince !== null && (wait.text || last || Date.now() - metSince >= TEXT_GONE_QUIET_MS)) {
+          const yaml = await this.snapshotYaml();
+          page = await this.readPageText(wait);
+          if (page.unmet === null) {
+            return { type: "snapshot", url: page.url, title: page.title, yaml, textMatched: true };
+          }
+          metSince = null;
+        }
+        if (last) {
+          return {
+            type: "snapshot",
+            url: page.url,
+            title: page.title,
+            yaml: await this.snapshotYaml(),
+            textMatched: false,
+            note: `Waited ${timeoutSec}s without success for ${page.unmet}. This is the page as it is now.`,
+          };
+        }
+      } catch (err) {
+        // Another page may just be taking this one's place.
+        if (last || !(err instanceof BrowsishToolError)) throw err;
+        metSince = null;
+      }
+      await new Promise((resolve) => setTimeout(resolve, TEXT_POLL_INTERVAL_MS));
+    }
+  }
+
+  /**
+   * Reads at one moment which page there is and what of `wait` it lacks, if anything. Browsish's own
+   * wait tool takes one text at a time, so it cannot tell whether a page meets both.
+   */
+  private async readPageText({ text, textGone }: TextWait): Promise<{ unmet: string | null; url: string; title: string }> {
+    const res = await this.callTool("browser_evaluate", {
+      function: `() => {
+        const shown = document.body?.innerText ?? "";
+        const has = (needle) => needle !== null && shown.includes(needle);
+        return {
+          shows: has(${JSON.stringify(text ?? null)}),
+          stillShows: has(${JSON.stringify(textGone ?? null)}),
+          url: location.href,
+          title: document.title,
+        };
+      }`,
+    });
+    if (res.isError) throw new BrowsishToolError(extractText(res) || "Evaluation failed");
+    const read = PageTextReadingSchema.safeParse(JSON.parse(extractEvaluateValueJson(extractText(res))));
+    if (!read.success) throw new BrowsishToolError("Browsish did not report the page's text");
+    const { shows, stillShows, url, title } = read.data;
+    if (stillShows) return { unmet: `text to disappear: "${textGone}"`, url, title };
+    return { unmet: text && !shows ? `text to appear: "${text}"` : null, url, title };
+  }
+
+  private async snapshotYaml(): Promise<string> {
+    const res = await this.callTool("browser_snapshot", {});
+    if (res.isError) throw new BrowsishToolError(extractText(res) || "Snapshot failed");
+    return extractSnapshotYaml(extractText(res));
   }
 
   private async dispatchTabCommand(
@@ -447,7 +576,7 @@ export class BrowsishBrowserBridge {
           type: "snapshot",
           url: fallbackUrl,
           title: fallbackTitle,
-          yaml: extractSnapshotYaml(text),
+              yaml: extractSnapshotYaml(text),
         };
       }
 

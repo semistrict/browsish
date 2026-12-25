@@ -446,6 +446,11 @@ describe("loopin MCP server & per-user UserDO", () => {
     const older = await connect("0.14.0");
     await expect.poll(async () => (await stub.listTabs()).length).toBe(5);
     expect((await stub.executeCommand({ tabKey: `${older.prefix}3`, command })).error?.code).toBe("UPGRADE_REQUIRED");
+    // An option it would drop is refused before the click, not after.
+    const click = { type: "browser_click", element: "Pay", ref: "e1", text: "Paid" } as const;
+    expect((await stub.executeCommand({ tabKey: `${older.prefix}1`, command: click })).error).toMatchObject({
+      code: "UPGRADE_REQUIRED", message: expect.stringContaining("v0.16.0"),
+    });
     for (const { ws } of [current, older]) ws.close(1000, "done");
   });
 

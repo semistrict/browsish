@@ -14,6 +14,28 @@ const elementField = (what = "element") =>
 const refField = (what = "target") =>
   z.string().min(1).describe(`Exact ${what} element reference from the page snapshot`);
 
+/** The longest wait that leaves a command time to act, load the page and answer within the relays' 20 s. */
+export const PAGE_TEXT_WAIT_MAX_SEC = 15;
+/** How long to wait for a text when the command does not say. */
+export const TEXT_WAIT_DEFAULT_SEC = 8;
+
+/** What a command that may lead to another page can wait for before it answers. */
+const pageTextFields = {
+  text: z.string().min(1).optional().describe("Answer as soon as the resulting page shows this text"),
+  textGone: z.string().min(1).optional().describe("Answer once this text is gone from the resulting page"),
+  time: z
+    .number()
+    .min(1)
+    .max(PAGE_TEXT_WAIT_MAX_SEC)
+    .optional()
+    .describe("How long to wait for text/textGone, in seconds (default 8). Only together with one of them."),
+};
+const timeNeedsText = [
+  (value: { text?: string; textGone?: string; time?: number }) =>
+    value.time === undefined || Boolean(value.text || value.textGone),
+  { message: "time requires text or textGone: it is how long to wait for them" },
+] as const;
+
 export const BrowserSnapshotCommandSchema = z.object({
   type: z.literal("browser_snapshot"),
   onlyInteractive: z
@@ -42,10 +64,12 @@ export const BrowserClickCommandSchema = z
       .boolean()
       .optional()
       .describe("Whether to perform a double click instead of a single click"),
+    ...pageTextFields,
   })
   .refine((val) => Boolean(val.ref || val.selector), {
     message: "Either ref or selector must be provided",
-  });
+  })
+  .refine(...timeNeedsText);
 
 export const BrowserHoverCommandSchema = z.object({
   type: z.literal("browser_hover"),
@@ -115,20 +139,22 @@ export const BrowserPressKeyCommandSchema = z.object({
     .describe("Name of the key to press or a character to generate, such as `ArrowLeft` or `a`"),
 });
 
-export const BrowserNavigateCommandSchema = z.object({
-  type: z.literal("browser_navigate"),
-  url: z
-    .string()
-    .url()
-    .refine((value) => {
-      const parsed = new URL(value);
-      return parsed.protocol === "https:" || parsed.protocol === "http:";
-    }, "Only http: and https: URLs are allowed")
-    .describe("The http(s) URL to navigate to"),
-});
+const destinationField = z
+  .string()
+  .url()
+  .refine((value) => {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  }, "Only http: and https: URLs are allowed")
+  .describe("The http(s) URL to navigate to");
 
-export const BrowserOpenTabCommandSchema = BrowserNavigateCommandSchema.extend({
+export const BrowserNavigateCommandSchema = z
+  .object({ type: z.literal("browser_navigate"), url: destinationField, ...pageTextFields })
+  .refine(...timeNeedsText);
+
+export const BrowserOpenTabCommandSchema = z.object({
   type: z.literal("browser_open_tab"),
+  url: destinationField,
   foreground: z
     .boolean()
     .optional()
@@ -137,13 +163,13 @@ export const BrowserOpenTabCommandSchema = BrowserNavigateCommandSchema.extend({
     ),
 });
 
-export const BrowserNavigateBackCommandSchema = z.object({
-  type: z.literal("browser_navigate_back"),
-});
+export const BrowserNavigateBackCommandSchema = z
+  .object({ type: z.literal("browser_navigate_back"), ...pageTextFields })
+  .refine(...timeNeedsText);
 
-export const BrowserNavigateForwardCommandSchema = z.object({
-  type: z.literal("browser_navigate_forward"),
-});
+export const BrowserNavigateForwardCommandSchema = z
+  .object({ type: z.literal("browser_navigate_forward"), ...pageTextFields })
+  .refine(...timeNeedsText);
 
 export const BrowserTakeScreenshotCommandSchema = z
   .object({
@@ -268,6 +294,36 @@ export function isPageCommand(command: TabCommand): command is PageCommand {
   return command.type !== "browser_close_tab" && command.type !== "browser_unshare_tab";
 }
 
+/** A text that a page should show, or no longer show, before a command answers. */
+export interface TextWait {
+  text?: string;
+  textGone?: string;
+  /** How long to wait for it, in seconds. */
+  time?: number;
+}
+
+/** What `command` waits for on the page that its own action leads to, if anything. */
+export function pageTextWait(command: AgentCommand): TextWait | null {
+  switch (command.type) {
+    case "browser_click":
+    case "browser_navigate":
+    case "browser_navigate_back":
+    case "browser_navigate_forward": {
+      const { text, textGone, time } = command;
+      return text || textGone ? { text, textGone, time } : null;
+    }
+    default:
+      return null;
+  }
+}
+
+/** Why `command` cannot be sent as it is, or null. A command this release does not know passes. */
+export function invalidTabCommand(command: { type: string }): CommandError | null {
+  if (!TabCommandSchema.options.some((schema) => schema.shape.type.value === command.type)) return null;
+  const { error } = TabCommandSchema.safeParse(command);
+  return error ? { code: "INVALID_COMMAND", message: error.issues.map((issue) => issue.message).join("; ") } : null;
+}
+
 /** Whether `command` needs access to the tab's current page, and so fails while access is paused. */
 export function needsPageAccess(command: TabCommand): boolean {
   return command.type !== "browser_navigate" && isPageCommand(command);
@@ -310,6 +366,11 @@ export const SnapshotResultSchema = z.object({
   title: z.string(),
   yaml: z.string(),
   grant: TabGrantSchema.optional(),
+  /**
+   * Whether the page came to match the `text`/`textGone` of a command that acts on it. Agents
+   * before 0.16.0 drop those options, and so never set this.
+   */
+  textMatched: z.boolean().optional(),
   note: z.string().optional(),
 });
 
