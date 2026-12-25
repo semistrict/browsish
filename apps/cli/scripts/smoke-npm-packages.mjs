@@ -18,6 +18,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 const INSTALL_TIMEOUT_MS = 60_000;
 const START_TIMEOUT_MS = 45_000;
 const COMMAND_TIMEOUT_MS = 20_000;
+const CLEANUP_TIMEOUT_MS = 15_000;
 
 const tarballDir = resolve(process.argv[2] ?? "");
 const workDir = mkdtempSync(join(tmpdir(), "loopin-smoke-"));
@@ -65,6 +66,22 @@ async function installCli(registryUrl) {
   assert.equal(code, 0, "npm could not install the packed CLI.");
 }
 
+/**
+ * On Windows the webview's processes outlive the browser for a moment, writing and locking files.
+ * `maxRetries` does not help: it never deletes files that appear after its first pass.
+ */
+async function removeWorkDir() {
+  const deadline = Date.now() + CLEANUP_TIMEOUT_MS;
+  for (;;) {
+    try {
+      return rmSync(workDir, { recursive: true, force: true });
+    } catch (error) {
+      if (Date.now() > deadline) throw error;
+      await sleep(300);
+    }
+  }
+}
+
 const page = (title) => `<!doctype html><title>${title}</title><h1>${title}</h1>
 <button onclick="this.textContent = 'Pressed'">Press me</button>`;
 
@@ -102,10 +119,10 @@ let browserLog = "";
 try {
   writeFileSync(join(workDir, "package.json"), '{ "private": true }\n');
   await installCli(registry.url);
-  assert.deepEqual(readdirSync(join(workDir, "node_modules/@semistrict")).toSorted(), [
-    "loopin",
-    `loopin-host-${process.platform}-${process.arch}`,
-  ]);
+  const hostPackage = `loopin-host-${process.platform}-${process.arch}`;
+  assert.deepEqual(readdirSync(join(workDir, "node_modules/@semistrict")).toSorted(), ["loopin", hostPackage]);
+  const hostFiles = () => readdirSync(join(workDir, "node_modules/@semistrict", hostPackage), { recursive: true }).toSorted();
+  const installedFiles = hostFiles();
 
   // Any free port: a relay the user runs may hold the default one.
   const { server, port } = await listen(() => {});
@@ -141,6 +158,7 @@ try {
   const secondTab = /Opened tab=(\w+)/.exec(opened)[1];
   await expectOutput(/TAB_NOT_OWNED/, "close", firstTab);
   await expectOutput(/Closed tab=/, "close", secondTab);
+  assert.deepEqual(hostFiles(), installedFiles, "The browser wrote into its installed package.");
   console.log("The packed browser works on this platform.");
 } catch (error) {
   console.error(`Browser output:\n${browserLog}`);
@@ -154,6 +172,5 @@ try {
   await loopin("local", "stop");
   registry.server.close();
   site.server.close();
-  // Windows keeps files of the exiting webview locked for a moment.
-  rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+  await removeWorkDir();
 }
