@@ -10,22 +10,24 @@ import { STOP_EVENT_NAME } from "./runtime-api";
 
 export type IndicatorKind = ActivityKind;
 
+interface CursorActivity {
+  kind: IndicatorKind;
+  label: string;
+  keepActive?: boolean;
+  hasScriptDescription?: boolean;
+}
+
 export interface PageIndicator {
   pointAt(
     el: Element,
-    opts: {
-      kind: IndicatorKind;
-      label: string;
-      ripple?: "single" | "double";
-      keepActive?: boolean;
-    },
+    opts: CursorActivity & { ripple?: "single" | "double" },
   ): Promise<void>;
   dragBetween(startEl: Element, endEl: Element, label: string): Promise<void>;
-  showActivity(opts: { kind: IndicatorKind; label: string; keepActive?: boolean }): void;
+  showActivity(opts: CursorActivity): void;
   finishActivity(): void;
   /** The agent says it has finished: a calm green check with its summary, then the cursor fades. */
   markDone(label: string): void;
-  syncRecent(state: { kind: IndicatorKind; at: number; label?: string }): void;
+  syncRecent(state: { kind: IndicatorKind; at: number; label?: string; hasScriptDescription?: boolean }): void;
   setHidden(hidden: boolean): void;
   destroy(): void;
 }
@@ -738,6 +740,11 @@ export function createPageIndicator(
     }
     const latest = getRecentActivityKind(recent, now, RECENT_ACTIVITY_WINDOW_MS);
     if (!latest) return null;
+    // Short scripts may finish before the first paint. Keep the description until
+    // the next action or the normal recent-activity timeout, without a busy animation.
+    if (recent.hasScriptDescription && recent.lastCommandLabel) {
+      return { kind: latest.kind, text: `Script · ${recent.lastCommandLabel}` };
+    }
     if (latest.kind === "done") {
       return { kind: "done", text: `✓ ${recent.lastCommandLabel || "Done"}` };
     }
@@ -812,19 +819,19 @@ export function createPageIndicator(
   };
 
   /** Records the activity and shows the cursor where it is (or enters at the default spot). */
-  const showCursor = (kind: IndicatorKind, label: string) => {
+  const showCursor = ({ kind, label, hasScriptDescription }: CursorActivity) => {
     if (!root || !cursorWrap) return;
     clearActionTimers();
-    recent = recordCommandActivity(recent, kind, label, Date.now());
+    recent = recordCommandActivity(recent, kind, label, Date.now(), hasScriptDescription);
     ensureBarTicker();
     root.dataset.kind = kind;
     cursorWrap.dataset.visible = "true";
   };
 
   /** Shows the cursor in its busy state. Callers settle it (unless held) once the action is done. */
-  const activateCursorVisual = (kind: IndicatorKind, label: string, keepActive: boolean) => {
-    activeHold = keepActive;
-    showCursor(kind, label);
+  const activateCursorVisual = (activity: CursorActivity) => {
+    activeHold = activity.keepActive ?? false;
+    showCursor(activity);
     if (edgeGlow) edgeGlow.dataset.visible = "true";
     setMotion("busy");
   };
@@ -867,10 +874,10 @@ export function createPageIndicator(
       if (!ensureMounted()) return;
       const center = elementCenter(el);
       if (!center) {
-        api.showActivity({ kind: opts.kind, label: opts.label, keepActive: opts.keepActive });
+        api.showActivity(opts);
         return;
       }
-      activateCursorVisual(opts.kind, opts.label, opts.keepActive ?? false);
+      activateCursorVisual(opts);
       highlightRect(center.rect);
       await glideTo(center.x, center.y);
       if (opts.ripple === "single") {
@@ -886,7 +893,7 @@ export function createPageIndicator(
       if (!ensureMounted()) return;
       const start = elementCenter(startEl);
       if (start) {
-        activateCursorVisual("mutation", label, true);
+        activateCursorVisual({ kind: "mutation", label, keepActive: true });
         highlightRect(start.rect);
         await glideTo(start.x, start.y);
       }
@@ -902,7 +909,7 @@ export function createPageIndicator(
     showActivity(opts) {
       if (!ensureMounted()) return;
       const target = pos ?? defaultIdlePosition();
-      activateCursorVisual(opts.kind, opts.label, opts.keepActive ?? false);
+      activateCursorVisual(opts);
       applyCursorPosition(target.x, target.y);
       pos = target;
       scheduleSettle();
@@ -920,7 +927,7 @@ export function createPageIndicator(
     markDone(label) {
       if (!ensureMounted()) return;
       activeHold = false;
-      showCursor("done", label);
+      showCursor({ kind: "done", label });
       const at = pos ?? defaultIdlePosition();
       applyCursorPosition(at.x, at.y);
       pos = at;
@@ -935,7 +942,7 @@ export function createPageIndicator(
       if (Date.now() - state.at >= RECENT_ACTIVITY_WINDOW_MS) return;
       // Restores what the agent last did after the page reloads; never rewinds newer activity.
       if (state.at > (recent.lastCommandAt ?? 0)) {
-        recent = recordCommandActivity(recent, state.kind, state.label ?? "", state.at);
+        recent = recordCommandActivity(recent, state.kind, state.label ?? "", state.at, state.hasScriptDescription);
       }
       ensureBarTicker();
       renderStatus();

@@ -774,10 +774,10 @@ function createRuntime(): LoopinPageRuntime {
       return { ok: true };
     },
 
-    async captureEvaluation(ref, label) {
+    async captureEvaluation(ref, label, described) {
       const target = ref ? resolveRef(ref) : null;
       if (ref && !target) return notFound(ref);
-      const activity = { kind: "mutation" as const, label: label || "Running script" };
+      const activity = { kind: "mutation" as const, label: label || "Running script", hasScriptDescription: described };
       if (target) await indicator.pointAt(target, activity);
       else indicator.showActivity(activity);
       return { ok: true, ...snapshots.capture(target) };
@@ -796,7 +796,7 @@ function createRuntime(): LoopinPageRuntime {
       return { ok: true };
     },
 
-    async evaluate(fnSource, ref, label) {
+    async evaluate(fnSource, ref, label, described) {
       if (!evaluateJsInJs) {
         return { ok: false, error: { code: "EVAL_ERROR", message: "Live evaluation is disabled." } };
       }
@@ -808,19 +808,14 @@ function createRuntime(): LoopinPageRuntime {
         args = [target];
       }
 
-      if (target) {
-        await indicator.pointAt(target, {
-          kind: "mutation",
-          label: label || "Running script",
-          keepActive: true,
-        });
-      } else {
-        indicator.showActivity({
-          kind: "mutation",
-          label: label || "Running script",
-          keepActive: true,
-        });
-      }
+      const activity = {
+        kind: "mutation" as const,
+        label: label || "Running script",
+        hasScriptDescription: described,
+        keepActive: true,
+      };
+      if (target) await indicator.pointAt(target, activity);
+      else indicator.showActivity(activity);
 
       try {
         const result = await evaluateJsInJs(
@@ -948,8 +943,8 @@ function createRuntime(): LoopinPageRuntime {
       };
     },
 
-    indicate(kind, label) {
-      indicator.showActivity({ kind, label });
+    indicate(kind, label, described) {
+      indicator.showActivity({ kind, label, hasScriptDescription: described });
       return { ok: true };
     },
 
@@ -958,8 +953,8 @@ function createRuntime(): LoopinPageRuntime {
       return { ok: true };
     },
 
-    syncRecent(kind, at, label) {
-      indicator.syncRecent({ kind, at, label });
+    syncRecent(kind, at, label, described) {
+      indicator.syncRecent({ kind, at, label, hasScriptDescription: described });
       return { ok: true };
     },
 

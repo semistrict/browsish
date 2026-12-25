@@ -176,8 +176,23 @@ export const BrowserWaitForCommandSchema = z
     message: "Either time, text, or textGone must be provided",
   });
 
+/** The page overlay, popup and toolbar tooltip show it whole, so it has to stay short. */
+export const SCRIPT_DESCRIPTION_MAX_LENGTH = 80;
+
+export const SCRIPT_DESCRIPTION_HELP =
+  "Briefly tell the user what this script does, e.g. 'Highlighting section headings'. Visible in the browser. Omit sensitive data.";
+
+/** What an agent's script does, in words for the user watching the tab: always one line of plain text. */
+export const ScriptDescriptionSchema = z
+  .string()
+  .overwrite((value) => value.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, " ").trim())
+  .min(1)
+  .max(SCRIPT_DESCRIPTION_MAX_LENGTH)
+  .describe(SCRIPT_DESCRIPTION_HELP);
+
 export const BrowserEvaluateCommandSchema = z.object({
   type: z.literal("browser_evaluate"),
+  description: ScriptDescriptionSchema.optional(),
   function: z
     .string()
     .min(1)

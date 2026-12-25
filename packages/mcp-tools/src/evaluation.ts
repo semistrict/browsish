@@ -10,6 +10,21 @@ function describeBrowser({ browserName, browserPrefix, evaluationApi }: Connecte
   return `${label} — API unknown. This browser did not report its capabilities. Do not assume sandbox isolation.`;
 }
 
+/** Use the same description and JavaScript for CLI and MCP. */
+function example(description: string, source: string, ref?: string) {
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  return [
+    "```sh",
+    `loopin eval --description ${quote(description)}${ref ? ` --ref ${ref}` : ""} ${quote(source)}`,
+    "```",
+    "",
+    "browser_evaluate",
+    "```json",
+    JSON.stringify({ description, function: source, ref }, null, 2),
+    "```",
+  ].join("\n");
+}
+
 /** Read connection metadata only. Help stays usable offline and never dispatches a tab command. */
 export async function evaluationReference(list: () => Promise<ConnectedBrowser[]>): Promise<string> {
   let status: string;
@@ -26,17 +41,15 @@ ${status}
 
 The first character of a tab share ID identifies its browser. Pass a JavaScript function to browser_evaluate or loopin eval. Use ref to pass an element as the first argument and select its frame. Return a JSON value or a promise for one.
 
+Include a short description of what the script does. This optional text appears on the page, in the popup and in the toolbar tooltip. Use at most 80 characters and omit sensitive data. Use element to name the target and description to explain the action.
+
 ## Reads on either host
 
-\`\`\`js
-() => document.title
-\`\`\`
+${example("Reading the page title", "() => document.title")}
 
-Supply a ref to read the selected element.
+Use a ref from the latest snapshot in place of e12.
 
-\`\`\`js
-(el) => el.textContent
-\`\`\`
+${example("Reading the selected text", "(el) => el.textContent", "e12")}
 
 ## Chrome sandbox (${SANDBOX_API_ID})
 
@@ -48,21 +61,17 @@ Use page for live operations. Await each call. A selector that matches nothing r
 ${SANDBOX_API_TYPES}
 \`\`\`
 
-\`\`\`js
-async () => {
+${example("Reading section headings", `async () => {
   const headings = await page.querySelectorAll("h1, h2")
   return Promise.all(headings.map(heading => heading.textContent()))
-}
-\`\`\`
+}`)}
 
-\`\`\`js
-async () => {
-  const field = await page.querySelector('input[type="search"]')
+${example("Filling the search field", `async () => {
+  const field = await page.querySelector("input[type=search]")
   if (!field) return null
   await field.fill("release notes")
   return await field.value()
-}
-\`\`\`
+}`)}
 
 Use value() for form values. It rejects password, hidden and file inputs. fill() supports editable text fields and textareas and fires input and change events. getAttribute() blocks value, nonce, srcdoc and names beginning with on.
 

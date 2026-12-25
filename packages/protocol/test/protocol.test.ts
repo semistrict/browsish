@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DONE_MESSAGE_MAX_LENGTH,
+  SCRIPT_DESCRIPTION_MAX_LENGTH,
   ExtensionToServerMessageSchema,
   TabCommandSchema,
   decodeBase32Int,
@@ -34,6 +35,16 @@ describe("@loopin/protocol", () => {
       type: "browser_navigate",
       url: "https://example.com/docs",
     });
+  });
+
+  it("flattens a script description to one short line the user can read, and rejects an empty or long one", () => {
+    const evaluate = (description: string) =>
+      TabCommandSchema.safeParse({ type: "browser_evaluate", function: "() => 1", description });
+    // Line breaks, control characters and bidi overrides could disguise what the user is told.
+    expect(evaluate(" Reading\n\u202Ethe\u0007 heading ").data).toMatchObject({ description: "Reading the heading" });
+    for (const bad of ["", " \n ", "\u202E", "x".repeat(SCRIPT_DESCRIPTION_MAX_LENGTH + 1)]) {
+      expect(evaluate(bad).success).toBe(false);
+    }
   });
 
   it("accepts browser_done with an optional short summary", () => {

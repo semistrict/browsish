@@ -4,6 +4,8 @@ import {
   MAX_REPORT_DETAILS_CHARS,
   MAX_REPORT_ERROR_MESSAGE_CHARS,
   MAX_REPORT_SUMMARY_CHARS,
+  SCRIPT_DESCRIPTION_HELP,
+  SCRIPT_DESCRIPTION_MAX_LENGTH,
   type CommandManifest,
   type CommandManifestEntry,
   type CommandParamSpec,
@@ -410,7 +412,7 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
     category: "browser",
     title: "Evaluate JavaScript",
     description:
-      `Read ${EVALUATION_API_URI} for the connected browsers’ APIs and examples. Chrome 0.12+ runs functions in a sandbox. document and optional ref are a snapshot. ` +
+      `Read ${EVALUATION_API_URI} for the connected browsers’ APIs and examples. Include a short description of what the script does for the user watching the tab. Chrome 0.12+ runs functions in a sandbox. document and optional ref are a snapshot. ` +
       "For live elements use await page.querySelector(css) or await page.querySelectorAll(css), then await " +
       "textContent(), getAttribute(name), value(), fill(text), click(), focus(), scrollIntoView() or highlight(color). " +
       "No direct page JS, network or extension APIs in the sandbox. Native Loopin uses the live page.",
@@ -424,6 +426,15 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
         required: true,
         minLength: 1,
         cli: { positional: 0, variadic: "join", placeholder: "<js-fn>" },
+      },
+      {
+        name: "description",
+        type: "string",
+        description: SCRIPT_DESCRIPTION_HELP,
+        trim: true,
+        minLength: 1,
+        maxLength: SCRIPT_DESCRIPTION_MAX_LENGTH,
+        cli: { flag: "description", placeholder: "<text>" },
       },
       elementParam("element", "element", "element", "ref", false),
       {

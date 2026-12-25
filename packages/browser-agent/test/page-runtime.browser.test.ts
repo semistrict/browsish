@@ -184,7 +184,7 @@ describe("page runtime & on-page visual indicator", () => {
     }
   });
 
-  it("has no Stop button where every tab is shared", async () => {
+  it("shows native script descriptions without a Stop button where every tab is shared", async () => {
     const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
     await page.setContent(`<!doctype html><html><body><button>Go</button></body></html>`);
     await page.evaluate(() => {
@@ -206,6 +206,12 @@ describe("page runtime & on-page visual indicator", () => {
       };
     });
     expect(bar).toEqual({ topBar: true, stopButton: false });
+    const native = await page.evaluate(async () => {
+      const result = await window.__loopin!.evaluate("() => document.title", null, "Reading the title", true);
+      const sr = (window as unknown as { __testShadowRoot: ShadowRoot }).__testShadowRoot;
+      return { ok: result.ok, label: sr.querySelector(".bar-status")?.textContent };
+    });
+    expect(native).toEqual({ ok: true, label: "Script · Reading the title" });
 
     await page.close();
   });
@@ -246,6 +252,13 @@ describe("page runtime & on-page visual indicator", () => {
     expect(await waiting).toEqual({ ok: true });
     expect(await overlayText()).toEqual({ bar: "Viewed just now", pill: "Viewed just now", motion: "idle" });
 
+    // A short script still has a readable purpose after the busy animation settles.
+    const description = "Reading the <title> & headings";
+    await page.evaluate((text) => window.__loopin!.captureEvaluation(null, text, true), description);
+    expect(await overlayText()).toEqual({ bar: description, pill: description, motion: "busy" });
+    await expect.poll(overlayText, { timeout: 3500 }).toEqual({
+      bar: `Script · ${description}`, pill: `Script · ${description}`, motion: "idle",
+    });
     // When the agent says it is finished, the overlay shows its summary in green and stops working.
     expect(await page.evaluate(() => window.__loopin!.done("Ready to review"))).toEqual({ ok: true });
     expect(await overlayText()).toEqual({ bar: "✓ Ready to review", pill: "✓ Ready to review", motion: "done" });

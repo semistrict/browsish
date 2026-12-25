@@ -394,7 +394,12 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       expect((await tool("website_skill_run")).isError).toBe(true);
       expect(calls).toHaveLength(before);
       expect((await run("enable", "outline")).code).toBe(0);
-      expect(JSON.stringify(await tool("website_skill_run"))).toContain("Top Secret Roadmap");
+      const result = await mcp.callTool({ name: "website_skill_run", arguments: {
+        name: "outline", description: "Reading section titles",
+      } });
+      expect(JSON.stringify(result)).toContain("Top Secret Roadmap");
+      expect(calls.at(-1)).toMatchObject({ command: { description: "Reading section titles" } });
+      expect(relayInterceptedBodies.join("")).not.toContain("Reading section titles");
       expect(relayInterceptedBodies.join("")).not.toMatch(/querySelectorAll|orchid|private.acme.internal|outline/);
     } finally {
       await mcp.close();
@@ -472,7 +477,10 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     expect(snap.stdout).toContain("https://private.acme.internal/secrets");
     expect(snap.stdout).toContain('button "Deploy" [ref=e2]');
 
-    const evalRes = await run(["eval", "() => document.title"]);
+    const invalid = await run(["eval", "() => document.title", "--description", "  "]);
+    expect(invalid.code).toBe(1);
+    expect(invalid.stderr).toContain("--description");
+    const evalRes = await run(["eval", "() => document.title", "--description", "Reading the title"]);
     expect(evalRes.code).toBe(0);
     expect(evalRes.stdout).toBe('"Top Secret Roadmap"');
 
@@ -505,6 +513,7 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     expect(allRelayTraffic).not.toContain("private.acme.internal");
     expect(allRelayTraffic).not.toContain("Top Secret Roadmap");
     expect(allRelayTraffic).not.toContain("document.title");
+    expect(allRelayTraffic).not.toContain("Reading the title");
     expect(allRelayTraffic).not.toContain("Deploy");
     expect(allRelayTraffic).not.toContain(Buffer.from("PNG_BYTES").toString("base64"));
 

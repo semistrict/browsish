@@ -144,15 +144,15 @@ Save a site's instructions and reusable page actions in a local directory. For e
 loopin skills init outline https://example.com
 loopin skills list
 loopin skills inspect outline
-loopin skills run outline --args '{"selector":"h1"}'
-loopin skills run outline highlight --args '{"color":"gold"}'
-loopin skills watch outline highlight
+loopin skills run outline --description "Reading the page heading" --args '{"selector":"h1"}'
+loopin skills run outline highlight --description "Highlighting headings" --args '{"color":"gold"}'
+loopin skills watch outline highlight --description "Highlighting headings after reload"
 loopin skills disable outline
 loopin skills enable outline
 ```
 
 - Edit `~/.config/loopin/skills/outline/` (or `skills/` under your Loopin config directory). `skill.json` sets one exact HTTP(S) origin including the port. Put site instructions in `SKILL.md` and one page function per `<action>.js`. Remove all actions to keep just the guide. Use lowercase letters, digits, hyphens and underscores in names, starting with a letter or digit.
-- `run.js` is the default action. Functions receive the JSON object from `--args` and can return a value or promise. They use the same execution environment as `loopin eval`. For example, a `count.js` containing `({ selector = "a" }) => document.querySelectorAll(selector).length` adds `loopin skills run outline count`.
+- `run.js` is the default action. Functions receive the JSON object from `--args` and can return a value or promise. They use the same execution environment as `loopin eval`. For example, a `count.js` containing `({ selector = "a" }) => document.querySelectorAll(selector).length` adds `loopin skills run outline count --description "Counting links"`.
 - Review scripts before use. They can read and change the page with your existing access. The CLI checks the origin before sending the encrypted command and the action checks the selected frame’s origin again before running. Use your session's selected tab or pass `--tab <shareId>`. Neither command changes your selection.
 - `watch` requires an updated browser agent and interactive terminal approval. It runs immediately and polls every three seconds for completed page loads in that one tab. Use idempotent actions. Rapid loads may be combined and in-page DOM changes alone do not trigger runs. Stop with Ctrl+C. A change of origin, end of sharing, browser agent restart, disabled skill, changed action or failed run ends the watch. Stopping does not undo changes already made to the page.
 - Local stdio MCP offers `website_skills`, `website_skill_inspect` and `website_skill_run` for one-off actions. Watching is CLI-only. The hosted MCP service has no access to your local skill directory.
@@ -163,9 +163,11 @@ Run `loopin eval --help` or read the MCP resource `loopin://evaluation/api` for 
 
 Starting in extension 0.12.0, `loopin eval`, `browser_evaluate` and website skills execute in a disposable worker owned by a sandboxed iframe in a Chrome offscreen document. The extension passes a fresh MessagePort to the iframe. Cap’n Web exposes a small set of operations on the original shared frame. The worker has no direct access to extension APIs, the live window, cookies or the network. The Mac app retains its native host’s live page interpreter.
 
+Say what a script does with the optional `--description` on `eval`, `skills run` and `skills watch`, or `description` on `browser_evaluate` and `website_skill_run`. The user reads it (as `Script · Reading the page title`) in the page overlay, the popup and the toolbar tooltip, also after a short script has finished. It is one line of at most 80 characters and travels inside the encrypted command. Leave out sensitive data. Older browser agents ignore it.
+
 ```bash
-loopin eval '() => document.title'
-loopin eval 'async () => {
+loopin eval --description "Reading the page title" '() => document.title'
+loopin eval --description "Highlighting the page heading" 'async () => {
   const heading = await page.querySelector("h1")
   if (!heading) return null
   await heading.highlight("gold")

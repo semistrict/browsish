@@ -82,13 +82,14 @@ export function createCommandRunner(
       };
     }
     const { kind, label } = classifyCommand(command);
+    const described = command.type === "browser_evaluate" && !!command.description;
     const startedAt = Date.now();
 
     indicators.begin(tabId, kind, label);
     const current = await sharedTabs.update(tabId, (tab) => ({
       ...tab,
       agent,
-      activity: recordCommandActivity(tab.activity, kind, label, startedAt),
+      activity: recordCommandActivity(tab.activity, kind, label, startedAt, described),
     }));
     await indicators.refresh();
 
@@ -105,7 +106,7 @@ export function createCommandRunner(
     const completedAt = Date.now();
     const withActivity = (t: LocalAttachedTab): LocalAttachedTab => ({
       ...t,
-      activity: recordCommandActivity(t.activity, kind, label, completedAt),
+      activity: recordCommandActivity(t.activity, kind, label, completedAt, described),
     });
 
     if (outcome.ok) {

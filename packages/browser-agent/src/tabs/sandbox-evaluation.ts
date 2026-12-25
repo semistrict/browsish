@@ -13,7 +13,7 @@ export async function evaluateInSandbox(
   label: string,
   validateShare?: () => CommandError | undefined,
 ): Promise<TabActionOutcome> {
-  const capture = await runtime.callInFrame(tabId, frameId, "captureEvaluation", [command.ref ?? null, label], validateShare);
+  const capture = await runtime.callInFrame(tabId, frameId, "captureEvaluation", [command.ref ?? null, label, !!command.description], validateShare);
   if (!capture.ok) return capture;
   const { documentId, snapshot } = capture;
   let closed = false;
