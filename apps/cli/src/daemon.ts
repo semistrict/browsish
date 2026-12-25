@@ -8,6 +8,7 @@ import pkg from "../package.json";
 import { LoopinRelayClient, type LoopinRelayClientOptions } from "./client";
 import { createFileConfigStore, defaultConfigPath } from "./config";
 import { runCli } from "./cli";
+import { resolveSelfSpawnSpec } from "./self-spawn";
 
 const IDLE_TIMEOUT_MS = 5 * 60_000;
 const DIR_CHECK_INTERVAL_MS = 30_000;
@@ -29,12 +30,16 @@ const SKIP_DAEMON_COMMANDS = new Set([
   "browser",
 ]);
 
+/** Settings of a single command. The daemon gets them with each request and must not keep its own. */
+const REQUEST_ENV = ["LOOPIN_SESSION", "LOOPIN_ORIGIN", "LOOPIN_LOCAL", "BOUNCER_ISSUER", "BROWSISH_URL"] as const;
+
 interface DaemonRequest {
   type: "exec" | "stop" | "ping";
   version: string;
   argv?: string[];
   programName?: string;
   env?: Record<string, string | undefined>;
+  cwd?: string;
 }
 
 interface DaemonResponse {
@@ -160,15 +165,10 @@ function sendSocketRequest(
 
 function spawnBackgroundDaemon(): void {
   try {
-    const script = process.argv[1];
-    // Handle both `node dist/cli.js` and single-executable binaries (where argv[1] may be omitted).
-    const isNodeScript = Boolean(script && existsSync(script) && /\.[cm]?js$/.test(script));
-    const args = isNodeScript ? [script!, "__daemon"] : ["__daemon"];
-    const child = spawn(process.execPath, args, {
-      detached: true,
-      stdio: "ignore",
-      env: { ...process.env, LOOPIN_DAEMON: "1" },
-    });
+    const { command, prefixArgs } = resolveSelfSpawnSpec();
+    const env: NodeJS.ProcessEnv = { ...process.env, LOOPIN_DAEMON: "1" };
+    for (const name of REQUEST_ENV) delete env[name];
+    const child = spawn(command, [...prefixArgs, "__daemon"], { detached: true, stdio: "ignore", env });
     child.on("error", () => {});
     child.unref();
   } catch {
@@ -194,13 +194,8 @@ export async function tryRunViaDaemon(
     version,
     argv,
     programName,
-    env: {
-      LOOPIN_SESSION: process.env.LOOPIN_SESSION,
-      LOOPIN_ORIGIN: process.env.LOOPIN_ORIGIN,
-      LOOPIN_LOCAL: process.env.LOOPIN_LOCAL,
-      BOUNCER_ISSUER: process.env.BOUNCER_ISSUER,
-      BROWSISH_URL: process.env.BROWSISH_URL,
-    },
+    env: Object.fromEntries(REQUEST_ENV.map((name) => [name, process.env[name]])),
+    cwd: process.cwd(),
   });
 
   if (!resp || resp.stale) {
@@ -362,6 +357,7 @@ export async function startDaemonServer(options: {
             fetchImpl: options.fetchImpl,
             programName: req.programName ?? "loopin",
             env: req.env,
+            cwd: req.cwd,
             getClient,
             io: {
               stdout: (text) => outLines.push(`${text}\n`),

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   BUILTIN_MANIFEST,
@@ -32,7 +33,12 @@ import {
 import pkg from "../package.json";
 import { formatBrowserHelp, runBrowserCommand } from "./browser-command";
 import { runBrowsishCommand } from "./browsish-commands";
-import { LoopinRelayClient, type ExecuteCommandOutcome, type LoopinRelayClientOptions } from "./client";
+import {
+  localModeFromEnv,
+  LoopinRelayClient,
+  type ExecuteCommandOutcome,
+  type LoopinRelayClientOptions,
+} from "./client";
 import {
   createFileConfigStore,
   isCliDeviceSession,
@@ -400,6 +406,8 @@ export async function runCli(
     programName?: string;
     openBrowser?: (url: string) => boolean | void;
     env?: Record<string, string | undefined>;
+    /** The folder that relative output paths start from. */
+    cwd?: string;
     getClient?: (opts: LoopinRelayClientOptions) => LoopinRelayClient;
   } = {},
 ): Promise<number> {
@@ -414,6 +422,7 @@ export async function runCli(
   const originOpt = globals.origin ?? env.LOOPIN_ORIGIN;
   const issuerOpt = globals.issuer ?? env.BOUNCER_ISSUER;
   const browsishOpt = env.BROWSISH_URL;
+  const localOpt = globals.local ?? localModeFromEnv(env);
 
   if (globals.version && !globals.command) {
     io.stdout(VERSION);
@@ -426,7 +435,7 @@ export async function runCli(
       origin: originOpt,
       issuer: issuerOpt,
       browsishUrl: browsishOpt,
-      local: globals.local,
+      local: localOpt,
       fetchImpl: deps.fetchImpl,
     });
 
@@ -482,7 +491,7 @@ export async function runCli(
       origin: originOpt,
       issuer: issuerOpt,
       browsishUrl: browsishOpt,
-      local: globals.local,
+      local: localOpt,
       fetchImpl: deps.fetchImpl,
     });
 
@@ -992,7 +1001,7 @@ export async function runCli(
           store,
           origin: globals.origin,
           issuer: globals.issuer,
-          local: globals.local,
+          local: localOpt,
           fetchImpl: (input, init) =>
             (deps.fetchImpl ?? fetch)(input, {
               ...init,
@@ -1027,7 +1036,12 @@ export async function runCli(
       { params: parsed.value.params, tab: parsed.value.tab },
       runtime,
     );
-    return printUnifiedOutcome(outcome, { json: globals.json, outFile: parsed.value.outFile }, io);
+    const { outFile } = parsed.value;
+    return printUnifiedOutcome(
+      outcome,
+      { json: globals.json, outFile: outFile && resolve(deps.cwd ?? process.cwd(), outFile) },
+      io,
+    );
   } catch (err) {
     io.stderr(err instanceof Error ? err.message : String(err));
     return 1;

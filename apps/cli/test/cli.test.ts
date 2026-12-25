@@ -31,7 +31,7 @@ import {
 } from "@loopin/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { detectProgramName, runCli, SKILL_GUIDE_END } from "../src/cli";
-import { LoopinRelayClient } from "../src/client";
+import { LoopinRelayClient, type LoopinRelayClientOptions } from "../src/client";
 import { createFileConfigStore, createMemoryConfigStore } from "../src/config";
 import { createLocalE2eeMcpServer } from "../src/mcp-stdio";
 
@@ -590,6 +590,16 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       expect(shot.code).toBe(0);
       expect(readFileSync(shotPath, "utf8")).toBe("PNG_BYTES");
 
+      // The daemon runs commands from another folder than the one they were typed in.
+      const relative = await runCli(["screenshot", "--raw", "--out", "relative.png"], {
+        store,
+        fetchImpl: mockFetch,
+        cwd: tmp,
+        io: { stdout: () => {}, stderr: () => {} },
+      });
+      expect(relative).toBe(0);
+      expect(readFileSync(join(tmp, "relative.png"), "utf8")).toBe("PNG_BYTES");
+
       const elementShotPath = join(tmp, "button.png");
       const elementShot = await run(["screenshot", "--ref", "e2", "--element", "Deploy", "--raw", "--out", elementShotPath]);
       expect(elementShot.code).toBe(0);
@@ -1047,5 +1057,23 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     } finally {
       loginSpy.mockRestore();
     }
+  });
+
+  it.each([
+    { env: { LOOPIN_LOCAL: "1" }, argv: ["tabs"], local: true },
+    { env: { LOOPIN_LOCAL: "0" }, argv: ["tabs"], local: false },
+    { env: { LOOPIN_LOCAL: "0" }, argv: ["--local", "tabs"], local: true },
+    { env: {}, argv: ["tabs"], local: undefined },
+  ])("takes local mode from $argv and the environment it is given: $env", async ({ env, argv, local }) => {
+    const getClient = vi.fn((_options: LoopinRelayClientOptions): LoopinRelayClient => {
+      throw new Error("Stop before any request.");
+    });
+    await runCli(argv, {
+      store: createMemoryConfigStore(),
+      env,
+      getClient,
+      io: { stdout: () => {}, stderr: () => {} },
+    });
+    expect(getClient).toHaveBeenCalledWith(expect.objectContaining({ local }));
   });
 });

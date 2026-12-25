@@ -89,13 +89,17 @@ const env = {
   ...process.env,
   LOOPIN_CONFIG_DIR: join(workDir, "config"),
   LOOPIN_LOCAL: "1",
-  LOOPIN_NO_DAEMON: "1",
 };
-const cliPath = join(workDir, "node_modules/@semistrict/loopin/dist/cli.js");
+// What `npx` runs: a link on macOS and Linux, and on Windows a wrapper that names the script.
+const cliPath = join(
+  workDir,
+  "node_modules",
+  process.platform === "win32" ? "@semistrict/loopin/dist/cli.js" : ".bin/loopin",
+);
 
 function loopin(...args) {
   return new Promise((done) => {
-    execFile(process.execPath, [cliPath, ...args], { env, timeout: COMMAND_TIMEOUT_MS }, (error, stdout, stderr) =>
+    execFile(process.execPath, [cliPath, ...args], { cwd: workDir, env, timeout: COMMAND_TIMEOUT_MS }, (error, stdout, stderr) =>
       done({ ok: !error, output: `${stdout}${stderr}` }));
   });
 }
@@ -149,9 +153,8 @@ try {
   assert.ok(button, "The snapshot has no button to press.");
   await expectOutput(/Pressed/, "click", button);
 
-  const image = join(workDir, "page.png");
-  await expectOutput(/Saved image\//, "screenshot", "--out", image);
-  assert.ok(statSync(image).size > 500, "The screenshot is empty.");
+  await expectOutput(/Saved image\//, "screenshot", "--out", "page.png");
+  assert.ok(statSync(join(workDir, "page.png")).size > 500, "The screenshot is empty.");
 
   const firstTab = /- Tab: (\S+)/.exec(snapshot.output)[1];
   const opened = await expectOutput(/Opened tab=/, "open", `${siteUrl}/second`);
@@ -169,6 +172,7 @@ try {
     browser.kill();
     await Promise.race([exited, sleep(5_000)]);
   }
+  await loopin("daemon", "stop");
   await loopin("local", "stop");
   registry.server.close();
   site.server.close();
