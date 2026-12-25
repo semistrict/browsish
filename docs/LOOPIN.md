@@ -118,6 +118,8 @@ pnpm build:desktop-host # release build of target/release/loopin-host
 
 In the browser window, click the Loopin toolbar button and **Sign in** (Bouncer opens in a new tab). From then on every tab is shared with your agents from the moment it opens, and cookies, logins, web storage, and open tabs persist across restarts in your OS profile directory (`~/Library/Application Support/Loopin/browser`, `%LOCALAPPDATA%\Loopin\browser`, or `~/.local/share/loopin/browser`).
 
+On Windows and Linux, agents cannot read or use frames that a page embeds from another site. On macOS they can.
+
 #### Publishing the npm packages
 
 `npx @semistrict/loopin` installs the CLI and, as an optional dependency, the `@semistrict/loopin-host-<os>-<arch>` package with the native browser for that machine. All six packages share the version in `apps/cli/package.json`. `apps/cli` is private because publishing it directly would leave the browsers out.

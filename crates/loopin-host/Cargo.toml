@@ -11,7 +11,6 @@ name = "loopin-host"
 path = "src/main.rs"
 
 [dependencies]
-base64.workspace = true
 blake3.workspace = true
 clap.workspace = true
 muda = "0.22.3"
@@ -21,6 +20,9 @@ serde_json.workspace = true
 tao = "0.38.0"
 url.workspace = true
 wry = { version = "0.58.2", features = ["devtools"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+base64.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
