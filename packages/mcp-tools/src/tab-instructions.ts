@@ -1,5 +1,6 @@
-import { DEFAULT_LOCAL_RELAY_PORT } from "@loopin/protocol";
+import { DEFAULT_LOCAL_RELAY_PORT, DEFAULT_LOOPIN_ORIGIN } from "@loopin/protocol";
 import { CLI_FROM_SOURCE } from "./cli-setup";
+import { loopinBrowserSkill } from "./skills";
 
 export interface TabInstructionsOptions {
   e2eeOnly?: boolean;
@@ -55,9 +56,13 @@ const cliSetup = [
   "In these examples, replace `loopin` with `npx -y @semistrict/loopin` or `node apps/cli/dist/cli.js` from the checkout root.",
 ];
 
+/** The option that points a command at the local relay on `localOrigin`. */
+function localOriginFlag(localOrigin: string): string {
+  return localOrigin === `http://127.0.0.1:${DEFAULT_LOCAL_RELAY_PORT}` ? "--local" : `--origin ${localOrigin}`;
+}
+
 function localCliSetup(localOrigin: string): string[] {
-  const isDefaultOrigin = localOrigin === `http://127.0.0.1:${DEFAULT_LOCAL_RELAY_PORT}`;
-  const originFlag = isDefaultOrigin ? "--local" : `--origin ${localOrigin}`;
+  const originFlag = localOriginFlag(localOrigin);
   return [
     "**Local mode (same machine only — no Cloudflare proxy, no account).** This browser is sharing directly over loopback (`" +
       localOrigin +
@@ -112,8 +117,7 @@ export function renderTabInstructionsMarkdown(
 ): string {
   if (options.local) {
     const localOrigin = resolveLocalOrigin(origin, options.localPort);
-    const isDefaultOrigin = localOrigin === `http://127.0.0.1:${DEFAULT_LOCAL_RELAY_PORT}`;
-    const localFlag = isDefaultOrigin ? "--local" : `--origin ${localOrigin}`;
+    const localFlag = localOriginFlag(localOrigin);
     const isLocalDocOrigin = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin);
     const skillUrl = isLocalDocOrigin
       ? `${localOrigin}/skill.md`
@@ -153,68 +157,27 @@ export function renderTabInstructionsMarkdown(
   ].join("\n");
 }
 
+const SKILL_TITLE = "# loopin browser guide\n";
+const HOSTED_BACKUP_SECTION = /\n## Hosted MCP backup\n[\s\S]*?(?=\n## |$)/;
+
+/**
+ * The loopin-browser skill for a reader who came from a link of `origin`: the installed SKILL.md,
+ * without hosted access where the link rules it out, and saying so when the link is a local one.
+ */
 export function renderLoopinSkillMarkdown(
   origin: string,
   options: TabInstructionsOptions = {},
 ): string {
-  const localOrigin = options.local ? resolveLocalOrigin(origin, options.localPort) : null;
-  const setupBlock = localOrigin ? localCliSetup(localOrigin) : cliSetup;
-  const transportNote = localOrigin
-    ? `Traffic stays on \`${localOrigin}\` between your local CLI and browser with post-quantum end-to-end encryption — nothing goes through Cloudflare. Local mode only works for agents running on the same machine as the browser.`
-    : "The relay sees routing IDs, certificates, timing and message sizes. CLI commands and results, including URLs, titles, snapshots and screenshots, are encrypted between CLI and browser. Manual `loopin pair` is optional.";
+  const skill = loopinBrowserSkill().replaceAll(DEFAULT_LOOPIN_ORIGIN, origin.replace(/\/+$/, ""));
+  if (!options.local) return options.e2eeOnly ? skill.replace(HOSTED_BACKUP_SECTION, "") : skill;
 
-  return [
-    "---",
-    "name: loopin",
-    "description: Drive shared browser tabs with the end-to-end encrypted loopin CLI or its local stdio MCP server.",
-    "---",
-    "",
-    localOrigin ? "# loopin browser guide (local — same machine only)" : "# loopin browser guide",
-    "",
-    ...setupBlock,
-    "",
-    transportNote,
-    "",
-    "- List shared tabs with `loopin tabs` or `browser_tabs`. In Chrome, ask the user to switch on **This tab** for an existing page. Loopin Browser shares every tab while active.",
-    "- Select the requested tab with `loopin snapshot --tab <shareId>` or `browser_snapshot` with the `tab` argument. Use `loopin --help` for commands and `loopin skill` for the installed guide.",
-    "- To use MCP locally, start `loopin mcp` as a stdio server. From source, configure Node with the absolute path to `apps/cli/dist/cli.js` followed by `mcp`.",
-    "",
-    ...hostedBackup(origin, options),
-    "## Chrome permission model (`activeTab`, zero install-time host permissions)",
-    "",
-    "loopin uses Chrome's `activeTab` permission and optional per-site grants. No host access is required at install time.",
-    "",
-    `- **Which access you hold.** ${accessLine}`,
-    "- Run `loopin inventory --json` or call `browser_inventory` to see saved site grants, live domains, open tabs and recently closed shares by browser. Use `--browser <id>` for one browser.",
-    "- Say what a script does with `--description` on `loopin eval` and `loopin skills run` (`description` over MCP), e.g. `Reading page headings`. The user sees it while and after it runs. Keep it brief and omit sensitive data.",
-    "- Read `loopin://evaluation/api` or run `loopin eval --help` for the connected browsers’ evaluation APIs and examples.",
-    "- **New tabs.** List browsers with `loopin browsers` (`browser_list`), then run `loopin open <url> --browser <id>` (`browser_open_tab`). No existing share is needed. The tab opens in the background, so the user keeps their place. For a new site, ask the user to switch to the tab, then wait for them to choose **Allow this site** in the loopin popup and confirm in Chrome, or use **Extensions → loopin** for temporary access. If the user cancels, stop.",
-    "- **Leave the user where they are.** The user keeps working in the browser while you do. Every command except screenshots works in a background tab. Pass `--foreground` (`foreground: true`) to `loopin open` only when the user asked to see the page, and to `loopin screenshot` only when a snapshot cannot answer the question: Chrome can capture only the visible tab, so that briefly switches the user's tab and back.",
-    "- **Closing tabs.** Run `loopin close <shareId>` (`browser_close_tab`) on a tab you opened once neither you nor the user needs it. Tabs that the user or another agent opened stay open (`TAB_NOT_OWNED`).",
-    "- **Giving up access.** Only when the user asks for it, never on your own initiative. `loopin revoke <site>` (`browser_revoke_site`) removes the site's saved grant and stops sharing every tab on it. `loopin unshare [<shareId>]` (`browser_unshare_tab`) stops sharing one tab and leaves a saved grant in place. Both take effect at once for every agent, and commands under way in those tabs fail. The answer lists what was removed and what is left, as read back from the browser: tell the user both. If the command fails, do not claim either way: say what the error says, since some tabs may be unshared already, and look at `loopin inventory` (`browser_inventory`) for what is left. You cannot restore access; only the user can, in the browser. Loopin for Mac and Loopin Browser share every tab, so both commands refuse there.",
-    "- **Same-origin navigations keep access automatically.** Clicking links, submitting forms, or running `loopin navigate` / `loopin back` / `loopin forward` within the same origin (for example across pages under `https://github.com/settings/...`) preserves `activeTab`, and returns a fresh snapshot directly — do **not** ask the user to click the extension again.",
-    "- **Waiting for pages.** After a navigation, including a click that navigates, loopin waits for the page to load and then until it has stopped changing for a moment, for up to 5 seconds. A note says if the page was still changing. loopin cannot see requests that are still running, so a page that is slow to fetch its data can come back unfinished without a note: if you see a loading screen, or something you expect is missing, run `loopin wait --text \"…\"` (`browser_wait_for`) before you conclude that it is not there. An action that stays on the page returns at once, without this wait.",
-    "- **When you know what to expect**, add `--text \"…\"` (`text`) to `loopin navigate`, `loopin back`, `loopin forward` or `loopin click`: the command then answers as soon as the page shows that text, which saves a separate `loopin wait`. `--text-gone \"…\"` (`textGone`) waits for a text such as `Loading` to go away. Both give up after 8 seconds, or after `--time <sec>` (`time`, at most 15), and then return the page as it is with a note. A text that the page showed before a click matches at once, so name one that only the result has.",
-    "- **Cross-origin navigations revoke `activeTab`.** Jumping to a different origin (including redirects through an external SSO/OAuth domain) revokes temporary access. Without a site grant the command returns a `navigated` note or `ACTIVE_TAB_REQUIRED`. Ask the user to click the loopin toolbar icon once on that tab to resume.",
-    "- **Restricted pages** (`chrome://`, Chrome Web Store, etc.) cannot be scripted (`RESTRICTED_URL`).",
-    "",
-    "## What the user sees while you work",
-    "",
-    "In Chrome, the user can watch your actions and stop sharing. Loopin Browser shares all tabs while active and has no per-tab Stop button.",
-    "",
-    "- **On-page autonomous cursor & glow:** A colored cursor glides across the page to targeted elements, highlights the element, plays click ripples, and shows a subtle viewport edge glow while a command executes (blue for read-only commands, violet for commands that interact with the page).",
-    "- **Clear `--element` labels matter:** The `--element` description you pass to `loopin click`, `loopin type`, `loopin hover`, `loopin select-option`, `loopin drag`, and `loopin eval` is displayed directly next to the cursor and in the floating top pill. Keep it short and human-readable (e.g. `Generate token`, `Expiration dropdown`).",
-    "- **Chrome status bar & Stop button:** A compact pill at the top of the page shows your live or recent activity (for 3 minutes after a query or mutation) alongside a **Stop** button. If the user clicks **Stop**, the tab detaches immediately and subsequent commands fail with `TAB_NOT_FOUND` — respect that and do not ask to reconnect unless they want to continue.",
-    "- **Chrome toolbar badge:** The loopin toolbar icon reflects live and recent activity (last 3 minutes): blue `QRY` for queries (`loopin snapshot`, `loopin screenshot`, `loopin wait`, `loopin hover`), violet `ACT` for actions that interact with the page (`loopin click`, `loopin type`, `loopin select-option`, `loopin drag`, `loopin press`, `loopin navigate`, `loopin eval`), green `DONE` after `loopin done`, green `ON` when idle, and amber `!` when paused after a cross-origin navigation.",
-    "- **Done:** When you have finished what the user asked for in a tab, run `loopin done` once (optionally with a short summary such as `\"Token created\"`). The page shows a green ✓ with your summary so the user knows they can take over; your next command in that tab clears it.",
-    "",
-    "## Best practices",
-    "",
-    "- Prefer `loopin snapshot` (optionally with `--interactive` or `--include <pattern>`) over `loopin screenshot` for reading state and locating `ref`s.",
-    "- `loopin screenshot` temporarily hides the loopin overlay during capture so screenshots stay clean. Pass `--ref <ref>` to capture just that element.",
-    "- Avoid unnecessary mutations when a read-only command suffices — mutations flip both the on-page bar and toolbar badge to violet for 3 minutes.",
-    "- Run `loopin done` when you are finished with a tab so the user is not left wondering whether you are still working.",
-    "- Never ask the user to bypass passkeys, 2FA, or sudo prompts automatically; pause and let the user complete sensitive confirmations themselves.",
-    "",
+  const localOrigin = resolveLocalOrigin(origin, options.localPort);
+  const note = [
+    `**This link is for local mode (same machine only).** The browser shares at \`${localOrigin}\`, and nothing goes through Cloudflare.`,
+    `Skip signing in, and add \`${localOriginFlag(localOrigin)}\` to every command.`,
+    "See [Local mode](#local-mode), also if you run on a different computer.",
   ].join("\n");
+  return skill
+    .replace(HOSTED_BACKUP_SECTION, "")
+    .replace(SKILL_TITLE, () => `${SKILL_TITLE}\n${note}\n`);
 }

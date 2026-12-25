@@ -15,7 +15,7 @@ import {
   formatPageHeader,
   formatReportCreated,
   parseCliArgsForEntry,
-  skillGuide,
+  loopinBrowserGuide,
   type UnifiedExecutionResult,
 } from "@loopin/mcp-tools";
 import {
@@ -66,8 +66,8 @@ import { agentName } from "./sessions";
 const VERSION = pkg.version;
 
 /**
- * The last line of `loopin skill`. The installed loopin-browser skill tells agents to look for it:
- * without it, the guide they read was cut short.
+ * The last line of `loopin skill`: without it, the guide an agent read was cut short. Installed
+ * copies of the loopin-browser skill from before it held the guide itself tell agents to look for it.
  */
 export const SKILL_GUIDE_END = `[loopin:skill] end of guide (loopin ${VERSION})`;
 
@@ -452,7 +452,7 @@ export async function runCli(
 
   // Needs no session, config or network: agents run it first, before anything is set up.
   if (command === "skill") {
-    io.stdout(`${skillGuide("loopin-browser").trimEnd()}\n\n${SKILL_GUIDE_END}`);
+    io.stdout(`${loopinBrowserGuide().trimEnd()}\n\n${SKILL_GUIDE_END}`);
     return 0;
   }
 

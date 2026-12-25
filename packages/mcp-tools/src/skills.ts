@@ -9,7 +9,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { SERVED_SKILLS, SKILL_GUIDES } from "./skills.generated";
+import { SERVED_SKILLS } from "./skills.generated";
 
 export const SKILLS_EXTENSION = "io.modelcontextprotocol/skills";
 
@@ -35,15 +35,20 @@ export interface ServedSkill {
 
 export { SERVED_SKILLS };
 
-/** The instructions of the skill `name` without frontmatter (what `loopin skill` prints). */
-export function skillGuide(name: string): string {
-  const guide = SKILL_GUIDES[name];
-  if (guide === undefined) throw new Error(`No loopin skill is named "${name}"`);
-  return guide;
-}
-
 /** URI of the main skill, for server instructions. */
 export const LOOPIN_BROWSER_SKILL_URI = "skill://loopin-browser/SKILL.md";
+
+/** The loopin-browser skill's SKILL.md, as installed. */
+export function loopinBrowserSkill(): string {
+  const file = SERVED_SKILLS.flatMap((skill) => skill.files).find(({ uri }) => uri === LOOPIN_BROWSER_SKILL_URI);
+  if (!file) throw new Error(`No skill is served at ${LOOPIN_BROWSER_SKILL_URI}`);
+  return file.text;
+}
+
+/** The loopin-browser skill's instructions, without the frontmatter (what `loopin skill` prints). */
+export function loopinBrowserGuide(): string {
+  return loopinBrowserSkill().replace(/^---\n[\s\S]*?\n---\n+/, "");
+}
 
 /** Server instructions that send clients without the Skills Extension to the guide. */
 export const SKILLS_INSTRUCTIONS = `Before using loopin's browser tools, read the loopin-browser skill (resource ${LOOPIN_BROWSER_SKILL_URI}): how to open pages, find and select tabs, and work in them while the user watches.`;

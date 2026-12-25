@@ -1,6 +1,8 @@
 ---
 name: page-fixture
 description: Turn a real web page that renders wrong in browsish (Wasm or native client) into an offline fidelity regression test. Use when asked to make a test from a page or URL, or when a rendering bug was reproduced on a live site.
+metadata:
+  internal: true
 ---
 
 A **page fixture** is a frozen copy of a live page in `tests/fidelity/fixtures/`. `crates/browsish-fidelity/tests/fixture_suite.rs` renders every fixture on both the Wasm and the native renderer at DPR 1 and DPR 2 and compares each against Chromium's own rasterization (SSIM gate `MIN_SSIM`). A fixture is the test: there is no per-page test code to write.
