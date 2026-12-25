@@ -1,7 +1,7 @@
 import { parseArgs } from "node:util";
 import { launchDesktopBrowser, type LaunchDesktopBrowserOptions } from "@loopin/desktop";
 import type { CliIo } from "./cli";
-import type { ConfigStore } from "./config";
+import { resolveConfiguredLocalUrl, type ConfigStore } from "./config";
 import { registerTrustedLocalBrowser } from "./local-state";
 
 export interface BrowserCommandOptions {
@@ -76,6 +76,8 @@ export async function runBrowserCommand({
     localMode,
     ...(store
       ? {
+          // The browser and the CLI's own commands must meet on the same relay.
+          localRelayUrl: resolveConfiguredLocalUrl(store.load(), origin),
           localRelay: {
             ensureReady: (request) =>
               registerTrustedLocalBrowser(store, request, { configDir: store.configDir }),

@@ -632,6 +632,7 @@ export async function runCli(
               {
                 pid: process.pid,
                 port: relay.port,
+                requestedPort: desiredPort,
                 origin: relay.origin,
                 token: relay.token,
                 startedAt: Date.now(),

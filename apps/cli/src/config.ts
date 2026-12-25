@@ -183,7 +183,9 @@ export function createFileConfigStore(configPath = defaultConfigPath()): ConfigS
   };
 }
 
-export function resolveConfiguredLocalUrl(cfg: LoopinCliConfig): string {
+/** The local relay this CLI uses: a loopback `--origin`, or else the one `loopin local enable` chose. */
+export function resolveConfiguredLocalUrl(cfg: LoopinCliConfig, originOverride?: string): string {
+  if (originOverride && isLoopbackOrigin(originOverride)) return originOverride;
   return (cfg.localRelayUrl || DEFAULT_LOCAL_RELAY_URL).replace(/\/+$/, "");
 }
 

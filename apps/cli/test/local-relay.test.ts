@@ -1,6 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   EncryptedRpcRequestSchema,
   NATIVE_HOST_NAME,
@@ -19,8 +20,10 @@ import { createMemoryConfigStore } from "../src/config";
 import { createLocalRelayServer, type RunningLocalRelay } from "../src/local-relay";
 import {
   PUBLISHED_CHROME_EXTENSION_ID,
+  ensureLocalRelayDaemon,
   installNativeMessagingHost,
   registerTrustedLocalBrowser,
+  writeLocalRelayState,
 } from "../src/local-state";
 
 const activeRelays: RunningLocalRelay[] = [];
@@ -274,6 +277,54 @@ describe("local loopback relay (same-machine mode)", () => {
     expect(bridgeRes.wsToken).toBe(relay.token);
     expect(bridgeRes.cliClient.keyId).toBe(store.load().identity?.keyId);
     expect(store.load().pairedBrowsers["m"]?.browserName).toBe("Loopin");
+  });
+
+  describe("ensureLocalRelayDaemon", () => {
+    const startRelay = async (configDir: string, requestedPort?: number): Promise<RunningLocalRelay> => {
+      const relay = await createLocalRelayServer({ port: 0 });
+      activeRelays.push(relay);
+      const { port, origin, token } = relay;
+      writeLocalRelayState({ pid: process.pid, port, requestedPort, origin, token, startedAt: Date.now() }, configDir);
+      return relay;
+    };
+    const makeConfigDir = (): string => {
+      const configDir = mkdtempSync(join(tmpdir(), "loopin-relay-state-"));
+      tempDirs.push(configDir);
+      return configDir;
+    };
+    const refuseToSpawn = (): void => {
+      throw new Error("A relay already serves this request.");
+    };
+
+    it("waits for the relay it started instead of returning one on another port", async () => {
+      const configDir = makeConfigDir();
+      const other = await startRelay(configDir);
+      const wantedPort = other.port === 40_000 ? 40_001 : 40_000;
+      let started: Promise<RunningLocalRelay> | undefined;
+
+      const state = await ensureLocalRelayDaemon({
+        configDir,
+        port: wantedPort,
+        // Long enough for the first look to find only the other relay.
+        spawnDaemon: (port) => {
+          started = sleep(300).then(() => startRelay(configDir, port));
+        },
+      });
+
+      expect(state.origin).toBe((await started!).origin);
+      expect(state.origin).not.toBe(other.origin);
+    });
+
+    it("reuses the relay that moved to a free port because the requested one was taken", async () => {
+      const configDir = makeConfigDir();
+      const relay = await startRelay(configDir, 47_821);
+
+      const byRequest = await ensureLocalRelayDaemon({ configDir, port: 47_821, spawnDaemon: refuseToSpawn });
+      const byPort = await ensureLocalRelayDaemon({ configDir, port: relay.port, spawnDaemon: refuseToSpawn });
+      const any = await ensureLocalRelayDaemon({ configDir, spawnDaemon: refuseToSpawn });
+
+      expect([byRequest.origin, byPort.origin, any.origin]).toEqual([relay.origin, relay.origin, relay.origin]);
+    });
   });
 
   it("installs Chrome Native Messaging host manifest and executable launcher", () => {

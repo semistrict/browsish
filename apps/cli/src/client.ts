@@ -26,7 +26,6 @@ import {
   type ConnectedBrowser,
   extractCertifiedBrowserPeer,
   formatKeyFingerprint,
-  isLoopbackOrigin,
   localRelayPortFromUrl,
   openPairAckEnvelope,
   openRpcResponseEnvelope,
@@ -195,10 +194,7 @@ export class LoopinRelayClient {
   }
 
   getLocalRelayUrl(): string {
-    if (this.originOverride && isLoopbackOrigin(this.originOverride)) {
-      return this.originOverride;
-    }
-    return resolveConfiguredLocalUrl(this.store.load());
+    return resolveConfiguredLocalUrl(this.store.load(), this.originOverride);
   }
 
   getOrigin(): string {

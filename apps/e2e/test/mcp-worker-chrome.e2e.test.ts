@@ -492,9 +492,12 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
       });
       const popup = await ctx.newPage();
       await popup.goto(`chrome-extension://${extId}/popup.html`);
-      const token = await popup.evaluate(async () => {
-        return (await chrome.runtime.sendMessage({ type: "pair_start" })).data.activePairing.token;
-      });
+      await popup.evaluate(() => chrome.runtime.sendMessage({ type: "pair_start" }));
+      // The code contains the browser's prefix, which the server assigns once the browser connects.
+      const pairingToken = (): Promise<string | undefined> =>
+        popup.evaluate(async () => (await chrome.runtime.sendMessage({ type: "get_state" })).data.activePairing?.token);
+      await expect.poll(pairingToken).toBeTruthy();
+      const token = (await pairingToken())!;
       await popup.close();
       await cli("pair", token);
       const help = await cli("eval", "--help");

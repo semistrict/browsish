@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
-use windows::Win32::Foundation::{GLOBAL_HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -169,7 +169,7 @@ pub fn write_clipboard(text: &str) -> Result<(), String> {
         if !ptr.is_null() {
             std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
             let _ = GlobalUnlock(hmem);
-            let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(GLOBAL_HANDLE(hmem.0)));
+            let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0)));
         }
         let _ = CloseClipboard();
     }
