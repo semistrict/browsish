@@ -3,7 +3,6 @@ export * from "./object_store.ts";
 export * from "./agent_guide.ts";
 export * from "./auth.ts";
 export * from "./bouncer.ts";
-export * from "./bvs_wire.ts";
 export * from "./capability_link.ts";
 export * from "./chromium_frames.ts";
 export * from "./client_snippet.ts";

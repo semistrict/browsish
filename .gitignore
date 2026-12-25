@@ -1,7 +1,5 @@
 # Rust / Chromium / Browsish
 /target
-/crates/browsish-tailnet-wasm/target
-/crates/browsish-tailnet-wasm/pkg
 /vendor/chromium
 /deploy/cloudflare/bin
 /deploy/cloudflare/.cloudflare

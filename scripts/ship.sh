@@ -118,11 +118,6 @@ stage_bin() {
     cp -a client/dist "$bin/browsish-chrome/client-dist"
   fi
   verify_chrome_bundle "$bin/browsish-chrome"
-  say "Staging DO static assets (client/dist + kitesurf fonts)"
-  if [[ ! -d client/dist ]]; then
-    pnpm --filter browsish-client run build
-  fi
-  node "$cf_dir/scripts/stage-do-public.mjs"
   say "Building embedded Browsish Loopin extension"
   pnpm --filter @loopin/extension run build:browsish
   rm -rf "$bin/loopin-ext"

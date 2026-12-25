@@ -73,15 +73,15 @@ test("parseShortcutTargetUrl extracts target URL including query params across a
   );
   assert.equal(
     parseShortcutTargetUrl(
-      new URL("https://browsish.semistrict.com/do/u/https:/news.ycombinator.com/newest?next=99"),
-      "/do/u/",
+      new URL("https://browsish.semistrict.com/u/https:/news.ycombinator.com/newest?next=99"),
+      "/u/",
     ),
     "https://news.ycombinator.com/newest?next=99",
   );
   assert.equal(
     parseShortcutTargetUrl(
-      new URL("https://browsish.semistrict.com/do/work/u/example.com/docs?v=2"),
-      "/do/work/u/",
+      new URL("https://browsish.semistrict.com/b/u/example.com/docs?v=2"),
+      "/b/u/",
     ),
     "https://example.com/docs?v=2",
   );
