@@ -229,24 +229,25 @@ function requireSites(extPath: string, sites: readonly string[]): void {
 }
 
 /**
- * Saves access to `site` as the user does in the popup, without the prompt that a test cannot
- * answer: Chrome asks only for what the installed extension never held before.
+ * Gives the extension a saved grant for `site`, such as the user gives in the popup with a prompt
+ * that a test cannot answer. Chrome keeps the access an extension had when its next version only
+ * asks for it optionally, and from then on it is a saved grant like any other.
  */
 async function launchWithSavedSite(extPath: string, site: string, required: readonly string[]) {
   requireSites(extPath, [site, ...required]);
   const launched = await launchExtension(extPath);
   requireSites(extPath, required);
   const { ctx, extId } = launched;
-  const isOurs = (worker: Worker) => new URL(worker.url()).host === extId;
   const [sw] = await Promise.all([
-    ctx.waitForEvent("serviceworker", { predicate: isOurs, timeout: 15_000 }),
+    ctx.waitForEvent("serviceworker", { predicate: (worker) => new URL(worker.url()).host === extId, timeout: 15_000 }),
     loadUnpacked(ctx, extPath),
   ]);
-  const popup = await ctx.newPage();
-  await popup.goto(`chrome-extension://${extId}/popup.html`, { waitUntil: "domcontentloaded" });
-  expect(await popup.evaluate((origin) => chrome.permissions.contains({ origins: [origin] }), site)).toBe(false);
-  expect(await popup.evaluate((origin) => chrome.permissions.request({ origins: [origin] }), site)).toBe(true);
-  await popup.close();
+  const access = await sw.evaluate(async () => ({
+    required: chrome.runtime.getManifest().host_permissions,
+    all: (await chrome.permissions.getAll()).origins ?? [],
+  }));
+  expect(access.required).toEqual(required);
+  expect(access.all.sort()).toEqual([site, ...required].sort());
   return { ...launched, sw };
 }
 
