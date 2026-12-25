@@ -8,6 +8,7 @@ import {
 } from "./commands";
 import { EncryptedEnvelopeSchema } from "./e2ee";
 import { EvaluationApiSchema } from "./browsers";
+import { TabGrantSchema } from "./grants";
 import { RelayErrorCodeSchema } from "./relay";
 
 export const AttachedTabSchema = z.object({
@@ -20,6 +21,7 @@ export const AttachedTabSchema = z.object({
   url: z.string().optional(),
   title: z.string().optional(),
   activeTabGranted: z.boolean(),
+  grant: TabGrantSchema.optional(),
   attachedAt: z.number().int(),
   updatedAt: z.number().int(),
 });
@@ -90,6 +92,7 @@ export const ExtensionToServerMessageSchema = z.discriminatedUnion("type", [
       url: z.string().optional(),
       title: z.string().optional(),
       activeTabGranted: z.boolean(),
+      grant: TabGrantSchema.optional(),
     }),
   }),
   z.object({

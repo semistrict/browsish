@@ -1,5 +1,5 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import type { AgentCommandResult, BrowserInventoryReport, CommandError, ConnectedBrowser } from "@loopin/protocol";
+import type { AgentCommandResult, BrowserInventoryReport, CommandError, ConnectedBrowser, TabGrant } from "@loopin/protocol";
 
 /** Result of running one browser or tab command, however it travelled (hosted relay or E2EE CLI). */
 export type CommandOutcome =
@@ -14,6 +14,7 @@ export interface SharedTabLine {
   url?: string;
   browserName?: string;
   activeTabGranted: boolean;
+  grant?: TabGrant;
 }
 
 /** The shared tabs as one transport sees them, plus how it explains having none. */
@@ -71,13 +72,34 @@ export function formatBrowserInventory({ browsers }: BrowserInventoryReport): st
   }).join("\n\n");
 }
 
+/** Says which access loopin has to a page and how long it lasts, or `null` when the browser did not say. */
+function describeAccess({ url, grant }: { url?: string; grant?: TabGrant }): string | null {
+  switch (grant) {
+    case "saved":
+      return `saved for ${url && URL.canParse(url) ? new URL(url).hostname : "this site"}`;
+    case "temporary":
+      return "this tab only, until it leaves the site";
+    case "permanent":
+      return "every site in this browser";
+    case undefined:
+      return null;
+  }
+}
+
+/** What an agent needs to know about a page before reading its snapshot. */
+export function formatPageHeader(page: { url: string; title: string; grant?: TabGrant }): string[] {
+  const access = describeAccess(page);
+  return [`- Page URL: ${page.url}`, `- Page Title: ${page.title}`, ...(access ? [`- Access: ${access}`] : [])];
+}
+
 export function formatSharedTabs(listing: SharedTabsListing): string {
   if (listing.tabs.length === 0) return listing.whenEmpty.join("\n");
   const lines = listing.tabs.map((tab) => {
     const current = tab.current ? " (current)" : "";
     const browser = tab.browserName ? ` [${tab.browserName}]` : "";
-    const grant = tab.activeTabGranted ? "" : " — paused, user click needed";
-    return `- ${tab.index}:${current}${browser} [${tab.title ?? "Untitled"}] (${tab.url ?? "unknown"}) tab=${tab.shareId}${grant}`;
+    const access = describeAccess(tab);
+    const status = !tab.activeTabGranted ? " — paused, user click needed" : access ? ` — access: ${access}` : "";
+    return `- ${tab.index}:${current}${browser} [${tab.title ?? "Untitled"}] (${tab.url ?? "unknown"}) tab=${tab.shareId}${status}`;
   });
   return [listing.heading, ...lines].join("\n");
 }
@@ -105,8 +127,7 @@ export function formatCommandOutcome(
         lines.push(formatSharedTabs(listing), "", "### Current tab");
       }
       lines.push(
-        `- Page URL: ${res.url}`,
-        `- Page Title: ${res.title}`,
+        ...formatPageHeader(res),
         `- Page Snapshot`,
         "```yaml",
         res.yaml,

@@ -7,6 +7,7 @@ import {
   TabOpenedResultSchema,
 } from "./commands";
 import { EvaluationApiSchema } from "./browsers";
+import { TabGrantSchema } from "./grants";
 import { BrowserInventoryResultSchema } from "./inventory";
 import { EncryptedEnvelopeSchema } from "./e2ee";
 
@@ -69,6 +70,7 @@ export const EncryptedTabInfoSchema = z.object({
   url: z.string().optional(),
   title: z.string().optional(),
   activeTabGranted: z.boolean(),
+  grant: TabGrantSchema.optional(),
 });
 
 export type EncryptedTabInfo = z.infer<typeof EncryptedTabInfoSchema>;

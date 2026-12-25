@@ -209,7 +209,7 @@ pnpm run deploy:extension # Build dist + .zip/.crx + upload & submit to CWS
 
 ## Playwright-MCP-Compatible Tools
 
-- `browser_snapshot` — YAML accessibility tree snapshot with `[ref=eN]` element refs (`onlyInteractive`, `includePatterns`)
+- `browser_snapshot` — YAML accessibility tree snapshot with `[ref=eN]` element refs (`onlyInteractive`, `includePatterns`). Its header, and each tab in `browser_tabs`, says whether access is saved for the site, temporary (this tab, until it leaves the site) or covers every site. The browser decides this from its saved grants each time (`packages/browser-agent/src/tabs/tab-grants.ts`); agents before 0.15.0 do not report it.
 - `browser_click` — Click or double-click an element by `ref`
 - `browser_hover` — Hover over an element by `ref`
 - `browser_drag` — Drag and drop between `startRef` and `endRef`

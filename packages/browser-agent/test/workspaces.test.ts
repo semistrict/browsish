@@ -44,6 +44,24 @@ describe("agent workspaces", () => {
     expect(EncryptedRpcRequestSchema.safeParse({ ...open, agent: "../bad" }).success).toBe(false);
   });
 
+  it.each(["saved", "temporary"] as const)("tells the agent that access to a tab is %s", async (grant) => {
+    const { browser, run, sharedTabs } = await setup("chosen");
+    browser.openTab(5, "https://app.example.com/home");
+    if (grant === "saved") browser.grantedOrigins.add("https://app.example.com");
+    await sharedTabs.attach(await browser.platform.tabs.get(5));
+
+    expect(await run({ type: "tabs:list" })).toMatchObject({ tabs: [{ tabId: 5, grant }] });
+    expect(await run({ type: "tab:command", tabId: 5, command: { type: "browser_snapshot" } }))
+      .toMatchObject({ type: "tab:command:result", result: { type: "snapshot", grant } });
+
+    // A paused tab has no access to describe.
+    browser.tabsById.get(5)!.granted = false;
+    await sharedTabs.reconcileTab(5);
+    const paused = await run({ type: "tabs:list" });
+    expect(paused).toMatchObject({ tabs: [{ activeTabGranted: false }] });
+    expect(paused.type === "tabs:list" && paused.tabs[0]!.grant).toBeUndefined();
+  });
+
   it("tracks reloads privately and invalidates watches on cross-origin navigation and re-sharing", async () => {
     const { browser, store, run, sharedTabs, connection, indicators } = await setup("everyTab");
     try {

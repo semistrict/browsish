@@ -17,6 +17,7 @@ import {
 } from "./snapshot-diff";
 import { evaluateInSandbox } from "./sandbox-evaluation";
 import type { PageRuntimeClient } from "./page-runtime-client";
+import { readTabGrants } from "./tab-grants";
 import { captureWhenSettled, type CapturedPage, type PageCapture } from "./page-settling";
 import type { TabLoadWatcher } from "./tab-loads";
 import { cropToElement, IMAGE_MIME_TYPES, type CropToElement, type ImageEncoding } from "./viewport-image";
@@ -176,11 +177,12 @@ export function createTabCommandExecutor(
     tabId: number,
     { onlyInteractive = false, includePatterns = null, showIndicator = false }: SnapshotView,
   ): Promise<PageCapture> => {
+    const grantOf = await readTabGrants(platform);
     if (!runtime.supportsMultiFrame) {
       const single = await runtime.call(tabId, "snapshot", [onlyInteractive, includePatterns, showIndicator]);
       if (!single.ok) return single;
       if (single.result.type !== "snapshot") throw new Error("The page runtime returned no snapshot.");
-      return { ok: true, page: single.result };
+      return { ok: true, page: { ...single.result, grant: grantOf(single.result.url) } };
     }
 
     const frameIds = await runtime.ensureAllFrames(tabId);
@@ -219,14 +221,15 @@ export function createTabCommandExecutor(
       }
     }
 
+    const grant = grantOf(topRes.frame.url);
     const stitched = stitchFrameSnapshots(captured, {
       onlyInteractive,
       includePatterns: includePatterns ?? undefined,
-      tabAccess: platform.tabAccess,
+      grant,
     });
     table.ancestorsByFrameId = stitched.ancestorsByFrameId;
     options.onBlockedIframes?.(tabId, stitched.blockedOrigins);
-    return { ok: true, page: stitched };
+    return { ok: true, page: { ...stitched, grant } };
   };
 
   const capturePage = async (tabId: number, view: SnapshotView = {}): Promise<PageCapture> => {
@@ -244,7 +247,7 @@ export function createTabCommandExecutor(
   /** Turns a captured page into the command's result: what changed since the last one, or all of it. */
   const reportPage = (
     tabId: number,
-    { url, title, yaml: rawYaml, note }: CapturedPage,
+    { url, title, yaml: rawYaml, grant, note }: CapturedPage,
     { mode = "full", filtered = false }: { mode?: "full" | "diff"; filtered?: boolean } = {},
   ): TabActionOutcome => {
     const previous = lastSnapshotByTab.get(tabId);
@@ -253,7 +256,7 @@ export function createTabCommandExecutor(
       mode === "diff" && !filtered && previous?.url === url
         ? diffSnapshotYaml(previous.fullYaml, rawYaml)
         : compactSnapshotYaml(rawYaml, filtered ? FILTERED_SNAPSHOT_MAX_CHARS : DEFAULT_SNAPSHOT_MAX_CHARS);
-    return { ok: true, result: { type: "snapshot", url, title, yaml, ...(note ? { note } : {}) } };
+    return { ok: true, result: { type: "snapshot", url, title, yaml, ...(grant && { grant }), ...(note && { note }) } };
   };
 
   const takeSnapshot = async (tabId: number, mode: "full" | "diff"): Promise<TabActionOutcome> => {

@@ -27,6 +27,7 @@ import {
   type BrowserCommand,
   type ConnectedBrowser,
   type TabDetachReason,
+  type TabGrant,
   type UserStatus,
 } from "@loopin/protocol";
 
@@ -92,6 +93,7 @@ interface AttachedTabRow {
   url: string | null;
   title: string | null;
   active_tab_granted: number;
+  tab_grant: TabGrant | null;
   attached_at: number;
   updated_at: number;
   [key: string]: SqlStorageValue;
@@ -112,7 +114,7 @@ interface CommandRow {
 }
 
 const TAB_COLUMNS =
-  "tab_key, tab_id, browser_prefix, connection_id, browser_name, window_id, url, title, active_tab_granted, attached_at, updated_at";
+  "tab_key, tab_id, browser_prefix, connection_id, browser_name, window_id, url, title, active_tab_granted, tab_grant, attached_at, updated_at";
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 20_000;
 const MAX_COMMAND_HISTORY = 100;
@@ -194,6 +196,7 @@ export class UserDO extends DurableObject<Env> {
           url TEXT,
           title TEXT,
           active_tab_granted INTEGER NOT NULL DEFAULT 1,
+          tab_grant TEXT,
           attached_at INTEGER NOT NULL,
           updated_at INTEGER NOT NULL
         );
@@ -209,6 +212,11 @@ export class UserDO extends DurableObject<Env> {
           detached_at INTEGER NOT NULL
         );
       `);
+
+      // Extensions re-send the grant when they reconnect, so older rows can start without one.
+      if (tabCols.some((c) => c.name === "browser_prefix") && !tabCols.some((c) => c.name === "tab_grant")) {
+        this.ctx.storage.sql.exec(`ALTER TABLE attached_tabs ADD COLUMN tab_grant TEXT`);
+      }
 
       // Migrate older commands table if tab_key column is missing.
       const cmdCols = this.ctx.storage.sql
@@ -689,13 +697,14 @@ export class UserDO extends DurableObject<Env> {
         const tabKey = makeTabKey(attachment.connectionId, msg.tab.tabId);
         this.ctx.storage.sql.exec(
           `INSERT INTO attached_tabs (${TAB_COLUMNS})
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(tab_key) DO UPDATE SET
              browser_name = COALESCE(excluded.browser_name, attached_tabs.browser_name),
              window_id = excluded.window_id,
              url = excluded.url,
              title = excluded.title,
              active_tab_granted = excluded.active_tab_granted,
+             tab_grant = excluded.tab_grant,
              updated_at = excluded.updated_at`,
           tabKey,
           msg.tab.tabId,
@@ -706,6 +715,7 @@ export class UserDO extends DurableObject<Env> {
           msg.tab.url ?? null,
           msg.tab.title ?? null,
           msg.tab.activeTabGranted ? 1 : 0,
+          msg.tab.grant ?? null,
           now,
           now,
         );
@@ -723,7 +733,7 @@ export class UserDO extends DurableObject<Env> {
         const tabKey = makeTabKey(attachment.connectionId, msg.tabId);
         this.ctx.storage.sql.exec(
           `UPDATE attached_tabs
-           SET active_tab_granted = 0, updated_at = ?
+           SET active_tab_granted = 0, tab_grant = NULL, updated_at = ?
            WHERE tab_key = ?`,
           now,
           tabKey,
@@ -844,7 +854,7 @@ export class UserDO extends DurableObject<Env> {
       if (result.type === "navigated" && row.tab_key) {
         this.ctx.storage.sql.exec(
           `UPDATE attached_tabs
-           SET active_tab_granted = 0, url = COALESCE(?, url), updated_at = ?
+           SET active_tab_granted = 0, tab_grant = NULL, url = COALESCE(?, url), updated_at = ?
            WHERE tab_key = ?`,
           result.url ?? null,
           completedAt,
@@ -852,7 +862,8 @@ export class UserDO extends DurableObject<Env> {
         );
       } else if (result.type === "snapshot" && row.tab_key) {
         this.ctx.storage.sql.exec(
-          `UPDATE attached_tabs SET active_tab_granted = 1, url = ?, title = ?, updated_at = ? WHERE tab_key = ?`,
+          `UPDATE attached_tabs SET active_tab_granted = 1, tab_grant = ?, url = ?, title = ?, updated_at = ? WHERE tab_key = ?`,
+          result.grant ?? null,
           result.url,
           result.title,
           completedAt,
@@ -872,7 +883,7 @@ export class UserDO extends DurableObject<Env> {
 
       if (error.code === "ACTIVE_TAB_REQUIRED" && row.tab_key) {
         this.ctx.storage.sql.exec(
-          `UPDATE attached_tabs SET active_tab_granted = 0, updated_at = ? WHERE tab_key = ?`,
+          `UPDATE attached_tabs SET active_tab_granted = 0, tab_grant = NULL, updated_at = ? WHERE tab_key = ?`,
           completedAt,
           row.tab_key,
         );
@@ -1175,6 +1186,7 @@ export class UserDO extends DurableObject<Env> {
       url: row.url ?? undefined,
       title: row.title ?? undefined,
       activeTabGranted: row.active_tab_granted === 1,
+      grant: row.tab_grant ?? undefined,
       attachedAt: row.attached_at,
       updatedAt: row.updated_at,
     }));

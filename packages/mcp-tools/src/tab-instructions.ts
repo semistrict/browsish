@@ -81,6 +81,9 @@ function localCliSetup(localOrigin: string): string[] {
   ];
 }
 
+const accessLine =
+  "The `Access` line of a snapshot, and each line of `loopin tabs`, says what access you hold. `saved for <site>`: the user allowed the site for good, so it works again when the tab comes back to it, and in new tabs, without another click. `this tab only, until it leaves the site`: temporary access, and the user has to click the loopin icon again after the tab has left the site. Older versions of loopin do not say.";
+
 function hostedBackup(origin: string, options: TabInstructionsOptions): string[] {
   if (options.e2eeOnly || options.local) return [];
   return [
@@ -127,6 +130,8 @@ export function renderTabInstructionsMarkdown(
       "",
       `Read the [full guide](${skillUrl}) once per session. Use clear \`--element\` labels and respect Stop.`,
       "",
+      accessLine,
+      "",
     ].join("\n");
   }
 
@@ -141,6 +146,8 @@ export function renderTabInstructionsMarkdown(
     `For this tab, run \`npx -y @semistrict/loopin snapshot --tab ${shareId}\` or \`node apps/cli/dist/cli.js snapshot --tab ${shareId}\`.`,
     "",
     `Read the [full guide](${skillUrl}) once per session. Use clear \`--element\` labels and respect Stop.`,
+    "",
+    accessLine,
     "",
     ...hostedBackup(origin, options),
   ].join("\n");
@@ -177,6 +184,7 @@ export function renderLoopinSkillMarkdown(
     "",
     "loopin uses Chrome's `activeTab` permission and optional per-site grants. No host access is required at install time.",
     "",
+    `- **Which access you hold.** ${accessLine}`,
     "- Run `loopin inventory --json` or call `browser_inventory` to see saved site grants, live domains, open tabs and recently closed shares by browser. Use `--browser <id>` for one browser.",
     "- Say what a script does with `--description` on `loopin eval` and `loopin skills run` (`description` over MCP), e.g. `Reading page headings`. The user sees it while and after it runs. Keep it brief and omit sensitive data.",
     "- Read `loopin://evaluation/api` or run `loopin eval --help` for the connected browsers’ evaluation APIs and examples.",

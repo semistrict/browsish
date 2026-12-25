@@ -10,6 +10,7 @@ import {
   formatBrowsers,
   formatCliCommandHelp,
   formatCliUsageLine,
+  formatPageHeader,
   formatReportCreated,
   parseCliArgsForEntry,
   skillGuide,
@@ -215,8 +216,7 @@ function printCommandOutcome(
   switch (res.type) {
     case "snapshot":
       io.stdout(`- Tab: ${outcome.shareId}`);
-      io.stdout(`- Page URL: ${res.url}`);
-      io.stdout(`- Page Title: ${res.title}`);
+      for (const line of formatPageHeader(res)) io.stdout(line);
       io.stdout("```yaml");
       io.stdout(res.yaml);
       io.stdout("```");

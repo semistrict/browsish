@@ -64,6 +64,8 @@ For live actions, await each operation. For example, `loopin eval --description 
 
 Run `loopin tabs` or call `browser_tabs` to list shared tabs. In Chrome, if the desired page is missing, ask the user to click the loopin icon on it and enable **This tab**. Select it with `loopin select <shareId>` or `browser_snapshot` with the `tab` argument. Use `loopin navigate "<url>"` to reuse the selected tab.
 
+The `Access` line of a snapshot says what access you hold. `saved for <site>` means the user allowed the site for good: it works again when the tab comes back, and in new tabs. `this tab only, until it leaves the site` is temporary. Older versions of loopin do not say.
+
 In Chrome, same-origin navigation keeps access. A cross-origin jump to a site without permission pauses access with `ACTIVE_TAB_REQUIRED`. Ask the user to click the loopin icon on that tab once to resume. The page overlay has a **Stop** button: after the user presses it, commands fail with `TAB_NOT_FOUND`. Treat that as the user taking the tab back.
 
 ## Working in a tab
