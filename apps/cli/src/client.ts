@@ -67,7 +67,7 @@ const SESSION_REFRESH_MARGIN_MS = 60_000;
 const CERT_REFRESH_MARGIN_MS = 60 * 60_000;
 
 export const NO_ENCRYPTED_BROWSER =
-  "No certified or paired browser is connected. Sign in to the Chrome extension or Loopin for Mac and run 'loopin login' with the same account.";
+  "No certified or paired browser is connected. Sign in to the Chrome extension or Loopin Browser and run 'loopin login' with the same account.";
 
 export const NO_LOCAL_BROWSER =
   "No local browser is connected on 127.0.0.1 (local mode only works for agents on the same computer as the browser). If you are on a different computer, ask the user to open the loopin popup and click 'Another computer' (to sign in with Bouncer — their shared tabs stay shared), then run 'loopin login' here and use the new link. Otherwise open the loopin popup, choose 'Use locally (same machine)', and paste the shared tab link.";

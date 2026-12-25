@@ -2,7 +2,6 @@ import { CommandManifestSchema, EXTENSION_STORE_URL } from "@loopin/protocol";
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { createAppHandler } from "../src/index";
-import { MAC_DOWNLOAD_URL } from "../src/site/page";
 import { createTestBouncerIdentity } from "./bouncer-identity";
 
 const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
@@ -14,7 +13,7 @@ async function get(path: string, method = "GET"): Promise<Response> {
 }
 
 describe("landing page", () => {
-  it.each(["/", "/support"])("%s links to the Chrome Web Store and the Mac app", async (path) => {
+  it.each(["/", "/support"])("%s offers the Chrome extension and Loopin Browser", async (path) => {
     const res = await get(path);
     expect(res.status).toBe(200);
     expect(res.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
@@ -22,7 +21,10 @@ describe("landing page", () => {
 
     const html = await res.text();
     expect(html).toContain(`href="${EXTENSION_STORE_URL}"`);
-    expect(html).toContain(`href="${MAC_DOWNLOAD_URL}"`);
+    expect(html).toContain('href="#browser"');
+    expect(html).toContain('id="browser"');
+    expect(html).toContain('<code id="browser-npx">npx @semistrict/loopin browser</code>');
+    expect(html).not.toContain("for Mac");
   });
 
   it("puts the encrypted CLI and source build before the opt-in hosted backup", async () => {
@@ -65,7 +67,7 @@ describe("privacy page", () => {
     const html = await res.text();
     expect(html).toContain("<h1>Privacy Policy</h1>");
     expect(html).toContain("The loopin relay cannot read");
-    expect(html).toContain("default in Chrome and Loopin for Mac");
+    expect(html).toContain("default in Chrome and Loopin Browser");
     expect(html).toContain("message’s ID, size, timing and type");
     expect(html).toContain("decrypts it to restore the session");
     expect(html).toContain("https://github.com/semistrict/browsish/tree/main/apps/backend");

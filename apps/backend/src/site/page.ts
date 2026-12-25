@@ -6,8 +6,6 @@
 
 import { LOOPIN_REPOSITORY as GITHUB_URL } from "@loopin/mcp-tools";
 export { GITHUB_URL };
-/** Points to the notarized Loopin for Mac releases (filtered so Browsish releases stay separate). */
-export const MAC_DOWNLOAD_URL = `${GITHUB_URL}/releases?q=Loopin+for+Mac`;
 
 const FONT_DISPLAY = "/fonts/bricolage-grotesque-5.3.1-latin.woff2";
 const FONT_MONO = "/fonts/jetbrains-mono-5.3.1-latin.woff2";

@@ -31,7 +31,7 @@ export function renderPrivacyHtml(origin: string): string {
           <h2>Overview</h2>
           <p>
             <strong>loopin</strong> connects your AI assistant to shared browser tabs.
-            Loopin for Mac shares every tab while signed in. In Chrome, you choose which
+            Loopin Browser shares every tab while signed in. In Chrome, you choose which
             existing tabs to share. The extension requires no host permissions at installation. You can grant temporary access
             to one tab with <code>activeTab</code> or approve ongoing access to an individual site.
             Loopin is open source. You can inspect the
@@ -44,7 +44,7 @@ export function renderPrivacyHtml(origin: string): string {
           <h2>Who Can Read Your Tab Data</h2>
           <ul>
             <li>
-              <strong>Encrypted CLI only.</strong> This is the default in Chrome and Loopin for Mac.
+              <strong>Encrypted CLI only.</strong> This is the default in Chrome and Loopin Browser.
               Updates preserve your saved choice. This setting blocks hosted MCP and allows
               the open-source CLI, including its local stdio MCP server (<code>loopin mcp</code>).
               Your browser and CLI encrypt commands
