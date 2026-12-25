@@ -191,11 +191,22 @@ loopin eval --description "Highlighting the page heading" 'async () => {
 
 #### Agent tools
 
-The `loopin-browser` skill in `skills/loopin-browser/` is a stub that runs `loopin skill`, which prints the guide built into that CLI version (`packages/mcp-tools/guides/loopin-browser.md`), so the instructions always match the installed CLI and desktop browser.
+[`skills/loopin-browser/SKILL.md`](../skills/loopin-browser/SKILL.md) tells agents how to set up and use the Chrome extension and Loopin Browser.
+Install it with the [`skills` CLI](https://www.skills.sh/docs/cli):
+
+```bash
+npx skills add semistrict/browsish --skill loopin-browser
+```
+
+It is the only copy of those instructions.
+`loopin skill` prints the one built into that CLI version, `https://loopin.semistrict.com/skill.md` serves the deployed one, and both MCP servers serve it too.
+`@loopin/mcp-tools` generates `src/skills.generated.ts` (contents, sizes, `sha256` digests) from `skills/`: after editing a skill, run `pnpm --filter @loopin/mcp-tools generate` (a test fails while it is stale).
+
+A skill for work on this repository belongs in `.claude/skills/` with `metadata.internal: true` in its frontmatter, so that `npx skills add` does not offer it.
 
 #### Skills over MCP
 
-Both MCP servers (hosted `/mcp` and the local `loopin mcp`) serve the same skills through the [MCP Skills Extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills) (`io.modelcontextprotocol/skills`): they declare it, answer `skills/list` and `skills/get`, and serve `skill://loopin-browser/SKILL.md` through `resources/read`. Over MCP the SKILL.md carries the guide itself under the installable skill's frontmatter, and the servers' `instructions` point at it for clients without the extension. `@loopin/mcp-tools` generates `src/skills.generated.ts` (contents, sizes, `sha256` digests) from `guides/` and `skills/`: after editing either, run `pnpm --filter @loopin/mcp-tools generate` (a test fails while it is stale).
+Both MCP servers (hosted `/mcp` and the local `loopin mcp`) serve the same skills through the [MCP Skills Extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills) (`io.modelcontextprotocol/skills`): they declare it, answer `skills/list` and `skills/get`, and serve `skill://loopin-browser/SKILL.md` through `resources/read`. The servers' `instructions` point at it for clients without the extension.
 
 ### Deploying Loopin
 

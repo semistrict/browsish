@@ -640,7 +640,7 @@ describe("loopin MCP server & per-user UserDO", () => {
       expect(text).toContain("node apps/cli/dist/cli.js login");
     }
     for (const text of [guide, strictGuide]) {
-      expect(text).toContain("Same-origin navigations keep access automatically");
+      expect(text).toContain("Moving within a site keeps access");
       expect(text).toContain("Stop");
       expect(text).toContain("ACTIVE_TAB_REQUIRED");
     }

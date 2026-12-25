@@ -7,10 +7,12 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
-import { LOOPIN_BROWSER_SKILL_URI, SKILLS_EXTENSION, registerSkills, skillGuide } from "../src/index";
+import { LOOPIN_BROWSER_SKILL_URI, SKILLS_EXTENSION, loopinBrowserGuide, registerSkills, renderLoopinSkillMarkdown } from "../src/index";
 
 const packageDir = resolve(import.meta.dirname, "..");
 const repoDir = resolve(packageDir, "../..");
+/** The skill as `npx skills add` installs it. */
+const installedSkill = readFileSync(resolve(repoDir, "skills/loopin-browser/SKILL.md"), "utf8");
 
 const SkillEntry = z.object({
   uri: z.string(),
@@ -45,7 +47,7 @@ function frontmatterOf(text: string): Record<string, string> {
 }
 
 describe("skills over MCP (io.modelcontextprotocol/skills)", () => {
-  it("is generated from the current guides and skills", () => {
+  it("is generated from the current skills", () => {
     expect(() => execFileSync("node", ["scripts/generate-skills.mjs", "--check"], { cwd: packageDir, stdio: "pipe" })).not.toThrow();
   });
 
@@ -61,9 +63,7 @@ describe("skills over MCP (io.modelcontextprotocol/skills)", () => {
     expect(listed.skills.map((s) => s.uri)).toEqual([LOOPIN_BROWSER_SKILL_URI]);
 
     const [skill] = listed.skills;
-    // The installable skill's name and description, verbatim.
-    const installed = frontmatterOf(readFileSync(resolve(repoDir, "skills/loopin-browser/SKILL.md"), "utf8"));
-    expect(skill!.frontmatter).toEqual(installed);
+    expect(skill!.frontmatter).toEqual(frontmatterOf(installedSkill));
     expect(skill!.uri.split("/").at(-2)).toBe(skill!.frontmatter.name);
     expect(skill!.resources.map((r) => r.uri)).toContain(skill!.uri);
 
@@ -74,9 +74,7 @@ describe("skills over MCP (io.modelcontextprotocol/skills)", () => {
       expect(resource.digest).toBe(`sha256:${createHash("sha256").update(bytes).digest("hex")}`);
       expect(resource.size).toBe(bytes.length);
       if (resource.uri === skill!.uri) {
-        // Over MCP, SKILL.md carries the guide itself and frontmatter identical to the entry's.
-        expect(frontmatterOf(text)).toEqual(skill!.frontmatter);
-        expect(text).toContain(skillGuide("loopin-browser"));
+        expect(text).toBe(installedSkill);
         expect(read.contents[0]?.mimeType).toBe("text/markdown");
       }
     }
@@ -97,5 +95,33 @@ describe("skills over MCP (io.modelcontextprotocol/skills)", () => {
     expect(resources).toContainEqual(
       expect.objectContaining({ uri: LOOPIN_BROWSER_SKILL_URI, name: "loopin-browser", mimeType: "text/markdown" }),
     );
+  });
+});
+
+describe("the loopin-browser skill outside MCP", () => {
+  const origin = "https://loopin.semistrict.com";
+
+  it("is what `loopin skill` prints, without the frontmatter", () => {
+    expect(loopinBrowserGuide()).toMatch(/^# loopin browser guide\n/);
+    expect(installedSkill.endsWith(loopinBrowserGuide())).toBe(true);
+  });
+
+  it("is what /skill.md serves, with links to the origin that served it", () => {
+    expect(renderLoopinSkillMarkdown(origin)).toBe(installedSkill);
+    expect(renderLoopinSkillMarkdown("https://loopin.example/")).toBe(installedSkill.replaceAll(origin, "https://loopin.example"));
+  });
+
+  it("leaves only hosted access out of an encrypted-only link", () => {
+    const strict = renderLoopinSkillMarkdown(origin, { e2eeOnly: true });
+    expect(strict).not.toMatch(/hosted MCP|\/mcp/i);
+    expect(installedSkill.startsWith(strict.trimEnd())).toBe(true);
+  });
+
+  it("tells the reader of a local link how to reach that relay", () => {
+    const local = renderLoopinSkillMarkdown(origin, { local: true });
+    expect(local).toContain("same machine only");
+    expect(local).toContain("add `--local` to every command");
+    expect(local).not.toMatch(/hosted MCP/i);
+    expect(renderLoopinSkillMarkdown(origin, { local: true, localPort: 48000 })).toContain("add `--origin http://127.0.0.1:48000` to every command");
   });
 });
