@@ -120,7 +120,10 @@ describe("Native Browsish browser access in loopin CLI", () => {
             if (target) activeTabId = target.tab_id;
             return ok(`Selected tab ${args.index}`);
           }
-          return ok("ok");
+          return ok(
+            "### Result\n" +
+              tabs.map((t, i) => `- ${i}:${t.tab_id === activeTabId ? " (current)" : ""} [${t.title}](${t.url})`).join("\n"),
+          );
         }
 
         if (name === "browser_navigate") {
@@ -145,6 +148,11 @@ describe("Native Browsish browser access in loopin CLI", () => {
 
         if (name === "browser_evaluate") {
           const reading = readings.length > 1 ? readings.shift() : readings[0];
+          if (reading === "switched") activeTabId = 1;
+          if (reading === "closed") {
+            tabs = tabs.filter((t) => t.tab_id !== activeTabId);
+            activeTabId = 3;
+          }
           if (reading === "unreachable") return new Response("bad gateway", { status: 502 });
           if (reading === "replaced") {
             const content = [{ type: "text", text: "Error: Execution context was destroyed" }];
@@ -279,14 +287,23 @@ describe("Native Browsish browser access in loopin CLI", () => {
       outcome: { ok: true, result: { textMatched: true } },
     });
     expect(readings).toEqual(["Done"]);
-    for (const [failure, reason] of [["unreachable", "HTTP 502"], ["replaced", "context was destroyed"]] as const) {
-      expect(await clickAndWait([failure], "--text", "Saved", "--time", "1")).toMatchObject({
+    // Another session may work on another tab meanwhile, whose page is not the one to report.
+    for (const [shown, reason] of [
+      [["unreachable"], "HTTP 502"],
+      [["replaced"], "context was destroyed"],
+      [["Saving", "switched", "Saved"], "switched to another tab.*--tab b2"],
+      [["Saving", "switched", "Saving"], "switched to another tab"],
+      [["Saving", "closed", "Saved"], "switched to another tab"],
+    ] as const) {
+      tabs = before;
+      expect(await clickAndWait([...shown], "--tab", "b2", "--text", "Saved", "--time", "1")).toMatchObject({
         code: 1,
         outcome: { ok: false, error: { message: expect.stringMatching(new RegExp(`do not repeat it.*${reason}`)) } },
       });
     }
     vi.useRealTimers();
     tabs = before;
+    activeTabId = 2;
     clickLeadsTo = null;
     readings = [];
 

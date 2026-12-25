@@ -60,6 +60,13 @@ const PageTextReadingSchema = z.object({
   title: z.string(),
 });
 
+/** The tab a command works on, and its place among those that Browsish's tools count. */
+interface SelectedTab {
+  tabId: number;
+  index: number;
+  shareId: string;
+}
+
 /** Browsish could not carry out a tool call, as opposed to not having been reached. */
 class BrowsishToolError extends Error {}
 
@@ -320,19 +327,17 @@ export class BrowsishBrowserBridge {
       const shareId = formatTabShareId(prefix, tabId);
 
       // Select the requested tab in Playwright when multiple tabs exist.
-      if (targetTab && status.tabs.length > 1) {
-        const idx = status.tabs.findIndex((t) => t.tab_id === targetTab.tab_id);
-        if (idx >= 0) {
-          const sel = await this.callTool("browser_tabs", { action: "select", index: idx });
-          if (sel.isError) {
-            return errorOutcome("EXECUTION_FAILED", extractText(sel) || "Failed to select Browsish tab");
-          }
+      const index = targetTab ? status.tabs.indexOf(targetTab) : 0;
+      if (status.tabs.length > 1) {
+        const sel = await this.callTool("browser_tabs", { action: "select", index });
+        if (sel.isError) {
+          return errorOutcome("EXECUTION_FAILED", extractText(sel) || "Failed to select Browsish tab");
         }
       }
 
       const cmd = command as TabCommand;
       const acted = await this.dispatchTabCommand(cmd, targetTab);
-      const result = "code" in acted ? acted : await this.awaitPageText(cmd, acted);
+      const result = "code" in acted ? acted : await this.awaitPageText(cmd, acted, { tabId, index, shareId });
       if ("code" in result) {
         return { ok: false, error: result };
       }
@@ -352,11 +357,14 @@ export class BrowsishBrowserBridge {
   private async awaitPageText(
     command: TabCommand,
     acted: TabCommandResult,
+    tab: SelectedTab,
   ): Promise<TabCommandResult | CommandError> {
     const wait = pageTextWait(command);
     if (!wait || acted.type !== "snapshot") return acted;
     try {
-      return await this.captureWhenShown(wait);
+      const shown = await this.captureWhenShown(wait);
+      await this.confirmSelected(tab);
+      return shown;
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       return {
@@ -364,6 +372,21 @@ export class BrowsishBrowserBridge {
         message: `The command itself was carried out, so do not repeat it. Waiting for its text failed: ${reason}`,
       };
     }
+  }
+
+  /**
+   * All sessions share the tab that Browsish's tools work on, and one may have selected another
+   * during a long wait. Selecting this one again would in turn pull it from under that session.
+   */
+  private async confirmSelected({ tabId, index, shareId }: SelectedTab): Promise<void> {
+    const [listed, status] = await Promise.all([this.callTool("browser_tabs", { action: "list" }), this.getStatus()]);
+    if (listed.isError) throw new Error(extractText(listed) || "Failed to list Browsish tabs");
+    const current = extractText(listed).match(/^- (\d+): \(current\)/m)?.[1];
+    // The next tab takes the place of one that is closed.
+    if (Number(current) === index && status.tabs.some((tab) => tab.tab_id === tabId)) return;
+    throw new Error(
+      `Browsish was switched to another tab meanwhile. Run 'loopin snapshot --tab ${shareId}' to see the page.`,
+    );
   }
 
   /** Captures the page once it is as `wait` asks, both before and after the capture, or when time is up. */
