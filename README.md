@@ -68,9 +68,11 @@ cargo run -p browsish-desktop -- http://127.0.0.1:4747
 ### Full Chromium single binary
 
 ```sh
-./chromium/setup.sh
+./chromium/sync.sh
 ./chromium/build_single_binary.sh --chrome
 ```
+
+`chromium/VERSION` pins the Chromium version. To update it, change the version there, run `chromium/sync.sh`, and fix the patches that `chromium/apply_patch.sh` reports.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PROTOCOL.md](docs/PROTOCOL.md), [docs/DEPLOY.md](docs/DEPLOY.md), [docs/EXTENSIONS.md](docs/EXTENSIONS.md), and [docs/LOOPIN.md](docs/LOOPIN.md) for architecture, wire format, deployment, extension development, and Loopin CLI/extension/Mac app usage.
 

@@ -566,7 +566,7 @@ export async function exportPageStorageAndIdb(
   };
 }
 
-function normalizeSameSite(value: chrome.cookies.SameSiteStatus | undefined): SessionHandoffSameSite {
+function normalizeSameSite(value: chrome.cookies.Cookie["sameSite"] | undefined): SessionHandoffSameSite {
   switch (value) {
     case "no_restriction":
     case "lax":

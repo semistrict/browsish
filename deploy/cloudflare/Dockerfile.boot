@@ -20,7 +20,7 @@ ADD --checksum=sha256:676611bd3d20e4180465146885a71ab03e2e0735de0d1b5a42fdc3a03e
 RUN chmod +x /out/* && strip-elf /out
 
 # Static busybox: mount (loop, bind), flock, mountpoint and the shell's other commands.
-FROM --platform=linux/amd64 busybox:1.37-musl
+FROM --platform=linux/amd64 busybox:1.38-musl
 COPY --from=tools /usr/bin/bash-static /bin/bash
 COPY --from=tools /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=tools /out/ /usr/local/bin/

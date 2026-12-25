@@ -22,7 +22,7 @@ jobs:
           if [ "${HOTBED_CI:-}" != "true" ]; then
             echo "deploy_owner=github" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Detect Loopin backend changes
@@ -48,18 +48,7 @@ jobs:
           else
             echo "deploy_loopin_backend=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Install dependencies
-        run: |
-          if ! command -v pnpm >/dev/null 2>&1; then
-            mkdir -p "$HOME/.local/bin"
-            corepack enable --install-directory "$HOME/.local/bin" pnpm
-            export PATH="$HOME/.local/bin:$PATH"
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          fi
-          pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup-workspace
       - name: Typecheck
         run: pnpm typecheck
       - name: Build
@@ -71,19 +60,8 @@ jobs:
     name: Test Browsish Workers
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Install dependencies
-        run: |
-          if ! command -v pnpm >/dev/null 2>&1; then
-            mkdir -p "$HOME/.local/bin"
-            corepack enable --install-directory "$HOME/.local/bin" pnpm
-            export PATH="$HOME/.local/bin:$PATH"
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          fi
-          pnpm install --frozen-lockfile
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-workspace
       - name: Run Browsish Cloudflare Worker tests
         run: pnpm --filter browsish-cloudflare --filter browsish-cladefs-gc test
 
@@ -91,19 +69,8 @@ jobs:
     name: Test Protocol & MCP Tools
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Install dependencies
-        run: |
-          if ! command -v pnpm >/dev/null 2>&1; then
-            mkdir -p "$HOME/.local/bin"
-            corepack enable --install-directory "$HOME/.local/bin" pnpm
-            export PATH="$HOME/.local/bin:$PATH"
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          fi
-          pnpm install --frozen-lockfile
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-workspace
       - name: Run protocol and mcp-tools tests
         run: pnpm --filter @loopin/protocol --filter @loopin/mcp-tools test
 
@@ -111,19 +78,8 @@ jobs:
     name: Test Loopin Backend & CWS Back-Compat
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Install dependencies
-        run: |
-          if ! command -v pnpm >/dev/null 2>&1; then
-            mkdir -p "$HOME/.local/bin"
-            corepack enable --install-directory "$HOME/.local/bin" pnpm
-            export PATH="$HOME/.local/bin:$PATH"
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          fi
-          pnpm install --frozen-lockfile
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-workspace
       - name: Run backend tests
         run: pnpm --filter @loopin/backend test
 
@@ -131,19 +87,8 @@ jobs:
     name: Test Browser Agent & Extension
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Install dependencies
-        run: |
-          if ! command -v pnpm >/dev/null 2>&1; then
-            mkdir -p "$HOME/.local/bin"
-            corepack enable --install-directory "$HOME/.local/bin" pnpm
-            export PATH="$HOME/.local/bin:$PATH"
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          fi
-          pnpm install --frozen-lockfile
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-workspace
       - name: Ensure Playwright Chromium
         run: |
           if sudo -n true 2>/dev/null; then
@@ -159,19 +104,8 @@ jobs:
     name: Test Loopin Desktop Browser (TypeScript)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Install dependencies
-        run: |
-          if ! command -v pnpm >/dev/null 2>&1; then
-            mkdir -p "$HOME/.local/bin"
-            corepack enable --install-directory "$HOME/.local/bin" pnpm
-            export PATH="$HOME/.local/bin:$PATH"
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          fi
-          pnpm install --frozen-lockfile
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-workspace
       - name: Build, typecheck, and test desktop browser package
         run: |
           pnpm --filter @loopin/desktop build
@@ -182,19 +116,8 @@ jobs:
     name: Test Loopin CLI
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Install dependencies
-        run: |
-          if ! command -v pnpm >/dev/null 2>&1; then
-            mkdir -p "$HOME/.local/bin"
-            corepack enable --install-directory "$HOME/.local/bin" pnpm
-            export PATH="$HOME/.local/bin:$PATH"
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          fi
-          pnpm install --frozen-lockfile
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-workspace
       - name: Run CLI tests
         run: pnpm --filter @semistrict/loopin test
 
@@ -202,19 +125,8 @@ jobs:
     name: Test Full-Stack E2E (MCP → Worker → Chrome Extension)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Install dependencies
-        run: |
-          if ! command -v pnpm >/dev/null 2>&1; then
-            mkdir -p "$HOME/.local/bin"
-            corepack enable --install-directory "$HOME/.local/bin" pnpm
-            export PATH="$HOME/.local/bin:$PATH"
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          fi
-          pnpm install --frozen-lockfile
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-workspace
       - name: Ensure Playwright Chromium
         run: |
           if sudo -n true 2>/dev/null; then
@@ -248,19 +160,8 @@ jobs:
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Install dependencies
-        run: |
-          if ! command -v pnpm >/dev/null 2>&1; then
-            mkdir -p "$HOME/.local/bin"
-            corepack enable --install-directory "$HOME/.local/bin" pnpm
-            export PATH="$HOME/.local/bin:$PATH"
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          fi
-          pnpm install --frozen-lockfile
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-workspace
       # Secrets (BOUNCER_ORIGIN_SEED) stay as deployed: wrangler deploy keeps existing secret values.
       - name: Deploy
         working-directory: apps/backend

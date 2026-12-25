@@ -12,14 +12,14 @@
   "dependencies": {
     "@bouncer/client": "^0.22.0",
     "@browsish/control-plane": "workspace:*",
-    "@google-cloud/storage": "^7.16.0",
-    "pg": "^8.14.1",
-    "ws": "^8.18.1"
+    "@google-cloud/storage": "^9.1.0",
+    "pg": "^8.23.1",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
-    "@types/node": "^22.15.0",
-    "@types/pg": "^8.11.11",
-    "@types/ws": "^8.18.0",
-    "typescript": "^5.8.3"
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "@types/ws": "^8.18.2",
+    "typescript": "^7.1.2"
   }
 }

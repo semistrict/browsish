@@ -23,8 +23,7 @@ bvs-proto.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 hkdf.workspace = true
-p256.workspace = true
-rand_core.workspace = true
+p256 = { workspace = true, features = ["ecdh"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -36,4 +35,4 @@ tracing-subscriber.workspace = true
 url.workspace = true
 wtransport.workspace = true
 zeroize.workspace = true
-zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate"] }

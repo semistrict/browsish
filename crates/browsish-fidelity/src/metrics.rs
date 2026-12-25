@@ -27,7 +27,10 @@ impl RgbaImage {
         let mut reader = decoder
             .read_info()
             .map_err(|e| format!("png header decode failed: {e}"))?;
-        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let size = reader
+            .output_buffer_size()
+            .ok_or("png is too large to decode")?;
+        let mut buf = vec![0u8; size];
         let info = reader
             .next_frame(&mut buf)
             .map_err(|e| format!("png frame decode failed: {e}"))?;

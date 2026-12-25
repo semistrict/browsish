@@ -1,4 +1,4 @@
-// Auto-generated from @playwright/mcp@0.0.86 (capabilities: core, vision),
+// Auto-generated from @playwright/mcp@0.0.88 (capabilities: core, vision),
 // container/mcp/extension_tools.mjs, and container/mcp/collab_tools.mjs.
 // Run `node scripts/sync-container-tools.mjs` to regenerate after changing any of them.
 
@@ -9,7 +9,7 @@ export interface McpToolDefinition {
   annotations?: Record<string, unknown>;
 }
 
-export const PLAYWRIGHT_MCP_VERSION = "0.0.86";
+export const PLAYWRIGHT_MCP_VERSION = "0.0.88";
 
 /** Tools the container MCP bridge runs: @playwright/mcp browser tools + Browsish extension tools. */
 export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
@@ -60,7 +60,7 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     "name": "browser_console_messages",
-    "description": "Returns all console messages",
+    "description": "Returns all console messages of the page and of its service workers",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -236,6 +236,15 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         "filename": {
           "description": "File name to save the result to. Relative file names are resolved against the workspace root. If not provided, result is returned as text.",
           "type": "string"
+        },
+        "format": {
+          "description": "Result format: \"json\" uses JSON.stringify, \"string\" uses String, and \"default\" (the default) uses JSON for JSON-compatible values and JavaScript inspection otherwise. Applies to both inline and file results, regardless of filename extension.",
+          "type": "string",
+          "enum": [
+            "json",
+            "string",
+            "default"
+          ]
         }
       },
       "required": [
@@ -715,7 +724,7 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     "name": "browser_network_requests",
-    "description": "Returns a numbered list of network requests since loading the page. Use browser_network_request with the number to get full details.",
+    "description": "Returns a numbered list of up to 1000 most recent network requests of the page and of its service workers since loading the page. Use browser_network_request with the number to get full details.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -730,7 +739,7 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
           "type": "string"
         },
         "all": {
-          "description": "Return all network requests since the beginning of the session, not just since the last navigation. Defaults to false.",
+          "description": "Include retained network requests from earlier navigations, not just since the last navigation. Defaults to false.",
           "type": "boolean"
         },
         "filename": {
@@ -852,6 +861,10 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
             "css",
             "device"
           ]
+        },
+        "omitBackground": {
+          "description": "When true, hides the default white background, so that png and webp screenshots can be transparent. Does not remove CSS backgrounds. Not applicable to jpeg. Not supported in Firefox.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -1189,7 +1202,7 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         "name": {
           "type": "string",
-          "description": "Stable slot name for uploads; defaults to the manifest name."
+          "description": "Stable slot name for uploads; defaults to the manifest name. Uploads with the same name replace each other (same extension id)."
         }
       },
       "additionalProperties": false

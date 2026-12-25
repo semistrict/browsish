@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Install Node.js 24 and pnpm into workspace-local XDG_DATA_HOME / HOTBED_BIN.
-v=24.22.3
+# Install Node.js 26 and the pnpm that package.json pins into workspace-local XDG_DATA_HOME / HOTBED_BIN.
+v=26.15.1
 case "$(uname -s)" in
   Linux)  os=linux ;;
   Darwin) os=darwin ;;
@@ -25,9 +25,11 @@ if [ ! -x "$dir/bin/node" ]; then
 fi
 
 mkdir -p "${HOTBED_BIN:?}"
-for tool in node npm npx corepack; do
+for tool in node npm npx; do
   ln -sf "$dir/bin/$tool" "$HOTBED_BIN/$tool"
 done
-COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack enable --install-directory "$HOTBED_BIN" pnpm
+# From npm: Node.js no longer comes with corepack.
+"$dir/bin/npm" install --global --prefix "$dir" "$(node -p 'require("./package.json").packageManager')"
+ln -sf "$dir/bin/pnpm" "$HOTBED_BIN/pnpm"
 node --version
-COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm --version
+pnpm --version

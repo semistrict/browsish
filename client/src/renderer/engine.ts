@@ -574,10 +574,12 @@ export class BrowsishRenderer {
       c.drawLine(2, 2, 30, 30, this.applySolidScratchPaint(0xff111111, true, true, 1, 0));
 
       // 2. Curved path fill + stroke + clipPath
-      const path = new ck.Path();
-      path.moveTo(4, 24);
-      path.cubicTo(8, 4, 24, 4, 28, 24);
-      path.close();
+      const builder = new ck.PathBuilder();
+      builder.moveTo(4, 24);
+      builder.cubicTo(8, 4, 24, 4, 28, 24);
+      builder.close();
+      const path = builder.detach();
+      builder.delete();
       c.drawPath(path, this.applySolidScratchPaint(0xff000000, true, false, 0, 0));
       c.drawPath(path, this.applySolidScratchPaint(0xff444444, true, true, 2, 0));
       c.save();
@@ -3280,24 +3282,24 @@ export class BrowsishRenderer {
       }
     }
 
-    const path = new this.ck.Path();
+    const builder = new this.ck.PathBuilder();
     if (evenOdd) {
-      path.setFillType(this.ck.FillType.EvenOdd);
+      builder.setFillType(this.ck.FillType.EvenOdd);
     }
     let pi = 0;
     for (let vi = 0; vi < verbs.length; vi++) {
       const verb = verbs[vi];
       if (verb === 0) {
-        path.moveTo(points[pi], points[pi + 1]);
+        builder.moveTo(points[pi], points[pi + 1]);
         pi += 2;
       } else if (verb === 1) {
-        path.lineTo(points[pi], points[pi + 1]);
+        builder.lineTo(points[pi], points[pi + 1]);
         pi += 2;
       } else if (verb === 2) {
-        path.quadTo(points[pi], points[pi + 1], points[pi + 2], points[pi + 3]);
+        builder.quadTo(points[pi], points[pi + 1], points[pi + 2], points[pi + 3]);
         pi += 4;
       } else if (verb === 3) {
-        path.cubicTo(
+        builder.cubicTo(
           points[pi],
           points[pi + 1],
           points[pi + 2],
@@ -3307,9 +3309,11 @@ export class BrowsishRenderer {
         );
         pi += 6;
       } else if (verb === 4) {
-        path.close();
+        builder.close();
       }
     }
+    const path = builder.detach();
+    builder.delete();
     return path;
   }
 

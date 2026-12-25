@@ -250,7 +250,7 @@ export class BvsWebSocket {
     });
   }
 
-  send(bytes: Uint8Array): void {
+  send(bytes: Uint8Array<ArrayBuffer>): void {
     this.netSim.enqueueTx(bytes);
   }
 

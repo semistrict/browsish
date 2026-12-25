@@ -1,4 +1,4 @@
-FROM --platform=linux/amd64 node:22-slim AS mcp-deps
+FROM --platform=linux/amd64 node:26-slim AS mcp-deps
 
 WORKDIR /opt/browsish-mcp
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
@@ -76,7 +76,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && chown -R browsish:browsish /data/profile /tmp/playwright-mcp /home/browsish
 
 COPY --from=binaries /out/tools/ /usr/local/bin/
-COPY --from=mwader/static-ffmpeg:7.1.1 /ffmpeg /usr/local/bin/ffmpeg
+COPY --from=mwader/static-ffmpeg:9.1 /ffmpeg /usr/local/bin/ffmpeg
 COPY --from=mcp-deps /opt/browsish-mcp /opt/browsish-mcp
 COPY --from=binaries /out/browsish/ /opt/browsish/
 COPY bin/browsish-exitd /usr/local/bin/browsish-exitd

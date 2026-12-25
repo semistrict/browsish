@@ -653,7 +653,7 @@ impl LocalTouchIdAuthenticator {
         };
 
         let verifying_key = signing_key.verifying_key();
-        let encoded_point = verifying_key.to_encoded_point(false);
+        let encoded_point = verifying_key.to_sec1_point(false);
         let x = encoded_point
             .x()
             .ok_or_else(|| WebAuthnError::new("UnknownError", "missing P-256 X coordinate"))?;

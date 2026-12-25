@@ -375,7 +375,7 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
       },
       close: closeChromeTab,
       onUpdated(listener) {
-        const onUpdated = (tabId: number, change: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) =>
+        const onUpdated = (tabId: number, change: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) =>
           listener(tabId, toTabChange(change), toTabInfo({ ...tab, id: tabId }));
         chrome.tabs.onUpdated.addListener(onUpdated);
         return () => chrome.tabs.onUpdated.removeListener(onUpdated);

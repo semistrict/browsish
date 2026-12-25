@@ -19,7 +19,7 @@ export interface BvsTransport {
   setSessionMode?(mode: SessionJoinMode): void;
   getNetStats(): NetSimStats;
   getLastMileKbps?(): number;
-  send(bytes: Uint8Array): void;
+  send(bytes: Uint8Array<ArrayBuffer>): void;
   close(): void;
   kind(): TransportKind;
 }
@@ -218,7 +218,7 @@ export class BvsWebTransport implements BvsTransport {
     }
   }
 
-  send(bytes: Uint8Array): void {
+  send(bytes: Uint8Array<ArrayBuffer>): void {
     this.netSim.enqueueTx(bytes);
   }
 
@@ -346,7 +346,7 @@ export class BvsAutoTransport implements BvsTransport {
     return this.active.getLastMileKbps?.() ?? 0;
   }
 
-  send(bytes: Uint8Array): void {
+  send(bytes: Uint8Array<ArrayBuffer>): void {
     this.active.send(bytes);
   }
 

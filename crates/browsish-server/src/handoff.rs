@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aes_gcm::Aes256Gcm;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
@@ -19,9 +19,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bvs_producer_chromium::ChromiumSession;
 use hkdf::Hkdf;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::Generate;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{PublicKey, SecretKey};
-use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -49,11 +49,11 @@ pub struct HandoffKeypair {
 
 impl HandoffKeypair {
     pub fn generate() -> Self {
-        Self::from_secret_key(SecretKey::random(&mut OsRng))
+        Self::from_secret_key(SecretKey::generate())
     }
 
     pub fn from_secret_key(secret_key: SecretKey) -> Self {
-        let encoded = secret_key.public_key().to_encoded_point(false);
+        let encoded = secret_key.public_key().to_sec1_point(false);
         let raw = encoded.as_bytes();
         assert_eq!(
             raw.len(),
@@ -125,14 +125,11 @@ impl HandoffKeypair {
             HandoffError::BadRequest("ephemeralPublicKey is not a valid P-256 point".into())
         })?;
 
-        let iv_bytes = URL_SAFE_NO_PAD
+        let iv: [u8; 12] = URL_SAFE_NO_PAD
             .decode(&envelope.iv)
-            .map_err(|_| HandoffError::BadRequest("Invalid iv encoding".into()))?;
-        if iv_bytes.len() != 12 {
-            return Err(HandoffError::BadRequest(
-                "iv must be exactly 12 bytes".into(),
-            ));
-        }
+            .map_err(|_| HandoffError::BadRequest("Invalid iv encoding".into()))?
+            .try_into()
+            .map_err(|_| HandoffError::BadRequest("iv must be exactly 12 bytes".into()))?;
 
         let ciphertext = URL_SAFE_NO_PAD
             .decode(&envelope.ciphertext)
@@ -151,7 +148,7 @@ impl HandoffKeypair {
         salt_hasher.update(SALT_PREFIX);
         salt_hasher.update(&eph_pub_bytes);
         salt_hasher.update(self.public_key_bytes);
-        salt_hasher.update(&iv_bytes);
+        salt_hasher.update(iv);
         let salt = salt_hasher.finalize();
 
         let hkdf = Hkdf::<Sha256>::new(Some(salt.as_slice()), shared_bytes.as_slice());
@@ -169,7 +166,7 @@ impl HandoffKeypair {
         let plaintext = Zeroizing::new(
             cipher
                 .decrypt(
-                    Nonce::from_slice(&iv_bytes),
+                    &iv.into(),
                     Payload {
                         msg: ciphertext.as_slice(),
                         aad: aad.as_bytes(),
@@ -583,8 +580,8 @@ mod tests {
         assert_eq!(server_pub_bytes[0], 0x04);
         let server_pub = PublicKey::from_sec1_bytes(&server_pub_bytes).unwrap();
 
-        let eph_secret = SecretKey::random(&mut OsRng);
-        let eph_pub_encoded = eph_secret.public_key().to_encoded_point(false);
+        let eph_secret = SecretKey::generate();
+        let eph_pub_encoded = eph_secret.public_key().to_sec1_point(false);
         let eph_pub_bytes = eph_pub_encoded.as_bytes();
         assert_eq!(eph_pub_bytes.len(), 65);
         let eph_pub_b64 = URL_SAFE_NO_PAD.encode(eph_pub_bytes);
@@ -606,7 +603,7 @@ mod tests {
         let cipher = Aes256Gcm::new_from_slice(&aes_key).unwrap();
         let ciphertext = cipher
             .encrypt(
-                Nonce::from_slice(&iv),
+                &iv.into(),
                 Payload {
                     msg: plaintext,
                     aad: aad.as_bytes(),

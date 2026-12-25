@@ -12,12 +12,12 @@
   },
   "dependencies": {
     "@bouncer/client": "^0.22.0",
-    "canvaskit-wasm": "^0.40.0",
+    "canvaskit-wasm": "^0.42.0",
     "fzstd": "^0.1.1"
   },
   "devDependencies": {
-    "typescript": "^5.8.3",
-    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4000",
-    "vite-plus": "^1.11.0"
+    "typescript": "^7.1.2",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.5000",
+    "vite-plus": "^1.12.0"
   }
 }

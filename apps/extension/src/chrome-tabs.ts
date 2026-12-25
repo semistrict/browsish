@@ -21,7 +21,7 @@ export function toTabInfo(tab: chrome.tabs.Tab & { id: number }): TabInfo {
   };
 }
 
-export function toTabChange(change: chrome.tabs.TabChangeInfo): TabChangeInfo {
+export function toTabChange(change: chrome.tabs.OnUpdatedInfo): TabChangeInfo {
   return {
     status: change.status === "loading" || change.status === "complete" ? change.status : undefined,
     url: change.url,

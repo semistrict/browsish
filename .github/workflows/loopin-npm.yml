@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - .github/actions/setup-workspace/**
       - .github/workflows/loopin-npm.yml
       - apps/cli/package.json
       - apps/cli/scripts/**
@@ -37,13 +38,13 @@ jobs:
           - { target: linux-arm64, runner: ubuntu-22.04-arm }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install GTK and WebKitGTK headers
         if: runner.os == 'Linux'
         run: .hotbed/steps/006-linux-gtk-deps.sh
       - name: Build
         run: cargo build --release --locked -p loopin-host
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: |
@@ -56,22 +57,18 @@ jobs:
     needs: host
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-workspace
       - name: Build the CLI and browser UI
         run: |
-          corepack enable pnpm
-          pnpm install --frozen-lockfile
           pnpm --filter @loopin/desktop build
           pnpm --filter @semistrict/loopin build
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: binaries
       - name: Pack
         run: node apps/cli/scripts/stage-npm-packages.mjs --binaries-dir binaries --out-dir npm
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: loopin-npm
           path: npm/*.tgz
@@ -87,8 +84,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Install WebKitGTK and a virtual display
@@ -96,7 +93,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libxdo3 xvfb xauth
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: loopin-npm
           path: npm

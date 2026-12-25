@@ -18,7 +18,7 @@ use tower_http::services::ServeDir;
 fn decode_png_rgba(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     let mut reader = decoder.read_info().expect("valid PNG header");
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
     let info = reader.next_frame(&mut buf).expect("valid PNG frame");
     let mut rgba = Vec::with_capacity((info.width * info.height * 4) as usize);
     match info.color_type {

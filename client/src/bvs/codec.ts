@@ -917,7 +917,7 @@ class BinWriter {
     this.pos += encoded.byteLength;
   }
 
-  wrap(msgType: number): Uint8Array {
+  wrap(msgType: number): Uint8Array<ArrayBuffer> {
     const out = new Uint8Array(10 + this.pos);
     const dv = new DataView(out.buffer);
     dv.setUint16(0, BVS_MAGIC, true);
@@ -936,7 +936,7 @@ export function encodeClientHello(
   viewportH: number,
   dpr: number,
   clientName: string,
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.f32(viewportW);
   w.f32(viewportH);
@@ -945,7 +945,7 @@ export function encodeClientHello(
   return w.wrap(0x80);
 }
 
-export function encodeViewportResize(viewportW: number, viewportH: number, dpr: number): Uint8Array {
+export function encodeViewportResize(viewportW: number, viewportH: number, dpr: number): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.f32(viewportW);
   w.f32(viewportH);
@@ -953,7 +953,7 @@ export function encodeViewportResize(viewportW: number, viewportH: number, dpr: 
   return w.wrap(0x81);
 }
 
-export function encodeNavigate(url: string): Uint8Array {
+export function encodeNavigate(url: string): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.str(url);
   return w.wrap(0x82);
@@ -966,7 +966,7 @@ export function encodePointerEvent(
   x: number,
   y: number,
   modifiers: number,
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.u64(seq);
   w.u8(kind);
@@ -986,7 +986,7 @@ export function encodeScrollEvent(
   deltaY: number,
   predictedX: number,
   predictedY: number,
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.u64(seq);
   w.u32(scrollId);
@@ -1006,7 +1006,7 @@ export function encodeKeyEvent(
   code: string,
   key: string,
   text: string,
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.u64(seq);
   w.u8(kind);
@@ -1017,31 +1017,31 @@ export function encodeKeyEvent(
   return w.wrap(0x85);
 }
 
-export function encodeNavAction(action: 0 | 1 | 2): Uint8Array {
+export function encodeNavAction(action: 0 | 1 | 2): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.u8(action);
   return w.wrap(0x86);
 }
 
-export function encodeClipboardPaste(text: string): Uint8Array {
+export function encodeClipboardPaste(text: string): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.str(text);
   return w.wrap(0x87);
 }
 
-export function encodeTabCreate(url: string): Uint8Array {
+export function encodeTabCreate(url: string): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.str(url);
   return w.wrap(0x88);
 }
 
-export function encodeTabSelect(tabId: number): Uint8Array {
+export function encodeTabSelect(tabId: number): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.u32(tabId);
   return w.wrap(0x89);
 }
 
-export function encodeTabClose(tabId: number): Uint8Array {
+export function encodeTabClose(tabId: number): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.u32(tabId);
   return w.wrap(0x8a);
@@ -1051,7 +1051,7 @@ export function encodeA11yAction(
   backendDomNodeId: number,
   action: A11yActionKind,
   value = "",
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.u32(backendDomNodeId);
   w.u8(action);
@@ -1059,7 +1059,7 @@ export function encodeA11yAction(
   return w.wrap(0x8b);
 }
 
-export function encodeFindInPage(query: string, forward: boolean, next: boolean): Uint8Array {
+export function encodeFindInPage(query: string, forward: boolean, next: boolean): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.str(query);
   w.u8(forward ? 1 : 0);
@@ -1067,13 +1067,13 @@ export function encodeFindInPage(query: string, forward: boolean, next: boolean)
   return w.wrap(0x8c);
 }
 
-export function encodeSelectOption(index: number): Uint8Array {
+export function encodeSelectOption(index: number): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.u32(index >>> 0);
   return w.wrap(0x8d);
 }
 
-export function encodeContextMenuRequest(x: number, y: number): Uint8Array {
+export function encodeContextMenuRequest(x: number, y: number): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.f32(x);
   w.f32(y);
@@ -1084,7 +1084,7 @@ export function encodeMediaFeedback(
   lastMileKbps: number,
   supportedCodecs: number,
   requestKeyframeSurfaceId = 0n,
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.u32(Math.max(0, Math.round(lastMileKbps)) >>> 0);
   w.u8(supportedCodecs & 0xff);
@@ -1092,20 +1092,20 @@ export function encodeMediaFeedback(
   return w.wrap(0x8f);
 }
 
-export function encodePresenceUpdate(name: string, cursorVisible: 0 | 1 | 2): Uint8Array {
+export function encodePresenceUpdate(name: string, cursorVisible: 0 | 1 | 2): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.str(name);
   w.u8(cursorVisible);
   return w.wrap(0x90);
 }
 
-export function encodeMultiplayerScroll(scrollY: number): Uint8Array {
+export function encodeMultiplayerScroll(scrollY: number): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.f32(scrollY);
   return w.wrap(0x91);
 }
 
-export function encodeCollabAction(payloadJson: string): Uint8Array {
+export function encodeCollabAction(payloadJson: string): Uint8Array<ArrayBuffer> {
   const w = new BinWriter();
   w.str32(payloadJson);
   return w.wrap(0x92);

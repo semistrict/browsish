@@ -322,12 +322,12 @@ class PriorityPipe<T> {
 export class NetworkSimulator {
   private profile: NetProfile;
   private rxPipe: PriorityPipe<ArrayBuffer>;
-  private txPipe: PriorityPipe<Uint8Array>;
+  private txPipe: PriorityPipe<Uint8Array<ArrayBuffer>>;
 
   constructor(
     initialProfileId: string,
     onDeliverRx: (buf: ArrayBuffer, bytes: number) => void,
-    onDeliverTx: (buf: Uint8Array, bytes: number) => void,
+    onDeliverTx: (buf: Uint8Array<ArrayBuffer>, bytes: number) => void,
   ) {
     this.profile =
       NET_PROFILES.find((p) => p.id === initialProfileId) ?? NET_PROFILES[0];
@@ -360,7 +360,7 @@ export class NetworkSimulator {
     this.rxPipe.enqueue(buf, buf.byteLength, priority, msgType);
   }
 
-  enqueueTx(buf: Uint8Array): void {
+  enqueueTx(buf: Uint8Array<ArrayBuffer>): void {
     const msgType = buf.byteLength >= 4 ? buf[3] : 0;
     this.txPipe.enqueue(buf, buf.byteLength, 0, msgType);
   }

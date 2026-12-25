@@ -81,6 +81,7 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
 
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"
+# The version webview2-com, wry and tao use: its types cross their APIs.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_DataExchange",
@@ -93,8 +94,8 @@ windows-core = "0.62"
 
 [target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies]
 gdk = "0.19"
-gdk-pixbuf = "0.19"
-glib = "0.19"
+gdk-pixbuf = "0.22"
+glib = "0.22"
 gtk = "0.19"
 javascriptcore-rs = { version = "2", features = ["v2_28"] }
 webkit2gtk = { version = "3", features = ["v2_40"] }

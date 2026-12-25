@@ -3,7 +3,7 @@
   "license": "BSD-3-Clause",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@10.34.0",
+  "packageManager": "pnpm@12.30.1",
   "engines": {
     "node": ">=22.0.0"
   },
@@ -27,6 +27,6 @@
     "record-frames": "node ./scripts/record-frames.mjs"
   },
   "devDependencies": {
-    "typescript": "^5.8.3"
+    "typescript": "^7.1.2"
   }
 }

@@ -18,11 +18,11 @@
   },
   "dependencies": {
     "@bouncer/client": "^0.22.0",
-    "@noble/post-quantum": "^0.7.1",
+    "@noble/post-quantum": "^0.8.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "typescript": "^5.8.3",
-    "vitest": "^4.1.0"
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   }
 }
