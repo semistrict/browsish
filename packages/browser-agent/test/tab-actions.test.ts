@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import type { PageCommand } from "@loopin/protocol";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PAGE_RUNTIME_VERSION, type ElementCapture } from "../src/page/runtime-api";
 import type { TabAccessModel } from "../src/platform";
 import { createPageRuntimeClient } from "../src/tabs/page-runtime-client";
@@ -19,9 +20,25 @@ function setup(tabAccess: TabAccessModel, url = "https://github.com/settings/pro
     crops.push(args);
     return "Q1JPUA==";
   };
-  const executor = createTabCommandExecutor(browser.platform, createPageRuntimeClient(browser.platform), crop);
-  return { browser, tab, executor, crops };
+  const { execute } = createTabCommandExecutor(browser.platform, createPageRuntimeClient(browser.platform), crop);
+  const executor = {
+    /** Runs a command to its end on the fake clock. */
+    async execute(tabId: number, command: PageCommand): Promise<TabActionOutcome> {
+      const outcome = execute(tabId, command);
+      await vi.runAllTimersAsync();
+      return outcome;
+    },
+  };
+  return { browser, tab, executor, execute, crops };
 }
+
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 function expectSnapshotOf(outcome: TabActionOutcome, url: string): void {
   expect(outcome).toMatchObject({ ok: true, result: { type: "snapshot", url } });
@@ -267,5 +284,119 @@ describe("page runtime sequencing", () => {
     browser.closeTab(TAB);
     const outcome = await executor.execute(TAB, { type: "browser_hover", element: "Go", ref: "e1" });
     expect(outcome).toMatchObject({ ok: false, error: { code: "TAB_NOT_FOUND" } });
+  });
+});
+
+describe("reporting the page a navigation leads to", () => {
+  const APP = "https://github.com/app";
+
+  /** Draws the page in steps, each `[ms since the document loaded, title, content]`. */
+  function drawInSteps(browser: FakeBrowser, steps: Array<[number, string, string]>): void {
+    const loadedAt = new Map<string, number>();
+    browser.runtime.snapshot = (tab) => {
+      if (!loadedAt.has(tab.url)) loadedAt.set(tab.url, Date.now());
+      const age = Date.now() - loadedAt.get(tab.url)!;
+      const [, title, yaml] = steps.filter(([at]) => at <= age).at(-1)!;
+      return { ok: true, result: { type: "snapshot", url: tab.url, title, yaml } };
+    };
+  }
+
+  const clientRendered: Array<[number, string, string]> = [
+    [0, "Loading | App", "- text: Loading"],
+    [500, "Caches | App", "- heading \"Caches\""],
+    [1_100, "Caches | App", "- button \"Auth Tokens\" [ref=e1]"],
+  ];
+
+  it("waits for a page that draws its title first and its content later", async () => {
+    const { browser, executor } = setup("activeTab");
+    drawInSteps(browser, clientRendered);
+    const outcome = await executor.execute(TAB, { type: "browser_navigate", url: APP });
+    expect(outcome).toEqual({
+      ok: true,
+      result: { type: "snapshot", url: APP, title: "Caches | App", yaml: '- button "Auth Tokens" [ref=e1]' },
+    });
+  });
+
+  it("does the same after a click that navigates", async () => {
+    const { browser, executor } = setup("activeTab");
+    drawInSteps(browser, clientRendered);
+    browser.runtime.click = (tab) => {
+      browser.navigateTab(tab.tabId, APP);
+      return { ok: true };
+    };
+    const outcome = await executor.execute(TAB, { type: "browser_click", element: "App", ref: "e1" });
+    expect(outcome).toMatchObject({ ok: true, result: { url: APP, yaml: expect.stringContaining("Auth Tokens") } });
+  });
+
+  it("does not hold up an action that stays on the page", async () => {
+    const { browser, execute } = setup("activeTab");
+    let ticks = 0;
+    browser.runtime.snapshot = (tab) => ({
+      ok: true,
+      result: { type: "snapshot", url: tab.url, title: "Clock", yaml: `- text: ${ticks++}` },
+    });
+    const startedAt = Date.now();
+    const outcome = execute(TAB, { type: "browser_click", element: "Go", ref: "e1" });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await outcome).toMatchObject({ ok: true });
+    expect(Date.now() - startedAt).toBe(100);
+    expect(browser.callsTo("snapshot")).toHaveLength(1);
+  });
+
+  it("returns a page that never stops changing, and says so", async () => {
+    const { browser, executor } = setup("activeTab");
+    browser.runtime.snapshot = (tab) => ({
+      ok: true,
+      result: { type: "snapshot", url: tab.url, title: "Clock", yaml: `- text: ${Date.now()}` },
+    });
+    const startedAt = Date.now();
+    const outcome = await executor.execute(TAB, { type: "browser_navigate", url: APP });
+    expect(Date.now() - startedAt).toBeLessThan(6_000);
+    expect(outcome).toMatchObject({ ok: true, result: { url: APP, note: expect.stringContaining("still changing") } });
+  });
+
+  it("works with a page whose load never ends, waiting for that load only once", async () => {
+    const { browser, tab, executor } = setup("activeTab");
+    browser.platform.tabs.navigate = async (_tabId, url) => {
+      Object.assign(tab, { url, status: "loading", runtimeVersion: null });
+      browser.emitUpdated(tab, { status: "loading", url });
+    };
+    const startedAt = Date.now();
+    expectSnapshotOf(await executor.execute(TAB, { type: "browser_navigate", url: APP }), APP);
+    // The relays give a command 20 s.
+    expect(Date.now() - startedAt).toBeLessThan(12_000);
+
+    const nextAt = Date.now();
+    expectSnapshotOf(await executor.execute(TAB, { type: "browser_snapshot" }), APP);
+    expect(Date.now() - nextAt).toBe(0);
+
+    // A new load of the tab is waited for again.
+    browser.navigateTab(TAB, `${APP}/next`);
+    expectSnapshotOf(await executor.execute(TAB, { type: "browser_snapshot" }), `${APP}/next`);
+  });
+
+  it("waits for a server that takes long to answer instead of reporting the previous page", async () => {
+    const { browser, tab, executor } = setup("activeTab");
+    browser.platform.tabs.navigate = async (tabId, url) => {
+      // Chrome says the tab is loading at once, but announces the load when the new page commits.
+      tab.status = "loading";
+      setTimeout(() => browser.navigateTab(tabId, url), 13_000);
+    };
+    const startedAt = Date.now();
+    expectSnapshotOf(await executor.execute(TAB, { type: "browser_navigate", url: APP }), APP);
+    expect(Date.now() - startedAt).toBeLessThan(17_000);
+  });
+
+  it("reports lost access when the new page redirects to another origin while it settles", async () => {
+    const { browser, executor } = setup("activeTab");
+    let redirected = false;
+    browser.runtime.snapshot = (tab) => {
+      if (!redirected) {
+        redirected = true;
+        setTimeout(() => browser.navigateTab(TAB, "https://login.example.com/"), 100);
+      }
+      return { ok: true, result: { type: "snapshot", url: tab.url, title: "", yaml: "- text: Redirecting" } };
+    };
+    expectGrantRevoked(await executor.execute(TAB, { type: "browser_navigate", url: APP }));
   });
 });

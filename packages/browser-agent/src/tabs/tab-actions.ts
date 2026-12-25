@@ -17,7 +17,8 @@ import {
 } from "./snapshot-diff";
 import { evaluateInSandbox } from "./sandbox-evaluation";
 import type { PageRuntimeClient } from "./page-runtime-client";
-import { createTabLoadWatcher, NAV_WAIT_TIMEOUT_MS, type TabLoadWatcher } from "./tab-load-watcher";
+import { captureWhenSettled, type CapturedPage, type PageCapture } from "./page-settling";
+import type { TabLoadWatcher } from "./tab-loads";
 import { cropToElement, IMAGE_MIME_TYPES, type CropToElement, type ImageEncoding } from "./viewport-image";
 
 type ScreenshotCommand = Extract<PageCommand, { type: "browser_take_screenshot" }>;
@@ -62,6 +63,16 @@ const backgroundCaptureRefused: TabActionOutcome = {
       "(CLI: --foreground), which briefly switches the user to this tab and back.",
   },
 };
+
+/** Which part of the page a snapshot reads, and whether the page shows that loopin is reading it. */
+interface SnapshotView {
+  onlyInteractive?: boolean;
+  includePatterns?: string[] | null;
+  showIndicator?: boolean;
+}
+
+const STILL_CHANGING_NOTE =
+  "The page was still changing when this snapshot was taken, so parts of it may be missing. If something you expect is not here, wait for its text with `loopin wait --text` (browser_wait_for).";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -160,55 +171,16 @@ export function createTabCommandExecutor(
     },
   });
 
-  const takeSnapshot = async (
+  /** Reads the page as it is right now, in every frame loopin can reach. */
+  const readPage = async (
     tabId: number,
-    onlyInteractive: boolean,
-    includePatterns: string[] | null,
-    showIndicator: boolean,
-    snapshotMode: "full" | "diff" = "full",
-  ): Promise<TabActionOutcome> => {
-    const isFiltered = onlyInteractive || Boolean(includePatterns && includePatterns.length > 0);
-    const finalizeSnapshot = (
-      url: string,
-      title: string,
-      rawYaml: string,
-      note?: string,
-    ): TabActionOutcome => {
-      const prev = lastSnapshotByTab.get(tabId);
-      if (!isFiltered) {
-        lastSnapshotByTab.set(tabId, { url, fullYaml: rawYaml });
-      }
-      if (snapshotMode === "diff" && !isFiltered && prev && prev.url === url) {
-        const diff = diffSnapshotYaml(prev.fullYaml, rawYaml);
-        return {
-          ok: true,
-          result: {
-            type: "snapshot",
-            url,
-            title,
-            yaml: diff.yaml,
-            ...(note ? { note } : {}),
-          },
-        };
-      }
-      const maxChars = isFiltered ? FILTERED_SNAPSHOT_MAX_CHARS : DEFAULT_SNAPSHOT_MAX_CHARS;
-      const compacted = compactSnapshotYaml(rawYaml, maxChars);
-      return {
-        ok: true,
-        result: {
-          type: "snapshot",
-          url,
-          title,
-          yaml: compacted.yaml,
-          ...(note ? { note } : {}),
-        },
-      };
-    };
-
+    { onlyInteractive = false, includePatterns = null, showIndicator = false }: SnapshotView,
+  ): Promise<PageCapture> => {
     if (!runtime.supportsMultiFrame) {
       const single = await runtime.call(tabId, "snapshot", [onlyInteractive, includePatterns, showIndicator]);
-      if (!single.ok || single.result.type !== "snapshot") return single;
-      return finalizeSnapshot(single.result.url, single.result.title, single.result.yaml, single.result.note);
+      if (!single.ok) return single;
+      if (single.result.type !== "snapshot") throw new Error("The page runtime returned no snapshot.");
+      return { ok: true, page: single.result };
     }
 
     const frameIds = await runtime.ensureAllFrames(tabId);
@@ -254,52 +226,62 @@ export function createTabCommandExecutor(
     });
     table.ancestorsByFrameId = stitched.ancestorsByFrameId;
     options.onBlockedIframes?.(tabId, stitched.blockedOrigins);
-
-    return finalizeSnapshot(stitched.url, stitched.title, stitched.yaml, stitched.note);
+    return { ok: true, page: stitched };
   };
 
-  const freshSnapshot = async (tabId: number, mode: "full" | "diff" = "full"): Promise<TabActionOutcome> => {
+  const capturePage = async (tabId: number, view: SnapshotView = {}): Promise<PageCapture> => {
     try {
-      return await takeSnapshot(tabId, false, null, false, mode);
+      return await readPage(tabId, view);
     } catch (err) {
-      return failure(err);
+      return {
+        ok: false,
+        error: platform.classifyError(err),
+        documentReplaced: platform.isTransientNavigationError(err),
+      };
     }
   };
 
-  /** Snapshot after a page action, retrying once if the document was replaced mid-call. */
-  const snapshotAfterAction = async (
+  /** Turns a captured page into the command's result: what changed since the last one, or all of it. */
+  const reportPage = (
     tabId: number,
-    watcher: TabLoadWatcher,
-    mode: "full" | "diff",
-  ): Promise<TabActionOutcome> => {
-    try {
-      return await takeSnapshot(tabId, false, null, false, mode);
-    } catch (err) {
-      if (!platform.isTransientNavigationError(err)) return failure(err);
-    }
-    await watcher.waitIfLoading(NAV_WAIT_TIMEOUT_MS);
-    await sleep(60);
-    return freshSnapshot(tabId, "full");
+    { url, title, yaml: rawYaml, note }: CapturedPage,
+    { mode = "full", filtered = false }: { mode?: "full" | "diff"; filtered?: boolean } = {},
+  ): TabActionOutcome => {
+    const previous = lastSnapshotByTab.get(tabId);
+    if (!filtered) lastSnapshotByTab.set(tabId, { url, fullYaml: rawYaml });
+    const { yaml } =
+      mode === "diff" && !filtered && previous?.url === url
+        ? diffSnapshotYaml(previous.fullYaml, rawYaml)
+        : compactSnapshotYaml(rawYaml, filtered ? FILTERED_SNAPSHOT_MAX_CHARS : DEFAULT_SNAPSHOT_MAX_CHARS);
+    return { ok: true, result: { type: "snapshot", url, title, yaml, ...(note ? { note } : {}) } };
   };
 
-  const afterActionSnapshot = async (
-    tabId: number,
-    watcher: TabLoadWatcher,
-    actionKind: ActivityKind,
-    actionLabel: string,
-  ): Promise<TabActionOutcome> => {
-    await sleep(40);
-    const waitedForLoad = await watcher.waitIfLoading(NAV_WAIT_TIMEOUT_MS);
-    const navigatedSamePage = waitedForLoad || watcher.didStartLoading();
+  const takeSnapshot = async (tabId: number, mode: "full" | "diff"): Promise<TabActionOutcome> => {
+    const capture = await capturePage(tabId);
+    return capture.ok ? reportPage(tabId, capture.page, { mode }) : { ok: false, error: capture.error };
+  };
 
-    const snap = await snapshotAfterAction(tabId, watcher, navigatedSamePage ? "full" : "diff");
-    if (snap.ok && navigatedSamePage) {
-      // Re-sync the top pill on the newly loaded document so recent activity stays visible.
-      await runtime.syncRecentActivity(tabId, actionKind, Date.now(), actionLabel);
-      return snap;
+  /**
+   * Reports the page a navigation led to, once it has loaded and stopped changing. `startedAt` is
+   * when the command began, since the wait has to end before the command itself times out.
+   */
+  const reportArrival = async (
+    tabId: number,
+    { kind, label, startedAt }: { kind: ActivityKind; label: string; startedAt: number },
+    crossOrigin: { url?: string; prefix: string },
+  ): Promise<TabActionOutcome> => {
+    const { capture, settled } = await captureWhenSettled(() => capturePage(tabId), startedAt);
+    if (!capture.ok) {
+      const failed: TabActionOutcome = { ok: false, error: capture.error };
+      return lostAccess(failed) ? crossOriginNavigated(crossOrigin.url, crossOrigin.prefix) : failed;
     }
-    if (lostAccess(snap)) return crossOriginNavigated(undefined, "Action navigated");
-    return snap;
+    // Re-sync the top pill on the newly loaded document so recent activity stays visible.
+    await runtime.syncRecentActivity(tabId, kind, Date.now(), label);
+    const { page } = capture;
+    return reportPage(
+      tabId,
+      settled ? page : { ...page, note: [STILL_CHANGING_NOTE, page.note].filter(Boolean).join("\n") },
+    );
   };
 
   /** Runs a page action that may navigate, then reports the resulting page. */
@@ -309,11 +291,26 @@ export function createTabCommandExecutor(
     label: string,
     act: () => Promise<TabActionOutcome | { ok: true }>,
   ): Promise<TabActionOutcome> => {
-    const watcher = createTabLoadWatcher(platform.tabs, tabId);
+    const startedAt = Date.now();
+    const watcher = runtime.loads.watch(tabId);
     try {
       const res = await act();
       if (!res.ok) return res;
-      return await afterActionSnapshot(tabId, watcher, kind, label);
+
+      await sleep(40);
+      await watcher.waitIfLoading();
+      if (!watcher.didNavigate()) {
+        const capture = await capturePage(tabId);
+        // The action may navigate only now, while its page is being read.
+        const navigating = watcher.didNavigate() || (!capture.ok && capture.documentReplaced);
+        if (!navigating) {
+          if (capture.ok) return reportPage(tabId, capture.page, { mode: "diff" });
+          const failed: TabActionOutcome = { ok: false, error: capture.error };
+          return lostAccess(failed) ? crossOriginNavigated(undefined, "Action navigated") : failed;
+        }
+        await watcher.waitIfLoading();
+      }
+      return await reportArrival(tabId, { kind, label, startedAt }, { prefix: "Action navigated" });
     } finally {
       watcher.dispose();
     }
@@ -327,18 +324,13 @@ export function createTabCommandExecutor(
     start: () => Promise<TabActionOutcome | { ok: true }>,
     crossOrigin: { url?: string; prefix: string },
   ): Promise<TabActionOutcome> => {
-    const watcher = createTabLoadWatcher(platform.tabs, tabId);
+    const startedAt = Date.now();
+    const watcher = runtime.loads.watch(tabId);
     try {
       const started = await start();
       if (!started.ok) return started;
       await watcher.waitForNavigation();
-      const snap = await freshSnapshot(tabId);
-      if (snap.ok) {
-        await runtime.syncRecentActivity(tabId, kind, Date.now(), label);
-        return snap;
-      }
-      if (lostAccess(snap)) return crossOriginNavigated(crossOrigin.url, crossOrigin.prefix);
-      return snap;
+      return await reportArrival(tabId, { kind, label, startedAt }, crossOrigin);
     } finally {
       watcher.dispose();
     }
@@ -541,9 +533,9 @@ export function createTabCommandExecutor(
     const timeoutSec = time !== null && time > 0 ? Math.min(30, time) : 8;
     const deadline = Date.now() + timeoutSec * 1_000;
     const timeoutWithContext = async (baseMessage: string): Promise<TabActionOutcome> => {
-      const snap = await freshSnapshot(tabId, "diff").catch(() => null);
+      const snap = await takeSnapshot(tabId, "diff");
       const preview =
-        snap && snap.ok && snap.result.type === "snapshot" && snap.result.yaml
+        snap.ok && snap.result.type === "snapshot" && snap.result.yaml
           ? `\nCurrent page state:\n${snap.result.yaml.slice(0, 2000)}`
           : "";
       return {
@@ -578,17 +570,12 @@ export function createTabCommandExecutor(
     const { kind, label } = classifyCommand(command);
 
     switch (command.type) {
-      case "browser_snapshot":
-        try {
-          return await takeSnapshot(
-            tabId,
-            command.onlyInteractive ?? false,
-            command.includePatterns ?? null,
-            true,
-          );
-        } catch (err) {
-          return failure(err);
-        }
+      case "browser_snapshot": {
+        const { onlyInteractive, includePatterns } = command;
+        const capture = await capturePage(tabId, { onlyInteractive, includePatterns, showIndicator: true });
+        if (!capture.ok) return { ok: false, error: capture.error };
+        return reportPage(tabId, capture.page, { filtered: Boolean(onlyInteractive || includePatterns?.length) });
+      }
 
       case "browser_click":
         return pageAction(tabId, kind, label, async () => {
@@ -743,7 +730,7 @@ export function createTabCommandExecutor(
               command.textGone ?? null,
             ]);
         if (!res.ok) return res;
-        return freshSnapshot(tabId, "diff");
+        return takeSnapshot(tabId, "diff");
       }
 
       case "browser_evaluate": {

@@ -11,7 +11,6 @@ import { createSerialQueue } from "../serial-queue";
 import { getRecentActivityKind } from "../state/activity";
 import { isAgentActive, type LocalAttachedTab, type TabDescriptor } from "../state/store";
 import type { PageRuntimeClient } from "../tabs/page-runtime-client";
-import { waitIfTabCurrentlyLoading } from "../tabs/tab-load-watcher";
 import type { Connection } from "./connection";
 import type { AgentContext } from "./context";
 import type { ActivityIndicators } from "./indicators";
@@ -523,7 +522,7 @@ export function createSharedTabs(
       });
       if (opened?.pendingSiteAccess?.stage !== "loading") return opened;
 
-      await waitIfTabCurrentlyLoading(platform.tabs, opened.tabId);
+      await runtime.loads.waitIfLoading(opened.tabId);
       return exclusive(async () => {
         const { attachedTabs } = await store.read();
         const tab = attachedTabs.find((t) => t.tabId === opened.tabId);

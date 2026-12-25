@@ -9,9 +9,9 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:f
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { chromium, type BrowserContext, type Worker } from "playwright-core";
 import { build } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { buildExtension, grantOrigins, launchExtension, triggerRealActiveTab } from "./support/extension";
 import {
   PAGE_RUNTIME_VERSION,
   stitchFrameSnapshots,
@@ -96,73 +96,11 @@ async function startFixtureServers(): Promise<FixtureServers> {
   };
 }
 
-async function launchExtension(extPath: string): Promise<{
-  ctx: BrowserContext;
-  sw: Worker;
-  extId: string;
-  cleanup: () => Promise<void>;
-}> {
-  const userDataDir = mkdtempSync(join(tmpdir(), "loopin-ext-profile-"));
-  const ctx = await chromium.launchPersistentContext(userDataDir, {
-    channel: "chromium",
-    headless: true,
-    args: [
-      `--disable-extensions-except=${extPath}`,
-      `--load-extension=${extPath}`,
-      "--enable-unsafe-extension-debugging",
-      "--no-sandbox",
-    ],
-  });
-  let [sw] = ctx.serviceWorkers();
-  if (!sw) sw = await ctx.waitForEvent("serviceworker", { timeout: 15_000 });
-  const extId = new URL(sw.url()).host;
-  return {
-    ctx,
-    sw,
-    extId,
-    async cleanup() {
-      await ctx.close();
-      rmSync(userDataDir, { recursive: true, force: true });
-    },
-  };
-}
-
-async function triggerRealActiveTab(ctx: BrowserContext, extId: string, pageUrl: string): Promise<void> {
-  const browser = ctx.browser();
-  if (!browser) throw new Error("Browser handle unavailable");
-  const browserCdp = await browser.newBrowserCDPSession();
-  try {
-    const { targetInfos } = (await browserCdp.send("Target.getTargets", {
-      filter: [{ type: "tab" }],
-    })) as { targetInfos: Array<{ targetId: string; type: string; url: string }> };
-    const tabTarget = targetInfos.find((t) => t.type === "tab" && t.url === pageUrl);
-    if (!tabTarget) {
-      throw new Error(`No tab target for ${pageUrl}; got ${JSON.stringify(targetInfos)}`);
-    }
-    await browserCdp.send("Extensions.triggerAction", { id: extId, targetId: tabTarget.targetId });
-  } finally {
-    await browserCdp.detach();
-  }
-}
-
 let builtExtDir: string;
 let fixtures: FixtureServers;
 
 beforeAll(async () => {
-  const root = resolve(import.meta.dirname, "..");
-  builtExtDir = mkdtempSync(join(tmpdir(), "loopin-ext-e2e-build-"));
-  await build({
-    root,
-    configFile: join(root, "vite.config.ts"),
-    logLevel: "silent",
-    build: { outDir: builtExtDir, emptyOutDir: true, sourcemap: false },
-  });
-  await build({
-    root,
-    configFile: join(root, "vite.page-runtime.config.ts"),
-    logLevel: "silent",
-    build: { outDir: builtExtDir, emptyOutDir: false, sourcemap: false },
-  });
+  builtExtDir = await buildExtension();
   fixtures = await startFixtureServers();
 }, 60_000);
 
@@ -317,14 +255,7 @@ describe("Real Chrome extension E2E (--load-extension in Chromium)", () => {
       const grantedExtDir = mkdtempSync(join(tmpdir(), "loopin-ext-granted-"));
       try {
         cpSync(builtExtDir, grantedExtDir, { recursive: true });
-        const manifestPath = join(grantedExtDir, "manifest.json");
-        const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
-        manifest.host_permissions = [
-          `${fixtures.topOrigin}/*`,
-          `${fixtures.midOrigin}/*`,
-          `${fixtures.innerOrigin}/*`,
-        ];
-        writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+        grantOrigins(grantedExtDir, [fixtures.topOrigin, fixtures.midOrigin, fixtures.innerOrigin]);
 
         const { ctx, sw, cleanup } = await launchExtension(grantedExtDir);
         try {
