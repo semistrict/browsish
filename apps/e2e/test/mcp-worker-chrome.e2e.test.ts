@@ -842,8 +842,8 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
         // With the user on another tab, a screenshot takes them away only when told to, and returns them.
         await ctx.pages().find((p) => p.url() === target)!.bringToFront();
         await expect.poll(() => newestTabIsShown(sw)).toBe(true);
-        const selected = await callMcpTool(mcpClient, "browser_snapshot", { tab: pageTab });
-        expect(selected.text).toContain(`Page URL: ${topUrl}`);
+        const reselected = await callMcpTool(mcpClient, "browser_snapshot", { tab: pageTab });
+        expect(reselected.text).toContain(`Page URL: ${topUrl}`);
         const refused = await callMcpTool(mcpClient, "browser_take_screenshot");
         expect(refused.isError).toBe(true);
         expect(refused.text).toContain("foreground: true");
