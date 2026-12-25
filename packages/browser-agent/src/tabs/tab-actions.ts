@@ -24,7 +24,7 @@ import {
   type CapturedPage,
   type PageCapture,
 } from "./page-settling";
-import { TEXT_WAIT_DEFAULT_SEC, waitForText } from "./text-wait";
+import { captureWhenMatched, TEXT_WAIT_DEFAULT_SEC, waitForText, type HasText } from "./text-wait";
 import type { TabLoadWatcher } from "./tab-loads";
 import { cropToElement, IMAGE_MIME_TYPES, type CropToElement, type ImageEncoding } from "./viewport-image";
 
@@ -133,7 +133,7 @@ export function createTabCommandExecutor(
 
   return {
     async execute(tabId, command, { share = new AbortController().signal, validateShare } = {}) {
-      const run = createCommandRun(platform, runtime.during(share), share, state, options);
+      const run = createCommandRun(platform, runtime.during(share, Date.now() + SETTLE_COMMAND_DEADLINE_MS), share, state, options);
       return untilShareEnds(share, async () => {
         try {
           return await run(tabId, command, validateShare);
@@ -368,13 +368,15 @@ function createCommandRun(
   };
 
   /** Tells whether any frame of a tab shows a text, or null while a new page replaces the one asked. */
-  const hasTextIn = (tabId: number) => async (needle: string): Promise<boolean | null> => {
+  const hasTextIn = (tabId: number): HasText => async (needle) => {
     try {
       const frameIds = await runtime.ensureAllFrames(tabId);
       const checks = await Promise.all(
         frameIds.map(async (frameId) => {
           try {
-            return (await runtime.callInFrame(tabId, frameId, "hasText", [needle])) === true;
+            const shows = await runtime.callInFrame(tabId, frameId, "hasText", [needle]);
+            // Anything else is a failure to ask, as when the page was replaced and has no runtime yet.
+            return typeof shows === "boolean" ? shows : null;
           } catch (err) {
             // Subframes come and go. Without the top frame there is no page to ask.
             if (frameId === 0) throw err;
@@ -382,7 +384,8 @@ function createCommandRun(
           }
         }),
       );
-      return checks.some(Boolean);
+      if (checks.includes(true)) return true;
+      return checks[frameIds.indexOf(0)] === null ? null : false;
     } catch (err) {
       if (platform.isTransientNavigationError(err)) return null;
       throw err;
@@ -410,39 +413,28 @@ function createCommandRun(
     startedAt: number,
     wait: TextWait | null | undefined,
   ): Promise<{ capture: PageCapture; notes: string[]; textMatched?: boolean }> => {
-    const captureSettled = async () => {
-      const { capture, settled } = await captureWhenSettled(() => capturePage(tabId), startedAt);
-      return { capture, notes: settled ? [] : [STILL_CHANGING_NOTE] };
-    };
-    if (!wait) return captureSettled();
+    const capture = () => capturePage(tabId);
+    if (!wait) {
+      const { capture: last, settled } = await captureWhenSettled(capture, startedAt);
+      return { capture: last, notes: settled ? [] : [STILL_CHANGING_NOTE] };
+    }
 
-    const captureNow = async (): Promise<PageCapture> => {
-      const capture = await capturePage(tabId);
-      return !capture.ok && capture.documentReplaced ? (await captureSettled()).capture : capture;
-    };
     const waitingSince = Date.now();
     const deadline = Math.min(
       waitingSince + (wait.time ?? TEXT_WAIT_DEFAULT_SEC) * 1_000,
       startedAt + SETTLE_COMMAND_DEADLINE_MS,
     );
-    const hasText = hasTextIn(tabId);
     await indicateTextWait(tabId, wait);
     try {
-      for (;;) {
-        const missed = await waitForText(wait, hasText, deadline);
-        if (missed !== null) {
-          const waited = Math.max(1, Math.round((Date.now() - waitingSince) / 1_000));
-          const note = `Waited ${waited}s without success for ${missed}. This is the page as it is now.`;
-          return { capture: await captureNow(), notes: [note], textMatched: false };
-        }
-        if (wait.text) return { capture: await captureNow(), notes: [], textMatched: true };
-
-        // A page may show the text only a moment after it loads, and what replaces it comes in steps.
-        const settled = await captureSettled();
-        if (!settled.capture.ok || (await hasText(wait.textGone!)) === false) {
-          return { ...settled, textMatched: true };
-        }
-      }
+      const { capture: last, unmet, settled } = await captureWhenMatched(
+        wait,
+        { capture, hasText: hasTextIn(tabId) },
+        deadline,
+      );
+      if (unmet === null) return { capture: last, notes: settled ? [] : [STILL_CHANGING_NOTE], textMatched: true };
+      const waited = Math.max(1, Math.round((deadline - waitingSince) / 1_000));
+      const note = `Waited ${waited}s without success for ${unmet}. This is the page as it is now.`;
+      return { capture: last, notes: [note], textMatched: false };
     } catch (err) {
       return { capture: { ok: false, error: platform.classifyError(err) }, notes: [] };
     }

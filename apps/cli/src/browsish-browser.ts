@@ -88,6 +88,13 @@ export function extractSnapshotYaml(text: string): string {
   return text.trim();
 }
 
+/** The address and title that @playwright/mcp's Markdown response names, which are those after the action. */
+function extractPageInfo(text: string): { url?: string; title?: string } {
+  const url = text.match(/^- Page URL: (.+)$/m)?.[1]?.trim();
+  const title = text.match(/^- Page Title: (.+)$/m)?.[1]?.trim();
+  return { ...(url && { url }), ...(title && { title }) };
+}
+
 /** Extracts the Result section from @playwright/mcp's browser_evaluate text output as JSON. */
 function extractEvaluateValueJson(text: string): string {
   const section = text.match(/###\s*Result\s*\n([\s\S]*?)(?:\n###\s|$)/i);
@@ -339,15 +346,35 @@ export class BrowsishBrowserBridge {
   ): Promise<TabCommandResult | CommandError> {
     const wait = pageTextWait(command);
     if (!wait || acted.type !== "snapshot") return acted;
-    const { text, textGone, time } = wait;
-    const waited = await this.callTool("browser_wait_for", { text, textGone, time: time ?? 8 });
+    const deadline = Date.now() + (wait.time ?? 8) * 1_000;
+    // The tool returns once either text is as asked, so each is a call. The text to appear is first:
+    // it tells the resulting page, on which the other one then has to be gone.
+    const steps = [
+      ...(wait.text ? [{ args: { text: wait.text }, what: `text to appear: "${wait.text}"` }] : []),
+      ...(wait.textGone ? [{ args: { textGone: wait.textGone }, what: `text to disappear: "${wait.textGone}"` }] : []),
+    ];
+    let missed: string | undefined;
+    for (const { args, what } of steps) {
+      const time = Math.max(1, Math.ceil((deadline - Date.now()) / 1_000));
+      const waited = await this.callTool("browser_wait_for", { ...args, time });
+      if (!waited.isError) continue;
+      const reason = extractText(waited);
+      if (!/TimeoutError|Timeout \d+ms exceeded/i.test(reason)) {
+        return {
+          code: "EXECUTION_FAILED",
+          message: `The command itself was carried out, so do not repeat it, but waiting for ${what} failed: ${reason || "unknown error"}`,
+        };
+      }
+      missed = what;
+      break;
+    }
     const page = await this.dispatchTabCommand({ type: "browser_snapshot" }, tab);
-    if ("code" in page || page.type !== "snapshot") return page;
-    const { url, title } = acted;
-    if (!waited.isError) return { ...page, url, title, textMatched: true };
-    const what = [text && `"${text}" to appear`, textGone && `"${textGone}" to disappear`].filter(Boolean).join(" and ");
-    const note = `Waited without success for ${what}. This is the page as it is now.`;
-    return { ...page, url, title, textMatched: false, note };
+    if ("code" in page) {
+      return { ...page, message: `The command itself was carried out, so do not repeat it. ${page.message}` };
+    }
+    if (page.type !== "snapshot") return page;
+    if (!missed) return { ...page, textMatched: true };
+    return { ...page, textMatched: false, note: `Waited without success for ${missed}. This is the page as it is now.` };
   }
 
   private async dispatchTabCommand(
@@ -361,6 +388,7 @@ export class BrowsishBrowserBridge {
       type: "snapshot",
       url: fallbackUrl,
       title: fallbackTitle,
+      ...extractPageInfo(text),
       yaml: extractSnapshotYaml(text),
       ...(text ? {} : { note: fallbackNote }),
     });
@@ -379,6 +407,7 @@ export class BrowsishBrowserBridge {
           type: "snapshot",
           url: fallbackUrl,
           title: fallbackTitle,
+          ...extractPageInfo(text),
           yaml,
         };
       }
@@ -456,6 +485,7 @@ export class BrowsishBrowserBridge {
           type: "snapshot",
           url: command.url,
           title: fallbackTitle,
+          ...extractPageInfo(text),
           yaml,
         };
       }
@@ -468,6 +498,7 @@ export class BrowsishBrowserBridge {
           type: "snapshot",
           url: fallbackUrl,
           title: fallbackTitle,
+          ...extractPageInfo(text),
           yaml: extractSnapshotYaml(text),
         };
       }
@@ -485,6 +516,7 @@ export class BrowsishBrowserBridge {
           type: "snapshot",
           url: fallbackUrl,
           title: fallbackTitle,
+          ...extractPageInfo(snapText),
           yaml: extractSnapshotYaml(snapText),
         };
       }

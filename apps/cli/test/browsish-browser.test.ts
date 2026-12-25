@@ -138,10 +138,14 @@ describe("Native Browsish browser access in loopin CLI", () => {
         }
 
         if (name === "browser_wait_for") {
-          if (args.text !== "Never") return ok("Waited");
-          return Response.json({
-            jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: "TimeoutError" }], isError: true },
+          const fail = (text: string) => Response.json({
+            jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text }], isError: true },
           });
+          if (args.text === "Never") return fail("TimeoutError: locator.waitFor: Timeout 8000ms exceeded.");
+          if (args.text === "Blocked") return fail("Error: the tab shows a modal dialog");
+          // The click led to another page, which shows the text by now.
+          tabs = tabs.map((t) => (t.tab_id === activeTabId ? { ...t, url: "https://example.com/saved", title: "Saved" } : t));
+          return ok("Waited");
         }
 
         if (name === "browser_evaluate") {
@@ -242,19 +246,30 @@ describe("Native Browsish browser access in loopin CLI", () => {
     ).toBe(0);
     expect(clickOut.join("\n")).toContain("Clicked e2");
 
-    // With a text to wait for, the click reports the page once the text is there, or says that it is not.
-    for (const [text, expected] of [["Saved", 'button "Save"'], ["Never", 'Waited without success for "Never" to appear']]) {
-      const waitOut: string[] = [];
-      expect(
-        await runCli(["click", "e2", "--text", text!], {
-          store,
-          fetchImpl: mockFetch,
-          io: { stdout: (s) => waitOut.push(s), stderr: () => {} },
-        }),
-      ).toBe(0);
-      expect(waitOut.join("\n")).toContain(expected);
-      expect(mcpCalls).toContainEqual({ name: "browser_wait_for", arguments: { text, time: 8 } });
-    }
+    // With a text to wait for, the click reports the page it led to, or says what went wrong.
+    const clickAndWait = async (...flags: string[]) => {
+      const out: string[] = [];
+      const code = await runCli(["click", "e2", ...flags], {
+        store,
+        fetchImpl: mockFetch,
+        io: { stdout: (s) => out.push(s), stderr: (s) => out.push(s) },
+      });
+      return { code, out: out.join("\n") };
+    };
+    const before = tabs;
+    const never = await clickAndWait("--text", "Never");
+    expect(never).toMatchObject({ code: 0, out: expect.stringContaining('without success for text to appear: "Never"') });
+    const blocked = await clickAndWait("--text", "Blocked");
+    expect(blocked).toMatchObject({ code: 1, out: expect.stringMatching(/do not repeat it.*modal dialog/) });
+    mcpCalls.length = 0;
+    const saved = await clickAndWait("--text", "Saved", "--text-gone", "Saving", "--time", "5");
+    expect(saved).toMatchObject({ code: 0, out: expect.stringContaining('heading "Saved"') });
+    expect(saved.out).toContain("https://example.com/saved");
+    expect(saved.out).not.toContain("without success");
+    expect(mcpCalls.filter(({ name }) => name === "browser_wait_for").map((call) => call.arguments)).toEqual([
+      { text: "Saved", time: 5 }, { textGone: "Saving", time: 5 },
+    ]);
+    tabs = before;
 
     const evalOut: string[] = [];
     expect(

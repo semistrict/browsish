@@ -430,6 +430,71 @@ describe("reporting the page a navigation leads to", () => {
       expect(Date.now() - startedAt).toBeLessThan(ms + 1_000);
     });
 
+    it("holds the page to the time given, also once the text was gone for a moment", async () => {
+      const { browser, executor } = setup("activeTab");
+      showText(browser, (age) => (age < 300 ? "" : age < 1_500 ? "Loading" : "Ready"));
+      const outcome = await executor.execute(TAB, { type: "browser_navigate", url: APP, textGone: "Loading", time: 1 });
+      expect(outcome).toMatchObject({ ok: true, result: { textMatched: false, yaml: "- text: Loading" } });
+    });
+
+    it("wants both texts as asked on the same page", async () => {
+      const { browser, executor } = setup("activeTab");
+      showText(browser, (age) => (age < 1_000 ? "Start" : age < 3_000 ? "Loading, Ready" : "Ready"));
+      const wait = { text: "Ready", textGone: "Loading" };
+      const outcome = await executor.execute(TAB, { type: "browser_click", element: "Go", ref: "e1", ...wait });
+      expect(outcome).toMatchObject({ ok: true, result: { textMatched: true, yaml: "- text: Ready" } });
+
+      showText(browser, () => "Loading, Ready");
+      const never = await executor.execute(TAB, { type: "browser_navigate", url: APP, ...wait });
+      expect(never).toMatchObject({ ok: true, result: { textMatched: false } });
+    });
+
+    it("does not take the text of a page that is replaced while it is captured for that of the next", async () => {
+      const { browser, executor } = setup("activeTab");
+      const NEXT = `${APP}/signing-in`;
+      browser.runtime.hasText = (tab) => tab.url === APP;
+      browser.runtime.snapshot = (tab) => {
+        if (tab.url === APP) browser.navigateTab(TAB, NEXT);
+        return { ok: true, result: { type: "snapshot", url: tab.url, title: "App", yaml: "- text: Signing in" } };
+      };
+      const outcome = await executor.execute(TAB, { type: "browser_navigate", url: APP, text: "Ready" });
+      expect(outcome).toMatchObject({ ok: true, result: { url: NEXT, textMatched: false } });
+    });
+
+    it.each(["browser_navigate", "browser_wait_for"] as const)("never takes a failure to ask for absence (%s)", async (type) => {
+      const { browser, executor } = setup("activeTab");
+      const askedAt = Date.now();
+      browser.runtime.hasText = () =>
+        Date.now() - askedAt < 1_000
+          ? { ok: false, error: { code: "EXECUTION_FAILED", message: "runtime missing" } }
+          : Date.now() - askedAt < 3_000;
+      browser.platform.scripting.ensureAllFrames = async (tabId, version) => {
+        await browser.platform.scripting.ensureRuntime(tabId, version);
+        return [0];
+      };
+      browser.runtime.snapshotFrame = (tab) => ({ ok: false, error: { code: "EXECUTION_FAILED", message: tab.url } });
+      await executor.execute(TAB, type === "browser_navigate" ? { type, url: APP, textGone: "Loading" } : { type, textGone: "Loading" });
+      expect(Date.now() - askedAt).toBeGreaterThanOrEqual(3_000);
+    });
+
+    it("answers in time when a page that never finishes loading arrives during the wait", async () => {
+      const { browser, tab, executor } = setup("activeTab");
+      showText(browser, () => "Loading");
+      browser.runtime.click = () => {
+        setTimeout(() => {
+          Object.assign(tab, { url: APP, status: "loading", runtimeVersion: null });
+          browser.emitUpdated(tab, { status: "loading", url: APP });
+        }, 12_000);
+        return { ok: true };
+      };
+      const startedAt = Date.now();
+      const outcome = await executor.execute(TAB, {
+        type: "browser_click", element: "Pay", ref: "e1", text: "Paid", time: 15,
+      });
+      expect(outcome).toMatchObject({ ok: true, result: { url: APP, textMatched: false } });
+      expect(Date.now() - startedAt).toBeLessThan(18_000);
+    });
+
     it("answers within the relays' 20 s, however slow the page and long the wait", async () => {
       const { browser, tab, executor } = setup("activeTab");
       showText(browser, () => "Loading");

@@ -1305,7 +1305,7 @@ export class LoopinRelayClient {
 
     if (rpcRes.type === "tab:command:result") {
       // The relay is blind, so no one checked the browser's release before sending.
-      const outdated = outdatedAgentError(command as TabCommand, rpcRes.result);
+      const outdated = outdatedAgentError(command as TabCommand, rpcRes.result, rpcRes.shareId);
       if (outdated) return { ok: false, error: outdated };
       // A closed or unshared tab is never selected. If it was, it stays so: the next command then
       // fails instead of reaching another tab.

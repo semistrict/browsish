@@ -372,9 +372,14 @@ export function explainInvalidCommand(command: AgentCommand, error: CommandError
 /**
  * Checks that `result` shows the agent ran `command` as sent, for callers that cannot tell the
  * agent's release beforehand (the end-to-end encrypted relay hides it): a release too old for an
- * option drops it and answers without it. Returns the error to report instead, or `null`.
+ * option drops it and answers without it. Returns the error to report instead, or `null`. `shareId`
+ * names the tab it ran in.
  */
-export function outdatedAgentError(command: TabCommand, result: TabCommandResult): CommandError | null {
+export function outdatedAgentError(
+  command: TabCommand,
+  result: TabCommandResult,
+  shareId: string,
+): CommandError | null {
   const requirement = commandRequirement(command);
   if (!requirement) return null;
   if (pageTextWait(command)) {
@@ -383,8 +388,8 @@ export function outdatedAgentError(command: TabCommand, result: TabCommandResult
     return {
       code,
       message:
-        `${message} The command itself was carried out, only without waiting, so do not repeat it: ` +
-        "run loopin wait (browser_wait_for) now to wait for the text.",
+        `${message} The command itself was carried out in tab=${shareId}, only without waiting, so do not repeat it. ` +
+        `Select that tab and wait for the text there: loopin wait --tab ${shareId} (browser_wait_for).`,
     };
   }
   const honored =

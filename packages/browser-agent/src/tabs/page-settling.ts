@@ -9,7 +9,7 @@ export const PAGE_QUIET_MS = 750;
 const POLL_INTERVAL_MS = 250;
 /** How long to wait for a page that keeps changing (a clock, a carousel, a feed). */
 export const SETTLE_TIMEOUT_MS = 5_000;
-/** When a command must stop settling to answer within the 20 s that the relays allow it. */
+/** When a command must stop waiting for the page to answer within the 20 s that the relays allow it. */
 export const SETTLE_COMMAND_DEADLINE_MS = 16_000;
 
 /** A page as read by a snapshot, before it is shortened or compared for the agent. */
@@ -27,7 +27,8 @@ export type PageCapture =
   /** `documentReplaced`: the page navigated while it was read, so reading it again may work. */
   | { ok: false; error: CommandError; documentReplaced?: boolean };
 
-const isSamePage = (a: PageCapture, b: PageCapture): boolean =>
+/** Whether two captures show the agent the same page. */
+export const isSamePage = (a: PageCapture, b: PageCapture): boolean =>
   a.ok && b.ok && a.page.url === b.page.url && a.page.title === b.page.title && a.page.yaml === b.page.yaml;
 
 /**

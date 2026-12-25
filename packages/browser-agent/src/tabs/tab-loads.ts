@@ -14,7 +14,7 @@ export interface TabLoadWatcher {
   /** Waits for a navigation that was just started to load. */
   waitForNavigation(): Promise<void>;
   /** Waits out a load in progress, if there is one. */
-  waitIfLoading(): Promise<void>;
+  waitIfLoading(timeoutMs?: number): Promise<void>;
   dispose(): void;
 }
 
@@ -25,7 +25,8 @@ export interface TabLoadWatcher {
  */
 export interface TabLoads {
   watch(tabId: number): TabLoadWatcher;
-  waitIfLoading(tabId: number): Promise<void>;
+  /** Waits out a load in progress, but not past `until`. */
+  waitIfLoading(tabId: number, until?: number): Promise<void>;
 }
 
 export function createTabLoads(tabs: BrowserTabs): TabLoads {
@@ -106,10 +107,10 @@ export function createTabLoads(tabs: BrowserTabs): TabLoads {
 
     const loaded = () => removed || status === "complete";
 
-    const waitForLoad = async (): Promise<void> => {
-      if (await waitUntil(loaded, LOAD_TIMEOUT_MS)) return;
+    const waitForLoad = async (timeoutMs = LOAD_TIMEOUT_MS): Promise<void> => {
+      if (await waitUntil(loaded, timeoutMs)) return;
       // Without a commit, the tab still shows the previous page: the new one is late, not stalled.
-      if (status === "loading") markStalled(tabId);
+      if (status === "loading" && timeoutMs >= LOAD_TIMEOUT_MS) markStalled(tabId);
     };
 
     return {
@@ -120,7 +121,7 @@ export function createTabLoads(tabs: BrowserTabs): TabLoads {
         if (status === "loading" || (await isLoading(tabId))) await waitForLoad();
       },
 
-      async waitIfLoading() {
+      async waitIfLoading(timeoutMs) {
         if (status === null) {
           if (!(await isLoading(tabId))) return;
           if (
@@ -131,7 +132,7 @@ export function createTabLoads(tabs: BrowserTabs): TabLoads {
           }
           navigated = true;
         }
-        await waitForLoad();
+        await waitForLoad(timeoutMs);
       },
 
       dispose: unfollow,
@@ -141,11 +142,13 @@ export function createTabLoads(tabs: BrowserTabs): TabLoads {
   return {
     watch,
 
-    async waitIfLoading(tabId) {
-      if (stalled.has(tabId)) return;
+    async waitIfLoading(tabId, until = Infinity) {
+      const timeoutMs = Math.min(LOAD_TIMEOUT_MS, until - Date.now());
+      if (stalled.has(tabId) || timeoutMs <= 0) return;
       const watcher = watch(tabId);
       try {
-        await watcher.waitIfLoading();
+        await watcher.waitIfLoading(timeoutMs);
+        if (timeoutMs < LOAD_TIMEOUT_MS) return;
         // Whatever the tab shows by now is the page to work with, even if a new one is still due.
         if (watcher.didNavigate() && (await isLoading(tabId))) markStalled(tabId);
       } finally {
