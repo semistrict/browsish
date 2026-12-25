@@ -133,6 +133,7 @@ export function createAccessRevocation(
             await tabs.interruptOn(hosts);
             // The browser is asked below, whatever the removal itself says.
             await platform.tabs.removeGrantedOrigins?.(own).catch(() => undefined);
+            tabs.forgetSnapshots();
             // A tab whose page the browser withholds only now may have got to the site just before.
             const readable = new Set(others.filter((tab) => tab.readable).map((tab) => tab.tabId));
             const arrived = (await tabs.list()).filter(

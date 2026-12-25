@@ -90,6 +90,7 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     indicators,
     runtime,
     onTabForgotten: (tabId) => executor.forgetTab?.(tabId),
+    onSiteAccessRemoved: () => executor.forgetSnapshots?.(),
   });
   sharedTabsRef = sharedTabs;
   const revocation = createAccessRevocation(ctx, { sharedTabs });

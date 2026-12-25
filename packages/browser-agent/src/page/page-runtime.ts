@@ -989,6 +989,8 @@ function createRuntime(): LoopinPageRuntime {
     stopActions(reason) {
       noteStopped(reason);
       indicator.finishActivity();
+      // A screenshot that was interrupted can no longer bring the overlay back itself.
+      indicator.setHidden(false);
       return { ok: true };
     },
 

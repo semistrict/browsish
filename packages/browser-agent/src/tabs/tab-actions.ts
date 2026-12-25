@@ -44,6 +44,11 @@ export interface TabCommandExecutor {
   execute(tabId: number, command: PageCommand, options?: ExecuteOptions): Promise<TabActionOutcome>;
   /** Clears cached frame mappings for a tab that closed or detached. */
   forgetTab?(tabId: number): void;
+  /**
+   * Forgets what every tab showed, which later snapshots are compared with. A page may have embedded
+   * a site that loopin may no longer read, and a comparison would still quote it.
+   */
+  forgetSnapshots?(): void;
 }
 
 export interface ExecuteOptions {
@@ -125,6 +130,9 @@ export function createTabCommandExecutor(
     forgetTab(tabId) {
       state.frameTables.delete(tabId);
       state.lastSnapshotByTab.delete(tabId);
+    },
+    forgetSnapshots() {
+      state.lastSnapshotByTab.clear();
     },
   };
 }

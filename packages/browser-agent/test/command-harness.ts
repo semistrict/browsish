@@ -27,8 +27,12 @@ export async function setupCommands(tabSharing: TabSharingModel) {
   };
   const indicators = createActivityIndicators(ctx, () => "connected");
   onTestFinished(() => indicators.stop());
-  const sharedTabs = createSharedTabs(ctx, { connection, indicators, runtime });
   const executor = createTabCommandExecutor(platform, runtime);
+  const sharedTabs = createSharedTabs(ctx, {
+    connection, indicators, runtime,
+    onTabForgotten: (tabId) => executor.forgetTab?.(tabId),
+    onSiteAccessRemoved: () => executor.forgetSnapshots?.(),
+  });
   const revocation = createAccessRevocation(ctx, { sharedTabs });
   const runner = createCommandRunner(ctx, { connection, indicators, sharedTabs, revocation, executor });
   return { browser, store, connection, sharedTabs, indicators, run: runner.executeEncryptedRpc };

@@ -94,6 +94,8 @@ export interface ExclusiveTabs {
   detach(tabIds: readonly number[], options: DetachOptions): Promise<DetachResult>;
   /** Fails commands under way in tabs that embed a frame on one of `hosts`. The tabs stay shared. */
   interruptOn(hosts: readonly string[]): Promise<void>;
+  /** Forgets what the tabs showed so far. To be called once access to a site is removed. */
+  forgetSnapshots(): void;
 }
 
 export interface DetachResult {
@@ -162,10 +164,12 @@ export function createSharedTabs(
     indicators: ActivityIndicators;
     runtime: PageRuntimeClient;
     onTabForgotten?: (tabId: number) => void;
+    /** Access to a site ended, which any tab may have embedded. */
+    onSiteAccessRemoved?: () => void;
   },
 ): SharedTabs {
   const { store, platform } = ctx;
-  const { connection, indicators, runtime, onTabForgotten } = deps;
+  const { connection, indicators, runtime, onTabForgotten, onSiteAccessRemoved } = deps;
   const sharesEveryTab = platform.tabSharing === "everyTab";
 
   // A worker restart invalidates watches. Never resume a watch across a gap in tab events.
@@ -682,7 +686,7 @@ export function createSharedTabs(
       });
     },
 
-    exclusively: (work) => exclusive(() => work({ list: listLive, detach, interruptOn })),
+    exclusively: (work) => exclusive(() => work({ list: listLive, detach, interruptOn, forgetSnapshots: () => onSiteAccessRemoved?.() })),
 
     detachAll: (reason = "user_stopped") =>
       exclusive(async () => {
@@ -803,6 +807,7 @@ export function createSharedTabs(
     handleHostPermissionsRemoved: (patterns) =>
       exclusive(async () => {
         if (patterns.length === 0) return;
+        onSiteAccessRemoved?.();
         const { attachedTabs, e2eeOnly } = await store.read();
         for (const tab of attachedTabs) {
           await reconcileOne(tab, e2eeOnly, "permission_removed");

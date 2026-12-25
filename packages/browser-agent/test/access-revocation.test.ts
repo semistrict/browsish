@@ -330,6 +330,24 @@ describe("commands under way in a tab that stops being shared", () => {
     expect(JSON.stringify(next)).not.toContain("Removed line");
   });
 
+  it.each(["revoke", "settings"] as const)("show nothing of a removed site that another page embedded (%s)", async (how) => {
+    const { browser, run, revoke, snapshot, sharedTabs } = await setup();
+    const page = (yaml: string) => ({
+      ok: true, result: { type: "snapshot", url: "https://other.test/", title: "", yaml },
+    });
+    browser.runtime.snapshot = () => page("- text: Ready\n- text: Balance 1234");
+    await snapshot(3, "research");
+    if (how === "revoke") expect(await revoke("app.example.com")).toMatchObject({ type: "access_revoked" });
+    else await sharedTabs.handleHostPermissionsRemoved([`${SAVED}/*`]);
+
+    browser.runtime.snapshot = () => page("- text: Ready");
+    const next = await run({
+      type: "tab:command", tabId: 3, agent: "frontend", command: { type: "browser_wait_for", text: "Ready" },
+    });
+    expect(next).toMatchObject({ result: { type: "snapshot", yaml: expect.stringContaining("Ready") } });
+    expect(JSON.stringify(next)).not.toContain("Balance");
+  });
+
   it.each(["unshare", "revoke"] as const)("fail at once after %s, with the reason, and touch the page no more", async (how) => {
     const parts = await setup();
     const { waiting, release } = await waitIn(parts, 1);

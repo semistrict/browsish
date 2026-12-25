@@ -375,6 +375,28 @@ describe("page runtime & on-page visual indicator", () => {
     await page.close();
   });
 
+  it("shows the overlay again when it stops a screenshot, which had hidden it", async () => {
+    const page = await browser.newPage();
+    await page.setContent("<!doctype html><title>Screenshot</title>");
+    await page.evaluate(() => {
+      const attach = Element.prototype.attachShadow;
+      Element.prototype.attachShadow = function () { return attach.call(this, { mode: "open" }); };
+    });
+    await page.addScriptTag({ content: runtimeJs });
+    const hidden = await page.evaluate(() => {
+      const runtime = window.__loopin!;
+      runtime.indicate("query", "Reading", false);
+      const isHidden = () =>
+        document.querySelector("[data-loopin-overlay]")!.shadowRoot!.querySelector("[data-hidden='true']") !== null;
+      runtime.setOverlayHidden(true);
+      const during = isHidden();
+      runtime.stopActions({ code: "EXECUTION_FAILED", message: "Interrupted" });
+      return { during, after: isHidden() };
+    });
+    expect(hidden).toEqual({ during: true, after: false });
+    await page.close();
+  });
+
   it("replaces the overlay with a farewell, which goes away by itself", async () => {
     const page = await browser.newPage();
     await page.clock.install();
