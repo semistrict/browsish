@@ -17,6 +17,7 @@ import {
   explainInvalidCommand,
   delegationResourcesFor,
   hasDelegatedResource,
+  invalidTabCommand,
   selectBrowser,
   collectBrowserInventory,
   sharedOnlyInventory,
@@ -1155,6 +1156,8 @@ export class LoopinRelayClient {
     command: TabCommand | { type: string; [key: string]: unknown },
     options: { tab?: string; timeoutMs?: number; selection?: ListedTab; preserveSelection?: boolean } = {},
   ): Promise<ExecuteCommandOutcome> {
+    const invalid = invalidTabCommand(command);
+    if (invalid) return { ok: false, error: invalid };
     const current = options.selection ?? this.currentTab;
     if (this.agent && !options.tab && !current) {
       return {

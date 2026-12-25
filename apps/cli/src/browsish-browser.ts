@@ -6,6 +6,7 @@ import {
   type ConnectedBrowser,
   type TabCommand,
   type TabCommandResult,
+  pageTextWait,
 } from "@loopin/protocol";
 import type { ExecuteCommandOutcome, ListedTab } from "./client";
 
@@ -313,7 +314,8 @@ export class BrowsishBrowserBridge {
       }
 
       const cmd = command as TabCommand;
-      const result = await this.dispatchTabCommand(cmd, targetTab);
+      const acted = await this.dispatchTabCommand(cmd, targetTab);
+      const result = "code" in acted ? acted : await this.awaitPageText(cmd, acted, targetTab);
       if ("code" in result) {
         return { ok: false, error: result };
       }
@@ -327,6 +329,25 @@ export class BrowsishBrowserBridge {
     } catch (err) {
       return errorOutcome("EXECUTION_FAILED", err instanceof Error ? err.message : String(err));
     }
+  }
+
+  /** Waits for the text that `command` expects on the page it led to, as `acted` reports it so far. */
+  private async awaitPageText(
+    command: TabCommand,
+    acted: TabCommandResult,
+    tab?: BrowsishTabSummary,
+  ): Promise<TabCommandResult | CommandError> {
+    const wait = pageTextWait(command);
+    if (!wait || acted.type !== "snapshot") return acted;
+    const { text, textGone, time } = wait;
+    const waited = await this.callTool("browser_wait_for", { text, textGone, time: time ?? 8 });
+    const page = await this.dispatchTabCommand({ type: "browser_snapshot" }, tab);
+    if ("code" in page || page.type !== "snapshot") return page;
+    const { url, title } = acted;
+    if (!waited.isError) return { ...page, url, title, textMatched: true };
+    const what = [text && `"${text}" to appear`, textGone && `"${textGone}" to disappear`].filter(Boolean).join(" and ");
+    const note = `Waited without success for ${what}. This is the page as it is now.`;
+    return { ...page, url, title, textMatched: false, note };
   }
 
   private async dispatchTabCommand(

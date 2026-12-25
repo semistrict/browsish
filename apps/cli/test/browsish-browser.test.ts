@@ -137,6 +137,13 @@ describe("Native Browsish browser access in loopin CLI", () => {
           return ok(`Clicked ${String(args.ref)}`);
         }
 
+        if (name === "browser_wait_for") {
+          if (args.text !== "Never") return ok("Waited");
+          return Response.json({
+            jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: "TimeoutError" }], isError: true },
+          });
+        }
+
         if (name === "browser_evaluate") {
           return ok('### Result\n"Settings"\n');
         }
@@ -234,6 +241,20 @@ describe("Native Browsish browser access in loopin CLI", () => {
       }),
     ).toBe(0);
     expect(clickOut.join("\n")).toContain("Clicked e2");
+
+    // With a text to wait for, the click reports the page once the text is there, or says that it is not.
+    for (const [text, expected] of [["Saved", 'button "Save"'], ["Never", 'Waited without success for "Never" to appear']]) {
+      const waitOut: string[] = [];
+      expect(
+        await runCli(["click", "e2", "--text", text!], {
+          store,
+          fetchImpl: mockFetch,
+          io: { stdout: (s) => waitOut.push(s), stderr: () => {} },
+        }),
+      ).toBe(0);
+      expect(waitOut.join("\n")).toContain(expected);
+      expect(mcpCalls).toContainEqual({ name: "browser_wait_for", arguments: { text, time: 8 } });
+    }
 
     const evalOut: string[] = [];
     expect(

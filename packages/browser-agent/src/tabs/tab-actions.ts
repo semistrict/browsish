@@ -1,4 +1,4 @@
-import type { CommandError, PageCommand, TabCommandResult } from "@loopin/protocol";
+import { pageTextWait, type CommandError, type PageCommand, type TabCommandResult, type TextWait } from "@loopin/protocol";
 import type { ElementCapture } from "../page/runtime-api";
 import type { BrowserPlatform, ScreenshotFormat } from "../platform";
 import { createSerialQueue, type SerialQueue } from "../serial-queue";
@@ -18,7 +18,13 @@ import {
 import { evaluateInSandbox } from "./sandbox-evaluation";
 import type { PageRuntimeClient } from "./page-runtime-client";
 import { readTabGrants } from "./tab-grants";
-import { captureWhenSettled, type CapturedPage, type PageCapture } from "./page-settling";
+import {
+  captureWhenSettled,
+  SETTLE_COMMAND_DEADLINE_MS,
+  type CapturedPage,
+  type PageCapture,
+} from "./page-settling";
+import { TEXT_WAIT_DEFAULT_SEC, waitForText } from "./text-wait";
 import type { TabLoadWatcher } from "./tab-loads";
 import { cropToElement, IMAGE_MIME_TYPES, type CropToElement, type ImageEncoding } from "./viewport-image";
 
@@ -89,6 +95,15 @@ interface SnapshotView {
 
 const STILL_CHANGING_NOTE =
   "The page was still changing when this snapshot was taken, so parts of it may be missing. If something you expect is not here, wait for its text with `loopin wait --text` (browser_wait_for).";
+
+/** A command whose resulting page is to be reported. */
+interface Arrival {
+  kind: ActivityKind;
+  label: string;
+  startedAt: number;
+  wait?: TextWait | null;
+  navigated?: () => boolean;
+}
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -323,7 +338,11 @@ function createCommandRun(
   const reportPage = (
     tabId: number,
     { url, title, yaml: rawYaml, grant, note }: CapturedPage,
-    { mode = "full", filtered = false }: { mode?: "full" | "diff"; filtered?: boolean } = {},
+    {
+      mode = "full",
+      filtered = false,
+      textMatched,
+    }: { mode?: "full" | "diff"; filtered?: boolean; textMatched?: boolean } = {},
   ): TabActionOutcome => {
     share.throwIfAborted();
     const previous = lastSnapshotByTab.get(tabId);
@@ -332,7 +351,15 @@ function createCommandRun(
       mode === "diff" && !filtered && previous?.url === url
         ? diffSnapshotYaml(previous.fullYaml, rawYaml)
         : compactSnapshotYaml(rawYaml, filtered ? FILTERED_SNAPSHOT_MAX_CHARS : DEFAULT_SNAPSHOT_MAX_CHARS);
-    return { ok: true, result: { type: "snapshot", url, title, yaml, ...(grant && { grant }), ...(note && { note }) } };
+    return {
+      ok: true,
+      result: {
+        type: "snapshot", url, title, yaml,
+        ...(grant && { grant }),
+        ...(textMatched !== undefined && { textMatched }),
+        ...(note && { note }),
+      },
+    };
   };
 
   const takeSnapshot = async (tabId: number, mode: "full" | "diff"): Promise<TabActionOutcome> => {
@@ -340,27 +367,106 @@ function createCommandRun(
     return capture.ok ? reportPage(tabId, capture.page, { mode }) : { ok: false, error: capture.error };
   };
 
+  /** Tells whether any frame of a tab shows a text, or null while a new page replaces the one asked. */
+  const hasTextIn = (tabId: number) => async (needle: string): Promise<boolean | null> => {
+    try {
+      const frameIds = await runtime.ensureAllFrames(tabId);
+      const checks = await Promise.all(
+        frameIds.map(async (frameId) => {
+          try {
+            return (await runtime.callInFrame(tabId, frameId, "hasText", [needle])) === true;
+          } catch (err) {
+            // Subframes come and go. Without the top frame there is no page to ask.
+            if (frameId === 0) throw err;
+            return false;
+          }
+        }),
+      );
+      return checks.some(Boolean);
+    } catch (err) {
+      if (platform.isTransientNavigationError(err)) return null;
+      throw err;
+    }
+  };
+
+  const indicateTextWait = async (tabId: number, { text }: TextWait): Promise<void> => {
+    const label = text
+      ? `Waiting for "${text.slice(0, 18)}${text.length > 18 ? "…" : ""}"`
+      : "Waiting for text to clear";
+    try {
+      await runtime.call(tabId, "indicate", ["query", label]);
+    } catch {
+      // Best-effort
+    }
+  };
+
   /**
-   * Reports the page a navigation led to, once it has loaded and stopped changing. `startedAt` is
-   * when the command began, since the wait has to end before the command itself times out.
+   * Captures the page a command led to: as soon as it shows the text the command waits for, or
+   * otherwise once it has stopped changing. `startedAt` is when the command began, since the wait
+   * has to end before the command itself times out.
+   */
+  const captureArrival = async (
+    tabId: number,
+    startedAt: number,
+    wait: TextWait | null | undefined,
+  ): Promise<{ capture: PageCapture; notes: string[]; textMatched?: boolean }> => {
+    const captureSettled = async () => {
+      const { capture, settled } = await captureWhenSettled(() => capturePage(tabId), startedAt);
+      return { capture, notes: settled ? [] : [STILL_CHANGING_NOTE] };
+    };
+    if (!wait) return captureSettled();
+
+    const captureNow = async (): Promise<PageCapture> => {
+      const capture = await capturePage(tabId);
+      return !capture.ok && capture.documentReplaced ? (await captureSettled()).capture : capture;
+    };
+    const waitingSince = Date.now();
+    const deadline = Math.min(
+      waitingSince + (wait.time ?? TEXT_WAIT_DEFAULT_SEC) * 1_000,
+      startedAt + SETTLE_COMMAND_DEADLINE_MS,
+    );
+    const hasText = hasTextIn(tabId);
+    await indicateTextWait(tabId, wait);
+    try {
+      for (;;) {
+        const missed = await waitForText(wait, hasText, deadline);
+        if (missed !== null) {
+          const waited = Math.max(1, Math.round((Date.now() - waitingSince) / 1_000));
+          const note = `Waited ${waited}s without success for ${missed}. This is the page as it is now.`;
+          return { capture: await captureNow(), notes: [note], textMatched: false };
+        }
+        if (wait.text) return { capture: await captureNow(), notes: [], textMatched: true };
+
+        // A page may show the text only a moment after it loads, and what replaces it comes in steps.
+        const settled = await captureSettled();
+        if (!settled.capture.ok || (await hasText(wait.textGone!)) === false) {
+          return { ...settled, textMatched: true };
+        }
+      }
+    } catch (err) {
+      return { capture: { ok: false, error: platform.classifyError(err) }, notes: [] };
+    }
+  };
+
+  /**
+   * Reports the page a command led to. `navigated` tells whether that is another page than before:
+   * if not, the report shows only what changed.
    */
   const reportArrival = async (
     tabId: number,
-    { kind, label, startedAt }: { kind: ActivityKind; label: string; startedAt: number },
+    { kind, label, startedAt, wait, navigated = () => true }: Arrival,
     crossOrigin: { url?: string; prefix: string },
   ): Promise<TabActionOutcome> => {
-    const { capture, settled } = await captureWhenSettled(() => capturePage(tabId), startedAt);
+    const { capture, notes, textMatched } = await captureArrival(tabId, startedAt, wait);
     if (!capture.ok) {
       const failed: TabActionOutcome = { ok: false, error: capture.error };
       return lostAccess(failed) ? crossOriginNavigated(crossOrigin.url, crossOrigin.prefix) : failed;
     }
     // Re-sync the top pill on the newly loaded document so recent activity stays visible.
-    await runtime.syncRecentActivity(tabId, kind, Date.now(), label);
+    if (navigated()) await runtime.syncRecentActivity(tabId, kind, Date.now(), label);
     const { page } = capture;
-    return reportPage(
-      tabId,
-      settled ? page : { ...page, note: [STILL_CHANGING_NOTE, page.note].filter(Boolean).join("\n") },
-    );
+    const note = [...notes, page.note].filter(Boolean).join("\n");
+    return reportPage(tabId, { ...page, note }, { mode: navigated() ? "full" : "diff", textMatched });
   };
 
   /** Runs a page action that may navigate, then reports the resulting page. */
@@ -369,6 +475,7 @@ function createCommandRun(
     kind: ActivityKind,
     label: string,
     act: () => Promise<TabActionOutcome | { ok: true }>,
+    wait?: TextWait | null,
   ): Promise<TabActionOutcome> => {
     const startedAt = Date.now();
     const watcher = runtime.loads.watch(tabId);
@@ -378,7 +485,7 @@ function createCommandRun(
 
       await sleep(40);
       await watcher.waitIfLoading();
-      if (!watcher.didNavigate()) {
+      if (!wait && !watcher.didNavigate()) {
         const capture = await capturePage(tabId);
         // The action may navigate only now, while its page is being read.
         const navigating = watcher.didNavigate() || (!capture.ok && capture.documentReplaced);
@@ -389,7 +496,12 @@ function createCommandRun(
         }
         await watcher.waitIfLoading();
       }
-      return await reportArrival(tabId, { kind, label, startedAt }, { prefix: "Action navigated" });
+      return await reportArrival(
+        tabId,
+        // Without a text to wait for, this is only reached once the page was replaced.
+        { kind, label, startedAt, wait, navigated: () => !wait || watcher.didNavigate() },
+        { prefix: "Action navigated" },
+      );
     } finally {
       watcher.dispose();
     }
@@ -402,6 +514,7 @@ function createCommandRun(
     label: string,
     start: () => Promise<TabActionOutcome | { ok: true }>,
     crossOrigin: { url?: string; prefix: string },
+    wait?: TextWait | null,
   ): Promise<TabActionOutcome> => {
     const startedAt = Date.now();
     const watcher = runtime.loads.watch(tabId);
@@ -409,7 +522,7 @@ function createCommandRun(
       const started = await start();
       if (!started.ok) return started;
       await watcher.waitForNavigation();
-      return await reportArrival(tabId, { kind, label, startedAt }, crossOrigin);
+      return await reportArrival(tabId, { kind, label, startedAt, wait }, crossOrigin);
     } finally {
       watcher.dispose();
     }
@@ -572,79 +685,34 @@ function createCommandRun(
     return outcome;
   };
 
-  const anyFrameHasText = async (tabId: number, needle: string): Promise<boolean> => {
-    const frameIds = await runtime.ensureAllFrames(tabId);
-    const checks = await Promise.all(
-      frameIds.map(async (frameId) => {
-        try {
-          return (await runtime.callInFrame(tabId, frameId, "hasText", [needle])) === true;
-        } catch {
-          return false;
-        }
-      }),
-    );
-    return checks.some(Boolean);
-  };
-
   const waitForMultiFrame = async (
     tabId: number,
-    time: number | null,
-    text: string | null,
-    textGone: string | null,
+    { time, text, textGone }: TextWait,
   ): Promise<TabActionOutcome | { ok: true }> => {
     // Only sleep unconditionally when `time` is given without `text`/`textGone`.
     // When combined with `text`/`textGone`, `time` acts as the timeout in seconds.
     if (!text && !textGone) {
-      if (time !== null && time > 0) {
+      if (time) {
         const waitRes = await runtime.call(tabId, "waitFor", [time, null, null]);
         if (!waitRes.ok) return waitRes;
       }
       return { ok: true };
     }
 
-    const waitLabel = text
-      ? `Waiting for "${text.slice(0, 18)}${text.length > 18 ? "…" : ""}"`
-      : "Waiting for text to clear";
-    try {
-      await runtime.call(tabId, "indicate", ["query", waitLabel]);
-    } catch {
-      // Best-effort
-    }
+    await indicateTextWait(tabId, { text, textGone });
+    const timeoutSec = time ? Math.min(30, time) : TEXT_WAIT_DEFAULT_SEC;
+    const missed = await waitForText({ text, textGone }, hasTextIn(tabId), Date.now() + timeoutSec * 1_000);
+    if (missed === null) return { ok: true };
 
-    const timeoutSec = time !== null && time > 0 ? Math.min(30, time) : 8;
-    const deadline = Date.now() + timeoutSec * 1_000;
-    const timeoutWithContext = async (baseMessage: string): Promise<TabActionOutcome> => {
-      const snap = await takeSnapshot(tabId, "diff");
-      const preview =
-        snap.ok && snap.result.type === "snapshot" && snap.result.yaml
-          ? `\nCurrent page state:\n${snap.result.yaml.slice(0, 2000)}`
-          : "";
-      return {
-        ok: false,
-        error: {
-          code: "COMMAND_TIMEOUT",
-          message: `${baseMessage}${preview}`,
-        },
-      };
+    const snap = await takeSnapshot(tabId, "diff");
+    const preview =
+      snap.ok && snap.result.type === "snapshot" && snap.result.yaml
+        ? `\nCurrent page state:\n${snap.result.yaml.slice(0, 2000)}`
+        : "";
+    return {
+      ok: false,
+      error: { code: "COMMAND_TIMEOUT", message: `Timed out after ${timeoutSec}s waiting for ${missed}${preview}` },
     };
-
-    if (textGone) {
-      while (await anyFrameHasText(tabId, textGone)) {
-        if (Date.now() > deadline) {
-          return timeoutWithContext(`Timed out after ${timeoutSec}s waiting for text to disappear: "${textGone}"`);
-        }
-        await sleep(100);
-      }
-    }
-    if (text) {
-      while (!(await anyFrameHasText(tabId, text))) {
-        if (Date.now() > deadline) {
-          return timeoutWithContext(`Timed out after ${timeoutSec}s waiting for text to appear: "${text}"`);
-        }
-        await sleep(100);
-      }
-    }
-    return { ok: true };
   };
 
   const run = async (tabId: number, command: PageCommand, validateShare?: () => CommandError | undefined): Promise<TabActionOutcome> => {
@@ -674,7 +742,7 @@ function createCommandRun(
             label,
             command.selector ?? null,
           ]);
-        });
+        }, pageTextWait(command));
 
       case "browser_hover":
         return pageAction(tabId, kind, label, async () => {
@@ -790,6 +858,7 @@ function createCommandRun(
             return { ok: true };
           },
           { url: command.url, prefix: "Navigated" },
+          pageTextWait(command),
         );
 
       case "browser_navigate_back":
@@ -797,7 +866,7 @@ function createCommandRun(
         const direction = command.type === "browser_navigate_back" ? "back" : "forward";
         return navigation(tabId, kind, label, () => runtime.call(tabId, "historyNav", [direction]), {
           prefix: direction === "back" ? "Navigated back" : "Navigated forward",
-        });
+        }, pageTextWait(command));
       }
 
       case "browser_take_screenshot":
@@ -805,7 +874,7 @@ function createCommandRun(
 
       case "browser_wait_for": {
         const res = runtime.supportsMultiFrame
-          ? await waitForMultiFrame(tabId, command.time ?? null, command.text ?? null, command.textGone ?? null)
+          ? await waitForMultiFrame(tabId, command)
           : await runtime.call(tabId, "waitFor", [
               command.time ?? null,
               command.text ?? null,

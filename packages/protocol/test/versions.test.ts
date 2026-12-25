@@ -73,6 +73,12 @@ describe("semver & CWS release history", () => {
     expect(commandRequirement({ type: "browser_done" })).toEqual({ version: "0.7.0", feature: "browser_done" });
     expect(commandRequirement({ type: "browser_unshare_tab" })).toMatchObject({ version: "0.15.0" });
     expect(commandRequirement({ type: "browser_revoke_site", site: "a.test" })).toMatchObject({ version: "0.15.0" });
+    expect(commandRequirement({ type: "browser_navigate", url: "https://a.test/" })).toBeNull();
+    expect(commandRequirement({ type: "browser_wait_for", text: "Ready" })).toBeNull();
+    expect(commandRequirement({ type: "browser_navigate", url: "https://a.test/", text: "Ready" })).toEqual({
+      version: "0.16.0", feature: "browser_navigate with text or textGone",
+    });
+    expect(commandRequirement({ type: "browser_navigate_back", textGone: "Loading" })).toMatchObject({ version: "0.16.0" });
     expect(commandRequirement({ type: "browser_take_screenshot", raw: true })).toBeNull();
     expect(commandRequirement({ type: "browser_take_screenshot", ref: "e7" })).toMatchObject({
       version: "0.8.0",
@@ -101,6 +107,18 @@ describe("semver & CWS release history", () => {
     });
     expect(outdatedAgentError({ type: "browser_take_screenshot" }, shot)).toBeNull();
     expect(outdatedAgentError({ type: "browser_done" }, { type: "done" })).toBeNull();
+  });
+
+  it("tells a click that waited for a text from an outdated agent's, which must not be repeated", () => {
+    const page = { type: "snapshot", url: "https://a.test/", title: "", yaml: "" } as const;
+    const click = { type: "browser_click", element: "Pay", ref: "e1", text: "Paid" } as const;
+    expect(outdatedAgentError(click, { ...page, textMatched: true })).toBeNull();
+    expect(outdatedAgentError(click, { ...page, textMatched: false })).toBeNull();
+    expect(outdatedAgentError(click, { type: "navigated", activeTabGrantRevoked: true, note: "" })).toBeNull();
+    expect(outdatedAgentError(click, page)).toMatchObject({
+      code: "UPGRADE_REQUIRED",
+      message: expect.stringMatching(/v0\.16\.0 or newer.*do not repeat it/),
+    });
   });
 
   it("enforces the default 0.3.0 ratchet across every deployed CWS release profile", () => {

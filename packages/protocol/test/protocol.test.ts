@@ -77,6 +77,9 @@ describe("@loopin/protocol", () => {
 
   it("rejects invalid commands and non-http navigate URLs", () => {
     expect(TabCommandSchema.safeParse({ type: "browser_wait_for" }).success).toBe(false);
+    expect(TabCommandSchema.safeParse({ type: "browser_navigate_back", textGone: "Loading", time: 15 }).success).toBe(true);
+    expect(TabCommandSchema.safeParse({ type: "browser_navigate_back", textGone: "Loading", time: 16 }).success).toBe(false);
+    expect(TabCommandSchema.safeParse({ type: "browser_navigate_back", time: 5 }).success).toBe(false);
     expect(
       TabCommandSchema.safeParse({ type: "browser_navigate", url: "javascript:alert(1)" }).success,
     ).toBe(false);
