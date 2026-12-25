@@ -74,15 +74,31 @@ elif [ ! -d "$ROOT/client/dist" ]; then
   exit 1
 fi
 
-# 2. Build Rust browsish-server staticlib (with sccache if installed)
-if [ -z "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
-  export RUSTC_WRAPPER="sccache"
-  echo "==> Rust compiler cache: sccache"
-fi
+# 2. Build Rust browsish-server staticlib, without sccache (empty also overrides Cargo's config):
+#    a staticlib bundles the C objects of indirect dependencies, but sccache keys it by its direct
+#    ones, so after a change to how that C is compiled it would hand back the old library.
+export RUSTC_WRAPPER=""
 
 if [ "$OS" = "Darwin" ]; then
   # Match Chromium's macOS minimum deployment target so ld64.lld accepts the localized object.
   export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+elif [ "$OS" = "Linux" ]; then
+  # Compile the C in Rust dependencies (aws-lc, zstd, blake3) as Chromium compiles its own, with its
+  # clang against its sysroot: with this machine's newer glibc headers it would refer to symbols
+  # (__isoc23_strtol) that the sysroot chrome links against does not have.
+  RUST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+  case "$RUST_TARGET" in
+    x86_64-*)  SYSROOT_ARCH=amd64 ;;
+    aarch64-*) SYSROOT_ARCH=arm64 ;;
+    *) echo "error: no Chromium sysroot known for $RUST_TARGET" >&2; exit 1 ;;
+  esac
+  SYSROOT="$SRC/build/linux/debian_bullseye_${SYSROOT_ARCH}-sysroot"
+  if [ ! -d "$SYSROOT" ]; then
+    echo "error: Chromium sysroot not found at $SYSROOT (run chromium/sync.sh)" >&2
+    exit 1
+  fi
+  export "CC_${RUST_TARGET//-/_}=$SRC/third_party/llvm-build/Release+Asserts/bin/clang"
+  export "CFLAGS_${RUST_TARGET//-/_}=--sysroot=$SYSROOT"
 fi
 
 echo "==> Building browsish-server release staticlib (-j $JOBS)"
