@@ -279,7 +279,7 @@ try {
   await waitFor("page full width again", async () => (await windowSize(pageTab.tab_id)).w === fullWidth);
 
   console.log("8. A second viewer, rendering on the main thread, shows the popup over its page too");
-  await api(outer.base, "/api/tabs", { method: "POST", body: { url: `${inner.base}/?worker=0&hud=0` } });
+  await api(outer.base, "/api/tabs", { method: "POST", body: { url: `${inner.base}/?worker=0&hud=0&session=share` } });
   const second = await waitFor("second viewer page", () =>
     viewerBrowser
       .contexts()

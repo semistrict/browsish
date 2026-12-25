@@ -835,6 +835,7 @@ def main() -> int:
                         "--headless=new",
                         "--disable-gpu-sandbox",
                         "--autoplay-policy=no-user-gesture-required",
+                        "--window-size=1280,800",
                         "--no-first-run",
                         f"--user-data-dir={cprof2}",
                         f"--remote-debugging-port={cdp_port2}",

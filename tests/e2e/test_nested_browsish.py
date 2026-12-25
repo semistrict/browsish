@@ -428,7 +428,7 @@ def run_nested_distinct_test(
             fs.writeFileSync({json.dumps(shot_resized_path)}, Buffer.from(resizedShot.data, "base64"));
           }}
 
-          console.log(JSON.stringify({{ state, afterA11y, outerChromeH, innerChromeH, resizedWrap }}));
+          console.log(JSON.stringify({{ state, afterA11y, outerSidebarW, innerSidebarW, outerChromeH, innerChromeH, resizedWrap }}));
           ws.close();
           process.exit(0);
         }};
@@ -444,9 +444,12 @@ def run_nested_distinct_test(
         # 1. Verify exact non-shrinking viewport dimensions on Inner B (no self-nesting cascade!).
         outer_chrome_h = res["outerChromeH"]
         inner_chrome_h = res["innerChromeH"]
+        # Each Browsish keeps its collapsed tab sidebar to the left of the page.
+        sidebars_w = res["outerSidebarW"] + res["innerSidebarW"]
+        expected_initial_w = 1280 - sidebars_w
         expected_initial_h = 800 - outer_chrome_h - inner_chrome_h
-        initial_samples = [m for m in metrics_log if m["w"] == 1280]
-        assert initial_samples, f"expected 1280px wide inner viewport metrics, got: {metrics_log}"
+        initial_samples = [m for m in metrics_log if m["w"] == expected_initial_w]
+        assert initial_samples, f"expected {expected_initial_w}px wide inner viewport metrics, got: {metrics_log}"
         for m in initial_samples:
             assert m["h"] > 200, f"inner viewport collapsed (shrink loop!): {metrics_log}"
         last_initial = initial_samples[-1]
@@ -468,7 +471,7 @@ def run_nested_distinct_test(
             assert (bw, bh) == (1280, 800), f"unexpected before screenshot size: {(bw, bh)}"
             top_green = sample_rgb(bw, bh, brgb, 640, outer_chrome_h + inner_chrome_h + 40)
             # Sample button corner padding (40..260, 90..154) away from centered white text.
-            mid_blue = sample_rgb(bw, bh, brgb, 55, outer_chrome_h + inner_chrome_h + 102)
+            mid_blue = sample_rgb(bw, bh, brgb, sidebars_w + 55, outer_chrome_h + inner_chrome_h + 102)
             bot_green = sample_rgb(bw, bh, brgb, 640, bh - 40)
             assert color_close(top_green, (0x10, 0xB9, 0x81)), (
                 f"expected #10b981 green at top of inner viewport, got {top_green}"
@@ -488,8 +491,9 @@ def run_nested_distinct_test(
 
         # 4. Verify dynamic host resize propagates cleanly without oscillation or letterboxing.
         if verify_resize:
-            resized_samples = [m for m in metrics_log if m["w"] == 1024]
-            assert resized_samples, f"inner target never received 1024px resize: {metrics_log}"
+            expected_resized_w = 1024 - sidebars_w
+            resized_samples = [m for m in metrics_log if m["w"] == expected_resized_w]
+            assert resized_samples, f"inner target never received {expected_resized_w}px resize: {metrics_log}"
             expected_resized_h = 680 - outer_chrome_h - inner_chrome_h
             assert abs(resized_samples[-1]["h"] - expected_resized_h) <= 4, (
                 f"resized inner height mismatch: got {resized_samples[-1]}, expected ~{expected_resized_h}"

@@ -134,6 +134,10 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+# Metal is macOS's; elsewhere Chrome picks its own (software) GL.
+GPU_FLAGS = ["--use-gl=angle", "--use-angle=metal"] if sys.platform == "darwin" else []
+
+
 def default_chrome_bin() -> str:
     for c in [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -272,8 +276,7 @@ def main() -> int:
             [
                 chrome,
                 "--headless=new",
-                "--use-gl=angle",
-                "--use-angle=metal",
+                *GPU_FLAGS,
                 "--no-first-run",
                 f"--user-data-dir={prof}",
                 f"--remote-debugging-port={cdp_port}",
@@ -310,6 +313,11 @@ def main() -> int:
                 const rect = (await call("Runtime.evaluate", {{ expression: "document.querySelector('canvas').getBoundingClientRect().toJSON()", returnByValue: true }}))?.result?.value;
                 ox = rect.left; oy = rect.top;
               }} else {{
+                // Input sent before the page has loaded and painted is lost.
+                await call("Runtime.evaluate", {{ expression: `new Promise((done) => {{
+                  const painted = () => requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
+                  if (document.readyState === "complete") painted(); else addEventListener("load", painted);
+                }})`, awaitPromise: true, returnByValue: true }});
                 await new Promise(r => setTimeout(r, 500));
               }}
 
