@@ -8,12 +8,14 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
+const INSTALL_TIMEOUT_MS = 60_000;
 const START_TIMEOUT_MS = 45_000;
 const COMMAND_TIMEOUT_MS = 20_000;
 
@@ -52,6 +54,17 @@ async function startRegistry() {
   return { server, url: `http://127.0.0.1:${port}/` };
 }
 
+/** Not synchronous: the registry answers from this process. */
+async function installCli(registryUrl) {
+  const npm = spawn(
+    "npm",
+    ["install", "@semistrict/loopin", "--no-audit", "--no-fund", "--registry", registryUrl, "--cache", join(workDir, "cache")],
+    { cwd: workDir, stdio: "inherit", shell: process.platform === "win32", timeout: INSTALL_TIMEOUT_MS },
+  );
+  const [code] = await once(npm, "exit");
+  assert.equal(code, 0, "npm could not install the packed CLI.");
+}
+
 const page = (title) => `<!doctype html><title>${title}</title><h1>${title}</h1>
 <button onclick="this.textContent = 'Pressed'">Press me</button>`;
 
@@ -88,11 +101,7 @@ let browserLog = "";
 
 try {
   writeFileSync(join(workDir, "package.json"), '{ "private": true }\n');
-  execFileSync(
-    "npm",
-    ["install", "@semistrict/loopin", "--no-audit", "--no-fund", "--registry", registry.url, "--cache", join(workDir, "cache")],
-    { cwd: workDir, stdio: "inherit", shell: process.platform === "win32" },
-  );
+  await installCli(registry.url);
   assert.deepEqual(readdirSync(join(workDir, "node_modules/@semistrict")).toSorted(), [
     "loopin",
     `loopin-host-${process.platform}-${process.arch}`,
