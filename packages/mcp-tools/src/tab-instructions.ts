@@ -1,6 +1,6 @@
 import { DEFAULT_LOCAL_RELAY_PORT, DEFAULT_LOOPIN_ORIGIN } from "@loopin/protocol";
 import { CLI_FROM_SOURCE } from "./cli-setup";
-import { loopinBrowserSkill } from "./skills";
+import { loopinSkill } from "./skills";
 
 export interface TabInstructionsOptions {
   e2eeOnly?: boolean;
@@ -157,18 +157,18 @@ export function renderTabInstructionsMarkdown(
   ].join("\n");
 }
 
-const SKILL_TITLE = "# loopin browser guide\n";
+const SKILL_TITLE = "# loopin guide\n";
 const HOSTED_BACKUP_SECTION = /\n## Hosted MCP backup\n[\s\S]*?(?=\n## |$)/;
 
 /**
- * The loopin-browser skill for a reader who came from a link of `origin`: the installed SKILL.md,
+ * The loopin skill for a reader who came from a link of `origin`: the installed SKILL.md,
  * without hosted access where the link rules it out, and saying so when the link is a local one.
  */
 export function renderLoopinSkillMarkdown(
   origin: string,
   options: TabInstructionsOptions = {},
 ): string {
-  const skill = loopinBrowserSkill().replaceAll(DEFAULT_LOOPIN_ORIGIN, origin.replace(/\/+$/, ""));
+  const skill = loopinSkill().replaceAll(DEFAULT_LOOPIN_ORIGIN, origin.replace(/\/+$/, ""));
   if (!options.local) return options.e2eeOnly ? skill.replace(HOSTED_BACKUP_SECTION, "") : skill;
 
   const localOrigin = resolveLocalOrigin(origin, options.localPort);

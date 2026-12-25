@@ -866,16 +866,16 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
 
   const listed = await rpc("skills/list");
   assert.equal(listed.result.resultType, "complete");
-  assert.ok(listed.result.skills.some((s) => s.uri === "skill://loopin-browser/SKILL.md"));
+  assert.ok(listed.result.skills.some((s) => s.uri === "skill://loopin/SKILL.md"));
 
-  const got = await rpc("skills/get", { uri: "skill://loopin-browser/SKILL.md" });
-  assert.equal(got.result.skill.frontmatter.name, "loopin-browser");
+  const got = await rpc("skills/get", { uri: "skill://loopin/SKILL.md" });
+  assert.equal(got.result.skill.frontmatter.name, "loopin");
 
   const resources = await rpc("resources/list");
-  assert.ok(resources.result.resources.some((r) => r.uri === "skill://loopin-browser/SKILL.md"));
+  assert.ok(resources.result.resources.some((r) => r.uri === "skill://loopin/SKILL.md"));
 
-  const read = await rpc("resources/read", { uri: "skill://loopin-browser/SKILL.md" });
-  assert.ok(read.result.contents[0].text.includes("loopin browser guide"));
+  const read = await rpc("resources/read", { uri: "skill://loopin/SKILL.md" });
+  assert.ok(read.result.contents[0].text.includes("loopin guide"));
 }
 
 // 8. Embedded Loopin extension local auth endpoint (/loopin-auth) security & lifecycle

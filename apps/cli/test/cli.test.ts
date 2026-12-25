@@ -311,7 +311,7 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
 
     expect(code).toBe(0);
     const guide = out.join("\n");
-    expect(guide).toMatch(/^# loopin browser guide/);
+    expect(guide).toMatch(/^# loopin guide/);
     expect(guide).toContain("Encrypted CLI only");
     expect(guide).toContain("local stdio");
     expect(guide).toContain("loopin browser");
@@ -725,11 +725,11 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       expect(opened.isError).not.toBe(true);
       expect(store.load().currentTab?.shareId).toBe("kc");
 
-      // The loopin-browser skill, over the Skills Extension and as a plain resource.
+      // The loopin skill, over the Skills Extension and as a plain resource.
       expect(mcpClient.getServerCapabilities()?.extensions).toHaveProperty(["io.modelcontextprotocol/skills"]);
-      expect(mcpClient.getInstructions()).toContain("skill://loopin-browser/SKILL.md");
-      const skill = await mcpClient.readResource({ uri: "skill://loopin-browser/SKILL.md" });
-      expect((skill.contents[0] as { text: string }).text).toMatch(/^---\nname: loopin-browser\n/);
+      expect(mcpClient.getInstructions()).toContain("skill://loopin/SKILL.md");
+      const skill = await mcpClient.readResource({ uri: "skill://loopin/SKILL.md" });
+      expect((skill.contents[0] as { text: string }).text).toMatch(/^---\nname: loopin\n/);
 
       const snap = await mcpClient.callTool({
         name: "browser_snapshot",

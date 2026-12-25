@@ -36,22 +36,22 @@ export interface ServedSkill {
 export { SERVED_SKILLS };
 
 /** URI of the main skill, for server instructions. */
-export const LOOPIN_BROWSER_SKILL_URI = "skill://loopin-browser/SKILL.md";
+export const LOOPIN_SKILL_URI = "skill://loopin/SKILL.md";
 
-/** The loopin-browser skill's SKILL.md, as installed. */
-export function loopinBrowserSkill(): string {
-  const file = SERVED_SKILLS.flatMap((skill) => skill.files).find(({ uri }) => uri === LOOPIN_BROWSER_SKILL_URI);
-  if (!file) throw new Error(`No skill is served at ${LOOPIN_BROWSER_SKILL_URI}`);
+/** The loopin skill's SKILL.md, as installed. */
+export function loopinSkill(): string {
+  const file = SERVED_SKILLS.flatMap((skill) => skill.files).find(({ uri }) => uri === LOOPIN_SKILL_URI);
+  if (!file) throw new Error(`No skill is served at ${LOOPIN_SKILL_URI}`);
   return file.text;
 }
 
-/** The loopin-browser skill's instructions, without the frontmatter (what `loopin skill` prints). */
-export function loopinBrowserGuide(): string {
-  return loopinBrowserSkill().replace(/^---\n[\s\S]*?\n---\n+/, "");
+/** The loopin skill's instructions, without the frontmatter (what `loopin skill` prints). */
+export function loopinGuide(): string {
+  return loopinSkill().replace(/^---\n[\s\S]*?\n---\n+/, "");
 }
 
 /** Server instructions that send clients without the Skills Extension to the guide. */
-export const SKILLS_INSTRUCTIONS = `Before using loopin's browser tools, read the loopin-browser skill (resource ${LOOPIN_BROWSER_SKILL_URI}): how to open pages, find and select tabs, and work in them while the user watches.`;
+export const SKILLS_INSTRUCTIONS = `Before using loopin's browser tools, read the loopin skill (resource ${LOOPIN_SKILL_URI}): how to open pages, find and select tabs, and work in them while the user watches.`;
 
 /** Skills are static per release, so clients may keep a listing for a while. */
 const CACHE = { ttlMs: 3_600_000, cacheScope: "public" } as const;

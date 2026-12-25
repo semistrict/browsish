@@ -88,7 +88,7 @@ describe("loopin MCP server & per-user UserDO", () => {
     expect(toolNames).toContain("browser_evaluate");
     expect(toolNames).toContain("browser_tabs");
 
-    // 1b. The loopin-browser skill over the Skills Extension (io.modelcontextprotocol/skills)
+    // 1b. The loopin skill over the Skills Extension (io.modelcontextprotocol/skills)
     const skillsRes = await handler.fetch!(
       mcpPost(aliceAccessToken, { jsonrpc: "2.0", id: 2, method: "skills/list", params: {} }),
       env,
@@ -99,7 +99,7 @@ describe("loopin MCP server & per-user UserDO", () => {
       result: { skills: Array<{ uri: string; frontmatter: { name: string } }> };
     };
     expect(skillsJson.result.skills).toEqual([
-      expect.objectContaining({ uri: "skill://loopin-browser/SKILL.md", frontmatter: expect.objectContaining({ name: "loopin-browser" }) }),
+      expect.objectContaining({ uri: "skill://loopin/SKILL.md", frontmatter: expect.objectContaining({ name: "loopin" }) }),
     ]);
 
     // 2. Connect Alice's Chrome extension over /ws

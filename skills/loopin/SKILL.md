@@ -1,9 +1,9 @@
 ---
-name: loopin-browser
+name: loopin
 description: Open and drive pages in the user's own browser with loopin, through its Chrome extension or the standalone Loopin Browser. Covers installing, signing in, sharing tabs, every command and what to do when one fails. Use when the user says loopin, pastes a loopin tab link, asks to open a URL in loopin, or wants you working in their real, signed-in browser where they can watch.
 ---
 
-# loopin browser guide
+# loopin guide
 
 loopin lets you work in a browser the user can watch, with their logins.
 You run the `loopin` CLI (or its local MCP server), and it controls one of these browsers:

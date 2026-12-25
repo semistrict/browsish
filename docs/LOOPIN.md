@@ -191,11 +191,11 @@ loopin eval --description "Highlighting the page heading" 'async () => {
 
 #### Agent tools
 
-[`skills/loopin-browser/SKILL.md`](../skills/loopin-browser/SKILL.md) tells agents how to set up and use the Chrome extension and Loopin Browser.
+[`skills/loopin/SKILL.md`](../skills/loopin/SKILL.md) tells agents how to set up and use the Chrome extension and Loopin Browser.
 Install it with the [`skills` CLI](https://www.skills.sh/docs/cli):
 
 ```bash
-npx skills add semistrict/browsish --skill loopin-browser
+npx skills add semistrict/browsish --skill loopin
 ```
 
 It is the only copy of those instructions.
@@ -206,7 +206,7 @@ A skill for work on this repository belongs in `.claude/skills/` with `metadata.
 
 #### Skills over MCP
 
-Both MCP servers (hosted `/mcp` and the local `loopin mcp`) serve the same skills through the [MCP Skills Extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills) (`io.modelcontextprotocol/skills`): they declare it, answer `skills/list` and `skills/get`, and serve `skill://loopin-browser/SKILL.md` through `resources/read`. The servers' `instructions` point at it for clients without the extension.
+Both MCP servers (hosted `/mcp` and the local `loopin mcp`) serve the same skills through the [MCP Skills Extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills) (`io.modelcontextprotocol/skills`): they declare it, answer `skills/list` and `skills/get`, and serve `skill://loopin/SKILL.md` through `resources/read`. The servers' `instructions` point at it for clients without the extension.
 
 ### Deploying Loopin
 

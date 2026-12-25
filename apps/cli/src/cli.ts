@@ -15,7 +15,7 @@ import {
   formatPageHeader,
   formatReportCreated,
   parseCliArgsForEntry,
-  loopinBrowserGuide,
+  loopinGuide,
   type UnifiedExecutionResult,
 } from "@loopin/mcp-tools";
 import {
@@ -67,7 +67,7 @@ const VERSION = pkg.version;
 
 /**
  * The last line of `loopin skill`: without it, the guide an agent read was cut short. Installed
- * copies of the loopin-browser skill from before it held the guide itself tell agents to look for it.
+ * copies of the skill from when it was named loopin-browser and held no guide tell agents to look for it.
  */
 export const SKILL_GUIDE_END = `[loopin:skill] end of guide (loopin ${VERSION})`;
 
@@ -158,7 +158,7 @@ Local Mode (same machine only — no Cloudflare proxy, no account):
   ${cmd} local install                           Register Chrome native messaging host for auto-start
 
 Agents:
-  ${cmd} skill                          Print the agent guide for this version (the loopin-browser skill)
+  ${cmd} skill                          Print the agent guide for this version (the loopin skill)
 
 Problem reporting:
 ${formatManifestLines(cmd, reportEntries).join("\n")}
@@ -452,7 +452,7 @@ export async function runCli(
 
   // Needs no session, config or network: agents run it first, before anything is set up.
   if (command === "skill") {
-    io.stdout(`${loopinBrowserGuide().trimEnd()}\n\n${SKILL_GUIDE_END}`);
+    io.stdout(`${loopinGuide().trimEnd()}\n\n${SKILL_GUIDE_END}`);
     return 0;
   }
 

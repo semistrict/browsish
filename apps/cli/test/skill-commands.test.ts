@@ -1,4 +1,4 @@
-import { BUILTIN_MANIFEST, loopinBrowserSkill } from "@loopin/mcp-tools";
+import { BUILTIN_MANIFEST, loopinSkill } from "@loopin/mcp-tools";
 import { describe, expect, it } from "vitest";
 import { LOCAL_ONLY_CLI_COMMANDS } from "../src/runtime";
 
@@ -7,14 +7,14 @@ const GLOBAL_FLAGS = ["tab", "json", "help", "session", "local"];
 
 /** Each `loopin <command> ...` of the skill, from its code blocks and inline code. */
 function commandsInSkill(): Array<{ line: string; command: string; flags: string[] }> {
-  const code = [...loopinBrowserSkill().matchAll(/```sh\n([\s\S]*?)```|`(loopin [^`]+)`/g)].map((m) => m[1] ?? m[2]!);
+  const code = [...loopinSkill().matchAll(/```sh\n([\s\S]*?)```|`(loopin [^`]+)`/g)].map((m) => m[1] ?? m[2]!);
   return [...code.join("\n").matchAll(/^loopin ([a-z][a-z-]*)(.*)$/gm)].map(([line, command, rest]) => {
     const options = rest!.replace(/'[^']*'?|"[^"]*"?/g, "").replace(/#.*$/, "");
     return { line, command: command!, flags: [...options.matchAll(/--([a-z-]+)/g)].map((m) => m[1]!) };
   });
 }
 
-describe("the loopin-browser skill", () => {
+describe("the loopin skill", () => {
   it("names only commands and options this CLI has", () => {
     const uses = commandsInSkill();
     expect(uses.length).toBeGreaterThan(30);

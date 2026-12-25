@@ -36,7 +36,7 @@ A remote Chromium browser that **renders locally in vectors** instead of streami
 - [`apps/extension/`](apps/extension/) — `@loopin/extension` — public Chrome MV3 extension hosting `@loopin/browser-agent` (`activeTab` and optional site access).
 - [`apps/desktop/`](apps/desktop/) + [`crates/loopin-host/`](crates/loopin-host/) — `@loopin/desktop` — cross-platform lightweight native-webview Loopin browser (`WKWebView` / `WebView2` / `WebKitGTK`) launched via `npx @semistrict/loopin browser`.
 - [`apps/e2e/`](apps/e2e/) — `@loopin/e2e` — full-stack MCP → Worker → Chrome extension end-to-end tests.
-- [`skills/`](skills/) — agent skills to install with `npx skills add semistrict/browsish --skill loopin-browser`.
+- [`skills/`](skills/) — agent skills to install with `npx skills add semistrict/browsish --skill loopin`.
 
 ## Quickstart
 

@@ -7,12 +7,12 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
-import { LOOPIN_BROWSER_SKILL_URI, SKILLS_EXTENSION, loopinBrowserGuide, registerSkills, renderLoopinSkillMarkdown } from "../src/index";
+import { LOOPIN_SKILL_URI, SKILLS_EXTENSION, loopinGuide, registerSkills, renderLoopinSkillMarkdown } from "../src/index";
 
 const packageDir = resolve(import.meta.dirname, "..");
 const repoDir = resolve(packageDir, "../..");
 /** The skill as `npx skills add` installs it. */
-const installedSkill = readFileSync(resolve(repoDir, "skills/loopin-browser/SKILL.md"), "utf8");
+const installedSkill = readFileSync(resolve(repoDir, "skills/loopin/SKILL.md"), "utf8");
 
 const SkillEntry = z.object({
   uri: z.string(),
@@ -57,10 +57,10 @@ describe("skills over MCP (io.modelcontextprotocol/skills)", () => {
     expect(capabilities?.resources).toBeDefined();
   });
 
-  it("lists loopin-browser with a complete, verifiable resource list", async () => {
+  it("lists loopin with a complete, verifiable resource list", async () => {
     const c = await connect();
     const listed = await c.request({ method: "skills/list", params: {} }, ListSkillsResult);
-    expect(listed.skills.map((s) => s.uri)).toEqual([LOOPIN_BROWSER_SKILL_URI]);
+    expect(listed.skills.map((s) => s.uri)).toEqual([LOOPIN_SKILL_URI]);
 
     const [skill] = listed.skills;
     expect(skill!.frontmatter).toEqual(frontmatterOf(installedSkill));
@@ -82,8 +82,8 @@ describe("skills over MCP (io.modelcontextprotocol/skills)", () => {
 
   it("gets a skill by its SKILL.md URI, and refuses unknown ones with invalid params", async () => {
     const c = await connect();
-    const got = await c.request({ method: "skills/get", params: { uri: LOOPIN_BROWSER_SKILL_URI } }, GetSkillResult);
-    expect(got.skill.frontmatter.name).toBe("loopin-browser");
+    const got = await c.request({ method: "skills/get", params: { uri: LOOPIN_SKILL_URI } }, GetSkillResult);
+    expect(got.skill.frontmatter.name).toBe("loopin");
 
     await expect(
       c.request({ method: "skills/get", params: { uri: "skill://nope/SKILL.md" } }, GetSkillResult),
@@ -93,17 +93,17 @@ describe("skills over MCP (io.modelcontextprotocol/skills)", () => {
   it("lists the skill as a resource for clients without the extension", async () => {
     const { resources } = await (await connect()).listResources();
     expect(resources).toContainEqual(
-      expect.objectContaining({ uri: LOOPIN_BROWSER_SKILL_URI, name: "loopin-browser", mimeType: "text/markdown" }),
+      expect.objectContaining({ uri: LOOPIN_SKILL_URI, name: "loopin", mimeType: "text/markdown" }),
     );
   });
 });
 
-describe("the loopin-browser skill outside MCP", () => {
+describe("the loopin skill outside MCP", () => {
   const origin = "https://loopin.semistrict.com";
 
   it("is what `loopin skill` prints, without the frontmatter", () => {
-    expect(loopinBrowserGuide()).toMatch(/^# loopin browser guide\n/);
-    expect(installedSkill.endsWith(loopinBrowserGuide())).toBe(true);
+    expect(loopinGuide()).toMatch(/^# loopin guide\n/);
+    expect(installedSkill.endsWith(loopinGuide())).toBe(true);
   });
 
   it("is what /skill.md serves, with links to the origin that served it", () => {
