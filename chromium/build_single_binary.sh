@@ -15,7 +15,8 @@ set -euo pipefail
 #   --gn-only     Build client + Rust staticlib + run `gn gen`, stop before build
 #   --skip-client Reuse existing `client/dist` without running `pnpm build`
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=chromium/common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 CHROME_MODE=0
 COMPONENT_MODE=0
 GN_ONLY=0
@@ -47,43 +48,8 @@ else
   JOBS="6"
 fi
 
-resolve_chromium_dir() {
-  if [ -n "${BROWSISH_CHROMIUM_DIR:-}" ]; then
-    printf '%s\n' "$BROWSISH_CHROMIUM_DIR"
-    return
-  fi
-  if [ -d "$ROOT/vendor/chromium/src" ]; then
-    printf '%s\n' "$ROOT/vendor/chromium"
-    return
-  fi
-  local common_git
-  if common_git="$(git -C "$ROOT" rev-parse --git-common-dir 2>/dev/null)"; then
-    local main_root
-    main_root="$(cd "$ROOT" && cd "$common_git/.." && pwd)"
-    if [ -d "$main_root/vendor/chromium/src" ]; then
-      printf '%s\n' "$main_root/vendor/chromium"
-      return
-    fi
-  fi
-  printf '%s\n' "$ROOT/vendor/chromium"
-}
-
-resolve_cc_wrapper() {
-  # Default to no compiler wrapper so Chromium keeps Clang C++ modules and PCHs
-  # enabled; CladeFS bases/snapshots already preserve out/ for incremental Ninja builds.
-  if [ -z "${BROWSISH_CC_WRAPPER:-}" ] || [ "${BROWSISH_CC_WRAPPER}" = "none" ]; then
-    return
-  fi
-  printf '%s\n' "$BROWSISH_CC_WRAPPER"
-}
-
-CHROOT="$(resolve_chromium_dir)"
-DEPOT="$CHROOT/depot_tools"
-SRC="$CHROOT/src"
-CC_WRAPPER="$(resolve_cc_wrapper || true)"
-
 if [ ! -d "$SRC/headless" ]; then
-  echo "error: Chromium checkout not found at $SRC (run chromium/setup.sh or set BROWSISH_CHROMIUM_DIR)" >&2
+  echo "error: Chromium checkout not found at $SRC (run chromium/sync.sh or set BROWSISH_CHROMIUM_DIR)" >&2
   exit 1
 fi
 
@@ -173,12 +139,10 @@ else
 fi
 
 # 4. Ensure Chromium patches (cc/browsish + headless:browsish target) are applied
-BROWSISH_CHROMIUM_DIR="$CHROOT" "$ROOT/chromium/apply_patch.sh"
+"$ROOT/chromium/apply_patch.sh"
 
 # 5. Configure GN args & build `//headless:browsish`
-export PATH="$DEPOT:$PATH"
-export DEPOT_TOOLS_METRICS=0
-
+use_depot_tools
 cd "$SRC"
 
 GN_OBJ_PATH="//headless/browsish_server_localized.o"

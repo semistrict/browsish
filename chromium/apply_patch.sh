@@ -7,31 +7,9 @@ set -euo pipefail
 # Idempotent: unchanged files are not rewritten (preserving Ninja mtimes) and
 # already-applied patches are skipped cleanly.
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=chromium/common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
-resolve_chromium_dir() {
-  if [ -n "${BROWSISH_CHROMIUM_DIR:-}" ]; then
-    printf '%s\n' "$BROWSISH_CHROMIUM_DIR"
-    return
-  fi
-  if [ -d "$ROOT/vendor/chromium/src" ]; then
-    printf '%s\n' "$ROOT/vendor/chromium"
-    return
-  fi
-  local common_git
-  if common_git="$(git -C "$ROOT" rev-parse --git-common-dir 2>/dev/null)"; then
-    local main_root
-    main_root="$(cd "$ROOT" && cd "$common_git/.." && pwd)"
-    if [ -d "$main_root/vendor/chromium/src" ]; then
-      printf '%s\n' "$main_root/vendor/chromium"
-      return
-    fi
-  fi
-  printf '%s\n' "$ROOT/vendor/chromium"
-}
-
-CHROOT="$(resolve_chromium_dir)"
-SRC="$CHROOT/src"
 CAP_SRC="$ROOT/chromium/browsish_capture"
 PATCH_DIR="$ROOT/chromium/patches"
 

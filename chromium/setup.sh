@@ -1,69 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=chromium/common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
-resolve_chromium_dir() {
-  if [ -n "${BROWSISH_CHROMIUM_DIR:-}" ]; then
-    printf '%s\n' "$BROWSISH_CHROMIUM_DIR"
-    return
-  fi
-  if [ -d "$ROOT/vendor/chromium/src" ]; then
-    printf '%s\n' "$ROOT/vendor/chromium"
-    return
-  fi
-  local common_git
-  if common_git="$(git -C "$ROOT" rev-parse --git-common-dir 2>/dev/null)"; then
-    local main_root
-    main_root="$(cd "$ROOT" && cd "$common_git/.." && pwd)"
-    if [ -d "$main_root/vendor/chromium/src" ]; then
-      printf '%s\n' "$main_root/vendor/chromium"
-      return
-    fi
-  fi
-  printf '%s\n' "$ROOT/vendor/chromium"
-}
-
-resolve_cc_wrapper() {
-  # Default to no compiler wrapper so Chromium keeps Clang C++ modules and PCHs
-  # enabled; set BROWSISH_CC_WRAPPER=ccache to opt in explicitly.
-  if [ -z "${BROWSISH_CC_WRAPPER:-}" ] || [ "${BROWSISH_CC_WRAPPER}" = "none" ]; then
-    return
-  fi
-  printf '%s\n' "$BROWSISH_CC_WRAPPER"
-}
-
-CHROOT="$(resolve_chromium_dir)"
-DEPOT="$CHROOT/depot_tools"
-SRC="$CHROOT/src"
 OUT_DIR="${BROWSISH_OUT_DIR:-out/Browsish}"
-CC_WRAPPER="$(resolve_cc_wrapper || true)"
 
 echo "==> Using Chromium workspace: $CHROOT"
-mkdir -p "$CHROOT"
+"$ROOT/chromium/sync.sh"
+"$ROOT/chromium/apply_patch.sh"
 
-if [ ! -d "$DEPOT/.git" ]; then
-  echo "==> Cloning depot_tools into $DEPOT"
-  git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$DEPOT"
-fi
-
-export PATH="$DEPOT:$PATH"
-export DEPOT_TOOLS_METRICS=0
-
-if [ ! -d "$SRC/.git" ]; then
-  echo "==> Fetching shallow Chromium source into $CHROOT (this downloads ~20-25 GB)"
-  cd "$CHROOT"
-  fetch --no-history chromium
-  touch "$CHROOT/.hooks_done"
-elif [ ! -f "$CHROOT/.hooks_done" ]; then
-  echo "==> Running gclient runhooks in $CHROOT"
-  cd "$CHROOT"
-  gclient runhooks
-  touch "$CHROOT/.hooks_done"
-fi
-
-BROWSISH_CHROMIUM_DIR="$CHROOT" "$ROOT/chromium/apply_patch.sh"
-
+use_depot_tools
 cd "$SRC"
 mkdir -p "$OUT_DIR"
 
