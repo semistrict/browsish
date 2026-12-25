@@ -1,6 +1,6 @@
 import { CLI_FROM_SOURCE } from "@loopin/mcp-tools";
 import { EXTENSION_STORE_URL } from "@loopin/protocol";
-import { brandMark, escapeHtml, GITHUB_URL, MAC_DOWNLOAD_URL, renderPage, trimOrigin } from "./page";
+import { brandMark, escapeHtml, GITHUB_URL, renderPage, trimOrigin } from "./page";
 
 const icon = {
   extension: `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.44 7.85c-.05.32.06.65.29.88l1.57 1.57a2.41 2.41 0 0 1 0 3.4l-1.61 1.62a.98.98 0 0 1-.84.27c-.47-.07-.8-.48-.97-.92a2.5 2.5 0 1 0-3.21 3.21c.44.17.85.5.92.97a.98.98 0 0 1-.27.84l-1.61 1.61a2.41 2.41 0 0 1-3.41 0l-1.57-1.57a1.03 1.03 0 0 0-.88-.29c-.49.07-.84.5-1.02.97a2.5 2.5 0 1 1-3.24-3.24c.47-.18.9-.53.97-1.02a1.03 1.03 0 0 0-.29-.88l-1.57-1.57a2.41 2.41 0 0 1 0-3.4L4.23 8.77c.24-.24.58-.35.92-.3.51.08.88.53 1.07 1.01a2.5 2.5 0 1 0 3.26-3.26c-.48-.2-.93-.56-1.01-1.07-.05-.34.06-.68.3-.92l1.53-1.53a2.41 2.41 0 0 1 3.4 0l1.57 1.57c.23.23.56.34.88.29.49-.07.84-.5 1.02-.97a2.5 2.5 0 1 1 3.24 3.24c-.47.18-.9.53-.97 1.02Z"/></svg>`,
@@ -18,9 +18,8 @@ function chromeButton(label: string, size: "lg" | "sm" = "lg"): string {
   return `<a class="btn btn-primary${size === "sm" ? " btn-sm" : ""}" href="${EXTENSION_STORE_URL}">${icon.extension}<span>${label}</span></a>`;
 }
 
-function macButton(label: string): string {
-  return `<a class="btn btn-ghost" href="${MAC_DOWNLOAD_URL}">${icon.laptop}<span>${label}</span></a>`;
-}
+/** Leads to the card with the Loopin Browser command. */
+const BROWSER_BUTTON = `<a class="btn btn-ghost" href="#browser">${icon.laptop}<span>Get Loopin Browser</span></a>`;
 
 function copyRow(id: string, value: string, label: string): string {
   return `<div class="code-row">
@@ -425,13 +424,13 @@ export function renderLandingHtml(origin: string): string {
             <a class="eyebrow rise" style="--d:0.05s" href="${EXTENSION_STORE_URL}"><i class="live"></i>Chrome Web Store · no site access at install${icon.arrow}</a>
             <h1 class="rise" style="--d:0.12s">Put your agent <span class="loop-word">in the loop<svg viewBox="0 0 330 40" aria-hidden="true"><path d="M6 24 C 90 40, 220 38, 304 12" /><circle cx="318" cy="9" r="7.5" /></svg></span>.</h1>
             <p class="lead rise" style="--d:0.24s">
-              Share a Chrome tab with your agent or use Loopin for Mac to share every tab.
+              Share a Chrome tab with your agent or use Loopin Browser to share every tab.
               The open-source CLI encrypts commands and results end to end by default,
               including when your agent uses local stdio MCP.
             </p>
             <div class="cta rise" style="--d:0.34s">
               ${chromeButton("Add to Chrome")}
-              ${macButton("Download for Mac")}
+              ${BROWSER_BUTTON}
             </div>
             <ul class="proof rise" style="--d:0.42s">
               <li>${icon.check}<a href="#zero">No site access at install</a></li>
@@ -603,7 +602,7 @@ export function renderLandingHtml(origin: string): string {
           <div class="trust-item">
             ${icon.code}
             <h3>Open source</h3>
-            <p>The extension, CLI, Mac app and backend are BSD-3 licensed. <a href="${GITHUB_URL}">Read the code</a> and the <a href="/privacy">privacy policy</a>.</p>
+            <p>The extension, CLI, Loopin Browser and backend are BSD-3 licensed. <a href="${GITHUB_URL}">Read the code</a> and the <a href="/privacy">privacy policy</a>.</p>
           </div>
         </div>
       </section>
@@ -619,12 +618,13 @@ export function renderLandingHtml(origin: string): string {
             <span class="spacer"></span>
             ${chromeButton("Add to Chrome")}
           </div>
-          <div class="get-card">
+          <div id="browser" class="get-card">
             <span class="big-ico">${icon.laptop}</span>
-            <h3>Loopin for Mac</h3>
-            <p>A native browser with loopin built in. Every tab is shared while signed in. The app offers to install the <code>loopin</code> CLI and agent skills.</p>
-            <p class="fine">Notarized · Apple silicon · macOS 15+</p>
-            ${macButton("Download for Mac")}
+            <h3>Loopin Browser</h3>
+            <p>A lightweight browser with loopin built in and its own logins. Sign in from its toolbar, and every tab is shared with your agent.</p>
+            <span class="spacer"></span>
+            ${copyRow("browser-npx", "npx @semistrict/loopin browser", "the Loopin Browser command")}
+            <p class="fine">macOS, Windows and Linux · Node 22+</p>
           </div>
         </div>
       </section>
@@ -635,7 +635,7 @@ export function renderLandingHtml(origin: string): string {
         <a class="brand" href="/">${brandMark(22)}<span>loopin</span></a>
         <nav aria-label="Footer">
           <a href="${EXTENSION_STORE_URL}">Chrome Web Store</a>
-          <a href="${MAC_DOWNLOAD_URL}">Mac app</a>
+          <a href="#browser">Loopin Browser</a>
           <a href="/skill.md">Agent skill guide</a>
           <a href="${GITHUB_URL}">GitHub</a>
           <a href="/privacy">Privacy policy</a>
@@ -648,7 +648,7 @@ export function renderLandingHtml(origin: string): string {
     path: "/",
     title: "loopin: put your AI agent in the loop",
     description:
-      "Share Chrome tabs or use Loopin for Mac with the open-source CLI and local stdio MCP. End-to-end encrypted by default.",
+      "Share Chrome tabs or use Loopin Browser with the open-source CLI and local stdio MCP. End-to-end encrypted by default.",
     styles: STYLES,
     body,
     script: SCRIPT,
