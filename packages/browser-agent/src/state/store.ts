@@ -26,6 +26,11 @@ export interface LocalAttachedTab extends TabDescriptor {
   /** Last named workspace to use the tab. Never included in hosted tab announcements. */
   agent?: string;
   /**
+   * The agent that opened the tab, unnamed for agents without a workspace; absent on tabs the user
+   * opened. Only this agent may close the tab. Never sent to the server.
+   */
+  openedBy?: { agent?: string };
+  /**
    * Whether loopin can still script the tab. Always true on hosts with permanent tab access; on
    * `activeTab` hosts it turns false when a cross-origin navigation revokes the grant.
    */

@@ -73,6 +73,9 @@ export function createDesktopPlatform({
       async navigate(tabId, url) {
         await bridge.call("tabs.navigate", { tabId, url });
       },
+      async close(tabId) {
+        await bridge.call("tabs.close", { tabId });
+      },
       onUpdated: (listener) =>
         bridge.on("tabs.updated", ({ tabId, changeInfo, tab }) =>
           listener(tabId, changeInfo, tab),

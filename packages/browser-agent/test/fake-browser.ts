@@ -256,6 +256,10 @@ export class FakeBrowser {
         requestSiteAccess: async (id) => { this.siteRequests.add(id); },
         cancelSiteAccessRequest: async (id) => { this.siteRequests.delete(id); },
         navigate: async (tabId, url) => this.navigateTab(tabId, url),
+        close: async (tabId) => {
+          this.requireTab(tabId);
+          this.closeTab(tabId);
+        },
         onUpdated: (listener) => {
           this.updatedListeners.add(listener);
           return () => this.updatedListeners.delete(listener);

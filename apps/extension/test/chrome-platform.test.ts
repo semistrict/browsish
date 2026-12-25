@@ -66,6 +66,7 @@ function stubChrome() {
     tabs: {
       get: vi.fn(async (tabId: number) => ({ id: tabId, windowId: 9, index: 2, active: true, status: "complete" })),
       create: vi.fn(async (props: { windowId?: number }) => ({ id: 42, windowId: props.windowId ?? 9 })),
+      remove: vi.fn(async (_tabId: number) => {}),
       update: vi.fn(async (tabId: number) => ({ id: tabId, windowId: 9, active: true, status: "complete" })),
       captureVisibleTab: vi.fn(async () => "data:image/png;base64,iVBOR"),
       onReplaced: {
@@ -302,6 +303,23 @@ describe("Chrome platform", () => {
     expect(chromeStub.scripting.executeScript).toHaveBeenLastCalledWith(
       expect.objectContaining({ target: { tabId: 7, frameIds: [5] }, world: "MAIN" }),
     );
+  });
+
+  it("closes a tab, and fails when its page holds it open", async () => {
+    vi.useFakeTimers();
+    try {
+      const { chromeStub } = stubChrome();
+      const { tabs } = createChromePlatform();
+      await tabs.close(7);
+      expect(chromeStub.tabs.remove).toHaveBeenCalledWith(7);
+
+      chromeStub.tabs.remove.mockReturnValueOnce(new Promise<void>(() => {}));
+      const heldOpen = expect(tabs.close(7)).rejects.toThrow("did not close");
+      await vi.runAllTimersAsync();
+      await heldOpen;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("forwards chrome.tabs.onReplaced and chrome.permissions.onAdded origin grants", () => {

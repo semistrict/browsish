@@ -1,11 +1,13 @@
 import {
   formatTabShareId,
+  needsPageAccess,
   type BrowserCommand,
   type BrowserInventoryResult,
   type CommandError,
   type EncryptedRpcRequest,
   type EncryptedRpcResponse,
   type HostedCommand,
+  type PageCommand,
   type TabCommand,
   type TabOpenedResult,
 } from "@loopin/protocol";
@@ -71,9 +73,20 @@ export function createCommandRunner(
     }
   };
 
-  /** Executes a command while showing it as in flight, then records what it did to the tab. */
+  const closeTab = async (tabId: number, agent?: string): Promise<TabActionOutcome> => {
+    try {
+      const { browserPrefix } = await store.read();
+      const error = await sharedTabs.close(tabId, agent);
+      if (error) return { ok: false, error };
+      return { ok: true, result: { type: "tab_closed", shareId: formatTabShareId(browserPrefix ?? "0", tabId) } };
+    } catch (err) {
+      return { ok: false, error: platform.classifyError(err) };
+    }
+  };
+
+  /** Executes a page command while showing it as in flight, then records what it did to the tab. */
   const runTracked = async (
-    tabId: number, command: TabCommand, agent?: string, validateShare?: () => CommandError | undefined,
+    tabId: number, command: PageCommand, agent?: string, validateShare?: () => CommandError | undefined,
   ): Promise<TabActionOutcome> => {
     if (command.type === "browser_evaluate" && platform.evaluateSnapshot && !validateShare) {
       const { shareEpoch } = sharedTabs.tracking(tabId);
@@ -167,6 +180,13 @@ export function createCommandRunner(
     return outcome;
   };
 
+  const runOnTab = (
+    tabId: number, command: TabCommand, agent?: string, validateShare?: () => CommandError | undefined,
+  ): Promise<TabActionOutcome> =>
+    command.type === "browser_close_tab"
+      ? closeTab(tabId, agent)
+      : runTracked(tabId, command, agent, validateShare);
+
   /** The tab an encrypted RPC addresses: by ID, by URL, or the first accessible shared tab. */
   const resolveRpcTarget = (
     rpc: Extract<EncryptedRpcRequest, { type: "tab:command" }>,
@@ -205,7 +225,7 @@ export function createCommandRunner(
 
       const outcome = message.type === "browser:command"
         ? await runBrowser(message.command)
-        : await runTracked(message.tabId, message.command);
+        : await runOnTab(message.tabId, message.command);
       // A long-running command may finish after the user has disabled hosted access.
       if (await isHostedBlocked()) return refuseHosted();
       if (outcome.ok) {
@@ -271,7 +291,7 @@ export function createCommandRunner(
       const error = validateShare?.();
       if (error) return { type: "tab:command:error", tabId: target.tabId, error };
 
-      if (rpc.command.type !== "browser_navigate" && !target.activeTabGranted) {
+      if (needsPageAccess(rpc.command) && !target.activeTabGranted) {
         const reconciled = await sharedTabs.reconcileTab(target.tabId);
         if (!reconciled) {
           return {
@@ -296,7 +316,7 @@ export function createCommandRunner(
         }
       }
 
-      const outcome = await runTracked(target.tabId, rpc.command, rpc.agent, validateShare);
+      const outcome = await runOnTab(target.tabId, rpc.command, rpc.agent, validateShare);
       if (outcome.ok) {
         const { tabId } = target;
         return {

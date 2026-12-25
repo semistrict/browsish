@@ -7,6 +7,7 @@ import {
   AgentCommandResultSchema,
   formatTabShareId,
   isSemverAtLeast,
+  needsPageAccess,
   parseTabShareId,
   AgentCommandSchema,
   selectBrowser,
@@ -484,7 +485,11 @@ export class UserDO extends DurableObject<Env> {
 
     const now = Date.now();
     const commandId = newCommandId();
-    const targetTab = this.selectTargetTab(request.tabKey);
+    // Closing another tab must not redirect the agent's next command.
+    const targetTab =
+      request.command.type === "browser_close_tab" && request.tabKey
+        ? this.findTab(request.tabKey)
+        : this.selectTargetTab(request.tabKey);
 
     if (!targetTab) {
       const hasExtension = this.ctx.getWebSockets("extension").length > 0;
@@ -509,7 +514,7 @@ export class UserDO extends DurableObject<Env> {
       );
     }
 
-    if (request.command.type !== "browser_navigate" && targetTab.active_tab_granted !== 1) {
+    if (needsPageAccess(request.command) && targetTab.active_tab_granted !== 1) {
       return this.persistImmediateFailure(
         commandId,
         targetTab.tab_key,

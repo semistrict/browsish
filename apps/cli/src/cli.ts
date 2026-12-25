@@ -246,6 +246,10 @@ function printCommandOutcome(
       io.stdout(res.note);
       return 0;
 
+    case "tab_closed":
+      io.stdout(`Closed tab=${res.shareId}.`);
+      return 0;
+
     case "done":
       io.stdout(`Marked done on tab ${outcome.shareId}`);
       return 0;

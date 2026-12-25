@@ -161,6 +161,10 @@ async function createMockDumbRelayAndBrowser() {
         };
       } else if (agent.closed && rpc.tabId === 12) {
         responsePayload = { type: "tab:command:error", error: { code: "TAB_NOT_FOUND", message: "Closed" } };
+      } else if (rpc.command.type === "browser_close_tab") {
+        const tabId = rpc.tabId ?? 11;
+        const shareId = formatTabShareId(browserPrefix, tabId);
+        responsePayload = { type: "tab:command:result", tabId, shareId, result: { type: "tab_closed", shareId } };
       } else if (rpc.command.type === "browser_snapshot") {
         responsePayload = {
           type: "tab:command:result",
@@ -342,6 +346,9 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       expect((await run("session", "remove", "research")).code).toBe(0);
       expect(store.agents.names()).toEqual(["frontend"]);
       expect(store.load().currentTab).toBeNull();
+      expect((await run("close", "kd", "--session", "frontend")).text).toBe("Closed tab=kd.");
+      expect(calls.at(-1)).toMatchObject({ agent: "frontend", tabId: 13, command: { type: "browser_close_tab" } });
+      expect((await run("snapshot", "--session", "frontend")).text).toContain("Tab: kb");
       vi.stubEnv("LOOPIN_SESSION", undefined);
       expect((await run("open", "https://new.test/page")).code).toBe(0);
       const afterOpen = calls.length;

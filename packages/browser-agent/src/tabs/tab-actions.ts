@@ -1,4 +1,4 @@
-import type { CommandError, TabCommand, TabCommandResult } from "@loopin/protocol";
+import type { CommandError, PageCommand, TabCommandResult } from "@loopin/protocol";
 import type { ElementCapture } from "../page/runtime-api";
 import type { BrowserPlatform } from "../platform";
 import { classifyCommand, type ActivityKind } from "../state/activity";
@@ -19,7 +19,7 @@ import type { PageRuntimeClient } from "./page-runtime-client";
 import { createTabLoadWatcher, NAV_WAIT_TIMEOUT_MS, type TabLoadWatcher } from "./tab-load-watcher";
 import { cropToElement, IMAGE_MIME_TYPES, type CropToElement, type ImageEncoding } from "./viewport-image";
 
-type ScreenshotCommand = Extract<TabCommand, { type: "browser_take_screenshot" }>;
+type ScreenshotCommand = Extract<PageCommand, { type: "browser_take_screenshot" }>;
 
 export type TabActionOutcome =
   | { ok: true; result: TabCommandResult }
@@ -38,7 +38,7 @@ export interface TabCommandExecutorOptions {
 }
 
 export interface TabCommandExecutor {
-  execute(tabId: number, command: TabCommand, validateShare?: () => CommandError | undefined): Promise<TabActionOutcome>;
+  execute(tabId: number, command: PageCommand, validateShare?: () => CommandError | undefined): Promise<TabActionOutcome>;
   /** Clears cached frame mappings for a tab that closed or detached. */
   forgetTab?(tabId: number): void;
 }
@@ -538,7 +538,7 @@ export function createTabCommandExecutor(
     return { ok: true };
   };
 
-  const run = async (tabId: number, command: TabCommand, validateShare?: () => CommandError | undefined): Promise<TabActionOutcome> => {
+  const run = async (tabId: number, command: PageCommand, validateShare?: () => CommandError | undefined): Promise<TabActionOutcome> => {
     const { kind, label } = classifyCommand(command);
 
     switch (command.type) {

@@ -99,6 +99,19 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
     execution: { kind: "browser_rpc", commandType: "browser_open_tab", acceptsBrowserArg: true },
   },
   {
+    id: "browser_close_tab",
+    cli: "close",
+    category: "browser",
+    title: "Close a tab you opened",
+    description:
+      "Close a tab you opened with browser_open_tab once it is no longer needed (defaults to the current shared tab). Tabs the user or another agent opened cannot be closed.",
+    readOnly: false,
+    destructive: true,
+    params: [],
+    execution: { kind: "tab_rpc", commandType: "browser_close_tab", mcpTargetsTab: true },
+    cliExtras: { tabPositionalFallback: 0 },
+  },
+  {
     id: "browser_snapshot",
     cli: "snapshot",
     category: "browser",

@@ -1,5 +1,5 @@
 import { agentColor, EncryptedRpcRequestSchema } from "@loopin/protocol";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { resolveAgentConfig } from "../src/config";
 import { createCommandRunner } from "../src/core/commands";
 import type { Connection } from "../src/core/connection";
@@ -24,6 +24,7 @@ async function setup(tabSharing: "chosen" | "everyTab") {
     checkHealth() {}, disconnect() {}, send: vi.fn(() => true),
   };
   const indicators = createActivityIndicators(ctx, () => "connected");
+  onTestFinished(() => indicators.stop());
   const sharedTabs = createSharedTabs(ctx, { connection, indicators, runtime });
   const executor = createTabCommandExecutor(platform, runtime);
   const runner = createCommandRunner(ctx, { connection, indicators, sharedTabs, executor });
@@ -92,6 +93,65 @@ describe("agent workspaces", () => {
     } finally {
       indicators.stop();
     }
+  });
+
+  describe("closing tabs", () => {
+    const close = (tabId: number, agent?: string) =>
+      ({ type: "tab:command", tabId, agent, command: { type: "browser_close_tab" } }) as const;
+    const refused = (code: string) => ({ type: "tab:command:error", error: { code } });
+
+    for (const sharing of ["chosen", "everyTab"] as const) {
+      it(`lets an agent close only the tabs it opened (${sharing})`, async () => {
+        const { browser, store, sharedTabs, run } = await setup(sharing);
+        browser.openTab(1, "https://user.test/", "User's tab");
+        await sharedTabs.attach(await browser.platform.tabs.get(1));
+        expect(await run(open)).toMatchObject({ type: "tab_opened", tabId: 2 });
+
+        // Working in the user's tab does not make it the agent's.
+        await run({ type: "tab:command", tabId: 1, agent: "frontend", command: { type: "browser_snapshot" } });
+        expect(await run(close(1, "frontend"))).toMatchObject(refused("TAB_NOT_OWNED"));
+        expect(await run(close(2, "research"))).toMatchObject(refused("TAB_NOT_OWNED"));
+        expect(await run(close(2))).toMatchObject(refused("TAB_NOT_OWNED"));
+        expect([...browser.tabsById.keys()]).toEqual([1, 2]);
+
+        // On "chosen" hosts the new tab still awaits site access, which closing does not need.
+        expect(await run(close(2, "frontend"))).toMatchObject({
+          type: "tab:command:result", result: { type: "tab_closed", shareId: "k2" },
+        });
+        expect([...browser.tabsById.keys()]).toEqual([1]);
+        expect((await store.read()).attachedTabs.map((tab) => tab.tabId)).toEqual([1]);
+        expect(await run(close(2, "frontend"))).toMatchObject(refused("TAB_NOT_FOUND"));
+      });
+    }
+
+    it("keeps ownership across reloads and tab replacement, until the user stops sharing", async () => {
+      const { browser, sharedTabs, run } = await setup("everyTab");
+      browser.openTab(1, "https://user.test/", "User's tab");
+      await run(open);
+      await run({ ...open, agent: "research" });
+      await sharedTabs.attach(await browser.platform.tabs.get(2));
+      browser.replaceTab(2, 20);
+      await sharedTabs.handleTabReplaced(20, 2);
+      expect(await run(close(20, "frontend"))).toMatchObject({ result: { type: "tab_closed" } });
+
+      await sharedTabs.detach(3, { clearOverlay: false });
+      await sharedTabs.attach(await browser.platform.tabs.get(3));
+      expect(await run(close(3, "research"))).toMatchObject(refused("TAB_NOT_OWNED"));
+    });
+
+    it("leaves a window's last tab open and keeps the tab when the browser cannot close it", async () => {
+      const { browser, store, run } = await setup("everyTab");
+      await run(open);
+      expect(await run(close(1, "frontend"))).toMatchObject(refused("EXECUTION_FAILED"));
+      browser.openTab(2, "https://user.test/").windowId = 2;
+      expect(await run(close(1, "frontend"))).toMatchObject(refused("EXECUTION_FAILED"));
+
+      browser.openTab(3, "https://user.test/");
+      vi.spyOn(browser.platform.tabs, "close").mockRejectedValueOnce(new Error("held open"));
+      expect(await run(close(1, "frontend"))).toMatchObject({ type: "tab:command:error" });
+      expect((await store.read()).attachedTabs.map((tab) => tab.tabId)).toContain(1);
+      expect(await run(close(1, "frontend"))).toMatchObject({ result: { type: "tab_closed" } });
+    });
   });
 
   it("distinguishes equal URLs, colors each workspace locally, and rejects recycled IDs", async () => {

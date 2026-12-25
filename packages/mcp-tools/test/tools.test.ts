@@ -151,9 +151,11 @@ describe("registerBrowserTools", () => {
     const { client, calls } = await connect();
     await client.callTool({ name: "browser_done", arguments: { message: "Token created" } });
     await client.callTool({ name: "browser_snapshot", arguments: { tab: 3, onlyInteractive: true } });
+    await client.callTool({ name: "browser_close_tab", arguments: { tab: "k3" } });
     expect(calls).toEqual([
       { command: { type: "browser_done", message: "Token created" }, tab: undefined },
       { command: { type: "browser_snapshot", onlyInteractive: true }, tab: "3" },
+      { command: { type: "browser_close_tab" }, tab: "k3" },
     ]);
   });
 

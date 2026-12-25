@@ -321,6 +321,8 @@ export function commandRequirement(command: AgentCommand): CommandRequirement | 
       return { version: "0.12.0", feature: "browser_inventory" };
     case "browser_open_tab":
       return { version: "0.11.0", feature: "browser_open_tab" };
+    case "browser_close_tab":
+      return { version: "0.15.0", feature: "browser_close_tab" };
     case "browser_done":
       return { version: "0.7.0", feature: "browser_done" };
     case "browser_take_screenshot":
@@ -338,6 +340,16 @@ export function upgradeRequiredError(requirement: CommandRequirement): CommandEr
     code: "UPGRADE_REQUIRED",
     message: `${requirement.feature} requires loopin Chrome extension v${requirement.version} or newer. Ask the user to update the loopin extension.`,
   };
+}
+
+/**
+ * What an `INVALID_COMMAND` answer from the end-to-end encrypted relay means: a release that
+ * predates the whole command cannot parse it. Any other error, or an invalid option of a command
+ * the release may know, is returned unchanged.
+ */
+export function explainInvalidCommand(command: AgentCommand, error: CommandError): CommandError {
+  const requirement = error.code === "INVALID_COMMAND" ? commandRequirement(command) : null;
+  return requirement?.feature === command.type ? upgradeRequiredError(requirement) : error;
 }
 
 /**

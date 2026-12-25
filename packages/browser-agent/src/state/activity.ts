@@ -1,4 +1,4 @@
-import { agentColor, type TabCommand } from "@loopin/protocol";
+import { agentColor, type PageCommand } from "@loopin/protocol";
 import type { LocalAttachedTab } from "./store";
 
 /**
@@ -70,7 +70,7 @@ function truncateLabel(value: string, maxLen = 28): string {
   return `${clean.slice(0, maxLen - 1)}…`;
 }
 
-export function classifyCommand(command: TabCommand): { kind: ActivityKind; label: string } {
+export function classifyCommand(command: PageCommand): { kind: ActivityKind; label: string } {
   switch (command.type) {
     case "browser_snapshot":
       return { kind: "query", label: "Reading page" };

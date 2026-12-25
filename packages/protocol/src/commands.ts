@@ -214,6 +214,11 @@ export const BrowserDoneCommandSchema = z.object({
     .describe('Optional short summary shown to the user, e.g. "Token created" or "Draft saved"'),
 });
 
+/** Closes the tab it targets, which must be one the calling agent opened. */
+export const BrowserCloseTabCommandSchema = z.object({
+  type: z.literal("browser_close_tab"),
+});
+
 export const TabCommandSchema = z.discriminatedUnion("type", [
   BrowserSnapshotCommandSchema,
   BrowserClickCommandSchema,
@@ -230,9 +235,18 @@ export const TabCommandSchema = z.discriminatedUnion("type", [
   BrowserWaitForCommandSchema,
   BrowserEvaluateCommandSchema,
   BrowserDoneCommandSchema,
+  BrowserCloseTabCommandSchema,
 ]);
 
 export type TabCommand = z.infer<typeof TabCommandSchema>;
+
+/** A command that runs in the tab's page, rather than on the tab itself. */
+export type PageCommand = Exclude<TabCommand, { type: "browser_close_tab" }>;
+
+/** Whether `command` needs access to the tab's current page, and so fails while access is paused. */
+export function needsPageAccess(command: TabCommand): boolean {
+  return command.type !== "browser_navigate" && command.type !== "browser_close_tab";
+}
 
 export type BrowserOpenTabCommand = z.infer<typeof BrowserOpenTabCommandSchema>;
 export const BrowserCommandSchema = z.discriminatedUnion("type", [
@@ -292,12 +306,18 @@ export const DoneResultSchema = z.object({
   type: z.literal("done"),
 });
 
+export const TabClosedResultSchema = z.object({
+  type: z.literal("tab_closed"),
+  shareId: z.string().min(2),
+});
+
 export const TabCommandResultSchema = z.discriminatedUnion("type", [
   SnapshotResultSchema,
   ScreenshotResultSchema,
   EvaluateResultSchema,
   NavigatedResultSchema,
   DoneResultSchema,
+  TabClosedResultSchema,
 ]);
 
 export type TabCommandResult = z.infer<typeof TabCommandResultSchema>;
@@ -316,6 +336,7 @@ export const CommandErrorCodeSchema = z.enum([
   "UPGRADE_REQUIRED",
   "RESTRICTED_URL",
   "TAB_NOT_FOUND",
+  "TAB_NOT_OWNED",
   "ELEMENT_NOT_FOUND",
   "EXTENSION_OFFLINE",
   "EXTENSION_DISCONNECTED",

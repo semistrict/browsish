@@ -14,11 +14,10 @@ import {
   RelaySendResponseSchema,
   base64UrlDecode,
   buildCliDeviceKeys,
-  commandRequirement,
+  explainInvalidCommand,
   delegationResourcesFor,
   hasDelegatedResource,
   selectBrowser,
-  upgradeRequiredError,
   collectBrowserInventory,
   sharedOnlyInventory,
   type TabCommandResult,
@@ -998,11 +997,8 @@ export class LoopinRelayClient {
     }
     if (response.type === "tab:command:error" || response.type === "browser:command:error") {
       // Pre-0.11 agents decode unknown encrypted RPCs as an invalid tab command.
-      const requirement = commandRequirement(command);
-      if (response.type === "tab:command:error" && response.error.code === "INVALID_COMMAND" && requirement) {
-        return { ok: false, error: upgradeRequiredError(requirement) };
-      }
-      return { ok: false, error: response.error };
+      const { error } = response;
+      return { ok: false, error: response.type === "tab:command:error" ? explainInvalidCommand(command, error) : error };
     }
     return { ok: false, error: { code: "EXECUTION_FAILED", message: "Unexpected response to open tab." } };
   }
@@ -1287,14 +1283,17 @@ export class LoopinRelayClient {
       // The relay is blind, so no one checked the browser's release before sending.
       const outdated = outdatedAgentError(command as TabCommand, rpcRes.result);
       if (outdated) return { ok: false, error: outdated };
-      return this.selectResult(targetBrowser, rpcRes, options.preserveSelection);
+      // A closed tab is never selected. If it was, it stays so: the next command then fails
+      // instead of reaching another tab.
+      const closed = rpcRes.result.type === "tab_closed";
+      return this.selectResult(targetBrowser, rpcRes, options.preserveSelection || closed);
     }
 
     if (rpcRes.type === "tab:command:error") {
       if (rpcRes.error.code === "EXTENSION_OFFLINE") {
         this.cachedOnlineBrowsers = null;
       }
-      return { ok: false, error: rpcRes.error };
+      return { ok: false, error: explainInvalidCommand(command as TabCommand, rpcRes.error) };
     }
 
     return {
