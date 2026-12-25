@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { formatCommandOutcome, textResult } from "@loopin/mcp-tools";
+import { ScriptDescriptionSchema } from "@loopin/protocol";
 import { z } from "zod";
 import type { CliIo } from "./cli";
 import type { ExecuteCommandOutcome, LoopinRelayClient } from "./client";
@@ -27,6 +28,7 @@ export function registerSiteSkills(server: McpServer, client: LoopinRelayClient)
       action: z.string().optional().describe("Defaults to run"),
       tab: z.string().optional().describe("Shared tab ID"),
       args: argumentsSchema.optional(),
+      description: ScriptDescriptionSchema.optional(),
     },
     annotations: { readOnlyHint: false, destructiveHint: true },
   }, async (request) => formatCommandOutcome(await runSiteSkill(client, skills, request)));
@@ -34,7 +36,7 @@ export function registerSiteSkills(server: McpServer, client: LoopinRelayClient)
 
 export async function siteSkillCommand(
   client: LoopinRelayClient, [verb, name, value, ...extra]: string[],
-  options: { json: boolean; tab?: string; args?: unknown }, io: CliIo,
+  options: { json: boolean; tab?: string; args?: unknown; description?: string }, io: CliIo,
   printResult: (outcome: ExecuteCommandOutcome) => number,
 ): Promise<number> {
   const skills = new SiteSkills();
@@ -80,7 +82,7 @@ export async function siteSkillCommand(
     case "run": {
       const raw = options.args ?? "{}";
       if (typeof raw !== "string") throw new Error("Pass a JSON object to --args.");
-      const request = { name, action: value, tab: options.tab, args: argumentsSchema.parse(JSON.parse(raw)) };
+      const request = { name, action: value, tab: options.tab, description: options.description, args: argumentsSchema.parse(JSON.parse(raw)) };
       if (verb === "watch") return watchSiteSkill(client, skills, request, printResult);
       return printResult(await runSiteSkill(client, skills, request));
     }

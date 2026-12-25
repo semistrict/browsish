@@ -119,10 +119,11 @@ export function createTabCommandExecutor(
     frameId: number,
     kind: ActivityKind,
     label: string,
+    described = false,
   ): Promise<void> => {
     if (frameId === 0) return;
     try {
-      await runtime.call(tabId, "indicate", [kind, label]);
+      await runtime.call(tabId, "indicate", [kind, label, described]);
     } catch {
       // Best-effort top-frame bar update when acting inside an iframe
     }
@@ -716,7 +717,7 @@ export function createTabCommandExecutor(
           if (!resolved.ok) return resolved;
           targetFrameId = resolved.frameId;
         }
-        await notifyTopFrameIfSubframe(tabId, targetFrameId, kind, label);
+        await notifyTopFrameIfSubframe(tabId, targetFrameId, kind, label, !!command.description);
         if (platform.evaluateSnapshot) {
           return evaluateInSandbox(platform.evaluateSnapshot, runtime, tabId, targetFrameId, command, label, validateShare);
         }
@@ -724,6 +725,7 @@ export function createTabCommandExecutor(
           command.function,
           command.ref ?? null,
           label,
+          !!command.description,
         ], validateShare);
         if (!res.ok) return res;
         return { ok: true, result: { type: "evaluate", valueJson: res.valueJson } };

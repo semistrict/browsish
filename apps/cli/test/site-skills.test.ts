@@ -83,7 +83,7 @@ describe("website skills", () => {
 
   it("requires approval, follows reloads once and stops even on a quick re-share", async () => {
     const client = browser();
-    const request = { name: "headings" };
+    const request = { name: "headings", description: "Reading headings on reload" };
     const report = vi.fn();
     await expect(watchSiteSkill(client, skills, request, report, async () => false)).rejects.toThrow(/cancelled/);
     expect(client.executeCommand).not.toHaveBeenCalled();
@@ -95,6 +95,10 @@ describe("website skills", () => {
       if (polls > 3) throw new Error("watch did not stop");
     })).rejects.toThrow(/unavailable/);
     expect(report).toHaveBeenCalledTimes(2);
+    expect(client.executeCommand.mock.calls.map(([command]) => command)).toEqual([
+      expect.objectContaining({ description: request.description }),
+      expect.objectContaining({ description: request.description }),
+    ]);
     expect(client.executeCommand).toHaveBeenLastCalledWith(expect.objectContaining({ type: "browser_evaluate" }),
       expect.objectContaining({ preserveSelection: true, selection: expect.objectContaining({ shareId: "k1", loadRevision: 1 }) }));
   });

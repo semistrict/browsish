@@ -308,6 +308,7 @@ export function mountPopup(host: PopupHost): void {
       return;
     }
     const status = document.createElement("span");
+    let script: string | undefined;
     if (!entry.activeTabGranted) {
       status.className = "status-paused";
       status.textContent = "Paused";
@@ -317,12 +318,19 @@ export function mountPopup(host: PopupHost): void {
       if (recent) {
         status.className = `status-${recent.kind}`;
         status.textContent = describeRecentActivity(recent.kind, now - recent.at);
+        if (entry.activity?.hasScriptDescription) script = entry.activity.lastCommandLabel;
       } else {
         status.className = "status-live";
         status.textContent = "Live";
       }
     }
     target.replaceChildren(status, ` · ${host}`);
+    if (script) {
+      const detail = document.createElement("span");
+      detail.className = "script-description";
+      detail.textContent = `Script · ${script}`;
+      target.append(detail);
+    }
     if (entry.agent) {
       const name = document.createElement("span");
       name.className = "agent-name";

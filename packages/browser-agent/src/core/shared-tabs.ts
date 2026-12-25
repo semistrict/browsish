@@ -360,7 +360,7 @@ export function createSharedTabs(
     if (change.status === "complete") {
       const recent = getRecentActivityKind(target.activity, Date.now());
       if (recent) {
-        void runtime.syncRecentActivity(tabId, recent.kind, recent.at, target.activity?.lastCommandLabel);
+        void runtime.syncRecentActivity(tabId, recent.kind, recent.at, target.activity?.lastCommandLabel, target.activity?.hasScriptDescription);
       }
     }
 

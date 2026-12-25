@@ -51,6 +51,14 @@ describe("activity classification and toolbar state", () => {
     expect(classifyCommand({ type: "browser_evaluate", function: "() => 1" }).kind).toBe("mutation");
   });
 
+  it("uses the script purpose ahead of the target name and keeps existing fallbacks", () => {
+    const command = { type: "browser_evaluate", function: "() => document.title" } as const;
+    expect(classifyCommand(command).label).toBe("Running script");
+    expect(classifyCommand({ ...command, element: "Title" }).label).toBe('Evaluating "Title"');
+    expect(classifyCommand({ ...command, element: "Title", description: "Reading the title" }))
+      .toEqual({ kind: "mutation", label: "Reading the title" });
+  });
+
   it("shows blue QRY for active/recent queries and violet ACT for active/recent page interactions", () => {
     const idleTab = makeTab();
     expect(getTabVisualState(idleTab, "connected", undefined, BASE_TIME)).toMatchObject({

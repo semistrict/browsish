@@ -475,6 +475,27 @@ describe("popup", () => {
     await page.close();
   });
 
+  it("shows the latest script description as text for current and other live tabs", async () => {
+    const description = "Checking <strong>headings</strong> for missing links";
+    const now = Date.now();
+    const activity = {
+      lastMutationAt: now, lastCommandAt: now, lastCommandKind: "mutation" as const,
+      lastCommandLabel: description, hasScriptDescription: true,
+    };
+    const page = await openPopup({
+      activeTab: ACTIVE_TAB,
+      state: snapshot({ attachedTabs: [
+        { ...ACTIVE_TAB, activeTabGranted: true, activity },
+        { ...STRIPE, activity },
+        { ...STRIPE, tabId: 99, activity, activeTabGranted: false },
+      ] }),
+    }, "light", "script-description");
+    expect(await page.locator("#current-sub .script-description").textContent()).toBe(`Script · ${description}`);
+    expect(await page.locator("#others-list .script-description").allTextContents()).toEqual([`Script · ${description}`]);
+    expect(await page.locator(".script-description strong").count()).toBe(0);
+    await page.close();
+  });
+
   it("shows device fingerprint during login and new Bouncer-certified device notices", async () => {
     const loginPage = await openPopup(
       {

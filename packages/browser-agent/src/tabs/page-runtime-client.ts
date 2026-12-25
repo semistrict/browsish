@@ -43,7 +43,7 @@ export interface PageRuntimeClient {
     args: Parameters<LoopinPageRuntime[M]>,
   ): Promise<FrameCallResult[]>;
   /** Re-shows recent agent activity in the page's top pill. Best-effort. */
-  syncRecentActivity(tabId: number, kind: ActivityKind, at: number, label?: string): Promise<void>;
+  syncRecentActivity(tabId: number, kind: ActivityKind, at: number, label?: string, described?: boolean): Promise<void>;
   /** Hides or shows an overlay already on the page (across all frames), never injecting one. Best-effort. */
   setOverlayHidden(tabId: number, hidden: boolean): Promise<void>;
   /** Removes an overlay already on the page (across all frames), never injecting one. Best-effort. */
@@ -128,9 +128,9 @@ export function createPageRuntimeClient(platform: {
     callInFrame,
     callAllFramesIfPresent: (tabId, method, args) => callIfPresentAllFrames(tabId, method, args),
 
-    async syncRecentActivity(tabId, kind, at, label) {
+    async syncRecentActivity(tabId, kind, at, label, described) {
       try {
-        await client.call(tabId, "syncRecent", [kind, at, label]);
+        await client.call(tabId, "syncRecent", [kind, at, label, described ?? false]);
       } catch {
         // Best-effort only (e.g. tab navigated cross-origin or closed)
       }

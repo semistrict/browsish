@@ -14,6 +14,8 @@ export interface TabActivity {
   lastCommandAt?: number;
   lastCommandKind?: ActivityKind;
   lastCommandLabel?: string;
+  /** The label describes an agent script and should remain readable after it runs. */
+  hasScriptDescription?: boolean;
 }
 
 export interface InFlightActivity {
@@ -111,7 +113,7 @@ export function classifyCommand(command: TabCommand): { kind: ActivityKind; labe
     case "browser_evaluate":
       return {
         kind: "mutation",
-        label: command.element ? `Evaluating "${truncateLabel(command.element, 20)}"` : "Running script",
+        label: command.description ?? (command.element ? `Evaluating "${truncateLabel(command.element, 20)}"` : "Running script"),
       };
     case "browser_done":
       return { kind: "done", label: command.message ? truncateLabel(command.message, 40) : "Done" };
@@ -123,6 +125,7 @@ export function recordCommandActivity(
   kind: ActivityKind,
   label: string,
   now: number,
+  hasScriptDescription = false,
 ): TabActivity {
   return {
     lastQueryAt: kind === "query" ? now : prev?.lastQueryAt,
@@ -130,6 +133,7 @@ export function recordCommandActivity(
     lastCommandAt: now,
     lastCommandKind: kind,
     lastCommandLabel: label,
+    ...(hasScriptDescription && { hasScriptDescription }),
   };
 }
 

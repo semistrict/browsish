@@ -112,6 +112,19 @@ describe("registerBrowserTools", () => {
     expect(calls).toEqual([]);
   });
 
+  it("normalizes optional script descriptions, retaining the target and rejecting unusable labels", async () => {
+    const { client, calls } = await connect();
+    const args = { function: "(el) => el.textContent", ref: "e3", element: "Heading" };
+    const run = (description?: string) =>
+      client.callTool({ name: "browser_evaluate", arguments: { ...args, description } });
+    await run("  Reading\n the heading  ");
+    expect(calls[0]?.command).toEqual({ type: "browser_evaluate", ...args, description: "Reading the heading" });
+    await run();
+    expect(calls[1]?.command).toMatchObject(args);
+    for (const bad of ["  ", "x".repeat(81)]) expect((await run(bad)).isError).toBe(true);
+    expect(calls).toHaveLength(2);
+  });
+
   it("accepts a browser filter on the read-only inventory without selecting a tab", async () => {
     const { client, calls } = await connect();
     const tool = (await client.listTools()).tools.find((t) => t.name === "browser_inventory");

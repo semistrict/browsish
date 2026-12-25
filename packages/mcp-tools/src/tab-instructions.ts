@@ -178,6 +178,7 @@ export function renderLoopinSkillMarkdown(
     "loopin uses Chrome's `activeTab` permission and optional per-site grants. No host access is required at install time.",
     "",
     "- Run `loopin inventory --json` or call `browser_inventory` to see saved site grants, live domains, open tabs and recently closed shares by browser. Use `--browser <id>` for one browser.",
+    "- Say what a script does with `--description` on `loopin eval` and `loopin skills run` (`description` over MCP), e.g. `Reading page headings`. The user sees it while and after it runs. Keep it brief and omit sensitive data.",
     "- Read `loopin://evaluation/api` or run `loopin eval --help` for the connected browsers’ evaluation APIs and examples.",
     "- **New tabs.** List browsers with `loopin browsers` (`browser_list`), then run `loopin open <url> --browser <id>` (`browser_open_tab`). No existing share is needed. For a new site, wait for the user to choose **Allow this site** in the loopin popup and confirm in Chrome, or use **Extensions → loopin** for temporary access. If the user cancels, stop.",
     "- **Same-origin navigations keep access automatically.** Clicking links, submitting forms, or running `loopin navigate` / `loopin back` / `loopin forward` within the same origin (for example across pages under `https://github.com/settings/...`) preserves `activeTab`. loopin waits for the page load to settle and returns a fresh snapshot directly — do **not** ask the user to click the extension again.",

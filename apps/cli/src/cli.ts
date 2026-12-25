@@ -23,6 +23,8 @@ import {
   localRelayPortFromUrl,
   normalizeLocalRelayUrl,
   PQ_RPC_SUITE,
+  SCRIPT_DESCRIPTION_MAX_LENGTH,
+  ScriptDescriptionSchema,
   type CommandManifestEntry,
 } from "@loopin/protocol";
 import pkg from "../package.json";
@@ -158,7 +160,7 @@ Local website skills:
   ${cmd} skills list                     List local skills and actions
   ${cmd} skills inspect <name>           Show guide and scripts
   ${cmd} skills enable|disable <name>    Allow or block runs
-  ${cmd} skills run <name> [action] [--tab <shareId>] [--args '<JSON object>']
+  ${cmd} skills run <name> [action] [--description <text>] [--tab <shareId>] [--args '<JSON object>']
   ${cmd} skills watch <name> [action]    Approve repeat runs on reload (same options as run)
 
 Local E2EE MCP Bridge:
@@ -373,6 +375,13 @@ function extractGlobalFlags(argv: readonly string[]): GlobalCliFlags {
   return out;
 }
 
+function parseScriptDescription(value: string | boolean | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const parsed = ScriptDescriptionSchema.safeParse(value);
+  if (!parsed.success) throw new Error(`Pass 1–${SCRIPT_DESCRIPTION_MAX_LENGTH} characters to --description.`);
+  return parsed.data;
+}
+
 export async function runCli(
   argv: string[],
   deps: {
@@ -480,6 +489,7 @@ export async function runCli(
           all: { type: "boolean", default: false },
           tab: { type: "string" },
           args: { type: "string" },
+          description: { type: "string" },
           browser: { type: "string" },
           port: { type: "string" },
           daemon: { type: "boolean", default: false },
@@ -671,6 +681,9 @@ export async function runCli(
 
         case "skills":
           if (localParsed.values.tab !== undefined && !tabOpt) throw new Error("Pass a share ID to --tab.");
+          if (localParsed.values.description !== undefined && pos[0] !== "run" && pos[0] !== "watch") {
+            throw new Error("Use --description with skills run or skills watch.");
+          }
           return await siteSkillCommand(
             client,
             pos,
@@ -678,6 +691,7 @@ export async function runCli(
               json: globals.json,
               tab: tabOpt,
               args: typeof localParsed.values.args === "string" ? localParsed.values.args : undefined,
+              description: parseScriptDescription(localParsed.values.description),
             },
             io,
             (result) => printCommandOutcome(result, { json: globals.json }, io),
@@ -976,7 +990,7 @@ export async function runCli(
             }),
         });
         io.stdout(
-          `Usage: ${cmd} eval <js-fn> [--ref <ref>] [--element <desc>] [--tab <id>] [--json]\n\n` +
+          `Usage: ${cmd} eval <js-fn> [--description <text>] [--ref <ref>] [--element <desc>] [--tab <id>] [--json]\n\n` +
             (cmd.startsWith("npx ") ? `${sourceHelp}\n\n` : "") +
             (await evaluationReference(() => evalClient.listBrowsers())),
         );

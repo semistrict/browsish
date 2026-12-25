@@ -7,7 +7,7 @@ import type { EvaluationOutput, EvaluationSnapshot, ElementAction } from "./eval
 import type { ActivityKind } from "../state/activity";
 
 /** Bump whenever {@link LoopinPageRuntime} changes, so stale runtimes in open tabs get replaced. */
-export const PAGE_RUNTIME_VERSION = 11;
+export const PAGE_RUNTIME_VERSION = 12;
 
 /**
  * DOM event the runtime dispatches on `window` when the user presses Stop in the page overlay.
@@ -100,7 +100,7 @@ export interface LoopinPageRuntime {
   /** Whether this frame currently holds keyboard focus on a non-iframe element. */
   hasFocus(): boolean;
   historyNav(direction: "back" | "forward"): RuntimeActionResult;
-  captureEvaluation(ref: string | null, label: string): Promise<RuntimeActionResult<{
+  captureEvaluation(ref: string | null, label: string, described?: boolean): Promise<RuntimeActionResult<{
     ok: true; documentId: string; snapshot: EvaluationSnapshot;
   }>>;
   queryElements(documentId: string, selector: string, all: boolean): RuntimeActionResult<{ ok: true; ids: number[] }>;
@@ -110,6 +110,7 @@ export interface LoopinPageRuntime {
     fnSource: string,
     ref: string | null,
     label?: string,
+    described?: boolean,
   ): Promise<RuntimeActionResult<{ ok: true; valueJson: string }>>;
   /**
    * Scrolls the element into view, waits for the page to settle, and reports where a viewport
@@ -118,10 +119,10 @@ export interface LoopinPageRuntime {
   prepareElementCapture(ref: string): Promise<RuntimeActionResult<{ ok: true; capture: ElementCapture }>>;
   /** Reports an `<iframe>` element's content-box geometry for translating nested element captures. */
   getIframeViewportBox(ref: string): RuntimeActionResult<{ ok: true; box: IframeViewportBox }>;
-  indicate(kind: ActivityKind, label: string): RuntimeActionResult;
+  indicate(kind: ActivityKind, label: string, described?: boolean): RuntimeActionResult;
   /** The agent says it has finished: shows its summary with a green check until the next command. */
   done(label: string): RuntimeActionResult;
-  syncRecent(kind: ActivityKind, at: number, label?: string): RuntimeActionResult;
+  syncRecent(kind: ActivityKind, at: number, label?: string, described?: boolean): RuntimeActionResult;
   setOverlayHidden(hidden: boolean): RuntimeActionResult;
   destroyOverlay(): RuntimeActionResult;
 }

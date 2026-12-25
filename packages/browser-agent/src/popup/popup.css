@@ -415,6 +415,15 @@ button.row-text:hover .row-title {
   color: var(--text-tertiary);
 }
 
+.script-description {
+  display: block;
+  margin-top: 3px;
+  color: var(--text);
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .agent-name {
   display: inline-block;
   vertical-align: bottom;

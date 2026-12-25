@@ -515,10 +515,13 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
         await hosted.close();
       }
       const read = 'async () => { const h = await page.querySelector("h1"); return await h.textContent() }';
-      expect(await cli("eval", read, "--tab", shareId)).toBe('"Support"');
+      const tooltip = () => sw.evaluate((id) => chrome.action.getTitle({ tabId: id }), tabId);
+      expect(await cli("eval", read, "--description", "Reading the heading", "--tab", shareId)).toBe('"Support"');
+      await expect.poll(tooltip).toContain("Reading the heading");
       await cli("skills", "init", "outline", fixtures.topOrigin);
       expect(await cli("skills", "run", "outline", "--tab", shareId)).toContain("Support");
-      await cli("skills", "run", "outline", "highlight", "--tab", shareId);
+      await cli("skills", "run", "outline", "highlight", "--description", "Highlighting the outline", "--tab", shareId);
+      await expect.poll(tooltip).toContain("Highlighting the outline");
       expect(await page.locator("h1").evaluate((h) => h.style.backgroundColor)).toBe("gold");
 
       await client.connect(new StdioClientTransport({ command: process.execPath, args: [bin, "mcp"], env }));
@@ -531,11 +534,18 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
         input.type = "search";
         document.body.append(input);
       });
-      const examples = Array.from(reference.matchAll(/```js\n(async [^]*?)\n```/g), (match) => match[1]!);
+      const examples = Array.from(reference.matchAll(/```json\n([^]*?)\n```/g), (match) =>
+        JSON.parse(match[1]!) as { description: string; function: string });
+      expect(examples).toHaveLength(4);
+      for (const example of examples) {
+        expect(example.description).toBeTruthy();
+        expect(help).toContain(`loopin eval --description '${example.description}'`);
+      }
       const results = [];
-      for (const source of examples) {
-        const result = await callMcpTool(client, "browser_evaluate", { tab: shareId, function: source });
+      for (const example of examples.filter(e => e.function.startsWith("async"))) {
+        const result = await callMcpTool(client, "browser_evaluate", { tab: shareId, ...example });
         expect(result.isError, result.text).toBe(false);
+        await expect.poll(tooltip).toContain(example.description);
         results.push(JSON.parse(result.text.slice("- Result: ".length)));
       }
       expect(results).toEqual([["Support"], "release notes"]);
@@ -593,7 +603,8 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
       expect(snap.text).toContain(`[cross-origin=${fixtures.midOrigin}, inaccessible]`);
       expect(snap.text).toContain("activeTab");
 
-      const evaluate = (source: string) => callMcpTool(mcpClient, "browser_evaluate", { function: source });
+      const evaluate = (source: string, description?: string) =>
+        callMcpTool(mcpClient, "browser_evaluate", { function: source, description });
       const isolated = await evaluate(`async () => {
         const heading = document.querySelector("h1");
         const result = [document.title, heading.textContent, location.origin,
@@ -618,7 +629,9 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
         const frames = await page.querySelectorAll("iframe");
         return [await heading.textContent(), await frames[0].getAttribute("id"), frames.length,
           await page.querySelector(".does-not-exist")];
-      }`);
+      }`, "Highlighting the support heading");
+      await expect.poll(() => sw.evaluate((id) => chrome.action.getTitle({ tabId: id }), tabId!))
+        .toContain("Highlighting the support heading");
       expect(live.isError, live.text).toBe(false);
       expect(JSON.parse(live.text.slice("- Result: ".length))).toEqual(["Support", "same-frame", 2, null]);
       expect(await page.locator("h1").evaluate((node) => node.style.backgroundColor)).toBe("lime");

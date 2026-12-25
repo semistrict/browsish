@@ -48,7 +48,7 @@ export class SiteSkills {
     mkdirSync(dir, { mode: 0o700 });
     const files = {
       "skill.json": JSON.stringify({ origin }, null, 2) + "\n",
-      "SKILL.md": `# ${name} on ${origin}\n\nUse run to read headings (optional selector). Use highlight to mark headings (optional color).\n`,
+      "SKILL.md": `# ${name} on ${origin}\n\nUse run to read headings (optional selector). Use highlight to mark headings (optional color).\n\nloopin skills run ${name} --description "Reading headings"\nloopin skills run ${name} highlight --description "Highlighting headings"\n`,
       "run.js": sample,
       "highlight.js": highlight,
     };
