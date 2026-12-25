@@ -96,7 +96,11 @@ export interface BrowserTabs {
   grantedOrigins?(): Promise<string[]>;
   /** Rejects when the tab no longer exists. */
   get(tabId: number): Promise<TabInfo>;
-  /** Opens a tab. Native workspaces may request a background tab. Creation alone does not share the tab. */
+  /**
+   * Opens a tab and switches the user to it, or with `background` leaves them where they are. The
+   * browser must keep a background tab loaded while the user works elsewhere. Creation alone does
+   * not share the tab.
+   */
   create(url: string, options?: { background: boolean }): Promise<TabInfo>;
   /** Signal a request for the tab's current top-level site, if supported. */
   requestSiteAccess?(tabId: number): Promise<void>;
@@ -109,8 +113,22 @@ export interface BrowserTabs {
   close(tabId: number): Promise<void>;
   onUpdated(listener: (tabId: number, change: TabChangeInfo, tab: TabInfo) => void): Unsubscribe;
   onRemoved(listener: (tabId: number) => void): Unsubscribe;
+  /** Fires when a window switches to a tab. Needed only by hosts with `showSiteAccessPopup`. */
+  onActivated?(listener: (tabId: number) => void): Unsubscribe;
   /** Optional (Chrome): fires when a tab is replaced by another (e.g. Memory Saver discard or prerender). */
   onReplaced?(listener: (addedTabId: number, removedTabId: number) => void): Unsubscribe;
+}
+
+/** The tab each window shows, which is all that some hosts can capture. */
+export interface CaptureStage {
+  isShown(tabId: number): Promise<boolean>;
+  /**
+   * Switches the tab's window to it, without focusing the window. This interrupts the user, so the
+   * agent calls it only when asked to, and before measuring anything a capture will show, since a
+   * page's layout can change as it becomes visible. Resolves to a function that switches back,
+   * unless the user has moved to another tab in the meantime.
+   */
+  show(tabId: number): Promise<() => Promise<void>>;
 }
 
 // -----------------------------------------------------------------------------
@@ -280,16 +298,12 @@ export interface BrowserPlatform {
   readonly channel: AgentChannel;
   /** Optional native bridge (Loopin.app or Chrome Native Messaging) to auto-start and auto-pair the local relay. */
   readonly localRelay?: LocalRelayHost;
+  /** On hosts that can only capture the tab a window shows (Chrome). Others leave it out. */
+  readonly captureStage?: CaptureStage;
   /**
-   * Makes `tabId` what its window shows, on hosts that can only capture that (Chrome). The agent
-   * calls it before measuring anything a capture will show, since a page's layout can change as
-   * it becomes visible. Hosts that capture background tabs as they are leave it out.
-   */
-  showForCapture?(tabId: number): Promise<void>;
-  /**
-   * Captures the visible viewport of `tabId` as base64 (no `data:` prefix), once `showForCapture`
-   * (where the host has it) has shown it. The agent hides its overlay first. `quality` (0–100)
-   * applies to JPEG only.
+   * Captures the visible viewport of `tabId` as base64 (no `data:` prefix). Never switches tabs:
+   * where the host has a `captureStage`, it rejects unless the tab is on it. The agent hides its
+   * overlay first. `quality` (0–100) applies to JPEG only.
    */
   captureScreenshot(tabId: number, format: ScreenshotFormat, quality?: number): Promise<string>;
   /**

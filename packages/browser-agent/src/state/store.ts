@@ -40,6 +40,8 @@ export interface LocalAttachedTab extends TabDescriptor {
     stage: "loading" | "requested" | "toolbar";
     /** Exact scheme and host requested by the agent. Chrome may hide a redirect destination. */
     site?: string;
+    /** Whether the approval popup already opened, which it does by itself only once. */
+    prompted?: true;
   };
   /** Local-only recent agent command timestamps for toolbar/popup indicators. */
   activity?: TabActivity;

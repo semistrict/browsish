@@ -569,6 +569,35 @@ describe("opening a new tab", () => {
     expect(JSON.stringify(socket.messages())).not.toContain(TAB_URL);
   });
 
+  it("keeps the user on their tab, and asks for access once they switch to the new one", async () => {
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
+    const popup = vi.fn(async () => {});
+    browser.platform.tabs.showSiteAccessPopup = popup;
+    await open(socket, false);
+    expect(browser.shownTab()).toBe(TAB);
+    expect(socket.messages().find((m) => m.commandId === "open")?.result)
+      .toMatchObject({ note: expect.stringContaining("ask the user to switch to it") });
+    expect(popup).not.toHaveBeenCalled();
+
+    browser.selectTab(8);
+    await vi.waitFor(() => expect(storedTab(browser)?.pendingSiteAccess?.prompted).toBe(true));
+    browser.selectTab(TAB);
+    browser.selectTab(8);
+    // Flush the shared-tab queue before checking that nothing asked again.
+    await browser.request({ type: "iframe_origin_granted", pattern: "https://other.test/*" });
+    expect(popup.mock.calls).toEqual([[8]]);
+  });
+
+  it("switches the user to the new tab only when the agent asks for the foreground", async () => {
+    const { browser, socket } = await connectedAgent("permanent", { e2eeOnly: false, tabSharing: "everyTab" });
+    await open(socket, true);
+    expect(browser.shownTab()).toBe(TAB);
+    socket.serverSends({
+      type: "browser:command", commandId: "front", command: { type: "browser_open_tab", url, foreground: true },
+    });
+    await vi.waitFor(() => expect(browser.shownTab()).toBe(9));
+  });
+
   it("shows the approval once after loading, with only the requested scheme and host stored locally", async () => {
     const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
     const popup = vi.fn(async () => {});
@@ -581,7 +610,7 @@ describe("opening a new tab", () => {
     };
     socket.serverSends({
       type: "browser:command", commandId: "open",
-      command: { type: "browser_open_tab", url: "https://new.test:8443/path?search=hello" },
+      command: { type: "browser_open_tab", url: "https://new.test:8443/path?search=hello", foreground: true },
     });
     await vi.waitFor(() => expect(browser.lastRender(8)?.mode).toBe("paused"));
     expect(popup).not.toHaveBeenCalled();
@@ -589,7 +618,8 @@ describe("opening a new tab", () => {
     browser.emitRawUpdate(8, { status: "complete" }, await browser.platform.tabs.get(8));
     await vi.waitFor(() => expect(popup).toHaveBeenCalledWith(8));
     expect(popup).toHaveBeenCalledTimes(1);
-    expect(storedTab(browser)?.pendingSiteAccess).toEqual({ stage: "requested", site: "https://new.test" });
+    await vi.waitFor(() => expect(storedTab(browser)?.pendingSiteAccess)
+      .toEqual({ stage: "requested", site: "https://new.test", prompted: true }));
     expect(JSON.stringify(socket.messages())).not.toContain("new.test");
     expect(browser.injections).toEqual([]);
   });

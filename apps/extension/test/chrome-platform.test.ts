@@ -67,7 +67,8 @@ function stubChrome() {
       get: vi.fn(async (tabId: number) => ({ id: tabId, windowId: 9, index: 2, active: true, status: "complete" })),
       create: vi.fn(async (props: { windowId?: number }) => ({ id: 42, windowId: props.windowId ?? 9 })),
       remove: vi.fn(async (_tabId: number) => {}),
-      update: vi.fn(async (tabId: number) => ({ id: tabId, windowId: 9, active: true, status: "complete" })),
+      query: vi.fn(async (_query: unknown) => [{ id: 1, windowId: 9, index: 0, active: true }]),
+      update: vi.fn(async (tabId: number, _props: unknown) => ({ id: tabId, windowId: 9, active: true, status: "complete" })),
       captureVisibleTab: vi.fn(async () => "data:image/png;base64,iVBOR"),
       onReplaced: {
         addListener: (l: (a: number, r: number) => void) => tabReplacedListeners.add(l),
@@ -179,14 +180,45 @@ describe("Chrome platform", () => {
     expect(chromeStub.action.setTitle).toHaveBeenLastCalledWith({ title: "loopin — Control Active Tab" });
   });
 
-  it("selects the tab to show it for capture, then captures its window and strips the data URL prefix", async () => {
+  it("captures the shown tab's window and strips the data URL prefix, without switching tabs", async () => {
     const { chromeStub } = stubChrome();
     const platform = createChromePlatform();
-    await platform.showForCapture!(4);
-    expect(chromeStub.tabs.update).toHaveBeenCalledWith(4, { active: true });
+    expect(await platform.captureStage!.isShown(4)).toBe(true);
     expect(await platform.captureScreenshot(4, "jpeg", 50)).toBe("iVBOR");
-    expect(chromeStub.tabs.update).toHaveBeenCalledTimes(1);
     expect(chromeStub.tabs.captureVisibleTab).toHaveBeenCalledWith(9, { format: "jpeg", quality: 50 });
+
+    chromeStub.tabs.get.mockResolvedValue({ id: 4, windowId: 9, index: 2, active: false, status: "complete" });
+    expect(await platform.captureStage!.isShown(4)).toBe(false);
+    await expect(platform.captureScreenshot(4, "jpeg", 50)).rejects.toThrow("switched away");
+    expect(chromeStub.tabs.update).not.toHaveBeenCalled();
+  });
+
+  it("switches back to the user's tab after a capture, unless they have already moved on", async () => {
+    const { chromeStub } = stubChrome();
+    const { show } = createChromePlatform().captureStage!;
+    const switchBack = await show(4);
+    expect(chromeStub.tabs.query).toHaveBeenCalledWith({ active: true, windowId: 9 });
+    expect(chromeStub.tabs.update.mock.calls).toEqual([[4, { active: true }]]);
+    await switchBack();
+    expect(chromeStub.tabs.update).toHaveBeenLastCalledWith(1, { active: true });
+
+    const switchBackLater = await show(4);
+    chromeStub.tabs.update.mockClear();
+    chromeStub.tabs.get.mockResolvedValue({ id: 4, windowId: 9, index: 2, active: false, status: "complete" });
+    await switchBackLater();
+    expect(chromeStub.tabs.update).not.toHaveBeenCalled();
+  });
+
+  it("keeps background tabs out of sight and safe from Memory Saver", async () => {
+    const { chromeStub } = stubChrome();
+    const { tabs } = createChromePlatform();
+    await tabs.create("https://example.com/", { background: true });
+    expect(chromeStub.tabs.create).toHaveBeenLastCalledWith({ url: "https://example.com/", active: false });
+    expect(chromeStub.tabs.update.mock.calls).toEqual([[42, { autoDiscardable: false }]]);
+
+    await tabs.create("https://example.com/");
+    expect(chromeStub.tabs.create).toHaveBeenLastCalledWith({ url: "https://example.com/", active: true });
+    expect(chromeStub.tabs.update).toHaveBeenCalledTimes(1);
   });
 
   it("keeps one tab session per browser session, in chrome.storage.session", async () => {

@@ -184,7 +184,7 @@ function createLoopinMcpServer(
           if (input.includeScreenshot) {
             const shot = await stub.executeCommand({
               tabKey: tab.tabKey,
-              command: { type: "browser_take_screenshot" },
+              command: { type: "browser_take_screenshot", foreground: true },
             });
             if (shot.status !== "completed" || shot.result?.type !== "screenshot") {
               throw new Error(

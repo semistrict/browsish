@@ -268,6 +268,14 @@ async function triggerRealActiveTab(ctx: BrowserContext, extId: string, pageUrl:
   }
 }
 
+/** Whether its window shows the tab opened last (Chrome's tab IDs only grow). */
+function newestTabIsShown(sw: Worker): Promise<boolean> {
+  return sw.evaluate(async () => {
+    const tabs = await chrome.tabs.query({});
+    return tabs.reduce((newest, tab) => (tab.id! > newest.id! ? tab : newest)).active;
+  });
+}
+
 /**
  * Seed a signed-in browser, optionally sharing a tab, through the real popup message channel.
  */
@@ -406,12 +414,17 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
       expect(opened.isError, opened.text).toBe(false);
       expect(opened.text).toContain("Allow this site");
       expect(page.url()).toBe(topUrl);
-      expect(ctx.pages().some((p) => p.url() === target)).toBe(true);
-      // Opening our popup programmatically must not grant Chrome's activeTab permission.
-      await expect.poll(() => sw.evaluate(async () => {
+      const child = ctx.pages().find((p) => p.url() === target)!;
+      // The user stays on their own tab, undisturbed. Switching to the new one asks for access.
+      const popups = () => sw.evaluate(async () => {
         const contexts = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.POPUP] });
         return contexts.map((context) => context.documentUrl);
-      })).toContain(`chrome-extension://${extId}/popup.html`);
+      });
+      expect(await newestTabIsShown(sw)).toBe(false);
+      expect(await popups()).toEqual([]);
+      await child.bringToFront();
+      // Opening our popup programmatically must not grant Chrome's activeTab permission.
+      await expect.poll(popups).toContain(`chrome-extension://${extId}/popup.html`);
       const paused = await callMcpTool(mcpClient, "browser_snapshot");
       expect(paused.isError).toBe(true);
       expect(paused.text).toContain("ACTIVE_TAB_REQUIRED");
@@ -816,12 +829,26 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
 
         // A previously allowed site opens ready for commands and becomes the selected tab.
         const target = fixtures.topOrigin + "/same";
+        const pageTab = /live tab=(\w+)/.exec((await callMcpTool(mcpClient, "browser_inventory")).text)![1]!;
         const opened = await callMcpTool(mcpClient, "browser_open_tab", { url: target });
         expect(opened.isError, opened.text).toBe(false);
         expect(opened.text).toContain("Ready for a snapshot");
         const child = await callMcpTool(mcpClient, "browser_snapshot");
         expect(child.text).toContain(`Page URL: ${target}`);
         expect(page.url()).toBe(topUrl);
+        // It opened, loaded and answered behind the tab the user is on.
+        expect(await newestTabIsShown(sw)).toBe(false);
+
+        // With the user on another tab, a screenshot takes them away only when told to, and returns them.
+        await ctx.pages().find((p) => p.url() === target)!.bringToFront();
+        await expect.poll(() => newestTabIsShown(sw)).toBe(true);
+        const refused = await callMcpTool(mcpClient, "browser_take_screenshot", { tab: pageTab });
+        expect(refused.isError).toBe(true);
+        expect(refused.text).toContain("foreground: true");
+        const allowed = await callMcpTool(mcpClient, "browser_take_screenshot", { tab: pageTab, foreground: true });
+        expect(allowed.isError, allowed.text).toBe(false);
+        expect(allowed.images.length).toBe(1);
+        expect(await newestTabIsShown(sw)).toBe(true);
         await ctx.pages().find((p) => p.url() === target)!.close();
 
         // 3. Close the live Chromium tab → real chrome.tabs.onRemoved → tab:detached (reason: "tab_closed")

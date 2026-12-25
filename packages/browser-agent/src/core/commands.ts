@@ -43,7 +43,7 @@ export function createCommandRunner(
   > => {
     try {
       if (command.type === "browser_inventory") return { ok: true, result: await sharedTabs.inventory() };
-      const tab = await sharedTabs.open(command.url, agent);
+      const tab = await sharedTabs.open(command, agent);
       if (!tab) {
         return {
           ok: false,
@@ -56,7 +56,8 @@ export function createCommandRunner(
         ? "Ready for a snapshot."
         : pending.stage === "loading"
           ? "The page is still loading. Check the tab list for access before taking a snapshot."
-          : "Wait for the user to choose Allow this site in the loopin popup and confirm in Chrome. " +
+          : (command.foreground ? "" : "The tab opened in the background: ask the user to switch to it. ") +
+            "Wait for the user to choose Allow this site in the loopin popup and confirm in Chrome. " +
             "If the popup is missing, click the loopin icon under Extensions (puzzle piece) for temporary access.";
       return {
         ok: true,

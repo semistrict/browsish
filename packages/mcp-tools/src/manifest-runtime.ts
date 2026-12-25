@@ -6,6 +6,7 @@ import {
   CreateProblemReportResponseSchema,
   FormFieldSchema,
   type BrowserInventoryReport,
+  type BrowserOpenTabCommand,
   type CommandManifestEntry,
   type CommandParamSpec,
   type CreateProblemReportResponse,
@@ -464,7 +465,7 @@ export interface ManifestExecutionRuntime {
     | { mcpResult: CallToolResult }
   >;
   runBrowserInventory(browser?: string): Promise<BrowserInventoryReport>;
-  runBrowserOpenTab(url: string, browser?: string): Promise<CommandOutcome>;
+  runBrowserOpenTab(command: BrowserOpenTabCommand, browser?: string): Promise<CommandOutcome>;
   submitProblemReport?(input: ReportProblemInput): Promise<CreateProblemReportResponse>;
   runHttpRequest?(options: {
     method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -494,9 +495,13 @@ export async function executeManifestEntry(
       return { kind: "inventory", report: await runtime.runBrowserInventory(browser) };
     }
     if (execution.commandType === "browser_open_tab") {
-      const url = String(input.params.url ?? "");
+      const command: BrowserOpenTabCommand = {
+        type: "browser_open_tab",
+        url: String(input.params.url ?? ""),
+        ...(input.params.foreground === true ? { foreground: true } : {}),
+      };
       const browser = typeof input.params.browser === "string" ? input.params.browser : undefined;
-      return { kind: "command", outcome: await runtime.runBrowserOpenTab(url, browser) };
+      return { kind: "command", outcome: await runtime.runBrowserOpenTab(command, browser) };
     }
     throw new Error(`Unsupported browser RPC command: ${execution.commandType}`);
   }

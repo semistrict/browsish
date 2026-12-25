@@ -7,6 +7,7 @@ import {
   type TabDetachReason,
 } from "@loopin/protocol";
 import type { TabChangeInfo, TabInfo } from "../platform";
+import { createSerialQueue } from "../serial-queue";
 import { getRecentActivityKind } from "../state/activity";
 import { isAgentActive, type LocalAttachedTab, type TabDescriptor } from "../state/store";
 import type { PageRuntimeClient } from "../tabs/page-runtime-client";
@@ -30,8 +31,11 @@ export interface SharedTabs {
   update(tabId: number, updater: (tab: LocalAttachedTab) => LocalAttachedTab): Promise<LocalAttachedTab | null>;
   /** Shares (or re-shares, restoring access to) a tab. */
   attach(tab: TabDescriptor): Promise<void>;
-  /** Open and share only the newly created tab, even when the browser has no shares. */
-  open(url: string, agent?: string): Promise<LocalAttachedTab | null>;
+  /**
+   * Opens and shares only the newly created tab, even when the browser has no shares. The user
+   * stays on their own tab unless the agent asked for `foreground`.
+   */
+  open(tab: { url: string; foreground?: boolean }, agent?: string): Promise<LocalAttachedTab | null>;
   /** Closes a tab that `agent` opened; returns why not when it must stay open. */
   close(tabId: number, agent?: string): Promise<CommandError | null>;
   /** Stops sharing a tab, optionally removing its page overlay too. */
@@ -50,6 +54,8 @@ export interface SharedTabs {
   /** Forgets every shared tab locally and removes their overlays (the user signed out). */
   clear(): Promise<void>;
   handleTabUpdated(tabId: number, change: TabChangeInfo, tab: TabInfo): Promise<void>;
+  /** Asks for site access once the user switches to a tab that waits for it. */
+  handleTabActivated(tabId: number): Promise<void>;
   handleTabRemoved(tabId: number): Promise<void>;
   /** Migrates or detaches a shared tab whose ID was replaced by the browser (e.g. discard/prerender). */
   handleTabReplaced(addedTabId: number, removedTabId: number): Promise<void>;
@@ -143,12 +149,7 @@ export function createSharedTabs(
    * (an opening tab reports loading, URL, title and completion), and on `"everyTab"` hosts each may
    * share the tab: interleaved, two of them would both find it unshared and store it twice.
    */
-  let queue: Promise<unknown> = Promise.resolve();
-  const exclusive = <T>(task: () => Promise<T>): Promise<T> => {
-    const run = queue.then(task, task);
-    queue = run.catch(() => undefined);
-    return run;
-  };
+  const exclusive = createSerialQueue();
 
   const attachedMessage = (tab: LocalAttachedTab): ExtensionToServerMessage => ({
     type: "tab:attached",
@@ -255,12 +256,31 @@ export function createSharedTabs(
       }
     }
     const paused = await attach(describeTab(tab), { stage, site }, openedBy);
-    // Persist first so the popup can identify the tab immediately. A blocked popup
-    // must neither fail the open command nor cause a second tab to be created.
-    if (site && tab.active) {
-      void platform.tabs.showSiteAccessPopup?.(tab.tabId).catch(() => undefined);
-    }
+    // Persist first so the popup can identify the tab immediately.
+    if (tab.active) promptForSiteAccess(paused);
     return paused;
+  };
+
+  /**
+   * Opens the approval popup for a tab the user is looking at, once: after that they use the
+   * toolbar icon. Runs on its own, since a blocked popup must neither fail the open command nor
+   * cause a second tab to be created.
+   */
+  const promptForSiteAccess = ({ tabId, pendingSiteAccess }: LocalAttachedTab) => {
+    const { showSiteAccessPopup } = platform.tabs;
+    if (!showSiteAccessPopup || !pendingSiteAccess?.site) return;
+    if (pendingSiteAccess.stage === "loading" || pendingSiteAccess.prompted) return;
+    void showSiteAccessPopup(tabId).then(
+      () =>
+        exclusive(() =>
+          update(tabId, (tab) =>
+            tab.pendingSiteAccess
+              ? { ...tab, pendingSiteAccess: { ...tab.pendingSiteAccess, prompted: true } }
+              : tab,
+          ),
+        ),
+      () => undefined,
+    );
   };
 
   /** Forgets a tab that closed or that the user stopped sharing; returns whether it was shared. */
@@ -491,15 +511,15 @@ export function createSharedTabs(
         await attach(tab);
       }),
 
-    async open(url, agent) {
+    async open({ url, foreground = false }, agent) {
       // Register the tab before releasing the queue so Stop works even during its first load.
       const opened = await exclusive(async () => {
         if (!isAgentActive(await store.read())) return null;
         const { protocol, hostname } = new URL(url);
         // Match patterns cover all ports. Never turn a user-supplied wildcard into a host grant.
         const site = hostname.includes("*") ? undefined : `${protocol}//${hostname}`;
-        const options = agent && sharesEveryTab ? { background: true } : undefined;
-        return attachOpened(await platform.tabs.create(url, options), site, { agent });
+        const tab = await platform.tabs.create(url, { background: !foreground });
+        return attachOpened(tab, site, { agent });
       });
       if (opened?.pendingSiteAccess?.stage !== "loading") return opened;
 
@@ -590,6 +610,13 @@ export function createSharedTabs(
       }),
 
     handleTabUpdated: (tabId, change, tab) => exclusive(() => handleTabUpdated(tabId, change, tab)),
+
+    handleTabActivated: (tabId) =>
+      exclusive(async () => {
+        const { attachedTabs } = await store.read();
+        const tab = attachedTabs.find((t) => t.tabId === tabId);
+        if (tab) promptForSiteAccess(tab);
+      }),
 
     handleTabRemoved: (tabId) =>
       exclusive(async () => {

@@ -53,8 +53,8 @@ export class FakeBrowser {
   /** What `tabs.sessionId()` answers; change it to simulate a browser restart. */
   sessionId = "session-1";
   readonly screenshots: Array<{ tabId: number; format: ScreenshotFormat; quality?: number }> = [];
-  /** Tabs `showForCapture` brought to the front, in order. */
-  readonly shownForCapture: number[] = [];
+  /** Tabs their window switched to, latest last. */
+  readonly activations: number[] = [];
   /** Per-method page runtime overrides; unlisted methods answer `{ ok: true }`. */
   readonly runtime: Record<string, RuntimeBehavior> = {
     snapshot: (tab) => ({
@@ -65,6 +65,7 @@ export class FakeBrowser {
 
   private readonly updatedListeners = new Set<UpdatedListener>();
   private readonly removedListeners = new Set<(tabId: number) => void>();
+  private readonly activatedListeners = new Set<(tabId: number) => void>();
   private readonly replacedListeners = new Set<(addedTabId: number, removedTabId: number) => void>();
   private requestHandler: ((request: AgentRequest) => Promise<AgentResponse>) | null = null;
   private readonly stopListeners = new Set<(tabId: number) => void>();
@@ -97,8 +98,20 @@ export class FakeBrowser {
     this.platform = this.createPlatform();
   }
 
-  /** Adds a tab that is already open and loaded, without announcing it. */
-  openTab(tabId: number, url: string, title = "Page"): FakeTab {
+  /** Switches the tab's window to it, as the user does by clicking it. */
+  selectTab(tabId: number): void {
+    this.requireTab(tabId);
+    this.activations.push(tabId);
+    for (const listener of this.activatedListeners) listener(tabId);
+  }
+
+  /** The tab the window shows: the open one it switched to last. */
+  shownTab(windowId = 1): number | undefined {
+    return this.activations.findLast((id) => this.tabsById.get(id)?.windowId === windowId);
+  }
+
+  /** Adds a tab that is already open and loaded, without announcing it. Its window shows it unless `background`. */
+  openTab(tabId: number, url: string, title = "Page", { background = false } = {}): FakeTab {
     const tab: FakeTab = {
       tabId,
       windowId: 1,
@@ -109,12 +122,13 @@ export class FakeBrowser {
       runtimeVersion: null,
     };
     this.tabsById.set(tabId, tab);
+    if (!background) this.selectTab(tabId);
     return tab;
   }
 
   /** Opens a tab the way a browser does: it reports loading `url`, then completion. */
-  createTab(tabId: number, url: string, title = "New page"): FakeTab {
-    const tab = this.openTab(tabId, url, title);
+  createTab(tabId: number, url: string, title = "New page", options?: { background: boolean }): FakeTab {
+    const tab = this.openTab(tabId, url, title, options);
     tab.status = "loading";
     this.emitUpdated(tab, { status: "loading", url });
     setTimeout(() => {
@@ -208,7 +222,7 @@ export class FakeBrowser {
       url: visible ? tab.url : undefined,
       title: visible ? tab.title : undefined,
       status: tab.status,
-      active: true,
+      active: this.shownTab(tab.windowId) === tab.tabId,
     };
   }
 
@@ -247,9 +261,9 @@ export class FakeBrowser {
         sessionId: async () => this.sessionId,
         list: async () => [...this.tabsById.values()].map((tab) => this.info(tab)),
         get: async (tabId) => this.info(this.requireTab(tabId)),
-        create: async (url) => {
+        create: async (url, options) => {
           this.createdTabs.push(url);
-          const tab = this.createTab(Math.max(0, ...this.tabsById.keys()) + 1, url);
+          const tab = this.createTab(Math.max(0, ...this.tabsById.keys()) + 1, url, undefined, options);
           tab.granted = this.tabAccess === "permanent" || this.grantedOrigins.has(new URL(url).origin);
           return this.info(tab);
         },
@@ -267,6 +281,10 @@ export class FakeBrowser {
         onRemoved: (listener) => {
           this.removedListeners.add(listener);
           return () => this.removedListeners.delete(listener);
+        },
+        onActivated: (listener) => {
+          this.activatedListeners.add(listener);
+          return () => this.activatedListeners.delete(listener);
         },
         onReplaced: (listener) => {
           this.replacedListeners.add(listener);
@@ -324,12 +342,19 @@ export class FakeBrowser {
           return () => this.wakeListeners.delete(listener);
         },
       },
-      showForCapture: async (tabId) => {
-        this.requireTab(tabId);
-        this.shownForCapture.push(tabId);
+      captureStage: {
+        isShown: async (tabId) => this.info(this.requireTab(tabId)).active,
+        show: async (tabId) => {
+          const { windowId } = this.requireTab(tabId);
+          const previous = this.shownTab(windowId);
+          this.selectTab(tabId);
+          return async () => {
+            if (previous !== undefined && this.shownTab(windowId) === tabId) this.selectTab(previous);
+          };
+        },
       },
       captureScreenshot: async (tabId, format, quality) => {
-        this.scriptableTab(tabId);
+        if (!this.info(this.scriptableTab(tabId)).active) throw new Error("Tab is not shown");
         this.screenshots.push({ tabId, format, quality });
         return "AQID";
       },

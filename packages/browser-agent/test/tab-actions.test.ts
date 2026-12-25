@@ -7,6 +7,8 @@ import type { CropToElement } from "../src/tabs/viewport-image";
 import { FakeBrowser } from "./fake-browser";
 
 const TAB = 42;
+/** The tab the user is looking at while the agent works in `TAB`. */
+const USER_TAB = 7;
 
 function setup(tabAccess: TabAccessModel, url = "https://github.com/settings/profile") {
   const browser = new FakeBrowser(tabAccess, PAGE_RUNTIME_VERSION);
@@ -126,10 +128,55 @@ describe("page runtime sequencing", () => {
     const outcome = await executor.execute(TAB, { type: "browser_take_screenshot" });
 
     expect(outcome).toEqual({ ok: true, result: { type: "screenshot", mimeType: "image/jpeg", base64: "AQID" } });
-    expect(browser.shownForCapture).toEqual([TAB]);
     expect(browser.screenshots).toEqual([{ tabId: TAB, format: "jpeg", quality: 50 }]);
     expect(browser.callsTo("setOverlayHidden").map((c) => c.args)).toEqual([[true], [false]]);
     expect(browser.callsTo("indicate").map((c) => c.args)).toEqual([["query", "Taking screenshot"]]);
+  });
+
+  it("refuses to capture a background tab rather than switch the user to it", async () => {
+    const { browser, executor } = setup("activeTab");
+    browser.openTab(USER_TAB, "https://user.test/");
+    const before = [...browser.activations];
+
+    for (const command of [
+      { type: "browser_take_screenshot" },
+      { type: "browser_take_screenshot", ref: "e7" },
+    ] as const) {
+      expect(await executor.execute(TAB, command)).toMatchObject({
+        ok: false,
+        error: { message: expect.stringContaining("foreground: true") },
+      });
+    }
+
+    expect(browser.activations).toEqual(before);
+    expect(browser.screenshots).toEqual([]);
+  });
+
+  it("captures a background tab when told to use the foreground, then switches back", async () => {
+    const { browser, executor } = setup("activeTab");
+    browser.openTab(USER_TAB, "https://user.test/");
+    const before = browser.activations.length;
+
+    expect(await executor.execute(TAB, { type: "browser_take_screenshot", foreground: true })).toMatchObject({ ok: true });
+    expect(browser.activations.slice(before)).toEqual([TAB, USER_TAB]);
+
+    // Also when the capture fails.
+    browser.runtime.prepareElementCapture = () => ({ ok: false, error: { code: "ELEMENT_NOT_FOUND", message: "gone" } });
+    expect(await executor.execute(TAB, { type: "browser_take_screenshot", ref: "e1", foreground: true }))
+      .toMatchObject({ ok: false });
+    expect(browser.shownTab()).toBe(USER_TAB);
+  });
+
+  it("returns to the user's tab, not another agent's, when agents capture at the same time", async () => {
+    const { browser, executor } = setup("activeTab");
+    browser.openTab(43, "https://other-agent.test/");
+    browser.openTab(USER_TAB, "https://user.test/");
+
+    const command = { type: "browser_take_screenshot", foreground: true } as const;
+    const outcomes = await Promise.all([executor.execute(TAB, command), executor.execute(43, command)]);
+
+    expect(outcomes.map((outcome) => outcome.ok)).toEqual([true, true]);
+    expect(browser.shownTab()).toBe(USER_TAB);
   });
 
   it("does not inject a runtime just to hide an overlay that is not there", async () => {
@@ -149,10 +196,11 @@ describe("page runtime sequencing", () => {
       viewport: { width: 800, height: 600 },
       truncated: false,
     };
+    browser.openTab(USER_TAB, "https://user.test/");
     // Showing a tab can change its layout (Chrome selects it to capture it): measure after that.
-    let shownWhenMeasured: number[] = [];
+    let shownWhenMeasured: number | undefined;
     browser.runtime.prepareElementCapture = () => {
-      shownWhenMeasured = [...browser.shownForCapture];
+      shownWhenMeasured = browser.shownTab();
       return { ok: true, capture };
     };
 
@@ -160,6 +208,7 @@ describe("page runtime sequencing", () => {
       type: "browser_take_screenshot",
       element: "Pricing table",
       ref: "e7",
+      foreground: true,
     });
 
     expect(outcome).toEqual({
@@ -167,7 +216,7 @@ describe("page runtime sequencing", () => {
       result: { type: "screenshot", mimeType: "image/jpeg", base64: "Q1JPUA==", ref: "e7" },
     });
     expect(browser.callsTo("prepareElementCapture").map((c) => c.args)).toEqual([["e7"]]);
-    expect(shownWhenMeasured).toEqual([TAB]);
+    expect(shownWhenMeasured).toBe(TAB);
     expect(browser.screenshots).toEqual([{ tabId: TAB, format: "png", quality: undefined }]);
     expect(crops).toEqual([["AQID", capture, { format: "jpeg", quality: 50 }]]);
     // The element is measured with the overlay already hidden, right before the capture.

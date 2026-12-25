@@ -180,7 +180,11 @@ describe("registerBrowserTools", () => {
     const stale = await client.callTool({ name: "browser_open_tab", arguments: { tab: "k3", url } });
     expect(stale.isError).toBe(true);
     await client.callTool({ name: "browser_open_tab", arguments: { browser: "k", url } });
-    expect(calls).toEqual([{ command: { type: "browser_open_tab", url }, browser: "k" }]);
+    await client.callTool({ name: "browser_open_tab", arguments: { url, foreground: true } });
+    expect(calls).toEqual([
+      { command: { type: "browser_open_tab", url }, browser: "k" },
+      { command: { type: "browser_open_tab", url, foreground: true }, browser: undefined },
+    ]);
   });
 
   it("lists shared tabs and reports selection failures", async () => {

@@ -139,6 +139,9 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
       platform.channel.onBrowsishAuthRequest((origin) => browsish.createWebHandoffCode(origin)),
     );
   }
+  if (platform.tabs.onActivated) {
+    subscriptions.push(platform.tabs.onActivated((tabId) => void sharedTabs.handleTabActivated(tabId)));
+  }
   if (platform.tabs.onReplaced) {
     subscriptions.push(
       platform.tabs.onReplaced((addedTabId, removedTabId) => void sharedTabs.handleTabReplaced(addedTabId, removedTabId)),

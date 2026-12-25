@@ -71,7 +71,7 @@ export function createCliManifestRuntime(
       };
     },
     runBrowserInventory: (browser) => client.inventory(browser),
-    runBrowserOpenTab: (url, browser) => client.openTab({ type: "browser_open_tab", url }, browser),
+    runBrowserOpenTab: (command, browser) => client.openTab(command, browser),
     submitProblemReport: (input) =>
       submitProblemReport(client, input, {
         source: options.source,
