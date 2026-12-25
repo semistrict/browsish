@@ -49,34 +49,38 @@ export interface PageRuntimeClient {
   /** Hides or shows an overlay already on the page (across all frames), never injecting one. Best-effort. */
   setOverlayHidden(tabId: number, hidden: boolean): Promise<void>;
   /**
-   * Removes an overlay already on the page (across all frames), never injecting one, and ends what
-   * is waiting there. The top frame shows `farewell` to the user for a moment. Best-effort.
+   * Removes an overlay already on the page (across all frames) and ends what is waiting there. With
+   * a `farewell`, the top frame shows that to the user for a moment, also if loopin never did
+   * anything on the page. Best-effort.
    */
   destroyOverlay(tabId: number, farewell?: string): Promise<void>;
   /**
-   * Refuses every further call into a tab that is no longer shared, so that a command still under
-   * way there goes no further, until `unblock`.
+   * The same calls on behalf of one share: once `share` aborts, they reach no page any more, even
+   * if the user has shared the same tab again.
    */
-  block(tabId: number): void;
-  unblock(tabId: number): void;
+  during(share: AbortSignal): PageRuntimeClient;
 }
 
 export function createPageRuntimeClient(platform: {
   tabs: BrowserTabs;
   scripting: PageScripting;
 }): PageRuntimeClient {
-  const { tabs, scripting } = platform;
-  const loads = createTabLoads(tabs);
+  const loads = createTabLoads(platform.tabs);
+  return bindToShare(platform, loads);
+}
+
+function bindToShare(
+  platform: { tabs: BrowserTabs; scripting: PageScripting },
+  loads: TabLoads,
+  share?: AbortSignal,
+): PageRuntimeClient {
+  const { scripting } = platform;
   const supportsMultiFrame = typeof scripting.ensureAllFrames === "function";
 
-  const blocked = new Set<number>();
-  const refuseBlocked = (tabId: number): void => {
-    if (blocked.has(tabId)) throw new Error("The tab is no longer shared.");
-  };
   /** Waits out a load, during which sharing may have ended. */
   const whenLoaded = async (tabId: number): Promise<void> => {
     await loads.waitIfLoading(tabId);
-    refuseBlocked(tabId);
+    share?.throwIfAborted();
   };
 
   const ensureRuntime = async (tabId: number): Promise<void> => {
@@ -100,6 +104,7 @@ export function createPageRuntimeClient(platform: {
     args: unknown[],
   ): Promise<FrameCallResult[]> => {
     try {
+      share?.throwIfAborted();
       if (scripting.callAllFramesIfPresent) {
         return await scripting.callAllFramesIfPresent(tabId, method, args);
       }
@@ -121,7 +126,7 @@ export function createPageRuntimeClient(platform: {
     if (frameId === 0) {
       await ensureRuntime(tabId);
     }
-    refuseBlocked(tabId);
+    share?.throwIfAborted();
     // Waiting for the document may have outlived the original share.
     const error = validateShare?.();
     if (error) return { ok: false, error } as RuntimeResult<M>;
@@ -165,15 +170,11 @@ export function createPageRuntimeClient(platform: {
     },
 
     async destroyOverlay(tabId, farewell) {
+      if (farewell) await scripting.ensureRuntime(tabId, PAGE_RUNTIME_VERSION).catch(() => undefined);
       await callIfPresentAllFrames(tabId, "destroyOverlay", farewell ? [farewell] : []);
     },
 
-    block(tabId) {
-      blocked.add(tabId);
-    },
-    unblock(tabId) {
-      blocked.delete(tabId);
-    },
+    during: (nextShare) => bindToShare(platform, loads, nextShare),
   };
   return client;
 }

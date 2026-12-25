@@ -423,6 +423,35 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     expect(store.load().currentTab).toMatchObject({ tabId: 11 });
   });
 
+  it("stops listing a tab over stdio once it is unshared", async () => {
+    const { pairingToken, mockFetch } = await createMockDumbRelayAndBrowser();
+    const store = makeSignedInStore();
+    const io = { stdout: () => {}, stderr: () => {} };
+    expect(await runCli(["pair", pairingToken], { store, fetchImpl: mockFetch, io })).toBe(0);
+    const client = new LoopinRelayClient({ store, fetchImpl: mockFetch });
+    const listTabs = client.listTabs.bind(client);
+    vi.spyOn(client, "listTabs").mockImplementation(async () => {
+      const listed = await listTabs();
+      return { ...listed, tabs: listed.tabs.flatMap((tab) => [tab, { ...tab, tabId: 13, shareId: "kd" }]) };
+    });
+    const server = createLocalE2eeMcpServer(client);
+    const mcp = new Client({ name: "agent", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await server.connect(a);
+    await mcp.connect(b);
+    const call = async (name: string, args: Record<string, unknown> = {}) =>
+      JSON.stringify((await mcp.callTool({ name, arguments: args })).content);
+    try {
+      expect(await call("browser_tabs")).toContain("tab=kd");
+      expect(await call("browser_snapshot", { tab: "kb" })).toContain("tab=kd");
+      expect(await call("browser_unshare_tab", { tab: "kd" })).toContain("Stopped sharing tab=kd.");
+      expect(await call("browser_snapshot", { tab: "kb" })).not.toContain("tab=kd");
+    } finally {
+      await mcp.close();
+      await server.close();
+    }
+  });
+
   it("shares local website skills between CLI and stdio MCP and sends only encrypted actions", async () => {
     const { pairingToken, mockFetch, relayInterceptedBodies, calls } = await createMockDumbRelayAndBrowser();
     const dir = mkdtempSync(join(tmpdir(), "loopin-sites-"));

@@ -624,10 +624,24 @@ export const REPORT_PROBLEM_MANIFEST_ENTRY: CommandManifestEntry = {
   },
 };
 
-/** Built-in declarative manifest shipped by both the CLI and the backend `/cli/manifest.json`. */
+/** Built-in declarative manifest of the CLI. */
 export const BUILTIN_MANIFEST: CommandManifest = {
   version: COMMAND_MANIFEST_VERSION,
   commands: [...BROWSER_MANIFEST_ENTRIES, REPORT_PROBLEM_MANIFEST_ENTRY],
+};
+
+/** Commands that answer with a result type which CLIs released before them cannot read. */
+const NEEDS_BUILTIN_SUPPORT: ReadonlySet<string> = new Set([
+  "browser_close_tab", "browser_unshare_tab", "browser_revoke_site",
+]);
+
+/**
+ * The manifest served at `/cli/manifest.json`, from which older CLIs learn newer commands. It leaves
+ * out those that such a CLI would run in the browser and then report as failed.
+ */
+export const PUBLISHED_MANIFEST: CommandManifest = {
+  ...BUILTIN_MANIFEST,
+  commands: BUILTIN_MANIFEST.commands.filter((entry) => !NEEDS_BUILTIN_SUPPORT.has(entry.id)),
 };
 
 export function findManifestEntryByCli(

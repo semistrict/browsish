@@ -269,6 +269,13 @@ function createRuntime(): LoopinPageRuntime {
       const timer = setTimeout(finish, ms);
       stopListeners.add(finish);
     });
+  const stopped = { ok: false, error: { code: "TAB_NOT_FOUND", message: "User stopped sharing this tab." } } as const;
+  /** Waits for the cursor to show what comes next; returns whether sharing ended meanwhile. */
+  const stoppedDuring = async (motion: Promise<void>): Promise<boolean> => {
+    const startGen = stopGeneration;
+    await motion;
+    return stopGeneration !== startGen;
+  };
   const snapshots = createSnapshotCapture();
   const isSubframe = (() => {
     try {
@@ -419,11 +426,11 @@ function createRuntime(): LoopinPageRuntime {
         };
       }
       target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      await indicator.pointAt(target, {
+      if (await stoppedDuring(indicator.pointAt(target, {
         kind: "mutation",
         label: label || (doubleClick ? "Double-clicking" : "Clicking"),
         ripple: doubleClick ? "double" : "single",
-      });
+      }))) return stopped;
       target.focus({ preventScroll: true });
       target.click();
       if (doubleClick) {
@@ -437,10 +444,10 @@ function createRuntime(): LoopinPageRuntime {
       const target = resolveRef(ref);
       if (!target) return notFound(ref);
       target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      await indicator.pointAt(target, {
+      if (await stoppedDuring(indicator.pointAt(target, {
         kind: "query",
         label: label || "Hovering",
-      });
+      }))) return stopped;
       const rect = target.getBoundingClientRect();
       const init: MouseEventInit = {
         bubbles: true,
@@ -463,7 +470,7 @@ function createRuntime(): LoopinPageRuntime {
       if (!end) return notFound(endRef);
 
       start.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      await indicator.dragBetween(start, end, label || "Dragging");
+      if (await stoppedDuring(indicator.dragBetween(start, end, label || "Dragging"))) return stopped;
       const dataTransfer = new DataTransfer();
       start.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer }));
       end.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
@@ -487,10 +494,10 @@ function createRuntime(): LoopinPageRuntime {
         };
       }
       target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      await indicator.pointAt(target, {
+      if (await stoppedDuring(indicator.pointAt(target, {
         kind: "mutation",
         label: label || "Selecting option",
-      });
+      }))) return stopped;
       const wanted = new Set(values);
       let matched = 0;
       let firstMatchedValue: string | null = null;
@@ -525,11 +532,11 @@ function createRuntime(): LoopinPageRuntime {
       const target = resolveRef(ref);
       if (!target) return notFound(ref);
       target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      await indicator.pointAt(target, {
+      if (await stoppedDuring(indicator.pointAt(target, {
         kind: "mutation",
         label: label || "Typing",
         keepActive: slowly,
-      });
+      }))) return stopped;
       target.focus({ preventScroll: true });
 
       try {
@@ -703,19 +710,11 @@ function createRuntime(): LoopinPageRuntime {
           : "Waiting…";
       indicator.showActivity({ kind: "query", label: waitLabel, keepActive: true });
 
-      const stoppedError = (): { ok: false; error: CommandError } => ({
-        ok: false,
-        error: {
-          code: "TAB_NOT_FOUND",
-          message: "User stopped sharing this tab.",
-        },
-      });
-
       try {
         if (!text && !textGone) {
           if (timeSec !== null && timeSec > 0) {
             await sleepUnlessStopped(Math.min(30_000, timeSec * 1_000));
-            if (stopGeneration !== startGen) return stoppedError();
+            if (stopGeneration !== startGen) return stopped;
           }
           return { ok: true };
         }
@@ -725,7 +724,7 @@ function createRuntime(): LoopinPageRuntime {
 
         if (textGone) {
           while (bodyHas(textGone)) {
-            if (stopGeneration !== startGen) return stoppedError();
+            if (stopGeneration !== startGen) return stopped;
             if (Date.now() > deadline) {
               return {
                 ok: false,
@@ -741,7 +740,7 @@ function createRuntime(): LoopinPageRuntime {
 
         if (text) {
           while (!bodyHas(text)) {
-            if (stopGeneration !== startGen) return stoppedError();
+            if (stopGeneration !== startGen) return stopped;
             if (Date.now() > deadline) {
               return {
                 ok: false,
@@ -792,8 +791,8 @@ function createRuntime(): LoopinPageRuntime {
       const target = ref ? resolveRef(ref) : null;
       if (ref && !target) return notFound(ref);
       const activity = { kind: "mutation" as const, label: label || "Running script", hasScriptDescription: described };
-      if (target) await indicator.pointAt(target, activity);
-      else indicator.showActivity(activity);
+      if (!target) indicator.showActivity(activity);
+      else if (await stoppedDuring(indicator.pointAt(target, activity))) return stopped;
       return { ok: true, ...snapshots.capture(target) };
     },
 
@@ -828,8 +827,8 @@ function createRuntime(): LoopinPageRuntime {
         hasScriptDescription: described,
         keepActive: true,
       };
-      if (target) await indicator.pointAt(target, activity);
-      else indicator.showActivity(activity);
+      if (!target) indicator.showActivity(activity);
+      else if (await stoppedDuring(indicator.pointAt(target, activity))) return stopped;
 
       try {
         const result = await evaluateJsInJs(

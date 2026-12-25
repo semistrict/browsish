@@ -91,7 +91,7 @@ export function createCommandRunner(
     }
   };
 
-  /** Executes a page command while showing it as in flight, then records what it did to the tab. */
+  /** Runs a page command while showing it as in flight. */
   const runTracked = async (
     tabId: number, command: PageCommand, agent?: string, validateShare?: () => CommandError | undefined,
   ): Promise<TabActionOutcome> => {
@@ -102,33 +102,37 @@ export function createCommandRunner(
       };
     }
     const { kind, label } = classifyCommand(command);
+    indicators.begin(tabId, kind, label);
+    try {
+      return await runRecorded(tabId, command, agent, validateShare);
+    } finally {
+      indicators.end(tabId);
+      await indicators.refresh();
+    }
+  };
+
+  /** Executes a page command under the tab's current share, and records in the tab what it did. */
+  const runRecorded = async (
+    tabId: number, command: PageCommand, agent?: string, validateShare?: () => CommandError | undefined,
+  ): Promise<TabActionOutcome> => {
+    const { kind, label } = classifyCommand(command);
     const described = command.type === "browser_evaluate" && !!command.description;
     const startedAt = Date.now();
-    let stopListening = () => {};
-    const shareEnded = new Promise<TabActionOutcome>((resolve) => {
-      stopListening = sharedTabs.onShareEnded(tabId, (error) => resolve({ ok: false, error }));
-    });
-
-    indicators.begin(tabId, kind, label);
-    const current = await sharedTabs.update(tabId, (tab) => ({
+    const started = await sharedTabs.startCommand(tabId, (tab) => ({
       ...tab,
       agent,
       activity: recordCommandActivity(tab.activity, kind, label, startedAt, described),
     }));
     await indicators.refresh();
+    if (!started) return { ok: false, error: { code: "TAB_NOT_FOUND", message: "The tab is no longer shared." } };
 
-    let outcome: TabActionOutcome;
-    try {
-      const error = !current
-        ? { code: "TAB_NOT_FOUND" as const, message: "The tab is no longer shared." }
-        : validateShare?.();
-      outcome = error
-        ? { ok: false, error }
-        : await Promise.race([shareEnded, executor.execute(tabId, command, validateShare)]);
-    } finally {
-      stopListening();
-      indicators.end(tabId);
-    }
+    const { tab: current, share } = started;
+    const error = validateShare?.();
+    const outcome: TabActionOutcome = error
+      ? { ok: false, error }
+      : await executor.execute(tabId, command, { share, validateShare });
+    // What the command found is about a share that is over, not about the tab's next one.
+    if (share.aborted) return { ok: false, error: share.reason as CommandError };
 
     const completedAt = Date.now();
     const withActivity = (t: LocalAttachedTab): LocalAttachedTab => ({
@@ -146,7 +150,7 @@ export function createCommandRunner(
           activeTabGranted: false,
         }));
       } else if (result.type === "snapshot") {
-        const wasGranted = current?.activeTabGranted ?? true;
+        const wasGranted = current.activeTabGranted;
         const updated = await sharedTabs.update(tabId, (t) => ({
           ...withActivity(t),
           url: result.url,
@@ -191,7 +195,6 @@ export function createCommandRunner(
       }
     }
 
-    await indicators.refresh();
     return outcome;
   };
 

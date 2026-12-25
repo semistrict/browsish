@@ -11,6 +11,9 @@ const SHARED_TWO_LABEL_SUFFIXES = new Set([
   "appspot.com", "cloudfront.net",
 ]);
 
+/** Browsers treat `example.com.` and `example.com` as one host for permissions. */
+const canonicalHost = (host: string): string => host.toLowerCase().replace(/\.$/, "");
+
 function isIpOrLocalhost(hostname: string): boolean {
   if (hostname === "localhost" || hostname.endsWith(".localhost")) return true;
   if (hostname.startsWith("[") && hostname.endsWith("]")) return true;
@@ -37,7 +40,7 @@ export function siteAccessOriginsFor(
   ) {
     throw new Error("Choose a single website to allow access.");
   }
-  const host = hostname.toLowerCase();
+  const host = canonicalHost(hostname);
   const originPattern = `${parsed.origin}/*`;
   if (isIpOrLocalhost(host) || !host.includes(".")) {
     return { host, originPattern, origins: [`*://${host}/*`] };
@@ -70,12 +73,12 @@ export function originMatchesPattern(origin: string, pattern: string): boolean {
   const [, scheme, hostPattern] = match;
   if (scheme !== "*" && `${scheme}:` !== parsed.protocol) return false;
   if (hostPattern === "*") return true;
+  const host = canonicalHost(parsed.hostname);
   if (hostPattern?.startsWith("*.")) {
-    const suffix = hostPattern.slice(2).toLowerCase();
-    const host = parsed.hostname.toLowerCase();
+    const suffix = canonicalHost(hostPattern.slice(2));
     return host === suffix || host.endsWith(`.${suffix}`);
   }
-  return hostPattern?.toLowerCase() === parsed.host.toLowerCase() || hostPattern?.toLowerCase() === parsed.hostname.toLowerCase();
+  return hostPattern?.toLowerCase() === parsed.host.toLowerCase() || canonicalHost(hostPattern ?? "") === host;
 }
 
 /**
@@ -100,5 +103,10 @@ export function grantsForSite(
 
 /** The host a pattern names, without a port: Chrome ignores ports in host permissions. */
 function patternHost(pattern: string): string {
-  return (/^[^:]+:\/\/([^/]*)/.exec(pattern)?.[1] ?? "").replace(/:\d+$/, "").toLowerCase();
+  return canonicalHost((/^[^:]+:\/\/([^/]*)/.exec(pattern)?.[1] ?? "").replace(/:\d+$/, ""));
+}
+
+/** Whether a page's URL is on one of `hosts`, as `grantsForSite` gives them. */
+export function isOnHosts(url: string | undefined, hosts: readonly string[]): boolean {
+  return Boolean(url && URL.canParse(url) && hosts.includes(canonicalHost(new URL(url).hostname)));
 }

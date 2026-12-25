@@ -1,5 +1,5 @@
 import { BouncerError, createBouncerClientCache, type BouncerClient } from "@bouncer/client";
-import { BUILTIN_MANIFEST } from "@loopin/mcp-tools";
+import { PUBLISHED_MANIFEST } from "@loopin/mcp-tools";
 import {
   DEFAULT_MIN_EXTENSION_VERSION,
   RelaySendRequestSchema,
@@ -31,7 +31,7 @@ export { ReportsDO } from "./reports-do";
 /** Random per-install ID the extension sends as `?browser=` on /ws. */
 const BROWSER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const MANIFEST_BODY = JSON.stringify(BUILTIN_MANIFEST);
+const MANIFEST_BODY = JSON.stringify(PUBLISHED_MANIFEST);
 let cachedManifestEtag: string | null = null;
 
 async function manifestEtag(): Promise<string> {

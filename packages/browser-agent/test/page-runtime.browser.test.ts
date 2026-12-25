@@ -323,6 +323,35 @@ describe("page runtime & on-page visual indicator", () => {
     await page.close();
   });
 
+  it("does not act on an element when sharing ends while the cursor glides to it", async () => {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.setContent(`<!doctype html><title>Stop</title>
+      <button id="a" style="margin: 20px 0 0 20px">First</button>
+      <button id="b" style="margin: 420px 0 0 600px" onclick="this.textContent = 'clicked'">Second</button>
+      <input id="c" aria-label="Name">`);
+    await page.addScriptTag({ content: runtimeJs });
+    const result = await page.evaluate(async () => {
+      const runtime = window.__loopin!;
+      const snap = runtime.snapshot(false, null);
+      const yaml = snap.ok && snap.result.type === "snapshot" ? snap.result.yaml : "";
+      const refOf = (name: string) => new RegExp(`"${name}" \\[ref=(e\\d+)\\]`).exec(yaml)![1]!;
+      await runtime.hover(refOf("First"));
+      const clicking = runtime.click(refOf("Second"), false);
+      runtime.destroyOverlay();
+      const clicked = await clicking;
+      await runtime.hover(refOf("First"));
+      const typing = runtime.type(refOf("Name"), "text", false, false);
+      runtime.destroyOverlay();
+      return {
+        clicked, typed: await typing, text: document.getElementById("b")!.textContent,
+        value: (document.getElementById("c") as HTMLInputElement).value,
+      };
+    });
+    const stopped = { ok: false, error: { code: "TAB_NOT_FOUND" } };
+    expect(result).toMatchObject({ clicked: stopped, typed: stopped, text: "Second", value: "" });
+    await page.close();
+  });
+
   it("replaces the overlay with a farewell, which goes away by itself", async () => {
     const page = await browser.newPage();
     await page.clock.install();

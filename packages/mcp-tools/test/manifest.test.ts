@@ -11,6 +11,7 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 import {
   BUILTIN_MANIFEST,
+  PUBLISHED_MANIFEST,
   executeManifestEntry,
   findManifestEntryByCli,
   formatCliCommandHelp,
@@ -27,6 +28,12 @@ afterEach(async () => {
 });
 
 describe("unified command manifest", () => {
+  it("publishes no command whose result an older CLI cannot read", () => {
+    const published = new Set(PUBLISHED_MANIFEST.commands.map((entry) => entry.id));
+    const withheld = BUILTIN_MANIFEST.commands.map((entry) => entry.id).filter((id) => !published.has(id));
+    expect(withheld.sort()).toEqual(["browser_close_tab", "browser_revoke_site", "browser_unshare_tab"]);
+  });
+
   it("validates BUILTIN_MANIFEST and covers every protocol command plus report_problem", () => {
     const parsed = CommandManifestSchema.safeParse(BUILTIN_MANIFEST);
     expect(parsed.success).toBe(true);

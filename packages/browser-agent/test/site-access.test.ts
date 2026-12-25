@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { grantsForSite } from "../src/site-access";
+import { grantsForSite, isOnHosts } from "../src/site-access";
 
 describe("grantsForSite", () => {
   it("counts the grant of the www. or apex host, which the popup saves together, as the site's own", () => {
@@ -19,6 +19,16 @@ describe("grantsForSite", () => {
   it.each(["*://*/*", "<all_urls>", "https://*/*", "*://*.example.com/*"])("sees that %s also covers other sites", (pattern) => {
     expect(grantsForSite("https://app.example.com", [pattern, "*://app.example.com/*"]))
       .toMatchObject({ own: ["*://app.example.com/*"], wider: [pattern] });
+  });
+
+  it("treats a host with a trailing dot as the same host, and gives the grants back as they are", () => {
+    const pair = ["*://example.com/*", "*://www.example.com./*"];
+    expect(grantsForSite("https://example.com./", pair).own).toEqual(pair);
+    expect(grantsForSite("https://app.example.com.", ["*://*.example.com/*"]).wider).toEqual(["*://*.example.com/*"]);
+    const { hosts } = grantsForSite("https://example.com", []);
+    expect(isOnHosts("https://example.com./page", hosts)).toBe(true);
+    expect(isOnHosts("https://app.example.com/", hosts)).toBe(false);
+    expect(isOnHosts(undefined, hosts)).toBe(false);
   });
 
   it("keeps hosts under a shared suffix apart", () => {

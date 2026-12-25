@@ -75,7 +75,7 @@ Do this only when the user asks you to, for example "you're done with that site,
 - `loopin revoke <site>` or `browser_revoke_site` removes the site's saved grant and stops sharing every tab on it. Add `--browser <id>` when several browsers are connected.
 - `loopin unshare <shareId>` or `browser_unshare_tab` stops sharing one tab. A saved grant of its site stays.
 
-Both take effect at once for every agent. The answer lists what was removed and what is left, read back from the browser: tell the user both. If the command fails, say that the access is still there. Only the user can give access again.
+Both take effect at once for every agent. The answer lists what was removed and what is left, read back from the browser: tell the user both. If the command fails, do not claim either way: say what the error says, since some tabs may be unshared already, and look at `loopin inventory` or `browser_inventory` for what is left. Only the user can give access again.
 
 ## Working in a tab
 

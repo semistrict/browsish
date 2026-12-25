@@ -945,7 +945,12 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
 
         // Nobody clicks anything here: the background removes the grant by itself, under a waiting command.
         const waiting = call("browser_wait_for", { tab: siteTab, text: "Never shown" });
-        await expect.poll(() => page.locator("[data-loopin-overlay]").count()).toBeGreaterThan(0);
+        const lastCommand = () => sw.evaluate(async (id) => {
+          const { loopin_attached_tabs: tabs } = await chrome.storage.local.get("loopin_attached_tabs");
+          return (tabs as Array<{ tabId: number; activity?: { lastCommandLabel?: string } }>)
+            .find((tab) => tab.tabId === id)?.activity?.lastCommandLabel;
+        }, tabId);
+        await expect.poll(lastCommand).toContain("Never shown");
         const revoked = await call("browser_revoke_site", { site: "127.0.0.1" });
         expect(revoked.isError, revoked.text).toBe(false);
         expect(revoked.text).toContain("Removed access to 127.0.0.1.");
@@ -966,7 +971,7 @@ describe("Full-stack MCP → Cloudflare Worker (UserDO) → WebSocket → Chrome
         // Chrome refuses to take this one away, so the command must not claim that it is gone.
         const held = await call("browser_revoke_site", { site: "localhost" });
         expect(held.isError).toBe(true);
-        expect(held.text).toContain("still holds the saved grant for localhost");
+        expect(held.text).toContain("still holds a saved grant for localhost");
         expect(await savedSites()).toEqual([required]);
       } finally {
         await mcpClient.close();

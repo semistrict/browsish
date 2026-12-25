@@ -912,7 +912,8 @@ export function mountPopup(host: PopupHost): void {
         isScriptableUrl(tab?.url)
       ) {
         autoRegrantAttempted = true;
-        renderState(await attachActiveTab());
+        // By now the share may have ended, so this only resumes it if it is still there.
+        renderState(await sendRequest({ type: "tab_resume", tabId: entry.tabId }));
         return;
       }
 

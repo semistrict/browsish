@@ -1,9 +1,8 @@
 import { formatTabShareId, type AccessRevokedResult, type CommandError } from "@loopin/protocol";
-import { createSerialQueue } from "../serial-queue";
-import { grantsForSite } from "../site-access";
-import type { AccessRemoval } from "../state/store";
+import { grantsForSite, isOnHosts } from "../site-access";
+import type { AccessRemoval, LocalAttachedTab } from "../state/store";
 import type { AgentContext } from "./context";
-import type { SharedTabs } from "./shared-tabs";
+import type { DetachOptions, SharedTabs } from "./shared-tabs";
 
 const MAX_REMEMBERED_REMOVALS = 5;
 
@@ -25,112 +24,116 @@ const refused = (message: string, code: CommandError["code"] = "EXECUTION_FAILED
   error: { code, message },
 });
 
+const onBehalfOf = (agent = "your agent"): DetachOptions => ({
+  clearOverlay: true,
+  reason: "agent_revoked",
+  farewell: `No longer shared: access removed by ${agent}`,
+});
+
 export function createAccessRevocation(
   { store, platform }: AgentContext,
   { sharedTabs }: { sharedTabs: SharedTabs },
 ): AccessRevocation {
   const savedGrants = async (): Promise<string[]> => (await platform.tabs.grantedOrigins?.()) ?? [];
 
-  /** On such hosts sharing has no smaller unit than the browser, so nothing less can be taken away. */
-  const refuseEveryTab = (): RevocationOutcome | null =>
-    platform.tabSharing === "everyTab"
-      ? refused(
-          `${platform.browserName} shares every tab while the user is signed in to loopin, so access to ` +
-            "one site or tab cannot be removed. The user can end all access by signing out in the loopin popup.",
-        )
-      : null;
-
-  const unshare = (tabId: number, agent = "your agent"): Promise<void> =>
-    sharedTabs.detach(tabId, {
-      clearOverlay: true,
-      reason: "agent_revoked",
-      farewell: `No longer shared: access removed by ${agent}`,
-    });
-
-  const exclusive = createSerialQueue();
-  const remember = (removal: Pick<AccessRemoval, "agent" | "site">): Promise<void> =>
-    exclusive(async () => {
+  /** Leaves a notice in the popup. Failing to must not make a removal look as if it had failed. */
+  const remember = async (removal: Pick<AccessRemoval, "agent" | "site">): Promise<void> => {
+    try {
       const { accessRemovals } = await store.read();
       await store.saveAccessRemovals(
         [{ ...removal, removedAt: Date.now() }, ...accessRemovals].slice(0, MAX_REMEMBERED_REMOVALS),
       );
-    });
+    } catch {
+      // The page has told the user already, where it could.
+    }
+  };
 
-  /** Reports what is gone and what is left, as the browser has it now. */
-  const report = async (
-    removed: Pick<AccessRevokedResult, "site" | "removedGrants"> & { tabIds: number[] },
+  const removed = async (
+    what: Pick<AccessRevokedResult, "site" | "removedGrants">,
+    detached: readonly number[],
+    left: { savedGrants: string[]; tabs: readonly LocalAttachedTab[] },
   ): Promise<RevocationOutcome> => {
-    const { attachedTabs, browserPrefix } = await store.read();
+    const { browserPrefix } = await store.read();
     const shareId = (tabId: number) => formatTabShareId(browserPrefix ?? "0", tabId);
-    const { tabIds, ...rest } = removed;
     return {
       ok: true,
       result: {
         type: "access_revoked",
-        ...rest,
-        unsharedTabs: tabIds.map(shareId),
-        remaining: {
-          savedGrants: await savedGrants(),
-          sharedTabs: attachedTabs.map((tab) => shareId(tab.tabId)),
-        },
+        ...what,
+        unsharedTabs: detached.map(shareId),
+        remaining: { savedGrants: left.savedGrants, sharedTabs: left.tabs.map((tab) => shareId(tab.tabId)) },
       },
     };
   };
 
+  /** Runs `revoke` unless sharing has no smaller unit than the browser, so nothing less can be taken away. */
+  const unlessEveryTab = async (revoke: () => Promise<RevocationOutcome>): Promise<RevocationOutcome> => {
+    if (platform.tabSharing === "everyTab") {
+      return refused(
+        `${platform.browserName} shares every tab while the user is signed in to loopin, so access to ` +
+          "one site or tab cannot be removed. The user can end all access by signing out in the loopin popup.",
+      );
+    }
+    try {
+      return await revoke();
+    } catch (err) {
+      return { ok: false, error: platform.classifyError(err) };
+    }
+  };
+
   return {
-    async revokeSite(site, agent) {
-      const everyTab = refuseEveryTab();
-      if (everyTab) return everyTab;
-
-      const siteUrl = site.includes("://") ? site : `https://${site}`;
-      let grants: ReturnType<typeof grantsForSite>;
-      try {
-        grants = grantsForSite(siteUrl, await savedGrants());
-      } catch {
-        return refused(`"${site}" is not a single website. Name one like app.example.com or https://app.example.com.`);
-      }
-      const { hosts, own, wider } = grants;
-      const host = hosts[0]!;
-      if (wider.length > 0) {
-        return refused(
-          `Access to ${host} comes from a saved grant that also covers other sites (${wider.join(", ")}), so it ` +
-            "cannot be removed for this site alone. Nothing was changed. The user can narrow it in the browser's " +
-            "extension settings for loopin. To stop sharing single tabs, use loopin unshare (browser_unshare_tab).",
-        );
-      }
-
-      const isOnSite = (url?: string) => Boolean(url && URL.canParse(url) && hosts.includes(new URL(url).hostname));
-      const { attachedTabs } = await store.read();
-      const tabIds = attachedTabs
-        .filter((tab) => isOnSite(tab.url) || isOnSite(tab.pendingSiteAccess?.site))
-        .map((tab) => tab.tabId);
-      // Sharing ends first, so that commands under way fail with the reason rather than for want of access.
-      for (const tabId of tabIds) await unshare(tabId, agent);
-      if (own.length > 0) {
-        // The browser is asked below, whatever the removal itself says.
-        await platform.tabs.removeGrantedOrigins?.(own).catch(() => undefined);
-        const held = grantsForSite(siteUrl, await savedGrants());
-        if (held.own.length > 0) {
-          if (tabIds.length > 0) await remember({ agent });
+    revokeSite: (site, agent) =>
+      unlessEveryTab(async () => {
+        const siteUrl = site.includes("://") ? site : `https://${site}`;
+        let before: ReturnType<typeof grantsForSite>;
+        const grants = await savedGrants();
+        try {
+          before = grantsForSite(siteUrl, grants);
+        } catch {
+          return refused(`"${site}" is not a single website. Name one like app.example.com or https://app.example.com.`);
+        }
+        const { hosts, wider } = before;
+        const host = hosts[0]!;
+        if (wider.length > 0) {
           return refused(
-            `The browser still holds the saved grant for ${host} (${held.own.join(", ")}). Its tabs are no longer ` +
-              "shared, but ask the user to remove the grant in the browser's extension settings for loopin.",
+            `Access to ${host} comes from a saved grant that also covers other sites (${wider.join(", ")}), so it ` +
+              "cannot be removed for this site alone. Nothing was changed. The user can narrow it in the browser's " +
+              "extension settings for loopin. To stop sharing single tabs, use loopin unshare (browser_unshare_tab).",
           );
         }
-      }
-      if (tabIds.length > 0 || own.length > 0) await remember({ agent, site: host });
-      return report({ site: host, removedGrants: own, tabIds });
-    },
 
-    async unshareTab(tabId, agent) {
-      const everyTab = refuseEveryTab();
-      if (everyTab) return everyTab;
-      const isShared = async () => (await store.read()).attachedTabs.some((tab) => tab.tabId === tabId);
-      if (!(await isShared())) return refused("The tab is not shared.", "TAB_NOT_FOUND");
-      await unshare(tabId, agent);
-      if (await isShared()) return refused("The tab is still shared. Ask the user to stop sharing it in the loopin popup.");
-      await remember({ agent });
-      return report({ removedGrants: [], tabIds: [tabId] });
-    },
+        const isOnSite = (tab: LocalAttachedTab) =>
+          isOnHosts(tab.url, hosts) || isOnHosts(tab.pendingSiteAccess?.site, hosts);
+        // Sharing ends first, so that commands under way fail with the reason rather than for want of access.
+        return sharedTabs.detachWhere(isOnSite, onBehalfOf(agent), async (detached, tabs) => {
+          // The user may have answered a prompt for the site meanwhile.
+          const { own } = grantsForSite(siteUrl, await savedGrants());
+          // The browser is asked below, whatever the removal itself says.
+          if (own.length > 0) await platform.tabs.removeGrantedOrigins?.(own).catch(() => undefined);
+
+          const left = await savedGrants();
+          const after = grantsForSite(siteUrl, left);
+          const held = [...after.own, ...after.wider];
+          if (held.length > 0) {
+            if (detached.length > 0) await remember({ agent });
+            return refused(
+              `The browser still holds a saved grant for ${host} (${held.join(", ")}). No tab on it is shared any ` +
+                "more, but ask the user to remove the grant in the browser's extension settings for loopin.",
+            );
+          }
+          if (detached.length > 0 || own.length > 0) await remember({ agent, site: host });
+          return removed({ site: host, removedGrants: own }, detached, { savedGrants: left, tabs });
+        });
+      }),
+
+    unshareTab: (tabId, agent) =>
+      unlessEveryTab(() =>
+        sharedTabs.detachWhere((tab) => tab.tabId === tabId, onBehalfOf(agent), async (detached, tabs) => {
+          if (detached.length === 0) {
+            return refused("No tab with this ID is shared any more. List the shared tabs to see what is left.", "TAB_NOT_FOUND");
+          }
+          await remember({ agent });
+          return removed({ removedGrants: [] }, detached, { savedGrants: await savedGrants(), tabs });
+        })),
   };
 }
