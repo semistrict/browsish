@@ -212,6 +212,18 @@ describe("Native Browsish browser access in loopin CLI", () => {
     expect(snapOut.join("\n")).toContain('heading "Settings" [ref=e1]');
     expect(activeTabId).toBe(2);
 
+    // Browsish does not know which tabs an agent opened, so it closes none of them.
+    const closeErr: string[] = [];
+    expect(
+      await runCli(["close", "b3"], {
+        store,
+        fetchImpl: mockFetch,
+        io: { stdout: () => {}, stderr: (s) => closeErr.push(s) },
+      }),
+    ).toBe(1);
+    expect(closeErr.join("\n")).toContain("TAB_NOT_OWNED");
+    expect(tabs.map((t) => t.tab_id)).toContain(3);
+
     // 5. `loopin click e2 --element "Save"` and `loopin eval` run against selected tab b2.
     const clickOut: string[] = [];
     expect(

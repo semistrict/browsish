@@ -505,6 +505,22 @@ describe("opening a new tab", () => {
     }));
   };
 
+  it("lets a hosted agent close the tab it opened, but not the user's", async () => {
+    const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
+    await shareTab(browser);
+    await open(socket, false);
+    const close = async (commandId: string, tabId: number) => {
+      socket.serverSends({ type: "command:dispatch", commandId, tabId, command: { type: "browser_close_tab" } });
+      const answer = () => socket.messages().find((msg) => msg.commandId === commandId);
+      await vi.waitFor(() => expect(answer()).toBeDefined());
+      return answer();
+    };
+    expect(await close("user", TAB)).toMatchObject({ type: "command:error", error: { code: "TAB_NOT_OWNED" } });
+    expect(await close("own", 8)).toMatchObject({ ok: true, result: { type: "tab_closed", shareId: "k8" } });
+    expect([...browser.tabsById.keys()]).toEqual([TAB]);
+    expect(socket.messages()).toContainEqual(expect.objectContaining({ type: "tab:detached", tabId: 8, reason: "tab_closed" }));
+  });
+
   it("reports current grants, redacts unshared and paused pages, and records only actual shared closures", async () => {
     const { browser, socket } = await connectedAgent("activeTab", { e2eeOnly: false });
     browser.platform.tabs.grantedOrigins = async () => ["https://docs.test/*", "https://docs.test/*"];

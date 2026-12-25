@@ -134,6 +134,9 @@ export function formatCommandOutcome(
       return textResult(lines.join("\n"));
     }
 
+    case "tab_closed":
+      return textResult(`Closed tab=${res.shareId}.`);
+
     case "done":
       return textResult("- The user can see that you are done with this tab.");
   }

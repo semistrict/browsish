@@ -58,6 +58,7 @@ For live actions, await each operation. For example, `loopin eval --description 
 2. Run `loopin open "<url>" --browser k` or call `browser_open_tab` with `{"browser":"k","url":"https://example.com/"}`. Use the actual ID and URL. This selects the new tab and returns its share ID.
 3. If access is paused, wait for the user to choose **Allow this site** in the loopin popup and confirm in Chrome. For temporary access, use **Extensions** (puzzle piece) → **loopin** on the new tab. Continue in the same tab after approval. If the user cancels, stop.
 4. Run `loopin snapshot` or call `browser_snapshot` to read the selected page.
+5. When you no longer need a tab you opened, run `loopin close <shareId>` or call `browser_close_tab` with the `tab` argument. Keep it open if the user may want to see the result. You cannot close tabs that the user or another agent opened.
 
 ## Use an existing tab
 

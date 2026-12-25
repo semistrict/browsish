@@ -105,6 +105,8 @@ export interface BrowserTabs {
   cancelSiteAccessRequest?(tabId: number): Promise<void>;
   /** Loads `url` in the tab. Resolves once the navigation has started, not when it completes. */
   navigate(tabId: number, url: string): Promise<void>;
+  /** Closes the tab. Resolves once it is gone; rejects if it stays open. */
+  close(tabId: number): Promise<void>;
   onUpdated(listener: (tabId: number, change: TabChangeInfo, tab: TabInfo) => void): Unsubscribe;
   onRemoved(listener: (tabId: number) => void): Unsubscribe;
   /** Optional (Chrome): fires when a tab is replaced by another (e.g. Memory Saver discard or prerender). */

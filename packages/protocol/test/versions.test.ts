@@ -8,6 +8,7 @@ import {
   WS_CLOSE_UPGRADE_REQUIRED,
   checkExtensionVersion,
   commandRequirement,
+  explainInvalidCommand,
   compareSemver,
   outdatedAgentError,
   isSemverAtLeast,
@@ -74,6 +75,18 @@ describe("semver & CWS release history", () => {
     expect(commandRequirement({ type: "browser_take_screenshot", ref: "e7" })).toMatchObject({
       version: "0.8.0",
     });
+  });
+
+  it("reads an invalid command as an outdated agent only when the whole command is newer", () => {
+    const invalid = { code: "INVALID_COMMAND", message: "Invalid encrypted RPC payload" } as const;
+    expect(explainInvalidCommand({ type: "browser_close_tab" }, invalid)).toMatchObject({
+      code: "UPGRADE_REQUIRED",
+      message: expect.stringContaining("v0.15.0 or newer"),
+    });
+    expect(explainInvalidCommand({ type: "browser_take_screenshot", ref: "e7" }, invalid)).toBe(invalid);
+    expect(explainInvalidCommand({ type: "browser_snapshot" }, invalid)).toBe(invalid);
+    const notOwned = { code: "TAB_NOT_OWNED", message: "Leave it open." } as const;
+    expect(explainInvalidCommand({ type: "browser_close_tab" }, notOwned)).toBe(notOwned);
   });
 
   it("tells an element screenshot from an outdated agent's viewport screenshot", () => {

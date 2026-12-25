@@ -1,5 +1,11 @@
 import { closedTab, readInventory } from "./inventory";
-import { SANDBOX_API_ID, type BrowserInventoryResult, type ExtensionToServerMessage, type TabDetachReason } from "@loopin/protocol";
+import {
+  SANDBOX_API_ID,
+  type BrowserInventoryResult,
+  type CommandError,
+  type ExtensionToServerMessage,
+  type TabDetachReason,
+} from "@loopin/protocol";
 import type { TabChangeInfo, TabInfo } from "../platform";
 import { getRecentActivityKind } from "../state/activity";
 import { isAgentActive, type LocalAttachedTab, type TabDescriptor } from "../state/store";
@@ -26,6 +32,8 @@ export interface SharedTabs {
   attach(tab: TabDescriptor): Promise<void>;
   /** Open and share only the newly created tab, even when the browser has no shares. */
   open(url: string, agent?: string): Promise<LocalAttachedTab | null>;
+  /** Closes a tab that `agent` opened; returns why not when it must stay open. */
+  close(tabId: number, agent?: string): Promise<CommandError | null>;
   /** Stops sharing a tab, optionally removing its page overlay too. */
   detach(tabId: number, options: { clearOverlay: boolean; reason?: TabDetachReason }): Promise<void>;
   detachAll(reason?: TabDetachReason): Promise<void>;
@@ -194,7 +202,7 @@ export function createSharedTabs(
   const attach = async (
     tab: TabDescriptor,
     pendingSiteAccess?: LocalAttachedTab["pendingSiteAccess"],
-    agent?: string,
+    openedBy?: LocalAttachedTab["openedBy"],
   ): Promise<LocalAttachedTab> => {
     const state = await store.read();
     const { attachedTabs } = state;
@@ -209,7 +217,8 @@ export function createSharedTabs(
       activeTabGranted: !pendingSiteAccess,
       ...(pendingSiteAccess ? { pendingSiteAccess } : {}),
       activity: existing?.activity,
-      agent: agent ?? existing?.agent,
+      agent: openedBy?.agent ?? existing?.agent,
+      openedBy: openedBy ?? existing?.openedBy,
       ...(sameUrl && existing?.blockedIframeOrigins?.length
         ? { blockedIframeOrigins: existing.blockedIframeOrigins }
         : {}),
@@ -227,10 +236,14 @@ export function createSharedTabs(
 
   // Chrome reveals an already-granted destination after redirects. Otherwise the popup
   // can only offer the original site. A grant resumes the tab after a live URL check.
-  const attachOpened = async (tab: TabInfo, site?: string, agent?: string): Promise<LocalAttachedTab> => {
-    if (platform.tabAccess === "permanent") return attach(describeTab(tab), undefined, agent);
-    if (tab.status === "loading") return attach(describeTab(tab), { stage: "loading", site }, agent);
-    if (tab.url && /^https?:\/\//i.test(tab.url)) return attach(describeTab(tab), undefined, agent);
+  const attachOpened = async (
+    tab: TabInfo,
+    site?: string,
+    openedBy?: LocalAttachedTab["openedBy"],
+  ): Promise<LocalAttachedTab> => {
+    if (platform.tabAccess === "permanent") return attach(describeTab(tab), undefined, openedBy);
+    if (tab.status === "loading") return attach(describeTab(tab), { stage: "loading", site }, openedBy);
+    if (tab.url && /^https?:\/\//i.test(tab.url)) return attach(describeTab(tab), undefined, openedBy);
 
     let stage: "toolbar" | "requested" = "toolbar";
     if (platform.tabs.requestSiteAccess) {
@@ -241,7 +254,7 @@ export function createSharedTabs(
         // Chrome can still show our popup when the native toolbar request is unavailable.
       }
     }
-    const paused = await attach(describeTab(tab), { stage, site }, agent);
+    const paused = await attach(describeTab(tab), { stage, site }, openedBy);
     // Persist first so the popup can identify the tab immediately. A blocked popup
     // must neither fail the open command nor cause a second tab to be created.
     if (site && tab.active) {
@@ -265,6 +278,26 @@ export function createSharedTabs(
     if (!e2eeOnly) connection.send(detachedMessage(existing, reason));
     if (reason === "tab_closed") await store.recordClosed(closedTab(existing));
     return true;
+  };
+
+  /** Why `agent` may not close `tabId`, or null when it may. */
+  const refuseClose = async (tabId: number, agent?: string): Promise<CommandError | null> => {
+    const { attachedTabs } = await store.read();
+    const tab = attachedTabs.find((t) => t.tabId === tabId);
+    if (!tab) return { code: "TAB_NOT_FOUND", message: "The tab is no longer shared." };
+    if (!tab.openedBy) {
+      return { code: "TAB_NOT_OWNED", message: "You did not open this tab, so only the user can close it. Leave it open." };
+    }
+    if (tab.openedBy.agent !== agent) {
+      return { code: "TAB_NOT_OWNED", message: "Another agent opened this tab. Leave it open." };
+    }
+    // Closing a window's last tab closes the window, which quits some browsers.
+    const open = await platform.tabs.list();
+    const windowId = open.find((t) => t.tabId === tabId)?.windowId;
+    if (!open.some((t) => t.tabId !== tabId && t.windowId === windowId)) {
+      return { code: "EXECUTION_FAILED", message: "This is the last tab in its window. Leave it open." };
+    }
+    return null;
   };
 
   /** On `activeTab` hosts, losing `tab.url` means Chrome revoked access to the tab. */
@@ -466,7 +499,7 @@ export function createSharedTabs(
         // Match patterns cover all ports. Never turn a user-supplied wildcard into a host grant.
         const site = hostname.includes("*") ? undefined : `${protocol}//${hostname}`;
         const options = agent && sharesEveryTab ? { background: true } : undefined;
-        return attachOpened(await platform.tabs.create(url, options), site, agent);
+        return attachOpened(await platform.tabs.create(url, options), site, { agent });
       });
       if (opened?.pendingSiteAccess?.stage !== "loading") return opened;
 
@@ -481,6 +514,17 @@ export function createSharedTabs(
         return live.status === "complete" ? attachOpened(live, tab.pendingSiteAccess.site) : tab;
       });
     },
+
+    close: (tabId, agent) =>
+      exclusive(async () => {
+        const refusal = await refuseClose(tabId, agent);
+        if (refusal) return refusal;
+        await platform.tabs.close(tabId);
+        // The host also reports the removal, which then finds the tab already forgotten.
+        await forget(tabId, "tab_closed");
+        await indicators.refresh();
+        return null;
+      }),
 
     detach: (tabId, { clearOverlay, reason = "user_stopped" }) =>
       exclusive(async () => {

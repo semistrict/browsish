@@ -274,6 +274,10 @@ export class BrowsishBrowserBridge {
     requestedTabId: number | undefined,
     command: TabCommand | { type: string; [key: string]: unknown },
   ): Promise<ExecuteCommandOutcome> {
+    // Browsish does not record which tabs an agent opened, so none can be closed safely.
+    if (command.type === "browser_close_tab") {
+      return errorOutcome("TAB_NOT_OWNED", "Agents cannot close tabs in Browsish. Leave the tab open.");
+    }
     try {
       const status = await this.getStatus(true);
       const targetTab =

@@ -383,6 +383,55 @@ describe("loopin MCP server & per-user UserDO", () => {
     for (const browser of [first, second, replacement, older]) browser.ws.close(1000, "done");
   });
 
+  it("closes a paused tab without moving the agent's selection", async () => {
+    const sub = "usr_close_tab";
+    const stub = env.USER_DO.getByName(sub);
+    const connect = async (version: string) => {
+      const response = await stub.fetch("https://user-do/ws", {
+        headers: {
+          Upgrade: "websocket",
+          "x-loopin-user-sub": sub,
+          "x-loopin-browser-id": crypto.randomUUID(),
+          "x-loopin-extension-version": version,
+          "x-loopin-extension-version-explicit": "1",
+        },
+      });
+      const ws = response.webSocket!;
+      const connected = new Promise<string>((resolve) => {
+        ws.addEventListener("message", ({ data }) => {
+          const msg = JSON.parse(String(data));
+          if (msg.type === "connected") resolve(msg.browserPrefix);
+          if (msg.type !== "command:dispatch") return;
+          const shareId = `closed-${msg.tabId}`;
+          ws.send(JSON.stringify({ type: "tab:detached", tabId: msg.tabId, reason: "tab_closed" }));
+          ws.send(JSON.stringify({
+            type: "command:response", commandId: msg.commandId, ok: true, result: { type: "tab_closed", shareId },
+          }));
+        });
+      });
+      ws.accept();
+      const prefix = await connected;
+      for (const [tabId, activeTabGranted] of [[1, true], [2, true], [3, false]] as const) {
+        ws.send(JSON.stringify({ type: "tab:attached", tab: { tabId, activeTabGranted, url: `https://${tabId}.test/` } }));
+      }
+      return { ws, prefix };
+    };
+    const command = { type: "browser_close_tab" } as const;
+
+    const current = await connect("0.15.0");
+    await expect.poll(async () => (await stub.listTabs()).length).toBe(3);
+    const second = (await stub.listTabs()).find((tab) => tab.tabId === 2)!;
+    await stub.selectTab(sub, (await stub.listTabs()).findIndex((tab) => tab.tabId === 2));
+    const closed = await stub.executeCommand({ tabKey: `${current.prefix}3`, command });
+    expect(closed).toMatchObject({ status: "completed", tabId: 3, result: { type: "tab_closed", shareId: "closed-3" } });
+    expect((await stub.getStatus(sub)).currentTabKey).toBe(second.tabKey);
+
+    const older = await connect("0.14.0");
+    await expect.poll(async () => (await stub.listTabs()).length).toBe(5);
+    expect((await stub.executeCommand({ tabKey: `${older.prefix}3`, command })).error?.code).toBe("UPGRADE_REQUIRED");
+    for (const { ws } of [current, older]) ws.close(1000, "done");
+  });
+
   it("supports multiple shared tabs across multiple browsers even with colliding numeric tabIds", async () => {
     const bouncer = await createTestBouncerIdentity();
     const { signAccessToken, mockFetch } = bouncer;

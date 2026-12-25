@@ -30,7 +30,7 @@ import {
 } from "../src/config";
 
 describe("@loopin/cli backwards compatibility with prior CWS releases", () => {
-  it("talks to a CWS 0.4.0–0.5.1 extension (manual lp2 pairing, no deviceCert) even from a 0.6.0+ certified CLI session, and handles pre-0.7.0 INVALID_COMMAND for browser_done", async () => {
+  it("talks to a CWS 0.4.0–0.5.1 extension (manual lp2 pairing, no deviceCert) even from a 0.6.0+ certified CLI session, and asks for an update when it predates a command", async () => {
     const browserPrefix = "r";
     const browserIdentity = await generateBrowserIdentity();
     const cliIdentity = await generateCliIdentity();
@@ -200,7 +200,7 @@ describe("@loopin/cli backwards compatibility with prior CWS releases", () => {
     // Calling `loopin done` against a pre-0.7.0 extension returns a clean error instead of hanging
     const done = await run(["done", "Finished"]);
     expect(done.code).toBe(1);
-    expect(done.stderr).toContain("INVALID_COMMAND");
+    expect(done.stderr).toContain("UPGRADE_REQUIRED");
 
     const open = await run(["open", "https://new.test/"]);
     expect(open.code).toBe(1);

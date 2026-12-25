@@ -287,6 +287,25 @@ function storageArea(area: chrome.storage.StorageArea): BrowserPlatform["storage
   };
 }
 
+/** How long a tab may take to close before it counts as held open by its page. */
+const TAB_CLOSE_TIMEOUT_MS = 3_000;
+
+/** Chrome settles `tabs.remove` once the tab is gone, so a page's "Leave site?" dialog holds it up. */
+async function closeChromeTab(tabId: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const heldOpen = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error("The tab did not close. Its page may be asking the user to confirm leaving.")),
+      TAB_CLOSE_TIMEOUT_MS,
+    );
+  });
+  try {
+    await Promise.race([chrome.tabs.remove(tabId), heldOpen]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function createChromePlatform(options: ChromePlatformOptions = {}): BrowserPlatform {
   const embeddedBrowsish = options.embeddedBrowsish === true;
   const externalAuthUrl = options.externalAuthUrl ?? DEFAULT_BROWSISH_EXTERNAL_AUTH_URL;
@@ -339,6 +358,7 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
       async navigate(tabId, url) {
         await chrome.tabs.update(tabId, { url });
       },
+      close: closeChromeTab,
       onUpdated(listener) {
         const onUpdated = (tabId: number, change: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) =>
           listener(tabId, toTabChange(change), toTabInfo({ ...tab, id: tabId }));

@@ -63,6 +63,13 @@ function createFakeBridge() {
 }
 
 describe("createDesktopPlatform", () => {
+  it("closes tabs through the host bridge", async () => {
+    const { bridge, calls } = createFakeBridge();
+    const storage = { get: async () => ({}), set: async () => {}, remove: async () => {} };
+    await createDesktopPlatform({ bridge, storage, loadPageRuntime: async () => "" }).tabs.close(4);
+    expect(calls).toEqual([{ method: "tabs.close", params: { tabId: 4 } }]);
+  });
+
   it("forwards tabs, indicator, screenshot, and core.request through the host bridge", async () => {
     const fake = createFakeBridge();
     const store = new Map<string, unknown>();
