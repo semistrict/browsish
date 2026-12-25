@@ -2,10 +2,11 @@ import {
   derivePreferredBrowserPrefix,
   localRelayPortFromUrl,
   type ExtensionToServerMessage,
+  type LocalBridgeInitResponse,
   type ServerToExtensionMessage,
 } from "@loopin/protocol";
 import type { WsConnectionStatus } from "../agent-api";
-import type { AgentSession } from "../state/store";
+import type { AgentSession, AgentState } from "../state/store";
 import type { AgentContext } from "./context";
 import {
   buildLocalWsUrl,
@@ -47,13 +48,21 @@ export interface Connection {
   readonly status: WsConnectionStatus;
   /** Set while the backend refuses this release; the popup asks the user to update. */
   readonly upgradeRequired: UpgradeRequiredInfo | null;
+  /** Connects unless a socket is open or opening; overlapping calls share one attempt. */
   ensureConnected(): Promise<void>;
   /** Probes an apparently open socket and recovers immediately if it is half-open or stale. */
   checkHealth(): void;
-  /** Closes the socket and forgets any upgrade requirement, so the next connect tries again. */
+  /**
+   * Closes the socket, abandons an attempt still under way (it opens no socket) and forgets any
+   * upgrade requirement, so the next connect tries again.
+   */
   disconnect(): void;
   /** Sends if open; returns whether it was sent. */
   send(message: ExtensionToServerMessage): boolean;
+}
+
+interface ConnectAttempt {
+  done: Promise<void>;
 }
 
 export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Connection {
@@ -65,6 +74,8 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
   let lastActivityAt = 0;
   let lastWasLocal = false;
   let upgradeRequired: UpgradeRequiredInfo | null = null;
+  /** The attempt under way until its socket exists; replaced or cleared, it is abandoned. */
+  let attempt: ConnectAttempt | null = null;
   const { distribution } = ctx.platform;
 
   const setStatus = (next: WsConnectionStatus) => {
@@ -84,6 +95,7 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
   };
 
   const disconnect = () => {
+    attempt = null;
     clearTimers();
     reconnectAttempt = 0;
     lastActivityAt = 0;
@@ -150,107 +162,128 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
     }
   };
 
-  const ensureConnected = async (): Promise<void> => {
-    if (upgradeRequired) return;
-    if (ws) {
-      if (ws.readyState === WebSocket.OPEN) {
-        if (lastActivityAt > 0 && Date.now() - lastActivityAt > PONG_TIMEOUT_MS) {
-          const dead = ws;
-          ws = null;
-          clearTimers();
-          try {
-            dead.close(4000, "Heartbeat timeout");
-          } catch {
-            // ignore close errors
-          }
-        } else {
-          return;
+  /** Whether a socket is open or opening. Drops one that is closed or has gone silent. */
+  const hasLiveSocket = (): boolean => {
+    if (!ws) return false;
+    if (ws.readyState === WebSocket.CONNECTING) return true;
+    const silent = lastActivityAt > 0 && Date.now() - lastActivityAt > PONG_TIMEOUT_MS;
+    if (ws.readyState === WebSocket.OPEN && !silent) return true;
+
+    const dead = ws;
+    ws = null;
+    clearTimers();
+    try {
+      dead.close(4000, "Heartbeat timeout");
+    } catch {
+      // ignore close errors
+    }
+    return false;
+  };
+
+  const ensureConnected = (): Promise<void> => {
+    if (attempt) return attempt.done;
+    if (upgradeRequired || hasLiveSocket()) return Promise.resolve();
+    const current: ConnectAttempt = { done: Promise.resolve() };
+    attempt = current;
+    current.done = connect(() => attempt === current).finally(() => {
+      if (attempt === current) attempt = null;
+    });
+    return current.done;
+  };
+
+  /** Trusts the local CLI the relay host vouched for, keeping when it was first paired. */
+  const trustLocalCli = async (cli: LocalBridgeInitResponse["cliClient"]): Promise<void> => {
+    const { pairedClients } = await ctx.store.read();
+    const existing = pairedClients.find((client) => client.keyId === cli.keyId);
+    if (existing && existing.signPublicKey === cli.signPublicKey && existing.name === cli.name) return;
+    const trusted = {
+      keyId: cli.keyId,
+      signPublicKey: cli.signPublicKey,
+      name: cli.name,
+      fingerprint: cli.fingerprint,
+      pairedAt: existing?.pairedAt ?? Date.now(),
+    };
+    await ctx.store.savePairedClients(
+      existing
+        ? pairedClients.map((client) => (client === existing ? trusted : client))
+        : [...pairedClients, trusted],
+    );
+  };
+
+  /** The local relay's `/ws` URL, starting the relay first where the host can. */
+  const resolveLocalUrl = async (
+    state: AgentState,
+    browserId: string,
+    isCurrent: () => boolean,
+  ): Promise<string> => {
+    const preferredPrefix = state.browserPrefix ?? derivePreferredBrowserPrefix(browserId);
+    let origin = state.localRelayUrl;
+    let wsToken: string | undefined;
+
+    if (ctx.platform.localRelay) {
+      try {
+        const identity = await ctx.store.getOrCreateBrowserIdentity();
+        const bridge = await ctx.platform.localRelay.ensureReady({
+          browserId,
+          preferredPrefix,
+          browserName: ctx.platform.browserName,
+          browserKeyId: identity.keyId,
+          browserKemPublicKey: identity.kemPublicKey,
+          browserSignPublicKey: identity.signPublicKey,
+          port: localRelayPortFromUrl(origin),
+        });
+        // An abandoned attempt must not overwrite the relay address the user has chosen since.
+        if (bridge && isCurrent()) {
+          origin = bridge.origin;
+          wsToken = bridge.wsToken;
+          if (bridge.origin !== state.localRelayUrl) await ctx.store.saveLocalRelayUrl(bridge.origin);
+          await trustLocalCli(bridge.cliClient);
         }
-      } else if (ws.readyState === WebSocket.CONNECTING) {
-        return;
-      } else {
-        ws = null;
-        clearTimers();
+      } catch {
+        // Best-effort native auto-start; still attempt direct loopback WebSocket connection.
       }
     }
+    return buildLocalWsUrl(origin, browserId, preferredPrefix, wsToken);
+  };
 
+  /** The backend's authenticated `/ws` URL, or null without a session usable right now. */
+  const resolveCloudUrl = async (
+    state: AgentState,
+    browserId: string,
+    isCurrent: () => boolean,
+  ): Promise<string | null> => {
+    if (!state.session && !ctx.platform.externalAuth) {
+      disconnect();
+      return null;
+    }
+    const session = await hooks.getValidSession();
+    if (session) return buildWsUrl(ctx.config.backendUrl, session, browserId);
+
+    // Keep retrying on transient network/5xx refresh errors (e.g. waking from sleep before Wi-Fi
+    // reconnects). Only stop when the session was actually cleared (signed out or refused).
+    const stillHasSession = Boolean((await ctx.store.read()).session);
+    if (!isCurrent()) return null;
+    if (stillHasSession || ctx.platform.externalAuth) {
+      setStatus("disconnected");
+      scheduleReconnect(false);
+    } else {
+      disconnect();
+    }
+    return null;
+  };
+
+  /** Opens a socket for the current mode, unless `isCurrent` says the attempt was abandoned. */
+  const connect = async (isCurrent: () => boolean): Promise<void> => {
     const state = await ctx.store.read();
+    const browserId = await ctx.store.getOrCreateBrowserId();
+    if (!isCurrent()) return;
     const isLocal = state.connectionMode === "local";
     lastWasLocal = isLocal;
-    const browserId = await ctx.store.getOrCreateBrowserId();
 
-    let wsUrl: string;
-    if (isLocal) {
-      let localOrigin = state.localRelayUrl;
-      let wsToken: string | undefined;
-      const preferredPrefix = state.browserPrefix ?? derivePreferredBrowserPrefix(browserId);
-
-      if (ctx.platform.localRelay) {
-        try {
-          const identity = await ctx.store.getOrCreateBrowserIdentity();
-          const bridge = await ctx.platform.localRelay.ensureReady({
-            browserId,
-            preferredPrefix,
-            browserName: ctx.platform.browserName,
-            browserKeyId: identity.keyId,
-            browserKemPublicKey: identity.kemPublicKey,
-            browserSignPublicKey: identity.signPublicKey,
-            port: localRelayPortFromUrl(localOrigin),
-          });
-          if (bridge) {
-            localOrigin = bridge.origin;
-            wsToken = bridge.wsToken;
-            if (bridge.origin !== state.localRelayUrl) {
-              await ctx.store.saveLocalRelayUrl(bridge.origin);
-            }
-            const latest = await ctx.store.read();
-            const existingIdx = latest.pairedClients.findIndex((c) => c.keyId === bridge.cliClient.keyId);
-            const nextClient = {
-              keyId: bridge.cliClient.keyId,
-              signPublicKey: bridge.cliClient.signPublicKey,
-              name: bridge.cliClient.name,
-              fingerprint: bridge.cliClient.fingerprint,
-              pairedAt: existingIdx >= 0 ? latest.pairedClients[existingIdx]!.pairedAt : Date.now(),
-            };
-            if (
-              existingIdx < 0 ||
-              latest.pairedClients[existingIdx]!.signPublicKey !== nextClient.signPublicKey ||
-              latest.pairedClients[existingIdx]!.name !== nextClient.name
-            ) {
-              await ctx.store.savePairedClients(
-                existingIdx >= 0
-                  ? latest.pairedClients.map((c, i) => (i === existingIdx ? nextClient : c))
-                  : [...latest.pairedClients, nextClient],
-              );
-            }
-          }
-        } catch {
-          // Best-effort native auto-start; still attempt direct loopback WebSocket connection.
-        }
-      }
-
-      wsUrl = buildLocalWsUrl(localOrigin, browserId, preferredPrefix, wsToken);
-    } else {
-      if (!state.session && !ctx.platform.externalAuth) {
-        disconnect();
-        return;
-      }
-
-      const validSession = await hooks.getValidSession();
-      if (!validSession) {
-        // Keep retrying on transient network/5xx refresh errors (e.g. waking from sleep before Wi-Fi
-        // reconnects). Only stop when the session was actually cleared (signed out or refused).
-        const stillHasSession = Boolean((await ctx.store.read()).session);
-        if (stillHasSession || ctx.platform.externalAuth) {
-          setStatus("disconnected");
-          scheduleReconnect(false);
-        } else {
-          disconnect();
-        }
-        return;
-      }
-      wsUrl = buildWsUrl(ctx.config.backendUrl, validSession, browserId);
-    }
+    const wsUrl = isLocal
+      ? await resolveLocalUrl(state, browserId, isCurrent)
+      : await resolveCloudUrl(state, browserId, isCurrent);
+    if (!wsUrl || !isCurrent()) return;
 
     ctx.lastError = null;
     setStatus("connecting");
