@@ -25,6 +25,8 @@ export const PUBLISHED_CHROME_EXTENSION_ID = "bckkdkglbcghhkppcpdigcpgjccdggig";
 export const LocalRelayStateSchema = z.object({
   pid: z.number().int().positive(),
   port: z.number().int().min(1).max(65535),
+  /** The port it was started for, which is not `port` when another service held the default one. */
+  requestedPort: z.number().int().min(1).max(65535).optional(),
   origin: z.string().refine(isLoopbackOrigin, "Expected loopback HTTP origin"),
   token: z.string().min(16),
   startedAt: z.number().int(),
@@ -123,6 +125,10 @@ export function resolveSelfSpawnSpec(
   return { command: execPath, prefixArgs: [] };
 }
 
+/**
+ * Returns the running relay that serves `options.port`, starting one if there is none. Without a
+ * port, any running relay will do.
+ */
 export async function ensureLocalRelayDaemon(options: {
   configDir?: string;
   port?: number;
@@ -134,11 +140,16 @@ export async function ensureLocalRelayDaemon(options: {
   const requestedPort = options.port ?? DEFAULT_LOCAL_RELAY_PORT;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
 
-  const existing = readLocalRelayState(configDir);
-  if (existing && (options.port === undefined || existing.port === requestedPort)) {
-    const health = await probeLocalRelay(existing, fetchImpl);
-    if (health) return existing;
-  }
+  const findRunning = async (timeoutMs?: number): Promise<LocalRelayState | null> => {
+    const state = readLocalRelayState(configDir);
+    if (!state) return null;
+    const serves =
+      options.port === undefined || state.port === requestedPort || state.requestedPort === requestedPort;
+    return serves && (await probeLocalRelay(state, fetchImpl, timeoutMs)) ? state : null;
+  };
+
+  const existing = await findRunning();
+  if (existing) return existing;
 
   if (options.spawnDaemon) {
     options.spawnDaemon(requestedPort, configDir);
@@ -157,10 +168,8 @@ export async function ensureLocalRelayDaemon(options: {
   const deadline = Date.now() + (options.timeoutMs ?? 5_000);
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 100));
-    const current = readLocalRelayState(configDir);
-    if (!current) continue;
-    const health = await probeLocalRelay(current, fetchImpl, 500);
-    if (health) return current;
+    const started = await findRunning(500);
+    if (started) return started;
   }
 
   throw new Error(

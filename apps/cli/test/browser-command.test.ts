@@ -46,4 +46,28 @@ describe("loopin browser command", () => {
     );
     expect(err.join("\n")).toContain("/tmp/loopin-profile-work");
   });
+
+  it.each([
+    { name: "the relay `loopin local enable` chose", origin: undefined, expected: "http://127.0.0.1:50123" },
+    { name: "a loopback --origin", origin: "http://127.0.0.1:50999", expected: "http://127.0.0.1:50999" },
+    { name: "the chosen relay despite a remote --origin", origin: "https://relay.example", expected: "http://127.0.0.1:50123" },
+  ])("starts local mode on $name", async ({ origin, expected }) => {
+    const launchImpl = vi.fn(async () => ({
+      host: {} as never,
+      profileDir: "/tmp/loopin-profile",
+      closed: Promise.resolve(0),
+      close: async () => {},
+    }));
+
+    await runBrowserCommand({
+      argv: ["--local"],
+      cmd: "loopin",
+      origin,
+      store: createMemoryConfigStore({ localRelayUrl: "http://127.0.0.1:50123" }),
+      io: { stdout: () => {}, stderr: () => {} },
+      launchImpl,
+    });
+
+    expect(launchImpl).toHaveBeenCalledWith(expect.objectContaining({ localMode: true, localRelayUrl: expected }));
+  });
 });

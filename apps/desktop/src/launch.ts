@@ -54,6 +54,8 @@ export interface LaunchDesktopBrowserOptions {
   resolveFromDir?: string;
   /** Start directly in local (same-machine) mode without Bouncer sign-in. */
   localMode?: boolean;
+  /** The relay `localMode` connects to. Defaults to the one this profile used last. */
+  localRelayUrl?: string;
   /** Optional trusted local-relay bootstrapper (auto-starts 127.0.0.1 relay & pairs this browser). */
   localRelay?: LocalRelayHost;
   /** Start hidden (used by automated tests). */
@@ -129,7 +131,10 @@ export async function launchDesktopBrowser(
 
   if (options.localMode) {
     await agent.ready;
-    await agent.handleRequest({ type: "local_enable" });
+    await agent.handleRequest({
+      type: "local_enable",
+      ...(options.localRelayUrl ? { localRelayUrl: options.localRelayUrl } : {}),
+    });
   }
 
   // Persist open HTTP(S) tabs as the user browses so reopening restores their session.
