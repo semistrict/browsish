@@ -3,33 +3,40 @@
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import ts from "typescript";
+import { isClassDeclaration, isConstructorDeclaration, isMethodDeclaration, isPrivateIdentifier } from "typescript/ast/is";
+import { API, formatDiagnostics, ModuleKind, ModuleResolutionKind, ScriptTarget, TypeFormatFlags } from "typescript/sync";
 
 const path = resolve(import.meta.dirname, "../../../apps/extension/src/evaluation/page.ts");
-const program = ts.createProgram([path], {
-  module: ts.ModuleKind.ESNext,
-  moduleResolution: ts.ModuleResolutionKind.Bundler,
-  target: ts.ScriptTarget.ESNext,
-  strict: true,
-  noUncheckedIndexedAccess: true,
-  types: [],
-  skipLibCheck: true,
+using compiler = new API();
+using snapshot = compiler.createSnapshot({
+  createPrograms: [{
+    rootFiles: [path],
+    compilerOptions: {
+      module: ModuleKind.ESNext,
+      moduleResolution: ModuleResolutionKind.Bundler,
+      target: ScriptTarget.ESNext,
+      strict: true,
+      noUncheckedIndexedAccess: true,
+      types: [],
+      skipLibCheck: true,
+    },
+  }],
 });
-const checker = program.getTypeChecker();
+const { program, checker } = snapshot.getProjects()[0];
 const file = program.getSourceFile(path);
-const errors = [...program.getSyntacticDiagnostics(file), ...program.getSemanticDiagnostics(file)];
-if (errors.length) throw new Error(errors.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")).join("\n"));
+const errors = [...program.getSyntacticDiagnostics(path), ...program.getSemanticDiagnostics(path)];
+if (errors.length) throw new Error(formatDiagnostics(errors, program));
 
-const targets = file.statements.filter((node) => ts.isClassDeclaration(node) &&
+const targets = file.statements.filter((node) => isClassDeclaration(node) &&
   node.heritageClauses?.some((clause) => clause.types.some((t) => t.expression.getText(file) === "RpcTarget")));
 const definitions = targets.map((target) => {
   const methods = [];
   for (const member of target.members) {
-    if (ts.isConstructorDeclaration(member) || ts.isPrivateIdentifier(member.name) ||
+    if (isConstructorDeclaration(member) || isPrivateIdentifier(member.name) ||
         member.name.getText(file) === "[Symbol.dispose]") continue;
-    if (!ts.isMethodDeclaration(member)) throw new Error("Unexpected public RPC member " + member.getText(file));
+    if (!isMethodDeclaration(member)) throw new Error("Unexpected public RPC member " + member.getText(file));
     const sig = checker.getSignatureFromDeclaration(member);
-    const signature = checker.signatureToString(sig, member, ts.TypeFormatFlags.NoTruncation);
+    const signature = checker.signatureToString(sig, member, TypeFormatFlags.NoTruncation);
     methods.push(`  ${member.name.getText(file)}${signature};`);
   }
   return [`interface ${target.name.text} {`, ...methods, "}"].join("\n");

@@ -64,7 +64,8 @@ impl LinuxTunDevice {
         // Ensure stale rule 5050 from any prior crash is cleaned up on startup.
         disable_chrome_exit_route();
 
-        let async_fd = Arc::new(AsyncFd::new(fd)?);
+        // SAFETY: an OwnedFd is an open descriptor, and stays the same one until it is dropped.
+        let async_fd = Arc::new(unsafe { AsyncFd::register(fd) }?);
         info!(tun = %actual_name, chrome_uid, "opened Linux TUN device for desktop exit node");
         Ok(Self {
             name: actual_name,
