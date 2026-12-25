@@ -151,6 +151,10 @@ pub struct BrowserHost {
     ui_dir: PathBuf,
     profile_uuid: [u8; 16],
     web_context: WebContext,
+    /// For the toolbar and popup. WebView2 otherwise keeps their data next to the executable, which
+    /// is inside the installed npm package. Other platforms write nothing there.
+    #[cfg(target_os = "windows")]
+    ui_context: WebContext,
     session_id: String,
     user_agent: String,
     chrome_webview: WebView,
@@ -183,6 +187,8 @@ impl BrowserHost {
         let _ = std::fs::create_dir_all(&webview_data_dir);
 
         let web_context = WebContext::new(Some(webview_data_dir));
+        #[cfg(target_os = "windows")]
+        let mut ui_context = WebContext::new(Some(config.profile_dir.join("ui-data")));
         let p_uuid = profile_uuid(&config.profile_id);
         let ua = browser_user_agent();
         let session_id = format!(
@@ -213,7 +219,11 @@ impl BrowserHost {
         let size = logical_window_size(&window);
         let ui_dir_chrome = config.ui_dir.clone();
         let proxy_chrome = proxy.clone();
-        let chrome_builder = WebViewBuilder::new()
+        #[cfg(target_os = "windows")]
+        let chrome_builder = WebViewBuilder::new_with_web_context(&mut ui_context);
+        #[cfg(not(target_os = "windows"))]
+        let chrome_builder = WebViewBuilder::new();
+        let chrome_builder = chrome_builder
             .with_bounds(Rect {
                 position: LogicalPosition::new(0.0, 0.0).into(),
                 size: LogicalSize::new(size.width, size.height).into(),
@@ -267,6 +277,8 @@ impl BrowserHost {
             ui_dir: config.ui_dir,
             profile_uuid: p_uuid,
             web_context,
+            #[cfg(target_os = "windows")]
+            ui_context,
             session_id,
             user_agent: ua,
             chrome_webview,
@@ -1234,7 +1246,11 @@ return null;
         let rect = self.popup_rect();
         let ui_dir = self.ui_dir.clone();
         let proxy = self.proxy.clone();
-        let builder = WebViewBuilder::new()
+        #[cfg(target_os = "windows")]
+        let builder = WebViewBuilder::new_with_web_context(&mut self.ui_context);
+        #[cfg(not(target_os = "windows"))]
+        let builder = WebViewBuilder::new();
+        let builder = builder
             .with_bounds(rect)
             .with_transparent(true)
             .with_custom_protocol("loopin".to_string(), move |_id, req| {
