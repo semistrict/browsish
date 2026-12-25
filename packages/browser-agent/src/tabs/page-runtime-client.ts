@@ -60,8 +60,8 @@ export interface PageRuntimeClient {
   destroyOverlay(tabId: number, farewell?: string): Promise<void>;
   /**
    * The same calls on behalf of one share: once `share` aborts, they reach no page any more, even
-   * if the user has shared the same tab again. From `loadsUntil` on, they no longer wait for a page
-   * that is loading, and work with it as it is.
+   * if the user has shared the same tab again. From `loadsUntil` on, neither they nor `loads` wait
+   * for a page that is loading any more: it is worked with as it is.
    */
   during(share: AbortSignal, loadsUntil?: number): PageRuntimeClient;
 }
@@ -78,14 +78,13 @@ function bindToShare(
   platform: { tabs: BrowserTabs; scripting: PageScripting },
   loads: TabLoads,
   share?: AbortSignal,
-  loadsUntil?: number,
 ): PageRuntimeClient {
   const { scripting } = platform;
   const supportsMultiFrame = typeof scripting.ensureAllFrames === "function";
 
   /** Waits out a load, during which sharing may have ended. */
   const whenLoaded = async (tabId: number): Promise<void> => {
-    await loads.waitIfLoading(tabId, loadsUntil);
+    await loads.waitIfLoading(tabId);
     share?.throwIfAborted();
   };
 
@@ -189,7 +188,7 @@ function bindToShare(
       await callIfPresentAllFrames(tabId, "destroyOverlay", farewell ? [farewell] : []);
     },
 
-    during: (nextShare, nextLoadsUntil) => bindToShare(platform, loads, nextShare, nextLoadsUntil),
+    during: (nextShare, loadsUntil = Infinity) => bindToShare(platform, loads.until(loadsUntil), nextShare),
   };
   return client;
 }

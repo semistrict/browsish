@@ -1,4 +1,11 @@
-import { pageTextWait, type CommandError, type PageCommand, type TabCommandResult, type TextWait } from "@loopin/protocol";
+import {
+  pageTextWait,
+  TEXT_WAIT_DEFAULT_SEC,
+  type CommandError,
+  type PageCommand,
+  type TabCommandResult,
+  type TextWait,
+} from "@loopin/protocol";
 import type { ElementCapture } from "../page/runtime-api";
 import type { BrowserPlatform, ScreenshotFormat } from "../platform";
 import { createSerialQueue, type SerialQueue } from "../serial-queue";
@@ -24,7 +31,7 @@ import {
   type CapturedPage,
   type PageCapture,
 } from "./page-settling";
-import { captureWhenMatched, TEXT_WAIT_DEFAULT_SEC, waitForText, type HasText } from "./text-wait";
+import { captureWhenMatched, waitForText, type HasText } from "./text-wait";
 import type { TabLoadWatcher } from "./tab-loads";
 import { cropToElement, IMAGE_MIME_TYPES, type CropToElement, type ImageEncoding } from "./viewport-image";
 
@@ -424,6 +431,9 @@ function createCommandRun(
       waitingSince + (wait.time ?? TEXT_WAIT_DEFAULT_SEC) * 1_000,
       startedAt + SETTLE_COMMAND_DEADLINE_MS,
     );
+    // Another page may start loading meanwhile, which must not hold up the answer. This run is only
+    // for this command, and all that is left of it is to report the page.
+    runtime = runtime.during(share, deadline);
     await indicateTextWait(tabId, wait);
     try {
       const { capture: last, unmet, settled } = await captureWhenMatched(
@@ -432,7 +442,7 @@ function createCommandRun(
         deadline,
       );
       if (unmet === null) return { capture: last, notes: settled ? [] : [STILL_CHANGING_NOTE], textMatched: true };
-      const waited = Math.max(1, Math.round((deadline - waitingSince) / 1_000));
+      const waited = Math.max(0, Math.round((deadline - waitingSince) / 1_000));
       const note = `Waited ${waited}s without success for ${unmet}. This is the page as it is now.`;
       return { capture: last, notes: [note], textMatched: false };
     } catch (err) {

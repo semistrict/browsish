@@ -1,8 +1,6 @@
 import type { TextWait } from "@loopin/protocol";
 import { isSamePage, PAGE_QUIET_MS, SETTLE_TIMEOUT_MS, type PageCapture } from "./page-settling";
 
-/** How long to wait for a text when the command does not say. */
-export const TEXT_WAIT_DEFAULT_SEC = 8;
 const POLL_INTERVAL_MS = 100;
 /** How long to try to read a page that keeps being replaced once there is no time left to wait. */
 const LAST_CAPTURE_MS = 1_000;

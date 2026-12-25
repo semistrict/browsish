@@ -495,6 +495,44 @@ describe("reporting the page a navigation leads to", () => {
       expect(Date.now() - startedAt).toBeLessThan(18_000);
     });
 
+    it("ends a short wait on time when a page that never finishes loading arrives", async () => {
+      const { browser, tab, executor } = setup("activeTab");
+      showText(browser, () => "Loading");
+      browser.runtime.click = () => {
+        // After the click has stopped looking for a navigation, so that the wait itself meets the load.
+        setTimeout(() => {
+          Object.assign(tab, { url: APP, status: "loading", runtimeVersion: null });
+          browser.emitUpdated(tab, { status: "loading", url: APP });
+        }, 500);
+        return { ok: true };
+      };
+      const startedAt = Date.now();
+      const outcome = await executor.execute(TAB, {
+        type: "browser_click", element: "Pay", ref: "e1", text: "Paid", time: 1,
+      });
+      expect(outcome).toMatchObject({
+        ok: true, result: { url: APP, textMatched: false, note: expect.stringContaining("Waited 1s") },
+      });
+      expect(Date.now() - startedAt).toBeLessThan(2_500);
+    });
+
+    it("answers in time when a click on a tab that never finishes loading leads to another such page", async () => {
+      const { browser, tab, executor } = setup("activeTab");
+      showText(browser, () => "Loading");
+      tab.status = "loading";
+      browser.runtime.click = () => {
+        Object.assign(tab, { url: APP, status: "loading", runtimeVersion: null });
+        browser.emitUpdated(tab, { status: "loading", url: APP });
+        return { ok: true };
+      };
+      const startedAt = Date.now();
+      const outcome = await executor.execute(TAB, {
+        type: "browser_click", element: "Pay", ref: "e1", text: "Paid", time: 15,
+      });
+      expect(outcome).toMatchObject({ ok: true, result: { url: APP, textMatched: false } });
+      expect(Date.now() - startedAt).toBeLessThan(18_000);
+    });
+
     it("answers within the relays' 20 s, however slow the page and long the wait", async () => {
       const { browser, tab, executor } = setup("activeTab");
       showText(browser, () => "Loading");

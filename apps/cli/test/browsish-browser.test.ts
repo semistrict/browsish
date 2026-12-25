@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli";
 import { LoopinRelayClient } from "../src/client";
 import { createMemoryConfigStore, type CliDeviceSession } from "../src/config";
@@ -32,6 +32,8 @@ function makeDelegatedSession(): CliDeviceSession {
 }
 
 describe("Native Browsish browser access in loopin CLI", () => {
+  afterEach(() => void vi.useRealTimers());
+
   it("lists Browsish (sleeping -> running), wakes on open, lists all tabs, and drives specific tabs", async () => {
     let running = false;
     let tabs = [
@@ -40,6 +42,9 @@ describe("Native Browsish browser access in loopin CLI", () => {
     ];
     let activeTabId = 1;
     let nextTabId = 3;
+    /** What the page shows each time it is asked, the last one from then on. */
+    let readings: string[] = [];
+    let clickLeadsTo: { url: string; title: string } | null = null;
     const mcpCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
     let exchangeCalls = 0;
 
@@ -134,22 +139,21 @@ describe("Native Browsish browser access in loopin CLI", () => {
         }
 
         if (name === "browser_click") {
+          tabs = tabs.map((t) => (t.tab_id === activeTabId ? { ...t, ...clickLeadsTo } : t));
           return ok(`Clicked ${String(args.ref)}`);
         }
 
-        if (name === "browser_wait_for") {
-          const fail = (text: string) => Response.json({
-            jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text }], isError: true },
-          });
-          if (args.text === "Never") return fail("TimeoutError: locator.waitFor: Timeout 8000ms exceeded.");
-          if (args.text === "Blocked") return fail("Error: the tab shows a modal dialog");
-          // The click led to another page, which shows the text by now.
-          tabs = tabs.map((t) => (t.tab_id === activeTabId ? { ...t, url: "https://example.com/saved", title: "Saved" } : t));
-          return ok("Waited");
-        }
-
         if (name === "browser_evaluate") {
-          return ok('### Result\n"Settings"\n');
+          const reading = readings.length > 1 ? readings.shift() : readings[0];
+          if (reading === "unreachable") return new Response("bad gateway", { status: 502 });
+          if (reading === "replaced") {
+            const content = [{ type: "text", text: "Error: Execution context was destroyed" }];
+            return Response.json({ jsonrpc: "2.0", id: req.id, result: { content, isError: true } });
+          }
+          const cur = tabs.find((t) => t.tab_id === activeTabId);
+          const evaluate = new Function("document", "location", `return (${String(args.function)})();`);
+          const value = evaluate({ title: cur?.title, body: { innerText: reading ?? "" } }, { href: cur?.url });
+          return ok(`### Result\n${JSON.stringify(value)}\n`);
         }
 
         if (name === "browser_take_screenshot") {
@@ -247,29 +251,44 @@ describe("Native Browsish browser access in loopin CLI", () => {
     expect(clickOut.join("\n")).toContain("Clicked e2");
 
     // With a text to wait for, the click reports the page it led to, or says what went wrong.
-    const clickAndWait = async (...flags: string[]) => {
+    const before = tabs;
+    vi.useFakeTimers().setTimerTickMode("nextTimerAsync");
+    const clickAndWait = async (shown: string[], ...flags: string[]) => {
+      readings = shown;
       const out: string[] = [];
-      const code = await runCli(["click", "e2", ...flags], {
+      const code = await runCli(["click", "e2", "--json", ...flags], {
         store,
         fetchImpl: mockFetch,
         io: { stdout: (s) => out.push(s), stderr: (s) => out.push(s) },
       });
-      return { code, out: out.join("\n") };
+      return { code, outcome: JSON.parse(out.join("\n")) as unknown };
     };
-    const before = tabs;
-    const never = await clickAndWait("--text", "Never");
-    expect(never).toMatchObject({ code: 0, out: expect.stringContaining('without success for text to appear: "Never"') });
-    const blocked = await clickAndWait("--text", "Blocked");
-    expect(blocked).toMatchObject({ code: 1, out: expect.stringMatching(/do not repeat it.*modal dialog/) });
-    mcpCalls.length = 0;
-    const saved = await clickAndWait("--text", "Saved", "--text-gone", "Saving", "--time", "5");
-    expect(saved).toMatchObject({ code: 0, out: expect.stringContaining('heading "Saved"') });
-    expect(saved.out).toContain("https://example.com/saved");
-    expect(saved.out).not.toContain("without success");
-    expect(mcpCalls.filter(({ name }) => name === "browser_wait_for").map((call) => call.arguments)).toEqual([
-      { text: "Saved", time: 5 }, { textGone: "Saving", time: 5 },
-    ]);
+    // An untitled page must not be given the title of the one before it.
+    clickLeadsTo = { url: "https://example.com/saved", title: "" };
+    expect(
+      await clickAndWait(["replaced", "Saving", "Saving, Saved", "Saved"], "--text", "Saved", "--text-gone", "Saving"),
+    ).toMatchObject({ code: 0, outcome: { ok: true, result: { ...clickLeadsTo, textMatched: true } } });
+    // Both have to hold at once, and still after the page was captured.
+    for (const shown of [["Saved", "Saving"], ["Saved", "Save failed"], ["Saving, Saved"]]) {
+      expect(await clickAndWait(shown, "--text", "Saved", "--text-gone", "Saving", "--time", "1")).toMatchObject({
+        code: 0,
+        outcome: { ok: true, result: { textMatched: false, note: expect.stringContaining("Waited 1s without success for text to") } },
+      });
+    }
+    expect(await clickAndWait(["", "Saving", "Saving", "Done"], "--text-gone", "Saving")).toMatchObject({
+      outcome: { ok: true, result: { textMatched: true } },
+    });
+    expect(readings).toEqual(["Done"]);
+    for (const [failure, reason] of [["unreachable", "HTTP 502"], ["replaced", "context was destroyed"]] as const) {
+      expect(await clickAndWait([failure], "--text", "Saved", "--time", "1")).toMatchObject({
+        code: 1,
+        outcome: { ok: false, error: { message: expect.stringMatching(new RegExp(`do not repeat it.*${reason}`)) } },
+      });
+    }
+    vi.useRealTimers();
     tabs = before;
+    clickLeadsTo = null;
+    readings = [];
 
     const evalOut: string[] = [];
     expect(

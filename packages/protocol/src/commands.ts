@@ -16,6 +16,8 @@ const refField = (what = "target") =>
 
 /** The longest wait that leaves a command time to act, load the page and answer within the relays' 20 s. */
 export const PAGE_TEXT_WAIT_MAX_SEC = 15;
+/** How long to wait for a text when the command does not say. */
+export const TEXT_WAIT_DEFAULT_SEC = 8;
 
 /** What a command that may lead to another page can wait for before it answers. */
 const pageTextFields = {
