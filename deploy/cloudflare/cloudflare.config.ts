@@ -9,7 +9,6 @@ import {
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 const skipContainers = process.env.BROWSISH_SKIP_CONTAINERS === "1";
-const allowPrivateNetwork = process.env.KITESURF_ALLOW_PRIVATE_NETWORK === "1";
 const imageRef = process.env.BROWSISH_IMAGE_REF?.trim();
 
 const browsishContainer = defineContainer({
@@ -57,11 +56,8 @@ const worker = defineWorker({
   name: "browsish",
   entrypoint,
   compatibilityDate: "2026-12-01",
-  ...(allowPrivateNetwork ? {} : { compatibilityFlags: ["global_fetch_strictly_public"] }),
+  compatibilityFlags: ["global_fetch_strictly_public"],
   ...(customDomain ? { domains: [customDomain] } : {}),
-  assets: {
-    runWorkerFirst: true,
-  },
   limits: {
     cpuMs: 300000,
   },
@@ -74,9 +70,8 @@ const worker = defineWorker({
       storage: "sqlite",
       ...(skipContainers ? {} : { container: browsishContainer }),
     }),
-    BrowsishKitesurf: exports.durableObject({
-      storage: "sqlite",
-    }),
+    // Deletes the class's objects and their storage from the account (it ran the /do browser).
+    BrowsishKitesurf: exports.durableObject({ state: "deleted" }),
     BrowsishUser: exports.durableObject({
       storage: "sqlite",
     }),
@@ -89,13 +84,6 @@ const worker = defineWorker({
       worker: "browsish",
       exportName: "BrowsishContainer",
     }),
-    BROWSISH_DO: bindings.durableObject({
-      worker: "browsish",
-      exportName: "BrowsishKitesurf",
-    }),
-    LOADER: bindings.workerLoader(),
-    FONT_ASSETS: bindings.assets(),
-    ...(allowPrivateNetwork ? { KITESURF_ALLOW_PRIVATE_NETWORK: bindings.text("1") } : {}),
     BROWSISH_USERS: bindings.durableObject({
       worker: "browsish",
       exportName: "BrowsishUser",

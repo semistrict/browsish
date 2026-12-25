@@ -232,28 +232,16 @@ import {
   WS_CLOSE_ASLEEP,
   WS_CLOSE_ASLEEP_REASON,
 } from "@browsish/control-plane/idle_policy";
-import { BrowsishKitesurf } from "./kitesurf_do.ts";
-import { handleDoRoute } from "./do_route.ts";
 import {
   normalizeShortcutUrl,
   parseShortcutTargetUrl,
   shortcutUsageResponse,
 } from "@browsish/control-plane/url_shortcut";
 
-export {
-  SandboxOutbound,
-  PageIsolateHost,
-  DeniedOutbound,
-  PageScriptTail,
-  SpanSink,
-} from "@kitesurf/engine/embed";
-export { BrowsishKitesurf, BrowsishLinks, BrowsishUser };
+export { BrowsishLinks, BrowsishUser };
 
 export interface Env extends BouncerEnv, ProfileVolumeEnv, PrivacyMailEnv, PrivacyPolicyEnv {
   BROWSISH: DurableObjectNamespace<BrowsishContainer>;
-  BROWSISH_DO: DurableObjectNamespace<BrowsishKitesurf>;
-  LOADER: WorkerLoader;
-  FONT_ASSETS: Fetcher;
   BROWSISH_USERS: DurableObjectNamespace<BrowsishUser>;
   /** The link registry's shards (link_registry.ts). */
   LINKS: DurableObjectNamespace<BrowsishLinks>;
@@ -6345,10 +6333,9 @@ export default {
       return serveOwnerBrowser(request, env, ctx, url, bouncer, issuerHost);
     }
 
-    // --- Experimental Durable Object browser runtime (/do, /do/<name>/) — zero container boot ---
-    if (url.pathname === "/do" || url.pathname.startsWith("/do/") || url.pathname === "/api/wt-info") {
-      const doResp = await handleDoRoute(request, env, url, bouncer, issuerHost);
-      if (doResp) return doResp;
+    // The web client asks the origin for WebTransport, which only a browsish-server offers itself.
+    if (url.pathname === "/api/wt-info" && request.method === "GET") {
+      return Response.json({ enabled: false });
     }
 
     // --- Landing / Sign-in / Waitlist / Direct redirect to user's single browser (plus /u/<url> and /?url=<url>) ---

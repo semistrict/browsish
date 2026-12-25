@@ -1,8 +1,6 @@
 // Parsing and normalization for direct-open URL shortcuts:
 //   /u/<url>                -> user's Chromium browser
 //   /i/<token>/u/<url>      -> specific Chromium instance link
-//   /do/u/<url>             -> user's default DO browser
-//   /do/<session>/u/<url>   -> named DO browser session
 //
 // Accepts full http(s) URLs (including query strings), browser-collapsed
 // `https:/host` forms, percent-encoded URLs, and schemeless `host/path` inputs.
@@ -70,7 +68,7 @@ export function normalizeShortcutUrl(raw: string): string | null {
 
 /**
  * Extract and normalize the target URL from a request whose pathname begins with `prefix`
- * (which must end with `/`, e.g. `"/u/"`, `"/do/u/"`, `"/do/work/u/"`, `"/i/abc/u/"`).
+ * (which must end with `/`, e.g. `"/u/"`, `"/b/u/"`, `"/i/abc/u/"`).
  * Any query string on `url` is appended to the extracted target URL unless the suffix was
  * a percent-encoded full URL.
  */
@@ -95,9 +93,7 @@ export function shortcutUsageResponse(): Response {
       "Invalid or missing target URL.",
       "",
       "Usage:",
-      "  Chromium: /u/<url>        (e.g. /u/https://news.ycombinator.com or /u/news.ycombinator.com)",
-      "  DO:       /do/u/<url>     (e.g. /do/u/https://news.ycombinator.com)",
-      "  Named DO: /do/<name>/u/<url>",
+      "  /u/<url>        (e.g. /u/https://news.ycombinator.com or /u/news.ycombinator.com)",
       "",
     ].join("\n"),
     {

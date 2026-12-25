@@ -12,7 +12,6 @@ members = [
     "crates/browsish-exitd",
     "crates/loopin-host",
 ]
-exclude = ["crates/browsish-tailnet-wasm"]
 
 [workspace.package]
 version = "0.1.0"

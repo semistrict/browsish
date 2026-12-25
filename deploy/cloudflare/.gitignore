@@ -1,6 +1,5 @@
 node_modules/
 .cloudflare/
 bin/
-public/
 .dev.vars
 secrets.json
