@@ -57,5 +57,15 @@ over 3 rounds, with the data sent in a run.
 | Images loading | `poor` | 7850 ms | 683 ms | 742 KB | 159 KB |
 | Images loading | `distant` | 305 ms | 287 ms | 758 KB | 158 KB |
 
-What is left is images: on `poor`, one key press in twenty still waits 2.8 s behind those loading on
-the same connection.
+Images on a stream of their own ([PROTOCOL.md](PROTOCOL.md#image-stream)), 2026-12-26: the wait of the
+slowest one key press in twenty while twelve images load, over 5 rounds. The median, the time until
+every image shows and the data sent are the same either way.
+
+| Profile | With the rest | On their own |
+|---|---:|---:|
+| `poor` | 2846 ms | 1066 ms |
+| `distant` | 570 ms | 297 ms |
+| `mobile` | 417 ms | 214 ms |
+
+12 of those 60 runs timed out (8 with the images with the rest, 4 on their own) and are not counted;
+why is not known.

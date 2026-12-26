@@ -217,7 +217,7 @@ export async function verifyLinkToken(
  * DevTools, the exit node and device bridge, the browser's controls and Home Screen install.
  */
 export function tabLinkReaches(method: string, innerPath: string): boolean {
-  if (innerPath === "/ws" || innerPath === "/media-stream") return true;
+  if (["/ws", "/media-stream", "/image-stream"].includes(innerPath)) return true;
   // "Report a problem" (reports.ts) works from any viewer.
   if (method === "POST" && innerPath === "/api/reports") return true;
   if (method !== "GET" && method !== "HEAD") return false;

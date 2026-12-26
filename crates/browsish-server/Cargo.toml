@@ -36,3 +36,6 @@ url.workspace = true
 wtransport.workspace = true
 zeroize.workspace = true
 zip = { version = "9.10", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

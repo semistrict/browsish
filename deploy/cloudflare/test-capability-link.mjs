@@ -87,6 +87,7 @@ test("a tab link reaches its tab's page, stream and media, and nothing browser-w
     ["GET", "/assets/index-abc.js"],
     ["GET", "/ws"],
     ["GET", "/media-stream"],
+    ["GET", "/image-stream"],
     ["GET", "/_browsish/share-links"],
   ]) {
     assert.equal(tabLinkReaches(method, path), true, `${method} ${path}`);

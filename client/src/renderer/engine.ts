@@ -380,7 +380,6 @@ export class BrowsishRenderer {
   private nextDlGen = 1;
   private pendingImageDependents = new Map<bigint, DisplayListDependent[]>();
   private pictureDependents = new Map<bigint, DisplayListDependent[]>();
-  private pendingEvictedImages = new Set<bigint>();
   private pendingBitmapUploads = new Map<
     bigint,
     { bitmap: ImageBitmap; declaredDims: ImageDimensions }
@@ -1060,12 +1059,6 @@ export class BrowsishRenderer {
         break;
       }
       case "DefineImage": {
-        // If EvictResources arrived ahead of a delayed DefineImage on the separate image stream,
-        // consume the one-shot tombstone and drop the stale image instead of leaking it.
-        if (this.pendingEvictedImages.delete(msg.imageId)) {
-          predecodedBitmap?.then((b) => b.close(), () => {});
-          break;
-        }
         const declaredDims: ImageDimensions = [msg.width, msg.height];
         this.imageDeclaredDims.set(msg.imageId, declaredDims);
         if (msg.encoding === 4) {
@@ -1157,9 +1150,7 @@ export class BrowsishRenderer {
           }
         }
         for (const id of msg.images) {
-          if (!this.imageDeclaredDims.delete(id)) {
-            this.pendingEvictedImages.add(id);
-          }
+          this.imageDeclaredDims.delete(id);
           const queued = this.pendingBitmapUploads.get(id);
           if (queued) {
             queued.bitmap.close();

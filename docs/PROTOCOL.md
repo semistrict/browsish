@@ -49,6 +49,25 @@ know of patches: they keep the frames as they came ([RECORDING.md](RECORDING.md)
 ordered stream, so WebTransport does not carry them. Code: `crates/bvs-proto/src/patch.rs`,
 `client/src/bvs/patch.ts`.
 
+## Image stream
+
+On a slow link a picture must not hold up what the viewer types. A client that connects with
+`images=<key>` in its `/ws` URL, a random string of 16 to 64 letters and digits, opens
+`GET /image-stream?key=<key>` next to it once the server has said something. The images of that
+connection then come there, as `[len: u32][envelope]` frames, where a length of 0 only says that the
+stream is alive (one comes at the start, then every 20 s).
+
+`DefineImage` and the `EvictResources` of images both take the stream: an image's id is a hash of its
+content, so one that is evicted and drawn again has the same id, and the messages must keep their
+order. (WebTransport does the same with its image lane.) An image evicted before it was sent never is.
+
+If the client opens no stream within 10 s, its images go on the WebSocket, and a request for the
+stream gets a 404 (as from a server that knows no such stream). If a stream breaks, the client
+reconnects, and without `images` if nothing ever came through it. Only one request gets the stream: a
+repeated one (browsers and proxies repeat a GET that broke early) gets a 409, since the first took
+images with it, and the client reconnects too. The stream ends with its
+WebSocket. Code: `crates/browsish-server/src/image_lane.rs`, `client/src/transport/ws.ts`.
+
 ## PaintOp Opcodes (inside `DefineDisplayList`)
 
 | Op | Name | Summary |
@@ -105,6 +124,7 @@ Every `SceneFrame` carries `ack_input_seq` plus the server's authoritative `scro
 | Endpoint | Shows | Closes with |
 |---|---|---|
 | `/ws` (or WebTransport `/wt`) | The active browser tab (`?tab=<id>` picks one), following tab switches. Carries tab management, navigation and the viewport the page connections share. | `4009 browsish:self-nested` when the client is open inside one of the instance's own tabs |
+| `/image-stream?key=<key>` | The images of the `/ws` connection that named the key (see [Image stream](#image-stream)) | |
 | `/ws/surface?tab=<id>` | One extension popup or side panel, at the size Chrome gives it. Takes input (pointer, scroll, keys, paste, accessibility actions); viewport, navigation and tab messages are ignored. Read-only links get a read-only stream. | `4010 browsish:surface-closed` when the surface closes (or is not open) |
 | `/ws` from a tab link (`x-browsish-tab: <boot id>.<tab id>`) | That one tab only, at the browser's own viewport: its tab list holds just that tab, and viewport, tab create/select/close and media feedback messages are ignored. A read/write tab link navigates to http(s) and about:blank only, and its input is dropped while the tab shows anything else. Surfaces and `/api/*` are refused. | `4012 browsish:tab-closed` when the tab closes, or names a tab of an earlier browser start |
 

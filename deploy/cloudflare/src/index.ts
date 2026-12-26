@@ -5305,6 +5305,7 @@ async function serveOwnerBrowser(
     const isWsOrApi =
       innerPath === "/ws" ||
       innerPath === "/media-stream" ||
+      innerPath === "/image-stream" ||
       innerPath.startsWith("/api/") ||
       innerPath.startsWith("/_browsish/") ||
       (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket";

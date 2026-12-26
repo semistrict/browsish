@@ -7,12 +7,13 @@ use base64::Engine as _;
 use bvs_proto::{
     MSG_ACCESSIBILITY_TREE, MSG_AUDIO_CHUNK, MSG_CLIPBOARD_COPY, MSG_CONFIGURE_EXTERNAL_VIDEO,
     MSG_CONTEXT_MENU, MSG_CURSOR_REGIONS, MSG_DEFINE_IMAGE, MSG_DOWNLOAD_READY,
-    MSG_FILE_CHOOSER_OPENED, MSG_FIND_RESULT, MSG_PAGE_META, MSG_PRESENT_EXTERNAL_TEXTURE,
-    MSG_SELECT_POPUP, MSG_TAB_LIST, MSG_UPDATE_EXTERNAL_TEXTURE,
+    MSG_EVICT_RESOURCES, MSG_FILE_CHOOSER_OPENED, MSG_FIND_RESULT, MSG_PAGE_META,
+    MSG_PRESENT_EXTERNAL_TEXTURE, MSG_SELECT_POPUP, MSG_TAB_LIST, MSG_UPDATE_EXTERNAL_TEXTURE,
 };
 use tokio::sync::mpsc;
 use wtransport::{Endpoint, Identity, ServerConfig};
 
+use crate::image_lane::{evict_images, split_eviction};
 use crate::{AppState, check_wt_origin_and_auth, drive_session};
 
 #[derive(Clone, Debug)]
@@ -166,7 +167,7 @@ async fn handle_wt_incoming(
     // - `bi_send` (vector): HelloAck, DefineFont, DefineDisplayList, EvictResources, SceneFrame
     // - `control_uni`: TabList, PageMeta, CursorRegions, ContextMenu, ClipboardCopy, FindResult, SelectPopup, FileChooser, DownloadReady
     // - `media_uni`: UpdateExternalTexture (VP8 GOPs stay strictly ordered), AudioChunk
-    // - `image_uni`: DefineImage (progressive raster streaming)
+    // - `image_uni`: DefineImage and the EvictResources of images (progressive raster streaming)
     // - `a11y_uni`: AccessibilityTree (strictly ordered across tab switches)
     let spawn_uni_lane = |conn_c: wtransport::Connection| -> (
         mpsc::Sender<Vec<u8>>,
@@ -234,6 +235,15 @@ async fn handle_wt_incoming(
                 !media_tx.is_closed()
             }
             MSG_DEFINE_IMAGE => image_tx.send(frame).await.is_ok(),
+            // Images are evicted on the lane that defines them, so that the two keep their order.
+            MSG_EVICT_RESOURCES => {
+                let (rest, images) = split_eviction(frame);
+                (images.is_empty() || image_tx.send(evict_images(images)).await.is_ok())
+                    && match rest {
+                        Some(rest) => bi_tx.send(rest).await.is_ok(),
+                        None => true,
+                    }
+            }
             MSG_ACCESSIBILITY_TREE => {
                 let _ = a11y_tx.try_send(frame);
                 !a11y_tx.is_closed()

@@ -6,6 +6,7 @@ mod devtools;
 mod environment;
 mod extensions_api;
 mod handoff;
+mod image_lane;
 mod multiplayer;
 mod reference_frames_api;
 mod surfaces;
@@ -542,6 +543,7 @@ pub struct AppState {
     ui_event_tx: mpsc::UnboundedSender<Value>,
     chrome_bridge: Arc<ChromeBridge>,
     tab_list_watch: watch::Sender<u64>,
+    image_lanes: Arc<image_lane::ImageLanes>,
     wt_info: Option<WtInfo>,
     activity: Arc<Activity>,
     environment: Arc<Mutex<OwnedEnvironment>>,
@@ -1007,6 +1009,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         ui_event_tx,
         chrome_bridge,
         tab_list_watch,
+        image_lanes: Arc::default(),
         wt_info: wt_listener.as_ref().map(|l| l.info.clone()),
         activity: Arc::new(Activity::new()),
         environment: Arc::new(Mutex::new(OwnedEnvironment::default())),
@@ -1189,6 +1192,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         .route("/ws", get(ws_handler))
         .route("/ws/surface", get(surface_ws_handler))
         .route("/media-stream", get(media_stream_handler))
+        .route("/image-stream", get(image_stream_handler))
         .route("/api/events", get(events_ws_handler))
         .route("/api/wt-info", get(wt_info_handler))
         .route("/api/upload", post(upload_files_handler))
@@ -1483,6 +1487,7 @@ async fn origin_and_auth_middleware(
     if (path.starts_with("/api/")
         || path == "/ws"
         || path == "/media-stream"
+        || path == "/image-stream"
         || path == "/devtools"
         || path.starts_with("/devtools/"))
         && headers
@@ -2361,11 +2366,13 @@ async fn ws_handler(
         viewer_sub: viewer_sub_from_headers(&headers),
         mode: multiplayer::SessionJoinMode::from_query(params.get("session").map(String::as_str)),
     };
+    let images = params.get("images").and_then(|key| state.image_lanes.connect(key));
     ws.on_upgrade(move |socket| {
         handle_ws_socket(
             socket,
             state,
             viewer,
+            images,
             read_only,
             viewer_name,
             viewer_avatar,
@@ -2414,7 +2421,7 @@ async fn media_stream_handler(
             active = Some((tid, sess, sub_id));
         }
 
-        let mut keepalive = tokio::time::interval(Duration::from_secs(20));
+        let mut keepalive = tokio::time::interval(STREAM_KEEPALIVE);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         keepalive.tick().await; // consume immediate tick
 
@@ -2441,15 +2448,12 @@ async fn media_stream_handler(
                     let Some(frame) = maybe_frame else {
                         break;
                     };
-                    let mut chunk = Vec::with_capacity(4 + frame.len());
-                    chunk.extend_from_slice(&(frame.len() as u32).to_le_bytes());
-                    chunk.extend_from_slice(&frame);
-                    if wire_tx.send(chunk).await.is_err() {
+                    if wire_tx.send(length_prefixed(&frame)).await.is_err() {
                         break;
                     }
                 }
                 _ = keepalive.tick() => {
-                    if wire_tx.send(0u32.to_le_bytes().to_vec()).await.is_err() {
+                    if wire_tx.send(length_prefixed(&[])).await.is_err() {
                         break;
                     }
                 }
@@ -2461,12 +2465,55 @@ async fn media_stream_handler(
         }
     });
 
-    let stream = futures_util::stream::unfold(wire_rx, |mut rx| async move {
-        rx.recv()
-            .await
-            .map(|bytes| (Ok::<Vec<u8>, std::io::Error>(bytes), rx))
+    let frames = futures_util::stream::unfold(wire_rx, |mut rx| async move {
+        rx.recv().await.map(|bytes| (bytes, rx))
     });
+    streamed_frames(frames)
+}
 
+/// `GET /image-stream?key=`: the images of the viewer that connected with `images=<key>` (see
+/// [`image_lane`]), as `[len:u32 LE][bvs_envelope]` frames. A length of 0 only keeps the stream
+/// alive, and at its start tells the viewer that it flows.
+async fn image_stream_handler(
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<Arc<AppState>>,
+) -> axum::response::Response {
+    let key = params.get("key").map_or("", String::as_str);
+    let images = match state.image_lanes.open(key) {
+        Ok(images) => images,
+        Err(image_lane::NoStream::ImagesInline) => {
+            return (StatusCode::NOT_FOUND, "no viewer waits for its images here\n").into_response();
+        }
+        Err(image_lane::NoStream::Taken) => {
+            return (StatusCode::CONFLICT, "another request had this stream\n").into_response();
+        }
+    };
+    let keepalive = tokio::time::interval(STREAM_KEEPALIVE);
+    let frames = futures_util::stream::unfold((images, keepalive), |(images, mut keepalive)| async move {
+        let frame = tokio::select! {
+            biased;
+            _ = keepalive.tick() => Vec::new(),
+            frame = images.next() => frame?,
+        };
+        Some((length_prefixed(&frame), (images, keepalive)))
+    });
+    streamed_frames(frames).into_response()
+}
+
+/// How often a stream with nothing to say says so, for the proxies that would close it.
+const STREAM_KEEPALIVE: Duration = Duration::from_secs(20);
+
+fn length_prefixed(frame: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + frame.len());
+    out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+    out.extend_from_slice(frame);
+    out
+}
+
+/// An endless response of `frames`, each sent on as it comes.
+fn streamed_frames(
+    frames: impl futures_util::Stream<Item = Vec<u8>> + Send + 'static,
+) -> impl IntoResponse {
     (
         StatusCode::OK,
         [
@@ -2474,7 +2521,7 @@ async fn media_stream_handler(
             (header::CACHE_CONTROL, "no-store"),
             (header::HeaderName::from_static("x-accel-buffering"), "no"),
         ],
-        Body::from_stream(stream),
+        Body::from_stream(frames.map(Ok::<_, std::io::Error>)),
     )
 }
 
@@ -2494,6 +2541,7 @@ async fn surface_ws_handler(
             socket,
             state,
             Viewer::Surface { tab_id, takes: ClientTakes::from_query(&params) },
+            None,
             read_only,
             None,
             None,
@@ -3233,10 +3281,12 @@ fn parse_client_token(client_name: &str) -> Option<&str> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_ws_socket(
     socket: WebSocket,
     state: Arc<AppState>,
     viewer: Viewer,
+    images: Option<image_lane::ViewerLane>,
     read_only: bool,
     viewer_name: Option<String>,
     viewer_avatar: Option<Value>,
@@ -3272,14 +3322,27 @@ async fn handle_ws_socket(
         .await
     });
 
-    loop {
+    'connection: loop {
         tokio::select! {
             maybe_frame = outbound_rx.recv() => {
                 let Some(frame) = maybe_frame else {
                     break;
                 };
-                if ws_tx.send(Message::Binary(frame.into())).await.is_err() {
+                let frame = match &images {
+                    Some(lane) => lane.route(frame),
+                    None => Some(frame),
+                };
+                if let Some(frame) = frame
+                    && ws_tx.send(Message::Binary(frame.into())).await.is_err()
+                {
                     break;
+                }
+            }
+            frames = async { images.as_ref().unwrap().overdue().await }, if images.is_some() => {
+                for frame in frames {
+                    if ws_tx.send(Message::Binary(frame.into())).await.is_err() {
+                        break 'connection;
+                    }
                 }
             }
             incoming = ws_rx.next() => {

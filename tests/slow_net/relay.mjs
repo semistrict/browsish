@@ -1,5 +1,5 @@
 // The Cloudflare hop between browsish-server and a viewer, as far as a slow viewer can tell
-// (`proxyWebSocket` and the `/media-stream` route in deploy/cloudflare/src/index.ts): WebSocket
+// (`proxyWebSocket` and the `/media-stream` and `/image-stream` routes in deploy/cloudflare/src/index.ts): WebSocket
 // frames are taken from the server as fast as it sends them and buffered without limit, so the
 // server never notices that a viewer lags; streamed HTTP responses pass the viewer's
 // backpressure on.
@@ -71,8 +71,9 @@ function withoutParams(url, names) {
 /**
  * Relays `listenHost:listenPort` to 127.0.0.1:`serverPort`. The server never sees the query
  * parameters `without`, so a viewer that offers something is served as one that does not.
+ * `intercept(req, res)` may answer an HTTP request itself, and then returns true.
  */
-export async function startRelay({ listenHost, listenPort, serverPort, without = [] }) {
+export async function startRelay({ listenHost, listenPort, serverPort, without = [], intercept = () => false }) {
   let counter = new BvsCounter();
   let maxBacklog = 0;
   const sockets = new Set();
@@ -92,6 +93,7 @@ export async function startRelay({ listenHost, listenPort, serverPort, without =
     });
 
   const relay = http.createServer((req, res) => {
+    if (intercept(req, res)) return;
     const upstream = upstreamRequest(req);
     upstream.on("response", (from) => {
       res.writeHead(from.statusCode, from.headers);

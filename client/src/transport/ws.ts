@@ -1,4 +1,5 @@
-import { deriveMediaStreamUrl, viewerSocketUrl } from "./media_url";
+import { NoStreamError, readFrameStream } from "./frame_stream";
+import { siblingStreamUrl, viewerSocketUrl } from "./media_url";
 import { NetworkSimulator, type NetProfile, type NetSimStats } from "./netsim";
 import { withSessionModeParam, type SessionJoinMode } from "../session_conflict";
 
@@ -30,7 +31,8 @@ const FATAL_CLOSE_CODES = new Set([
   WS_CLOSE_TAB_CLOSED,
 ]);
 
-const MAX_MEDIA_FRAME_BYTES = 16 * 1024 * 1024;
+/** A stream something on the way holds back is as good as none. */
+const IMAGE_STREAM_FLOWS_WITHIN_MS = 15_000;
 
 export interface TransportCallbacks {
   onOpen: () => void;
@@ -46,7 +48,11 @@ export interface TransportCallbacks {
   onFrame: (frame: ArrayBuffer) => void;
 }
 
-export { deriveMediaStreamUrl };
+/** 128 random bits in hex. (`crypto.randomUUID` needs a secure context.) */
+function randomKey(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 export class BvsWebSocket {
   private ws: WebSocket | null = null;
@@ -55,6 +61,8 @@ export class BvsWebSocket {
   private mediaSplitActive: boolean;
   private mediaAbort: AbortController | null = null;
   private mediaReconnectTimer: number | null = null;
+  private imagesApart = true;
+  private imageAbort: AbortController | null = null;
   private cb: TransportCallbacks;
   private reconnectTimer: number | null = null;
   private closed = false;
@@ -62,7 +70,7 @@ export class BvsWebSocket {
 
   constructor(url: string, initialNetProfile: string, cb: TransportCallbacks) {
     this.url = url;
-    this.mediaUrl = deriveMediaStreamUrl(url);
+    this.mediaUrl = siblingStreamUrl(url, "media-stream");
     this.mediaSplitActive = this.mediaUrl !== null && typeof fetch === "function";
     this.cb = cb;
     this.netSim = new NetworkSimulator(
@@ -128,83 +136,71 @@ export class BvsWebSocket {
     this.stopMediaStream();
     const ctrl = new AbortController();
     this.mediaAbort = ctrl;
-    const url = this.mediaUrl;
-
-    void (async () => {
-      try {
-        const res = await fetch(url, {
-          method: "GET",
-          cache: "no-store",
-          credentials: "same-origin",
-          signal: ctrl.signal,
-        });
-        if (res.status === 404 || res.status === 405) {
-          // Older server without `/media-stream`: fall back to inline WS media cleanly.
-          this.mediaSplitActive = false;
-          this.stopMediaStream();
-          this.ws?.close();
-          return;
-        }
-        if (!res.ok || !res.body) {
-          throw new Error(`media-stream HTTP ${res.status}`);
-        }
-        const reader = res.body.getReader();
-        let stash: Uint8Array = new Uint8Array(0);
-        try {
-          while (!this.closed && !ctrl.signal.aborted) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            if (!value || value.byteLength === 0) continue;
-
-            if (stash.byteLength === 0) {
-              stash = value;
-            } else {
-              const merged = new Uint8Array(stash.byteLength + value.byteLength);
-              merged.set(stash, 0);
-              merged.set(value, stash.byteLength);
-              stash = merged;
-            }
-
-            let offset = 0;
-            while (stash.byteLength - offset >= 4) {
-              const view = new DataView(stash.buffer, stash.byteOffset + offset, 4);
-              const frameLen = view.getUint32(0, true);
-              if (frameLen > MAX_MEDIA_FRAME_BYTES) {
-                throw new Error(`media-stream frame too large: ${frameLen}`);
-              }
-              if (stash.byteLength - offset < 4 + frameLen) break;
-              if (frameLen > 0) {
-                const frameSlice = stash.slice(offset + 4, offset + 4 + frameLen);
-                this.netSim.enqueueRx(frameSlice.buffer);
-              }
-              offset += 4 + frameLen;
-            }
-            if (offset > 0) {
-              stash = stash.slice(offset);
-            }
-          }
-        } finally {
-          reader.releaseLock();
-        }
-      } catch {
-        // Reconnect below if still open.
+    const retry = () => {
+      if (!this.mediaSplitActive || this.mediaAbort !== ctrl || !this.isOpen()) return;
+      this.mediaReconnectTimer = globalThis.setTimeout(
+        () => this.startMediaStream(),
+        800,
+      ) as unknown as number;
+    };
+    readFrameStream(this.mediaUrl, ctrl.signal, (frame) => {
+      if (frame.byteLength > 0) this.netSim.enqueueRx(frame);
+    }).then(retry, (err: unknown) => {
+      if (err instanceof NoStreamError && (err.status === 404 || err.status === 405)) {
+        // Older server without `/media-stream`: fall back to inline WS media cleanly.
+        this.mediaSplitActive = false;
+        this.stopMediaStream();
+        this.ws?.close();
+        return;
       }
-      if (
-        !this.closed &&
-        this.mediaSplitActive &&
-        this.mediaAbort === ctrl &&
-        this.ws?.readyState === WebSocket.OPEN
-      ) {
-        this.mediaReconnectTimer = globalThis.setTimeout(
-          () => this.startMediaStream(),
-          800,
-        ) as unknown as number;
-      }
-    })();
+      retry();
+    });
+  }
+
+  /**
+   * Opens the stream that carries this connection's images. What it loses when it breaks only a
+   * new connection brings back; if it never flowed, that one has its images on the WebSocket.
+   */
+  private startImageStream(url: string): void {
+    const ctrl = new AbortController();
+    this.imageAbort = ctrl;
+    let flows = false;
+    const overdue = globalThis.setTimeout(() => ctrl.abort(), IMAGE_STREAM_FLOWS_WITHIN_MS);
+    readFrameStream(url, ctrl.signal, (frame) => {
+      flows = true;
+      clearTimeout(overdue);
+      if (frame.byteLength > 0) this.netSim.enqueueRx(frame);
+    })
+      .catch((err: unknown) => {
+        if (this.imageAbort !== ctrl || !this.isOpen()) return;
+        // A server that knows no such stream sends the images on the WebSocket.
+        if (err instanceof NoStreamError && err.status === 404) return;
+        if (!flows) this.imagesApart = false;
+        this.reconnect();
+      })
+      .finally(() => clearTimeout(overdue));
+  }
+
+  private stopImageStream(): void {
+    const ctrl = this.imageAbort;
+    this.imageAbort = null;
+    ctrl?.abort();
+  }
+
+  private isOpen(): boolean {
+    return !this.closed && this.ws?.readyState === WebSocket.OPEN;
   }
 
   private connect(): void {
-    const ws = new WebSocket(viewerSocketUrl(this.url, { mediaSplit: this.mediaSplitActive }));
+    // Names this connection's image stream; only a page has one, not a popup.
+    const imagesKey = this.imagesApart ? randomKey() : null;
+    let imagesUrl = imagesKey && siblingStreamUrl(this.url, "image-stream", { key: imagesKey });
+    const ws = new WebSocket(
+      viewerSocketUrl(this.url, {
+        mediaSplit: this.mediaSplitActive,
+        imagesKey: imagesUrl && imagesKey,
+      }),
+    );
     ws.binaryType = "arraybuffer";
     this.ws = ws;
 
@@ -217,11 +213,17 @@ export class BvsWebSocket {
       if (this.mediaSplitActive && !this.mediaAbort && !this.closed) {
         this.startMediaStream();
       }
+      if (imagesUrl && !this.closed) {
+        // Now, not on "open": the server has said something, so it knows the key.
+        this.startImageStream(imagesUrl);
+        imagesUrl = null;
+      }
       this.netSim.enqueueRx(ev.data);
     });
 
     ws.addEventListener("close", (ev) => {
       this.stopMediaStream();
+      this.stopImageStream();
       if (this.closed) return;
       this.netSim.reset();
       if (FATAL_CLOSE_CODES.has(ev.code)) {

@@ -61,6 +61,7 @@ ${style}</style></head><body><div id=stamp>${"<i></i>".repeat(BITS)}</div>${body
 <script>${PAGE_SCRIPT}${script}</script></body></html>`;
 
 export const IMAGES = 12;
+const GALLERY_STYLE = "#gallery{display:flex;flex-wrap:wrap;gap:6px}#gallery img{width:120px;height:120px}";
 const IMAGE_SIDE = 128; // incompressible RGB: about 49 KB each
 
 /** What the viewer does with each page, and what the page does meanwhile. */
@@ -98,7 +99,7 @@ export const WORKLOADS = {
     html: () =>
       document({
         title: "images",
-        style: "#gallery{display:flex;flex-wrap:wrap;gap:6px}#gallery img{width:120px;height:120px}",
+        style: GALLERY_STYLE,
         body: `<div id=gallery></div>${article(20)}`,
         script: `
           const run = new URLSearchParams(location.search).get("run");
@@ -124,6 +125,12 @@ export const WORKLOADS = {
       }),
   },
 };
+
+/** A still page with the images of the `images` workload. */
+function gallery(run) {
+  const images = Array.from({ length: IMAGES }, (_, i) => `<img src="/image?id=${run}-${i}">`);
+  return document({ title: "gallery", style: GALLERY_STYLE, body: `<div id=gallery>${images.join("")}</div>`, script: "stamp();" });
+}
 
 /** An uncompressible PNG, a different one for every `id`. */
 function noisePng(id) {
@@ -152,13 +159,18 @@ function noisePng(id) {
   ]);
 }
 
-/** Serves the pages on 127.0.0.1; `url(workload, params)` is where one is. */
+/** Serves the workloads and the gallery on 127.0.0.1; `url(name, params)` is where one is. */
 export async function startPages() {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, "http://localhost");
     if (url.pathname === "/image") {
       res.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "no-store" });
       res.end(noisePng(url.searchParams.get("id")));
+      return;
+    }
+    if (url.pathname === "/gallery") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(gallery(url.searchParams.get("run")));
       return;
     }
     const workload = WORKLOADS[url.pathname.slice(1)];
