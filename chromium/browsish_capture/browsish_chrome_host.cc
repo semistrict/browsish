@@ -700,6 +700,7 @@ void BrowsishChromeHost::Shutdown() {
   pending_bvs_prune_timer_.Stop();
   pending_bvs_receivers_.clear();
   active_notifications_.clear();
+  frame_receivers_.Clear();
   bvs_receivers_.Clear();
   media_controls_.Clear();
   for (auto& [id, entry] : tabs_) {
@@ -1062,9 +1063,17 @@ void BrowsishChromeHost::AttachTarget(uint64_t tab_id) {
   EmitHostEvent(ev);
 }
 
-void BrowsishChromeHost::BindBvsSink(
+void BrowsishChromeHost::BindFrame(
     content::RenderFrameHost* rfh,
+    mojo::PendingAssociatedReceiver<headless::mojom::BrowsishFrame> receiver) {
+  if (!rfh) return;
+  frame_receivers_.Add(this, std::move(receiver), rfh->GetGlobalId());
+}
+
+void BrowsishChromeHost::BindBvsSink(
     mojo::PendingReceiver<headless::mojom::BrowsishBvsSink> receiver) {
+  content::RenderFrameHost* rfh =
+      content::RenderFrameHost::FromID(frame_receivers_.current_context());
   if (!rfh) return;
   content::WebContents* wc = content::WebContents::FromRenderFrameHost(rfh);
   if (!wc) return;

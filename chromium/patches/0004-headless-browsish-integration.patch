@@ -168,19 +168,20 @@ index bb66a80..03b93d7 100644
  
  #include <memory>
  #include <string>
-@@ -243,6 +245,11 @@ void HeadlessContentBrowserClient::RegisterBrowserInterfaceBindersForFrame(
-     mojo::BinderMapWithContext<content::RenderFrameHost*>* map) {
-   map->Add<blink::mojom::BadgeService>(base::BindRepeating(
-       &HeadlessContentBrowserClient::BindBadgeService, base::Unretained(this)));
-+  map->Add<mojom::BrowsishBvsSink>(base::BindRepeating(
+@@ -252,6 +254,12 @@
+     RegisterAssociatedInterfaceBindersForRenderFrameHost(
+         content::RenderFrameHost& render_frame_host,
+         blink::AssociatedInterfaceRegistry& associated_registry) {
++  associated_registry.AddInterface<mojom::BrowsishFrame>(base::BindRepeating(
 +      [](content::RenderFrameHost* rfh,
-+         mojo::PendingReceiver<mojom::BrowsishBvsSink> receiver) {
-+        BrowsishBrowserHost::Get().BindBvsSink(rfh, std::move(receiver));
-+      }));
-   map->Add<blink::mojom::PersistentRendererPrefsService>(base::BindRepeating(
-       &HeadlessContentBrowserClient::BindPersistentRendererPrefsService,
-       base::Unretained(this)));
-@@ -319,6 +326,9 @@ void HeadlessContentBrowserClient::AppendExtraCommandLineSwitches(
++         mojo::PendingAssociatedReceiver<mojom::BrowsishFrame> receiver) {
++        BrowsishBrowserHost::Get().BindFrame(rfh, std::move(receiver));
++      },
++      &render_frame_host));
+   // TODO(crbug.com/40203902): Move the registry logic below to a
+   // dedicated file to ensure security review coverage.
+ #if BUILDFLAG(ENABLE_PRINTING)
+@@ -319,6 +327,9 @@
    const base::CommandLine& old_command_line =
        CHECK_DEREF(base::CommandLine::ForCurrentProcess());
    if (process_type == ::switches::kRendererProcess) {

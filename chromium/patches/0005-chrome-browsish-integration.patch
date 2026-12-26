@@ -315,35 +315,6 @@ index 6685f31..6974ab3 100644
      "//chrome/browser/hid",
      "//chrome/browser/history",
      "//chrome/browser/infobars",
-diff --git a/chrome/browser/chrome_browser_interface_binders.cc b/chrome/browser/chrome_browser_interface_binders.cc
-index 9ed7c7c..127eec6 100644
---- a/chrome/browser/chrome_browser_interface_binders.cc
-+++ b/chrome/browser/chrome_browser_interface_binders.cc
-@@ -9,6 +9,10 @@
- #include "base/feature_list.h"
- #include "base/functional/bind.h"
- #include "build/build_config.h"
-+#if !BUILDFLAG(IS_ANDROID)
-+#include "chrome/browser/browsish/browsish_chrome_host.h"
-+#include "headless/lib/common/browsish_bvs.mojom.h"
-+#endif
- #include "build/chromeos_buildflags.h"
- #include "chrome/browser/accessibility/accessibility_labels_service.h"
- #include "chrome/browser/accessibility/accessibility_labels_service_factory.h"
-@@ -526,6 +530,13 @@ void BindCredentialManager(
- void PopulateChromeFrameBinders(
-     mojo::BinderMapWithContext<content::RenderFrameHost*>* map,
-     content::RenderFrameHost* render_frame_host) {
-+#if !BUILDFLAG(IS_ANDROID)
-+  map->Add<headless::mojom::BrowsishBvsSink>(base::BindRepeating(
-+      [](content::RenderFrameHost* rfh,
-+         mojo::PendingReceiver<headless::mojom::BrowsishBvsSink> receiver) {
-+        browsish::BrowsishChromeHost::Get().BindBvsSink(rfh, std::move(receiver));
-+      }));
-+#endif
-   map->Add<glic::mojom::WebClientHandler>(&glic::BindGlicWebClientHandler);
-   // Defense in depth: privileged capability interfaces are not even registered
-   // for a frame outside a privileged process, so a non-PWC frame cannot
 diff --git a/chrome/browser/chrome_browser_main.cc b/chrome/browser/chrome_browser_main.cc
 index 168c809..601cee9 100644
 --- a/chrome/browser/chrome_browser_main.cc
@@ -379,6 +350,38 @@ index 9ff173a..c56bb94 100644
      content::RenderProcessHost* process =
          content::RenderProcessHost::FromID(child_process_id);
      if (process) {
+diff --git a/chrome/browser/chrome_content_browser_client_receiver_bindings.cc b/chrome/browser/chrome_content_browser_client_receiver_bindings.cc
+--- a/chrome/browser/chrome_content_browser_client_receiver_bindings.cc
++++ b/chrome/browser/chrome_content_browser_client_receiver_bindings.cc
+@@ -10,6 +10,10 @@
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/unguessable_token.h"
+ #include "build/build_config.h"
++#if !BUILDFLAG(IS_ANDROID)
++#include "chrome/browser/browsish/browsish_chrome_host.h"
++#include "headless/lib/common/browsish_bvs.mojom.h"
++#endif
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/chrome_browser_interface_binders.h"
+ #include "chrome/browser/chrome_browser_interface_binders_webui.h"
+@@ -394,6 +398,17 @@
+                                                      associated_registry);
+   }
+ 
++#if !BUILDFLAG(IS_ANDROID)
++  associated_registry.AddInterface<headless::mojom::BrowsishFrame>(
++      base::BindRepeating(
++          [](content::RenderFrameHost* rfh,
++             mojo::PendingAssociatedReceiver<headless::mojom::BrowsishFrame>
++                 receiver) {
++            browsish::BrowsishChromeHost::Get().BindFrame(rfh,
++                                                          std::move(receiver));
++          },
++          &render_frame_host));
++#endif
+   associated_registry.AddInterface<autofill::mojom::AutofillDriver>(
+       base::BindRepeating(
+           &autofill::ContentAutofillDriverFactory::BindAutofillDriver,
 diff --git a/chrome/renderer/BUILD.gn b/chrome/renderer/BUILD.gn
 index 82b19e9..b96b804 100644
 --- a/chrome/renderer/BUILD.gn

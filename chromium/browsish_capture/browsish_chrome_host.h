@@ -26,6 +26,8 @@
 #include "content/public/browser/global_routing_id.h"
 #include "headless/lib/common/browsish_bvs.mojom.h"
 #include "headless/lib/common/browsish_ffi.h"
+#include "mojo/public/cpp/bindings/associated_receiver_set.h"
+#include "mojo/public/cpp/bindings/pending_associated_receiver.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
@@ -69,7 +71,8 @@ struct SeedResult;
 //  - HostContentSettingsMap permission policy queries/updates
 //  - BrowsishExtensionsHost (extension developer tooling)
 class BrowsishChromeHost final
-    : public headless::mojom::BrowsishBvsSink,
+    : public headless::mojom::BrowsishFrame,
+      public headless::mojom::BrowsishBvsSink,
       public NotificationDisplayService::Observer,
       public TabStripModelObserver,
       public BrowserCollectionObserver,
@@ -96,11 +99,11 @@ class BrowsishChromeHost final
   // Called from ChromeBrowserMainExtraPartsBrowsish::PostMainMessageLoopRun.
   void Shutdown();
 
-  // Called from PopulateChromeFrameBinders whenever any sandboxed renderer
-  // frame (main frame, OOPIF, or extension view) binds BrowsishBvsSink.
-  void BindBvsSink(
+  // Called from ChromeContentBrowserClient whenever a sandboxed renderer
+  // creates a local root frame (main frame, OOPIF, or extension view).
+  void BindFrame(
       content::RenderFrameHost* rfh,
-      mojo::PendingReceiver<headless::mojom::BrowsishBvsSink> receiver);
+      mojo::PendingAssociatedReceiver<headless::mojom::BrowsishFrame> receiver);
 
   // Called from ChromeContentBrowserClient::WillCreateURLLoaderRequestInterceptors
   // to serve a synthetic empty HTML document for in-flight session handoffs.
@@ -276,6 +279,10 @@ class BrowsishChromeHost final
                              bool replace_entry,
                              SeedResult result);
 
+  // headless::mojom::BrowsishFrame:
+  void BindBvsSink(
+      mojo::PendingReceiver<headless::mojom::BrowsishBvsSink> receiver) override;
+
   // headless::mojom::BrowsishBvsSink:
   void SendEnvelope(mojo_base::BigBuffer envelope) override;
   void RegisterMediaControl(
@@ -315,6 +322,9 @@ class BrowsishChromeHost final
   std::vector<raw_ptr<BrowserWindowInterface>> observed_browsers_;
   base::ScopedObservation<ProfileBrowserCollection, BrowserCollectionObserver>
       browser_collection_observation_{this};
+  mojo::AssociatedReceiverSet<headless::mojom::BrowsishFrame,
+                              content::GlobalRenderFrameHostId>
+      frame_receivers_;
   mojo::ReceiverSet<headless::mojom::BrowsishBvsSink, uint64_t> bvs_receivers_;
   mojo::RemoteSet<headless::mojom::BrowsishMediaControl> media_controls_;
   uint32_t last_media_target_kbps_ = 0;

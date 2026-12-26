@@ -12,9 +12,19 @@ interface BrowsishMediaControl {
 
 // Sandbox-safe Mojo transport carrying raw BVS v1 envelopes (10-byte header +
 // payload) from a Chromium renderer process's cc::LayerTreeHostImpl to the
-// browser-process BrowsishBrowserHost. Bound per RenderFrameHost so every
-// envelope is authenticated to its owning WebContents / tab_id.
+// browser-process BrowsishBrowserHost. Bound per RenderFrameHost (through
+// BrowsishFrame) so every envelope is authenticated to its owning WebContents /
+// tab_id.
 interface BrowsishBvsSink {
   SendEnvelope(mojo_base.mojom.BigBuffer envelope);
   RegisterMediaControl(pending_remote<BrowsishMediaControl> control);
+};
+
+// How a local root frame hands the browser the sink its envelopes arrive on, as
+// soon as the frame exists. Associated with the frame's navigation messages:
+// asking BrowserInterfaceBroker for the sink instead would lose it whenever the
+// frame's first navigation commits before the request is served, since a commit
+// closes the broker of the document before it, and the page would never be drawn.
+interface BrowsishFrame {
+  BindBvsSink(pending_receiver<BrowsishBvsSink> sink);
 };

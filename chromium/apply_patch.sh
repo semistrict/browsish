@@ -4,8 +4,8 @@ set -euo pipefail
 # Copies Browsish C++ sources from chromium/browsish_capture/ into the Chromium
 # checkout and applies all unified diffs in chromium/patches/*.patch.
 #
-# Idempotent: unchanged files are not rewritten (preserving Ninja mtimes) and
-# already-applied patches are skipped cleanly.
+# Idempotent: unchanged files are not rewritten (preserving Ninja mtimes), and patches
+# that changed since they were last applied need no reset of the checkout.
 
 # shellcheck source=chromium/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -59,7 +59,8 @@ copy_if_changed "$CAP_SRC/chrome_browser_main_extra_parts_browsish.h" "$SRC/chro
 copy_if_changed "$CAP_SRC/chrome_browser_main_extra_parts_browsish.cc" "$SRC/chrome/browser/browsish/chrome_browser_main_extra_parts_browsish.cc"
 copy_if_changed "$CAP_SRC/browsish_cursor_hook.h" "$SRC/content/public/browser/browsish_cursor_hook.h"
 
-# Apply numbered Chromium patches in order.
+# Work out what every patched file should hold, from the pristine sources in Chromium's HEAD, in an
+# index of only those files. What an earlier version of the patches left in the tree does not matter.
 shopt -s nullglob
 patches=("$PATCH_DIR"/*.patch)
 if [ "${#patches[@]}" -eq 0 ]; then
@@ -67,19 +68,42 @@ if [ "${#patches[@]}" -eq 0 ]; then
   exit 1
 fi
 
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+patched_files="$scratch/patched"
+sed -n 's|^diff --git a/.* b/||p' "${patches[@]}" | sort -u >"$patched_files"
+
+patched_git() {
+  GIT_INDEX_FILE="$scratch/index" git -C "$SRC" "$@"
+}
+xargs git -C "$SRC" ls-tree HEAD -- <"$patched_files" | patched_git update-index --index-info
 for patch in "${patches[@]}"; do
-  name="$(basename "$patch")"
-  if git -C "$SRC" apply --reverse --check --whitespace=nowarn "$patch" 2>/dev/null; then
-    echo "already applied: $name"
-  elif git -C "$SRC" apply --check --whitespace=nowarn "$patch" 2>/dev/null; then
-    git -C "$SRC" apply --whitespace=nowarn "$patch"
-    echo "applied: $name"
-  else
-    echo "error: patch $name failed to apply cleanly to $SRC" >&2
-    echo "hint: if upgrading from older patches, reset upstream files first: git -C \"$SRC\" checkout -- ." >&2
-    git -C "$SRC" apply --check --whitespace=nowarn "$patch"
+  patched_git apply --cached --whitespace=nowarn "$patch" || {
+    echo "error: patch $(basename "$patch") does not apply to Chromium's HEAD in $SRC" >&2
     exit 1
-  fi
+  }
 done
+
+# Files an earlier version patched and this one does not go back to how Chromium has them. A tree
+# patched before this list was kept is asked for its changes instead, which takes longer.
+applied_list="$CHROOT/browsish_patched_files"
+if [ -f "$applied_list" ]; then
+  cp "$applied_list" "$scratch/applied"
+else
+  git -C "$SRC" diff --name-only | sort -u >"$scratch/applied"
+fi
+comm -13 "$patched_files" "$scratch/applied" | while IFS= read -r file; do
+  git -C "$SRC" checkout HEAD -- "$file"
+  echo "restored: $file"
+done
+
+while IFS= read -r file; do
+  patched_git cat-file blob ":$file" >"$scratch/file"
+  if ! cmp -s "$scratch/file" "$SRC/$file"; then
+    copy_if_changed "$scratch/file" "$SRC/$file"
+    echo "patched: $file"
+  fi
+done <"$patched_files"
+cp "$patched_files" "$applied_list"
 
 echo "==> browsish Chromium patches applied cleanly."

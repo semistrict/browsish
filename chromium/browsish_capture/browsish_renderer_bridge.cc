@@ -20,10 +20,11 @@
 #include "content/public/renderer/render_frame_observer.h"
 #include "headless/lib/common/browsish_bvs.mojom.h"
 #include "mojo/public/cpp/base/big_buffer.h"
+#include "mojo/public/cpp/bindings/associated_remote.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "mojo/public/cpp/bindings/shared_remote.h"
-#include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
+#include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
 #include "third_party/blink/public/web/web_frame_widget.h"
 #include "third_party/blink/public/web/web_local_frame.h"
 
@@ -139,8 +140,9 @@ void BrowsishRendererBridge::AttachToFrame(content::RenderFrame* render_frame) {
   const bool owns_tree = local_root == web_frame;
   if (owns_tree) {
     mojo::PendingRemote<mojom::BrowsishBvsSink> pending_remote;
-    render_frame->GetBrowserInterfaceBroker().GetInterface(
-        pending_remote.InitWithNewPipeAndPassReceiver());
+    mojo::AssociatedRemote<mojom::BrowsishFrame> frame;
+    render_frame->GetRemoteAssociatedInterfaces()->GetInterface(&frame);
+    frame->BindBvsSink(pending_remote.InitWithNewPipeAndPassReceiver());
 
     BvsSinkRemote shared_remote(std::move(pending_remote), MojoTaskRunner());
     mojo::PendingRemote<mojom::BrowsishMediaControl> control_remote;

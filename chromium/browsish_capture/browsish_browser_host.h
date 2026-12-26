@@ -8,9 +8,12 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/task/single_thread_task_runner.h"
+#include "content/public/browser/global_routing_id.h"
 #include "headless/lib/common/browsish_bvs.mojom.h"
 #include "headless/lib/common/browsish_ffi.h"
 #include "headless/public/headless_export.h"
+#include "mojo/public/cpp/bindings/associated_receiver_set.h"
+#include "mojo/public/cpp/bindings/pending_associated_receiver.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
@@ -34,7 +37,8 @@ class HeadlessWebContents;
 //  - Receives sandbox-safe Mojo BrowsishBvsSink streams per RenderFrameHost
 //  - Bridges events & commands across the thin C FFI to the embedded Rust server
 class HEADLESS_EXPORT BrowsishBrowserHost final
-    : public mojom::BrowsishBvsSink {
+    : public mojom::BrowsishFrame,
+      public mojom::BrowsishBvsSink {
  public:
   static BrowsishBrowserHost& Get();
 
@@ -42,10 +46,11 @@ class HEADLESS_EXPORT BrowsishBrowserHost final
   void Initialize(HeadlessBrowser* browser);
   BrowsishHostCallbacks MakeHostCallbacks();
 
-  // Called from HeadlessContentBrowserClient::RegisterBrowserInterfaceBindersForFrame
-  // whenever a sandboxed renderer frame binds `headless.mojom.BrowsishBvsSink`.
-  void BindBvsSink(content::RenderFrameHost* rfh,
-                   mojo::PendingReceiver<mojom::BrowsishBvsSink> receiver);
+  // Called from HeadlessContentBrowserClient whenever a sandboxed renderer
+  // creates a local root frame.
+  void BindFrame(
+      content::RenderFrameHost* rfh,
+      mojo::PendingAssociatedReceiver<mojom::BrowsishFrame> receiver);
 
   // Thread-safe entrypoints invoked by the embedded Rust server thread.
   void OpenTab(uint64_t tab_id,
@@ -91,6 +96,10 @@ class HEADLESS_EXPORT BrowsishBrowserHost final
   // Relays a tab's favicon (a data: URL, or empty for none) to Rust.
   void EmitFavicon(uint64_t tab_id, const std::string& data_url);
 
+  // mojom::BrowsishFrame:
+  void BindBvsSink(
+      mojo::PendingReceiver<mojom::BrowsishBvsSink> receiver) override;
+
   // mojom::BrowsishBvsSink:
   void SendEnvelope(mojo_base::BigBuffer envelope) override;
   void RegisterMediaControl(
@@ -103,6 +112,9 @@ class HEADLESS_EXPORT BrowsishBrowserHost final
 
   std::unordered_map<uint64_t, TabEntry> tabs_;
   std::unordered_map<content::WebContents*, uint64_t> wc_to_tab_id_;
+  mojo::AssociatedReceiverSet<mojom::BrowsishFrame,
+                              content::GlobalRenderFrameHostId>
+      frame_receivers_;
   mojo::ReceiverSet<mojom::BrowsishBvsSink, uint64_t> bvs_receivers_;
   mojo::RemoteSet<mojom::BrowsishMediaControl> media_controls_;
 };

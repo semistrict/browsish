@@ -290,9 +290,17 @@ BrowsishHostCallbacks BrowsishBrowserHost::MakeHostCallbacks() {
   return cbs;
 }
 
-void BrowsishBrowserHost::BindBvsSink(
+void BrowsishBrowserHost::BindFrame(
     content::RenderFrameHost* rfh,
+    mojo::PendingAssociatedReceiver<mojom::BrowsishFrame> receiver) {
+  if (!rfh) return;
+  frame_receivers_.Add(this, std::move(receiver), rfh->GetGlobalId());
+}
+
+void BrowsishBrowserHost::BindBvsSink(
     mojo::PendingReceiver<mojom::BrowsishBvsSink> receiver) {
+  content::RenderFrameHost* rfh =
+      content::RenderFrameHost::FromID(frame_receivers_.current_context());
   if (!rfh) return;
   content::WebContents* wc = content::WebContents::FromRenderFrameHost(rfh);
   if (!wc) return;
@@ -437,6 +445,7 @@ void BrowsishBrowserHost::ShutdownOnUIThread() {
   for (uint64_t id : ids) {
     CloseTabOnUIThread(id);
   }
+  frame_receivers_.Clear();
   bvs_receivers_.Clear();
   if (browser_context_) {
     browser_context_.ExtractAsDangling()->Close();
