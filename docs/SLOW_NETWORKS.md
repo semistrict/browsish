@@ -1,0 +1,61 @@
+# Slow networks
+
+`tests/slow_net/bench.mjs` measures how Browsish feels to a viewer on a slow connection, and what a
+change does to it:
+
+```
+browsish-server (Chromium) -> relay.mjs (the Cloudflare hop) -> shaper.py (the link) -> headless Chrome
+```
+
+- **The link** is a network namespace behind two TUN devices, with delay, a rate, a queue that
+  drops what overflows, and random loss. TCP runs over it for real. (The viewer's own "Network"
+  setting, `client/src/transport/netsim.ts`, delays messages once they have arrived, so it shows
+  none of this.)
+- **The relay** takes WebSocket frames from the server as fast as they come and buffers them without
+  limit, as the Durable Object does, so the server never notices a viewer that lags.
+- **The pages** (`pages.mjs`) paint a stamp, the time and the number of keys taken, which is read
+  back from the viewer's pixels: what counts is what shows.
+
+| Profile | Round trip | Down | Loss |
+|---|---|---|---|
+| `good` | 30 ms | 10 Mbps | 0 |
+| `mobile` | 80 ms | 2 Mbps | 1% |
+| `poor` | 200 ms | 400 kbps | 2% |
+| `distant` | 250 ms | 10 Mbps | 0.5% |
+
+## Running it
+
+On Linux, as root, with a Browsish Chrome bundle. To compare a server change without relinking
+Chrome, build only `browsish-server` and name it with `server=`. This compares display list patches
+([PROTOCOL.md](PROTOCOL.md#display-list-patches)) off and on:
+
+```bash
+V=server=target/release/browsish-server,client=client/dist,query=transport=ws
+sudo -n env "PATH=$PATH" "HOME=$HOME" node tests/slow_net/bench.mjs \
+  --bin target/release/browsish-chrome/chrome \
+  --variant whole:$V,without=patches --variant patches:$V \
+  --profiles mobile,poor --workloads typing,ticker
+```
+
+Times mean something only on a host with CPU to spare: use `hotbed run --bench`. A run whose link was
+served late is marked `LATE`, tried again, and counted at the end. The bytes sent are right on any
+host.
+
+## What it has shown
+
+Display list patches, 2026-12-26: median time from a key press to its effect on the viewer's screen,
+over 3 rounds, with the data sent in a run.
+
+| Page | Profile | Whole | Patches | Sent whole | Sent as patches |
+|---|---|---:|---:|---:|---:|
+| Typing | `mobile` | 252 ms | 106 ms | 975 KB | 35 KB |
+| Typing | `poor` | 8979 ms | 234 ms | 1001 KB | 35 KB |
+| Live ticker | `mobile` | 11537 ms | 114 ms | 3733 KB | 196 KB |
+| Live ticker | `poor` | not within 45 s | 371 ms | | 188 KB |
+| Scrolling | `poor` | not within 45 s | 391 ms | | 106 KB |
+| Scrolling | `distant` | 7089 ms | 367 ms | 1377 KB | 96 KB |
+| Images loading | `poor` | 7850 ms | 683 ms | 742 KB | 159 KB |
+| Images loading | `distant` | 305 ms | 287 ms | 758 KB | 158 KB |
+
+What is left is images: on `poor`, one key press in twenty still waits 2.8 s behind those loading on
+the same connection.

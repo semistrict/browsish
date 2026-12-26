@@ -57,10 +57,12 @@ export function startFixtureServer() {
 
 /**
  * Spawns `bin` in a process group of its own; `stop()` ends the whole group (Chrome's helper
- * processes too) and is idempotent: a second call waits for the same exit.
+ * processes too) and is idempotent: a second call waits for the same exit. `env` adds to this
+ * process's environment.
  */
-export function spawnGroup(bin, args, { onStopped } = {}) {
+export function spawnGroup(bin, args, { onStopped, env } = {}) {
   const proc = spawn(bin, args, {
+    env: { ...process.env, ...env },
     stdio: ["ignore", "inherit", "inherit"],
     detached: process.platform !== "win32",
   });
@@ -99,30 +101,39 @@ export function spawnGroup(bin, args, { onStopped } = {}) {
 /**
  * Starts `bin` in Browsish mode with Chrome's DevTools port, on `profile` (kept on stop)
  * or a fresh profile (removed on stop). `clientDir` serves that web client build instead of the
- * one built into `bin`.
+ * one built into `bin`; `args` are more flags. With `server`, a standalone browsish-server binary
+ * drives `bin` as a separate Chromium process, so a server change runs without relinking Chrome.
  */
 export async function startBrowsish({
   bin,
+  server,
   port,
   cdpPort,
   startUrl = "about:blank",
   profile,
   clientDir,
+  args = [],
 }) {
   const ownProfile = !profile;
   profile ??= await fs.mkdtemp(path.join(os.tmpdir(), "browsish-e2e-profile-"));
   const { stop } = spawnGroup(
-    bin,
+    server ?? bin,
     [
       "--listen", `127.0.0.1:${port}`,
       "--user-data-dir", profile,
       "--start-url", startUrl,
-      `--remote-debugging-port=${cdpPort}`,
-      "--remote-debugging-address=127.0.0.1",
-      "--no-sandbox",
+      ...(server
+        ? ["--chromium-bin", bin]
+        : [
+            `--remote-debugging-port=${cdpPort}`,
+            "--remote-debugging-address=127.0.0.1",
+            "--no-sandbox",
+          ]),
       ...(clientDir ? ["--client-dir", clientDir] : []),
+      ...args,
     ],
     {
+      env: server ? { BROWSISH_NO_SANDBOX: "1" } : {},
       // Chrome's helper processes may still be flushing the profile briefly.
       onStopped: () =>
         ownProfile && fs.rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
@@ -140,13 +151,16 @@ export async function startBrowsish({
 
 /**
  * Starts a headless Chrome (`bin`) with its DevTools port: WebGL runs on SwiftShader, so it
- * renders the client without a GPU. Returns the DevTools HTTP endpoint.
+ * renders the client without a GPU. `launcher` is a command to start it with (such as
+ * `ip netns exec NAME`), `args` are more flags. Returns the DevTools HTTP endpoint.
  */
-export async function startHeadlessChrome({ bin, cdpPort }) {
+export async function startHeadlessChrome({ bin, cdpPort, launcher = [], args = [] }) {
   const profile = await fs.mkdtemp(path.join(os.tmpdir(), "browsish-e2e-chrome-"));
+  const [command, ...prefix] = [...launcher, bin];
   const { stop } = spawnGroup(
-    bin,
+    command,
     [
+      ...prefix,
       "--headless=new",
       `--remote-debugging-port=${cdpPort}`,
       "--remote-debugging-address=127.0.0.1",
@@ -156,6 +170,7 @@ export async function startHeadlessChrome({ bin, cdpPort }) {
       "--use-angle=swiftshader",
       "--enable-unsafe-swiftshader",
       "--window-size=1280,800",
+      ...args,
       "about:blank",
     ],
     { onStopped: () => fs.rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) },
