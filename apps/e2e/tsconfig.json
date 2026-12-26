@@ -5,5 +5,7 @@
     "noEmit": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["test/**/*.ts", "support/**/*.ts", "bench/**/*.ts", "vitest.config.ts"]
+  "include": ["test/**/*.ts", "support/**/*.ts", "bench/**/*.ts", "vitest.config.ts"],
+  // Loads the whole Browsish client, so client/tsconfig.json checks it, with the client's settings.
+  "exclude": ["test/fixtures/client-toolbar"]
 }

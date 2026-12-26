@@ -768,6 +768,8 @@ export class ChromeUiController {
         this.renderPrompts();
         this.updateBadges();
         if (this.drawerOpen) this.renderDrawerBody();
+        // Sent on every connect: badges may have changed while this page was not listening.
+        this.scheduleExtensionsRefresh();
         break;
       }
       case "tab_groups.updated": {
