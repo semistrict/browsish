@@ -229,7 +229,7 @@ CI does both from `main`, once their tests pass (`.github/workflows/ci.yml`):
 
 The Web Store job stores no key. Google Cloud's Workload Identity Federation lets this repository's `chrome-web-store` environment, which only `main` can use, act as the publishing service account. The environment's secrets are `CWS_WORKLOAD_IDENTITY_PROVIDER`, `CWS_SERVICE_ACCOUNT` and `CWS_PUBLISHER_ID`.
 
-From a machine with `gcloud` access and a gitignored `apps/extension/.env.cws`:
+From a machine with `gcloud` access and a gitignored `apps/extension/.env.cws` (a worktree uses the main checkout's):
 
 ```bash
 pnpm --filter @loopin/extension run cws status   # what the store serves and what is in review

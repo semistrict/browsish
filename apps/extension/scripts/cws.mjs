@@ -29,7 +29,23 @@ function loadDotEnv(filePath) {
   }
 }
 
+/** The main checkout's copy of this package, whose gitignored files a worktree does not have. */
+function mainCheckoutExtDir() {
+  try {
+    const git = (...args) => execFileSync("git", ["rev-parse", "--path-format=absolute", ...args], {
+      cwd: extDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return path.join(path.dirname(git("--git-common-dir")), path.relative(git("--show-toplevel"), extDir));
+  } catch {
+    return extDir;
+  }
+}
+
+// The first file to set a variable wins, and the environment wins over both.
 loadDotEnv(path.join(extDir, ".env.cws"));
+loadDotEnv(path.join(mainCheckoutExtDir(), ".env.cws"));
 
 const CWS_SCOPE = "https://www.googleapis.com/auth/chromewebstore";
 const CWS_API_BASE = "https://chromewebstore.googleapis.com/v2";
