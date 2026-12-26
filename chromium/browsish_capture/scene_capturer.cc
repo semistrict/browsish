@@ -5,10 +5,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include "base/memory/raw_ref.h"
 #include "base/unguessable_token.h"
 #include "cc/browsish/bvs_sk_canvas.h"
 #include "cc/browsish/bvs_writer.h"
@@ -19,6 +22,10 @@
 #include "cc/mojom/layer_type.mojom.h"
 #include "cc/paint/display_item_list.h"
 #include "cc/paint/filter_operation.h"
+#include "cc/paint/image_provider.h"
+#include "cc/paint/paint_image.h"
+#include "cc/paint/paint_record.h"
+#include "cc/paint/paint_worklet_input.h"
 #include "cc/raster/raster_source.h"
 #include "cc/trees/clip_node.h"
 #include "cc/trees/effect_node.h"
@@ -28,6 +35,7 @@
 #include "cc/trees/sticky_position_constraint.h"
 #include "cc/trees/transform_node.h"
 #include "gpu/command_buffer/client/client_shared_image.h"
+#include "third_party/skia/include/core/SkImage.h"
 #include "third_party/skia/include/core/SkImageInfo.h"
 #include "third_party/skia/include/core/SkPixmap.h"
 #include "ui/gfx/geometry/point_f.h"
@@ -79,6 +87,38 @@ uint8_t ScrollInputBits(const cc::ScrollNode& node) {
       (OverscrollBits(node.overscroll_behavior.x) << 4) |
       (OverscrollBits(node.overscroll_behavior.y) << 6));
 }
+
+// Fills in what a layer's display list leaves to the compositor: CSS paint() images, and the
+// background-color and clip-path animations Blink runs as native paint worklets. The list only
+// names their inputs; the compositor paints a record for each, again on every animation frame.
+// Without a provider their boxes are not drawn at all until the animation ends.
+class PaintWorkletRecords final : public cc::ImageProvider {
+ public:
+  explicit PaintWorkletRecords(const cc::PaintWorkletRecordMap& records)
+      : records_(records) {}
+
+  // Ordinary images draw as they do without a provider, undecoded: BvsSkCanvas sends the
+  // encoded original.
+  ScopedResult GetRasterContent(const cc::DrawImage& draw_image) override {
+    sk_sp<SkImage> image = draw_image.paint_image().GetSwSkImage();
+    if (!image) return ScopedResult();
+    return ScopedResult(cc::DecodedDrawImage(
+        std::move(image), /*dark_mode_color_filter=*/nullptr,
+        /*src_rect_offset=*/SkSize::Make(0.0f, 0.0f),
+        /*scale_adjustment=*/SkSize::Make(1.0f, 1.0f),
+        draw_image.filter_quality(), /*is_budgeted=*/true));
+  }
+
+  std::optional<cc::PaintRecord> GetPaintRecord(
+      const cc::PaintImage& paint_image) override {
+    if (!paint_image.IsPaintWorklet()) return std::nullopt;
+    const auto it = records_->find(paint_image.GetPaintWorkletInput());
+    return it == records_->end() ? std::nullopt : it->second.second;
+  }
+
+ private:
+  const raw_ref<const cc::PaintWorkletRecordMap> records_;
+};
 
 }  // namespace
 
@@ -868,7 +908,11 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
           rec_bounds.height() > 0 ? rec_bounds.bottom() : bounds.height();
       BvsSkCanvas bvs_canvas(cw, ch, client);
       const auto riv = pic_layer->GetRasterInducingValues();
-      dl->Raster(&bvs_canvas, nullptr, &riv);
+      const cc::PaintWorkletRecordMap& worklets =
+          pic_layer->GetPaintWorkletRecordMap();
+      PaintWorkletRecords worklet_records(worklets);
+      dl->Raster(&bvs_canvas, worklets.empty() ? nullptr : &worklet_records,
+                 &riv);
 
       if (bvs_canvas.op_count() == 0) continue;
 

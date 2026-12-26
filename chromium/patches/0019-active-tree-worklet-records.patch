@@ -1,0 +1,22 @@
+# Give the active tree every new paint worklet drawing, not only those that come with a new image map: the capture draws compositor-run background-color and clip-path animations from it
+
+diff --git a/cc/layers/picture_layer_impl.cc b/cc/layers/picture_layer_impl.cc
+--- a/cc/layers/picture_layer_impl.cc
++++ b/cc/layers/picture_layer_impl.cc
+@@ -580,12 +580,14 @@
+   UpdateDirectlyCompositedImageFromRasterSource();
+ 
+   if (pending_set) {
++    // An animation repaints worklets without a new image map. Tiles are
++    // rastered from the pending tree, but browsish captures the active one.
++    CHECK(pending_paint_worklet_records);
++    paint_worklet_records_ = *pending_paint_worklet_records;
+     // During activation, check if we need to pull the discardable image map
+     // from the pending tree.
+     if (pending_discardable_image_map != discardable_image_map_) {
+       bool had_animated_images = HasAnimatedImages();
+-      CHECK(pending_paint_worklet_records);
+-      paint_worklet_records_ = *pending_paint_worklet_records;
+       discardable_image_map_ = pending_discardable_image_map;
+       if (had_animated_images != HasAnimatedImages()) {
+         layer_tree_impl()->NotifyLayerHasAnimatedImagesChanged(

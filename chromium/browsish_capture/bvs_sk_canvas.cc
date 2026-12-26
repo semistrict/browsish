@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -126,6 +127,45 @@ inline void WriteMatrix2d(ByteWriter& out, const SkMatrix& m) {
   out.F32(m.getSkewY());
   out.F32(m.getScaleY());
   out.F32(m.getTranslateY());
+}
+
+// Notes the colour of a fill that covers everything.
+class FillProbe final : public SkNoDrawCanvas {
+ public:
+  FillProbe() : SkNoDrawCanvas(1, 1) {}
+  const std::optional<SkColor4f>& color() const { return color_; }
+
+ protected:
+  void onDrawPaint(const SkPaint& paint) override {
+    const auto blend = paint.asBlendMode();
+    if ((blend == SkBlendMode::kSrcOver || blend == SkBlendMode::kSrc) &&
+        !paint.getShader() && !paint.getColorFilter() &&
+        !paint.getMaskFilter() && !paint.getImageFilter()) {
+      color_ = paint.getColor4f();
+    }
+  }
+
+ private:
+  std::optional<SkColor4f> color_;
+};
+
+// The one colour `shader` paints everywhere, if it does. A picture that is a single fill counts:
+// a rounded box whose background-color animates has a new one each frame, which would cost
+// viewers another display list and an offscreen picture each time.
+std::optional<SkColor4f> ConstantColor(const SkShaderBase& shader) {
+  SkColor4f color;
+  if (shader.isConstant(&color)) return color;
+  if (shader.type() != SkShaderBase::ShaderType::kPicture) return std::nullopt;
+  const auto& picture_shader = static_cast<const SkPictureShader&>(shader);
+  const sk_sp<SkPicture> picture = picture_shader.picture();
+  if (!picture || picture->approximateOpCount() != 1 ||
+      picture_shader.tileModeX() == SkTileMode::kDecal ||
+      picture_shader.tileModeY() == SkTileMode::kDecal) {
+    return std::nullopt;
+  }
+  FillProbe probe;
+  picture->playback(&probe);
+  return probe.color();
 }
 
 }  // namespace
@@ -283,13 +323,13 @@ void BvsSkCanvas::WritePaint(const SkPaint& paint) {
       break;
     }
 
-    SkColor4f const_color;
-    if (sb && sb->isConstant(&const_color)) {
-      const_color.fA *= shader_alpha;
+    std::optional<SkColor4f> constant = sb ? ConstantColor(*sb) : std::nullopt;
+    if (constant) {
+      constant->fA *= shader_alpha;
       if (const SkColorFilter* cf = paint.getColorFilter()) {
-        const_color = cf->filterColor4f(const_color, nullptr, nullptr);
+        constant = cf->filterColor4f(*constant, nullptr, nullptr);
       }
-      color = SkColorToArgb(const_color.toSkColor());
+      color = SkColorToArgb(constant->toSkColor());
     } else if (sb && sb->type() == SkShaderBase::ShaderType::kPicture &&
                depth_ < 3) {
       const auto* ps = static_cast<const SkPictureShader*>(sb);
@@ -414,7 +454,7 @@ void BvsSkCanvas::WritePaint(const SkPaint& paint) {
 
     if (has_shader) {
       flags |= kPaintShader;
-    } else if (!sb || !sb->isConstant(nullptr)) {
+    } else if (!constant) {
       // Unsupported complex shader: avoid painting opaque black fallback.
       color = 0x00000000;
     }
