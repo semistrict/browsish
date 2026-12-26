@@ -623,16 +623,18 @@ def main() -> int:
                   const r3 = await clickTab(1);
                   const r4 = await clickTab(2);
                   const r5 = await clickTab(1);
-                  // Click the + new tab button via real mouse event
-                  const plusRect = (await call("Runtime.evaluate", {{
-                    expression: "document.getElementById('btn-new-tab').getBoundingClientRect().toJSON()",
-                    returnByValue: true,
-                  }}))?.result?.value;
-                  const px = plusRect.left + plusRect.width / 2;
-                  const py = plusRect.top + plusRect.height / 2;
-                  await call("Input.dispatchMouseEvent", {{ type: "mouseMoved", x: px, y: py, button: "none", buttons: 0 }});
-                  await call("Input.dispatchMouseEvent", {{ type: "mousePressed", x: px, y: py, button: "left", buttons: 1, clickCount: 1 }});
-                  await call("Input.dispatchMouseEvent", {{ type: "mouseReleased", x: px, y: py, button: "left", buttons: 0, clickCount: 1 }});
+                  // A real mouse click on the middle of an element.
+                  const clickOn = async (id) => {{
+                    const rect = (await call("Runtime.evaluate", {{
+                      expression: `document.getElementById(${{JSON.stringify(id)}}).getBoundingClientRect().toJSON()`,
+                      returnByValue: true,
+                    }}))?.result?.value;
+                    const at = {{ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }};
+                    await call("Input.dispatchMouseEvent", {{ type: "mouseMoved", ...at, button: "none", buttons: 0 }});
+                    await call("Input.dispatchMouseEvent", {{ type: "mousePressed", ...at, button: "left", buttons: 1, clickCount: 1 }});
+                    await call("Input.dispatchMouseEvent", {{ type: "mouseReleased", ...at, button: "left", buttons: 0, clickCount: 1 }});
+                  }};
+                  await clickOn("btn-new-tab");
                   let tabCountAfterPlus = 0;
                   for (let i = 0; i < 40; i++) {{
                     const st = (await call("Runtime.evaluate", {{ expression: "window.__browsish.getState()", returnByValue: true }}))?.result?.value;
@@ -640,30 +642,44 @@ def main() -> int:
                     if (tabCountAfterPlus === 3) break;
                     await sleep(100);
                   }}
-                  // Click the stats overlay toggle button twice (hide -> show)
-                  const hudBtnRect = (await call("Runtime.evaluate", {{
-                    expression: "document.getElementById('btn-hud').getBoundingClientRect().toJSON()",
-                    returnByValue: true,
-                  }}))?.result?.value;
-                  const hx = hudBtnRect.left + hudBtnRect.width / 2;
-                  const hy = hudBtnRect.top + hudBtnRect.height / 2;
-                  const clickHud = async () => {{
-                    await call("Input.dispatchMouseEvent", {{ type: "mousePressed", x: hx, y: hy, button: "left", buttons: 1, clickCount: 1 }});
-                    await call("Input.dispatchMouseEvent", {{ type: "mouseReleased", x: hx, y: hy, button: "left", buttons: 0, clickCount: 1 }});
-                    return (await call("Runtime.evaluate", {{ expression: "document.getElementById('hud').classList.contains('hidden')", returnByValue: true }}))?.result?.value;
-                  }};
-                  const hudAfterHide = await clickHud();
-                  const hudAfterShow = await clickHud();
+                  // The browser menu's stats overlay item: hidden at first, then shown, then hidden
+                  const hudHidden = async () =>
+                    (await call("Runtime.evaluate", {{ expression: "document.getElementById('hud').classList.contains('hidden')", returnByValue: true }}))?.result?.value;
+                  await clickOn("btn-menu");
+                  const hudHiddenAfterClicks = [await hudHidden()];
+                  for (let i = 0; i < 2; i++) {{
+                    await clickOn("btn-hud");
+                    hudHiddenAfterClicks.push(await hudHidden());
+                  }}
+                  await clickOn("btn-menu");
 
-                  // Verify right-click context menu (#15521) on Tab 1 link (x=70, y=110)
+                  // Verify right-click context menu (#15521) on Tab 1 link (x=70, y=110 on the page,
+                  // which is scaled down to fit: the first viewer still shares it, and is wider)
                   await clickTab(1);
                   await sleep(150);
-                  const canvasRect = (await call("Runtime.evaluate", {{
-                    expression: "document.getElementById('surface').getBoundingClientRect().toJSON()",
+                  const {{ rx, ry, right }} = (await call("Runtime.evaluate", {{
+                    expression: `(() => {{
+                      const canvas = document.getElementById("surface").getBoundingClientRect();
+                      const origin = window.__browsish.viewToPage(0, 0);
+                      const unit = window.__browsish.viewToPage(1, 1);
+                      return {{
+                        rx: canvas.left + (70 - origin.x) / (unit.x - origin.x),
+                        ry: canvas.top + (110 - origin.y) / (unit.y - origin.y),
+                        right: canvas.right,
+                      }};
+                    }})()`,
                     returnByValue: true,
                   }}))?.result?.value;
-                  const rx = canvasRect.left + 70;
-                  const ry = canvasRect.top + 110;
+                  // The sidebar, open while the mouse was on it, covers the link until it has closed.
+                  await call("Input.dispatchMouseEvent", {{ type: "mouseMoved", x: right - 50, y: ry, button: "none", buttons: 0 }});
+                  for (let i = 0; i < 40; i++) {{
+                    const uncovered = (await call("Runtime.evaluate", {{
+                      expression: `document.elementFromPoint(${{rx}}, ${{ry}})?.id === "surface"`,
+                      returnByValue: true,
+                    }}))?.result?.value;
+                    if (uncovered) break;
+                    await sleep(50);
+                  }}
                   await call("Input.dispatchMouseEvent", {{ type: "mouseMoved", x: rx, y: ry, button: "none", buttons: 0 }});
                   await call("Input.dispatchMouseEvent", {{ type: "mousePressed", x: rx, y: ry, button: "right", buttons: 2, clickCount: 1 }});
                   await call("Input.dispatchMouseEvent", {{ type: "mouseReleased", x: rx, y: ry, button: "right", buttons: 0, clickCount: 1 }});
@@ -702,17 +718,18 @@ def main() -> int:
                   // Verify vector pinch-zoom (#15523) origin anchor & reset
                   const zoomCheck = (await call("Runtime.evaluate", {{
                     expression: `(() => {{
+                      const anchor = window.__browsish.viewToPage(200, 150);
                       window.__browsish.setZoom(2.0, 200, 150);
                       const z1 = window.__browsish.getState();
                       const pt = window.__browsish.viewToPage(200, 150);
                       window.__browsish.resetZoom();
                       const z2 = window.__browsish.getState();
-                      return {{ scale: z1.zoomScale, pt, resetScale: z2.zoomScale }};
+                      return {{ scale: z1.zoomScale, anchor, pt, resetScale: z2.zoomScale }};
                     }})()`,
                     returnByValue: true,
                   }}))?.result?.value;
 
-                  console.log(JSON.stringify({{ switches: [r1, r2, r3, r4, r5], tabCountAfterPlus, hudAfterHide, hudAfterShow, ctxItems, tabCountAfterCtxOpen, zoomCheck }}));
+                  console.log(JSON.stringify({{ switches: [r1, r2, r3, r4, r5], tabCountAfterPlus, hudHiddenAfterClicks, ctxItems, tabCountAfterCtxOpen, zoomCheck }}));
                   ws.close();
                   process.exit(0);
                 }};
@@ -729,7 +746,7 @@ def main() -> int:
                     assert expected_substr in got["url"], f"Step {step_i} URL mismatch: {got}"
                     assert got["uiMs"] < 150.0, f"Step {step_i} optimistic UI highlight lagged: {got}"
                 assert tab_payload["tabCountAfterPlus"] == 3, f"+ button did not open tab 3: {tab_payload}"
-                assert tab_payload["hudAfterHide"] is True and tab_payload["hudAfterShow"] is False, f"HUD toggle failed: {tab_payload}"
+                assert tab_payload["hudHiddenAfterClicks"] == [True, False, True], f"HUD toggle failed: {tab_payload}"
                 assert "Open link in new tab" in tab_payload["ctxItems"] and "Copy link address" in tab_payload["ctxItems"], (
                     f"Context menu missing link items: {tab_payload['ctxItems']}"
                 )
@@ -738,7 +755,7 @@ def main() -> int:
                 )
                 zc = tab_payload["zoomCheck"]
                 assert abs(zc["scale"] - 2.0) < 1e-3 and abs(zc["resetScale"] - 1.0) < 1e-3, f"Zoom check failed: {zc}"
-                assert abs(zc["pt"]["x"] - 200.0) < 0.5 and abs(zc["pt"]["y"] - 150.0) < 0.5, f"Zoom origin anchor drifted: {zc}"
+                assert all(abs(zc["pt"][axis] - zc["anchor"][axis]) < 0.5 for axis in "xy"), f"Zoom origin anchor drifted: {zc}"
                 print("[PASS] 2b. 4G LTE (80ms / 2M) H3: 5/5 tab switches + '+' new tab + HUD toggle + right-click context menu + pinch-zoom all passed!")
             finally:
                 stop_proc(tab_cproc, timeout=3)
