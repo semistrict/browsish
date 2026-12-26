@@ -110,8 +110,9 @@ then runs the log: inputs in order, display frames at their recorded times with 
 compile budgets, and each async completion only when the log reaches it (waiting for the real
 decode if needed). Each replayed frame's print is compared with the recorded one; a mismatch is a
 **divergence**: the code replayed does not do what the recorded code did. (From an unsettled keyframe
-the replay may leave out a redraw of the scene it already shows: the live core drew it again as
-images and display lists that were on their way came in, and the replay had loaded them all.) Seeking back restarts
+what the two show after each frame is compared instead, since they draw one scene again at different
+times: the live core as images and display lists that were on their way came in, the replay having
+loaded them all.) Seeking back restarts
 from the keyframe. Replayed commands are looked up in a fixed table: a recording can only run
 commands the core has.
 

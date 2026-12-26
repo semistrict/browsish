@@ -46,6 +46,8 @@ export class Replayer {
   /** Index of the next log entry to run. */
   private next = 0;
   private readonly divergences: Divergence[] = [];
+  /** What the live core last drew, once the log has said. */
+  private liveShows: FramePrint | null = null;
   /** Indexes of the log's display frames. */
   readonly draws: number[];
 
@@ -144,6 +146,16 @@ export class Replayer {
     this.session = session;
     this.next = 0;
     this.divergences.length = 0;
+    this.liveShows = null;
+  }
+
+  /**
+   * How what the replay shows differs from what the live core showed. From an unsettled keyframe
+   * the two draw one scene again at different times: the live core as images and display lists
+   * that were on their way came in, the replay having loaded them all.
+   */
+  private compareShown(): string | null {
+    return this.liveShows && compareFramePrints(this.liveShows, this.session.framePrint());
   }
 
   private async runEntry(index: number): Promise<void> {
@@ -154,11 +166,11 @@ export class Replayer {
         this.session.input(entry.input);
         break;
       case "draw": {
-        let print = this.host.drawFrame(entry.t);
-        // While work begun before an unsettled keyframe came in, the live core drew the same
-        // scene again. The replay did that work as it loaded: what it shows is what counts.
-        if (!print && entry.print && !this.recording.keyframe.settled) print = this.session.framePrint();
-        const what = compareFramePrints(entry.print, print);
+        const print = this.host.drawFrame(entry.t);
+        this.liveShows = entry.print ?? this.liveShows;
+        const what = this.recording.keyframe.settled
+          ? compareFramePrints(entry.print, print)
+          : this.compareShown();
         if (what) this.divergences.push({ entry: index, what });
         break;
       }

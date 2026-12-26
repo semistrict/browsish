@@ -346,25 +346,34 @@ test("a replay runs the recorded core's steps in the same order at the same time
   assert.ok(midTrace.length < live.trace.length);
 });
 
-test("a replay from an unsettled keyframe need not repeat a redraw of what it shows", async () => {
+test("a replay from an unsettled keyframe may draw a scene again at other times", async () => {
   const shown = { frameSeq: 7, scrollX: 0, scrollY: 120, cameraY: 0 };
-  /** What differs when the live core drew `recorded` and the replay, showing `shown`, nothing. */
-  const divergences = async (settled, recorded) => {
+  /** What differs when the live core drew `live` and the replay, which shows `shown`, `replayed`. */
+  const divergences = async (settled, live, replayed) => {
     const recording = {
       meta: META,
       keyframe: { t: 0, frames: [], state: {}, nextOp: 1, settled },
-      log: [{ t: 16, kind: "draw", print: recorded }],
+      log: live.map((print, i) => ({ t: 16 * i, kind: "draw", print })),
     };
+    const draws = [...replayed];
     const replayer = await Replayer.open(recording, async (host) => {
-      host.frames(() => null);
+      host.frames(() => draws.shift());
       return { compilePending() {}, drainVideo: async () => {}, restoreState() {}, framePrint: () => shown };
     });
-    await replayer.seek(1);
+    await replayer.seek(live.length);
     return replayer.getDivergences().map((d) => d.what);
   };
-  assert.deepEqual(await divergences(false, shown), []);
-  assert.deepEqual(await divergences(true, shown), ["did not draw scene 7"], "a settled one must");
-  assert.deepEqual(await divergences(false, { ...shown, frameSeq: 8 }), ["drew scene 7 instead of 8"]);
+  assert.deepEqual(await divergences(false, [shown, shown], [shown, null]), []);
+  assert.deepEqual(await divergences(false, [null, shown, null], [shown, null, shown]), []);
+  assert.deepEqual(await divergences(true, [shown, shown], [shown, null]), ["did not draw scene 7"]);
+  assert.deepEqual(await divergences(true, [shown, null], [shown, shown]), [
+    "drew scene 7, which the live core did not draw",
+  ]);
+  const other = { ...shown, frameSeq: 8 };
+  assert.deepEqual(await divergences(false, [other, null], [shown, null]), [
+    "drew scene 7 instead of 8",
+    "drew scene 7 instead of 8",
+  ]);
 });
 
 test("a replayed frame differs when it drew another scene, scroll or multiplayer camera", () => {
