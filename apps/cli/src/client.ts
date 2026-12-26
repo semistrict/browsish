@@ -233,6 +233,11 @@ export class LoopinRelayClient {
     return this.originOverride ?? this.store.load().origin;
   }
 
+  /** Where the account lives, which local mode does not change: signing in there is for the cloud. */
+  private getAccountOrigin(): string {
+    return this.originOverride ?? this.store.load().origin;
+  }
+
   getIssuer(): string {
     return this.issuerOverride ?? this.store.load().issuer;
   }
@@ -439,10 +444,10 @@ export class LoopinRelayClient {
   }
 
   private deviceBouncer(): BouncerDeviceClient {
-    const key = `${this.getOrigin()}|${this.getIssuer()}`;
+    const key = `${this.getAccountOrigin()}|${this.getIssuer()}`;
     if (!this.cachedDeviceBouncer || this.cachedDeviceBouncerKey !== key) {
       this.cachedDeviceBouncer = new BouncerDeviceClient({
-        clientId: this.getOrigin(),
+        clientId: this.getAccountOrigin(),
         issuer: this.getIssuer(),
         fetch: this.fetchImpl,
       });
@@ -453,7 +458,7 @@ export class LoopinRelayClient {
 
   private legacyTokenBouncer(): BouncerTokenClient {
     return new BouncerTokenClient({
-      appOrigin: this.getOrigin(),
+      appOrigin: this.getAccountOrigin(),
       fetch: this.fetchImpl,
     });
   }
@@ -471,7 +476,7 @@ export class LoopinRelayClient {
     const label = (cliName?.trim() || hostname() || "loopin-cli").slice(0, 128);
     const bouncer = this.deviceBouncer();
 
-    const additionalResources = delegationResourcesFor(this.getOrigin(), this.getBrowsishOrigin());
+    const additionalResources = delegationResourcesFor(this.getAccountOrigin(), this.getBrowsishOrigin());
     const start = await bouncer.startDeviceLogin({
       deviceName: label,
       deviceKeys,

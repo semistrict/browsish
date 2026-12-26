@@ -8,18 +8,22 @@ description: Open and drive pages in the user's own browser with loopin, through
 loopin lets you work in a browser the user can watch, with their logins.
 You run the `loopin` CLI (or its local MCP server), and it controls one of these browsers:
 
-| Browser | Use it when | What you can reach |
+| Browser | What it is | What you can reach |
 | --- | --- | --- |
-| **Loopin Browser**, a standalone app with its own logins (macOS, Windows, Linux) | By default | Every tab, from the moment it opens |
-| **Chrome extension** | The user asks for Chrome, the extension, or a tab they already have open there | Tabs the user shares, and new tabs on sites they allow |
-| **Browsish**, the user's cloud browser (usually browser ID `b`) | The user asks for their cloud browser or for remote tabs | Every tab. It wakes by itself; `loopin browsish <status\|wake\|sleep\|record>` controls it |
+| **Chrome extension** | The Chrome the user already works in, with their logins | Tabs the user shares, and new tabs on sites they allow |
+| **Loopin Browser** | A standalone app with logins of its own (macOS, Windows, Linux) | Every tab, from the moment it opens |
+| **Browsish** (usually browser ID `b`) | The user's cloud browser | Every tab. It wakes by itself; `loopin browsish <status\|wake\|sleep\|record>` controls it |
 
-When the user states a lasting preference ("always use Chrome for loopin"), save it to memory and follow it from then on.
+### Which browser to use
+
+1. The one the user names, now or as a lasting preference. When they state one ("always use Chrome for loopin"), save it to memory. Use Browsish only when they ask for their cloud browser or for remote tabs.
+2. Otherwise the one they already have: whichever `loopin browsers` lists, or one that `loopin status` shows as set up but offline, once it is open again. Do not start or install another. If it lists both Chrome and Loopin Browser, use Chrome.
+3. If they have neither, let them choose, and suggest the Chrome extension: it works in the browser and logins they have. Loopin Browser needs no installation, but they sign in to each site again there. Set up the one they pick.
 
 ## Set up
 
 Start with `loopin status` and `loopin browsers`.
-If they show a sign-in and the browser you need, skip to [Work in a tab](#work-in-a-tab).
+If they show a sign-in or local mode, and the browser you need, skip to [Work in a tab](#work-in-a-tab).
 
 ### 1. The CLI
 
@@ -45,14 +49,11 @@ They confirm that both match on Bouncer, the sign-in page, and approve.
 The browser must be signed in to the same account.
 
 If you run on the same computer as the browser, you can skip accounts: see [Local mode](#local-mode).
+Browsish always needs this sign-in, and cannot be reached in local mode.
 
 ### 3. A browser
 
-**Loopin Browser:** run `loopin browser`.
-The command keeps running for as long as the window is open, so start it in the background.
-The first time, it prints a sign-in link and code for the user to approve; they can also click the loopin toolbar button and **Sign in**.
-Logins and tabs are kept between launches.
-`--profile <name>` keeps a separate set.
+[Which browser to use](#which-browser-to-use) says which of these to set up.
 
 **Chrome extension:** ask the user to
 
@@ -62,6 +63,14 @@ Logins and tabs are kept between launches.
 
 They can **Copy** a link to the tab for you, such as `https://loopin.semistrict.com/tab/k3v`.
 The last part (`k3v`) is the tab's share ID.
+
+**Loopin Browser:** run `loopin browser`, with a URL to open a page at once.
+The command keeps running for as long as the window is open, so start it in the background.
+The first time, it prints a sign-in link and code for the user to approve; they can also click the loopin toolbar button and **Sign in**.
+Logins and tabs are kept between launches.
+`--profile <name>` keeps a separate set.
+
+**Browsish:** there is nothing to install. After `loopin login`, `loopin browsers` lists it.
 
 Check with `loopin browsers`.
 Each browser has a one-character ID, such as `k`, and the share IDs of its tabs start with it.
@@ -83,7 +92,7 @@ loopin done "Found the release notes"               # tell the user you have fin
 
 - **Stay out of the user's way.** They keep using the browser while you work, and everything except screenshots in Chrome works in a background tab. Pass `--foreground` to `loopin open` only when they asked to see the page.
 - **Label what you do.** The `--element` text shows next to a cursor on the user's screen: write "Generate token", not "e14".
-- **Leave confirmations to the user.** Let them complete passkeys, 2FA and payments themselves, and wait with `loopin wait --text "..."`.
+- **Leave sign-ins and confirmations to the user.** Let them sign in, approve access between apps, and complete passkeys, 2FA and payments themselves. Tell them which tab needs them, by its title, and wait with `loopin wait --text "..."` or by checking `loopin tabs`.
 - **Say when you are done.** `loopin done` shows a green check with your summary, so the user knows they can take over. Your next command in the tab clears it.
 - **Respect Stop.** Chrome shows a **Stop** button on the page while you work. After the user presses it, commands fail with `TAB_NOT_FOUND`. Do not ask to reconnect unless they want to continue.
 
@@ -185,7 +194,7 @@ When you run on the same computer as the browser, loopin can work without an acc
 - Then add `--local` to every command, or run `loopin local enable` once to make it the default (`loopin local disable` goes back).
 - Optionally, `loopin local install` lets Chrome start the local connection by itself from then on.
 
-Local mode cannot reach a browser on another computer.
+Local mode cannot reach a browser on another computer, nor Browsish.
 If you run on a server, in a container or in the cloud, ask the user to click **Another computer** in the loopin popup, which keeps their tabs shared, then run `loopin login` and use the new link.
 
 ## When something fails
@@ -193,9 +202,10 @@ If you run on a server, in a container or in the cloud, ask the user to click **
 | What you see | What to do |
 | --- | --- |
 | Not signed in, or an authentication error | `loopin login`, as in [Sign in](#2-sign-in) |
-| No browser is listed | Start Loopin Browser, or have the user open Chrome. Check that it is signed in to the account `loopin status` shows, or that both sides use local mode |
+| No browser is listed | Have the user open the browser they have set up, or start it if it is Loopin Browser; with none, see [Which browser to use](#which-browser-to-use). Check that it is signed in to the account `loopin status` shows, or that both sides use local mode |
 | `ACTIVE_TAB_REQUIRED` | The user needs to allow the site: see [Access in Chrome](#access-in-chrome) |
 | `TAB_NOT_FOUND` | The tab was closed or the user stopped sharing it. Check `loopin tabs`, and do not switch to another tab by guessing |
+| Browsish is not listed, or `loopin browsish` says you are not signed in | You are in local mode, or signed in without access to Browsish. Run `loopin login`, which also makes the account the default instead of local mode; `loopin local enable` goes back |
 | `UPGRADE_REQUIRED` | The browser is older than the command. Ask the user to update the extension, or restart Loopin Browser with the newest CLI |
 | `E2EE_REQUIRED` | You are using a server the user has not allowed. Go back to the CLI or `loopin mcp` |
 | `loopin browser` finds no host binary | Reinstall `@semistrict/loopin` without omitting optional dependencies, or build it from source with `cargo build --release -p loopin-host` |
@@ -221,3 +231,7 @@ A configured server or a link is not consent.
 The user can opt in from the loopin popup: expand **End-to-end encryption** and turn off **Encrypted CLI only**.
 Then connect to `https://loopin.semistrict.com/mcp` over Streamable HTTP and sign in.
 Never change this setting for the user.
+
+Browsish has no such setting, since its browser runs in the cloud.
+There the user opts in by opening the Loopin panel in Browsish's toolbar and choosing **Turn on**, which gives hosted MCP every tab of that browser.
+It uses their Browsish sign-in; if it asks them to sign in to Browsish again, they do that once.

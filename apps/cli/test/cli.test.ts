@@ -1009,6 +1009,22 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
     expect(allWire).not.toContain("Zero-Pairing PQ Vault");
   });
 
+  // Browsish and other computers need the account, so an agent signs in from local mode too.
+  it("signs in to the account, with access to Browsish, from local mode", async () => {
+    const asked: URLSearchParams[] = [];
+    const client = new LoopinRelayClient({
+      store: createMemoryConfigStore({ mode: "local" }),
+      fetchImpl: async (_input, init) => {
+        asked.push(new URLSearchParams(String(init?.body)));
+        return Response.json({ error: "invalid_request" }, { status: 400 });
+      },
+    });
+    await expect(client.login(() => {})).rejects.toThrow();
+    expect(asked).toHaveLength(1);
+    expect(asked[0]!.get("client_id")).toBe("https://loopin.semistrict.com");
+    expect(asked[0]!.get("additional_resources")).toBe("https://browsish.semistrict.com");
+  });
+
   it("detects npx @semistrict/loopin vs loopin in help and opens browser on login", async () => {
     expect(
       detectProgramName(["node", "/Users/dev/.npm/_npx/123/node_modules/.bin/loopin"], {}),

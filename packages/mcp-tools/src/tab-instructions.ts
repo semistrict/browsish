@@ -58,7 +58,7 @@ export function isLocalQuery(searchParams: URLSearchParams): { local: boolean; p
 const cliSetup = [
   "Use the open-source `loopin` CLI. **Encrypted CLI only** is the default in Chrome and Loopin Browser. Local stdio MCP (`loopin mcp`) uses the same end-to-end encryption. Never switch to plaintext on failure.",
   "",
-  "Sign in to the same account in the browser and CLI. Run `loopin login` if needed and confirm the code and device fingerprint on Bouncer. Run `loopin browser` to launch the standalone cross-platform Loopin browser.",
+  "Sign in to the same account in the browser and CLI. Run `loopin login` if needed and confirm the code and device fingerprint on Bouncer. Use the browser the user already has loopin in. If there is none, suggest the Chrome extension and offer the standalone Loopin Browser (`loopin browser`) as the other choice.",
   "",
   "With Node 22+, you can use `npx -y @semistrict/loopin login`. To run from source with Node 22.12+ and pnpm, use this checkout instead.",
   "",
