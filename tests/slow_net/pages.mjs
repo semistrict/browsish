@@ -60,6 +60,11 @@ body{margin:0;padding:40px 24px 24px;font:15px/1.5 sans-serif}
 ${style}</style></head><body><div id=stamp>${"<i></i>".repeat(BITS)}</div>${body}
 <script>${PAGE_SCRIPT}${script}</script></body></html>`;
 
+/** A text field whose letters are all as wide, and whose red caret says how many there are. */
+const FIELD = { top: 40, height: 24, width: 990, letter: 10 };
+const FIELD_STYLE = `#field{position:absolute;left:0;top:${FIELD.top}px;width:${FIELD.width}px;height:${FIELD.height}px;
+box-sizing:border-box;border:0;padding:0;outline:none;font:14px monospace;background:#fff;caret-color:#f00;caret-animation:manual}`;
+
 export const IMAGES = 12;
 const GALLERY_STYLE = "#gallery{display:flex;flex-wrap:wrap;gap:6px}#gallery img{width:120px;height:120px}";
 const IMAGE_SIDE = 128; // incompressible RGB: about 49 KB each
@@ -74,6 +79,22 @@ export const WORKLOADS = {
         title: "typing",
         body: `<p id=typed style="height:48px;overflow:hidden">Typed: </p>${article(60)}`,
         script: `onKey = (n) => { typed.textContent += "abcdefgh "[n % 9]; }; stamp();`,
+      }),
+  },
+  // The same into a text field, which a viewer may draw before the page does.
+  field: {
+    keyEveryMs: 150,
+    field: true,
+    html: () =>
+      document({
+        title: "field",
+        style: FIELD_STYLE,
+        body: `<input id=field><div style="height:40px"></div>${article(60)}`,
+        script: `
+          const ctx = document.createElement("canvas").getContext("2d");
+          ctx.font = getComputedStyle(field).font;
+          field.style.letterSpacing = ${FIELD.letter} - ctx.measureText("a").width + "px";
+          field.focus(); stamp();`,
       }),
   },
   // A dashboard of numbers changing 20 times a second, with a key press now and then.
@@ -189,14 +210,16 @@ export async function startPages() {
 }
 
 /**
- * Evaluated in the viewer: samples the stamp shown on every display frame, and when keys were
- * pressed, both in ms since `epoch`. `window.__stampProbe.take()` returns them since the last take.
+ * Evaluated in the viewer: samples the stamp shown on every display frame, with the letters in the
+ * `field` of a page that has one, and when keys were pressed, both in ms since `epoch`.
+ * `window.__stampProbe.take()` returns them since the last take.
  */
-export const probeScript = (epoch) => `(() => {
-  const S = ${JSON.stringify(STAMP)}, check = ${stampCheck}, epoch = ${epoch};
+export const probeScript = (epoch, { field = false } = {}) => `(() => {
+  const S = ${JSON.stringify(STAMP)}, F = ${JSON.stringify(field ? FIELD : null)}, check = ${stampCheck}, epoch = ${epoch};
   const surface = document.getElementById("surface");
   const copy = new OffscreenCanvas(S.cell * S.columns, S.cell * S.rows);
   const ctx = copy.getContext("2d", { willReadFrequently: true });
+  const line = F && new OffscreenCanvas(F.width, 1).getContext("2d", { willReadFrequently: true });
   let samples = [], keys = [];
   const read = () => {
     const { width, height } = copy;
@@ -214,9 +237,19 @@ export const probeScript = (epoch) => `(() => {
     const time = number(S.TIME_BITS), count = number(S.COUNT_BITS);
     return number(S.CHECK_BITS) === check(time, count) && time > 0 ? { time, count } : null;
   };
+  /** How many letters are left of the caret; null while there is none. */
+  const letters = () => {
+    line.drawImage(surface, 0, F.top + F.height / 2, F.width, 1, 0, 0, F.width, 1);
+    const px = line.getImageData(0, 0, F.width, 1).data;
+    for (let x = F.width - 1; x >= 0; x--) {
+      if (px[x * 4] > 200 && px[x * 4 + 1] < 80 && px[x * 4 + 2] < 80) return Math.round(x / F.letter);
+    }
+    return null;
+  };
   const frame = () => {
     const stamp = read();
-    samples.push([Date.now() - epoch, stamp?.time ?? null, stamp?.count ?? null]);
+    const typed = F ? letters() : stamp?.count;
+    samples.push([Date.now() - epoch, stamp?.time ?? null, stamp?.count ?? null, typed ?? null]);
     requestAnimationFrame(frame);
   };
   requestAnimationFrame(frame);

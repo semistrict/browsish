@@ -1492,6 +1492,7 @@ mod tests {
                         dst_rect: Rect::xywh(0.0, 0.0, 64.0, 64.0),
                     },
                 }],
+                text_caret: None,
             },
             0,
         );

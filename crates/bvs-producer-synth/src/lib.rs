@@ -581,6 +581,7 @@ impl SyntheticProducer {
                     sticky: None,
                 },
             ],
+            text_caret: None,
         });
 
         if self.meta_dirty {

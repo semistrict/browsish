@@ -245,6 +245,45 @@ export interface LazyDisplayListOps {
   bytes: Uint8Array;
 }
 
+/**
+ * The caret at the end of the plain text field that has the focus (docs/PROTOCOL.md, "Typing
+ * ahead"). Lengths are CSS px of the viewport.
+ */
+export interface TextCaret {
+  /** Changes when another field gets the focus. */
+  fieldId: number;
+  /** Length of the text, in UTF-16 units. */
+  length: number;
+  /** How many more the field takes. */
+  room: number;
+  /** Where the text's box starts: Chromium puts the caret on a whole px of it, then of the page. */
+  left: number;
+  /** Where the text ends, and the next letter starts. */
+  x: number;
+  /** The line the next letter goes on, on which the caret is from `top` to `bottom`. */
+  baseline: number;
+  top: number;
+  bottom: number;
+  /** The box the text shows in. */
+  clip: Rect;
+  color: number;
+  /** Pages hide the caret by making it transparent. */
+  caretColor: number;
+  letterSpacing: number;
+  /** The `DefineAlphabet` the letters come from. */
+  alphabetId: bigint;
+  /** This viewer's last key press or click that the page had handled (its `seq`, 0: unknown). */
+  lastPress: bigint;
+}
+
+/** How one character looks in a font at a size. */
+export interface AlphabetGlyph {
+  /** A UTF-16 unit. */
+  character: number;
+  glyph: number;
+  advance: number;
+}
+
 export type ServerMessage =
   | {
       kind: "HelloAck";
@@ -293,6 +332,19 @@ export type ServerMessage =
       clearColor: number;
       scrollNodes: ScrollNode[];
       layers: LayerQuad[];
+      textCaret: TextCaret | null;
+    }
+  | {
+      kind: "DefineAlphabet";
+      alphabetId: bigint;
+      fontId: bigint;
+      size: number;
+      glyphs: AlphabetGlyph[];
+    }
+  | {
+      /** Chromium has handled this viewer's key presses and clicks up to `seq`. */
+      kind: "InputAck";
+      seq: bigint;
     }
   | {
       kind: "PageMeta";

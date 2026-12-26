@@ -54,6 +54,8 @@ export interface ScrollAt {
 
 /** Offset changes smaller than this (px) are float noise, not movement. */
 const SCROLL_EPSILON = 1e-3;
+/** A prediction this close to the server's offset (px) shows the page where the server has it. */
+const AHEAD_PX = 0.5;
 
 /** A copy of `st` that shares nothing it changes. */
 function copyScrollState(st: ScrollState): ScrollState {
@@ -471,6 +473,15 @@ export class ScrollPredictor {
       serverX: best.node.scrollX,
       serverY: best.node.scrollY,
     };
+  }
+
+  /** Whether anything is scrolled to where the server has not said it is. */
+  isAhead(): boolean {
+    for (const { node, predictedX, predictedY } of this.states.values()) {
+      if (Math.abs(predictedX - node.scrollX) > AHEAD_PX) return true;
+      if (Math.abs(predictedY - node.scrollY) > AHEAD_PX) return true;
+    }
+    return false;
   }
 
   /** Returns the root document's full scrollable content height in CSS pixels (0 if unknown). */

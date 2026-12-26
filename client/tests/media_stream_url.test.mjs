@@ -26,10 +26,10 @@ test("siblingStreamUrl maps page /ws URLs to the streams next to them and skips 
 test("viewerSocketUrl says what the client takes and preserves existing query parameters", () => {
   assert.equal(
     viewerSocketUrl("wss://browsish.example.com/i/tok/ws?tab=2", { mediaSplit: true, imagesKey: "k1" }),
-    "wss://browsish.example.com/i/tok/ws?tab=2&media_split=1&images=k1&patches=1",
+    "wss://browsish.example.com/i/tok/ws?tab=2&media_split=1&images=k1&patches=1&typing=1",
   );
   assert.equal(
     viewerSocketUrl("ws://127.0.0.1:4747/ws/surface?tab=3", { mediaSplit: false, imagesKey: null }),
-    "ws://127.0.0.1:4747/ws/surface?tab=3&patches=1",
+    "ws://127.0.0.1:4747/ws/surface?tab=3&patches=1&typing=1",
   );
 });

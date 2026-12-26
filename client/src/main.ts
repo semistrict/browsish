@@ -2834,6 +2834,7 @@ async function boot() {
       externalVideoFramesReceived: s?.externalVideoFramesReceived ?? 0,
       externalVideoFramesDecoded: s?.externalVideoFramesDecoded ?? 0,
       lastExternalVideoCodec: s?.lastExternalVideoCodec ?? -1,
+      typing: s?.typing ?? null,
       audio: audioPlayer.getStats(),
       multiplayer: multiplayer?.getSnapshot() ?? null,
       mpActive,

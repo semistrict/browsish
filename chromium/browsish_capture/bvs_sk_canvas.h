@@ -7,8 +7,6 @@
 #include "cc/browsish/bvs_writer.h"
 #include "third_party/skia/include/utils/SkNoDrawCanvas.h"
 
-class SkTypeface;
-
 namespace browsish {
 
 // Zero-raster SkCanvas subclass that records Skia draw calls straight into
@@ -90,7 +88,6 @@ class BvsSkCanvas final : public SkNoDrawCanvas {
  private:
   void WritePaint(const SkPaint& paint);
   void WritePathData(const SkPath& path);
-  uint64_t EnsureFontSent(SkTypeface* typeface);
   uint64_t EnsureImageSent(const SkImage* image);
   static bool TrySniffCompressedEncoding(const uint8_t* data,
                                          size_t len,

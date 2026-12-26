@@ -962,7 +962,8 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
 
   const uint64_t seq = g_frame_seq.fetch_add(1, std::memory_order_relaxed) + 1;
   client.SendRendererScene(self_token, seq, 0, vp_w, vp_h, dpr, clear_color,
-                           scroll_nodes, quads);
+                           scroll_nodes, quads,
+                           client.TextCaretOfFrame(tree.source_frame_number()));
 }
 
 }  // namespace browsish

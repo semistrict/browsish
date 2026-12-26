@@ -1,0 +1,90 @@
+# Say with every frame where the caret is in the text field that has the focus, and which key press it shows (docs/PROTOCOL.md, "Typing ahead")
+
+diff --git a/cc/BUILD.gn b/cc/BUILD.gn
+--- a/cc/BUILD.gn
++++ b/cc/BUILD.gn
+@@ -458,6 +458,10 @@ cc_component("cc") {
+     "trees/layer_tree_settings.h",
+     "trees/low_latency_decider.cc",
+     "trees/low_latency_decider.h",
++    "browsish/bvs_fonts.cc",
++    "browsish/bvs_fonts.h",
++    "browsish/text_caret.cc",
++    "browsish/text_caret.h",
+     "trees/managed_memory_policy.cc",
+     "trees/managed_memory_policy.h",
+     "trees/mobile_optimized_viewport_util.cc",
+diff --git a/third_party/blink/renderer/core/DEPS b/third_party/blink/renderer/core/DEPS
+--- a/third_party/blink/renderer/core/DEPS
++++ b/third_party/blink/renderer/core/DEPS
+@@ -42,6 +42,7 @@ include_rules = [
+     "+cc/animation/scroll_timeline.h",
+     "+cc/animation/timeline_trigger.h",
+     "+cc/base/features.h",
++    "+cc/browsish/text_caret.h",
+     "+cc/base/region.h",
+     "+cc/input/browser_controls_state.h",
+     "+cc/input/event_listener_properties.h",
+diff --git a/third_party/blink/renderer/core/editing/build.gni b/third_party/blink/renderer/core/editing/build.gni
+--- a/third_party/blink/renderer/core/editing/build.gni
++++ b/third_party/blink/renderer/core/editing/build.gni
+@@ -5,6 +5,8 @@
+ blink_core_sources_editing = [
+   "bidi_adjustment.cc",
+   "bidi_adjustment.h",
++  "browsish_text_caret.cc",
++  "browsish_text_caret.h",
+   "caret_display_item_client.cc",
+   "caret_display_item_client.h",
+   "character_range_mapper.cc",
+diff --git a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc b/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
+--- a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
++++ b/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc
+@@ -99,6 +99,7 @@
+ #include "third_party/blink/renderer/core/dom/focus_params.h"
+ #include "third_party/blink/renderer/core/dom/layout_tree_builder_traversal.h"
+ #include "third_party/blink/renderer/core/dom/scroll_marker_group_pseudo_element.h"
++#include "third_party/blink/renderer/core/editing/browsish_text_caret.h"
+ #include "third_party/blink/renderer/core/editing/editing_utilities.h"
+ #include "third_party/blink/renderer/core/editing/ephemeral_range.h"
+ #include "third_party/blink/renderer/core/editing/frame_selection.h"
+@@ -3481,6 +3482,11 @@ void WebFrameWidgetImpl::BeginCommitCompositorFrame() {
+     }
+   }
+ 
++  if (ForTopMostMainFrame()) {
++    CommitBrowsishTextCaret(FocusedLocalFrameInWidget(), browsish_last_press_,
++                            *LayerTreeHost());
++  }
++
+   LocalFrame* local_root_frame = LocalRootImpl()->GetFrame();
+   CHECK(local_root_frame);
+   if (LocalFrameView* frame_view = local_root_frame->View()) {
+@@ -3830,6 +3836,7 @@ WebInputEventResult WebFrameWidgetImpl::HandleInputEvent(
+                WebInputEvent::GetName(input_event.GetType()));
+   DCHECK(!WebInputEvent::IsTouchEventType(input_event.GetType()));
+   CHECK(LocalRootImpl());
++  browsish_last_press_.WillHandle(input_event);
+ 
+   // Clients shouldn't be dispatching events to a provisional frame but this
+   // can happen. Ensure that event handling can assume we're in a committed
+diff --git a/third_party/blink/renderer/core/frame/web_frame_widget_impl.h b/third_party/blink/renderer/core/frame/web_frame_widget_impl.h
+--- a/third_party/blink/renderer/core/frame/web_frame_widget_impl.h
++++ b/third_party/blink/renderer/core/frame/web_frame_widget_impl.h
+@@ -72,6 +72,7 @@
+ #include "third_party/blink/renderer/core/editing/forward.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context_lifecycle_observer.h"
+ #include "third_party/blink/renderer/core/exported/web_input_method_controller_impl.h"
++#include "third_party/blink/renderer/core/editing/browsish_text_caret.h"
+ #include "third_party/blink/renderer/core/exported/web_page_popup_impl.h"
+ #include "third_party/blink/renderer/core/frame/animation_frame_timing_monitor.h"
+ #include "third_party/blink/renderer/core/frame/web_local_frame_impl.h"
+@@ -917,6 +918,8 @@ class CORE_EXPORT WebFrameWidgetImpl
+   // Determines whether the drag source is currently dragging.
+   bool doing_drag_and_drop_ = false;
+ 
++  BrowsishLastPress browsish_last_press_;
++
+  private:
+   friend class WebFrameWidgetSimTest;
+   friend class WebViewImpl;

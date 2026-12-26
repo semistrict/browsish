@@ -1,6 +1,7 @@
 import { decompress as zstdDecompress } from "fzstd";
 import {
   type A11yActionKind,
+  type AlphabetGlyph,
   type AxNode,
   BVS_MAGIC,
   BVS_VERSION,
@@ -17,6 +18,7 @@ import {
   type ServerMessage,
   type TabInfo,
   type TabKind,
+  type TextCaret,
 } from "./types.ts";
 
 const textDecoder = new TextDecoder();
@@ -439,6 +441,8 @@ const FLAG_ZSTD = 1 << 0;
 /** The payload is a patch against one received before (see `patch.ts`). */
 const FLAG_PATCH = 1 << 1;
 const ENVELOPE_HEADER_LEN = 10;
+/** Size of an encoded `TextCaret`. */
+const TEXT_CARET_BYTES = 76;
 
 export interface ServerEnvelope {
   msgType: number;
@@ -632,6 +636,25 @@ export function decodeServerEnvelope(envelope: ServerEnvelope, opts?: DecodeOpti
           if (i < scrollNodes.length) scrollNodes[i].input = input;
         }
       }
+      const textCaret: TextCaret | null =
+        p.remaining() >= TEXT_CARET_BYTES
+          ? {
+              fieldId: p.u32(),
+              length: p.u32(),
+              room: p.u32(),
+              left: p.f32(),
+              x: p.f32(),
+              baseline: p.f32(),
+              top: p.f32(),
+              bottom: p.f32(),
+              clip: p.rect(),
+              color: p.u32(),
+              caretColor: p.u32(),
+              letterSpacing: p.f32(),
+              alphabetId: p.u64(),
+              lastPress: p.u64(),
+            }
+          : null;
       return {
         kind: "SceneFrame",
         frameSeq,
@@ -642,6 +665,7 @@ export function decodeServerEnvelope(envelope: ServerEnvelope, opts?: DecodeOpti
         clearColor,
         scrollNodes,
         layers,
+        textCaret,
       };
     }
     case 0x07:
@@ -865,6 +889,19 @@ export function decodeServerEnvelope(envelope: ServerEnvelope, opts?: DecodeOpti
     }
     case 0x17:
       return { kind: "PageWithheld", withheld: p.u8() !== 0 };
+    case 0x19: {
+      const alphabetId = p.u64();
+      const fontId = p.u64();
+      const size = p.f32();
+      const count = p.u16();
+      const glyphs: AlphabetGlyph[] = new Array(count);
+      for (let i = 0; i < count; i++) {
+        glyphs[i] = { character: p.u16(), glyph: p.u16(), advance: p.f32() };
+      }
+      return { kind: "DefineAlphabet", alphabetId, fontId, size, glyphs };
+    }
+    case 0x1a:
+      return { kind: "InputAck", seq: p.u64() };
     case 0x18: {
       const tabId = p.u32();
       const len = p.u32();

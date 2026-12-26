@@ -76,6 +76,17 @@ function withoutParams(url, names) {
 export async function startRelay({ listenHost, listenPort, serverPort, without = [], intercept = () => false }) {
   let counter = new BvsCounter();
   let maxBacklog = 0;
+  /** What is kept from crossing, in order, while held; null when all may pass. */
+  const held = { toViewer: null, toServer: null };
+  const cross = (direction, deliver) => {
+    if (held[direction]) held[direction].push(deliver);
+    else deliver();
+  };
+  const release = (direction) => {
+    const waiting = held[direction] ?? [];
+    held[direction] = null;
+    for (const deliver of waiting) deliver();
+  };
   const sockets = new Set();
   const track = (socket) => {
     sockets.add(socket);
@@ -119,13 +130,13 @@ export async function startRelay({ listenHost, listenPort, serverPort, without =
       const toViewer = (chunk) => {
         if (chunk.length === 0) return;
         counter.push(chunk);
-        viewer.write(chunk);
+        cross("toViewer", () => viewer.write(chunk));
         maxBacklog = Math.max(maxBacklog, viewer.writableLength);
       };
       toViewer(first);
       server.on("data", toViewer);
       server.write(head);
-      viewer.pipe(server);
+      viewer.on("data", (chunk) => cross("toServer", () => server.write(chunk)));
       server.on("close", () => viewer.destroy());
       viewer.on("close", () => server.destroy());
     });
@@ -137,6 +148,16 @@ export async function startRelay({ listenHost, listenPort, serverPort, without =
   });
 
   return {
+    /** Keeps what the WebSockets carry in `direction` (`toViewer`, `toServer`) until `release`. */
+    hold(direction) {
+      held[direction] ??= [];
+    },
+    release,
+    /** Breaks every connection there is now, with what was held on it. */
+    drop() {
+      for (const direction of Object.keys(held)) held[direction] &&= [];
+      for (const socket of sockets) socket.destroy();
+    },
     /** What crossed since the last call: messages by BVS type, and the longest backlog. */
     takeCounters() {
       const counters = { byType: counter.byType, maxBacklogBytes: maxBacklog };

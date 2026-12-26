@@ -801,6 +801,8 @@ impl BvsRenderer {
                 clear_color,
                 scroll_nodes,
                 layers,
+                // Only the web client types ahead so far.
+                text_caret: _,
             } => {
                 let now = Instant::now();
                 self.scroll
@@ -926,6 +928,8 @@ impl BvsRenderer {
                 clear_color,
                 scroll_nodes,
                 layers,
+                // Only the web client types ahead so far.
+                text_caret: _,
             } => {
                 let now = Instant::now();
                 self.scroll
@@ -3505,6 +3509,7 @@ mod tests {
                         sticky: None,
                     },
                 ],
+                text_caret: None,
             },
             0,
         );
@@ -3622,6 +3627,7 @@ mod tests {
                         }),
                     },
                 ],
+                text_caret: None,
             },
             0,
         );
@@ -3727,6 +3733,7 @@ mod tests {
                     backdrop_blur_sigma: 0.0,
                     sticky: None,
                 }],
+                text_caret: None,
             },
             0,
         );

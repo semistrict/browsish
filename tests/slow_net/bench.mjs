@@ -11,12 +11,12 @@
 // Usage (Linux, as root; Hotbed VMs have what it needs):
 //   sudo node tests/slow_net/bench.mjs --bin target/release/browsish-chrome/chrome \
 //     --variant before:query=transport=ws --variant after:query=transport=ws,client=/tmp/new/dist \
-//     [--profiles good,mobile,poor,distant] [--workloads typing,ticker,images,scroll]
+//     [--profiles good,mobile,poor,distant] [--workloads typing,field,ticker,images,scroll]
 //     [--rounds 3] [--seconds 6] [--json out.json] [--chrome chrome]
 // A variant is NAME[:KEY=VALUE,...]: `bin`, `server` (a standalone browsish-server to drive that
 // Chromium), `client` (a web client build), `query` (the viewer's URL parameters) and `without`
 // (a parameter the viewer connects with that the server is not to see: `without=patches` measures
-// what display list patches bring).
+// what display list patches bring, `without=typing` typing ahead).
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -174,7 +174,7 @@ async function view(lane, server, workloadName, round, pages) {
       const s = await state();
       return s?.connected && s.frameSeq > 0;
     }, 30_000);
-    await viewer.evaluate(probeScript(epoch));
+    await viewer.evaluate(probeScript(epoch, workload));
     await viewer.evaluate(`document.getElementById("surface").focus()`);
     const { transport, imagesCached: imagesBefore } = await state();
 
@@ -226,7 +226,7 @@ async function view(lane, server, workloadName, round, pages) {
     const { down: link } = await lane.shaper.counters();
     assert.equal(keys.length, pressed, "the viewer took every key press");
     const shown = samples.filter((s) => s[1] !== null);
-    const keyMs = keys.map((at, i) => shown.find((s) => s[0] >= at && s[2] > i)[0] - at);
+    const keyMs = keys.map((at, i) => samples.find((s) => s[0] >= at && s[3] > i)[0] - at);
     const ages = shown.filter((s) => s[0] <= inputEndedAt).map((s) => s[0] - s[1]);
     return {
       transport,
@@ -238,6 +238,7 @@ async function view(lane, server, workloadName, round, pages) {
       catchUpMs: Math.max(0, shown.find((s) => s[2] >= pressed)[0] - inputEndedAt),
       imagesMs,
       kbytes: (link.bytes - before.bytes) / 1000,
+      typing: (await state()).typing,
       unreadable: 1 - shown.length / samples.length,
       viewerFps: (samples.length * 1000) / (samples.at(-1)[0] - samples[0][0]),
       link,
@@ -270,7 +271,8 @@ async function runLane(lane, pages, results) {
             `${Object.values(run).join(" ")}: ` +
               (seen.failed ?? `load ${seen.loadMs} key ${seen.keyP50Ms}/${seen.keyP95Ms} age ${seen.ageP50Ms}/${seen.ageP95Ms} ` +
                 `catch-up ${seen.catchUpMs} images ${seen.imagesMs} ${seen.kbytes.toFixed(0)} KB fps ${seen.viewerFps.toFixed(0)} ` +
-                `backlog ${(seen.maxBacklogBytes / 1000).toFixed(0)} KB unreadable ${(seen.unreadable * 100).toFixed(0)}% ${seen.transport}`) +
+                `backlog ${(seen.maxBacklogBytes / 1000).toFixed(0)} KB unreadable ${(seen.unreadable * 100).toFixed(0)}% ${seen.transport}` +
+                (seen.typing ? ` guessed ${seen.typing.right} right ${seen.typing.wrong} wrong` : "")) +
               (late ? ` LATE ${seen.link.maxLateMs} ms` : ""),
           );
           break;

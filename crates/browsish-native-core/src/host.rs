@@ -1961,6 +1961,8 @@ pub fn server_msg_to_js_event(msg: &ServerMessage) -> Option<Value> {
         // Rendering-only messages stay 100% in native Rust + Metal GPU!
         ServerMessage::HelloAck { .. }
         | ServerMessage::DefineFont { .. }
+        | ServerMessage::DefineAlphabet { .. }
+        | ServerMessage::InputAck { .. }
         | ServerMessage::DefineImage { .. }
         | ServerMessage::DefineDisplayList { .. }
         | ServerMessage::EvictResources { .. }

@@ -6,6 +6,7 @@ mod element_inspect;
 mod font_subsetter;
 mod keys;
 mod oopif;
+mod presses;
 mod reference_frames;
 mod scene_resources;
 mod session_sink;
@@ -22,7 +23,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use bvs_proto::{
     A11yActionKind, BVS_MAGIC, BVS_VERSION, ClientMessage, CursorKind, CursorRegion, KeyKind,
-    MSG_AUDIO_CHUNK, MSG_CONFIGURE_EXTERNAL_VIDEO, MSG_DEFINE_DISPLAY_LIST, MSG_DEFINE_FONT,
+    MSG_AUDIO_CHUNK, MSG_CONFIGURE_EXTERNAL_VIDEO, MSG_DEFINE_ALPHABET, MSG_DEFINE_DISPLAY_LIST,
+    MSG_DEFINE_FONT,
     MSG_DEFINE_IMAGE, MSG_EVICT_RESOURCES, MSG_PRESENT_EXTERNAL_TEXTURE, MSG_SCENE_FRAME,
     MSG_UPDATE_EXTERNAL_TEXTURE, NavActionKind, PointerKind, Rect, SelectOptionItem,
     ServerMessage, content_id, encode_server_message,
@@ -32,10 +34,12 @@ pub use display::BrowserDisplay;
 use font_subsetter::FontSubsetter;
 use futures_util::{SinkExt, StreamExt};
 use keys::{cdp_modifiers, typed_text, virtual_key_code};
-use oopif::OopifComposer;
+use oopif::{OopifComposer, RendererScene};
 use serde_json::{Value, json};
-pub use session_sink::{ClientKnownResources, PageScope, SessionSink, SubscriberFilter};
-use session_sink::{SCROLL_ACK_WITHOUT_SCENE_MS, now_epoch_ms};
+pub use session_sink::{
+    ClientKnownResources, PageScope, SessionSink, SubscriberFilter, Understands,
+};
+use session_sink::{INPUT_ACK_DELAY_MS, SCROLL_ACK_WITHOUT_SCENE_MS, now_epoch_ms};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -332,6 +336,15 @@ impl Drop for CdpProxyHandle {
     }
 }
 
+/// A viewer's input that Chromium has been given, by the id of the CDP call that gave it: the
+/// viewer learns when Chromium has handled it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AwaitedInput {
+    Scroll { client_id: u64, seq: u64 },
+    /// A key press or a click.
+    Press { client_id: u64, seq: u64 },
+}
+
 /// Drives a patched Chromium tab, either:
 /// - Out-of-process (`spawn` / `spawn_with_args`): child `headless_shell`, localhost CDP WebSocket, `AF_UNIX` BVS socket
 /// - In-process (`from_in_process`): shared `HeadlessBrowser`, in-process `DevToolsAgentHost`, sandbox-safe Mojo `BrowsishBvsSink`
@@ -342,7 +355,7 @@ pub struct ChromiumSession {
     sink: Arc<SessionSink>,
     font_subsetter: Arc<Mutex<FontSubsetter>>,
     cdp: Cdp,
-    pending_scroll_acks: Arc<Mutex<HashMap<u64, (u64, u64)>>>,
+    awaited_inputs: Arc<Mutex<HashMap<u64, AwaitedInput>>>,
     cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>>,
     meta_state: Arc<Mutex<PageMetaState>>,
     /// Viewport the client last asked for, in CSS pixels.
@@ -650,7 +663,7 @@ impl ChromiumSession {
             .spawn()?;
 
         let acked_input_seq = Arc::new(AtomicU64::new(0));
-        let pending_scroll_acks: Arc<Mutex<HashMap<u64, (u64, u64)>>> =
+        let awaited_inputs: Arc<Mutex<HashMap<u64, AwaitedInput>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let font_subsetter = Arc::new(Mutex::new(FontSubsetter::new()));
         let oopif_composer = Arc::new(Mutex::new(OopifComposer::default()));
@@ -747,7 +760,7 @@ impl ChromiumSession {
         let reader_pending_dl = Arc::clone(&pending_downloads);
         let reader_downloads = downloads.clone();
         let reader_ack = Arc::clone(&acked_input_seq);
-        let reader_pending = Arc::clone(&pending_scroll_acks);
+        let reader_pending = Arc::clone(&awaited_inputs);
         let cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>> = Arc::new(Mutex::new(Vec::new()));
         let reader_cdp_proxies = Arc::clone(&cdp_proxies);
         let ui_event_tx: Arc<Mutex<Option<(u32, mpsc::UnboundedSender<Value>)>>> =
@@ -783,7 +796,7 @@ impl ChromiumSession {
             sink,
             font_subsetter,
             cdp,
-            pending_scroll_acks,
+            awaited_inputs,
             cdp_proxies,
             meta_state,
             last_viewport: Arc::new(Mutex::new((0, 0))),
@@ -834,7 +847,7 @@ impl ChromiumSession {
         C: FnOnce() + Send + Sync + 'static,
     {
         let acked_input_seq = Arc::new(AtomicU64::new(0));
-        let pending_scroll_acks: Arc<Mutex<HashMap<u64, (u64, u64)>>> =
+        let awaited_inputs: Arc<Mutex<HashMap<u64, AwaitedInput>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let font_subsetter = Arc::new(Mutex::new(FontSubsetter::new()));
         let oopif_composer = Arc::new(Mutex::new(OopifComposer::default()));
@@ -859,7 +872,7 @@ impl ChromiumSession {
             spawn_a11y_publisher(cdp.clone(), Arc::clone(&sink), cursor_regions_tx.clone());
 
         let (cdp_in_tx, mut cdp_in_rx) = mpsc::unbounded_channel::<String>();
-        let reader_pending = Arc::clone(&pending_scroll_acks);
+        let reader_pending = Arc::clone(&awaited_inputs);
         let reader_ack = Arc::clone(&acked_input_seq);
         let cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>> = Arc::new(Mutex::new(Vec::new()));
         let reader_cdp_proxies = Arc::clone(&cdp_proxies);
@@ -935,7 +948,7 @@ impl ChromiumSession {
             sink,
             font_subsetter,
             cdp,
-            pending_scroll_acks,
+            awaited_inputs,
             cdp_proxies,
             meta_state,
             last_viewport: Arc::new(Mutex::new((0, 0))),
@@ -1471,12 +1484,12 @@ impl ChromiumSession {
                 }
             },
             ClientMessage::PointerEvent {
+                seq,
                 kind,
                 button,
                 x,
                 y,
                 modifiers,
-                ..
             } => {
                 // Unpack client-side metadata from the `button` byte while remaining
                 // 100% compatible with raw protocol clients that send plain 0/1/2:
@@ -1677,18 +1690,25 @@ impl ChromiumSession {
                         _ => "none",
                     },
                 };
-                self.send_cdp(
-                    "Input.dispatchMouseEvent",
-                    json!({
-                        "type": event_type,
-                        "x": x,
-                        "y": y,
-                        "button": btn,
-                        "buttons": buttons,
-                        "clickCount": click_count,
-                        "modifiers": cdp_modifiers(modifiers),
-                    }),
-                );
+                let mut params = json!({
+                    "type": event_type,
+                    "x": x,
+                    "y": y,
+                    "button": btn,
+                    "buttons": buttons,
+                    "clickCount": click_count,
+                    "modifiers": cdp_modifiers(modifiers),
+                });
+                if kind == PointerKind::Down {
+                    params["timestamp"] = json!(self.sink.note_press(client_id, seq));
+                }
+                let cdp_id = self.send_cdp("Input.dispatchMouseEvent", params);
+                if kind == PointerKind::Down {
+                    self.awaited_inputs
+                        .lock()
+                        .unwrap()
+                        .insert(cdp_id, AwaitedInput::Press { client_id, seq });
+                }
                 if kind == PointerKind::Down
                     && raw_button == 0
                     && click_count == 1
@@ -1855,19 +1875,19 @@ impl ChromiumSession {
                         "deltaY": delta_y,
                     }),
                 );
-                self.pending_scroll_acks
+                self.awaited_inputs
                     .lock()
                     .unwrap()
-                    .insert(cdp_id, (client_id, seq));
+                    .insert(cdp_id, AwaitedInput::Scroll { client_id, seq });
                 let _ = self.a11y_trigger_tx.send(());
             }
             ClientMessage::KeyEvent {
+                seq,
                 kind,
                 modifiers,
                 code,
                 key,
                 text,
-                ..
             } => {
                 let has_cmd_or_ctrl = (modifiers & (2 | 8)) != 0;
                 let has_shift = (modifiers & 1) != 0;
@@ -1964,9 +1984,20 @@ impl ChromiumSession {
                 if !commands.is_empty() {
                     params["commands"] = json!(commands);
                 }
-                self.send_cdp("Input.dispatchKeyEvent", params);
-                if kind == KeyKind::Up {
-                    let _ = self.a11y_trigger_tx.send(());
+                if kind == KeyKind::Down {
+                    params["timestamp"] = json!(self.sink.note_press(client_id, seq));
+                }
+                let cdp_id = self.send_cdp("Input.dispatchKeyEvent", params);
+                match kind {
+                    KeyKind::Down => {
+                        self.awaited_inputs
+                            .lock()
+                            .unwrap()
+                            .insert(cdp_id, AwaitedInput::Press { client_id, seq });
+                    }
+                    KeyKind::Up => {
+                        let _ = self.a11y_trigger_tx.send(());
+                    }
                 }
             }
             ClientMessage::ClipboardPaste { text } => {
@@ -2920,7 +2951,7 @@ fn spawn_a11y_publisher(
 #[allow(clippy::too_many_arguments)]
 fn handle_cdp_incoming(
     txt: &str,
-    pending_scroll_acks: &Mutex<HashMap<u64, (u64, u64)>>,
+    awaited_inputs: &Mutex<HashMap<u64, AwaitedInput>>,
     acked_input_seq: &AtomicU64,
     cdp_proxies: &Arc<Mutex<Vec<CdpProxySubscriber>>>,
     meta_state: &Arc<Mutex<PageMetaState>>,
@@ -2937,17 +2968,27 @@ fn handle_cdp_incoming(
         return;
     };
     if let Some(cdp_id) = val.get("id").and_then(Value::as_u64) {
-        if let Some((client_id, input_seq)) = pending_scroll_acks.lock().unwrap().remove(&cdp_id) {
-            if client_id == 0 {
-                acked_input_seq.fetch_max(input_seq, Ordering::Relaxed);
-            } else {
-                sink.note_client_scroll_ack(client_id, input_seq, now_epoch_ms());
+        let awaited = awaited_inputs.lock().unwrap().remove(&cdp_id);
+        match awaited {
+            Some(AwaitedInput::Scroll { client_id: 0, seq }) => {
+                acked_input_seq.fetch_max(seq, Ordering::Relaxed);
+            }
+            Some(AwaitedInput::Scroll { client_id, seq }) => {
+                sink.note_client_scroll_ack(client_id, seq, now_epoch_ms());
                 let sink = Arc::clone(sink);
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(SCROLL_ACK_WITHOUT_SCENE_MS)).await;
                     sink.send_unsent_scroll_acks(now_epoch_ms());
                 });
             }
+            Some(AwaitedInput::Press { client_id, seq }) => {
+                let sink = Arc::clone(sink);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(INPUT_ACK_DELAY_MS)).await;
+                    sink.send_input_ack(client_id, seq);
+                });
+            }
+            None => {}
         }
         cdp.complete(cdp_id, &val);
         let mut proxies = cdp_proxies.lock().unwrap();
@@ -3368,6 +3409,31 @@ fn process_bvs_envelope(
                 }
             }
         }
+        MSG_DEFINE_ALPHABET => {
+            if let Ok(ServerMessage::DefineAlphabet {
+                alphabet_id,
+                mut font_id,
+                size,
+                mut glyphs,
+            }) = bvs_proto::decode_server_message(raw_envelope)
+            {
+                let processed = font_subsetter
+                    .lock()
+                    .unwrap()
+                    .process_alphabet(conn_id, &mut font_id, &mut glyphs);
+                let Some(font_update) = processed else {
+                    tracing::warn!(alphabet_id, "alphabet of a font Chromium has not sent");
+                    return;
+                };
+                if let Some(font) = font_update {
+                    sink.emit_font(font_id, encode_server_message(&font));
+                }
+                let alphabet =
+                    ServerMessage::DefineAlphabet { alphabet_id, font_id, size, glyphs };
+                sink.emit_alphabet(alphabet_id, font_id, encode_server_message(&alphabet));
+            }
+            return;
+        }
         MSG_EVICT_RESOURCES => {
             if let Ok(ServerMessage::EvictResources {
                 fonts,
@@ -3443,6 +3509,7 @@ fn process_bvs_envelope(
                     clear_color,
                     scroll_nodes,
                     layers,
+                    text_caret,
                     ..
                 }) => {
                     let ack = acked_input_seq.load(Ordering::Relaxed);
@@ -3451,12 +3518,15 @@ fn process_bvs_envelope(
                         c.update_scene(
                             embed_token_id,
                             conn_id,
-                            viewport_w,
-                            viewport_h,
-                            dpr,
-                            clear_color,
-                            scroll_nodes,
-                            layers,
+                            RendererScene {
+                                viewport_w,
+                                viewport_h,
+                                dpr,
+                                clear_color,
+                                scroll_nodes,
+                                layers,
+                                text_caret,
+                            },
                         );
                         c.compose(ack)
                     };

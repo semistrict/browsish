@@ -715,6 +715,8 @@ pub enum ServerMessage {
         clear_color: u32,
         scroll_nodes: Vec<ScrollNode>,
         layers: Vec<LayerQuad>,
+        /// Where typing goes on, when a viewer can tell what the next letter will look like.
+        text_caret: Option<TextCaret>,
     },
     PageMeta {
         url: String,
@@ -812,6 +814,20 @@ pub enum ServerMessage {
     /// a `PageWithheld { withheld: false }`, it gets nothing of the page.
     PageWithheld {
         withheld: bool,
+    },
+    /// The glyphs of the characters a viewer may draw ahead of the page (see [`TextCaret`]), in
+    /// `font_id` at `size` CSS px. Sent only to viewers that ask for it (`typing=1`).
+    DefineAlphabet {
+        alphabet_id: u64,
+        font_id: u64,
+        size: f32,
+        glyphs: Vec<AlphabetGlyph>,
+    },
+    /// Chromium has handled this viewer's key presses and clicks up to `seq` and had time to draw
+    /// what they did.
+    /// Sent only to viewers that ask for it (`typing=1`).
+    InputAck {
+        seq: u64,
     },
     /// Authoritative per-tab Figma-style page markup + tab chat snapshot (UTF-8 JSON payload).
     CollabState {
@@ -1000,6 +1016,49 @@ impl KeyKind {
             _ => None,
         }
     }
+}
+
+/// The caret at the end of the plain text field that has the focus: all a viewer needs
+/// to draw the next letters before the page does (docs/PROTOCOL.md, "Typing ahead"). It says how
+/// long the text is, never what it is. Lengths are CSS px of the viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextCaret {
+    /// Changes when another field gets the focus.
+    pub field_id: u32,
+    /// Length of the text, in UTF-16 units.
+    pub length: u32,
+    /// How many more the field takes, `u32::MAX` if any number.
+    pub room: u32,
+    /// Where the text's box starts. Chromium puts the caret on a whole pixel of it, and then on one
+    /// of the page.
+    pub left: f32,
+    /// Where the text ends, and the next letter starts.
+    pub x: f32,
+    /// The line the next letter goes on, on which the caret is from `top` to `bottom`.
+    pub baseline: f32,
+    pub top: f32,
+    pub bottom: f32,
+    /// The box the text shows in: the field scrolls when it would pass the right edge.
+    pub clip: Rect,
+    pub color: u32,
+    /// Pages hide the caret by making it transparent.
+    pub caret_color: u32,
+    pub letter_spacing: f32,
+    /// The `DefineAlphabet` the letters come from.
+    pub alphabet_id: u64,
+    /// The viewer's last key press or click that the page had handled: its `seq`, 0 if none is
+    /// known. Chromium says when it was made (µs since the Unix epoch), and the server puts there
+    /// which it was of the viewer it sends the scene to.
+    pub last_press: u64,
+}
+
+/// How one character looks in a font at a size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlphabetGlyph {
+    /// A UTF-16 unit.
+    pub character: u16,
+    pub glyph: u16,
+    pub advance: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -7,12 +7,16 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "cc/cc_export.h"
@@ -36,6 +40,7 @@ inline constexpr uint8_t kMsgAudioChunk = 0x0C;
 inline constexpr uint8_t kMsgRendererScene = 0x0D;
 inline constexpr uint8_t kMsgConfigureExternalVideo = 0x14;
 inline constexpr uint8_t kMsgPresentExternalTexture = 0x15;
+inline constexpr uint8_t kMsgDefineAlphabet = 0x19;
 
 // ExternalTexture codecs (matches bvs_proto::TextureCodec)
 inline constexpr uint8_t kTexRgba8888 = 0;
@@ -146,6 +151,34 @@ struct LayerQuadData {
 struct FontAxisData {
   uint32_t tag = 0;
   float value = 0.0f;
+};
+
+// The caret at the end of the plain text field that has the focus (bvs_proto::TextCaret). Lengths
+// are CSS px of the viewport.
+struct TextCaretData {
+  uint32_t field_id = 0;
+  uint32_t length = 0;
+  // How many more UTF-16 units the field takes.
+  uint32_t room = std::numeric_limits<uint32_t>::max();
+  float left = 0.0f;
+  float x = 0.0f;
+  float baseline = 0.0f;
+  float top = 0.0f;
+  float bottom = 0.0f;
+  Rect clip;
+  uint32_t color = 0;
+  uint32_t caret_color = 0;
+  float letter_spacing = 0.0f;
+  uint64_t alphabet_id = 0;
+  // When the last key press or click the page had handled was made, in us since the Unix epoch.
+  uint64_t last_press = 0;
+};
+
+// How one character looks in a font at a size (bvs_proto::AlphabetGlyph).
+struct AlphabetGlyphData {
+  uint16_t character = 0;
+  uint16_t glyph = 0;
+  float advance = 0.0f;
 };
 
 class ByteWriter {
@@ -317,6 +350,17 @@ class CC_EXPORT BvsClient {
                       const uint8_t* data,
                       size_t len);
 
+  bool HasAlphabet(uint64_t alphabet_id);
+  void SendDefineAlphabet(uint64_t alphabet_id,
+                          uint64_t font_id,
+                          float size,
+                          const std::vector<AlphabetGlyphData>& glyphs);
+
+  // The caret of each frame the main thread commits, for the compositor to send with the scene
+  // that shows the frame.
+  void CommitTextCaret(int source_frame_number, std::optional<TextCaretData> caret);
+  std::optional<TextCaretData> TextCaretOfFrame(int source_frame_number);
+
   bool HasImage(uint64_t image_id);
   uint64_t LookupImageAlias(uint32_t sk_unique_id);
   void RecordImageAlias(uint32_t sk_unique_id, uint64_t image_id);
@@ -401,7 +445,8 @@ class CC_EXPORT BvsClient {
                          float dpr,
                          uint32_t clear_color,
                          const std::vector<ScrollNodeData>& scroll_nodes,
-                         const std::vector<LayerQuadData>& layers);
+                         const std::vector<LayerQuadData>& layers,
+                         const std::optional<TextCaretData>& text_caret);
 
  private:
   explicit BvsClient(int layer_tree_id);
@@ -419,6 +464,9 @@ class CC_EXPORT BvsClient {
   std::mutex mu_;
   int fd_ = -1;
   std::unordered_set<uint64_t> sent_fonts_;
+  std::unordered_set<uint64_t> sent_alphabets_;
+  // By source frame number, oldest first.
+  std::deque<std::pair<int, std::optional<TextCaretData>>> committed_carets_;
   std::unordered_set<uint64_t> sent_images_;
   std::unordered_map<uint32_t, uint64_t> image_aliases_;
   std::unordered_map<uint64_t, uint64_t> sent_dl_hashes_;

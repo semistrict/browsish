@@ -32,7 +32,7 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use base64::Engine as _;
 use bvs_producer_chromium::{
-    BrowserDisplay, ChromiumError, ChromiumSession, ClientKnownResources, DownloadRegistry,
+    BrowserDisplay, ChromiumError, ChromiumSession, ClientKnownResources, DownloadRegistry, Understands,
     DownloadStore, InProcessTabHandle, SubscriberFilter,
 };
 use bvs_producer_synth::SyntheticProducer;
@@ -451,6 +451,7 @@ impl SyntheticRoom {
                 clear_color,
                 scroll_nodes,
                 layers,
+                text_caret,
                 ..
             } = msg
             {
@@ -463,6 +464,7 @@ impl SyntheticRoom {
                     clear_color: *clear_color,
                     scroll_nodes: scroll_nodes.clone(),
                     layers: layers.clone(),
+                    text_caret: *text_caret,
                 };
                 &patched
             } else {
@@ -3208,8 +3210,8 @@ impl SessionExit {
 struct ClientTakes {
     /// `media_split=1`: video and audio come over `/media-stream` instead.
     media_split: bool,
-    /// `patches=1`: a changed display list may come as a patch (see [`bvs_proto::patch`]).
-    patches: bool,
+    /// `patches=1`, `typing=1`.
+    understands: Understands,
 }
 
 impl ClientTakes {
@@ -3219,7 +3221,10 @@ impl ClientTakes {
                 .get(name)
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         };
-        Self { media_split: set("media_split"), patches: set("patches") }
+        Self {
+            media_split: set("media_split"),
+            understands: Understands { patches: set("patches"), typing: set("typing") },
+        }
     }
 
     fn filter(self) -> SubscriberFilter {
@@ -3232,7 +3237,7 @@ impl ClientTakes {
 
     /// What a client that has just connected holds: nothing yet.
     fn known_resources(self) -> Arc<Mutex<ClientKnownResources>> {
-        Arc::new(Mutex::new(ClientKnownResources::new(self.patches)))
+        Arc::new(Mutex::new(ClientKnownResources::new(self.understands)))
     }
 }
 

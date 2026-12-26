@@ -1,55 +1,41 @@
 use std::collections::{HashMap, HashSet};
 
-use bvs_proto::{BlendMode, LayerQuad, LayerQuadKind, Matrix2d, Rect, ScrollNode, ServerMessage};
+use bvs_proto::{
+    BlendMode, LayerQuad, LayerQuadKind, Matrix2d, Rect, ScrollNode, ServerMessage, TextCaret,
+};
 
+/// What one renderer process draws of the page.
 #[derive(Clone)]
 pub struct RendererScene {
-    pub conn_id: u64,
-    pub updated_tick: u64,
     pub viewport_w: f32,
     pub viewport_h: f32,
     pub dpr: f32,
     pub clear_color: u32,
     pub scroll_nodes: Vec<ScrollNode>,
     pub layers: Vec<LayerQuad>,
+    pub text_caret: Option<TextCaret>,
+}
+
+struct LiveScene {
+    conn_id: u64,
+    updated_tick: u64,
+    scene: RendererScene,
 }
 
 /// Composes multi-process Chromium renderer trees (main frame + cross-origin OOPIFs)
 /// into a single unified, Z-ordered pure-vector BVS `SceneFrame`.
 #[derive(Default)]
 pub struct OopifComposer {
-    scenes: HashMap<u64, RendererScene>,
+    scenes: HashMap<u64, LiveScene>,
     tick: u64,
     composed_seq: u64,
 }
 
 impl OopifComposer {
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_scene(
-        &mut self,
-        embed_token_id: u64,
-        conn_id: u64,
-        viewport_w: f32,
-        viewport_h: f32,
-        dpr: f32,
-        clear_color: u32,
-        scroll_nodes: Vec<ScrollNode>,
-        layers: Vec<LayerQuad>,
-    ) {
+    pub fn update_scene(&mut self, embed_token_id: u64, conn_id: u64, scene: RendererScene) {
         self.tick += 1;
-        self.scenes.insert(
-            embed_token_id,
-            RendererScene {
-                conn_id,
-                updated_tick: self.tick,
-                viewport_w,
-                viewport_h,
-                dpr,
-                clear_color,
-                scroll_nodes,
-                layers,
-            },
-        );
+        self.scenes
+            .insert(embed_token_id, LiveScene { conn_id, updated_tick: self.tick, scene });
     }
 
     pub fn remove_connection(&mut self, conn_id: u64) -> bool {
@@ -61,7 +47,7 @@ impl OopifComposer {
     /// Selects the root (main-frame) scene and recursively inlines all embedded OOPIF child scenes.
     pub fn compose(&mut self, ack_input_seq: u64) -> Option<ServerMessage> {
         let root_token = self.select_root_token()?;
-        let root = self.scenes.get(&root_token)?.clone();
+        let root = self.scenes.get(&root_token)?.scene.clone();
 
         let mut out_layers = Vec::with_capacity(root.layers.len() + 8);
         let mut visited = HashSet::new();
@@ -104,6 +90,7 @@ impl OopifComposer {
             clear_color: root.clear_color,
             scroll_nodes: root.scroll_nodes,
             layers: out_layers,
+            text_caret: root.text_caret,
         })
     }
 
@@ -114,7 +101,7 @@ impl OopifComposer {
         // Collect all embed_token_ids referenced as child SurfaceLayers by any live scene.
         let mut referenced_children: HashSet<u64> = HashSet::new();
         for scene in self.scenes.values() {
-            for layer in &scene.layers {
+            for layer in &scene.scene.layers {
                 if let LayerQuadKind::ExternalTexture { surface_id, .. } = layer.kind
                     && self.scenes.contains_key(&surface_id)
                 {
@@ -153,7 +140,7 @@ impl OopifComposer {
         } = layer.kind
             && depth < 6
             && !visited.contains(&surface_id)
-            && let Some(child) = self.scenes.get(&surface_id)
+            && let Some(LiveScene { scene: child, .. }) = self.scenes.get(&surface_id)
         {
             visited.insert(surface_id);
 
@@ -469,12 +456,13 @@ mod tests {
         composer.update_scene(
             child_tok,
             2,
-            300.0,
-            200.0,
-            1.0,
-            0xFF1E_293B,
-            vec![],
-            vec![LayerQuad {
+            RendererScene {
+                viewport_w: 300.0,
+                viewport_h: 200.0,
+                dpr: 1.0,
+                clear_color: 0xFF1E_293B,
+                scroll_nodes: vec![],
+                layers: vec![LayerQuad {
                 layer_id: 10,
                 scroll_id: 0,
                 clip_scroll_id: 0,
@@ -489,18 +477,21 @@ mod tests {
                 backdrop_blur_sigma: 0.0,
                 sticky: None,
             }],
+                text_caret: None,
+            },
         );
 
         // Parent root frame embeds child OOPIF at (100, 50) and a <video> surface at (500, 50)
         composer.update_scene(
             root_tok,
             1,
-            1280.0,
-            800.0,
-            1.0,
-            0xFFFF_FFFF,
-            vec![],
-            vec![
+            RendererScene {
+                viewport_w: 1280.0,
+                viewport_h: 800.0,
+                dpr: 1.0,
+                clear_color: 0xFFFF_FFFF,
+                scroll_nodes: vec![],
+                layers: vec![
                 LayerQuad {
                     layer_id: 1,
                     scroll_id: 0,
@@ -549,6 +540,8 @@ mod tests {
                     sticky: None,
                 },
             ],
+                text_caret: None,
+            },
         );
 
         let ServerMessage::SceneFrame { layers, .. } = composer.compose(42).unwrap() else {
@@ -598,11 +591,12 @@ mod tests {
         composer.update_scene(
             child_tok,
             1,
-            300.0,
-            200.0,
-            1.0,
-            0x0000_0000,
-            vec![
+            RendererScene {
+                viewport_w: 300.0,
+                viewport_h: 200.0,
+                dpr: 1.0,
+                clear_color: 0x0000_0000,
+                scroll_nodes: vec![
                 ScrollNode {
                     scroll_id: 1,
                     parent_scroll_id: 0,
@@ -624,7 +618,7 @@ mod tests {
                     input: None,
                 },
             ],
-            vec![
+                layers: vec![
                 // Nested table layer in child unscrolled space at (10, 200) -> screen (10-20, 200-150) = (-10, 50)
                 LayerQuad {
                     layer_id: 11,
@@ -666,17 +660,20 @@ mod tests {
                     }),
                 },
             ],
+                text_caret: None,
+            },
         );
 
         composer.update_scene(
             root_tok,
             1,
-            800.0,
-            600.0,
-            1.0,
-            0xFFFF_FFFF,
-            vec![],
-            vec![LayerQuad {
+            RendererScene {
+                viewport_w: 800.0,
+                viewport_h: 600.0,
+                dpr: 1.0,
+                clear_color: 0xFFFF_FFFF,
+                scroll_nodes: vec![],
+                layers: vec![LayerQuad {
                 layer_id: 1,
                 scroll_id: 0,
                 clip_scroll_id: 0,
@@ -692,6 +689,8 @@ mod tests {
                 backdrop_blur_sigma: 0.0,
                 sticky: None,
             }],
+                text_caret: None,
+            },
         );
 
         let ServerMessage::SceneFrame { layers, .. } = composer.compose(1).unwrap() else {
@@ -714,12 +713,13 @@ mod tests {
         composer.update_scene(
             child_tok,
             1,
-            300.0,
-            60.0,
-            1.0,
-            0xFFFF_0000,
-            vec![],
-            vec![LayerQuad {
+            RendererScene {
+                viewport_w: 300.0,
+                viewport_h: 60.0,
+                dpr: 1.0,
+                clear_color: 0xFFFF_0000,
+                scroll_nodes: vec![],
+                layers: vec![LayerQuad {
                 layer_id: 21,
                 scroll_id: 0,
                 clip_scroll_id: 0,
@@ -735,6 +735,8 @@ mod tests {
                 backdrop_blur_sigma: 0.0,
                 sticky: None,
             }],
+                text_caret: None,
+            },
         );
 
         // Case 1: Unpinned sticky iframe (scroll_y=50 < start_y=100): keeps document-space clips
@@ -742,11 +744,12 @@ mod tests {
         composer.update_scene(
             root_tok,
             1,
-            800.0,
-            600.0,
-            1.0,
-            0xFFFF_FFFF,
-            vec![ScrollNode {
+            RendererScene {
+                viewport_w: 800.0,
+                viewport_h: 600.0,
+                dpr: 1.0,
+                clear_color: 0xFFFF_FFFF,
+                scroll_nodes: vec![ScrollNode {
                 scroll_id: 1,
                 parent_scroll_id: 0,
                 viewport_rect: Rect::xywh(0.0, 0.0, 800.0, 600.0),
@@ -756,7 +759,7 @@ mod tests {
                 scroll_y: 50.0,
                 input: None,
             }],
-            vec![LayerQuad {
+                layers: vec![LayerQuad {
                 layer_id: 1,
                 scroll_id: 1,
                 clip_scroll_id: 0,
@@ -778,6 +781,8 @@ mod tests {
                     end_y: 500.0,
                 }),
             }],
+                text_caret: None,
+            },
         );
         let ServerMessage::SceneFrame { layers, .. } = composer.compose(1).unwrap() else {
             panic!("expected SceneFrame");
@@ -793,11 +798,12 @@ mod tests {
         composer.update_scene(
             root_tok,
             2,
-            800.0,
-            600.0,
-            1.0,
-            0xFFFF_FFFF,
-            vec![ScrollNode {
+            RendererScene {
+                viewport_w: 800.0,
+                viewport_h: 600.0,
+                dpr: 1.0,
+                clear_color: 0xFFFF_FFFF,
+                scroll_nodes: vec![ScrollNode {
                 scroll_id: 1,
                 parent_scroll_id: 0,
                 viewport_rect: Rect::xywh(0.0, 0.0, 800.0, 600.0),
@@ -807,7 +813,7 @@ mod tests {
                 scroll_y: 200.0,
                 input: None,
             }],
-            vec![LayerQuad {
+                layers: vec![LayerQuad {
                 layer_id: 1,
                 scroll_id: 1,
                 clip_scroll_id: 0,
@@ -829,6 +835,8 @@ mod tests {
                     end_y: 500.0,
                 }),
             }],
+                text_caret: None,
+            },
         );
 
         let ServerMessage::SceneFrame { layers, .. } = composer.compose(2).unwrap() else {

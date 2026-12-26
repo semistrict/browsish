@@ -336,7 +336,8 @@ void EnsureAudioHookRegistered() {
 // scroll nodes, layers, and the optional trailing tables.
 void WriteSceneBody(ByteWriter& w,
                     const std::vector<ScrollNodeData>& scroll_nodes,
-                    const std::vector<LayerQuadData>& layers) {
+                    const std::vector<LayerQuadData>& layers,
+                    const std::optional<TextCaretData>& text_caret = std::nullopt) {
   w.U16(static_cast<uint16_t>(scroll_nodes.size()));
   for (const auto& s : scroll_nodes) {
     w.U32(s.scroll_id);
@@ -372,15 +373,15 @@ void WriteSceneBody(ByteWriter& w,
     w.F32(l.filter_blur_sigma);
     w.F32(l.backdrop_blur_sigma);
   }
-  // Optional trailing tables, each read only by decoders that know it: sticky constraints,
-  // then how each scroll node takes wheel input. A decoder stops at the tables it does not
-  // know, so the sticky table (empty, if need be) is written whenever another follows it.
+  // Optional trailing tables, each read only by decoders that know it: sticky constraints, how
+  // each scroll node takes wheel input, then the text caret. A decoder stops at the tables it
+  // does not know, so the ones before the last one there is are all written (empty, if need be).
   uint16_t sticky_count = 0;
   for (const auto& l : layers) {
     if (l.has_sticky) ++sticky_count;
   }
   const bool has_scroll_inputs = !scroll_nodes.empty();
-  if (sticky_count > 0 || has_scroll_inputs) {
+  if (sticky_count > 0 || has_scroll_inputs || text_caret) {
     w.U16(sticky_count);
     for (size_t i = 0; i < layers.size(); ++i) {
       const auto& l = layers[i];
@@ -393,11 +394,27 @@ void WriteSceneBody(ByteWriter& w,
       w.F32(l.sticky_end_y);
     }
   }
-  if (has_scroll_inputs) {
+  if (has_scroll_inputs || text_caret) {
     w.U16(static_cast<uint16_t>(scroll_nodes.size()));
     for (const auto& s : scroll_nodes) {
       w.U8(s.input_bits);
     }
+  }
+  if (text_caret) {
+    w.U32(text_caret->field_id);
+    w.U32(text_caret->length);
+    w.U32(text_caret->room);
+    w.F32(text_caret->left);
+    w.F32(text_caret->x);
+    w.F32(text_caret->baseline);
+    w.F32(text_caret->top);
+    w.F32(text_caret->bottom);
+    w.WriteRect(text_caret->clip);
+    w.U32(text_caret->color);
+    w.U32(text_caret->caret_color);
+    w.F32(text_caret->letter_spacing);
+    w.U64(text_caret->alphabet_id);
+    w.U64(text_caret->last_press);
   }
 }
 
@@ -714,6 +731,7 @@ bool BvsClient::EnsureConnectedLocked() {
   fd_ = fd;
   // Fresh connection means the peer has no cache entries from this process yet.
   sent_fonts_.clear();
+  sent_alphabets_.clear();
   sent_images_.clear();
   image_aliases_.clear();
   sent_dl_hashes_.clear();
@@ -803,6 +821,56 @@ void BvsClient::SendDefineFont(uint64_t font_id,
   w.U32(static_cast<uint32_t>(len));
   w.Bytes(data, len);
   SendEnvelopeLocked(kMsgDefineFont, w.data());
+}
+
+bool BvsClient::HasAlphabet(uint64_t alphabet_id) {
+  std::lock_guard<std::mutex> lock(mu_);
+  return sent_alphabets_.contains(alphabet_id);
+}
+
+void BvsClient::SendDefineAlphabet(
+    uint64_t alphabet_id,
+    uint64_t font_id,
+    float size,
+    const std::vector<AlphabetGlyphData>& glyphs) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!EnsureConnectedLocked()) return;
+  if (!sent_alphabets_.insert(alphabet_id).second) return;
+
+  ByteWriter w(22 + glyphs.size() * 8);
+  w.U64(alphabet_id);
+  w.U64(font_id);
+  w.F32(size);
+  w.U16(static_cast<uint16_t>(glyphs.size()));
+  for (const auto& g : glyphs) {
+    w.U16(g.character);
+    w.U16(g.glyph);
+    w.F32(g.advance);
+  }
+  SendEnvelopeLocked(kMsgDefineAlphabet, w.data());
+}
+
+void BvsClient::CommitTextCaret(int source_frame_number,
+                                std::optional<TextCaretData> caret) {
+  // Frames wait to be drawn for as long as a new one takes to be ready, so few are ahead of the
+  // one drawn. A page nobody draws (a hidden tab) must not collect them.
+  constexpr size_t kMostFramesAhead = 8;
+  std::lock_guard<std::mutex> lock(mu_);
+  committed_carets_.emplace_back(source_frame_number, std::move(caret));
+  if (committed_carets_.size() > kMostFramesAhead) committed_carets_.pop_front();
+}
+
+std::optional<TextCaretData> BvsClient::TextCaretOfFrame(int source_frame_number) {
+  std::lock_guard<std::mutex> lock(mu_);
+  while (!committed_carets_.empty() &&
+         committed_carets_.front().first < source_frame_number) {
+    committed_carets_.pop_front();
+  }
+  if (committed_carets_.empty() ||
+      committed_carets_.front().first != source_frame_number) {
+    return std::nullopt;
+  }
+  return committed_carets_.front().second;
 }
 
 bool BvsClient::HasImage(uint64_t image_id) {
@@ -1292,7 +1360,8 @@ void BvsClient::SendRendererScene(
     float dpr,
     uint32_t clear_color,
     const std::vector<ScrollNodeData>& scroll_nodes,
-    const std::vector<LayerQuadData>& layers) {
+    const std::vector<LayerQuadData>& layers,
+    const std::optional<TextCaretData>& text_caret) {
   std::lock_guard<std::mutex> lock(mu_);
   if (!EnsureConnectedLocked()) return;
 
@@ -1305,7 +1374,7 @@ void BvsClient::SendRendererScene(
   w.F32(dpr);
   w.U32(clear_color);
 
-  WriteSceneBody(w, scroll_nodes, layers);
+  WriteSceneBody(w, scroll_nodes, layers, text_caret);
 
   // Deduplicate identical RendererScene frames (skipping frame_seq at bytes 8..16)
   // when no visible resource changed, eliminating 60Hz idle churn from culled

@@ -83,6 +83,10 @@ export interface SessionLink {
   close(): void;
 }
 
+/** `kind` of a press, for `key()` and for `pointer()`. */
+const KEY_DOWN = 0;
+const POINTER_DOWN = 1;
+
 /** A link to nowhere, for a session replaying a recording. */
 const DETACHED_LINK: SessionLink = {
   send: () => {},
@@ -480,29 +484,29 @@ export class RemoteSession {
   };
 
   private onLink(event: LinkEvent): void {
+    // Whether the page got what was typed last there is no telling, and what is typed while there
+    // is no connection goes nowhere.
+    this.renderer.typing.reset();
+    this.renderer.markDirty();
+    if (event.type !== "open") this.connected = false;
     switch (event.type) {
       case "open":
         this.onOpen();
         break;
       case "close":
-        this.connected = false;
         this.emit({ type: "status", connected: false, transport: this.transport.kind() });
         break;
       case "fatalClose":
-        this.connected = false;
         this.emit({ type: "fatalClose", code: event.code, reason: event.reason });
         break;
       case "asleep":
-        this.connected = false;
         this.emit({ type: "status", connected: false, transport: this.transport.kind() });
         this.emit({ type: "asleep" });
         break;
       case "sessionConflict":
-        this.connected = false;
         this.emit({ type: "sessionConflict", reason: event.reason });
         break;
       case "sessionTakenOver":
-        this.connected = false;
         this.emit({ type: "sessionTakenOver", reason: event.reason });
         break;
     }
@@ -729,6 +733,7 @@ export class RemoteSession {
     this.scrollWire.reset();
     this.renderer.cancelFling();
     this.renderer.scroll.reset();
+    this.renderer.typing.reset();
     this.renderer.resetViewZoom();
     this.renderer.setMultiplayerScroll(0);
     this.lastScrollSync = {
@@ -769,6 +774,7 @@ export class RemoteSession {
   private pointer(kind: 0 | 1 | 2, button: number, x: number, y: number, modifiers: number): void {
     this.inputSeq += 1n;
     this.transport.send(encodePointerEvent(this.inputSeq, kind, button, x, y, modifiers));
+    if (kind === POINTER_DOWN) this.renderer.typing.click(this.inputSeq);
   }
 
   /**
@@ -792,10 +798,14 @@ export class RemoteSession {
   private key(kind: 0 | 1, modifiers: number, code: string, key: string, text: string): void {
     this.inputSeq += 1n;
     this.transport.send(encodeKeyEvent(this.inputSeq, kind, modifiers, code, key, text));
+    if (kind === KEY_DOWN && this.renderer.typing.key(this.inputSeq, modifiers, key, text)) {
+      this.renderer.markDirty();
+    }
   }
 
   private clipboardPaste(text: string): void {
     this.transport.send(encodeClipboardPaste(text));
+    this.renderer.typing.paste(this.inputSeq + 1n);
   }
 
   private tabCreate(url: string): void {

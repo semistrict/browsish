@@ -763,6 +763,7 @@ mod tests {
                 backdrop_blur_sigma: 0.0,
                 sticky: None,
             }],
+            text_caret: None,
         };
         let scene_frame: Arc<[u8]> = Arc::from(encode_server_message(&scene_msg));
         rec.record_server_message(&scene_msg, Arc::clone(&scene_frame), t0);

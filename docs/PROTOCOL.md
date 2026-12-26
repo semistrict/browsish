@@ -28,6 +28,8 @@ All strings are UTF-8 encoded as `u16 byte_len` followed by `byte_len` bytes.
 | `0x07` | `PageMeta` | URL, title, cursor shape, navigation state |
 | `0x09` | `TabList` | Active tab id + targets (`tab_id u32`, `kind u8`, title, URL, loading, favicon, owning extension id). `kind`: 0 tab, 1 extension popup, 2 extension side panel, 3 offscreen document. The active target is always a tab; clients show only tabs in the tab strip and draw popups and side panels next to the page over their own connections (see below) |
 | `0x16` | `MultiplayerState` | Live multiplayer roster (up to 4 active seats + spectators), shared envelope viewport (`max(w) × max(h + scroll_y)`), and each peer's seat, color, display name, viewport, independent scroll offset (`scroll_y`), live cursor position/shape, buttons, typing flag, and click pulse sequence |
+| `0x19` | `DefineAlphabet` | How printable ASCII looks in a font at a size, with `typing=1` (see [Typing ahead](#typing-ahead)) |
+| `0x1A` | `InputAck` | Chromium has handled this viewer's key presses and clicks up to `seq`, with `typing=1` |
 
 ## Display list patches
 
@@ -118,6 +120,60 @@ Every `SceneFrame` carries `ack_input_seq` plus the server's authoritative `scro
 - While `frame.ack_input_seq < latest_local_scroll_seq`, or for 120 ms after the client last scrolled, the client keeps its local predicted scroll offset (preventing snap-back jitter on high-RTT links).
 - Once `frame.ack_input_seq >= latest_local_scroll_seq` and the client has stopped scrolling, it reconciles directly to the server's authoritative offset.
 - Mid-gesture, it watches for Chromium going its own way (the page cancels the wheel, snaps, or scrolls itself): each packet sent says where it should leave the scroller it moves, and when a scene that acknowledges it finds the scroller more than 48 px and twice the packet's own movement from there, two scenes running, the client shows that scroller where Chromium has it for the rest of the gesture, rather than scrolling on alone and jumping the whole gap when the gesture ends.
+
+## Typing ahead
+
+A key press takes a round trip to show, however little is sent. As with scrolling, the client draws
+what it expects at once and lets the page have the last word. The page's real field stays in
+Chromium: the client draws letters over it, and never holds a copy of the field. A client asks for
+what this takes with `typing=1` on its `/ws` URL.
+
+**What Chromium says.** `SceneFrame` ends, after its scroll input table, with the *text caret* of the
+main frame's process: absent unless an `<input>` or `<textarea>` has the focus with the caret at the
+end of its text, nothing selected or being composed, and a letter put there would leave the others
+where they are and look as it does in the font. So there is none for passwords, centered or
+right-to-left text, `text-transform` and the like, nor in `contenteditable` or cross-process frames.
+
+| Field | Description |
+|---|---|
+| `field_id` | Changes when another field gets the focus |
+| `length`, `room` | Length of its text in UTF-16 units, and how many more it takes. Never the text |
+| `left`, `x` | Where the text's box starts and where the text ends, in CSS px of the viewport. Chromium draws the caret half its width before `x`, on a whole pixel of that box and then of the page |
+| `baseline`, `top`, `bottom` | The line the next letter goes on, and the caret there. (In an empty field it may still be up to a pixel off) |
+| `clip` | The box the text shows in. Nothing is drawn past its right edge, where the field scrolls |
+| `color`, `caret_color`, `letter_spacing`, `alphabet_id` | How to draw the next letter, and the caret |
+| `last_press` | The `seq` of this client's last key press or click that the page had handled |
+
+It is taken on the main thread when a frame is committed, and sent by the compositor with the scene
+of that same commit, so the letters and the caret that says they are there arrive together.
+
+`last_press` is exact. The server gives each press to Chromium with a time of its own; Blink notes
+the time of the last one it handled, and the server finds in its list of presses which it was.
+
+**`DefineAlphabet`** gives, for one font at one size, the glyph and advance of each printable ASCII
+character. It is sent once, before the first scene that names it. The client cannot work this out:
+the fonts it gets hold only the glyphs used so far, without a character map. The server adds the
+alphabet's glyphs to that font's subset first.
+
+**What the client does** (`client/src/renderer/typing.ts`). It keeps the presses the page has not
+handled, and draws what they will do to the field of the latest scene: letters added after its
+caret, and letters taken away by Backspace, if the client knows them because its user typed them.
+- It draws up to the first press whose effect it cannot know: a click, Enter, Tab, an arrow, a
+  shortcut, a paste, a letter that no longer fits. What comes after that one waits for the page to
+  handle it, and is then drawn wherever the caret has gone.
+- A scene says by `last_press` which presses it shows. They go from the list; if the caret is not
+  where they should have left it (by `length`, and by `x` within what kerning can do), the guess was
+  wrong, and the page's own text is all that shows. A paste has no `seq`: while one waits, a caret
+  that is elsewhere proves nothing wrong.
+- `InputAck { seq }` comes 250 ms after Chromium has handled a press, for those that draw nothing,
+  such as a letter the page refuses.
+- After a wrong guess in a field, guesses are made but not shown there until three came true.
+- Letters taken away, and the page's caret, are painted over with the column of the page right of
+  the caret, where the field is empty. What is drawn ahead goes when the scene that has it has
+  compiled, so no frame lacks a letter; it does not show while a scroll is ahead of the server.
+
+Only the viewer who types draws ahead: others see the page. A recording holds no typed text, so a
+replay shows none of it either.
 
 ## Connections
 

@@ -30,7 +30,8 @@ copy_if_changed() {
 echo "==> Applying browsish sources and patches into $SRC"
 
 # Copy Browsish-owned files into Chromium's tree.
-for f in bvs_writer.h bvs_writer.cc bvs_sk_canvas.h bvs_sk_canvas.cc scene_capturer.h scene_capturer.cc; do
+for f in bvs_writer.h bvs_writer.cc bvs_fonts.h bvs_fonts.cc bvs_sk_canvas.h bvs_sk_canvas.cc \
+  scene_capturer.h scene_capturer.cc text_caret.h text_caret.cc; do
   copy_if_changed "$CAP_SRC/$f" "$SRC/cc/browsish/$f"
 done
 
@@ -58,6 +59,9 @@ copy_if_changed "$CAP_SRC/browsish_site_lock.cc" "$SRC/chrome/browser/browsish/b
 copy_if_changed "$CAP_SRC/chrome_browser_main_extra_parts_browsish.h" "$SRC/chrome/browser/browsish/chrome_browser_main_extra_parts_browsish.h"
 copy_if_changed "$CAP_SRC/chrome_browser_main_extra_parts_browsish.cc" "$SRC/chrome/browser/browsish/chrome_browser_main_extra_parts_browsish.cc"
 copy_if_changed "$CAP_SRC/browsish_cursor_hook.h" "$SRC/content/public/browser/browsish_cursor_hook.h"
+
+copy_if_changed "$CAP_SRC/browsish_text_caret.h" "$SRC/third_party/blink/renderer/core/editing/browsish_text_caret.h"
+copy_if_changed "$CAP_SRC/browsish_text_caret.cc" "$SRC/third_party/blink/renderer/core/editing/browsish_text_caret.cc"
 
 # Work out what every patched file should hold, from the pristine sources in Chromium's HEAD, in an
 # index of only those files. What an earlier version of the patches left in the tree does not matter.

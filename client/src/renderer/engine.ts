@@ -56,6 +56,7 @@ import {
   type KineticState,
   type ViewZoomState,
 } from "./touch";
+import { type Glyphs, TypingAhead, type TypingCounts, type TypingOverlay } from "./typing";
 import { computeMultiplayerSceneFit, computeSceneFit, type SceneFit } from "./viewport";
 
 export type RenderMode = "MainThread" | "OffscreenWorker";
@@ -235,9 +236,14 @@ export interface RenderStats {
   tileCacheHits: number;
   tileCacheMisses: number;
   tileCacheSize: number;
+  /** How drawing the letters typed before the page does went. */
+  typing: TypingCounts;
 }
 
 type SceneFrameMsg = Extract<ServerMessage, { kind: "SceneFrame" }>;
+
+/** Of a text caret, in CSS px. */
+const CARET_WIDTH = 1;
 
 const IMAGE_MIME: Record<number, string> = {
   0: "image/png",
@@ -245,6 +251,11 @@ const IMAGE_MIME: Record<number, string> = {
   2: "image/webp",
   3: "image/avif",
 };
+
+/** Where Chromium draws the caret of text that starts at `left` and ends at `x`. */
+function caretAt(x: number, left: number): number {
+  return Math.round(left + Math.round(x - left - CARET_WIDTH / 2));
+}
 
 function toBlendMode(ck: CanvasKit, mode: number) {
   switch (mode) {
@@ -427,6 +438,9 @@ export class BrowsishRenderer {
   private lastLocalScrollMs = 0;
 
   readonly scroll = new ScrollPredictor();
+  readonly typing = new TypingAhead();
+  /** The page right of the caret of `line`: what is behind the letters. One px wide. */
+  private blankColumn: { line: TypingOverlay["line"]; key: string; image: SkImage } | null = null;
   private readonly viewZoom = new ViewZoomController();
   private cssWidth = 0;
   private cssHeight = 0;
@@ -1194,12 +1208,19 @@ export class BrowsishRenderer {
         this.handlePresentExternalTexture(msg);
         break;
       }
+      case "DefineAlphabet":
+        this.typing.defineAlphabet(msg.alphabetId, msg);
+        break;
+      case "InputAck":
+        if (this.typing.acknowledge(msg.seq)) this.dirty = true;
+        break;
       case "SceneFrame": {
         this.latestScene = msg;
         this.sceneFrameCounter += 1;
         this.flushStagedResizedPictures();
         const nowMs = this.host.now();
         this.scroll.syncFromServer(msg.scrollNodes, msg.ackInputSeq, nowMs);
+        this.typing.scene(msg.textCaret);
         // Touch active display lists in Map insertion order (LRU) so background tabs'
         // SkPictures are retained across tab switches without desyncing ClientKnownResources.
         for (const l of msg.layers) {
@@ -1699,6 +1720,7 @@ export class BrowsishRenderer {
       tileCacheHits: this.tileCache.hits,
       tileCacheMisses: this.tileCache.misses,
       tileCacheSize: this.tileCache.size,
+      typing: this.typing.counts,
     };
   }
 
@@ -1920,6 +1942,7 @@ export class BrowsishRenderer {
     this.pictureMeta.clear();
     for (const s of this.stagedResizedPictures.values()) s.pic.delete();
     this.stagedResizedPictures.clear();
+    this.dropBlankColumn();
     for (const i of this.images.values()) i.delete();
     this.imageDeclaredDims.clear();
     for (const tex of this.externalTextures.values()) tex.delete();
@@ -2417,11 +2440,15 @@ export class BrowsishRenderer {
 
   /** Whether nothing waits to be compiled or uploaded. */
   isSettled(): boolean {
+    return this.isCompiled() && this.pendingBitmapUploads.size === 0;
+  }
+
+  /** Whether the latest scene's text is drawn as it came. */
+  private isCompiled(): boolean {
     return (
       this.pendingFonts.size === 0 &&
       this.pendingDisplayLists.size === 0 &&
       this.activeCompile === null &&
-      this.pendingBitmapUploads.size === 0 &&
       this.stagedResizedPictures.size === 0
     );
   }
@@ -2508,6 +2535,8 @@ export class BrowsishRenderer {
     this.frameRasterizedTiles = 0;
     this.prewarmCandidate = null;
     this.drawScene(this.surface.getCanvas(), scene, camera);
+    if (this.isCompiled()) this.typing.settle();
+    this.drawTyping(this.surface.getCanvas(), scene, camera);
     this.surface.flush();
     this.lastCompositeMs = performance.now() - t0;
     if (this.lastCompositeMs > this.peakCompositeMs) {
@@ -2761,6 +2790,128 @@ export class BrowsishRenderer {
     return true;
   }
 
+  private pxPerCss({ cssW, cssH }: CompositeCamera): { x: number; y: number } {
+    return {
+      x: cssW > 0 ? this.canvasEl.width / cssW : this.dpr,
+      y: cssH > 0 ? this.canvasEl.height / cssH : this.dpr,
+    };
+  }
+
+  /** From here on `canvas` is drawn on in CSS px of the scene. */
+  private pointCamera(canvas: Canvas, camera: CompositeCamera): void {
+    const { zoom, fit } = camera;
+    const px = this.pxPerCss(camera);
+    canvas.scale(px.x, px.y);
+    if (zoom.scale !== 1 || zoom.panX !== 0 || zoom.panY !== 0) {
+      canvas.translate(zoom.panX, zoom.panY);
+      canvas.scale(zoom.scale, zoom.scale);
+    }
+    if (fit.offsetX !== 0 || fit.offsetY !== 0) {
+      canvas.translate(fit.offsetX, fit.offsetY);
+    }
+    if (fit.scale !== 1) {
+      canvas.scale(fit.scale, fit.scale);
+    }
+  }
+
+  /** Draws what was typed and `scene`, just drawn, does not show yet. */
+  private drawTyping(canvas: Canvas, scene: SceneFrameMsg, camera: CompositeCamera): void {
+    const overlay = this.typing.overlay();
+    // The caret is where the server's scroll offsets put it.
+    if (!overlay || !this.typefaces.has(overlay.fontId) || this.scroll.isAhead()) return;
+    const ck = this.ck;
+    const { line } = overlay;
+    const { x: pxX, y: pxY } = this.pxPerCss(camera);
+    const { zoom, fit } = camera;
+    const toPxX = (x: number) => (zoom.panX + zoom.scale * (fit.offsetX + fit.scale * x)) * pxX;
+    const toPxY = (y: number) => (zoom.panY + zoom.scale * (fit.offsetY + fit.scale * y)) * pxY;
+
+    canvas.save();
+    // The letters the page will not show, and its caret, give way to what is behind them. In an
+    // empty field the caret is up to a pixel off the line of the text.
+    const left = Math.round(toPxX(caretAt(overlay.erase[0], line.left)));
+    const top = Math.floor(toPxY(line.top - 1));
+    const bottom = Math.ceil(toPxY(line.bottom + 1));
+    const right = Math.ceil(toPxX(Math.max(line.x, caretAt(line.x, line.left)) + CARET_WIDTH));
+    canvas.clipRect(
+      [toPxX(line.clip[0]), toPxY(line.clip[1]), toPxX(line.clip[2]), toPxY(line.clip[3])],
+      ck.ClipOp.Intersect,
+      false,
+    );
+    const font = this.getCachedFont(overlay.fontId, overlay.size);
+    const drawLetters = ({ ids, xs }: Glyphs) => {
+      if (ids.length === 0) return;
+      const positions = Float32Array.from({ length: ids.length * 2 }, (_, i) => (i % 2 ? 0 : xs[i / 2]));
+      const paint = this.applySolidScratchPaint(line.color, true, false, 0, 0);
+      canvas.drawGlyphs(ids, positions, 0, line.baseline, font, paint);
+    };
+
+    const behind = this.blankColumnAt(scene, camera, line, right, top, bottom - top);
+    if (behind) {
+      canvas.save();
+      canvas.clipRect([left, top, right, bottom], ck.ClipOp.Intersect, false);
+      canvas.drawImageRectOptions(
+        behind,
+        [0, 0, 1, bottom - top],
+        [left, top, right, bottom],
+        ck.FilterMode.Nearest,
+        ck.MipmapMode.None,
+        this.applySolidScratchPaint(0xffffffff, false, false, 0, 0),
+      );
+      this.pointCamera(canvas, camera);
+      drawLetters(overlay.kept);
+      canvas.restore();
+    }
+    this.pointCamera(canvas, camera);
+    drawLetters(overlay.added);
+    const caretX = caretAt(overlay.endX, line.left);
+    canvas.drawRect(
+      [caretX, line.top, caretX + CARET_WIDTH, line.bottom],
+      this.applySolidScratchPaint(line.caretColor, false, false, 0, 0),
+    );
+    canvas.restore();
+  }
+
+  /**
+   * The column of `scene` at `x` (canvas px), right of the caret of `line`, where the field is
+   * blank. It is drawn apart: the screen cannot be read back (see `snapshotPng`).
+   */
+  private blankColumnAt(
+    scene: SceneFrameMsg,
+    camera: CompositeCamera,
+    line: TypingOverlay["line"],
+    x: number,
+    top: number,
+    height: number,
+  ): SkImage | null {
+    const key = `${x},${top},${height}`;
+    if (this.blankColumn?.line === line && this.blankColumn.key === key) return this.blankColumn.image;
+    this.dropBlankColumn();
+    const ck = this.ck;
+    const surface = this.safeMakeSurface({
+      width: 1,
+      height,
+      colorType: ck.ColorType.RGBA_8888,
+      alphaType: ck.AlphaType.Premul,
+      colorSpace: ck.ColorSpace.SRGB,
+    });
+    if (!surface) return null;
+    try {
+      const canvas = surface.getCanvas();
+      canvas.translate(-x, -top);
+      this.drawScene(canvas, scene, camera, null, false);
+      this.blankColumn = { line, key, image: surface.makeImageSnapshot() };
+      return this.blankColumn.image;
+    } finally {
+      surface.delete();
+    }
+  }
+
+  private dropBlankColumn(): void {
+    this.blankColumn?.image.delete();
+    this.blankColumn = null;
+  }
+
   /** Draws `scene` onto `canvas`, the size of this one, as `camera` places it. */
   private drawScene(
     canvas: Canvas,
@@ -2771,8 +2922,7 @@ export class BrowsishRenderer {
   ): void {
     const ck = this.ck;
     const { cssW, cssH, zoom, fit } = camera;
-    const pxPerCssX = cssW > 0 ? this.canvasEl.width / cssW : this.dpr;
-    const pxPerCssY = cssH > 0 ? this.canvasEl.height / cssH : this.dpr;
+    const { x: pxPerCssX, y: pxPerCssY } = this.pxPerCss(camera);
     const visTop = this.multiplayerActive ? this.mpScrollY : 0;
     const visBottom = this.multiplayerActive
       ? this.mpScrollY + cssH / (fit.scale > 0 ? fit.scale : 1)
@@ -2792,17 +2942,7 @@ export class BrowsishRenderer {
     } else {
       canvas.clear(this.fillColor4f(scene.clearColor));
     }
-    canvas.scale(pxPerCssX, pxPerCssY);
-    if (!isUnzoomed) {
-      canvas.translate(zoom.panX, zoom.panY);
-      canvas.scale(zoom.scale, zoom.scale);
-    }
-    if (fit.offsetX !== 0 || fit.offsetY !== 0) {
-      canvas.translate(fit.offsetX, fit.offsetY);
-    }
-    if (fit.scale !== 1) {
-      canvas.scale(fit.scale, fit.scale);
-    }
+    this.pointCamera(canvas, camera);
     if (!probe && (zoom.scale < 1 || fit.letterboxed) && scene.viewportW > 0 && scene.viewportH > 0) {
       canvas.clipRect([0, 0, scene.viewportW, scene.viewportH], ck.ClipOp.Intersect, false);
       canvas.drawRect(

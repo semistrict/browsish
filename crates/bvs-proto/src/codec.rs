@@ -32,6 +32,8 @@ pub const MSG_PRESENT_EXTERNAL_TEXTURE: u8 = 0x15;
 pub const MSG_MULTIPLAYER_STATE: u8 = 0x16;
 pub const MSG_PAGE_WITHHELD: u8 = 0x17;
 pub const MSG_COLLAB_STATE: u8 = 0x18;
+pub const MSG_DEFINE_ALPHABET: u8 = 0x19;
+pub const MSG_INPUT_ACK: u8 = 0x1A;
 
 pub const fn is_media_message(msg_type: u8) -> bool {
     matches!(
@@ -63,6 +65,8 @@ const MSG_PRESENCE_UPDATE: u8 = 0x90;
 const MSG_MULTIPLAYER_SCROLL: u8 = 0x91;
 const MSG_COLLAB_ACTION: u8 = 0x92;
 
+/// Size of an encoded `TextCaret`.
+const TEXT_CARET_BYTES: usize = 76;
 const MAX_COLLAB_STATE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COLLAB_ACTION_BYTES: usize = 64 * 1024;
 
@@ -1245,6 +1249,7 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             clear_color,
             scroll_nodes,
             layers,
+            text_caret,
         } => {
             w.u64(*frame_seq);
             w.u64(*ack_input_seq);
@@ -1297,16 +1302,16 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
                 w.f32(l.backdrop_blur_sigma);
             }
             // Optional backward-compatible trailing tables, each read only by decoders that know
-            // it: sticky constraints, then how each scroll node takes wheel input. A decoder
-            // stops at the tables it does not know, so the sticky table (empty, if need be) is
-            // written whenever the scroll input table follows it.
+            // it: sticky constraints, how each scroll node takes wheel input, then the text
+            // caret. A decoder stops at the tables it does not know, so the ones before the last
+            // one there is are all written (empty, if need be).
             let sticky_count = layers.iter().filter(|l| l.sticky.is_some()).count();
             let scroll_inputs: Option<Vec<u8>> = scroll_nodes
                 .iter()
                 .map(|s| s.input.map(ScrollInput::to_bits))
                 .collect();
             let scroll_inputs = scroll_inputs.filter(|bits| !bits.is_empty());
-            if sticky_count > 0 || scroll_inputs.is_some() {
+            if sticky_count > 0 || scroll_inputs.is_some() || text_caret.is_some() {
                 w.u16(sticky_count as u16);
                 for (idx, l) in layers.iter().enumerate() {
                     if let Some(st) = l.sticky {
@@ -1319,11 +1324,28 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
                     }
                 }
             }
-            if let Some(bits) = scroll_inputs {
+            if scroll_inputs.is_some() || text_caret.is_some() {
+                let bits = scroll_inputs.unwrap_or_default();
                 w.u16(bits.len() as u16);
                 for b in bits {
                     w.u8(b);
                 }
+            }
+            if let Some(caret) = text_caret {
+                w.u32(caret.field_id);
+                w.u32(caret.length);
+                w.u32(caret.room);
+                w.f32(caret.left);
+                w.f32(caret.x);
+                w.f32(caret.baseline);
+                w.f32(caret.top);
+                w.f32(caret.bottom);
+                w.rect(caret.clip);
+                w.u32(caret.color);
+                w.u32(caret.caret_color);
+                w.f32(caret.letter_spacing);
+                w.u64(caret.alphabet_id);
+                w.u64(caret.last_press);
             }
             MSG_SCENE_FRAME
         }
@@ -1563,6 +1585,22 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
                 w.u32(p.click_seq);
             }
             MSG_MULTIPLAYER_STATE
+        }
+        ServerMessage::DefineAlphabet { alphabet_id, font_id, size, glyphs } => {
+            w.u64(*alphabet_id);
+            w.u64(*font_id);
+            w.f32(*size);
+            w.u16(glyphs.len() as u16);
+            for g in glyphs {
+                w.u16(g.character);
+                w.u16(g.glyph);
+                w.f32(g.advance);
+            }
+            MSG_DEFINE_ALPHABET
+        }
+        ServerMessage::InputAck { seq } => {
+            w.u64(*seq);
+            MSG_INPUT_ACK
         }
         ServerMessage::PageWithheld { withheld } => {
             w.u8(u8::from(*withheld));
@@ -1853,6 +1891,26 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                     }
                 }
             }
+            let text_caret = if r.remaining() >= TEXT_CARET_BYTES {
+                Some(TextCaret {
+                    field_id: r.u32()?,
+                    length: r.u32()?,
+                    room: r.u32()?,
+                    left: r.f32()?,
+                    x: r.f32()?,
+                    baseline: r.f32()?,
+                    top: r.f32()?,
+                    bottom: r.f32()?,
+                    clip: r.rect()?,
+                    color: r.u32()?,
+                    caret_color: r.u32()?,
+                    letter_spacing: r.f32()?,
+                    alphabet_id: r.u64()?,
+                    last_press: r.u64()?,
+                })
+            } else {
+                None
+            };
             Ok(ServerMessage::SceneFrame {
                 frame_seq,
                 ack_input_seq,
@@ -1862,6 +1920,7 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                 clear_color,
                 scroll_nodes,
                 layers,
+                text_caret,
             })
         }
         MSG_PAGE_META => {
@@ -2094,6 +2153,22 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
                 peers,
             })
         }
+        MSG_DEFINE_ALPHABET => {
+            let alphabet_id = r.u64()?;
+            let font_id = r.u64()?;
+            let size = r.f32()?;
+            let count = r.u16()? as usize;
+            let mut glyphs = Vec::with_capacity(r.checked_cap(count, 8)?);
+            for _ in 0..count {
+                glyphs.push(AlphabetGlyph {
+                    character: r.u16()?,
+                    glyph: r.u16()?,
+                    advance: r.f32()?,
+                });
+            }
+            Ok(ServerMessage::DefineAlphabet { alphabet_id, font_id, size, glyphs })
+        }
+        MSG_INPUT_ACK => Ok(ServerMessage::InputAck { seq: r.u64()? }),
         MSG_PAGE_WITHHELD => Ok(ServerMessage::PageWithheld {
             withheld: r.u8()? != 0,
         }),
@@ -2975,6 +3050,7 @@ mod tests {
                     end_y: 2400.0,
                 }),
             }],
+            text_caret: None,
         };
         let encoded_scene = encode_server_message(&scene);
         let decoded_scene = decode_server_message(&encoded_scene).unwrap();
@@ -3040,6 +3116,7 @@ mod tests {
                     end_y: 20.0,
                 }),
             }],
+            text_caret: None,
         }
     }
 
@@ -3071,6 +3148,80 @@ mod tests {
             panic!("expected a SceneFrame");
         };
         assert!(scroll_nodes.iter().all(|n| n.input.is_none()));
+    }
+
+    fn with_text_caret(scene: ServerMessage) -> ServerMessage {
+        let ServerMessage::SceneFrame {
+            frame_seq,
+            ack_input_seq,
+            viewport_w,
+            viewport_h,
+            dpr,
+            clear_color,
+            scroll_nodes,
+            layers,
+            text_caret: _,
+        } = scene
+        else {
+            panic!("expected a SceneFrame");
+        };
+        ServerMessage::SceneFrame {
+            frame_seq,
+            ack_input_seq,
+            viewport_w,
+            viewport_h,
+            dpr,
+            clear_color,
+            scroll_nodes,
+            layers,
+            text_caret: Some(TextCaret {
+                field_id: 3,
+                length: 12,
+                room: 8,
+                left: 20.5,
+                x: 96.5,
+                baseline: 41.0,
+                top: 28.0,
+                bottom: 44.0,
+                clip: Rect::xywh(20.0, 24.0, 280.0, 24.0),
+                color: 0xFF11_2233,
+                caret_color: 0,
+                letter_spacing: 0.25,
+                alphabet_id: 0xF000_0001_0000_0002,
+                last_press: 41,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_text_caret_follows_the_other_trailing_tables() {
+        for (input, sticky) in [(true, false), (true, true), (false, true), (false, false)] {
+            let scene = with_text_caret(scene_with_scrollers(input, sticky));
+            let encoded = encode_server_message(&scene);
+            assert_eq!(decode_server_message(&encoded).unwrap(), scene, "input {input}, sticky {sticky}");
+
+            // One from before the caret stops at the tables it knows.
+            let (msg_type, payload) = decode_server_envelope(&encoded).unwrap();
+            let cut = &payload[..payload.len() - TEXT_CARET_BYTES];
+            let cut = write_envelope(msg_type, 0, 0, cut);
+            assert_eq!(decode_server_message(&cut).unwrap(), scene_with_scrollers(input, sticky));
+        }
+    }
+
+    #[test]
+    fn roundtrip_what_typing_ahead_needs() {
+        let alphabet = ServerMessage::DefineAlphabet {
+            alphabet_id: 0xF000_0001_0000_0002,
+            font_id: 9,
+            size: 13.333,
+            glyphs: vec![
+                AlphabetGlyph { character: u16::from(b' '), glyph: 1, advance: 3.7 },
+                AlphabetGlyph { character: u16::from(b'a'), glyph: 2, advance: 7.4 },
+            ],
+        };
+        for msg in [alphabet, ServerMessage::InputAck { seq: u64::MAX - 1 }] {
+            assert_eq!(decode_server_message(&encode_server_message(&msg)).unwrap(), msg);
+        }
     }
 
     #[test]

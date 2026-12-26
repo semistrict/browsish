@@ -15,6 +15,8 @@ pub(crate) struct SceneResources {
     pub display_lists: HashSet<u64>,
     /// External textures and video surfaces.
     pub surfaces: HashSet<u64>,
+    /// What the letters typed next look like (see `TextCaret`).
+    pub alphabet: Option<u64>,
 }
 
 /// The resources the encoded `SceneFrame` `scene` draws: its layers' display lists and surfaces,
@@ -25,9 +27,11 @@ pub(crate) fn scene_resources<'a>(
     display_list: impl Fn(u64) -> Option<&'a [u8]>,
 ) -> SceneResources {
     let mut found = SceneResources::default();
-    let Ok(ServerMessage::SceneFrame { layers, .. }) = decode_server_message(scene) else {
+    let Ok(ServerMessage::SceneFrame { layers, text_caret, .. }) = decode_server_message(scene)
+    else {
         return found;
     };
+    found.alphabet = text_caret.map(|caret| caret.alphabet_id);
     let mut pending = Vec::new();
     for layer in &layers {
         match layer.kind {
@@ -112,6 +116,7 @@ pub(crate) mod tests {
                     sticky: None,
                 })
                 .collect(),
+            text_caret: None,
         })
     }
 

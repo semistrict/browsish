@@ -11,12 +11,12 @@
 #include <vector>
 
 #include "base/strings/string_number_conversions.h"
+#include "cc/browsish/bvs_fonts.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkColorFilter.h"
 #include "third_party/skia/include/core/SkColorSpace.h"
 #include "third_party/skia/include/core/SkData.h"
 #include "third_party/skia/include/core/SkFont.h"
-#include "third_party/skia/include/core/SkFontArguments.h"
 #include "third_party/skia/include/core/SkImage.h"
 #include "third_party/skia/include/core/SkImageFilter.h"
 #include "third_party/skia/include/core/SkImageInfo.h"
@@ -527,48 +527,6 @@ void BvsSkCanvas::WritePathData(const SkPath& path) {
   }
 }
 
-uint64_t BvsSkCanvas::EnsureFontSent(SkTypeface* typeface) {
-  if (!typeface) return 0;
-  uint64_t font_id =
-      0xF000000000000000ULL | (ProcessNamespace28() << 32) |
-      static_cast<uint64_t>(typeface->uniqueID());
-  if (client_->HasFont(font_id)) {
-    return font_id;
-  }
-
-  int ttc_index = 0;
-  std::unique_ptr<SkStreamAsset> stream = typeface->openStream(&ttc_index);
-  if (!stream || !stream->hasLength() || stream->getLength() == 0) {
-    return 0;
-  }
-
-  std::vector<uint8_t> data(stream->getLength());
-  size_t got = stream->read(data.data(), data.size());
-  data.resize(got);
-  if (data.empty()) return 0;
-
-  SkString family;
-  typeface->getFamilyName(&family);
-
-  std::vector<FontAxisData> axes;
-  int axis_count = typeface->getVariationDesignPosition({});
-  if (axis_count > 0) {
-    std::vector<SkFontArguments::VariationPosition::Coordinate> coords(
-        static_cast<size_t>(axis_count));
-    int actual = typeface->getVariationDesignPosition(coords);
-    for (int i = 0; i < actual; ++i) {
-      axes.push_back(FontAxisData{coords[static_cast<size_t>(i)].axis,
-                                  coords[static_cast<size_t>(i)].value});
-    }
-  }
-
-  client_->SendDefineFont(
-      font_id, static_cast<uint32_t>(ttc_index),
-      std::string_view(family.c_str(), family.size()), axes, data.data(),
-      data.size());
-  return font_id;
-}
-
 uint64_t BvsSkCanvas::EnsureImageSent(const SkImage* image) {
   if (!image) return 0;
   BvsClient& client = *client_;
@@ -980,7 +938,7 @@ void BvsSkCanvas::onDrawGlyphRunList(const sktext::GlyphRunList& glyph_run_list,
     const auto positions = run.positions();
     if (glyphs.empty() || glyphs.size() != positions.size()) continue;
 
-    uint64_t font_id = EnsureFontSent(run.font().getTypeface());
+    uint64_t font_id = EnsureFontSent(*client_, run.font().getTypeface());
     const float font_size = run.font().getSize();
     const size_t total = glyphs.size();
 

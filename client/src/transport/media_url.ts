@@ -35,6 +35,7 @@ export function viewerSocketUrl(
     if (takes.mediaSplit) parsed.searchParams.set("media_split", "1");
     if (takes.imagesKey) parsed.searchParams.set("images", takes.imagesKey);
     parsed.searchParams.set("patches", "1");
+    parsed.searchParams.set("typing", "1");
     return parsed.toString();
   } catch {
     return rawWsUrl;

@@ -9,6 +9,7 @@ use bvs_proto::{
 };
 
 use crate::display_list_version::DisplayListVersion;
+use crate::presses::Presses;
 use crate::scene_resources::{SceneResources, scene_resources};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
@@ -31,11 +32,12 @@ fn send_droppable(tx: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>) -> bool {
     }
 }
 
+fn since_epoch() -> Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
+}
+
 pub(crate) fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    since_epoch().as_millis() as u64
 }
 
 /// Tracks which content-addressed resources a connected WebSocket client already holds
@@ -46,15 +48,43 @@ pub struct ClientKnownResources {
     pub images: HashSet<u64>,
     pub display_lists: HashMap<u64, Arc<DisplayListVersion>>,
     pub external_textures: HashMap<u64, u64>,
+    /// Alphabets by id, each with the hash of the frame that defined it.
+    alphabets: HashMap<u64, u64>,
+    understands: Understands,
+}
+
+/// The messages a client must ask for, since older ones do not know them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Understands {
     /// A display list the client holds an older version of may come as a patch (see
     /// [`bvs_proto::patch`]).
-    takes_patches: bool,
+    pub patches: bool,
+    /// The client draws what its user types before the page does: `DefineAlphabet`, `InputAck`.
+    pub typing: bool,
 }
 
 impl ClientKnownResources {
     /// Those of a client that has just connected.
-    pub fn new(takes_patches: bool) -> Self {
-        Self { takes_patches, ..Self::default() }
+    pub fn new(understands: Understands) -> Self {
+        Self { understands, ..Self::default() }
+    }
+
+    /// Enqueues an alphabet unless the client holds it or would not know what to do with it.
+    /// Returns `false` if it could not be sent.
+    fn send_alphabet(
+        &mut self,
+        tx: &mpsc::Sender<Vec<u8>>,
+        alphabet_id: u64,
+        alphabet: &Alphabet,
+    ) -> bool {
+        if !self.understands.typing || self.alphabets.get(&alphabet_id) == Some(&alphabet.hash) {
+            return !tx.is_closed();
+        }
+        let sent = send_required(tx, alphabet.frame.clone());
+        if sent {
+            self.alphabets.insert(alphabet_id, alphabet.hash);
+        }
+        sent
     }
 
     /// Enqueues `version` of a display list unless the client holds it. Returns `false` if it
@@ -70,7 +100,7 @@ impl ClientKnownResources {
             return !tx.is_closed();
         }
         let frame = match held {
-            Some(held) if self.takes_patches => version.frame_after(held),
+            Some(held) if self.understands.patches => version.frame_after(held),
             _ => version.frame().to_vec(),
         };
         let sent = send_required(tx, frame);
@@ -138,9 +168,17 @@ impl ActiveSubscriber {
     }
 }
 
+/// An encoded `DefineAlphabet`.
+struct Alphabet {
+    font_id: u64,
+    hash: u64,
+    frame: Vec<u8>,
+}
+
 #[derive(Default)]
 struct SessionSnapshot {
     fonts: HashMap<u64, (u64, Vec<u8>)>,
+    alphabets: HashMap<u64, Alphabet>,
     images: HashMap<u64, Vec<u8>>,
     display_lists: HashMap<u64, Arc<DisplayListVersion>>,
     dl_last_sent_ms: HashMap<u64, u64>,
@@ -169,12 +207,18 @@ struct SessionSnapshot {
     client_scroll_acks: HashMap<u64, u64>,
     /// When each client's latest scroll acknowledgement came, if no scene has carried it since.
     unsent_scroll_acks: HashMap<u64, u64>,
+    presses: Presses,
 }
 
 /// How long an acknowledged scroll waits for a scene to carry the acknowledgement before the
 /// latest scene is sent again with it: a scroll that moved nothing (the page cancelled it)
 /// draws nothing, and the viewer, which scrolled at once, must still learn where Chromium is.
 pub const SCROLL_ACK_WITHOUT_SCENE_MS: u64 = 50;
+
+/// How long after Chromium has handled a key press or a click the viewer is told so: a page that
+/// shows what it did has drawn it by then, and one that has not will not (it refused the letter, or
+/// shows something else), so the viewer stops showing its guess.
+pub const INPUT_ACK_DELAY_MS: u64 = 250;
 
 /// The `frame_seq` of an encoded BVS `SceneFrame`.
 fn scene_frame_seq(frame: &[u8]) -> Option<u64> {
@@ -208,20 +252,49 @@ fn stamp_scene_ack(frame: &[u8], ack: u64) -> Vec<u8> {
     frame.to_vec()
 }
 
-fn scene_for_subscriber(snap: &SessionSnapshot, sub: &ActiveSubscriber, frame: &[u8]) -> Vec<u8> {
-    if sub.client_id == 0 {
-        return frame.to_vec();
+/// Says in an encoded `SceneFrame`, if it has a text caret, which press of `client_id` is the last
+/// it shows, in place of when the last of anyone's was made.
+fn stamp_last_press(frame: Vec<u8>, presses: &Presses, client_id: u64) -> Vec<u8> {
+    match decode_server_message(&frame) {
+        Ok(mut scene @ ServerMessage::SceneFrame { text_caret: Some(_), .. }) => {
+            if let ServerMessage::SceneFrame { text_caret: Some(caret), .. } = &mut scene {
+                caret.last_press = presses.last_of(client_id, caret.last_press);
+            }
+            encode_server_message(&scene)
+        }
+        _ => frame,
     }
-    let ack = snap.client_scroll_acks.get(&sub.client_id).copied().unwrap_or(0);
-    stamp_scene_ack(frame, ack)
+}
+
+fn scene_for_subscriber(snap: &SessionSnapshot, sub: &ActiveSubscriber, frame: &[u8]) -> Vec<u8> {
+    let frame = if sub.client_id == 0 {
+        frame.to_vec()
+    } else {
+        let ack = snap.client_scroll_acks.get(&sub.client_id).copied().unwrap_or(0);
+        stamp_scene_ack(frame, ack)
+    };
+    if sub.known.lock().unwrap().understands.typing {
+        stamp_last_press(frame, &snap.presses, sub.client_id)
+    } else {
+        frame
+    }
 }
 
 fn withheld_frame(withheld: bool) -> Vec<u8> {
     encode_server_message(&ServerMessage::PageWithheld { withheld })
 }
 
-fn snapshot_display_list(snap: &SessionSnapshot, id: u64) -> Option<&[u8]> {
-    snap.display_lists.get(&id).map(|version| version.frame())
+impl SessionSnapshot {
+    /// The resources the encoded `SceneFrame` `scene` needs.
+    fn needed_by(&self, scene: &[u8]) -> SceneResources {
+        let mut needed = scene_resources(scene, |id| {
+            self.display_lists.get(&id).map(|version| version.frame())
+        });
+        if let Some(alphabet) = needed.alphabet.and_then(|id| self.alphabets.get(&id)) {
+            needed.fonts.insert(alphabet.font_id);
+        }
+        needed
+    }
 }
 
 /// Enqueues the snapshot's resources `sub` lacks: only those `only` names when given, else all.
@@ -235,6 +308,11 @@ fn send_resources(snap: &SessionSnapshot, sub: &ActiveSubscriber, only: Option<&
                 && send_required(tx, frame.clone())
             {
                 k.fonts.insert(font_id, *hash);
+            }
+        }
+        for (&alphabet_id, alphabet) in &snap.alphabets {
+            if only.is_none_or(|o| o.alphabet == Some(alphabet_id)) {
+                k.send_alphabet(tx, alphabet_id, alphabet);
             }
         }
         for (&image_id, frame) in &snap.images {
@@ -500,7 +578,7 @@ impl SessionSink {
             let drawn = snap
                 .latest_scene
                 .as_deref()
-                .map(|scene| scene_resources(scene, |id| snapshot_display_list(snap, id)))
+                .map(|scene| snap.needed_by(scene))
                 .unwrap_or_default();
             send_snapshot(snap, &sub, Some(&drawn));
         }
@@ -563,7 +641,7 @@ impl SessionSink {
                 let drawn = drawn_cache.get_or_insert_with(|| {
                     snap.latest_scene
                         .as_deref()
-                        .map(|scene| scene_resources(scene, |id| snapshot_display_list(snap, id)))
+                        .map(|scene| snap.needed_by(scene))
                         .unwrap_or_default()
                 });
                 send_snapshot(snap, s, Some(drawn));
@@ -600,6 +678,39 @@ impl SessionSink {
                 !s.tx.is_closed()
             }
         });
+    }
+
+    /// The alphabet's font must have been emitted before.
+    pub fn emit_alphabet(&self, alphabet_id: u64, font_id: u64, frame: Vec<u8>) {
+        let alphabet = Alphabet { font_id, hash: content_id(&frame), frame };
+        let mut guard = self.state.lock().unwrap();
+        let (snap, subs) = &mut *guard;
+        subs.retain(|s| {
+            if !s.wants_ui() {
+                return !s.tx.is_closed();
+            }
+            s.known.lock().unwrap().send_alphabet(&s.tx, alphabet_id, &alphabet)
+        });
+        snap.alphabets.insert(alphabet_id, alphabet);
+    }
+
+    /// Records that `client_id` pressed a key or clicked, and returns the time to give Chromium for
+    /// it, in seconds since the Unix epoch.
+    pub fn note_press(&self, client_id: u64, seq: u64) -> f64 {
+        let now_us = since_epoch().as_micros() as u64;
+        let made_us = self.state.lock().unwrap().0.presses.note(client_id, seq, now_us);
+        made_us as f64 / 1e6
+    }
+
+    /// Tells `client_id`, if it types ahead, that Chromium has handled its key press or click
+    /// `seq` and that every scene showing what it did has been sent.
+    pub fn send_input_ack(&self, client_id: u64, seq: u64) {
+        let guard = self.state.lock().unwrap();
+        for sub in guard.1.iter().filter(|s| s.client_id == client_id && s.wants_ui()) {
+            if sub.known.lock().unwrap().understands.typing {
+                let _ = send_required(&sub.tx, encode_server_message(&ServerMessage::InputAck { seq }));
+            }
+        }
     }
 
     pub fn emit_image(&self, image_id: u64, frame: Vec<u8>) {
@@ -916,9 +1027,7 @@ impl SessionSink {
             }
             if s.awaiting_scene {
                 s.awaiting_scene = false;
-                let drawn = drawn.get_or_insert_with(|| {
-                    scene_resources(&frame, |id| snapshot_display_list(snap, id))
-                });
+                let drawn = drawn.get_or_insert_with(|| snap.needed_by(&frame));
                 send_resources(snap, s, Some(drawn));
             }
             send_droppable(&s.tx, scene_for_subscriber(snap, s, &frame))
@@ -1039,6 +1148,7 @@ impl SessionSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bvs_proto::{Rect, TextCaret};
 
     #[test]
     fn a_client_that_takes_patches_is_sent_what_changed_since_the_version_it_holds() {
@@ -1061,10 +1171,10 @@ mod tests {
         let sink = SessionSink::new(None);
         let (patched_tx, mut patched_rx) = mpsc::channel(16);
         let (whole_tx, mut whole_rx) = mpsc::channel(16);
-        let known = Arc::new(Mutex::new(ClientKnownResources::new(true)));
+        let known = Arc::new(Mutex::new(ClientKnownResources::new(Understands { patches: true, ..Default::default() })));
         let mut bases = PatchBases::default();
         let sub = sink.attach(patched_tx.clone(), Arc::clone(&known));
-        sink.attach(whole_tx, Arc::new(Mutex::new(ClientKnownResources::new(false))));
+        sink.attach(whole_tx, Arc::new(Mutex::new(ClientKnownResources::default())));
 
         for edit in [1.0, 2.0, 3.0] {
             sink.emit_display_list(DL, version(edit));
@@ -1363,6 +1473,7 @@ mod tests {
             clear_color: 0xFFFF_FFFF,
             scroll_nodes: Vec::new(),
             layers: Vec::new(),
+            text_caret: None,
         };
         sink.emit_scene(encode_server_message(&scene));
 
@@ -1376,6 +1487,115 @@ mod tests {
         };
         assert_eq!(a1, 42);
         assert_eq!(a2, 7);
+    }
+
+    #[test]
+    fn only_a_client_that_types_ahead_is_sent_alphabets_and_key_acknowledgements() {
+        let sink = SessionSink::new(None);
+        let attach = |client_id, typing| {
+            let (tx, rx) = mpsc::channel(16);
+            let known = ClientKnownResources::new(Understands { typing, ..Default::default() });
+            sink.attach_client(
+                client_id,
+                tx,
+                Arc::new(Mutex::new(known)),
+                SubscriberFilter::All,
+                None,
+            );
+            rx
+        };
+        let mut typist = attach(1, true);
+        let mut other_typist = attach(2, true);
+        let mut old = attach(3, false);
+
+        sink.emit_alphabet(7, 70, b"alphabet".to_vec());
+        sink.emit_alphabet(7, 70, b"alphabet".to_vec());
+        assert_eq!(typist.try_recv().unwrap(), b"alphabet");
+        assert!(typist.try_recv().is_err(), "it already holds the alphabet");
+        assert_eq!(other_typist.try_recv().unwrap(), b"alphabet");
+        // The same letters in a font that was given more glyphs, or that of another tab.
+        sink.emit_alphabet(7, 71, b"changed".to_vec());
+        assert_eq!(typist.try_recv().unwrap(), b"changed");
+        assert_eq!(other_typist.try_recv().unwrap(), b"changed");
+
+        sink.send_input_ack(1, 42);
+        sink.send_input_ack(3, 43);
+        assert_eq!(
+            decode_server_message(&typist.try_recv().unwrap()).unwrap(),
+            ServerMessage::InputAck { seq: 42 }
+        );
+        assert!(other_typist.try_recv().is_err());
+        assert!(old.try_recv().is_err());
+
+        assert_eq!(attach(4, true).try_recv().unwrap(), b"changed", "one that connects later");
+    }
+
+    fn scene_with_caret(last_press: u64) -> ServerMessage {
+        ServerMessage::SceneFrame {
+            frame_seq: 1,
+            ack_input_seq: 0,
+            viewport_w: 800.0,
+            viewport_h: 600.0,
+            dpr: 1.0,
+            clear_color: 0xFFFF_FFFF,
+            scroll_nodes: Vec::new(),
+            layers: Vec::new(),
+            text_caret: Some(TextCaret {
+                field_id: 1,
+                length: 0,
+                room: u32::MAX,
+                left: 10.0,
+                x: 10.0,
+                baseline: 22.0,
+                top: 10.0,
+                bottom: 26.0,
+                clip: Rect::xywh(10.0, 8.0, 100.0, 20.0),
+                color: 0xFF00_0000,
+                caret_color: 0xFF00_0000,
+                letter_spacing: 0.0,
+                alphabet_id: 7,
+                last_press,
+            }),
+        }
+    }
+
+    #[test]
+    fn each_typist_is_told_which_of_its_own_presses_a_scene_shows() {
+        let sink = SessionSink::new(None);
+        let attach = |client_id| {
+            let (tx, rx) = mpsc::channel(16);
+            let known = ClientKnownResources::new(Understands { typing: true, ..Default::default() });
+            let known = Arc::new(Mutex::new(known));
+            sink.attach_client(client_id, tx, known, SubscriberFilter::All, None);
+            rx
+        };
+        let last_press = |rx: &mut mpsc::Receiver<Vec<u8>>| {
+            match decode_server_message(&rx.try_recv().unwrap()).unwrap() {
+                ServerMessage::SceneFrame { text_caret: Some(caret), .. } => caret.last_press,
+                other => panic!("expected a scene with a caret, not {other:?}"),
+            }
+        };
+        let (mut one, mut two) = (attach(1), attach(2));
+        sink.note_press(1, 10);
+        let shown = sink.note_press(2, 70);
+        sink.note_press(1, 11);
+
+        let made_us = (shown * 1e6).round() as u64;
+        sink.emit_scene(encode_server_message(&scene_with_caret(made_us)));
+        assert_eq!((last_press(&mut one), last_press(&mut two)), (10, 70));
+        assert_eq!(last_press(&mut attach(1)), 10, "one that connects later");
+    }
+
+    #[test]
+    fn a_scene_needs_its_alphabet_and_the_font_of_it() {
+        let mut snap = SessionSnapshot::default();
+        for (id, font_id) in [(7, 70), (8, 80)] {
+            snap.alphabets.insert(id, Alphabet { font_id, hash: id, frame: Vec::new() });
+        }
+        let scene = encode_server_message(&scene_with_caret(0));
+        let needed = snap.needed_by(&scene);
+        assert_eq!(needed.alphabet, Some(7));
+        assert_eq!(needed.fonts, HashSet::from([70]));
     }
 
     #[test]
@@ -1399,6 +1619,7 @@ mod tests {
                 clear_color: 0xFFFF_FFFF,
                 scroll_nodes: Vec::new(),
                 layers: Vec::new(),
+                text_caret: None,
             })
         };
         let ack_of = |frame: Vec<u8>| match decode_server_message(&frame).unwrap() {
@@ -1446,6 +1667,7 @@ mod tests {
             clear_color: 0xFFFF_FFFF,
             scroll_nodes: Vec::new(),
             layers: Vec::new(),
+            text_caret: None,
         };
         sink.emit_scene(encode_server_message(&scene(41)));
         sink.emit_scene(encode_server_message(&scene(42)));
