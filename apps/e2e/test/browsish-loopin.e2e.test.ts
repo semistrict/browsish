@@ -2,13 +2,13 @@
  * The Loopin built into Browsish, end to end: the container bridge's `callLoopin` turns on the
  * real embedded extension in Chromium and signs it in, and a hosted MCP client then uses a tab.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, type BrowserContext, type Page } from "playwright-core";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AgentStateSnapshot } from "@loopin/browser-agent";
 import type { LoopinHostUpdate } from "../../extension/src/browsish-host";
 import type { LoopinReading } from "@browsish/control-plane/loopin_panel";
@@ -43,6 +43,26 @@ async function freePort(): Promise<number> {
   return port;
 }
 
+/** An extension like `build`, from before its worker answered Browsish. */
+function writeEarlierBuild(build: string, outDir: string): void {
+  const manifest = JSON.parse(readFileSync(join(build, "manifest.json"), "utf8"));
+  const { version, key, name, permissions, host_permissions } = manifest;
+  mkdirSync(outDir);
+  writeFileSync(join(outDir, "background.js"), "chrome.runtime.onStartup.addListener(() => {});");
+  writeFileSync(
+    join(outDir, "manifest.json"),
+    JSON.stringify({
+      manifest_version: 3,
+      name,
+      version: version.split(".").slice(0, 3).join("."),
+      key,
+      permissions,
+      host_permissions,
+      background: { service_worker: "background.js", type: "module" },
+    }),
+  );
+}
+
 beforeAll(async () => {
   bouncer = await startFakeBouncer();
   backend = await startBackend(bouncer);
@@ -56,12 +76,29 @@ beforeAll(async () => {
   await new Promise<void>((r) => site.listen(0, "127.0.0.1", r));
 
   const cdpPort = await freePort();
-  ctx = await chromium.launchPersistentContext(join(dir, "profile"), {
-    channel: "chromium",
-    headless: true,
-    ignoreDefaultArgs: ["--disable-extensions"],
-    args: [`--load-extension=${extension}`, `--remote-debugging-port=${cdpPort}`],
-  });
+  const launch = () =>
+    chromium.launchPersistentContext(join(dir, "profile"), {
+      channel: "chromium",
+      headless: true,
+      ignoreDefaultArgs: ["--disable-extensions"],
+      args: [`--load-extension=${extension}`, `--remote-debugging-port=${cdpPort}`],
+    });
+  // Profiles outlive builds: this one ran an earlier Loopin, from the same directory.
+  const current = join(dir, "current");
+  renameSync(extension, current);
+  writeEarlierBuild(current, extension);
+  const earlier = await launch();
+  const earlierWorker = earlier.serviceWorkers()[0] ?? (await earlier.waitForEvent("serviceworker", { timeout: 15_000 }));
+  // Chrome keeps the registration once the worker is active.
+  await vi.waitFor(
+    async () => expect(await earlierWorker.evaluate("self.registration.active?.state")).toBe("activated"),
+    { timeout: 15_000 },
+  );
+  await earlier.close();
+  rmSync(extension, { recursive: true });
+  renameSync(current, extension);
+
+  ctx = await launch();
   page = await ctx.newPage();
   await page.goto(`http://127.0.0.1:${(site.address() as AddressInfo).port}/`);
   const cdp = await ctx.newCDPSession(page);

@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -31,6 +32,23 @@ export function transformBrowsishManifest(baseManifest) {
   return next;
 }
 
+/**
+ * Gives the service worker script and the extension's version a name and a number of their own for
+ * each content. Browsish loads the extension unpacked into profiles that ran earlier builds, where
+ * Chrome keeps running the worker it registered: it registers again only when the version differs,
+ * and takes the new script only when its URL differs too.
+ */
+export function stampServiceWorker(manifest, script) {
+  const digest = createHash("sha256").update(script).digest();
+  const next = structuredClone(manifest);
+  next.version = `${manifest.version}.${1 + (digest.readUInt32BE(0) % 65_535)}`;
+  next.background.service_worker = manifest.background.service_worker.replace(
+    /\.js$/,
+    `-${digest.toString("hex").slice(0, 12)}.js`,
+  );
+  return next;
+}
+
 export function buildBrowsishExtension() {
   const outDir = resolve(extDir, process.env.LOOPIN_EXT_OUT_DIR || "dist-browsish");
   const env = {
@@ -49,7 +67,9 @@ export function buildBrowsishExtension() {
 
   const manifestPath = resolve(outDir, "manifest.json");
   const baseManifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-  const browsishManifest = transformBrowsishManifest(baseManifest);
+  const script = resolve(outDir, baseManifest.background.service_worker);
+  const browsishManifest = stampServiceWorker(transformBrowsishManifest(baseManifest), readFileSync(script));
+  renameSync(script, resolve(outDir, browsishManifest.background.service_worker));
   writeFileSync(manifestPath, `${JSON.stringify(browsishManifest, null, 2)}\n`, "utf8");
   return manifestPath;
 }

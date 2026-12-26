@@ -12,7 +12,7 @@ import {
 import { AGENT_VERSION } from "@loopin/browser-agent";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error ESM build script without d.ts
-import { transformBrowsishManifest } from "../scripts/build-browsish.mjs";
+import { stampServiceWorker, transformBrowsishManifest } from "../scripts/build-browsish.mjs";
 
 interface ChromeManifest {
   manifest_version: number;
@@ -107,5 +107,21 @@ describe("Chrome MV3 manifest constraints", () => {
     // Public CWS manifest stays untouched
     expect(manifest.host_permissions).toBeUndefined();
     expect(manifest.optional_host_permissions).toEqual(["*://*/*"]);
+  });
+
+  // Chrome keeps an unpacked extension's registered worker until both of these change.
+  it("gives the embedded worker a name and a version of its own for each content", () => {
+    const stamp = (script: string) => stampServiceWorker(manifest, Buffer.from(script)) as ChromeManifest;
+    const [one, again, other] = [stamp("one"), stamp("one"), stamp("two")];
+    expect(again).toEqual(one);
+    expect(other.version).not.toBe(one.version);
+    expect(other.background?.service_worker).not.toBe(one.background?.service_worker);
+    expect(one.background?.service_worker).toMatch(/^background-[0-9a-f]{12}\.js$/);
+    // Chrome takes up to four numbers, each at most 65535.
+    expect(one.version.startsWith(`${manifest.version}.`)).toBe(true);
+    const parts = one.version.split(".").map(Number);
+    expect(parts).toHaveLength(4);
+    expect(parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 65_535)).toBe(true);
+    expect(manifest.background?.service_worker).toBe("background.js");
   });
 });
