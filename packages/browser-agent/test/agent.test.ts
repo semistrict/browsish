@@ -1032,6 +1032,27 @@ describe("an agent its host signs in (Browsish)", () => {
     });
   });
 
+  it("leaves no badge on the toolbar button when the host signs it out", async () => {
+    const browser = hostBrowser();
+    const secondTab = TAB + 1;
+    browser.openTab(secondTab, "https://other.example/", "Other");
+    const { toolbar } = browser.platform;
+    const render = toolbar.render.bind(toolbar);
+    // Chrome sets a badge in several steps, and clears one in fewer.
+    toolbar.render = async (tabId, state) => {
+      await new Promise((resolve) => setTimeout(resolve, state ? 10 : 1));
+      await render(tabId, state);
+    };
+    const hosted = await start(browser);
+    await hosted.setHostSession(hostSession("host-token"));
+    FakeWebSocket.latest().serverOpens();
+    await vi.waitFor(() => expect(browser.lastRender(secondTab)).toMatchObject({ badgeText: "ON" }));
+
+    await hosted.setHostSession(null);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect([null, TAB, secondTab].map((tabId) => browser.lastRender(tabId))).toEqual([null, null, null]);
+  });
+
   it.each([
     { type: "auth_start_device" },
     { type: "local_enable" },

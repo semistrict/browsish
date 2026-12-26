@@ -39,6 +39,14 @@ export function createActivityIndicators(
   let pulsePhase = 0;
   let expiryTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
+  let lastUpdate: Promise<unknown> = Promise.resolve();
+
+  /** Runs updates one after another, so one that read the tabs earlier cannot paint over a later one. */
+  const inOrder = (update: () => Promise<void>): Promise<void> => {
+    const done = lastUpdate.then(update);
+    lastUpdate = done.catch(() => {});
+    return done;
+  };
 
   const render = (tabId: number | null, state: ToolbarVisualState | null) =>
     toolbar.render(tabId, state && { ...state, pulsePhase });
@@ -82,7 +90,9 @@ export function createActivityIndicators(
     }, Math.min(delayMs + 100, MAX_EXPIRY_DELAY_MS));
   };
 
-  const refresh = async (): Promise<void> => {
+  const refresh = () => inOrder(renderAll);
+
+  const renderAll = async (): Promise<void> => {
     if (stopped) return;
     const { attachedTabs } = await ctx.store.read();
     if (stopped) return;
@@ -142,13 +152,14 @@ export function createActivityIndicators(
 
     refresh,
 
-    async resetTab(tabId) {
-      try {
-        await render(tabId, null);
-      } catch {
-        // Tab may already be closed
-      }
-    },
+    resetTab: (tabId) =>
+      inOrder(async () => {
+        try {
+          await render(tabId, null);
+        } catch {
+          // Tab may already be closed
+        }
+      }),
 
     stop() {
       stopped = true;
