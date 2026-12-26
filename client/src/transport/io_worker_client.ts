@@ -2,22 +2,10 @@
 // Exposes the exact same `SessionLink` surface as `BvsAutoTransport`, delivering
 // already-decompressed, already-decoded BVS messages and off-thread decoded ImageBitmaps.
 
-import type { ServerMessage } from "../bvs/types";
 import type { SessionJoinMode } from "../session_conflict";
 import type { IoWorkerCommand, IoWorkerEvent } from "./io_worker";
 import { NET_PROFILES, type NetSimStats } from "./netsim";
-import type { TransportCallbacks } from "./ws";
-import type { TransportKind } from "./wt";
-
-export interface IoWorkerCallbacks extends Omit<TransportCallbacks, "onFrame"> {
-  onDecodedFrame: (
-    frame: ArrayBuffer,
-    msg: ServerMessage,
-    wireBytes: number,
-    decodeMs: number,
-    bitmapPromise?: Promise<ImageBitmap>,
-  ) => void;
-}
+import type { SessionLinkCallbacks, TransportKind } from "./wt";
 
 interface DeferredBitmap {
   resolve: (bitmap: ImageBitmap) => void;
@@ -45,7 +33,7 @@ export class IoWorkerTransport {
     wtCertHashBase64: string | null,
     initialNetProfile: string,
     nativeImageDecode: boolean,
-    private readonly cb: IoWorkerCallbacks,
+    private readonly cb: SessionLinkCallbacks,
   ) {
     this.worker = new Worker(new URL("./io_worker.ts", import.meta.url), {
       type: "module",
@@ -91,7 +79,7 @@ export class IoWorkerTransport {
         case "frame": {
           const bitmapPromise =
             msg.bitmapTicket > 0 ? this.claimBitmapPromise(msg.bitmapTicket) : undefined;
-          this.cb.onDecodedFrame(msg.frame, msg.msg, msg.wireBytes, msg.decodeMs, bitmapPromise);
+          this.cb.onMessage(msg.frame, msg.msg, msg.decodeMs, bitmapPromise);
           break;
         }
       }

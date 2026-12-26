@@ -9,7 +9,6 @@
 // replay/ runs such a recording through a session again (see docs/RECORDING.md).
 
 import {
-  decodeServerMessage,
   encodeA11yAction,
   encodeClientHello,
   encodeClipboardPaste,
@@ -30,6 +29,7 @@ import {
   encodeTabSelect,
   encodeViewportResize,
 } from "../bvs/codec";
+import { MessageDecoder } from "../bvs/patch";
 import {
   MEDIA_CODEC_BIT_AV1,
   MEDIA_CODEC_BIT_H264,
@@ -43,9 +43,12 @@ import {
 import { FlightRecorder } from "../recorder/flight_recorder";
 import { encodeRecording } from "../recorder/recording";
 import { NET_PROFILES, type NetSimStats } from "../transport/netsim";
-import type { TransportCallbacks } from "../transport/ws";
-import { BvsAutoTransport, type TransportKind } from "../transport/wt";
-import { IoWorkerTransport, type IoWorkerCallbacks } from "../transport/io_worker_client";
+import {
+  BvsAutoTransport,
+  type SessionLinkCallbacks,
+  type TransportKind,
+} from "../transport/wt";
+import { IoWorkerTransport } from "../transport/io_worker_client";
 import { readSessionModeParam, type SessionJoinMode } from "../session_conflict";
 import type { CoreInput, CoreState, LinkEvent } from "./core";
 import {
@@ -67,8 +70,6 @@ import type {
 } from "./worker-protocol";
 
 export type RemoteViewEmit = (event: RemoteViewEvent, transfer?: Transferable[]) => void;
-
-type SessionTransportCallbacks = TransportCallbacks & Pick<IoWorkerCallbacks, "onDecodedFrame">;
 
 /** What a session needs of its connection to the browser (`BvsAutoTransport` when live). */
 export interface SessionLink {
@@ -130,6 +131,8 @@ async function probeSupportedVideoCodecs(): Promise<number> {
 
 export class RemoteSession {
   private readonly transport: SessionLink;
+  /** Decodes the server's frames when they come from a recording, not from `transport`. */
+  private readonly replayDecoder = new MessageDecoder();
   private readonly scrollWire: ScrollWire;
   private inputSeq = 0n;
   private viewport: { w: number; h: number; dpr: number };
@@ -166,7 +169,7 @@ export class RemoteSession {
     private readonly emit: RemoteViewEmit,
     /** The live session's recorder; null when replaying. */
     private readonly recorder: FlightRecorder | null,
-    link: (callbacks: SessionTransportCallbacks) => SessionLink,
+    link: (callbacks: SessionLinkCallbacks) => SessionLink,
   ) {
     this.viewport = { w: config.viewportW, h: config.viewportH, dpr: config.dpr };
     this.initialRoute = config.initialRoute;
@@ -221,9 +224,7 @@ export class RemoteSession {
         this.take({ kind: "link", event: { type: "sessionConflict", reason } }),
       onSessionTakenOver: (reason) =>
         this.take({ kind: "link", event: { type: "sessionTakenOver", reason } }),
-      onFrame: (frame, wireBytes) => this.receive(frame, wireBytes),
-      onDecodedFrame: (frame, msg, wireBytes, decodeMs, bitmapPromise) =>
-        this.receiveDecoded(frame, msg, wireBytes, decodeMs, bitmapPromise),
+      onMessage: (frame, msg, decodeMs, bitmap) => this.receive(frame, msg, decodeMs, bitmap),
     });
     recorder?.attach({
       state: () => this.captureState(),
@@ -392,30 +393,14 @@ export class RemoteSession {
     return this.applyInput(input, decoded, bitmapPromise);
   }
 
-  /** A frame from the transport: decoded once, then taken as an input. */
-  private receive(frame: ArrayBuffer, wireBytes: number): void {
-    const t0 = performance.now();
-    let msg: ServerMessage;
-    try {
-      msg = decodeServerMessage(frame, { lazyDisplayLists: true });
-    } catch (err) {
-      console.error("Failed to decode BVS frame:", err);
-      return;
-    }
-    this.renderer.recordWireBytes(wireBytes, performance.now() - t0);
-    this.take({ kind: "server", frame }, msg);
-  }
-
-  /** A frame already zstd-decompressed and decoded in the dedicated IO Worker. */
-  private receiveDecoded(
+  private receive(
     frame: ArrayBuffer,
     msg: ServerMessage,
-    wireBytes: number,
     decodeMs: number,
-    bitmapPromise?: Promise<ImageBitmap>,
+    bitmap?: Promise<ImageBitmap>,
   ): void {
-    this.renderer.recordWireBytes(wireBytes, decodeMs);
-    this.take({ kind: "server", frame }, msg, bitmapPromise);
+    this.renderer.recordWireBytes(frame.byteLength, decodeMs);
+    this.take({ kind: "server", frame }, msg, bitmap);
   }
 
   private applyInput(
@@ -428,7 +413,7 @@ export class RemoteSession {
         let msg = decoded;
         if (!msg) {
           try {
-            msg = decodeServerMessage(input.frame, { lazyDisplayLists: true });
+            msg = this.replayDecoder.decode(input.frame);
           } catch (err) {
             console.error("Failed to decode BVS frame:", err);
             return true;

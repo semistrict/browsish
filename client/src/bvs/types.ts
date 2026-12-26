@@ -274,6 +274,8 @@ export type ServerMessage =
       bounds: Rect;
       ops: PaintOp[];
       lazyOps?: LazyDisplayListOps;
+      /** The frame of the whole display list, if it came as a patch (see `patch.ts`). */
+      restoredFrame?: ArrayBuffer;
     }
   | {
       kind: "EvictResources";

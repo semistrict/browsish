@@ -8,6 +8,7 @@ use bvs_proto::{
     encode_server_message, is_media_message,
 };
 
+use crate::display_list_version::DisplayListVersion;
 use crate::scene_resources::{SceneResources, scene_resources};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
@@ -43,8 +44,41 @@ pub(crate) fn now_epoch_ms() -> u64 {
 pub struct ClientKnownResources {
     pub fonts: HashMap<u64, u64>,
     pub images: HashSet<u64>,
-    pub display_lists: HashMap<u64, u64>,
+    pub display_lists: HashMap<u64, Arc<DisplayListVersion>>,
     pub external_textures: HashMap<u64, u64>,
+    /// A display list the client holds an older version of may come as a patch (see
+    /// [`bvs_proto::patch`]).
+    takes_patches: bool,
+}
+
+impl ClientKnownResources {
+    /// Those of a client that has just connected.
+    pub fn new(takes_patches: bool) -> Self {
+        Self { takes_patches, ..Self::default() }
+    }
+
+    /// Enqueues `version` of a display list unless the client holds it. Returns `false` if it
+    /// could not be sent.
+    fn send_display_list(
+        &mut self,
+        tx: &mpsc::Sender<Vec<u8>>,
+        dl_id: u64,
+        version: &Arc<DisplayListVersion>,
+    ) -> bool {
+        let held = self.display_lists.get(&dl_id);
+        if held.is_some_and(|held| held.is(version)) {
+            return !tx.is_closed();
+        }
+        let frame = match held {
+            Some(held) if self.takes_patches => version.frame_after(held),
+            _ => version.frame().to_vec(),
+        };
+        let sent = send_required(tx, frame);
+        if sent {
+            self.display_lists.insert(dl_id, Arc::clone(version));
+        }
+        sent
+    }
 }
 
 /// Which traffic lanes a subscriber receives from a [`SessionSink`].
@@ -108,7 +142,7 @@ impl ActiveSubscriber {
 struct SessionSnapshot {
     fonts: HashMap<u64, (u64, Vec<u8>)>,
     images: HashMap<u64, Vec<u8>>,
-    display_lists: HashMap<u64, (u64, Vec<u8>)>,
+    display_lists: HashMap<u64, Arc<DisplayListVersion>>,
     dl_last_sent_ms: HashMap<u64, u64>,
     deferred_dls: HashMap<u64, u64>,
     dl_flush_scheduled: bool,
@@ -187,7 +221,7 @@ fn withheld_frame(withheld: bool) -> Vec<u8> {
 }
 
 fn snapshot_display_list(snap: &SessionSnapshot, id: u64) -> Option<&[u8]> {
-    snap.display_lists.get(&id).map(|(_, frame)| frame.as_slice())
+    snap.display_lists.get(&id).map(|version| version.frame())
 }
 
 /// Enqueues the snapshot's resources `sub` lacks: only those `only` names when given, else all.
@@ -212,17 +246,14 @@ fn send_resources(snap: &SessionSnapshot, sub: &ActiveSubscriber, only: Option<&
             }
         }
         // Send PictureShader child display lists (>= 0x5000...) before outer layer DLs (0x4000...).
-        let mut dls: Vec<(u64, u64, &Vec<u8>)> = snap
+        let mut dls: Vec<_> = snap
             .display_lists
             .iter()
             .filter(|(id, _)| only.is_none_or(|o| o.display_lists.contains(id)))
-            .map(|(&id, (h, f))| (id, *h, f))
             .collect();
-        dls.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (dl_id, hash, frame) in dls {
-            if k.display_lists.get(&dl_id) != Some(&hash) && send_required(tx, frame.clone()) {
-                k.display_lists.insert(dl_id, hash);
-            }
+        dls.sort_by_key(|(id, _)| std::cmp::Reverse(**id));
+        for (&dl_id, version) in dls {
+            k.send_display_list(tx, dl_id, version);
         }
         for (&surface_id, (hash, frame)) in &snap.external_textures {
             if only.is_none_or(|o| o.surfaces.contains(&surface_id))
@@ -633,23 +664,23 @@ impl SessionSink {
     }
 
     pub fn emit_display_list(&self, dl_id: u64, frame: Vec<u8>) {
-        let hash = content_id(&frame);
+        let version = Arc::new(DisplayListVersion::new(frame));
         let mut guard = self.state.lock().unwrap();
         let (snap, subs) = &mut *guard;
-        if snap.display_lists.get(&dl_id).map(|(h, _)| *h) == Some(hash) {
+        if snap.display_lists.get(&dl_id).is_some_and(|latest| latest.is(&version)) {
             return;
         }
-        snap.display_lists.insert(dl_id, (hash, frame.clone()));
+        snap.display_lists.insert(dl_id, Arc::clone(&version));
         snap.dl_last_sent_ms.insert(dl_id, now_epoch_ms());
         snap.deferred_dls.remove(&dl_id);
-        Self::fanout_display_list(subs, dl_id, hash, &frame);
+        Self::fanout_display_list(subs, dl_id, &version);
     }
 
     /// Emits a `DefineDisplayList`, applying trailing-edge coalescing for *updates* to
     /// already-cached display lists while the user is actively scrolling. Brand-new
     /// display lists (not yet cached) and idle updates are always sent immediately.
     pub fn emit_display_list_paced(self: &Arc<Self>, dl_id: u64, frame: Vec<u8>) {
-        let hash = content_id(&frame);
+        let version = Arc::new(DisplayListVersion::new(frame));
         let now = now_epoch_ms();
         let last_scroll = self.last_scroll_ms.load(Ordering::Relaxed);
         let scroll_active = last_scroll > 0 && now.saturating_sub(last_scroll) < SCROLL_ACTIVE_WINDOW_MS;
@@ -657,12 +688,11 @@ impl SessionSink {
         let schedule_delay_ms: Option<u64> = {
             let mut guard = self.state.lock().unwrap();
             let (snap, subs) = &mut *guard;
-            if snap.display_lists.get(&dl_id).map(|(h, _)| *h) == Some(hash) {
+            if snap.display_lists.get(&dl_id).is_some_and(|latest| latest.is(&version)) {
                 return;
             }
-            let is_update = snap.display_lists.contains_key(&dl_id);
-            let frame_len = frame.len();
-            snap.display_lists.insert(dl_id, (hash, frame.clone()));
+            let is_update = snap.display_lists.insert(dl_id, Arc::clone(&version)).is_some();
+            let frame_len = version.frame().len();
 
             if is_update && scroll_active && tokio::runtime::Handle::try_current().is_ok() {
                 let pace_ms = if frame_len > LARGE_DL_THRESHOLD_BYTES {
@@ -697,13 +727,13 @@ impl SessionSink {
                 } else {
                     snap.dl_last_sent_ms.insert(dl_id, now);
                     snap.deferred_dls.remove(&dl_id);
-                    Self::fanout_display_list(subs, dl_id, hash, &frame);
+                    Self::fanout_display_list(subs, dl_id, &version);
                     None
                 }
             } else {
                 snap.dl_last_sent_ms.insert(dl_id, now);
                 snap.deferred_dls.remove(&dl_id);
-                Self::fanout_display_list(subs, dl_id, hash, &frame);
+                Self::fanout_display_list(subs, dl_id, &version);
                 None
             }
         };
@@ -740,9 +770,9 @@ impl SessionSink {
 
         for dl_id in due_ids {
             snap.deferred_dls.remove(&dl_id);
-            if let Some((hash, frame)) = snap.display_lists.get(&dl_id).cloned() {
+            if let Some(version) = snap.display_lists.get(&dl_id) {
                 snap.dl_last_sent_ms.insert(dl_id, now);
-                Self::fanout_display_list(subs, dl_id, hash, &frame);
+                Self::fanout_display_list(subs, dl_id, version);
             }
         }
 
@@ -757,24 +787,13 @@ impl SessionSink {
     fn fanout_display_list(
         subs: &mut Vec<ActiveSubscriber>,
         dl_id: u64,
-        hash: u64,
-        frame: &[u8],
+        version: &Arc<DisplayListVersion>,
     ) {
         subs.retain(|s| {
             if !s.wants_ui() {
                 return !s.tx.is_closed();
             }
-            let mut k = s.known.lock().unwrap();
-            if k.display_lists.get(&dl_id) != Some(&hash) {
-                if send_required(&s.tx, frame.to_vec()) {
-                    k.display_lists.insert(dl_id, hash);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                !s.tx.is_closed()
-            }
+            s.known.lock().unwrap().send_display_list(&s.tx, dl_id, version)
         });
     }
 
@@ -928,9 +947,9 @@ impl SessionSink {
             // Flush PictureShader child DLs (>= 0x5000...) before outer layer DLs (0x4000...).
             deferred_ids.sort_by_key(|&id| std::cmp::Reverse(id));
             for dl_id in deferred_ids {
-                if let Some((hash, dl_frame)) = snap.display_lists.get(&dl_id).cloned() {
+                if let Some(version) = snap.display_lists.get(&dl_id) {
                     snap.dl_last_sent_ms.insert(dl_id, now);
-                    Self::fanout_display_list(subs, dl_id, hash, &dl_frame);
+                    Self::fanout_display_list(subs, dl_id, version);
                 }
             }
         }
@@ -1020,6 +1039,61 @@ impl SessionSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_that_takes_patches_is_sent_what_changed_since_the_version_it_holds() {
+        use crate::scene_resources::tests::display_list_of;
+        use bvs_proto::{PaintOp, PatchBases};
+
+        const DL: u64 = 0x4000_0000_0000_0001;
+        let version = |edit: f32| {
+            let mut ops: Vec<PaintOp> = (0..400)
+                .map(|i| PaintOp::Translate { dx: ((i * 7919) % 1009) as f32, dy: i as f32 })
+                .collect();
+            ops[200] = PaintOp::Translate { dx: edit, dy: edit };
+            display_list_of(DL, ops)
+        };
+        let drawn = |frame: &[u8]| decode_server_message(frame).unwrap();
+        let restored = |frame: &[u8], bases: &mut PatchBases| {
+            bases.restore(frame).unwrap().unwrap_or_else(|| frame.to_vec())
+        };
+
+        let sink = SessionSink::new(None);
+        let (patched_tx, mut patched_rx) = mpsc::channel(16);
+        let (whole_tx, mut whole_rx) = mpsc::channel(16);
+        let known = Arc::new(Mutex::new(ClientKnownResources::new(true)));
+        let mut bases = PatchBases::default();
+        let sub = sink.attach(patched_tx.clone(), Arc::clone(&known));
+        sink.attach(whole_tx, Arc::new(Mutex::new(ClientKnownResources::new(false))));
+
+        for edit in [1.0, 2.0, 3.0] {
+            sink.emit_display_list(DL, version(edit));
+            assert_eq!(whole_rx.try_recv().unwrap(), version(edit));
+            let frame = patched_rx.try_recv().unwrap();
+            assert_eq!(edit > 1.0, frame.len() < 100, "{} bytes", frame.len());
+            assert_eq!(drawn(&restored(&frame, &mut bases)), drawn(&version(edit)));
+        }
+
+        // Away on another tab the client misses a version; the patch starts from the one it holds.
+        sink.detach_if(sub);
+        sink.emit_display_list(DL, version(4.0));
+        sink.emit_display_list(DL, version(5.0));
+        sink.attach(patched_tx, known);
+        let frame = patched_rx.try_recv().unwrap();
+        assert!(frame.len() < 100);
+        assert_eq!(drawn(&restored(&frame, &mut bases)), drawn(&version(5.0)));
+
+        // Evicted, it comes whole again.
+        let evict = encode_server_message(&ServerMessage::EvictResources {
+            fonts: vec![],
+            images: vec![],
+            display_lists: vec![DL],
+        });
+        sink.evict_resources(&[], &[], &[DL], evict);
+        bases.restore(&patched_rx.try_recv().unwrap()).unwrap();
+        sink.emit_display_list(DL, version(6.0));
+        assert_eq!(patched_rx.try_recv().unwrap(), version(6.0));
+    }
 
     #[test]
     fn attach_skips_known_resources_and_orders_picture_shaders_first() {

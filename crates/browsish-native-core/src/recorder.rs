@@ -396,12 +396,20 @@ impl FlightRecorder {
         self.stopped_reason = None;
     }
 
-    pub fn record_raw_display_list(&mut self, dl_id: u64, frame: Arc<[u8]>, now: Instant) {
+    /// Records a `DefineDisplayList` as it came; if it came as a patch, `restored` is the frame of
+    /// the whole display list, which a keyframe needs.
+    pub fn record_raw_display_list(
+        &mut self,
+        dl_id: u64,
+        frame: Arc<[u8]>,
+        restored: Option<Arc<[u8]>>,
+        now: Instant,
+    ) {
         if self.stopped_reason.is_some() {
             return;
         }
-        self.mirror
-            .observe_display_list(dl_id, Arc::clone(&frame), &mut self.refs);
+        let whole = restored.unwrap_or_else(|| Arc::clone(&frame));
+        self.mirror.observe_display_list(dl_id, whole, &mut self.refs);
         self.push_server_frame(frame, now);
     }
 
@@ -730,7 +738,9 @@ mod tests {
             ops: vec![],
         };
         let dl_frame: Arc<[u8]> = Arc::from(encode_server_message(&dl_msg));
-        rec.record_raw_display_list(10, Arc::clone(&dl_frame), t0);
+        // It came as a patch: the log keeps the patch, a keyframe the whole display list.
+        let patch: Arc<[u8]> = Arc::from(vec![0x42u8; 16]);
+        rec.record_raw_display_list(10, Arc::clone(&patch), Some(Arc::clone(&dl_frame)), t0);
 
         let scene_msg = ServerMessage::SceneFrame {
             frame_seq: 1,

@@ -1,3 +1,5 @@
+import { MessageDecoder, MissingBaseError } from "../bvs/patch";
+import type { ServerMessage } from "../bvs/types";
 import { NetworkSimulator, type NetProfile, type NetSimStats } from "./netsim";
 import { BvsWebSocket, type TransportCallbacks } from "./ws";
 import {
@@ -20,6 +22,8 @@ export interface BvsTransport {
   getNetStats(): NetSimStats;
   getLastMileKbps?(): number;
   send(bytes: Uint8Array<ArrayBuffer>): void;
+  /** Drops the connection for a new one. */
+  reconnect(): void;
   close(): void;
   kind(): TransportKind;
 }
@@ -116,7 +120,7 @@ export class BvsWebTransport implements BvsTransport {
     this.onFallback = onFallback;
     this.netSim = new NetworkSimulator(
       initialNetProfile,
-      (buf, bytes) => this.cb.onFrame(buf, bytes),
+      (buf) => this.cb.onFrame(buf),
       (buf) => {
         if (!this.biWriter) return;
         const packet = new Uint8Array(4 + buf.byteLength);
@@ -222,6 +226,11 @@ export class BvsWebTransport implements BvsTransport {
     this.netSim.enqueueTx(bytes);
   }
 
+  reconnect(): void {
+    this.netSim.reset();
+    this.wt?.close();
+  }
+
   close(): void {
     this.closed = true;
     this.netSim.reset();
@@ -234,12 +243,28 @@ export class BvsWebTransport implements BvsTransport {
   }
 }
 
-export type AutoTransportCallbacks = TransportCallbacks & {
+/** What a session hears from its connection: its events, and what the server sends, decoded. */
+export interface SessionLinkCallbacks extends Omit<TransportCallbacks, "onFrame"> {
+  /**
+   * A message from the server and the `frame` it came in, which took `decodeMs` to decode;
+   * `bitmap` is its image, if that is being decoded off this thread.
+   */
+  onMessage: (
+    frame: ArrayBuffer,
+    msg: ServerMessage,
+    decodeMs: number,
+    bitmap?: Promise<ImageBitmap>,
+  ) => void;
+}
+
+export type AutoTransportCallbacks = SessionLinkCallbacks & {
   onTransportChange?: (kind: TransportKind) => void;
 };
 
 export class BvsAutoTransport implements BvsTransport {
   private active: BvsTransport;
+  /** Of the connection open now. */
+  private decoder = new MessageDecoder();
   private currentProfile: string;
   private sessionMode: SessionJoinMode | null;
   private paused = false;
@@ -261,9 +286,14 @@ export class BvsAutoTransport implements BvsTransport {
     return this.sessionMode ? withSessionModeParam(this.wsUrl, this.sessionMode) : this.wsUrl;
   }
 
-  private wrappedCallbacks(): AutoTransportCallbacks {
+  private wrappedCallbacks(): TransportCallbacks {
     return {
       ...this.cb,
+      onOpen: () => {
+        this.decoder = new MessageDecoder();
+        this.cb.onOpen();
+      },
+      onFrame: (frame) => this.receive(frame),
       onFatalClose: (code, reason) => {
         this.fatalClosed = true;
         this.cb.onFatalClose?.(code, reason);
@@ -282,6 +312,19 @@ export class BvsAutoTransport implements BvsTransport {
         this.cb.onSessionTakenOver?.(reason);
       },
     };
+  }
+
+  private receive(frame: ArrayBuffer): void {
+    const started = performance.now();
+    let msg: ServerMessage;
+    try {
+      msg = this.decoder.decode(frame);
+    } catch (err) {
+      console.error("Failed to decode BVS frame:", err);
+      if (err instanceof MissingBaseError) this.reconnect();
+      return;
+    }
+    this.cb.onMessage(frame, msg, performance.now() - started);
   }
 
   private open(): BvsTransport {
@@ -348,6 +391,10 @@ export class BvsAutoTransport implements BvsTransport {
 
   send(bytes: Uint8Array<ArrayBuffer>): void {
     this.active.send(bytes);
+  }
+
+  reconnect(): void {
+    this.active.reconnect();
   }
 
   close(): void {

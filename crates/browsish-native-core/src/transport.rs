@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bvs_proto::{
-    ClientMessage, ImageEncoding, MSG_DEFINE_DISPLAY_LIST, ServerMessage, TabInfo,
+    ClientMessage, ImageEncoding, MSG_DEFINE_DISPLAY_LIST, PatchBases, ServerMessage, TabInfo,
     decode_server_envelope, decode_server_message, encode_client_message,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -112,6 +112,8 @@ pub enum TransportEvent {
         display_list_id: u64,
         payload: Arc<[u8]>,
         raw_frame: Arc<[u8]>,
+        /// The frame of the whole display list, if `raw_frame` is a patch.
+        restored_frame: Option<Arc<[u8]>>,
         wire_bytes: usize,
     },
     /// Encoded PNG/JPEG/WebP image decoded off the UI thread into Metal-native BGRA8888 Premul.
@@ -1032,6 +1034,7 @@ async fn transport_loop(
             });
         }
 
+        let mut patch_bases = PatchBases::default();
         let mut got_first_scene = false;
         let mut fatal_close = false;
         let mut asleep = false;
@@ -1072,8 +1075,16 @@ async fn transport_loop(
                         Some(Ok(Message::Binary(data))) => {
                             let wire_bytes = data.len();
                             let raw_frame: Arc<[u8]> = Arc::from(data.as_ref());
+                            let restored_frame: Option<Arc<[u8]>> = match patch_bases.restore(&data) {
+                                Ok(whole) => whole.map(Arc::from),
+                                Err(err) => {
+                                    disconnect_reason = format!("lost track of the page: {err}");
+                                    break;
+                                }
+                            };
+                            let data: &[u8] = restored_frame.as_deref().unwrap_or(&data);
                             if let Ok((MSG_DEFINE_DISPLAY_LIST, payload)) =
-                                decode_server_envelope(&data)
+                                decode_server_envelope(data)
                             {
                                 if payload.len() >= 8 {
                                     let display_list_id = u64::from_le_bytes([
@@ -1084,12 +1095,13 @@ async fn transport_loop(
                                         display_list_id,
                                         payload: Arc::from(payload.into_owned().into_boxed_slice()),
                                         raw_frame,
+                                        restored_frame,
                                         wire_bytes,
                                     });
                                     continue;
                                 }
                             }
-                            match decode_server_message(&data) {
+                            match decode_server_message(data) {
                                 Ok(msg) => {
                                     if !got_first_scene && matches!(msg, ServerMessage::SceneFrame { .. }) {
                                         got_first_scene = true;
@@ -1485,8 +1497,11 @@ async fn wait_or_handle_cmd(
 fn build_ws_request(
     endpoint: &RemoteEndpoint,
 ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, String> {
-    let mut req = endpoint
-        .ws_url
+    let mut ws_url = url::Url::parse(&endpoint.ws_url)
+        .map_err(|e| format!("invalid websocket URL: {e}"))?;
+    // Changed display lists may come as patches (see `bvs_proto::patch`).
+    ws_url.query_pairs_mut().append_pair("patches", "1");
+    let mut req = ws_url
         .as_str()
         .into_client_request()
         .map_err(|e| format!("invalid websocket URL: {e}"))?;

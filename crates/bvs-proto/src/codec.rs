@@ -100,8 +100,10 @@ const SHADER_IMAGE: u8 = 4;
 const SHADER_PICTURE: u8 = 5;
 
 const FLAG_ZSTD: u8 = 1 << 0;
+/// The payload is a patch against one sent before (see [`crate::patch`]).
+pub(crate) const FLAG_PATCH: u8 = 1 << 1;
 const ZSTD_THRESHOLD: usize = 256;
-const MAX_SERVER_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_SERVER_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CLIENT_DECOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Error)]
@@ -126,6 +128,8 @@ pub enum DecodeError {
     InvalidUtf8(#[from] std::str::Utf8Error),
     #[error("zstd decompression failed: {0}")]
     DecompressFailed(#[from] std::io::Error),
+    #[error("patch for display list 0x{0:x}, whose previous version is not held")]
+    PatchWithoutBase(u64),
 }
 
 struct Writer {
@@ -542,16 +546,21 @@ impl Writer {
             (0, std::borrow::Cow::Borrowed(payload))
         };
 
-        let mut out = Vec::with_capacity(10 + body.len());
-        out.extend_from_slice(&BVS_MAGIC.to_le_bytes());
-        out.push(BVS_VERSION);
-        out.push(msg_type);
-        out.push(flags);
-        out.push(meta);
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.extend_from_slice(&body);
-        out
+        write_envelope(msg_type, flags, meta, &body)
     }
+}
+
+/// `body` behind the header that announces it.
+pub(crate) fn write_envelope(msg_type: u8, flags: u8, meta: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + body.len());
+    out.extend_from_slice(&BVS_MAGIC.to_le_bytes());
+    out.push(BVS_VERSION);
+    out.push(msg_type);
+    out.push(flags);
+    out.push(meta);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body);
+    out
 }
 
 struct Reader<'a> {
@@ -1093,6 +1102,10 @@ fn unwrap_envelope(
             actual: remaining.len(),
         });
     }
+    if (flags & FLAG_PATCH) != 0 {
+        let id = remaining.get(..8).ok_or(DecodeError::UnexpectedEof)?;
+        return Err(DecodeError::PatchWithoutBase(u64::from_le_bytes(id.try_into().unwrap())));
+    }
     if (flags & FLAG_ZSTD) != 0 {
         if let Ok(Some(content_size)) = zstd::zstd_safe::get_frame_content_size(remaining) {
             let content_size = content_size as usize;
@@ -1607,15 +1620,7 @@ pub fn encode_multiplayer_state_uncompressed(
         w.u8(p.flags);
         w.u32(p.click_seq);
     }
-    let mut out = Vec::with_capacity(10 + w.buf.len());
-    out.extend_from_slice(&BVS_MAGIC.to_le_bytes());
-    out.push(BVS_VERSION);
-    out.push(MSG_MULTIPLAYER_STATE);
-    out.push(0); // uncompressed
-    out.push(0); // meta
-    out.extend_from_slice(&(w.buf.len() as u32).to_le_bytes());
-    out.extend_from_slice(&w.buf);
-    out
+    write_envelope(MSG_MULTIPLAYER_STATE, 0, 0, &w.buf)
 }
 
 fn take_tail_bytes(

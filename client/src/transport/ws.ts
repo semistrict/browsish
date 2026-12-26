@@ -1,4 +1,4 @@
-import { appendMediaSplitParam, deriveMediaStreamUrl } from "./media_url";
+import { deriveMediaStreamUrl, viewerSocketUrl } from "./media_url";
 import { NetworkSimulator, type NetProfile, type NetSimStats } from "./netsim";
 import { withSessionModeParam, type SessionJoinMode } from "../session_conflict";
 
@@ -42,8 +42,8 @@ export interface TransportCallbacks {
   onSessionConflict?: (reason: string) => void;
   /** Another device took over this session (`WS_CLOSE_SESSION_TAKEN_OVER`); stays closed. */
   onSessionTakenOver?: (reason: string) => void;
-  /** One BVS frame from the server, as received (see `RemoteSession` for decoding). */
-  onFrame: (frame: ArrayBuffer, wireBytes: number) => void;
+  /** One BVS frame from the server, as received. */
+  onFrame: (frame: ArrayBuffer) => void;
 }
 
 export { deriveMediaStreamUrl };
@@ -67,7 +67,7 @@ export class BvsWebSocket {
     this.cb = cb;
     this.netSim = new NetworkSimulator(
       initialNetProfile,
-      (buf, bytes) => this.cb.onFrame(buf, bytes),
+      (buf) => this.cb.onFrame(buf),
       (buf) => {
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
           this.ws.send(buf);
@@ -204,8 +204,7 @@ export class BvsWebSocket {
   }
 
   private connect(): void {
-    const wsUrl = this.mediaSplitActive ? appendMediaSplitParam(this.url) : this.url;
-    const ws = new WebSocket(wsUrl);
+    const ws = new WebSocket(viewerSocketUrl(this.url, { mediaSplit: this.mediaSplitActive }));
     ws.binaryType = "arraybuffer";
     this.ws = ws;
 
@@ -252,6 +251,12 @@ export class BvsWebSocket {
 
   send(bytes: Uint8Array<ArrayBuffer>): void {
     this.netSim.enqueueTx(bytes);
+  }
+
+  /** Drops the connection, and with it what is still to be delivered, for a new one. */
+  reconnect(): void {
+    this.netSim.reset();
+    this.ws?.close();
   }
 
   /** Closes for good: no `onClose` callback and no reconnect. */

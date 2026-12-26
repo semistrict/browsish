@@ -435,11 +435,21 @@ export function scrollInputFromBits(bits: number): ScrollInput {
   };
 }
 
-export function decodeServerMessage(
-  buf: ArrayBuffer,
-  opts?: { lazyDisplayLists?: boolean },
-): ServerMessage {
-  const r = new BinReader(buf);
+const FLAG_ZSTD = 1 << 0;
+/** The payload is a patch against one received before (see `patch.ts`). */
+const FLAG_PATCH = 1 << 1;
+const ENVELOPE_HEADER_LEN = 10;
+
+export interface ServerEnvelope {
+  msgType: number;
+  meta: number;
+  patch: boolean;
+  /** Decompressed; a view of the frame if it was not compressed. */
+  payload: Uint8Array;
+}
+
+export function readServerEnvelope(frame: ArrayBuffer): ServerEnvelope {
+  const r = new BinReader(frame);
   const magic = r.u16();
   if (magic !== BVS_MAGIC) throw new Error(`Bad BVS magic 0x${magic.toString(16)}`);
   const version = r.u8();
@@ -451,8 +461,34 @@ export function decodeServerMessage(
   if (payloadLen !== r.remaining()) {
     throw new RangeError(`BVS payload length mismatch: header=${payloadLen}, actual=${r.remaining()}`);
   }
-  const rawPayload = r.slice(payloadLen);
-  const payload = (flags & 1) !== 0 ? zstdDecompress(rawPayload) : rawPayload;
+  const body = r.slice(payloadLen);
+  const payload = (flags & FLAG_ZSTD) !== 0 ? zstdDecompress(body) : body;
+  return { msgType, meta, patch: (flags & FLAG_PATCH) !== 0, payload };
+}
+
+/** `payload` as an uncompressed frame. */
+export function encodeServerEnvelope(msgType: number, payload: Uint8Array): ArrayBuffer {
+  const frame = new Uint8Array(ENVELOPE_HEADER_LEN + payload.length);
+  const view = new DataView(frame.buffer);
+  view.setUint16(0, BVS_MAGIC, true);
+  view.setUint8(2, BVS_VERSION);
+  view.setUint8(3, msgType);
+  view.setUint32(6, payload.length, true);
+  frame.set(payload, ENVELOPE_HEADER_LEN);
+  return frame.buffer;
+}
+
+interface DecodeOptions {
+  lazyDisplayLists?: boolean;
+}
+
+export function decodeServerMessage(buf: ArrayBuffer, opts?: DecodeOptions): ServerMessage {
+  return decodeServerEnvelope(readServerEnvelope(buf), opts);
+}
+
+export function decodeServerEnvelope(envelope: ServerEnvelope, opts?: DecodeOptions): ServerMessage {
+  const { msgType, meta, patch, payload } = envelope;
+  if (patch) throw new Error("A patch needs a MessageDecoder (patch.ts)");
   const p = new BinReader(payload);
 
   switch (msgType) {

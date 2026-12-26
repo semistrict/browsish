@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendMediaSplitParam, deriveMediaStreamUrl } from "../src/transport/media_url.ts";
+import { deriveMediaStreamUrl, viewerSocketUrl } from "../src/transport/media_url.ts";
 
 test("deriveMediaStreamUrl maps page /ws URLs to sibling /media-stream and skips surfaces", () => {
   assert.equal(
@@ -19,13 +19,13 @@ test("deriveMediaStreamUrl maps page /ws URLs to sibling /media-stream and skips
   assert.equal(deriveMediaStreamUrl("wss://browsish.example.com/ws?media_split=0"), null);
 });
 
-test("appendMediaSplitParam preserves existing query parameters", () => {
+test("viewerSocketUrl says what the client takes and preserves existing query parameters", () => {
   assert.equal(
-    appendMediaSplitParam("wss://browsish.example.com/i/tok/ws?tab=2"),
-    "wss://browsish.example.com/i/tok/ws?tab=2&media_split=1",
+    viewerSocketUrl("wss://browsish.example.com/i/tok/ws?tab=2", { mediaSplit: true }),
+    "wss://browsish.example.com/i/tok/ws?tab=2&media_split=1&patches=1",
   );
   assert.equal(
-    appendMediaSplitParam("ws://127.0.0.1:4747/ws"),
-    "ws://127.0.0.1:4747/ws?media_split=1",
+    viewerSocketUrl("ws://127.0.0.1:4747/ws/surface?tab=3", { mediaSplit: false }),
+    "ws://127.0.0.1:4747/ws/surface?tab=3&patches=1",
   );
 });

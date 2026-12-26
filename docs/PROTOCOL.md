@@ -10,7 +10,7 @@ All strings are UTF-8 encoded as `u16 byte_len` followed by `byte_len` bytes.
 | 0 | `u16` | `magic` | `0x4256` (`"BV"`) |
 | 2 | `u8` | `version` | `1` |
 | 3 | `u8` | `msg_type` | Message type discriminant |
-| 4 | `u8` | `flags` | Bit 0: zstd compressed payload (reserved) |
+| 4 | `u8` | `flags` | Bit 0: zstd compressed payload. Bit 1: the payload is a patch (see [Display list patches](#display-list-patches)) |
 | 5 | `u8` | `reserved` | `0` |
 | 6 | `u32` | `payload_len` | Payload size in bytes |
 | 10 | `[u8]` | `payload` | Message body |
@@ -28,6 +28,26 @@ All strings are UTF-8 encoded as `u16 byte_len` followed by `byte_len` bytes.
 | `0x07` | `PageMeta` | URL, title, cursor shape, navigation state |
 | `0x09` | `TabList` | Active tab id + targets (`tab_id u32`, `kind u8`, title, URL, loading, favicon, owning extension id). `kind`: 0 tab, 1 extension popup, 2 extension side panel, 3 offscreen document. The active target is always a tab; clients show only tabs in the tab strip and draw popups and side panels next to the page over their own connections (see below) |
 | `0x16` | `MultiplayerState` | Live multiplayer roster (up to 4 active seats + spectators), shared envelope viewport (`max(w) × max(h + scroll_y)`), and each peer's seat, color, display name, viewport, independent scroll offset (`scroll_y`), live cursor position/shape, buttons, typing flag, and click pulse sequence |
+
+## Display list patches
+
+A page repaints a layer by defining its display list again, mostly as it was. A client that connects
+with `patches=1` in its `/ws` URL is sent a `DefineDisplayList` it holds an older version of as a
+patch (envelope flag bit 1), unless the whole frame is no larger:
+
+| Type | Field | Description |
+|---|---|---|
+| `u64` | `display_list_id` | |
+| `u32` | `base_checksum` | FNV-1a of the uncompressed payload the patch starts from |
+| `u32` | `payload_len` | Size of the uncompressed payload it makes |
+| `[u8]` | `difference` | A zstd frame of the new payload, compressed with the old one as its prefix |
+
+It starts from the version last sent on the connection, across tab switches, until `EvictResources`
+names the display list. The connection's decoder puts the whole message together again, and the client
+reconnects if `base_checksum` is not that of the version it holds. Past the decoder only recordings
+know of patches: they keep the frames as they came ([RECORDING.md](RECORDING.md)). Patches need one
+ordered stream, so WebTransport does not carry them. Code: `crates/bvs-proto/src/patch.rs`,
+`client/src/bvs/patch.ts`.
 
 ## PaintOp Opcodes (inside `DefineDisplayList`)
 

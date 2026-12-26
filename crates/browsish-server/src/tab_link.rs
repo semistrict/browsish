@@ -23,20 +23,20 @@
 //! still move the tab elsewhere (withholding the page from locked viewers via `PageWithheld`).
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path as AxumPath, Request as AxumRequest, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
-use bvs_producer_chromium::{ChromiumSession, ClientKnownResources, PageScope, SubscriberFilter};
+use bvs_producer_chromium::{ChromiumSession, PageScope};
 use bvs_proto::{ClientMessage, NavActionKind, ServerMessage, decode_client_message, encode_server_message};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::{
-    AppState, SessionExit, TabEntry, broadcast_collab_for_tab, hello_ack, is_self_nested, json_resp,
+    AppState, ClientTakes, SessionExit, TabEntry, broadcast_collab_for_tab, hello_ack, is_self_nested, json_resp,
     normalize_url, open_tab_session,
 };
 
@@ -997,7 +997,7 @@ pub(crate) async fn drive_tab_session(
     root_tab_id: u32,
     site: Option<SiteLock>,
     read_only: bool,
-    media_split: bool,
+    takes: ClientTakes,
     viewer_name: Option<String>,
     viewer_avatar: Option<serde_json::Value>,
 ) -> SessionExit {
@@ -1042,12 +1042,8 @@ pub(crate) async fn drive_tab_session(
         return SessionExit::TabClosed;
     };
 
-    let sub_filter = if media_split {
-        SubscriberFilter::UiOnly
-    } else {
-        SubscriberFilter::All
-    };
-    let known = Arc::new(Mutex::new(ClientKnownResources::default()));
+    let sub_filter = takes.filter();
+    let known = takes.known_resources();
     let mut watching: Option<(GroupWatch, u64)> = None;
     let mut last_tab_list: Vec<u8> = Vec::new();
     let peer = state.multiplayer.join_with_avatar(

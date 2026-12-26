@@ -1428,10 +1428,15 @@ impl NativeHostCore {
                         display_list_id,
                         payload,
                         raw_frame,
+                        restored_frame,
                         wire_bytes,
                     } => {
-                        view.recorder
-                            .record_raw_display_list(display_list_id, raw_frame, Instant::now());
+                        view.recorder.record_raw_display_list(
+                            display_list_id,
+                            raw_frame,
+                            restored_frame,
+                            Instant::now(),
+                        );
                         view.renderer
                             .define_display_list_raw(display_list_id, payload, wire_bytes);
                         if view.renderer.dirty {
@@ -1638,10 +1643,15 @@ impl NativeHostCore {
                         display_list_id,
                         payload,
                         raw_frame,
+                        restored_frame,
                         wire_bytes,
                     } => {
-                        view.recorder
-                            .record_raw_display_list(display_list_id, raw_frame, Instant::now());
+                        view.recorder.record_raw_display_list(
+                            display_list_id,
+                            raw_frame,
+                            restored_frame,
+                            Instant::now(),
+                        );
                         view.renderer
                             .define_display_list_raw(display_list_id, payload, wire_bytes);
                     }

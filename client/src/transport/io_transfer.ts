@@ -25,6 +25,7 @@ export function collectTransferBuffers(frame: ArrayBuffer, msg: ServerMessage): 
       break;
     case "DefineDisplayList":
       if (msg.lazyOps) add(msg.lazyOps.bytes.buffer);
+      add(msg.restoredFrame);
       break;
     default:
       break;

@@ -8,13 +8,10 @@
 //! page connections share. When the surface closes, the connection closes with
 //! [`WS_CLOSE_SURFACE_CLOSED`] so the client does not reconnect.
 
-use std::sync::{Arc, Mutex};
-
-use bvs_producer_chromium::ClientKnownResources;
 use bvs_proto::{ClientMessage, TabKind, decode_client_message, encode_server_message};
 use tokio::sync::mpsc;
 
-use crate::{AppState, SessionExit, hello_ack};
+use crate::{AppState, ClientTakes, SessionExit, hello_ack};
 
 pub(crate) const WS_CLOSE_SURFACE_CLOSED: u16 = 4010;
 pub(crate) const WS_CLOSE_SURFACE_CLOSED_REASON: &str = "browsish:surface-closed";
@@ -32,6 +29,7 @@ pub(crate) async fn drive_surface_session(
     state: &AppState,
     tab_id: u32,
     read_only: bool,
+    takes: ClientTakes,
 ) -> SessionExit {
     let Some(session) = state.tab_pool.lock().unwrap().surface_session(tab_id) else {
         tracing::info!(%session_id, tab_id, "no open popup or side panel to show");
@@ -45,8 +43,7 @@ pub(crate) async fn drive_surface_session(
         return SessionExit::Normal;
     }
     let mut tab_list_rx = state.tab_list_watch.subscribe();
-    let known = Arc::new(Mutex::new(ClientKnownResources::default()));
-    let sub_id = session.attach(out_tx, known);
+    let sub_id = session.attach(out_tx, takes.known_resources());
 
     let exit = loop {
         tokio::select! {

@@ -1,6 +1,7 @@
 mod a11y;
 mod cdp;
 mod display;
+mod display_list_version;
 mod element_inspect;
 mod font_subsetter;
 mod keys;
@@ -601,12 +602,14 @@ impl ChromiumSession {
             h,
             dpr,
             skip_raster,
-            "spawning browsish-chromium headless_shell"
+            "spawning Chromium"
         );
 
         let mut cmd = Command::new(chromium_bin);
         cmd.env("BROWSISH_SOCKET", &socket_path)
             .args(extra_args)
+            // A full Chrome needs telling that there is no screen; headless_shell knows.
+            .arg("--headless=new")
             .arg("--disable-gpu")
             .arg("--enable-unsafe-swiftshader")
             .arg("--disable-dev-shm-usage")

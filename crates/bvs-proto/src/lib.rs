@@ -1,6 +1,7 @@
 pub mod bridge;
 pub mod codec;
 pub mod exit_tunnel;
+pub mod patch;
 pub mod types;
 
 pub use codec::{
@@ -14,6 +15,7 @@ pub use codec::{
     encode_multiplayer_state_uncompressed, encode_server_message, is_media_message,
     visit_display_list_payload,
 };
+pub use patch::{PatchBases, encode_display_list_patch};
 pub use types::*;
 
 /// Compute a stable 64-bit content-addressed resource ID from raw bytes using BLAKE3.

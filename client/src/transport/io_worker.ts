@@ -3,7 +3,6 @@
 // BVS binary decoding, and createImageBitmap off the UI/WebGL main thread so touch
 // scrolling and 60/120Hz presentation stay uninterrupted.
 
-import { decodeServerMessage } from "../bvs/codec";
 import type { ServerMessage } from "../bvs/types";
 import type { SessionJoinMode } from "../session_conflict";
 import { collectTransferBuffers } from "./io_transfer";
@@ -49,7 +48,6 @@ export type IoWorkerEvent =
       type: "frame";
       frame: ArrayBuffer;
       msg: ServerMessage;
-      wireBytes: number;
       decodeMs: number;
       bitmapTicket: number;
     }
@@ -117,17 +115,8 @@ function startBitmapDecode(data: Uint8Array, mime: string): number {
   return ticket;
 }
 
-function handleIncomingFrame(frame: ArrayBuffer, wireBytes: number): void {
-  const t0 = performance.now();
-  let msg: ServerMessage;
-  try {
-    msg = decodeServerMessage(frame, { lazyDisplayLists: true });
-  } catch (err) {
-    console.error("IO worker failed to decode BVS frame:", err);
-    return;
-  }
-  const decodeMs = performance.now() - t0;
-
+function forwardMessage(frame: ArrayBuffer, received: ServerMessage, decodeMs: number): void {
+  let msg = received;
   let bitmapTicket = 0;
   if (nativeImageDecode && typeof createImageBitmap === "function") {
     if (msg.kind === "DefineImage" && msg.encoding !== 4 && msg.data.byteLength > 0) {
@@ -147,7 +136,7 @@ function handleIncomingFrame(frame: ArrayBuffer, wireBytes: number): void {
   }
 
   const transfer = collectTransferBuffers(frame, msg);
-  post({ type: "frame", frame, msg, wireBytes, decodeMs, bitmapTicket }, transfer);
+  post({ type: "frame", frame, msg, decodeMs, bitmapTicket }, transfer);
 }
 
 if (typeof workerSelf.addEventListener === "function") {
@@ -173,7 +162,7 @@ if (typeof workerSelf.addEventListener === "function") {
             onSessionConflict: (reason) => post({ type: "sessionConflict", reason }),
             onSessionTakenOver: (reason) => post({ type: "sessionTakenOver", reason }),
             onTransportChange: () => pushStats(),
-            onFrame: (frame, wireBytes) => handleIncomingFrame(frame, wireBytes),
+            onMessage: forwardMessage,
           },
         );
         if (statsTimer !== null) clearInterval(statsTimer);

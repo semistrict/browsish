@@ -47,7 +47,10 @@ Budgeted runs record how many items they completed on the entry they ran under.
 A recording must start mid-stream, after fonts, images and display lists arrived. `ResourceMirror`
 keeps, from the frames received, the frames that would rebuild what the viewer holds now (the
 same state the server keeps for viewers that attach late, `SessionSnapshot` in
-`crates/bvs-producer-chromium/src/session_sink.rs`). About every 5 s the recorder cuts a
+`crates/bvs-producer-chromium/src/session_sink.rs`). A display list that arrived as a patch
+([PROTOCOL.md](PROTOCOL.md#display-list-patches)) stays a patch in the log, but the mirror keeps the
+whole one its decoder made, so a replay has what the first patch after a keyframe starts from. About
+every 5 s the recorder cuts a
 **keyframe**: the mirror's frames, the core's own state (`CoreState`: scroll prediction, the scroll
 packet being built, zoom, fling, pending resize, whether the next frame draws, multiplayer fit),
 and the next async step number. It cuts it right after a display frame once the core has

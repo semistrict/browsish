@@ -733,35 +733,31 @@ where
 
     init_tracing();
 
-    let mut ext_extra_args = Vec::new();
-    if let Some(dir) = &args.user_data_dir {
-        ext_extra_args.push(format!("--user-data-dir={}", dir.display()));
-    }
-
-    let backend = if args.synthetic {
-        ProducerBackend::Synthetic
+    let chromium_bin = if args.synthetic {
+        None
     } else if let Some(bin) = args.chromium_bin.clone() {
-        ProducerBackend::ExternalChromium(ChromiumLaunch {
-            bin,
-            extra_args: ext_extra_args,
-        })
+        Some(bin)
     } else if default_self_chromium {
         match std::env::current_exe() {
-            Ok(bin) => {
-                let mut extra = vec!["--browsish-chromium".to_owned()];
-                extra.extend(ext_extra_args);
-                ProducerBackend::ExternalChromium(ChromiumLaunch {
-                    bin,
-                    extra_args: extra,
-                })
-            }
+            Ok(bin) => Some(bin),
             Err(err) => {
                 tracing::error!(%err, "failed to resolve current_exe");
                 return 1;
             }
         }
     } else {
-        ProducerBackend::Synthetic
+        None
+    };
+    let backend = match chromium_bin {
+        Some(bin) => {
+            // Tells a Browsish binary to run as Chromium alone; any other Chromium ignores it.
+            let mut extra_args = vec!["--browsish-chromium".to_owned()];
+            if let Some(dir) = &args.user_data_dir {
+                extra_args.push(format!("--user-data-dir={}", dir.display()));
+            }
+            ProducerBackend::ExternalChromium(ChromiumLaunch { bin, extra_args })
+        }
+        None => ProducerBackend::Synthetic,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2337,24 +2333,22 @@ async fn ws_handler(
     Query(params): Query<HashMap<String, String>>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let media_split = params
-        .get("media_split")
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let takes = ClientTakes::from_query(&params);
     let viewer = match tab_link::tab_scope(&headers, &state.boot_id) {
         tab_link::TabScope::Browser => Viewer::Page {
             requested_tab: params.get("tab").and_then(|v| v.parse::<u32>().ok()),
-            media_split,
+            takes,
         },
         tab_link::TabScope::Tab(tab_id) => Viewer::Tab {
             tab_id,
             site: tab_link::SiteLock::from_headers(&headers),
-            media_split,
+            takes,
         },
         // No tab has id 0: the viewer learns its tab has closed.
         tab_link::TabScope::Gone => Viewer::Tab {
             tab_id: 0,
             site: tab_link::SiteLock::from_headers(&headers),
-            media_split,
+            takes,
         },
     };
     let read_only = is_read_only(&headers);
@@ -2499,7 +2493,7 @@ async fn surface_ws_handler(
         handle_ws_socket(
             socket,
             state,
-            Viewer::Surface { tab_id },
+            Viewer::Surface { tab_id, takes: ClientTakes::from_query(&params) },
             read_only,
             None,
             None,
@@ -3161,6 +3155,39 @@ impl SessionExit {
     }
 }
 
+/// How a viewer's client can take what it is sent, which it says in its `/ws` URL.
+#[derive(Debug, Clone, Copy, Default)]
+struct ClientTakes {
+    /// `media_split=1`: video and audio come over `/media-stream` instead.
+    media_split: bool,
+    /// `patches=1`: a changed display list may come as a patch (see [`bvs_proto::patch`]).
+    patches: bool,
+}
+
+impl ClientTakes {
+    fn from_query(params: &HashMap<String, String>) -> Self {
+        let set = |name| {
+            params
+                .get(name)
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        };
+        Self { media_split: set("media_split"), patches: set("patches") }
+    }
+
+    fn filter(self) -> SubscriberFilter {
+        if self.media_split {
+            SubscriberFilter::UiOnly
+        } else {
+            SubscriberFilter::All
+        }
+    }
+
+    /// What a client that has just connected holds: nothing yet.
+    fn known_resources(self) -> Arc<Mutex<ClientKnownResources>> {
+        Arc::new(Mutex::new(ClientKnownResources::new(self.patches)))
+    }
+}
+
 /// What a BVS connection shows.
 #[derive(Debug, Clone)]
 enum Viewer {
@@ -3168,16 +3195,16 @@ enum Viewer {
     /// management, navigation and the shared viewport go through these connections.
     Page {
         requested_tab: Option<u32>,
-        media_split: bool,
+        takes: ClientTakes,
     },
     /// One extension popup or side panel, which the client draws over or beside the
     /// page (see [`surfaces`]).
-    Surface { tab_id: u32 },
+    Surface { tab_id: u32, takes: ClientTakes },
     /// One tab only, for a tab link (see [`tab_link`]), locked to a site or not.
     Tab {
         tab_id: u32,
         site: Option<tab_link::SiteLock>,
-        media_split: bool,
+        takes: ClientTakes,
     },
 }
 
@@ -3290,7 +3317,7 @@ pub async fn drive_session(
 ) {
     let page = Viewer::Page {
         requested_tab: None,
-        media_split: false,
+        takes: ClientTakes::default(),
     };
     let _ = drive_viewer(
         session_id,
@@ -3326,7 +3353,7 @@ async fn drive_viewer(
     match viewer {
         Viewer::Page {
             requested_tab,
-            media_split,
+            takes,
         } if chromium => {
             drive_chromium_session(
                 session_id,
@@ -3336,7 +3363,7 @@ async fn drive_viewer(
                 state,
                 requested_tab,
                 read_only,
-                media_split,
+                takes,
                 viewer_name,
                 viewer_avatar,
                 session_policy,
@@ -3356,7 +3383,7 @@ async fn drive_viewer(
             )
             .await
         }
-        Viewer::Tab { tab_id, site, media_split } if chromium => {
+        Viewer::Tab { tab_id, site, takes } if chromium => {
             tab_link::drive_tab_session(
                 session_id,
                 inbound_rx,
@@ -3365,14 +3392,14 @@ async fn drive_viewer(
                 tab_id,
                 site,
                 read_only,
-                media_split,
+                takes,
                 viewer_name,
                 viewer_avatar,
             )
             .await
         }
         Viewer::Tab { .. } => SessionExit::TabClosed,
-        Viewer::Surface { tab_id } => {
+        Viewer::Surface { tab_id, takes } => {
             surfaces::drive_surface_session(
                 session_id,
                 inbound_rx,
@@ -3380,6 +3407,7 @@ async fn drive_viewer(
                 &state,
                 tab_id,
                 read_only,
+                takes,
             )
             .await
         }
@@ -3395,16 +3423,12 @@ async fn drive_chromium_session(
     state: Arc<AppState>,
     requested_tab: Option<u32>,
     read_only: bool,
-    media_split: bool,
+    takes: ClientTakes,
     viewer_name: Option<String>,
     viewer_avatar: Option<Value>,
     session_policy: ViewerSessionPolicy,
 ) -> SessionExit {
-    let sub_filter = if media_split {
-        SubscriberFilter::UiOnly
-    } else {
-        SubscriberFilter::All
-    };
+    let sub_filter = takes.filter();
 
     let peer = match state.multiplayer.join_with_policy(
         out_tx.clone(),
@@ -3432,7 +3456,7 @@ async fn drive_chromium_session(
     let mut evict_rx = peer.evict_rx;
     let client_id = u64::from(peer_id);
 
-    let known = Arc::new(Mutex::new(ClientKnownResources::default()));
+    let known = takes.known_resources();
     let mut tab_list_rx = state.tab_list_watch.subscribe();
     let mut download_rx = state.downloads.subscribe();
     let mut last_tab_list_bytes: Vec<u8> = Vec::new();

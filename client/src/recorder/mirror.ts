@@ -3,7 +3,8 @@
 // client received, what the server keeps for viewers that attach late (`SessionSnapshot` in
 // crates/bvs-producer-chromium/src/session_sink.rs), so a recording can start mid-stream.
 //
-// It holds the frames by reference: the bytes are the ones the transport already received.
+// It holds the frames by reference: the bytes are the ones the transport already received, or for a
+// display list that came as a patch, the whole frame its decoder made.
 
 import type { ServerMessage } from "../bvs/types";
 import type { BufferRefs } from "./buffer_refs.ts";
@@ -84,7 +85,12 @@ export class ResourceMirror {
         this.set(`image:${msg.imageId}`, Rank.Image, msg.imageId, frame);
         break;
       case "DefineDisplayList":
-        this.set(`dl:${msg.displayListId}`, Rank.DisplayList, -msg.displayListId, frame);
+        this.set(
+          `dl:${msg.displayListId}`,
+          Rank.DisplayList,
+          -msg.displayListId,
+          msg.restoredFrame ?? frame,
+        );
         break;
       case "EvictResources":
         for (const id of msg.fonts) this.delete(`font:${id}`);

@@ -16,10 +16,12 @@ export function deriveMediaStreamUrl(rawWsUrl: string): string | null {
   }
 }
 
-export function appendMediaSplitParam(rawWsUrl: string): string {
+/** The `/ws` URL to connect to, telling the server how this client can take what it sends. */
+export function viewerSocketUrl(rawWsUrl: string, takes: { mediaSplit: boolean }): string {
   try {
     const parsed = new URL(rawWsUrl);
-    parsed.searchParams.set("media_split", "1");
+    if (takes.mediaSplit) parsed.searchParams.set("media_split", "1");
+    parsed.searchParams.set("patches", "1");
     return parsed.toString();
   } catch {
     return rawWsUrl;
