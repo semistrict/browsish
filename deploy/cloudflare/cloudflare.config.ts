@@ -70,8 +70,6 @@ const worker = defineWorker({
       storage: "sqlite",
       ...(skipContainers ? {} : { container: browsishContainer }),
     }),
-    // Deletes the class's objects and their storage from the account (it ran the /do browser).
-    BrowsishKitesurf: exports.durableObject({ state: "deleted" }),
     BrowsishUser: exports.durableObject({
       storage: "sqlite",
     }),
