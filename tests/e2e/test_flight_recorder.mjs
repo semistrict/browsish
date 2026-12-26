@@ -122,7 +122,7 @@ try {
   const replay = await openTab(chrome.cdp, `${base}/replay.html`);
   await waitFor("the replay viewer", () => replay.evaluate("!!window.__browsishReplay"), 15_000);
   const info = await replay.evaluate(`window.__browsishReplay.load(${JSON.stringify(recordingUrl)})`);
-  console.log(`replaying ${info.frames} frames, ${info.entries} log entries, ${info.durationMs.toFixed(0)} ms`);
+  console.log(`replaying ${info.frames} frames, ${info.entries} log entries, ${info.durationMs.toFixed(0)} ms, from ${info.settled ? "a settled" : "an unsettled"} keyframe`);
   assert.ok(info.durationMs >= 3_000, "the recording covers the last seconds");
 
   const frames = await replay.evaluate("window.__browsishReplay.frames()");

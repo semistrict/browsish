@@ -9,21 +9,31 @@ import path from "node:path";
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const describe = (answer) => (answer instanceof Error ? answer.message : JSON.stringify(answer));
+
+/** A poll that was still out at the deadline: what matters is for how long, and the answer before it. */
+class Unanswered extends Error {
+  constructor(waitedMs, before) {
+    super(`the last poll was unanswered after ${waitedMs} ms; before it: ${describe(before)}`);
+  }
+}
+
 /**
  * Polls `fn` until it returns something truthy, and returns that. A call that never settles
  * (a frozen page's evaluate) counts against the deadline too.
  */
 export async function waitFor(what, fn, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
-  let last;
+  let last = "no answer";
   for (;;) {
     let timer;
+    const asked = Date.now();
     try {
       const v = await Promise.race([
         fn(),
         new Promise((_, reject) => {
           timer = setTimeout(
-            () => reject(new Error("no answer before the deadline")),
+            () => reject(new Unanswered(Date.now() - asked, last)),
             Math.max(0, deadline - Date.now()),
           );
         }),
@@ -35,8 +45,8 @@ export async function waitFor(what, fn, timeoutMs = 10_000) {
     } finally {
       clearTimeout(timer);
     }
-    if (Date.now() > deadline) {
-      throw new Error(`timed out waiting for ${what}: ${last instanceof Error ? last.message : JSON.stringify(last)}`);
+    if (Date.now() >= deadline) {
+      throw new Error(`timed out waiting for ${what}: ${describe(last)}`);
     }
     await sleep(150);
   }

@@ -342,6 +342,8 @@ function toBase64(bytes: Uint8Array): string {
       frames: replayer?.draws.length ?? 0,
       entries: log.length,
       durationMs: log.length > 0 ? log[log.length - 1].t - keyframe.t : 0,
+      /** False: its first frames may differ from what was recorded (docs/RECORDING.md). */
+      settled: keyframe.settled,
     };
   },
   /** Every display frame as recorded: when, and what it drew (null: nothing). */

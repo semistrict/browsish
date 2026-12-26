@@ -301,6 +301,7 @@ function toyCore(host, advanceClock = () => {}) {
       seq = state.seq;
       queue.splice(0, queue.length, ...state.queue);
     },
+    framePrint: () => null,
     snapshotPng: () => null,
     dispose() {},
   };
@@ -343,6 +344,27 @@ test("a replay runs the recorded core's steps in the same order at the same time
   await replayer.seek(recording.log.length);
   assert.deepEqual(replayed.trace, live.trace);
   assert.ok(midTrace.length < live.trace.length);
+});
+
+test("a replay from an unsettled keyframe need not repeat a redraw of what it shows", async () => {
+  const shown = { frameSeq: 7, scrollX: 0, scrollY: 120, cameraY: 0 };
+  /** What differs when the live core drew `recorded` and the replay, showing `shown`, nothing. */
+  const divergences = async (settled, recorded) => {
+    const recording = {
+      meta: META,
+      keyframe: { t: 0, frames: [], state: {}, nextOp: 1, settled },
+      log: [{ t: 16, kind: "draw", print: recorded }],
+    };
+    const replayer = await Replayer.open(recording, async (host) => {
+      host.frames(() => null);
+      return { compilePending() {}, drainVideo: async () => {}, restoreState() {}, framePrint: () => shown };
+    });
+    await replayer.seek(1);
+    return replayer.getDivergences().map((d) => d.what);
+  };
+  assert.deepEqual(await divergences(false, shown), []);
+  assert.deepEqual(await divergences(true, shown), ["did not draw scene 7"], "a settled one must");
+  assert.deepEqual(await divergences(false, { ...shown, frameSeq: 8 }), ["drew scene 7 instead of 8"]);
 });
 
 test("a replayed frame differs when it drew another scene, scroll or multiplayer camera", () => {

@@ -109,7 +109,9 @@ images and video to decode, compiles everything, restores the keyframe's state (
 then runs the log: inputs in order, display frames at their recorded times with their recorded
 compile budgets, and each async completion only when the log reaches it (waiting for the real
 decode if needed). Each replayed frame's print is compared with the recorded one; a mismatch is a
-**divergence**: the code replayed does not do what the recorded code did. Seeking back restarts
+**divergence**: the code replayed does not do what the recorded code did. (From an unsettled keyframe
+the replay may leave out a redraw of the scene it already shows: the live core drew it again as
+images and display lists that were on their way came in, and the replay had loaded them all.) Seeking back restarts
 from the keyframe. Replayed commands are looked up in a fixed table: a recording can only run
 commands the core has.
 
@@ -126,7 +128,7 @@ Scripts and agents drive it through `window.__browsishReplay`:
 
 | Call | Returns |
 |---|---|
-| `load(url)` | `{ frames, entries, durationMs }` |
+| `load(url)` | `{ frames, entries, durationMs, settled }` |
 | `frames()` | every display frame as recorded: `{ index, t, drew: { frameSeq, scrollX, scrollY, cameraY } \| null }` |
 | `seekFrame(n)` | the frame reached |
 | `frame()` | the current frame's recorded print and a PNG (base64) of what the replay drew |

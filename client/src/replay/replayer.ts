@@ -19,6 +19,8 @@ export interface ReplayableCore {
   compilePending(): void;
   drainVideo(): Promise<void>;
   restoreState(state: CoreState): void;
+  /** The print of a frame drawn now. */
+  framePrint(): FramePrint | null;
   snapshotPng(): Uint8Array | null;
   paintersIn(rect: Rect): LayerPainters[];
   dispose(): void;
@@ -152,7 +154,10 @@ export class Replayer {
         this.session.input(entry.input);
         break;
       case "draw": {
-        const print = this.host.drawFrame(entry.t);
+        let print = this.host.drawFrame(entry.t);
+        // While work begun before an unsettled keyframe came in, the live core drew the same
+        // scene again. The replay did that work as it loaded: what it shows is what counts.
+        if (!print && entry.print && !this.recording.keyframe.settled) print = this.session.framePrint();
         const what = compareFramePrints(entry.print, print);
         if (what) this.divergences.push({ entry: index, what });
         break;

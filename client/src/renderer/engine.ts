@@ -2350,13 +2350,7 @@ export class BrowsishRenderer {
       this.dirty = false;
       this.composite(this.latestScene, frameStartMs);
       this.framesInWindow += 1;
-      const doc = this.scroll.documentScrollOffsets();
-      print = {
-        frameSeq: Number(this.latestScene.frameSeq),
-        scrollX: doc.localX,
-        scrollY: doc.localY,
-        cameraY: this.multiplayerActive ? this.mpScrollY : 0,
-      };
+      print = this.framePrint();
     }
 
     // Drain deferred scroll work ONLY while total rAF elapsed time stays well below the
@@ -2393,6 +2387,18 @@ export class BrowsishRenderer {
       }
     }
     return print;
+  }
+
+  /** The print of a frame drawn now; null before the first scene. */
+  framePrint(): FramePrint | null {
+    if (!this.latestScene) return null;
+    const doc = this.scroll.documentScrollOffsets();
+    return {
+      frameSeq: Number(this.latestScene.frameSeq),
+      scrollX: doc.localX,
+      scrollY: doc.localY,
+      cameraY: this.multiplayerActive ? this.mpScrollY : 0,
+    };
   }
 
   /** The state a replay restores after loading the resources and scene it starts from. */

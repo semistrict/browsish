@@ -58,7 +58,7 @@ import {
   type RenderCanvas,
   type RenderMode,
 } from "./engine";
-import type { RenderHost } from "./host";
+import type { FramePrint, RenderHost } from "./host";
 import type { LayerPainters } from "./paint_probe";
 import { ScrollWire } from "./scroll";
 import type {
@@ -327,6 +327,11 @@ export class RemoteSession {
   /** A small RGBA copy of the latest scene as drawn now; it leaves the core as it is. */
   snapshotThumb(maxWidth: number): Thumb | null {
     return this.renderer.snapshotThumb(maxWidth);
+  }
+
+  /** The print of a frame drawn now; null before the first scene. */
+  framePrint(): FramePrint | null {
+    return this.renderer.framePrint();
   }
 
   /** A PNG of the latest scene as the core would draw it now; it leaves the core as it is. */
