@@ -98,6 +98,25 @@ verify_chrome_bundle() {
   done
 }
 
+# Deploys the Worker in the current directory. `docker push` sends each image layer as one request
+# and gives up on all of them when the registry is slow to confirm one, and `cf deploy` does not
+# try again. It pushes images before it changes the Worker, and layers that arrived stay in the
+# registry, so an upload that broke off is resumed here by deploying again; any other failure ends
+# the ship.
+cf_deploy() {
+  local log attempt status
+  log="$(mktemp)"
+  for attempt in 1 2 3 4 5; do
+    status=0
+    pnpm exec cf deploy --message "$message" 2>&1 | tee "$log" || status=$?
+    ((status == 0)) && break
+    grep -Eq '^failed commit on ref .*(timeout|connection reset|EOF)' "$log" || break
+    ((attempt < 5)) && say "An image upload broke off; sending the layers that are missing (attempt $((attempt + 1)) of 5)"
+  done
+  rm -f "$log"
+  return "$status"
+}
+
 # bin/: the files the browsish Dockerfiles copy in, built from this commit (see the header).
 stage_bin() {
   local live_image=$1 bin="$cf_dir/bin" cid
@@ -147,7 +166,7 @@ ship_cloudflare() {
   # Deploy the collector before browsish so it can already read any newer cladefs bucket
   # metadata/gates before new browsish containers boot and upgrade the shared bucket.
   say "Deploying browsish-cladefs-gc"
-  (cd "$cf_dir/cladefs-gc" && pnpm exec cf deploy --message "$message")
+  (cd "$cf_dir/cladefs-gc" && cf_deploy)
 
   say "Deploying browsish"
   (
@@ -159,7 +178,7 @@ ship_cloudflare() {
     export BROWSISH_DOMAIN="${origin#https://}"
     [[ -n $BROWSISH_DOMAIN && -n ${BOUNCER_ADMINS:-} ]] || die "the live version has no BROWSISH_PUBLIC_ORIGIN or BOUNCER_ADMINS"
     unset BROWSISH_IMAGE_REF
-    cd "$cf_dir" && pnpm exec cf deploy --message "$message"
+    cd "$cf_dir" && cf_deploy
   )
   after="$(live_version)"
   if ((allow_binding_changes)); then
@@ -173,7 +192,7 @@ ship_cloudflare() {
   jq -r '.containers[0].images | to_entries[] | "  \(.key): \(.value)"' <<<"$after"
 
   say "Deploying browsish-cladefs-probe"
-  (cd "$cf_dir/cladefs-probe" && pnpm exec cf deploy --message "$message")
+  (cd "$cf_dir/cladefs-probe" && cf_deploy)
 
   wait_for_runtime "$(jq -r '.bindings[] | select(.name == "BROWSISH_PUBLIC_ORIGIN") | .text' <<<"$after")"
 }
