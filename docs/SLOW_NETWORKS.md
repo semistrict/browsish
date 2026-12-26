@@ -69,3 +69,16 @@ every image shows and the data sent are the same either way.
 
 12 of those 60 runs timed out (8 with the images with the rest, 4 on their own) and are not counted;
 why is not known.
+
+Typing ahead ([PROTOCOL.md](PROTOCOL.md#typing-ahead)), 2026-12-26: time from a key press in a text
+field to its letter on the viewer's screen, over 5 rounds. None of the letters was guessed wrong, and
+a run sends 2 to 4 KB more.
+
+| Profile | Median, the page's letters | Median, typing ahead | Slowest 1 in 20, the page's | Slowest 1 in 20, ahead |
+|---|---:|---:|---:|---:|
+| `good` | 56 ms | 22 ms | 62 ms | 25 ms |
+| `mobile` | 106 ms | 21 ms | 189 ms | 26 ms |
+| `poor` | 239 ms | 21 ms | 437 ms | 26 ms |
+| `distant` | 273 ms | 21 ms | 290 ms | 23 ms |
+
+4 of the 20 runs on `mobile` and `poor` failed or had a link that ran late, and are not counted.
