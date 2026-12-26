@@ -136,8 +136,8 @@ one exception: the Chrome bundle, too big to build on a laptop, is the live imag
 the commit's web client staged over it, unless `--chrome DIR` gives one built from the commit. The
 container serves the web client from `/opt/browsish/client-dist` when it exists
 (`container/entrypoint.sh`) instead of the copy built into the bundle, so client changes ship
-without a Chrome rebuild. `CLOUDFLARE_ACCOUNT_ID` and `NOTARY_KEYCHAIN_PROFILE` come from the
-environment or `~/.config/browsish/ship.env`.
+without a Chrome rebuild. `CLOUDFLARE_ACCOUNT_ID` and the notarization login (`APPLE_NOTARY_KEY` and
+its ids, or `NOTARY_KEYCHAIN_PROFILE`) come from the environment or `~/.config/browsish/ship.env`.
 
 Problem reports (docs/RECORDING.md) live in the same R2 bucket and expire after 7 days through
 lifecycle rules on the `reports/` and `reports-index/` prefixes (`cf r2 buckets lifecycle`; an

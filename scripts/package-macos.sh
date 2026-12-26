@@ -198,7 +198,10 @@ fi
 codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
 
 NOTARY_ARGS=()
-if [[ -n "${NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
+if [[ -n "${APPLE_NOTARY_KEY:-}" ]]; then
+  # An App Store Connect API key, which unlike a keychain profile can be read while the screen is locked.
+  NOTARY_ARGS=(--key "${APPLE_NOTARY_KEY}" --key-id "${APPLE_NOTARY_KEY_ID}" --issuer "${APPLE_NOTARY_ISSUER_ID}")
+elif [[ -n "${NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
   NOTARY_ARGS=(--keychain-profile "${NOTARY_KEYCHAIN_PROFILE}")
 elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
   NOTARY_ARGS=(--apple-id "${APPLE_ID}" --password "${APPLE_APP_PASSWORD}" --team-id "${APPLE_TEAM_ID}")
@@ -250,7 +253,7 @@ if [[ ${#NOTARY_ARGS[@]} -gt 0 ]]; then
   xcrun stapler validate "${DMG_PATH}"
   spctl --assess --type open --context context:primary-signature --verbose=4 "${DMG_PATH}"
 else
-  echo "NOTE: Signed with Developer ID but NOT notarized yet (set NOTARY_KEYCHAIN_PROFILE or APPLE_ID + APPLE_APP_PASSWORD + APPLE_TEAM_ID)."
+  echo "NOTE: Signed with Developer ID but NOT notarized yet (set APPLE_NOTARY_KEY + APPLE_NOTARY_KEY_ID + APPLE_NOTARY_ISSUER_ID, NOTARY_KEYCHAIN_PROFILE, or APPLE_ID + APPLE_APP_PASSWORD + APPLE_TEAM_ID)."
 fi
 
 (cd "${DIST_DIR}" && shasum -a 256 "$(basename "${DMG_PATH}")" > "$(basename "${DMG_PATH}").sha256")

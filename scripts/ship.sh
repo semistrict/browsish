@@ -26,7 +26,9 @@
 #
 # Private values come from the environment or $BROWSISH_SHIP_ENV (default
 # ~/.config/browsish/ship.env, KEY=value lines, outside every checkout): CLOUDFLARE_ACCOUNT_ID
-# (cloudflare) and NOTARY_KEYCHAIN_PROFILE (macos, a notarytool keychain profile). Cloudflare
+# (cloudflare) and, for macos, either APPLE_NOTARY_KEY, APPLE_NOTARY_KEY_ID and
+# APPLE_NOTARY_ISSUER_ID (an App Store Connect API key file) or NOTARY_KEYCHAIN_PROFILE (a
+# notarytool keychain profile, which cannot be read while the screen is locked). Cloudflare
 # credentials come from `cf`'s login or CLOUDFLARE_API_TOKEN.
 set -euo pipefail
 
@@ -232,13 +234,13 @@ ship_macos() {
     IFS=. read -r major minor patch <<<"${tag#v}"
     version="$major.$minor.$((patch + 1))"
   fi
-  : "${NOTARY_KEYCHAIN_PROFILE:?set NOTARY_KEYCHAIN_PROFILE (environment or $ship_env)}"
+  : "${APPLE_NOTARY_KEY:-${NOTARY_KEYCHAIN_PROFILE:?set APPLE_NOTARY_KEY or NOTARY_KEYCHAIN_PROFILE (environment or $ship_env)}}"
   if [[ -z $notes ]]; then
     notes="$(printf 'Changes since %s:\n\n%s\n' "$tag" "$(git log --no-merges --format='- %s' "$prev..HEAD" -- "${paths[@]}")")"
   fi
 
   say "Building, signing and notarizing Browsish $version"
-  BROWSISH_VERSION="$version" NOTARY_KEYCHAIN_PROFILE="$NOTARY_KEYCHAIN_PROFILE" scripts/package-macos.sh
+  BROWSISH_VERSION="$version" scripts/package-macos.sh
   spctl -a -vv -t install "$dmg" 2>&1 | grep -q "Notarized Developer ID" || die "$dmg is not notarized"
 
   say "Publishing v$version"
