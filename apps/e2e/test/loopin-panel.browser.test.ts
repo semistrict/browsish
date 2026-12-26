@@ -71,8 +71,11 @@ function agentState(session: { expiresAt: number } | null): AgentStateSnapshot {
   };
 }
 
-/** Opens the page with a browser whose Loopin starts off, and a sign-in that `exchange` vouches for. */
-async function openClient({ isOwner = true, refuse = null as BouncerError | null } = {}) {
+/**
+ * Opens the page with a browser whose Loopin starts off, and a sign-in that `exchange` vouches
+ * for. The first `failures` calls find the browser still starting.
+ */
+async function openClient({ isOwner = true, refuse = null as BouncerError | null, failures = 0 } = {}) {
   let enabled = false;
   let session: { expiresAt: number } | null = null;
   const callBrowser = async (change?: LoopinChange): Promise<LoopinReading> => {
@@ -93,6 +96,7 @@ async function openClient({ isOwner = true, refuse = null as BouncerError | null
     const request = route.request();
     const url = new URL(request.url());
     if (url.pathname === "/api/loopin") {
+      if (failures-- > 0) return route.fulfill({ status: 502, body: "The browser could not be reached." });
       const reply = await serveLoopinPanel(
         new Request(url, { method: request.method(), headers: await request.allHeaders(), body: request.postData() }),
         {
@@ -182,6 +186,11 @@ describe("the Loopin panel in the Browsish client", () => {
     await panel().getByText("Sign in to Browsish again").waitFor();
     await panel().getByRole("button", { name: "Sign in" }).click();
     await page.waitForURL(`${ORIGIN}/auth/login?return_to=%2F`);
+  });
+
+  it("becomes available once a browser that was still starting answers", async () => {
+    await openClient({ failures: 1 });
+    await page.locator("body[data-loopin=available]").waitFor();
   });
 
   it("is not there for viewers who do not own the browser", async () => {

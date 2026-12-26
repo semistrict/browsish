@@ -18,6 +18,10 @@ const REFRESH_AFTER_PROBLEM_MS = 30_000;
 /** Loopin's session lasts an hour and is renewed by requests in its last 15 minutes. */
 const KEEP_SIGNED_IN_MS = 10 * 60_000;
 
+/** How soon to ask again whether Loopin is available when it did not answer, doubling up to the last. */
+const PROBE_RETRY_MS = 2_000;
+const PROBE_RETRY_MAX_MS = 60_000;
+
 /** `/api/loopin`'s answer; see `LoopinPanelReply`. */
 interface LoopinReply {
   enabled: boolean;
@@ -49,6 +53,8 @@ export class LoopinPanel {
   private refused = false;
   private reading: Promise<LoopinReply> | null = null;
   private keepSignedInTimer: number | null = null;
+  private probeTimer: number | undefined;
+  private probeRetryMs = PROBE_RETRY_MS;
 
   constructor(private readonly host: LoopinPanelHost) {
     window.addEventListener("resize", () => this.layout(), { passive: true });
@@ -61,12 +67,24 @@ export class LoopinPanel {
   /** Finds out whether the panel is available, and if so keeps Loopin signed in while this page is open. */
   async probe(): Promise<void> {
     if (this.refused) return;
+    window.clearTimeout(this.probeTimer);
     const reply = await this.read().catch(() => null);
-    if (reply && !this.available) {
+    if (!reply) {
+      // A browser that is still starting does not answer yet.
+      if (!this.refused && !this.available) this.retryProbe();
+      return;
+    }
+    if (!this.available) {
       this.available = true;
       this.host.onAvailabilityChanged();
     }
-    if (reply) this.keepSignedInTimer ??= window.setInterval(() => void this.read().catch(() => {}), KEEP_SIGNED_IN_MS);
+    this.keepSignedInTimer ??= window.setInterval(() => void this.read().catch(() => {}), KEEP_SIGNED_IN_MS);
+  }
+
+  private retryProbe(): void {
+    window.clearTimeout(this.probeTimer);
+    this.probeTimer = window.setTimeout(() => void this.probe(), this.probeRetryMs);
+    this.probeRetryMs = Math.min(this.probeRetryMs * 2, PROBE_RETRY_MAX_MS);
   }
 
   toggle(): void {
