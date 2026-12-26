@@ -9,6 +9,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { inflateSync } from "node:zlib";
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -285,27 +286,35 @@ export async function evaluateInTab(base, tabId, expression) {
   }
 }
 
-// BVS envelope message types (docs/PROTOCOL.md).
+// The BVS envelope's length, and its message types (docs/PROTOCOL.md).
+const ENVELOPE_BYTES = 10;
 const HELLO_ACK = 0x01;
+const TAB_LIST = 0x09;
 const DEFINE_DISPLAY_LIST = 0x04;
 const SCENE_FRAME = 0x06;
 
-/** Waits until surface `tabId` (a popup, a side panel) has streamed a rendered frame to a viewer. */
-export async function surfaceStreams(base, tabId) {
-  const wanted = [HELLO_ACK, DEFINE_DISPLAY_LIST, SCENE_FRAME];
-  const ws = new WebSocket(`${base.replace(/^http/, "ws")}/ws/surface?tab=${tabId}`);
+/**
+ * Waits until a surface (a popup, a side panel) has streamed a rendered frame to a viewer: `tab`,
+ * or the next one to open with an id above `after`. Returns its tab id.
+ */
+export async function surfaceStreams(base, choice) {
+  const wanted = [HELLO_ACK, TAB_LIST, DEFINE_DISPLAY_LIST, SCENE_FRAME];
+  const ws = new WebSocket(`${base.replace(/^http/, "ws")}/ws/surface?${new URLSearchParams(choice)}`);
+  const surface = JSON.stringify(choice);
   ws.binaryType = "arraybuffer";
   const seen = new Set();
+  let shown = 0;
   try {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(
-        () => reject(new Error(`surface ${tabId} sent types ${[...seen]}, wanted ${wanted}`)),
+        () => reject(new Error(`surface ${surface} sent types ${[...seen]}, wanted ${wanted}`)),
         15_000,
       );
       ws.onmessage = (ev) => {
         const bytes = new Uint8Array(ev.data);
         assert.equal(bytes[0] | (bytes[1] << 8), 0x4256, "BVS envelope magic");
         seen.add(bytes[3]);
+        if (bytes[3] === TAB_LIST) shown = new DataView(ev.data).getUint32(ENVELOPE_BYTES, true);
         if (wanted.every((t) => seen.has(t))) {
           clearTimeout(timer);
           resolve();
@@ -313,9 +322,10 @@ export async function surfaceStreams(base, tabId) {
       };
       ws.onclose = (ev) => {
         clearTimeout(timer);
-        reject(new Error(`surface ${tabId} closed (${ev.code} ${ev.reason})`));
+        reject(new Error(`surface ${surface} closed (${ev.code} ${ev.reason})`));
       };
     });
+    return shown;
   } finally {
     ws.onclose = null;
     ws.close();
@@ -402,6 +412,50 @@ export async function startViewerBrowser(launch) {
       await outer.stop();
     },
   };
+}
+
+/** Decodes an 8-bit RGB(A), non-interlaced PNG into `{ width, height, channels, pixels }`. */
+export function decodePng(buf) {
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let channels = 0;
+  const idat = [];
+  while (pos < buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString("ascii", pos + 4, pos + 8);
+    const data = buf.subarray(pos + 8, pos + 8 + len);
+    if (type === "IHDR") {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      assert.equal(data[8], 8, "8-bit PNG");
+      channels = { 2: 3, 6: 4 }[data[9]];
+      assert.ok(channels, `PNG color type ${data[9]}`);
+    } else if (type === "IDAT") {
+      idat.push(data);
+    }
+    pos += 12 + len;
+  }
+  const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * channels;
+  const pixels = Buffer.alloc(height * stride);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const line = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
+    for (let x = 0; x < stride; x++) {
+      const a = x >= channels ? pixels[y * stride + x - channels] : 0;
+      const b = y > 0 ? pixels[(y - 1) * stride + x] : 0;
+      const c = x >= channels && y > 0 ? pixels[(y - 1) * stride + x - channels] : 0;
+      const p = a + b - c;
+      const pa = Math.abs(p - a);
+      const pb = Math.abs(p - b);
+      const pc = Math.abs(p - c);
+      const paeth = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      const predictor = [0, a, b, (a + b) >> 1, paeth][filter];
+      pixels[y * stride + x] = (line[x] + predictor) & 0xff;
+    }
+  }
+  return { width, height, channels, pixels };
 }
 
 /** The web client's own account of itself, in a page from `startViewerBrowser`. */

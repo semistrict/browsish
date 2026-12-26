@@ -182,6 +182,7 @@ export class RemoteSession {
     renderer.setKineticStepHandler((x, y, dx, dy) => this.wheel(x, y, dx, dy));
     renderer.setFrameTickHandler((now) => this.scrollWire.tick(now));
     renderer.setWillCompositeHandler((snap) => this.emitFrameScroll(snap));
+    renderer.setDrawnHandler((w, h) => this.emit({ type: "drawn", viewportW: w, viewportH: h }));
     renderer.setKeyframeRequestHandler((surfaceId) => {
       if (!this.connected) return;
       this.transport.send(

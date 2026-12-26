@@ -2,7 +2,7 @@ import type { TabInfo } from "./bvs/types";
 import { type ExtensionCommand, findShortcut } from "./extension_shortcuts";
 import { LOOPIN_EXTENSION_ID, LoopinPanel } from "./loopin_panel";
 import type { RemoteView, RemoteViewEvent } from "./remote_view";
-import { ExtensionSurfaces } from "./surfaces";
+import { ExtensionSurfaces, type SurfaceChoice } from "./surfaces";
 import { createTabIconElement } from "./tab_sidebar";
 import { WS_CLOSE_ASLEEP } from "./transport/ws";
 import { WakeOverlay } from "./wake_overlay";
@@ -131,7 +131,7 @@ export interface ChromeUiCallbacks {
   /** Connects `canvas` to an extension popup or side panel. */
   createSurfaceView: (
     canvas: HTMLCanvasElement,
-    tabId: number,
+    choice: SurfaceChoice,
     onEvent: (event: RemoteViewEvent) => void,
   ) => Promise<RemoteView>;
   focusPage: () => void;
@@ -508,7 +508,7 @@ export class ChromeUiController {
     return new ExtensionSurfaces(
       {
         readOnly: this.isReadOnly,
-        createView: (canvas, tabId, onEvent) => this.cb.createSurfaceView(canvas, tabId, onEvent),
+        createView: (canvas, choice, onEvent) => this.cb.createSurfaceView(canvas, choice, onEvent),
         devicePixelRatio: () => this.cb.getViewport().dpr,
         contentArea: () => content?.getBoundingClientRect() ?? new DOMRect(0, 0, innerWidth, innerHeight),
         popupAnchor: (extensionId) => this.popupAnchor(extensionId),
@@ -1305,6 +1305,7 @@ export class ChromeUiController {
         !HIDDEN_SYSTEM_EXTENSIONS.has(e.id) &&
         (this.loopin.available || !this.isBuiltInLoopin(e)),
     );
+    this.surfaces.expect(withAction.some((e) => !this.isBuiltInLoopin(e)));
     // Pinned actions first, as in Chrome's toolbar.
     withAction.sort((a, b) => Number(Boolean(b.action?.pinned)) - Number(Boolean(a.action?.pinned)));
     for (const ext of withAction.slice(0, 6)) {

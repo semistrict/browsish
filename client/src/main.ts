@@ -2438,7 +2438,7 @@ async function boot() {
         backend?.setViewZoom(1, vp.w * 0.5, vp.h * 0.5, 0, 0);
         return vp;
       },
-      createSurfaceView: (surfaceCanvas, tabId, onEvent) =>
+      createSurfaceView: (surfaceCanvas, choice, onEvent) =>
         createRemoteView(
           surfaceCanvas,
           {
@@ -2446,7 +2446,7 @@ async function boot() {
             forceSoftware,
             // Reports record the page view only.
             record: null,
-            wsUrl: `${wsEndpoint()}/surface?tab=${tabId}`,
+            wsUrl: `${wsEndpoint()}/surface?${"tab" in choice ? `tab=${choice.tab}` : `after=${choice.after}`}`,
             wtUrl: null,
             wtCertHashBase64: null,
             netProfile: netSelect.value,

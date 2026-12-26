@@ -111,6 +111,8 @@ export type RemoteViewEvent =
       contentH?: number;
       clearColor?: number;
     }
+  /** The remote scene is on the canvas, all of it, at the size the last `resize` gave the view. */
+  | { type: "drawn"; viewportW: number; viewportH: number }
   /** Live multiplayer room roster, shared envelope viewport, and remote cursors. */
   | {
       type: "multiplayerState";

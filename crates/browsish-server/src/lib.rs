@@ -281,14 +281,6 @@ impl TabPool {
             .any(|t| t.tab_id == tab_id && t.kind == TabKind::Tab)
     }
 
-    /// The session of `tab_id` when it is an open extension popup or side panel.
-    fn surface_session(&self, tab_id: u32) -> Option<Arc<ChromiumSession>> {
-        self.tabs
-            .iter()
-            .find(|t| t.tab_id == tab_id && surfaces::is_viewer_surface(t.kind))
-            .map(|t| Arc::clone(&t.session))
-    }
-
     /// The browser tab extension actions, commands and context menus apply to:
     /// the active entry when it is a tab, otherwise the first tab.
     fn active_page_tab_id(&self) -> Option<u32> {
@@ -2548,22 +2540,24 @@ fn streamed_frames(
     )
 }
 
-/// `/ws/surface?tab=<id>`: streams an extension popup or side panel (see [`surfaces`]).
+/// `/ws/surface?tab=<id>` or `?after=<id>`: streams an extension popup or side panel, or the next
+/// one to open (see [`surfaces`]).
 async fn surface_ws_handler(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<Arc<AppState>>,
 ) -> axum::response::Response {
-    let Some(tab_id) = params.get("tab").and_then(|v| v.parse::<u32>().ok()) else {
-        return (StatusCode::BAD_REQUEST, "`tab` must be a surface's tab id").into_response();
+    let Some(choice) = surfaces::SurfaceChoice::from_query(&params) else {
+        return (StatusCode::BAD_REQUEST, "`tab` or `after` must be a surface's tab id")
+            .into_response();
     };
     let read_only = is_read_only(&headers);
     ws.on_upgrade(move |socket| {
         handle_ws_socket(
             socket,
             state,
-            Viewer::Surface { tab_id, takes: ClientTakes::from_query(&params) },
+            Viewer::Surface { choice, takes: ClientTakes::from_query(&params) },
             None,
             read_only,
             None,
@@ -3061,7 +3055,7 @@ enum Viewer {
     },
     /// One extension popup or side panel, which the client draws over or beside the
     /// page (see [`surfaces`]).
-    Surface { tab_id: u32, takes: ClientTakes },
+    Surface { choice: surfaces::SurfaceChoice, takes: ClientTakes },
     /// One tab only, for a tab link (see [`tab_link`]), locked to a site or not.
     Tab {
         tab_id: u32,
@@ -3276,13 +3270,13 @@ async fn drive_viewer(
             .await
         }
         Viewer::Tab { .. } => SessionExit::TabClosed,
-        Viewer::Surface { tab_id, takes } => {
+        Viewer::Surface { choice, takes } => {
             surfaces::drive_surface_session(
                 session_id,
                 inbound_rx,
                 outbound_tx,
                 &state,
-                tab_id,
+                choice,
                 read_only,
                 takes,
             )
@@ -4342,10 +4336,15 @@ mod tests {
         pool.active_tab_id = 2;
         assert_eq!(pool.active_session().map(|(id, _)| id), Some(2));
 
-        assert!(pool.surface_session(popup).is_some());
-        assert!(pool.surface_session(panel).is_some());
-        assert!(pool.surface_session(panel + 1).is_none());
-        assert!(pool.surface_session(2).is_none());
+        use surfaces::SurfaceChoice::{After, Open};
+        let shown = |choice: surfaces::SurfaceChoice| choice.find(&pool).map(|t| t.tab_id);
+        assert_eq!(shown(Open(popup)), Some(popup));
+        assert_eq!(shown(Open(panel)), Some(panel));
+        assert_eq!(shown(Open(panel + 1)), None, "an offscreen document is never shown");
+        assert_eq!(shown(Open(2)), None, "nor is a tab, as a surface");
+        assert_eq!(shown(After(0)), Some(panel), "the newest");
+        assert_eq!(shown(After(popup)), Some(panel));
+        assert_eq!(shown(After(panel)), None);
     }
 
     #[tokio::test]

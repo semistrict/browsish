@@ -37,6 +37,11 @@ button closes it through Chrome. Each streams over a connection of its own
 (`/ws/surface?tab=<id>`, see `docs/PROTOCOL.md`), so the page keeps streaming
 underneath, and opening a popup in one viewer never switches what another viewer shows.
 
+A renderer and a connection take longer to start than a popup takes to load: over a distant
+link, seconds. So while the browser has extensions with a toolbar button, the client keeps one
+of each standing by (`/ws/surface?after=<id>`), and the next popup or side panel to open appears
+in it. A popup is shown, and takes a new size, only once it has been drawn at that size.
+
 ## Quick start (local)
 
 ```sh
@@ -243,7 +248,8 @@ the service worker, reads its logs and errors, and reloads a rebuild with the sa
 and side panel. A second Browsish instance plays the user's browser and clicks through the
 client: the popup is a bubble under its toolbar button at the popup's real size, rendered,
 takes clicks and keys, and closes on a click outside, Escape or its button; the side panel
-docks at its real size, the page narrows to make room, and widens again when it closes.
+docks at its real size, the page narrows to make room, and widens again when it closes. The
+first popup must appear in the renderer that stood by for it, and never before it is drawn.
 
 ```sh
 npm install --prefix deploy/cloudflare/container/mcp

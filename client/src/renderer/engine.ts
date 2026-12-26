@@ -451,6 +451,8 @@ export class BrowsishRenderer {
   private onKineticStep: ((x: number, y: number, dx: number, dy: number) => void) | null = null;
   private onFrameTick: ((now: number) => void) | null = null;
   private onWillComposite: ((snap: FrameScrollSnapshot) => void) | null = null;
+  private onDrawn: ((cssWidth: number, cssHeight: number) => void) | null = null;
+  private drawnSinceResize = false;
   /** Each display list's operations, kept for `paintersIn` in replays; null live. */
   private retainedOps: Map<bigint, PaintOp[]> | null = null;
 
@@ -840,6 +842,7 @@ export class BrowsishRenderer {
     this.pendingResizeUntilMs = this.multiplayerActive ? 0 : this.host.now() + 900;
     this.pendingResizeW = this.cssWidth;
     this.pendingResizeH = this.cssHeight;
+    this.drawnSinceResize = false;
     const pxW = Math.max(1, Math.round(this.cssWidth * this.dpr));
     const pxH = Math.max(1, Math.round(this.cssHeight * this.dpr));
     if (this.canvasEl.width !== pxW || this.canvasEl.height !== pxH) {
@@ -941,6 +944,11 @@ export class BrowsishRenderer {
   /** Runs `fn` once per display frame with the frame's time, after the fling's step. */
   setFrameTickHandler(fn: (now: number) => void): void {
     this.onFrameTick = fn;
+  }
+
+  /** Calls `handler` once after each resize: when the scene is drawn whole at the new size. */
+  setDrawnHandler(handler: (cssWidth: number, cssHeight: number) => void): void {
+    this.onDrawn = handler;
   }
 
   setKeyframeRequestHandler(handler: ((surfaceId: bigint) => void) | null): void {
@@ -2365,6 +2373,10 @@ export class BrowsishRenderer {
       this.composite(this.latestScene, frameStartMs);
       this.framesInWindow += 1;
       print = this.framePrint();
+    }
+    if (!this.drawnSinceResize && this.latestScene && !this.dirty && this.isCompiled()) {
+      this.drawnSinceResize = true;
+      this.onDrawn?.(this.cssWidth, this.cssHeight);
     }
 
     // Drain deferred scroll work ONLY while total rAF elapsed time stays well below the

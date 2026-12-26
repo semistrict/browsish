@@ -22,11 +22,21 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { inflateSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-import { api, evaluateInTab, startBrowsish, startFixtureServer, startViewerBrowser, viewerState, waitFor, waitForValue } from "./harness.mjs";
+import {
+  api,
+  decodePng,
+  evaluateInTab,
+  startBrowsish,
+  startFixtureServer,
+  startViewerBrowser,
+  surfaceStreams,
+  viewerState,
+  waitFor,
+  waitForValue,
+} from "./harness.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtureSrc = path.join(here, "fixtures/extensions/activetab-fixture");
@@ -44,50 +54,6 @@ const { values: opts } = parseArgs({
 assert.ok(opts.bin, "pass --bin");
 
 // --- Screenshots ----------------------------------------------------------------------------
-
-/** Decodes an 8-bit RGB(A), non-interlaced PNG into `{ width, height, channels, pixels }`. */
-function decodePng(buf) {
-  let pos = 8;
-  let width = 0;
-  let height = 0;
-  let channels = 0;
-  const idat = [];
-  while (pos < buf.length) {
-    const len = buf.readUInt32BE(pos);
-    const type = buf.toString("ascii", pos + 4, pos + 8);
-    const data = buf.subarray(pos + 8, pos + 8 + len);
-    if (type === "IHDR") {
-      width = data.readUInt32BE(0);
-      height = data.readUInt32BE(4);
-      assert.equal(data[8], 8, "8-bit PNG");
-      channels = { 2: 3, 6: 4 }[data[9]];
-      assert.ok(channels, `PNG color type ${data[9]}`);
-    } else if (type === "IDAT") {
-      idat.push(data);
-    }
-    pos += 12 + len;
-  }
-  const raw = inflateSync(Buffer.concat(idat));
-  const stride = width * channels;
-  const pixels = Buffer.alloc(height * stride);
-  for (let y = 0; y < height; y++) {
-    const filter = raw[y * (stride + 1)];
-    const line = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
-    for (let x = 0; x < stride; x++) {
-      const a = x >= channels ? pixels[y * stride + x - channels] : 0;
-      const b = y > 0 ? pixels[(y - 1) * stride + x] : 0;
-      const c = x >= channels && y > 0 ? pixels[(y - 1) * stride + x - channels] : 0;
-      const p = a + b - c;
-      const pa = Math.abs(p - a);
-      const pb = Math.abs(p - b);
-      const pc = Math.abs(p - c);
-      const paeth = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-      const predictor = [0, a, b, (a + b) >> 1, paeth][filter];
-      pixels[y * stride + x] = (line[x] + predictor) & 0xff;
-    }
-  }
-  return { width, height, channels, pixels };
-}
 
 /** Fractions of near-white and of dark pixels in a viewer screenshot of `rect`. */
 async function inkIn(page, rect) {
@@ -151,6 +117,26 @@ async function settledBubble(viewer, tabId) {
   });
 }
 
+/** The viewer's render workers: one draws the page, one stands by, and each surface has one. */
+const renderWorkers = (viewer) => viewer.workers().filter((w) => /\/worker-[^/]*\.js/.test(w.url()));
+
+/** Has `viewer` note, frame by frame, each state its popup is on screen in. */
+async function watchBubble(viewer) {
+  await viewer.evaluate(() => {
+    window.__bubbleStates = [];
+    const look = () => {
+      const canvas = document.querySelector(".ext-popup-bubble:not(.pending) canvas");
+      if (canvas) {
+        const { width, height } = canvas.getBoundingClientRect();
+        const state = `${canvas.classList.contains("undrawn") ? "undrawn " : ""}${width}x${height}`;
+        if (window.__bubbleStates.at(-1) !== state) window.__bubbleStates.push(state);
+      }
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+}
+
 async function bubbleGone(viewer) {
   await waitFor("popup bubble removed", async () => (await viewer.$(".ext-popup-bubble")) === null);
 }
@@ -184,6 +170,12 @@ try {
   );
   const actionSel = `.ext-toolbar-btn[data-extension-id="${FIXTURE_ID}"]`;
   await waitFor("the toolbar button", () => rectOf(viewer, actionSel));
+  const standby = await waitFor("a renderer standing by for the first popup", async () => {
+    const [, second] = renderWorkers(viewer);
+    return second;
+  });
+  await watchBubble(viewer);
+  const nextSurface = surfaceStreams(inner.base, { after: 0 });
 
   console.log("2. A toolbar click shows the popup as a bubble under its button, at its real size");
   await viewer.click(actionSel);
@@ -191,6 +183,10 @@ try {
   const { size: popupSize, rect: bubble } = await settledBubble(viewer, popup.tab_id);
   console.log(`   popup ${popupSize.w}x${popupSize.h}, bubble at (${bubble.x}, ${bubble.y})`);
   assert.ok(popupSize.w < 500 && popupSize.h < 600, "a popup is small, not the whole window");
+  assert.equal(await nextSurface, popup.tab_id, "a connection opened before the popup shows it, by name");
+  const states = await viewer.evaluate(() => window.__bubbleStates);
+  console.log(`   on screen as ${states.join(", then ")}`);
+  assert.ok(states.every((s) => !/undrawn|^[0-9.]{1,2}x/.test(s)), "the bubble shows only once drawn");
   const button = await rectOf(viewer, actionSel);
   near(bubble.right, button.right, "bubble right-aligned with its button");
   near(bubble.y, button.bottom + 4, "bubble hangs just below its button");
@@ -222,6 +218,7 @@ try {
   await viewer.mouse.click(content.x + 40, content.bottom - 40);
   await bubbleGone(viewer);
   await surfaceGone("extension_popup");
+  await waitFor("the popup's renderer, which had stood by for it, ended", () => !renderWorkers(viewer).includes(standby));
 
   console.log("5. Escape and the toolbar button close it too");
   await viewer.click(actionSel);

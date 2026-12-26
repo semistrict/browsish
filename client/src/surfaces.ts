@@ -3,21 +3,27 @@
 // and closes when focus leaves it; a side panel is docked beside the page, which narrows
 // to make room. Each surface streams over a connection of its own (`/ws/surface`), so the
 // page keeps streaming underneath and other viewers keep their own view of it.
+//
+// A renderer and a connection take longer to start than a popup takes to load, over a distant
+// link by seconds. So one of each stands by, and the next surface to open appears in it.
 
-import { bubblePlace } from "./bubble";
+import { bubblePlace, type BubblePlace } from "./bubble";
 import { CURSOR_CSS, type TabInfo } from "./bvs/types";
 import { ClickCounter, keyText, modifiersFromEvent, REMOTE_EDIT_CODES, wireButton } from "./input";
 import type { RemoteView, RemoteViewEvent } from "./remote_view";
 import { TouchController } from "./renderer/touch";
 import { computeSceneFit, viewPointToScene } from "./renderer/viewport";
 
+/** The surface to show: an open one, or the next to open with an id above `after` (ids only grow). */
+export type SurfaceChoice = { tab: number } | { after: number };
+
 export interface SurfaceHost {
   /** Read-only viewers see surfaces but cannot use or close them. */
   readonly readOnly: boolean;
-  /** Connects `canvas` to surface `tabId`. */
+  /** Connects `canvas` to the surface `choice` picks. */
   createView(
     canvas: HTMLCanvasElement,
-    tabId: number,
+    choice: SurfaceChoice,
     onEvent: (event: RemoteViewEvent) => void,
   ): Promise<RemoteView>;
   devicePixelRatio(): number;
@@ -37,12 +43,17 @@ export interface SurfaceHost {
 /** Chrome's side panel width, until the panel's first frame says otherwise. */
 const SIDE_PANEL_DEFAULT_WIDTH = 320;
 const NO_ZOOM = { scale: 1, panX: 0, panY: 0 };
+const SURFACE_KINDS: ReadonlySet<TabInfo["kind"]> = new Set(["extension_popup", "extension_side_panel"]);
 
 interface SurfaceEvents {
+  /** The server said which surface this is. */
+  onNamed?(): void;
   /** The surface's size changed (and on its first frame). */
-  onScene(): void;
+  onScene?(): void;
+  /** The surface shows, drawn, in the box last set. */
+  onDrawn?(): void;
   /** Chrome closed the surface. */
-  onClosed(): void;
+  onClosed?(): void;
   /** Escape was pressed in the surface. */
   onEscape?(): void;
 }
@@ -50,25 +61,29 @@ interface SurfaceEvents {
 /** A canvas streaming one surface and forwarding the viewer's input to it. */
 class SurfaceCanvas {
   readonly canvas = document.createElement("canvas");
+  /** The surface's tab id; null while the one asked for has yet to open. */
+  tabId: number | null;
   /** The surface's CSS size, known from its first frame. */
   scene: { w: number; h: number } | null = null;
-  view: RemoteView | null = null;
-  private box = { w: 1, h: 1 };
+  /** The canvas's CSS size. */
+  box = { w: 1, h: 1 };
+  /** The size asked for, which `box` takes once the surface is drawn at it. */
+  private nextBox: { w: number; h: number; dpr: number } | null = null;
+  private view: RemoteView | null = null;
   private disposed = false;
   private touch: TouchController | null = null;
   private moveFrame = 0;
 
   constructor(
     private readonly host: SurfaceHost,
-    tabId: number,
-    parent: HTMLElement,
-    private readonly events: SurfaceEvents,
+    private readonly choice: SurfaceChoice,
+    private events: SurfaceEvents = {},
   ) {
-    this.canvas.className = "ext-surface-canvas";
+    this.tabId = "tab" in choice ? choice.tab : null;
+    this.canvas.className = "ext-surface-canvas undrawn";
     this.canvas.tabIndex = 0;
-    parent.append(this.canvas);
     if (!host.readOnly) this.bindInput();
-    host.createView(this.canvas, tabId, (ev) => this.onEvent(ev)).then(
+    host.createView(this.canvas, choice, (ev) => this.onEvent(ev)).then(
       (view) => {
         if (this.disposed) {
           view.dispose();
@@ -79,18 +94,38 @@ class SurfaceCanvas {
       },
       (err) => {
         console.error("extension surface failed to start:", err);
-        events.onClosed();
+        this.events.onClosed?.();
       },
     );
   }
 
-  /** Shows the surface in a `w`×`h` CSS box; the renderer scales it to fit. */
+  /** Whether surface `tabId` is one this canvas still waits to be told it shows. */
+  awaits(tabId: number): boolean {
+    return this.tabId === null && "after" in this.choice && tabId > this.choice.after;
+  }
+
+  /** Puts the surface on the page, in `parent`, telling `events` from here on. */
+  show(parent: HTMLElement, events: SurfaceEvents): void {
+    this.events = events;
+    parent.append(this.canvas);
+    if (this.scene) events.onScene?.();
+  }
+
+  /**
+   * Shows the surface in a `w`×`h` CSS box, where the renderer scales it to fit. The canvas takes
+   * the size when it has been drawn at it, so that it never shows stretched or blank.
+   */
   setBox(w: number, h: number): void {
-    if (w === this.box.w && h === this.box.h) return;
-    this.box = { w, h };
-    this.canvas.style.width = `${w}px`;
-    this.canvas.style.height = `${h}px`;
+    const dpr = this.host.devicePixelRatio();
+    const next = this.nextBox;
+    if (next && w === next.w && h === next.h && dpr === next.dpr) return;
+    this.nextBox = { w, h, dpr };
     this.resizeView();
+  }
+
+  /** Whether the canvas has shown the surface yet. */
+  get drawn(): boolean {
+    return !this.canvas.classList.contains("undrawn");
   }
 
   focus(): void {
@@ -107,14 +142,26 @@ class SurfaceCanvas {
   }
 
   private resizeView(): void {
-    this.view?.resize(this.box.w, this.box.h, this.host.devicePixelRatio());
+    if (this.nextBox) this.view?.resize(this.nextBox.w, this.nextBox.h, this.nextBox.dpr);
   }
 
   private onEvent(ev: RemoteViewEvent): void {
     switch (ev.type) {
+      case "tabList":
+        this.tabId = ev.activeTabId;
+        this.events.onNamed?.();
+        break;
       case "sceneViewport":
         this.scene = { w: ev.viewportW, h: ev.viewportH };
-        this.events.onScene();
+        this.events.onScene?.();
+        break;
+      case "drawn":
+        if (ev.viewportW !== this.nextBox?.w || ev.viewportH !== this.nextBox.h) break;
+        this.box = { w: ev.viewportW, h: ev.viewportH };
+        this.canvas.style.width = `${this.box.w}px`;
+        this.canvas.style.height = `${this.box.h}px`;
+        this.canvas.classList.remove("undrawn");
+        this.events.onDrawn?.();
         break;
       case "pageMeta":
         this.canvas.style.cursor = CURSOR_CSS[ev.cursor] ?? "default";
@@ -123,7 +170,7 @@ class SurfaceCanvas {
         if (ev.text) navigator.clipboard?.writeText(ev.text).catch(() => {});
         break;
       case "fatalClose":
-        this.events.onClosed();
+        this.events.onClosed?.();
         break;
       case "error":
         console.error("extension surface:", ev.message);
@@ -275,20 +322,25 @@ class SurfaceCanvas {
 /** An action popup: a bubble under its toolbar button, over the page. */
 class PopupBubble {
   readonly el = document.createElement("div");
-  readonly surface: SurfaceCanvas;
 
   constructor(
     private readonly host: SurfaceHost,
     readonly target: TabInfo,
     readonly extensionId: string | null,
-    events: { onClosed(): void; onEscape(): void },
+    readonly surface: SurfaceCanvas,
+    events: { onDrawn(): void; onClosed(): void; onEscape(): void },
   ) {
     this.el.className = "ext-popup-bubble pending";
     this.el.setAttribute("role", "dialog");
     this.el.setAttribute("aria-label", `${host.describeExtension(extensionId).name} popup`);
     document.body.append(this.el);
-    this.surface = new SurfaceCanvas(host, target.tabId, this.el, {
-      onScene: () => this.reveal(),
+    surface.show(this.el, {
+      onScene: () => this.layout(),
+      onDrawn: () => {
+        this.place();
+        this.reveal();
+        events.onDrawn();
+      },
       onClosed: events.onClosed,
       onEscape: events.onEscape,
     });
@@ -296,10 +348,20 @@ class PopupBubble {
 
   /** Chrome shows a popup once it has laid out, at its content's size. */
   private reveal(): void {
-    this.layout();
     if (!this.el.classList.contains("pending")) return;
     this.el.classList.remove("pending");
     if (!this.host.readOnly) this.surface.focus();
+  }
+
+  private anchored(): BubblePlace {
+    return bubblePlace(this.host.popupAnchor(this.extensionId), this.host.contentArea());
+  }
+
+  /** Moves the bubble, at the size it has, to where it hangs. */
+  private place(): void {
+    const place = this.anchored();
+    this.el.style.left = `${place.leftFor(this.surface.box.w)}px`;
+    this.el.style.top = `${place.top}px`;
   }
 
   /**
@@ -309,13 +371,13 @@ class PopupBubble {
   layout(): void {
     const scene = this.surface.scene;
     if (!scene) return;
-    const place = bubblePlace(this.host.popupAnchor(this.extensionId), this.host.contentArea());
-    const scale = Math.min(1, place.maxWidth / scene.w, place.maxHeight / scene.h);
-    const w = Math.max(1, Math.round(scene.w * scale));
-    const h = Math.max(1, Math.round(scene.h * scale));
-    this.el.style.left = `${place.leftFor(w)}px`;
-    this.el.style.top = `${place.top}px`;
-    this.surface.setBox(w, h);
+    const { maxWidth, maxHeight } = this.anchored();
+    const scale = Math.min(1, maxWidth / scene.w, maxHeight / scene.h);
+    this.surface.setBox(
+      Math.max(1, Math.round(scene.w * scale)),
+      Math.max(1, Math.round(scene.h * scale)),
+    );
+    this.place();
   }
 
   contains(node: Node): boolean {
@@ -330,7 +392,6 @@ class PopupBubble {
 
 /** A side panel, docked to the right of the page. */
 class SidePanel {
-  readonly surface: SurfaceCanvas;
   private readonly body: HTMLElement;
   private readonly resizeObserver: ResizeObserver;
 
@@ -338,8 +399,9 @@ class SidePanel {
     host: SurfaceHost,
     readonly target: TabInfo,
     readonly extensionId: string | null,
+    readonly surface: SurfaceCanvas,
     private readonly el: HTMLElement,
-    events: { onClosed(): void; onClose(): void },
+    events: { onDrawn(): void; onClosed(): void; onClose(): void },
   ) {
     const { name, iconUrl } = host.describeExtension(extensionId);
     const icon = el.querySelector<HTMLImageElement>(".ext-side-panel-icon");
@@ -357,8 +419,9 @@ class SidePanel {
     this.body = el.querySelector<HTMLElement>(".ext-side-panel-body") ?? el;
     el.style.width = `${SIDE_PANEL_DEFAULT_WIDTH}px`;
     el.classList.add("open");
-    this.surface = new SurfaceCanvas(host, target.tabId, this.body, {
+    surface.show(this.body, {
       onScene: () => this.layout(),
+      onDrawn: events.onDrawn,
       onClosed: events.onClosed,
     });
     this.resizeObserver = new ResizeObserver(() => this.layout());
@@ -390,6 +453,10 @@ class SidePanel {
 export class ExtensionSurfaces {
   private popup: PopupBubble | null = null;
   private panel: SidePanel | null = null;
+  /** Shows the next surface to open. */
+  private standby: SurfaceCanvas | null = null;
+  /** Whether the browser has extensions that could open one. */
+  private expected = false;
   private targets: TabInfo[] = [];
   /** Surfaces this viewer closed, kept hidden until Chrome drops their targets. */
   private readonly dismissed = new Set<number>();
@@ -413,22 +480,72 @@ export class ExtensionSurfaces {
       if (!open.has(tabId)) this.dismissed.delete(tabId);
     }
     if (this.paused) return;
-    this.popup = this.reconcile(this.popup, this.newest(targets, "extension_popup"), (t) => {
-      return new PopupBubble(this.host, t, t.extensionId || null, {
+    const onDrawn = () => this.standBy();
+    this.popup = this.reconcile(this.popup, this.newest(targets, "extension_popup"), (t, surface) => {
+      return new PopupBubble(this.host, t, t.extensionId || null, surface, {
+        onDrawn,
         onClosed: () => this.closed(t.tabId),
         onEscape: () => this.dismissPopup(true),
       });
     });
     const panelEl = this.panelEl;
     if (panelEl) {
-      this.panel = this.reconcile(this.panel, this.newest(targets, "extension_side_panel"), (t) => {
-        return new SidePanel(this.host, t, t.extensionId || null, panelEl, {
+      this.panel = this.reconcile(this.panel, this.newest(targets, "extension_side_panel"), (t, surface) => {
+        return new SidePanel(this.host, t, t.extensionId || null, surface, panelEl, {
+          onDrawn,
           onClosed: () => this.closed(t.tabId),
           onClose: () => this.dismissSidePanel(),
         });
       });
     }
     this.popup?.layout();
+    this.standBy();
+  }
+
+  /** Says whether a popup or side panel may open: whether there are extensions to open one. */
+  expect(expected: boolean): void {
+    this.expected = expected;
+    if (expected) this.standBy();
+    else this.dropStandby();
+  }
+
+  /** Readies a surface for the next popup or side panel, once those showing are drawn. */
+  private standBy(): void {
+    if (this.standby || !this.expected || this.paused || this.host.readOnly) return;
+    if ([this.popup, this.panel].some((shown) => shown && !shown.surface.drawn)) return;
+    const open = this.targets.filter((t) => SURFACE_KINDS.has(t.kind)).map((t) => t.tabId);
+    const standby = new SurfaceCanvas(
+      this.host,
+      { after: Math.max(0, ...open) },
+      {
+        onNamed: () => this.sync(this.targets),
+        onClosed: () => {
+          if (this.standby === standby) this.dropStandby();
+        },
+      },
+    );
+    this.standby = standby;
+  }
+
+  private dropStandby(): void {
+    this.standby?.dispose();
+    this.standby = null;
+  }
+
+  /**
+   * A canvas showing `target`: the one standing by if it is what that shows. Null while that is
+   * not known yet; its name comes about when the target list does, and brings another `sync`.
+   */
+  private claim(target: TabInfo): SurfaceCanvas | null {
+    const standby = this.standby;
+    if (standby?.awaits(target.tabId)) return null;
+    if (standby?.tabId === target.tabId) {
+      this.standby = null;
+      return standby;
+    }
+    // One still waiting for a later surface than this new one belongs to an earlier browser start.
+    if (standby?.tabId === null) this.dropStandby();
+    return new SurfaceCanvas(this.host, { tab: target.tabId });
   }
 
   /** A paused viewer is disconnected; surfaces come back with the next target list. */
@@ -439,6 +556,7 @@ export class ExtensionSurfaces {
       this.popup = null;
       this.panel?.dispose();
       this.panel = null;
+      this.dropStandby();
     } else {
       this.sync(this.targets);
     }
@@ -478,11 +596,12 @@ export class ExtensionSurfaces {
   private reconcile<T extends { target: TabInfo; dispose(): void }>(
     current: T | null,
     next: TabInfo | null,
-    create: (target: TabInfo) => T,
+    create: (target: TabInfo, surface: SurfaceCanvas) => T,
   ): T | null {
     if (current && current.target.tabId === next?.tabId) return current;
     current?.dispose();
-    return next ? create(next) : null;
+    const surface = next && this.claim(next);
+    return next && surface ? create(next, surface) : null;
   }
 
   /** The server closed a surface's connection: Chrome closed it. */

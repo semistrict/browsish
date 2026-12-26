@@ -7,11 +7,20 @@
 //! forwards the viewer's input to it, without touching the active tab or the viewport the
 //! page connections share. When the surface closes, the connection closes with
 //! [`WS_CLOSE_SURFACE_CLOSED`] so the client does not reconnect.
+//!
+//! A connection takes several round trips to open, which over a distant link is longer than the
+//! popup takes to load. So a viewer keeps one open ahead, `/ws/surface?after=<id>`: it shows
+//! the next surface to open, from the moment it does. Its first message after the hello is a tab
+//! list of that one surface, which tells the viewer what it is looking at.
 
-use bvs_proto::{ClientMessage, TabKind, decode_client_message, encode_server_message};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use bvs_producer_chromium::ChromiumSession;
+use bvs_proto::{ClientMessage, ServerMessage, TabKind, decode_client_message, encode_server_message};
 use tokio::sync::mpsc;
 
-use crate::{AppState, ClientTakes, SessionExit, hello_ack};
+use crate::{AppState, ClientTakes, SessionExit, TabEntry, TabPool, hello_ack};
 
 pub(crate) const WS_CLOSE_SURFACE_CLOSED: u16 = 4010;
 pub(crate) const WS_CLOSE_SURFACE_CLOSED_REASON: &str = "browsish:surface-closed";
@@ -21,20 +30,61 @@ pub(crate) fn is_viewer_surface(kind: TabKind) -> bool {
     matches!(kind, TabKind::ExtensionPopup | TabKind::ExtensionSidePanel)
 }
 
-/// Streams surface `tab_id` until it closes or the viewer disconnects.
+/// Which surface a connection shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurfaceChoice {
+    /// The one with this tab id, which is open.
+    Open(u32),
+    /// The newest one with a higher tab id than this, once there is one (ids only grow).
+    After(u32),
+}
+
+impl SurfaceChoice {
+    pub(crate) fn from_query(params: &HashMap<String, String>) -> Option<Self> {
+        let id = |name| params.get(name).and_then(|v: &String| v.parse().ok());
+        id("tab").map(Self::Open).or_else(|| id("after").map(Self::After))
+    }
+
+    pub(crate) fn find(self, pool: &TabPool) -> Option<&TabEntry> {
+        let mut surfaces = pool.tabs.iter().filter(|t| is_viewer_surface(t.kind));
+        match self {
+            Self::Open(id) => surfaces.find(|t| t.tab_id == id),
+            Self::After(id) => surfaces.filter(|t| t.tab_id > id).max_by_key(|t| t.tab_id),
+        }
+    }
+}
+
+/// A surface being shown: its tab id, its session, and the tab list that names it.
+struct Shown {
+    tab_id: u32,
+    session: Arc<ChromiumSession>,
+    listed: ServerMessage,
+}
+
+impl Shown {
+    fn now(choice: SurfaceChoice, state: &AppState) -> Option<Self> {
+        let pool = state.tab_pool.lock().unwrap();
+        choice.find(&pool).map(|entry| Self {
+            tab_id: entry.tab_id,
+            session: Arc::clone(&entry.session),
+            listed: ServerMessage::TabList {
+                active_tab_id: entry.tab_id,
+                tabs: vec![entry.info()],
+            },
+        })
+    }
+}
+
+/// Streams the surface `choice` picks until it closes or the viewer disconnects.
 pub(crate) async fn drive_surface_session(
     session_id: &str,
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
     out_tx: mpsc::Sender<Vec<u8>>,
     state: &AppState,
-    tab_id: u32,
+    choice: SurfaceChoice,
     read_only: bool,
     takes: ClientTakes,
 ) -> SessionExit {
-    let Some(session) = state.tab_pool.lock().unwrap().surface_session(tab_id) else {
-        tracing::info!(%session_id, tab_id, "no open popup or side panel to show");
-        return SessionExit::SurfaceClosed;
-    };
     if out_tx
         .send(encode_server_message(&hello_ack(session_id)))
         .await
@@ -43,13 +93,39 @@ pub(crate) async fn drive_surface_session(
         return SessionExit::Normal;
     }
     let mut tab_list_rx = state.tab_list_watch.subscribe();
+    let shown = loop {
+        if let Some(shown) = Shown::now(choice, state) {
+            break shown;
+        }
+        if let SurfaceChoice::Open(tab_id) = choice {
+            tracing::info!(%session_id, tab_id, "no open popup or side panel to show");
+            return SessionExit::SurfaceClosed;
+        }
+        tokio::select! {
+            changed = tab_list_rx.changed() => {
+                if changed.is_err() {
+                    return SessionExit::Normal;
+                }
+            }
+            // There is nothing yet for a viewer to act on.
+            incoming = inbound_rx.recv() => {
+                if incoming.is_none() {
+                    return SessionExit::Normal;
+                }
+            }
+        }
+    };
+    let Shown { tab_id, session, listed } = shown;
+    if out_tx.send(encode_server_message(&listed)).await.is_err() {
+        return SessionExit::Normal;
+    }
     let sub_id = session.attach(out_tx, takes.known_resources());
 
     let exit = loop {
         tokio::select! {
             changed = tab_list_rx.changed() => {
                 let open = changed.is_ok()
-                    && state.tab_pool.lock().unwrap().surface_session(tab_id).is_some();
+                    && SurfaceChoice::Open(tab_id).find(&state.tab_pool.lock().unwrap()).is_some();
                 if !open {
                     break SessionExit::SurfaceClosed;
                 }
@@ -126,6 +202,18 @@ mod tests {
         ] {
             assert!(surface_input(msg).is_none());
         }
+    }
+
+    #[test]
+    fn a_connection_asks_for_an_open_surface_or_the_next_one() {
+        let ask = |query: &[(&str, &str)]| {
+            let params = query.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
+            SurfaceChoice::from_query(&params.collect())
+        };
+        assert_eq!(ask(&[("tab", "7")]), Some(SurfaceChoice::Open(7)));
+        assert_eq!(ask(&[("after", "0")]), Some(SurfaceChoice::After(0)));
+        assert_eq!(ask(&[("after", "x")]), None);
+        assert_eq!(ask(&[]), None);
     }
 
     #[test]

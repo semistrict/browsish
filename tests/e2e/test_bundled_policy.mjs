@@ -121,7 +121,7 @@ try {
         evaluateInTab(browsish.base, popup.tab_id, "document.readyState === 'complete' && location.href"),
       );
       assert.equal(loaded, ext.action.popup_url);
-      await surfaceStreams(browsish.base, popup.tab_id);
+      await surfaceStreams(browsish.base, { tab: popup.tab_id });
       await api(browsish.base, "/api/extensions/popup/close", { method: "POST" });
       await waitFor("popup closed", async () =>
         !(await api(browsish.base, "/api/tabs")).tabs.some((t) => t.tab_id === popup.tab_id),

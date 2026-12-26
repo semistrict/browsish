@@ -139,7 +139,7 @@ try {
   console.log("2. The popup opens and streams to the person using the browser, and to nobody else");
   const popup = await post(`/api/extensions/${VAULT_ID}/action`, { tab_id: page });
   assert.equal(popup.result, "popup");
-  await surfaceStreams(browser.base, popup.popup_tab_id);
+  await surfaceStreams(browser.base, { tab: popup.popup_tab_id });
   const popupTab = await waitFor("popup target", async () => {
     const tab = await tabById(popup.popup_tab_id);
     return tab?.devtools_id && tab;
