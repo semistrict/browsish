@@ -1,13 +1,19 @@
 # Builds the npm packages behind `npx @semistrict/loopin`, including the native browser host for
-# every platform, then installs and runs them on each one. Never publishes: a maintainer does that
-# with apps/cli/scripts/publish-npm.sh and the ID of a run on main.
+# every platform, then installs and runs them on each one. Publishes them when a push to main raises
+# the version in apps/cli/package.json, and only then.
 name: Loopin npm packages
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - apps/cli/package.json
   pull_request:
     paths:
       - .github/actions/setup-workspace/**
+      - .github/actions/version-bump/**
       - .github/workflows/loopin-npm.yml
       - apps/cli/package.json
       - apps/cli/scripts/**
@@ -19,13 +25,30 @@ on:
 permissions:
   contents: read
 
+# A push is a group of its own, so that a later one never cancels a release.
 concurrency:
-  group: loopin-npm-${{ github.ref }}
+  group: loopin-npm-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  version:
+    name: Detect a new version
+    runs-on: ubuntu-24.04
+    outputs:
+      bumped: ${{ steps.cli.outputs.bumped }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: cli
+        uses: ./.github/actions/version-bump
+        with:
+          file: apps/cli/package.json
+
   host:
     name: Build host (${{ matrix.target }})
+    needs: version
+    if: github.event_name != 'push' || needs.version.outputs.bumped == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -102,3 +125,30 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; else run=""; fi
           $run node apps/cli/scripts/smoke-npm-packages.mjs npm
+
+  publish:
+    name: Publish to npm
+    needs: [version, smoke]
+    if: needs.version.outputs.bumped == 'true'
+    runs-on: ubuntu-24.04
+    # npm trusts this workflow in this environment (docs/LOOPIN.md), so there is no stored token.
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@semistrict/loopin
+    concurrency:
+      group: loopin-npm-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - uses: actions/download-artifact@v8
+        with:
+          name: loopin-npm
+          path: npm
+      - name: Publish the packages that were just checked
+        run: apps/cli/scripts/publish-npm.sh npm

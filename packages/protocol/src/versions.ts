@@ -72,8 +72,6 @@ export type ExtensionWsAuthMode = "legacy-token" | "session-token" | "access-tok
 export interface CwsReleaseProfile {
   /** Exact `manifest.json` version shipped to Chrome Web Store. */
   version: string;
-  /** Git commit that cut this release. */
-  commit: string;
   /** Query parameter used on `/ws` for a fresh sign-in on this release. */
   wsAuthParam: "token" | "session_token" | "access_token";
   /** Whether the release passes `&browser=<uuid>` on `/ws`. */
@@ -91,13 +89,12 @@ export interface CwsReleaseProfile {
 }
 
 /**
- * Chronological record of every loopin extension release deployed to the Chrome Web Store.
- * Add a new entry whenever a new version is published to CWS.
+ * Chronological record of every loopin extension release on the Chrome Web Store. Raising the
+ * version in the extension's manifest releases it, so its entry belongs in the same commit.
  */
 export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   {
     version: "0.1.0",
-    commit: "c807803",
     wsAuthParam: "token",
     sendsBrowserId: false,
     sendsVersionParam: false,
@@ -108,7 +105,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.2.0",
-    commit: "2998a2d",
     wsAuthParam: "token",
     sendsBrowserId: true,
     sendsVersionParam: false,
@@ -119,7 +115,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.3.0",
-    commit: "3ba0838",
     wsAuthParam: "session_token",
     sendsBrowserId: true,
     sendsVersionParam: false,
@@ -130,7 +125,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.4.0",
-    commit: "47d25f6",
     wsAuthParam: "session_token",
     sendsBrowserId: true,
     sendsVersionParam: false,
@@ -141,7 +135,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.5.0",
-    commit: "3921249",
     wsAuthParam: "session_token",
     sendsBrowserId: true,
     sendsVersionParam: false,
@@ -152,7 +145,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.5.1",
-    commit: "9bb19cc",
     wsAuthParam: "session_token",
     sendsBrowserId: true,
     sendsVersionParam: false,
@@ -163,7 +155,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.6.0",
-    commit: "ac88eca",
     wsAuthParam: "access_token",
     sendsBrowserId: true,
     sendsVersionParam: false,
@@ -174,7 +165,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.6.1",
-    commit: "a74e84e",
     wsAuthParam: "access_token",
     sendsBrowserId: true,
     sendsVersionParam: false,
@@ -185,7 +175,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.7.0",
-    commit: "7392a7d",
     wsAuthParam: "access_token",
     sendsBrowserId: true,
     sendsVersionParam: false,
@@ -196,7 +185,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.8.0",
-    commit: "c1b7574",
     wsAuthParam: "access_token",
     sendsBrowserId: true,
     sendsVersionParam: true,
@@ -207,7 +195,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.9.0",
-    commit: "c3133b3",
     wsAuthParam: "access_token",
     sendsBrowserId: true,
     sendsVersionParam: true,
@@ -218,7 +205,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.9.1",
-    commit: "2ad5f59",
     wsAuthParam: "access_token",
     sendsBrowserId: true,
     sendsVersionParam: true,
@@ -229,7 +215,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.10.0",
-    commit: "bca3423",
     wsAuthParam: "access_token",
     sendsBrowserId: true,
     sendsVersionParam: true,
@@ -240,7 +225,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.11.0",
-    commit: "223c127",
     wsAuthParam: "access_token",
     sendsBrowserId: true,
     sendsVersionParam: true,
@@ -251,7 +235,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.12.0",
-    commit: "53f33ea",
     wsAuthParam: "access_token",
     sendsBrowserId: true,
     sendsVersionParam: true,
@@ -262,7 +245,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.13.0",
-    commit: "52bf343",
     wsAuthParam: "access_token",
     sendsBrowserId: true,
     sendsVersionParam: true,
@@ -273,7 +255,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.13.1",
-    commit: "09c95c0",
     wsAuthParam: "access_token",
     sendsBrowserId: true,
     sendsVersionParam: true,
@@ -284,7 +265,6 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.14.0",
-    commit: "0ab6218",
     wsAuthParam: "access_token",
     sendsBrowserId: true,
     sendsVersionParam: true,
@@ -295,7 +275,16 @@ export const CWS_RELEASE_HISTORY: readonly CwsReleaseProfile[] = [
   },
   {
     version: "0.15.0",
-    commit: "1ec9910",
+    wsAuthParam: "access_token",
+    sendsBrowserId: true,
+    sendsVersionParam: true,
+    supportsShortShareIds: true,
+    supportsManualE2ee: true,
+    supportsDeviceCertE2ee: true,
+    supportsBrowserDone: true,
+  },
+  {
+    version: "0.16.0",
     wsAuthParam: "access_token",
     sendsBrowserId: true,
     sendsVersionParam: true,

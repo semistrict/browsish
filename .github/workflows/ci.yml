@@ -14,6 +14,7 @@ jobs:
     outputs:
       deploy_owner: ${{ steps.provider.outputs.deploy_owner }}
       deploy_loopin_backend: ${{ steps.changes.outputs.deploy_loopin_backend }}
+      release_extension: ${{ steps.extension.outputs.bumped }}
     steps:
       # Hotbed mirrors GitHub events. Its runner marker is only available inside steps.
       - name: Identify production deploy owner
@@ -48,6 +49,11 @@ jobs:
           else
             echo "deploy_loopin_backend=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Detect a new extension version
+        id: extension
+        uses: ./.github/actions/version-bump
+        with:
+          file: apps/extension/public/manifest.json
       - uses: ./.github/actions/setup-workspace
       - name: Typecheck
         run: pnpm typecheck
@@ -139,7 +145,7 @@ jobs:
 
   # Deploys the Loopin backend Worker (apps/backend/wrangler.jsonc) to loopin.semistrict.com
   # once the jobs covering it pass on main (when Loopin backend inputs changed or on manual
-  # workflow_dispatch). The extension's Chrome Web Store release stays manual.
+  # workflow_dispatch).
   deploy-backend:
     name: Deploy Loopin Backend
     needs: [typecheck-and-build, test-protocol, test-backend]
@@ -172,3 +178,44 @@ jobs:
         run: |
           first_line="${DEPLOY_MESSAGE%%$'\n'*}"
           pnpm exec wrangler deploy --message "${first_line:0:100}"
+
+  # Submits the extension to the Chrome Web Store when a push to main raises the version in its
+  # manifest, and only then. Google reviews it before users get it. Waits for the backend, which
+  # deploys on every bump because the release is also recorded in packages/protocol.
+  release-extension:
+    name: Release Chrome Extension
+    needs: [typecheck-and-build, test-extension, test-e2e, deploy-backend]
+    if: needs.typecheck-and-build.outputs.release_extension == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: chrome-web-store
+      url: https://chromewebstore.google.com/detail/bckkdkglbcghhkppcpdigcpgjccdggig
+    concurrency:
+      group: release-extension
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-workspace
+      - name: Build and pack
+        run: pnpm --filter @loopin/extension run pack:crx
+      # Google trusts this repository's chrome-web-store environment on main (docs/LOOPIN.md), so
+      # there is no stored key: the token is minted here and expires by itself.
+      - name: Sign in to the Chrome Web Store
+        id: google
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.CWS_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.CWS_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore
+          access_token_lifetime: 600s
+          create_credentials_file: false
+      - name: Upload and submit for review
+        env:
+          CWS_ACCESS_TOKEN: ${{ steps.google.outputs.access_token }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          CWS_ITEM_ID: bckkdkglbcghhkppcpdigcpgjccdggig
+        run: pnpm --filter @loopin/extension run cws release

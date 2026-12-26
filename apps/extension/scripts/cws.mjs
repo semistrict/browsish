@@ -102,9 +102,14 @@ async function cwsRequest(token, url, options = {}) {
   return parsed;
 }
 
+const { version } = JSON.parse(fs.readFileSync(path.join(extDir, "package.json"), "utf8"));
+
 function defaultZipPath() {
-  const pkg = JSON.parse(fs.readFileSync(path.join(extDir, "package.json"), "utf8"));
-  return path.join(extDir, `loopin-${pkg.version}.zip`);
+  return path.join(extDir, `loopin-${version}.zip`);
+}
+
+function hasVersion(revisionStatus) {
+  return revisionStatus?.distributionChannels?.some((channel) => channel.crxVersion === version) ?? false;
 }
 
 async function fetchStatus(token, itemName) {
@@ -201,7 +206,14 @@ async function main() {
     }
     case "release": {
       const status = await fetchStatus(token, itemName);
+      if (hasVersion(status.publishedItemRevisionStatus)) {
+        throw new Error(`${version} is already on the Chrome Web Store. Raise the version to release again.`);
+      }
       if (status.submittedItemRevisionStatus?.state === "PENDING_REVIEW") {
+        if (hasVersion(status.submittedItemRevisionStatus)) {
+          console.log(`${version} is already waiting for review.`);
+          break;
+        }
         console.log("Existing submission is PENDING_REVIEW — cancelling before re-uploading...");
         await cancelSubmission(token, itemName);
       }

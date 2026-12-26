@@ -1,0 +1,22 @@
+name: Detect a version bump
+description: >-
+  Whether this push to main raised the `version` in a JSON file, which is what releases a package.
+  Nothing else counts: not a pull request, a manual run, or a push that leaves the version alone.
+  Needs a checkout with full history.
+inputs:
+  file:
+    description: The JSON file with the version, relative to the repository root.
+    required: true
+outputs:
+  bumped:
+    description: "'true' when the push raised the version."
+    value: ${{ steps.detect.outputs.bumped }}
+runs:
+  using: composite
+  steps:
+    - id: detect
+      shell: bash
+      env:
+        FILE: ${{ inputs.file }}
+        BEFORE: ${{ github.event.before }}
+      run: '"$GITHUB_ACTION_PATH/detect.sh" >> "$GITHUB_OUTPUT"'

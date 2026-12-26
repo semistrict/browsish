@@ -5,7 +5,6 @@ import {
   CWS_RELEASE_HISTORY,
   DEFAULT_MIN_EXTENSION_VERSION,
   EXTENSION_ID,
-  compareSemver,
   isSemverAtLeast,
   parseSemver,
 } from "@loopin/protocol";
@@ -89,8 +88,8 @@ describe("Chrome MV3 manifest constraints", () => {
     expect(wranglerMinVersion).toBe(DEFAULT_MIN_EXTENSION_VERSION);
     expect(isSemverAtLeast(manifest.version, wranglerMinVersion!)).toBe(true);
 
-    const latestRecordedCws = CWS_RELEASE_HISTORY.at(-1)!;
-    expect(compareSemver(manifest.version, latestRecordedCws.version)).toBeGreaterThanOrEqual(0);
+    // Raising the version releases it (.github/workflows/ci.yml), so its record has to land with it.
+    expect(CWS_RELEASE_HISTORY.at(-1)!.version).toBe(manifest.version);
   });
 
   it("derives the embedded Browsish manifest with every-tab access and no pages of its own without mutating the CWS manifest", () => {

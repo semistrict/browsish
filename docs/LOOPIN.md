@@ -134,9 +134,15 @@ On Windows and Linux, agents cannot read or use frames that a page embeds from a
 
 `npx @semistrict/loopin` installs the CLI and, as an optional dependency, the `@semistrict/loopin-host-<os>-<arch>` package with the native browser for that machine. All six packages share the version in `apps/cli/package.json`. `apps/cli` is private because publishing it directly would leave the browsers out.
 
-1. Raise the version in `apps/cli/package.json` and land it on `main`.
-2. Run `gh workflow run loopin-npm.yml --ref main`. It builds the browser on every platform, packs all six packages, and on each platform installs them and lets an agent use the browser. It does not publish.
-3. After `npm login`, run `apps/cli/scripts/publish-npm.sh <run-id>` to publish exactly what that run checked.
+To release, raise the version in `apps/cli/package.json` and land it on `main`. The `Loopin npm packages` workflow then builds the browser on every platform, packs all six packages, installs them and lets an agent use the browser on each platform, and publishes exactly those packages. A change that leaves the version alone publishes nothing. `gh workflow run loopin-npm.yml --ref main` builds and checks without publishing.
+
+If publishing stops halfway, rerun the failed job: it skips what npm already has.
+
+npm accepts the packages because each one names this workflow and the `npm` environment, which only `main` can use, as its [trusted publisher](https://docs.npmjs.com/trusted-publishers). No npm token is stored. A new package needs that once from its owner, after its first version is on npm:
+
+```bash
+npm trust github @semistrict/<package> --repo semistrict/browsish --file loopin-npm.yml --env npm --allow-publish
+```
 
 #### Parallel agents
 
@@ -220,12 +226,19 @@ Both MCP servers (hosted `/mcp` and the local `loopin mcp`) serve the same skill
 
 ### Deploying Loopin
 
-Redeploy both the Loopin Cloudflare Worker backend and the Chrome Web Store extension in one command (uses keyless `gcloud` service-account impersonation configured in gitignored `apps/extension/.env.cws`):
+CI does both from `main`, once their tests pass (`.github/workflows/ci.yml`):
+
+- **Backend Worker:** on every push that changes it.
+- **Chrome extension:** only when a push raises its version. Set the same version in `apps/extension/public/manifest.json`, `apps/extension/package.json` and `packages/browser-agent/src/version.ts`, and add it to `CWS_RELEASE_HISTORY` in `packages/protocol/src/versions.ts` (a test checks that all four agree). CI submits it to the Chrome Web Store, Google reviews it, and Chrome then updates it for everyone who installed it from the store.
+
+The Web Store job stores no key. Google Cloud's Workload Identity Federation lets this repository's `chrome-web-store` environment, which only `main` can use, act as the publishing service account. The environment's secrets are `CWS_WORKLOAD_IDENTITY_PROVIDER`, `CWS_SERVICE_ACCOUNT` and `CWS_PUBLISHER_ID`.
+
+From a machine with `gcloud` access and a gitignored `apps/extension/.env.cws`:
 
 ```bash
-pnpm run deploy:loopin    # Backend Worker + Chrome Web Store extension
-pnpm run deploy:backend   # Cloudflare Worker only (also auto-deployed on push to main)
-pnpm run deploy:extension # Build dist + .zip/.crx + upload & submit to CWS
+pnpm --filter @loopin/extension run cws status   # what the store serves and what is in review
+pnpm --filter @loopin/extension run cws cancel   # withdraw a release that is in review
+pnpm run deploy:backend                          # the Worker alone
 ```
 
 ## Playwright-MCP-Compatible Tools

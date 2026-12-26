@@ -19,8 +19,6 @@
     "build:desktop-host": "cargo build --release -p loopin-host",
     "start:browser": "cargo build -p loopin-host && pnpm --filter @loopin/desktop build && pnpm --filter @semistrict/loopin build && node apps/cli/dist/cli.js browser",
     "deploy:backend": "pnpm --filter @loopin/backend run deploy",
-    "deploy:extension": "pnpm --filter @loopin/extension run deploy",
-    "deploy:loopin": "pnpm run deploy:backend && pnpm run deploy:extension",
     "cf-typegen": "pnpm --filter @loopin/backend cf-typegen",
     "mint": "node ./deploy/cloudflare/mint.mjs",
     "capture-fixture": "node ./scripts/capture-fixture.mjs",
