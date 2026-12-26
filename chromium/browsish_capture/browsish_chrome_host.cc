@@ -3,8 +3,10 @@
 #endif
 
 #include "chrome/browser/browsish/browsish_chrome_host.h"
+#include "chrome/browser/browsish/browsish_inspector_session.h"
 #include "chrome/browser/browsish/browsish_session_seeder.h"
 #include "chrome/browser/browsish/browsish_site_lock.h"
+#include "chrome/browser/browsish/browsish_vault_extensions.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -266,6 +268,8 @@ class BrowsishChromeHost::TabDevToolsClient final
 
   bool IsTrusted() override { return true; }
   bool AllowUnsafeOperations() override { return true; }
+  // The user sees and types into their password manager through this session, so it
+  // is not held to `IsVaultURL`. Agents and DevTools get an InspectorSession instead.
   bool MayAttachToURL(const GURL& url, bool is_webui) override { return true; }
 
  private:
@@ -666,6 +670,7 @@ void BrowsishChromeHost::Initialize(Profile* profile) {
   rust_callbacks_.on_cdp_message = &browsish_inproc_on_cdp_message;
   rust_callbacks_.on_tab_closed = &browsish_inproc_on_tab_closed;
   rust_callbacks_.on_host_event = &browsish_inproc_on_host_event;
+  rust_callbacks_.on_inspector_message = &browsish_inproc_on_inspector_message;
 
   BrowsishHostCallbacks host_cbs = MakeHostCallbacks();
   int argc = static_cast<int>(rust_args_.size());
@@ -703,6 +708,7 @@ void BrowsishChromeHost::Shutdown() {
   frame_receivers_.Clear();
   bvs_receivers_.Clear();
   media_controls_.Clear();
+  inspectors_.clear();
   for (auto& [id, entry] : tabs_) {
     if (entry.perm_observer) {
       entry.perm_observer->Detach();
@@ -745,6 +751,15 @@ BrowsishHostCallbacks BrowsishChromeHost::MakeHostCallbacks() {
   cbs.send_host_cmd = [](const char* json, size_t json_len) {
     if (!json || json_len == 0) return;
     BrowsishChromeHost::Get().SendHostCmd(std::string(json, json_len));
+  };
+  cbs.is_vault_url = [](const char* url, size_t url_len) {
+    return url && IsVaultURL(GURL(std::string_view(url, url_len)));
+  };
+  cbs.send_inspector = [](uint64_t inspector_id, const char* json,
+                          size_t json_len) {
+    if (!json || json_len == 0) return;
+    BrowsishChromeHost::Get().SendInspector(inspector_id,
+                                            std::string(json, json_len));
   };
   return cbs;
 }
@@ -1158,6 +1173,15 @@ void BrowsishChromeHost::SendCdp(uint64_t tab_id, std::string json) {
                      base::Unretained(this), tab_id, std::move(json)));
 }
 
+void BrowsishChromeHost::SendInspector(uint64_t inspector_id,
+                                       std::string json) {
+  if (!main_task_runner_) return;
+  main_task_runner_->PostTask(
+      FROM_HERE,
+      base::BindOnce(&BrowsishChromeHost::SendInspectorOnUIThread,
+                     base::Unretained(this), inspector_id, std::move(json)));
+}
+
 void BrowsishChromeHost::SendHostCmd(std::string json) {
   if (!main_task_runner_) return;
   main_task_runner_->PostTask(
@@ -1278,6 +1302,14 @@ void BrowsishChromeHost::SendCdpOnUIThread(uint64_t tab_id, std::string json) {
   if (!entry.agent_host || !entry.devtools_client) return;
   entry.agent_host->DispatchProtocolMessage(entry.devtools_client.get(),
                                             base::as_byte_span(json));
+}
+
+void BrowsishChromeHost::SendInspectorOnUIThread(uint64_t inspector_id,
+                                                 std::string json) {
+  auto it = inspectors_.find(inspector_id);
+  if (it != inspectors_.end()) {
+    it->second->Send(json);
+  }
 }
 
 void BrowsishChromeHost::ShutdownOnUIThread() {
@@ -1476,6 +1508,12 @@ void BrowsishChromeHost::SendHostCmdOnUIThread(std::string json) {
 
   if (*cmd == "attach_target") {
     HandleAttachTarget(req_id, *parsed);
+  } else if (*cmd == "open_inspector") {
+    HandleOpenInspector(req_id, *parsed);
+  } else if (*cmd == "close_inspector") {
+    if (std::optional<double> id = parsed->FindDouble("inspector_id")) {
+      inspectors_.erase(static_cast<uint64_t>(*id));
+    }
   } else if (*cmd == "resolve_prompt") {
     HandleResolvePrompt(req_id, *parsed);
   } else if (*cmd == "notification_action") {
@@ -1548,6 +1586,42 @@ void BrowsishChromeHost::HandleAttachTarget(const std::string& req_id,
   AttachTarget(it->first);
   base::DictValue res;
   res.Set("ok", true);
+  ReplyHostCmd(req_id, std::move(res));
+}
+
+// Opens an InspectorSession on `tab_id`. The reply's `attached` is false when
+// the tab may not be inspected.
+void BrowsishChromeHost::HandleOpenInspector(const std::string& req_id,
+                                             const base::DictValue& cmd) {
+  std::optional<double> inspector = cmd.FindDouble("inspector_id");
+  std::optional<double> tab = cmd.FindDouble("tab_id");
+  auto it = tab ? tabs_.find(static_cast<uint64_t>(*tab)) : tabs_.end();
+  if (!inspector || it == tabs_.end() || !it->second.agent_host) {
+    ReplyHostError(req_id, "target is gone");
+    return;
+  }
+  const uint64_t inspector_id = static_cast<uint64_t>(*inspector);
+  // `inspectors_` owns the session, so `this` outlives its callbacks.
+  std::unique_ptr<InspectorSession> session = InspectorSession::Attach(
+      it->second.agent_host,
+      base::BindRepeating(
+          [](BrowsishChromeHost* host, uint64_t id, std::string_view json) {
+            host->rust_callbacks_.on_inspector_message(id, json.data(),
+                                                       json.size());
+          },
+          base::Unretained(this), inspector_id),
+      base::BindOnce(
+          [](BrowsishChromeHost* host, uint64_t id) {
+            host->rust_callbacks_.on_inspector_message(id, nullptr, 0);
+            host->inspectors_.erase(id);
+          },
+          base::Unretained(this), inspector_id));
+  base::DictValue res;
+  res.Set("ok", true);
+  res.Set("attached", session != nullptr);
+  if (session) {
+    inspectors_[inspector_id] = std::move(session);
+  }
   ReplyHostCmd(req_id, std::move(res));
 }
 

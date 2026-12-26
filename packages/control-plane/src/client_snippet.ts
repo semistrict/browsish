@@ -363,6 +363,7 @@ export function buildInjectedClientSnippet(params: {
       body.browsish-tablink.browsish-readonly .tab-close,
       body.browsish-tablink #btn-inbox,
       body.browsish-tablink #btn-extensions,
+      body.browsish-tablink #btn-vault,
       body.browsish-tablink #ext-strip {
         display: none;
       }

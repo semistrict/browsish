@@ -17,11 +17,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
-import { startBrowsish, startFixtureServer, waitFor } from "./harness.mjs";
+import { mcpText as textOf, startBrowsish, startFixtureServer, startMcpClient, waitFor } from "./harness.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, "../..");
@@ -30,10 +29,6 @@ const fixtureSrc = path.join(here, "fixtures/extensions/activetab-fixture");
 // Derived from the manifest `key`; Chrome must honor it for unpacked loads.
 const FIXTURE_ID = "hmaofbgpjonamenppkpekefbacnbpmll";
 
-const requireMcp = createRequire(path.join(mcpDir, "package.json"));
-const importMcp = (spec) => import(pathToFileURL(requireMcp.resolve(spec)).href);
-const { Client } = await importMcp("@modelcontextprotocol/sdk/client/index.js");
-const { StdioClientTransport } = await importMcp("@modelcontextprotocol/sdk/client/stdio.js");
 const { zipDirectory } = await import(pathToFileURL(path.join(mcpDir, "zip.mjs")).href);
 
 const { values: opts } = parseArgs({
@@ -59,10 +54,6 @@ async function startBrowser() {
 // --- MCP client helpers -------------------------------------------------------------------
 
 let client;
-
-function textOf(result) {
-  return (result.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
-}
 
 async function call(name, args = {}) {
   const result = await client.callTool({ name, arguments: args });
@@ -152,20 +143,8 @@ const work = await fs.mkdtemp(path.join(os.tmpdir(), "browsish-ext-e2e-"));
 const extDir = path.join(work, "dist");
 await fs.cp(fixtureSrc, extDir, { recursive: true });
 
-client = new Client({ name: "browsish-ext-e2e", version: "1.0.0" });
-await client.connect(
-  new StdioClientTransport({
-    command: process.execPath,
-    args: [path.join(mcpDir, "stdio.mjs")],
-    env: {
-      ...process.env,
-      BROWSISH_HTTP_ENDPOINT: browser.base,
-      BROWSISH_CDP_ENDPOINT: browser.cdp,
-      BROWSISH_MCP_OUTPUT_DIR: path.join(work, "mcp-out"),
-    },
-    stderr: "inherit",
-  }),
-);
+const mcp = await startMcpClient(browser, path.join(work, "mcp-out"));
+client = mcp.client;
 
 let failed = false;
 try {

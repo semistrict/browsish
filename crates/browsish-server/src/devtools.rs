@@ -1,32 +1,26 @@
-//! Local Chrome DevTools frontend serving and isolated per-client CDP proxy.
+//! Chrome's DevTools frontend: its assets, its connection to a tab, and what it asks the server.
 //!
 //! The extracted `devtools-frontend` bundle is served on demand from `/devtools/*`
 //! (never embedded in the Rust binary and never fetched until a user opens DevTools).
-//! Each DevTools UI connects over `/api/tabs/{id}/devtools`, which proxies to a
-//! dedicated upstream Chromium DevTools WebSocket on loopback `--remote-debugging-port`
-//! so DevTools domain state (`DOM`, `Runtime`, `Overlay`, `Target.setAutoAttach`) never
-//! collides with Browsish's own in-process `DevToolsAgentHostClient`.
+//! Each DevTools UI connects over `/api/tabs/{id}/devtools` to a session of its own
+//! (see [`cdp`]).
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Router;
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use bvs_producer_chromium::ChromiumSession;
-use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
 
-use crate::{AppState, handle_cdp_ws_socket, json_resp};
-
-const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_CHROME_CDP_PORT: u16 = 9222;
+use crate::cdp::{self, CdpClient};
+use crate::inspection::NotInspectable;
+use crate::{AppState, json_resp};
 
 #[derive(Clone, Debug)]
 pub(crate) struct DevToolsAssets {
@@ -71,54 +65,6 @@ impl DevToolsAssets {
         }
         None
     }
-}
-
-pub(crate) fn detect_remote_debugging_port(has_chrome_host: bool) -> Option<u16> {
-    if let Ok(raw) = std::env::var("BROWSISH_CDP_PORT")
-        && let Ok(port) = raw.trim().parse::<u16>()
-        && port > 0
-    {
-        return Some(port);
-    }
-
-    let env_args: Vec<String> = std::env::args().collect();
-    if let Some(port) = parse_remote_debugging_port(&env_args) {
-        return Some(port);
-    }
-
-    #[cfg(target_os = "linux")]
-    if let Ok(bytes) = std::fs::read("/proc/self/cmdline") {
-        let args: Vec<String> = bytes
-            .split(|&b| b == 0)
-            .filter(|s| !s.is_empty())
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect();
-        if let Some(port) = parse_remote_debugging_port(&args) {
-            return Some(port);
-        }
-    }
-
-    has_chrome_host.then_some(DEFAULT_CHROME_CDP_PORT)
-}
-
-fn parse_remote_debugging_port(args: &[String]) -> Option<u16> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if let Some(val) = arg.strip_prefix("--remote-debugging-port=") {
-            if let Ok(port) = val.trim().parse::<u16>()
-                && port > 0
-            {
-                return Some(port);
-            }
-        } else if arg == "--remote-debugging-port"
-            && let Some(val) = iter.next()
-            && let Ok(port) = val.trim().parse::<u16>()
-            && port > 0
-        {
-            return Some(port);
-        }
-    }
-    None
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
@@ -255,100 +201,19 @@ async fn serve_devtools_asset(
     resp
 }
 
-fn lookup_tab_and_devtools_id(
-    state: &AppState,
-    tab_id: Option<u32>,
-) -> Option<(u32, Arc<ChromiumSession>, Option<String>)> {
-    let pool = state.tab_pool.lock().unwrap();
-    let (id, session) = match tab_id {
-        Some(id) => (id, pool.session_by_id(id)?),
-        None => pool.active_session()?,
-    };
-    let devtools_id = pool.devtools_ids.get(&id).cloned();
-    Some((id, session, devtools_id))
-}
-
 async fn active_tab_devtools_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let target = lookup_tab_and_devtools_id(&state, None);
-    upgrade_devtools_ws(ws, state, target)
+) -> Response {
+    cdp::connect(ws, state, None, CdpClient::DevTools).await
 }
 
 async fn tab_devtools_ws(
     AxumPath(id): AxumPath<u32>,
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let target = lookup_tab_and_devtools_id(&state, Some(id));
-    upgrade_devtools_ws(ws, state, target)
-}
-
-fn upgrade_devtools_ws(
-    ws: WebSocketUpgrade,
-    state: Arc<AppState>,
-    target: Option<(u32, Arc<ChromiumSession>, Option<String>)>,
-) -> axum::response::Response {
-    let Some((tab_id, session, devtools_id)) = target else {
-        return json_resp(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({ "error": "no active Chromium session" }),
-        );
-    };
-    ws.on_upgrade(move |socket| handle_devtools_ws(socket, state, tab_id, session, devtools_id))
-        .into_response()
-}
-
-async fn handle_devtools_ws(
-    socket: WebSocket,
-    state: Arc<AppState>,
-    tab_id: u32,
-    session: Arc<ChromiumSession>,
-    devtools_id: Option<String>,
-) {
-    if let (Some(port), Some(target_id)) = (state.cdp_debug_port, devtools_id) {
-        let upstream_url = format!("ws://127.0.0.1:{port}/devtools/page/{target_id}");
-        match tokio::time::timeout(
-            UPSTREAM_CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async(&upstream_url),
-        )
-        .await
-        {
-            Ok(Ok((upstream, _))) => {
-                tracing::info!(
-                    tab_id,
-                    %target_id,
-                    port,
-                    "browsish devtools isolated websocket proxy attached"
-                );
-                relay_isolated_devtools_ws(socket, upstream, Arc::clone(&state)).await;
-                // Closing an isolated DevTools session runs Chromium's EmulationHandler::Disable(),
-                // which clears emulated media (e.g. prefers-color-scheme: dark); re-apply Browsish's
-                // client environment so the page stays in the user's color scheme and timezone.
-                state.apply_environment(&session);
-                return;
-            }
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    tab_id,
-                    %upstream_url,
-                    %err,
-                    "isolated DevTools upstream connect failed; falling back to multiplexed CDP proxy"
-                );
-            }
-            Err(_) => {
-                tracing::warn!(
-                    tab_id,
-                    %upstream_url,
-                    "isolated DevTools upstream connect timed out; falling back to multiplexed CDP proxy"
-                );
-            }
-        }
-    }
-
-    handle_cdp_ws_socket(socket, Arc::clone(&state), Arc::clone(&session), true).await;
-    state.apply_environment(&session);
+) -> Response {
+    cdp::connect(ws, state, Some(id), CdpClient::DevTools).await
 }
 
 /// DevTools' `EmulationModel` sends `Emulation.setEmulatedMedia` on startup with
@@ -403,133 +268,28 @@ pub(crate) fn preserve_environment_color_scheme(
     changed.then(|| val.to_string())
 }
 
-async fn relay_isolated_devtools_ws<S>(
-    client: WebSocket,
-    upstream: tokio_tungstenite::WebSocketStream<S>,
-    state: Arc<AppState>,
-) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let _client = state.activity.enter_client();
-    let (mut client_tx, mut client_rx) = client.split();
-    let (mut up_tx, mut up_rx) = upstream.split();
-
-    loop {
-        tokio::select! {
-            incoming = client_rx.next() => {
-                match incoming {
-                    Some(Ok(Message::Text(txt))) => {
-                        state.activity.record_input();
-                        let default_scheme = state
-                            .environment
-                            .lock()
-                            .unwrap()
-                            .current()
-                            .color_scheme_str();
-                        let outbound = preserve_environment_color_scheme(
-                            txt.as_str(),
-                            default_scheme,
-                        );
-                        let payload = outbound.as_deref().unwrap_or(txt.as_str());
-                        if up_tx.send(TungsteniteMsg::Text(payload.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Binary(bin))) => {
-                        state.activity.record_input();
-                        if up_tx.send(TungsteniteMsg::Binary(bin)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Ping(data))) => {
-                        if up_tx.send(TungsteniteMsg::Ping(data)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Pong(data))) => {
-                        if up_tx.send(TungsteniteMsg::Pong(data)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
-                        let _ = up_tx.send(TungsteniteMsg::Close(None)).await;
-                        break;
-                    }
-                }
-            }
-            outgoing = up_rx.next() => {
-                match outgoing {
-                    Some(Ok(TungsteniteMsg::Text(txt))) => {
-                        if client_tx.send(Message::Text(txt.as_str().into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(TungsteniteMsg::Binary(bin))) => {
-                        if client_tx.send(Message::Binary(bin)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(TungsteniteMsg::Ping(data))) => {
-                        if client_tx.send(Message::Ping(data)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(TungsteniteMsg::Pong(data))) => {
-                        if client_tx.send(Message::Pong(data)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(TungsteniteMsg::Close(frame))) => {
-                        let close = frame.map(|f| CloseFrame {
-                            code: f.code.into(),
-                            reason: f.reason.as_str().into(),
-                        });
-                        let _ = client_tx.send(Message::Close(close)).await;
-                        break;
-                    }
-                    Some(Ok(TungsteniteMsg::Frame(_))) => {}
-                    None | Some(Err(_)) => break,
-                }
-            }
-        }
-    }
-}
-
 #[derive(Deserialize)]
 struct NodeAtRequest {
     x: f64,
     y: f64,
 }
 
-async fn active_tab_node_at(State(state): State<Arc<AppState>>, body: String) -> impl IntoResponse {
-    let session = state
-        .tab_pool
-        .lock()
-        .unwrap()
-        .active_session()
-        .map(|(_, s)| s);
-    resolve_node_at(session, &body).await
+async fn active_tab_node_at(
+    State(state): State<Arc<AppState>>,
+    body: String,
+) -> Result<Response, NotInspectable> {
+    Ok(resolve_node_at(&state.inspectable_tab(None)?.session, &body).await)
 }
 
 async fn tab_node_at(
     AxumPath(id): AxumPath<u32>,
     State(state): State<Arc<AppState>>,
     body: String,
-) -> impl IntoResponse {
-    let session = state.tab_pool.lock().unwrap().session_by_id(id);
-    resolve_node_at(session, &body).await
+) -> Result<Response, NotInspectable> {
+    Ok(resolve_node_at(&state.inspectable_tab(Some(id))?.session, &body).await)
 }
 
-async fn resolve_node_at(
-    session: Option<Arc<ChromiumSession>>,
-    body: &str,
-) -> axum::response::Response {
-    let Some(session) = session else {
-        return json_resp(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({ "error": "no active Chromium session" }),
-        );
-    };
+async fn resolve_node_at(session: &ChromiumSession, body: &str) -> Response {
     let Ok(req) = serde_json::from_str::<NodeAtRequest>(body) else {
         return json_resp(
             StatusCode::BAD_REQUEST,
@@ -564,35 +324,19 @@ fn is_allowed_fetch_url(raw: &str) -> bool {
 async fn active_tab_fetch_resource(
     State(state): State<Arc<AppState>>,
     body: String,
-) -> impl IntoResponse {
-    let session = state
-        .tab_pool
-        .lock()
-        .unwrap()
-        .active_session()
-        .map(|(_, s)| s);
-    fetch_remote_resource(session, &body).await
+) -> Result<Response, NotInspectable> {
+    Ok(fetch_remote_resource(&state.inspectable_tab(None)?.session, &body).await)
 }
 
 async fn tab_fetch_resource(
     AxumPath(id): AxumPath<u32>,
     State(state): State<Arc<AppState>>,
     body: String,
-) -> impl IntoResponse {
-    let session = state.tab_pool.lock().unwrap().session_by_id(id);
-    fetch_remote_resource(session, &body).await
+) -> Result<Response, NotInspectable> {
+    Ok(fetch_remote_resource(&state.inspectable_tab(Some(id))?.session, &body).await)
 }
 
-async fn fetch_remote_resource(
-    session: Option<Arc<ChromiumSession>>,
-    body: &str,
-) -> axum::response::Response {
-    let Some(session) = session else {
-        return json_resp(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({ "error": "no active Chromium session" }),
-        );
-    };
+async fn fetch_remote_resource(session: &ChromiumSession, body: &str) -> Response {
     let Ok(req) = serde_json::from_str::<FetchResourceRequest>(body) else {
         return json_resp(
             StatusCode::BAD_REQUEST,
@@ -639,22 +383,6 @@ mod tests {
         ] {
             assert_eq!(sanitize_rel_path(bad), None, "{bad:?}");
         }
-    }
-
-    #[test]
-    fn parses_remote_debugging_port_flags() {
-        let eq = vec!["chrome".into(), "--remote-debugging-port=9222".into()];
-        assert_eq!(parse_remote_debugging_port(&eq), Some(9222));
-        let split = vec![
-            "chrome".into(),
-            "--remote-debugging-port".into(),
-            "9333".into(),
-        ];
-        assert_eq!(parse_remote_debugging_port(&split), Some(9333));
-        let zero = vec!["chrome".into(), "--remote-debugging-port=0".into()];
-        assert_eq!(parse_remote_debugging_port(&zero), None);
-        let none = vec!["chrome".into(), "--headless=new".into()];
-        assert_eq!(parse_remote_debugging_port(&none), None);
     }
 
     #[test]

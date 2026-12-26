@@ -111,22 +111,26 @@ if [ ! -f "$STATICLIB" ]; then
   exit 1
 fi
 
-# 3. Localize all symbols except `browsish_server_main` so Rust stdlib & zstd
-#    inside libbrowsish_server.a cannot collide with Chromium's own Rust/zstd symbols.
+# 3. Localize all symbols except the functions declared in browsish_ffi.h, so Rust
+#    stdlib & zstd inside libbrowsish_server.a cannot collide with Chromium's own.
 #    Place it outside `out/` so GN treats it as a prebuilt input (not a missing action output).
 mkdir -p "$SRC/$OUT_DIR"
 LOCALIZED_OBJ="$SRC/headless/browsish_server_localized.o"
+SERVER_EXPORTS=(
+  browsish_server_main
+  browsish_inproc_start
+  browsish_inproc_on_bvs_envelope
+  browsish_inproc_on_cdp_message
+  browsish_inproc_on_inspector_message
+  browsish_inproc_on_tab_closed
+  browsish_inproc_on_host_event
+)
 
 echo "==> Localizing Rust staticlib symbols -> $LOCALIZED_OBJ"
 if [ "$OS" = "Darwin" ]; then
   clang -r -nostdlib \
     -mmacos-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
-    -Wl,-exported_symbol,_browsish_server_main \
-    -Wl,-exported_symbol,_browsish_inproc_start \
-    -Wl,-exported_symbol,_browsish_inproc_on_bvs_envelope \
-    -Wl,-exported_symbol,_browsish_inproc_on_cdp_message \
-    -Wl,-exported_symbol,_browsish_inproc_on_tab_closed \
-    -Wl,-exported_symbol,_browsish_inproc_on_host_event \
+    "${SERVER_EXPORTS[@]/#/-Wl,-exported_symbol,_}" \
     -Wl,-force_load,"$STATICLIB" \
     -o "$LOCALIZED_OBJ"
 elif [ "$OS" = "Linux" ]; then
@@ -141,12 +145,7 @@ elif [ "$OS" = "Linux" ]; then
   fi
   "$LD_BIN" -r --whole-archive "$STATICLIB" -o "$MERGED_OBJ"
   "$OBJCOPY" \
-    --keep-global-symbol=browsish_server_main \
-    --keep-global-symbol=browsish_inproc_start \
-    --keep-global-symbol=browsish_inproc_on_bvs_envelope \
-    --keep-global-symbol=browsish_inproc_on_cdp_message \
-    --keep-global-symbol=browsish_inproc_on_tab_closed \
-    --keep-global-symbol=browsish_inproc_on_host_event \
+    "${SERVER_EXPORTS[@]/#/--keep-global-symbol=}" \
     "$MERGED_OBJ" "$LOCALIZED_OBJ"
   rm -f "$MERGED_OBJ"
 else

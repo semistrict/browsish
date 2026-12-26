@@ -1,3 +1,4 @@
 {
-  "DeveloperToolsAvailability": 1
+  "DeveloperToolsAvailability": 1,
+  "PasswordManagerEnabled": false
 }

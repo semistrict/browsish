@@ -84,7 +84,6 @@ COPY bin/browsish-nm-bridge /usr/local/bin/browsish-nm-bridge
 COPY container/webauthn-ext/ /opt/browsish/webauthn-ext/
 COPY bin/loopin-ext/ /opt/browsish-loopin-ext/
 COPY container/native-messaging-hosts/ /etc/chromium/native-messaging-hosts/
-COPY container/policies/browsish-passwords.json /etc/chromium/policies/managed/browsish-passwords.json
 COPY --from=binaries /out/cladefs/ /usr/local/bin/
 
 RUN chmod +x /usr/local/bin/browsish-exitd /usr/local/bin/browsish-nm-bridge \

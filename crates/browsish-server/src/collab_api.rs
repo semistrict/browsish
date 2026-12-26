@@ -145,6 +145,7 @@ struct TabLookup {
     tab_id: u32,
     url: String,
     title: String,
+    /// None for a closed tab, or one whose elements agents may not read.
     session: Option<Arc<ChromiumSession>>,
 }
 
@@ -280,9 +281,9 @@ fn collect_tab_lookups(state: &AppState, filter_tab_id: Option<u32>) -> (u32, Ve
                     t.tab_id,
                     TabLookup {
                         tab_id: t.tab_id,
+                        session: (!state.is_vault_tab(t)).then(|| Arc::clone(&t.session)),
                         url: meta.url,
                         title: meta.title,
-                        session: Some(Arc::clone(&t.session)),
                     },
                 )
             })
@@ -412,13 +413,9 @@ async fn inspect_elements_for_tab(
     tab_id: u32,
     query: ElementsQuery,
 ) -> Response {
-    let session = state.tab_pool.lock().unwrap().session_by_id(tab_id);
-    let Some(session) = session else {
-        return json_resp(
-            StatusCode::NOT_FOUND,
-            json!({ "error": format!("tab {tab_id} not found") }),
-        )
-        .into_response();
+    let session = match state.inspectable_tab(Some(tab_id)) {
+        Ok(tab) => tab.session,
+        Err(refused) => return refused.into_response(),
     };
 
     let target = if let (Some(sx), Some(sy), Some(tx), Some(ty)) = (

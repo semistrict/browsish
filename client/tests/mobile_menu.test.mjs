@@ -24,6 +24,7 @@ test("index.html uses a single unified #browsish-chrome-menu for desktop and mob
     "btn-menu-markup",
     "btn-menu-chat",
     "btn-extensions",
+    "btn-vault",
     "btn-inbox",
     "btn-fit-device",
     "btn-chrome-settings",

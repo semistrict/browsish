@@ -1,11 +1,14 @@
 // Helpers shared by the Node end-to-end tests: polling, a local fixture site, and
 // launching a Browsish binary.
 
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -204,8 +207,10 @@ export async function cdpConnect(wsUrl) {
   });
   let nextId = 1;
   const pending = new Map();
+  const listeners = new Map();
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
+    for (const listener of listeners.get(msg.method) ?? []) listener(msg.params, msg.sessionId);
     const waiter = pending.get(msg.id);
     if (!waiter) return;
     pending.delete(msg.id);
@@ -216,11 +221,11 @@ export async function cdpConnect(wsUrl) {
     for (const waiter of pending.values()) waiter.reject(new Error(`${wsUrl} closed`));
     pending.clear();
   };
-  const send = (method, params = {}) =>
+  const send = (method, params = {}, sessionId = undefined) =>
     new Promise((resolve, reject) => {
       const id = nextId++;
       pending.set(id, { resolve, reject, method });
-      ws.send(JSON.stringify({ id, method, params }));
+      ws.send(JSON.stringify({ id, method, params, sessionId }));
     });
   /** Evaluates `expression` (awaiting a promise) and returns its value. */
   const evaluate = async (expression) => {
@@ -230,7 +235,16 @@ export async function cdpConnect(wsUrl) {
     }
     return r.result.value;
   };
-  return { send, evaluate, close: () => ws.close() };
+  return {
+    send,
+    evaluate,
+    /** Calls `listener` with the parameters of each `event`. */
+    on: (event, listener) => listeners.set(event, [...(listeners.get(event) ?? []), listener]),
+    close: () => ws.close(),
+    get closed() {
+      return ws.readyState === WebSocket.CLOSED;
+    },
+  };
 }
 
 /** Opens `url` in a new tab of the Chrome at `cdp` and connects to it. */
@@ -261,4 +275,90 @@ export async function evaluateInTab(base, tabId, expression) {
   } finally {
     tab.close();
   }
+}
+
+// BVS envelope message types (docs/PROTOCOL.md).
+const HELLO_ACK = 0x01;
+const DEFINE_DISPLAY_LIST = 0x04;
+const SCENE_FRAME = 0x06;
+
+/** Waits until surface `tabId` (a popup, a side panel) has streamed a rendered frame to a viewer. */
+export async function surfaceStreams(base, tabId) {
+  const wanted = [HELLO_ACK, DEFINE_DISPLAY_LIST, SCENE_FRAME];
+  const ws = new WebSocket(`${base.replace(/^http/, "ws")}/ws/surface?tab=${tabId}`);
+  ws.binaryType = "arraybuffer";
+  const seen = new Set();
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error(`surface ${tabId} sent types ${[...seen]}, wanted ${wanted}`)),
+        15_000,
+      );
+      ws.onmessage = (ev) => {
+        const bytes = new Uint8Array(ev.data);
+        assert.equal(bytes[0] | (bytes[1] << 8), 0x4256, "BVS envelope magic");
+        seen.add(bytes[3]);
+        if (wanted.every((t) => seen.has(t))) {
+          clearTimeout(timer);
+          resolve();
+        }
+      };
+      ws.onclose = (ev) => {
+        clearTimeout(timer);
+        reject(new Error(`surface ${tabId} closed (${ev.code} ${ev.reason})`));
+      };
+    });
+  } finally {
+    ws.onclose = null;
+    ws.close();
+  }
+}
+
+export function mcpText(result) {
+  return (result.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+}
+
+/**
+ * Connects an MCP client to the local stdio server (deploy/cloudflare/container/mcp) driving
+ * `browser`, as an agent would be. `call` returns a tool's text and `callError` its error.
+ */
+export async function startMcpClient(browser, outputDir) {
+  const mcpDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../deploy/cloudflare/container/mcp");
+  const { resolve } = createRequire(path.join(mcpDir, "package.json"));
+  const load = (spec) => import(pathToFileURL(resolve(spec)).href);
+  const { Client } = await load("@modelcontextprotocol/sdk/client/index.js");
+  const { StdioClientTransport } = await load("@modelcontextprotocol/sdk/client/stdio.js");
+
+  const client = new Client({ name: "browsish-e2e", version: "1.0.0" });
+  await client.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [path.join(mcpDir, "stdio.mjs")],
+      env: {
+        ...process.env,
+        BROWSISH_HTTP_ENDPOINT: browser.base,
+        BROWSISH_CDP_ENDPOINT: browser.cdp,
+        ...(outputDir && { BROWSISH_MCP_OUTPUT_DIR: outputDir }),
+      },
+      stderr: "inherit",
+    }),
+  );
+  const run = async (name, args) => {
+    const result = await client.callTool({ name, arguments: args });
+    return { text: mcpText(result), isError: Boolean(result.isError) };
+  };
+  return {
+    client,
+    async call(name, args = {}) {
+      const { text, isError } = await run(name, args);
+      if (isError) throw new Error(`${name} failed: ${text}`);
+      return text;
+    },
+    async callError(name, args = {}) {
+      const { text, isError } = await run(name, args);
+      if (!isError) throw new Error(`${name} should fail, got: ${text}`);
+      return text;
+    },
+    close: () => client.close(),
+  };
 }

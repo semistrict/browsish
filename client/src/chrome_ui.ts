@@ -48,6 +48,9 @@ export interface ExtensionActionState {
   pinned?: boolean;
 }
 
+/** Bitwarden in the Chrome Web Store. */
+const BITWARDEN_ID = "nngceckbapebfimnlniiiahkandclblb";
+
 export interface ExtensionRecord {
   id: string;
   name: string;
@@ -57,6 +60,8 @@ export interface ExtensionRecord {
   location: string;
   path?: string;
   is_component?: boolean;
+  /** A password manager, which agents cannot see into. */
+  vault?: boolean;
   icon_data_url?: string;
   options_url?: string;
   install_warnings?: string[];
@@ -372,6 +377,12 @@ export class ChromeUiController {
     this.btnExtensions?.addEventListener("click", () => {
       closeChromeMenu();
       this.openDrawer("extensions");
+    });
+    document.getElementById("btn-vault")?.addEventListener("click", () => {
+      closeChromeMenu();
+      const vault = this.vault();
+      if (vault) void this.clickExtensionAction(vault);
+      else this.openDrawer("extensions");
     });
     document.getElementById("btn-chrome-settings")?.addEventListener("click", () => {
       closeChromeMenu();
@@ -1255,6 +1266,7 @@ export class ChromeUiController {
       const data = (await res.json()) as { extensions?: ExtensionRecord[] };
       this.extensions = Array.isArray(data.extensions) ? data.extensions : [];
       this.renderExtensionStrip();
+      this.renderVaultItem();
       if (!this.loopin.available && this.extensions.some((e) => e.enabled && this.isBuiltInLoopin(e))) {
         void this.loopin.probe();
       }
@@ -1264,6 +1276,16 @@ export class ChromeUiController {
     } catch {
       // ignore
     }
+  }
+
+  /** The user's password manager, once connected. */
+  private vault(): ExtensionRecord | undefined {
+    return this.extensions.find((e) => e.vault && e.enabled);
+  }
+
+  private renderVaultItem(): void {
+    const label = document.getElementById("vault-label");
+    if (label) label.textContent = this.vault() ? "Open your vault" : "Connect your vault";
   }
 
   private renderExtensionStrip(): void {
@@ -1613,6 +1635,7 @@ export class ChromeUiController {
   }
 
   private renderExtensionsTab(body: HTMLElement): void {
+    if (this.fullChrome && !this.extensions.some((e) => e.vault)) body.append(this.renderVaultCard());
     body.append(this.renderInstallCard(), this.renderLoadUnpackedCard());
 
     const userExts = this.extensions.filter((e) => !e.is_component);
@@ -1649,6 +1672,40 @@ export class ChromeUiController {
     sub.className = "drawer-card-sub";
     sub.textContent = subText;
     card.append(title, sub);
+    return card;
+  }
+
+  private renderVaultCard(): HTMLElement {
+    const card = this.drawerCard(
+      "Connect your vault",
+      "Fill in logins here from Bitwarden, or from your own Vaultwarden server (choose self-hosted when you sign in). " +
+        "Agents cannot see into the vault. They can use the sites you sign in to.",
+    );
+    const status = document.createElement("div");
+    status.className = "drawer-status";
+    const row = document.createElement("div");
+    row.className = "drawer-row-actions";
+    const install = this.drawerButton(
+      "Add Bitwarden",
+      async () => {
+        install.disabled = true;
+        status.textContent = "Downloading & installing…";
+        const reply = await this.postJson("/api/extensions/install", { store_id_or_url: BITWARDEN_ID });
+        const pinned = reply && (await this.postJson(`/api/extensions/${BITWARDEN_ID}/pin`, { pinned: true }));
+        if (!pinned) {
+          install.disabled = false;
+          status.textContent = "Install failed";
+          return;
+        }
+        await this.refreshExtensions();
+        const vault = this.vault();
+        this.closeDrawer();
+        if (vault) await this.clickExtensionAction(vault);
+      },
+      "primary",
+    );
+    row.append(install);
+    card.append(row, status);
     return card;
   }
 

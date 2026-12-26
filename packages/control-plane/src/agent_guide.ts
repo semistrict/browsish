@@ -202,6 +202,7 @@ With [agent-browser](https://github.com/vercel-labs/agent-browser):
 Refresh first if the access token is near its end: it must be live when the connection opens.
 Each tab also has its own endpoint, \`api/tabs/<tab_id>/cdp\`; add \`?${ACCESS_TOKEN_PARAM}=\` to it the same way.
 CDP needs an open tab: open one first if \`api/tabs\` lists none.
+Password managers (\`"vault": true\` in \`api/tabs\`) are closed to agents: ask the person using the browser to fill in a login.
 
 ## HTTP API
 

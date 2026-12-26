@@ -629,6 +629,7 @@ async fn list_surfaces(
             "url": meta.url,
             "cdp_path": format!("/api/tabs/{}/cdp", entry.tab_id),
             "devtools_id": pool.devtools_ids.get(&entry.tab_id),
+            "vault": state.is_vault_tab(entry),
             "active": pool.active_tab_id == entry.tab_id,
         })
     };

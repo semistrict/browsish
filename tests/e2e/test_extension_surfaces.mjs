@@ -12,7 +12,8 @@
 //   - a click outside, Escape, or the toolbar button again close it;
 //   - the side panel docks beside the page, at its real size, and the page narrows;
 //   - the side panel's close button closes it and the page widens again;
-//   - the main-thread renderer shows popups too, and every viewer keeps showing the page.
+//   - the main-thread renderer shows popups too, and every viewer keeps showing the page;
+//   - the browser menu offers to connect a password manager, and opens one once connected.
 //
 // Usage (needs `npm install` in deploy/cloudflare/container/mcp, for Playwright):
 //   node tests/e2e/test_extension_surfaces.mjs --bin target/release/browsish-chrome/browsish
@@ -310,6 +311,29 @@ try {
   await bubbleGone(second);
   await bubbleGone(viewer);
   await surfaceGone("extension_popup");
+
+  console.log("9. The browser menu connects a password manager, then opens it");
+  await viewer.bringToFront();
+  await viewer.click("#btn-menu");
+  assert.equal(await viewer.textContent("#vault-label"), "Connect your vault");
+  await viewer.click("#btn-vault");
+  await viewer.getByRole("button", { name: "Add Bitwarden" }).waitFor();
+  const vault = await api(inner.base, "/api/extensions/unpacked", {
+    method: "POST",
+    body: { path: path.join(here, "fixtures/extensions/vault-fixture") },
+  });
+  assert.equal(vault.extension.vault, true);
+  await viewer.getByRole("button", { name: "Add Bitwarden" }).waitFor({ state: "detached" });
+  await viewer.click("#browsish-drawer-close");
+  await viewer.click("#btn-menu");
+  await waitFor("menu item to open it", async () => (await viewer.textContent("#vault-label")) === "Open your vault");
+  await viewer.click("#btn-vault");
+  assert.equal((await openSurface("extension_popup")).extension_id, vault.extension.id);
+  const vaultBubble = await shownBubble(viewer);
+  await waitFor("the vault rendered for its user", async () => {
+    const found = await inkIn(viewer, vaultBubble);
+    return found.white > 0.5 && found.dark > 0.002;
+  });
 
   console.log("PASS extension surfaces e2e");
 } catch (err) {

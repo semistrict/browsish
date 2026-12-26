@@ -23,7 +23,7 @@ Every browser-level interaction runs through the same Chrome code a real user ge
 
 Extension popups, side panels and offscreen documents are **targets** like tabs: streamed
 to the client, listed by `/api/tabs` (with a `kind`), automatable over CDP
-(`/api/tabs/{id}/cdp`) and over Chrome's `--remote-debugging-port` (Playwright sees the
+(`/api/tabs/{id}/cdp`, a DevTools session per connection) and over Chrome's `--remote-debugging-port` (Playwright sees the
 popup and side panel as pages). Tabs that Chrome opens on its own — `chrome.tabs.create`,
 `window.open`, `target=_blank`, options pages, `chrome.identity.launchWebAuthFlow` windows
 — become targets too.
@@ -66,8 +66,9 @@ Chrome reads machine policy from that directory instead of `/etc/chromium/polici
 `BROWSISH_POLICY_DIR=<dir>` points it elsewhere, e.g. at an empty directory to run
 without it).
 
-By default the bundled policy sets `DeveloperToolsAvailability` to `1` (allowed everywhere)
-and does not force-install any extensions. Chrome's default blocks DevTools on
+By default the bundled policy sets `DeveloperToolsAvailability` to `1` (allowed everywhere),
+turns off Chrome's own password manager (`PasswordManagerEnabled`, see [Password
+managers](#password-managers)) and does not force-install any extensions. Chrome's default blocks DevTools on
 policy-installed extensions, and Browsish streams and drives every target, popups and side
 panels included, over DevTools: without it a force-installed extension's popup never loads
 in Browsish.
@@ -83,6 +84,30 @@ disabled or uninstalled (`location` is `policy`), and Chrome keeps it updated fr
 `tests/e2e/test_bundled_policy.mjs` verifies the bundled policy (and checks install,
 pinning, refusal to disable/uninstall, popup streaming, and restart persistence for any
 extension it force-installs).
+
+## Password managers
+
+Browser menu → **Connect your vault** installs Bitwarden and opens it to sign in.
+For Vaultwarden or another self-hosted server, choose *self-hosted* on Bitwarden's sign-in page and enter its `https://` address.
+Fill a login from the popup, the page's context menu, or with Ctrl+Shift+L.
+After the browser restarts, the vault is still signed in but locked.
+
+Other password managers install like any extension.
+The ones listed in [`browsish_vault_extensions.cc`](../chromium/browsish_capture/browsish_vault_extensions.cc) get the protection below (`vault: true` in `/api/extensions`, `/api/extensions/surfaces` and `/api/tabs`).
+
+An unlocked password manager's pages and workers can read every secret in the vault, so agents are kept out of them:
+
+- Chromium refuses every DevTools client: the CDP endpoints, `--remote-debugging-port` (Playwright, the MCP tools), DevTools windows, and `Extensions.getStorageItems` from a page.
+- A client attached to a tab is detached when the tab navigates to a password manager.
+- The server answers 403 for such a tab's CDP, DevTools, screenshot, page archive and element endpoints.
+- Only the session that streams the browser to its viewers attaches to them.
+
+What this does not cover:
+
+- An agent can use a site you are signed in to, and can read a password once it is filled into a page the agent drives.
+- Anyone with a link that can control the browser can use an unlocked vault as you can.
+- An agent that can load extensions can load one that imitates a password manager.
+- The encrypted vault is stored in the browser profile, so keep a vault timeout: with *Never*, its key is stored there too.
 
 ## Remote (Cloudflare) sessions
 
@@ -225,7 +250,11 @@ npm install --prefix deploy/cloudflare/container/mcp
 node tests/e2e/test_extension_dev.mjs --bin target/release/browsish-chrome/browsish
 node tests/e2e/test_extension_surfaces.mjs --bin target/release/browsish-chrome/browsish
 node tests/e2e/test_bundled_policy.mjs --bin target/release/browsish-chrome/browsish
+node tests/e2e/test_vault_guard.mjs --bin target/release/browsish-chrome/browsish
 ```
+
+`tests/e2e/test_vault_guard.mjs` loads a stand-in extension with Bitwarden's id and checks
+every way in listed under [Password managers](#password-managers).
 
 ## Notes and limits
 

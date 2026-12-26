@@ -56,6 +56,7 @@ class NotificationDelegate;
 namespace browsish {
 
 class BrowsishSessionSeeder;
+class InspectorSession;
 struct SeedResult;
 
 // Full-Chrome (`//chrome --headless=new`) browser-process host for Browsish.
@@ -117,6 +118,7 @@ class BrowsishChromeHost final
                uint32_t height);
   void CloseTab(uint64_t tab_id);
   void SendCdp(uint64_t tab_id, std::string json);
+  void SendInspector(uint64_t inspector_id, std::string json);
   void SendHostCmd(std::string json);
   void RequestShutdown();
 
@@ -232,6 +234,7 @@ class BrowsishChromeHost final
                          uint32_t height);
   void CloseTabOnUIThread(uint64_t tab_id);
   void SendCdpOnUIThread(uint64_t tab_id, std::string json);
+  void SendInspectorOnUIThread(uint64_t inspector_id, std::string json);
   void SendHostCmdOnUIThread(std::string json);
   void ShutdownOnUIThread();
 
@@ -255,6 +258,8 @@ class BrowsishChromeHost final
   // Prompt / permission / notification command handlers (UI thread).
   void HandleAttachTarget(const std::string& req_id,
                           const base::DictValue& cmd);
+  void HandleOpenInspector(const std::string& req_id,
+                           const base::DictValue& cmd);
   void HandleResolvePrompt(const std::string& req_id,
                            const base::DictValue& cmd);
   void HandleNotificationAction(const std::string& req_id,
@@ -315,6 +320,7 @@ class BrowsishChromeHost final
   uint64_t next_adopted_tab_id_ = uint64_t{1} << 30;
   std::unordered_map<uint64_t, TabEntry> tabs_;
   std::unordered_map<content::WebContents*, uint64_t> wc_to_tab_id_;
+  std::unordered_map<uint64_t, std::unique_ptr<InspectorSession>> inspectors_;
   std::unordered_map<std::string, uint64_t> prompt_id_to_tab_id_;
   std::unordered_map<std::string, ActiveNotification> active_notifications_;
   std::vector<PendingBvsReceiver> pending_bvs_receivers_;

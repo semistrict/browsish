@@ -6,6 +6,9 @@
 // interaction with extension surfaces (popup, options page, side panel, extension tabs)
 // uses the regular browser_* tools after `browsish_extension_select_surface` (or a click
 // that opens a popup) makes that surface the current Playwright tab.
+//
+// Password managers (`vault: true`) are for the person using the browser alone: Chrome lets
+// no agent into their pages or service worker, and these tools say so.
 
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -165,7 +168,7 @@ export const EXTENSION_TOOLS = [
   tool(
     "browsish_extension_evaluate",
     "Evaluate in extension surface",
-    "Evaluate a JavaScript expression in any extension surface by tab_id, including offscreen documents that have no visible page. Returns the JSON value (promises are awaited).",
+    "Evaluate a JavaScript expression in any extension surface by tab_id, including offscreen documents that have no visible page. Returns the JSON value (promises are awaited). Password managers (vault: true) are closed to agents.",
     { tab_id: { type: "number", description: "Surface tab_id from browsish_extension_surfaces." }, expression: { type: "string" } },
     ["tab_id", "expression"],
   ),
@@ -283,6 +286,10 @@ function isLoopback(urlString) {
   return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
 }
 
+const VAULT_CLOSED =
+  "This extension is a password manager: agents cannot see into it or drive it. " +
+  "Ask the person using the browser to unlock it and fill in the login.";
+
 // --- Playwright page <-> Browsish target mapping ------------------------------------------
 
 async function devtoolsIdOf(context, page) {
@@ -317,6 +324,7 @@ async function waitForDevtoolsId(deps, tabId, timeoutMs = 5000) {
     // adopted into Browsish's tab list yet, nor have its DevTools target.
     const { tabs } = await deps.browsishFetch("/api/tabs");
     const tab = tabs.find((t) => t.tab_id === tabId);
+    if (tab?.vault) throw new Error(VAULT_CLOSED);
     if (tab?.devtools_id) return tab.devtools_id;
     if (Date.now() > deadline) {
       throw new Error(tab ? `tab ${tabId} has no DevTools target yet` : `Browsish tab ${tabId} not found`);
@@ -368,6 +376,16 @@ async function selectBrowsishTab(deps, tabId) {
   const context = await deps.getBrowserContext();
   const page = await pageForDevtoolsId(context, devtoolsId);
   return selectPage(deps, page);
+}
+
+async function isVault(deps, extensionId) {
+  return Boolean((await deps.browsishFetch(`/api/extensions/${enc(extensionId)}`)).extension?.vault);
+}
+
+/** Makes a surface a tool has just opened the current tab; a password manager's stays the user's. */
+async function selectOpened(deps, extensionId, tabId) {
+  if (await isVault(deps, extensionId)) return VAULT_CLOSED;
+  return selectedNote(await selectBrowsishTab(deps, tabId));
 }
 
 async function browsishTabIdForPage(deps, page) {
@@ -462,7 +480,7 @@ export async function callExtensionTool(name, args, deps) {
       const id = required(args, "extension_id");
       const reply = await api(`/api/extensions/${enc(id)}/action`, { method: "POST", body: args.tab_id ? { tab_id: args.tab_id } : {} });
       if (reply.popup_tab_id && args.select_popup !== false) {
-        return result(reply, selectedNote(await selectBrowsishTab(deps, reply.popup_tab_id)));
+        return result(reply, await selectOpened(deps, id, reply.popup_tab_id));
       }
       return result(reply);
     }
@@ -525,7 +543,7 @@ export async function callExtensionTool(name, args, deps) {
       while (Date.now() < deadline) {
         const { surfaces } = await api(`/api/extensions/surfaces?extension_id=${enc(id)}`);
         const panel = surfaces.find((s) => s.kind === "extension_side_panel" && s.tab_id);
-        if (panel) return result({ ...reply, side_panel: panel }, selectedNote(await selectBrowsishTab(deps, panel.tab_id)));
+        if (panel) return result({ ...reply, side_panel: panel }, await selectOpened(deps, id, panel.tab_id));
         await new Promise((r) => setTimeout(r, 150));
       }
       return result({ ...reply, side_panel: null }, "No side panel is open (it was closed, or the extension has none).");
@@ -533,7 +551,7 @@ export async function callExtensionTool(name, args, deps) {
     case "browsish_extension_open_options": {
       const id = required(args, "extension_id");
       const reply = await api(`/api/extensions/${enc(id)}/options`, { method: "POST", body: args.mode ? { mode: args.mode } : {} });
-      if (reply.tab_id) return result(reply, selectedNote(await selectBrowsishTab(deps, reply.tab_id)));
+      if (reply.tab_id) return result(reply, await selectOpened(deps, id, reply.tab_id));
       return result(reply);
     }
     case "browsish_extension_surfaces": {
@@ -551,8 +569,12 @@ export async function callExtensionTool(name, args, deps) {
       }
       return result({ ok: true, tab_id: tabId }, selectedNote(await selectBrowsishTab(deps, tabId)));
     }
-    case "browsish_extension_evaluate":
-      return result({ value: await evaluateViaBrowsishCdp(deps, required(args, "tab_id"), required(args, "expression")) });
+    case "browsish_extension_evaluate": {
+      const tabId = required(args, "tab_id");
+      const expression = required(args, "expression");
+      await waitForDevtoolsId(deps, tabId);
+      return result({ value: await evaluateViaBrowsishCdp(deps, tabId, expression) });
+    }
     case "browsish_extension_service_worker": {
       const id = required(args, "extension_id");
       const action = required(args, "action");
@@ -562,6 +584,7 @@ export async function callExtensionTool(name, args, deps) {
       }
       if (action === "evaluate") {
         const expression = required(args, "expression");
+        if (await isVault(deps, id)) throw new Error(VAULT_CLOSED);
         const status = await api(`/api/extensions/${enc(id)}/service-worker`);
         if (!status.running) throw new Error("the service worker is stopped; start it first (action=start)");
         const worker = await findServiceWorker(await deps.getBrowserContext(), id);

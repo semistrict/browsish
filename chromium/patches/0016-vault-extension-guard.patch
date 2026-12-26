@@ -1,0 +1,217 @@
+# Keep DevTools clients out of password manager extensions (chrome/browser/browsish/browsish_vault_extensions.h)
+
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index f26a80f..64e9ec0 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -981,6 +981,17 @@ source_set("chrome_browser_interface_binders_webui_parts") {
+   public = [ "chrome_browser_interface_binders_webui_parts.h" ]
+ }
+ 
++source_set("browsish_vault_extensions") {
++  sources = [
++    "browsish/browsish_vault_extensions.cc",
++    "browsish/browsish_vault_extensions.h",
++  ]
++  deps = [
++    "//base",
++    "//url",
++  ]
++}
++
+ source_set("platform_util_internal") {
+   public = [ "platform_util_internal.h" ]
+   public_deps = [ ":primitives" ]
+@@ -1042,6 +1053,8 @@ source_set("core") {
+     "font_family_cache.h",
+     "global_features.cc",
+     "icon_manager.cc",
++    "browsish/browsish_inspector_session.cc",
++    "browsish/browsish_inspector_session.h",
+     "intranet_redirect_detector.cc",
+     "memory_details.cc",
+     "net_benchmarking.cc",
+@@ -1167,6 +1180,7 @@ source_set("core") {
+     "//chrome/browser/lifetime",
+     "//chrome/browser/loader",
+     "//chrome/browser/local_network_access",
++    ":browsish_vault_extensions",
+     "//chrome/browser/lookalikes",
+     "//chrome/browser/media",
+     "//chrome/browser/media:audio_process_ml_model_forwarder",
+diff --git a/chrome/browser/devtools/BUILD.gn b/chrome/browser/devtools/BUILD.gn
+index 0d41d76..1b72b6b 100644
+--- a/chrome/browser/devtools/BUILD.gn
++++ b/chrome/browser/devtools/BUILD.gn
+@@ -141,6 +141,7 @@ static_library("devtools") {
+ 
+   deps = [
+     "//base",
++    "//chrome/browser:browsish_vault_extensions",
+     "//chrome/browser:file_select_helper",
+     "//chrome/browser/infobars",
+     "//chrome/browser/lifetime",
+diff --git a/chrome/browser/devtools/chrome_devtools_manager_delegate.cc b/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
+index a890795..6d69541 100644
+--- a/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
++++ b/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
+@@ -16,6 +16,7 @@
+ #include "base/values.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/browsish/browsish_vault_extensions.h"
+ #include "chrome/browser/devtools/chrome_devtools_session.h"
+ #include "chrome/browser/devtools/device/android_device_manager.h"
+ #include "chrome/browser/devtools/device/tcp_device_provider.h"
+@@ -485,6 +486,10 @@ bool ChromeDevToolsManagerDelegate::AllowInspectingTarget(
+   return IsInspectionAllowed(profile, agent_host);
+ }
+ 
++bool ChromeDevToolsManagerDelegate::AllowInspectingURL(const GURL& url) {
++  return !browsish::IsVaultURL(url);
++}
++
+ void ChromeDevToolsManagerDelegate::ClientAttached(
+     content::DevToolsAgentHostClientChannel* channel) {
+   CHECK(sessions_.find(channel) == sessions_.end(), base::NotFatalUntil::M161);
+diff --git a/chrome/browser/devtools/chrome_devtools_manager_delegate.h b/chrome/browser/devtools/chrome_devtools_manager_delegate.h
+index 1474ceb..8f0dcec 100644
+--- a/chrome/browser/devtools/chrome_devtools_manager_delegate.h
++++ b/chrome/browser/devtools/chrome_devtools_manager_delegate.h
+@@ -100,6 +100,7 @@ class ChromeDevToolsManagerDelegate : public content::DevToolsManagerDelegate,
+ 
+   bool AllowInspectingRenderFrameHost(content::RenderFrameHost* rfh) override;
+   bool AllowInspectingTarget(content::DevToolsAgentHost* agent_host) override;
++  bool AllowInspectingURL(const GURL& url) override;
+   void ClientAttached(
+       content::DevToolsAgentHostClientChannel* channel) override;
+   void ClientDetached(
+diff --git a/chrome/browser/devtools/protocol/extensions_handler.cc b/chrome/browser/devtools/protocol/extensions_handler.cc
+index b395e90..39fdf6e 100644
+--- a/chrome/browser/devtools/protocol/extensions_handler.cc
++++ b/chrome/browser/devtools/protocol/extensions_handler.cc
+@@ -12,6 +12,7 @@
+ #include "base/functional/bind.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "build/build_config.h"
++#include "chrome/browser/browsish/browsish_vault_extensions.h"
+ #include "chrome/browser/devtools/devtools_availability_checker.h"
+ #include "chrome/browser/devtools/devtools_browser_context_manager.h"
+ #include "chrome/browser/devtools/features.h"
+@@ -61,6 +62,12 @@ std::optional<const extensions::Extension*> GetExtension(
+ bool CanAccessStorage(scoped_refptr<content::DevToolsAgentHost> host,
+                       const extensions::Extension& extension,
+                       extensions::StorageAreaNamespace storage_area) {
++  // A page a password manager runs a content script in could otherwise read
++  // its storage, which holds the vault.
++  if (browsish::IsVaultExtension(extension.id())) {
++    return false;
++  }
++
+   content::BrowserContext* context = host->GetBrowserContext();
+   if (!context) {
+     return false;
+diff --git a/content/browser/devtools/devtools_http_handler.cc b/content/browser/devtools/devtools_http_handler.cc
+index 0c8bef1..cdaa170 100644
+--- a/content/browser/devtools/devtools_http_handler.cc
++++ b/content/browser/devtools/devtools_http_handler.cc
+@@ -367,8 +367,14 @@ class DevToolsAgentHostClientImpl : public DevToolsAgentHostClient {
+         agent_host_(agent_host),
+         peer_address_(peer_address) {
+     CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+-    // TODO(dgozman): handle return value of AttachClient.
+-    agent_host_->AttachClient(this);
++    if (!agent_host_->AttachClient(this)) {
++      // Refuse the connection rather than leave its commands unanswered.
++      agent_host_ = nullptr;
++      task_runner_->PostTask(
++          FROM_HERE,
++          base::BindOnce(&ServerWrapper::Close,
++                         base::Unretained(server_wrapper_), connection_id_));
++    }
+   }
+ 
+   ~DevToolsAgentHostClientImpl() override {
+diff --git a/content/public/browser/devtools_agent_host_client.cc b/content/public/browser/devtools_agent_host_client.cc
+index b65a1ef..81ce3a4 100644
+--- a/content/public/browser/devtools_agent_host_client.cc
++++ b/content/public/browser/devtools_agent_host_client.cc
+@@ -4,19 +4,44 @@
+ 
+ #include "content/public/browser/devtools_agent_host_client.h"
+ 
++#include "content/browser/devtools/dedicated_worker_devtools_agent_host.h"
++#include "content/browser/devtools/devtools_manager.h"
++#include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/devtools_manager_delegate.h"
++#include "content/public/browser/render_frame_host.h"
++#include "third_party/blink/public/common/storage_key/storage_key.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
+ namespace content {
+ 
+ bool DevToolsAgentHostClient::MayAttachToRenderFrameHost(
+     RenderFrameHost* render_frame_host) {
+-  return true;
++  return MayAttachToURL(render_frame_host->GetLastCommittedURL(),
++                        /*is_webui=*/render_frame_host->GetWebUI() != nullptr);
+ }
+ 
+ bool DevToolsAgentHostClient::MayAttachToWorker(DevToolsAgentHost* agent_host) {
+-  return true;
++  if (agent_host->GetType() == DevToolsAgentHost::kTypeDedicatedWorker) {
++    // A dedicated worker has no URL until a client of its page attaches to it,
++    // but always knows the origin that created it.
++    const std::optional<blink::StorageKey> storage_key =
++        static_cast<DedicatedWorkerDevToolsAgentHost*>(agent_host)
++            ->GetStorageKey();
++    if (storage_key &&
++        !MayAttachToURL(
++            storage_key->origin().GetTupleOrPrecursorTupleIfOpaque().GetURL(),
++            /*is_webui=*/false)) {
++      return false;
++    }
++  }
++  return MayAttachToURL(agent_host->GetURL(), /*is_webui=*/false);
+ }
+ 
+ bool DevToolsAgentHostClient::MayAttachToURL(const GURL& url, bool is_webui) {
+-  return true;
++  DevToolsManagerDelegate* delegate =
++      DevToolsManager::GetInstance()->delegate();
++  return !delegate || delegate->AllowInspectingURL(url);
+ }
+ 
+ // Defaults to true, restricted clients must override this to false.
+diff --git a/content/public/browser/devtools_manager_delegate.cc b/content/public/browser/devtools_manager_delegate.cc
+index fca4374..482862d 100644
+--- a/content/public/browser/devtools_manager_delegate.cc
++++ b/content/public/browser/devtools_manager_delegate.cc
+@@ -114,6 +114,10 @@ bool DevToolsManagerDelegate::AllowInspectingTarget(
+   return true;
+ }
+ 
++bool DevToolsManagerDelegate::AllowInspectingURL(const GURL& url) {
++  return true;
++}
++
+ void DevToolsManagerDelegate::HandleCommand(
+     DevToolsAgentHostClientChannel* channel,
+     base::span<const uint8_t> message,
+diff --git a/content/public/browser/devtools_manager_delegate.h b/content/public/browser/devtools_manager_delegate.h
+index b27367a..658227a 100644
+--- a/content/public/browser/devtools_manager_delegate.h
++++ b/content/public/browser/devtools_manager_delegate.h
+@@ -171,6 +171,11 @@ class CONTENT_EXPORT DevToolsManagerDelegate {
+   // Returns whether embedder allows to inspect given |agent_host|.
+   virtual bool AllowInspectingTarget(DevToolsAgentHost* agent_host);
+ 
++  // Returns whether DevTools clients may inspect a page, frame or worker at
++  // `url`. This is what `DevToolsAgentHostClient` permits by default; a client
++  // that overrides its MayAttachTo* methods decides for itself.
++  virtual bool AllowInspectingURL(const GURL& url);
++
+   // Call callback if command was not handled.
+   using NotHandledCallback =
+       base::RepeatingCallback<void(base::span<const uint8_t>)>;

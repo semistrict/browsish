@@ -1568,7 +1568,7 @@ export const CONTAINER_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     "name": "browsish_extension_evaluate",
-    "description": "Evaluate a JavaScript expression in any extension surface by tab_id, including offscreen documents that have no visible page. Returns the JSON value (promises are awaited).",
+    "description": "Evaluate a JavaScript expression in any extension surface by tab_id, including offscreen documents that have no visible page. Returns the JSON value (promises are awaited). Password managers (vault: true) are closed to agents.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // End-to-end test of the managed Chrome policy a Browsish bundle ships
 // (`<bundle>/policies/managed/*.json`, from chromium/policies/): verifies
-// DeveloperToolsAvailability=1, confirms Loopin is not force-installed by default,
+// DeveloperToolsAvailability=1 and PasswordManagerEnabled=false, confirms Loopin is not force-installed by default,
 // and for any extension the policy does force-install checks:
 //   - a fresh profile gets it from its update URL, enabled, installed by policy, pinned
 //     when policy pins it;
@@ -18,7 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { api, evaluateInTab, startBrowsish, startFixtureServer, waitFor } from "./harness.mjs";
+import { api, evaluateInTab, startBrowsish, startFixtureServer, surfaceStreams, waitFor } from "./harness.mjs";
 
 const { values: opts } = parseArgs({
   options: {
@@ -31,11 +31,6 @@ assert.ok(opts.bin, "pass --bin");
 
 // Loopin is no longer force-installed by default; Browsish supports native tab access MCPs.
 const LOOPIN_ID = "bckkdkglbcghhkppcpdigcpgjccdggig";
-
-// BVS envelope message types (docs/PROTOCOL.md).
-const HELLO_ACK = 0x01;
-const DEFINE_DISPLAY_LIST = 0x04;
-const SCENE_FRAME = 0x06;
 
 /** Reads merged managed policy JSON and force-installed extensions from the bundle. */
 async function readBundledPolicy(bin) {
@@ -52,37 +47,6 @@ async function readBundledPolicy(bin) {
   return { merged, forceInstalled: found };
 }
 
-/** Waits for the message types `wanted` on surface `tabId`'s viewer connection. */
-async function surfaceStreams(base, tabId, wanted) {
-  const ws = new WebSocket(`${base.replace(/^http/, "ws")}/ws/surface?tab=${tabId}`);
-  ws.binaryType = "arraybuffer";
-  const seen = new Set();
-  try {
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`surface ${tabId} sent types ${[...seen]}, wanted ${wanted}`)),
-        15_000,
-      );
-      ws.onmessage = (ev) => {
-        const bytes = new Uint8Array(ev.data);
-        assert.equal(bytes[0] | (bytes[1] << 8), 0x4256, "BVS envelope magic");
-        seen.add(bytes[3]);
-        if (wanted.every((t) => seen.has(t))) {
-          clearTimeout(timer);
-          resolve();
-        }
-      };
-      ws.onclose = (ev) => {
-        clearTimeout(timer);
-        reject(new Error(`surface ${tabId} closed (${ev.code} ${ev.reason})`));
-      };
-    });
-  } finally {
-    ws.onclose = null;
-    ws.close();
-  }
-}
-
 async function expectRefused(base, route, method) {
   const res = await fetch(`${base}${route}`, { method });
   const body = await res.json();
@@ -92,6 +56,7 @@ async function expectRefused(base, route, method) {
 
 const { merged: policy, forceInstalled: expected } = await readBundledPolicy(opts.bin);
 assert.equal(policy.DeveloperToolsAvailability, 1, "bundled policy enables DevTools everywhere");
+assert.equal(policy.PasswordManagerEnabled, false, "bundled policy turns off Chrome's own password manager");
 assert.equal(
   expected.find((e) => e.id === LOOPIN_ID),
   undefined,
@@ -156,7 +121,7 @@ try {
         evaluateInTab(browsish.base, popup.tab_id, "document.readyState === 'complete' && location.href"),
       );
       assert.equal(loaded, ext.action.popup_url);
-      await surfaceStreams(browsish.base, popup.tab_id, [HELLO_ACK, DEFINE_DISPLAY_LIST, SCENE_FRAME]);
+      await surfaceStreams(browsish.base, popup.tab_id);
       await api(browsish.base, "/api/extensions/popup/close", { method: "POST" });
       await waitFor("popup closed", async () =>
         !(await api(browsish.base, "/api/tabs")).tabs.some((t) => t.tab_id === popup.tab_id),

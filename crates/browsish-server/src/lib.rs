@@ -1,4 +1,5 @@
 mod activity;
+mod cdp;
 mod chrome_api;
 mod collab;
 mod collab_api;
@@ -7,6 +8,7 @@ mod environment;
 mod extensions_api;
 mod handoff;
 mod image_lane;
+mod inspection;
 mod multiplayer;
 mod reference_frames_api;
 mod surfaces;
@@ -28,7 +30,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, Request as AxumRequest, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use base64::Engine as _;
 use bvs_producer_chromium::{
@@ -43,6 +45,7 @@ use chrome_api::ChromeBridge;
 use clap::Parser;
 use environment::{ClientEnvironment, OwnedEnvironment};
 use futures_util::{SinkExt, StreamExt};
+use inspection::{InspectableTab, NotInspectable};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
@@ -73,10 +76,14 @@ pub struct BrowsishHostCallbacks {
     pub send_cdp: extern "C" fn(tab_id: u64, json: *const c_char, json_len: usize),
     pub shutdown_browser: extern "C" fn(),
     pub send_host_cmd: Option<extern "C" fn(json: *const c_char, json_len: usize)>,
+    pub is_vault_url: Option<extern "C" fn(url: *const c_char, url_len: usize) -> bool>,
+    pub send_inspector:
+        Option<extern "C" fn(inspector_id: u64, json: *const c_char, json_len: usize)>,
 }
 
 // SAFETY: Every function pointer in BrowsishHostCallbacks posts to Chromium's
-// BrowserMainThread via thread-safe SingleThreadTaskRunner::PostTask.
+// BrowserMainThread via thread-safe SingleThreadTaskRunner::PostTask, except `is_vault_url`,
+// which is pure.
 unsafe impl Send for BrowsishHostCallbacks {}
 unsafe impl Sync for BrowsishHostCallbacks {}
 
@@ -559,7 +566,6 @@ pub struct AppState {
     collab: Arc<collab::CollabHub>,
     synthetic_room: Arc<Mutex<SyntheticRoom>>,
     devtools: Option<devtools::DevToolsAssets>,
-    cdp_debug_port: Option<u16>,
 }
 
 impl AppState {
@@ -901,6 +907,27 @@ pub unsafe extern "C" fn browsish_inproc_on_host_event(json: *const c_char, len:
     }
 }
 
+/// Called on Chromium's browser UI thread with a message from an inspector session (see
+/// [`cdp`]), or with a null `json` when Chromium has closed it. Non-blocking.
+///
+/// # Safety
+/// `json` must be null or point to `len` valid bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browsish_inproc_on_inspector_message(
+    inspector_id: u64,
+    json: *const c_char,
+    len: usize,
+) {
+    if json.is_null() {
+        cdp::on_inspector_message(inspector_id, None);
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(json.cast::<u8>(), len) };
+    if let Ok(txt) = std::str::from_utf8(bytes) {
+        cdp::on_inspector_message(inspector_id, Some(txt));
+    }
+}
+
 /// Standalone busybox C-ABI entrypoint (used for `--help`, `--synthetic`, `--chromium-bin`).
 ///
 /// # Safety
@@ -999,7 +1026,6 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
             "serving on-demand Chrome DevTools frontend at /devtools/"
         );
     }
-    let cdp_debug_port = devtools::detect_remote_debugging_port(chrome_bridge.has_chrome_host());
 
     let state = Arc::new(AppState {
         backend,
@@ -1026,7 +1052,6 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         collab: Arc::new(collab::CollabHub::new()),
         synthetic_room: Arc::new(Mutex::new(SyntheticRoom::default())),
         devtools: devtools_assets,
-        cdp_debug_port,
     });
 
     // Forward tab metadata changes to connected clients, and reset multiplayer independent
@@ -1222,11 +1247,6 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         .route("/api/tabs/{id}/reference.png", get(tab_reference_png))
         .route("/api/reference.png", get(latest_reference_png))
         .route("/api/sessions/{id}/reference.png", get(session_reference_png))
-        .route("/api/cdp/json", get(cdp_json_list))
-        .route("/api/cdp/json/list", get(cdp_json_list))
-        .route("/api/cdp/json/version", get(cdp_json_version))
-        .route("/api/cdp", get(active_tab_cdp_ws))
-        .route("/api/tabs/{id}/cdp", get(tab_cdp_ws))
         .route("/api/archive.mhtml", get(active_tab_archive_mhtml))
         .route("/api/tabs/{id}/archive.mhtml", get(tab_archive_mhtml))
         .route("/api/fonts", get(active_tab_fonts))
@@ -1250,6 +1270,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         .merge(extensions_api::routes())
         .merge(collab_api::routes())
         .merge(reference_frames_api::routes())
+        .merge(cdp::routes())
         .merge(devtools::routes())
         .with_state(Arc::clone(&state))
         .layer(middleware::from_fn_with_state(
@@ -2604,6 +2625,7 @@ async fn list_tabs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                     "kind": t.kind.as_str(),
                     "extension_id": t.extension_id,
                     "devtools_id": pool.devtools_ids.get(&t.tab_id),
+                    "vault": state.is_vault_tab(t),
                     // What a Share link to the tab is locked to (see tab_link.rs).
                     "site": tab_link::site_of(&meta.url),
                     "url": meta.url,
@@ -2717,267 +2739,54 @@ async fn delete_tab(
 async fn tab_reference_png(
     AxumPath(id): AxumPath<u32>,
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let session = state.tab_pool.lock().unwrap().session_by_id(id);
-    render_reference_png(session).await
+) -> Result<Response, NotInspectable> {
+    Ok(render_reference_png(state.inspectable_tab(Some(id))?).await)
 }
 
-async fn latest_reference_png(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let session = state
-        .tab_pool
-        .lock()
-        .unwrap()
-        .active_session()
-        .map(|(_, s)| s);
-    render_reference_png(session).await
+async fn latest_reference_png(
+    State(state): State<Arc<AppState>>,
+) -> Result<Response, NotInspectable> {
+    Ok(render_reference_png(state.inspectable_tab(None)?).await)
 }
 
 async fn session_reference_png(
     AxumPath(id): AxumPath<String>,
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let session = {
-        let pool = state.tab_pool.lock().unwrap();
-        id.strip_prefix("tab-")
-            .and_then(|n| n.parse::<u32>().ok())
-            .and_then(|tab_id| pool.session_by_id(tab_id))
-            .or_else(|| pool.active_session().map(|(_, s)| s))
-    };
-    render_reference_png(session).await
+) -> Result<Response, NotInspectable> {
+    let open_tab = id
+        .strip_prefix("tab-")
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|&tab_id| state.tab_pool.lock().unwrap().session_by_id(tab_id).is_some());
+    Ok(render_reference_png(state.inspectable_tab(open_tab)?).await)
 }
 
-async fn render_reference_png(session: Option<Arc<ChromiumSession>>) -> impl IntoResponse {
-    let Some(session) = session else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CONTENT_TYPE, "text/plain")],
-            b"no active Chromium session".to_vec(),
-        );
-    };
-    match session.capture_reference_png().await {
-        Ok(png) => (StatusCode::OK, [(header::CONTENT_TYPE, "image/png")], png),
+async fn render_reference_png(tab: InspectableTab) -> Response {
+    match tab.session.capture_reference_png().await {
+        Ok(png) => (StatusCode::OK, [(header::CONTENT_TYPE, "image/png")], png).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             [(header::CONTENT_TYPE, "text/plain")],
-            format!("reference capture failed: {err}").into_bytes(),
-        ),
-    }
-}
-
-fn cdp_ws_origin(headers: &HeaderMap) -> (String, String, String) {
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or(s).trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "http".to_owned());
-    let ws_scheme = if proto == "https" || proto == "wss" {
-        "wss".to_owned()
-    } else {
-        "ws".to_owned()
-    };
-    let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or(s).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "127.0.0.1".to_owned());
-    let prefix = headers
-        .get("x-forwarded-prefix")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().trim_end_matches('/').to_owned())
-        .unwrap_or_default();
-    (ws_scheme, host, prefix)
-}
-
-async fn cdp_json_list(
-    headers: HeaderMap,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let (ws_scheme, host, prefix) = cdp_ws_origin(&headers);
-    let items: Vec<Value> = {
-        let pool = state.tab_pool.lock().unwrap();
-        pool.tabs
-            .iter()
-            .map(|t| {
-                let meta = t.session.meta_snapshot();
-                let ws_path = format!("{host}{prefix}/api/tabs/{}/cdp", t.tab_id);
-                let ws_url = format!("{ws_scheme}://{ws_path}");
-                let devtools_param = if ws_scheme == "wss" { "wss" } else { "ws" };
-                json!({
-                    "description": "",
-                    "devtoolsFrontendUrl": format!(
-                        "devtools://devtools/bundled/inspector.html?{devtools_param}={ws_path}"
-                    ),
-                    "id": format!("tab-{}", t.tab_id),
-                    "tab_id": t.tab_id,
-                    "kind": t.kind.as_str(),
-                    "title": meta.title,
-                    "type": "page",
-                    "url": meta.url,
-                    "webSocketDebuggerUrl": ws_url,
-                })
-            })
-            .collect()
-    };
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        Value::Array(items).to_string(),
-    )
-}
-
-async fn cdp_json_version(headers: HeaderMap) -> impl IntoResponse {
-    let (ws_scheme, host, prefix) = cdp_ws_origin(&headers);
-    let ws_url = format!("{ws_scheme}://{host}{prefix}/api/cdp");
-    let body = json!({
-        "Browser": "Browsish/1.0",
-        "Protocol-Version": "1.3",
-        "webSocketDebuggerUrl": ws_url,
-    });
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        body.to_string(),
-    )
-}
-
-async fn active_tab_cdp_ws(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let session = state
-        .tab_pool
-        .lock()
-        .unwrap()
-        .active_session()
-        .map(|(_, s)| s);
-    upgrade_cdp_ws(ws, state, session)
-}
-
-async fn tab_cdp_ws(
-    AxumPath(id): AxumPath<u32>,
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let session = state.tab_pool.lock().unwrap().session_by_id(id);
-    upgrade_cdp_ws(ws, state, session)
-}
-
-fn upgrade_cdp_ws(
-    ws: WebSocketUpgrade,
-    state: Arc<AppState>,
-    session: Option<Arc<ChromiumSession>>,
-) -> axum::response::Response {
-    let Some(session) = session else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CONTENT_TYPE, "application/json")],
-            json!({ "error": "no active Chromium session" }).to_string(),
+            format!("reference capture failed: {err}"),
         )
-            .into_response();
-    };
-    ws.on_upgrade(move |socket| handle_cdp_ws_socket(socket, state, session, false))
-        .into_response()
-}
-
-async fn handle_cdp_ws_socket(
-    socket: WebSocket,
-    state: Arc<AppState>,
-    session: Arc<ChromiumSession>,
-    preserve_color_scheme: bool,
-) {
-    let _client = state.activity.enter_client();
-    let mut proxy = session.open_cdp_proxy();
-    let (mut ws_tx, mut ws_rx) = socket.split();
-
-    loop {
-        tokio::select! {
-            incoming = ws_rx.next() => {
-                match incoming {
-                    Some(Ok(Message::Text(txt))) => {
-                        // An agent driving the browser over CDP is using it.
-                        state.activity.record_input();
-                        let rewritten = if preserve_color_scheme {
-                            let default_scheme = state
-                                .environment
-                                .lock()
-                                .unwrap()
-                                .current()
-                                .color_scheme_str();
-                            devtools::preserve_environment_color_scheme(
-                                txt.as_str(),
-                                default_scheme,
-                            )
-                        } else {
-                            None
-                        };
-                        let payload = rewritten.as_deref().unwrap_or(txt.as_str());
-                        if let Err(err) = proxy.send_raw(payload) {
-                            let err_payload = json!({
-                                "error": { "code": -32600, "message": err.to_string() }
-                            }).to_string();
-                            if ws_tx.send(Message::Text(err_payload.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Ping(data))) => {
-                        if ws_tx.send(Message::Pong(data)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(Message::Binary(_))) => {
-                        // CDP is JSON-over-text.
-                    }
-                    Some(Err(_)) => break,
-                }
-            }
-            outgoing = proxy.recv() => {
-                match outgoing {
-                    Some(raw) => {
-                        if ws_tx.send(Message::Text(raw.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
-        }
+            .into_response(),
     }
 }
 
-async fn active_tab_archive_mhtml(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let entry = state.tab_pool.lock().unwrap().active_session();
-    render_archive_mhtml(entry).await
+async fn active_tab_archive_mhtml(
+    State(state): State<Arc<AppState>>,
+) -> Result<Response, NotInspectable> {
+    Ok(render_archive_mhtml(state.inspectable_tab(None)?).await)
 }
 
 async fn tab_archive_mhtml(
     AxumPath(id): AxumPath<u32>,
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let entry = state
-        .tab_pool
-        .lock()
-        .unwrap()
-        .session_by_id(id)
-        .map(|s| (id, s));
-    render_archive_mhtml(entry).await
+) -> Result<Response, NotInspectable> {
+    Ok(render_archive_mhtml(state.inspectable_tab(Some(id))?).await)
 }
 
-async fn render_archive_mhtml(
-    entry: Option<(u32, Arc<ChromiumSession>)>,
-) -> axum::response::Response {
-    let Some((tab_id, session)) = entry else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CONTENT_TYPE, "text/plain")],
-            b"no active Chromium session".to_vec(),
-        )
-            .into_response();
-    };
+async fn render_archive_mhtml(tab: InspectableTab) -> Response {
+    let InspectableTab { tab_id, session } = tab;
     match session.capture_mhtml().await {
         Ok(mhtml) => (
             StatusCode::OK,
@@ -3113,7 +2922,7 @@ async fn open_tab_session(
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_micros();
-            let tab_sess_id = format!("tab{tab_id}-{unique:x}");
+            let tab_sess_id = format!("tab{tab_id}-{}-{unique:x}", std::process::id());
             let session = ChromiumSession::spawn_with_args(
                 &launch.bin,
                 &launch.extra_args,

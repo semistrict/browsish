@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Vault Fixture",
+  "version": "1.0.0",
+  "description": "Stands in for a password manager in Browsish tests: Bitwarden's public key gives it Bitwarden's id.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmqKbvreshyXRuN2gikeR1idqR6KL0Di89JZcMyD4bjJRZVmQO7aznSGSALIHzSAUGYocUYBNDOP5QAhImxXyQ1qG8+goXs93v9GzrNJETdVuCEhqBggC4/DFabryJZDiKvZ2Jl0DM7MsWdoybZPwrj70V3aJ/nVNOMkf868scNTMliwitCqqjT5baTANsG0DkZWQExD4lSXzSZHH9MEO8q0iZ7RRlNuGRBAkZgNV8FwZRsPKm/rwQ9dy3VpgLcmLp5GiMt+kAEncqKAkuRYnhVXXBsKqIyYTMjHSLkLnpfFySyOPLBdS617i/PGNiP/MT6Xy6z//v5NozUgaAZ4gJQIDAQAB",
+  "permissions": ["storage"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "action": { "default_title": "Vault Fixture", "default_popup": "vault.html" },
+  "background": { "service_worker": "sw.js" },
+  "options_page": "vault.html",
+  "content_scripts": [{ "matches": ["http://127.0.0.1/*"], "js": ["content.js"] }],
+  "web_accessible_resources": [{ "resources": ["vault.html"], "matches": ["http://127.0.0.1/*"] }],
+  "commands": {
+    "autofill_login": { "suggested_key": { "default": "Ctrl+Shift+L" }, "description": "Autofill a login, on the shortcut Bitwarden asks for" }
+  }
+}

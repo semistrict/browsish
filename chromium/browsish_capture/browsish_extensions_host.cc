@@ -18,6 +18,7 @@
 #include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/values.h"
+#include "chrome/browser/browsish/browsish_vault_extensions.h"
 #include "chrome/browser/extensions/commands/command_service.h"
 #include "chrome/browser/extensions/context_menu_helpers.h"
 #include "chrome/browser/extensions/context_menu_matcher.h"
@@ -506,6 +507,7 @@ base::DictValue BrowsishExtensionsHost::SerializeExtension(
     item.Set("path", ext.path().AsUTF8Unsafe());
   }
   item.Set("url", ext.url().spec());
+  item.Set("vault", IsVaultExtension(ext.id()));
 
   base::ListValue permissions;
   for (const std::string& name :

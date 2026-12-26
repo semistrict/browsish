@@ -20,6 +20,7 @@ use axum::routing::{get, post};
 use bvs_producer_chromium::{ChromiumSession, FrozenReferenceFrames};
 use serde_json::json;
 
+use crate::inspection::{InspectableTab, NotInspectable};
 use crate::{AppState, json_resp};
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
@@ -34,9 +35,8 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/tabs/{id}/reference-frame.jpg", get(now_tab))
 }
 
-async fn now(session: Option<Arc<ChromiumSession>>) -> Response {
-    let Some(session) = session else { return no_tab() };
-    match session.capture_reference_jpeg().await {
+async fn now(tab: InspectableTab) -> Response {
+    match tab.session.capture_reference_jpeg().await {
         Ok((seq, w, h, jpeg)) => (
             StatusCode::OK,
             [
@@ -52,32 +52,19 @@ async fn now(session: Option<Arc<ChromiumSession>>) -> Response {
     }
 }
 
-async fn now_active(State(state): State<Arc<AppState>>) -> Response {
-    now(active(&state)).await
+async fn now_active(State(state): State<Arc<AppState>>) -> Result<Response, NotInspectable> {
+    Ok(now(state.inspectable_tab(None)?).await)
 }
 
 async fn now_tab(
     AxumPath(id): AxumPath<u32>,
     State(state): State<Arc<AppState>>,
-) -> Response {
-    now(tab(&state, id)).await
+) -> Result<Response, NotInspectable> {
+    Ok(now(state.inspectable_tab(Some(id))?).await)
 }
 
-fn active(state: &AppState) -> Option<Arc<ChromiumSession>> {
-    state.tab_pool.lock().unwrap().active_session().map(|(_, s)| s)
-}
-
-fn tab(state: &AppState, id: u32) -> Option<Arc<ChromiumSession>> {
-    state.tab_pool.lock().unwrap().session_by_id(id)
-}
-
-fn no_tab() -> Response {
-    json_resp(StatusCode::NOT_FOUND, json!({ "error": "no such tab" }))
-}
-
-async fn freeze(session: Option<Arc<ChromiumSession>>) -> Response {
-    let Some(session) = session else { return no_tab() };
-    match session.freeze_reference_frames().await {
+async fn freeze(tab: InspectableTab) -> Response {
+    match tab.session.freeze_reference_frames().await {
         Some(id) => json_resp(StatusCode::OK, json!({ "id": id })),
         None => json_resp(
             StatusCode::CONFLICT,
@@ -86,12 +73,12 @@ async fn freeze(session: Option<Arc<ChromiumSession>>) -> Response {
     }
 }
 
-async fn freeze_active(State(state): State<Arc<AppState>>) -> Response {
-    freeze(active(&state)).await
+async fn freeze_active(State(state): State<Arc<AppState>>) -> Result<Response, NotInspectable> {
+    Ok(freeze(state.inspectable_tab(None)?).await)
 }
 
-async fn freeze_tab(AxumPath(id): AxumPath<u32>, State(state): State<Arc<AppState>>) -> Response {
-    freeze(tab(&state, id)).await
+async fn freeze_tab(AxumPath(id): AxumPath<u32>, State(state): State<Arc<AppState>>) -> Result<Response, NotInspectable> {
+    Ok(freeze(state.inspectable_tab(Some(id))?).await)
 }
 
 /// The frozen set `freeze` once its capture is over: a report sent within seconds of the
@@ -112,9 +99,8 @@ fn unknown() -> Response {
     )
 }
 
-async fn frames(session: Option<Arc<ChromiumSession>>, freeze: String) -> Response {
-    let Some(session) = session else { return no_tab() };
-    match settled(&session, &freeze).await {
+async fn frames(tab: InspectableTab, freeze: String) -> Response {
+    match settled(&tab.session, &freeze).await {
         FrozenReferenceFrames::Ready { frames, .. } => {
             (StatusCode::OK, [(header::CONTENT_TYPE, "application/octet-stream")], frames).into_response()
         }
@@ -122,9 +108,8 @@ async fn frames(session: Option<Arc<ChromiumSession>>, freeze: String) -> Respon
     }
 }
 
-async fn png(session: Option<Arc<ChromiumSession>>, freeze: String) -> Response {
-    let Some(session) = session else { return no_tab() };
-    match settled(&session, &freeze).await {
+async fn png(tab: InspectableTab, freeze: String) -> Response {
+    match settled(&tab.session, &freeze).await {
         FrozenReferenceFrames::Ready { reference_png: Some(png), .. } => {
             (StatusCode::OK, [(header::CONTENT_TYPE, "image/png")], png).into_response()
         }
@@ -136,24 +121,24 @@ async fn png(session: Option<Arc<ChromiumSession>>, freeze: String) -> Response 
     }
 }
 
-async fn frames_active(AxumPath(freeze): AxumPath<String>, State(state): State<Arc<AppState>>) -> Response {
-    frames(active(&state), freeze).await
+async fn frames_active(AxumPath(freeze): AxumPath<String>, State(state): State<Arc<AppState>>) -> Result<Response, NotInspectable> {
+    Ok(frames(state.inspectable_tab(None)?, freeze).await)
 }
 
 async fn frames_tab(
     AxumPath((id, freeze)): AxumPath<(u32, String)>,
     State(state): State<Arc<AppState>>,
-) -> Response {
-    frames(tab(&state, id), freeze).await
+) -> Result<Response, NotInspectable> {
+    Ok(frames(state.inspectable_tab(Some(id))?, freeze).await)
 }
 
-async fn png_active(AxumPath(freeze): AxumPath<String>, State(state): State<Arc<AppState>>) -> Response {
-    png(active(&state), freeze).await
+async fn png_active(AxumPath(freeze): AxumPath<String>, State(state): State<Arc<AppState>>) -> Result<Response, NotInspectable> {
+    Ok(png(state.inspectable_tab(None)?, freeze).await)
 }
 
 async fn png_tab(
     AxumPath((id, freeze)): AxumPath<(u32, String)>,
     State(state): State<Arc<AppState>>,
-) -> Response {
-    png(tab(&state, id), freeze).await
+) -> Result<Response, NotInspectable> {
+    Ok(png(state.inspectable_tab(Some(id))?, freeze).await)
 }
