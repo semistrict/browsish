@@ -22,21 +22,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createRequire } from "node:module";
 import { inflateSync } from "node:zlib";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-import { api, evaluateInTab, startBrowsish, startFixtureServer, waitFor } from "./harness.mjs";
+import { api, evaluateInTab, startBrowsish, startFixtureServer, startViewerBrowser, viewerState, waitFor, waitForValue } from "./harness.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const mcpDir = path.resolve(here, "../../deploy/cloudflare/container/mcp");
 const fixtureSrc = path.join(here, "fixtures/extensions/activetab-fixture");
 const FIXTURE_ID = "hmaofbgpjonamenppkpekefbacnbpmll";
-
-const requireMcp = createRequire(path.join(mcpDir, "package.json"));
-const playwright = await import(pathToFileURL(requireMcp.resolve("playwright")).href);
-const { chromium } = playwright.default ?? playwright;
 
 const { values: opts } = parseArgs({
   options: {
@@ -144,12 +138,17 @@ async function rectOf(viewer, selector) {
   }, selector);
 }
 
-async function viewerState(viewer) {
-  return viewer.evaluate(() => window.__browsish.getState());
-}
-
 async function shownBubble(viewer) {
   return waitFor("popup bubble", () => rectOf(viewer, ".ext-popup-bubble:not(.pending) canvas"));
+}
+
+/** The popup's own size and its bubble's rect, once Chrome has laid it out and they agree. */
+async function settledBubble(viewer, tabId) {
+  return waitFor("bubble at the popup's size", async () => {
+    const size = await windowSize(tabId);
+    const rect = await rectOf(viewer, ".ext-popup-bubble:not(.pending) canvas");
+    return rect && Math.abs(rect.width - size.w) <= 1 && Math.abs(rect.height - size.h) <= 1 && { size, rect };
+  });
 }
 
 async function bubbleGone(viewer) {
@@ -168,42 +167,28 @@ const fixtureServer = await startFixtureServer();
 const fixtureUrl = `http://127.0.0.1:${fixtureServer.address().port}/`;
 
 inner = await startBrowsish({ bin: opts.bin, port: opts.port, cdpPort: opts["cdp-port"] });
-const outer = await startBrowsish({
+const viewers = await startViewerBrowser({
   bin: opts.bin,
   port: opts["viewer-port"],
   cdpPort: opts["viewer-cdp-port"],
 });
-let viewerBrowser;
 let failed = false;
 try {
   console.log("1. Load the fixture and open the client in the viewer browser");
   const loaded = await api(inner.base, "/api/extensions/unpacked", { method: "POST", body: { path: extDir } });
   assert.equal(loaded.extension.id, FIXTURE_ID);
   const clientUrl = `${inner.base}/?worker=1&hud=0&url=${encodeURIComponent(fixtureUrl)}`;
-  await api(outer.base, "/api/tabs", { method: "POST", body: { url: clientUrl } });
-  viewerBrowser = await chromium.connectOverCDP(outer.cdp);
-  const viewer = await waitFor("viewer page", () =>
-    viewerBrowser.contexts().flatMap((c) => c.pages()).find((p) => p.url().startsWith(inner.base)),
-  );
+  const viewer = await viewers.open(clientUrl);
   const pageTab = await waitFor("page tab on the fixture", async () =>
     (await targets("tab")).find((t) => t.url.startsWith(fixtureUrl)),
   );
   const actionSel = `.ext-toolbar-btn[data-extension-id="${FIXTURE_ID}"]`;
-  await waitFor("connected viewer with the toolbar button", async () =>
-    (await viewerState(viewer)).connected && (await rectOf(viewer, actionSel)),
-    30_000,
-  );
+  await waitFor("the toolbar button", () => rectOf(viewer, actionSel));
 
   console.log("2. A toolbar click shows the popup as a bubble under its button, at its real size");
   await viewer.click(actionSel);
   const popup = await openSurface("extension_popup");
-  let bubble = await shownBubble(viewer);
-  const popupSize = await waitFor("popup laid out", async () => {
-    const size = await windowSize(popup.tab_id);
-    const current = await rectOf(viewer, ".ext-popup-bubble canvas");
-    return current && Math.abs(current.width - size.w) <= 1 && Math.abs(current.height - size.h) <= 1 && size;
-  });
-  bubble = await rectOf(viewer, ".ext-popup-bubble canvas");
+  const { size: popupSize, rect: bubble } = await settledBubble(viewer, popup.tab_id);
   console.log(`   popup ${popupSize.w}x${popupSize.h}, bubble at (${bubble.x}, ${bubble.y})`);
   assert.ok(popupSize.w < 500 && popupSize.h < 600, "a popup is small, not the whole window");
   const button = await rectOf(viewer, actionSel);
@@ -226,8 +211,10 @@ try {
   );
   await viewer.mouse.click(bubble.x + note.x, bubble.y + note.y);
   await viewer.keyboard.type("bubble");
-  await waitFor("typed into the popup", async () =>
-    (await evaluateInTab(inner.base, popup.tab_id, "document.getElementById('note').value")) === "bubble",
+  await waitForValue(
+    "typed into the popup",
+    () => evaluateInTab(inner.base, popup.tab_id, "document.getElementById('note').value"),
+    "bubble",
   );
 
   console.log("4. A click on the page outside the bubble closes the popup");
@@ -277,28 +264,15 @@ try {
   await viewer.click("#ext-side-panel .ext-side-panel-close");
   await surfaceGone("extension_side_panel");
   await waitFor("side panel hidden", async () => (await rectOf(viewer, "#ext-side-panel")) === null);
-  await waitFor("page full width again", async () => (await windowSize(pageTab.tab_id)).w === fullWidth);
+  await waitForValue("page full width again", async () => (await windowSize(pageTab.tab_id)).w, fullWidth);
 
   console.log("8. A second viewer, rendering on the main thread, shows the popup over its page too");
-  await api(outer.base, "/api/tabs", { method: "POST", body: { url: `${inner.base}/?worker=0&hud=0&session=share` } });
-  const second = await waitFor("second viewer page", () =>
-    viewerBrowser
-      .contexts()
-      .flatMap((c) => c.pages())
-      .find((p) => p !== viewer && p.url().startsWith(inner.base)),
-  );
+  const second = await viewers.open(`${inner.base}/?worker=0&hud=0&session=share`);
   await second.bringToFront();
-  await waitFor("second viewer connected", async () =>
-    (await viewerState(second)).connected && (await rectOf(second, actionSel)),
-    30_000,
-  );
+  await waitFor("the second viewer's toolbar button", () => rectOf(second, actionSel));
   await second.click(actionSel);
   const popupAgain = await openSurface("extension_popup");
-  const size = await windowSize(popupAgain.tab_id);
-  const bubbleAgain = await waitFor("main-thread bubble at the popup's size", async () => {
-    const r = await rectOf(second, ".ext-popup-bubble:not(.pending) canvas");
-    return r && Math.abs(r.width - size.w) <= 1 && Math.abs(r.height - size.h) <= 1 && r;
-  });
+  const { rect: bubbleAgain } = await settledBubble(second, popupAgain.tab_id);
   await waitFor("main-thread bubble rendered", async () => {
     const found = await inkIn(second, bubbleAgain);
     return found.white > 0.5 && found.dark > 0.002;
@@ -326,7 +300,7 @@ try {
   await viewer.getByRole("button", { name: "Add Bitwarden" }).waitFor({ state: "detached" });
   await viewer.click("#browsish-drawer-close");
   await viewer.click("#btn-menu");
-  await waitFor("menu item to open it", async () => (await viewer.textContent("#vault-label")) === "Open your vault");
+  await waitForValue("menu item to open it", () => viewer.textContent("#vault-label"), "Open your vault");
   await viewer.click("#btn-vault");
   assert.equal((await openSurface("extension_popup")).extension_id, vault.extension.id);
   const vaultBubble = await shownBubble(viewer);
@@ -340,8 +314,7 @@ try {
   failed = true;
   console.error("FAIL", err);
 } finally {
-  await viewerBrowser?.close().catch(() => {});
-  await outer.stop();
+  await viewers.stop();
   await inner.stop();
   fixtureServer.close();
   await fs.rm(work, { recursive: true, force: true });

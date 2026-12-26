@@ -1,4 +1,5 @@
 import type { TabInfo } from "./bvs/types";
+import { type ExtensionCommand, findShortcut } from "./extension_shortcuts";
 import { LOOPIN_EXTENSION_ID, LoopinPanel } from "./loopin_panel";
 import type { RemoteView, RemoteViewEvent } from "./remote_view";
 import { ExtensionSurfaces } from "./surfaces";
@@ -66,6 +67,7 @@ export interface ExtensionRecord {
   options_url?: string;
   install_warnings?: string[];
   action?: ExtensionActionState;
+  commands?: ExtensionCommand[];
   service_worker?: { script: string; running: boolean };
 }
 
@@ -417,6 +419,8 @@ export class ChromeUiController {
       }
     });
     window.addEventListener("browsish:close-chrome-menu", closeChromeMenu);
+    // Ahead of the page and the client's own shortcuts.
+    window.addEventListener("keydown", (e) => this.onExtensionShortcut(e), { capture: true });
     window.addEventListener("browsish:update-available", (ev) => {
       const detail = (ev as CustomEvent<{ available?: boolean }>).detail;
       this.updateAvailable = Boolean(detail?.available);
@@ -1360,6 +1364,22 @@ export class ChromeUiController {
     }
   }
 
+  /** Runs the extension command `e` is the shortcut of, if any, as Chrome does. */
+  private onExtensionShortcut(e: KeyboardEvent): void {
+    const found = findShortcut(this.extensions, e);
+    if (!found) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (e.repeat) return;
+    const { extension, command } = found;
+    if (command.name === "_execute_action") {
+      void this.clickExtensionAction(extension);
+      return;
+    }
+    const path = `/api/extensions/${encodeURIComponent(extension.id)}/commands/${encodeURIComponent(command.name)}`;
+    void this.postJson(path, { tab_id: this.actionTabId() });
+  }
+
   /** The browser tab toolbar clicks apply to: the shown one (else the server picks). */
   private actionTabId(): number | undefined {
     return this.cb.getActiveTabId() || undefined;
@@ -1698,9 +1718,8 @@ export class ChromeUiController {
           return;
         }
         await this.refreshExtensions();
-        const vault = this.vault();
+        // Bitwarden opens a page of its own that says to sign in from its toolbar button.
         this.closeDrawer();
-        if (vault) await this.clickExtensionAction(vault);
       },
       "primary",
     );

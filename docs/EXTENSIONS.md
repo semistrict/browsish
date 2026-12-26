@@ -11,7 +11,7 @@ Every browser-level interaction runs through the same Chrome code a real user ge
 | Interaction | Chrome code path |
 |---|---|
 | Toolbar click | `ExtensionsContainer` → `ToolbarActionViewModel::ExecuteUserAction(kToolbarButton)`: grants **activeTab** to the tab, then opens the popup, toggles the side panel or fires `action.onClicked` |
-| Keyboard shortcut | the browser window's `FocusManager::ProcessAccelerator` (extension keybindings) |
+| Keyboard shortcut | the browser window's `FocusManager::ProcessAccelerator` (extension keybindings); pressed in the client, it comes before the client's own shortcuts, and Cmd counts as Ctrl |
 | Context menu item | a real right-click in the page (renderer hit test, `contextmenu` event), then `ContextMenuMatcher::ExecuteCommand` — fires `contextMenus.onClicked`, grants activeTab |
 | Pin / unpin | `ToolbarActionsModel::SetActionVisibility` |
 | Site access ("on click" / "on this site" / "on all sites") | `SitePermissionsHelper::UpdateSiteAccess` |
@@ -87,9 +87,9 @@ extension it force-installs).
 
 ## Password managers
 
-Browser menu → **Connect your vault** installs Bitwarden and opens it to sign in.
+Browser menu → **Connect your vault** installs Bitwarden. Sign in from its toolbar button, or from the same menu item, now **Open your vault**.
 For Vaultwarden or another self-hosted server, choose *self-hosted* on Bitwarden's sign-in page and enter its `https://` address.
-Fill a login from the popup, the page's context menu, or with Ctrl+Shift+L.
+Fill a login from the popup, the page's context menu, or with Ctrl+Shift+L (Cmd+Shift+L on a Mac).
 After the browser restarts, the vault is still signed in but locked.
 
 Other password managers install like any extension.
@@ -251,10 +251,14 @@ node tests/e2e/test_extension_dev.mjs --bin target/release/browsish-chrome/brows
 node tests/e2e/test_extension_surfaces.mjs --bin target/release/browsish-chrome/browsish
 node tests/e2e/test_bundled_policy.mjs --bin target/release/browsish-chrome/browsish
 node tests/e2e/test_vault_guard.mjs --bin target/release/browsish-chrome/browsish
+node tests/e2e/test_keyboard.mjs --bin target/release/browsish-chrome/browsish
 ```
 
 `tests/e2e/test_vault_guard.mjs` loads a stand-in extension with Bitwarden's id and checks
 every way in listed under [Password managers](#password-managers).
+
+`tests/e2e/test_keyboard.mjs` presses keys in the client: Enter, an extension's shortcut, and
+one of the client's own.
 
 ## Notes and limits
 

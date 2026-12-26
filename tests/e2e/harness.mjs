@@ -55,6 +55,14 @@ export async function waitFor(what, fn, timeoutMs = 10_000) {
   }
 }
 
+/** Polls `fn` until it returns `expected`; a timeout says what it returned instead. */
+export async function waitForValue(what, fn, expected, timeoutMs) {
+  let actual;
+  await waitFor(what, async () => (actual = await fn()) === expected, timeoutMs).catch((err) => {
+    throw new Error(`${err.message}; expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+  });
+}
+
 /** A page for extensions to act on: a title, a heading and a link. */
 export function startFixtureServer() {
   const server = http.createServer((req, res) => {
@@ -318,16 +326,21 @@ export function mcpText(result) {
   return (result.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
 }
 
+const mcpDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../deploy/cloudflare/container/mcp");
+
+/** Imports one of the MCP server's dependencies (`npm install` there first). */
+function importFromMcp(spec) {
+  const { resolve } = createRequire(path.join(mcpDir, "package.json"));
+  return import(pathToFileURL(resolve(spec)).href);
+}
+
 /**
  * Connects an MCP client to the local stdio server (deploy/cloudflare/container/mcp) driving
  * `browser`, as an agent would be. `call` returns a tool's text and `callError` its error.
  */
 export async function startMcpClient(browser, outputDir) {
-  const mcpDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../deploy/cloudflare/container/mcp");
-  const { resolve } = createRequire(path.join(mcpDir, "package.json"));
-  const load = (spec) => import(pathToFileURL(resolve(spec)).href);
-  const { Client } = await load("@modelcontextprotocol/sdk/client/index.js");
-  const { StdioClientTransport } = await load("@modelcontextprotocol/sdk/client/stdio.js");
+  const { Client } = await importFromMcp("@modelcontextprotocol/sdk/client/index.js");
+  const { StdioClientTransport } = await importFromMcp("@modelcontextprotocol/sdk/client/stdio.js");
 
   const client = new Client({ name: "browsish-e2e", version: "1.0.0" });
   await client.connect(
@@ -361,4 +374,37 @@ export async function startMcpClient(browser, outputDir) {
     },
     close: () => client.close(),
   };
+}
+
+/**
+ * Launches a second Browsish as the user's own browser, to see and type in the web client as a
+ * person would. `open` opens a client URL and returns its Playwright page once connected.
+ */
+export async function startViewerBrowser(launch) {
+  const { default: playwright } = await importFromMcp("playwright");
+  const outer = await startBrowsish(launch);
+  let browser;
+  const opened = new Set();
+  return {
+    async open(url) {
+      const { origin } = new URL(url);
+      await api(outer.base, "/api/tabs", { method: "POST", body: { url } });
+      browser ??= await playwright.chromium.connectOverCDP(outer.cdp);
+      const viewer = await waitFor("viewer page", () =>
+        browser.contexts().flatMap((c) => c.pages()).find((p) => p.url().startsWith(origin) && !opened.has(p)),
+      );
+      opened.add(viewer);
+      await waitFor("connected viewer", async () => (await viewerState(viewer)).connected, 30_000);
+      return viewer;
+    },
+    async stop() {
+      await browser?.close().catch(() => {});
+      await outer.stop();
+    },
+  };
+}
+
+/** The web client's own account of itself, in a page from `startViewerBrowser`. */
+export async function viewerState(viewer) {
+  return viewer.evaluate(() => window.__browsish.getState());
 }

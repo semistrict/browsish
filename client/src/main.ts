@@ -3813,7 +3813,7 @@ async function boot() {
       openFindBar();
       return;
     }
-    if (accel && e.code === "KeyL") {
+    if (accel && !e.shiftKey && e.code === "KeyL") {
       e.preventDefault();
       if (isUrlLocked()) return;
       chromeAutoHide.reveal();
