@@ -45,6 +45,17 @@ WG_PID_FILE="$WG_RUN_DIR/wireguard-go.pid"
 WG_META_FILE="$WG_RUN_DIR/meta.json"
 WG_CONF_FILE="$WG_RUN_DIR/$WG_IFACE.conf"
 
+# Waits up to $1 seconds until no Chrome process is left; whether none is.
+chrome_gone_within() {
+  for _ in $(seq 1 "$(($1 * 10))"); do
+    if ! pgrep -x browsish >/dev/null 2>&1 && ! pgrep -x chrome >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
 stop_chrome() {
   if [ -f "$PID_FILE" ]; then
     local pid
@@ -62,14 +73,14 @@ stop_chrome() {
       fi
     fi
   fi
-  pkill -TERM -x browsish 2>/dev/null || true
-  pkill -TERM -x chrome 2>/dev/null || true
-  for _ in $(seq 1 20); do
-    if ! pgrep -x browsish >/dev/null 2>&1 && ! pgrep -x chrome >/dev/null 2>&1; then
-      break
-    fi
-    sleep 0.1
-  done
+  # Chrome's helper processes end by themselves once the browser process has, after writing what
+  # they still hold (the network service cookies, the storage service sites' data). A signal
+  # would cut that short.
+  chrome_gone_within 3 || {
+    pkill -TERM -x browsish 2>/dev/null || true
+    pkill -TERM -x chrome 2>/dev/null || true
+    chrome_gone_within 2 || true
+  }
   pkill -KILL -x browsish 2>/dev/null || true
   pkill -KILL -x chrome 2>/dev/null || true
   rm -f \

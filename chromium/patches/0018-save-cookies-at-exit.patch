@@ -1,0 +1,64 @@
+# Write cookies to disk before the browser process exits on SIGTERM: Chrome leaves them to the network service, which is often killed right after
+
+diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_process_impl.cc
+--- a/chrome/browser/browser_process_impl.cc
++++ b/chrome/browser/browser_process_impl.cc
+@@ -158,9 +158,13 @@
+ #include "extensions/common/constants.h"
+ #include "media/media_buildflags.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "mojo/public/cpp/bindings/remote.h"
+ #include "printing/buildflags/buildflags.h"
+ #include "services/network/public/cpp/features.h"
+ #include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "services/network/public/mojom/cookie_manager.mojom.h"
++#include "services/network/public/mojom/network_context.mojom.h"
+ #include "ui/base/idle/idle.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/ui_base_features.h"
+@@ -915,6 +919,30 @@
+ 
++// Browsish: writes the cookies of `partition` to disk and then runs `done`, also when the network
++// service goes away first. The reply arrives on a sequence of its own, since EndSession() blocks
++// the UI thread until it is there.
++void SaveCookies(base::OnceClosure done, content::StoragePartition* partition) {
++  mojo::PendingRemote<network::mojom::CookieManager> cookie_manager;
++  partition->GetNetworkContext()->GetCookieManager(
++      cookie_manager.InitWithNewPipeAndPassReceiver());
++  base::ThreadPool::CreateSequencedTaskRunner({})->PostTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](mojo::PendingRemote<network::mojom::CookieManager> pending,
++             base::ScopedClosureRunner done) {
++            mojo::Remote<network::mojom::CookieManager> remote(
++                std::move(pending));
++            auto* cookies = remote.get();
++            // The reply keeps the connection open until it has arrived.
++            cookies->FlushCookieStore(base::BindOnce(
++                [](mojo::Remote<network::mojom::CookieManager>,
++                   base::ScopedClosureRunner) {},
++                std::move(remote), std::move(done)));
++          },
++          std::move(cookie_manager), base::ScopedClosureRunner(std::move(done))));
++}
++
+ }  // namespace
+ 
+ void BrowserProcessImpl::EndSession() {
+   scoped_refptr<RundownTaskCounter> rundown_counter =
+       base::MakeRefCounted<RundownTaskCounter>();
+@@ -947,6 +975,13 @@
+         profile->GetPrefs()->CommitPendingWrite(
+             base::OnceClosure(), rundown_counter->GetRundownClosure());
+       }
++      // Browsish: cookies are written up to 30 seconds after they are set, by
++      // the network service, which whoever stops the browser may end as soon
++      // as this process is gone.
++      profile->ForEachLoadedStoragePartition(
++          [&](content::StoragePartition* partition) {
++            SaveCookies(rundown_counter->GetRundownClosure(), partition);
++          });
+     }
+   }
+ 
