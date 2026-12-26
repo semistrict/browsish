@@ -138,11 +138,7 @@ To release, raise the version in `apps/cli/package.json` and land it on `main`. 
 
 If publishing stops halfway, rerun the failed job: it skips what npm already has.
 
-npm accepts the packages because each one names this workflow and the `npm` environment, which only `main` can use, as its [trusted publisher](https://docs.npmjs.com/trusted-publishers). No npm token is stored. A new package needs that once from its owner, after its first version is on npm:
-
-```bash
-npm trust github @semistrict/<package> --repo semistrict/browsish --file loopin-npm.yml --env npm --allow-publish
-```
+npm accepts the packages because each one names this workflow and the `npm` environment, which only `main` can use, as its [trusted publisher](https://docs.npmjs.com/trusted-publishers). No npm token is stored. The packages' owner sets that up by running `apps/cli/scripts/trust-github.sh`, once, and again after adding a platform, when its first version is on npm. It also reruns the latest release if that failed.
 
 #### Parallel agents
 
