@@ -42,6 +42,7 @@ import {
   type ReportFileName,
   type ViewerReport,
 } from "@browsish/control-plane/reports";
+import type { LoopinChange, LoopinReading } from "@browsish/control-plane/loopin_panel";
 import { readCapped } from "@browsish/control-plane/report_intake";
 import {
   needsTailscaleAccountSync,
@@ -103,12 +104,6 @@ export interface InstanceStatusPayload {
   lastInputMs: number | null;
   snapshot: SnapshotRecord | null;
   bootProgress: { stage: string; detail: string; startedAt: number; error: string | null } | null;
-}
-
-export interface LoopinDelegatedAuth {
-  user: Record<string, unknown>;
-  accessToken: string;
-  expiresAt: number;
 }
 
 export class GcpInstanceManager {
@@ -742,30 +737,18 @@ export class GcpInstanceManager {
     return vm;
   }
 
-  async pushLoopinAuth(instanceId: string, auth: LoopinDelegatedAuth | null): Promise<boolean> {
-    const vm = await this.getRunningVm(instanceId);
-    if (!vm) return false;
-    try {
-      if (!auth) {
-        const res = await this.fetchFn(`${this.vmHttpBase(vm, BROWSISH_MCP_PORT)}/loopin-auth`, {
-          method: "DELETE",
-          signal: AbortSignal.timeout(2_000),
-        });
-        await res.body?.cancel();
-        return res.ok;
-      }
-      await this.ensureMcpBridgeRunning(instanceId);
-      const res = await this.fetchFn(`${this.vmHttpBase(vm, BROWSISH_MCP_PORT)}/loopin-auth`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(auth),
-        signal: AbortSignal.timeout(3_000),
-      });
-      await res.body?.cancel();
-      return res.ok;
-    } catch {
-      return false;
-    }
+  /** Asks the built-in Loopin (deploy/cloudflare/container/mcp/loopin.mjs); null when the browser is not running. */
+  async callLoopin(instanceId: string, change?: LoopinChange): Promise<LoopinReading | null> {
+    if (!(await this.getRunningVm(instanceId))) return null;
+    const vm = await this.ensureMcpBridgeRunning(instanceId);
+    const res = await this.fetchFn(`${this.vmHttpBase(vm, BROWSISH_MCP_PORT)}/loopin`, {
+      ...(change
+        ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(change) }
+        : {}),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`Loopin answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    return (await res.json()) as LoopinReading;
   }
 
   async getTailscaleStatus(instanceId: string): Promise<TailscaleSummary> {

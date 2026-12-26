@@ -1,6 +1,3 @@
-import { base64UrlEncode, generateOriginKeyPair, type JwksDocument } from "@bouncer/client";
-import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
-import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -9,73 +6,9 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { chromium, type BrowserContext, type Worker } from "playwright-core";
 import { build } from "vite";
-import { unstable_startWorker } from "wrangler";
+import { BOUNCER_ORIGIN, REPO_ROOT, buildExtension, startBackend, startFakeBouncer } from "../support/stack";
 
 const execFileAsync = promisify(execFile);
-const REPO_ROOT = resolve(import.meta.dirname, "../../..");
-const BOUNCER_ORIGIN = "https://loopin.semistrict.com";
-const encoder = new TextEncoder();
-
-interface FakeBouncerServer {
-  issuer: string;
-  signAccessToken(sub: string, aud: string): string;
-  close(): void;
-}
-
-async function startFakeBouncer(): Promise<FakeBouncerServer> {
-  const sigKeys = ml_dsa65.keygen(crypto.getRandomValues(new Uint8Array(32)));
-  const kemKeys = ml_kem768.keygen();
-  const suffix = crypto.randomUUID().slice(0, 8);
-  const sigKid = `bench-sig-${suffix}`;
-  const kemKid = `bench-kem-${suffix}`;
-  const jwks: JwksDocument = {
-    keys: [
-      { kty: "AKP", alg: "ML-DSA-65", use: "sig", kid: sigKid, pub: base64UrlEncode(sigKeys.publicKey) },
-      { kty: "AKP", alg: "ML-KEM-768", use: "enc", kid: kemKid, pub: base64UrlEncode(kemKeys.publicKey) },
-    ],
-  };
-
-  const server: Server = createServer((req, res) => {
-    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
-    if (pathname === "/.well-known/jwks.json") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(jwks));
-      return;
-    }
-    res.writeHead(404);
-    res.end("Not found");
-  });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  const addr = server.address();
-  if (!addr || typeof addr === "string") throw new Error("Expected numeric port");
-  const issuer = `http://127.0.0.1:${addr.port}`;
-
-  function signAccessToken(sub: string, aud: string): string {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const headerB64 = base64UrlEncode(encoder.encode(JSON.stringify({ alg: "ML-DSA-65", typ: "at+jwt", kid: sigKid })));
-    const payloadB64 = base64UrlEncode(
-      encoder.encode(
-        JSON.stringify({
-          iss: issuer,
-          aud,
-          sub,
-          client_id: aud === BOUNCER_ORIGIN ? BOUNCER_ORIGIN : "bench_mcp_client",
-          scope: "openid offline_access",
-          actor_type: "user",
-          role: "member",
-          roles: ["member"],
-          permissions: [],
-          iat: nowSec,
-          exp: nowSec + 7200,
-        }),
-      ),
-    );
-    const sig = ml_dsa65.sign(encoder.encode(`${headerB64}.${payloadB64}`), sigKeys.secretKey);
-    return `${headerB64}.${payloadB64}.${base64UrlEncode(sig)}`;
-  }
-
-  return { issuer, signAccessToken, close: () => server.close() };
-}
 
 export interface LoopinBenchEnv {
   cliBin: string;
@@ -93,22 +26,8 @@ export async function startLoopinBenchEnv(
   options: { allowAllWebOrigins?: boolean } = {},
 ): Promise<LoopinBenchEnv> {
   const bouncer = await startFakeBouncer();
-  const { seed } = await generateOriginKeyPair();
-  const worker = await unstable_startWorker({
-    config: resolve(REPO_ROOT, "apps/backend/wrangler.jsonc"),
-    dev: {
-      server: { hostname: "127.0.0.1", port: 0 },
-      inspector: false,
-      liveReload: false,
-      persist: false,
-    },
-    bindings: {
-      BOUNCER_ORIGIN_SEED: { type: "secret_text", value: seed },
-      BOUNCER_ISSUER: { type: "plain_text", value: bouncer.issuer },
-      BOUNCER_ORIGIN: { type: "plain_text", value: BOUNCER_ORIGIN },
-    },
-  });
-  const workerOrigin = (await worker.url).origin;
+  const worker = await startBackend(bouncer);
+  const workerOrigin = worker.origin;
 
   const tempRoot = mkdtempSync(join(tmpdir(), "loopin-bench-env-"));
   const extDir = join(tempRoot, "ext");
@@ -116,23 +35,7 @@ export async function startLoopinBenchEnv(
   const configDir = join(tempRoot, "config");
 
   // Build fresh extension & CLI from current workspace source
-  const extRoot = resolve(REPO_ROOT, "apps/extension");
-  await build({
-    root: extRoot,
-    configFile: join(extRoot, "vite.config.ts"),
-    logLevel: "silent",
-    define: {
-      "import.meta.env.VITE_BACKEND_URL": JSON.stringify(workerOrigin),
-      "import.meta.env.VITE_BOUNCER_ISSUER": JSON.stringify(bouncer.issuer),
-    },
-    build: { outDir: extDir, emptyOutDir: true, sourcemap: false },
-  });
-  await build({
-    root: extRoot,
-    configFile: join(extRoot, "vite.page-runtime.config.ts"),
-    logLevel: "silent",
-    build: { outDir: extDir, emptyOutDir: false, sourcemap: false },
-  });
+  await buildExtension(extDir, { backendUrl: workerOrigin, bouncerIssuer: bouncer.issuer });
 
   // Grant host permission for the local benchmark server origin (and public web if running live suite)
   const manifestPath = join(extDir, "manifest.json");

@@ -23,6 +23,7 @@ import {
   isLocalQuery,
   renderLoopinSkillMarkdown,
   renderTabInstructionsMarkdown,
+  browsishShareIdQuery,
 } from "./tab-instructions";
 
 export { UserDO } from "./user-do";
@@ -272,6 +273,7 @@ export function createAppHandler(deps: { fetchImpl?: typeof fetch } = {}): Expor
             e2eeOnly,
             local: localQuery.local,
             localPort: localQuery.port,
+            browsishShareId: browsishShareIdQuery(url.searchParams),
           });
           return new Response(request.method === "HEAD" ? null : body, {
             status: 200,

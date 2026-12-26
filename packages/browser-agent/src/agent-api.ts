@@ -85,13 +85,21 @@ export type AgentRequest =
 /** Every request answers with the agent's state after handling it, or the reason it failed. */
 export type AgentResponse = { ok: true; data: AgentStateSnapshot } | { ok: false; error: string };
 
+export interface SessionSummary {
+  /** When the access token runs out, in epoch milliseconds. */
+  expiresAt: number;
+}
+
 export interface ActivePairingSnapshot {
   token: string;
   command: string;
   expiresAt: number;
 }
 
-export interface AgentStateSnapshot extends Omit<AgentState, "pendingPairing" | "browsishSession"> {
+export interface AgentStateSnapshot
+  extends Omit<AgentState, "pendingPairing" | "browsishSession" | "session"> {
+  /** The signed-in session without its tokens, which never leave the agent; null when signed out. */
+  session: SessionSummary | null;
   backendUrl: string;
   bouncerIssuer: string;
   browsishUrl: string;

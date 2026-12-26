@@ -1,7 +1,14 @@
 import { resolveAgentConfig, type AgentConfig } from "../config";
 import type { BrowserPlatform, Unsubscribe } from "../platform";
 import { createAccessRevocation } from "./access-revocation";
-import { createAgentStore, isAgentActive, isDeviceSession } from "../state/store";
+import {
+  createAgentStore,
+  createHostAccountStore,
+  isAgentActive,
+  isDeviceSession,
+  type AgentStore,
+  type DelegatedSession,
+} from "../state/store";
 import { createPageRuntimeClient } from "../tabs/page-runtime-client";
 import { createTabCommandExecutor } from "../tabs/tab-actions";
 import { BrowsishHandoffCancelledError, createBrowsishHandoff } from "./browsish";
@@ -20,8 +27,20 @@ export interface Agent {
   readonly ready: Promise<void>;
   /** Answers a popup request directly (hosts normally route requests through `AgentChannel`). */
   handleRequest: RequestHandler["handle"];
+  /**
+   * On a `hostAccount` platform: signs the agent in with `session`, renews the session it has, or
+   * signs it out with null.
+   */
+  setHostSession(session: DelegatedSession | null): Promise<void>;
   /** Unsubscribes from the platform, closes the connection and clears every timer. */
   stop(): void;
+}
+
+function createStoreFor(platform: BrowserPlatform): AgentStore {
+  const tabSessionId = () => platform.tabs.sessionId();
+  if (!platform.hostAccount) return createAgentStore(platform.storage, tabSessionId, platform.sessionStorage);
+  if (!platform.sessionStorage) throw new Error("A hostAccount platform needs sessionStorage.");
+  return createHostAccountStore(platform.storage, tabSessionId, platform.sessionStorage);
 }
 
 /**
@@ -29,7 +48,7 @@ export interface Agent {
  * service worker requires, so call it at the top level of the host's background entry point.
  */
 export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfig> = {}): Agent {
-  const store = createAgentStore(platform.storage, () => platform.tabs.sessionId(), platform.sessionStorage);
+  const store = createStoreFor(platform);
   const ctx: AgentContext = { platform, config: resolveAgentConfig(config), store, lastError: null };
 
   const runtime = createPageRuntimeClient(platform);
@@ -77,11 +96,7 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     onStatusChange() {
       void indicators.refresh();
     },
-    shouldReconnect: async () => {
-      if (isAgentActive(await store.read())) return true;
-      if (platform.externalAuth) startExternalAuthPoll();
-      return false;
-    },
+    shouldReconnect: async () => isAgentActive(await store.read()),
   });
 
   const indicators = createActivityIndicators(ctx, () => connection.status);
@@ -115,13 +130,9 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
   });
 
   const wakeConnection = async (): Promise<void> => {
-    const state = await store.read();
-    if (isAgentActive(state)) {
-      if (connection.status === "disconnected") await connection.ensureConnected();
-      else connection.checkHealth();
-    } else if (platform.externalAuth) {
-      await syncExternalAuth();
-    }
+    if (!isAgentActive(await store.read())) return;
+    if (connection.status === "disconnected") await connection.ensureConnected();
+    else connection.checkHealth();
   };
 
   const subscriptions: Unsubscribe[] = [
@@ -194,44 +205,13 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
     );
   }
 
-  let externalAuthPollTimer: ReturnType<typeof setInterval> | null = null;
-  const clearExternalAuthPoll = () => {
-    if (externalAuthPollTimer !== null) {
-      clearInterval(externalAuthPollTimer);
-      externalAuthPollTimer = null;
-    }
-  };
-
-  const startExternalAuthPoll = () => {
-    if (!platform.externalAuth || externalAuthPollTimer !== null) return;
-    externalAuthPollTimer = setInterval(() => {
-      void syncExternalAuth();
-    }, 5_000);
-  };
-
-  const syncExternalAuth = async (): Promise<boolean> => {
-    if (!platform.externalAuth) return false;
-    const valid = await session.getValidSession();
-    if (!valid) return false;
-    clearExternalAuthPoll();
-    await sharedTabs.shareOpenTabs();
-    await indicators.refresh();
-    await connection.ensureConnected();
-    return true;
-  };
-
   const ready = (async () => {
     await sharedTabs.forgetClosed();
-    if (platform.externalAuth) {
-      await session.getValidSession();
-    }
     await sharedTabs.shareOpenTabs();
     const state = await store.read();
     await indicators.refresh();
     if (isAgentActive(state)) {
       await connection.ensureConnected();
-    } else if (platform.externalAuth) {
-      startExternalAuthPoll();
     } else if (platform.autoLoginOnStart) {
       try {
         await deviceLogin.start();
@@ -245,8 +225,23 @@ export function startAgent(platform: BrowserPlatform, config: Partial<AgentConfi
   return {
     ready,
     handleRequest: requests.handle,
+    async setHostSession(next) {
+      if (!platform.hostAccount) throw new Error(`${platform.browserName} signs loopin in by itself.`);
+      await ready;
+      if (!next) {
+        await requests.signOut();
+        return;
+      }
+      const wasActive = isAgentActive(await store.read());
+      await store.saveSession(next);
+      ctx.lastError = null;
+      if (!wasActive) {
+        await sharedTabs.shareOpenTabs();
+        await indicators.refresh();
+      }
+      await connection.ensureConnected();
+    },
     stop() {
-      clearExternalAuthPoll();
       for (const unsubscribe of subscriptions) unsubscribe();
       deviceLogin.stop();
       browsish.stop();

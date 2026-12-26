@@ -73,12 +73,11 @@ export interface DeviceSession {
 }
 
 /**
- * Host-managed delegated Bouncer session (used by the pre-installed Loopin extension inside
- * Browsish, auto-authenticated from Browsish's own Bouncer account via RFC 8693 token exchange).
+ * A session the host got for the agent from its own sign-in (RFC 8693 token exchange) and renews
+ * itself; see `BrowserPlatform.hostAccount`.
  */
 export interface DelegatedSession {
   kind: "delegated";
-  user: BouncerUser;
   accessToken: string;
   /** Access token expiry in epoch milliseconds. */
   expiresAt: number;
@@ -145,9 +144,13 @@ export interface PendingPairing {
   failedAttempts: number;
 }
 
+export function sessionExpiresAt(session: AgentSession): number {
+  return "expiresAt" in session ? session.expiresAt : session.refreshAt * 1000;
+}
+
 export type ConnectionMode = "cloud" | "local";
 
-export function isAgentActive(state: Pick<AgentState, "connectionMode" | "session">): boolean {
+export function isAgentActive(state: { connectionMode: ConnectionMode; session: object | null }): boolean {
   return state.connectionMode === "local" || Boolean(state.session);
 }
 
@@ -225,6 +228,53 @@ export interface AgentStore {
    * (e.g. after a Chrome extension reload/update or browser restart).
    */
   consumeSessionResetTabs(): LocalAttachedTab[];
+}
+
+/** What a device sign-in, local mode, pairing and encryption leave behind. */
+const OWN_ACCOUNT_KEYS = [
+  STORAGE_KEYS.connectionMode,
+  STORAGE_KEYS.session,
+  STORAGE_KEYS.pendingDeviceLogin,
+  STORAGE_KEYS.browsishSession,
+  STORAGE_KEYS.pendingBrowsishLogin,
+  STORAGE_KEYS.e2eeOnly,
+  STORAGE_KEYS.pairedClients,
+  STORAGE_KEYS.knownCertifiedDevices,
+  STORAGE_KEYS.pendingPairing,
+] as const;
+
+/**
+ * The store of an agent signed in by its host (`BrowserPlatform.hostAccount`): the host's session
+ * lives in `sessionStorage`, and nothing an agent with its own sign-in would keep applies.
+ */
+export function createHostAccountStore(
+  storage: KeyValueStorage,
+  tabSessionId: () => Promise<string>,
+  sessionStorage: KeyValueStorage,
+): AgentStore {
+  const base = createAgentStore(storage, tabSessionId, sessionStorage);
+  // Releases that signed in here themselves left their credentials on disk.
+  const cleared = storage.remove([...OWN_ACCOUNT_KEYS]);
+  return {
+    ...base,
+    async read() {
+      await cleared;
+      const [state, raw] = await Promise.all([base.read(), sessionStorage.get([STORAGE_KEYS.session])]);
+      return {
+        ...state,
+        session: (raw[STORAGE_KEYS.session] as DelegatedSession | undefined) ?? null,
+        e2eeOnly: false,
+      };
+    },
+    async saveSession(session) {
+      if (session) {
+        await sessionStorage.set({ [STORAGE_KEYS.session]: session });
+      } else {
+        await base.saveSession(null);
+        await sessionStorage.remove([STORAGE_KEYS.session]);
+      }
+    },
+  };
 }
 
 /**

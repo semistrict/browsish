@@ -159,6 +159,13 @@ the published Loopin extension's origin. `HANDOFF_CORS_ORIGINS`, a comma-separat
 (such as a development build's `chrome-extension://…`), replaces that origin; every deploy sets it
 from the environment.
 
+**Built-in Loopin.** `GET /api/loopin` reads the state of the Loopin inside the browser and
+`POST /api/loopin` (`{"enabled": boolean}`) turns it on or off, for the browser's signed-in owner
+only. While it is on, either also renews its session from the request's own sign-in, for the
+deployment's `LOOPIN_ORIGIN` (default `https://loopin.semistrict.com`; `none` turns the panel off).
+That Loopin has to list this origin as a trusted client, and sign-ins from before it did have to be
+repeated once.
+
 Authentication & dashboard endpoints:
 - `GET /.well-known/bouncer.json` — this origin's ML-DSA-65 public key and its policy sealed to Bouncer (ML-KEM-768 + AES-256-GCM)
 - `GET /` — Bouncer sign-in screen, waitlist status screen, or per-user instance dashboard

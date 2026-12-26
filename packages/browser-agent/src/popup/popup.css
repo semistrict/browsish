@@ -1,4 +1,5 @@
-:root {
+:root,
+:host {
   color-scheme: light dark;
 
   --bg: #f2f2f5;
@@ -31,7 +32,8 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root,
+  :host {
     --bg: #1b1b1d;
     --surface: #262628;
     --surface-sunken: #202022;
@@ -61,7 +63,9 @@
   box-sizing: border-box;
 }
 
-body {
+body,
+:host {
+  display: block;
   margin: 0;
   width: 320px;
   background: var(--bg);

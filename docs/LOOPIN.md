@@ -37,6 +37,16 @@ With **Encrypted CLI only** on, the relay cannot read shared URLs, titles, inven
 
 Only use hosted MCP if your agent cannot run the CLI. In the browser popup, expand **End-to-end encryption** and turn off **Encrypted CLI only**. Add `https://loopin.semistrict.com/mcp` as a Streamable HTTP server and sign in. This allows the service to read shared tab URLs and titles, hosted commands and results. Turn the switch back on to block access. CLI traffic stays encrypted and never falls back to hosted MCP.
 
+### The Loopin built into Browsish
+
+Browsish's cloud browser comes with Loopin. Its toolbar button opens a panel that the Browsish client draws itself, with the popup of `@loopin/browser-agent`. It has one switch:
+
+- **Off until you turn it on.** Then every tab in that browser is available to the hosted MCP clients on your Loopin account.
+- **Your Browsish sign-in is the only one.** Browsish exchanges it for a one-hour Loopin session (`packages/control-plane/src/loopin_panel.ts`) and renews that while a Browsish page is open. With none open, Loopin stays connected but cannot sign in again after a dropped connection until you open one.
+- **No end-to-end encryption, pairing or local mode.** The browser runs in the cloud, and a delegated session has no device certificate. The CLI does not need this: it reaches Browsish directly through your account.
+
+The agent is `apps/extension` built with `build:browsish`, without any pages. The control plane reaches it through the container bridge (`deploy/cloudflare/container/mcp/loopin.mjs`), which calls `globalThis.loopinHost` (`apps/extension/src/browsish-host.ts`) in its service worker. A link copied from the panel carries both of the tab's IDs, the relay's and the CLI's: `/tab/k7?browsish=b19`.
+
 ## Architecture
 
 - **Chrome MV3 Extension (`apps/extension`)** uses `activeTab` and optional per-site grants with zero install-time host permissions, and a sandboxed iframe for `browser_evaluate`.

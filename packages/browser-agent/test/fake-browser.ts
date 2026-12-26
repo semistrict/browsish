@@ -8,6 +8,7 @@ import type { AgentRequest, AgentResponse } from "../src/agent-api";
 import type {
   BrowserPlatform,
   HostDistribution,
+  KeyValueStorage,
   ScreenshotFormat,
   TabAccessModel,
   TabChangeInfo,
@@ -40,6 +41,19 @@ export const STORE_DISTRIBUTION: HostDistribution = {
   updateUrl: "https://store.example.com/loopin",
   usesBackendUpgradePrompt: true,
 };
+
+function memoryStorage(data: Map<string, unknown>): KeyValueStorage {
+  return {
+    get: async (keys) =>
+      Object.fromEntries(keys.filter((key) => data.has(key)).map((key) => [key, structuredClone(data.get(key))])),
+    set: async (items) => {
+      for (const [key, value] of Object.entries(items)) data.set(key, structuredClone(value));
+    },
+    remove: async (keys) => {
+      for (const key of keys) data.delete(key);
+    },
+  };
+}
 
 export class FakeBrowser {
   readonly storageData = new Map<string, unknown>();
@@ -81,7 +95,9 @@ export class FakeBrowser {
 
   readonly distribution: HostDistribution;
   readonly tabSharing: TabSharingModel;
-  readonly externalAuth?: BrowserPlatform["externalAuth"];
+  readonly hostAccount: boolean;
+  /** What the host keeps in memory only; there for `hostAccount` browsers. */
+  readonly sessionData = new Map<string, unknown>();
 
   constructor(
     tabAccess: TabAccessModel,
@@ -89,14 +105,14 @@ export class FakeBrowser {
     options: {
       distribution?: HostDistribution;
       tabSharing?: TabSharingModel;
-      externalAuth?: BrowserPlatform["externalAuth"];
+      hostAccount?: boolean;
     } = {},
   ) {
     this.tabAccess = tabAccess;
     this.runtimeVersion = runtimeVersion;
     this.distribution = options.distribution ?? STORE_DISTRIBUTION;
     this.tabSharing = options.tabSharing ?? "chosen";
-    this.externalAuth = options.externalAuth;
+    this.hostAccount = options.hostAccount ?? false;
     this.platform = this.createPlatform();
   }
 
@@ -243,22 +259,8 @@ export class FakeBrowser {
       distribution: this.distribution,
       tabAccess: this.tabAccess,
       tabSharing: this.tabSharing,
-      ...(this.externalAuth ? { externalAuth: this.externalAuth } : {}),
-      storage: {
-        get: async (keys) => {
-          const out: Record<string, unknown> = {};
-          for (const key of keys) {
-            if (this.storageData.has(key)) out[key] = structuredClone(this.storageData.get(key));
-          }
-          return out;
-        },
-        set: async (items) => {
-          for (const [key, value] of Object.entries(items)) this.storageData.set(key, structuredClone(value));
-        },
-        remove: async (keys) => {
-          for (const key of keys) this.storageData.delete(key);
-        },
-      },
+      ...(this.hostAccount ? { hostAccount: true, sessionStorage: memoryStorage(this.sessionData) } : {}),
+      storage: memoryStorage(this.storageData),
       tabs: {
         sessionId: async () => this.sessionId,
         grantedOrigins: async () => [...this.grantedOrigins].map((origin) => `${origin}/*`),

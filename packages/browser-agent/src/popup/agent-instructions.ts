@@ -1,6 +1,8 @@
 import { DEFAULT_LOCAL_RELAY_PORT, localRelayPortFromUrl } from "@loopin/protocol";
 
 export interface TabShareLinkOptions {
+  /** The tab's ID for CLIs that reach Browsish itself (see `PopupHost.directShareId`). */
+  browsishShareId?: string;
   local?: boolean;
   localRelayUrl?: string;
   /** Whether the local relay is currently connected and serving `/tab/<shareId>` directly. */
@@ -15,7 +17,8 @@ export function buildTabShareUrl(
   options: TabShareLinkOptions = {},
 ): string {
   if (!options.local) {
-    return `${backendUrl.replace(/\/+$/, "")}/tab/${shareId}`;
+    const direct = options.browsishShareId ? `?browsish=${options.browsishShareId}` : "";
+    return `${backendUrl.replace(/\/+$/, "")}/tab/${shareId}${direct}`;
   }
 
   const fragment = options.pairingToken ? `#pair=${options.pairingToken}` : "";

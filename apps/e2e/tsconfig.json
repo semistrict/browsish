@@ -1,7 +1,9 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "types": ["node", "chrome"]
+    "types": ["node", "chrome", "vite/client"],
+    "noEmit": true,
+    "allowImportingTsExtensions": true
   },
-  "include": ["test/**/*.ts", "vitest.config.ts"]
+  "include": ["test/**/*.ts", "support/**/*.ts", "bench/**/*.ts", "vitest.config.ts"]
 }

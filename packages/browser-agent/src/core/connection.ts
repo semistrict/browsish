@@ -252,7 +252,7 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
     browserId: string,
     isCurrent: () => boolean,
   ): Promise<string | null> => {
-    if (!state.session && !ctx.platform.externalAuth) {
+    if (!state.session) {
       disconnect();
       return null;
     }
@@ -263,7 +263,7 @@ export function createConnection(ctx: AgentContext, hooks: ConnectionHooks): Con
     // reconnects). Only stop when the session was actually cleared (signed out or refused).
     const stillHasSession = Boolean((await ctx.store.read()).session);
     if (!isCurrent()) return null;
-    if (stillHasSession || ctx.platform.externalAuth) {
+    if (stillHasSession) {
       setStatus("disconnected");
       scheduleReconnect(false);
     } else {

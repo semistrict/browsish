@@ -87,6 +87,12 @@ import {
   type BouncerEnv,
 } from "@browsish/control-plane/bouncer";
 import {
+  LOOPIN_PANEL_PATH,
+  serveLoopinPanel,
+  type LoopinChange,
+  type LoopinReading,
+} from "@browsish/control-plane/loopin_panel";
+import {
   handleMcpHttpRequest,
   mcpCorsHeaders,
   type McpBackend,
@@ -591,26 +597,8 @@ const SHARED_TABS_PATH = "/_browsish/shared-tabs";
 
 
 const MAX_PUSH_SUBSCRIPTIONS = 16;
-
-export interface LoopinDelegatedAuth {
-  user: {
-    sub: string;
-    email?: string;
-    name?: string;
-    avatarUrl?: string;
-    role: string;
-    roles: string[];
-    permissions: string[];
-    appRole: "admin" | "member";
-    isAdmin: boolean;
-    waitlisted: boolean;
-    act: null;
-  };
-  accessToken: string;
-  expiresAt: number;
-}
-
-const LOOPIN_AUTH_REFRESH_MARGIN_MS = 15 * 60_000;
+/** Covers starting Loopin's service worker, should Chrome have stopped it. */
+const LOOPIN_CALL_TIMEOUT_MS = 10_000;
 
 export class BrowsishContainer extends DurableObject<Env> {
   private queue: Promise<unknown> = Promise.resolve();
@@ -618,8 +606,6 @@ export class BrowsishContainer extends DurableObject<Env> {
   private startingPromise: Promise<void> | null = null;
   private mcpStartingPromise: Promise<void> | null = null;
   private vapidInitPromise: Promise<VapidKeys> | null = null;
-  private loopinAuth: LoopinDelegatedAuth | null = null;
-  private loopinAuthPushedToken: string | null = null;
   private readonly rwViewports = new RwViewportTracker<WebSocket>();
   /** Active whole-browser RW viewer sockets for same-user multi-device conflict & takeover. */
   private readonly ownerSessions = new OwnerSessionTracker<{
@@ -1769,63 +1755,21 @@ export class BrowsishContainer extends DurableObject<Env> {
     await startTask;
   }
 
-  async needsLoopinAuth(userSub: string): Promise<boolean> {
-    if (!this.loopinAuth) return true;
-    if (this.loopinAuth.user.sub !== userSub) return true;
-    return this.loopinAuth.expiresAt - Date.now() <= LOOPIN_AUTH_REFRESH_MARGIN_MS;
-  }
-
-  async setLoopinAuth(auth: LoopinDelegatedAuth | null): Promise<{ pushed: boolean }> {
-    this.loopinAuth = auth;
-    this.loopinAuthPushedToken = null;
+  /** Asks the built-in Loopin (container/mcp/loopin.mjs); null when the browser is not running. */
+  async callLoopin(change?: LoopinChange): Promise<LoopinReading | null> {
     const container = this.ctx.container;
     if (!container?.running || !this.getState("active_image_ref") || this.getState("volume_stopping") === "1") {
-      return { pushed: false };
+      return null;
     }
-    if (!auth) {
-      try {
-        const res = await container.getTcpPort(BROWSISH_MCP_PORT).fetch("http://container/loopin-auth", {
-          method: "DELETE",
-          signal: AbortSignal.timeout(1500),
-        });
-        await res.body?.cancel();
-      } catch {
-        // Bridge may not be running; nothing to clear.
-      }
-      return { pushed: false };
-    }
-    const pushed = await this.pushLoopinAuthToContainer().catch(() => false);
-    return { pushed };
-  }
-
-  private scheduleLoopinAuthPush(): void {
-    if (
-      this.loopinAuth &&
-      this.loopinAuth.expiresAt > Date.now() + 5_000 &&
-      this.loopinAuthPushedToken !== this.loopinAuth.accessToken
-    ) {
-      this.ctx.waitUntil(this.pushLoopinAuthToContainer().catch(() => {}));
-    }
-  }
-
-  private async pushLoopinAuthToContainer(): Promise<boolean> {
-    const auth = this.loopinAuth;
-    if (!auth || auth.expiresAt <= Date.now() + 5_000) return false;
-    const container = this.ctx.container;
-    if (!container?.running) return false;
     await this.ensureMcpBridgeRunning();
-    const res = await container.getTcpPort(BROWSISH_MCP_PORT).fetch("http://container/loopin-auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(auth),
-      signal: AbortSignal.timeout(3000),
+    const res = await container.getTcpPort(BROWSISH_MCP_PORT).fetch("http://container/loopin", {
+      ...(change
+        ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(change) }
+        : {}),
+      signal: AbortSignal.timeout(LOOPIN_CALL_TIMEOUT_MS),
     });
-    await res.body?.cancel();
-    if (res.ok) {
-      this.loopinAuthPushedToken = auth.accessToken;
-      return true;
-    }
-    return false;
+    if (!res.ok) throw new Error(`Loopin answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    return (await res.json()) as LoopinReading;
   }
 
   /**
@@ -1870,7 +1814,6 @@ export class BrowsishContainer extends DurableObject<Env> {
   }
 
   private async destroyAndWait(reason: string): Promise<void> {
-    this.loopinAuthPushedToken = null;
     const container = this.requireContainer();
     if (!container.running) {
       return;
@@ -2146,7 +2089,6 @@ export class BrowsishContainer extends DurableObject<Env> {
           this.setBootProgress("launching", "Checking Chromium health…");
           await this.waitForHealthz();
           this.setBootProgress("ready", "Browser ready!");
-        this.scheduleLoopinAuthPush();
           return;
         }
 
@@ -2161,7 +2103,6 @@ export class BrowsishContainer extends DurableObject<Env> {
             this.setBootProgress("launching", "Connecting to running browser…");
             await this.waitForHealthz();
             this.setBootProgress("ready", "Browser ready!");
-        this.scheduleLoopinAuthPush();
             return;
           }
         } else if (container.running && !activeImage) {
@@ -2311,7 +2252,6 @@ export class BrowsishContainer extends DurableObject<Env> {
           await this.ensureAlarmScheduled();
         }
         this.setBootProgress("ready", "Browser ready!");
-        this.scheduleLoopinAuthPush();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         this.setBootProgress("starting", "Startup failed", msg);
@@ -3867,7 +3807,6 @@ export class BrowsishContainer extends DurableObject<Env> {
               );
             }
             this.setBootProgress("ready", "Browser ready!");
-        this.scheduleLoopinAuthPush();
             this.recordInput();
             await this.ensureAlarmScheduled();
           })
@@ -5201,6 +5140,7 @@ async function openCapabilityLink(
       issuerHost,
       device: admission.device,
       accessExpiresAt: admission.accessExpiresAt,
+      bouncer,
     });
   } catch (err) {
     console.error(`[${link.instanceId}] Could not serve a link request:`, err);
@@ -5430,40 +5370,6 @@ async function serveOwnerBrowser(
   }
   if (isPageLoad) {
     ctx.waitUntil(userStub.touchBrowser(resolved.user.sub).catch(() => null));
-    const loopinOrigin = resolveLoopinOrigin(env, url.origin, bouncer.privateApp);
-    if (loopinOrigin && !resolved.actor) {
-      const containerStub = env.BROWSISH.getByName(ensured.instance.instance_id);
-      const user = resolved.user;
-      ctx.waitUntil(
-        (async () => {
-          try {
-            if (!(await containerStub.needsLoopinAuth(user.sub))) return;
-            const exchanged = await bouncer.exchangeSessionForApp(request, {
-              resource: loopinOrigin,
-            });
-            await containerStub.setLoopinAuth({
-              user: {
-                sub: user.sub,
-                ...(user.name ? { name: user.name } : {}),
-                ...(user.avatar?.url ? { avatarUrl: user.avatar.url } : {}),
-                role: user.role,
-                roles: user.roles,
-                permissions: user.permissions,
-                appRole: user.appRole,
-                isAdmin: user.isAdmin,
-                waitlisted: user.waitlisted,
-                act: null,
-              },
-              accessToken: exchanged.accessToken,
-              expiresAt: Date.now() + exchanged.expiresIn * 1000,
-            });
-          } catch {
-            // Best-effort: sessions signed in before unified delegation or transient Bouncer
-            // outages never block loading /b/.
-          }
-        })(),
-      );
-    }
   }
 
   let res: Response;
@@ -5487,6 +5393,7 @@ async function serveOwnerBrowser(
       issuerHost,
       device: null,
       accessExpiresAt: null,
+      bouncer,
     });
   } catch (err) {
     console.error(`[${ensured.instance.instance_id}] Could not serve owner browser request:`, err);
@@ -5515,8 +5422,9 @@ async function serveInstance(params: {
   device: string | null;
   /** When the device's access token runs out (Unix seconds), if known. */
   accessExpiresAt: number | null;
+  bouncer: BouncerClient;
 }): Promise<Response> {
-  const { request, env, url, token, innerPath, session, ownedBySession, issuerHost } = params;
+  const { request, env, url, token, innerPath, session, ownedBySession, issuerHost, bouncer } = params;
   const { mode, instanceId, startUrl, tab, site } = params.link;
   const basePath = params.basePath ?? `/i/${token}/`;
 
@@ -5568,6 +5476,16 @@ async function serveInstance(params: {
         "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer",
       },
+    });
+  }
+
+  if (innerPath === LOOPIN_PANEL_PATH) {
+    return serveLoopinPanel(request, {
+      loopinOrigin: resolveLoopinOrigin(env, url.origin, bouncer.privateApp),
+      isOwner: session !== null && ownedBySession && mode === "rw" && !tab,
+      origin: url.origin,
+      bouncer,
+      callBrowser: (change) => env.BROWSISH.getByName(instanceId).callLoopin(change),
     });
   }
 

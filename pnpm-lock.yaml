@@ -292,6 +292,12 @@ importers:
       '@bouncer/client':
         specifier: ^0.22.0
         version: 0.22.0
+      '@browsish/control-plane':
+        specifier: workspace:*
+        version: link:../../packages/control-plane
+      '@loopin/browser-agent':
+        specifier: workspace:*
+        version: link:../../packages/browser-agent
       '@loopin/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -365,6 +371,9 @@ importers:
       '@bouncer/client':
         specifier: ^0.22.0
         version: 0.22.0
+      '@loopin/browser-agent':
+        specifier: workspace:*
+        version: link:../packages/browser-agent
       canvaskit-wasm:
         specifier: ^0.42.0
         version: 0.42.0

@@ -95,34 +95,10 @@ export function createSessionManager(
 
   const refresh = async (): Promise<AgentSession | null> => {
     const { session } = await store.read();
-    const externalAuth = ctx.platform.externalAuth;
+    if (!session) return null;
 
-    if (!session) {
-      if (!externalAuth) return null;
-      try {
-        const fetched = await externalAuth.fetchSession();
-        if (fetched) {
-          await store.saveSession(fetched);
-          ctx.lastError = null;
-        }
-        return fetched;
-      } catch {
-        return null;
-      }
-    }
-
-    if (isDelegatedSession(session)) {
-      if (session.expiresAt - Date.now() > SESSION_REFRESH_MARGIN_MS) return session;
-      if (!externalAuth) return null;
-      try {
-        const fetched = await externalAuth.fetchSession();
-        await store.saveSession(fetched);
-        if (fetched) ctx.lastError = null;
-        return fetched;
-      } catch {
-        return session.expiresAt > Date.now() ? session : null;
-      }
-    }
+    // The host renews its session; until it does, an expired one is kept but cannot connect.
+    if (isDelegatedSession(session)) return session.expiresAt > Date.now() ? session : null;
 
     if (isDeviceSession(session)) {
       if (!deviceSessionDue(session, Date.now())) return session;
@@ -164,15 +140,7 @@ export function createSessionManager(
 
     async refreshIfDue() {
       const { session } = await store.read();
-      if (!session) return;
-      if (isDeviceSession(session) && deviceSessionDue(session, Date.now())) {
-        await getValidSession();
-      } else if (
-        isDelegatedSession(session) &&
-        session.expiresAt - Date.now() <= SESSION_REFRESH_MARGIN_MS
-      ) {
-        await getValidSession();
-      }
+      if (isDeviceSession(session) && deviceSessionDue(session, Date.now())) await getValidSession();
     },
 
     async revoke(session) {

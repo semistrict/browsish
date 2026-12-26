@@ -5,9 +5,9 @@ import { describeRecentActivity, getRecentActivityKind } from "../state/activity
 import { isAgentActive, type LocalAttachedTab, type PairedCliClient, type TabDescriptor } from "../state/store";
 import { buildTabShareMessage, buildTabShareUrl } from "./agent-instructions";
 import markup from "./popup-markup.html?raw";
-import type { IframeOriginPermission, PopupHost, SitePermissionStatus } from "./popup-host";
+import type { HostAccountPopupBridge, IframeOriginPermission, PopupHost, SitePermissionStatus } from "./popup-host";
 import { formatHost, isScriptableUrl, monogramFor } from "./tab-display";
-import "./popup.css";
+import styles from "./popup.css?inline";
 
 interface CurrentTabHints {
   unshareable: string;
@@ -83,16 +83,24 @@ function createHandoffId(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Renders the loopin popup into this page's body and keeps it in sync with the agent. */
-export function mountPopup(host: PopupHost): void {
+/**
+ * Renders the loopin popup into `root` and keeps it in sync with the agent. Its styles assume a
+ * page of its own (`document`) or a shadow root whose host element is the popup.
+ */
+export function mountPopup(host: PopupHost, root: Document | ShadowRoot = document): void {
   function el<T extends HTMLElement>(id: string): T {
-    const node = document.getElementById(id);
+    const node = root.getElementById(id);
     if (!node) throw new Error(`Missing element #${id}`);
     return node as T;
   }
 
-  document.body.innerHTML = markup;
-  el<HTMLImageElement>("brand-icon").src = host.brandIconUrl;
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync(styles);
+  root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+  (root instanceof Document ? root.body : root).innerHTML = markup;
+  const brandIcon = el<HTMLImageElement>("brand-icon");
+  brandIcon.hidden = !host.brandIconUrl;
+  if (host.brandIconUrl) brandIcon.src = host.brandIconUrl;
 
   const errorBanner = el<HTMLDivElement>("error-banner");
   const upgradeBanner = el<HTMLDivElement>("upgrade-banner");
@@ -102,6 +110,10 @@ export function mountPopup(host: PopupHost): void {
   const connLabel = el<HTMLSpanElement>("conn-label");
 
   const viewSignedOut = el<HTMLElement>("view-signed-out");
+  const hostOffer = el<HTMLDivElement>("host-offer");
+  const hostOfferTitle = el<HTMLHeadingElement>("host-offer-title");
+  const hostOfferText = el<HTMLParagraphElement>("host-offer-text");
+  const hostOfferBtn = el<HTMLButtonElement>("host-offer-btn");
   const setupLink = el<HTMLAnchorElement>("setup-link");
   const welcomeText = el<HTMLParagraphElement>("welcome-text");
   const welcomeState = el<HTMLDivElement>("welcome-state");
@@ -119,6 +131,7 @@ export function mountPopup(host: PopupHost): void {
   const siteAllow = el<HTMLButtonElement>("site-access-allow");
   const siteCancel = el<HTMLButtonElement>("site-access-cancel");
   const viewSignedIn = el<HTMLElement>("view-signed-in");
+  const modeSwitch = el<HTMLDivElement>("mode-switch");
   const modeLocalBtn = el<HTMLButtonElement>("mode-local-btn");
   const modeCloudBtn = el<HTMLButtonElement>("mode-cloud-btn");
   const accessRemovedBanner = el<HTMLDivElement>("access-removed-banner");
@@ -166,6 +179,7 @@ export function mountPopup(host: PopupHost): void {
   const othersList = el<HTMLUListElement>("others-list");
   const stopAllBtn = el<HTMLButtonElement>("stop-all-btn");
 
+  const e2eeSection = el<HTMLDetailsElement>("e2ee-section");
   const e2eeSectionTitle = el<HTMLSpanElement>("e2ee-section-title");
   const e2eeSummaryTag = el<HTMLSpanElement>("e2ee-summary-tag");
   const localRelayRow = el<HTMLDivElement>("local-relay-row");
@@ -264,6 +278,11 @@ export function mountPopup(host: PopupHost): void {
   /** Null until the background has learned this browser's prefix from the server. */
   function shareIdFor(state: AgentStateSnapshot, tab: LocalAttachedTab): string | null {
     return state.browserPrefix ? formatTabShareId(state.browserPrefix, tab.tabId) : null;
+  }
+
+  /** The current tab's ID outside loopin's relay, where the host has one. */
+  function directShareId(): string | undefined {
+    return (currentActiveTab && host.directShareId?.(currentActiveTab)) ?? undefined;
   }
 
   function detachTab(tabId: number): Promise<AgentStateSnapshot> {
@@ -370,7 +389,21 @@ export function mountPopup(host: PopupHost): void {
     if (req.upgradeUrl) upgradeLink.href = req.upgradeUrl;
   }
 
+  function renderHostOffer(bridge: HostAccountPopupBridge): void {
+    const offer = bridge.offer();
+    hostOfferTitle.textContent = offer.title;
+    hostOfferText.textContent = offer.text;
+    hostOfferBtn.textContent = offer.actionLabel;
+  }
+
   function renderSignedOut(state: AgentStateSnapshot): void {
+    hostOffer.classList.toggle("hidden", !host.hostAccount);
+    if (host.hostAccount) {
+      welcomeState.classList.add("hidden");
+      deviceState.classList.add("hidden");
+      renderHostOffer(host.hostAccount);
+      return;
+    }
     const pending = state.pendingDeviceLogin;
     setupLink.href = `${state.backendUrl.replace(/\/+$/, "")}/#connect`;
     const scope = state.tabSharing === "everyTab"
@@ -423,6 +456,7 @@ export function mountPopup(host: PopupHost): void {
             local: isLocal,
             localRelayUrl: state.localRelayUrl,
             localRelayConnected: state.wsStatus === "connected",
+            browsishShareId: directShareId(),
           }).replace(/^https?:\/\//, "")
         : "Connecting…";
       shareUrl.textContent = displayUrl;
@@ -865,7 +899,9 @@ export function mountPopup(host: PopupHost): void {
     }
 
     browserLabel.textContent = isLocal ? `Local · ${state.browserName}` : state.browserName;
-    logoutBtn.textContent = isLocal ? "Disconnect" : "Sign out";
+    logoutBtn.textContent = host.hostAccount ? "Turn off" : isLocal ? "Disconnect" : "Sign out";
+    modeSwitch.classList.toggle("hidden", Boolean(host.hostAccount));
+    e2eeSection.classList.toggle("hidden", Boolean(host.hostAccount));
     modeLocalBtn.setAttribute("aria-pressed", String(isLocal));
     modeCloudBtn.setAttribute("aria-pressed", String(!isLocal));
     modeLocalBtn.title = "Local loopback relay — for agents on this computer only (no Cloudflare relay)";
@@ -881,7 +917,7 @@ export function mountPopup(host: PopupHost): void {
     renderBrowsish(state);
     renderOtherTabs(state);
     renderAccessRemovals(state);
-    renderEncryption(state);
+    if (!host.hostAccount) renderEncryption(state);
   }
 
   // -----------------------------------------------------------------------------
@@ -1040,8 +1076,25 @@ export function mountPopup(host: PopupHost): void {
       .catch((err: unknown) => showError(err instanceof Error ? err.message : String(err)));
   });
 
+  function runHostAccount(button: HTMLButtonElement, change: () => Promise<void>): void {
+    button.disabled = true;
+    showError(null);
+    void change()
+      .then(refreshAll)
+      .catch((err: unknown) => showError(err instanceof Error ? err.message : String(err)))
+      .finally(() => {
+        button.disabled = false;
+      });
+  }
+
   cancelDeviceBtn.addEventListener("click", () => act(() => sendRequest({ type: "auth_cancel_device" })));
-  logoutBtn.addEventListener("click", () => act(() => sendRequest({ type: "auth_logout" })));
+  logoutBtn.addEventListener("click", () => {
+    if (host.hostAccount) runHostAccount(logoutBtn, () => host.hostAccount!.turnOff());
+    else act(() => sendRequest({ type: "auth_logout" }));
+  });
+  hostOfferBtn.addEventListener("click", () => {
+    if (host.hostAccount) runHostAccount(hostOfferBtn, () => host.hostAccount!.offer().act());
+  });
   // The button sits in the collapsible section's <summary>: stop all without toggling the section.
   stopAllBtn.addEventListener("click", (event) => {
     event.preventDefault();
@@ -1270,6 +1323,7 @@ export function mountPopup(host: PopupHost): void {
         local: isLocal,
         localRelayUrl: effectiveState.localRelayUrl,
         localRelayConnected: effectiveState.wsStatus === "connected",
+        browsishShareId: directShareId(),
         pairingToken:
           isLocal && effectiveState.pairedClients.length === 0
             ? effectiveState.activePairing?.token

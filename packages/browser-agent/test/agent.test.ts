@@ -89,6 +89,12 @@ async function shareTab(browser: FakeBrowser): Promise<AgentStateSnapshot> {
 const storedTab = (browser: FakeBrowser): LocalAttachedTab | undefined =>
   (browser.storageData.get("loopin_attached_tabs") as LocalAttachedTab[] | undefined)?.[0];
 
+const attachedIds = (browser: FakeBrowser): number[] =>
+  ((browser.storageData.get("loopin_attached_tabs") as LocalAttachedTab[] | undefined) ?? []).map((t) => t.tabId);
+
+const announcedIds = (socket: FakeWebSocket): number[] =>
+  socket.messages().flatMap((m) => (m.type === "tab:attached" ? [(m.tab as { tabId: number }).tabId] : []));
+
 describe("agent core", () => {
   it("connects with the stored session and announces this browser's device certificate", async () => {
     const { socket } = await connectedAgent("permanent");
@@ -860,12 +866,6 @@ describe("every-tab sharing (the Mac app)", () => {
   const everyTabAgent = (options: { e2eeOnly?: boolean } = {}) =>
     connectedAgent("permanent", { ...options, tabSharing: "everyTab" });
 
-  const attachedIds = (browser: FakeBrowser): number[] =>
-    ((browser.storageData.get("loopin_attached_tabs") as LocalAttachedTab[] | undefined) ?? []).map((t) => t.tabId);
-
-  const announcedIds = (socket: FakeWebSocket): number[] =>
-    socket.messages().flatMap((m) => (m.type === "tab:attached" ? [(m.tab as { tabId: number }).tabId] : []));
-
   it("shares every open tab once connected, and says so in its state", async () => {
     const { browser, socket } = await everyTabAgent({ e2eeOnly: false });
 
@@ -953,41 +953,96 @@ describe("every-tab sharing (the Mac app)", () => {
 
     expect(announcedIds(socket)).toEqual([]);
   });
+});
 
-  it("auto-signs in via externalAuth (embedded Browsish) and shares open tabs with delegated access_token", async () => {
-    const browser = new FakeBrowser("permanent", PAGE_RUNTIME_VERSION, {
-      tabSharing: "everyTab",
-      externalAuth: {
-        async fetchSession() {
-          return {
-            kind: "delegated",
-            user: {
-              sub: "usr_browsish",
-              email: "user@example.com",
-              name: "User",
-              role: "member",
-              roles: ["member"],
-              permissions: [],
-              appRole: "member",
-              isAdmin: false,
-              waitlisted: false,
-              act: null,
-            },
-            accessToken: "bouncer-delegated-token",
-            expiresAt: Date.now() + 3_600_000,
-          };
-        },
-      },
-    });
+describe("an agent its host signs in (Browsish)", () => {
+  const hostBrowser = () => {
+    const browser = new FakeBrowser("permanent", PAGE_RUNTIME_VERSION, { tabSharing: "everyTab", hostAccount: true });
     browser.openTab(TAB, TAB_URL, "Docs");
+    return browser;
+  };
+  const hostSession = (accessToken: string, expiresIn = 3_600_000) =>
+    ({ kind: "delegated", accessToken, expiresAt: Date.now() + expiresIn }) as const;
+  const start = async (browser: FakeBrowser) => {
     agent = startAgent(browser.platform, { backendUrl: "https://loopin.example.com" });
     await agent.ready;
+    return agent;
+  };
 
-    await vi.waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0));
+  it("shares nothing until the host signs it in, then every open tab with hosted MCP", async () => {
+    const browser = hostBrowser();
+    const hosted = await start(browser);
+    expect(FakeWebSocket.instances).toHaveLength(0);
+    expect(attachedIds(browser)).toEqual([]);
+
+    await hosted.setHostSession(hostSession("host-token"));
+
     const socket = FakeWebSocket.latest();
-    const wsUrl = new URL(socket.url);
-    expect(wsUrl.searchParams.get("access_token")).toBe("bouncer-delegated-token");
+    expect(new URL(socket.url).searchParams.get("access_token")).toBe("host-token");
     expect(attachedIds(browser)).toEqual([TAB]);
+    socket.serverOpens();
+    await vi.waitFor(() => expect(announcedIds(socket)).toEqual([TAB]));
+  });
+
+  it("keeps the token out of persistent storage and out of what the popup sees", async () => {
+    const browser = hostBrowser();
+    const hosted = await start(browser);
+    await hosted.setHostSession(hostSession("host-token"));
+
+    const response = await hosted.handleRequest({ type: "get_state" });
+    expect(response).toMatchObject({ ok: true, data: { e2eeOnly: false, connectionMode: "cloud" } });
+    expect(JSON.stringify(response)).not.toContain("host-token");
+    expect(JSON.stringify([...browser.storageData])).not.toContain("host-token");
+  });
+
+  it("drops what an earlier release's own sign-in and encryption setting left behind", async () => {
+    const browser = hostBrowser();
+    browser.storageData.set("loopin_bouncer_session", { kind: "device", accessToken: "old", expiresAt: Date.now() + 1e6 });
+    browser.storageData.set("loopin_connection_mode", "local");
+    browser.storageData.set("loopin_e2ee_only", true);
+    const hosted = await start(browser);
+
+    expect(await hosted.handleRequest({ type: "get_state" })).toMatchObject({
+      data: { session: null, connectionMode: "cloud", e2eeOnly: false },
+    });
+    expect(browser.storageData.has("loopin_bouncer_session")).toBe(false);
+  });
+
+  it("reconnects with a renewed session after the last one ran out", async () => {
+    const browser = hostBrowser();
+    const hosted = await start(browser);
+    await hosted.setHostSession(hostSession("expired", -1));
+    expect(FakeWebSocket.instances).toHaveLength(0);
+
+    await hosted.setHostSession(hostSession("renewed"));
+    expect(new URL(FakeWebSocket.latest().url).searchParams.get("access_token")).toBe("renewed");
+  });
+
+  it("stops sharing when the host signs it out", async () => {
+    const browser = hostBrowser();
+    const hosted = await start(browser);
+    await hosted.setHostSession(hostSession("host-token"));
+    FakeWebSocket.latest().serverOpens();
+
+    await hosted.setHostSession(null);
+    expect(attachedIds(browser)).toEqual([]);
+    expect(browser.sessionData.has("loopin_bouncer_session")).toBe(false);
+    expect(await hosted.handleRequest({ type: "get_state" })).toMatchObject({
+      data: { session: null, wsStatus: "disconnected" },
+    });
+  });
+
+  it.each([
+    { type: "auth_start_device" },
+    { type: "local_enable" },
+    { type: "pair_start" },
+    { type: "set_e2ee_only", enabled: true },
+  ] as const)("refuses $type", async (request) => {
+    const hosted = await start(hostBrowser());
+    expect(await hosted.handleRequest(request)).toEqual({
+      ok: false,
+      error: "FakeBrowser signs loopin in with its own account.",
+    });
   });
 });
 

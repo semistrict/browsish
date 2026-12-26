@@ -408,50 +408,20 @@ describe("Chrome platform", () => {
     expect(granted).toEqual([["https://support.cloud.google.com/*"]]);
   });
 
-  it("configures embedded Browsish mode with permanent everyTab access and external delegated auth", async () => {
+  it("configures embedded Browsish mode with permanent everyTab access and Browsish's sign-in", () => {
     stubChrome();
-    const expiresAt = Date.now() + 3600_000;
-    const fetchMock = vi.fn(async () =>
-      new Response(
-        JSON.stringify({
-          user: { sub: "usr_1", email: "user@example.com", name: "User" },
-          accessToken: "delegated-loopin-tok",
-          expiresAt,
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      ),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-
     const platform = createChromePlatform({ embeddedBrowsish: true });
-    expect(platform.browserName).toBe("Browsish");
-    expect(platform.tabAccess).toBe("permanent");
-    expect(platform.tabSharing).toBe("everyTab");
+    expect(platform).toMatchObject({
+      browserName: "Browsish",
+      tabAccess: "permanent",
+      tabSharing: "everyTab",
+      hostAccount: true,
+    });
     expect(platform.captureTabSession).toBeUndefined();
     expect(platform.openBrowsishHandoffTab).toBeUndefined();
     expect(platform.channel.onStopRequested).toBeUndefined();
     expect(platform.channel.onBrowsishAuthRequest).toBeUndefined();
-    expect(platform.externalAuth).toBeDefined();
-
-    const session = await platform.externalAuth!.fetchSession();
-    expect(fetchMock).toHaveBeenCalledWith("http://127.0.0.1:4748/loopin-auth", { cache: "no-store" });
-    expect(session).toEqual({
-      kind: "delegated",
-      user: {
-        sub: "usr_1",
-        email: "user@example.com",
-        name: "User",
-        role: "member",
-        roles: ["member"],
-        permissions: [],
-        appRole: "member",
-        isAdmin: false,
-        waitlisted: false,
-        act: null,
-      },
-      accessToken: "delegated-loopin-tok",
-      expiresAt,
-    });
+    expect(createChromePlatform().hostAccount).toBeUndefined();
   });
 
   it("handles external Browsish auth handoff messages from top-level non-incognito tabs only", async () => {

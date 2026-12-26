@@ -37,6 +37,7 @@ export type {
   BrowsishHandoffProgress,
   BrowsishHandoffStage,
   LastBrowsishHandoff,
+  SessionSummary,
   UpgradeRequiredInfo,
   WsConnectionStatus,
 } from "./agent-api";

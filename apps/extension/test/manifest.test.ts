@@ -25,6 +25,7 @@ interface ChromeManifest {
   host_permissions?: string[];
   optional_host_permissions?: string[];
   externally_connectable?: { matches?: string[] };
+  action?: { default_popup?: string };
   background?: { service_worker?: string; type?: string };
 }
 
@@ -92,12 +93,13 @@ describe("Chrome MV3 manifest constraints", () => {
     expect(compareSemver(manifest.version, latestRecordedCws.version)).toBeGreaterThanOrEqual(0);
   });
 
-  it("derives the embedded Browsish manifest with every-tab & localhost auth permissions without mutating the CWS manifest", () => {
+  it("derives the embedded Browsish manifest with every-tab access and no pages of its own without mutating the CWS manifest", () => {
     const browsish = transformBrowsishManifest(manifest) as ChromeManifest & { name: string };
     expect(browsish.name).toBe("loopin (Browsish)");
-    expect(browsish.permissions?.toSorted()).toEqual(["alarms", "offscreen", "scripting", "storage", "tabs"]);
-    expect(browsish.host_permissions).toEqual(["*://*/*", "http://127.0.0.1:4748/*"]);
+    expect(browsish.permissions?.toSorted()).toEqual(["alarms", "debugger", "offscreen", "scripting", "storage", "tabs"]);
+    expect(browsish.host_permissions).toEqual(["*://*/*"]);
     expect(browsish.optional_host_permissions).toBeUndefined();
+    expect(browsish.action?.default_popup).toBeUndefined();
     expect(browsish.externally_connectable).toBeUndefined();
     expect(browsish.key).toBe(manifest.key);
     expect(chromeExtensionId(browsish.key ?? "")).toBe(EXTENSION_ID);

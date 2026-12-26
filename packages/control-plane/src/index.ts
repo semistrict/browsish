@@ -14,6 +14,7 @@ export * from "./isp_egress.ts";
 export * from "./key_event_shim.ts";
 export * from "./link_registry.ts";
 export * from "./lookup_guard.ts";
+export * from "./loopin_panel.ts";
 export * from "./mcp.ts";
 export * from "./mcp_reports.ts";
 export * from "./media_stream.ts";

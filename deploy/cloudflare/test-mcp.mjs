@@ -18,7 +18,7 @@ import {
   CONTAINER_TOOL_NAMES,
 } from "@browsish/control-plane/container_tools";
 import { COLLAB_TOOLS, callCollabTool } from "./container/mcp/collab_tools.mjs";
-import { createLoopinAuthStore, handleLoopinAuthRequest } from "./container/mcp/loopin-auth.mjs";
+import { handleLoopinRequest } from "./container/mcp/loopin.mjs";
 import {
   FakeBouncer,
   generateMlDsa65KeyPair,
@@ -878,69 +878,28 @@ const { seed: ORIGIN_SEED } = await generateOriginKeyPair();
   assert.ok(read.result.contents[0].text.includes("loopin guide"));
 }
 
-// 8. Embedded Loopin extension local auth endpoint (/loopin-auth) security & lifecycle
+// 8. The bridge's /loopin: the control plane may call it, pages in the browser may not.
 {
-  const store = createLoopinAuthStore();
-  const now = 1_800_000_000_000;
-  const empty = await handleLoopinAuthRequest({
-    method: "GET",
-    headers: { origin: "chrome-extension://abcdefghijklmnop" },
-    readBody: async () => ({}),
-    store,
-    now,
-  });
-  assert.equal(empty.status, 204);
+  const calls = [];
+  const handle = (method, headers = {}, body = {}) =>
+    handleLoopinRequest({
+      method,
+      headers,
+      readBody: async () => body,
+      call: async (change) => {
+        calls.push(change);
+        return { enabled: true };
+      },
+    });
+  assert.equal((await handle("GET", { origin: "https://evil.example" })).status, 403);
+  assert.equal((await handle("GET", { origin: "chrome-extension://abcdefghijklmnop" })).status, 403);
+  assert.equal((await handle("GET", { "sec-fetch-site": "none" })).status, 403);
+  assert.equal((await handle("DELETE")).status, 405);
+  assert.deepEqual(calls, []);
 
-  const evilPost = await handleLoopinAuthRequest({
-    method: "POST",
-    headers: { origin: "https://evil.example" },
-    readBody: async () => ({ user: { id: "u1" }, accessToken: "tok", expiresAt: now + 60_000 }),
-    store,
-    now,
-  });
-  assert.equal(evilPost.status, 403);
-
-  const okPost = await handleLoopinAuthRequest({
-    method: "POST",
-    headers: {},
-    readBody: async () => ({
-      user: { sub: "usr_1", email: "user@example.com", name: "User" },
-      accessToken: "delegated-tok",
-      expiresAt: now + 3_600_000,
-    }),
-    store,
-    now,
-  });
-  assert.equal(okPost.status, 200);
-
-  const evilGet = await handleLoopinAuthRequest({
-    method: "GET",
-    headers: { origin: "https://evil.example" },
-    readBody: async () => ({}),
-    store,
-    now,
-  });
-  assert.equal(evilGet.status, 403);
-
-  const extGet = await handleLoopinAuthRequest({
-    method: "GET",
-    headers: { origin: "chrome-extension://abcdefghijklmnop" },
-    readBody: async () => ({}),
-    store,
-    now,
-  });
-  assert.equal(extGet.status, 200);
-  assert.equal(extGet.body.accessToken, "delegated-tok");
-  assert.equal(extGet.body.user.sub, "usr_1");
-
-  const expiredGet = await handleLoopinAuthRequest({
-    method: "GET",
-    headers: { origin: "chrome-extension://abcdefghijklmnop" },
-    readBody: async () => ({}),
-    store,
-    now: now + 3_600_000,
-  });
-  assert.equal(expiredGet.status, 204);
+  assert.deepEqual(await handle("GET"), { status: 200, body: { enabled: true } });
+  await handle("POST", {}, { enabled: true, other: "ignored" });
+  assert.deepEqual(calls, [undefined, { enabled: true, session: undefined }]);
 }
 
-console.log("ALL MCP + Bouncer OAuth 2.1 + Playwright + Recording + Tailscale + Collab + Skills + Loopin Auth tests passed!");
+console.log("ALL MCP + Bouncer OAuth 2.1 + Playwright + Recording + Tailscale + Collab + Skills + Loopin tests passed!");

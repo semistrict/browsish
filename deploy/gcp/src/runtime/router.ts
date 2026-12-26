@@ -27,6 +27,7 @@ import {
   mcpBearerResource,
   resolveLoopinOrigin,
 } from "@browsish/control-plane/bouncer";
+import { LOOPIN_PANEL_PATH, serveLoopinPanel } from "@browsish/control-plane/loopin_panel";
 import {
   INSTANCE_ID_RE,
   isSite,
@@ -1139,6 +1140,18 @@ export class GcpControlPlaneRouter {
       if (mode !== "rw" || isTabLink) return finalize(new Response("Forbidden\n", { status: 403 }));
       const snapshot = await this.instances.takeLiveSnapshot(instanceId, "manual");
       return finalize(Response.json({ ok: true, snapshot }));
+    }
+
+    if (innerPath === LOOPIN_PANEL_PATH) {
+      const bouncer = bouncerClientFor(this.config, origin);
+      const res = await serveLoopinPanel(request, {
+        loopinOrigin: resolveLoopinOrigin(this.config, origin, bouncer.privateApp),
+        isOwner: isOwner && user !== null && mode === "rw" && !isTabLink,
+        origin,
+        bouncer,
+        callBrowser: (change) => this.instances.callLoopin(instanceId, change),
+      });
+      return finalize(res);
     }
 
     if (innerPath === SHARE_LINKS_PATH && request.method === "GET") {

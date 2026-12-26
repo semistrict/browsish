@@ -9,6 +9,7 @@
 
 import fs from "node:fs/promises";
 import path from "node:path";
+import { evaluateInTarget } from "./cdp-evaluate.mjs";
 import { zipDirectory } from "./zip.mjs";
 
 const EXT_ID = {
@@ -389,31 +390,7 @@ async function evaluateViaBrowsishCdp(deps, tabId, expression) {
   base.protocol = base.protocol === "https:" ? "wss:" : "ws:";
   base.pathname = `${base.pathname.replace(/\/+$/, "")}/api/tabs/${tabId}/cdp`;
   if (deps.config.authToken) base.searchParams.set("token", deps.config.authToken);
-  const ws = new WebSocket(base.toString());
-  await new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve, { once: true });
-    ws.addEventListener("error", () => reject(new Error("CDP connection failed")), { once: true });
-  });
-  try {
-    const reply = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Runtime.evaluate timed out")), 30_000);
-      ws.addEventListener("message", (ev) => {
-        const msg = JSON.parse(typeof ev.data === "string" ? ev.data : Buffer.from(ev.data).toString("utf8"));
-        if (msg.id === 1) {
-          clearTimeout(timer);
-          resolve(msg);
-        }
-      });
-      ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } }));
-    });
-    if (reply.error) throw new Error(reply.error.message);
-    if (reply.result?.exceptionDetails) {
-      throw new Error(reply.result.exceptionDetails.exception?.description || reply.result.exceptionDetails.text);
-    }
-    return reply.result?.result?.value;
-  } finally {
-    ws.close();
-  }
+  return evaluateInTarget(base.toString(), expression);
 }
 
 async function findServiceWorker(context, extensionId, timeoutMs = 5000) {

@@ -5,8 +5,8 @@ import http from "node:http";
 import fs from "node:fs/promises";
 import { createReadStream } from "node:fs";
 
-import { callTool, config, listTools, resetConnection } from "./bridge.mjs";
-import { createLoopinAuthStore, handleLoopinAuthRequest } from "./loopin-auth.mjs";
+import { browsishFetch, callTool, config, listTools, resetConnection } from "./bridge.mjs";
+import { callLoopin, handleLoopinRequest } from "./loopin.mjs";
 import {
   abortVideoRecording,
   completedRecordings,
@@ -18,7 +18,6 @@ import {
 const PORT = Number(process.env.BROWSISH_MCP_PORT || 4748);
 const HOST = process.env.BROWSISH_MCP_HOST || "0.0.0.0";
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
-const loopinAuthStore = createLoopinAuthStore(process.env.BROWSISH_LOOPIN_AUTH_JSON);
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -68,18 +67,13 @@ const httpServer = http.createServer(async (req, res) => {
       return;
     }
 
-    if (url.pathname === "/loopin-auth") {
-      const result = await handleLoopinAuthRequest({
+    if (url.pathname === "/loopin") {
+      const result = await handleLoopinRequest({
         method: req.method || "GET",
         headers: req.headers,
         readBody: () => readJsonBody(req),
-        store: loopinAuthStore,
+        call: (change) => callLoopin({ config, browsishFetch }, change),
       });
-      if (result.status === 204 || result.body === null) {
-        res.writeHead(result.status, { "Cache-Control": "no-store" });
-        res.end();
-        return;
-      }
       sendJson(res, result.status, result.body);
       return;
     }

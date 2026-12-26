@@ -65,6 +65,27 @@ export interface IframePermissionsPopupBridge {
   requestOrigin(pattern: string): Promise<boolean>;
 }
 
+/** What a popup shows while its host has the agent signed out, and the way to sign it in. */
+export interface HostAccountOffer {
+  title: string;
+  text: string;
+  actionLabel: string;
+  /** Runs from the click on the action; the popup re-renders once it settles. */
+  act(): Promise<void>;
+}
+
+/**
+ * Popup bridge for agents their host signs in (`BrowserPlatform.hostAccount`). It takes the place
+ * of loopin's own sign-in, and leaves out local mode, encryption and pairing, which such agents
+ * do not have.
+ */
+export interface HostAccountPopupBridge {
+  /** What to offer now; asked on each render while the agent is signed out. */
+  offer(): HostAccountOffer;
+  /** Signs the agent out, so it shares nothing. */
+  turnOff(): Promise<void>;
+}
+
 /** What the page showing the popup provides (Chrome: the action popup; Mac: a popover web view). */
 export interface PopupHost {
   /** URL of the 48px loopin icon shown in the header, resolvable from the popup page. */
@@ -83,6 +104,10 @@ export interface PopupHost {
   onStateChanged(listener: () => void): void;
   /** Request one site synchronously from the user's Allow click. Chrome can dismiss the popup during confirmation. */
   requestSiteAccess?(site: string): Promise<boolean>;
+  /** Set where the host signs the agent in with its own account. */
+  hostAccount?: HostAccountPopupBridge;
+  /** Optional (Browsish): the tab's ID for CLIs that reach the browser without loopin's relay. */
+  directShareId?(tab: TabInfo): string | null;
   /** Optional (Chrome extension): enables persistent per-site host access toggle for shared tabs. */
   sitePermissions?: SitePermissionsPopupBridge;
   /** Optional (Chrome extension): enables the "Open in Browsish" handoff row for shared tabs. */

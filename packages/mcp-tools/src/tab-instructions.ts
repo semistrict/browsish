@@ -1,4 +1,9 @@
-import { DEFAULT_LOCAL_RELAY_PORT, DEFAULT_LOOPIN_ORIGIN } from "@loopin/protocol";
+import {
+  DEFAULT_LOCAL_RELAY_PORT,
+  DEFAULT_LOOPIN_ORIGIN,
+  formatTabShareId,
+  parseTabShareId,
+} from "@loopin/protocol";
 import { CLI_FROM_SOURCE } from "./cli-setup";
 import { loopinSkill } from "./skills";
 
@@ -8,6 +13,14 @@ export interface TabInstructionsOptions {
   local?: boolean;
   /** Optional custom loopback port when rendering local instructions from a remote doc URL. */
   localPort?: number;
+  /** For a tab in Browsish, whose built-in Loopin has no encryption: its ID in the CLI's own Browsish access. */
+  browsishShareId?: string;
+}
+
+/** The CLI's ID for the tab in a link copied in Browsish (`?browsish=b19`). */
+export function browsishShareIdQuery(searchParams: URLSearchParams): string | undefined {
+  const ref = parseTabShareId(searchParams.get("browsish") ?? "");
+  return ref ? formatTabShareId(ref.browserPrefix, ref.tabId) : undefined;
 }
 
 export function isE2eeOnlyQuery(searchParams: URLSearchParams): boolean {
@@ -110,6 +123,23 @@ function resolveLocalOrigin(origin: string, localPort?: number): string {
   return `http://127.0.0.1:${port}`;
 }
 
+function browsishTabInstructions(origin: string, shareId: string, cliShareId: string): string {
+  const base = origin.replace(/\/+$/, "");
+  return [
+    "# loopin shared browser tab (Browsish)",
+    "",
+    "This tab is in Browsish, the user's cloud browser. The user turned loopin on there, so agents on their account may use every tab in it. This connection is not end-to-end encrypted.",
+    "",
+    "Use whichever you have. The two give the tab different IDs:",
+    "",
+    `- **loopin's hosted MCP server** (\`${base}/mcp\`, Streamable HTTP, sign in with the user's account): call \`browser_snapshot\` with \`{"tab":"${shareId}"}\`.`,
+    `- **The \`loopin\` CLI or its local stdio MCP (\`loopin mcp\`)**, which reach Browsish directly: \`loopin snapshot --tab ${cliShareId}\`. With Node 22+, \`npx -y @semistrict/loopin\` runs it. Sign in once with \`loopin login\`. If that ID is not found, \`loopin tabs\` lists the current ones.`,
+    "",
+    `Read the [full guide](${base}/skill.md) once per session. Use clear \`--element\` labels.`,
+    "",
+  ].join("\n");
+}
+
 export function renderTabInstructionsMarkdown(
   origin: string,
   shareId: string,
@@ -138,6 +168,8 @@ export function renderTabInstructionsMarkdown(
       "",
     ].join("\n");
   }
+
+  if (options.browsishShareId) return browsishTabInstructions(origin, shareId, options.browsishShareId);
 
   const skillUrl = `${origin.replace(/\/+$/, "")}/skill.md${options.e2eeOnly ? "?e2ee=1" : ""}`;
   return [

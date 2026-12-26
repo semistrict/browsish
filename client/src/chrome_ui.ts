@@ -1,4 +1,5 @@
 import type { TabInfo } from "./bvs/types";
+import { LOOPIN_EXTENSION_ID, LoopinPanel } from "./loopin_panel";
 import type { RemoteView, RemoteViewEvent } from "./remote_view";
 import { ExtensionSurfaces } from "./surfaces";
 import { createTabIconElement } from "./tab_sidebar";
@@ -229,6 +230,7 @@ export class ChromeUiController {
   private pushSupported = false;
   private pushSubscribed = false;
   private readonly surfaces: ExtensionSurfaces;
+  private readonly loopin: LoopinPanel;
   private extensionLogs = new Map<string, ExtensionLogEntry[]>();
   private openLogPanels = new Set<string>();
   private refreshExtensionsTimer: number | null = null;
@@ -288,6 +290,7 @@ export class ChromeUiController {
     this.mobileFwdBtn = document.getElementById("m-btn-fwd") as HTMLButtonElement | null;
     this.wakeOverlay = new WakeOverlay(document.getElementById("wake-overlay"));
     this.surfaces = this.createSurfaces();
+    this.loopin = this.createLoopinPanel();
 
     if (bareMode) return;
 
@@ -512,6 +515,28 @@ export class ChromeUiController {
     );
   }
 
+  private createLoopinPanel(): LoopinPanel {
+    const content = document.getElementById("viewport-wrap");
+    return new LoopinPanel({
+      apiPath,
+      anchor: () => this.popupAnchor(LOOPIN_EXTENSION_ID),
+      contentArea: () => content?.getBoundingClientRect() ?? new DOMRect(0, 0, innerWidth, innerHeight),
+      iconUrl: () => {
+        const ext = this.extensions.find((e) => e.id === LOOPIN_EXTENSION_ID);
+        return ext?.icon_data_url || ext?.action?.icon_data_url || null;
+      },
+      activeTab: () => this.cb.getTabs().find((t) => t.tabId === this.cb.getActiveTabId()) ?? null,
+      selectTab: (tabId) => this.cb.tabSelect(tabId),
+      focusPage: () => this.cb.focusPage(),
+      onAvailabilityChanged: () => this.renderExtensionStrip(),
+    });
+  }
+
+  /** Whether `ext` is the Loopin built into the browser, whose panel this client draws. */
+  private isBuiltInLoopin(ext: ExtensionRecord): boolean {
+    return ext.id === LOOPIN_EXTENSION_ID && !ext.action?.popup_url;
+  }
+
   /**
    * The toolbar button a popup hangs from: its extension's action, else the extensions
    * menu (as Chrome anchors popups of unpinned extensions).
@@ -686,6 +711,7 @@ export class ChromeUiController {
       this.connectEventsWs();
     }
     this.surfaces.setPaused(paused);
+    if (paused) this.loopin.close(false);
   }
 
   private connectEventsWs(): void {
@@ -1227,6 +1253,9 @@ export class ChromeUiController {
       const data = (await res.json()) as { extensions?: ExtensionRecord[] };
       this.extensions = Array.isArray(data.extensions) ? data.extensions : [];
       this.renderExtensionStrip();
+      if (!this.loopin.available && this.extensions.some((e) => e.enabled && this.isBuiltInLoopin(e))) {
+        void this.loopin.probe();
+      }
       if (this.drawerOpen && this.drawerTab === "extensions") {
         this.renderDrawerBody();
       }
@@ -1241,7 +1270,12 @@ export class ChromeUiController {
     // Hide Browsish's internal background WebAuthn bridge from the user toolbar.
     const HIDDEN_SYSTEM_EXTENSIONS = new Set(["iagklnaimhfefaiehblgbfcebkpllaom"]);
     const withAction = this.extensions.filter(
-      (e) => e.enabled && !e.is_component && e.action && !HIDDEN_SYSTEM_EXTENSIONS.has(e.id),
+      (e) =>
+        e.enabled &&
+        !e.is_component &&
+        e.action &&
+        !HIDDEN_SYSTEM_EXTENSIONS.has(e.id) &&
+        (this.loopin.available || !this.isBuiltInLoopin(e)),
     );
     // Pinned actions first, as in Chrome's toolbar.
     withAction.sort((a, b) => Number(Boolean(b.action?.pinned)) - Number(Boolean(a.action?.pinned)));
@@ -1286,6 +1320,10 @@ export class ChromeUiController {
    * the action of the popup that is showing closes it.
    */
   private async clickExtensionAction(ext: ExtensionRecord): Promise<void> {
+    if (this.isBuiltInLoopin(ext)) {
+      this.loopin.toggle();
+      return;
+    }
     if (this.surfaces.popupExtensionId() === ext.id) {
       this.surfaces.dismissPopup(true);
       return;
@@ -1819,7 +1857,7 @@ export class ChromeUiController {
     );
     if (ext.enabled && ext.action) {
       row.append(
-        this.drawerButton(ext.action.popup_url ? "Open popup" : "Click action", () => {
+        this.drawerButton(ext.action.popup_url || this.isBuiltInLoopin(ext) ? "Open popup" : "Click action", () => {
           this.closeDrawer();
           void this.clickExtensionAction(ext);
         }),

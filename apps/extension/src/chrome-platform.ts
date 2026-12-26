@@ -8,7 +8,6 @@ import {
   type BrowserPlatform,
   type BrowsishHandoffProgress,
   type BrowsishWebAuthResult,
-  type DelegatedSession,
   type HostDistribution,
   type PageScripting,
   type TabDescriptor,
@@ -207,77 +206,9 @@ export const BROWSISH_EMBEDDED_DISTRIBUTION: HostDistribution = {
   usesBackendUpgradePrompt: false,
 };
 
-export const DEFAULT_BROWSISH_EXTERNAL_AUTH_URL = "http://127.0.0.1:4748/loopin-auth";
-
 export interface ChromePlatformOptions {
   /** Built for and loaded inside Browsish's cloud Chromium container. */
   embeddedBrowsish?: boolean;
-  /** Local container endpoint serving the user's delegated Loopin Bouncer token. */
-  externalAuthUrl?: string;
-}
-
-function createBrowsishExternalAuth(
-  authUrl: string,
-): NonNullable<BrowserPlatform["externalAuth"]> {
-  return {
-    async fetchSession(): Promise<DelegatedSession | null> {
-      try {
-        const response = await fetch(authUrl, { cache: "no-store" });
-        if (!response.ok || response.status === 204) return null;
-        const body = (await response.json()) as {
-          user?: unknown;
-          accessToken?: unknown;
-          expiresAt?: unknown;
-        };
-        if (
-          !body ||
-          typeof body.accessToken !== "string" ||
-          !body.accessToken ||
-          typeof body.expiresAt !== "number" ||
-          body.expiresAt <= Date.now() + 5_000 ||
-          !body.user ||
-          typeof body.user !== "object"
-        ) {
-          return null;
-        }
-        const rawUser = body.user as Record<string, unknown>;
-        const sub =
-          typeof rawUser.sub === "string"
-            ? rawUser.sub
-            : typeof rawUser.id === "string"
-              ? rawUser.id
-              : "";
-        if (!sub) return null;
-        const roles = Array.isArray(rawUser.roles)
-          ? rawUser.roles.filter((r): r is string => typeof r === "string")
-          : ["member"];
-        const permissions = Array.isArray(rawUser.permissions)
-          ? rawUser.permissions.filter((p): p is string => typeof p === "string")
-          : [];
-        const appRole = rawUser.appRole === "admin" ? "admin" : "member";
-        return {
-          kind: "delegated",
-          user: {
-            sub,
-            ...(typeof rawUser.email === "string" ? { email: rawUser.email } : {}),
-            ...(typeof rawUser.name === "string" ? { name: rawUser.name } : {}),
-            ...(typeof rawUser.avatarUrl === "string" ? { avatarUrl: rawUser.avatarUrl } : {}),
-            role: typeof rawUser.role === "string" ? rawUser.role : "member",
-            roles,
-            permissions,
-            appRole,
-            isAdmin: rawUser.isAdmin === true || appRole === "admin",
-            waitlisted: rawUser.waitlisted === true,
-            act: null,
-          },
-          accessToken: body.accessToken,
-          expiresAt: body.expiresAt,
-        };
-      } catch {
-        return null;
-      }
-    },
-  };
 }
 
 function storageArea(area: chrome.storage.StorageArea): BrowserPlatform["storage"] {
@@ -309,7 +240,6 @@ async function closeChromeTab(tabId: number): Promise<void> {
 
 export function createChromePlatform(options: ChromePlatformOptions = {}): BrowserPlatform {
   const embeddedBrowsish = options.embeddedBrowsish === true;
-  const externalAuthUrl = options.externalAuthUrl ?? DEFAULT_BROWSISH_EXTERNAL_AUTH_URL;
   const chromeScripting = createChromeScripting(!embeddedBrowsish);
 
   return {
@@ -320,7 +250,7 @@ export function createChromePlatform(options: ChromePlatformOptions = {}): Brows
     tabAccess: embeddedBrowsish ? "permanent" : "activeTab",
     tabSharing: embeddedBrowsish ? "everyTab" : "chosen",
     evaluateSnapshot,
-    ...(embeddedBrowsish ? { externalAuth: createBrowsishExternalAuth(externalAuthUrl) } : {}),
+    ...(embeddedBrowsish ? { hostAccount: true } : {}),
 
     storage: storageArea(chrome.storage.local),
     sessionStorage: storageArea(chrome.storage.session),

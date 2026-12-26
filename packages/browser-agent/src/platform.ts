@@ -15,7 +15,7 @@ import type {
 import type { AgentRequest, AgentResponse, BrowsishHandoffProgress } from "./agent-api";
 import type { EvaluationSnapshot, EvaluationOutput, EvaluationBridge } from "./page/evaluation-snapshot";
 import type { ToolbarVisualState } from "./state/activity";
-import type { DelegatedSession, PendingDeviceLogin, TabDescriptor } from "./state/store";
+import type { PendingDeviceLogin, TabDescriptor } from "./state/store";
 
 export type Unsubscribe = () => void;
 
@@ -343,12 +343,11 @@ export interface BrowserPlatform {
   /** Optional notification fired when a device login starts (e.g. so a CLI can print code & URL). */
   onDeviceLoginStarted?(pending: PendingDeviceLogin): void;
   /**
-   * Optional (embedded hosts like Browsish): supplies a host-managed delegated Bouncer session so
-   * the agent signs in automatically to the host's account without a separate device login.
+   * Set on hosts that sign the agent in with their own account (Browsish), through
+   * `Agent.setHostSession`. The agent then has no sign-in, local mode, pairing or end-to-end
+   * encryption of its own, and needs `sessionStorage` to keep the host's token off the disk.
    */
-  readonly externalAuth?: {
-    fetchSession(): Promise<DelegatedSession | null>;
-  };
+  readonly hostAccount?: true;
   /** Maps an error thrown by this platform's tab, scripting or capture calls to a command error. */
   classifyError(err: unknown): CommandError;
   /** Whether `err` came from a document being replaced mid-call, so a retry after load may work. */

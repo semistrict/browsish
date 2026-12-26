@@ -26,7 +26,7 @@ const STATE: AgentStateSnapshot = {
   browserName: "Chrome",
   tabAccess: "activeTab",
   tabSharing: "chosen",
-  session: { token: "legacy", refreshAt: Math.floor(Date.now() / 1000) + 3600 } as AgentStateSnapshot["session"],
+  session: { expiresAt: Date.now() + 3_600_000 },
   pendingDeviceLogin: null,
   attachedTabs: [
     { tabId: 12, windowId: 2, url: "https://dashboard.stripe.com/", title: "Stripe", activeTabGranted: true },

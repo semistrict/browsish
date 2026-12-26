@@ -14,7 +14,7 @@ import type {
   AgentStateSnapshot,
   BrowsishHandoffProgress,
 } from "../agent-api";
-import { isAgentActive, isDeviceSession } from "../state/store";
+import { isAgentActive, isDeviceSession, sessionExpiresAt } from "../state/store";
 import type { BrowsishHandoff } from "./browsish";
 import type { Connection } from "./connection";
 import type { AgentContext } from "./context";
@@ -25,9 +25,13 @@ import type { SharedTabs } from "./shared-tabs";
 
 const PAIRING_TTL_MS = 5 * 60_000;
 
+/** Requests of a popup with its own sign-in, which an agent its host signs in refuses. */
+const OWN_ACCOUNT_REQUEST = /^(auth|local|cloud|pair|browsish)_|^set_e2ee_only$/;
+
 export interface RequestHandler {
   handle(request: AgentRequest): Promise<AgentResponse>;
   snapshot(): Promise<AgentStateSnapshot>;
+  signOut(): Promise<void>;
 }
 
 export function createRequestHandler(
@@ -49,7 +53,7 @@ export function createRequestHandler(
     requestedHandoff?: BrowsishHandoffProgress | null,
   ): Promise<AgentStateSnapshot> => {
     const state = await store.read();
-    const { pendingPairing, browsishSession, ...rest } = state;
+    const { pendingPairing, browsishSession, session: liveSession, ...rest } = state;
 
     let browserFingerprint: string | null = null;
     let activePairing: ActivePairingSnapshot | null = null;
@@ -93,6 +97,7 @@ export function createRequestHandler(
       tabAccess: platform.tabAccess,
       tabSharing: platform.tabSharing,
       ...rest,
+      session: liveSession && { expiresAt: sessionExpiresAt(liveSession) },
       browserPrefix: effectivePrefix,
       wsStatus: connection.status,
       lastError: ctx.lastError,
@@ -216,6 +221,9 @@ export function createRequestHandler(
 
   /** Performs the request's side effects; optionally returns a specific handoff progress for the snapshot. */
   const perform = async (request: AgentRequest): Promise<BrowsishHandoffProgress | null | undefined> => {
+    if (platform.hostAccount && OWN_ACCOUNT_REQUEST.test(request.type)) {
+      throw new Error(`${platform.browserName} signs loopin in with its own account.`);
+    }
     switch (request.type) {
       case "get_state": {
         await deviceLogin.resumeIfPending();
@@ -353,6 +361,7 @@ export function createRequestHandler(
 
   return {
     snapshot,
+    signOut,
     async handle(request) {
       try {
         const requestedHandoff = await perform(request);

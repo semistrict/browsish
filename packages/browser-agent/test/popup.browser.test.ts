@@ -66,26 +66,7 @@ function snapshot(overrides: Partial<AgentStateSnapshot>): AgentStateSnapshot {
     browserName: "Chrome",
     tabAccess: "activeTab",
     tabSharing: "chosen",
-    session: {
-      kind: "device",
-      accessToken: "bat_test",
-      refreshToken: "brt_test",
-      expiresAt: Date.now() + 300_000,
-      deviceCert: "mock.device.cert",
-      deviceId: "dev_browser_1",
-      deviceCertExp: Math.floor(Date.now() / 1000) + 86400,
-      fingerprint: "3f9a-1c07-b2e4-90dd-5a61",
-      user: {
-        sub: "u1",
-        role: "member",
-        roles: ["member"],
-        permissions: [],
-        appRole: "member",
-        isAdmin: false,
-        waitlisted: false,
-        act: null,
-      },
-    },
+    session: { expiresAt: Date.now() + 300_000 },
     pendingDeviceLogin: null,
     attachedTabs: [],
     browserPrefix: BROWSER_PREFIX,
@@ -106,6 +87,8 @@ function snapshot(overrides: Partial<AgentStateSnapshot>): AgentStateSnapshot {
 interface Scenario {
   state: AgentStateSnapshot;
   activeTab: TabInfo;
+  /** Signs the agent in with the host's account and mounts the popup in a shadow root, as Browsish does. */
+  hostAccount?: true;
 }
 
 /**
@@ -137,7 +120,26 @@ function installHostStub(scenario: Scenario): void {
       w.__closeCount += 1;
     },
     onStateChanged: () => undefined,
+    ...(scenario.hostAccount
+      ? {
+          directShareId: (tab: { tabId: number }) => `b${tab.tabId}`,
+          hostAccount: {
+            offer: () => ({
+              title: "Share this browser",
+              text: "Uses your Browsish sign-in.",
+              actionLabel: "Turn on",
+              act: async () => {
+                scenario.state.session = { expiresAt: Date.now() + 3_600_000 };
+              },
+            }),
+            turnOff: async () => {
+              scenario.state.session = null;
+            },
+          },
+        }
+      : {}),
   };
+  (window as unknown as { __popupInShadow: boolean }).__popupInShadow = scenario.hostAccount === true;
 }
 
 let outDir: string;
@@ -200,6 +202,55 @@ const sharingWithOthers: Scenario = {
     ],
   }),
 };
+
+describe("popup of an agent its host signs in", () => {
+  const scenario = (session: AgentStateSnapshot["session"]): Scenario => ({
+    hostAccount: true,
+    activeTab: ACTIVE_TAB,
+    state: snapshot({
+      browserName: "Browsish",
+      tabAccess: "permanent",
+      tabSharing: "everyTab",
+      session,
+      attachedTabs: [{ tabId: 11, windowId: 1, url: ACTIVE_TAB.url, title: ACTIVE_TAB.title, activeTabGranted: true }],
+    }),
+  });
+
+  it("turns on and off with the host's account, offering no sign-in, local mode or encryption", async () => {
+    const page = await openPopup(scenario(null), "light", "host-off");
+    expect(await page.locator("#host-offer-title").textContent()).toBe("Share this browser");
+    expect(await page.locator("#login-btn").isVisible()).toBe(false);
+    expect(await page.locator("#local-btn").isVisible()).toBe(false);
+
+    await page.locator("#host-offer-btn").click();
+    await page.locator("#view-signed-in:not(.hidden)").waitFor();
+    expect(await page.locator("#mode-switch").isVisible()).toBe(false);
+    expect(await page.locator("#e2ee-section").isVisible()).toBe(false);
+    expect(await page.locator("#current-hint").textContent()).toContain("Every Browsish tab is shared");
+
+    expect(await page.locator("#logout-btn").textContent()).toBe("Turn off");
+    await page.locator("#logout-btn").click();
+    await page.locator("#host-offer").waitFor();
+    await page.close();
+  });
+
+  it("keeps its styles in its shadow root and puts the direct tab ID in the link", async () => {
+    const page = await openPopup(scenario({ expiresAt: Date.now() + 3_600_000 }), "dark", "host-on");
+    const styles = await page.evaluate(() => ({
+      page: getComputedStyle(document.body).backgroundColor,
+      popup: getComputedStyle(document.querySelector("#popup")!).backgroundColor,
+      width: document.querySelector("#popup")!.getBoundingClientRect().width,
+    }));
+    expect(styles).toEqual({ page: "rgba(0, 0, 0, 0)", popup: "rgb(27, 27, 29)", width: 320 });
+
+    await page.locator("#copy-btn").click();
+    await expect.poll(() => closeCount(page)).toBe(1);
+    expect(await page.evaluate(() => (window as unknown as { __clipboard: string[] }).__clipboard)).toEqual([
+      `[I have shared a tab with loopin](${BACKEND}/tab/${SHARE_ID}?browsish=b11)`,
+    ]);
+    await page.close();
+  });
+});
 
 describe("popup", () => {
   it.each(["light", "dark"] as const)("follows the %s color scheme", async (scheme) => {

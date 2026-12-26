@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@bouncer/client": "^0.22.0",
+    "@loopin/browser-agent": "workspace:*",
     "canvaskit-wasm": "^0.42.0",
     "fzstd": "^0.1.1"
   },

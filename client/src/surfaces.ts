@@ -4,6 +4,7 @@
 // to make room. Each surface streams over a connection of its own (`/ws/surface`), so the
 // page keeps streaming underneath and other viewers keep their own view of it.
 
+import { bubblePlace } from "./bubble";
 import { CURSOR_CSS, type TabInfo } from "./bvs/types";
 import { ClickCounter, keyText, modifiersFromEvent, REMOTE_EDIT_CODES, wireButton } from "./input";
 import type { RemoteView, RemoteViewEvent } from "./remote_view";
@@ -35,10 +36,6 @@ export interface SurfaceHost {
 
 /** Chrome's side panel width, until the panel's first frame says otherwise. */
 const SIDE_PANEL_DEFAULT_WIDTH = 320;
-/** Space kept between a popup and the window edges. */
-const POPUP_MARGIN = 8;
-/** Gap between a popup and the bottom of its toolbar button. */
-const POPUP_ANCHOR_GAP = 4;
 const NO_ZOOM = { scale: 1, panX: 0, panY: 0 };
 
 interface SurfaceEvents {
@@ -312,25 +309,12 @@ class PopupBubble {
   layout(): void {
     const scene = this.surface.scene;
     if (!scene) return;
-    const viewW = document.documentElement.clientWidth;
-    const viewH = window.innerHeight;
-    const anchorRect = this.host.popupAnchor(this.extensionId)?.getBoundingClientRect();
-    const anchor = anchorRect && anchorRect.width > 0 ? anchorRect : null;
-    const content = this.host.contentArea();
-    const top = anchor
-      ? Math.round(anchor.bottom + POPUP_ANCHOR_GAP)
-      : Math.round(content.top + POPUP_MARGIN);
-    const scale = Math.min(
-      1,
-      (viewW - 2 * POPUP_MARGIN) / scene.w,
-      (viewH - top - POPUP_MARGIN) / scene.h,
-    );
+    const place = bubblePlace(this.host.popupAnchor(this.extensionId), this.host.contentArea());
+    const scale = Math.min(1, place.maxWidth / scene.w, place.maxHeight / scene.h);
     const w = Math.max(1, Math.round(scene.w * scale));
     const h = Math.max(1, Math.round(scene.h * scale));
-    const preferredLeft = anchor ? anchor.right - w : content.right - POPUP_MARGIN - w;
-    const left = Math.max(POPUP_MARGIN, Math.min(Math.round(preferredLeft), viewW - POPUP_MARGIN - w));
-    this.el.style.left = `${left}px`;
-    this.el.style.top = `${top}px`;
+    this.el.style.left = `${place.leftFor(w)}px`;
+    this.el.style.top = `${place.top}px`;
     this.surface.setBox(w, h);
   }
 
