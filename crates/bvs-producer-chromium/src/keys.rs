@@ -4,6 +4,12 @@
 //! `code`/`key`/`text`: a `.` sent with VK 0x2E is treated as Delete and the character is lost.
 //! Every printable key therefore needs its real Windows virtual-key code.
 
+/// What a key press types: the client's `text`, and for Enter, which no client gives a text, a
+/// carriage return. Without one Chromium only sees the key go down, and adds no line to a text area.
+pub(crate) fn typed_text<'a>(key: &str, text: &'a str) -> &'a str {
+    if text.is_empty() && key == "Enter" { "\r" } else { text }
+}
+
 /// Windows virtual-key code for a DOM key event, or 0 when the key has none (e.g. non-ASCII
 /// text from a soft keyboard, which Chromium inserts from `text` alone).
 ///
@@ -220,6 +226,13 @@ mod tests {
         // AZERTY: the `KeyQ` position types "a"; the virtual key follows the physical key.
         assert_eq!(virtual_key_code("KeyQ", "a"), 0x51);
         assert_eq!(virtual_key_code("Delete", "Delete"), VK_DELETE);
+    }
+
+    #[test]
+    fn enter_types_a_new_line() {
+        assert_eq!(typed_text("Enter", ""), "\r");
+        assert_eq!(typed_text("a", "a"), "a");
+        assert_eq!(typed_text("Tab", ""), "");
     }
 
     #[test]

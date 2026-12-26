@@ -31,7 +31,7 @@ use cdp::Cdp;
 pub use display::BrowserDisplay;
 use font_subsetter::FontSubsetter;
 use futures_util::{SinkExt, StreamExt};
-use keys::{cdp_modifiers, virtual_key_code};
+use keys::{cdp_modifiers, typed_text, virtual_key_code};
 use oopif::OopifComposer;
 use serde_json::{Value, json};
 pub use session_sink::{ClientKnownResources, PageScope, SessionSink, SubscriberFilter};
@@ -1938,6 +1938,7 @@ impl ChromiumSession {
                     }
                 }
                 let vk = virtual_key_code(&code, &key);
+                let text = typed_text(&key, &text);
                 let event_type = match kind {
                     KeyKind::Down => {
                         if text.is_empty() || has_cmd_or_ctrl {
