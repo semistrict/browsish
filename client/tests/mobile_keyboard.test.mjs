@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { tapsEditor } from "../src/renderer/editable_tap.ts";
+import { preserveKeyboardFocus, tapsEditor } from "../src/renderer/editable_tap.ts";
 import { TouchController } from "../src/renderer/touch.ts";
 import { CURSOR_REGION_EDITABLE } from "../src/bvs/types.ts";
 
@@ -49,4 +49,21 @@ test("zoomed text taps run within the gesture while ordinary double taps reset z
   assert.deepEqual(events, [1, 2]);
   tap(300);
   assert.deepEqual(events, [1, 2, "reset"]);
+});
+
+test("iOS cannot focus the canvas with a follow-up click after opening the keyboard", (t) => {
+  const canvas = new EventTarget();
+  const input = {};
+  globalThis.document = { activeElement: canvas };
+  t.after(() => delete globalThis.document);
+  preserveKeyboardFocus(canvas, input);
+  function endTouch() {
+    const event = new Event("touchend", { cancelable: true });
+    if (canvas.dispatchEvent(event)) document.activeElement = canvas;
+    return event.defaultPrevented;
+  }
+  assert.equal(endTouch(), false);
+  document.activeElement = input;
+  assert.equal(endTouch(), true);
+  assert.equal(document.activeElement, input);
 });

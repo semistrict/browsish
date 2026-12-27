@@ -17,7 +17,7 @@ import {
   type SelectOptionItem,
   type TabInfo,
 } from "./bvs/types";
-import { tapsEditor } from "./renderer/editable_tap";
+import { preserveKeyboardFocus, tapsEditor } from "./renderer/editable_tap";
 import { TouchController, ViewZoomController, type ViewZoomState } from "./renderer/touch";
 import { shouldUseOffscreenWorker } from "./renderer/tile_cache";
 import {
@@ -3259,6 +3259,7 @@ async function boot() {
     }
   };
   if (mobileKbd) {
+    preserveKeyboardFocus(canvas, mobileKbd);
     let isMobileComposing = false;
     mobileKbd.addEventListener("compositionstart", () => {
       isMobileComposing = true;

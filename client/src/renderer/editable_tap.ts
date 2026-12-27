@@ -33,3 +33,15 @@ export function tapsEditor(
   }
   return false;
 }
+
+// iOS sends a compatibility click after pointerup even when the pointer
+// events were canceled. It focuses the canvas and closes the keyboard.
+export function preserveKeyboardFocus(canvas: HTMLCanvasElement, input: HTMLInputElement): void {
+  canvas.addEventListener(
+    "touchend",
+    (event) => {
+      if (event.cancelable && document.activeElement === input) event.preventDefault();
+    },
+    { passive: false },
+  );
+}
