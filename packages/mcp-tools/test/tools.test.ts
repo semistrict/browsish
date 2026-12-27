@@ -8,9 +8,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   type BrowserToolsOptions,
   type SharedTabsListing,
+  formatAccessGranted,
   formatAccessRevoked,
   formatCommandOutcome,
   formatSharedTabs,
+  formatStopped,
   registerBrowserTools,
   textResult,
 } from "../src/index";
@@ -46,6 +48,14 @@ async function connect(overrides: Partial<BrowserToolsOptions> = {}) {
             result: {
               type: "access_revoked", site: command.site, removedGrants: ["*://a.test/*"], unsharedTabs: ["k3"],
               remaining: { savedGrants: [], sharedTabs: ["k4"] },
+            },
+          };
+        }
+        if (command.type === "browser_stop_site") {
+          return {
+            ok: true,
+            result: {
+              type: "stopped", site: command.site, stoppedTabs: ["k3"], unsharedTabs: ["k3"],
             },
           };
         }
@@ -202,8 +212,28 @@ describe("registerBrowserTools", () => {
     const { client, calls } = await connect();
     const result = await client.callTool({ name: "browser_wait_for", arguments: {} });
     expect(result.isError).toBe(true);
-    expect(text(result)).toBe("Error: Either time, text, or textGone must be provided");
+    expect(text(result)).toBe("Error: Either access, time, text, or textGone must be provided");
+
+    const mixed = await client.callTool({ name: "browser_wait_for", arguments: { access: true, text: "Hi" } });
+    expect(mixed.isError).toBe(true);
+    expect(text(mixed)).toContain("access cannot be combined with text or textGone");
+
+    const tooLong = await client.callTool({ name: "browser_wait_for", arguments: { time: 120 } });
+    expect(tooLong.isError).toBe(true);
+    expect(text(tooLong)).toContain("at most 30 seconds");
+
     expect(calls).toEqual([]);
+
+    const okAccess = await client.callTool({ name: "browser_wait_for", arguments: { access: true, tab: "k4", time: 120 } });
+    expect(okAccess.isError).toBeFalsy();
+    const stoppedSite = await client.callTool({ name: "browser_stop_site", arguments: { site: "a.test", browser: "k" } });
+    expect(text(stoppedSite)).toContain("Stopped interacting with a.test");
+    await client.callTool({ name: "browser_stop_tab", arguments: { tab: "k3" } });
+    expect(calls).toEqual([
+      { command: { type: "browser_wait_for", access: true, time: 120 }, tab: "k4" },
+      { command: { type: "browser_stop_site", site: "a.test" }, browser: "k" },
+      { command: { type: "browser_stop_tab" }, tab: "k3" },
+    ]);
   });
 
   it("discovers browsers independently and only opens web URLs on a browser target", async () => {
@@ -292,12 +322,27 @@ describe("formatCommandOutcome", () => {
     });
   });
 
-  it("formats errors and done results", () => {
+  it("formats errors, stopped, access_granted, and done results", () => {
     expect(
       formatCommandOutcome({ ok: false, error: { code: "TAB_NOT_FOUND", message: "Stopped" } }),
     ).toEqual({ isError: true, content: [{ type: "text", text: "Error [TAB_NOT_FOUND]: Stopped" }] });
     expect(formatCommandOutcome({ ok: true, result: { type: "done" } })).toEqual(
       textResult("- The user can see that you are done with this tab."),
     );
+    expect(formatStopped({ type: "stopped", stoppedTabs: ["k3"], unsharedTabs: ["k3"] })).toContain(
+      "Stopped interacting with tab=k3 (unshared; overlay and badge removed, saved site access kept).",
+    );
+    expect(formatStopped({ type: "stopped", site: "github.com", stoppedTabs: [], unsharedTabs: [] })).toBe(
+      "No shared tabs were active on github.com.",
+    );
+    expect(
+      formatAccessGranted({
+        type: "access_granted",
+        shareId: "k4",
+        url: "https://github.com/settings",
+        title: "Settings",
+        grant: "saved",
+      }),
+    ).toContain("- Access: saved for github.com");
   });
 });

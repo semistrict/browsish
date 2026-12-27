@@ -1,5 +1,14 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import type { AccessRevokedResult, AgentCommandResult, BrowserInventoryReport, CommandError, ConnectedBrowser, TabGrant } from "@loopin/protocol";
+import type {
+  AccessGrantedResult,
+  AccessRevokedResult,
+  AgentCommandResult,
+  BrowserInventoryReport,
+  CommandError,
+  ConnectedBrowser,
+  StoppedResult,
+  TabGrant,
+} from "@loopin/protocol";
 
 /** Result of running one browser or tab command, however it travelled (hosted relay or E2EE CLI). */
 export type CommandOutcome =
@@ -123,6 +132,36 @@ export function formatAccessRevoked({ site, removedGrants, unsharedTabs, remaini
   ].join("\n");
 }
 
+/** What an agent stopped interacting with (overlay pill and toolbar badge removed). */
+export function formatStopped({ site, stoppedTabs, unsharedTabs }: StoppedResult): string {
+  const tabs = (ids: readonly string[]) => ids.map((id) => `tab=${id}`).join(", ");
+  if (site) {
+    if (stoppedTabs.length === 0) return `No shared tabs were active on ${site}.`;
+    const detail =
+      unsharedTabs.length > 0
+        ? "unshared; overlay and badge removed, saved site access kept"
+        : "overlay and activity badge cleared";
+    return `Stopped interacting with ${site} (${tabs(stoppedTabs)} — ${detail}).`;
+  }
+  const tabLabel = stoppedTabs.length > 0 ? tabs(stoppedTabs) : "this tab";
+  return unsharedTabs.length > 0
+    ? `Stopped interacting with ${tabLabel} (unshared; overlay and badge removed, saved site access kept).`
+    : `Stopped interacting with ${tabLabel} (overlay and activity badge cleared).`;
+}
+
+/** Summarizes granted access when no page snapshot was attached. */
+export function formatAccessGranted({ shareId, url, title, grant, note }: AccessGrantedResult): string {
+  const access = describeAccess({ url, grant });
+  const lines = [
+    `Access granted on tab=${shareId}.`,
+    ...(url ? [`- Page URL: ${url}`] : []),
+    ...(title ? [`- Page Title: ${title}`] : []),
+    ...(access ? [`- Access: ${access}`] : []),
+    ...(note ? [`- Note: ${note}`] : []),
+  ];
+  return lines.join("\n");
+}
+
 /**
  * Renders a command outcome for the agent. A snapshot is prefixed with the other shared tabs when
  * there is more than one, so the agent always knows which tab it is looking at.
@@ -179,6 +218,12 @@ export function formatCommandOutcome(
 
     case "access_revoked":
       return textResult(formatAccessRevoked(res));
+
+    case "stopped":
+      return textResult(formatStopped(res));
+
+    case "access_granted":
+      return textResult(formatAccessGranted(res));
 
     case "done":
       return textResult("- The user can see that you are done with this tab.");

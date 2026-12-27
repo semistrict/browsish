@@ -81,6 +81,7 @@ export function classifyCommand(command: PageCommand): { kind: ActivityKind; lab
         label: command.element ? `Capturing "${truncateLabel(command.element, 20)}"` : "Capturing element",
       };
     case "browser_wait_for":
+      if (command.access) return { kind: "query", label: "Waiting for access" };
       if (command.text) return { kind: "query", label: `Waiting for "${truncateLabel(command.text, 20)}"` };
       if (command.textGone) return { kind: "query", label: "Waiting for text to clear" };
       return { kind: "query", label: "Waiting" };

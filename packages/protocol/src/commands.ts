@@ -18,6 +18,14 @@ const refField = (what = "target") =>
 export const PAGE_TEXT_WAIT_MAX_SEC = 15;
 /** How long to wait for a text when the command does not say. */
 export const TEXT_WAIT_DEFAULT_SEC = 8;
+/** Default timeout when waiting for the user to grant access to a paused Chrome tab. */
+export const ACCESS_WAIT_DEFAULT_SEC = 120;
+/** Maximum timeout when waiting for the user to grant access to a paused Chrome tab. */
+export const ACCESS_WAIT_MAX_SEC = 600;
+/** Length of one browser-side long-poll slice while waiting for tab access. */
+export const ACCESS_WAIT_SLICE_MS = 15_000;
+/** Upper bound accepted by `tab:wait_access` for a single long-poll slice. */
+export const ACCESS_WAIT_SLICE_MAX_MS = 30_000;
 
 /** What a command that may lead to another page can wait for before it answers. */
 const pageTextFields = {
@@ -200,19 +208,34 @@ export const BrowserTakeScreenshotCommandSchema = z
 export const BrowserWaitForCommandSchema = z
   .object({
     type: z.literal("browser_wait_for"),
+    access: z
+      .boolean()
+      .optional()
+      .describe(
+        "Wait until the user grants access to a paused tab in Chrome, then return its page snapshot and access scope",
+      ),
     time: z
       .number()
       .min(0)
-      .max(30)
+      .max(ACCESS_WAIT_MAX_SEC)
       .optional()
       .describe(
-        "Time to wait in seconds when used alone, or timeout in seconds when combined with text/textGone (default 8s)",
+        "Time to wait in seconds when used alone (max 30), timeout for text/textGone (default 8, max 30), or timeout for access (default 120, max 600)",
       ),
     text: z.string().min(1).optional().describe("The text to wait for"),
     textGone: z.string().min(1).optional().describe("The text to wait for to disappear"),
   })
-  .refine((val) => val.time !== undefined || Boolean(val.text) || Boolean(val.textGone), {
-    message: "Either time, text, or textGone must be provided",
+  .refine(
+    (val) => val.access === true || val.time !== undefined || Boolean(val.text) || Boolean(val.textGone),
+    {
+      message: "Either access, time, text, or textGone must be provided",
+    },
+  )
+  .refine((val) => val.access !== true || (!val.text && !val.textGone), {
+    message: "access cannot be combined with text or textGone",
+  })
+  .refine((val) => val.access === true || val.time === undefined || val.time <= 30, {
+    message: "time must be at most 30 seconds unless waiting for access",
   });
 
 /** The page overlay, popup and toolbar tooltip show it whole, so it has to stay short. */
@@ -263,6 +286,14 @@ export const BrowserUnshareTabCommandSchema = z.object({
   type: z.literal("browser_unshare_tab"),
 });
 
+/**
+ * Finishes interacting with the tab it targets: removes the on-page pill and toolbar badge
+ * immediately, and stops sharing the tab in Chrome while keeping any saved site grant.
+ */
+export const BrowserStopTabCommandSchema = z.object({
+  type: z.literal("browser_stop_tab"),
+});
+
 export const TabCommandSchema = z.discriminatedUnion("type", [
   BrowserSnapshotCommandSchema,
   BrowserClickCommandSchema,
@@ -281,17 +312,25 @@ export const TabCommandSchema = z.discriminatedUnion("type", [
   BrowserDoneCommandSchema,
   BrowserCloseTabCommandSchema,
   BrowserUnshareTabCommandSchema,
+  BrowserStopTabCommandSchema,
 ]);
 
 export type TabCommand = z.infer<typeof TabCommandSchema>;
 
-/** A command after which the agent no longer has the tab it targets. */
-type EndingCommand = Extract<TabCommand, { type: "browser_close_tab" | "browser_unshare_tab" }>;
+/** A command after which the agent no longer interacts with the tab it targets. */
+type EndingCommand = Extract<
+  TabCommand,
+  { type: "browser_close_tab" | "browser_unshare_tab" | "browser_stop_tab" }
+>;
 /** A command that runs in the tab's page, rather than on the tab itself. */
 export type PageCommand = Exclude<TabCommand, EndingCommand>;
 
 export function isPageCommand(command: TabCommand): command is PageCommand {
-  return command.type !== "browser_close_tab" && command.type !== "browser_unshare_tab";
+  return (
+    command.type !== "browser_close_tab" &&
+    command.type !== "browser_unshare_tab" &&
+    command.type !== "browser_stop_tab"
+  );
 }
 
 /** A text that a page should show, or no longer show, before a command answers. */
@@ -326,6 +365,7 @@ export function invalidTabCommand(command: { type: string }): CommandError | nul
 
 /** Whether `command` needs access to the tab's current page, and so fails while access is paused. */
 export function needsPageAccess(command: TabCommand): boolean {
+  if (command.type === "browser_wait_for" && command.access === true) return false;
   return command.type !== "browser_navigate" && isPageCommand(command);
 }
 
@@ -341,9 +381,20 @@ export const BrowserRevokeSiteCommandSchema = z.object({
 });
 export type BrowserRevokeSiteCommand = z.infer<typeof BrowserRevokeSiteCommandSchema>;
 
+/**
+ * Finishes interacting with every shared tab on one website: removes their on-page pills and
+ * toolbar badges immediately, and stops sharing them in Chrome while keeping saved site grants.
+ */
+export const BrowserStopSiteCommandSchema = z.object({
+  type: z.literal("browser_stop_site"),
+  site: z.string().min(1).max(2_048),
+});
+export type BrowserStopSiteCommand = z.infer<typeof BrowserStopSiteCommandSchema>;
+
 export const BrowserCommandSchema = z.discriminatedUnion("type", [
   BrowserOpenTabCommandSchema,
   BrowserRevokeSiteCommandSchema,
+  BrowserStopSiteCommandSchema,
   z.object({ type: z.literal("browser_inventory") }),
 ]);
 export type BrowserCommand = z.infer<typeof BrowserCommandSchema>;
@@ -428,6 +479,29 @@ export const AccessRevokedResultSchema = z.object({
 });
 export type AccessRevokedResult = z.infer<typeof AccessRevokedResultSchema>;
 
+/** What an agent stopped interacting with: overlay pills and toolbar badges cleared immediately. */
+export const StoppedResultSchema = z.object({
+  type: z.literal("stopped"),
+  /** The site's host, when stopping interaction with a site rather than one tab. */
+  site: z.string().optional(),
+  /** Share IDs of the tabs whose overlay and activity badge were cleared. */
+  stoppedTabs: z.array(z.string()),
+  /** Share IDs of the tabs that were also unshared (Chrome / chosen-tab browsers). */
+  unsharedTabs: z.array(z.string()),
+});
+export type StoppedResult = z.infer<typeof StoppedResultSchema>;
+
+/** Returned when access to a paused tab is granted and no snapshot was attached. */
+export const AccessGrantedResultSchema = z.object({
+  type: z.literal("access_granted"),
+  shareId: z.string().min(2),
+  url: z.string().optional(),
+  title: z.string().optional(),
+  grant: TabGrantSchema.optional(),
+  note: z.string().optional(),
+});
+export type AccessGrantedResult = z.infer<typeof AccessGrantedResultSchema>;
+
 export const TabCommandResultSchema = z.discriminatedUnion("type", [
   SnapshotResultSchema,
   ScreenshotResultSchema,
@@ -436,6 +510,8 @@ export const TabCommandResultSchema = z.discriminatedUnion("type", [
   DoneResultSchema,
   TabClosedResultSchema,
   AccessRevokedResultSchema,
+  StoppedResultSchema,
+  AccessGrantedResultSchema,
 ]);
 
 export type TabCommandResult = z.infer<typeof TabCommandResultSchema>;

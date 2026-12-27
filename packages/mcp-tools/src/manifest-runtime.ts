@@ -263,7 +263,8 @@ export function parseCliArgsForEntry(
         if (name === "browser") {
           return {
             ok: false,
-            message: "Only open and inventory accept --browser. Use --tab <shareId> to target a shared tab.",
+            message:
+              "Only open, inventory, stop-site and revoke accept --browser. Use --tab <shareId> to target a shared tab.",
           };
         }
         return { ok: false, message: `Unknown option: --${name}` };
@@ -460,6 +461,7 @@ export interface ManifestExecutionRuntime {
   runTabRpc(
     command: { type: string; [key: string]: unknown },
     tab?: string,
+    options?: { signal?: AbortSignal },
   ): Promise<
     | { outcome: CommandOutcome; shareId?: string; listing?: SharedTabsListing }
     | { mcpResult: CallToolResult }
@@ -477,14 +479,14 @@ export interface ManifestExecutionRuntime {
 
 export async function executeManifestEntry(
   entry: CommandManifestEntry,
-  input: { params: Record<string, unknown>; tab?: string },
+  input: { params: Record<string, unknown>; tab?: string; signal?: AbortSignal },
   runtime: ManifestExecutionRuntime,
 ): Promise<UnifiedExecutionResult> {
   const { execution } = entry;
 
   if (execution.kind === "tab_rpc") {
     const command = { type: execution.commandType, ...input.params };
-    const res = await runtime.runTabRpc(command, input.tab);
+    const res = await runtime.runTabRpc(command, input.tab, input.signal ? { signal: input.signal } : undefined);
     if ("mcpResult" in res) return { kind: "mcp_result", result: res.mcpResult };
     return { kind: "command", outcome: res.outcome, shareId: res.shareId, listing: res.listing };
   }
@@ -504,6 +506,10 @@ export async function executeManifestEntry(
     }
     if (execution.commandType === "browser_revoke_site") {
       const command: BrowserActionCommand = { type: "browser_revoke_site", site: String(input.params.site ?? "") };
+      return { kind: "command", outcome: await runtime.runBrowserCommand(command, browser) };
+    }
+    if (execution.commandType === "browser_stop_site") {
+      const command: BrowserActionCommand = { type: "browser_stop_site", site: String(input.params.site ?? "") };
       return { kind: "command", outcome: await runtime.runBrowserCommand(command, browser) };
     }
     throw new Error(`Unsupported browser RPC command: ${execution.commandType}`);
@@ -593,13 +599,17 @@ export function registerManifestTools(
           destructiveHint: entry.destructive,
         },
       },
-      async (rawParams: Record<string, unknown>) => {
+      async (rawParams: Record<string, unknown>, extra?: { signal?: AbortSignal }) => {
         const validated = validateManifestParams(entry, rawParams, {
           tabParamDescription: options.tabParamDescription,
         });
         if (!validated.ok) return errorResult(`Error: ${validated.message}`);
         try {
-          const result = await executeManifestEntry(entry, validated, options.runtime);
+          const result = await executeManifestEntry(
+            entry,
+            { ...validated, ...(extra?.signal ? { signal: extra.signal } : {}) },
+            options.runtime,
+          );
           return formatUnifiedMcpResult(result);
         } catch (err) {
           return errorResult(err instanceof Error ? err.message : String(err));

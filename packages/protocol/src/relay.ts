@@ -1,8 +1,10 @@
 import { z } from "zod";
 import {
+  ACCESS_WAIT_SLICE_MAX_MS,
   AccessRevokedResultSchema,
   BrowserCommandRequestSchema,
   CommandErrorSchema,
+  StoppedResultSchema,
   TabCommandResultSchema,
   TabCommandSchema,
   TabOpenedResultSchema,
@@ -82,6 +84,14 @@ export const EncryptedRpcRequestSchema = z.discriminatedUnion("type", [
     type: z.literal("tabs:list"),
   }),
   z.object({
+    type: z.literal("tab:wait_access"),
+    agent: AgentNameSchema.optional(),
+    browserSessionId: z.string().optional(),
+    tabId: z.number().int().positive().optional(),
+    tabUrl: z.string().optional(),
+    timeoutMs: z.number().int().min(0).max(ACCESS_WAIT_SLICE_MAX_MS).optional(),
+  }),
+  z.object({
     type: z.literal("tab:command"),
     agent: AgentNameSchema.optional(),
     browserSessionId: z.string().optional(),
@@ -97,6 +107,7 @@ export type EncryptedRpcRequest = z.infer<typeof EncryptedRpcRequestSchema>;
 export const EncryptedRpcResponseSchema = z.discriminatedUnion("type", [
   BrowserInventoryResultSchema,
   AccessRevokedResultSchema,
+  StoppedResultSchema,
   TabOpenedResultSchema.extend({ browserSessionId: z.string().optional() }),
   z.object({
     type: z.literal("browser:command:error"),
@@ -108,6 +119,16 @@ export const EncryptedRpcResponseSchema = z.discriminatedUnion("type", [
     browserName: z.string(),
     tabs: z.array(EncryptedTabInfoSchema),
     browserSessionId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("tab:wait_access:result"),
+    browserSessionId: z.string().optional(),
+    tabId: z.number().int().positive(),
+    shareId: z.string().min(2),
+    granted: z.boolean(),
+    url: z.string().optional(),
+    title: z.string().optional(),
+    grant: TabGrantSchema.optional(),
   }),
   z.object({
     type: z.literal("tab:command:result"),

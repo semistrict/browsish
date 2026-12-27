@@ -8,6 +8,8 @@ import {
 } from "@bouncer/client/device";
 import { BouncerTokenClient } from "@bouncer/client/token";
 import {
+  ACCESS_WAIT_DEFAULT_SEC,
+  ACCESS_WAIT_SLICE_MS,
   DEFAULT_BROWSISH_URL,
   EncryptedRpcResponseSchema,
   RelayPeersResponseSchema,
@@ -16,16 +18,21 @@ import {
   buildCliDeviceKeys,
   explainInvalidCommand,
   delegationResourcesFor,
+  formatTabShareId,
   hasDelegatedResource,
   invalidTabCommand,
+  isOnHosts,
   selectBrowser,
+  siteHostsFor,
   collectBrowserInventory,
   sharedOnlyInventory,
   type TabCommandResult,
+  type TabGrant,
   type TabOpenedResult,
   type BrowserActionCommand,
   type BrowserOpenTabCommand,
   type BrowserRevokeSiteCommand,
+  type BrowserStopSiteCommand,
   type ConnectedBrowser,
   extractCertifiedBrowserPeer,
   formatKeyFingerprint,
@@ -90,6 +97,23 @@ function browserCommandError(command: BrowserActionCommand, response: EncryptedR
 
 const SESSION_REFRESH_MARGIN_MS = 60_000;
 const CERT_REFRESH_MARGIN_MS = 60 * 60_000;
+const ACCESS_FALLBACK_POLL_MS = 750;
+const ACCESS_OFFLINE_RETRY_LIMIT = 5;
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export const NO_ENCRYPTED_BROWSER =
   "No certified or paired browser is connected. Sign in to the Chrome extension or Loopin Browser and run 'loopin login' with the same account.";
@@ -691,6 +715,7 @@ export class LoopinRelayClient {
     browserPrefix: string,
     envelope: EncryptedEnvelope,
     timeoutMs?: number,
+    signal?: AbortSignal,
   ): Promise<RelaySendResponse> {
     const transport = await this.resolveRelayTransport();
     const send = async (forceRefresh: boolean) => {
@@ -702,6 +727,7 @@ export class LoopinRelayClient {
             "Content-Type": "application/json",
           },
           body: JSON.stringify({ browserPrefix, envelope, timeoutMs }),
+          ...(signal ? { signal } : {}),
         });
       }
       const session = forceRefresh ? await this.ensureValidSession(true) : transport.session;
@@ -712,6 +738,7 @@ export class LoopinRelayClient {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ browserPrefix, envelope, timeoutMs }),
+        ...(signal ? { signal } : {}),
       });
     };
     let res = await send(false);
@@ -827,6 +854,7 @@ export class LoopinRelayClient {
     payload: EncryptedRpcRequest,
     timeoutMs?: number,
     allowCertRetry = true,
+    signal?: AbortSignal,
   ): Promise<EncryptedRpcResponse> {
     // Re-check peer cert expiry before encrypting new data (Bouncer security requirement #2).
     let activeBrowser = browser;
@@ -873,11 +901,11 @@ export class LoopinRelayClient {
       payload,
     });
 
-    const relayRes = await this.sendRelayEnvelope(activeBrowser.browserPrefix, envelope, timeoutMs);
+    const relayRes = await this.sendRelayEnvelope(activeBrowser.browserPrefix, envelope, timeoutMs, signal);
     if (!relayRes.ok) {
       if (relayRes.error.code === "CERT_EXPIRED" && useBouncerCert && allowCertRetry) {
         await this.ensureValidSession(true);
-        return this.sendEncryptedRpc(activeBrowser, payload, timeoutMs, false);
+        return this.sendEncryptedRpc(activeBrowser, payload, timeoutMs, false, signal);
       }
       if (relayRes.error.code === "PEER_OFFLINE") {
         return {
@@ -988,9 +1016,57 @@ export class LoopinRelayClient {
   }
 
   runBrowserCommand(command: BrowserActionCommand, browserPrefix?: string): Promise<CommandOutcome> {
-    return command.type === "browser_open_tab"
-      ? this.openTab(command, browserPrefix)
-      : this.revokeSite(command, browserPrefix);
+    if (command.type === "browser_open_tab") return this.openTab(command, browserPrefix);
+    if (command.type === "browser_stop_site") return this.stopSite(command, browserPrefix);
+    return this.revokeSite(command, browserPrefix);
+  }
+
+  /** Stops interacting with every shared tab on a site (clears overlays & badges; keeps saved site access). */
+  async stopSite(command: BrowserStopSiteCommand, browserPrefix?: string): Promise<CommandOutcome> {
+    const chosen = await this.chooseBrowser(browserPrefix);
+    if (!chosen.ok) return chosen;
+    if (!chosen.peer) return this.browsishBridge().stopSite(chosen.browsish.prefix, command.site);
+    const response = await this.sendEncryptedRpc(chosen.peer, { type: "browser:command", command, agent: this.agent });
+    if (response.type === "stopped") return { ok: true, result: response };
+    // Older Chrome extensions (<= 0.16.1) do not recognize `browser_stop_site`; fall back to
+    // unsharing every currently shared tab on the site so the badge and overlay still go away.
+    if (response.type === "tab:command:error" && response.error.code === "INVALID_COMMAND") {
+      const parsed = siteHostsFor(command.site);
+      if (!parsed) {
+        return {
+          ok: false,
+          error: {
+            code: "EXECUTION_FAILED",
+            message: `"${command.site}" is not a single website. Name one like app.example.com or https://app.example.com.`,
+          },
+        };
+      }
+      const listed = await this.sendEncryptedRpc(chosen.peer, { type: "tabs:list" });
+      if (listed.type !== "tabs:list") {
+        return { ok: false, error: browserCommandError(command, response) };
+      }
+      const matching = listed.tabs.filter((t) => isOnHosts(t.url, parsed.hosts));
+      const stoppedTabs: string[] = [];
+      for (const tab of matching) {
+        const res = await this.sendEncryptedRpc(chosen.peer, {
+          type: "tab:command",
+          tabId: tab.tabId,
+          agent: this.agent,
+          browserSessionId: listed.browserSessionId,
+          command: { type: "browser_unshare_tab" },
+        });
+        if (res.type === "tab:command:result" && res.result.type === "access_revoked") {
+          stoppedTabs.push(...res.result.unsharedTabs);
+        } else if (res.type === "tab:command:error" && res.error.code !== "TAB_NOT_FOUND") {
+          return { ok: false, error: explainInvalidCommand({ type: "browser_unshare_tab" }, res.error) };
+        }
+      }
+      return {
+        ok: true,
+        result: { type: "stopped", site: parsed.host, stoppedTabs, unsharedTabs: stoppedTabs },
+      };
+    }
+    return { ok: false, error: browserCommandError(command, response) };
   }
 
   /** Removes a site's saved grant and stops sharing its tabs, in one browser. */
@@ -1157,12 +1233,449 @@ export class LoopinRelayClient {
     return this.executeCommand({ type: "browser_snapshot" }, { selection: tab });
   }
 
+  /**
+   * Waits until the user grants temporary or saved access to a paused tab in Chrome, then returns
+   * a fresh page snapshot (or granted-access status if a snapshot cannot be taken). Uses
+   * event-driven long-poll slices on updated extensions and falls back to `tabs:list` polling on
+   * extensions <= 0.16.1.
+   */
+  async waitForAccess(
+    options: {
+      tab?: string;
+      timeoutSec?: number;
+      signal?: AbortSignal;
+      sliceMs?: number;
+      pollIntervalMs?: number;
+      preserveSelection?: boolean;
+    } = {},
+  ): Promise<ExecuteCommandOutcome> {
+    const cancelledError = (): ExecuteCommandOutcome => ({
+      ok: false,
+      error: { code: "EXECUTION_FAILED", message: "Cancelled while waiting for tab access." },
+    });
+    if (options.signal?.aborted) return cancelledError();
+
+    const timeoutSec = options.timeoutSec ?? ACCESS_WAIT_DEFAULT_SEC;
+    const sliceMs = options.sliceMs ?? ACCESS_WAIT_SLICE_MS;
+    const pollIntervalMs = options.pollIntervalMs ?? ACCESS_FALLBACK_POLL_MS;
+    const current = this.currentTab;
+    if (this.agent && !options.tab && !current) {
+      return {
+        ok: false,
+        error: {
+          code: "TAB_NOT_FOUND",
+          message: `Session ${this.agent} has no tab. Use select, open or --tab first.`,
+        },
+      };
+    }
+
+    const { browsers } = await this.resolveOnlineBrowsers({ useCache: true });
+    const browsish = await this.resolveBrowsishEntry(browsers);
+
+    let targetBrowser: ResolvedBrowserPeer | undefined;
+    let targetIsBrowsish = false;
+    let targetTabId: number | undefined;
+    let browserSessionId: string | undefined;
+    let shareIdHint: string | undefined;
+
+    if (options.tab) {
+      const trimmed = options.tab.trim();
+      const shareRef = parseTabShareId(trimmed);
+      if (shareRef) {
+        shareIdHint = formatTabShareId(shareRef.browserPrefix, shareRef.tabId);
+        if (browsish && shareRef.browserPrefix === browsish.prefix) {
+          targetIsBrowsish = true;
+          targetTabId = shareRef.tabId;
+        } else {
+          targetBrowser = browsers.get(shareRef.browserPrefix);
+          if (!targetBrowser) {
+            return {
+              ok: false,
+              error: {
+                code: "EXTENSION_OFFLINE",
+                message: `Browser '${shareRef.browserPrefix}' is not online with a verified Bouncer device certificate or manual pairing.`,
+              },
+            };
+          }
+          targetTabId = shareRef.tabId;
+        }
+      } else {
+        const listed = await this.listTabs();
+        const asIndex = /^\d+$/.test(trimmed) ? Number(trimmed) : null;
+        const matched =
+          (asIndex !== null ? listed.tabs[asIndex] : undefined) ??
+          listed.tabs.find((t) => t.url === trimmed);
+        if (!matched) {
+          return {
+            ok: false,
+            error: {
+              code: "TAB_NOT_FOUND",
+              message: `Tab ${JSON.stringify(trimmed)} is not shared in any online browser.`,
+            },
+          };
+        }
+        shareIdHint = matched.shareId;
+        if (browsish && matched.browserPrefix === browsish.prefix) {
+          targetIsBrowsish = true;
+        } else {
+          targetBrowser = browsers.get(matched.browserPrefix);
+        }
+        targetTabId = matched.tabId;
+        browserSessionId = matched.browserSessionId;
+      }
+    } else if (current) {
+      shareIdHint = current.shareId;
+      if (browsish && (current.browserPrefix === browsish.prefix || current.browserKeyId?.startsWith("browsish:"))) {
+        targetIsBrowsish = true;
+        targetTabId = current.tabId;
+        browserSessionId = current.browserSessionId;
+      } else {
+        targetBrowser = browsers.get(current.browserPrefix);
+        if (current.browserKeyId && current.browserKeyId !== targetBrowser?.browserKeyId) {
+          return {
+            ok: false,
+            error: {
+              code: "EXTENSION_OFFLINE",
+              message: "The selected browser is unavailable. Reconnect it or explicitly select another tab.",
+            },
+          };
+        }
+        targetTabId = current.tabId;
+        browserSessionId = current.browserSessionId;
+      }
+    } else {
+      const listed = await this.listTabs();
+      if (listed.tabs.length === 0) {
+        return {
+          ok: false,
+          error:
+            listed.onlinePairedBrowsers === 0
+              ? { code: "EXTENSION_OFFLINE", message: this.noBrowserMessage() }
+              : {
+                  code: "TAB_NOT_FOUND",
+                  message: "No browser tab is shared. Use 'loopin open <url>' or share an existing tab.",
+                },
+        };
+      }
+      // Prefer a paused tab when waiting for access without an explicit target.
+      const chosen = listed.tabs.find((t) => !t.activeTabGranted) ?? listed.tabs[0]!;
+      shareIdHint = chosen.shareId;
+      if (browsish && chosen.browserPrefix === browsish.prefix) {
+        targetIsBrowsish = true;
+      } else {
+        targetBrowser = browsers.get(chosen.browserPrefix);
+      }
+      targetTabId = chosen.tabId;
+      browserSessionId = chosen.browserSessionId;
+    }
+
+    if (targetIsBrowsish && browsish) {
+      const snap = await this.browsishBridge().executeTabCommand(browsish.prefix, targetTabId, {
+        type: "browser_snapshot",
+      });
+      if (!snap.ok) return snap;
+      if (!options.preserveSelection) {
+        this.select({
+          browserPrefix: snap.browserPrefix,
+          tabId: snap.tabId,
+          shareId: snap.shareId,
+          browserKeyId: `browsish:${browsish.instanceId}`,
+          browserSessionId: browsish.instanceId,
+        });
+      }
+      if (snap.result.type === "snapshot" && !snap.result.note) {
+        return { ...snap, result: { ...snap.result, grant: "permanent", note: "Access ready." } };
+      }
+      return snap;
+    }
+
+    if (!targetBrowser) {
+      return {
+        ok: false,
+        error: { code: "EXTENSION_OFFLINE", message: this.noBrowserMessage() },
+      };
+    }
+
+    const deadline = Date.now() + timeoutSec * 1_000;
+    let useFallbackPolling = false;
+    let consecutiveOffline = 0;
+
+    const finalizeGranted = async (info: {
+      peer: ResolvedBrowserPeer;
+      tabId: number;
+      shareId: string;
+      sessionId?: string;
+      url?: string;
+      title?: string;
+      grant?: TabGrant;
+    }): Promise<ExecuteCommandOutcome | "retry"> => {
+      const snapRes = await this.sendEncryptedRpc(
+        info.peer,
+        {
+          type: "tab:command",
+          tabId: info.tabId,
+          agent: this.agent,
+          browserSessionId: info.sessionId ?? browserSessionId,
+          command: { type: "browser_snapshot" },
+        },
+        undefined,
+        true,
+        options.signal,
+      );
+      if (options.signal?.aborted) return cancelledError();
+      if (snapRes.type === "tab:command:result") {
+        const result =
+          snapRes.result.type === "snapshot" && !snapRes.result.note
+            ? { ...snapRes.result, note: "Access granted." }
+            : snapRes.result;
+        return this.selectResult(info.peer, { ...snapRes, result }, options.preserveSelection);
+      }
+      if (snapRes.type === "tab:command:error") {
+        if (snapRes.error.code === "ACTIVE_TAB_REQUIRED" && Date.now() < deadline) {
+          await abortableSleep(Math.min(250, Math.max(0, deadline - Date.now())), options.signal);
+          return "retry";
+        }
+        if (snapRes.error.code === "TAB_NOT_FOUND" || snapRes.error.code === "RESTRICTED_URL") {
+          return { ok: false, error: snapRes.error };
+        }
+        if (!options.preserveSelection) {
+          this.select({
+            browserPrefix: info.peer.browserPrefix,
+            tabId: info.tabId,
+            shareId: info.shareId,
+            browserKeyId: info.peer.browserKeyId,
+            browserSessionId: info.sessionId ?? browserSessionId,
+          });
+        }
+        return {
+          ok: true,
+          browserPrefix: info.peer.browserPrefix,
+          tabId: info.tabId,
+          shareId: info.shareId,
+          result: {
+            type: "access_granted",
+            shareId: info.shareId,
+            ...(info.url ? { url: info.url } : {}),
+            ...(info.title ? { title: info.title } : {}),
+            ...(info.grant ? { grant: info.grant } : {}),
+            note: `Access granted, but capturing a snapshot failed: ${snapRes.error.message}`,
+          },
+        };
+      }
+      if (!options.preserveSelection) {
+        this.select({
+          browserPrefix: info.peer.browserPrefix,
+          tabId: info.tabId,
+          shareId: info.shareId,
+          browserKeyId: info.peer.browserKeyId,
+          browserSessionId: info.sessionId ?? browserSessionId,
+        });
+      }
+      return {
+        ok: true,
+        browserPrefix: info.peer.browserPrefix,
+        tabId: info.tabId,
+        shareId: info.shareId,
+        result: {
+          type: "access_granted",
+          shareId: info.shareId,
+          ...(info.url ? { url: info.url } : {}),
+          ...(info.title ? { title: info.title } : {}),
+          ...(info.grant ? { grant: info.grant } : {}),
+        },
+      };
+    };
+
+    const handleOffline = async (error: CommandError): Promise<ExecuteCommandOutcome | "retry"> => {
+      consecutiveOffline += 1;
+      if (consecutiveOffline >= ACCESS_OFFLINE_RETRY_LIMIT || Date.now() >= deadline) {
+        return { ok: false, error };
+      }
+      this.cachedOnlineBrowsers = null;
+      await abortableSleep(Math.min(1_000, Math.max(0, deadline - Date.now())), options.signal);
+      if (options.signal?.aborted) return cancelledError();
+      try {
+        const refreshed = await this.resolveOnlineBrowsers();
+        const updated = refreshed.browsers.get(targetBrowser!.browserPrefix);
+        if (updated) targetBrowser = updated;
+      } catch {
+        // Keep trying until retry limit or deadline.
+      }
+      return "retry";
+    };
+
+    for (;;) {
+      if (options.signal?.aborted) return cancelledError();
+      const remainingMs = Math.max(0, deadline - Date.now());
+
+      if (!useFallbackPolling) {
+        const currentSliceMs = Math.min(remainingMs, sliceMs);
+        let rpcRes: EncryptedRpcResponse;
+        try {
+          rpcRes = await this.sendEncryptedRpc(
+            targetBrowser,
+            {
+              type: "tab:wait_access",
+              tabId: targetTabId,
+              agent: this.agent,
+              browserSessionId,
+              timeoutMs: currentSliceMs,
+            },
+            Math.min(60_000, Math.max(15_000, currentSliceMs + 10_000)),
+            true,
+            options.signal,
+          );
+        } catch (err) {
+          if (options.signal?.aborted) return cancelledError();
+          throw err;
+        }
+        if (options.signal?.aborted) return cancelledError();
+
+        if (rpcRes.type === "tab:wait_access:result") {
+          consecutiveOffline = 0;
+          targetTabId = rpcRes.tabId;
+          shareIdHint = rpcRes.shareId;
+          if (rpcRes.browserSessionId) browserSessionId = rpcRes.browserSessionId;
+          if (rpcRes.granted) {
+            const finalized = await finalizeGranted({
+              peer: targetBrowser,
+              tabId: rpcRes.tabId,
+              shareId: rpcRes.shareId,
+              sessionId: rpcRes.browserSessionId,
+              url: rpcRes.url,
+              title: rpcRes.title,
+              grant: rpcRes.grant,
+            });
+            if (finalized !== "retry") return finalized;
+            continue;
+          }
+          if (Date.now() >= deadline) break;
+          continue;
+        }
+
+        if (rpcRes.type === "tab:command:error") {
+          if (rpcRes.error.code === "INVALID_COMMAND" || rpcRes.error.code === "UPGRADE_REQUIRED") {
+            useFallbackPolling = true;
+            continue;
+          }
+          if (rpcRes.error.code === "COMMAND_TIMEOUT") {
+            if (Date.now() >= deadline) break;
+            continue;
+          }
+          if (rpcRes.error.code === "EXTENSION_OFFLINE" || rpcRes.error.code === "EXTENSION_DISCONNECTED") {
+            const next = await handleOffline(rpcRes.error);
+            if (next !== "retry") return next;
+            continue;
+          }
+          return { ok: false, error: rpcRes.error };
+        }
+
+        useFallbackPolling = true;
+        continue;
+      }
+
+      // Fallback polling mode for Chrome extensions <= 0.16.1 that predate `tab:wait_access`.
+      let listed: EncryptedRpcResponse;
+      try {
+        listed = await this.sendEncryptedRpc(targetBrowser, { type: "tabs:list" }, undefined, true, options.signal);
+      } catch (err) {
+        if (options.signal?.aborted) return cancelledError();
+        throw err;
+      }
+      if (options.signal?.aborted) return cancelledError();
+
+      if (listed.type === "tab:command:error") {
+        if (listed.error.code === "EXTENSION_OFFLINE" || listed.error.code === "EXTENSION_DISCONNECTED") {
+          const next = await handleOffline(listed.error);
+          if (next !== "retry") return next;
+          continue;
+        }
+        return { ok: false, error: listed.error };
+      }
+
+      if (listed.type !== "tabs:list") {
+        return {
+          ok: false,
+          error: { code: "EXECUTION_FAILED", message: "Unexpected response while waiting for tab access." },
+        };
+      }
+
+      consecutiveOffline = 0;
+      if (browserSessionId && listed.browserSessionId && listed.browserSessionId !== browserSessionId) {
+        return {
+          ok: false,
+          error: { code: "TAB_NOT_FOUND", message: "Browser restarted. Explicitly select a tab again." },
+        };
+      }
+
+      const matched: EncryptedTabInfo | undefined =
+        targetTabId !== undefined
+          ? listed.tabs.find((t) => t.tabId === targetTabId)
+          : listed.tabs.find((t) => !t.activeTabGranted) ?? listed.tabs[0];
+
+      if (!matched) {
+        return {
+          ok: false,
+          error: {
+            code: "TAB_NOT_FOUND",
+            message: `Tab ${shareIdHint ?? targetTabId ?? ""} was closed or sharing was cancelled while waiting for access.`.trim(),
+          },
+        };
+      }
+
+      targetTabId = matched.tabId;
+      shareIdHint = matched.shareId;
+      if (listed.browserSessionId) browserSessionId = listed.browserSessionId;
+
+      if (matched.activeTabGranted) {
+        const finalized = await finalizeGranted({
+          peer: targetBrowser,
+          tabId: matched.tabId,
+          shareId: matched.shareId,
+          sessionId: listed.browserSessionId,
+          url: matched.url,
+          title: matched.title,
+          grant: matched.grant,
+        });
+        if (finalized !== "retry") return finalized;
+        continue;
+      }
+
+      if (Date.now() >= deadline) break;
+      await abortableSleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())), options.signal);
+    }
+
+    return {
+      ok: false,
+      error: {
+        code: "COMMAND_TIMEOUT",
+        message:
+          `Timed out after ${timeoutSec}s waiting for the user to grant access to tab ${shareIdHint ?? "selected tab"}. ` +
+          "Ask the user to choose Allow this site in the loopin popup (or click Extensions → loopin for temporary access) and retry `loopin wait --access`.",
+      },
+    };
+  }
+
   async executeCommand(
     command: TabCommand | { type: string; [key: string]: unknown },
-    options: { tab?: string; timeoutMs?: number; selection?: ListedTab; preserveSelection?: boolean } = {},
+    options: {
+      tab?: string;
+      timeoutMs?: number;
+      selection?: ListedTab;
+      preserveSelection?: boolean;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<ExecuteCommandOutcome> {
     const invalid = invalidTabCommand(command);
     if (invalid) return { ok: false, error: invalid };
+    if (command.type === "browser_wait_for" && (command as { access?: boolean }).access === true) {
+      return this.waitForAccess({
+        tab: options.tab,
+        timeoutSec: (command as { time?: number }).time,
+        signal: options.signal,
+        preserveSelection: options.preserveSelection,
+      });
+    }
     const current = options.selection ?? this.currentTab;
     if (this.agent && !options.tab && !current) {
       return {
@@ -1306,19 +1819,53 @@ export class LoopinRelayClient {
         command: command as TabCommand,
       },
       options.timeoutMs,
+      true,
+      options.signal,
     );
 
     if (rpcRes.type === "tab:command:result") {
       // The relay is blind, so no one checked the browser's release before sending.
       const outdated = outdatedAgentError(command as TabCommand, rpcRes.result, rpcRes.shareId);
       if (outdated) return { ok: false, error: outdated };
-      // A closed or unshared tab is never selected. If it was, it stays so: the next command then
-      // fails instead of reaching another tab.
-      const gone = rpcRes.result.type === "tab_closed" || rpcRes.result.type === "access_revoked";
+      // A closed, unshared, or stopped tab is never selected. If it was, it stays so: the next
+      // command then fails instead of reaching another tab.
+      const gone =
+        rpcRes.result.type === "tab_closed" ||
+        rpcRes.result.type === "access_revoked" ||
+        rpcRes.result.type === "stopped";
       return this.selectResult(targetBrowser, rpcRes, options.preserveSelection || gone);
     }
 
     if (rpcRes.type === "tab:command:error") {
+      // Older Chrome extensions (<= 0.16.1) do not recognize `browser_stop_tab`; fall back to
+      // `browser_unshare_tab`, which clears the overlay and toolbar badge in Chrome.
+      if (command.type === "browser_stop_tab" && rpcRes.error.code === "INVALID_COMMAND") {
+        const fallback = await this.sendEncryptedRpc(
+          targetBrowser,
+          {
+            type: "tab:command",
+            tabId: targetTabId,
+            agent: this.agent,
+            browserSessionId,
+            shareEpoch: options.selection?.shareEpoch,
+            command: { type: "browser_unshare_tab" },
+          },
+          options.timeoutMs,
+          true,
+          options.signal,
+        );
+        if (fallback.type === "tab:command:result" && fallback.result.type === "access_revoked") {
+          const stopped = {
+            type: "stopped" as const,
+            stoppedTabs: fallback.result.unsharedTabs,
+            unsharedTabs: fallback.result.unsharedTabs,
+          };
+          return this.selectResult(targetBrowser, { ...fallback, result: stopped }, true);
+        }
+        if (fallback.type === "tab:command:error") {
+          return { ok: false, error: explainInvalidCommand({ type: "browser_unshare_tab" }, fallback.error) };
+        }
+      }
       if (rpcRes.error.code === "EXTENSION_OFFLINE") {
         this.cachedOnlineBrowsers = null;
       }

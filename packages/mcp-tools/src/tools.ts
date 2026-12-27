@@ -29,7 +29,7 @@ export interface BrowserToolsOptions {
     run(command: BrowserActionCommand, browser?: string): Promise<CommandOutcome>;
   };
   /** Runs a validated command, on `tab` when the agent named one. */
-  runCommand(command: TabCommand, tab?: string): Promise<CallToolResult>;
+  runCommand(command: TabCommand, tab?: string, options?: { signal?: AbortSignal }): Promise<CallToolResult>;
   /** What the `tab` argument accepts on this transport. */
   tabParamDescription: string;
   tabs: {
@@ -72,7 +72,7 @@ export function registerBrowserTools(server: McpServer, options: BrowserToolsOpt
   registerManifestTools(server, BROWSER_MANIFEST_ENTRIES, {
     tabParamDescription: options.tabParamDescription,
     runtime: {
-      async runTabRpc(command, tab) {
+      async runTabRpc(command, tab, runOptions) {
         const parsed = TabCommandSchema.safeParse(command);
         if (!parsed.success) {
           return {
@@ -81,7 +81,7 @@ export function registerBrowserTools(server: McpServer, options: BrowserToolsOpt
             ),
           };
         }
-        return { mcpResult: await options.runCommand(parsed.data, tab) };
+        return { mcpResult: await options.runCommand(parsed.data, tab, runOptions) };
       },
       runBrowserInventory: (browser) => options.browsers.inventory(browser),
       runBrowserCommand: (command, browser) => options.browsers.run(command, browser),

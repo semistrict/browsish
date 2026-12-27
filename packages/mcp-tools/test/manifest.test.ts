@@ -31,7 +31,13 @@ describe("unified command manifest", () => {
   it("publishes no command whose result an older CLI cannot read", () => {
     const published = new Set(PUBLISHED_MANIFEST.commands.map((entry) => entry.id));
     const withheld = BUILTIN_MANIFEST.commands.map((entry) => entry.id).filter((id) => !published.has(id));
-    expect(withheld.sort()).toEqual(["browser_close_tab", "browser_revoke_site", "browser_unshare_tab"]);
+    expect(withheld.sort()).toEqual([
+      "browser_close_tab",
+      "browser_revoke_site",
+      "browser_stop_site",
+      "browser_stop_tab",
+      "browser_unshare_tab",
+    ]);
   });
 
   it("validates BUILTIN_MANIFEST and covers every protocol command plus report_problem", () => {
@@ -93,7 +99,28 @@ describe("unified command manifest", () => {
     const badWait = parseCliArgsForEntry(wait, []);
     expect(badWait).toEqual({
       ok: false,
-      message: "Either time, text, or textGone must be provided",
+      message: "Either access, time, text, or textGone must be provided",
+    });
+
+    expect(parseCliArgsForEntry(wait, ["--access", "--timeout", "180", "--tab", "k5"])).toEqual({
+      ok: true,
+      value: {
+        params: { access: true, time: 180 },
+        tab: "k5",
+        outFile: undefined,
+      },
+    });
+
+    const stop = findManifestEntryByCli(BUILTIN_MANIFEST, "stop")!;
+    expect(parseCliArgsForEntry(stop, ["k5"])).toEqual({
+      ok: true,
+      value: { params: {}, tab: "k5", outFile: undefined },
+    });
+
+    const stopSite = findManifestEntryByCli(BUILTIN_MANIFEST, "stop-site")!;
+    expect(parseCliArgsForEntry(stopSite, ["github.com", "--browser", "k"])).toEqual({
+      ok: true,
+      value: { params: { site: "github.com", browser: "k" }, tab: undefined, outFile: undefined },
     });
 
     const shot = findManifestEntryByCli(BUILTIN_MANIFEST, "screenshot")!;

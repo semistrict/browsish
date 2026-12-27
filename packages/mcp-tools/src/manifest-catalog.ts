@@ -1,4 +1,5 @@
 import {
+  ACCESS_WAIT_MAX_SEC,
   COMMAND_MANIFEST_VERSION,
   DONE_MESSAGE_MAX_LENGTH,
   MAX_REPORT_DETAILS_CHARS,
@@ -103,7 +104,7 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
     category: "browser",
     title: "Open a new tab",
     description:
-      "Open a new HTTP(S) tab in a connected browser and make it your current tab. It opens in the background, so the user keeps their place. No shared tab is needed. Wait for site approval if prompted, then take a snapshot.",
+      "Open a new HTTP(S) tab in a connected browser and make it your current tab. It opens in the background, so the user keeps their place. No shared tab is needed. If Chrome pauses the tab for site approval, wait with browser_wait_for (access=true) / `loopin wait --access`, which returns a snapshot as soon as the user approves.",
     readOnly: false,
     destructive: false,
     params: [
@@ -144,6 +145,47 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
     params: [],
     execution: { kind: "tab_rpc", commandType: "browser_close_tab", mcpTargetsTab: true },
     cliExtras: { tabPositionalFallback: 0 },
+  },
+  {
+    id: "browser_stop_tab",
+    cli: "stop",
+    category: "browser",
+    title: "Stop interacting with a tab",
+    description:
+      "Finish interacting with a tab so the on-page loopin pill and toolbar badge disappear right away (defaults to the current shared tab). Leaves the tab open and keeps any saved site access. In Chrome this also stops sharing the tab.",
+    readOnly: false,
+    destructive: false,
+    params: [],
+    execution: { kind: "tab_rpc", commandType: "browser_stop_tab", mcpTargetsTab: true },
+    cliExtras: { tabPositionalFallback: 0 },
+  },
+  {
+    id: "browser_stop_site",
+    cli: "stop-site",
+    category: "browser",
+    title: "Stop interacting with a site",
+    description:
+      "Finish interacting with every shared tab on a website so their on-page loopin pills and toolbar badges disappear right away. Leaves the tabs open and keeps any saved site access (unlike browser_revoke_site, which deletes saved permissions).",
+    readOnly: false,
+    destructive: false,
+    params: [
+      {
+        name: "site",
+        type: "string",
+        description: "The site's host or URL, e.g. github.com",
+        required: true,
+        minLength: 1,
+        cli: { positional: 0, placeholder: "<site>" },
+      },
+      {
+        name: "browser",
+        type: "string",
+        description: "ID from browser_list. Required when multiple browsers are connected.",
+        format: "browser_prefix",
+        cli: { flag: "browser", placeholder: "<id>" },
+      },
+    ],
+    execution: { kind: "browser_rpc", commandType: "browser_stop_site", acceptsBrowserArg: true },
   },
   {
     id: "browser_unshare_tab",
@@ -466,18 +508,26 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
     cli: "wait",
     category: "browser",
     title: "Wait for",
-    description: "Wait for text to appear or disappear or a specified time to pass",
+    description:
+      "Wait for the user to grant access to a paused Chrome tab (access=true), for text to appear or disappear, or for a specified time to pass",
     readOnly: true,
     destructive: false,
     params: [
       {
+        name: "access",
+        type: "boolean",
+        description:
+          "Wait until the user grants temporary or saved access to a paused tab in Chrome, then return its snapshot and access scope",
+        cli: { flag: "access" },
+      },
+      {
         name: "time",
         type: "number",
         description:
-          "Time to wait in seconds when used alone, or timeout in seconds when combined with text/textGone (default 8s)",
+          "Time to wait in seconds when used alone (max 30), timeout for text/textGone (default 8, max 30), or timeout for access (default 120, max 600)",
         min: 0,
-        max: 30,
-        cli: { flag: "time", placeholder: "<sec>" },
+        max: ACCESS_WAIT_MAX_SEC,
+        cli: { flag: "time", aliases: ["timeout"], placeholder: "<sec>" },
       },
       {
         name: "text",
@@ -497,11 +547,11 @@ export const BROWSER_MANIFEST_ENTRIES: readonly CommandManifestEntry[] = [
     rules: [
       {
         kind: "require_any",
-        fields: ["time", "text", "textGone"],
-        message: "Either time, text, or textGone must be provided",
+        fields: ["access", "time", "text", "textGone"],
+        message: "Either access, time, text, or textGone must be provided",
       },
     ],
-    execution: { kind: "tab_rpc", commandType: "browser_wait_for" },
+    execution: { kind: "tab_rpc", commandType: "browser_wait_for", mcpTargetsTab: true },
   },
   {
     id: "browser_evaluate",
@@ -661,7 +711,11 @@ export const BUILTIN_MANIFEST: CommandManifest = {
 
 /** Commands that answer with a result type which CLIs released before them cannot read. */
 const NEEDS_BUILTIN_SUPPORT: ReadonlySet<string> = new Set([
-  "browser_close_tab", "browser_unshare_tab", "browser_revoke_site",
+  "browser_close_tab",
+  "browser_unshare_tab",
+  "browser_revoke_site",
+  "browser_stop_tab",
+  "browser_stop_site",
 ]);
 
 /**

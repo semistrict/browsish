@@ -58,8 +58,8 @@ export function createCliManifestRuntime(
   },
 ): ManifestExecutionRuntime {
   return {
-    async runTabRpc(command, tab) {
-      const outcome = await client.executeCommand(command, { tab });
+    async runTabRpc(command, tab, runOptions) {
+      const outcome = await client.executeCommand(command, { tab, signal: runOptions?.signal });
       const listing =
         options.buildTabsListing && outcome.ok && outcome.result.type === "snapshot"
           ? options.buildTabsListing(await client.listTabs())

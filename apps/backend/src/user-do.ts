@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  ACCESS_WAIT_DEFAULT_SEC,
   BASE32_ALPHABET,
   commandRequirement,
   ExtensionToServerMessageSchema,
@@ -84,6 +85,16 @@ interface PendingRelayWaiter {
   resolve: (response: RelaySendResponse) => void;
 }
 
+type AccessWaitEvent =
+  | { status: "granted"; url?: string; title?: string; grant?: TabGrant }
+  | { status: "detached"; reason?: TabDetachReason }
+  | { status: "disconnected" };
+
+interface PendingAccessWaiter {
+  connectionId: string;
+  resolve: (event: AccessWaitEvent) => void;
+}
+
 interface AttachedTabRow {
   tab_key: string;
   tab_id: number;
@@ -140,6 +151,7 @@ function makeTabKey(connectionId: string, tabId: number): string {
 export class UserDO extends DurableObject<Env> {
   private readonly pendingWaiters = new Map<string, PendingWaiter>();
   private readonly pendingRelayWaiters = new Map<string, PendingRelayWaiter>();
+  private readonly pendingAccessWaiters = new Map<string, Set<PendingAccessWaiter>>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -490,11 +502,18 @@ export class UserDO extends DurableObject<Env> {
   }
 
   async executeCommand(request: ExecuteCommandRequest): Promise<CommandRecord> {
+    if (request.command.type === "browser_wait_for" && request.command.access === true) {
+      return this.waitForAccess({
+        tabKey: request.tabKey,
+        timeoutMs: (request.command.time ?? ACCESS_WAIT_DEFAULT_SEC) * 1_000,
+      });
+    }
+
     this.pruneStaleTabs();
 
     const now = Date.now();
     const commandId = newCommandId();
-    // Closing or unsharing another tab must not redirect the agent's next command.
+    // Closing, unsharing, or stopping another tab must not redirect the agent's next command.
     const targetTab =
       !isPageCommand(request.command) && request.tabKey
         ? this.findTab(request.tabKey)
@@ -532,7 +551,7 @@ export class UserDO extends DurableObject<Env> {
         {
           code: "ACTIVE_TAB_REQUIRED",
           message:
-            "Tab access is paused. Ask the user to approve the loopin popup or click Extensions (puzzle piece) → loopin on this tab for temporary access.",
+            "Tab access is paused. Ask the user to approve the loopin popup or click Extensions (puzzle piece) → loopin on this tab for temporary access, then run `loopin wait --access` (browser_wait_for with access=true).",
         },
         now,
       );
@@ -563,6 +582,178 @@ export class UserDO extends DurableObject<Env> {
       { type: "command:dispatch", commandId, tabId: targetTab.tab_id, command: request.command },
       request.timeoutMs,
     );
+  }
+
+  async waitForAccess(request: { tabKey?: string; timeoutMs?: number }): Promise<CommandRecord> {
+    this.pruneStaleTabs();
+    const now = Date.now();
+    const commandId = newCommandId();
+    const timeoutMs = Math.max(0, Math.min(request.timeoutMs ?? ACCESS_WAIT_DEFAULT_SEC * 1_000, 600_000));
+    const command: AgentCommand = {
+      type: "browser_wait_for",
+      access: true,
+      time: Math.round(timeoutMs / 1_000),
+    };
+
+    const targetTab = this.selectTargetTab(request.tabKey);
+    if (!targetTab) {
+      const hasExtension = this.ctx.getWebSockets("extension").length > 0;
+      const error: CommandError = hasExtension
+        ? {
+            code: "TAB_NOT_FOUND",
+            message: request.tabKey
+              ? `Tab ${request.tabKey} is not shared in this user session`
+              : "No tab is shared. Open a new tab with browser_open_tab or ask the user to share an existing tab.",
+          }
+        : {
+            code: "EXTENSION_OFFLINE",
+            message: "The loopin Chrome extension is not connected for this user.",
+          };
+      return this.persistImmediateFailure(commandId, request.tabKey ?? null, null, command, error, now);
+    }
+
+    const shareId = formatTabShareId(targetTab.browser_prefix, targetTab.tab_id);
+    const snapshotAfterGrant = async (info: { url?: string; title?: string; grant?: TabGrant }): Promise<CommandRecord> => {
+      const snap = await this.executeCommand({
+        tabKey: targetTab.tab_key,
+        command: { type: "browser_snapshot" },
+      });
+      if (snap.status === "completed" && snap.result?.type === "snapshot") {
+        return {
+          ...snap,
+          result: snap.result.note ? snap.result : { ...snap.result, note: "Access granted." },
+        };
+      }
+      if (snap.error?.code === "TAB_NOT_FOUND" || snap.error?.code === "RESTRICTED_URL") {
+        return snap;
+      }
+      return {
+        id: commandId,
+        tabKey: targetTab.tab_key,
+        tabId: targetTab.tab_id,
+        command,
+        status: "completed",
+        result: {
+          type: "access_granted",
+          shareId,
+          ...(info.url ? { url: info.url } : {}),
+          ...(info.title ? { title: info.title } : {}),
+          ...(info.grant ? { grant: info.grant } : {}),
+          ...(snap.error ? { note: `Access granted, but capturing a snapshot failed: ${snap.error.message}` } : {}),
+        },
+        error: null,
+        createdAt: now,
+        completedAt: Date.now(),
+      };
+    };
+
+    if (targetTab.active_tab_granted === 1) {
+      return snapshotAfterGrant({
+        url: targetTab.url ?? undefined,
+        title: targetTab.title ?? undefined,
+        grant: targetTab.tab_grant ?? undefined,
+      });
+    }
+
+    if (timeoutMs === 0) {
+      return this.persistImmediateFailure(
+        commandId,
+        targetTab.tab_key,
+        targetTab.tab_id,
+        command,
+        {
+          code: "COMMAND_TIMEOUT",
+          message: `Tab ${shareId} is still waiting for user access approval.`,
+        },
+        now,
+      );
+    }
+
+    const event = await new Promise<AccessWaitEvent | { status: "timeout" }>((resolve) => {
+      const waiter: PendingAccessWaiter = {
+        connectionId: targetTab.connection_id,
+        resolve: (ev) => {
+          clearTimeout(timer);
+          resolve(ev);
+        },
+      };
+      const timer = setTimeout(() => {
+        const set = this.pendingAccessWaiters.get(targetTab.tab_key);
+        set?.delete(waiter);
+        if (set?.size === 0) this.pendingAccessWaiters.delete(targetTab.tab_key);
+        resolve({ status: "timeout" });
+      }, timeoutMs);
+      let set = this.pendingAccessWaiters.get(targetTab.tab_key);
+      if (!set) {
+        set = new Set();
+        this.pendingAccessWaiters.set(targetTab.tab_key, set);
+      }
+      set.add(waiter);
+    });
+
+    if (event.status === "granted") {
+      return snapshotAfterGrant(event);
+    }
+    if (event.status === "detached") {
+      return this.persistImmediateFailure(
+        commandId,
+        targetTab.tab_key,
+        targetTab.tab_id,
+        command,
+        {
+          code: "TAB_NOT_FOUND",
+          message:
+            event.reason === "tab_closed"
+              ? `Tab ${shareId} was closed while waiting for access.`
+              : `Tab ${shareId} stopped being shared while waiting for access.`,
+        },
+        Date.now(),
+      );
+    }
+    if (event.status === "disconnected") {
+      return this.persistImmediateFailure(
+        commandId,
+        targetTab.tab_key,
+        targetTab.tab_id,
+        command,
+        {
+          code: "EXTENSION_DISCONNECTED",
+          message: "Browser extension disconnected while waiting for tab access.",
+        },
+        Date.now(),
+      );
+    }
+    return this.persistImmediateFailure(
+      commandId,
+      targetTab.tab_key,
+      targetTab.tab_id,
+      command,
+      {
+        code: "COMMAND_TIMEOUT",
+        message:
+          `Timed out after ${Math.round(timeoutMs / 1_000)}s waiting for the user to grant access to tab ${shareId}. ` +
+          "Ask the user to choose Allow this site in the loopin popup (or click Extensions → loopin for temporary access) and retry.",
+      },
+      Date.now(),
+    );
+  }
+
+  private notifyAccessWaiters(tabKey: string, event: AccessWaitEvent): void {
+    const set = this.pendingAccessWaiters.get(tabKey);
+    if (!set) return;
+    this.pendingAccessWaiters.delete(tabKey);
+    for (const waiter of set) waiter.resolve(event);
+  }
+
+  private notifyAccessWaitersForConnection(connectionId: string, event: AccessWaitEvent): void {
+    for (const [tabKey, set] of this.pendingAccessWaiters.entries()) {
+      for (const waiter of [...set]) {
+        if (waiter.connectionId !== connectionId) continue;
+        set.delete(waiter);
+        waiter.resolve(event);
+      }
+      if (set.size === 0) this.pendingAccessWaiters.delete(tabKey);
+    }
   }
 
   private async dispatch(
@@ -727,6 +918,14 @@ export class UserDO extends DurableObject<Env> {
         if (!this.getCurrentTabKey()) {
           this.setCurrentTabKey(tabKey);
         }
+        if (msg.tab.activeTabGranted) {
+          this.notifyAccessWaiters(tabKey, {
+            status: "granted",
+            url: msg.tab.url,
+            title: msg.tab.title,
+            grant: msg.tab.grant,
+          });
+        }
         return;
       }
 
@@ -749,6 +948,7 @@ export class UserDO extends DurableObject<Env> {
         if (this.getCurrentTabKey() === tabKey) {
           this.clearCurrentTabKey();
         }
+        this.notifyAccessWaiters(tabKey, { status: "detached", reason: msg.reason });
         if (msg.reason) {
           this.recordRecentDetach({
             tabId: msg.tabId,
@@ -792,6 +992,10 @@ export class UserDO extends DurableObject<Env> {
         if (currentKey?.startsWith(`${attachment.connectionId}:`)) {
           this.clearCurrentTabKey();
         }
+        this.notifyAccessWaitersForConnection(attachment.connectionId, {
+          status: "detached",
+          reason: "e2ee_only",
+        });
         return;
       }
 
@@ -968,6 +1172,8 @@ export class UserDO extends DurableObject<Env> {
         },
       });
     }
+
+    this.notifyAccessWaitersForConnection(attachment.connectionId, { status: "disconnected" });
   }
 
   private persistImmediateFailure(

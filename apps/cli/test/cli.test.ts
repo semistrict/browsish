@@ -47,7 +47,16 @@ async function createMockDumbRelayAndBrowser() {
   const pairedClients = new Map<string, string>();
   const relayInterceptedBodies: string[] = [];
   /** Set to act like an agent before 0.8.0, whose schema strips options it does not know. */
-  const agent = { stripsElementRef: false, closed: false, predatesRevocation: false, predatesTextWait: false };
+  const agent = {
+    stripsElementRef: false,
+    closed: false,
+    predatesRevocation: false,
+    predatesTextWait: false,
+    predatesWaitAccess: false,
+    predatesStop: false,
+    tab12GrantedAfterPolls: 0,
+    tab12GrantPolls: 0,
+  };
   const calls: Array<{ type: string; tabId?: number; agent?: string; browserSessionId?: string }> = [];
 
   const mockFetch: typeof fetch = async (input, init) => {
@@ -124,6 +133,9 @@ async function createMockDumbRelayAndBrowser() {
       calls.push(rpc);
       let responsePayload: unknown;
       if (rpc.type === "tabs:list") {
+        if (agent.tab12GrantedAfterPolls > 0) agent.tab12GrantPolls += 1;
+        const tab12Granted =
+          agent.tab12GrantedAfterPolls > 0 && agent.tab12GrantPolls >= agent.tab12GrantedAfterPolls;
         responsePayload = {
           type: "tabs:list",
           browserPrefix,
@@ -138,8 +150,47 @@ async function createMockDumbRelayAndBrowser() {
               title: "Top Secret Roadmap",
               activeTabGranted: true,
             },
+            ...(agent.tab12GrantedAfterPolls > 0 && !agent.closed
+              ? [
+                  {
+                    tabId: 12,
+                    shareId: formatTabShareId(browserPrefix, 12),
+                    url: "https://new.test/page",
+                    title: "New Site",
+                    activeTabGranted: tab12Granted,
+                    ...(tab12Granted ? { grant: "saved" as const } : {}),
+                  },
+                ]
+              : []),
           ],
         };
+      } else if (rpc.type === "tab:wait_access") {
+        if (agent.predatesWaitAccess) {
+          responsePayload = {
+            type: "tab:command:error",
+            error: { code: "INVALID_COMMAND", message: "Invalid encrypted RPC payload" },
+          };
+        } else if (agent.closed && rpc.tabId === 12) {
+          responsePayload = {
+            type: "tab:command:error",
+            tabId: 12,
+            error: { code: "TAB_NOT_FOUND", message: "The tab was closed." },
+          };
+        } else {
+          agent.tab12GrantPolls += 1;
+          const granted =
+            agent.tab12GrantedAfterPolls === 0 || agent.tab12GrantPolls >= agent.tab12GrantedAfterPolls;
+          responsePayload = {
+            type: "tab:wait_access:result",
+            browserSessionId: "run1",
+            tabId: rpc.tabId ?? 12,
+            shareId: formatTabShareId(browserPrefix, rpc.tabId ?? 12),
+            granted,
+            ...(granted
+              ? { url: "https://new.test/page", title: "New Site", grant: "saved" as const }
+              : {}),
+          };
+        }
       } else if (rpc.type === "browser:command" && rpc.command.type === "browser_inventory") {
         responsePayload = {
           type: "browser_inventory", siteAccess: "per-site", grantedOrigins: ["https://allowed.test/*"],
@@ -159,6 +210,16 @@ async function createMockDumbRelayAndBrowser() {
                 type: "access_revoked", site, removedGrants: [`*://${site}/*`], unsharedTabs: ["kb"],
                 remaining: { savedGrants: ["*://other.test/*"], sharedTabs: ["kc"] },
               };
+      } else if (rpc.type === "browser:command" && rpc.command.type === "browser_stop_site") {
+        const { site } = rpc.command;
+        responsePayload = agent.predatesStop
+          ? { type: "tab:command:error", error: { code: "INVALID_COMMAND", message: "Invalid encrypted RPC payload" } }
+          : {
+              type: "stopped",
+              site,
+              stoppedTabs: ["kb"],
+              unsharedTabs: ["kb"],
+            };
       } else if (rpc.type === "browser:command") {
         expect(opened.payload).toEqual({ type: "browser:command", ...(rpc.agent && { agent: rpc.agent }), command: { type: "browser_open_tab", url: "https://new.test/page" } });
         responsePayload = {
@@ -175,6 +236,17 @@ async function createMockDumbRelayAndBrowser() {
         const tabId = rpc.tabId ?? 11;
         const shareId = formatTabShareId(browserPrefix, tabId);
         responsePayload = { type: "tab:command:result", tabId, shareId, result: { type: "tab_closed", shareId } };
+      } else if (rpc.command.type === "browser_stop_tab") {
+        const tabId = rpc.tabId ?? 11;
+        const shareId = formatTabShareId(browserPrefix, tabId);
+        responsePayload = agent.predatesStop
+          ? { type: "tab:command:error", tabId, error: { code: "INVALID_COMMAND", message: "Invalid encrypted RPC payload" } }
+          : {
+              type: "tab:command:result",
+              tabId,
+              shareId,
+              result: { type: "stopped", stoppedTabs: [shareId], unsharedTabs: [shareId] },
+            };
       } else if (rpc.command.type === "browser_unshare_tab") {
         const tabId = rpc.tabId ?? 11;
         const shareId = formatTabShareId(browserPrefix, tabId);
@@ -1134,5 +1206,159 @@ describe("@loopin/cli post-quantum E2EE CLI & local stdio MCP", () => {
       io: { stdout: () => {}, stderr: () => {} },
     });
     expect(getClient).toHaveBeenCalledWith(expect.objectContaining({ local }));
+  });
+
+  it("waits for tab access with `loopin wait --access`, handles fallback polling on older extensions, closure, timeout, and cancellation", async () => {
+    const mock = await createMockDumbRelayAndBrowser();
+    const store = createMemoryConfigStore({
+      origin: "https://loopin.example.test",
+      session: {
+        token: "bws1.test_session_token",
+        refreshAt: Math.floor(Date.now() / 1000) + 3600,
+        user: {
+          sub: "usr_wait_access",
+          role: "member",
+          roles: ["member"],
+          permissions: [],
+          appRole: "member",
+          isAdmin: false,
+          waitlisted: false,
+          act: null,
+        },
+      },
+    });
+    const run = async (argv: string[], signal?: AbortSignal) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli(argv, {
+        store,
+        fetchImpl: mock.mockFetch,
+        signal,
+        io: { stdout: (s) => out.push(s), stderr: (s) => err.push(s) },
+      });
+      return { code, stdout: out.join("\n"), stderr: err.join("\n") };
+    };
+
+    expect((await run(["pair", mock.pairingToken])).code).toBe(0);
+    expect((await run(["open", "https://new.test/page"])).code).toBe(0);
+
+    // 1. Event-driven `tab:wait_access` resolves on second slice and returns a fresh snapshot.
+    mock.agent.tab12GrantedAfterPolls = 2;
+    mock.agent.tab12GrantPolls = 0;
+    const waited = await run(["wait", "--access", "--timeout", "10"]);
+    expect(waited.code).toBe(0);
+    expect(waited.stdout).toContain("- Tab: kc");
+    expect(waited.stdout).toContain("Top Secret Roadmap");
+    expect(waited.stdout).toContain("Access granted.");
+
+    // 2. Fallback polling when extension <= 0.16.1 rejects `tab:wait_access` with INVALID_COMMAND.
+    mock.agent.predatesWaitAccess = true;
+    mock.agent.tab12GrantedAfterPolls = 2;
+    mock.agent.tab12GrantPolls = 0;
+    const client = new LoopinRelayClient({ store, fetchImpl: mock.mockFetch });
+    const fallbackRes = await client.waitForAccess({ tab: "kc", timeoutSec: 5, pollIntervalMs: 10 });
+    expect(fallbackRes.ok).toBe(true);
+    if (fallbackRes.ok) {
+      expect(fallbackRes.result.type).toBe("snapshot");
+      expect(fallbackRes.shareId).toBe("kc");
+    }
+
+    // 3. Tab closed while waiting -> TAB_NOT_FOUND.
+    mock.agent.predatesWaitAccess = false;
+    mock.agent.closed = true;
+    const closed = await run(["wait", "--access", "--tab", "kc", "--time", "5"]);
+    expect(closed.code).toBe(1);
+    expect(closed.stderr).toContain("TAB_NOT_FOUND");
+    mock.agent.closed = false;
+
+    // 4. Timeout while still paused -> COMMAND_TIMEOUT.
+    mock.agent.tab12GrantedAfterPolls = 99;
+    mock.agent.tab12GrantPolls = 0;
+    const timedOut = await run(["wait", "--access", "--tab", "kc", "--time", "0"]);
+    expect(timedOut.code).toBe(1);
+    expect(timedOut.stderr).toContain("COMMAND_TIMEOUT");
+
+    // 5. Cancellation via AbortSignal -> clean exit code 130.
+    const abort = new AbortController();
+    abort.abort();
+    const cancelled = await run(["wait", "--access", "--tab", "kc"], abort.signal);
+    expect(cancelled.code).toBe(130);
+    expect(cancelled.stderr).toContain("Cancelled.");
+  });
+
+  it("stops interacting with a tab (`loopin stop`) and site (`loopin stop-site`), including 0.16.1 fallback and MCP", async () => {
+    const mock = await createMockDumbRelayAndBrowser();
+    const store = createMemoryConfigStore({
+      origin: "https://loopin.example.test",
+      session: {
+        token: "bws1.test_session_token",
+        refreshAt: Math.floor(Date.now() / 1000) + 3600,
+        user: {
+          sub: "usr_stop_test",
+          role: "member",
+          roles: ["member"],
+          permissions: [],
+          appRole: "member",
+          isAdmin: false,
+          waitlisted: false,
+          act: null,
+        },
+      },
+    });
+    const run = async (argv: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli(argv, {
+        store,
+        fetchImpl: mock.mockFetch,
+        io: { stdout: (s) => out.push(s), stderr: (s) => err.push(s) },
+      });
+      return { code, stdout: out.join("\n"), stderr: err.join("\n") };
+    };
+
+    expect((await run(["pair", mock.pairingToken])).code).toBe(0);
+    expect((await run(["select", "kb"])).code).toBe(0);
+
+    // Native `loopin stop` & `loopin stop-site`.
+    const stopTab = await run(["stop"]);
+    expect(stopTab.code).toBe(0);
+    expect(stopTab.stdout).toContain("Stopped interacting with tab=kb");
+
+    const stopSite = await run(["stop-site", "private.acme.internal"]);
+    expect(stopSite.code).toBe(0);
+    expect(stopSite.stdout).toContain("Stopped interacting with private.acme.internal (tab=kb");
+
+    // Fallback on extensions <= 0.16.1 that predate `browser_stop_tab` / `browser_stop_site`.
+    mock.agent.predatesStop = true;
+    const stopFallback = await run(["stop", "kb"]);
+    expect(stopFallback.code).toBe(0);
+    expect(stopFallback.stdout).toContain("Stopped interacting with tab=kb");
+
+    const stopSiteFallback = await run(["stop-site", "private.acme.internal"]);
+    expect(stopSiteFallback.code).toBe(0);
+    expect(stopSiteFallback.stdout).toContain("Stopped interacting with private.acme.internal (tab=kb");
+
+    // MCP exposes `browser_wait_for` (with `access`), `browser_stop_tab`, and `browser_stop_site`.
+    mock.agent.predatesStop = false;
+    mock.agent.tab12GrantedAfterPolls = 0;
+    const mcpClient = new Client({ name: "agent", version: "0.0.0" });
+    const server = createLocalE2eeMcpServer(new LoopinRelayClient({ store, fetchImpl: mock.mockFetch }));
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), mcpClient.connect(ct)]);
+    try {
+      const toolNames = (await mcpClient.listTools()).tools.map((t) => t.name);
+      expect(toolNames).toEqual(expect.arrayContaining(["browser_wait_for", "browser_stop_tab", "browser_stop_site"]));
+
+      const waited = await mcpClient.callTool({ name: "browser_wait_for", arguments: { access: true, tab: "kb", time: 5 } });
+      expect(waited.isError).toBeFalsy();
+      expect((waited.content as Array<{ text?: string }>)[0]?.text).toContain("Top Secret Roadmap");
+
+      const stopped = await mcpClient.callTool({ name: "browser_stop_tab", arguments: { tab: "kb" } });
+      expect(stopped.isError).toBeFalsy();
+      expect((stopped.content as Array<{ text?: string }>)[0]?.text).toContain("Stopped interacting with tab=kb");
+    } finally {
+      await mcpClient.close();
+      await server.close();
+    }
   });
 });

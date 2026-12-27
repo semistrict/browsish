@@ -1,9 +1,13 @@
 import { closedTab, readInventory } from "./inventory";
 import {
+  formatTabShareId,
+  isOnHosts,
   SANDBOX_API_ID,
+  siteHostsFor,
   type BrowserInventoryResult,
   type CommandError,
   type ExtensionToServerMessage,
+  type StoppedResult,
   type TabDetachReason,
 } from "@loopin/protocol";
 import type { TabChangeInfo, TabInfo } from "../platform";
@@ -80,13 +84,36 @@ export interface SharedTabs {
   handleHostPermissionsAdded(patterns: readonly string[]): Promise<void>;
   /** Reconcile shared tabs when Chrome revokes a host permission. */
   handleHostPermissionsRemoved(patterns: readonly string[]): Promise<void>;
-  /** Reconcile one shared tab's stored access flag against Chrome's live tab state. */
+  /** Reconciles one shared tab's stored access flag against Chrome's live tab state. */
   reconcileTab(tabId: number, revokeReason?: string): Promise<LocalAttachedTab | null>;
+  /**
+   * Waits until `tabId` has live access, stops being shared, or `timeoutMs` elapses (one long-poll
+   * slice). Driven directly by tab/permission events rather than polling.
+   */
+  waitForAccess(tabId: number, timeoutMs: number): Promise<AccessWaitOutcome>;
+  /**
+   * Stops interacting with one tab: destroys the on-page overlay and clears its badge immediately,
+   * and unshares the tab on chosen-tab hosts while keeping saved site grants intact.
+   */
+  stopTab(tabId: number): Promise<StopOutcome>;
+  /**
+   * Stops interacting with every shared tab on `site`: destroys their overlays and clears their
+   * badges immediately, and unshares them on chosen-tab hosts while keeping saved site grants.
+   */
+  stopSite(site: string): Promise<StopOutcome>;
   /** Forgets closed shared tabs and reconciles live access on every remaining share. */
   reconcileAll(revokeReason?: string): Promise<void>;
   /** Alias for `reconcileAll()` (forgets closed tabs and reconciles live access). */
   forgetClosed(): Promise<void>;
 }
+
+export type AccessWaitOutcome =
+  | { status: "granted"; tab: LocalAttachedTab }
+  | { status: "pending"; tab: LocalAttachedTab }
+  | { status: "gone"; reason: TabDetachReason }
+  | { status: "not_found" };
+
+export type StopOutcome = { ok: true; result: StoppedResult } | { ok: false; error: CommandError };
 
 export interface ExclusiveTabs {
   /** The shared tabs, with the page each shows now. The browser may withhold it: not `readable`. */
@@ -112,9 +139,10 @@ export interface DetachOptions {
 }
 
 /** Why commands still under way in a tab fail once it is no longer shared. */
-const SHARE_ENDED: Record<TabDetachReason, string> = {
+export const SHARE_ENDED: Record<TabDetachReason, string> = {
   user_stopped: "The user stopped sharing this tab.",
   agent_revoked: "An agent removed access to this tab at the user's request. Only the user can share it again.",
+  agent_stopped: "An agent finished working in this tab and stopped sharing it.",
   tab_closed: "The tab was closed.",
   tab_replaced: "The browser replaced this tab. List the shared tabs to find it again.",
   extension_reloaded: "The loopin extension was reloaded.",
@@ -192,6 +220,19 @@ export function createSharedTabs(
 
   /** The share of each tab that something runs in. Sharing a tab again makes a new one. */
   const shares = new Map<number, AbortController>();
+  type AccessWaitEvent = { status: "granted"; tab: LocalAttachedTab } | { status: "gone"; reason: TabDetachReason };
+  const accessWaiters = new Map<number, Set<(event: AccessWaitEvent) => void>>();
+  const notifyAccessWaiters = (tabId: number, event: AccessWaitEvent): void => {
+    const waiters = accessWaiters.get(tabId);
+    if (!waiters) return;
+    accessWaiters.delete(tabId);
+    for (const wake of waiters) wake(event);
+  };
+  const notifyAllAccessWaiters = (reason: TabDetachReason): void => {
+    for (const tabId of [...accessWaiters.keys()]) {
+      notifyAccessWaiters(tabId, { status: "gone", reason });
+    }
+  };
   const currentShare = (tabId: number): AbortSignal => {
     const share = shares.get(tabId) ?? new AbortController();
     shares.set(tabId, share);
@@ -305,6 +346,7 @@ export function createSharedTabs(
     await connection.ensureConnected();
     if (!e2eeOnly) await announce(attached);
     await indicators.refresh();
+    if (attached.activeTabGranted) notifyAccessWaiters(attached.tabId, { status: "granted", tab: attached });
     return attached;
   };
 
@@ -370,6 +412,7 @@ export function createSharedTabs(
     const existing = attachedTabs.find((t) => t.tabId === tabId);
     if (!existing) return null;
     endShare(tabId, reason);
+    notifyAccessWaiters(tabId, { status: "gone", reason });
     await store.saveAttachedTabs(attachedTabs.filter((t) => t.tabId !== tabId));
     if (!e2eeOnly) connection.send(detachedMessage(existing, reason));
     if (reason === "tab_closed") {
@@ -396,8 +439,7 @@ export function createSharedTabs(
     }
     if (clearOverlay) {
       const cleared = Promise.all(tabIds.map((tabId) => runtime.destroyOverlay(tabId, farewell)));
-      // Whoever removes access next must leave time for the farewell.
-      if (farewell) await answerWithin(cleared, []);
+      await answerWithin(cleared, []);
     }
     for (const tabId of tabIds) await indicators.resetTab(tabId);
     await indicators.refresh();
@@ -578,6 +620,7 @@ export function createSharedTabs(
     indicators.forget(removedTabId);
     onTabForgotten?.(removedTabId);
     endShare(removedTabId, "tab_replaced");
+    notifyAccessWaiters(removedTabId, { status: "gone", reason: "tab_replaced" });
 
     const replacement = await platform.tabs.get(addedTabId).catch(() => null);
     if (!replacement) {
@@ -703,6 +746,7 @@ export function createSharedTabs(
           void runtime.destroyOverlay(tab.tabId);
           await indicators.resetTab(tab.tabId);
         }
+        notifyAllAccessWaiters(reason);
         await store.saveAttachedTabs([]);
         await indicators.refresh();
       }),
@@ -742,6 +786,7 @@ export function createSharedTabs(
           void runtime.destroyOverlay(tab.tabId);
           await indicators.resetTab(tab.tabId);
         }
+        notifyAllAccessWaiters("signed_out");
         await store.saveAttachedTabs([]);
       }),
 
@@ -821,6 +866,138 @@ export function createSharedTabs(
         const target = attachedTabs.find((t) => t.tabId === tabId);
         if (!target) return null;
         return reconcileOne(target, e2eeOnly, revokeReason);
+      }),
+
+    waitForAccess: async (tabId, timeoutMs) => {
+      // Reconcile and register the waiter atomically inside `exclusive` so no event can slip between.
+      let waiterPromise: Promise<AccessWaitOutcome> | null = null;
+      const immediate = await exclusive(async (): Promise<AccessWaitOutcome | null> => {
+        const { attachedTabs, e2eeOnly } = await store.read();
+        const target = attachedTabs.find((t) => t.tabId === tabId);
+        if (!target) return { status: "not_found" };
+        const reconciled = await reconcileOne(target, e2eeOnly);
+        if (!reconciled) return { status: "gone", reason: "tab_closed" };
+        if (reconciled.activeTabGranted) return { status: "granted", tab: reconciled };
+        if (timeoutMs <= 0) return { status: "pending", tab: reconciled };
+
+        waiterPromise = new Promise<AccessWaitOutcome>((resolve) => {
+          const onEvent = (event: AccessWaitEvent) => {
+            clearTimeout(timer);
+            resolve(event);
+          };
+          const timer = setTimeout(() => {
+            const set = accessWaiters.get(tabId);
+            set?.delete(onEvent);
+            if (set?.size === 0) accessWaiters.delete(tabId);
+            resolve({ status: "pending", tab: reconciled });
+          }, timeoutMs);
+          let set = accessWaiters.get(tabId);
+          if (!set) {
+            set = new Set();
+            accessWaiters.set(tabId, set);
+          }
+          set.add(onEvent);
+        });
+        return null;
+      });
+      return immediate ?? (await waiterPromise!);
+    },
+
+    stopTab: (tabId) =>
+      exclusive(async (): Promise<StopOutcome> => {
+        const { attachedTabs, browserPrefix } = await store.read();
+        const shareId = formatTabShareId(browserPrefix ?? "0", tabId);
+        if (!attachedTabs.some((t) => t.tabId === tabId)) {
+          return {
+            ok: false,
+            error: {
+              code: "TAB_NOT_FOUND",
+              message: "No tab with this ID is shared any more. List the shared tabs to see what is left.",
+            },
+          };
+        }
+        if (sharesEveryTab) {
+          await update(tabId, (t) => ({ ...t, activity: undefined, agent: undefined }));
+          indicators.forget(tabId);
+          await answerWithin(runtime.destroyOverlay(tabId), undefined);
+          await indicators.refresh();
+          return { ok: true, result: { type: "stopped", stoppedTabs: [shareId], unsharedTabs: [] } };
+        }
+        const { detached, stillAsking } = await detach([tabId], { clearOverlay: true, reason: "agent_stopped" });
+        if (detached.length === 0) {
+          return {
+            ok: false,
+            error: {
+              code: "TAB_NOT_FOUND",
+              message: "No tab with this ID is shared any more. List the shared tabs to see what is left.",
+            },
+          };
+        }
+        if (stillAsking.length > 0) {
+          return {
+            ok: false,
+            error: {
+              code: "EXECUTION_FAILED",
+              message:
+                "Stopped sharing this tab, but the browser did not confirm that it withdrew its own request " +
+                "to the user for access. Ask the user to dismiss the request in the toolbar.",
+            },
+          };
+        }
+        return { ok: true, result: { type: "stopped", stoppedTabs: [shareId], unsharedTabs: [shareId] } };
+      }),
+
+    stopSite: (site) =>
+      exclusive(async (): Promise<StopOutcome> => {
+        const parsed = siteHostsFor(site);
+        if (!parsed) {
+          return {
+            ok: false,
+            error: {
+              code: "EXECUTION_FAILED",
+              message: `"${site}" is not a single website. Name one like app.example.com or https://app.example.com.`,
+            },
+          };
+        }
+        const { host, hosts } = parsed;
+        const { browserPrefix } = await store.read();
+        const toShareId = (tabId: number) => formatTabShareId(browserPrefix ?? "0", tabId);
+        const isOnSite = (tab: LocalAttachedTab) =>
+          isOnHosts(tab.url, hosts) || isOnHosts(tab.pendingSiteAccess?.site, hosts);
+        const matching = (await listLive()).filter(isOnSite);
+        if (matching.length === 0) {
+          return { ok: true, result: { type: "stopped", site: host, stoppedTabs: [], unsharedTabs: [] } };
+        }
+        const tabIds = matching.map((tab) => tab.tabId);
+        if (sharesEveryTab) {
+          for (const tabId of tabIds) {
+            await update(tabId, (t) => ({ ...t, activity: undefined, agent: undefined }));
+            indicators.forget(tabId);
+          }
+          await answerWithin(Promise.all(tabIds.map((tabId) => runtime.destroyOverlay(tabId))), []);
+          await indicators.refresh();
+          return {
+            ok: true,
+            result: { type: "stopped", site: host, stoppedTabs: tabIds.map(toShareId), unsharedTabs: [] },
+          };
+        }
+        const { detached, stillAsking } = await detach(tabIds, { clearOverlay: true, reason: "agent_stopped" });
+        if (stillAsking.length > 0) {
+          return {
+            ok: false,
+            error: {
+              code: "EXECUTION_FAILED",
+              message:
+                `Stopped sharing tabs on ${host}, but the browser did not confirm that it withdrew its own ` +
+                "request to the user for access. Ask the user to dismiss the request in the toolbar.",
+            },
+          };
+        }
+        const shareIds = detached.map(toShareId);
+        return {
+          ok: true,
+          result: { type: "stopped", site: host, stoppedTabs: shareIds, unsharedTabs: shareIds },
+        };
       }),
 
     reconcileAll: (revokeReason) =>

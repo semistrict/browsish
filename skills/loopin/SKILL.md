@@ -84,16 +84,17 @@ Its tools match the commands below: `loopin open` is `browser_open_tab`, `loopin
 
 ```sh
 loopin open "https://example.com/" --browser k      # a new tab, or: loopin tabs, then loopin select <shareId>
+loopin wait --access                                # if Chrome paused it for site approval; returns a snapshot once allowed
 loopin snapshot                                     # read the page; elements carry refs like [ref=e12]
 loopin type e12 "release notes" --element "Search field" --submit
 loopin snapshot                                     # refs go stale when the page changes
-loopin done "Found the release notes"               # tell the user you have finished
+loopin stop                                         # finish interacting so the loopin pill and badge go away
 ```
 
 - **Stay out of the user's way.** They keep using the browser while you work, and everything except screenshots in Chrome works in a background tab. Pass `--foreground` to `loopin open` only when they asked to see the page.
 - **Label what you do.** The `--element` text shows next to a cursor on the user's screen: write "Generate token", not "e14".
 - **Leave sign-ins and confirmations to the user.** Let them sign in, approve access between apps, and complete passkeys, 2FA and payments themselves. Tell them which tab needs them, by its title, and wait with `loopin wait --text "..."` or by checking `loopin tabs`.
-- **Say when you are done.** `loopin done` shows a green check with your summary, so the user knows they can take over. Your next command in the tab clears it.
+- **Clean up when you are done.** Run `loopin stop [<shareId>]` (or `loopin stop-site <site>` for all tabs on a site) when you are finished interacting and want to leave the page open for the user with the loopin pill and toolbar badge gone immediately. In Chrome this stops sharing the tab(s) while keeping any saved site access; in Loopin Browser it clears the pill and activity badge. Use `loopin done [<summary>]` only if you want to leave a brief green check summary on the page while keeping the tab shared.
 - **Respect Stop.** Chrome shows a **Stop** button on the page while you work. After the user presses it, commands fail with `TAB_NOT_FOUND`. Do not ask to reconnect unless they want to continue.
 
 ### Commands
@@ -112,7 +113,9 @@ Add `--tab <shareId>` to act on a tab other than the selected one, and `--json` 
 | Fill several fields at once | `loopin fill-form '[{"ref":"e3","type":"textbox","value":"Ada"},{"ref":"e5","type":"checkbox","value":true}]'` (also `radio`, `combobox`, `slider`) |
 | Choose from a dropdown | `loopin select-option <ref> <value> --element "..."` |
 | Press a key, or drag | `loopin press Enter`, `loopin drag <startRef> <endRef>` |
-| Wait | `loopin wait --text "Saved"`, `--text-gone "Loading"`, `--time <seconds>` |
+| Wait | `loopin wait --access [--time <sec>]`, `--text "Saved"`, `--text-gone "Loading"`, `--time <seconds>` |
+| Stop interacting | `loopin stop [<shareId>]`, `loopin stop-site <site>` (clears pill & badge; keeps saved site access) |
+| Mark done | `loopin done [<summary>]` (shows a green check summary on the page) |
 | See how it looks | `loopin screenshot --out page.jpg` (`--ref <ref>` for one element) |
 | Run JavaScript | `loopin eval` (see [Evaluate JavaScript](#evaluate-javascript)) |
 
@@ -135,9 +138,9 @@ In Chrome, you can reach only what the user lets you.
 The other browsers share every tab, so none of this applies there.
 
 - **An open tab that is not listed** is not shared. Ask the user to click the loopin icon on it and switch on **This tab**.
-- **A new tab on a new site** starts paused. Ask the user to switch to it, choose **Allow this site** in the loopin popup and confirm in Chrome. For access to this tab only, they can click **Extensions → loopin** there instead. Then carry on in the same tab. If they cancel, stop.
+- **A new tab on a new site** starts paused. Ask the user to switch to it, choose **Allow this site** in the loopin popup and confirm in Chrome (or click **Extensions → loopin** there for temporary access to this tab only), and wait for it with `loopin wait --access [--tab <shareId>] [--time <sec>]` (MCP: `browser_wait_for` with `access: true`, default timeout 120s, max 600s). It resolves as soon as the user grants access and returns the page snapshot and access scope. If they cancel or close the tab, it fails with `TAB_NOT_FOUND` — stop.
 - **What you hold** is on the `Access` line of a snapshot. `saved for <site>` also works in new tabs and when the tab comes back to the site. `this tab only, until it leaves the site` is temporary. Older versions of the extension do not say.
-- **Moving within a site keeps access.** Moving to another site without saved access, including through a sign-in redirect, pauses it with `ACTIVE_TAB_REQUIRED`: ask the user to click the loopin icon on that tab once. **Always allow this site** in the popup avoids the next interruption.
+- **Moving within a site keeps access.** Moving to another site without saved access, including through a sign-in redirect, pauses it with `ACTIVE_TAB_REQUIRED`: ask the user to click the loopin icon on that tab once (**Always allow this site** in the popup avoids the next interruption), and wait with `loopin wait --access`.
 - **Chrome's own pages** and the Chrome Web Store can never be used (`RESTRICTED_URL`).
 - `loopin inventory` lists saved sites, shared tabs, and up to 20 shared tabs closed recently. Tabs that are not shared show only their position.
 
@@ -203,7 +206,7 @@ If you run on a server, in a container or in the cloud, ask the user to click **
 | --- | --- |
 | Not signed in, or an authentication error | `loopin login`, as in [Sign in](#2-sign-in) |
 | No browser is listed | Have the user open the browser they have set up, or start it if it is Loopin Browser; with none, see [Which browser to use](#which-browser-to-use). Check that it is signed in to the account `loopin status` shows, or that both sides use local mode |
-| `ACTIVE_TAB_REQUIRED` | The user needs to allow the site: see [Access in Chrome](#access-in-chrome) |
+| `ACTIVE_TAB_REQUIRED` | Ask the user to allow the site and wait with `loopin wait --access`: see [Access in Chrome](#access-in-chrome) |
 | `TAB_NOT_FOUND` | The tab was closed or the user stopped sharing it. Check `loopin tabs`, and do not switch to another tab by guessing |
 | Browsish is not listed, or `loopin browsish` says you are not signed in | You are in local mode, or signed in without access to Browsish. Run `loopin login`, which also makes the account the default instead of local mode; `loopin local enable` goes back |
 | `UPGRADE_REQUIRED` | The browser is older than the command. Ask the user to update the extension, or restart Loopin Browser with the newest CLI |

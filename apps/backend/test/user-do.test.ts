@@ -864,4 +864,102 @@ describe("loopin MCP server & per-user UserDO", () => {
     expect((await stub.listTabs())[0]?.grant).toBeUndefined();
     sock.close(1000, "done");
   });
+
+  it("wakes hosted browser_wait_for(access=true) via push events when access is granted or the tab detaches", async () => {
+    const bouncer = await createTestBouncerIdentity();
+    const { mockFetch } = bouncer;
+    const handler = createAppHandler({ fetchImpl: mockFetch });
+    const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+    const userSub = "usr_wait_access_hosted";
+    const session = await signInExtension(handler, bouncer, userSub);
+
+    const wsRes = await handler.fetch!(
+      new Request(
+        `http://127.0.0.1:8787/ws?session_token=${encodeURIComponent(session)}&browser=${crypto.randomUUID()}`,
+        { headers: { Upgrade: "websocket" } },
+      ),
+      env,
+      ctx,
+    );
+    const sock = wsRes.webSocket!;
+    sock.accept();
+    sock.addEventListener("message", (event) => {
+      if (typeof event.data !== "string" || event.data === "pong") return;
+      const msg = JSON.parse(event.data) as { type: string; commandId?: string };
+      if (msg.type === "command:dispatch" && msg.commandId) {
+        sock.send(
+          JSON.stringify({
+            type: "command:response",
+            commandId: msg.commandId,
+            ok: true,
+            result: {
+              type: "snapshot",
+              url: "https://github.com/settings/billing",
+              title: "Billing",
+              yaml: '- heading "Billing" [ref=e1]',
+              grant: "saved",
+            },
+          }),
+        );
+      }
+    });
+
+    sock.send(
+      JSON.stringify({
+        type: "tab:attached",
+        tab: { tabId: 77, browserName: "Chrome", url: "https://github.com/settings/billing", activeTabGranted: false },
+      }),
+    );
+
+    const stub = env.USER_DO.getByName(userSub);
+    await expect.poll(async () => (await stub.listTabs())[0]?.activeTabGranted).toBe(false);
+
+    // Timeout=0 returns COMMAND_TIMEOUT immediately while paused.
+    const immediateTimeout = await stub.executeCommand({
+      command: { type: "browser_wait_for", access: true, time: 0 },
+    });
+    expect(immediateTimeout.status).toBe("failed");
+    expect(immediateTimeout.error?.code).toBe("COMMAND_TIMEOUT");
+
+    // Push wakeup when the user grants access -> automatically captures and returns snapshot.
+    const waiting = stub.executeCommand({
+      command: { type: "browser_wait_for", access: true, time: 10 },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    sock.send(
+      JSON.stringify({
+        type: "tab:attached",
+        tab: {
+          tabId: 77,
+          browserName: "Chrome",
+          url: "https://github.com/settings/billing",
+          title: "Billing",
+          activeTabGranted: true,
+          grant: "saved",
+        },
+      }),
+    );
+    const granted = await waiting;
+    expect(granted.status).toBe("completed");
+    expect(granted.result).toMatchObject({
+      type: "snapshot",
+      url: "https://github.com/settings/billing",
+      grant: "saved",
+      note: "Access granted.",
+    });
+
+    // Push wakeup with TAB_NOT_FOUND when tab detaches while waiting.
+    sock.send(JSON.stringify({ type: "tab:grant_revoked", tabId: 77 }));
+    await expect.poll(async () => (await stub.listTabs())[0]?.activeTabGranted).toBe(false);
+    const waitingDetach = stub.executeCommand({
+      command: { type: "browser_wait_for", access: true, time: 10 },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    sock.send(JSON.stringify({ type: "tab:detached", tabId: 77, reason: "tab_closed" }));
+    const detached = await waitingDetach;
+    expect(detached.status).toBe("failed");
+    expect(detached.error?.code).toBe("TAB_NOT_FOUND");
+
+    sock.close(1000, "done");
+  });
 });

@@ -1,4 +1,5 @@
 import {
+  ACCESS_WAIT_SLICE_MS,
   formatTabShareId,
   isPageCommand,
   needsPageAccess,
@@ -10,6 +11,7 @@ import {
   type EncryptedRpcResponse,
   type HostedCommand,
   type PageCommand,
+  type StoppedResult,
   type TabCommand,
   type TabOpenedResult,
 } from "@loopin/protocol";
@@ -21,7 +23,7 @@ import type { Connection } from "./connection";
 import type { AgentContext } from "./context";
 import type { ActivityIndicators } from "./indicators";
 import type { AccessRevocation } from "./access-revocation";
-import type { SharedTabs } from "./shared-tabs";
+import { SHARE_ENDED, type SharedTabs } from "./shared-tabs";
 
 /** Runs commands on the browser and its shared tabs, for hosted MCP (plaintext) and for E2EE CLIs. */
 export interface CommandRunner {
@@ -44,11 +46,13 @@ export function createCommandRunner(
   const { connection, indicators, sharedTabs, revocation, executor } = deps;
 
   const runBrowser = async (command: BrowserCommand, agent?: string): Promise<
-    { ok: true; result: TabOpenedResult | BrowserInventoryResult | AccessRevokedResult } | { ok: false; error: CommandError }
+    | { ok: true; result: TabOpenedResult | BrowserInventoryResult | AccessRevokedResult | StoppedResult }
+    | { ok: false; error: CommandError }
   > => {
     try {
       if (command.type === "browser_inventory") return { ok: true, result: await sharedTabs.inventory() };
       if (command.type === "browser_revoke_site") return await revocation.revokeSite(command.site, agent);
+      if (command.type === "browser_stop_site") return await sharedTabs.stopSite(command.site);
       const tab = await sharedTabs.open(command, agent);
       if (!tab) {
         return {
@@ -61,10 +65,11 @@ export function createCommandRunner(
       const note = !pending
         ? "Ready for a snapshot."
         : pending.stage === "loading"
-          ? "The page is still loading. Check the tab list for access before taking a snapshot."
+          ? "The page is still loading. Run `loopin wait --access` (browser_wait_for with access=true) to wait for access before taking a snapshot."
           : (command.foreground ? "" : "The tab opened in the background: ask the user to switch to it. ") +
             "Wait for the user to choose Allow this site in the loopin popup and confirm in Chrome. " +
-            "If the popup is missing, click the loopin icon under Extensions (puzzle piece) for temporary access.";
+            "If the popup is missing, click the loopin icon under Extensions (puzzle piece) for temporary access. " +
+            "Run `loopin wait --access` (browser_wait_for with access=true) to wait until access is granted.";
       return {
         ok: true,
         result: {
@@ -203,13 +208,16 @@ export function createCommandRunner(
     tabId: number, command: TabCommand, agent?: string, validateShare?: () => CommandError | undefined,
   ): Promise<TabActionOutcome> => {
     if (isPageCommand(command)) return runTracked(tabId, command, agent, validateShare);
-    return command.type === "browser_close_tab" ? closeTab(tabId, agent) : revocation.unshareTab(tabId, agent);
+    if (command.type === "browser_close_tab") return closeTab(tabId, agent);
+    if (command.type === "browser_stop_tab") return sharedTabs.stopTab(tabId);
+    return revocation.unshareTab(tabId, agent);
   };
 
   /** The tab an encrypted RPC addresses: by ID, by URL, or the first accessible shared tab. */
   const resolveRpcTarget = (
-    rpc: Extract<EncryptedRpcRequest, { type: "tab:command" }>,
+    rpc: { tabId?: number; tabUrl?: string },
     attachedTabs: LocalAttachedTab[],
+    preferPaused = false,
   ): LocalAttachedTab | undefined => {
     if (rpc.tabId !== undefined) return attachedTabs.find((t) => t.tabId === rpc.tabId);
     if (rpc.tabUrl !== undefined) {
@@ -217,6 +225,9 @@ export function createCommandRunner(
         attachedTabs.find((t) => t.url === rpc.tabUrl && t.activeTabGranted) ??
         attachedTabs.find((t) => t.url === rpc.tabUrl)
       );
+    }
+    if (preferPaused) {
+      return attachedTabs.find((t) => !t.activeTabGranted) ?? attachedTabs[0];
     }
     return attachedTabs.find((t) => t.activeTabGranted) ?? attachedTabs[0];
   };
@@ -287,6 +298,68 @@ export function createCommandRunner(
         };
       }
 
+      if (rpc.type === "tab:wait_access") {
+        if (rpc.browserSessionId !== undefined && rpc.browserSessionId !== browserSessionId) {
+          return {
+            type: "tab:command:error",
+            error: {
+              code: "TAB_NOT_FOUND",
+              message: "Browser restarted. Explicitly select a tab again.",
+            },
+          };
+        }
+        const target = resolveRpcTarget(rpc, attachedTabs, true);
+        if (!target) {
+          return {
+            type: "tab:command:error",
+            tabId: rpc.tabId,
+            error: {
+              code: "TAB_NOT_FOUND",
+              message:
+                rpc.tabId !== undefined
+                  ? `Tab ${formatTabShareId(browserPrefix, rpc.tabId)} is not shared in this browser.`
+                  : `No tab is shared in ${platform.browserName}. Use browser_open_tab to open a page.`,
+            },
+          };
+        }
+        const waited = await sharedTabs.waitForAccess(target.tabId, rpc.timeoutMs ?? ACCESS_WAIT_SLICE_MS);
+        const shareId = formatTabShareId(browserPrefix, target.tabId);
+        if (waited.status === "not_found") {
+          return {
+            type: "tab:command:error",
+            tabId: target.tabId,
+            error: { code: "TAB_NOT_FOUND", message: `Tab ${shareId} is not shared in this browser.` },
+          };
+        }
+        if (waited.status === "gone") {
+          return {
+            type: "tab:command:error",
+            tabId: target.tabId,
+            error: { code: "TAB_NOT_FOUND", message: SHARE_ENDED[waited.reason] },
+          };
+        }
+        if (waited.status === "pending") {
+          return {
+            type: "tab:wait_access:result",
+            browserSessionId,
+            tabId: target.tabId,
+            shareId,
+            granted: false,
+          };
+        }
+        const grantOf = await readTabGrants(platform);
+        return {
+          type: "tab:wait_access:result",
+          browserSessionId,
+          tabId: waited.tab.tabId,
+          shareId,
+          granted: true,
+          url: waited.tab.url,
+          title: waited.tab.title,
+          grant: grantOf(waited.tab.url),
+        };
+      }
+
       if (rpc.browserSessionId !== undefined && rpc.browserSessionId !== browserSessionId) {
         return { type: "tab:command:error", error: {
           code: "TAB_NOT_FOUND", message: "Browser restarted. Explicitly select a tab again.",
@@ -331,7 +404,7 @@ export function createCommandRunner(
             error: {
               code: "ACTIVE_TAB_REQUIRED",
               message:
-                "Tab access is paused. Ask the user to approve the loopin popup or click Extensions (puzzle piece) → loopin on this tab for temporary access.",
+                "Tab access is paused. Ask the user to approve the loopin popup or click Extensions (puzzle piece) → loopin on this tab for temporary access, then run `loopin wait --access` (browser_wait_for with access=true).",
             },
           };
         }

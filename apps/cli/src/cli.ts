@@ -7,6 +7,7 @@ import {
   CLI_FROM_SOURCE,
   evaluationReference,
   executeManifestEntry,
+  formatAccessGranted,
   formatAccessRevoked,
   formatBrowserInventory,
   formatBrowsers,
@@ -14,6 +15,7 @@ import {
   formatCliUsageLine,
   formatPageHeader,
   formatReportCreated,
+  formatStopped,
   parseCliArgsForEntry,
   loopinGuide,
   type UnifiedExecutionResult,
@@ -261,6 +263,14 @@ function printCommandOutcome(
       io.stdout(formatAccessRevoked(res));
       return 0;
 
+    case "stopped":
+      io.stdout(formatStopped(res));
+      return 0;
+
+    case "access_granted":
+      io.stdout(formatAccessGranted(res));
+      return 0;
+
     case "done":
       io.stdout(`Marked done on tab ${outcome.shareId}`);
       return 0;
@@ -409,6 +419,8 @@ export async function runCli(
     /** The folder that relative output paths start from. */
     cwd?: string;
     getClient?: (opts: LoopinRelayClientOptions) => LoopinRelayClient;
+    /** Optional cancellation signal (tests can pass one; SIGINT/SIGTERM abort by default). */
+    signal?: AbortSignal;
   } = {},
 ): Promise<number> {
   const io = deps.io ?? defaultIo;
@@ -515,7 +527,9 @@ export async function runCli(
         },
       });
       if (localParsed.values.browser !== undefined) {
-        io.stderr("Only open and inventory accept --browser. Use --tab <shareId> to target a shared tab.");
+        io.stderr(
+          "Only open, inventory, stop-site and revoke accept --browser. Use --tab <shareId> to target a shared tab.",
+        );
         return 1;
       }
       const pos = localParsed.positionals;
@@ -1031,11 +1045,35 @@ export async function runCli(
       source: "cli",
       cliVersion: VERSION,
     });
-    const outcome = await executeManifestEntry(
-      entry,
-      { params: parsed.value.params, tab: parsed.value.tab },
-      runtime,
-    );
+    const controller = new AbortController();
+    const onSignal = () => controller.abort();
+    const onExternalAbort = () => controller.abort();
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+    if (deps.signal) {
+      if (deps.signal.aborted) controller.abort();
+      else deps.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    let outcome: UnifiedExecutionResult;
+    try {
+      outcome = await executeManifestEntry(
+        entry,
+        { params: parsed.value.params, tab: parsed.value.tab, signal: controller.signal },
+        runtime,
+      );
+    } finally {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+      deps.signal?.removeEventListener("abort", onExternalAbort);
+    }
+    if (controller.signal.aborted) {
+      if (globals.json) {
+        io.stdout(JSON.stringify({ ok: false, cancelled: true, error: { code: "EXECUTION_FAILED", message: "Cancelled." } }, null, 2));
+      } else {
+        io.stderr("Cancelled.");
+      }
+      return 130;
+    }
     const { outFile } = parsed.value;
     return printUnifiedOutcome(
       outcome,

@@ -265,7 +265,7 @@ function createCommandRun(
       type: "navigated",
       url,
       activeTabGrantRevoked: true,
-      note: `${prefix} to a different origin, which revoked Chrome's activeTab grant. Ask the user to click the loopin icon once on the tab to resume.`,
+      note: `${prefix} to a different origin, which revoked Chrome's activeTab grant. Ask the user to click the loopin icon once on the tab to resume, and run \`loopin wait --access\` (browser_wait_for with access=true).`,
     },
   });
 
@@ -875,6 +875,7 @@ function createCommandRun(
         return screenshot(tabId, command, label);
 
       case "browser_wait_for": {
+        if (command.access) return takeSnapshot(tabId, "full");
         const res = runtime.supportsMultiFrame
           ? await waitForMultiFrame(tabId, command)
           : await runtime.call(tabId, "waitFor", [

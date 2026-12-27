@@ -38,6 +38,8 @@ function describeDetachReason(reason: TabDetachReason): string {
       return "signed out";
     case "agent_revoked":
       return "access removed by an agent at the user's request";
+    case "agent_stopped":
+      return "finished by an agent";
     case "e2ee_only":
       return "switched to E2EE-only mode";
   }

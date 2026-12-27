@@ -145,10 +145,10 @@ export function createLocalE2eeMcpServer(
       },
     },
     tabParamDescription: TAB_PARAM_DESCRIPTION,
-    async runCommand(command, tab) {
-      // Closing or unsharing a tab outdates the listing.
+    async runCommand(command, tab, runOptions) {
+      // Closing, unsharing, or stopping a tab outdates the listing.
       if (!isPageCommand(command)) cachedTabsListing = undefined;
-      const outcome = await client.executeCommand(command, { tab });
+      const outcome = await client.executeCommand(command, { tab, signal: runOptions?.signal });
       const listing =
         outcome.ok && outcome.result.type === "snapshot" && cachedTabsListing && cachedTabsListing.tabs.length > 1
           ? cachedTabsListing

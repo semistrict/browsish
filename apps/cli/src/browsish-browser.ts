@@ -1,9 +1,12 @@
 import {
   BASE32_ALPHABET,
   formatTabShareId,
+  isOnHosts,
+  siteHostsFor,
   type BrowserInventoryResult,
   type CommandError,
   type ConnectedBrowser,
+  type StoppedResult,
   type TabCommand,
   type TabCommandResult,
   type TextWait,
@@ -299,6 +302,29 @@ export class BrowsishBrowserBridge {
     }
   }
 
+  async stopSite(
+    prefix: string,
+    site: string,
+  ): Promise<{ ok: true; result: StoppedResult } | { ok: false; error: CommandError }> {
+    const parsed = siteHostsFor(site);
+    if (!parsed) {
+      return {
+        ok: false,
+        error: {
+          code: "EXECUTION_FAILED",
+          message: `"${site}" is not a single website. Name one like app.example.com or https://app.example.com.`,
+        },
+      };
+    }
+    try {
+      const { tabs } = await this.listTabs(prefix);
+      const stoppedTabs = tabs.filter((t) => isOnHosts(t.url, parsed.hosts)).map((t) => t.shareId);
+      return { ok: true, result: { type: "stopped", site: parsed.host, stoppedTabs, unsharedTabs: [] } };
+    } catch (err) {
+      return { ok: false, error: { code: "EXECUTION_FAILED", message: err instanceof Error ? err.message : String(err) } };
+    }
+  }
+
   async executeTabCommand(
     prefix: string,
     requestedTabId: number | undefined,
@@ -309,6 +335,33 @@ export class BrowsishBrowserBridge {
       return errorOutcome("TAB_NOT_OWNED", "Agents cannot close tabs in Browsish. Leave the tab open.");
     }
     if (command.type === "browser_unshare_tab") return errorOutcome("EXECUTION_FAILED", BROWSISH_SHARES_ALL);
+    if (command.type === "browser_stop_tab") {
+      try {
+        const status = await this.getStatus(false);
+        const targetTab =
+          requestedTabId !== undefined
+            ? status.tabs.find((t) => t.tab_id === requestedTabId)
+            : status.tabs.find((t) => t.tab_id === status.activeTabId) ?? status.tabs[0];
+        if (!targetTab) {
+          return errorOutcome(
+            "TAB_NOT_FOUND",
+            requestedTabId !== undefined
+              ? `Browsish tab ${formatTabShareId(prefix, requestedTabId)} is no longer open.`
+              : "No tab is open in Browsish.",
+          );
+        }
+        const shareId = formatTabShareId(prefix, targetTab.tab_id);
+        return {
+          ok: true,
+          browserPrefix: prefix,
+          tabId: targetTab.tab_id,
+          shareId,
+          result: { type: "stopped", stoppedTabs: [shareId], unsharedTabs: [] },
+        };
+      } catch (err) {
+        return errorOutcome("EXECUTION_FAILED", err instanceof Error ? err.message : String(err));
+      }
+    }
     try {
       const status = await this.getStatus(true);
       const targetTab =

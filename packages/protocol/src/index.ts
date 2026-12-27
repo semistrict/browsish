@@ -12,5 +12,6 @@ export * from "./manifest";
 export * from "./messages";
 export * from "./relay";
 export * from "./reports";
+export * from "./site-access";
 export * from "./versions";
 
