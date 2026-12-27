@@ -1,4 +1,4 @@
-import { ScrollRails } from "./scroll_rails";
+import { ScrollRails } from "./scroll_rails.ts";
 
 export const MIN_VIEW_ZOOM = 0.5;
 export const MAX_VIEW_ZOOM = 4.0;
@@ -471,6 +471,7 @@ export class KineticScroller {
 
 export interface TouchControllerCallbacks {
   onTouchStart?: () => void;
+  isEditableTap?: (x: number, y: number) => boolean;
   onTap: (x: number, y: number, clickCount: number) => void;
   onScroll: (x: number, y: number, deltaX: number, deltaY: number) => void;
   onFling?: (x: number, y: number, vxPxPerMs: number, vyPxPerMs: number) => boolean;
@@ -820,13 +821,16 @@ export class TouchController {
       this.lastTapX = pt.x;
       this.lastTapY = pt.y;
 
-      if (this.tapCount === 2 && this.callbacks.isZoomed()) {
+      // WebKit needs focus inside the user gesture. Deliver editor taps
+      // immediately, including double taps for word selection.
+      const zoomGesture = this.callbacks.isZoomed() && !this.callbacks.isEditableTap?.(pt.x, pt.y);
+      if (this.tapCount === 2 && zoomGesture) {
         this.resetTapTracking();
         this.callbacks.onResetZoom();
         return;
       }
       this.clearPendingTapTimer();
-      if (this.tapCount === 1 && this.callbacks.isZoomed()) {
+      if (this.tapCount === 1 && zoomGesture) {
         // Defer first tap while zoomed so a double-tap to reset zoom does not activate a link/button.
         const tapX = pt.x;
         const tapY = pt.y;

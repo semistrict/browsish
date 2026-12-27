@@ -10,7 +10,6 @@ import {
 import { ChromeUiController, type SharedTabGroupSummary } from "./chrome_ui";
 import {
   CURSOR_CSS,
-  CURSOR_REGION_EDITABLE,
   CURSOR_REGION_FIXED,
   CURSOR_REGION_PASS_THROUGH,
   type CursorRegion,
@@ -18,6 +17,7 @@ import {
   type SelectOptionItem,
   type TabInfo,
 } from "./bvs/types";
+import { tapsEditor } from "./renderer/editable_tap";
 import { TouchController, ViewZoomController, type ViewZoomState } from "./renderer/touch";
 import { shouldUseOffscreenWorker } from "./renderer/tile_cache";
 import {
@@ -784,6 +784,7 @@ async function boot() {
   const hitTestLocalCursor = (
     x: number,
     y: number,
+    touch = false,
   ): { cursor: number; passThrough: boolean; editable: boolean } | null => {
     if (!cursorRegions || cursorRegions.regions.length === 0) {
       return null;
@@ -797,7 +798,7 @@ async function boot() {
       const px = fixed ? x : x + dx;
       const py = fixed ? y : y + dy;
       if (px >= r.rect[0] && px <= r.rect[2] && py >= r.rect[1] && py <= r.rect[3]) {
-        const editable = (r.flags & CURSOR_REGION_EDITABLE) !== 0;
+        const editable = touch && tapsEditor(regs, i, px, py);
         if ((r.flags & CURSOR_REGION_PASS_THROUGH) !== 0) {
           return { cursor: lastServerCursor, passThrough: true, editable };
         }
@@ -3434,13 +3435,17 @@ async function boot() {
       closeContextMenu();
       audioPlayer.unlock();
     },
+    isEditableTap: (rawX, rawY) => {
+      const { x, y } = viewToPage(rawX, rawY);
+      return hitTestLocalCursor(x, y, true)?.editable ?? false;
+    },
     onTap: (rawX, rawY, clickCount) => {
       flushPendingMove();
       audioPlayer.unlock();
       const { x, y } = viewToPage(rawX, rawY);
       lastPointerX = x;
       lastPointerY = y;
-      const hit = hitTestLocalCursor(x, y);
+      const hit = hitTestLocalCursor(x, y, true);
       if (hit) {
         lastHitPassThrough = hit.passThrough;
         setCanvasCursor(CURSOR_CSS[hit.cursor] ?? "default");
