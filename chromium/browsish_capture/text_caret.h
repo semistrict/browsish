@@ -28,10 +28,7 @@ CC_EXPORT uint64_t EnsureAlphabetSent(
     base::FunctionRef<std::vector<AlphabetGlyphData>()> glyphs);
 
 // Says where the caret is in the frame that the main thread is committing, which the scene of
-// that frame will carry. To be called for every frame, with nullopt when there is no caret that
-// a viewer could type ahead of.
-CC_EXPORT void CommitTextCaret(int layer_tree_id,
-                               int source_frame_number,
-                               std::optional<TextCaretData> caret);
+// that frame will carry. To be called for every frame.
+CC_EXPORT void CommitTextCaret(int layer_tree_id, CommittedCaret caret);
 
 }  // namespace browsish

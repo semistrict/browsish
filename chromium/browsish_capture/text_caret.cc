@@ -47,11 +47,9 @@ uint64_t EnsureAlphabetSent(
   return alphabet_id;
 }
 
-void CommitTextCaret(int layer_tree_id,
-                     int source_frame_number,
-                     std::optional<TextCaretData> caret) {
+void CommitTextCaret(int layer_tree_id, CommittedCaret caret) {
   if (auto client = EnabledClient(layer_tree_id)) {
-    client->CommitTextCaret(source_frame_number, std::move(caret));
+    client->CommitTextCaret(std::move(caret));
   }
 }
 

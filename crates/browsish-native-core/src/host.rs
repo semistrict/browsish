@@ -1962,7 +1962,6 @@ pub fn server_msg_to_js_event(msg: &ServerMessage) -> Option<Value> {
         ServerMessage::HelloAck { .. }
         | ServerMessage::DefineFont { .. }
         | ServerMessage::DefineAlphabet { .. }
-        | ServerMessage::InputAck { .. }
         | ServerMessage::DefineImage { .. }
         | ServerMessage::DefineDisplayList { .. }
         | ServerMessage::EvictResources { .. }

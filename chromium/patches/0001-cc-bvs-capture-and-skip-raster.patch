@@ -117,7 +117,17 @@ index f0b1070..df748fb 100644
  
  #include <stddef.h>
  #include <stdint.h>
-@@ -3150,6 +3151,9 @@ std::optional<SubmitInfo> LayerTreeHostImpl::DrawLayers(FrameData* frame) {
+@@ -2911,6 +2912,9 @@ std::optional<SubmitInfo> LayerTreeHostImpl::DrawLayers(FrameData* frame) {
+ 
+   if (frame->has_no_damage) {
+     DCHECK(!resourceless_software_draw_);
++    if (!settings_.is_layer_tree_for_ui) {
++      browsish::CaptureUndamagedTree(*active_tree_, id());
++    }
+     TRACE_EVENT_INSTANT("cc", "EarlyOut_NoDamage");
+     active_tree()->BreakSwapPromises(SwapPromise::SWAP_FAILS);
+ 
+@@ -3150,6 +3154,9 @@ std::optional<SubmitInfo> LayerTreeHostImpl::DrawLayers(FrameData* frame) {
  viz::CompositorFrame LayerTreeHostImpl::GenerateCompositorFrame(
      FrameData* frame) {
    CHECK(frame);

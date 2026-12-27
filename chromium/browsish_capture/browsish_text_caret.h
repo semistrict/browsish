@@ -16,7 +16,9 @@ class WebInputEvent;
 // server knows which of a viewer's a frame shows.
 class BrowsishLastPress {
  public:
-  void WillHandle(const WebInputEvent& event);
+  // Whether `event`, which is about to be handled, is one. A frame must then be committed even if
+  // it changes nothing: it is by the next scene that the viewer learns what the press did.
+  bool WillHandle(const WebInputEvent& event);
   base::Time time() const { return time_; }
 
  private:

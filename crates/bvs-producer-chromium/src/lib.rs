@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 pub use session_sink::{
     ClientKnownResources, PageScope, SessionSink, SubscriberFilter, Understands,
 };
-use session_sink::{INPUT_ACK_DELAY_MS, SCROLL_ACK_WITHOUT_SCENE_MS, now_epoch_ms};
+use session_sink::{SCROLL_ACK_WITHOUT_SCENE_MS, now_epoch_ms};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -336,13 +336,11 @@ impl Drop for CdpProxyHandle {
     }
 }
 
-/// A viewer's input that Chromium has been given, by the id of the CDP call that gave it: the
-/// viewer learns when Chromium has handled it.
+/// A viewer's scroll that Chromium has been given: the viewer learns when Chromium has handled it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AwaitedInput {
-    Scroll { client_id: u64, seq: u64 },
-    /// A key press or a click.
-    Press { client_id: u64, seq: u64 },
+struct AwaitedScroll {
+    client_id: u64,
+    seq: u64,
 }
 
 /// Drives a patched Chromium tab, either:
@@ -355,7 +353,7 @@ pub struct ChromiumSession {
     sink: Arc<SessionSink>,
     font_subsetter: Arc<Mutex<FontSubsetter>>,
     cdp: Cdp,
-    awaited_inputs: Arc<Mutex<HashMap<u64, AwaitedInput>>>,
+    awaited_scrolls: Arc<Mutex<HashMap<u64, AwaitedScroll>>>,
     cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>>,
     meta_state: Arc<Mutex<PageMetaState>>,
     /// Viewport the client last asked for, in CSS pixels.
@@ -663,7 +661,7 @@ impl ChromiumSession {
             .spawn()?;
 
         let acked_input_seq = Arc::new(AtomicU64::new(0));
-        let awaited_inputs: Arc<Mutex<HashMap<u64, AwaitedInput>>> =
+        let awaited_scrolls: Arc<Mutex<HashMap<u64, AwaitedScroll>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let font_subsetter = Arc::new(Mutex::new(FontSubsetter::new()));
         let oopif_composer = Arc::new(Mutex::new(OopifComposer::default()));
@@ -760,7 +758,7 @@ impl ChromiumSession {
         let reader_pending_dl = Arc::clone(&pending_downloads);
         let reader_downloads = downloads.clone();
         let reader_ack = Arc::clone(&acked_input_seq);
-        let reader_pending = Arc::clone(&awaited_inputs);
+        let reader_pending = Arc::clone(&awaited_scrolls);
         let cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>> = Arc::new(Mutex::new(Vec::new()));
         let reader_cdp_proxies = Arc::clone(&cdp_proxies);
         let ui_event_tx: Arc<Mutex<Option<(u32, mpsc::UnboundedSender<Value>)>>> =
@@ -796,7 +794,7 @@ impl ChromiumSession {
             sink,
             font_subsetter,
             cdp,
-            awaited_inputs,
+            awaited_scrolls,
             cdp_proxies,
             meta_state,
             last_viewport: Arc::new(Mutex::new((0, 0))),
@@ -847,7 +845,7 @@ impl ChromiumSession {
         C: FnOnce() + Send + Sync + 'static,
     {
         let acked_input_seq = Arc::new(AtomicU64::new(0));
-        let awaited_inputs: Arc<Mutex<HashMap<u64, AwaitedInput>>> =
+        let awaited_scrolls: Arc<Mutex<HashMap<u64, AwaitedScroll>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let font_subsetter = Arc::new(Mutex::new(FontSubsetter::new()));
         let oopif_composer = Arc::new(Mutex::new(OopifComposer::default()));
@@ -872,7 +870,7 @@ impl ChromiumSession {
             spawn_a11y_publisher(cdp.clone(), Arc::clone(&sink), cursor_regions_tx.clone());
 
         let (cdp_in_tx, mut cdp_in_rx) = mpsc::unbounded_channel::<String>();
-        let reader_pending = Arc::clone(&awaited_inputs);
+        let reader_pending = Arc::clone(&awaited_scrolls);
         let reader_ack = Arc::clone(&acked_input_seq);
         let cdp_proxies: Arc<Mutex<Vec<CdpProxySubscriber>>> = Arc::new(Mutex::new(Vec::new()));
         let reader_cdp_proxies = Arc::clone(&cdp_proxies);
@@ -948,7 +946,7 @@ impl ChromiumSession {
             sink,
             font_subsetter,
             cdp,
-            awaited_inputs,
+            awaited_scrolls,
             cdp_proxies,
             meta_state,
             last_viewport: Arc::new(Mutex::new((0, 0))),
@@ -1702,13 +1700,7 @@ impl ChromiumSession {
                 if kind == PointerKind::Down {
                     params["timestamp"] = json!(self.sink.note_press(client_id, seq));
                 }
-                let cdp_id = self.send_cdp("Input.dispatchMouseEvent", params);
-                if kind == PointerKind::Down {
-                    self.awaited_inputs
-                        .lock()
-                        .unwrap()
-                        .insert(cdp_id, AwaitedInput::Press { client_id, seq });
-                }
+                self.send_cdp("Input.dispatchMouseEvent", params);
                 if kind == PointerKind::Down
                     && raw_button == 0
                     && click_count == 1
@@ -1875,10 +1867,10 @@ impl ChromiumSession {
                         "deltaY": delta_y,
                     }),
                 );
-                self.awaited_inputs
+                self.awaited_scrolls
                     .lock()
                     .unwrap()
-                    .insert(cdp_id, AwaitedInput::Scroll { client_id, seq });
+                    .insert(cdp_id, AwaitedScroll { client_id, seq });
                 let _ = self.a11y_trigger_tx.send(());
             }
             ClientMessage::KeyEvent {
@@ -1987,17 +1979,9 @@ impl ChromiumSession {
                 if kind == KeyKind::Down {
                     params["timestamp"] = json!(self.sink.note_press(client_id, seq));
                 }
-                let cdp_id = self.send_cdp("Input.dispatchKeyEvent", params);
-                match kind {
-                    KeyKind::Down => {
-                        self.awaited_inputs
-                            .lock()
-                            .unwrap()
-                            .insert(cdp_id, AwaitedInput::Press { client_id, seq });
-                    }
-                    KeyKind::Up => {
-                        let _ = self.a11y_trigger_tx.send(());
-                    }
+                self.send_cdp("Input.dispatchKeyEvent", params);
+                if kind == KeyKind::Up {
+                    let _ = self.a11y_trigger_tx.send(());
                 }
             }
             ClientMessage::ClipboardPaste { text } => {
@@ -2951,7 +2935,7 @@ fn spawn_a11y_publisher(
 #[allow(clippy::too_many_arguments)]
 fn handle_cdp_incoming(
     txt: &str,
-    awaited_inputs: &Mutex<HashMap<u64, AwaitedInput>>,
+    awaited_scrolls: &Mutex<HashMap<u64, AwaitedScroll>>,
     acked_input_seq: &AtomicU64,
     cdp_proxies: &Arc<Mutex<Vec<CdpProxySubscriber>>>,
     meta_state: &Arc<Mutex<PageMetaState>>,
@@ -2968,24 +2952,17 @@ fn handle_cdp_incoming(
         return;
     };
     if let Some(cdp_id) = val.get("id").and_then(Value::as_u64) {
-        let awaited = awaited_inputs.lock().unwrap().remove(&cdp_id);
+        let awaited = awaited_scrolls.lock().unwrap().remove(&cdp_id);
         match awaited {
-            Some(AwaitedInput::Scroll { client_id: 0, seq }) => {
+            Some(AwaitedScroll { client_id: 0, seq }) => {
                 acked_input_seq.fetch_max(seq, Ordering::Relaxed);
             }
-            Some(AwaitedInput::Scroll { client_id, seq }) => {
+            Some(AwaitedScroll { client_id, seq }) => {
                 sink.note_client_scroll_ack(client_id, seq, now_epoch_ms());
                 let sink = Arc::clone(sink);
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(SCROLL_ACK_WITHOUT_SCENE_MS)).await;
                     sink.send_unsent_scroll_acks(now_epoch_ms());
-                });
-            }
-            Some(AwaitedInput::Press { client_id, seq }) => {
-                let sink = Arc::clone(sink);
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(INPUT_ACK_DELAY_MS)).await;
-                    sink.send_input_ack(client_id, seq);
                 });
             }
             None => {}

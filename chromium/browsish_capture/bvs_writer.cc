@@ -850,27 +850,39 @@ void BvsClient::SendDefineAlphabet(
   SendEnvelopeLocked(kMsgDefineAlphabet, w.data());
 }
 
-void BvsClient::CommitTextCaret(int source_frame_number,
-                                std::optional<TextCaretData> caret) {
+void BvsClient::CommitTextCaret(CommittedCaret caret) {
   // Frames wait to be drawn for as long as a new one takes to be ready, so few are ahead of the
   // one drawn. A page nobody draws (a hidden tab) must not collect them.
   constexpr size_t kMostFramesAhead = 8;
   std::lock_guard<std::mutex> lock(mu_);
-  committed_carets_.emplace_back(source_frame_number, std::move(caret));
+  committed_carets_.push_back(std::move(caret));
   if (committed_carets_.size() > kMostFramesAhead) committed_carets_.pop_front();
 }
 
-std::optional<TextCaretData> BvsClient::TextCaretOfFrame(int source_frame_number) {
-  std::lock_guard<std::mutex> lock(mu_);
+const CommittedCaret* BvsClient::CaretOfFrameLocked(int source_frame_number) {
   while (!committed_carets_.empty() &&
-         committed_carets_.front().first < source_frame_number) {
+         committed_carets_.front().source_frame_number < source_frame_number) {
     committed_carets_.pop_front();
   }
   if (committed_carets_.empty() ||
-      committed_carets_.front().first != source_frame_number) {
-    return std::nullopt;
+      committed_carets_.front().source_frame_number != source_frame_number) {
+    return nullptr;
   }
-  return committed_carets_.front().second;
+  return &committed_carets_.front();
+}
+
+std::optional<TextCaretData> BvsClient::TakeTextCaret(int source_frame_number) {
+  std::lock_guard<std::mutex> lock(mu_);
+  const CommittedCaret* committed = CaretOfFrameLocked(source_frame_number);
+  if (!committed) return std::nullopt;
+  told_press_ = committed->last_press;
+  return committed->caret;
+}
+
+bool BvsClient::HasUntoldPress(int source_frame_number) {
+  std::lock_guard<std::mutex> lock(mu_);
+  const CommittedCaret* committed = CaretOfFrameLocked(source_frame_number);
+  return committed && committed->last_press != told_press_;
 }
 
 bool BvsClient::HasImage(uint64_t image_id) {

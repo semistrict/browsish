@@ -59,7 +59,7 @@ pub struct Understands {
     /// A display list the client holds an older version of may come as a patch (see
     /// [`bvs_proto::patch`]).
     pub patches: bool,
-    /// The client draws what its user types before the page does: `DefineAlphabet`, `InputAck`.
+    /// The client draws what its user types before the page does: `DefineAlphabet`.
     pub typing: bool,
 }
 
@@ -214,11 +214,6 @@ struct SessionSnapshot {
 /// latest scene is sent again with it: a scroll that moved nothing (the page cancelled it)
 /// draws nothing, and the viewer, which scrolled at once, must still learn where Chromium is.
 pub const SCROLL_ACK_WITHOUT_SCENE_MS: u64 = 50;
-
-/// How long after Chromium has handled a key press or a click the viewer is told so: a page that
-/// shows what it did has drawn it by then, and one that has not will not (it refused the letter, or
-/// shows something else), so the viewer stops showing its guess.
-pub const INPUT_ACK_DELAY_MS: u64 = 250;
 
 /// The `frame_seq` of an encoded BVS `SceneFrame`.
 fn scene_frame_seq(frame: &[u8]) -> Option<u64> {
@@ -700,17 +695,6 @@ impl SessionSink {
         let now_us = since_epoch().as_micros() as u64;
         let made_us = self.state.lock().unwrap().0.presses.note(client_id, seq, now_us);
         made_us as f64 / 1e6
-    }
-
-    /// Tells `client_id`, if it types ahead, that Chromium has handled its key press or click
-    /// `seq` and that every scene showing what it did has been sent.
-    pub fn send_input_ack(&self, client_id: u64, seq: u64) {
-        let guard = self.state.lock().unwrap();
-        for sub in guard.1.iter().filter(|s| s.client_id == client_id && s.wants_ui()) {
-            if sub.known.lock().unwrap().understands.typing {
-                let _ = send_required(&sub.tx, encode_server_message(&ServerMessage::InputAck { seq }));
-            }
-        }
     }
 
     pub fn emit_image(&self, image_id: u64, frame: Vec<u8>) {
@@ -1490,7 +1474,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_client_that_types_ahead_is_sent_alphabets_and_key_acknowledgements() {
+    fn only_a_client_that_types_ahead_is_sent_alphabets() {
         let sink = SessionSink::new(None);
         let attach = |client_id, typing| {
             let (tx, rx) = mpsc::channel(16);
@@ -1518,13 +1502,6 @@ mod tests {
         assert_eq!(typist.try_recv().unwrap(), b"changed");
         assert_eq!(other_typist.try_recv().unwrap(), b"changed");
 
-        sink.send_input_ack(1, 42);
-        sink.send_input_ack(3, 43);
-        assert_eq!(
-            decode_server_message(&typist.try_recv().unwrap()).unwrap(),
-            ServerMessage::InputAck { seq: 42 }
-        );
-        assert!(other_typist.try_recv().is_err());
         assert!(old.try_recv().is_err());
 
         assert_eq!(attach(4, true).try_recv().unwrap(), b"changed", "one that connects later");

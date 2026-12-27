@@ -96,6 +96,10 @@ const FIELDS = {
   "made capital by the page": { html: `<input id=ID oninput="this.value=this.value.toUpperCase()">`, keys: [..."loud"], value: "LOUD", guess: null },
   "grouped by the page": { html: `<input id=ID oninput="this.value=this.value.replace(/ /g,'').replace(/(.{4})(?=.)/g,'$1 ')">`, keys: [..."4242424242"], value: "4242 4242 42", guess: null },
   "changed later by the page": { html: `<input id=ID oninput="setTimeout(()=>{this.value=this.value.replaceAll('u','v')},120)">`, keys: [..."sum"], value: "svm", guess: null },
+  "drawn late by its page": {
+    html: `<input id=ID onkeydown="requestAnimationFrame(() => { const until = performance.now() + 400; while (performance.now() < until); })">`,
+    keys: [..."late"],
+  },
   "cleared by Enter": { html: `<input id=ID onkeydown="if(event.key==='Enter')this.value=''">`, keys: [..."sent", "Enter"], value: "", guess: null },
   "a new line by Enter": { html: `<textarea id=ID rows=2></textarea>`, keys: [..."ab", "Enter", ..."cd"], value: "ab\ncd", guess: null },
   "wrapped lines": { html: `<textarea id=ID rows=2 style="width:90px"></textarea>`, keys: [..."wrap these words"], guess: null },
@@ -239,13 +243,18 @@ const SITUATIONS = {
     await type("no");
     return "lostno";
   },
-  "another viewer typing": async ({ relay, type, open, viewer }) => {
+  "another viewer typing": async ({ relay, type, open, viewer, inPage }) => {
     const other = await open();
+    // The viewers have a connection each: only the page says whose letter came first.
+    const pageHas = (text) =>
+      waitFor(`the page to have "${text}"`, async () => (await inPage("document.activeElement.value")) === text);
     try {
       await other.evaluate(`document.getElementById("surface").focus()`);
       relay.hold("toViewer");
       await type("ab");
+      await pageHas("ab");
       await pressIn(other, "o");
+      await pageHas("abo");
       await type("cd");
       await sleep(300);
       relay.release("toViewer");

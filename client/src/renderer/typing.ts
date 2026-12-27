@@ -86,7 +86,7 @@ export interface TypingCounts {
   /** Key presses that did what was guessed, shown or not, and those that did not. */
   right: number;
   wrong: number;
-  /** Presses the page has not handled yet, as far as is known. */
+  /** Presses in the field of the latest scene that the page has not handled yet, as far as is known. */
   waiting: number;
 }
 
@@ -98,7 +98,10 @@ export class TypingAhead {
   /** The field on screen: that of the latest scene that has been drawn. */
   private drawn: Field | null = null;
   private runs = 0;
-  /** What the page has not handled yet, as far as is known. */
+  /**
+   * What the page has not handled yet, as far as is known. Scenes without a caret do not say, so
+   * the presses stay until one with a caret comes, which was drawn after them.
+   */
   private presses: Press[] = [];
   /** The last press the page is known to have handled. */
   private handled = 0n;
@@ -110,7 +113,7 @@ export class TypingAhead {
 
   get counts(): TypingCounts {
     const { shown, right, wrong } = this;
-    return { shown, right, wrong, waiting: this.presses.length };
+    return { shown, right, wrong, waiting: this.field ? this.presses.length : 0 };
   }
 
   defineAlphabet(alphabetId: bigint, { fontId, size, glyphs }: Alphabet): void {
@@ -146,21 +149,6 @@ export class TypingAhead {
     this.drawn = null;
     this.presses = [];
     this.distrusted.clear();
-  }
-
-  /** A scene came, with its caret. */
-  scene(caret: TextCaret | null): void {
-    this.advance(caret, caret?.lastPress ?? 0n);
-  }
-
-  /**
-   * The page has handled every press up to `seq`, and what they did has been sent. Returns
-   * whether what is to be drawn may have changed.
-   */
-  acknowledge(seq: bigint): boolean {
-    if (this.presses.length === 0 || this.presses[0].seq > seq) return false;
-    this.advance(this.field?.caret ?? null, seq);
-    return true;
   }
 
   /** The latest scene is being drawn, with everything that came with it. */
@@ -206,9 +194,9 @@ export class TypingAhead {
     return shows;
   }
 
-  /** The page has handled every press up to `seq`, and now shows `caret`. */
-  private advance(caret: TextCaret | null, seq: bigint): void {
-    if (seq > this.handled) this.handled = seq;
+  /** A scene came, with its caret: the page as it is after the last press that `caret` names. */
+  scene(caret: TextCaret | null): void {
+    if (caret && caret.lastPress > this.handled) this.handled = caret.lastPress;
     const pending = this.presses.findIndex((p) => p.seq > this.handled);
     const done = this.presses.splice(0, pending < 0 ? this.presses.length : pending);
     const before = this.field;

@@ -823,12 +823,6 @@ pub enum ServerMessage {
         size: f32,
         glyphs: Vec<AlphabetGlyph>,
     },
-    /// Chromium has handled this viewer's key presses and clicks up to `seq` and had time to draw
-    /// what they did.
-    /// Sent only to viewers that ask for it (`typing=1`).
-    InputAck {
-        seq: u64,
-    },
     /// Authoritative per-tab Figma-style page markup + tab chat snapshot (UTF-8 JSON payload).
     CollabState {
         tab_id: u32,

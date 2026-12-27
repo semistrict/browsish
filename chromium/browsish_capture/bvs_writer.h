@@ -174,6 +174,15 @@ struct TextCaretData {
   uint64_t last_press = 0;
 };
 
+// What a frame of the main thread says of the caret.
+struct CommittedCaret {
+  int source_frame_number = 0;
+  // When the last key press or click that the page has handled was made, 0 if there is none.
+  uint64_t last_press = 0;
+  // None when there is no caret that a viewer could type ahead of.
+  std::optional<TextCaretData> caret;
+};
+
 // How one character looks in a font at a size (bvs_proto::AlphabetGlyph).
 struct AlphabetGlyphData {
   uint16_t character = 0;
@@ -358,8 +367,10 @@ class CC_EXPORT BvsClient {
 
   // The caret of each frame the main thread commits, for the compositor to send with the scene
   // that shows the frame.
-  void CommitTextCaret(int source_frame_number, std::optional<TextCaretData> caret);
-  std::optional<TextCaretData> TextCaretOfFrame(int source_frame_number);
+  void CommitTextCaret(CommittedCaret caret);
+  std::optional<TextCaretData> TakeTextCaret(int source_frame_number);
+  // Whether the page has handled a press by that frame that no scene has told of.
+  bool HasUntoldPress(int source_frame_number);
 
   bool HasImage(uint64_t image_id);
   uint64_t LookupImageAlias(uint32_t sk_unique_id);
@@ -465,8 +476,12 @@ class CC_EXPORT BvsClient {
   int fd_ = -1;
   std::unordered_set<uint64_t> sent_fonts_;
   std::unordered_set<uint64_t> sent_alphabets_;
-  // By source frame number, oldest first.
-  std::deque<std::pair<int, std::optional<TextCaretData>>> committed_carets_;
+  // The caret of a frame that is still to be drawn or on screen, or null.
+  const CommittedCaret* CaretOfFrameLocked(int source_frame_number);
+  // Oldest first.
+  std::deque<CommittedCaret> committed_carets_;
+  // The last press a scene has told of.
+  uint64_t told_press_ = 0;
   std::unordered_set<uint64_t> sent_images_;
   std::unordered_map<uint32_t, uint64_t> image_aliases_;
   std::unordered_map<uint64_t, uint64_t> sent_dl_hashes_;

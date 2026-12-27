@@ -1219,9 +1219,6 @@ export class BrowsishRenderer {
       case "DefineAlphabet":
         this.typing.defineAlphabet(msg.alphabetId, msg);
         break;
-      case "InputAck":
-        if (this.typing.acknowledge(msg.seq)) this.dirty = true;
-        break;
       case "SceneFrame": {
         this.latestScene = msg;
         this.sceneFrameCounter += 1;

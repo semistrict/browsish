@@ -33,7 +33,6 @@ pub const MSG_MULTIPLAYER_STATE: u8 = 0x16;
 pub const MSG_PAGE_WITHHELD: u8 = 0x17;
 pub const MSG_COLLAB_STATE: u8 = 0x18;
 pub const MSG_DEFINE_ALPHABET: u8 = 0x19;
-pub const MSG_INPUT_ACK: u8 = 0x1A;
 
 pub const fn is_media_message(msg_type: u8) -> bool {
     matches!(
@@ -1598,10 +1597,6 @@ pub fn encode_server_message(msg: &ServerMessage) -> Vec<u8> {
             }
             MSG_DEFINE_ALPHABET
         }
-        ServerMessage::InputAck { seq } => {
-            w.u64(*seq);
-            MSG_INPUT_ACK
-        }
         ServerMessage::PageWithheld { withheld } => {
             w.u8(u8::from(*withheld));
             MSG_PAGE_WITHHELD
@@ -2168,7 +2163,6 @@ pub fn decode_server_message(frame: &[u8]) -> Result<ServerMessage, DecodeError>
             }
             Ok(ServerMessage::DefineAlphabet { alphabet_id, font_id, size, glyphs })
         }
-        MSG_INPUT_ACK => Ok(ServerMessage::InputAck { seq: r.u64()? }),
         MSG_PAGE_WITHHELD => Ok(ServerMessage::PageWithheld {
             withheld: r.u8()? != 0,
         }),
@@ -3209,7 +3203,7 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_what_typing_ahead_needs() {
+    fn roundtrip_an_alphabet() {
         let alphabet = ServerMessage::DefineAlphabet {
             alphabet_id: 0xF000_0001_0000_0002,
             font_id: 9,
@@ -3219,9 +3213,7 @@ mod tests {
                 AlphabetGlyph { character: u16::from(b'a'), glyph: 2, advance: 7.4 },
             ],
         };
-        for msg in [alphabet, ServerMessage::InputAck { seq: u64::MAX - 1 }] {
-            assert_eq!(decode_server_message(&encode_server_message(&msg)).unwrap(), msg);
-        }
+        assert_eq!(decode_server_message(&encode_server_message(&alphabet)).unwrap(), alphabet);
     }
 
     #[test]

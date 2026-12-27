@@ -342,11 +342,6 @@ export type ServerMessage =
       glyphs: AlphabetGlyph[];
     }
   | {
-      /** Chromium has handled this viewer's key presses and clicks up to `seq`. */
-      kind: "InputAck";
-      seq: bigint;
-    }
-  | {
       kind: "PageMeta";
       url: string;
       title: string;

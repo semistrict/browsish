@@ -60,11 +60,13 @@ diff --git a/third_party/blink/renderer/core/frame/web_frame_widget_impl.cc b/th
    LocalFrame* local_root_frame = LocalRootImpl()->GetFrame();
    CHECK(local_root_frame);
    if (LocalFrameView* frame_view = local_root_frame->View()) {
-@@ -3830,6 +3836,7 @@ WebInputEventResult WebFrameWidgetImpl::HandleInputEvent(
+@@ -3830,6 +3836,9 @@ WebInputEventResult WebFrameWidgetImpl::HandleInputEvent(
                 WebInputEvent::GetName(input_event.GetType()));
    DCHECK(!WebInputEvent::IsTouchEventType(input_event.GetType()));
    CHECK(LocalRootImpl());
-+  browsish_last_press_.WillHandle(input_event);
++  if (browsish_last_press_.WillHandle(input_event) && ForTopMostMainFrame()) {
++    LayerTreeHost()->SetNeedsCommit();
++  }
  
    // Clients shouldn't be dispatching events to a provisional frame but this
    // can happen. Ensure that event handling can assume we're in a committed

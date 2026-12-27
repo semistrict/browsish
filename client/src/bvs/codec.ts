@@ -900,8 +900,6 @@ export function decodeServerEnvelope(envelope: ServerEnvelope, opts?: DecodeOpti
       }
       return { kind: "DefineAlphabet", alphabetId, fontId, size, glyphs };
     }
-    case 0x1a:
-      return { kind: "InputAck", seq: p.u64() };
     case 0x18: {
       const tabId = p.u32();
       const len = p.u32();

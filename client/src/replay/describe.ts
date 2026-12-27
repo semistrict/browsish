@@ -25,7 +25,6 @@ const SERVER_MESSAGE_NAMES: Record<number, string> = {
   0x14: "ConfigureExternalVideo",
   0x15: "PresentExternalTexture",
   0x19: "DefineAlphabet",
-  0x1a: "InputAck",
 };
 
 /** The message type byte of a BVS frame. */

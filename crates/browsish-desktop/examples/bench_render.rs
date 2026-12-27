@@ -25,7 +25,6 @@ fn msg_kind_name(m: &ServerMessage) -> &'static str {
         ServerMessage::DefineFont { .. } => "DefineFont",
         ServerMessage::DefineImage { .. } => "DefineImage",
         ServerMessage::DefineAlphabet { .. } => "DefineAlphabet",
-        ServerMessage::InputAck { .. } => "InputAck",
         ServerMessage::DefineDisplayList { .. } => "DefineDisplayList",
         ServerMessage::EvictResources { .. } => "EvictResources",
         ServerMessage::SceneFrame { .. } => "SceneFrame",

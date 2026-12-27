@@ -29,7 +29,6 @@ All strings are UTF-8 encoded as `u16 byte_len` followed by `byte_len` bytes.
 | `0x09` | `TabList` | Active tab id + targets (`tab_id u32`, `kind u8`, title, URL, loading, favicon, owning extension id). `kind`: 0 tab, 1 extension popup, 2 extension side panel, 3 offscreen document. The active target is always a tab; clients show only tabs in the tab strip and draw popups and side panels next to the page over their own connections (see below) |
 | `0x16` | `MultiplayerState` | Live multiplayer roster (up to 4 active seats + spectators), shared envelope viewport (`max(w) × max(h + scroll_y)`), and each peer's seat, color, display name, viewport, independent scroll offset (`scroll_y`), live cursor position/shape, buttons, typing flag, and click pulse sequence |
 | `0x19` | `DefineAlphabet` | How printable ASCII looks in a font at a size, with `typing=1` (see [Typing ahead](#typing-ahead)) |
-| `0x1A` | `InputAck` | Chromium has handled this viewer's key presses and clicks up to `seq`, with `typing=1` |
 
 ## Display list patches
 
@@ -150,6 +149,11 @@ of that same commit, so the letters and the caret that says they are there arriv
 `last_press` is exact. The server gives each press to Chromium with a time of its own; Blink notes
 the time of the last one it handled, and the server finds in its list of presses which it was.
 
+A scene follows every press, also one that draws nothing (a letter the page refuses): the press has
+Blink commit a frame, and the compositor sends the scene of a frame without damage when it is the
+first to tell of a press. So the viewer never has to conclude from a wait that nothing will come, and
+a page that is slow to draw is only slow.
+
 **`DefineAlphabet`** gives, for one font at one size, the glyph and advance of each printable ASCII
 character. It is sent once, before the first scene that names it. The client cannot work this out:
 the fonts it gets hold only the glyphs used so far, without a character map. The server adds the
@@ -165,8 +169,6 @@ caret, and letters taken away by Backspace, if the client knows them because its
   where they should have left it (by `length`, and by `x` within what kerning can do), the guess was
   wrong, and the page's own text is all that shows. A paste has no `seq`: while one waits, a caret
   that is elsewhere proves nothing wrong.
-- `InputAck { seq }` comes 250 ms after Chromium has handled a press, for those that draw nothing,
-  such as a letter the page refuses.
 - After a wrong guess in a field, guesses are made but not shown there until three came true.
 - Letters taken away, and the page's caret, are painted over with the column of the page right of
   the caret, where the field is empty. What is drawn ahead goes when the scene that has it has

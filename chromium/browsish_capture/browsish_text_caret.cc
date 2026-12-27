@@ -196,15 +196,15 @@ std::optional<browsish::TextCaretData> TextCaretOf(
 
 }  // namespace
 
-void BrowsishLastPress::WillHandle(const WebInputEvent& event) {
+bool BrowsishLastPress::WillHandle(const WebInputEvent& event) {
   switch (event.GetType()) {
     case WebInputEvent::Type::kKeyDown:
     case WebInputEvent::Type::kRawKeyDown:
     case WebInputEvent::Type::kMouseDown:
       time_ = base::Time::Now() - (base::TimeTicks::Now() - event.TimeStamp());
-      break;
+      return true;
     default:
-      break;
+      return false;
   }
 }
 
@@ -212,14 +212,18 @@ void CommitBrowsishTextCaret(LocalFrame* focused_frame,
                              const BrowsishLastPress& last_press,
                              const cc::LayerTreeHost& host) {
   if (!browsish::IsCaptured(host.GetId())) return;
+  const uint64_t pressed_at =
+      last_press.time().is_null()
+          ? 0
+          : static_cast<uint64_t>(
+                (last_press.time() - base::Time::UnixEpoch()).InMicroseconds());
   std::optional<browsish::TextCaretData> caret;
   if (focused_frame) caret = TextCaretOf(*focused_frame, host);
-  if (caret && !last_press.time().is_null()) {
-    caret->last_press = static_cast<uint64_t>(
-        (last_press.time() - base::Time::UnixEpoch()).InMicroseconds());
-  }
-  browsish::CommitTextCaret(host.GetId(), host.SourceFrameNumber(),
-                            std::move(caret));
+  if (caret) caret->last_press = pressed_at;
+  browsish::CommitTextCaret(
+      host.GetId(), {.source_frame_number = host.SourceFrameNumber(),
+                     .last_press = pressed_at,
+                     .caret = std::move(caret)});
 }
 
 }  // namespace blink

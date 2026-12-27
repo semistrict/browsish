@@ -266,14 +266,15 @@ test("modifier keys on their own do nothing", () => {
   assert.equal(rig.shown(), "A");
 });
 
-test("letters the page refuses go when it says it has handled them, and none show until it takes some", () => {
+test("letters the page refuses go with the scene after them, and none show until it takes some", () => {
   const rig = focused();
   rig.onKey = (text) => text;
   rig.type("a");
   assert.equal(rig.shown(), "a");
-  assert.equal(rig.typing.acknowledge(0n), false);
+  show(rig);
+  assert.equal(rig.shown(), "a", "a scene from before the press says nothing of it");
   rig.handle();
-  assert.equal(rig.typing.acknowledge(1n), true);
+  show(rig);
   assert.equal(rig.typing.overlay(), null);
   assert.equal(rig.typing.counts.wrong, 1);
 
@@ -303,7 +304,7 @@ test("a distrusted field does not make another one distrusted", () => {
   rig.onKey = (text) => text;
   rig.type("a");
   rig.handle();
-  rig.typing.acknowledge(rig.seq);
+  show(rig);
   rig.onKey = (text, key) => text + key;
   rig.click({ fieldId: 2 });
   rig.handle();
@@ -385,8 +386,15 @@ test("no field, no letters: a password field has no caret", () => {
   rig.type("a");
   assert.equal(rig.typing.overlay(), null);
   rig.handle();
-  rig.typing.acknowledge(rig.seq);
+  rig.draw(null);
   assert.equal(rig.typing.counts.wrong, 0);
+  assert.equal(rig.typing.counts.waiting, 0, "nothing there is waited for");
+
+  rig.text = "";
+  rig.fieldId = 2;
+  show(rig);
+  rig.type("b");
+  assert.equal(rig.shown(), "b", "in the next field, what was typed before is over");
 });
 
 test("another tab starts afresh", () => {
@@ -440,7 +448,6 @@ test("any order of typing, handling and drawing ends with what the page shows", 
     }
     rig.handle();
     show(rig);
-    rig.typing.acknowledge(rig.seq);
     assert.equal(rig.typing.overlay(), null);
     if (!refuses) assert.equal(rig.typing.counts.wrong, 0, `round ${round}`);
   }

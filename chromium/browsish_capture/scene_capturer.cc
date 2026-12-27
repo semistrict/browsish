@@ -1007,7 +1007,15 @@ void CaptureActiveTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
   const uint64_t seq = g_frame_seq.fetch_add(1, std::memory_order_relaxed) + 1;
   client.SendRendererScene(self_token, seq, 0, vp_w, vp_h, dpr, clear_color,
                            scroll_nodes, quads,
-                           client.TextCaretOfFrame(tree.source_frame_number()));
+                           client.TakeTextCaret(tree.source_frame_number()));
+}
+
+void CaptureUndamagedTree(const cc::LayerTreeImpl& tree, int layer_tree_id) {
+  auto client = BvsClient::ForTree(layer_tree_id);
+  if (client && client->IsEnabled() &&
+      client->HasUntoldPress(tree.source_frame_number())) {
+    CaptureActiveTree(tree, layer_tree_id);
+  }
 }
 
 }  // namespace browsish
