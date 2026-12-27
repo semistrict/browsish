@@ -431,17 +431,17 @@ mod tests {
         unsafe {
             browsish_ios_set_cookies_json(json.as_ptr(), json.len());
         }
-        assert!(link_access::holds_access_for(
+        assert!(link_access::access_for(
             "https://browsish.example.com/i/abc/ws"
-        ));
-        assert!(!link_access::holds_access_for(
+        ).is_some());
+        assert!(!link_access::access_for(
             "https://browsish.example.com/"
-        ));
+        ).is_some());
         unsafe {
             browsish_ios_set_cookies_json(std::ptr::null(), 0);
         }
-        assert!(!link_access::holds_access_for(
+        assert!(!link_access::access_for(
             "https://browsish.example.com/i/abc/ws"
-        ));
+        ).is_some());
     }
 }

@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::link_access::OWNER_BROWSER_PATH;
+
 pub const DEFAULT_REMOTE_HOST: &str = "https://browsish.semistrict.com";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,8 +19,9 @@ pub struct RemoteEndpoint {
     pub origin: String,
     /// Human-readable short label for titlebar/status (e.g. `host` or `127.0.0.1:4747`).
     pub display_host: String,
-    /// True when the URL already targets a signed `/i/<token>/` capability path.
-    pub is_capability_url: bool,
+    /// True when the URL is one cloud browser's: a capability link (`/i/<token>/`) or the
+    /// signed-in owner's own (`/b/`).
+    pub is_browser_url: bool,
     /// True when the URL was explicitly given with `ws://` or `wss://` or `/ws`.
     pub is_explicit_ws: bool,
 }
@@ -72,7 +75,8 @@ impl RemoteEndpoint {
         if !path.ends_with('/') {
             path.push('/');
         }
-        let is_capability_url = path.starts_with("/i/") && path.len() > 4;
+        let is_browser_url =
+            path == OWNER_BROWSER_PATH || (path.starts_with("/i/") && path.len() > 4);
 
         let mut base = url.clone();
         base.set_scheme(http_scheme).ok();
@@ -91,7 +95,7 @@ impl RemoteEndpoint {
             ws_url: url.to_string(),
             origin,
             display_host,
-            is_capability_url,
+            is_browser_url,
             is_explicit_ws,
         })
     }
@@ -99,7 +103,7 @@ impl RemoteEndpoint {
     /// True if this URL points to a root cloud host (like `https://browsish.semistrict.com/`)
     /// where we should probe Bouncer OAuth + MCP instance discovery before opening `/ws`.
     pub fn should_probe_cloud_auth(&self) -> bool {
-        !self.is_capability_url && !self.is_explicit_ws
+        !self.is_browser_url && !self.is_explicit_ws
     }
 
     pub fn api_url(&self, subpath: &str) -> String {
@@ -200,15 +204,31 @@ mod tests {
         assert_eq!(ep.ws_url, "wss://browsish.example.com/i/rw.abc123.sigxyz/ws");
         assert_eq!(ep.origin, "https://browsish.example.com");
         assert_eq!(ep.display_host, "browsish.example.com");
-        assert!(ep.is_capability_url);
+        assert!(ep.is_browser_url);
         assert!(!ep.should_probe_cloud_auth());
+    }
+
+    #[test]
+    fn parses_the_owners_browser() {
+        for raw in [
+            "https://browsish.example.com/b/?url=https%3A%2F%2Fexample.com",
+            "wss://browsish.example.com/b/ws?session=ask",
+        ] {
+            let ep = RemoteEndpoint::parse(raw).unwrap();
+            assert_eq!(ep.base_url, "https://browsish.example.com/b/");
+            assert!(ep.is_browser_url, "{raw}");
+            assert!(!ep.should_probe_cloud_auth(), "{raw}");
+        }
+        for raw in ["https://browsish.example.com/bx/", "https://browsish.example.com/i/"] {
+            assert!(!RemoteEndpoint::parse(raw).unwrap().is_browser_url, "{raw}");
+        }
     }
 
     #[test]
     fn parses_default_cloud_host() {
         let ep = RemoteEndpoint::parse(DEFAULT_REMOTE_HOST).unwrap();
         assert_eq!(ep.origin, "https://browsish.semistrict.com");
-        assert!(!ep.is_capability_url);
+        assert!(!ep.is_browser_url);
         assert!(ep.should_probe_cloud_auth());
     }
 

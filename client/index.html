@@ -2401,10 +2401,10 @@
       #wake-overlay.open {
         display: flex;
       }
-      #wake-overlay.asleep {
+      #wake-overlay:is(.asleep, .failed) {
         cursor: pointer;
       }
-      #wake-overlay.asleep .wake-spinner {
+      #wake-overlay:is(.asleep, .failed) .wake-spinner {
         display: none;
       }
       .wake-card {

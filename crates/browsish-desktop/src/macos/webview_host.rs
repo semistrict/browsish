@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use browsish_native_core::cloud::open_system_browser;
-use browsish_native_core::config::{DEFAULT_REMOTE_HOST, DesktopConfig};
+use browsish_native_core::config::{DEFAULT_REMOTE_HOST, DesktopConfig, RemoteEndpoint};
 use browsish_native_core::host::{HostConfig, HostPlatform, NativeHostCore, ViewRect};
 use browsish_native_core::metal::MetalSkiaContext;
 use dispatch2::DispatchQueue;
@@ -372,7 +372,7 @@ struct MacPlatform {
     metal_view: Retained<NSView>,
     webview: Retained<WKWebView>,
     metal: MetalSkiaContext,
-    pending_capability_base_url: Option<String>,
+    pending_browser_base_url: Option<String>,
     pending_connection_sync: bool,
 }
 
@@ -452,8 +452,8 @@ impl HostPlatform for MacPlatform {
         })
     }
 
-    fn on_capability_base_url(&mut self, base_url: &str) {
-        self.pending_capability_base_url = Some(base_url.to_owned());
+    fn on_browser_base_url(&mut self, base_url: &str) {
+        self.pending_browser_base_url = Some(base_url.to_owned());
     }
 
     fn on_connection_changed(&mut self) {
@@ -492,7 +492,7 @@ impl HostState {
     fn flush_platform_side_effects(&mut self) {
         let mut need_sync = self.platform.pending_connection_sync;
         self.platform.pending_connection_sync = false;
-        if let Some(base_url) = self.platform.pending_capability_base_url.take() {
+        if let Some(base_url) = self.platform.pending_browser_base_url.take() {
             self.active_exit_base_url = Some(base_url);
             need_sync = true;
         }
@@ -886,7 +886,7 @@ define_class!(
                 if let Some(url) = unsafe { web_view.URL() } {
                     if let Some(s) = url.absoluteString() {
                         let url_str = s.to_string();
-                        if !url_str.contains("/i/") {
+                        if !RemoteEndpoint::parse(&url_str).is_ok_and(|ep| ep.is_browser_url) {
                             host.active_exit_base_url = None;
                             host.sync_exit_node_target();
                         }
@@ -1398,7 +1398,7 @@ pub fn run(opts: LaunchOptions) -> Result<(), String> {
                 metal_view,
                 webview: webview.clone(),
                 metal,
-                pending_capability_base_url: None,
+                pending_browser_base_url: None,
                 pending_connection_sync: false,
             },
             core: NativeHostCore::new(HostConfig::macos()),

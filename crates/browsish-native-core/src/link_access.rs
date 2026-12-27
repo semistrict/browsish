@@ -1,4 +1,5 @@
-//! This machine's access to capability links, as the macOS app's web view holds it.
+//! This machine's access to cloud browsers, as the app's web view holds it: a cookie for each
+//! capability link it opened, and the sign-in cookie for the owner's own browser at `/b/`.
 //!
 //! Opening a capability link (`/i/<token>/`) in time makes the device a device of the link, with
 //! an access token and a device grant (a refresh token) in cookies; see
@@ -7,8 +8,14 @@
 //! WebSocket, extension surfaces and API calls, the exit node, the device bridge) send the access
 //! cookie, so they are the web view's device too. They never send the grant. Refreshing it would
 //! replace it, the web view would keep the spent one, and its next refresh would revoke the
-//! device. Only access cookies are mirrored, and they go only to the link they were issued for: the
-//! app's other requests, like favicons a remote page picks, carry no cookies at all.
+//! device.
+//!
+//! The owner's browser (`/b/`) has no token in its address: the Worker admits it by the Bouncer
+//! session cookie alone. The app's connections to `/b/` send that cookie too. It is safe to copy
+//! where the grant is not: only a page load renews the session, and the app loads no pages.
+//!
+//! Only these cookies are mirrored. A link's go only to that link and the session only to `/b/`:
+//! the app's other requests, like favicons a remote page picks, carry no cookies at all.
 //! `macos::cookie_mirror` keeps [`JAR`] in step with the web view's cookie store.
 
 use std::sync::{OnceLock, RwLock};
@@ -21,6 +28,13 @@ use url::Url;
 
 /// The access cookie's name, as the Worker sets it.
 pub const ACCESS_COOKIE: &str = "browsish_access";
+
+/// Where the Worker serves the signed-in owner's own browser.
+pub const OWNER_BROWSER_PATH: &str = "/b/";
+
+/// The cookies that say who is signed in, without the `__Host-` or `__Secure-` that
+/// `@bouncer/client` puts before them on https. An admin viewing as someone else holds both.
+const SESSION_COOKIES: [&str; 2] = ["bouncer_session", "bouncer_impersonation"];
 
 /// The access cookies mirrored from the web view.
 pub static JAR: AccessJar = AccessJar::new();
@@ -40,7 +54,25 @@ pub struct StoredCookie {
 }
 
 impl StoredCookie {
+    /// Whether the cookie opens a browser, as opposed to anything else the web view holds.
+    fn opens_browsers(&self) -> bool {
+        self.is_session() || (self.name == ACCESS_COOKIE && self.path.starts_with("/i/"))
+    }
+
+    fn is_session(&self) -> bool {
+        let name = self.name.as_str();
+        let bare = name
+            .strip_prefix("__Host-")
+            .or_else(|| name.strip_prefix("__Secure-"))
+            .unwrap_or(name);
+        SESSION_COOKIES.contains(&bare)
+    }
+
     fn applies_to(&self, url: &Url) -> bool {
+        // The session's own path is the whole site; the app sends it to the owner's browser only.
+        if self.is_session() && !url.path().starts_with(OWNER_BROWSER_PATH) {
+            return false;
+        }
         let Some(host) = url.host_str() else {
             return false;
         };
@@ -79,18 +111,18 @@ impl AccessJar {
         }
     }
 
-    /// Replaces the jar with the link access cookies among the web view's `cookies`.
+    /// Replaces the jar with the cookies that open browsers among the web view's `cookies`.
     pub fn replace_all(&self, cookies: impl IntoIterator<Item = StoredCookie>) {
         let access = cookies
             .into_iter()
-            .filter(|c| c.name == ACCESS_COOKIE && c.path.starts_with("/i/"))
+            .filter(StoredCookie::opens_browsers)
             .collect();
         *self.cookies.write().unwrap_or_else(|e| e.into_inner()) = access;
         mirrored_tx().send_replace(Mirror::Loaded);
-        changes_tx().send_modify(|n| *n += 1);
+        changes_tx().send_replace(());
     }
 
-    /// The Cookie header carrying the access token for `url`'s link, if this machine holds one.
+    /// The Cookie header that opens `url`'s browser, if this machine holds one.
     pub fn header_for(&self, url: &Url) -> Option<HeaderValue> {
         let cookies = self.cookies.read().unwrap_or_else(|e| e.into_inner());
         let header = cookies
@@ -138,29 +170,35 @@ pub async fn mirrored() {
     let _ = tokio::time::timeout(FIRST_MIRROR_WAIT, rx.wait_for(|s| *s != Mirror::Pending)).await;
 }
 
-fn changes_tx() -> &'static watch::Sender<u64> {
-    static TX: OnceLock<watch::Sender<u64>> = OnceLock::new();
-    TX.get_or_init(|| watch::channel(0).0)
+fn changes_tx() -> &'static watch::Sender<()> {
+    static TX: OnceLock<watch::Sender<()>> = OnceLock::new();
+    TX.get_or_init(|| watch::channel(()).0)
 }
 
-/// How many times the web view's cookies have been mirrored: compare with [`changed_since`].
-pub fn generation() -> u64 {
-    *changes_tx().borrow()
+/// The Cookie header this machine sends to `url`'s browser.
+pub fn access_for(url: &str) -> Option<HeaderValue> {
+    Url::parse(url).ok().and_then(|u| JAR.header_for(&u))
 }
 
-/// Whether this machine is a device of `url`'s link: it holds an access cookie for it.
-pub fn holds_access_for(url: &str) -> bool {
-    Url::parse(url).ok().and_then(|u| JAR.header_for(&u)).is_some()
+/// Waits until this machine holds other access to `url`'s browser than `sent`, which was refused;
+/// false if `limit` passes first. The web view's page renews what ran out, and the cookies of a
+/// page that just loaded may reach the jar a moment after its view connects.
+pub async fn renewed(url: &str, sent: Option<&HeaderValue>, limit: Duration) -> bool {
+    let mut changes = changes_tx().subscribe();
+    let renewal = async {
+        loop {
+            let held = access_for(url);
+            if held.is_some() && held.as_ref() != sent {
+                return;
+            }
+            // The sender is a static: it is never dropped.
+            let _ = changes.changed().await;
+        }
+    };
+    tokio::time::timeout(limit, renewal).await.is_ok()
 }
 
-/// Waits until the web view's cookies change after [`generation`] `seen`, or `limit` passes:
-/// a link's access token that ran out comes back refreshed by the web view's page.
-pub async fn changed_since(seen: u64, limit: Duration) {
-    let mut rx = changes_tx().subscribe();
-    let _ = tokio::time::timeout(limit, rx.wait_for(|n| *n != seen)).await;
-}
-
-/// Adds the access token for the request's link to a WebSocket handshake.
+/// Adds this machine's access to the request's browser to a WebSocket handshake.
 pub fn attach_to(request: &mut Request<()>) {
     let Ok(url) = Url::parse(&request.uri().to_string()) else {
         return;
@@ -170,9 +208,9 @@ pub fn attach_to(request: &mut Request<()>) {
     }
 }
 
-/// Adds the access token for `url`'s link to an HTTP request.
+/// Adds this machine's access to `url`'s browser to an HTTP request.
 pub fn attach_to_http(request: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
-    match Url::parse(url).ok().and_then(|u| JAR.header_for(&u)) {
+    match access_for(url) {
         Some(value) => request.header(COOKIE, value),
         None => request,
     }
@@ -227,7 +265,6 @@ mod tests {
     fn only_link_access_cookies_are_mirrored_never_the_grant() {
         let jar = AccessJar::new();
         jar.replace_all([
-            cookie("bouncer_session", "browsish.example.com", "/", true),
             cookie("other", "browsish.example.com", "/i/tok", true),
             cookie("browsish_grant", "browsish.example.com", "/i/tok", true),
             cookie(ACCESS_COOKIE, "browsish.example.com", "/", true),
@@ -246,5 +283,49 @@ mod tests {
         jar.replace_all([cookie(ACCESS_COOKIE, "example.com", "/i/tok", true)]);
         jar.replace_all([]);
         assert_eq!(header(&jar, "wss://example.com/i/tok/ws"), None);
+    }
+
+    #[test]
+    fn the_sign_in_reaches_the_owners_browser_and_nothing_else() {
+        for (prefix, scheme) in [("__Host-", "https"), ("__Secure-", "https"), ("", "http")] {
+            let secure = scheme == "https";
+            let name = format!("{prefix}bouncer_session");
+            let jar = AccessJar::new();
+            jar.replace_all([cookie(&name, "browsish.example.com", "/", secure)]);
+            let base = format!("{scheme}://browsish.example.com");
+            for path in ["/b/ws?viewer_id=1", "/b/api/extensions", "/b/_browsish/bridge/ws"] {
+                assert_eq!(
+                    header(&jar, &format!("{base}{path}")),
+                    Some(format!("{name}={name}-value")),
+                    "{path}"
+                );
+            }
+            for path in ["/", "/b", "/bx/ws", "/i/tok/ws", "/favicon.ico"] {
+                assert_eq!(header(&jar, &format!("{base}{path}")), None, "{path}");
+            }
+            assert_eq!(header(&jar, &format!("{scheme}://evil.example.com/b/ws")), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_access_is_renewed_only_by_other_access_to_the_same_browser() {
+        let url = "https://renewed.example.com/i/tok/ws";
+        let access = |value: &str| StoredCookie {
+            value: value.to_owned(),
+            ..cookie(ACCESS_COOKIE, "renewed.example.com", "/i/tok", true)
+        };
+        let blink = Duration::from_millis(20);
+        assert!(!renewed(url, None, blink).await, "nothing held");
+
+        JAR.replace_all([access("old")]);
+        assert!(renewed(url, None, blink).await, "arrived after the view connected");
+        let sent = access_for(url);
+        assert!(!renewed(url, sent.as_ref(), blink).await, "the same access again");
+
+        let (is_renewed, ()) = tokio::join!(
+            renewed(url, sent.as_ref(), Duration::from_secs(30)),
+            async { JAR.replace_all([access("new")]) }
+        );
+        assert!(is_renewed);
     }
 }

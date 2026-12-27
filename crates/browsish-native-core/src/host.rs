@@ -25,7 +25,7 @@ use crate::renderer::{
     BvsRenderer, DEFAULT_GPU_TILE_CACHE_BUDGET_BYTES, IOS_GPU_TILE_CACHE_BUDGET_BYTES,
 };
 use crate::scroll::{KineticScroller, ScrollPacket, ScrollRails, ScrollWire, TOUCH_SLOP_PX};
-use crate::transport::{ConnectionState, TransportEvent, TransportHandle, WS_CLOSE_SELF_NESTED};
+use crate::transport::{ConnectionState, TransportEvent, TransportHandle};
 
 pub const DEFAULT_MAX_PARKED_VIEWS: usize = 6;
 pub const IOS_MAX_PARKED_VIEWS: usize = 1;
@@ -111,8 +111,8 @@ pub trait HostPlatform {
     );
     fn make_wake_callback(&self, wake_flag: Arc<AtomicBool>) -> Arc<dyn Fn() + Send + Sync>;
 
-    /// Called when a view connects to a `/i/<token>/` capability URL.
-    fn on_capability_base_url(&mut self, _base_url: &str) {}
+    /// Called when a view connects to a cloud browser (`RemoteEndpoint::is_browser_url`).
+    fn on_browser_base_url(&mut self, _base_url: &str) {}
     /// Called when the active view's connection state or foreground pause changes.
     fn on_connection_changed(&mut self) {}
 }
@@ -159,25 +159,42 @@ struct NativeViewSession {
     rect: ViewRect,
     dpr: f32,
     last_used_at: Instant,
-    /// Its browser fell asleep for lack of use; it stays disconnected until the page wakes it.
-    asleep: bool,
-    /// Multi-device session pause (`("sessionConflict" | "sessionTakenOver", reason)`); stays
-    /// disconnected until the user chooses to take over or share.
-    session_pause: Option<(&'static str, String)>,
+    /// The event telling the page why the view is disconnected and stays so until the user acts
+    /// (see [`stopped_event`]).
+    stopped: Option<Value>,
     /// Disconnected because the app sat in the background (see foreground.rs).
     background_paused: bool,
 }
 
 impl NativeViewSession {
     fn reconnect(&mut self) {
-        self.asleep = false;
-        self.session_pause = None;
+        self.stopped = None;
         self.background_paused = false;
         if let Ok(ep) = RemoteEndpoint::parse(&self.ws_url) {
             self.transport
                 .connect(ep, None, false, None, None, None, None);
         }
     }
+}
+
+/// The event for a connection that ended and is not retried until the user acts, if `state` is one.
+fn stopped_event(state: &ConnectionState) -> Option<Value> {
+    Some(match state {
+        ConnectionState::Asleep { .. } => json!({ "type": "asleep" }),
+        ConnectionState::SessionConflict { reason, .. } => {
+            json!({ "type": "sessionConflict", "reason": reason })
+        }
+        ConnectionState::SessionTakenOver { reason, .. } => {
+            json!({ "type": "sessionTakenOver", "reason": reason })
+        }
+        ConnectionState::ClosedForGood { code, reason } => {
+            json!({ "type": "fatalClose", "code": code, "reason": reason })
+        }
+        ConnectionState::Error(message) => {
+            json!({ "type": "connectionFailed", "message": message })
+        }
+        _ => return None,
+    })
 }
 
 pub struct NativeHostCore {
@@ -523,7 +540,7 @@ impl NativeHostCore {
                     .iter_mut()
                     .chain(self.parked_views.values_mut())
                 {
-                    if !view.asleep && view.session_pause.is_none() && !view.background_paused {
+                    if view.stopped.is_none() && !view.background_paused {
                         view.kinetic.cancel();
                         set_ws_session_mode(&mut view.ws_url, "ask");
                         view.transport.disconnect();
@@ -742,14 +759,8 @@ impl NativeHostCore {
                 );
             }
             let resumed = self.active_view.as_mut().expect("just resumed");
-            if resumed.asleep {
-                Self::dispatch_view_event(platform, view_id, &json!({ "type": "asleep" }));
-            } else if let Some((kind, reason)) = resumed.session_pause.clone() {
-                Self::dispatch_view_event(
-                    platform,
-                    view_id,
-                    &json!({ "type": kind, "reason": reason }),
-                );
+            if let Some(event) = resumed.stopped.clone() {
+                Self::dispatch_view_event(platform, view_id, &event);
             } else if resumed.background_paused && !self.foreground.paused() {
                 resumed.reconnect();
             }
@@ -769,8 +780,8 @@ impl NativeHostCore {
             return;
         };
 
-        if ep.is_capability_url {
-            platform.on_capability_base_url(&ep.base_url);
+        if ep.is_browser_url {
+            platform.on_browser_base_url(&ep.base_url);
         }
 
         let wake_flag = Arc::new(AtomicBool::new(false));
@@ -816,8 +827,7 @@ impl NativeHostCore {
             rect: ViewRect::default(),
             dpr,
             last_used_at: now,
-            asleep: false,
-            session_pause: None,
+            stopped: None,
             background_paused: false,
         });
     }
@@ -1319,35 +1329,9 @@ impl NativeHostCore {
                         if now_connected && ws_session_mode_is_takeover(&view.ws_url) {
                             set_ws_session_mode(&mut view.ws_url, "ask");
                         }
-                        if matches!(st, ConnectionState::Asleep { .. }) {
-                            view.asleep = true;
-                            outgoing_events.push((view_id, json!({ "type": "asleep" })));
-                        }
-                        if let ConnectionState::SessionConflict { reason, .. } = &st {
-                            view.session_pause = Some(("sessionConflict", reason.clone()));
-                            outgoing_events.push((
-                                view_id,
-                                json!({ "type": "sessionConflict", "reason": reason }),
-                            ));
-                        }
-                        if let ConnectionState::SessionTakenOver { reason, .. } = &st {
-                            view.session_pause = Some(("sessionTakenOver", reason.clone()));
-                            outgoing_events.push((
-                                view_id,
-                                json!({ "type": "sessionTakenOver", "reason": reason }),
-                            ));
-                        }
-                        if let ConnectionState::Error(msg) = &st {
-                            if msg.contains("self-nested") {
-                                outgoing_events.push((
-                                    view_id,
-                                    json!({
-                                        "type": "fatalClose",
-                                        "code": WS_CLOSE_SELF_NESTED,
-                                        "reason": msg,
-                                    }),
-                                ));
-                            }
+                        if let Some(event) = stopped_event(&st) {
+                            view.stopped = Some(event.clone());
+                            outgoing_events.push((view_id, event));
                         }
                     }
                     TransportEvent::Message {
@@ -1580,14 +1564,8 @@ impl NativeHostCore {
                             ConnectionState::Connected { .. }
                                 | ConnectionState::WaitingForFirstFrame { .. }
                         );
-                        if matches!(st, ConnectionState::Asleep { .. }) {
-                            view.asleep = true;
-                        }
-                        if let ConnectionState::SessionConflict { reason, .. } = &st {
-                            view.session_pause = Some(("sessionConflict", reason.clone()));
-                        }
-                        if let ConnectionState::SessionTakenOver { reason, .. } = &st {
-                            view.session_pause = Some(("sessionTakenOver", reason.clone()));
+                        if let Some(event) = stopped_event(&st) {
+                            view.stopped = Some(event);
                         }
                     }
                     TransportEvent::Message {
@@ -1976,6 +1954,19 @@ pub fn server_msg_to_js_event(msg: &ServerMessage) -> Option<Value> {
 mod tests {
     use super::*;
     use bvs_proto::{AxNode, CursorKind, CursorRegion, Rect, SelectOptionItem};
+
+    #[test]
+    fn the_page_hears_why_a_connection_will_not_come_back() {
+        let failed = ConnectionState::Error("refused".into());
+        assert_eq!(
+            stopped_event(&failed),
+            Some(json!({ "type": "connectionFailed", "message": "refused" }))
+        );
+        let closed = ConnectionState::ClosedForGood { code: 4012, reason: "closed".into() };
+        assert_eq!(stopped_event(&closed).unwrap()["code"], json!(4012));
+        let retrying = ConnectionState::Reconnecting { name: "b".into(), reason: "x".into() };
+        assert_eq!(stopped_event(&retrying), None);
+    }
 
     #[test]
     fn server_msg_rects_serialize_as_four_element_arrays_for_web_client() {

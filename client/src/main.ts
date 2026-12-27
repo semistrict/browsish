@@ -2553,6 +2553,10 @@ async function boot() {
       case "asleep":
         onAsleep();
         break;
+      case "connectionFailed":
+        diagnostics.add("error", "Connection:", ev.message);
+        chromeUi?.showConnectionFailed(ev.message, () => location.reload());
+        break;
       case "sessionConflict":
         onSessionConflict(ev.reason);
         break;

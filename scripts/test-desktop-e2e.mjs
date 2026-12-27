@@ -8,13 +8,17 @@
  * and Exit Node WebSockets, launches the real native macOS `Browsish` app, and asserts:
  *
  *  1. `WKWebView` loads `client/dist/` and activates native Metal rendering (`window.__BROWSISH_NATIVE__`)
- *     with ZERO CanvasKit `.wasm` requests!
+ *     draws the page: its stream goes to the app, not to the web renderer (which stands by for
+ *     extension popups only).
  *  2. Clicking the web UI's Extensions menu -> "Manage Extensions" creates `chrome://extensions`
  *     and updates the tab bar cleanly.
  *  3. Switching from Alpha -> Beta -> Alpha keeps Alpha's native WebSocket parked & alive
  *     (ZERO disconnects / ZERO reconnects on switch back!).
  *  4. Toggling "Use This Mac as Exit Node" in the web UI connects `/_browsish/exit-node/ws`
  *     through native Rust `ExitNodeHandle` and updates the button to "Exit: This Mac".
+ *  5. The signed-in owner's own browser at `/b/`, which only the sign-in cookie opens, connects,
+ *     and so does its exit node.
+ *  6. A browser that refuses the sign-in says so and offers to reload, instead of staying blank.
  */
 
 import http from "node:http";
@@ -166,7 +170,8 @@ function attachWs(socket, onMessage, onClose) {
 }
 
 // --- Mock Cloud State ---
-let wasmRequestCount = 0;
+/** User agents of the page streams that did not come from the app itself. */
+const webPageStreams = [];
 const instances = {
   alpha: {
     slug: "browser-alpha",
@@ -194,7 +199,41 @@ const instances = {
     createdUrls: [],
     frameSeq: 1,
   },
+  owner: {
+    slug: "browser-owner",
+    label: "Own Browser",
+    color: 0xff14532d,
+    tabs: [{ tab_id: 20, title: "Own Home", url: "https://own.example.test/" }],
+    activeTabId: 20,
+    connectCount: 0,
+    activeSockets: new Set(),
+    exitNodeConnectCount: 0,
+    exitNodeActiveSockets: new Set(),
+    createdUrls: [],
+    frameSeq: 1,
+  },
 };
+
+const SESSION = "bouncer_session=signed-in";
+/** The owner's browser admits a request by its cookie alone; set to false to refuse everyone. */
+let ownerSignInAccepted = true;
+
+/** The mock browser a path belongs to, and the rest of the path; null outside every browser. */
+function route(pathname) {
+  const link = pathname.match(/^\/i\/rw\.browser-(alpha|beta)\.tok\/(.*)$/);
+  if (link) {
+    const [, name, sub] = link;
+    return { inst: instances[name], base: `/i/rw.browser-${name}.tok/`, sub, owner: false };
+  }
+  const owner = pathname.match(/^\/b\/(.*)$/);
+  return owner && { inst: instances.owner, base: "/b/", sub: owner[1], owner: true };
+}
+
+function admitted(at, req) {
+  if (!at.owner) return true;
+  const cookies = (req.headers.cookie ?? "").split("; ");
+  return ownerSignInAccepted && cookies.includes(SESSION);
+}
 
 function injectedTestSnippet(basePath, otherHref, otherLabel) {
   return `<script>
@@ -215,6 +254,11 @@ function injectedTestSnippet(basePath, otherHref, otherLabel) {
     sw.textContent = "Switch to " + ${JSON.stringify(otherLabel)};
     sw.addEventListener("click", () => { location.href = ${JSON.stringify(otherHref)}; });
     chrome.appendChild(sw);
+    const own = document.createElement("button");
+    own.type = "button";
+    own.textContent = "Open Own Browser";
+    own.addEventListener("click", () => { location.href = "/b/"; });
+    chrome.appendChild(own);
 
     const native = window.__BROWSISH_NATIVE__;
     if (native && native.setExitNode) {
@@ -250,15 +294,14 @@ function startMockCloud() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       const url = new URL(req.url, "http://127.0.0.1");
-      if (url.pathname.endsWith(".wasm")) {
-        wasmRequestCount += 1;
-      }
-
-      const instMatch = url.pathname.match(/^\/i\/rw\.([^.]+)\.tok\/(.*)$/);
-      if (instMatch) {
-        const slug = instMatch[1];
-        const sub = instMatch[2];
-        const basePath = `/i/rw.${slug}.tok/`;
+      const at = route(url.pathname);
+      if (at) {
+        const { inst, sub, base: basePath } = at;
+        if (sub.startsWith("api/") && !admitted(at, req)) {
+          res.writeHead(401);
+          res.end("Authentication required");
+          return;
+        }
 
         if (sub === "api/extensions") {
           res.writeHead(200, { "Content-Type": "application/json" });
@@ -281,13 +324,19 @@ function startMockCloud() {
 
         if (sub === "" || sub === "index.html") {
           let html = fs.readFileSync(path.join(CLIENT_DIST, "index.html"), "utf8");
-          const otherHref = slug === "browser-alpha" ? "/i/rw.browser-beta.tok/" : "/i/rw.browser-alpha.tok/";
-          const otherLabel = slug === "browser-alpha" ? "Browser Beta" : "Browser Alpha";
+          const [otherHref, otherLabel] =
+            inst === instances.alpha
+              ? ["/i/rw.browser-beta.tok/", "Browser Beta"]
+              : ["/i/rw.browser-alpha.tok/", "Browser Alpha"];
           html = html.replace(
             "</head>",
             `${injectedTestSnippet(basePath, otherHref, otherLabel)}</head>`,
           );
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.writeHead(200, {
+            "Content-Type": "text/html; charset=utf-8",
+            // Signing in and connecting race in the app, as after a real sign-in.
+            ...(at.owner ? { "Set-Cookie": `${SESSION}; Path=/; HttpOnly` } : {}),
+          });
           res.end(html);
           return;
         }
@@ -315,14 +364,13 @@ function startMockCloud() {
     });
 
     server.on("upgrade", (req, socket) => {
-      const exitMatch = req.url.match(/^\/i\/rw\.([^.]+)\.tok\/_browsish\/exit-node\/ws/);
-      if (exitMatch) {
-        const inst = exitMatch[1] === "browser-alpha" ? instances.alpha : exitMatch[1] === "browser-beta" ? instances.beta : null;
-        if (!inst) {
-          socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
-          socket.destroy();
-          return;
-        }
+      const at = route(new URL(req.url, "http://127.0.0.1").pathname);
+      if (at && !admitted(at, req)) {
+        socket.end("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        return;
+      }
+      const inst = at?.inst;
+      if (at?.sub === "_browsish/exit-node/ws") {
         const key = req.headers["sec-websocket-key"];
         const accept = crypto
           .createHash("sha1")
@@ -361,9 +409,7 @@ function startMockCloud() {
         return;
       }
 
-      const m = req.url.match(/^\/i\/rw\.([^.]+)\.tok\/ws/);
-      const inst = m?.[1] === "browser-alpha" ? instances.alpha : m?.[1] === "browser-beta" ? instances.beta : null;
-      if (!inst) {
+      if (at?.sub !== "ws") {
         socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
         socket.destroy();
         return;
@@ -377,6 +423,8 @@ function startMockCloud() {
         `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
       );
 
+      const agent = req.headers["user-agent"] ?? "";
+      if (!agent.startsWith("browsish-desktop/")) webPageStreams.push(agent);
       inst.connectCount += 1;
       inst.activeSockets.add(socket);
 
@@ -473,27 +521,29 @@ try {
   console.log(`==> Attached to WKWebView window ${winId} (pid ${child.pid})`);
   const snap = () => ad("snapshot", "--window-id", winId, "--max-depth", "14");
 
-  // 1. Wait until Browser Alpha connects via native Metal bridge (with ZERO CanvasKit Wasm loads!)
-  const s1 = await waitFor("Browser Alpha connected via native Metal", 10000, () => {
+  // 1. Wait until Browser Alpha connects via native Metal bridge
+  await waitFor("Browser Alpha connected via native Metal", 10000, () => {
     const res = snap();
     if (!res.ok) return null;
     const hit = findNode(res.data.tree, (n) => (n.name || "").includes("Alpha Home"));
     return hit && instances.alpha.activeSockets.size === 1 ? res : null;
   });
-  assert(wasmRequestCount === 0, `Expected ZERO CanvasKit Wasm requests in native Metal mode, got ${wasmRequestCount}`);
   assert(instances.alpha.connectCount === 1, `Expected alpha connectCount=1, got ${instances.alpha.connectCount}`);
-  console.log("PASS [1/4]: WKWebView loaded client/dist/ and connected via native Metal (0 Wasm requests!)");
+  console.log("PASS [1/6]: WKWebView loaded client/dist/ and connected via native Metal");
 
   // 2. Open web UI Extensions drawer -> click "Open chrome://extensions" -> verify tab opens!
-  const extBtn = findNode(s1.data.tree, (n) => (n.name || "").toLowerCase().includes("extension") && n.role === "button");
-  assert(extBtn, "Web UI Extensions button not found");
-  ad("click", extBtn.ref_id);
-  const manageBtn = await waitFor("Open chrome://extensions button visible", 5000, () => {
-    const res = snap();
-    if (!res.ok) return null;
-    return findNode(res.data.tree, (n) => (n.name || "").includes("chrome://extensions"));
-  });
-  ad("click", manageBtn.ref_id);
+  // Presses a control, given its element id or its name, once it is there.
+  const press = async (idOrName) => {
+    const control = await waitFor(`control ${idOrName}`, 5000, () => {
+      const res = snap();
+      const wanted = (n) => n.ref_id && (n.native_id?.value === idOrName || n.name === idOrName);
+      return res.ok && findNode(res.data.tree, wanted);
+    });
+    ad("click", control.ref_id);
+  };
+  await press("btn-menu");
+  await press("btn-extensions");
+  await press("Open chrome://extensions");
   await waitFor("chrome://extensions tab created", 5000, () =>
     instances.alpha.createdUrls.includes("chrome://extensions"),
   );
@@ -501,7 +551,7 @@ try {
     const res = snap();
     return res.ok && findNode(res.data.tree, (n) => n.name === "Extensions");
   });
-  console.log("PASS [2/4]: Web UI Extensions menu -> Manage extensions opens chrome://extensions cleanly");
+  console.log("PASS [2/6]: Web UI Extensions menu -> Manage extensions opens chrome://extensions cleanly");
 
   // 3. Switch Alpha -> Beta -> Alpha and verify Alpha stays parked & connected (ZERO disconnects/reconnects!)
   const s2 = snap();
@@ -526,7 +576,7 @@ try {
   assert(instances.beta.connectCount === 1, `Beta reconnected unexpectedly (${instances.beta.connectCount})`);
   assert(instances.alpha.activeSockets.size === 1, "Alpha socket dropped on switch back");
   assert(instances.beta.activeSockets.size === 1, "Beta socket dropped on switch back");
-  console.log("PASS [3/4]: Switching Alpha -> Beta -> Alpha resumes parked Metal views with ZERO reconnects!");
+  console.log("PASS [3/6]: Switching Alpha -> Beta -> Alpha resumes parked Metal views with ZERO reconnects!");
 
   // 4. Toggle Local Mac Exit Node from web UI -> verify native ExitNodeHandle connects!
   const s4 = snap();
@@ -538,9 +588,31 @@ try {
     const active = res.ok && findNode(res.data.tree, (n) => n.name === "Exit: This Mac" && n.role === "button");
     return active && instances.alpha.exitNodeActiveSockets.size === 1;
   });
-  assert(wasmRequestCount === 0, `Wasm was unexpectedly requested (${wasmRequestCount})`);
-  console.log("PASS [4/4]: Web UI Exit Node button drives native Rust ExitNodeHandle cleanly!");
+  console.log("PASS [4/6]: Web UI Exit Node button drives native Rust ExitNodeHandle cleanly!");
 
+  // 5. The owner's own browser opens by the sign-in cookie, which its page load has only just set.
+  await press("Open Own Browser");
+  await waitFor("own browser connected at /b/", 8000, () => {
+    const res = snap();
+    const shown = res.ok && findNode(res.data.tree, (n) => (n.name || "").includes("Own Home"));
+    return shown && instances.owner.activeSockets.size === 1;
+  });
+  await waitFor("exit node of the own browser", 5000, () => instances.owner.exitNodeActiveSockets.size === 1);
+  console.log("PASS [5/6]: The owner's own browser at /b/ and its exit node connect with the sign-in cookie");
+
+  // 6. Refused: say so, and connect once a reload is accepted.
+  ownerSignInAccepted = false;
+  for (const socket of [...instances.owner.activeSockets]) socket.destroy();
+  const reloadBtn = await waitFor("a refused browser offers to reload", 25000, () => {
+    const res = snap();
+    return res.ok && findNode(res.data.tree, (n) => n.name === "Reload" && n.role === "button" && !n.native_id);
+  });
+  ownerSignInAccepted = true;
+  ad("click", reloadBtn.ref_id);
+  await waitFor("own browser connected again after reloading", 8000, () => instances.owner.activeSockets.size === 1);
+  console.log("PASS [6/6]: A refused browser says so, and Reload brings it back");
+
+  assert(webPageStreams.length === 0, `The page was streamed to the web renderer: ${webPageStreams}`);
   console.log("\nALL WKWEBVIEW + NATIVE METAL E2E TESTS PASSED!");
 } catch (err) {
   console.error("\n--- Browsish stderr ---\n" + stderr);

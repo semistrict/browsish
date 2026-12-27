@@ -899,6 +899,11 @@ export class ChromeUiController {
     this.wakeOverlay.showAsleep(onWake);
   }
 
+  /** The browser could not be reached and nothing retries: say why until someone does. */
+  public showConnectionFailed(message: string, onReload: () => void): void {
+    this.wakeOverlay.showFailed(message, onReload);
+  }
+
   /** Hides any waking/asleep overlay (e.g. while showing a multi-device session choice modal). */
   public hideWakeOverlay(): void {
     this.wakeOverlay.hide();

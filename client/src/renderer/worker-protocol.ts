@@ -49,6 +49,8 @@ export type RemoteViewEvent =
   | { type: "sessionConflict"; reason: string }
   /** Another device took over this user's session; stays closed until the user acts. */
   | { type: "sessionTakenOver"; reason: string }
+  /** The connection was refused or could not be made (native apps); nothing retries it. */
+  | { type: "connectionFailed"; message: string }
   | {
       type: "pageMeta";
       url: string;

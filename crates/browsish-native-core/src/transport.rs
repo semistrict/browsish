@@ -37,6 +37,12 @@ pub const WS_CLOSE_SESSION_CONFLICT: u16 = 4013;
 /// Another device took over this user's session; stay closed until the user acts.
 pub const WS_CLOSE_SESSION_TAKEN_OVER: u16 = 4014;
 
+/// How long a refused connection waits for the web view's page to renew access that ran out.
+const ACCESS_RENEWAL_WAIT: Duration = Duration::from_secs(15);
+/// How long one refused for want of any access waits for the web view's cookies: those a page
+/// load just set can arrive after its view connects.
+const ACCESS_ARRIVAL_WAIT: Duration = Duration::from_secs(3);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
     Disconnected,
@@ -54,6 +60,9 @@ pub enum ConnectionState {
     SessionConflict { name: String, reason: String },
     /// Another device took over this session; wait for user choice.
     SessionTakenOver { name: String, reason: String },
+    /// The server closed the connection for good, with this close code.
+    ClosedForGood { code: u16, reason: String },
+    /// The connection could not be made, and nothing retries it until the next `connect`.
     Error(String),
 }
 
@@ -795,7 +804,7 @@ async fn transport_loop(
         }
 
         crate::link_access::mirrored().await;
-        let access_seen = crate::link_access::generation();
+        let access_sent = crate::link_access::access_for(&resolved_endpoint.ws_url);
         let req = match build_ws_request(&resolved_endpoint) {
             Ok(r) => r,
             Err(err) => {
@@ -910,23 +919,26 @@ async fn transport_loop(
                     &err,
                     WsError::Http(resp) if resp.status().as_u16() == 401 || resp.status().as_u16() == 403
                 );
-                let reason = format!("{err}");
-                // A device of the link is refused when its access token has run out (hourly); the
-                // web view's page refreshes it, and the mirror brings the new one. Anything else
-                // refused holds no access to the link.
-                if refused && !crate::link_access::holds_access_for(&resolved_endpoint.ws_url) {
-                    emitter.emit(TransportEvent::State(ConnectionState::Error(format!(
-                        "Unauthorized or invalid link: {reason}"
-                    ))));
-                    continue;
-                }
-                if refused {
-                    crate::link_access::changed_since(access_seen, Duration::from_secs(15)).await;
-                }
+                tracing::warn!(%err, "could not connect");
                 emitter.emit(TransportEvent::State(ConnectionState::Reconnecting {
                     name: display_name.clone(),
-                    reason,
+                    reason: format!("{err}"),
                 }));
+                if refused {
+                    let limit = if access_sent.is_some() {
+                        ACCESS_RENEWAL_WAIT
+                    } else {
+                        ACCESS_ARRIVAL_WAIT
+                    };
+                    let url = &resolved_endpoint.ws_url;
+                    if !crate::link_access::renewed(url, access_sent.as_ref(), limit).await {
+                        emitter.emit(TransportEvent::State(ConnectionState::Error(
+                            "This browser did not accept your sign-in. Reload to sign in again."
+                                .to_owned(),
+                        )));
+                        continue;
+                    }
+                }
                 target = Some(active_target);
                 if !wait_or_handle_cmd(
                     &mut cmd_rx,
@@ -1036,7 +1048,7 @@ async fn transport_loop(
 
         let mut patch_bases = PatchBases::default();
         let mut got_first_scene = false;
-        let mut fatal_close = false;
+        let mut closed_for_good = None;
         let mut asleep = false;
         let mut session_conflict: Option<String> = None;
         let mut session_taken_over: Option<String> = None;
@@ -1224,10 +1236,10 @@ async fn transport_loop(
                         Some(Ok(Message::Close(frame))) => {
                             if let Some(cf) = frame {
                                 if u16::from(cf.code) == WS_CLOSE_SELF_NESTED {
-                                    fatal_close = true;
+                                    closed_for_good = Some(WS_CLOSE_SELF_NESTED);
                                     disconnect_reason = "Blocked: self-nested browsish session".to_owned();
                                 } else if u16::from(cf.code) == WS_CLOSE_TAB_CLOSED {
-                                    fatal_close = true;
+                                    closed_for_good = Some(WS_CLOSE_TAB_CLOSED);
                                     disconnect_reason = "This tab has closed".to_owned();
                                 } else if u16::from(cf.code) == WS_CLOSE_ASLEEP {
                                     asleep = true;
@@ -1387,10 +1399,11 @@ async fn transport_loop(
         if switched_target {
             continue;
         }
-        if fatal_close {
-            emitter.emit(TransportEvent::State(ConnectionState::Error(
-                disconnect_reason,
-            )));
+        if let Some(code) = closed_for_good {
+            emitter.emit(TransportEvent::State(ConnectionState::ClosedForGood {
+                code,
+                reason: disconnect_reason,
+            }));
             continue;
         }
         if asleep {
