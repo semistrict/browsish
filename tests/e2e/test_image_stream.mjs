@@ -12,7 +12,7 @@ import { parseArgs } from "node:util";
 
 import { IMAGES, startPages } from "../slow_net/pages.mjs";
 import { startRelay } from "../slow_net/relay.mjs";
-import { openTab, startBrowsish, startHeadlessChrome, waitFor } from "./harness.mjs";
+import { api, evaluateInTab, openTab, startBrowsish, startHeadlessChrome, waitFor } from "./harness.mjs";
 
 const { values: opts } = parseArgs({
   options: {
@@ -66,6 +66,23 @@ try {
     "refuses it": { streams: 1, inline: true },
   };
 
+  const imagesCachedBy = (tab) => tab.evaluate("window.__browsish?.getState?.()?.imagesCached ?? null");
+
+  /** For a failure: whether the page lacks the images, or Browsish, or only that viewer. */
+  const whereImagesStopped = async (viewer) => {
+    const { tabs } = await api(browsish.base, "/api/tabs");
+    const loaded = await evaluateInTab(
+      browsish.base,
+      tabs[0].tab_id,
+      "[...document.images].filter((i) => i.complete && i.naturalWidth > 0).length",
+    );
+    await viewer.send("Page.close"); // Two would be asked which of them goes on.
+    const another = await openTab(chrome.cdp, `${browsish.base}/?hud=0&bare=1&transport=ws`);
+    let cached = 0;
+    await waitFor("another viewer's images", async () => (cached = await imagesCachedBy(another)) >= IMAGES, 20_000).catch(() => {});
+    return `the page has loaded ${loaded}, and another viewer gets ${cached}`;
+  };
+
   let relayPort = port + 1;
   for (const [what, intercept] of Object.entries(proxies)) {
     let streams = 0;
@@ -77,12 +94,13 @@ try {
     });
     stops.push(relay.stop);
     const viewer = await openTab(chrome.cdp, `http://127.0.0.1:${relayPort - 1}/?hud=0&transport=ws`);
-    const imagesCached = () => viewer.evaluate("window.__browsish?.getState?.()?.imagesCached ?? null");
     await waitFor(`every image when the proxy ${what}`, async () => {
-      const cached = await imagesCached();
+      const cached = await imagesCachedBy(viewer);
       if (cached < IMAGES) throw new Error(`${cached} of ${IMAGES} images, ${streams} stream(s)`);
       return true;
-    }, 30_000);
+    }, 30_000).catch(async (err) => {
+      throw new Error(`${err.message}; ${await whereImagesStopped(viewer)}`);
+    });
     const inline = (relay.takeCounters().byType[0x03]?.messages ?? 0) > 0;
     assert.deepEqual({ streams, inline }, expected[what], `when the proxy ${what}`);
 
