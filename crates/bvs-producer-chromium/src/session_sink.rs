@@ -149,12 +149,20 @@ struct ActiveSubscriber {
     scope: Option<PageScope>,
     /// The page shown is outside `scope`.
     withheld: bool,
-    /// The latest scene was drawn before a page within `scope` showed: the next scene comes
-    /// with the resources it draws.
+    /// The latest scene was drawn before a page within `scope` showed: only the next one is for it.
     awaiting_scene: bool,
+    /// Resources came that it was not sent, because it did not see the page or because no scene
+    /// drew them yet: the next scene comes with what it draws of them.
+    lacks_resources: bool,
 }
 
 impl ActiveSubscriber {
+    /// Withholds the page from it, or shows it again: either way resources pass it by.
+    fn set_withheld(&mut self, withheld: bool) {
+        self.withheld = withheld;
+        self.lacks_resources = true;
+    }
+
     fn wants_ui(&self) -> bool {
         !self.withheld && self.filter.wants_ui()
     }
@@ -544,6 +552,7 @@ impl SessionSink {
         let (snap, subs) = &mut *guard;
         subs.retain(|s| !s.tx.is_closed());
 
+        let lacks_resources = scope.is_some();
         let mut sub = ActiveSubscriber {
             id: sub_id,
             client_id,
@@ -553,11 +562,12 @@ impl SessionSink {
             scope,
             withheld: false,
             awaiting_scene: false,
+            lacks_resources,
         };
         if sub.scope.is_none() {
             send_snapshot(snap, &sub, None);
         } else if !sub.in_scope(&snap.page_url) {
-            sub.withheld = true;
+            sub.set_withheld(true);
             if filter.wants_ui() {
                 let _ = send_required(&sub.tx, withheld_frame(true));
             }
@@ -620,7 +630,7 @@ impl SessionSink {
             if withheld == s.withheld {
                 return !s.tx.is_closed();
             }
-            s.withheld = withheld;
+            s.set_withheld(withheld);
             if withheld {
                 s.awaiting_scene = false;
                 if s.filter.wants_ui() && !send_required(&s.tx, withheld_frame(true)) {
@@ -1009,10 +1019,12 @@ impl SessionSink {
             if !s.wants_ui() {
                 return !s.tx.is_closed();
             }
-            if s.awaiting_scene {
-                s.awaiting_scene = false;
+            s.awaiting_scene = false;
+            if s.lacks_resources {
                 let drawn = drawn.get_or_insert_with(|| snap.needed_by(&frame));
                 send_resources(snap, s, Some(drawn));
+                // A display list held back may draw more of them than this scene does.
+                s.lacks_resources = !snap.deferred_dls.is_empty();
             }
             send_droppable(&s.tx, scene_for_subscriber(snap, s, &frame))
         });
@@ -1074,7 +1086,7 @@ impl SessionSink {
             if url_changed && s.scope.is_some() {
                 let withheld = !s.in_scope(url);
                 if withheld != s.withheld {
-                    s.withheld = withheld;
+                    s.set_withheld(withheld);
                     s.awaiting_scene = !withheld && s.filter.wants_ui();
                     if s.filter.wants_ui() && !send_required(&s.tx, withheld_frame(withheld)) {
                         return false;
@@ -1756,6 +1768,25 @@ mod tests {
             let back_scene = scene_of(vec![layer(dl_back)]);
             sink.emit_scene(back_scene.clone());
             assert_eq!(drain(&mut rx), vec![back_list, font(2), back_scene]);
+        }
+
+        #[test]
+        fn a_scoped_subscriber_attaching_between_an_image_and_its_scene_gets_the_image() {
+            let sink = SessionSink::new(None);
+            let dl = 0x4000_0000_0000_0001;
+            sink.emit_meta(HOME, meta(HOME));
+            sink.emit_scene(scene_of(Vec::new()));
+            sink.emit_image(3, b"image".to_vec());
+
+            let mut rx = attach_scoped(&sink, SubscriberFilter::All);
+            assert!(!drain(&mut rx).contains(&b"image".to_vec()), "the page does not draw it yet");
+            sink.emit_display_list(dl, display_list_of(dl, vec![image(3)]));
+            let scene = scene_of(vec![layer(dl)]);
+            sink.emit_scene(scene.clone());
+            assert_eq!(
+                drain(&mut rx),
+                vec![display_list_of(dl, vec![image(3)]), b"image".to_vec(), scene]
+            );
         }
 
         #[test]
