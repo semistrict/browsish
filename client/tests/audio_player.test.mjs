@@ -144,3 +144,20 @@ test("audio sync clock tracks server-to-speaker offset across rebuffering", (t) 
     `expected sync offset to shift forward after stall: ${initial.offsetMs} -> ${afterStall.offsetMs}`,
   );
 });
+
+test("high-RTT (1200 ms) stream absorbs 1.1 s stalls without discarding queued audio", (t) => {
+  const { packet, drain } = playback(t, 1200, { withPlaybackRate: true });
+  // Establish stream for 1 s
+  for (let i = 0; i < 50; i++) packet(i * 20);
+  // First 1.1 s network stall followed by catch-up burst of 55 packets
+  for (let i = 0; i < 55; i++) packet(2100);
+  // Second 600 ms stall 2 s later followed by burst of 30 packets
+  for (let i = 1; i <= 100; i++) packet(2100 + i * 20);
+  for (let i = 0; i < 30; i++) packet(4700);
+  // Continue smoothly for 3 s
+  for (let i = 1; i <= 150; i++) packet(4700 + i * 20);
+  const stats = drain();
+  assert.equal(stats.discardedChunks, 0, "must not discard queued speech on 1200 ms RTT stalls");
+  assert.equal(stats.chunksPlayed, 385, "every packet must play");
+  assert.ok(stats.underruns <= 2, `expected <= 2 underruns, got ${stats.underruns}`);
+});

@@ -1597,7 +1597,7 @@ export class BrowsishRenderer {
       item.serverTimeMs > 0 && sync.hasServerClock
         ? item.serverTimeMs + sync.offsetMs
         : item.arrivalEpochMs + Math.max(0, sync.delayMs);
-    return Math.max(nowEpochMs - 2000, Math.min(nowEpochMs + 2500, raw));
+    return Math.max(nowEpochMs - 2000, Math.min(nowEpochMs + 4000, raw));
   }
 
   private tickVideoPresents(nowMs: number): void {

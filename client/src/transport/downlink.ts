@@ -36,15 +36,25 @@ export async function measureDownlink(
   const entry = performance.getEntriesByName(response.url, "resource").at(-1) as PerformanceResourceTiming | undefined;
   let elapsed = now() - start;
   let transferred = bytes - first;
+  let edgeBuffered = false;
   if (entry && entry.startTime >= requestedAt - 1 && entry.responseStart > 0 && entry.responseEnd > entry.responseStart) {
     elapsed = entry.responseEnd - entry.responseStart;
     transferred = bytes;
+    const ttfb = entry.responseStart - entry.startTime;
+    // On high-RTT / congested links an edge proxy can buffer the whole 192 KiB
+    // response over several seconds and flush headers + body in a quick burst.
+    // Don't mistake that local burst for end-to-end container throughput.
+    if (ttfb > 1200 && elapsed < ttfb * 0.5) {
+      edgeBuffered = true;
+    }
   }
   // If even our maximum reportable rate couldn't transfer this many bytes
   // in the measured window, we may just be timing a buffered handoff. Use
   // the whole fetch as a conservative estimate, including on the first probe.
-  if (transferred < bytes / 2 || elapsed < (transferred * 8) / MAX_KBPS) {
-    elapsed = now() - requestedAt;
+  if (edgeBuffered || transferred < bytes / 2 || elapsed < (transferred * 8) / MAX_KBPS) {
+    elapsed = entry && entry.startTime >= requestedAt - 1 && entry.responseEnd > entry.startTime
+      ? entry.responseEnd - entry.startTime
+      : now() - requestedAt;
     transferred = bytes;
   }
   return Math.max(256, Math.min(MAX_KBPS, Math.round((transferred * 8) / Math.max(1, elapsed))));
@@ -78,7 +88,11 @@ export class Downlink {
       if (!document.hidden) this.refresh(REFRESH_MS);
     });
     window.setInterval(() => {
-      if (!document.hidden) this.refresh(REFRESH_MS);
+      if (!document.hidden) {
+        // Re-check sooner while constrained so a transient startup congestion
+        // doesn't lock a fast link at 256 kbps for two full minutes.
+        this.refresh(this.kbps > 0 && this.kbps < 1500 ? 30_000 : REFRESH_MS);
+      }
     }, 30_000);
   }
 
@@ -99,7 +113,11 @@ export class Downlink {
     if (!this.connected || this.active || performance.now() - this.measuredAt < maxAge) return;
     const ctrl = new AbortController();
     this.active = ctrl;
-    const timeout = window.setTimeout(() => ctrl.abort(), 10_000);
+    let timedOut = false;
+    const timeout = window.setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, 10_000);
     try {
       const requestedAt = performance.now();
       const res = await fetch(this.url, { signal: ctrl.signal, cache: "no-store", priority: "low" });
@@ -115,7 +133,17 @@ export class Downlink {
         this.report(kbps);
       }
     } catch {
-      // Older servers do not serve a probe. A failed transfer is not a zero-speed link.
+      // A 192 KiB probe that could not finish in 10 s (< 160 kbps) while still
+      // connected means the link is severely congested; back off instead of
+      // keeping a stale multi-megabit estimate that keeps overflowing the pipe.
+      if (timedOut && this.connected) {
+        this.measuredAt = performance.now();
+        const next = this.kbps > 512 ? Math.max(256, Math.round(this.kbps / 2)) : 256;
+        if (next !== this.kbps) {
+          this.kbps = next;
+          this.report(next);
+        }
+      }
     } finally {
       window.clearTimeout(timeout);
       if (this.active === ctrl) this.active = null;

@@ -30,8 +30,9 @@ const STARTUP_SECONDS = 0.12;
 const REBUFFER_SECONDS = 0.2;
 const RECOVERY_TARGET_SECONDS = 0.4;
 const MAX_RESERVE_SECONDS = 0.75;
+const MAX_HIGH_RTT_RESERVE_SECONDS = 1.25;
 const MAX_QUEUE_SECONDS = 0.96;
-const MAX_RECOVERY_SECONDS = 2.4;
+const MAX_RECOVERY_SECONDS = 3.2;
 
 type Queue = Map<AudioBufferSourceNode, { buffer: AudioBuffer; at: number; duration: number; rate: number }>;
 
@@ -287,7 +288,12 @@ export class BvsAudioPlayer {
     if (!timeline.established) return STARTUP_SECONDS;
     // A lost transfer can cost a round trip. After actual starvation,
     // cover that window once, crediting time already spent waiting.
-    const target = Math.min(MAX_RESERVE_SECONDS, this.roundTripMs() / 1000);
+    // On extreme high-RTT links (> 750 ms) that just suffered a long stall,
+    // allow the reserve to reach up to one RTT (capped at 1.25 s) so the next
+    // loss doesn't immediately underrun again.
+    const rttSeconds = this.roundTripMs() / 1000;
+    const cap = missed >= MAX_RESERVE_SECONDS ? MAX_HIGH_RTT_RESERVE_SECONDS : MAX_RESERVE_SECONDS;
+    const target = Math.min(cap, rttSeconds);
     const remaining = target - STARTUP_SECONDS - timeline.shift - missed;
     return Math.max(REBUFFER_SECONDS, remaining);
   }
@@ -335,12 +341,17 @@ export class BvsAudioPlayer {
     }
     // The stall itself isn't a backlog. Only resync if the sender outruns
     // real time or the total delay would become excessive.
-    if (scheduled - now > MAX_RECOVERY_SECONDS && shift > 0) {
+    const rttSeconds = this.roundTripMs() / 1000;
+    const queueCeiling = Math.min(
+      Math.max(MAX_QUEUE_SECONDS + shift, rttSeconds * 2),
+      MAX_RECOVERY_SECONDS,
+    );
+    if (scheduled - now > Math.min(queueCeiling, 1.4) && shift > 0) {
       const advance = this.reclaimWait(this.ctx, queue, shift);
       scheduled -= advance;
       shift -= advance;
     }
-    if (scheduled - now > Math.min(MAX_QUEUE_SECONDS + shift, MAX_RECOVERY_SECONDS)) {
+    if (scheduled - now > queueCeiling) {
       // Keep the measured jitter reserve on resync instead of dropping back to
       // bare startup, which would immediately underrun again on a high-RTT link.
       shift = Math.max(0, startup - STARTUP_SECONDS);
@@ -353,7 +364,10 @@ export class BvsAudioPlayer {
     let silence = 0;
     let duration = buf.duration;
     let rate = 1;
-    const targetLead = Math.max(RECOVERY_TARGET_SECONDS, startup);
+    const targetLead = Math.max(
+      RECOVERY_TARGET_SECONDS,
+      Math.min(this.roundTripMs() / 1000, MAX_RESERVE_SECONDS),
+    );
     const excess = scheduled - now - targetLead;
     if (continuous && excess > 0 && shift > 0 && isSilent(buf)) {
       silence = timeline.silence + buf.duration;
@@ -366,7 +380,7 @@ export class BvsAudioPlayer {
       // Continuous speech or music rarely contains pure digital silence. Gently
       // speed up playout by 3-5% (imperceptible) to drain excess lag smoothly
       // without cutting a single sample.
-      rate = excess > 0.65 ? 1.05 : 1.03;
+      rate = excess > 0.35 ? 1.05 : 1.03;
     }
     const playDuration = this.play(this.ctx, queue, buf, scheduled, duration, rate);
     if (playDuration < duration) {
