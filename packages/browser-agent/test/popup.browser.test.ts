@@ -246,7 +246,7 @@ describe("popup of an agent its host signs in", () => {
     await page.locator("#copy-btn").click();
     await expect.poll(() => closeCount(page)).toBe(1);
     expect(await page.evaluate(() => (window as unknown as { __clipboard: string[] }).__clipboard)).toEqual([
-      `[I have shared a tab with loopin](${BACKEND}/tab/${SHARE_ID}?browsish=b11)`,
+      `[I have shared a tab with loopin: ${ACTIVE_TAB.title}](${BACKEND}/tab/${SHARE_ID}?browsish=b11)`,
     ]);
     await page.close();
   });
@@ -324,7 +324,7 @@ describe("popup", () => {
     await page.locator("#copy-btn").click();
     await expect.poll(() => page.locator("#copy-btn").textContent()).toBe("Copied");
     expect(await page.evaluate(() => (window as unknown as { __clipboard: string[] }).__clipboard)).toEqual([
-      `[I have shared a tab with loopin](${BACKEND}/tab/${SHARE_ID})`,
+      `[I have shared a tab with loopin: ${ACTIVE_TAB.title}](${BACKEND}/tab/${SHARE_ID})`,
     ]);
     // Copying the link dismisses the popup so the user can paste it into their agent.
     expect(await closeCount(page)).toBe(1);
@@ -449,7 +449,7 @@ describe("popup", () => {
     await page.locator("#copy-btn").click();
     await expect.poll(() => closeCount(page)).toBe(1);
     expect(await page.evaluate(() => (window as unknown as { __clipboard: string[] }).__clipboard)).toEqual([
-      `[I have shared a tab with loopin](${BACKEND}/tab/${SHARE_ID})`,
+      `[I have shared a tab with loopin: ${ACTIVE_TAB.title}](${BACKEND}/tab/${SHARE_ID})`,
     ]);
 
     await page.locator("#e2ee-summary").click();

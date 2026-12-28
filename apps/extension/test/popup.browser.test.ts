@@ -307,7 +307,7 @@ describe("extension popup on Chrome APIs", () => {
     // BROWSER_PREFIX "k" + base32(tab 11) = "kb".
     expect(await calls(page)).toContainEqual([
       "clipboard.writeText",
-      "[I have shared a tab with loopin](https://loopin.example.com/tab/kb)",
+      "[I have shared a tab with loopin: Acme](https://loopin.example.com/tab/kb)",
     ]);
     await page.close();
   });

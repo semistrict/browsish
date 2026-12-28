@@ -1,5 +1,7 @@
 import { DEFAULT_LOCAL_RELAY_PORT, localRelayPortFromUrl } from "@loopin/protocol";
 
+export const TAB_SHARE_TITLE_MAX_CHARS = 100;
+
 export interface TabShareLinkOptions {
   /** The tab's ID for CLIs that reach Browsish itself (see `PopupHost.directShareId`). */
   browsishShareId?: string;
@@ -9,6 +11,22 @@ export interface TabShareLinkOptions {
   localRelayConnected?: boolean;
   /** Optional single-use `lp2` pairing token appended as `#pair=...` (never sent over HTTP). */
   pairingToken?: string;
+}
+
+export interface TabShareMessageOptions extends TabShareLinkOptions {
+  /** Optional page title to include in the copied Markdown link text (capped at 100 chars). */
+  title?: string;
+}
+
+function formatShareLinkTitle(title?: string): string {
+  const clean = title?.replace(/\s+/g, " ").trim() ?? "";
+  if (!clean) return "";
+  const chars = Array.from(clean);
+  const bounded =
+    chars.length <= TAB_SHARE_TITLE_MAX_CHARS
+      ? clean
+      : `${chars.slice(0, TAB_SHARE_TITLE_MAX_CHARS - 1).join("").trimEnd()}…`;
+  return bounded.replace(/[\\[\]]/g, "\\$&");
 }
 
 export function buildTabShareUrl(
@@ -40,7 +58,9 @@ export function buildTabShareUrl(
 export function buildTabShareMessage(
   backendUrl: string,
   shareId: string,
-  options: TabShareLinkOptions = {},
+  options: TabShareMessageOptions = {},
 ): string {
-  return `[I have shared a tab with loopin](${buildTabShareUrl(backendUrl, shareId, options)})`;
+  const title = formatShareLinkTitle(options.title);
+  const label = title ? `I have shared a tab with loopin: ${title}` : "I have shared a tab with loopin";
+  return `[${label}](${buildTabShareUrl(backendUrl, shareId, options)})`;
 }

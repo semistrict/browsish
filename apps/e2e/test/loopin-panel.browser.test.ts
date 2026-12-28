@@ -150,7 +150,7 @@ describe("the Loopin panel in the Browsish client", () => {
     await panel().getByRole("button", { name: "Copy" }).click();
     await expect.poll(() => panel().count()).toBe(0);
     expect(await page.evaluate(() => (window as unknown as { copied: string[] }).copied)).toEqual([
-      "[I have shared a tab with loopin](https://loopin.test/tab/k7?browsish=b19)",
+      "[I have shared a tab with loopin: Orders](https://loopin.test/tab/k7?browsish=b19)",
     ]);
 
     await page.locator("#button").click();

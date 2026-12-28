@@ -1320,6 +1320,7 @@ export function mountPopup(host: PopupHost, root: Document | ShadowRoot = docume
       const nextShareId = shareIdFor(effectiveState, nextEntry) ?? shareId;
       const isLocal = effectiveState.connectionMode === "local";
       const text = buildTabShareMessage(effectiveState.backendUrl, nextShareId, {
+        title: currentActiveTab?.title?.trim() || nextEntry.title,
         local: isLocal,
         localRelayUrl: effectiveState.localRelayUrl,
         localRelayConnected: effectiveState.wsStatus === "connected",
