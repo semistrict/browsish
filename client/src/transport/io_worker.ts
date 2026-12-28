@@ -56,7 +56,6 @@ export type IoWorkerEvent =
   | {
       type: "stats";
       kind: TransportKind;
-      lastMileKbps: number;
       netStats: NetSimStats;
     };
 
@@ -88,7 +87,6 @@ function pushStats(): void {
   post({
     type: "stats",
     kind: transport.kind(),
-    lastMileKbps: transport.getLastMileKbps(),
     netStats: transport.getNetStats(),
   });
 }

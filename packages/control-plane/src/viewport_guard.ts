@@ -17,6 +17,29 @@ const BVS_MAGIC_LO = 0x56;
 const BVS_MAGIC_HI = 0x42;
 const BVS_MSG_CLIENT_HELLO = 0x80;
 const BVS_MSG_VIEWPORT_RESIZE = 0x81;
+const BVS_MSG_MEDIA_FEEDBACK = 0x8f;
+
+/** Spectators can attach and report their link speed, but cannot control the browser. */
+export function readOnlyFilter() {
+  let attached = false;
+  const filter = (frame: Uint8Array): Uint8Array | null => {
+    if (frame.byteLength < BVS_HEADER_LEN || frame[0] !== BVS_MAGIC_LO || frame[1] !== BVS_MAGIC_HI) return null;
+    if (!attached) {
+      if (frame[3] !== BVS_MSG_CLIENT_HELLO) return null;
+      attached = true;
+      return frame;
+    }
+    // Only uncompressed MediaFeedback with a rate, codec mask and no keyframe request.
+    if (frame[3] !== BVS_MSG_MEDIA_FEEDBACK || frame[4] !== 0 || frame.byteLength !== BVS_HEADER_LEN + 13) {
+      return null;
+    }
+    if (frame.subarray(BVS_HEADER_LEN + 5).some((byte) => byte !== 0)) return null;
+    const report = frame.slice();
+    report[BVS_HEADER_LEN + 4] = 0;
+    return report;
+  };
+  return Object.assign(filter, { text: false });
+}
 
 export interface ViewportMetrics {
   w: number;

@@ -1005,7 +1005,7 @@ async fn transport_loop(
         let supported_codecs = crate::video::supported_codec_mask();
         if supported_codecs != 0 {
             let feedback = ClientMessage::MediaFeedback {
-                last_mile_kbps: 25_000,
+                last_mile_kbps: 0,
                 supported_codecs,
                 request_keyframe_surface_id: 0,
             };

@@ -303,6 +303,15 @@ function startMockCloud() {
           return;
         }
 
+        if (sub === "link-probe") {
+          // A paced 2 Mbps response through WKWebView, reported back over the native socket.
+          res.writeHead(200, { "Content-Type": "application/octet-stream" });
+          for (let n = 0; n < 12; n++) {
+            setTimeout(() => res.write(Buffer.alloc(16 * 1024)), n * 65);
+          }
+          setTimeout(() => res.end(), 12 * 65);
+          return;
+        }
         if (sub === "api/extensions") {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(
@@ -440,6 +449,8 @@ function startMockCloud() {
             socket.write(wsFrameBinary(encodeTabList(inst.activeTabId, inst.tabs)));
             socket.write(wsFrameBinary(encodePageMeta(curTab.url, curTab.title)));
             socket.write(wsFrameBinary(encodeSceneFrame(inst.frameSeq++, inst.color)));
+          } else if (msgType === 0x8f) {
+            inst.downlinkKbps = body.readUInt32LE(0);
           } else if (msgType === 0x88) {
             const urlLen = body.readUInt16LE(0);
             const newUrl = body.subarray(2, 2 + urlLen).toString("utf8");
@@ -529,6 +540,9 @@ try {
     return hit && instances.alpha.activeSockets.size === 1 ? res : null;
   });
   assert(instances.alpha.connectCount === 1, `Expected alpha connectCount=1, got ${instances.alpha.connectCount}`);
+  await waitFor("native link measurement", 5000, () => instances.alpha.downlinkKbps > 0);
+  const kbps = instances.alpha.downlinkKbps;
+  assert(kbps > 1000 && kbps < 3000, `Expected about 2 Mbps, got ${kbps} kbps`);
   console.log("PASS [1/6]: WKWebView loaded client/dist/ and connected via native Metal");
 
   // 2. Open web UI Extensions drawer -> click "Open chrome://extensions" -> verify tab opens!

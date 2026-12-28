@@ -183,6 +183,29 @@ struct Alphabet {
     frame: Vec<u8>,
 }
 
+/// Ten seconds of 60 fps passthrough. Keep the edge queue and the server's media
+/// channels large enough to deliver a replay in one burst. Bound memory separately.
+const MAX_GOP_FRAMES: usize = 600;
+const MAX_GOP_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+struct VideoGop {
+    last_seen: u64,
+    bytes: usize,
+    frames: Vec<Vec<u8>>,
+}
+
+impl VideoGop {
+    fn push(&mut self, tick: u64, frame: &[u8]) {
+        self.last_seen = tick;
+        // Count even a discarded packet. Never append deltas after a hole.
+        self.bytes = self.bytes.saturating_add(frame.len());
+        if self.frames.len() < MAX_GOP_FRAMES && self.bytes <= MAX_GOP_BYTES {
+            self.frames.push(frame.to_vec());
+        }
+    }
+}
+
 #[derive(Default)]
 struct SessionSnapshot {
     fonts: HashMap<u64, (u64, Vec<u8>)>,
@@ -197,7 +220,7 @@ struct SessionSnapshot {
     external_video_configs: HashMap<u64, Vec<u8>>,
     /// Keyframe-rooted GOPs for inter-frame video codecs (H.264/VP8/VP9/AV1) so
     /// reconnecting or tab-switching clients immediately decode a clean frame.
-    external_texture_gops: HashMap<u64, (u64, Vec<Vec<u8>>)>,
+    external_texture_gops: HashMap<u64, VideoGop>,
     /// Latest `PresentExternalTexture` frame per surface so late-joining viewers display immediately.
     external_texture_presents: HashMap<u64, Vec<u8>>,
     gop_clock: u64,
@@ -348,16 +371,35 @@ fn send_resources(snap: &SessionSnapshot, sub: &ActiveSubscriber, only: Option<&
 
     if sub.filter.wants_media() {
         let drawn = |surface_id: &u64| only.is_none_or(|o| o.surfaces.contains(surface_id));
-        for (_, frame) in snap.external_video_configs.iter().filter(|(id, _)| drawn(id)) {
-            let _ = send_droppable(tx, frame.clone());
-        }
-        for (_, (_, gop)) in snap.external_texture_gops.iter().filter(|(id, _)| drawn(id)) {
-            for frame in gop {
+        // Prioritize current players over old surfaces left by previous pages. Send each
+        // presentation with its packets, before another surface can fill the channel.
+        let mut video: Vec<_> = snap.external_texture_gops.iter().filter(|(id, _)| drawn(id)).collect();
+        video.sort_unstable_by_key(|(_, gop)| std::cmp::Reverse(gop.last_seen));
+        // Leave room for scene, meta, cursor and accessibility on an inline stream.
+        let reserve = if sub.filter.wants_ui() { 4 } else { 0 };
+        for (id, gop) in video {
+            let config = snap.external_video_configs.get(id);
+            let present = snap.external_texture_presents.get(id);
+            let count = gop.frames.len() + usize::from(config.is_some()) + usize::from(present.is_some());
+            // A partial replay can strand the decoder on the first frame. Send at
+            // least the configuration so the next live keyframe can recover.
+            if tx.capacity() <= reserve {
+                break;
+            }
+            if tx.capacity() < count + reserve {
+                if let Some(frame) = config {
+                    let _ = send_droppable(tx, frame.clone());
+                }
+                continue;
+            }
+            for frame in config.into_iter().chain(&gop.frames).chain(present) {
                 let _ = send_droppable(tx, frame.clone());
             }
         }
-        for (_, frame) in snap.external_texture_presents.iter().filter(|(id, _)| drawn(id)) {
-            let _ = send_droppable(tx, frame.clone());
+        for (id, frame) in &snap.external_video_configs {
+            if tx.capacity() > reserve && drawn(id) && !snap.external_texture_gops.contains_key(id) {
+                let _ = send_droppable(tx, frame.clone());
+            }
         }
     }
 }
@@ -941,7 +983,6 @@ impl SessionSink {
         if codec >= 4 {
             // Inter-frame video bitstream (H.264/VP8/VP9/AV1): keep current keyframe-rooted
             // GOP for fast tab-switch/reconnect resync and always forward live frames.
-            const MAX_GOP_FRAMES: usize = 120;
             const MAX_TRACKED_GOPS: usize = 8;
             let mut guard = self.state.lock().unwrap();
             let (snap, subs) = &mut *guard;
@@ -949,25 +990,22 @@ impl SessionSink {
             snap.gop_clock = snap.gop_clock.wrapping_add(1);
             let tick = snap.gop_clock;
             if is_keyframe {
-                snap.external_texture_gops
-                    .insert(surface_id, (tick, vec![frame.clone()]));
+                let mut gop = VideoGop::default();
+                gop.push(tick, &frame);
+                snap.external_texture_gops.insert(surface_id, gop);
                 if snap.external_texture_gops.len() > MAX_TRACKED_GOPS
                     && let Some(&oldest_id) = snap
                         .external_texture_gops
                         .iter()
-                        .min_by_key(|(_, (t, _))| *t)
+                        .min_by_key(|(_, gop)| gop.last_seen)
                         .map(|(id, _)| id)
                 {
                     snap.external_texture_gops.remove(&oldest_id);
                     snap.external_video_configs.remove(&oldest_id);
                     snap.external_texture_presents.remove(&oldest_id);
                 }
-            } else if let Some((last_tick, gop)) = snap.external_texture_gops.get_mut(&surface_id)
-            {
-                *last_tick = tick;
-                if gop.len() < MAX_GOP_FRAMES {
-                    gop.push(frame.clone());
-                }
+            } else if let Some(gop) = snap.external_texture_gops.get_mut(&surface_id) {
+                gop.push(tick, &frame);
             }
             subs.retain(|s| {
                 if !s.wants_media() {
@@ -1285,6 +1323,23 @@ mod tests {
         assert!(rx2.try_recv().is_err());
 
         sink.detach_if(sub1);
+    }
+
+    #[test]
+    fn paused_video_replays_through_the_presented_frame_after_a_long_keyframe_interval() {
+        let sink = SessionSink::new(None);
+        sink.emit_external_video_config(42, b"config".to_vec());
+        for index in 0..600u32 {
+            sink.emit_external_texture(42, 6, index == 0, index.to_le_bytes().to_vec());
+        }
+        sink.emit_external_texture_present(42, b"paused".to_vec());
+        let (tx, mut rx) = mpsc::channel(1024);
+        sink.attach_filtered(tx, Arc::default(), SubscriberFilter::MediaOnly);
+        assert_eq!(rx.try_recv().unwrap(), b"config");
+        for index in 0..600u32 {
+            assert_eq!(rx.try_recv().unwrap(), index.to_le_bytes());
+        }
+        assert_eq!(rx.try_recv().unwrap(), b"paused");
     }
 
     #[test]

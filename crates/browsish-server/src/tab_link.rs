@@ -1079,7 +1079,12 @@ pub(crate) async fn drive_tab_session(
         }
     };
 
+    let mut link = crate::bandwidth::ViewerLink::new(peer_id, &state);
     let exit = loop {
+        link.watching(watching.as_ref().and_then(|_| {
+            (group_allowlist.is_none() || reaches_allowlist(group_allowlist.as_ref(), &session.meta_snapshot().url))
+                .then_some((current_tab_id, &session))
+        }));
         tokio::select! {
             changed = tab_list_rx.changed() => {
                 if changed.is_err() {
@@ -1318,6 +1323,11 @@ pub(crate) async fn drive_tab_session(
                             broadcast_collab_for_tab(&state, tid);
                         }
                     }
+                    ClientMessage::MediaFeedback { last_mile_kbps, request_keyframe_surface_id, .. } => {
+                        if request_keyframe_surface_id == 0 {
+                            link.report(last_mile_kbps, 0, 0);
+                        }
+                    }
                     _ if !can_control => {}
                     // Read/write guests can open a new tab inside the shared group as long as
                     // its destination stays inside the group's allowed site(s).
@@ -1397,7 +1407,6 @@ pub(crate) async fn drive_tab_session(
                             });
                         }
                     }
-                    ClientMessage::MediaFeedback { .. } => {}
                     ClientMessage::Navigate { url } => {
                         let url = normalize_url(&url);
                         if reaches_allowlist(

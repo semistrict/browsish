@@ -1,6 +1,6 @@
 // Full-duplex WebSocket proxy for Cloud Run -> GCE browser VMs (ports 4747 and 4749).
 // Preserves Cloudflare Worker WebSocket guardrails:
-// - Read-only mode drops non-ClientHello binary frames
+// - Read-only mode allows only attachment and bandwidth reports
 // - OwnerSessionTracker conflict/takeover/share for same-user multi-device sessions
 // - RwViewportTracker shared viewport envelope & self-nesting shrink cascade guard
 // - Keyboard event shim (`shimKeyEvent`)
@@ -22,6 +22,7 @@ import {
 import {
   encodeViewportResizeFrame,
   parseViewportFrame,
+  readOnlyFilter,
   RwViewportTracker,
   WS_CLOSE_SELF_NESTED,
   WS_CLOSE_SELF_NESTED_REASON,
@@ -171,7 +172,7 @@ export class GcpWebSocketProxy {
       const pendingToUpstream: Array<{ data: RawData | Uint8Array; isBinary: boolean }> = [];
       let ownerSessionId: number | null = null;
       let viewportClientId: number | null = null;
-      let isClientHelloDone = false;
+      const spectator = mode === "r" ? readOnlyFilter() : null;
 
       if (isWholeBrowserRw) {
         viewportClientId = st.rwViewports.register(upstreamWs);
@@ -238,13 +239,9 @@ export class GcpWebSocketProxy {
         const bytes = rawDataToBytes(data);
         if (bytes.byteLength === 0) return;
 
-        // Read-only sessions may only send ClientHello (0x80); drop all input/resize frames.
-        if (mode === "r") {
-          if (!isBvsClientHello(bytes) || isClientHelloDone) {
-            return;
-          }
-          isClientHelloDone = true;
-          forwardToUpstream(bytes, true);
+        if (spectator) {
+          const report = isBinary ? spectator(bytes) : null;
+          if (report) forwardToUpstream(report, true);
           return;
         }
 
@@ -272,7 +269,7 @@ export class GcpWebSocketProxy {
           }
         }
 
-        const isInput = !isBvsClientHello(shimmed);
+        const isInput = !isBvsClientHello(shimmed) && shimmed[3] !== 0x8f;
         void this.instances.touchActivity(instanceId, isInput);
         forwardToUpstream(shimmed, isBinary);
       });

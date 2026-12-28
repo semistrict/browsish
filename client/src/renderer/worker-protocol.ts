@@ -145,6 +145,7 @@ export interface RemoteViewCommands {
   resize(viewportW: number, viewportH: number, dpr: number): void;
   navigate(url: string): void;
   navAction(action: 0 | 1 | 2): void;
+  setDownlink(kbps: number): void;
   setNetProfile(profileId: string): void;
   pointer(kind: 0 | 1 | 2, button: number, x: number, y: number, modifiers: number): void;
   wheel(x: number, y: number, deltaX: number, deltaY: number): void;

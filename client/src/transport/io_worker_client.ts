@@ -16,7 +16,6 @@ export class IoWorkerTransport {
   private readonly worker: Worker;
   private closed = false;
   private currentKind: TransportKind = "WebSocket";
-  private lastMileKbps = 0;
   private netStats: NetSimStats = {
     profile: NET_PROFILES[0],
     rxQueuedBytes: 0,
@@ -62,7 +61,6 @@ export class IoWorkerTransport {
           break;
         case "stats":
           this.currentKind = msg.kind;
-          this.lastMileKbps = msg.lastMileKbps;
           this.netStats = msg.netStats;
           break;
         case "bitmap": {
@@ -136,10 +134,6 @@ export class IoWorkerTransport {
 
   kind(): TransportKind {
     return this.currentKind;
-  }
-
-  getLastMileKbps(): number {
-    return this.lastMileKbps;
   }
 
   getNetStats(): NetSimStats {

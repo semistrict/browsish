@@ -1,0 +1,41 @@
+# Share the viewer download budget across all the frames of a tab.
+
+diff --git a/content/browser/url_loader_factory_params_helper.cc b/content/browser/url_loader_factory_params_helper.cc
+--- a/content/browser/url_loader_factory_params_helper.cc
++++ b/content/browser/url_loader_factory_params_helper.cc
+@@ -217,6 +217,6 @@
+           : frame->CalculateStorageKey(
+                 frame_origin, base::OptionalToPtr(isolation_info.nonce()));
+-  return CreateParams(
++  auto params = CreateParams(
+       process,
+       frame_origin,  // origin
+       frame_origin,  // request_initiator_origin_lock
+@@ -238,4 +238,12 @@
+       renderer_accessible_http_cache_write_enabled, network_restrictions_id,
+       has_effective_top_frame_for_storage_partitioning,
+       frame->IsOutermostMainFrame());
++  // A Browsish tab has one viewer downlink. Include out-of-process embeds
++  // and fetch/XHR media segments even when no inspector is recording the
++  // network domain. The network service shares one throttle per profile.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("browsish-inproc")) {
++    params->devtools_throttling_profile_id =
++        frame->GetMainFrame()->GetDevToolsFrameToken();
++  }
++  return params;
+ }
+diff --git a/content/browser/worker_host/dedicated_worker_host.cc b/content/browser/worker_host/dedicated_worker_host.cc
+--- a/content/browser/worker_host/dedicated_worker_host.cc
++++ b/content/browser/worker_host/dedicated_worker_host.cc
+@@ -843,7 +843,10 @@
+   factory_params->is_outermost_main_frame = false;
+   // The DevTools target of this worker owns the network conditions that
+   // DevTools emulates for the worker's requests.
+-  factory_params->devtools_throttling_profile_id = GetToken().value();
++  // Keep a shared profile supplied by the ancestor frame, if present.
++  if (!factory_params->devtools_throttling_profile_id) {
++    factory_params->devtools_throttling_profile_id = GetToken().value();
++  }
+   if (is_opaque_worker) {
+     factory_params->require_cross_site_request_for_cookies = true;
+     if (policy_container_host_ &&

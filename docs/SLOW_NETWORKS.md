@@ -41,6 +41,18 @@ Times mean something only on a host with CPU to spare: use `hotbed run --bench`.
 served late is marked `LATE`, tried again, and counted at the end. The bytes sent are right on any
 host.
 
+## Media playback
+
+A player inside a cross-origin iframe times uncached segment downloads from a local origin.
+The first viewer connects through a 2 Mbps link. A second viewer joins without a limit.
+The player should measure the slower rate until that viewer leaves, then recover.
+The video test checks a paused frame after switching away and after connecting again.
+
+```bash
+sudo -n env "PATH=$PATH" "HOME=$HOME" node tests/slow_net/media.mjs target/release/browsish-chrome/chrome
+node tests/e2e/test_video_resume.mjs target/release/browsish-chrome/chrome client/dist
+```
+
 ## What it has shown
 
 Display list patches, 2026-12-26: median time from a key press to its effect on the viewer's screen,

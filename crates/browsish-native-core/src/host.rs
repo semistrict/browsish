@@ -1162,6 +1162,13 @@ impl NativeHostCore {
                     y: arg_f32(1),
                 });
             }
+            "setDownlink" => {
+                view.transport.send(ClientMessage::MediaFeedback {
+                    last_mile_kbps: arg_u32(0),
+                    supported_codecs: crate::video::supported_codec_mask(),
+                    request_keyframe_surface_id: 0,
+                });
+            }
             "setViewZoom" => {
                 let scale = arg_f32(0).clamp(0.5, 4.0);
                 let pan_x = args.get(3).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
@@ -1382,7 +1389,7 @@ impl NativeHostCore {
                             let supported_codecs = crate::video::supported_codec_mask();
                             for surface_id in keyframe_reqs {
                                 view.transport.send(ClientMessage::MediaFeedback {
-                                    last_mile_kbps: 25_000,
+                                    last_mile_kbps: 0,
                                     supported_codecs,
                                     request_keyframe_surface_id: surface_id,
                                 });
@@ -1606,7 +1613,7 @@ impl NativeHostCore {
                             let supported_codecs = crate::video::supported_codec_mask();
                             for surface_id in keyframe_reqs {
                                 view.transport.send(ClientMessage::MediaFeedback {
-                                    last_mile_kbps: 25_000,
+                                    last_mile_kbps: 0,
                                     supported_codecs,
                                     request_keyframe_surface_id: surface_id,
                                 });

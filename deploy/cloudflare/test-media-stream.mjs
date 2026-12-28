@@ -195,8 +195,8 @@ function parseFrames(chunks) {
     256,
   );
   upstreamCtrl.enqueue(frameWithLen(kf));
-  // 100 delta frames + interleaved audio (exceeds default hardQueueFrames = 48).
-  for (let i = 0; i < 100; i++) {
+  // 599 delta frames + interleaved audio (exceeds default hardQueueFrames = 48).
+  for (let i = 0; i < 599; i++) {
     upstreamCtrl.enqueue(
       frameWithLen(makeEnvelope(MSG_UPDATE_EXTERNAL_TEXTURE, MEDIA_FLAG_PASSTHROUGH, 3, 256)),
     );
@@ -216,7 +216,7 @@ function parseFrames(chunks) {
 
   const outFrames = parseFrames(outChunks);
   const texFrames = outFrames.filter((f) => f.msgType === MSG_UPDATE_EXTERNAL_TEXTURE);
-  assert.equal(texFrames.length, 101, "all 101 passthrough GOP frames delivered intact");
+  assert.equal(texFrames.length, 600, "all 600 passthrough GOP frames delivered intact");
   assert.equal(finalStats?.droppedDelta ?? -1, 0, "no passthrough deltas dropped on GOP burst");
 }
 

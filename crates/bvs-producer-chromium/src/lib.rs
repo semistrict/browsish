@@ -358,7 +358,6 @@ pub struct ChromiumSession {
     meta_state: Arc<Mutex<PageMetaState>>,
     /// Viewport the client last asked for, in CSS pixels.
     last_viewport: Arc<Mutex<(u32, u32)>>,
-    last_throttled_kbps: AtomicU64,
     /// The browser display this tab's window lives on.
     display: Arc<BrowserDisplay>,
     /// True while `Emulation.setDeviceMetricsOverride` sizes the viewport (mobile
@@ -798,7 +797,6 @@ impl ChromiumSession {
             cdp_proxies,
             meta_state,
             last_viewport: Arc::new(Mutex::new((0, 0))),
-            last_throttled_kbps: AtomicU64::new(0),
             display,
             metrics_override: Arc::new(AtomicBool::new(false)),
             native_viewport: AtomicBool::new(false),
@@ -950,7 +948,6 @@ impl ChromiumSession {
             cdp_proxies,
             meta_state,
             last_viewport: Arc::new(Mutex::new((0, 0))),
-            last_throttled_kbps: AtomicU64::new(0),
             display,
             metrics_override: Arc::new(AtomicBool::new(false)),
             native_viewport: AtomicBool::new(false),
@@ -1069,42 +1066,9 @@ impl ChromiumSession {
             .attach_client(0, tx, known, SubscriberFilter::MediaOnly, scope)
     }
 
-    /// Feeds the viewer's explicitly constrained last-mile bandwidth (< 5 Mbps)
-    /// into Chromium's network throttler so MSE ABR players avoid 4K on cellular
-    /// links while never choking normal broadband connections.
-    pub fn apply_last_mile_kbps(&self, last_mile_kbps: u32) {
-        let desired = if last_mile_kbps > 0 && last_mile_kbps < 5_000 {
-            // Floor at 1500 kbps so page JS/UI/video navigation stays snappy.
-            ((last_mile_kbps.max(1_500) + 250) / 500) * 500
-        } else {
-            0
-        } as u64;
-
-        let prev = self.last_throttled_kbps.load(Ordering::Relaxed);
-        if desired == prev {
-            return;
-        }
-        self.last_throttled_kbps.store(desired, Ordering::Relaxed);
-
-        let cdp = self.cdp.clone();
-        tokio::spawn(async move {
-            let download_bps: f64 = if desired == 0 {
-                -1.0
-            } else {
-                (desired as f64) * 125.0 * 1.25
-            };
-            let _ = cdp
-                .call(
-                    "Network.emulateNetworkConditions",
-                    json!({
-                        "offline": false,
-                        "latency": 0,
-                        "downloadThroughput": download_bps,
-                        "uploadThroughput": -1
-                    }),
-                )
-                .await;
-        });
+    /// Give adaptive players the download rate of the slowest viewer. Zero lifts the limit.
+    pub fn apply_last_mile_kbps(&self, kbps: u32) {
+        self.cdp.set_downlink(kbps);
     }
 
     pub fn detach_if(&self, sub_id: u64) {
@@ -2951,6 +2915,9 @@ fn handle_cdp_incoming(
     let Ok(val) = serde_json::from_str::<Value>(txt) else {
         return;
     };
+    if cdp.handle_network_target(&val) {
+        return;
+    }
     if let Some(cdp_id) = val.get("id").and_then(Value::as_u64) {
         let awaited = awaited_scrolls.lock().unwrap().remove(&cdp_id);
         match awaited {

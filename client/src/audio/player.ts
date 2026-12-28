@@ -10,6 +10,11 @@ export interface AudioStats {
   contextState: string;
 }
 
+// Six Opus packets of headroom absorb bursts behind a large video frame. Spend that
+// headroom as needed, instead of reapplying the startup delay to each packet.
+const STARTUP_SECONDS = 0.12;
+const MAX_QUEUE_SECONDS = 0.4;
+
 export class BvsAudioPlayer {
   private ctx: AudioContext | null = null;
   private decoders = new Map<number, AudioDecoder>();
@@ -133,8 +138,9 @@ export class BvsAudioPlayer {
   private scheduleBuffer(streamId: number, buf: AudioBuffer): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
-    let scheduled = Math.max(now + 0.015, this.nextPlayTime.get(streamId) ?? now + 0.015);
-    if (scheduled - now > 0.25) {
+    const next = this.nextPlayTime.get(streamId);
+    let scheduled = next === undefined || next < now ? now + STARTUP_SECONDS : next;
+    if (scheduled - now > MAX_QUEUE_SECONDS) {
       // Stop any already-queued buffers for this stream before jumping the playhead
       // so old buffered audio never overlaps the freshly resynced stream.
       const queued = this.activeSources.get(streamId);
@@ -153,7 +159,7 @@ export class BvsAudioPlayer {
         }
         queued.clear();
       }
-      scheduled = now + 0.02;
+      scheduled = now + STARTUP_SECONDS;
     }
     const src = this.ctx.createBufferSource();
     src.buffer = buf;

@@ -5,6 +5,7 @@ import {
   encodeViewportResizeFrame,
   isSignificantlyDifferentViewport,
   parseViewportFrame,
+  readOnlyFilter,
   RESIZE_SUGGESTION_COOLDOWN_MS,
   RwViewportTracker,
   shimSoftwareCanvasFallback,
@@ -362,10 +363,6 @@ async function bindInstanceOwner(
     .then((r) => r.body?.cancel())
     .catch((err) => console.warn(`[${instanceId}] Failed to bind owner_sub:`, err));
 }
-
-// BVS binary wire envelope: [magic:u16][version:u8][msg_type:u8][flags:u8][reserved:u8][len:u32]
-const BVS_HEADER_LEN = 10;
-const BVS_MSG_CLIENT_HELLO = 0x80;
 
 type SnapshotRecord = {
   snapshot_id: string;
@@ -3947,26 +3944,10 @@ export class BrowsishContainer extends DurableObject<Env> {
   }
 }
 
-/**
- * Edge-enforced read-only gate: forwards ONLY the initial BVS ClientHello (0x80) so the
- * viewer can attach and stream frames, and silently drops all input/navigation/tab mutations.
- */
 interface ClientFrameFilter {
   (frame: Uint8Array): Uint8Array | null;
   /** Forward text frames unchanged. */
   text: boolean;
-}
-
-function readOnlyFilter(): ClientFrameFilter {
-  let helloForwarded = false;
-  const filter = (frame: Uint8Array) => {
-    if (helloForwarded || frame.byteLength < BVS_HEADER_LEN || frame[3] !== BVS_MSG_CLIENT_HELLO) {
-      return null;
-    }
-    helloForwarded = true;
-    return frame;
-  };
-  return Object.assign(filter, { text: false });
 }
 
 /** Read/write sessions forward everything, with key events fixed up for old containers. */
@@ -5304,6 +5285,7 @@ async function serveOwnerBrowser(
   if (!resolved.user) {
     const isWsOrApi =
       innerPath === "/ws" ||
+      innerPath === "/link-probe" ||
       innerPath === "/media-stream" ||
       innerPath === "/image-stream" ||
       innerPath.startsWith("/api/") ||

@@ -4,6 +4,7 @@ import {
   encodeViewportResizeFrame,
   isSignificantlyDifferentViewport,
   parseViewportFrame,
+  readOnlyFilter,
   RESIZE_SUGGESTION_COOLDOWN_MS,
   RwViewportTracker,
   shimSoftwareCanvasFallback,
@@ -202,4 +203,26 @@ test("RwViewportTracker computes shared envelope viewport across up to 4 seats",
   // When P3 leaves, P5 moves into the 4-seat window and joins the envelope.
   assert.equal(tracker.unregister(p3), null);
   assert.deepEqual(tracker.envelopeViewport(), { w: 3840, h: 2160, dpr: 3 });
+});
+
+test("a spectator can report bandwidth after hello without sending controls", () => {
+  const filter = readOnlyFilter();
+  const feedback = new Uint8Array(23);
+  feedback.set([0x56, 0x42, 1, 0x8f, 0, 0, 13]);
+  new DataView(feedback.buffer).setUint32(10, 2000, true);
+  feedback[14] = 15;
+  assert.equal(filter(feedback), null);
+  const hello = buildClientHello(1024, 768, 1);
+  assert.equal(filter(hello), hello);
+  assert.equal(filter(hello), null);
+  assert.equal(filter(encodeViewportResizeFrame({ w: 100, h: 200, dpr: 1 })), null);
+  const report = filter(feedback);
+  assert.equal(new DataView(report.buffer).getUint32(10, true), 2000);
+  assert.equal(report[14], 0);
+  assert.equal(filter(feedback.subarray(0, 22)), null);
+  feedback[4] = 1;
+  assert.equal(filter(feedback), null);
+  feedback[4] = 0;
+  feedback[22] = 1;
+  assert.equal(filter(feedback), null);
 });

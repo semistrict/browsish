@@ -66,7 +66,7 @@ export function createAdaptiveMediaStream(
   const softFrames = opts.softQueueFrames ?? 12;
   const medFrames = opts.medQueueFrames ?? 24;
   const hardFrames = opts.hardQueueFrames ?? 48;
-  const passthroughHardFrames = opts.passthroughHardFrames ?? 300;
+  const passthroughHardFrames = opts.passthroughHardFrames ?? 600;
   const softBytes = opts.softQueueBytes ?? 256 * 1024;
   const medBytes = opts.medQueueBytes ?? 512 * 1024;
   const hardBytes = opts.hardQueueBytes ?? 1024 * 1024;

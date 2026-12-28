@@ -101,6 +101,7 @@ WebSocket. Code: `crates/browsish-server/src/image_lane.rs`, `client/src/transpo
 | `0x84` | `ScrollEvent` | Scroll delta + client's predicted scroll offset (`seq`, `scroll_id`, deltas, predicted) |
 | `0x85` | `KeyEvent` | Key down/up (`seq`, modifiers, code, key, text) |
 | `0x86` | `NavAction` | Back / Forward / Reload |
+| `0x8f` | `MediaFeedback` | Viewer downlink in kbps (u32), supported codecs (u8), surface requesting a keyframe (u64) |
 | `0x90` | `PresenceUpdate` | Optional display name update and cursor visibility (`0` hidden, `1` visible, `2` unchanged) |
 | `0x91` | `MultiplayerScroll` | Viewer's independent vertical scroll offset (`scroll_y f32`) in multiplayer mode so virtual Chrome extends height to cover every viewer |
 
@@ -185,10 +186,26 @@ replay shows none of it either.
 | `/image-stream?key=<key>` | The images of the `/ws` connection that named the key (see [Image stream](#image-stream)) | |
 | `/ws/surface?tab=<id>` | One extension popup or side panel, at the size Chrome gives it. Takes input (pointer, scroll, keys, paste, accessibility actions); viewport, navigation and tab messages are ignored. Read-only links get a read-only stream. | `4010 browsish:surface-closed` when the surface closes (or is not open) |
 | `/ws/surface?after=<id>` | The next extension popup or side panel to open, from the moment it does: the newest whose id is above `id` (ids only grow, so the highest one open now, or 0). Opened ahead, it spares a viewer the round trips of a new connection. Either form sends `HelloAck`, then a `TabList` of the one surface it shows, then its stream. | the same |
-| `/ws` from a tab link (`x-browsish-tab: <boot id>.<tab id>`) | That one tab only, at the browser's own viewport: its tab list holds just that tab, and viewport, tab create/select/close and media feedback messages are ignored. A read/write tab link navigates to http(s) and about:blank only, and its input is dropped while the tab shows anything else. Surfaces and `/api/*` are refused. | `4012 browsish:tab-closed` when the tab closes, or names a tab of an earlier browser start |
+| `/ws` from a tab link (`x-browsish-tab: <boot id>.<tab id>`) | That one tab only, at the browser's own viewport: its tab list holds just that tab, and it ignores requests to resize, create/select/close tabs, choose codecs or force keyframes. The viewer can report its download speed. A read/write tab link navigates to http(s) and about:blank only, and its input is dropped while the tab shows anything else. Surfaces and `/api/*` are refused. | `4012 browsish:tab-closed` when the tab closes, or names a tab of an earlier browser start |
 
 Clients do not reconnect after any of these close codes (`4011 browsish:asleep`, sent when the browser goes to sleep, also stops reconnecting until the viewer wakes it).
 
 On the Cloudflare deployment, every browser WebSocket (viewers, `/api/events`, CDP) can also close with `4011 browsish:asleep`: the browser was put to sleep for lack of use (see "Idle shutdown" in [DEPLOY.md](DEPLOY.md)). Reconnecting would wake it, so clients stay disconnected, say the browser is asleep, and reconnect only when the user wakes it.
 
 `GET /api/activity` reports what that decision rests on: `active_clients` (connected viewers and CDP clients), `last_activity_ms` (anything at all, a viewer's own frames included) and `last_input_ms` (someone using the browser: any client message but `ClientHello`, `ViewportResize` and `MediaFeedback`, a CDP command, a mutating `/api` request other than `POST /api/environment`, or a tab playing audio).
+
+## Media delivery
+
+A viewer times a 192 KiB, uncached `GET /link-probe` through the same edge as its media.
+It reports the measured download rate in `MediaFeedback` (0x8f, kbps, zero if unknown).
+Read-only and tab-link viewers can report rates. They cannot set codecs or request keyframes.
+A keyframe request leaves the last measurement unchanged.
+
+Chromium shares a download limit across the tab and its embedded frames so players timing
+their segments can adapt. It uses 88% of the slowest measured rate among viewers of that tab,
+leaving room for audio and other traffic. Switching tabs or disconnecting removes the viewer
+from the old tab's limit. Without a measurement, Chromium downloads normally.
+
+For reconnects, the producer retains up to 600 packets or 8 MiB from the latest keyframe per
+video surface. The final presentation timestamp can arrive before decode finishes. The viewer
+keeps advancing to that timestamp even if the player on the page has paused.

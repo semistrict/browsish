@@ -488,6 +488,7 @@ const COMMANDS: Record<keyof RemoteViewCommands, true> = {
   resize: true,
   navigate: true,
   navAction: true,
+  setDownlink: true,
   setNetProfile: true,
   pointer: true,
   wheel: true,

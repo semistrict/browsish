@@ -1,4 +1,5 @@
 mod activity;
+mod bandwidth;
 mod cdp;
 mod chrome_api;
 mod collab;
@@ -545,6 +546,7 @@ pub struct AppState {
     chrome_bridge: Arc<ChromeBridge>,
     tab_list_watch: watch::Sender<u64>,
     image_lanes: Arc<image_lane::ImageLanes>,
+    viewer_links: Arc<bandwidth::ViewerLinks>,
     wt_info: Option<WtInfo>,
     activity: Arc<Activity>,
     environment: Arc<Mutex<OwnedEnvironment>>,
@@ -1030,6 +1032,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         chrome_bridge,
         tab_list_watch,
         image_lanes: Arc::default(),
+        viewer_links: Default::default(),
         wt_info: wt_listener.as_ref().map(|l| l.info.clone()),
         activity: Arc::new(Activity::new()),
         environment: Arc::new(Mutex::new(OwnedEnvironment::default())),
@@ -1210,6 +1213,7 @@ async fn run_server(args: Args, backend: ProducerBackend, handle_signals: bool) 
         .route("/api/viewport", post(set_viewport_handler))
         .route("/ws", get(ws_handler))
         .route("/ws/surface", get(surface_ws_handler))
+        .route("/link-probe", get(bandwidth::probe))
         .route("/media-stream", get(media_stream_handler))
         .route("/image-stream", get(image_stream_handler))
         .route("/api/events", get(events_ws_handler))
@@ -1501,6 +1505,7 @@ async fn origin_and_auth_middleware(
 
     if (path.starts_with("/api/")
         || path == "/ws"
+        || path == "/link-probe"
         || path == "/media-stream"
         || path == "/image-stream"
         || path == "/devtools"
@@ -2396,6 +2401,10 @@ async fn ws_handler(
     })
 }
 
+// An attach enqueues a complete video replay synchronously (see MAX_GOP_FRAMES),
+// plus its config, present and, on inline transports, the page's resources.
+const VIEWER_QUEUE: usize = 1024;
+
 /// `GET /media-stream`: dedicated HTTP/3-friendly streaming media lane carrying
 /// length-prefixed `[len:u32 LE][bvs_envelope]` media frames (`ConfigureExternalVideo`,
 /// `UpdateExternalTexture`, `PresentExternalTexture`, `AudioChunk`) off the main BVS
@@ -2412,7 +2421,7 @@ async fn media_stream_handler(
 
     tokio::spawn(async move {
         let mut tab_list_rx = state.tab_list_watch.subscribe();
-        let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(VIEWER_QUEUE);
         let mut active: Option<(u32, Arc<ChromiumSession>, u64)> = None;
 
         let pick_target =
@@ -3111,7 +3120,7 @@ async fn handle_ws_socket(
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(256);
-    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(VIEWER_QUEUE);
 
     let sid_clone = session_id.clone();
     let driver_state = Arc::clone(&state);
@@ -3333,7 +3342,7 @@ async fn drive_chromium_session(
     let mut last_tab_list_bytes: Vec<u8> = Vec::new();
     let mut active: Option<(u32, Arc<ChromiumSession>, u64)> = None;
     let mut hello_received = false;
-    let mut last_media_kbps: u32 = 0;
+    let mut link = bandwidth::ViewerLink::new(peer_id, &state);
 
     let send_tab_list = |state: &AppState,
                          out_tx: &mpsc::Sender<Vec<u8>>,
@@ -3360,6 +3369,7 @@ async fn drive_chromium_session(
     };
 
     let exit = loop {
+        link.watching(active.as_ref().map(|(id, session, _)| (*id, session)));
         tokio::select! {
             evicted = &mut evict_rx => {
                 break match evicted {
@@ -3403,9 +3413,6 @@ async fn drive_chromium_session(
                             sub_filter,
                             None,
                         );
-                        if last_media_kbps > 0 {
-                            next_s.apply_last_mile_kbps(last_media_kbps);
-                        }
                         active = Some((next_id, next_s, sub_id));
                         broadcast_collab_for_tab(&state, next_id);
                     } else {
@@ -3424,6 +3431,7 @@ async fn drive_chromium_session(
                             && !matches!(
                                 msg,
                                 ClientMessage::ClientHello { .. }
+                                    | ClientMessage::MediaFeedback { .. }
                                     | ClientMessage::ViewportResize { .. }
                                     | ClientMessage::PresenceUpdate { .. }
                                     | ClientMessage::MultiplayerScroll { .. }
@@ -3548,9 +3556,6 @@ async fn drive_chromium_session(
                                 sub_filter,
                                 None,
                             );
-                            if last_media_kbps > 0 {
-                                session.apply_last_mile_kbps(last_media_kbps);
-                            }
                             active = Some((tab_id, session, sub_id));
                             broadcast_collab_for_tab(&state, tab_id);
                             // A requested tab can become active without a tab list change.
@@ -3646,9 +3651,6 @@ async fn drive_chromium_session(
                                         sub_filter,
                                         None,
                                     );
-                                    if last_media_kbps > 0 {
-                                        s.apply_last_mile_kbps(last_media_kbps);
-                                    }
                                     active = Some((tab_id, s, sub_id));
                                     broadcast_collab_for_tab(&state, tab_id);
                                 }
@@ -3688,9 +3690,6 @@ async fn drive_chromium_session(
                                     sub_filter,
                                     None,
                                 );
-                                if last_media_kbps > 0 {
-                                    s.apply_last_mile_kbps(last_media_kbps);
-                                }
                                 active = Some((tab_id, s, sub_id));
                                 broadcast_collab_for_tab(&state, tab_id);
                             }
@@ -3724,9 +3723,6 @@ async fn drive_chromium_session(
                                             sub_filter,
                                             None,
                                         );
-                                        if last_media_kbps > 0 {
-                                            next_s.apply_last_mile_kbps(last_media_kbps);
-                                        }
                                         active = Some((next_id, next_s, sub_id));
                                         broadcast_collab_for_tab(&state, next_id);
                                     } else {
@@ -3762,9 +3758,6 @@ async fn drive_chromium_session(
                                                 sub_filter,
                                                 None,
                                             );
-                                            if last_media_kbps > 0 {
-                                                fresh.apply_last_mile_kbps(last_media_kbps);
-                                            }
                                             active = Some((new_id, fresh, sub_id));
                                             broadcast_collab_for_tab(&state, new_id);
                                         }
@@ -3783,15 +3776,10 @@ async fn drive_chromium_session(
                             supported_codecs,
                             request_keyframe_surface_id,
                         } => {
-                            last_media_kbps = last_mile_kbps;
-                            state.chrome_bridge.send_fire_and_forget(json!({
-                                "cmd": "media_hints",
-                                "target_kbps": last_mile_kbps,
-                                "supported_codecs": supported_codecs,
-                                "request_keyframe_surface_id": request_keyframe_surface_id as f64,
-                            }));
-                            if let Some((_, s, _)) = &active {
-                                s.apply_last_mile_kbps(last_mile_kbps);
+                            if can_control {
+                                link.report(last_mile_kbps, supported_codecs, request_keyframe_surface_id);
+                            } else if request_keyframe_surface_id == 0 {
+                                link.report(last_mile_kbps, 0, 0);
                             }
                         }
                         ClientMessage::PointerEvent {

@@ -75,7 +75,6 @@ export type RemoteViewEmit = (event: RemoteViewEvent, transfer?: Transferable[])
 export interface SessionLink {
   send(bytes: Uint8Array): void;
   kind(): TransportKind;
-  getLastMileKbps(): number;
   getNetStats(): NetSimStats;
   setNetProfile(profileId: string): void;
   setPaused(paused: boolean): void;
@@ -91,7 +90,6 @@ const POINTER_DOWN = 1;
 const DETACHED_LINK: SessionLink = {
   send: () => {},
   kind: () => "WebSocket",
-  getLastMileKbps: () => 0,
   getNetStats: () => ({
     profile: NET_PROFILES[0],
     rxQueuedBytes: 0,
@@ -161,8 +159,7 @@ export class RemoteSession {
   };
   private supportedVideoCodecs =
     MEDIA_CODEC_BIT_H264 | MEDIA_CODEC_BIT_VP8 | MEDIA_CODEC_BIT_VP9 | MEDIA_CODEC_BIT_AV1;
-  private lastSentKbps = -1;
-  private mediaFeedbackTimer: number | null = null;
+  private downlinkKbps = 0;
   private connected = false;
   private sessionMode: SessionJoinMode | null = null;
 
@@ -186,25 +183,17 @@ export class RemoteSession {
     renderer.setKeyframeRequestHandler((surfaceId) => {
       if (!this.connected) return;
       this.transport.send(
-        encodeMediaFeedback(this.transport.getLastMileKbps(), this.supportedVideoCodecs, surfaceId),
+        encodeMediaFeedback(this.downlinkKbps, this.supportedVideoCodecs, surfaceId),
       );
     });
     void probeSupportedVideoCodecs().then((mask) => {
       if (mask !== 0) {
         this.supportedVideoCodecs = mask;
         if (this.connected) {
-          this.transport.send(encodeMediaFeedback(this.transport.getLastMileKbps(), mask, 0n));
+          this.transport.send(encodeMediaFeedback(this.downlinkKbps, mask, 0n));
         }
       }
     });
-    this.mediaFeedbackTimer = globalThis.setInterval(() => {
-      if (!this.connected) return;
-      const kbps = this.transport.getLastMileKbps();
-      if (kbps !== this.lastSentKbps) {
-        this.lastSentKbps = kbps;
-        this.transport.send(encodeMediaFeedback(kbps, this.supportedVideoCodecs, 0n));
-      }
-    }, 2000) as unknown as number;
     this.scrollWire = new ScrollWire(renderer.scroll, (packet) => {
       this.transport.send(
         encodeScrollEvent(
@@ -461,6 +450,10 @@ export class RemoteSession {
     resize: (s, w, h, dpr) => s.resize(w, h, dpr),
     navigate: (s, url) => s.navigate(url),
     navAction: (s, action) => s.navAction(action),
+    setDownlink: (s, kbps) => {
+      s.downlinkKbps = kbps;
+      if (s.connected) s.transport.send(encodeMediaFeedback(kbps, s.supportedVideoCodecs));
+    },
     setNetProfile: (s, id) => s.setNetProfile(id),
     pointer: (s, kind, button, x, y, mods) => s.pointer(kind, button, x, y, mods),
     wheel: (s, x, y, dx, dy) => s.wheel(x, y, dx, dy),
@@ -516,9 +509,7 @@ export class RemoteSession {
   private onOpen(): void {
     const { w, h, dpr } = this.viewport;
     this.transport.send(encodeClientHello(w, h, dpr, this.config.clientName));
-    const kbps = this.transport.getLastMileKbps();
-    this.lastSentKbps = kbps;
-    this.transport.send(encodeMediaFeedback(kbps, this.supportedVideoCodecs, 0n));
+    this.transport.send(encodeMediaFeedback(this.downlinkKbps, this.supportedVideoCodecs, 0n));
   }
 
   private confirmConnected(): void {
@@ -924,10 +915,6 @@ export class RemoteSession {
   /** Closes the connection for good and frees the renderer. */
   dispose(): void {
     this.connected = false;
-    if (this.mediaFeedbackTimer !== null) {
-      clearInterval(this.mediaFeedbackTimer);
-      this.mediaFeedbackTimer = null;
-    }
     if (this.mpScrollTimer !== null) {
       globalThis.clearTimeout(this.mpScrollTimer);
       this.mpScrollTimer = null;

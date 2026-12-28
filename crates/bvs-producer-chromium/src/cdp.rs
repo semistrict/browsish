@@ -8,7 +8,7 @@
 //! `getComputedStyle`, stray `window.__browsish*` globals), which anti-bot scripts use as
 //! automation signals.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,6 +33,7 @@ pub(crate) struct Cdp {
     pending: Arc<PendingCalls>,
     /// The tab's main frame id; it stays the same across navigations.
     main_frame_id: Arc<Mutex<Option<String>>>,
+    network: Arc<Mutex<NetworkTargets>>,
 }
 
 impl Cdp {
@@ -45,6 +46,7 @@ impl Cdp {
             next_id: Arc::new(AtomicU64::new(1)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             main_frame_id: Arc::new(Mutex::new(None)),
+            network: Arc::default(),
         };
         (cdp, rx)
     }
@@ -173,5 +175,148 @@ impl Cdp {
             .to_owned();
         *self.main_frame_id.lock().unwrap() = Some(id.clone());
         Ok(id)
+    }
+}
+
+/// Embedded players in separate renderers need their own navigator.connection
+/// override. Chromium shares the actual download limit via the main frame token.
+#[derive(Default)]
+struct NetworkTargets {
+    kbps: u32,
+    children: HashSet<String>,
+}
+
+impl Cdp {
+    fn send_to(&self, session: Option<&str>, method: &str, params: Value) {
+        let Some(id) = session else {
+            self.send(method, params);
+            return;
+        };
+        let _ = self.send_message(json!({
+            "id": self.alloc_id(), "sessionId": id, "method": method, "params": params
+        }));
+    }
+
+    fn watch_children(&self, session: Option<&str>, enabled: bool) {
+        let mut params = json!({
+            "autoAttach": enabled, "flatten": true, "waitForDebuggerOnStart": false
+        });
+        if enabled {
+            params["filter"] = json!([{"type": "iframe"}, {"exclude": true}]);
+        }
+        self.send_to(session, "Target.setAutoAttach", params);
+    }
+
+    fn network_state(kbps: u32) -> Value {
+        // Reserve 12% for audio, the page and transport overhead. CDP takes bytes/s.
+        json!({
+            "offline": false, "latency": 0,
+            "downloadThroughput": if kbps == 0 { -1 } else { i64::from(kbps) * 110 },
+            "uploadThroughput": -1
+        })
+    }
+
+    pub(crate) fn set_downlink(&self, kbps: u32) {
+        let mut targets = self.network.lock().unwrap();
+        if targets.kbps == kbps {
+            return;
+        }
+        let was_enabled = targets.kbps != 0;
+        targets.kbps = kbps;
+        let mut settings = Self::network_state(kbps);
+        self.send("Network.overrideNetworkState", settings.clone());
+        for id in &targets.children {
+            self.send_to(Some(id), "Network.overrideNetworkState", settings.clone());
+        }
+        let mut rules = Vec::new();
+        if kbps != 0 {
+            settings["urlPattern"] = json!("");
+            rules.push(settings);
+        }
+        self.send(
+            "Network.emulateNetworkConditionsByRule",
+            json!({"matchedNetworkConditions": rules}),
+        );
+        if !was_enabled || kbps == 0 {
+            self.watch_children(None, kbps != 0);
+            targets.children.clear();
+        }
+    }
+
+    pub(crate) fn handle_network_target(&self, event: &Value) -> bool {
+        let Some(id) = event.pointer("/params/sessionId").and_then(Value::as_str) else {
+            return false;
+        };
+        match event.get("method").and_then(Value::as_str) {
+            Some("Target.detachedFromTarget") => self.network.lock().unwrap().children.remove(id),
+            Some("Target.attachedToTarget")
+                if event
+                    .pointer("/params/targetInfo/type")
+                    .and_then(Value::as_str)
+                    == Some("iframe") =>
+            {
+                let mut targets = self.network.lock().unwrap();
+                if targets.kbps == 0 {
+                    return false;
+                }
+                targets.children.insert(id.to_owned());
+                self.send_to(
+                    Some(id),
+                    "Network.overrideNetworkState",
+                    Self::network_state(targets.kbps),
+                );
+                self.watch_children(Some(id), true);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_download_budget_and_a_clean_detach_for_embedded_players() {
+        let (cdp, mut commands) = Cdp::new();
+        cdp.set_downlink(2000);
+        assert!(cdp.handle_network_target(&json!({
+            "method": "Target.attachedToTarget",
+            "params": {"sessionId": "player", "targetInfo": {"type": "iframe"}}
+        })));
+        let mut rules = 0;
+        let mut player_rate = None;
+        while let Ok(message) = commands.try_recv() {
+            if message["method"] == "Network.emulateNetworkConditionsByRule" {
+                rules += 1;
+                assert!(message.get("sessionId").is_none());
+                assert_eq!(
+                    message["params"]["matchedNetworkConditions"][0]["downloadThroughput"],
+                    220_000
+                );
+            }
+            if message["sessionId"] == "player"
+                && message["method"] == "Network.overrideNetworkState"
+            {
+                player_rate = message["params"]["downloadThroughput"].as_i64();
+            }
+        }
+        assert_eq!(rules, 1);
+        assert_eq!(player_rate, Some(220_000));
+
+        cdp.set_downlink(0);
+        let mut detached = false;
+        let mut cleared = false;
+        while let Ok(message) = commands.try_recv() {
+            if message["method"] == "Network.emulateNetworkConditionsByRule" {
+                cleared = message["params"]["matchedNetworkConditions"] == json!([]);
+            }
+            if message["method"] == "Target.setAutoAttach" {
+                assert!(message["params"].get("filter").is_none());
+                detached = message["params"]["autoAttach"] == false;
+            }
+        }
+        assert!(detached && cleared);
     }
 }

@@ -101,25 +101,6 @@ export class BvsWebSocket {
     return this.netSim.getStats();
   }
 
-  getLastMileKbps(): number {
-    // Only report a bandwidth cap when the browser's Network Information API
-    // explicitly indicates a constrained link (e.g. cellular/slow Wi-Fi < 5 Mbps).
-    // Never infer link capacity from passive media-stream byte rate, which only
-    // reflects the video's own encoded bitrate and creates a throttle death spiral.
-    const nav = (globalThis as unknown as { navigator?: { connection?: { downlink?: number } } })
-      .navigator;
-    const downlinkMbps = nav?.connection?.downlink;
-    if (
-      typeof downlinkMbps === "number" &&
-      Number.isFinite(downlinkMbps) &&
-      downlinkMbps > 0 &&
-      downlinkMbps < 5
-    ) {
-      return Math.max(1500, Math.round(downlinkMbps * 1000));
-    }
-    return 0;
-  }
-
   private stopMediaStream(): void {
     if (this.mediaReconnectTimer !== null) {
       clearTimeout(this.mediaReconnectTimer);

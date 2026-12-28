@@ -223,6 +223,7 @@ export function tabLinkReaches(method: string, innerPath: string): boolean {
   if (method !== "GET" && method !== "HEAD") return false;
   return (
     innerPath === "/" ||
+    innerPath === "/link-probe" ||
     innerPath === "/_browsish/share-links" ||
     /^\/assets\/[A-Za-z0-9._-]+$/.test(innerPath)
   );

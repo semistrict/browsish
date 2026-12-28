@@ -134,7 +134,7 @@ async fn handle_wt_incoming(
     let (mut bi_send, mut bi_recv) = conn.accept_bi().await?;
 
     let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(256);
-    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(crate::VIEWER_QUEUE);
 
     let sid_clone = session_id.clone();
     let driver = tokio::spawn(async move {
@@ -169,11 +169,11 @@ async fn handle_wt_incoming(
     // - `media_uni`: UpdateExternalTexture (VP8 GOPs stay strictly ordered), AudioChunk
     // - `image_uni`: DefineImage and the EvictResources of images (progressive raster streaming)
     // - `a11y_uni`: AccessibilityTree (strictly ordered across tab switches)
-    let spawn_uni_lane = |conn_c: wtransport::Connection| -> (
+    let spawn_uni_lane = |conn_c: wtransport::Connection, capacity| -> (
         mpsc::Sender<Vec<u8>>,
         tokio::task::JoinHandle<()>,
     ) {
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(capacity);
         let handle = tokio::spawn(async move {
             let Ok(opening) = conn_c.open_uni().await else {
                 return;
@@ -204,10 +204,10 @@ async fn handle_wt_incoming(
         }
     });
 
-    let (ctrl_tx, ctrl_writer) = spawn_uni_lane(conn.clone());
-    let (media_tx, media_writer) = spawn_uni_lane(conn.clone());
-    let (image_tx, image_writer) = spawn_uni_lane(conn.clone());
-    let (a11y_tx, a11y_writer) = spawn_uni_lane(conn.clone());
+    let (ctrl_tx, ctrl_writer) = spawn_uni_lane(conn.clone(), 256);
+    let (media_tx, media_writer) = spawn_uni_lane(conn.clone(), crate::VIEWER_QUEUE);
+    let (image_tx, image_writer) = spawn_uni_lane(conn.clone(), 256);
+    let (a11y_tx, a11y_writer) = spawn_uni_lane(conn.clone(), 256);
 
     // Bounded router loop: routes every frame to its lane channel with backpressure
     // on critical lanes and drop-on-full on ephemeral media/a11y lanes.

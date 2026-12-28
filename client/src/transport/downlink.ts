@@ -1,0 +1,109 @@
+// A segment's average bitrate says how much the player asked for, not how much the
+// link could carry. Time a short continuous transfer through the same edge instead.
+const PROBE_BYTES = 192 * 1024;
+const REFRESH_MS = 120_000;
+
+export async function measureDownlink(
+  response: Response,
+  now = () => performance.now(),
+  requestedAt = now(),
+): Promise<number> {
+  if (!response.ok || !response.body || response.headers.get("content-type") !== "application/octet-stream") {
+    throw new Error("Downlink probe unavailable");
+  }
+  const reader = response.body.getReader();
+  let first = 0;
+  let start = 0;
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!bytes) {
+      // Exclude DNS, handshake, round trip and the first burst.
+      first = value.byteLength;
+      start = now();
+    }
+    bytes += value.byteLength;
+    if (bytes > PROBE_BYTES) {
+      await reader.cancel();
+      throw new Error("Oversized downlink probe");
+    }
+  }
+  if (bytes !== PROBE_BYTES) throw new Error("Incomplete downlink probe");
+  // During startup (and on WebKit) JS may get the entire body in one read. Use the
+  // network clock even then. Ignore an earlier fetch of the same path on reconnect.
+  const entry = performance.getEntriesByName(response.url, "resource").at(-1) as PerformanceResourceTiming | undefined;
+  let elapsed = now() - start;
+  let transferred = bytes - first;
+  if (entry && entry.startTime >= requestedAt - 1 && entry.responseStart > 0 && entry.responseEnd > entry.responseStart) {
+    elapsed = entry.responseEnd - entry.responseStart;
+    transferred = bytes;
+  } else if (elapsed < 1 || transferred < bytes / 2) {
+    elapsed = now() - requestedAt;
+    transferred = bytes;
+  }
+  return Math.max(256, Math.min(100_000, Math.round((transferred * 8) / Math.max(1, elapsed))));
+}
+
+/** The same web UI measures the path for web and native viewers. */
+export class Downlink {
+  private active: AbortController | null = null;
+  private connected = false;
+  private measuredAt = -Infinity;
+  kbps = 0;
+
+  private readonly url: string;
+  private readonly report: (kbps: number) => void;
+
+  constructor(url: string, report: (kbps: number) => void) {
+    this.url = url;
+    this.report = report;
+    const connection = (navigator as Navigator & { connection?: EventTarget }).connection;
+    connection?.addEventListener("change", () => this.refresh(30_000));
+    window.addEventListener("online", () => this.refresh(0));
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) this.refresh(REFRESH_MS);
+    });
+    window.setInterval(() => {
+      if (!document.hidden) this.refresh(REFRESH_MS);
+    }, 30_000);
+  }
+
+  setConnected(connected: boolean): void {
+    if (connected === this.connected) return;
+    this.connected = connected;
+    if (!connected) {
+      this.active?.abort();
+      this.active = null;
+      return;
+    }
+    // A new socket needs its own report even when it reuses a recent sample.
+    if (this.kbps) this.report(this.kbps);
+    this.refresh(30_000);
+  }
+
+  private async refresh(maxAge: number): Promise<void> {
+    if (!this.connected || this.active || performance.now() - this.measuredAt < maxAge) return;
+    const ctrl = new AbortController();
+    this.active = ctrl;
+    const timeout = window.setTimeout(() => ctrl.abort(), 10_000);
+    try {
+      const requestedAt = performance.now();
+      const res = await fetch(this.url, { signal: ctrl.signal, cache: "no-store", priority: "low" });
+      const kbps = await measureDownlink(res, () => performance.now(), requestedAt);
+      if (ctrl.signal.aborted) return;
+      this.measuredAt = performance.now();
+      // Ignore small fluctuations. Changing the remote network conditions resets the
+      // player's estimate and can interrupt a transfer already in progress.
+      if (Math.abs(kbps - this.kbps) > this.kbps * 0.15) {
+        this.kbps = kbps;
+        this.report(kbps);
+      }
+    } catch {
+      // Older servers do not serve a probe. A failed transfer is not a zero-speed link.
+    } finally {
+      window.clearTimeout(timeout);
+      if (this.active === ctrl) this.active = null;
+    }
+  }
+}

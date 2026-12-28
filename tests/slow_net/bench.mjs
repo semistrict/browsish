@@ -19,14 +19,12 @@
 // what display list patches bring, `without=typing` typing ahead).
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
-import path from "node:path";
-import readline from "node:readline";
 import { parseArgs } from "node:util";
 
 import { openTab, sleep, startBrowsish, startHeadlessChrome, waitFor } from "../e2e/harness.mjs";
 import { probeScript, startPages, WORKLOADS } from "./pages.mjs";
+import { startShaper } from "./shaper.mjs";
 import { startRelay } from "./relay.mjs";
 
 const PROFILES = {
@@ -79,38 +77,6 @@ const quantile = (xs, q) => {
   const sorted = [...xs].sort((a, b) => a - b);
   return sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : null;
 };
-
-/** The slow link of lane `index`; `set(profile)` and `counters()` return its counters so far. */
-async function startShaper(index, cdpPort) {
-  const name = `slow${index}`;
-  const hostIp = `10.78.${index}.1`;
-  const script = path.join(import.meta.dirname, "shaper.py");
-  const proc = spawn("python3", ["-I", script, name, hostIp, `10.78.${index}.2`, "--forward", `${cdpPort}`], {
-    stdio: ["pipe", "pipe", "inherit"],
-  });
-  const exited = new Promise((resolve) => proc.once("exit", resolve));
-  const lines = readline.createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
-  const next = async () => {
-    const { value, done } = await lines.next();
-    if (done) throw new Error(`the shaper of ${name} ended`);
-    return JSON.parse(value);
-  };
-  await next();
-  const ask = (line) => {
-    proc.stdin.write(`${JSON.stringify(line)}\n`);
-    return next();
-  };
-  return {
-    hostIp,
-    launcher: ["ip", "netns", "exec", name],
-    set: (profile) => ask(profile),
-    counters: () => ask({}),
-    stop: async () => {
-      proc.stdin.end();
-      await exited;
-    },
-  };
-}
 
 /** One lane: `profile`'s link, a viewer behind it, and a server and relay per variant. */
 async function startLane(index, profileName) {

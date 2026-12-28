@@ -20,7 +20,6 @@ export interface BvsTransport {
   setNetProfile(profileId: string): NetProfile;
   setSessionMode?(mode: SessionJoinMode): void;
   getNetStats(): NetSimStats;
-  getLastMileKbps?(): number;
   send(bytes: Uint8Array<ArrayBuffer>): void;
   /** Drops the connection for a new one. */
   reconnect(): void;
@@ -383,10 +382,6 @@ export class BvsAutoTransport implements BvsTransport {
 
   getNetStats(): NetSimStats {
     return this.active.getNetStats();
-  }
-
-  getLastMileKbps(): number {
-    return this.active.getLastMileKbps?.() ?? 0;
   }
 
   send(bytes: Uint8Array<ArrayBuffer>): void {

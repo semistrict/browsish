@@ -1415,8 +1415,11 @@ export class BrowsishRenderer {
     const chosen = entry.pendingFrames[chosenIdx];
     entry.pendingFrames.splice(0, chosenIdx + 1);
     entry.hasPresented = true;
+    // A replay's present can arrive before WebCodecs has decoded even its keyframe.
+    // Keep chasing that target until decode reaches it, even when playback is paused.
+    const reached = chosen.timestamp + 8000 >= targetPtsUs;
     this.displayDecodedVideoFrame(surfaceId, chosen);
-    return true;
+    return reached;
   }
 
   private openVideoDecoder(
@@ -1470,8 +1473,8 @@ export class BrowsishRenderer {
           if (!evicted) break;
           if (entry.wantedPtsUs !== null && evicted.timestamp <= entry.wantedPtsUs + 8000) {
             entry.hasPresented = true;
+            if (evicted.timestamp + 8000 >= entry.wantedPtsUs) entry.wantedPtsUs = null;
             this.displayDecodedVideoFrame(surfaceId, evicted);
-            entry.wantedPtsUs = null;
           } else {
             evicted.close();
           }
@@ -1540,9 +1543,7 @@ export class BrowsishRenderer {
     const entry = this.videoDecoders.get(surfaceId);
     if (!entry || !entry.passthrough || entry.pausedOffscreen) return;
     const targetPtsUs = Number(msg.timestampUs);
-    if (!this.presentQueuedFrame(surfaceId, targetPtsUs)) {
-      entry.wantedPtsUs = targetPtsUs;
-    }
+    entry.wantedPtsUs = this.presentQueuedFrame(surfaceId, targetPtsUs) ? null : targetPtsUs;
   }
 
   private handleExternalTexture(

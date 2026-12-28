@@ -1,4 +1,5 @@
 import { A11yOverlay } from "./a11y/overlay";
+import { Downlink } from "./transport/downlink";
 import { BvsAudioPlayer } from "./audio/player";
 import { BackgroundPause } from "./background_pause";
 import { PauseGate } from "./pause_gate";
@@ -1841,6 +1842,7 @@ async function boot() {
     return next;
   };
   const audioPlayer = new BvsAudioPlayer();
+  const downlink = new Downlink(`${pageBasePath()}link-probe`, (kbps) => backend.setDownlink(kbps));
   const a11yOverlay = new A11yOverlay(a11yRoot, (backendDomNodeId, action, value) => {
     backend.a11yAction(backendDomNodeId, action, value);
   });
@@ -2545,6 +2547,7 @@ async function boot() {
   const onRemoteEvent = (ev: RemoteViewEvent) => {
     switch (ev.type) {
       case "status":
+        downlink.setConnected(ev.connected);
         onStatus(ev.connected, ev.transport);
         break;
       case "fatalClose":
@@ -2841,6 +2844,7 @@ async function boot() {
       lastExternalVideoCodec: s?.lastExternalVideoCodec ?? -1,
       typing: s?.typing ?? null,
       audio: audioPlayer.getStats(),
+      downlinkKbps: downlink.kbps,
       multiplayer: multiplayer?.getSnapshot() ?? null,
       mpActive,
       mpScrollY,
