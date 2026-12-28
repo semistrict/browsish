@@ -87,3 +87,22 @@ test("a second clip inherits recent delivery jitter, then returns to fast startu
   }
   assert.ok(packet(90_000, 3).at <= 90.15, "old jitter must expire");
 });
+
+test("use unspent rebuffer time before discarding a burst of queued speech", (t) => {
+  const { packet, scheduled, drain } = playback(t, 1100);
+  packet(0);
+  packet(20);
+  packet(40);
+  // Recovery is due at 810 ms. Another 880 ms arrives before it starts.
+  for (let i = 0; i < 50; i++) packet(280, 1, (i + 1) / 64);
+  const stats = drain();
+  assert.equal(stats.discardedChunks, 0);
+  assert.equal(stats.chunksPlayed, 53);
+  const burst = scheduled.filter(s => !s.stopped).slice(3);
+  assert.equal(burst.length, 50);
+  assert.ok(burst[0].at > 0.28 && burst.at(-1).at < 1.68);
+  for (const [i, source] of burst.entries()) {
+    assert.equal(source.buffer.getChannelData(0)[0], (i + 1) / 64);
+    assert.ok(Math.abs(source.at - burst[0].at - i * 0.02) < 1e-6);
+  }
+});

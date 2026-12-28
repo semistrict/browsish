@@ -22,6 +22,8 @@ const MAX_RESERVE_SECONDS = 0.75;
 const MAX_QUEUE_SECONDS = 0.96;
 const MAX_RECOVERY_SECONDS = 1.4;
 
+type Queue = Map<AudioBufferSourceNode, { buffer: AudioBuffer; at: number; duration: number }>;
+
 interface Timeline {
   end: number;
   nextUs: number;
@@ -49,7 +51,7 @@ export class BvsAudioPlayer {
   private ctx: AudioContext | null = null;
   private decoders = new Map<number, AudioDecoder>();
   private timelines = new Map<number, Timeline>();
-  private activeSources = new Map<number, Set<AudioBufferSourceNode>>();
+  private activeSources = new Map<number, Queue>();
   private chunksReceived = 0;
   private chunksPlayed = 0;
   private underruns = 0;
@@ -179,15 +181,41 @@ export class BvsAudioPlayer {
     this.scheduleBuffer(streamId, buf, ad.timestamp);
   }
 
-  private discardQueue(streamId: number): void {
-    const queued = this.activeSources.get(streamId);
-    if (!queued) return;
-    this.discardedChunks += queued.size;
-    for (const source of queued) {
+  private play(ctx: AudioContext, queue: Queue, buffer: AudioBuffer, at: number, duration: number): void {
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ctx.destination);
+    queue.set(source, { buffer, at, duration });
+    source.onended = () => {
+      if (queue.delete(source)) this.chunksPlayed++;
+      source.disconnect();
+    };
+    source.start(at, 0, duration);
+  }
+
+  // Web Audio sources are single-use. If a whole burst arrives while we
+  // are still waiting to resume, move it earlier as a unit. Never restart
+  // sound that's already playing, or move it across a previous packet.
+  private reclaimWait(ctx: AudioContext, queue: Queue, shift: number): number {
+    const pending = [...queue.values()];
+    const first = pending[0];
+    if (!first) return 0;
+    const advance = Math.min(shift, first.at - ctx.currentTime - STARTUP_SECONDS);
+    if (advance <= 0) return 0;
+    this.stopQueue(queue);
+    for (const { buffer, at, duration } of pending) {
+      this.play(ctx, queue, buffer, at - advance, duration);
+    }
+    return advance;
+  }
+
+  private stopQueue(queue: Queue): void {
+    for (const source of queue.keys()) {
+      source.onended = null;
       source.stop();
       source.disconnect();
     }
-    queued.clear();
+    queue.clear();
   }
 
   private recoveryReserve(timeline: Timeline, missed: number, duration: number): number {
@@ -203,6 +231,11 @@ export class BvsAudioPlayer {
   private scheduleBuffer(streamId: number, buf: AudioBuffer, timestampUs: number): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
+    let queue = this.activeSources.get(streamId);
+    if (!queue) {
+      queue = new Map();
+      this.activeSources.set(streamId, queue);
+    }
     const timeline = this.timelines.get(streamId);
     const continuous = timeline !== undefined && Math.abs(timestampUs - timeline.nextUs) < 200_000;
     // Compare arrivals with the sample clock anchored at the earliest
@@ -233,9 +266,15 @@ export class BvsAudioPlayer {
     }
     // The stall itself isn't a backlog. Only resync if the sender outruns
     // real time or the total delay would become excessive.
+    if (scheduled - now > MAX_RECOVERY_SECONDS && shift > 0) {
+      const advance = this.reclaimWait(this.ctx, queue, shift);
+      scheduled -= advance;
+      shift -= advance;
+    }
     if (scheduled - now > Math.min(MAX_QUEUE_SECONDS + shift, MAX_RECOVERY_SECONDS)) {
       shift = 0;
-      this.discardQueue(streamId);
+      this.discardedChunks += queue.size;
+      this.stopQueue(queue);
       scheduled = now + STARTUP_SECONDS;
     }
     // Pay back excess delay during pauses. Keep the first 80 ms intact,
@@ -251,24 +290,7 @@ export class BvsAudioPlayer {
         shift -= trim;
       }
     }
-    const src = this.ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(this.ctx.destination);
-    let set = this.activeSources.get(streamId);
-    if (!set) {
-      set = new Set();
-      this.activeSources.set(streamId, set);
-    }
-    set.add(src);
-    src.onended = () => {
-      if (set?.delete(src)) this.chunksPlayed += 1;
-      try {
-        src.disconnect();
-      } catch {
-        // ignore
-      }
-    };
-    src.start(scheduled, 0, duration);
+    this.play(this.ctx, queue, buf, scheduled, duration);
     this.timelines.set(streamId, {
       end: scheduled + duration,
       silence,
